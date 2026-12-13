@@ -128,6 +128,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
+### Changed
+
+- **Qwen4-35B-A3B on a small card: the routed experts stay in the dense chain's frame when the host
+  pool is short.** A layer ran in the frame only when the card and the tier's host pool held all
+  its experts; with 8 GB of VRAM and little free RAM every layer had one outside both and took the
+  host's step, 82 frames a forward instead of 31. An expert neither holds is now computed by the
+  engine inside the hybrid step, from its RAM cache or the disk, beside the pool's pairs
+  (`COLI_VK_HYBRID_COLD=0` turns it off). An RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of
+  RAM and six E-cores, the IQ3_XXS GGUF: 28-31 -> 37-41 tok/s, and 22-23 -> 29-30 at `--ctx 131072`.
+
 ### Fixed
 
 - **Vulkan without Resizable BAR: the expert tier no longer stops when the window is full (#3330).** On a card

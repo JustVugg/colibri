@@ -2737,6 +2737,30 @@ the device's roundings (`hy_act_v4`, as `shaders/expert_act_v4.comp`: gate and u
 the clamped SwiGLU, times the route weight and to bf16, E4M3 per 128, then down), the weight
 in the row as in the device's; the tier copies a CPU pair's input row at the issue, since
 that engine frees its rounded rows as the issue returns. Kimi K3's SiTU stays on the device.
+**A layer stays in the frame when the host pool is short** (`COLI_VK_HYBRID_COLD`, qwen38). A
+layer's routed experts ran in the chain's frame only when the card's memory and the host pool
+together held all of them. On an 8 GB card with little free RAM the pool is sized short of what
+the card leaves (the engine's caches and its KV plan keep the rest), so nearly every layer had
+an expert outside both and all forty went to the host's step: about 82 frames a forward
+instead of 31, the tier's own batch and a wait in each. Such an expert is now a pair of the
+hybrid step like the pool's: a zero entry in the hybrid table (`VKT_HX_COLD`), computed by the
+engine with its own kernel from its RAM cache or the disk (`VktConfig.cold_rows`,
+`q38_vk_cold_rows`) while the device computes the experts it holds, and offered to the tier once
+the frame is done, as the host's step offers the ones it computes. A prompt chunk's step of
+such a layer keeps the host's step and its streaming. Qwen4-35B-A3B IQ3_XXS (ISTA-DASLab) on an
+RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of free RAM and six E-cores, 300 tokens:
+
+| `--ctx` | host pool | decode, `COLI_VK_HYBRID_COLD=0` | decode, the default | frames a forward |
+|---|---|---|---|---|
+| default | 4.5 of 9.4 GiB | 28.2-31.0 tok/s | 36.8-41.2 tok/s | 82 -> 31 |
+| 131072 | 3.0 of 9.4 GiB | 22.3-23.0 tok/s | 29.1-30.2 tok/s | 82 -> 31 |
+
+Teacher-forced NLL on 258 tokens: 2.2621-2.2663 with it, 2.2636 with a host pool that holds
+every expert (`COLI_VK_TIER_HOST_GB=9.6`, the same steps without a cold pair), 2.2396 with
+`GQ_EXACT=1`, 2.2383 on the CPU. `COLI_VK_HYB_CHECK=1` leaves out a layer with cold experts:
+the full table it checks against has no entry for them. Not on an integrated device (its tier
+holds what the RAM holds), nor with a second device, nor where the hybrid steps are off.
+
 **Whether the hybrid pays is measured, not assumed** (`vk_hyb_gate.h`). On an RTX 3070 at
 PCIe 4.0 x16 with Qwen3.6 int4 (2756 of 10240 experts on the card, about 1.4 host pool pairs
 a decode step) the hybrid steps took a token from 18.5 ms to 33 to 50: the CPU's pair cost

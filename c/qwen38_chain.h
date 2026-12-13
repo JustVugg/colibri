@@ -1296,7 +1296,7 @@ static int q38c_pc_take(Q38Chain *ch, Model *m, int S, int rows) {
     else {   /* the history's routes to the host pool's experts */
         uint32_t **hist = rt_counts_all(); double hp = 0, ha = 0;
         for (int i = 0; hist && i < d->L; i++) for (int e = 0; hist[d->lo + i] && e < E; e++) {
-            double n = hist[d->lo + i][e]; ha += n; if (d->hx[(size_t)i * E + e].g) hp += n;
+            double n = hist[d->lo + i][e]; ha += n; if (vkc_hx_pool(&d->hx[(size_t)i * E + e])) hp += n;
         }
         frac = ha > 0 ? hp / ha : 0;
     }
@@ -1329,7 +1329,17 @@ static void q38c_dmoe_done(Q38Chain *ch, Model *m, int from, int to, int n, int 
         vkt_dev_count(i, n, K, ids);
         if (ch->dm.hybrid && ch->dm.hx) {   /* the routes the host pool served (q38c_pc_take's share) */
             const VktHostExpert *hx = ch->dm.hx + (size_t)(i - ch->dm.lo) * c->experts;
-            for (int j = 0; j < n * K; j++) if (ids[j] >= 0 && ids[j] < c->experts) { ch->dm.pc_routes++; ch->dm.pc_pool += hx[ids[j]].g != NULL; }
+            for (int j = 0; j < n * K; j++) if (ids[j] >= 0 && ids[j] < c->experts) { ch->dm.pc_routes++; ch->dm.pc_pool += vkc_hx_pool(&hx[ids[j]]); }
+            /* the experts the engine computed in the step (cold: neither on the device nor in the host pool), offered
+             * to the tier as the host's step offers the ones it computes, now that no frame reads the experts a
+             * newcomer may send away (vkt_note frees its victim at once). A slot the cache has let go is read again
+             * only for an expert the tier takes. */
+            if (ch->dm.cold_n && ch->dm.cold_n[i - ch->dm.lo] > 0)
+                for (int j = 0; j < n * K; j++) {
+                    const int e = ids[j];
+                    if (e < 0 || e >= c->experts || !vkc_hx_cold(&hx[e]) || !vkt_wants(i, e)) continue;
+                    q38_vk_note(i, e, q38_expert_get(m, i, e));
+                }
         }
     }
 }

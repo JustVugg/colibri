@@ -4644,6 +4644,19 @@ static int q38_vk_load(void *ctx,int layer,int e,VktExpertSrc *src,void **h){
     *src=q38_vk_src(s);*h=s;return 1;
 }
 static void q38_vk_release(void *ctx,void *h){(void)ctx;q38_vk_src_done((Slot*)h);}   /* GGUF: the int8-g32 copy the tier read */
+/* An expert neither the device nor the tier's host pool holds, in a hybrid step of the dense chain (vk_tier.h,
+ * cold_rows): its n rows as the CPU path computes a routed expert (q38_expert_row: the RAM cache, else the disk,
+ * the cache's books with it). The tier hears of it once the frame is done (q38c_dmoe_done). */
+static int q38_vk_cold_rows(void *ctx,int layer,int e,const float *const *x,int n,float *out){
+    Model *m=(Model*)ctx;const int H=m->c.hidden,I=m->c.inter;
+    static float *eg,*eu,*eh;static int cap;
+    if(cap<I){
+        free(eg);free(eu);free(eh);
+        eg=falloc(I);eu=falloc(I);eh=falloc(I);cap=I;
+    }
+    for(int r=0;r<n;r++)q38_expert_row(m,layer,e,x[r],eg,eu,eh,out+(int64_t)r*H);
+    return 1;
+}
 static int q38_vk_load_batch(void *ctx,int layer,const int *e,int n,VktExpertSrc *srcs,void **h){
     Model *m=(Model*)ctx;Slot *sl[64];
     if(n>m->cache[layer].cap)n=m->cache[layer].cap;
@@ -4790,6 +4803,7 @@ static void q38_vk_tier_start(Model *m,int cap){
                   .stage=g_vk_chain,   /* the chain stages a prompt chunk's host pool experts */
                   .in_ram=q38_vk_in_ram,.ram_ctx=m,
                   .load=q38_vk_load,.release=q38_vk_release,.load_ctx=m,.load_batch=q38_vk_load_batch,
+                  .cold_rows=q38_vk_cold_rows,
                   .layer_gate_up=lgu,.layer_down=ldn};
     if(vc.max_rows<64)vc.max_rows=64;
     uint32_t **heat=rt_counts_all();
