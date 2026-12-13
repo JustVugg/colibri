@@ -150,9 +150,12 @@ void attend() {
         int e = l3[lb + j];
         float sc = NEG_INF;
         if (e >= 0) {
-            float d = 0.0;
-            if (e < nwin) { int kb = woff + e * hd; for (int i = 0; i < hd; i++) d += sm[i] * b1[kb + i]; }
-            else { int kb = coff + (e - nwin) * hd; for (int i = 0; i < hd; i++) d += sm[i] * b2[kb + i]; }
+            // fused multiply-adds written out (fma, precise): the prompt's passes (chain_dsv4_pa.comp) and the
+            // split cache's (chain_kvs.comp mode 4) give these bits only when no compiler chooses differently
+            // where to fuse `d += q * k` (NVIDIA's fused one and not the other)
+            precise float d = 0.0;
+            if (e < nwin) { int kb = woff + e * hd; for (int i = 0; i < hd; i++) d = fma(sm[i], b1[kb + i], d); }
+            else { int kb = coff + (e - nwin) * hd; for (int i = 0; i < hd; i++) d = fma(sm[i], b2[kb + i], d); }
             sc = d * scale;
             if (sc > best) best = sc;
         }
@@ -179,14 +182,14 @@ void attend() {
     barrier();
     float den = red[0];
     for (int i = tid; i < hd; i += 256) {
-        float acc = 0.0;
+        precise float acc = 0.0;
         for (int j = 0; j < n; j++) {
             int e = l3[lb + j];
             if (e < 0) continue;
             float w = sm[1024 + j];
             if ((flags & 1) != 0) w = bf16r(w);
             float k = e < nwin ? b1[woff + e * hd + i] : b2[coff + (e - nwin) * hd + i];
-            acc += w * k;
+            acc = fma(w, k, acc);
         }
         float o = acc / den;
         y5[ob + i] = (flags & 1) != 0 ? bf16r(o) : o;

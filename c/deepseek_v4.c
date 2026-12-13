@@ -17018,6 +17018,15 @@ static int v4_vk_matmul_impl(int fmt, const void *data, const float *scales,
     /* With the dense weights on the device only the hook is on whatever COLI_VK_DENSE
      * says, for the matrices the device holds alone; the rest stay where it puts them. */
     if (!coli_vk_dense() && !(e && e->dho)) return -1;
+    /* On Metal each product is a batch the CPU waits for, while the chain runs the layers: the matrices the host keeps
+     * (the router, the compressor's rows for the CPU's own steps) stay on the CPU unless COLI_VK_DENSE=1 says otherwise,
+     * so a decode step multiplies them as its prompt row did and waits for no extra batch. */
+    static int metal_host = -1;
+    if (metal_host < 0) {
+        const char *d = getenv("COLI_VK_DENSE");
+        metal_host = coli_vk_device_metal() && !(d && *d && atoi(d) != 0);
+    }
+    if (metal_host && !(e && e->dho)) return -1;
     if (e && e->refused) return -1;
     /* a partial chain: the CPU's layers and the head stay on the CPU, nothing new goes up */
     if (v4c_partial() && !(e && e->tensor)) return -1;

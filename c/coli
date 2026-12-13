@@ -2242,9 +2242,10 @@ def chat_brio(a, base, model_id, msgs, question, options, w):
 # Families whose template thinks by default but that coli chat starts with thinking
 # OFF. On a model that streams its experts from disk at about 1 tok/s, the default
 # reasoning of MiMo-V2.6's template is minutes of tokens before the first word of the
-# answer, and a terminal that shows a spinner for that long looks hung. The API and
-# the web keep the template's default; here `--think` turns it on.
-CHAT_THINK_OFF = {"mimo"}
+# answer, and a terminal that shows a spinner for that long looks hung. Ergo's template
+# thinks by default too, over 1.1T streamed parameters. The API and the web keep the
+# template's default; here `--think` turns it on.
+CHAT_THINK_OFF = {"mimo", "ergo"}
 
 def server_arch(base, api_key=None, timeout=1.5):
     """The family a coli serve runs, from /health; None when it does not say."""
@@ -4684,6 +4685,12 @@ def main():
             sys.exit(handler(a) or 0)
         except (FamilyConfigError,UnknownFamilyError) as error:
             sys.exit(f"{C.yel}unsupported model:{C.r} {error}")
+        except OSError as error:
+            # an engine Windows refused under an application control policy (#3331): what to do, not a traceback
+            from openai_server import windows_policy_block
+            blocked=windows_policy_block(error, getattr(error,"filename",None))
+            if blocked: sys.exit(f"{C.yel}engine blocked:{C.r} {blocked}")
+            raise
     banner(); print(__doc__)
 
 if __name__=="__main__":

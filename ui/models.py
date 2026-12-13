@@ -55,6 +55,7 @@ import model_fit  # noqa: E402
 
 GB = 1_000_000_000
 LINUX = sys.platform.startswith("linux")
+DARWIN = sys.platform == "darwin"
 # The share of the measured RAM bandwidth a decode forward reaches, until this machine's own
 # turns on the CPU calibrate it (calibrate below). The one measured: Qwen3.6 int4-g64 on an
 # i5-13500 writes 13.8 tok/s reading 2.5 GB a token, 0.9 of the 41 GB/s measured there; a little
@@ -68,8 +69,35 @@ DENSE_I8_AT_LOAD = {"qwen36"}
 # the ratio is applied only to that GPU. Which engines use an integrated GPU at all is
 # setup_flow.VULKAN_IGPU_MEASURED, the rule `coli setup` follows.
 IGPU_NAME = "780M"
+# The engines with a Metal path on Apple Silicon (qwen38_metal.m); the others stay on the CPU there.
+METAL_FAMILIES = frozenset({"qwen38"})
 IGPU_RATIO = {"qwen36": {"model": "Qwen3.6", "gpu": 9.94, "cpu": 6.01},
               "qwen38": {"model": "Qwen3.8", "gpu": 3.81, "cpu": 3.49}}
+# Apple Silicon, measured on an M2 Max (32 GB, 127 GB/s) with Qwen4-35B-A3B, every expert in RAM, the MTP
+# head on, a short prompt: decode tok/s and the bytes a token reads. On the GPU (Metal) an i-quant's codebook
+# decode costs more than its smaller reads save (IQ3_XXS, 2.33 GB a token: 26.3 tok/s; UD-Q4_K_XL, 3.15 GB:
+# 29.8); the CPU computes slower than the RAM reads, i-quants or not. A model is placed between the two by
+# the share of its expert bytes in i-quants, and scaled by its bytes a token and this machine's bandwidth:
+# first order, until this server measures it.
+APPLE_MEASURED = {"gpu": {"k": (29.8, 3.154e9), "iq": (26.3, 2.333e9)},
+                  "cpu": {"k": (8.3, 3.154e9), "iq": (8.8, 2.333e9)}, "bw_gbs": 126.9,
+                  "model": "Qwen4-35B-A3B", "machine": "M2 Max"}
+# ggml's i-quants with codebooks: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ1_M
+GGML_IQ_TYPES = frozenset({16, 17, 18, 19, 21, 22, 29})
+
+
+def apple_estimate(g, family, path, bench):
+    """decode tok/s on Apple Silicon, `path` gpu (Metal) or cpu, from APPLE_MEASURED; None without the figures"""
+    b, bw = per_token(g, family), (bench.get("ram_bw_gbs") or 0)
+    if not (b and bw and g.get("experts")):
+        return None
+    ref = APPLE_MEASURED[path]
+    s = min(1.0, (g.get("sizes") or {}).get("experts_iq", 0) / g["experts"])
+    # seconds a byte read takes on each kind, as measured; the model's bytes a token spread over the two
+    sec_k, sec_iq = 1 / (ref["k"][0] * ref["k"][1]), 1 / (ref["iq"][0] * ref["iq"][1])
+    return round(bw / APPLE_MEASURED["bw_gbs"] / (b * ((1 - s) * sec_k + s * sec_iq)), 1)
+
+
 # What the MTP head gives an engine on the CPU, measured: Qwen3.6 13.7-13.9 -> 14.7-14.9 tok/s
 # with one draft (#1940 on an i5-13500). A family measured here uses its own tokens per forward.
 MTP_GAIN = {"qwen36": 14.8 / 13.8}
@@ -112,7 +140,7 @@ def configure(backend, models_dirs=(), state=None):
     CFG.dirs = [os.path.realpath(os.path.expanduser(d)) for d in models_dirs if d]
     CFG.state = state or os.path.join(setup_flow.setup_home(), "ui")
     os.makedirs(CFG.state, exist_ok=True)
-    for name, into in (("machine.json", MACHINE), ("geometry-v2.json", GEO), ("measured.json", MEASURED)):
+    for name, into in (("machine.json", MACHINE), ("geometry-v3.json", GEO), ("measured.json", MEASURED)):
         into.clear()
         into.update(jload(spath(name), {}))
 
@@ -264,17 +292,85 @@ def _holds(pid, inodes):
     return False
 
 
+def _darwin_listening_pid(port):
+    """macOS: the pid listening on the TCP port, from lsof (no /proc there)"""
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        out = subprocess.run([lsof, "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fp"], capture_output=True,
+                             text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = [int(ln[1:]) for ln in out.splitlines() if ln.startswith("p") and ln[1:].isdigit()]
+    return pids[0] if pids else None
+
+
+def _darwin_proc(pid):
+    """macOS: (argv, env, cwd) of a process of this user: sysctl KERN_PROCARGS2 holds argc, the
+    executable's path, then argv and the environment, NUL-separated; lsof gives its folder"""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)   # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or not size.value:
+        raise OSError(ctypes.get_errno(), "sysctl KERN_PROCARGS2")
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), "sysctl KERN_PROCARGS2")
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    at = raw.index(b"\0", 4)              # past the executable's path and its NUL padding
+    while at < len(raw) and raw[at] == 0:
+        at += 1
+    parts = raw[at:].split(b"\0")
+    argv = [a.decode(errors="replace") for a in parts[:argc]]
+    env = dict(x.split("=", 1) for x in (a.decode(errors="replace") for a in parts[argc:] if a) if "=" in x)
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    out = subprocess.run([lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True,
+                         timeout=5, stdin=subprocess.DEVNULL).stdout
+    cwd = next((ln[1:] for ln in out.splitlines() if ln.startswith("n")), None)
+    if not cwd:
+        raise OSError("no cwd for pid %d" % pid)
+    return argv, env, cwd
+
+
+def pid_exists(pid):
+    """the process pid exists (a zombie included where /proc shows it)"""
+    if os.path.isdir("/proc/self"):
+        return os.path.exists("/proc/%d" % pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 _gw = {"pid": None, "at": 0, "info": None}
 
 
 def gateway_proc():
     """{pid, argv, cwd, env, key} of the process listening on the gateway's port, when it is
-    on this machine and /proc shows it (Linux); None otherwise. Found, it is kept a few seconds."""
-    if not LINUX or CFG.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+    on this machine and /proc (Linux) or sysctl and lsof (macOS) show it; None otherwise. Found, it is kept
+    a few seconds."""
+    if not (LINUX or DARWIN) or CFG.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
         return None
     now = time.time()
     if _gw["info"] and now - _gw["at"] < 3:
         return _gw["info"]
+    if DARWIN:
+        pid, info = _darwin_listening_pid(CFG.port), None
+        if pid:
+            try:
+                argv, env, cwd = _darwin_proc(pid)
+                info = {"pid": pid, "argv": argv, "cwd": cwd, "env": env, "coli": coli_command(argv) is not None}
+                info["key"] = _argval(argv, "--api-key") or env.get("COLI_API_KEY")
+            except (OSError, ValueError, subprocess.SubprocessError, struct.error):
+                info = None
+        _gw.update(pid=pid, at=now, info=info)
+        return info
     inodes = _listening_inodes(CFG.port)     # nobody listening: known at once, nothing cached
     pid = None
     if inodes:
@@ -311,6 +407,8 @@ def tier_of(argv, env):
     gpu = _argval(argv, "--gpu")
     if gpu == "none":
         return "ram"
+    if any(x.get("vendor") == "Apple" for x in MACHINE["gpus"]):   # Metal: on unless COLI_METAL=0
+        return "ram" if env.get("COLI_METAL") == "0" else "gpu"
     if gpu or _argval(argv, "--vram") or env.get("COLI_CUDA") == "1":
         return "gpu"
     return "ram" if env.get("COLI_VULKAN") == "0" else "gpu"
@@ -400,15 +498,20 @@ def biggest_file(dirs, depth=3):
 
 def measure_disk(seconds=2.0, block=1 << 20, threads=16):
     """Random 1 MiB direct reads (past the page cache) from the biggest model file, 16 in
-    flight: how fast experts come from the SSD. Linux only (O_DIRECT)."""
+    flight: how fast experts come from the SSD. Linux (O_DIRECT) and macOS (F_NOCACHE)."""
     import mmap
-    if not LINUX:
-        raise RuntimeError("le letture dirette dal disco si misurano solo su Linux")
+    if not (LINUX or DARWIN):
+        raise RuntimeError("le letture dirette dal disco si misurano solo su Linux e macOS")
     path = biggest_file([r for r in roots() if os.path.isdir(r)])
     if not path:
         raise RuntimeError("nessun modello sul disco da leggere: rimisura dopo il primo download")
     size = os.path.getsize(path)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    if DARWIN:
+        import fcntl
+        fd = os.open(path, os.O_RDONLY)
+        fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)   # past the unified buffer cache
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     tot = [0] * threads
     stop = time.time() + seconds
 
@@ -452,7 +555,7 @@ def refresh_machine(measure=False):
 
 
 # ------------------------------------------------------------------ geometry: bytes per token
-GEO = {}   # geometry-v2.json: v2 keeps the dense part's 16-bit and f32 bytes apart
+GEO = {}   # geometry-v3.json: v2 keeps the dense part's 16-bit and f32 bytes apart; v3 a GGUF's i-quant experts
 _glock = threading.Lock()
 K_KEYS = ("num_experts_per_tok", "moe_k", "num_experts_per_token", "experts_per_token", "moe_topk", "top_k")
 E_KEYS = ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "n_experts", "num_routed_experts")
@@ -526,7 +629,7 @@ def st_remote(repo, revision, path, sz):
 def _geo_put(key, g):
     with _glock:
         GEO[key] = g
-        jsave(spath("geometry-v2.json"), GEO)
+        jsave(spath("geometry-v3.json"), GEO)
     return g
 
 
@@ -691,26 +794,51 @@ def tiers_for(g, disk_bytes, ram_min_gb=0, have=False, family="", mtp=None, acce
     oh = overhead_s(g)
     full = round(gain / (b / bw + oh), 1) if b and bw else None
     out = {}
+    # Apple Silicon: what was measured there (APPLE_MEASURED), not the RAM's bandwidth alone: the CPU
+    # computes slower than the RAM reads, and Metal (qwen38) decodes i-quants slower than K-quants
+    apple = any(x.get("vendor") == "Apple" and x.get("kind") != "discrete" for x in MACHINE.get("gpus") or [])
+    mac_cpu = apple_estimate(g, family, "cpu", bench) if apple and full else None
+    mac_gpu = apple_estimate(g, family, "gpu", bench) if apple and full and family in METAL_FAMILIES else None
+    mac_basis = {"k": APPLE_MEASURED["gpu"]["k"][0], "iq": APPLE_MEASURED["gpu"]["iq"][0],
+                 "cpu_k": APPLE_MEASURED["cpu"]["k"][0], "cpu_iq": APPLE_MEASURED["cpu"]["iq"][0],
+                 "iq_share": round(min(1.0, (g.get("sizes") or {}).get("experts_iq", 0) / g["experts"]) if g.get("experts") else 0, 2)}
+    if mac_cpu:
+        full_cpu = min(full, mac_cpu)
+    else:
+        full_cpu = full
     fits_ram = total <= ram
     out["ram"] = {"fits": fits_ram, "need_gb": round(total / GB, 1),
                   "why": ("tutto in RAM: %.0f GB su %.0f utili" % (total / GB, ram / GB) if fits_ram
                           else "servono %.0f GB, la RAM utile è %.0f GB" % (total / GB, ram / GB)),
-                  "est": full if fits_ram else None}
+                  "est": full_cpu if fits_ram else None}
+    if mac_cpu and fits_ram:
+        out["ram"]["apple"] = dict(mac_basis, path="cpu")
     gpus = MACHINE.get("gpus") or []
     if gpus:
         disc = [x for x in gpus if x["kind"] == "discrete"]
         name = gpus[0]["name"] + (" ×%d" % len(disc) if len(disc) > 1 else "")
         vram = sum(x.get("vram_gb") or 0 for x in disc) * GB
         cap = ram + vram
+        apple = not disc and any(x.get("vendor") == "Apple" for x in gpus)
         fits = total <= cap
         est_gpu = gpu_estimate(g, family, disc, bench) if (disc and fits and accel) else None
         t = {"fits": fits, "need_gb": round(total / GB, 1), "gpu": name, "est": est_gpu,
              "est_note": (None if est_gpu else "su GPU dedicata la velocità si misura al primo uso") if disc else None,
              "why": (("%s: GPU integrata, usa la stessa RAM (%.0f GB utili)" % (name, ram / GB) if not disc
                       else "%.0f GB di VRAM + %.0f GB di RAM" % (vram / GB, ram / GB)) if fits
-                     else "servono %.0f GB, VRAM + RAM fanno %.0f GB" % (total / GB, cap / GB))}
+                     else "servono %.0f GB, VRAM + RAM fanno %.0f GB" % (total / GB, cap / GB) if disc
+                     else "servono %.0f GB, la RAM utile è %.0f GB" % (total / GB, ram / GB))}
         if not accel:
             t.update(fits=False, est_note=None, why="il motore %s gira solo sulla CPU" % (family or "di questo modello"))
+        elif apple:   # Metal, memoria unificata: solo i motori che hanno un percorso Metal
+            if family not in METAL_FAMILIES:
+                t.update(fits=False, est_note=None,
+                         why="su Mac il motore %s gira solo sulla CPU (Metal: solo qwen38)" % (family or "di questo modello"))
+            elif fits:
+                t.update(why="%s: Metal, memoria unificata (%.0f GB utili)" % (name, ram / GB),
+                         est=mac_gpu, est_note=None if mac_gpu else "su Metal la velocità si misura al primo uso")
+                if mac_gpu:
+                    t["apple"] = dict(mac_basis, path="gpu")
         elif not disc and family in setup_flow.VULKAN_IGPU_MEASURED:
             ratio = IGPU_RATIO.get(family) if IGPU_NAME in (name or "") else None
             if ratio and fits and full:
@@ -735,6 +863,9 @@ def tiers_for(g, disk_bytes, ram_min_gb=0, have=False, family="", mtp=None, acce
                           if fits_ssd else "entra già tutto in RAM" if fits_ram
                           else "la parte densa (%.0f GB) non entra nella RAM utile" % (resident / GB)),
                   "est_lo": lo, "est_hi": full if fits_ssd else None}
+    if fits_ssd and (mac_gpu or mac_cpu):   # all cached: as in RAM, on Metal where the engine has it
+        hi = mac_gpu or min(full, mac_cpu)
+        out["ssd"].update(est_hi=hi, est_lo=min(lo, hi) if lo else None, apple=dict(mac_basis, path="gpu" if mac_gpu else "cpu"))
     out["mtp"] = gain if gain > 1 else None
     out["disk_ok"] = have or (MACHINE.get("disk_free_gb") or 0) * GB >= disk_bytes * 1.02 + 2 * GB
     if not out["disk_ok"]:
@@ -998,8 +1129,8 @@ def _gguf_parse(buf):
         name = rstr()
         for _ in range(rd("<I")):
             rd("<Q")
-        rd("<I")
-        tensors.append((name, rd("<Q")))
+        typ = rd("<I")
+        tensors.append((name, rd("<Q"), typ))
     align = meta.get("general.alignment", 32)
     return meta, tensors, (o[0] + align - 1) // align * align
 
@@ -1026,9 +1157,11 @@ def gguf_geometry(parts):
         meta0 = meta0 or meta
         offs = sorted(t[1] for t in tensors)
         ends = {o: (offs[i + 1] if i + 1 < len(offs) else size - start) for i, o in enumerate(offs)}
-        for name, off in tensors:
+        for name, off, typ in tensors:
             c = classify(name, gguf=True)
             sz[c] = sz.get(c, 0) + ends[off] - off
+            if c == "experts" and typ in GGML_IQ_TYPES:   # what Metal decodes slower (APPLE_MEASURED)
+                sz["experts_iq"] = sz.get("experts_iq", 0) + ends[off] - off
     meta0 = meta0 or {}
     arch = meta0.get("general.architecture", "")
     g = {"source": "gguf", "arch": arch, "layers": meta0.get(arch + ".block_count"),
@@ -1201,6 +1334,17 @@ def start_gguf_download(repo, stem):
 
 def proc_children(pid):
     out = []
+    if not os.path.isdir("/proc/self"):   # macOS: ps
+        try:
+            rows = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5,
+                                  stdin=subprocess.DEVNULL).stdout.split("\n")
+        except (OSError, subprocess.SubprocessError):
+            return out
+        for row in rows:
+            f = row.split()
+            if len(f) == 2 and f[1] == str(pid):
+                out.append(int(f[0]))
+        return out
     for p in os.listdir("/proc"):
         if p.isdigit():
             try:
@@ -1221,13 +1365,13 @@ def stop_gateway(p, job):
             reaped, _ = os.waitpid(p["pid"], os.WNOHANG)
         except ChildProcessError:
             reaped = 0
-        if reaped == p["pid"] or not os.path.exists("/proc/%d" % p["pid"]):
+        if reaped == p["pid"] or not pid_exists(p["pid"]):
             break
         time.sleep(1)
     else:
         os.kill(p["pid"], signal.SIGKILL)
     for k in kids:                     # the engine, if the gateway left it behind
-        if os.path.exists("/proc/%d" % k):
+        if pid_exists(k):
             os.kill(k, signal.SIGTERM)
     _gw["at"] = 0
 
@@ -1309,7 +1453,8 @@ def switch_model(path, force=False, tier=None):
                 if not (os.path.exists(os.path.join(COLI_DIR, "Makefile")) and shutil.which("make")):
                     raise RuntimeError("manca il motore %s in %s" % (d.engine_artifact, COLI_DIR))
                 job.update(state="building", msg="compilo il motore %s (una volta sola)" % d.build_target)
-                r = subprocess.run(["make", "-j%d" % max(1, (os.cpu_count() or 2) // 2), d.build_target],
+                extra = ["METAL=1"] if DARWIN and d.build_target == "qwen38" and os.uname().machine == "arm64" else []
+                r = subprocess.run(["make", "-j%d" % max(1, (os.cpu_count() or 2) // 2), d.build_target] + extra,
                                    cwd=COLI_DIR, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if r.returncode or not os.path.exists(binary):
                     raise RuntimeError("make %s non riuscito: %s" % (d.build_target, (r.stderr or r.stdout)[-300:]))
@@ -1324,9 +1469,11 @@ def switch_model(path, force=False, tier=None):
             if tier == "ram":
                 argv = _without(argv, ("--gpu", "--vram")) + ["--gpu", "none"]
                 env["COLI_VULKAN"] = "0"
+                if DARWIN:
+                    env["COLI_METAL"] = "0"
             elif tier == "gpu":
                 argv = _without(argv, ("--gpu",)) if _argval(argv, "--gpu") == "none" else argv
-                for k in ("COLI_CUDA", "COLI_VULKAN"):
+                for k in ("COLI_CUDA", "COLI_VULKAN", "COLI_METAL"):
                     if env.get(k) == "0":
                         env.pop(k)
                 nvidia = any(x.get("vendor") == "NVIDIA" for x in MACHINE.get("gpus") or [])
@@ -1386,7 +1533,7 @@ def get(path, q):
         return 200, {"machine": MACHINE, "eta": CAL["eta"], "cal": CAL, "catalog": rows, "installed": inst,
                      "best": best_per_tier(rows + [r for r in inst if r.get("tiers")]),
                      "in_use": gateway_model_dir(), "in_use_tier": gateway_tier(), "roots": roots(),
-                     "can_switch": LINUX, "gguf_arches": sorted(gguf_arches())}
+                     "can_switch": LINUX or DARWIN, "gguf_arches": sorted(gguf_arches())}
     if path == "/models/search":
         return 200, {"q": q.get("q", ""), "results": hf_search(q.get("q", ""))}
     if path == "/models/files":

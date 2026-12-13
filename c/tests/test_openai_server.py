@@ -31,7 +31,7 @@ from openai_server import (APIError, engine_exit_status, APIHandler, APIServer, 
                            read_engine_turn, render_chat, render_chat_qwen, render_chat_for_arch,
                            render_chat_glm53, render_chat_inkling, render_chat_kimi,
                             render_chat_olmoe, render_chat_qwen,
-                            render_chat_qwen38, render_chat_v4, render_chat_dsv41,
+                            render_chat_qwen38, render_chat_v4, render_chat_dsv41, render_chat_ergo,
                             render_chat_mimo,
                            _dsv4_tool_calls, serve,
                            resolve_generation_prompt, split_thinking_reply,
@@ -4374,6 +4374,25 @@ class HTTPTest(unittest.TestCase):
                     "model": "test-model", "messages": history}) as response:
                 self.assertEqual(response.status, 200)
         self.assertEqual(self.engine.calls[-1][0], render_chat_qwen38(history, True, "xhigh"))
+
+    def test_ergo_thinks_unless_told(self):
+        """Ergo's template leaves the reasoning block open unless enable_thinking is false. A
+        request with no thinking field got the closed block, and the model answered "Is 397 a
+        prime number?" with no reasoning ("No, 397 is not prime"); the same prompt with the
+        block open reasons its way to "prime"."""
+        history = [{"role": "user", "content": "Is 397 a prime number?"}]
+        cases = (({}, render_chat_ergo(history, True)),
+                 ({"reasoning_effort": "off"}, render_chat_ergo(history, False)),
+                 ({"enable_thinking": False}, render_chat_ergo(history, False)))
+        self.assertTrue(cases[0][1].endswith("Assistant<ctrl0><ctrl1>"))
+        with patch("openai_server.ARCH", "ergo"), patch("openai_server.CHAT_FLAVOR", None), \
+                patch.dict(os.environ, {"COLI_THINK": "0"}):
+            for extra, expected in cases:
+                with self.subTest(extra=extra):
+                    with self.request("/v1/chat/completions", {
+                            "model": "test-model", "messages": history, **extra}) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(self.engine.calls[-1][0], expected)
 
     def test_chat_template_kwargs_reach_the_template(self):
         """Many OpenAI-compatible clients turn a Qwen model's thinking off with
@@ -8972,6 +8991,30 @@ class EngineLoadFailTest(unittest.TestCase):
         with self.assertRaises(openai_server.EngineLoadError) as caught:
             self._engine(f"LOAD_FAIL kind=unsupported {detail}\n".encode(), returncode=1)
         self.assertEqual((caught.exception.kind, caught.exception.detail), ("unsupported", detail))
+
+    def test_a_windows_policy_block_says_what_to_do(self):
+        """#3331: Smart App Control refused an unsigned engine, and the user saw
+        `OSError: [WinError 4551]` and a traceback. The gateway says what blocked it and
+        where to change that; any other start error stays the error it was."""
+        class Refused(OSError):
+            def __init__(self, code):
+                super().__init__(code, "An Application Control policy has blocked this file")
+                self.winerror = code
+        for code in (4551, 1260):
+            with self.subTest(code=code):
+                with patch("openai_server.ARCH", "inkling"), \
+                     patch("openai_server.subprocess.Popen", side_effect=Refused(code)):
+                    with self.assertRaises(openai_server.EngineLoadError) as caught:
+                        Engine("inkling", "model")
+                self.assertEqual(caught.exception.kind, "blocked")
+                self.assertIn(f"WinError {code}", caught.exception.detail)
+                self.assertIn("Smart App Control", caught.exception.detail)
+                self.assertIn("not code-signed", caught.exception.detail)
+        with patch("openai_server.ARCH", "inkling"), \
+             patch("openai_server.subprocess.Popen", side_effect=FileNotFoundError(2, "No such file")):
+            with self.assertRaises(FileNotFoundError):
+                Engine("inkling", "model")
+        self.assertIsNone(openai_server.windows_policy_block(OSError(13, "denied")))
 
     def test_exit_statuses_in_words(self):
         status = openai_server.engine_exit_status

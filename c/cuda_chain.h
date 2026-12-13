@@ -109,10 +109,12 @@ typedef struct { int S, VH, KH, VD, Ktot, cv_off, cv_row, b_off, b_row, a_off, a
 #define CC_EW_HEADGATE 12   /* y = a * sigmoid(b[b_off + i / D]): a gate per head of D values, LFM3's (cc_lfm3_ready) */
 #define CC_EW_LOOPGATE 13   /* y = (1 - tanh(a)) * c + tanh(b) * e: Inkling-2-Mini's loop gate (cc_ink2_caps' CC_INK2_LOOPGATE) */
 #define CC_EW_COMBINE_HC_APPLY 14   /* fused CC_EW_COMBINE + CC_EW_HC_APPLY: y += a[r*C+k] * (b + sig(e)*c) */
+#define CC_EW_RELU2    15   /* y = relu(a)^2, Ergo's MLPs (cc_ergo_ready) */
 typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_off; float fc; } CcEw;
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
-                 int src_off, w_off, pk_off, nb; } CcQsa;
+                 int src_off, w_off, pk_off, nb;
+                 int sel_out; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns) */
 /* chain_ple.comp (mode 0: the gate over S*C (row, stream) pairs; mode 1: the convolution) */
 typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row, snap_off; float eps;
                  int prm_off, conv_off, ring_off; } CcPle;
@@ -124,6 +126,9 @@ typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row
  * slot no finite pick fills), their scores into w (w_off + s*w_row), divided by their
  * sum plus norm_eps with norm 1 (when that is above 0) or norm 2 (from K > 1 only),
  * times scale. ids holds ints. */
+/* the bytes of a row of I inputs in the backend's quantized form (cuda_bd.cuh's bd_x_bytes(I, 1): int8 codes, a scale per
+ * 32, code sums per 16), I a multiple of 128: cc_router_route's xq, a row after another */
+static inline size_t cc_xq_row_bytes(int I) { return (size_t)(I / 16 + I / 128 + 1) * 16 + (size_t)(I / 32) * 4 + (size_t)(I / 16) * 4; }
 #define CC_ROUTE_EMAX 1024
 #define CC_ROUTE_KMAX 32
 typedef struct {
@@ -627,6 +632,68 @@ typedef struct ColiCudaChainOps {
     int  (*hy4_sel)(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p);
     int  (*hy4_attn)(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
                      const CcHy4Attn *p);
+    /* ergo: 1 when ew takes CC_EW_RELU2 (an older backend's switch refuses it) */
+    int  (*ergo)(void);
+    /* mark k (0 or 1) on the frames' stream: wait 0 records it after the frames submitted so far, wait 1 waits on the
+     * host until the frames before its last record ran (a frame kept in flight while the host records the next) */
+    int  (*mark)(int k, int wait);
+    /* matmul_multi: y[k] at yo[k] = x W[k]^T for n tensors (2 to 6) of one type and width that read the same S rows of
+     * x at xo, in one launch, each output the bits of its own matmul (a decode step's or a verify's rows); 1 done, -1
+     * not taken (the caller's matmuls), 0 a failure */
+    int  (*matmul_multi)(ColiCudaTensor *const *t, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
+                         const CcEw *const *ew);   /* ew[k]: an in-place HC_LOW or HC_INJ over matrix k's outputs, or NULL */
+    /* buf_view: a device buffer over bytes at dev (256-aligned) the caller owns on the chain's device, zeroed; cc_free
+     * leaves the memory (a carved part of the expert tier's arena: qwen38's K/V mirrors as the context grows) */
+    CcBuf *(*buf_view)(void *dev, size_t bytes);
+    /* side_begin .. side_end: the ops recorded in between run beside the frame's (a stream forked off it), reading
+     * what came before side_begin and writing buffers nothing touches until side_join, when the frame's ops wait for
+     * them (a frame's submit and finish join too). The same kernels, the same bits. side_begin 0: not taken, the ops
+     * stay in line; side_end and side_join 0: a failure */
+    int (*side_begin)(void);
+    int (*side_end)(void);
+    int (*side_join)(void);
+    /* route_dup: route's picks into ids and w and, at the same offsets, into ids2 and w2 (CC_DOWN: the host's copy of a
+     * decode step's routes, in the route's own kernel); with xd (S rows up to 8) the rows of nx floats of x into xd and
+     * then, with flag, the word v at its word (copy and signal after the route, in the same kernel). 1 done, -1 not
+     * taken (the caller's route, copies and signal), 0 a failure */
+    int (*route_dup)(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
+                     CcBuf *flag, size_t word, unsigned v, const CcRoute *p);
+    /* moe_sum_wait: wait_host_if(flag, word, v, tab, p->t_off, ids, p->i_off, S K, E, hy, S D) then moe's parts 2 with hy (h_off
+     * 0), one kernel: no zeros written to hy when the host has no slot; 1 done, -1 not taken (the caller's two calls) */
+    int (*moe_sum_wait)(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, CcBuf *flag, size_t word, unsigned v,
+                        const CcMoe *p);
+    /* norm_half: norm, and y's f16 copy for the backend's next f16 GEMM of it (y whole from its start: nseg / per_row rows
+     * of y_row floats), when the next call is a matmul of y; 1 done, -1 not taken (norm then), 0 a failure */
+    int (*norm_half)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p);
+    /* norm_q: norm (a decode step's rows, up to 8) and y's quantization for the multi launch that follows it at once (y whole
+     * from its start, as norm_half's); 1 done, -1 not taken (norm then), 0 a failure */
+    int (*norm_q)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p);
+    /* write_rep: `rows` rows of src (src_pitch floats apart, the first `len` of each) into dst (a DEV buffer) at off, rows
+     * pitch floats apart, each into its `reps` places len floats apart (the first from the host, the others copied on the
+     * device): a prompt's embeddings as its rows' hyper-connection streams, a quarter of the bytes over the bus; 1 done,
+     * -1 not taken (the caller writes the rows whole), 0 a failure */
+    int (*write_rep)(CcBuf *dst, size_t off, size_t pitch, const float *src, size_t src_pitch, size_t len, int rows, int reps);
+    /* apply_norm_q: ew(y, a, b, cb, e, pe) (CC_EW_HC_APPLY, CC_EW_COMBINE_HC_APPLY) then norm_q of y's streams (p: x is y, a
+     * segment a stream) into yn, one launch, the same bits; 1 done, -1 not taken (the caller's ew then its norm), 0 a failure */
+    int (*apply_norm_q)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *p);
+    /* norm_rope: norm of x into y, then rope of y (pr's segments the norm's), then with f16 each value of y's segments rounded to
+     * float16 (CC_EW_F16), one launch with the same bits; 1 done, -1 not taken (the caller's calls), 0 a failure */
+    int (*norm_rope)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs, const CcRope *pr, int f16);
+    /* kv_store: an attention step's new rows where they go, one launch: k's and v's regions rg (nr each) into the caches kc and
+     * vc (float16 with half, else floats), k and v whole (nkv floats) into kvd at ko and vo, ip's regions ri (ni) into kvd; with
+     * r16 v's values rounded to float16 first (CC_EW_F16, v too), k's already so. The same values as cc_ew's rounding,
+     * cc_copy_regions(_h) and cc_copy; 1 done, -1 not taken (the caller's calls), 0 a failure */
+    int (*kv_store)(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, int half, const CcRegion *rg, int nr, CcBuf *kvd, size_t ko, size_t vo,
+                    size_t nkv, CcBuf *ip, const CcRegion *ri, int ni, int r16);
+    /* router_route: matmul(t, x, 0, l, 0, S) of a router t (f32, 256 rows) then route_dup(l, NULL, ids, w, ids2, w2, x, xd, nx, flag,
+     * word, v, p) (ids2 and w2 or neither, xd or none, flag or none), one launch with the same bits; with xq (S rows of the
+     * backend's quantized form of x's rows, cc_moe_xq's) x's rows quantized there too. 1 done, -1 not taken (the caller's
+     * calls), 0 a failure */
+    int (*router_route)(ColiCudaTensor *t, CcBuf *x, CcBuf *l, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *xd, int nx,
+                        CcBuf *flag, size_t word, unsigned v, CcBuf *xq, const CcRoute *p);
+    /* moe_xq: moe with x's rows quantized already in xq (router_route's, x's rows packed from its start), the same bits; an xq
+     * it cannot read (too small, another layout) left aside. 1 done, 0 a failure */
+    int (*moe_xq)(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -660,12 +727,91 @@ static inline size_t cc_bytes(const CcBuf *b) { const ColiCudaChainOps *t = cc_o
 static inline int cc_begin(void) { const ColiCudaChainOps *t = cc_ops(); return t ? t->begin() : 0; }
 static inline int cc_submit(int wait) { const ColiCudaChainOps *t = cc_ops(); return t ? t->submit(wait) : 0; }
 static inline int cc_finish(void) { const ColiCudaChainOps *t = cc_ops(); return t ? t->finish() : 0; }
+static inline int cc_mark_ready(void) { const ColiCudaChainOps *t = cc_ops(); return t && t->size >= offsetof(ColiCudaChainOps, mark) + sizeof t->mark && t->mark; }
+static inline int cc_mark(int k, int wait) { const ColiCudaChainOps *t = cc_ops(); return cc_mark_ready() ? t->mark(k, wait) : 0; }
 static inline int cc_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->copy(dst, doff, src, soff, n) : 0; }
 static inline int cc_zero(CcBuf *dst, size_t off, size_t n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->zero(dst, off, n) : 0; }
 static inline int cc_copy_regions(CcBuf *dst, CcBuf *src, const CcRegion *r, int n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->copy_regions(dst, src, r, n) : 0; }
 static inline int cc_write(CcBuf *dst, size_t off, const void *src, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->write(dst, off, src, bytes) : 0; }
 static inline int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->read(src, off, dst, bytes) : 0; }
+static inline CcBuf *cc_buf_view(void *dev, size_t bytes) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, buf_view) + sizeof o->buf_view && o->buf_view ? o->buf_view(dev, bytes) : NULL;
+}
+static inline int cc_side_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, side_join) + sizeof o->side_join && o->side_begin && o->side_end && o->side_join;
+}
+static inline int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
+                               CcBuf *flag, size_t word, unsigned v, const CcRoute *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, route_dup) + sizeof o->route_dup && o->route_dup ?
+           o->route_dup(l, bias, ids, w, ids2, w2, x, xd, nx, flag, word, v, p) : -1;
+}
+static inline int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, CcBuf *flag, size_t word,
+                                  unsigned v, const CcMoe *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, moe_sum_wait) + sizeof o->moe_sum_wait && o->moe_sum_wait ?
+           o->moe_sum_wait(tab, ids, w, hid, y, hy, flag, word, v, p) : -1;
+}
+static inline int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, norm_half) + sizeof o->norm_half && o->norm_half ? o->norm_half(x, w, y, p) : -1;
+}
+static inline int cc_norm_q(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, norm_q) + sizeof o->norm_q && o->norm_q ? o->norm_q(x, w, y, p) : -1;
+}
+static inline int cc_write_rep(CcBuf *dst, size_t off, size_t pitch, const float *src, size_t src_pitch, size_t len, int rows, int reps) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, write_rep) + sizeof o->write_rep && o->write_rep ?
+           o->write_rep(dst, off, pitch, src, src_pitch, len, rows, reps) : -1;
+}
+static inline int cc_apply_norm_q(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_q) + sizeof o->apply_norm_q && o->apply_norm_q ?
+           o->apply_norm_q(y, a, b, cb, e, pe, w, yn, p) : -1;
+}
+static inline int cc_norm_rope(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs, const CcRope *pr, int f16) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, norm_rope) + sizeof o->norm_rope && o->norm_rope ? o->norm_rope(x, w, y, p, cs, pr, f16) : -1;
+}
+static inline int cc_kv_store(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, int half, const CcRegion *rg, int nr, CcBuf *kvd, size_t ko,
+                              size_t vo, size_t nkv, CcBuf *ip, const CcRegion *ri, int ni, int r16) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, kv_store) + sizeof o->kv_store && o->kv_store ?
+           o->kv_store(k, v, kc, vc, half, rg, nr, kvd, ko, vo, nkv, ip, ri, ni, r16) : -1;
+}
+static inline int cc_router_route(ColiCudaTensor *t, CcBuf *x, CcBuf *l, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *xd,
+                                  int nx, CcBuf *flag, size_t word, unsigned v, CcBuf *xq, const CcRoute *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, router_route) + sizeof o->router_route && o->router_route ?
+           o->router_route(t, x, l, ids, w, ids2, w2, xd, nx, flag, word, v, xq, p) : -1;
+}
+static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
+static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }
+static inline int cc_side_join(void) { return cc_side_ready() ? cc_ops()->side_join() : 1; }
 static inline int cc_matmul(ColiCudaTensor *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { const ColiCudaChainOps *t = cc_ops(); return t ? t->matmul(w, x, xo, y, yo, S) : 0; }
+/* n matmuls of the same x in one launch where the backend takes them (cc's matmul_multi), else one by one: the same
+ * bits either way */
+static inline int cc_matmul_n_ew(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
+                                 const CcEw *const *ew) {
+    const ColiCudaChainOps *o = cc_ops();
+    if (!o) return 0;
+    int any = 0;
+    for (int k = 0; ew && k < n; k++) any |= ew[k] != NULL;
+    if ((n > 1 || any) && o->size >= offsetof(ColiCudaChainOps, matmul_multi) + sizeof o->matmul_multi && o->matmul_multi) {
+        const int r = o->matmul_multi(w, n, x, xo, y, yo, S, ew);
+        if (r >= 0) return r;
+    }
+    for (int k = 0; k < n; k++) if (!o->matmul(w[k], x, xo, y[k], yo[k], S)) return 0;
+    for (int k = 0; ew && k < n; k++) if (ew[k] && !o->ew(y[k], y[k], NULL, NULL, NULL, ew[k])) return 0;
+    return 1;
+}
+/* n matmuls of the same x in one launch where the backend takes them, else one by one: the same bits either way */
+static inline int cc_matmul_n(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+    return cc_matmul_n_ew(w, n, x, xo, y, yo, S, NULL);
+}
 static inline int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->norm(x, w, y, p) : 0; }
 static inline int cc_rope(CcBuf *x, CcBuf *cs, const CcRope *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->rope(x, cs, p) : 0; }
 static inline int cc_attn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->attn(q, kc, vc, o, gate, sel, p) : 0; }
@@ -679,6 +825,12 @@ static inline int cc_ple(CcBuf *keys, CcBuf *hyp, CcBuf *val, CcBuf *prm, CcBuf 
 static inline int cc_moe_ready(void) { const ColiCudaChainOps *t = cc_ops(); return t && t->size >= offsetof(ColiCudaChainOps, tensor_dev) + sizeof t->tensor_dev; }
 static inline int cc_route(CcBuf *l, CcBuf *b, CcBuf *ids, CcBuf *w, const CcRoute *p) { return cc_moe_ready() ? cc_ops()->route(l, b, ids, w, p) : 0; }
 static inline int cc_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p) { return cc_moe_ready() ? cc_ops()->moe(tab, x, ids, w, hid, y, hy, p) : 0; }
+/* cc_moe reading x's rows quantized already (xq) where the backend has it, else cc_moe: the same bits either way */
+static inline int cc_moe_xq(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    if (xq && o && o->size >= offsetof(ColiCudaChainOps, moe_xq) + sizeof o->moe_xq && o->moe_xq) return o->moe_xq(tab, x, xq, ids, w, hid, y, hy, p);
+    return cc_moe(tab, x, ids, w, hid, y, hy, p);
+}
 static inline int cc_signal(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->signal(flag, word, v) : 0; }
 static inline int cc_wait_host(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->wait_host(flag, word, v) : 0; }
 /* A hybrid step's wait (cc_wait_host on word 0) has a bound: the device that stopped waiting
@@ -911,6 +1063,10 @@ static inline int cc_rope_f16_ready(void) {
 }
 static inline int cc_rope_f16(CcBuf *x, CcBuf *v, CcBuf *cs, const CcRope *p, int seg) {
     return cc_rope_f16_ready() ? cc_ops()->rope_f16(x, v, cs, p, seg) : 0;
+}
+static inline int cc_ergo_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ergo) + sizeof t->ergo && t->ergo && t->ergo();
 }
 static inline int cc_muse_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
