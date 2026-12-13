@@ -278,6 +278,32 @@ static void check(int t, int I, int O, int bench) {
             printf(" %d: %.1f us (%.0f GB/s)", S, best * 1e6, (double)mb / best / 1e9);
         }
         printf("\n");
+        /* BENCH_BATCH=n: a decode step's n routed experts of this type and shape in one batched launch
+         * (bd_gemv_i8_bk), each its own copy of the matrix, one row of x */
+        const int nb = getenv("BENCH_BATCH") ? atoi(getenv("BENCH_BATCH")) : 0;
+        if (nb > 0 && nb <= BD_BATCH_MAX) {
+            const uint4 *gq = bd_xq_quant_rows(xd, 1, I, 0);
+            float *yb = NULL;
+            cudaMalloc(&yb, (size_t)nb * O * 4);
+            double best = 1e9;
+            int okb = gq != NULL;
+            for (int k = 0; k < 5 && okb; k++) {
+                cudaDeviceSynchronize(); double t0 = now();
+                for (int j = 0; j < 40 && okb; j++) {
+                    BdBatch P = {};
+                    for (int z = 0; z < nb; z++) {
+                        P.W[z] = (const bd_u32 *)((uint8_t *)wb + mb * ((j * nb + z) % ncopy)); P.y[z] = yb + (size_t)z * O; P.r[z] = 0;
+                    }
+                    okb = bd_gemv_batch_launch(P, nb, fmt, g_tab, I, O, rw, gq, 1, g_smem, 0);
+                }
+                cudaDeviceSynchronize(); double dt = (now() - t0) / 40;
+                if (dt < best) best = dt;
+            }
+            if (okb) printf("  %-8s [%6d x %5d] x %d experts batched: %.1f us (%.0f GB/s)\n", ref_name(t), O, I, nb, best * 1e6,
+                            (double)mb * nb / best / 1e9);
+            else printf("  %-8s batched: not taken\n", ref_name(t));
+            cudaFree(yb);
+        }
         if (wb != wd) cudaFree(wb);
     }
 out:
