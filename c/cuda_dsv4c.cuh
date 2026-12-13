@@ -591,12 +591,81 @@ __global__ void __launch_bounds__(256) ccd_score_k(const float *iq, const float 
         scs[sb + jt] = v;
     }
 }
+/* ccd_score_k for a prompt chunk's rows (COLI_CUDA_DS_SCORE_TILE, on): a block one row's IH heads (64 at most) by 64
+ * columns, the queries and the columns' keys through shared memory 32 values of ID at a time, a thread 4 heads by 4
+ * columns; each (head, column)'s dot in ccd_score_k's order (i = 0, 1, ...: the same FMAs from 0), then the heads
+ * joined in their order with the same weights: the same bits. ccd_score_k loaded a row's 64 x 128 queries for 4
+ * columns a block: 45 ms a call of DeepSeek V4 Flash's 2048-row chunks on a GB10, a quarter of a long prompt. */
+#define DSS_N 64
+#define DSS_K 32
+__global__ void __launch_bounds__(256) ccd_score_tile_k(const float *iq, const float *hw, const float *keys, const unsigned char *mask,
+                                                        float *scs, CcDsScore p) {
+    COLI_PDL_WAIT();
+    __shared__ float qs[64][DSS_K + 1], ks[DSS_N][DSS_K + 1], dsum[64][DSS_N + 1], ws[64];
+    const int s = blockIdx.y, tid = threadIdx.x, IH = p.IH, ID = p.ID, width = p.width;
+    const int pos = p.pos_base + s, lens = (pos + 1) / p.ratio;
+    const int qb = p.q_off + s * p.q_row, wb = p.w_off + s * p.w_row, sb = p.sc_off + s * p.sc_row, mb = p.mask_off + s * p.mask_row;
+    const int j0 = blockIdx.x * DSS_N;
+    if (j0 >= width) return;
+    const int tr = tid >> 4, tc = tid & 15;   /* heads tr*4.., columns tc*4.. */
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+        #pragma unroll
+        for (int c = 0; c < 4; c++) acc[r][c] = 0.f;
+    for (int k0 = 0; k0 < ID; k0 += DSS_K) {
+        for (int e = tid; e < 64 * DSS_K; e += 256) {
+            const int h = e / DSS_K, kk = e - h * DSS_K;
+            qs[h][kk] = h < IH ? iq[qb + h * ID + k0 + kk] : 0.f;
+        }
+        for (int e = tid; e < DSS_N * DSS_K; e += 256) {
+            const int jj = e / DSS_K, kk = e - jj * DSS_K, j = j0 + jj;
+            ks[jj][kk] = j < width ? keys[p.k_off + j * p.k_row + k0 + kk] : 0.f;
+        }
+        __syncthreads();
+        #pragma unroll 4
+        for (int kk = 0; kk < DSS_K; kk++) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) a[r] = qs[tr * 4 + r][kk];
+            #pragma unroll
+            for (int c = 0; c < 4; c++) b[c] = ks[tc * 4 + c][kk];
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                #pragma unroll
+                for (int c = 0; c < 4; c++) acc[r][c] += a[r] * b[c];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+        #pragma unroll
+        for (int c = 0; c < 4; c++) dsum[tr * 4 + r][tc * 4 + c] = acc[r][c];
+    if (tid < IH) ws[tid] = hw[wb + tid] * p.wscale;
+    __syncthreads();
+    const int jt = j0 + tid;
+    if (tid < DSS_N && jt < width) {
+        float v = CC_DS_NEG_INF;
+        if (jt < lens && (p.mask_row <= 0 || mask[mb + jt] != 0)) {
+            float tot = 0.f;
+            for (int g = 0; g < IH; g++) { const float d = dsum[g][tid]; if (d > 0.f) tot += d * ws[g]; }
+            v = tot;
+        }
+        scs[sb + jt] = v;
+    }
+}
 static int cc_ds_score(CcBuf *iq, CcBuf *hw, CcBuf *keys, CcBuf *mask, CcBuf *sc, const CcDsScore *p) {
     CcCtx *c = live();
     if (!c || !p || p->S < 1 || p->IH < 1 || p->IH > 256 || p->ID < 1 || p->ratio < 1 || p->width < 0 ||
         p->sc_row < p->width || (p->mask_row > 0 && !mask) || !iq || !hw || !keys || !sc) return 0;
     if (p->mask_row > 0 && (size_t)p->mask_off + (size_t)(p->S - 1) * p->mask_row + (size_t)p->width > mask->bytes) return 0;   /* bytes */
     if (p->width == 0) return 1;
+    const char *te = getenv("COLI_CUDA_DS_SCORE_TILE");   /* each call: the test runs both kernels */
+    if (p->S >= 8 && p->IH <= 64 && p->ID % DSS_K == 0 && !(te && *te == '0')) {
+        coli_launch(ccd_score_tile_k, dim3((unsigned)((p->width + DSS_N - 1) / DSS_N), (unsigned)p->S), 256, 0, c->stream, fp(iq), fp(hw),
+                    fp(keys), reinterpret_cast<const unsigned char *>(fp(mask)), fpw(sc), *p);
+        return launched(c, "ds score");
+    }
     const int P = 256 / p->IH, sh = p->IH <= 64 && p->IH * p->ID <= 4096;
     const size_t smem = ((sh ? (size_t)p->IH * p->ID : 0) + (size_t)p->IH) * sizeof(float);
     if (smem > 48 * 1024) return 0;

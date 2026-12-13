@@ -123,7 +123,9 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
 | GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
-| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 17.5 | 17.4 | 180 |
+| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 16.2-17.5 | 16.7-17.4 | 276 |
+| MiMo-V2.6-Flash-MOPD IQ2_XXS (103 GB of experts, 87% on the card) | none | 9.9 | 10.8 | 58 |
+| MiMo-V2.6-Flash FP8 (official, streamed; int8 dense) | none | 6.8 | 4.7 | 19 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 
@@ -149,7 +151,14 @@ The routed experts then run in the chain's frame as GLM-5.3-Flash's do (the rout
 `coli_v4_route` makes it: sqrt(softplus), the pick bias, `routed_scaling_factor`; 38 of 43
 layers, the three hash-routed ones and two with MXFP4 experts on the host): 17.0-17.5
 tok/s, a 10.7K-token prompt 182 -> 87 s, and 60 s with chunks of 2048 rows (the default
-where the card shares the host's memory: each expert's weights read once for more rows).
+where the card shares the host's memory: each expert's weights read once for more rows);
+the indexer's scores of a prompt chunk in tiles of 64 heads by 64 columns (the same bits)
+took it to 39 s.
+
+On a shared-memory card the expert tier no longer hands rows of a GGUF's experts to the
+CPU to balance the two (`COLI_VK_TIER_BALANCE=1` does): the CPU's integer kernels for
+i-quants run at a few GB/s on the GB10's Arm cores, and MiMo-V2.6-Flash IQ2_XXS went
+8.6-9.5 -> 9.9-10.8 tok/s; FP8 and int4 experts keep the balance, which pays there.
 
 DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is

@@ -4111,6 +4111,11 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     }
     const char *bal = getenv("COLI_VK_TIER_BALANCE");
     T.balance = T.c.in_ram != NULL && !(bal && *bal == '0');
+    /* a card that shares the host's memory, the experts a GGUF's blocks: the CPU's integer kernels for its i-quants run at
+     * a few GB/s on an Arm host (IQ2_XXS 7, Q3_K 2.3 on a GB10's), and a step's device time counts the frames queued
+     * before it, so rows went to the CPU that the card would have done sooner (MiMo-V2.6-Flash IQ2_XXS on a GB10: 58%
+     * of them, 6.1-9.5 tok/s against 7.5-10.7 without). COLI_VK_TIER_BALANCE=1 keeps it; its FP8 and int4 balance */
+    if (T.balance && !(bal && *bal) && T.uma && T.form[T.major].gu_fmt >= 100) T.balance = 0;
     T.share = 1.f;
     const char *r = getenv("COLI_VK_TIER_RATE");
     T.rate = r && *r ? atoi(r) : 16;
