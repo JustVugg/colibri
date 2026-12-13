@@ -123,7 +123,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
 | GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
-| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 17.0-17.5 | 17.4 | 123 |
+| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 17.5 | 17.4 | 180 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 
@@ -148,7 +148,8 @@ taking 64 streaming slots from them when every expert fits), 2.6-4.8 -> 12.5-12.
 The routed experts then run in the chain's frame as GLM-5.3-Flash's do (the router as
 `coli_v4_route` makes it: sqrt(softplus), the pick bias, `routed_scaling_factor`; 38 of 43
 layers, the three hash-routed ones and two with MXFP4 experts on the host): 17.0-17.5
-tok/s, a 10.7K-token prompt 182 -> 87 s.
+tok/s, a 10.7K-token prompt 182 -> 87 s, and 60 s with chunks of 2048 rows (the default
+where the card shares the host's memory: each expert's weights read once for more rows).
 
 DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is

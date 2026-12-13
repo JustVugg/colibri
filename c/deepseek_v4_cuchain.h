@@ -80,11 +80,14 @@ typedef struct {
 static V4UChain *g_v4u;
 static int g_v4u_off;   /* declined for good (set up refused, a frame failed, COLI_CUDA_V4_CHAIN=0) */
 
+/* a prompt chunk's rows: 256, 2048 on a card that shares the host's memory (each expert's weights read once for more
+ * rows: DeepSeek V4 Flash UD-Q2_K_XL on a GB10, a 10.7K-token prompt 87 s at 256, 64.5 at 1024, 59.6 at 2048, 57.3 at
+ * 4096 with 2 GB less memory left) */
 static int v4u_rows(void) {
     static int rows;
     if (!rows) {
         const char *e = getenv("COLI_CUDA_V4_ROWS");
-        rows = e && atoi(e) > 0 ? atoi(e) : 256;
+        rows = e && atoi(e) > 0 ? atoi(e) : coli_cuda_device_integrated(g_cud.dev) ? 2048 : 256;
         if (rows > 4096) rows = 4096;
     }
     return rows;
