@@ -123,6 +123,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
 | GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
+| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 12.5-12.6 | 12.6-12.9 | 59 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 
@@ -138,6 +139,12 @@ a step in about 4.6 ms; the main model verifies it with the token it picked, two
 about 1.25 times the cost of one, and a rejected draft puts the KDA state back as the
 first row left it. 58% of the drafts are taken on prose, 92% on code, and the text is the
 model's own.
+
+A GGUF of DeepSeek V4 Flash runs on the engine's CUDA chain, attention included; where
+its experts would all fit but for the RAM cache's floor of 32 slots a layer, the plan
+lowers that floor (to 8 at least, `UNIFIED_RAM_SLOTS_MIN`) so they do: UD-Q2_K_XL's
+11,008 experts (90 GB) went from 10,138 on the card to all of them, 2.6-4.8 -> 12.5-12.9
+tok/s.
 
 DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is

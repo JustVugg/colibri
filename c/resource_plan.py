@@ -2825,6 +2825,8 @@ def memory_limit(*, cgroup_root=Path("/sys/fs/cgroup"),
 #: the expert slots a layer the RAM tier keeps on unified memory before the GPU's tier takes the rest of the shared
 #: pool (Qwen3.8-Flash-Next Q6 on a GB10 ran at 30 a layer)
 UNIFIED_RAM_SLOTS = 32
+#: ... and at least this many where that puts every expert on the card (the RAM cache then only stages them)
+UNIFIED_RAM_SLOTS_MIN = 8
 #: what automatic budgets leave the system on unified memory: this many GiB, or this share of the memory if more
 UNIFIED_SYSTEM_GB = 4
 UNIFIED_SYSTEM_FRACTION = 0.04
@@ -4049,6 +4051,13 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     ram_floor = 0
     if placement_unified and automatic_ram and vram_gb <= 0 and per_cap and not geometry.dense:
         ram_floor = per_cap * min(UNIFIED_RAM_SLOTS, configured_experts or UNIFIED_RAM_SLOTS)
+        # every expert on the card, with the arena's rounding, beats the RAM cache's full floor: down to
+        # UNIFIED_RAM_SLOTS_MIN slots a layer where that is what they need (DeepSeek V4 Flash UD-Q2_K_XL, 90 GB of
+        # experts, on a GB10: the 32-slot floor left 870 of its 11,008 off the card)
+        least = per_cap * min(UNIFIED_RAM_SLOTS_MIN, configured_experts or UNIFIED_RAM_SLOTS_MIN)
+        whole = info["expert_bytes"] + max(GB, info["expert_bytes"] * 3 // 100)
+        if info["expert_bytes"] > 0 and unified_pool - ram_floor < whole <= unified_pool - least:
+            ram_floor = unified_pool - whole
     if placement_unified:
         # Unified devices expose one physical pool to CUDA and the host. Do not
         # let an expert tier consume pages that the RAM tier also believes are
