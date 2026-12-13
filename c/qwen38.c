@@ -3333,6 +3333,18 @@ static int serve_one_turn(Model *m, ServeReq *q){
     /* Q38_MTP=1: the head drafts and a verify forward checks it; every token
      * is still sampled from the exact logits below, greedy or not. */
     Q38Spec spec=q38_spec_begin(m,ids,np);
+    /* Device chains may update IK without visiting CPU attention. */
+    int cache_index=q38_env_bool("Q38_QSA_CACHE",0) && !spec.on;
+#ifdef COLI_VULKAN
+    if(g_vk_chain)cache_index=0;
+#endif
+#ifdef COLI_CUDA
+    if(g_cuda_chain)cache_index=0;
+#endif
+#ifdef Q38_METAL
+    cache_index=0;
+#endif
+    if(cache_index)q38_index_begin(m,np,q->max_tok);
     spec.greedy=q->temp<=0.f&&q->logprobs<=0;   /* every pick the argmax and nothing else read: a step's pick may come without its logits */
     int picked=-1;
     double first_token_at=0.0,last_token_at=0.0;
@@ -3384,6 +3396,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
         lo = q38_spec_step(m, &spec, tk, np+s, q->max_tok-1-s);
         picked = lo ? spec.next_tok : -1;
     }
+    q38_index_end(m);
     q38_spec_end(m, &spec);
     /* I vettori dell'immagine valgono per QUESTO turno soltanto: lasciarli
      * agganciati farebbe rispondere la richiesta successiva sulla foto
