@@ -1224,10 +1224,44 @@ static inline float q38_mx4_dot(const uint8_t *w,const uint8_t *scl,const float 
 /* An MXFP4 matrix's rows on the spinning team (matmul_mxfp4 opens an OpenMP region per
  * matrix: three per routed expert); each output is q38_mx4_dot, matmul_mxfp4's AVX2 body,
  * so the bits are its own. */
+/* q38_mx4_dot of one weight row against activation rows xs, xs+I, ... (n <= 4): each group's
+ * nibbles are decoded once for all of them, and every output sees q38_mx4_dot's own adds,
+ * multiplies and FMAs in its order, so the bits are q38_mx4_dot's. */
+static inline void q38_mx4_dot_n(const uint8_t *w,const uint8_t *scl,const float *xs,int I,int n,float *y,int64_t ys) {
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc[4]={_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps()};
+    for(int g=0;g<I/32;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const __m256 w0=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0));
+        const __m256 w1=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8)));
+        const __m256 w2=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1));
+        const __m256 w3=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8)));
+        const __m256 sc=_mm256_set1_ps(mx4_scale(scl[g])*0.5f);
+        for(int a=0;a<n;a++){
+            const float *xg=xs+(int64_t)a*I+g*32;
+            __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),w0);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),w1,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),w2,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),w3,ga);
+            acc[a]=_mm256_fmadd_ps(ga,sc,acc[a]);
+        }
+    }
+    for(int a=0;a<n;a++)y[a*ys]=hsum256(acc[a]);
+}
 static void q38_mx4_rows(void *ctx,int lo,int hi) {
     const Q38MM *mm=(const Q38MM*)ctx; int I=mm->I,O=mm->O;
-    for(int o=lo;o<hi;o++)for(int s=0;s<mm->S;s++)
-        mm->y[(int64_t)s*O+o]=q38_mx4_dot(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x+(int64_t)s*I,I/32);
+    if(mm->S==1){
+        for(int o=lo;o<hi;o++)
+            mm->y[o]=q38_mx4_dot(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x,I/32);
+        return;
+    }
+    for(int o=lo;o<hi;o++)for(int s=0;s<mm->S;s+=4)
+        q38_mx4_dot_n(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x+(int64_t)s*I,I,
+                      mm->S-s<4?mm->S-s:4,mm->y+(int64_t)s*O+o,O);
 }
 #endif
 static void q38_matmul_mxfp4(float *y,const float *x,const uint8_t *q4,const uint8_t *e8,int S,int I,int O) {
