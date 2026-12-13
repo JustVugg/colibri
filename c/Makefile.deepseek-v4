@@ -251,8 +251,22 @@ ifeq ($(HIP),1)
 ifeq ($(IS_WIN),)
 ROCM_HOME ?= /opt/rocm
 HIP_ARCH ?= native
-NVCC = hipcc
+# The compiler comes from the SDK root when it has one (compiler and headers
+# must be the same tree, as in the parent Makefile); PATH is the fallback for
+# distro installs where hipcc lives outside ROCM_HOME.
+NVCC = $(if $(wildcard $(ROCM_HOME)/bin/hipcc),$(ROCM_HOME)/bin/hipcc,hipcc)
 NO_TC = 1
+# Resolve `native` to the local GPUs' arch names HERE (not left to hipcc): the
+# NO_WMMA_ARCHS filter below must see real gfx names, and one fat binary's WMMA
+# state is shared by every bundled target. Mirrors the parent Makefile.
+comma := ,
+override HIP_ARCH := $(subst $(comma), ,$(HIP_ARCH))
+ifeq ($(strip $(HIP_ARCH)),native)
+override HIP_ARCH := $(shell $(ROCM_HOME)/bin/rocm_agent_enumerator 2>/dev/null | grep -v gfx000 | sort -u)
+ifeq ($(strip $(HIP_ARCH)),)
+$(error HIP_ARCH=native but rocm_agent_enumerator found no GPUs; set HIP_ARCH=gfxNNNN explicitly)
+endif
+endif
 # HIP_WAVE64=1: the kernels as 64-lane waves (RDNA cards default to 32). On
 # gfx1102 the decode's FP4 expert group runs 37-39 % faster so, with the same
 # results. The kernels' warps are 32 threads either way: a lane reads only
@@ -260,7 +274,33 @@ NO_TC = 1
 # sums taken at each 32's first lane, broadcasts of width 32). On for gfx11
 # (measured there); HIP_ARCH=native leaves it off.
 HIP_WAVE64 ?= $(if $(filter gfx11%,$(HIP_ARCH)),1,0)
-V4_NVCCFLAGS = -O3 -std=c++20 --offload-arch=$(HIP_ARCH) $(if $(filter 1,$(HIP_WAVE64)),-mwavefrontsize64) -DCOLI_DSV4_NO_TC -D_GNU_SOURCE -fPIC
+V4_NVCCFLAGS = -O3 -std=c++20 $(foreach a,$(HIP_ARCH),--offload-arch=$(a)) $(if $(filter 1,$(HIP_WAVE64)),-mwavefrontsize64) -DCOLI_DSV4_NO_TC -D_GNU_SOURCE -fPIC
+# User-space include overlay (e.g. ~/rocm-shim/include): Ubuntu's librocwmma-dev
+# ships rocwmma.hpp WITHOUT the internal/ headers it includes; an overlay under
+# ROCM_HOME supplies them without touching system files. No-op on full installs.
+ifneq ($(wildcard $(ROCM_HOME)/include),)
+V4_NVCCFLAGS += -I$(ROCM_HOME)/include
+endif
+# rocWMMA needs matrix cores (MFMA gfx908+ / WMMA gfx11xx); on these archs its
+# headers static_assert (ROCm/TheRock#1944). Compile the WMMA paths out and let
+# backend_gpu_compat.h fall back via COLI_GPU_HAS_WMMA=0. The flag must reach
+# both hipcc passes, hence a compile define, not an arch macro. If a
+# HIP_ARCH=native build dies inside rocwmma, set the arch explicitly.
+NO_WMMA_ARCHS = gfx803 gfx900 gfx902 gfx904 gfx906 gfx90c \
+                gfx1010 gfx1011 gfx1012 gfx1013 \
+                gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1103
+ifneq (,$(filter $(HIP_ARCH),$(NO_WMMA_ARCHS)))
+V4_NVCCFLAGS += -DCOLI_HIP_NO_WMMA
+# The define must hold for every arch in the fat binary (host dispatch is
+# shared), so one incapable arch disables the WMMA kernels for all of them.
+ifneq (,$(filter-out $(NO_WMMA_ARCHS),$(HIP_ARCH)))
+$(warning mixed HIP_ARCH list: $(filter $(HIP_ARCH),$(NO_WMMA_ARCHS)) cannot run rocWMMA -> tensor-core kernels disabled for ALL targets ($(HIP_ARCH)). Build with an explicit capable arch to keep WMMA.)
+endif
+endif
+# Explicit opt-out (e.g. a system rocwmma known-broken on this distro):
+ifneq ($(strip $(COLI_HIP_NO_WMMA)),)
+V4_NVCCFLAGS += -DCOLI_HIP_NO_WMMA
+endif
 CFLAGS += -DCOLI_V4_GPU_TIER -DCOLI_V4_HIP
 V4_WIN_EXTRA_OBJS += backend_cuda_dsv4.o
 LDFLAGS += -L$(ROCM_HOME)/lib -Wl,-rpath,$(ROCM_HOME)/lib -lamdhip64 -lstdc++
@@ -462,6 +502,11 @@ ifneq ($(NO_TC),1)
 		echo "DeepSeek V4: cuBLASLt block scaling requires CUDA toolkit >= 12.8 (detected: $${release:-unknown}). Select a compatible NVCC or use NO_TC=1." >&2; \
 		exit 1; \
 	fi
+endif
+ifeq ($(HIP),1)
+	@test -x "$(NVCC)" || command -v "$(NVCC)" >/dev/null 2>&1 || { echo "DeepSeek V4 HIP: hipcc not found at \"$(NVCC)\": set ROCM_HOME=<sdk root> or NVCC=<path>" >&2; exit 1; }
+	@case "$(V4_NVCCFLAGS)" in *COLI_HIP_NO_WMMA*) ;; *) \
+		test -f "$(ROCM_HOME)/include/rocwmma/internal/accessors.hpp" || test -f /usr/include/rocwmma/internal/accessors.hpp || { echo "DeepSeek V4 HIP: rocWMMA internal headers not found. Ubuntu's librocwmma-dev ships rocwmma.hpp without its internal/ tree; point ROCM_HOME at an SDK root whose include dir supplies them (e.g. ~/rocm-shim), or pass COLI_HIP_NO_WMMA=1 to build without tensor cores." >&2; exit 1; } ;; esac
 endif
 	"$(NVCC)" $(V4_NVCCFLAGS) -MMD -MP -MF backend_cuda_dsv4.d -c backend_cuda_dsv4.cu -o $@
 

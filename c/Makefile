@@ -705,6 +705,12 @@ LDFLAGS   += -L$(ROCM_HOME)/lib -Wl,-rpath,$(ROCM_HOME)/lib -lamdhip64 -lstdc++
 CUDA_OBJ   = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o
 GPUCC      = $(HIPCC)
 GPUFLAGS   = $(HIPCCFLAGS)
+# User-space include overlay (e.g. ~/rocm-shim/include): Ubuntu's librocwmma-dev
+# ships rocwmma.hpp WITHOUT the internal/ headers it includes; an overlay under
+# ROCM_HOME supplies them without touching system files. No-op on full installs.
+ifneq ($(wildcard $(ROCM_HOME)/include),)
+GPUFLAGS += -I$(ROCM_HOME)/include
+endif
 GPUCC_NAME = hipcc (set ROCM_HOME or HIPCC)
 # The kernel test binaries link the HIP runtime explicitly: hipcc does not add
 # it for a plain link the way nvcc adds cudart (#1499: `make hip-test` failed
