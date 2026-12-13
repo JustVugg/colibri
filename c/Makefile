@@ -1935,7 +1935,9 @@ mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 # machine with a card: make CUDA=1 mimo-cuda-chain-check
 .PHONY: mimo-cuda-chain-check
 mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
-	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
+	$(PYTHON) tools/make_mimo_tiny.py --output ./mimo_tiny_mtp --force --mtp 3
+	cp mimo_tiny/ref.json mimo_tiny_mtp/ref.json
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny --mtp-fixture ./mimo_tiny_mtp
 
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs

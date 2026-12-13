@@ -1034,6 +1034,11 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `MIMO_CAP` | 64 | MiMo: expert cache slots per layer when no argument gives one; never below one routing step. |
 | `MIMO_MAX_IMAGE_TOKENS` | unset | MiMo, gateway: ceiling on what one picture costs in prompt tokens. |
 | `MIMO_LOGITS` | unset | MiMo, oracle: dump every prompt position's logits (f32) to this file. |
+| `MIMO_MTP` | `0` | MiMo, CUDA chain: `1` drafts with the first MTP layer (the release's `model_mtp.safetensors`, or a GGUF's `mtp-*.gguf` that `gguf_import.py` links) and verifies the drafts in one forward; the tokens are the plain loop's. Off by default: MiMo-V2.6-Flash IQ2_XXS on a DGX Spark with one draft a verify, code 12.5 -> 16.2 tok/s, prose 11.2 -> 9.1 (a verify's second row reads its own experts, more often cold on prose). See [mimo.md](mimo.md#mtp-drafts-mimo_mtp1). |
+| `MIMO_MTP_DRAFTS` | `1` | MiMo, `MIMO_MTP=1`: the drafts a verify checks at most (1-4); three kept 2.9 tokens a verify on code and decoded no faster than one. |
+| `MIMO_MTP_P` | `0` | MiMo, `MIMO_MTP=1`: a draft past the first only after one with this probability or more. |
+| `MIMO_MTP_ORACLE` | unset | MiMo, tests: a file of token ids drafted in place of the MTP layer's (`MIMO_MTP_ORACLE_SKIP=N`: every N-th made wrong), for the verify's paths. |
+| `MIMO_MTP_ORACLE_SKIP` | `0` | MiMo, tests: see `MIMO_MTP_ORACLE`. |
 | `MIMO_TRACE` | unset | MiMo, oracle: dump the residual after every sublayer of the first block. |
 | `MIMO_DIRS` | unset | MiMo: extra directories holding shards. |
 | `MIMO_STATS` | unset | MiMo: report the vision tower's time per picture. |

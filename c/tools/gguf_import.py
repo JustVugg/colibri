@@ -1473,6 +1473,30 @@ def mtp_head_ok(path, meta, layers):
         r.close()
 
 
+def mimo_mtp_layers(path, meta, layers):
+    """(n, '') when path holds MiMo's n MTP layers for this model (mimo2, nextn_predict_layers n at
+    blk.<layers>.. after the model's), else (0, why not)."""
+    try:
+        r = GGUFReader(str(path))
+    except (GGUFError, OSError) as e:
+        return 0, str(e)
+    try:
+        hm, names = r.metadata, {t["name"] for t in r.tensors}
+        if hm.get("general.architecture") != "mimo2":
+            return 0, f"architecture {hm.get('general.architecture')!r}, not mimo2"
+        n = int(hm.get("mimo2.nextn_predict_layers", 0))
+        if n < 1 or int(hm.get("mimo2.block_count", -1)) - n != layers:
+            return 0, f"{n} MTP layers after {int(hm.get('mimo2.block_count', -1)) - n} blocks, the model has {layers}"
+        if int(hm.get("mimo2.embedding_length", -1)) != int(meta.get("mimo2.embedding_length", -2)):
+            return 0, "another hidden size"
+        missing = [f"blk.{layers + j}.nextn.eh_proj.weight" for j in range(n) if f"blk.{layers + j}.nextn.eh_proj.weight" not in names]
+        if missing:
+            return 0, f"no {missing[0]}"
+        return n, ""
+    finally:
+        r.close()
+
+
 DSPARK_PREFERENCE = ("Q8_0", "BF16")
 
 
@@ -2308,6 +2332,18 @@ def main():
             cfg["mtp_num_hidden_layers"] = 1
             cfg["mtp"] = {"layer_types": ["full_attention"], "rope_theta": cfg["rope_parameters"]["rope_theta"]}
             cfg["mtp_use_dedicated_embeddings"] = False
+    # MiMo's MTP layers ship as their own GGUF (mtp-*.gguf, blk.<layers>.. with nextn.*): one next to
+    # the model is linked, the engine drafts with it on the CUDA chain (mimo.c, MIMO_MTP=0: not)
+    if arch == "mimo2" and not args.no_mtp:
+        for cand in ([args.mtp] if args.mtp else mtp_candidates(src)):
+            n, why = mimo_mtp_layers(cand, meta, layers)
+            if n:
+                mtp_file = cand.resolve(); mtp_where = f"{mtp_file} ({n} layers)"
+                cfg["num_nextn_predict_layers"] = n
+                break
+            if args.mtp:
+                sys.exit(f"--mtp {cand}: {why}")
+            print(f"  {cand.name}: not this model's MTP layers ({why})")
     # DeepSeek V4.1's DSpark head drafts only when --mtp names it: on UD-IQ1_S with the Q8_0
     # head (an RTX PRO 4000, 62 GB of RAM) 22-33% of the drafts were accepted and decode
     # went from 5.0-5.3 tok/s to 4.3-4.6 (docs/gguf.md). A head next to the model is named.
@@ -2369,8 +2405,8 @@ def main():
     for r in readers:
         r.close()
     print(f"colibri model directory ready: {args.out}  ({arch}, {layers} layers, mode {args.mode})")
-    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe", "deepseek41"):
-        head = "DSpark head" if arch == "deepseek41" else "MTP head"
+    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe", "deepseek41", "mimo2"):
+        head = "DSpark head" if arch == "deepseek41" else "MTP layers" if arch == "mimo2" else "MTP head"
         print(f"  {head}: {mtp_where or ('off (--no-mtp)' if args.no_mtp else 'none found: decoding without drafts (--mtp names one)')}")
 
 

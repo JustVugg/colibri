@@ -199,8 +199,11 @@ def st_dtype(arr):
     return {np.dtype("float32"): "F32", np.dtype("uint8"): "U8"}[arr.dtype]
 
 
-def build_tensors(rng):
-    """Every weight of the tiny model, in emission order, as {name: array}."""
+def build_tensors(rng, mtp=0):
+    """Every weight of the tiny model, in emission order, as {name: array};
+    with mtp, that many MTP layers after them (model.mtp.layers.<j>., the
+    release's names: a sliding window's attention with sinks, an FP8 dense MLP,
+    eh_proj over [enorm(embedding) | hnorm(hidden)] and a final norm)."""
     tensors = {}
 
     def put(name, arr):
@@ -300,6 +303,20 @@ def build_tensors(rng):
             put(q + "gate_proj.weight_scale", gate_s)
             put(q + "up_proj.weight", up)
             put(q + "up_proj.weight_scale", up_s)
+    for j in range(mtp):
+        p = f"model.mtp.layers.{j}."
+        put(p + "enorm.weight", norm_weight(HIDDEN))
+        put(p + "hnorm.weight", norm_weight(HIDDEN))
+        put(p + "eh_proj.weight", bf16(normal(HIDDEN, 2 * HIDDEN, s=0.05)))
+        put(p + "input_layernorm.weight", norm_weight(HIDDEN))
+        put(p + "pre_mlp_layernorm.weight", norm_weight(HIDDEN))
+        fp8_qkv(p + "self_attn.qkv_proj", SWA_HEADS, SWA_KV_HEADS)
+        put(p + "self_attn.o_proj.weight", bf16(normal(HIDDEN, SWA_HEADS * V_HEAD_DIM, s=0.05)))
+        put(p + "self_attn.attention_sink_bias", bf16(normal(SWA_HEADS, s=1.0)))
+        fp8_matrix(p + "mlp.gate_proj", DENSE_INTER, HIDDEN)
+        fp8_matrix(p + "mlp.up_proj", DENSE_INTER, HIDDEN)
+        fp8_matrix(p + "mlp.down_proj", HIDDEN, DENSE_INTER)
+        put(p + "final_layernorm.weight", norm_weight(HIDDEN))
     return tensors
 
 
@@ -373,6 +390,9 @@ def main():
     parser.add_argument("--output", default="./mimo_tiny")
     parser.add_argument("--force", action="store_true",
                         help="overwrite existing shards")
+    parser.add_argument("--mtp", type=int, default=0,
+                        help="add this many MTP layers (model_mtp.safetensors, as the "
+                             "release ships them): the drafts' fixture")
     parser.add_argument("--vision", action="store_true",
                         help="add a tiny ViT, the image tokens, a test picture "
                              "and its patches (the vision fixture)")
@@ -388,8 +408,10 @@ def main():
         return 1
 
     rng = np.random.default_rng(SEED)
-    tensors = build_tensors(rng)
+    tensors = build_tensors(rng, args.mtp)
     config = dict(CONFIG)
+    if args.mtp:
+        config["num_nextn_predict_layers"] = args.mtp
     if args.vision:
         tensors.update(build_vision(np.random.default_rng(SEED + 1)))
         config.update({"vision_config": VISION, "image_token_id": IMAGE_TOKEN,
@@ -416,9 +438,13 @@ def main():
     # so the loader has to follow the index across files
     second = {n: a for n, a in tensors.items()
               if ".mlp.experts." in n and int(n.split(".")[2]) >= 3}
-    first = {n: a for n, a in tensors.items() if n not in second}
+    third = {n: a for n, a in tensors.items() if n.startswith("model.mtp.")}
+    first = {n: a for n, a in tensors.items() if n not in second and n not in third}
     weight_map = {}
-    for shard, part in zip(shard_names, (first, second)):
+    parts = [(shard_names[0], first), (shard_names[1], second)]
+    if third:
+        parts.append(("model_mtp.safetensors", third))
+    for shard, part in parts:
         write_safetensors(out / shard, part)
         weight_map.update({n: shard for n in part})
     total = sum(a.nbytes for a in tensors.values())

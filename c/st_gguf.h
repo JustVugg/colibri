@@ -413,7 +413,12 @@ static const st_gg_name st_gg_mimo_layer[] = {
     {"ffn_gate_inp.weight", "mlp.gate.weight"}, {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
     {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"}, {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
     {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    /* the MTP layers (blk.<L + j> of the mtp-*.gguf beside the model, gguf.json "mtp") */
+    {"nextn.eh_proj.weight", "eh_proj.weight"}, {"nextn.enorm.weight", "enorm.weight"},
+    {"nextn.hnorm.weight", "hnorm.weight"}, {"layer_output_norm.weight", "final_layernorm.weight"},
     {NULL, NULL}};
+/* the MTP file's layers alone: its embedding and head are the model's (the engine reads the model's) */
+static const st_gg_name st_gg_none_glob[] = {{NULL, NULL}};
 
 /* Amazon Ergo (ergo): llama.cpp's names, as the release names them (ergo.c reads the release).
  * Two matrices keep the GGUF's orientation under names of their own: the router [E, H] (the
@@ -572,6 +577,7 @@ static const st_gg_map *st_gguf_map(const char *arch) {
 static gguf_ctx st_gguf_meta;
 static gguf_ctx st_gguf_head;   /* gguf.json "dspark": a draft head's own GGUF, when there is one */
 static gguf_ctx st_gguf_vis;    /* gguf.json "mmproj": Inkling-2's vision tower, when there is one */
+static gguf_ctx st_gguf_mtp;    /* gguf.json "mtp": MiMo's MTP layers' own GGUF, when there is one */
 static int st_gguf_active;
 
 static int st_gguf_dtype(int type) {
@@ -754,9 +760,11 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
     char *arena = NULL; jval *root = json_parse(buf, &arena);
     jval *gv = root ? json_get(root, "gguf") : NULL, *hv = root ? json_get(root, "dspark") : NULL;
     jval *av = root ? json_get(root, "arch") : NULL, *mv = root ? json_get(root, "mmproj") : NULL;
+    jval *tv = root ? json_get(root, "mtp") : NULL;
     const char *g = gv && gv->t == J_STR ? gv->str : NULL;
     if (!g || !*g) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no \"gguf\" path", gj);
-    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "";
+    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "", tpath[4096] = "";
+    if (tv && tv->t == J_STR && tv->str[0]) gguf_path_join(tpath, sizeof tpath, snap_dir, tv->str);
     if (av && av->t == J_STR) snprintf(jarch, sizeof jarch, "%s", av->str);
     gguf_path_join(path, sizeof path, snap_dir, g);
     if (hv && hv->t == J_STR && hv->str[0]) gguf_path_join(hpath, sizeof hpath, snap_dir, hv->str);
@@ -785,6 +793,14 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         const int was = S->n;
         st_gguf_index(S, H, st_gguf_map("dflash"), hpath, ha, (int)stages - 1, &experts, &renamed, &kept);
         head = S->n - was;
+    }
+    if (tpath[0] && arch && !strcmp(arch, "mimo2")) {   /* MiMo's MTP layers (the Qwen engines read their head themselves) */
+        gguf_ctx *T = &st_gguf_mtp;
+        if (gguf_open(T, tpath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", tpath, T->err);
+        const char *ta = gguf_get_str(T, "general.architecture");
+        if (!ta || strcmp(ta, "mimo2")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not MiMo's MTP layers (architecture '%s')", tpath, ta ? ta : "?");
+        const st_gg_map mt = {"mimo2", map->layer_fmt, st_gg_none_glob, map->layer, NULL, NULL};
+        st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
     }
     int vis = 0;
     if (mpath[0] && arch && (!strcmp(arch, "inkling2") || !strcmp(arch, "inkling2_loop"))) {   /* the vision tower's own file (the other engines read theirs) */
