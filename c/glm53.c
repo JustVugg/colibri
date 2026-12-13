@@ -1607,10 +1607,10 @@ static void mla_layer_from(const Cfg *c, const GLayer *l, const float *x, int to
     float *gates = st->igates;
     float *head_w = malloc((size_t)tokens * IH * sizeof(float));
     unsigned char *valid = malloc((size_t)seen);
-    if (from < 0) from = 0;
     if (from > base) from = base;
+    if (from < 0) from = 0;
     memset(valid, 0, (size_t)from);
-    memset(valid + from, 1, (size_t)(seen - from));
+    memset(valid + from, 1, seen > from ? (size_t)(seen - from) : 0);
 
     /* Le proiezioni leggono solo la riga del proprio token: tutte in blocco. */
     mm(qa, &l->qa, x, tokens);
