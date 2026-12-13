@@ -627,6 +627,26 @@ __global__ static void quant_matmul_f8w(float *y,const float *x,const void *weig
     (void)S;
 }
 
+/* fmt 8 (E4M3 with a scale per 128 x 128 block) as f16 rows for a prompt chunk's tensor-core tiles (tensor_gemm_async):
+ * each weight its E4M3 value times its block's scale, rounded to f16 once, as a GGUF block matrix's weights reach the
+ * same tiles. Four weights a thread (I a multiple of 4). */
+__global__ static void f8_half_k(__half *__restrict__ wh, const uint8_t *__restrict__ w, const float *__restrict__ sc,
+                                 int I, size_t n) {
+    COLI_PDL_WAIT();
+    __shared__ float slut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) slut[i] = c_e4m3[i];
+    __syncthreads();
+    const size_t nb = (size_t)((I + 127) >> 7), step = (size_t)gridDim.x * blockDim.x * 4;
+    for (size_t k = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; k < n; k += step) {
+        const size_t o = k / (size_t)I, i = k % (size_t)I;
+        const float s = sc[(o >> 7) * nb + (i >> 7)];
+        const uint32_t q = *reinterpret_cast<const uint32_t *>(w + k);
+        __half2 *d = reinterpret_cast<__half2 *>(wh + k);
+        d[0] = __floats2half2_rn(slut[q & 255u] * s, slut[(q >> 8) & 255u] * s);
+        d[1] = __floats2half2_rn(slut[(q >> 16) & 255u] * s, slut[q >> 24] * s);
+    }
+}
+
 __global__ static void quant_matmul(float *y, const float *x, const void *weights,
                                     const float *scales, int fmt, int S, int I, int O,
                                     size_t rb, int gs, int ng) {
@@ -6799,6 +6819,30 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
     if (t->fmt == 0 && S > GEMV_I8_MAX_S && t->O <= F32_FEW_MAX) {   /* few outputs, a chunk's rows: a block a row */
         coli_launch(f32_few_k, dim3((unsigned)S), 256, 0, st, y_dev, x_dev, (const float *)t->weights, t->I, t->O);
         return cuda_ok(cudaGetLastError(), "chain f32 few-outputs launch");
+    }
+    /* COLI_CUDA_F8_TILES=1 (DeepSeek V4's checkpoint on its CUDA chain sets it): a prompt chunk's rows of an fp8 matrix
+     * as its weights in f16 rows in a buffer of the stream's, then the f16 tiles a GGUF block matrix takes
+     * (bd_tensor_gemm), the f16 rounding a GGUF's prompt has there; the per-(row, output) kernel below reads each weight
+     * once per row (DeepSeek V4 Flash REAP on a GB10, a 20-token prompt 7.7 -> 1.7 s). Off by default: the other fp8
+     * engines keep that kernel's bits, the CPU reference's order */
+    static int f8_tiles = -1;
+    if (f8_tiles < 0) { const char *e = std::getenv("COLI_CUDA_F8_TILES"); f8_tiles = e && *e == '1'; }
+    if (t->fmt == 8 && f8_tiles && S > BD_GEMV_MAX_S && t->I % 32 == 0 && g_fp8_lut_ready && ((uintptr_t)x_dev & 15) == 0) {
+        const size_t n = (size_t)t->I * t->O;
+        __half *wh = nullptr;
+        if (cudaMallocAsync((void **)&wh, n * sizeof(__half), st) == cudaSuccess) {
+            const size_t want = (n / 4 + 255) / 256;
+            coli_launch(f8_half_k, dim3((unsigned)(want < 8192 ? want : 8192)), 256, 0, st, wh, (const uint8_t *)t->weights,
+                        (const float *)t->scales, t->I, n);
+            ColiCudaTensor h;
+            std::memset(&h, 0, sizeof h);
+            h.weights = wh; h.fmt = 101; h.I = t->I; h.O = t->O; h.device = t->device; h.ng = 1;
+            h.row_words = t->I / 2; h.weight_bytes = n * sizeof(__half);
+            const int ok = cuda_ok(cudaGetLastError(), "fp8 rows to f16") && bd_tensor_gemm(ctx, &h, y_dev, x_dev, S, st);
+            (void)cudaFreeAsync(wh, st);
+            if (ok) return 1;
+        }
+        (void)cudaGetLastError();
     }
     dim3 grid((unsigned)t->O, (unsigned)S);
     if (t->fmt == 8 && f8_warp_mode())

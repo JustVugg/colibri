@@ -4374,6 +4374,12 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
         # mirrors (V4_MOE_BANK_RESIDENT): a 128-row chunk-layer's MoE 170 -> 51 ms there
         result.setdefault("COLI_CUDA_ATTN_BATCH", "1")
         result.setdefault("COLI_CUDA_MOE_BATCH", "1")
+        # A checkpoint's own experts (not a GGUF's): the CUDA tier instead of the engine's FP4 tier, which takes them
+        # as MXFP4 blocks (the same values), and the dense chain runs every layer with its routed experts in the frame
+        # (deepseek_v4_cuchain.h): DeepSeek V4 Flash REAP on a GB10, decode 4.7 -> 10.1-10.4 tok/s, a 2.6K-token
+        # prompt 116 -> 7 s
+        if not (Path(model.get("path", "")) / "gguf.json").is_file():
+            result.setdefault("DSV4_CUDA", "0")
     if "COLI_GPU" not in result and "COLI_GPUS" not in result:
         key = "COLI_GPU" if len(devices) == 1 else "COLI_GPUS"
         result[key] = ",".join(map(str, devices))

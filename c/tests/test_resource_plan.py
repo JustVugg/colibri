@@ -1557,6 +1557,16 @@ memInfo.free:                     23.50 GB (97%)
         self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(ds_own))
         short = dict(ds, tiers=dict(ds["tiers"], vram=dict(ds["tiers"]["vram"], budget_bytes=ds["model"]["expert_bytes"] - 1)))
         self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(short))
+        # a checkpoint's experts on the CUDA tier there (MXFP4 blocks, the chain's frame), not the engine's FP4 tier; a
+        # GGUF's (gguf.json beside them) and a pool that holds too few keep theirs, and the user's word wins
+        self.assertEqual(environment_for_plan(ds)["DSV4_CUDA"], "0")
+        self.assertEqual(environment_for_plan(ds, {"DSV4_CUDA": "1"})["DSV4_CUDA"], "1")
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(short))
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(ds_own))
+        with tempfile.TemporaryDirectory() as gdir:
+            (Path(gdir) / "gguf.json").write_text("{}", encoding="utf-8")
+            gg = dict(ds, model=dict(ds["model"], path=gdir))
+            self.assertNotIn("DSV4_CUDA", environment_for_plan(gg))
         self.assertEqual(environment["COLI_GPU"], "0")
         for variable in ("Q38_NATIVE_FP8", "Q38_NATIVE_BF16"):
             with self.subTest(variable=variable), self.assertRaisesRegex(

@@ -126,7 +126,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 17.2-18.1 | 17.6-18.0 | 393 |
 | MiMo-V2.6-Flash-MOPD IQ2_XXS (103 GB of experts, 87% on the card) | none | 10.2 | 12.7 | 142 |
 | MiMo-V2.6-Flash FP8 (official, streamed; int8 dense) | none | 6.8 | 4.7 | 19 |
-| DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
+| DeepSeek V4 Flash REAP 150B (fp4 experts as MXFP4, all on the card, the CUDA chain) | none | 10.2-10.3 | 10.3 | 408 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 | GLM-5.3 int4-g64 (744B, 419 GB, streamed) | none | 0.4-0.6 | 0.4-0.5 | |
 
@@ -168,10 +168,14 @@ prompt chunks now take the tensor cores' kernel at that width, and chunks of 204
 default on a unified-memory card) give the tier's GEMMs more rows an expert: an 11.3K-token
 prompt 196 -> 79 s.
 
-DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
-and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is
-where its decode and prompt time go. The full V4 Flash (167 GB) streams the experts that
-do not fit and is slower again.
+DeepSeek V4 Flash REAP (a checkpoint, fp4 experts) runs like the GGUF: the plan puts its
+experts on the CUDA tier (`DSV4_CUDA=0`) instead of the engine's FP4 tier, which takes them as
+MXFP4 blocks, the same values in a GGUF's layout (12.8 MiB an expert instead of 15.0: all 5,676
+fit), and the CUDA chain runs every layer, its FP8 matrices as the backend's fp8 tensors and
+its routed experts in the frame. It ran its attention on the CPU before: 4.7 -> 10.2-10.3
+tok/s, the 10.7K-token prompt 485 -> 26 s, the greedy text the CPU's. The full V4 Flash
+(167 GB) streams the experts that do not fit and stays on the FP4 tier: the chain beside it
+gained nothing there (`COLI_CUDA_V4_CHAIN=1` turns it on).
 
 GLM-5.3 (744B, the catalog's int4-g64 container, 419 GB) runs on a 121 GB Spark from its NVMe:
 about 8 GB of experts a token come from the disk (57-86% of the routed experts are in memory),
