@@ -1536,6 +1536,33 @@ int main(void) {
             ck(ok && same && wd < 1e-6, cs.what);
             T->free(lb); T->free(bb); T->free(ib); T->free(wb);
         }
+        {   /* the picks given (n_group -1, CC_ROUTE_GIVEN): a hash-routed layer's, their weights as coli_v4_route makes them */
+            const int S = 3, E = 256, K = 6, boff = 5;
+            CcRoute p = {S, E, K, 2, 2, E + 1, boff, 0, 1, K + 2, 3, K + 1, -1, 1, 1, 1.f, 1.5f, 0.f};
+            std::vector<float> l = rnd((size_t)2 + S * (E + 1), 777, 4.f);
+            std::vector<int> given((size_t)boff + S * K);
+            for (int r = 0; r < S; r++) for (int k = 0; k < K; k++) given[boff + r * K + k] = (r * 37 + k * 41 + 11) % E;
+            given[boff + K + 2] = -3;   /* a pick out of range: no weight */
+            CcBuf *lb = up(l), *gb = T->buf(given.size() * 4, CC_DEV), *ib = T->buf(((size_t)1 + S * (K + 2)) * 4, CC_DEV),
+                  *wb = T->buf(((size_t)3 + S * (K + 1)) * 4, CC_DEV);
+            int ok = T->begin() && T->write(gb, 0, given.data(), given.size() * 4) && T->route(lb, gb, ib, wb, &p) && T->submit(1);
+            std::vector<int> gi((size_t)1 + S * (K + 2)); std::vector<float> gw = down(wb, (size_t)3 + S * (K + 1));
+            T->read(ib, 0, gi.data(), gi.size() * 4);
+            int same = 1; double wd = 0;
+            for (int r = 0; r < S; r++) {
+                double sc[8], tot = 0;
+                for (int k = 0; k < K; k++) {
+                    const int g = given[boff + r * K + k], want = g >= 0 && g < E ? g : -1;
+                    same &= gi[1 + r * (K + 2) + k] == want;
+                    const double v = want < 0 ? 0 : l[2 + r * (E + 1) + want];
+                    sc[k] = want < 0 ? 0 : sqrt(v > 20 ? v : log1p(exp(v)));
+                    tot += sc[k];
+                }
+                for (int k = 0; k < K; k++) wd = fmax(wd, fabs(gw[3 + r * (K + 1) + k] - sc[k] / tot * 1.5));
+            }
+            ck(ok && same && wd < 1e-5, "sqrt(softplus), the picks given (a hash-routed layer's), their weights");
+            T->free(lb); T->free(gb); T->free(ib); T->free(wb);
+        }
     }
     printf("moe\n");
     {

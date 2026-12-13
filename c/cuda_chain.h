@@ -125,7 +125,8 @@ typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row
  * picks, the lower expert on a tie, in rank order into ids (i_off + s*i_row, -1 for a
  * slot no finite pick fills), their scores into w (w_off + s*w_row), divided by their
  * sum plus norm_eps with norm 1 (when that is above 0) or norm 2 (from K > 1 only),
- * times scale. ids holds ints. */
+ * times scale. ids holds ints. n_group -1 (CC_ROUTE_GIVEN): the picks are given, K ints a row in bias at
+ * b_off + s*K (has_bias 0), only their weights computed. */
 /* the bytes of a row of I inputs in the backend's quantized form (cuda_bd.cuh's bd_x_bytes(I, 1): int8 codes, a scale per
  * 32, code sums per 16), I a multiple of 128: cc_router_route's xq, a row after another */
 static inline size_t cc_xq_row_bytes(int I) { return (size_t)(I / 16 + I / 128 + 1) * 16 + (size_t)(I / 32) * 4 + (size_t)(I / 16) * 4; }
@@ -701,6 +702,7 @@ typedef struct ColiCudaChainOps {
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
 #define CC_INK2_MOE_ROWS_I4 8   /* and the tier's int4 experts (any group a multiple of 16; nibbles v + 8 read as the GEMV's) */
 #define CC_MOE_CLAMP 16   /* cc_moe's act 2, the clamped SwiGLU (GLM-5.3's), in a decode step's rows and a GGUF's prompt rows */
+#define CC_ROUTE_GIVEN 32   /* cc_route with n_group -1: the picks given (ints in bias at b_off + s*K), the weights computed: a hash-routed layer's */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 

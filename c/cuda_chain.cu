@@ -3490,6 +3490,12 @@ __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict
         for (int e = tid; e < p.E; e += 256) if (keepg[min(max(e / per, 0), p.n_group - 1)] == 0) pk[e] = NEG;
         __syncthreads();
     }
+    if (p.n_group < 0) {   /* the picks given (CcRoute.n_group -1): a hash-routed layer's, ints in bias at b_off + s*K */
+        if (tid < p.K) {
+            const int g = reinterpret_cast<const int *>(bias)[p.b_off + s * p.K + tid];
+            chosen[tid] = g >= 0 && g < p.E ? g : -1;
+        }
+    } else {
     float mine[4];
     #pragma unroll
     for (int j = 0; j < 4; j++) { int e = tid + 256 * j; mine[j] = e < p.E ? pk[e] : NEG; }
@@ -3513,6 +3519,7 @@ __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict
         if (tid == 0) chosen[k] = c;
         #pragma unroll
         for (int j = 0; j < 4; j++) if (c == tid + 256 * j) mine[j] = NEG;
+    }
     }
     __syncthreads();
     int b = tid < 32 ? chosen[tid] : -1;
@@ -5536,9 +5543,11 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
     if (!c || !l || !ids || !w || !p || p->S < 1 || p->E < 1 || p->E > CC_ROUTE_EMAX || p->K < 1 || p->K > CC_ROUTE_KMAX ||
         p->K > p->E || p->kind < 0 || p->kind > 2 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.f) ||
         (p->n_group > 1 && (p->n_group > 64 || p->E % p->n_group || p->topk_group < 1 || p->topk_group > p->n_group))) return 0;
+    if (p->n_group < 0 && (p->n_group != -1 || p->has_bias || !bias || p->b_off < 0 ||
+                           (size_t)(p->b_off + p->S * p->K) * 4 > bias->bytes)) return 0;   /* the picks given */
     if ((size_t)(p->l_off + (p->S - 1) * p->l_row + p->E) * 4 > l->bytes || (size_t)(p->i_off + (p->S - 1) * p->i_row + p->K) * 4 > ids->bytes ||
         (size_t)(p->w_off + (p->S - 1) * p->w_row + p->K) * 4 > w->bytes) return 0;
-    if (p->E == 256 && p->K <= 32 && (p->kind == 0 || p->kind == 1) && p->n_group <= 1) {
+    if (p->E == 256 && p->K <= 32 && (p->kind == 0 || p->kind == 1) && p->n_group >= 0 && p->n_group <= 1) {
         const char *e = getenv("COLI_CUDA_ROUTE_FAST");
         const bool fast = e ? *e != '0' : (!c->device_profile || (c->kernel_mask & Q36_EXPERT_ROUTE) != 0);
         if (fast) {
@@ -6686,7 +6695,7 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP; }
+static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,

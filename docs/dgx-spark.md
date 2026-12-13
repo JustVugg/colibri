@@ -123,7 +123,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
 | GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
-| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 16.2-17.5 | 16.7-17.4 | 276 |
+| DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 16.7-17.5 | 16.9-17.5 | 335 |
 | MiMo-V2.6-Flash-MOPD IQ2_XXS (103 GB of experts, 87% on the card) | none | 9.9 | 10.8 | 58 |
 | MiMo-V2.6-Flash FP8 (official, streamed; int8 dense) | none | 6.8 | 4.7 | 19 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
@@ -148,12 +148,13 @@ lowers that floor (to 8 at least, `UNIFIED_RAM_SLOTS_MIN`) so they do: UD-Q2_K_X
 11,008 experts (90 GB) went from 10,138 on the card to all of them (the tier also stopped
 taking 64 streaming slots from them when every expert fits), 2.6-4.8 -> 12.5-12.9 tok/s.
 The routed experts then run in the chain's frame as GLM-5.3-Flash's do (the router as
-`coli_v4_route` makes it: sqrt(softplus), the pick bias, `routed_scaling_factor`; 38 of 43
-layers, the three hash-routed ones and two with MXFP4 experts on the host): 17.0-17.5
+`coli_v4_route` makes it: sqrt(softplus), the pick bias, `routed_scaling_factor`; the three
+hash-routed layers with their picks from the token table, given to the router; 41 of 43
+layers, the two with MXFP4 experts on the host): 17.0-17.5
 tok/s, a 10.7K-token prompt 182 -> 87 s, and 60 s with chunks of 2048 rows (the default
 where the card shares the host's memory: each expert's weights read once for more rows);
 the indexer's scores of a prompt chunk in tiles of 64 heads by 64 columns (the same bits)
-took it to 39 s.
+took it to 39 s, the hash-routed layers in the frame to 32.
 
 On a shared-memory card the expert tier no longer hands rows of a GGUF's experts to the
 CPU to balance the two (`COLI_VK_TIER_BALANCE=1` does): the CPU's integer kernels for
