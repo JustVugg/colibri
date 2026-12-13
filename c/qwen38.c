@@ -2658,7 +2658,7 @@ static int q38_psd_on(Model *m){
         static const char *knobs[]={"COLI_CUDA","COLI_CUDA_CHAIN","COLI_VULKAN","COLI_VK_CHAIN","Q38_TRUNK_GPU","Q38_DN_GPU",
                                     "Q38_EXPERT_INT4","Q38_EXPERT_INT2","Q38_EXPERT_LOWBIT","Q38_TRUNK_CPU_INT8",
                                     "Q38_TRUNK_CPU_INT4","Q38_TRUNK_MIN_KB","Q38_FP8_KERNEL","Q38_NATIVE_FP8",
-                                    "Q38_NATIVE_BF16","Q38_PREFILL_BATCH","Q38_MTP","Q38_KV","GQ_EXACT","Q38_ILV16",
+                                    "Q38_NATIVE_BF16","Q38_PREFILL_BATCH","Q38_ROUTER_AVX2","Q38_MTP","Q38_KV","GQ_EXACT","Q38_ILV16",
                                     "Q38_MOE_GROUPED","Q38_TRUNK_INT4_HEAD"};
         for(size_t k=0;k<sizeof knobs/sizeof *knobs;k++){
             const char *v=getenv(knobs[k]);

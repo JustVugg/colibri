@@ -138,7 +138,7 @@ typedef struct {
     int rows, cols;
     int64_t elements, scale_count;
     Q38WeightKind kind;
-    unsigned owns_data:1, owns_scales:1;
+    unsigned owns_data:1, owns_scales:1, router_avx2:1;
     int gpu;                       /* 0 = CPU; else 1 + tier handle of an int8 copy resident in VRAM (decode, S == 1) */
     uint8_t *q4; float *q4sc;      /* Q38_TRUNK_CPU_INT4: the trunk's rows as planar int4-g64 (expert_ffn.h), one scale per 64 */
     double *act2; int64_t act_n;   /* Q38_TRUNK_STATS: sum of x^2 per input column over the rows this matrix met */
@@ -310,7 +310,7 @@ typedef struct {
     int range_begin, range_end;
     int native_fp8, native_bf16, expert_prefetch, expert_parallel_reads;
     Q38ExpertBatchFallback expert_batch_fallback;
-    int prefill_batch;
+    int prefill_batch, router_avx2;
     uint64_t resident_weight_bytes;
     int trunk_table_built;         /* q38_trunk_offer_all ran for this load (the table is process-wide, the model is not) */
     double dense_load_s;
@@ -425,6 +425,8 @@ static void q38_matmul(float *y, const float *x, const float *W, int S, int I, i
         }
     }
 }
+
+#include "qwen38_router.h"
 
 static void q38_weight_free(Q38Weight *weight) {
     if(!weight)return;
@@ -848,8 +850,18 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                 weight?weight->rows:0,weight?weight->cols:0,
                 weight?(int)weight->kind:0,O,I);exit(1);
     }
-    if(weight->kind==Q38_WEIGHT_F32)
+    if(weight->kind==Q38_WEIGHT_F32){
+#ifdef Q38_ROUTER_TILE
+        if(weight->router_avx2 && !g_q38_rowwise && S>=16 && S<=256 && I==2048 && O==256){
+            q38_router_tile(y,x,(const float*)weight->data,S);
+            if(!__atomic_load_n(&q38_router_used,__ATOMIC_RELAXED) &&
+               !__atomic_exchange_n(&q38_router_used,1,__ATOMIC_RELAXED))
+                fprintf(stderr,"[qwen38] using AVX2 FP32 router (%d rows)\n",S);
+            return;
+        }
+#endif
         q38_matmul(y,x,(const float*)weight->data,S,I,O);
+    }
     else if(weight->kind==Q38_WEIGHT_BF16)
         q38_matmul_bf16(y,x,(const uint16_t*)weight->data,S,I,O);
     else if(weight->kind==Q38_WEIGHT_FP8&&weight->scales)
@@ -2137,6 +2149,7 @@ static void q38_load_layer(Model *m,int i,int cap) {
     #define WLD(field,suf,o,in) q38_name(m,nm,sizeof nm,i,suf); l->field=q38_load_weight(m,nm,(o),(in))
     #define VLD(field,suf,n) q38_name(m,nm,sizeof nm,i,suf); l->field=q38_load_tensor(m,nm,(n))
     WLD(router,"mlp.gate.weight",c->experts,c->hidden);
+    l->router.router_avx2=m->router_avx2 && i<c->layers; /* exclude the MTP head */
     WLD(sh_g,"mlp.shared_expert.gate_proj.weight",c->shared_inter,c->hidden);
     WLD(sh_u,"mlp.shared_expert.up_proj.weight",c->shared_inter,c->hidden);
     WLD(sh_d,"mlp.shared_expert.down_proj.weight",c->hidden,c->shared_inter);
@@ -2184,6 +2197,10 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     m->expert_prefetch=q38_env_bool("Q38_EXPERT_PREFETCH",1);
     m->expert_parallel_reads=q38_env_bool("Q38_EXPERT_PARALLEL_READS",1);
     m->prefill_batch=q38_env_bool("Q38_PREFILL_BATCH",1);
+    if(q38_env_bool("Q38_ROUTER_AVX2",0)){
+        m->router_avx2=q38_router_compatible();
+        if(!m->router_avx2)fprintf(stderr,"[qwen38] AVX2 router unavailable, using reference\n");
+    }
     q38_load_cfg(&m->c,snap); q38_validate_cfg(&m->c);
     Cfg *c=&m->c; char nm[320];
     if(g_q38_gguf){   /* the checkpoint's names map onto the GGUF's (q38_gg_name) */
