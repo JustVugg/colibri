@@ -45,8 +45,10 @@ On a GB10 they are the same memory, so with automatic budgets:
   takes the rest;
 - the CUDA tier of the engines that share it (GLM-5.3-Flash, MiMo, Inkling, Kimi,
   DeepSeek V4.1) takes the plan's share of the pool (`CUDA_EXPERT_GB`) where it took a
-  quarter of what the RAM cache left: GLM-5.3-Flash UD-IQ2_XXS 4-6 -> 15 tok/s, every
-  one of its 12,002 experts on the card;
+  quarter of what the RAM cache left: GLM-5.3-Flash UD-IQ2_XXS 4-6 -> 15 tok/s; with the
+  arena's rounding beside the experts (`card_round_bytes`) every one of its 12,096 is on
+  the card, where 94 of them stayed off and no layer could run its experts in the
+  chain's frame;
 - where every expert fits, the tier's allowance carries the room the engine needs beside
   them (its trunk on the card, the arena's rounding, a prompt chunk's slots:
   `card_extra_bytes`); cut at the experts' own size, 550 of Qwen3-Coder-30B UD-Q3_K_XL's
@@ -119,13 +121,23 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2-4B Q2_0 | lookup | 113-115 | 134 | 4,245 |
 | Ternary-Bonsai-2-9B Q2_0 | lookup | 67-68 | 80-81 | 2,983 |
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
-| GLM-5.3-Flash UD-IQ2_XXS | none | 15 | 15 | 356 |
+| GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
+| GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 
 DFlash2 drafters (`COLI_DFLASH=<dir>`): RadixArk/Qwen4-35B-A3B-Dflash2,
 z-lab/Qwen3.8-27B-DFlash2, incoai/Qwen3.8-Flash-Next-DFlash2. They gain most on code;
 on prose the MTP head is as fast or faster.
+
+GLM-5.3-Flash runs a decode step as one frame on the CUDA chain: the routing and the
+routed experts too where the tier holds every expert of a layer (`COLI_CUDA_CHAIN_MOE`,
+the clamped SwiGLU in the kernels), 15.5 -> 16.5 tok/s. Its MTP head (the GGUF's
+`blk.45.nextn.*`, its 288 experts 2.4 GiB on the card, counted in the plan) drafts a token
+a step in about 4.6 ms; the main model verifies it with the token it picked, two rows for
+about 1.25 times the cost of one, and a rejected draft puts the KDA state back as the
+first row left it. 58% of the drafts are taken on prose, 92% on code, and the text is the
+model's own.
 
 DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is

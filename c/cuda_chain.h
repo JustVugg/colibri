@@ -156,7 +156,8 @@ typedef struct { const void *g, *u, *d; const float *gs, *us, *ds; int planar, h
  * 128 x 128 block: the tier's formats; 100 + t a GGUF's ggml type t, fmt_d down's, the types
  * with cuda_bd.cuh's integer step), D and I multiples of 32 up to CC_MOE_DIM_MAX. hid holds S*K rows of
  * I floats (act 0 silu(gate) * up; act 1 SiTU-GLU, act_a * tanh(g / act_a) * sigmoid(g) *
- * act_b * tanh(u / act_b), Inkling-2's, a decode step's rows only) and then S*K rows of D (down's
+ * act_b * tanh(u / act_b), Inkling-2's, a decode step's rows only; act 2 silu(min(g, act_a)) * clamp(u, -act_a, act_a),
+ * GLM-5.3's, with CC_MOE_CLAMP) and then S*K rows of D (down's
  * output). parts 1: the experts the table holds; parts 2: y (y_off + s*y_row) = the
  * host's row (hy at h_off + s*D, h_off >= 0; else 0) plus each slot the table holds,
  * w * down's output, in rank order (the CPU tier's order: its misses, then the device's
@@ -699,6 +700,7 @@ typedef struct ColiCudaChainOps {
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
 #define CC_INK2_MOE_ROWS_I4 8   /* and the tier's int4 experts (any group a multiple of 16; nibbles v + 8 read as the GEMV's) */
+#define CC_MOE_CLAMP 16   /* cc_moe's act 2, the clamped SwiGLU (GLM-5.3's), in a decode step's rows and a GGUF's prompt rows */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 

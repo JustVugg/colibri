@@ -2088,6 +2088,47 @@ def dflash_device_bytes(env, context, rows=8192):
     return int(weights + context_cache + max(1, int(rows)) * row_bytes)
 
 
+def glm53_mtp_device_bytes(model_dir, family_id, env):
+    """What glm53's CUDA chain puts on the card for the MTP head's drafts (g53u_mtp_setup): its block as the GGUF holds it
+    (the layers past block_count less nextn_predict_layers: GLM-5.3-Flash UD-IQ2_XXS's 2.6 GB, its routed experts the most
+    of it) and a verify's copies of the KDA state (about 150 MiB). A GB10 kept 5 GB of its memory with the head on and
+    the tier sized without it. 0 for another family, GLM53_MTP=0 or GLM53_MTP_CUDA=0, or a checkpoint that is not a GGUF
+    (the head then stays on the CPU, and drafts only with GLM53_MTP=1)."""
+    env = env or {}
+    if family_id != "glm53" or str(env.get("GLM53_MTP", "")).strip() == "0" or str(env.get("GLM53_MTP_CUDA", "")).strip() == "0":
+        return 0
+    try:
+        src = _gguf_sources(model_dir) if model_dir else None
+    except (OSError, ValueError):
+        return 0
+    if not src:
+        return 0
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gguf_reader", Path(__file__).resolve().parent / "tools" / "gguf_reader.py")
+    gr = importlib.util.module_from_spec(spec); spec.loader.exec_module(gr)
+    last, total, block = None, 0, re.compile(r"^blk\.(\d+)\.")
+    for part in src[1]:
+        try:
+            reader = gr.GGUFReader(str(part), header_only=True)
+        except (OSError, ValueError):
+            return 0
+        try:
+            if last is None:
+                meta = reader.metadata
+                arch = meta.get("general.architecture", "")
+                blocks, nextn = meta.get(f"{arch}.block_count"), int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+                if not blocks or nextn <= 0:
+                    return 0
+                last = int(blocks) - nextn
+            for t in reader.tensors:
+                m = block.match(t["name"])
+                if m and int(m.group(1)) >= last:
+                    total += int(t["nbytes"])
+        finally:
+            reader.close()
+    return total + (150 << 20) if total else 0
+
+
 def prefix_store_bytes(env):
     """The prefix store's budget (prefix_store.h coli_ps_init_env): COLI_PREFIX_STORE_MB, else at most 4096 MiB
     (a quarter of what is free at the first request); 0 with COLI_PREFIX_STORE=0. It fills as prompts are read."""
@@ -3999,7 +4040,9 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     # a DFlash2 drafter's memory (dflash_device_bytes) and the prefix store's (prefix_store_bytes) are the shared
     # pool's too: Qwen3.8-Flash-Next UD-Q6_K_XL with its drafter at 128K left a GB10 3 GB of its memory after a long
     # prompt, the tier sized as if neither were there
-    later_bytes = (dflash_device_bytes(env_now, context) + prefix_store_bytes(env_now)) if placement_unified else 0
+    # GLM-5.3's MTP head on the card likewise (glm53_mtp_device_bytes)
+    later_bytes = (dflash_device_bytes(env_now, context) + prefix_store_bytes(env_now) +
+                   glm53_mtp_device_bytes(info.get("path"), resolved.descriptor.id, env_now)) if placement_unified else 0
     unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes - later_bytes)
     # ... and the RAM tier keeps a cache of its own before the tier takes the rest: the experts read from the disk
     # pass through it (the same model with the tier given the whole pool: 0 slots a layer, a plan the engine refuses)
@@ -4019,11 +4062,19 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     # the model's experts left the engine's trunk there, the arena's rounding and a prompt chunk's slots out of it: 550
     # of Qwen3-Coder-30B UD-Q3_K_XL's 6,144 experts stayed on the CPU of a GB10 (decode 16-29 tok/s, a 10k prompt at
     # 58). With every expert on the card the room beside them goes with it, within what the pool still has.
-    card_extra = 0
+    # The engines on the shared CUDA tier (vk_tier.c as cu_tier.c: GLM-5.3-Flash, MiMo, Inkling, Kimi, DeepSeek V4) size
+    # their chain apart and take CUDA_EXPERT_GB for the experts alone: the arena's rounding is the room they need beside
+    # them (card_round_bytes). Cut at the experts' own bytes, 94 of GLM-5.3-Flash UD-IQ2_XXS's 12,096 stayed off a
+    # GB10's card, a few in nearly every layer, and no layer could run its experts in the chain's frame.
+    card_extra = card_round = 0
     if placement_unified and info["expert_bytes"] > 0 and vram_budget >= info["expert_bytes"]:
         room = max(0, min(requested_vram, vram_limit) - vram_budget)
-        beside = max(0, info["dense_bytes"] - trunk_placed) + max(GB, info["expert_bytes"] * 3 // 100)
+        rounding = max(GB, info["expert_bytes"] * 3 // 100)
+        beside = max(0, info["dense_bytes"] - trunk_placed) + rounding
         card_extra = min(room, beside)
+        # the arena's rounding before the RAM cache's floor: with every expert on the card that cache only stages them
+        # (GLM-5.3-Flash with its MTP head on a GB10: the floor took the rounding and 94 experts left the card)
+        card_round = min(max(0, min(requested_vram_before_clamp, unified_pool) - vram_budget), rounding)
     warnings = []
     for gpu in below:
         cc = gpu["compute_cap"]
@@ -4195,6 +4246,7 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
             "vram": {"role": "hot-experts", "devices": gpu_plan,
                      "budget_bytes": vram_budget, "hot_expert_bytes": hot_bytes,
                      "trunk_bytes": trunk_placed, "card_extra_bytes": card_extra,
+                     "card_round_bytes": card_round,
                      "expert_capacity": vram_experts, "requires_host_backing": False},
         },
         "expected_bottleneck": bottleneck,
@@ -4313,7 +4365,7 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
     # the plan's budget is what keeps the tier off the RAM cache's pages, with the
     # room the engine needs beside the experts when they all fit (card_extra_bytes).
     if plan.get("model", {}).get("family_id") not in ("qwen36", "qwen38"):
-        result.setdefault("CUDA_EXPERT_GB", f"{vram['budget_bytes'] / GB:.3f}")
+        result.setdefault("CUDA_EXPERT_GB", f"{(vram['budget_bytes'] + vram.get('card_round_bytes', 0)) / GB:.3f}")
     elif any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device)):
         tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0) + vram.get("card_extra_bytes", 0)
         result.setdefault("CUDA_EXPERT_GB", f"{tier / (1 << 30):.3f}")

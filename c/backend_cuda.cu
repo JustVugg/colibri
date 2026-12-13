@@ -4522,6 +4522,7 @@ struct HcgEpi { int act; float a, b, gsc, osc; };
 __device__ __forceinline__ float hcg_epi_glu(const HcgEpi &ep, float g, float u) {
     if (ep.gsc != 0.f) { g *= ep.gsc; u *= ep.gsc; }
     if (ep.act == 1) return ep.a * tanhf(g / ep.a) * (1.f / (1.f + expf(-g))) * ep.b * tanhf(u / ep.b);
+    if (ep.act == 2) { g = fminf(g, ep.a); u = fminf(fmaxf(u, -ep.a), ep.a); }   /* the clamped SwiGLU (GLM-5.3's), its limit a */
     return (g / (1.f + expf(-g))) * u;
 }
 template<int WF, int NW, bool PACKED = false, bool PARTIAL_GLU = false, bool PAIR_CODES = false>
@@ -6880,9 +6881,11 @@ template<int FMT>
 __device__ __forceinline__ size_t moe_row_bytes(int n) { return FMT == 2 || FMT == 4 ? (size_t)n / 2 : (size_t)n; }
 
 /* the routed experts' activation (CcMoe.act): 0 silu(g) * u; 1 SiTU-GLU with the caps act_a, act_b
- * (Inkling-2's, situ_mul's expression) */
+ * (Inkling-2's, situ_mul's expression); 2 silu(min(g, act_a)) * clamp(u, -act_a, act_a), the clamped
+ * SwiGLU (GLM-5.3's swiglu_limit, glm53.c's swiglu_clamped) */
 __device__ __forceinline__ float moe_glu(const CcMoe &p, float g, float u) {
     if (p.act == 1) return p.act_a * tanhf(g / p.act_a) * (1.f / (1.f + expf(-g))) * p.act_b * tanhf(u / p.act_b);
+    if (p.act == 2) { g = fminf(g, p.act_a); u = fminf(fmaxf(u, -p.act_a), p.act_a); }
     return (g / (1.f + expf(-g))) * u;
 }
 /* entry t_off + e's scales outside its matrices (CcMoe.esc_off: gate's and up's, down's), 1 and 1 without */
@@ -7749,7 +7752,7 @@ static int moe_dedup_on(int S) {
 template<int TG>
 static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
                             size_t smem_max, const char *stg, size_t sslot, cudaStream_t st, const uint4 *gxq) {
-    if (moe_dedup_on(p->S) && p->esc_off == 0 && p->act == 0) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && (p->act == 0 || p->act == 2)) {   /* moe_glu's activations */
         const size_t sd = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, p->S);
         if (sd <= smem_max) {
             static unsigned raised_d;
@@ -7774,7 +7777,7 @@ static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids,
 template<int TD>
 static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
                             size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
-    if (moe_dedup_on(p->S) && p->esc_off == 0 && p->act == 0) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && (p->act == 0 || p->act == 2)) {   /* moe_glu's activations */
         const size_t sd = (size_t)bd_tab_words(TD) * 4 + bd_x_bytes(p->I, 4);
         if (sd <= smem_max) {
             static unsigned raised_d;
@@ -7874,8 +7877,8 @@ extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float 
 static int moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
                      float *hid, float *y, const float *hy, const CcMoe *p, void *stream, const void *gxq) {
     if (fault_injected()) return 0;
-    if (!tab || !ids || !hid || !p || p->S < 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32 || p->act < 0 || p->act > 1 ||
-        p->esc_off < 0) return 0;
+    if (!tab || !ids || !hid || !p || p->S < 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32 || p->act < 0 || p->act > 2 ||
+        (p->act == 2 && !(p->act_a > 0.f)) || p->esc_off < 0) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;   /* the rows hid's layout is for: a part 1's, its rows' sums' (CcMoe.lay_S) */
     /* SiTU-GLU and the scales outside the matrices (CcMoe.act 1, esc_off): a GGUF's experts (NVFP4 among them) and
      * int4 on the GEMV kernels and the f16 tiles of a prompt chunk's rows (hcg_epi_glu), the other formats a decode

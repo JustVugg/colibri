@@ -78,14 +78,17 @@ def write_shard(path, tensors, f32_fill=None):
         stream.truncate(base + offset)
 
 
-def write_gguf(path, tensors, arch, blocks):
+def write_gguf(path, tensors, arch, blocks, nextn=0):
     """A GGUF v3 file as tools/gguf_reader.py reads it: (name, ggml type, dims in ggml
-    order) tensors of type 0 (F32) or 8 (Q8_0), the payload extended as write_shard's."""
+    order) tensors of type 0 (F32) or 8 (Q8_0), the payload extended as write_shard's;
+    nextn: its nextn_predict_layers (an MTP head's blocks past the model's)."""
     def text(value):
         return struct.pack("<Q", len(value.encode())) + value.encode()
-    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 2)
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 3 if nextn else 2)
     out += text("general.architecture") + struct.pack("<I", 8) + text(arch)
     out += text(f"{arch}.block_count") + struct.pack("<II", 4, blocks)
+    if nextn:
+        out += text(f"{arch}.nextn_predict_layers") + struct.pack("<II", 4, nextn)
     offset = 0
     for name, kind, dims in tensors:
         count = 1
@@ -780,6 +783,26 @@ class ResourcePlanTest(unittest.TestCase):
         vram = plan["tiers"]["vram"]["budget_bytes"]
         from resource_plan import UNIFIED_SYSTEM_GB, UNIFIED_SYSTEM_FRACTION
         self.assertLessEqual(ram + vram, 121 * GB - max(UNIFIED_SYSTEM_GB * GB, int(121 * GB * UNIFIED_SYSTEM_FRACTION)))
+
+    def test_glm53_mtp_head_bytes(self):
+        # GLM-5.3's MTP head on the card (g53u_mtp_setup): the GGUF's blocks past block_count less nextn_predict_layers,
+        # and the verify's KDA copies; nothing without a head, with GLM53_MTP=0 or GLM53_MTP_CUDA=0, for another family
+        # or a checkpoint that is not a GGUF
+        from resource_plan import glm53_mtp_device_bytes
+        d = self.model / "g53"
+        d.mkdir()
+        tensors = [("blk.0.attn_q.weight", 8, [64, 4]), ("blk.1.ffn_up_exps.weight", 8, [64, 4, 2]),
+                   ("blk.1.nextn.eh_proj.weight", 8, [64, 8])]
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2, nextn=1)
+        (d / "gguf.json").write_text(json.dumps({"gguf": "m.gguf"}))
+        head = (64 * 4 * 2 + 64 * 8) // 32 * 34
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), head + (150 << 20))
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP_CUDA": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "qwen38", {}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(self.model, "glm53", {}), 0)
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), 0)
 
     def test_unified_memory_counts_a_dflash_drafter(self):
         # a DFlash2 drafter's weights, context cache and rows come out of the shared pool, not the tier's room
@@ -1487,6 +1510,11 @@ memInfo.free:                     23.50 GB (97%)
         self.assertEqual(vram_tier["card_extra_bytes"], plan["tiers"]["ram"]["dense_bytes"] - 2 * MiB + GB)
         tier = vram_tier["budget_bytes"] + 2 * MiB + vram_tier["card_extra_bytes"]
         self.assertEqual(environment["CUDA_EXPERT_GB"], f"{tier / (1 << 30):.3f}")
+        # the engines on the shared tier take the experts' number in GB, with the arena's rounding beside them (at least a GB,
+        # within the pool) and not the trunk (their chain sizes itself apart)
+        self.assertEqual(vram_tier["card_round_bytes"], GB)
+        other = dict(plan, model=dict(plan["model"], family_id="glm53"))
+        self.assertEqual(environment_for_plan(other)["CUDA_EXPERT_GB"], f"{(vram_tier['budget_bytes'] + GB) / GB:.3f}")
         # the units, at a size where GB and GiB differ: 20 GB and a 3 GiB trunk
         vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30, card_extra_bytes=0)
         big = dict(plan, tiers=dict(plan["tiers"], vram=vram))

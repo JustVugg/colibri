@@ -368,6 +368,9 @@ COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_bytes(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_alloc_footprint(size_t bytes);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_vram(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_device(const ColiCudaTensor *tensor);
+/* a resident tensor's device copy, its scales and their group size: an engine's own table of routed experts for the
+ * dense chain's cc_moe (glm53_cuchain.h's MTP head). 1, or 0 for none */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_dev(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs);
 
 /* Replace a resident tensor's contents without reallocating its device slot. */
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_update(ColiCudaTensor *tensor,
