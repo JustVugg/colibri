@@ -1181,7 +1181,9 @@ int main(void) {
                                                               {16, 4, 128, 64, 0, 0},
                                                               /* six and twelve query heads a kv head (Qwen3.8-27B, Qwen3.8
                                                                * without a selection list): three or six warps a block */
-                                                              {24, 4, 256, 70, 33, 1}, {24, 4, 256, 100, 0, 0}, {48, 4, 256, 37, 5, 1}};
+                                                              {24, 4, 256, 70, 33, 1}, {24, 4, 256, 100, 0, 0}, {48, 4, 256, 37, 5, 1},
+                                                              /* MiMo-V2.6's full layers: 192-wide heads, 16 query heads a kv head */
+                                                              {64, 4, 192, 40, 300, 0}};
         for (auto &k : cs) {
             const int qdim = 2 * k.hd, cap = k.pos_base + k.S + 9, k_off = 32;
             std::vector<float> q = rnd((size_t)k.S * k.H * qdim, 51), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 52),
@@ -1204,7 +1206,9 @@ int main(void) {
          * ring: the tensor cores where the device has them (within 4e-3 of the reference) */
         struct { int H, KV, hd, S, pos_base, win, ring; } cs[] = {{32, 4, 128, 300, 700, 129, 0}, {32, 4, 128, 90, 900, 129, 230},
                                                                   {16, 2, 256, 70, 300, 100, 0}, {8, 8, 64, 33, 0, 20, 0},
-                                                                  {32, 4, 128, 200, 0, 513, 0}};
+                                                                  {32, 4, 128, 200, 0, 513, 0},
+                                                                  /* MiMo-V2.6's windowed layers: 192-wide heads, a window of 128 */
+                                                                  {64, 8, 192, 70, 300, 128, 0}, {64, 8, 192, 40, 100, 128, 250}};
         for (auto &k : cs) {
             const int cap = k.ring ? k.ring : k.pos_base + k.S + 9, k_off = 32, so = 3;
             std::vector<float> q = rnd((size_t)k.S * k.H * k.hd, 71), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 72),

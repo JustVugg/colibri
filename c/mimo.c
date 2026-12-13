@@ -1775,7 +1775,7 @@ static int prefill(Model *m, const int *ids, int n, float *logits, float *all_lo
     }
 #endif
 #ifdef COLI_CUDA
-    /* the CUDA chain's chunk (COLI_CUDA_CHAIN_ROWS, 512): a long prompt's MoE steps big enough for the tier
+    /* the CUDA chain's chunk (COLI_CUDA_CHAIN_ROWS, 512; 2048 on a unified-memory card): a long prompt's MoE steps big enough for the tier
      * to stream its cold experts to the card (not with a read-out, which holds a block's logits) */
     if (!getenv("MIMO_CHUNK") && g_mcu_on && !g_mcu_off && !echo) chunk = mcu_rows_env();
 #endif

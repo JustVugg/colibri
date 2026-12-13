@@ -90,9 +90,15 @@ static int mcu_kv_cap(const Model *m, int li) {
     const int rows = m->L[li].rows;
     return m->c.swa[li] || rows < r ? rows : r;
 }
+/* a prompt chunk's rows: 512, 2048 on a card that shares the host's memory (each expert more rows a step: the tier's GEMMs
+ * where it ran a GEMV an expert; MiMo-V2.6-Flash IQ2_XXS on a GB10, an 11.3K-token prompt 134 s at 512, 88 at 2048, 87 at
+ * 4096 with a slower decode after it) */
 static int mcu_rows_env(void) {
     static int r = -1;
-    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 512; }
+    if (r < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
+        r = e && atoi(e) > 0 ? atoi(e) : coli_cuda_device_integrated(g_cud.dev) ? 2048 : 512;
+    }
     return r;
 }
 /* why the chain cannot run this model (NULL: it can) */
