@@ -4900,6 +4900,7 @@ static int hcm_type(int fmt, int I) {
     if (tt == 6 || tt == 7) return I % 32 ? 0 : tt;   /* Q5_0, Q5_1: the routed experts' only */
     if (tt == 42) return I % 64 ? 0 : tt;   /* Q2_0: the routed experts' only */
     if (tt == 40) return I % 64 ? 0 : tt;   /* NVFP4 (Inkling-2-Mini's GGUFs): the routed experts' only */
+    if (tt == 39) return I % 32 ? 0 : tt;   /* MXFP4 (DeepSeek V4 Flash's UD GGUFs, two layers' down): the routed experts' only */
     return 0;
 }
 /* A prompt chunk's rows of a Q8_0, Q4_K, Q5_K, Q6_K, F16 or BF16 tensor through f16 mma.sync, the weights'
@@ -4993,6 +4994,11 @@ __device__ __forceinline__ void hcm_fetch(HcmRaw &w, const bd_u32 *__restrict__ 
     } else if (T == 40) {   /* NVFP4: blocks of 64 in 36 bytes, the four E4M3 scale bytes first, then group g's 8 bytes */
         bd_u32 b = e0 >> 6, base = b * 36u, o = base + 4u + 8u * ((e0 & 63u) >> 4);
         w.r[0] = __ldg(W + (base >> 2)); w.r[1] = __ldg(W + (o >> 2)); w.r[2] = __ldg(W + (o >> 2) + 1u);
+    } else if (T == 39) {   /* MXFP4: the block's 17 bytes (its E8M0 scale, 16 of nibbles) in the five words around them */
+        bd_u32 a = ((e0 >> 5) * 17u) >> 2;
+        #pragma unroll
+        for (int k = 0; k < 5; k++) w.r[k] = __ldg(W + a + (bd_u32)k);
+        w.r[5] = 0u;
     } else if (T == 42) {   /* Q2_0: the scale, the 16 weights' four bytes of 2-bit codes (two words where they straddle) */
         bd_u32 b = e0 >> 6, base = b * 18u, o = base + 2u + ((e0 & 63u) >> 2);
         w.r[0] = __ldg(W + (base >> 2)); w.r[1] = __ldg(W + (o >> 2)); w.r[2] = (o & 2u) ? __ldg(W + (o >> 2) + 1u) : 0u;
@@ -5115,6 +5121,18 @@ __device__ __forceinline__ void hcm_dec(const HcmRaw &w, bd_u32 e0, bd_u32 *out,
         for (int k = 0; k < 4; k++) {
             bd_u32 h4 = (qh >> (4u * k)) & 15u, hb = ((h4 & 1u) << 4) | ((h4 & 2u) << 11) | ((h4 & 4u) << 18) | ((h4 & 8u) << 25);
             bd_codes_h(((__funnelshift_r(w.r[k], w.r[k + 1], (o & 2u) * 8u) >> (4u * hf)) & 0x0F0F0F0Fu) | hb, off, s2, m2, out + 2 * k);
+        }
+        return;
+    }
+    if (T == 39) {   /* MXFP4: each nibble's e2m1 value doubled (bdi_km4) times the E8M0 scale halved; byte j of the 16 holds
+                      * weight j (low nibble) and 16 + j (high), cuda_bd.cuh's T == 39 step */
+        const bd_u32 base = (e0 >> 5) * 17u, r0 = base & 3u, sh = 4u * ((e0 >> 4) & 1u), x8 = (w.r[0] >> (8u * r0)) & 255u;
+        __half2 off = __float2half2_rn(1152.f), z2 = __float2half2_rn(0.f),
+                s2 = __float2half2_rn(__uint_as_float(x8 < 2u ? (0x00200000u << x8) : ((x8 - 1u) << 23)));
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const bd_u32 r = r0 + 1u + 4u * (bd_u32)k, wd = __funnelshift_r(w.r[r >> 2], w.r[(r >> 2) + 1u], (r & 3u) * 8u);
+            bd_codes_h((bd_u32)bdi_km4(wd, (int)sh) ^ 0x80808080u, off, s2, z2, out + 2 * k);
         }
         return;
     }
@@ -5483,7 +5501,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     int tt = hcm_type(t->fmt, t->I);
     /* the routed experts' types (hcm_moe): hcm_launch has no dense tiles of them; Q2_0 has (Prism ML's ternary files are
      * all of it: Ternary-Bonsai-2-9B's 2670-token prompt 1196 -> 2704 tok/s on an RTX PRO 4000, the same tokens) */
-    if (tt == 22 || tt == 40 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;
+    if (tt == 22 || tt == 40 || tt == 39 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;
     if (tt == 21 && !bd_table(ctx)) tt = 0;   /* IQ3_S's grid: the decoders' table */
     if (!on || !tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S) return 0;
     const int I = t->I, O = t->O, glu = tu != nullptr, OB = glu ? 2 * O : O;   /* OB: the blocks' weight rows */
@@ -5612,7 +5630,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
         return cuda_ok(cudaGetLastError(), "GEMV and mix launch") ? 1 : 0;
     }
     int tt = hcm_type(t->fmt, t->I);
-    if (tt == 22 || tt == 42 || tt == 40 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
+    if (tt == 22 || tt == 42 || tt == 40 || tt == 39 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
     if (tt == 21 && !bd_table(ctx)) tt = 0;
     if (!tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S || t->I % HCM_BK) return -1;
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
@@ -7245,7 +7263,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         HCM_MOE_C(K_, BM_, 21, __VA_ARGS__); HCM_MOE_C(K_, BM_, 16, __VA_ARGS__); \
         HCM_MOE_C(K_, BM_, 17, __VA_ARGS__); HCM_MOE_C(K_, BM_, 6, __VA_ARGS__); \
         HCM_MOE_C(K_, BM_, 7, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 18, __VA_ARGS__); \
-        HCM_MOE_C(K_, BM_, 42, __VA_ARGS__); HCM_MOE_C(K_, BM_, 40, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 42, __VA_ARGS__); HCM_MOE_C(K_, BM_, 40, __VA_ARGS__); HCM_MOE_C(K_, BM_, 39, __VA_ARGS__); \
         default: hcm_moe_attr_once<decltype(&K_<14, BM_>), BM_>(K_<14, BM_>); coli_launch(K_<14, BM_>, __VA_ARGS__); break; } } while (0)
     long long h4 = (long long)(nh / 4);
     if (m.TR == 128) {   /* tiles of 128 rows (moe_rows_bd_launch's choice): an expert's weights decoded once for twice the rows */
@@ -7801,7 +7819,7 @@ static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, con
     coli_launch(moe_bd_dn_k<TD>, dim3(gx, gy), 256, sm, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
     return 1;
 }
-#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(40) X(42)
+#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(39) X(40) X(42)
 /* 1 = both types have an integer step and the widths whole blocks of them */
 static int moe_bd_ok(const CcMoe *p) {
     int tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;

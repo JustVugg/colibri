@@ -858,6 +858,10 @@ int main(void) {
     for (int S : {1, 2, 8, 40}) check_moe_ink2(16, 18, S, 8, 16, 4096, 2048, 0, 2);
     check_moe_ink2(22, 23, 2, 8, 16, 4096, 2048, 0, 2);
     check_moe_ink2(23, 23, 1, 8, 16, 4096, 2048, 0, 2);
+    /* DeepSeek V4 Flash UD-Q2_K_XL's two layers of MXFP4 down (bdi_moe_has: the routed experts' only), its 17-byte blocks at
+     * any byte: IQ2_XS and IQ3_XXS gate and up */
+    for (int S : {1, 2, 8, 40}) check_moe_ink2(17, 39, S, 6, 16, 4096, 2048, 0, 2);
+    check_moe_ink2(18, 39, 3, 6, 16, 4096, 2048, 0, 2);
     /* a prompt's rows of a layer in one call, down by slices (coli_cuda_moe_cols_async): Qwen3.8's shape, 40 experts,
      * the 64-row tiles (S 100) and the 128-row ones (S 2100), against one call of every output */
     for (int g : {42, 16}) for (int S : {100, 2100}) bench_moe(g, 42, S, 10, 40, 2560, 640, 0, 1);

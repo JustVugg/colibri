@@ -36,6 +36,11 @@ __device__ __forceinline__ bd_u32 bd_ldu(const bd_u32 *__restrict__ W, bd_u32 b)
     bd_u32 a = b >> 2;
     return (b & 2u) == 0u ? bd_w(W, a) : (bd_w(W, a) >> 16) | (bd_w(W, a + 1u) << 16);
 }
+/* the word at any byte b of W (MXFP4's 17-byte blocks start anywhere) */
+__device__ __forceinline__ bd_u32 bd_ldb(const bd_u32 *__restrict__ W, bd_u32 b) {
+    const bd_u32 a = b >> 2, sh = (b & 3u) * 8u;
+    return sh == 0u ? bd_w(W, a) : (bd_w(W, a) >> sh) | (bd_w(W, a + 1u) << (32u - sh));
+}
 __device__ __forceinline__ float bd_h2f(bd_u32 h) { return __half2float(__ushort_as_half((unsigned short)(h & 0xffffu))); }
 __device__ __forceinline__ float bd_f16at(const bd_u32 *__restrict__ W, bd_u32 b) { return bd_h2f(bd_w(W, b >> 2) >> ((b & 2u) * 8u)); }
 __device__ __forceinline__ bd_u32 bd_u8at(const bd_u32 *__restrict__ W, bd_u32 b) { return (bd_w(W, b >> 2) >> ((b & 3u) * 8u)) & 0xffu; }
@@ -57,7 +62,7 @@ __host__ __device__ constexpr bool bdi_has(int t) {
 }
 /* bdi_has's types and NVFP4 (40): the routed experts' GEMVs (backend_cuda.cu's moe_bd_*) take its step;
  * the dense matrices' kernels keep its float form */
-__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 40; }
+__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 40 || t == 39; }   /* and MXFP4 (39) */
 /* the type's tables in shared memory, in words: its grid, ksigns, kvalues */
 __host__ __device__ constexpr int bd_grid_words(int t) { return t == 22 ? 2048 : t == 17 ? 1024 : t == 21 || t == 16 ? 512 : t == 18 ? 256 : 0; }
 __host__ __device__ constexpr int bd_grid_base(int t) {
@@ -437,9 +442,15 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
         #pragma unroll
         for (int k = 0; k < 8; k++) w[k] = (int)bd_ldu(W, base + 2u + 4u * k);
         dq = bd_f16at(W, base);
-    } else if (T == 20 || T == 23) {   /* IQ4_NL (the step is the block) / IQ4_XS (8 steps a block): kvalues of the nibbles */
+    } else if (T == 20 || T == 23 || T == 39) {   /* IQ4_NL (the step is the block) / IQ4_XS (8 steps a block): kvalues of the
+                                                   * nibbles; MXFP4 (bdi_moe_has: the step is its 17-byte block) e2m1 doubled
+                                                   * (bdi_km4) times its E8M0 scale halved, byte j weight j low and j + 16 high */
         bd_u32 qa;
         if (T == 20) { bd_u32 base = q * 18u; dq = bd_f16at(W, base); qa = base + 2u; }
+        else if (T == 39) {
+            bd_u32 base = q * 17u, x8 = bd_u8at(W, base);
+            dq = __uint_as_float(x8 < 2u ? (0x00200000u << x8) : ((x8 - 1u) << 23)); qa = base + 1u;
+        }
         else {
             bd_u32 b = q >> 3, ib = q & 7u, base = b * 136u;
             bd_u32 w0 = bd_w(W, base >> 2), w2 = bd_w(W, (base >> 2) + 1u);
@@ -448,8 +459,9 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
         }
         #pragma unroll
         for (int k = 0; k < 4; k++) {
-            bd_u32 wd = T == 20 ? bd_ldu(W, qa + 4u * k) : bd_w(W, (qa >> 2) + (bd_u32)k);
-            w[k] = bdi_kv4(wd, 0); w[k + 4] = bdi_kv4(wd, 4);
+            bd_u32 wd = T == 20 ? bd_ldu(W, qa + 4u * k) : T == 39 ? bd_ldb(W, qa + 4u * k) : bd_w(W, (qa >> 2) + (bd_u32)k);
+            if (T == 39) { w[k] = bdi_km4(wd, 0); w[k + 4] = bdi_km4(wd, 4); }
+            else { w[k] = bdi_kv4(wd, 0); w[k + 4] = bdi_kv4(wd, 4); }
         }
     } else if (T == 21) {   /* IQ3_S: 8 chunks of 4 weights, a grid row each, its signs */
         bd_u32 b = q >> 3, ib = q & 7u, base = b * 110u;
