@@ -65,6 +65,16 @@ typedef struct {
     size_t host_cap;
     unsigned long long forwards;
     double host_ms;
+    /* the routed experts in the frame (v4u_dmoe): a layer routed by its gate (not the hash layers) whose experts the
+     * CUDA tier holds all on the card routes there (cc_route: sqrt(softplus), the pick bias) and runs them there
+     * (cc_moe, act 2 the clamped SwiGLU), a decode step's rows and a prompt chunk's; dm_state 0 not tried, 1, -1 off */
+    ColiCudaTensor **rt; CcBuf *rbias, *lg;
+    int dm_state, dm_rows, dm_read, dm_reads;
+    unsigned dm_epoch;
+    unsigned char *dm_on; int *dm_fmt, *dm_gs, *dm_fmtd;
+    uint32_t *dm_ent; CcExpert *dm_tabh;
+    CcBuf *dm_tab, *dm_ids, *dm_w, *dm_hid, *dm_y;
+    unsigned long long dm_steps, dm_layers;
 } V4UChain;
 
 static V4UChain *g_v4u;
@@ -122,6 +132,23 @@ static ColiCudaTensor *v4u_mat(const ColiDeepSeekV4LayerWeights *w, const char *
         }
     }
     if (!t) snprintf(g_v4u_refused, sizeof g_v4u_refused, "%s", name);
+    return t;
+}
+/* v4u_mat's whole matrix, a copy of the chain's own past cu_dense.h's budget (the routers of the frame's MoE: 2 MB a
+ * layer of bf16; a GB10's budget held 24 of DeepSeek V4 Flash's 40) */
+static ColiCudaTensor *v4u_mat_own(const ColiDeepSeekV4LayerWeights *w, const char *suffix) {
+    ColiCudaTensor *t = v4u_mat(w, suffix, 0, 0);
+    if (t) return t;
+    char name[COLI_V4_MAX_TENSOR_NAME];
+    const ColiDeepSeekV4TensorSpec *ws = NULL;
+    snprintf(name, sizeof name, "layers.%d.%s", w->plan.layer, suffix);
+    const unsigned char *data = coli_v4_layer_data(w, name, &ws);
+    const int type = !ws ? -1 : st_is_ggml(ws->dtype) ? st_ggml_type(ws->dtype)
+                   : ws->dtype == COLI_ST_BF16 ? GQ_BF16 : ws->dtype == COLI_ST_F32 ? GQ_F32 : -1;
+    if (!data || !ws || ws->rank != 2 || type < 0) return NULL;
+    if (!coli_cuda_tensor_upload(&t, data, NULL, type == GQ_F32 ? 0 : 100 + type, (int)ws->shape[1], (int)ws->shape[0], g_cud.dev) || !t)
+        return NULL;
+    g_v4u_own[g_v4u_nown < V4U_OWN ? g_v4u_nown++ : V4U_OWN - 1] = t;
     return t;
 }
 static const void *v4u_val(const ColiDeepSeekV4LayerWeights *w, const char *suffix) {
@@ -573,6 +600,134 @@ static int v4u_read_count(ColiDeepSeekV4WindowAttentionState *s, int *count, int
     return 1;
 }
 
+/* ---- the routed experts in the frame (cc_route, cc_moe; the CUDA tier's table) ---------------------------------- */
+/* glm53_cuchain.h's g53u_dm_*: a layer routed by its gate whose experts the tier holds all on the card, in one form,
+ * runs its routing (sqrt(softplus) of the gate's logits, the bias for the pick only, the picks' scores over their sum
+ * times routed_scaling_factor: coli_v4_route's) and its experts (the clamped SwiGLU of swiglu_limit) on the card, with
+ * no wait for the host between layers; a prompt chunk's rows through the backend's sorted tiles. The hash-routed
+ * layers keep the host's step. COLI_CUDA_CHAIN_MOE=0: the host's step everywhere. On a GB10 a 10.7K-token prompt of
+ * DeepSeek V4 Flash UD-Q2_K_XL was 2.6 million launches, the card busy 37% of the time. */
+#define V4U_ENT 32   /* the words of a cut_dev_table entry (cu_xb.cu's) */
+static int v4u_dm_layer(V4UChain *ch, int i, const uint32_t *ent) {
+    const ColiDeepSeekV4Config *c = &ch->engine->config; const int E = c->n_routed_experts;
+    const uint32_t fg = ent[14], gs = ent[15], fd = ent[16], gd = ent[17];
+    for (int e = 0; e < E; e++) {
+        const uint32_t *w = ent + (size_t)e * V4U_ENT;
+        CcExpert x; memcpy(&x, w, sizeof x);
+        if (w[18] != 1u || w[14] != fg || w[15] != gs || w[16] != fd || w[17] != gd || !x.g || x.host) return 0;
+    }
+    int ok;
+    if (fg >= 100) ok = fd >= 100 && cc_moe_block_type((int)fg - 100) && cc_moe_block_type((int)fd - 100);
+    else ok = (fg == 1 || fg == 2 || (fg == 4 && gs >= 16 && gs % 16 == 0)) && fd == fg && gd == gs;
+    if (!ok || ch->D % 32 || ch->I % 32 || ch->D > CC_MOE_DIM_MAX || ch->I > CC_MOE_DIM_MAX) return 0;
+    ch->dm_fmt[i] = (int)fg; ch->dm_gs[i] = fg == 4 ? (int)gs : 0; ch->dm_fmtd[i] = fg >= 100 ? (int)fd : 0;
+    return 1;
+}
+static int v4u_dm_table(V4UChain *ch) {
+    const ColiDeepSeekV4Config *c = &ch->engine->config; const int L = ch->L, E = c->n_routed_experts;
+    if (ch->dm_read && ch->dm_epoch == XT(epoch)()) {
+        for (int i = 0; i < L; i++) if (ch->dm_on[i]) return 1;
+        return 0;
+    }
+    int any = 0, no_rt = 0, part = 0, form = 0;
+    for (int i = 0; i < L; i++) {
+        ch->dm_on[i] = 0;
+        if (!ch->rt[i]) { no_rt++; continue; }
+        const int nres = XT(dev_table)(i, ch->dm_ent);
+        if (nres < 0) { ch->dm_state = -1; return 0; }
+        ch->dm_on[i] = nres == E && v4u_dm_layer(ch, i, ch->dm_ent);
+        part += nres != E; form += nres == E && !ch->dm_on[i];
+        any |= ch->dm_on[i];
+        for (int e = 0; e < E; e++) memcpy(&ch->dm_tabh[(size_t)i * E + e], ch->dm_ent + (size_t)e * V4U_ENT, sizeof(CcExpert));
+    }
+    if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, (size_t)L * E * sizeof(CcExpert)) || !cc_submit(1)) {
+        ch->dm_state = -1; return 0;
+    }
+    ch->dm_epoch = XT(epoch)(); ch->dm_read = 1; ch->dm_reads++;
+    if (ch->dm_reads == 1) {
+        int nl = 0;
+        for (int i = 0; i < L; i++) nl += ch->dm_on[i];
+        fprintf(stderr, "[CUDA] deepseek_v4 chain: the routed experts of %d of %d layers in the frame (the tier holds them all on "
+                        "the card; the hash-routed ones and COLI_CUDA_CHAIN_MOE=0: the host's step; %d without a router on the "
+                        "card, %d with experts off it, %d in a form the frame does not take)\n", nl, L, no_rt, part, form);
+    }
+    return any;
+}
+/* the buffers, the routers and the table: 1 when a layer of this chunk may run its experts in the frame */
+static int v4u_dmoe(V4UChain *ch, int rows) {
+    const ColiDeepSeekV4Config *c = &ch->engine->config;
+    const int L = ch->L, E = c->n_routed_experts, K = c->num_experts_per_tok;
+    if (ch->dm_state < 0) return 0;
+    if (ch->dm_state == 0) {
+        ch->dm_state = -1;
+        const char *env = getenv("COLI_CUDA_CHAIN_MOE");
+        const int R = ch->rows > CC_MOE_FRAME_ROWS ? ch->rows : CC_MOE_FRAME_ROWS;
+        if ((env && *env == '0') || !xt_cuda() || !cc_moe_ready() || !XT(ready)() || XT(devices)() > 1 ||
+            (c->swiglu_limit > 0.0f && !(cc_ink2_caps() & CC_MOE_CLAMP)) || !(cc_ink2_caps() & CC_INK2_MOE_ROWS) ||
+            E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
+        const size_t nt = (size_t)L * E;
+        ch->rt = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->rt);
+        ch->dm_on = (unsigned char *)calloc((size_t)L, 1); ch->dm_fmt = (int *)calloc((size_t)L, sizeof(int));
+        ch->dm_gs = (int *)calloc((size_t)L, sizeof(int)); ch->dm_fmtd = (int *)calloc((size_t)L, sizeof(int));
+        ch->dm_ent = (uint32_t *)malloc((size_t)E * V4U_ENT * sizeof(uint32_t));
+        ch->dm_tabh = (CcExpert *)calloc(nt, sizeof(CcExpert));
+        float *bias = (float *)calloc(nt, sizeof(float));
+        if (!ch->rt || !ch->dm_on || !ch->dm_fmt || !ch->dm_gs || !ch->dm_fmtd || !ch->dm_ent || !ch->dm_tabh || !bias) { free(bias); return 0; }
+        int routers = 0;
+        for (int i = 0; i < L; i++) {   /* the gate as the GGUF holds it; the hash layers' picks stay the host's */
+            const ColiDeepSeekV4LayerWeights *w = &ch->engine->dense_resident.layers[i];
+            if (w->plan.uses_hash_router) continue;
+            const float *b = (const float *)v4u_val(w, "ffn.gate.bias");
+            if (b) memcpy(bias + (size_t)i * E, b, (size_t)E * sizeof(float));
+            if ((ch->rt[i] = v4u_mat_own(w, "ffn.gate.weight"))) routers++;
+        }
+        int ok = routers > 0 && (ch->rbias = cc_buf(nt * sizeof(float), CC_DEV)) && cc_begin() &&
+                 cc_write(ch->rbias, 0, bias, nt * sizeof(float)) && cc_submit(1);
+        free(bias);
+        ok = ok && (ch->dm_tab = cc_buf(nt * sizeof(CcExpert), CC_DEV)) &&
+             (ch->dm_ids = cc_buf((size_t)L * R * K * sizeof(int), CC_DOWN)) &&
+             (ch->dm_w = cc_buf((size_t)L * R * K * sizeof(float), CC_DEV)) &&
+             (ch->dm_hid = cc_buf(cc_moe_hid_floats(R, K, ch->D, ch->I, E) * sizeof(float), CC_DEV)) &&
+             (ch->dm_y = cc_buf((size_t)R * ch->D * sizeof(float), CC_DEV)) &&
+             (ch->lg = cc_buf((size_t)R * E * sizeof(float), CC_DEV));
+        if (!ok) {
+            fprintf(stderr, "[CUDA] deepseek_v4 chain: no device memory or routers for the routed experts in the frame; the host's step\n");
+            return 0;
+        }
+        ch->dm_rows = R;
+        ch->dm_state = 1;
+    }
+    if (rows > ch->dm_rows) return 0;
+    return v4u_dm_table(ch);
+}
+/* layer i's routes, routed and shared experts in the frame, and the FFN branch's join (v4u_join's, the routed rows
+ * from the frame) */
+static int v4u_dm_ffn(V4UChain *ch, V4uLayer *ly, int i, int nr) {
+    const ColiDeepSeekV4Config *c = &ch->engine->config;
+    const int D = ch->D, E = c->n_routed_experts, K = c->num_experts_per_tok, ko = i * ch->dm_rows * K;
+    CcRoute rp = {nr, E, K, 2, 0, E, i * E, 1, ko, K, ko, K, 1, 1, 1, 1.f, c->routed_scaling_factor, 0.f};
+    CcMoe mp; memset(&mp, 0, sizeof mp);
+    mp.S = nr; mp.K = K; mp.D = D; mp.I = ch->I; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i];
+    mp.act = c->swiglu_limit > 0.0f ? 2 : 0; mp.act_a = c->swiglu_limit; mp.parts = 3;
+    mp.t_off = i * E; mp.x_row = D; mp.i_off = ko; mp.i_row = K; mp.w_off = ko; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+    mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
+    CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    return cc_matmul(ch->rt[i], ch->nrm, 0, ch->lg, 0, nr) && cc_route(ch->lg, ch->rbias, ch->dm_ids, ch->dm_w, &rp) &&
+           cc_moe(ch->dm_tab, ch->nrm, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp) && v4u_shared(ch, ly, nr) &&
+           cc_ew(ch->br, ch->dm_y, ch->ds, NULL, NULL, &add) && v4u_bf16(ch->br, nr, D, 0, D) && v4u_post(ch, ch->hpf, nr);
+}
+/* after the frame: the tier's heat for the layers that ran in it */
+static void v4u_dm_books(V4UChain *ch, int nr) {
+    const int K = ch->engine->config.num_experts_per_tok;
+    int any = 0;
+    for (int i = 0; i < ch->L; i++) {
+        if (!ch->dm_on[i]) continue;
+        XT(dev_count)(i, nr, K, (const int *)cc_ptr(ch->dm_ids) + (size_t)i * ch->dm_rows * K);
+        ch->dm_layers++; any = 1;
+    }
+    if (any) ch->dm_steps++;
+}
+
 /* Every layer for the n rows of streams in *state_ptr (positions start..), the streams after the
  * last layer into *state_ptr (swapped with *next_ptr, as the CPU's layer loop leaves them).
  * Returns the layers run (all of them); 0: not taken (nothing changed); -1: the MoE failed (error
@@ -685,6 +840,7 @@ static int v4u_forward(ColiV4Engine *engine, float **state_ptr, float **next_ptr
                     row[j] = k > 0 && g < (p + 1) / ch->kratio[k] ? ch->Wd + g : -1;
                 }
             }
+        const int dmoe = v4u_dmoe(ch, nr);   /* the table read (and uploaded) before the frame begins */
         if (!cc_begin() || !cc_write(ch->xs, 0, state + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)) ||
             !cc_write(ch->list, 0, wl, (size_t)ch->nkind * nr * LR * sizeof(int)) ||
             !cc_write(ch->cs, 0, cs, (size_t)(f.csC + (nr + ch->rmax - 1) * rd) * sizeof(float))) goto lost;
@@ -728,8 +884,13 @@ static int v4u_forward(ColiV4Engine *engine, float **state_ptr, float **next_ptr
                 pending = 0;
             }
             ok = ok && v4u_pre(ch, ly->fna, ly->o_hca, ch->hpa, ly->o_an, nr) && v4u_attention(ch, i, &f) &&
-                 v4u_post(ch, ch->hpa, nr) && v4u_pre(ch, ly->fnf, ly->o_hcf, ch->hpf, ly->o_fn, nr) &&
-                 cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && cc_submit(0);   /* A1 */
+                 v4u_post(ch, ch->hpa, nr) && v4u_pre(ch, ly->fnf, ly->o_hcf, ch->hpf, ly->o_fn, nr);
+            if (dmoe && ch->dm_on[i]) {   /* its routes and experts in the frame: no wait */
+                ok = ok && v4u_dm_ffn(ch, ly, i, nr) &&
+                     (!taps || i < T0 || cc_copy(ch->taps, (size_t)(i - T0) * nr * HD, ch->xs, 0, (size_t)nr * HD));
+                continue;
+            }
+            ok = ok && cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && cc_submit(0);   /* A1 */
             if (ok) XT(stream_prefetch)(i, nr);   /* the experts a big chunk will likely stream, while it runs */
             ok = ok && cc_finish();
             if (!ok) break;
@@ -784,6 +945,7 @@ static int v4u_forward(ColiV4Engine *engine, float **state_ptr, float **next_ptr
         }
         ok = ok && cc_submit(1);
         if (!ok) goto lost;
+        if (dmoe) v4u_dm_books(ch, nr);
         memcpy(next + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
         if (taps) {
             const float *tp = (const float *)cc_ptr(ch->taps);
@@ -910,7 +1072,8 @@ static void v4u_close(void) {
     V4UChain *ch = g_v4u;
     if (!ch) return;
     if (ch->forwards)
-        fprintf(stderr, "[CUDA] deepseek_v4 chain: %llu forwards, %.1f ms of routed experts on the host\n", ch->forwards, ch->host_ms);
+        fprintf(stderr, "[CUDA] deepseek_v4 chain: %llu forwards, %.1f ms of routed experts on the host, %llu chunks with %llu layers' "
+                        "routed experts in the frame\n", ch->forwards, ch->host_ms, ch->dm_steps, ch->dm_layers);
     if (ch->ok && !cc_lost()) cc_finish();
     for (int k = 0; k < g_v4u_nown; k++) coli_cuda_tensor_free(g_v4u_own[k]);
     g_v4u_nown = 0;

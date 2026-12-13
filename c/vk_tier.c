@@ -4064,6 +4064,10 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         int want_st = !(se && *se == '0') && T.c.load && T.c.release && T.gemm_rows > 0;
         int slots = sn && *sn ? atoi(sn) : 64;
         if (slots > fit_raw / 2) slots = (int)(fit_raw / 2);
+        /* every expert resident: none is cold, the slots only what the residents leave (DeepSeek V4 Flash UD-Q2_K_XL
+         * on a GB10: 64 slots out of 11,023 left 49 of its 11,008 experts off the card, and their layers' experts out
+         * of the dense chain's frame) */
+        if (!(sn && *sn) && fit_raw >= all && slots > fit_raw - all) slots = (int)(fit_raw - all);
         if (want_st && slots >= 2) {
             if (fit > fit_raw - slots) fit = fit_raw - slots;
             T.st_ok = fit >= 2;
