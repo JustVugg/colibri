@@ -100,6 +100,7 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaDeviceProp           hipDeviceProp_t
 #define cudaGetDeviceProperties  hipGetDeviceProperties
 #define cudaDevAttrIntegrated    hipDeviceAttributeIntegrated
+#define cudaDevAttrPageableMemoryAccess hipDeviceAttributePageableMemoryAccess
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
 #define cudaDeviceGetAttribute  hipDeviceGetAttribute
 #define cudaDeviceCanAccessPeer  hipDeviceCanAccessPeer

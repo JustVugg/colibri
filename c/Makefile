@@ -3351,7 +3351,7 @@ tests/test_affine_quant$(EXE): tests/test_affine_quant.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # quant.h's CPU MXFP4 matmuls (float and int8 activations) against a double reference: AVX2, NEON or the scalar loop
-tests/test_mxfp4_cpu$(EXE): tests/test_mxfp4_cpu.c quant.h
+tests/test_mxfp4_cpu$(EXE): tests/test_mxfp4_cpu.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_qpack$(EXE): tests/test_qpack.c tests/qpack.o
@@ -3659,7 +3659,7 @@ tests/test_qwen36_tier_gguf$(EXE): tests/test_qwen36_tier_gguf.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
 # int4 experts with group scales in the tier's arena (coli_cuda_tensor_upload_g_at), and without it
-tests/test_qwen36_tier_int4_arena$(EXE): tests/test_qwen36_tier_int4_arena.c qwen36_tier.c tests/qwen36_fake_cuda.h
+tests/test_qwen36_tier_int4_arena$(EXE): tests/test_qwen36_tier_int4_arena.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
 # Same fake backend (tests/qwen36_fake_cuda.h), two devices: proves the tier's

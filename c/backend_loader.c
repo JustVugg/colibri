@@ -139,6 +139,7 @@ typedef size_t         (*fn_tensor_bytes)(const ColiCudaTensor *tensor);
 typedef size_t         (*fn_tensor_vram)(const ColiCudaTensor *tensor);
 typedef size_t         (*fn_alloc_footprint)(size_t bytes);
 typedef int            (*fn_tensor_device)(const ColiCudaTensor *tensor);
+typedef int            (*fn_tensor_dev)(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs);
 
 /* --- #111 GPU resident pipeline additions (matched to backend_cuda.h) --- */
 
@@ -216,6 +217,7 @@ static struct {
     fn_block_elems block_elems;   /* optional: a GGUF's block formats on the device */
     fn_tensor_upload_at tensor_upload_at;   /* optional: a block-format tensor in an arena's slot */
     fn_tensor_upload_g_at tensor_upload_g_at;   /* optional: an int4 tensor with group scales in an arena's slot */
+    fn_tensor_dev tensor_dev;   /* optional: a resident tensor's device copy (an engine's own table for the chain's cc_moe) */
     fn_upload_g_at_ok upload_g_at_ok;
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
@@ -1493,6 +1495,7 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(tensor_upload_at, fn_tensor_upload_at)
     RESOLVE_OPT(tensor_upload_g_at, fn_tensor_upload_g_at)
     RESOLVE_OPT(upload_g_at_ok, fn_upload_g_at_ok)
+    RESOLVE_OPT(tensor_dev, fn_tensor_dev)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
     RESOLVE_OPT(ink_ops, fn_ink_ops)
@@ -1875,6 +1878,10 @@ size_t coli_cuda_alloc_footprint(size_t bytes){
 int coli_cuda_tensor_device(const ColiCudaTensor *tensor){
     if(!g_cuda.available) return -1;
     return g_cuda.tensor_device(tensor);
+}
+int coli_cuda_tensor_dev(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs){
+    /* an older DLL: none, and the engine keeps its routed experts on the host (glm53's MTP head) */
+    return g_cuda.available && g_cuda.tensor_dev ? g_cuda.tensor_dev(tensor, w, sc, gs) : 0;
 }
 
 /* ---- #111 pipeline wrappers ---- */
