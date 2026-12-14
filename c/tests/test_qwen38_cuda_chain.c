@@ -216,6 +216,23 @@ static int t_df_tap(CcBuf *x,CcBuf *y,const CcDfTap *p) {
         g_q38_df.on = 0;
     return 1;
 }
+static void t_df_confidence(void) {
+    uint16_t a[] = {0x3f80, 0xbf80}, b[] = {0, 0x4080};   /* +1, -1 and 0, 4 */
+    DfDrafter d = {.rank=1, .topk=2, .V=2, .A=a, .B=b};
+    float v[] = {1002, 1000, 0, 0}, gt = 1.f, p;
+    int ids[] = {0, 1};
+    memcpy(v + 2, ids, sizeof ids);
+    int first = df_select_one(&d, v, &gt, 0, &p);
+    tk(first == 1 && fabsf(p - 0.11920292f) < 1e-6f, "default confidence uses the chosen token's raw logit");
+    d.selector_confidence = 1;
+    int next = df_select_one(&d, v, &gt, 0, &p);
+    tk(next == first && fabsf(p - 0.73105858f) < 1e-6f, "selector confidence uses the adjusted winner at temperature two");
+    tk(df_select_one(&d, v, &gt, next, &p) == 0 && fabsf(p - 0.95257413f) < 1e-6f,
+       "second position follows the selected predecessor");
+    gt = 0.5f;
+    tk(df_select_one(&d, v, &gt, 0, &p) == 0 && p == 0.5f, "equal scores keep the first candidate");
+}
+
 static void t_df_policy(void) {
     DfDrafter d = {.D=2048, .V=248320, .L=5, .bs=8, .mask=248077, .rank=256, .topk=16,
                    .nt=5, .tl={19,23,27,31,35}};
@@ -510,6 +527,7 @@ static void plan_table(void) {
 int main(void) {
     t_df_policy();
     t_df_capture();
+    t_df_confidence();
     t_host_share();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);
