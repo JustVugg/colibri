@@ -419,5 +419,94 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+class FlakyServer(FakeServer):
+    """Simulates a server outage (/health 503 and /v1/chat/completions 500), then recovers on a new model ID."""
+    down = False
+    model_id = "tiny-model"
+    fail_next_post = True
+
+    def do_GET(self):
+        if self.path == "/health" and self.down:
+            self.send_error(503)
+            return
+        if self.path == "/v1/models":
+            self.seen.append(("GET", self.path, self.headers.get("Authorization"), None))
+            self.reply({"object": "list", "data": [{"id": self.model_id}]})
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        if self.fail_next_post:
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+            self.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+            data = json.dumps({"error": {"message": "temporary engine failure"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        super().do_POST()
+
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiOfflineAndRetryTest(unittest.TestCase):
+    """Accessible non-color offline status indicator, /v1/models refresh after reconnect,
+    and retrying a failed turn without re-typing the message."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_offline_indicator_model_refresh_and_retry_failed_turn(self):
+        FlakyServer.seen = []
+        FlakyServer.down = False
+        FlakyServer.model_id = "tiny-model"
+        FlakyServer.fail_next_post = True
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FlakyServer)
+        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+        s = Screen(self.exe, ["--server", url, "--lang", "en", "--no-sixel"])
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(s.wait_for("tiny-model"), s.out[-600:])
+            # 1. Server goes down -> status bar displays accessible text+icon `○ offline`
+            FlakyServer.down = True
+            self.assertTrue(wait_until(lambda: b"offline" in s.out, s, seconds=5), s.out[-800:])
+            # 2. Server comes back online serving a new model -> /v1/models is refreshed
+            FlakyServer.model_id = "reloaded-model"
+            FlakyServer.down = False
+            self.assertTrue(wait_until(lambda: b"reloaded-model" in s.out, s, seconds=5), s.out[-1000:])
+            # 3. Send a message while POST fails -> shows error + `retry` button
+            s.type("keep this prompt\r")
+            self.assertTrue(s.wait_for("temporary engine failure"), s.out[-1200:])
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("retry"), s.out[-2000:])
+            # Now allow POST to succeed and trigger `Retry the last turn` from Ctrl+P palette
+            FlakyServer.fail_next_post = False
+            s.type("\x10")                                  # ctrl+p
+            s.pump(0.1)
+            s.type("Retry\r")
+            self.assertTrue(s.wait_for("fake server"), s.out[-1200:])
+            posts = [x for x in FlakyServer.seen if x[0] == "POST"]
+            self.assertEqual(len(posts), 2)
+            retried = json.loads(posts[1][3])
+            self.assertEqual(retried["model"], "reloaded-model")
+            self.assertEqual(retried["messages"], [{"role": "user", "content": "keep this prompt"}])
+            s.type("\x11")
+            self.assertEqual(s.close(), 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
