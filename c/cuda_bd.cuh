@@ -50,6 +50,11 @@ __device__ __forceinline__ bd_u32 bd_fshl(bd_u32 lo, bd_u32 hi, bd_u32 sh) {
     return sh == 0u ? hi : (hi << sh) | (lo >> (32u - sh));
 #endif
 }
+/* the word at any byte b of W (MXFP4's 17-byte blocks start anywhere) */
+__device__ __forceinline__ bd_u32 bd_ldb(const bd_u32 *__restrict__ W, bd_u32 b) {
+    const bd_u32 a = b >> 2, sh = (b & 3u) * 8u;
+    return sh == 0u ? bd_w(W, a) : (bd_w(W, a) >> sh) | (bd_w(W, a + 1u) << (32u - sh));
+}
 __device__ __forceinline__ float bd_h2f(bd_u32 h) { return __half2float(__ushort_as_half((unsigned short)(h & 0xffffu))); }
 __device__ __forceinline__ float bd_f16at(const bd_u32 *__restrict__ W, bd_u32 b) { return bd_h2f(bd_w(W, b >> 2) >> ((b & 2u) * 8u)); }
 __device__ __forceinline__ bd_u32 bd_u8at(const bd_u32 *__restrict__ W, bd_u32 b) { return (bd_w(W, b >> 2) >> ((b & 3u) * 8u)) & 0xffu; }
@@ -71,7 +76,7 @@ __host__ __device__ constexpr bool bdi_has(int t) {
 }
 /* bdi_has's types and NVFP4 (40): the routed experts' GEMVs (backend_cuda.cu's moe_bd_*) take its step;
  * the dense matrices' kernels keep its float form */
-__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 40; }
+__host__ __device__ constexpr bool bdi_moe_has(int t) { return bdi_has(t) || t == 40 || t == 39; }   /* and MXFP4 (39) */
 /* the type's tables in shared memory, in words: its grid, ksigns, kvalues */
 __host__ __device__ constexpr int bd_grid_words(int t) {
     return (t == 19 || t == 29) ? 4096 : t == 22 ? 2048 : t == 17 ? 1024 : t == 21 || t == 16 ? 512 : t == 18 ? 256 : 0;
@@ -478,7 +483,9 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
         dq = bd_h2f(rw[0] >> sh_d);
         #pragma unroll
         for (int k = 0; k < 8; k++) w[k] = (int)bd_fshl(rw[k], rw[k + 1], sh_q);
-    } else if (T == 20 || T == 23) {   /* IQ4_NL (5-word aligned load + funnelshift) / IQ4_XS (8 steps a block) */
+    } else if (T == 20 || T == 23 || T == 39) {   /* IQ4_NL (5-word aligned load + funnelshift) / IQ4_XS (8 steps a block):
+                                                   * kvalues of the nibbles; MXFP4 (bdi_moe_has: the step is its 17-byte block)
+                                                   * e2m1 doubled (bdi_km4) times its E8M0 scale halved, byte j weight j low and j + 16 high */
         if (T == 20) {
             bd_u32 a = (q * 18u) >> 2, sh_d = (q & 1u) << 4, sh_q = 16u - sh_d;
             bd_u32 rw[5];
@@ -489,6 +496,14 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
             for (int k = 0; k < 4; k++) {
                 bd_u32 wd = bd_fshl(rw[k], rw[k + 1], sh_q);
                 w[k] = bdi_kv4(wd, 0); w[k + 4] = bdi_kv4(wd, 4);
+            }
+        } else if (T == 39) {
+            bd_u32 base = q * 17u, x8 = bd_u8at(W, base), qa = base + 1u;
+            dq = __uint_as_float(x8 < 2u ? (0x00200000u << x8) : ((x8 - 1u) << 23));
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                bd_u32 wd = bd_ldb(W, qa + 4u * k);
+                w[k] = bdi_km4(wd, 0); w[k + 4] = bdi_km4(wd, 4);
             }
         } else {
             bd_u32 b = q >> 3, ib = q & 7u, base = b * 136u;
@@ -693,7 +708,11 @@ __device__ __forceinline__ void bdf_decode(int fmt, const bd_u32 *__restrict__ W
         bd_u32 lo = bd_w(W, a);
         return sh == 0u ? lo : (lo >> sh) | (bd_w(W, a + 1u) << (32u - sh));
     };
-    auto f16 = [&](bd_u32 o) -> float { return bd_h2f(ld32(o)); };
+    /* a 16-bit field (every one at an even offset) read within its own word: ld32 took the next word too where the
+     * field sat in a block's last bytes, past the tensor at its last block (a prompt's IQ1_M rows faulted on a GB10,
+     * where the allocation ends at a page; Q2_K's dmin, Q3_K's and Q6_K's d, IQ1_S's qh the same) */
+    auto ld16 = [&](bd_u32 o) -> bd_u32 { return bd_u16at(W, o); };
+    auto f16 = [&](bd_u32 o) -> float { return bd_f16at(W, o); };
     auto g2 = [&](bd_u32 base, bd_u32 i, bd_u32 &lo, bd_u32 &hi) { lo = __ldg(tab + base + 2u * i); hi = __ldg(tab + base + 2u * i + 1u); };
     auto gbyte = [](bd_u32 lo, bd_u32 hi, bd_u32 j) -> bd_u32 { return ((j < 4u ? lo : hi) >> ((j & 3u) * 8u)) & 0xffu; };
     if (t == 2 || t == 3 || t == 6 || t == 7) {   /* Q4_0, Q4_1, Q5_0, Q5_1 */
@@ -843,7 +862,7 @@ __device__ __forceinline__ void bdf_decode(int fmt, const bd_u32 *__restrict__ W
         }
     } else if (t == 19) {   /* IQ1_S */
         float d = f16(off);
-        bd_u32 ib = e0 >> 5, qh = ld32(off + 34u + 2u * ib) & 0xffffu;
+        bd_u32 ib = e0 >> 5, qh = ld16(off + 34u + 2u * ib);
         float dl = d * (float)(2u * ((qh >> 12) & 7u) + 1u);
         int dsign = (qh & 0x8000u) != 0u ? -1 : 1;
         sA = sB = dl * 0.125f;
@@ -852,7 +871,7 @@ __device__ __forceinline__ void bdf_decode(int fmt, const bd_u32 *__restrict__ W
             for (bd_u32 j = 0u; j < 8u; j++) wv[l * 8u + j] = 8 * (int)(signed char)gbyte(lo, hi, j) + dsign;
         }
     } else if (t == 29) {   /* IQ1_M */
-        bd_u32 s0 = ld32(off + 48u) & 0xffffu, s1 = ld32(off + 50u) & 0xffffu, s2 = ld32(off + 52u) & 0xffffu, s3 = ld32(off + 54u) & 0xffffu;
+        bd_u32 s0 = ld16(off + 48u), s1 = ld16(off + 50u), s2 = ld16(off + 52u), s3 = ld16(off + 54u);
         float d = bd_h2f((s0 >> 12) | ((s1 >> 8) & 0xf0u) | ((s2 >> 4) & 0xf00u) | (s3 & 0xf000u));
         for (bd_u32 hh = 0u; hh < 2u; hh++) {
             bd_u32 s16 = g0 + hh, qq = s16 >> 2, sw = qq == 0u ? s0 : qq == 1u ? s1 : qq == 2u ? s2 : s3;

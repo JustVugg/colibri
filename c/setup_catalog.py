@@ -216,6 +216,16 @@ CATALOG = (
         doc="docs/deepseek-v4.md",
         resident_gb=18.65, experts_gb=147.17, dense_read_gb=7.79, active_gb=11.24, layers=43),
     CatalogModel(
+        id="deepseek-v4-flash-q2", family="deepseek_v4", name="DeepSeek V4 Flash UD-Q2_K_XL",
+        repo="unsloth/DeepSeek-V4-Flash-0731-GGUF", include=("UD-Q2_K_XL/*",), disk_gb=96.8,
+        # the GGUF runs every layer on the CUDA chain (deepseek_v4_cuchain.h, the official checkpoint's dense part does
+        # not): a DGX Spark 17.2-18.1 tok/s against 3.2-3.7 (docs/dgx-spark.md)
+        ram_min_gb=16, ram_good_gb=32, dense_gb=7.05, rank=48, size_class="large",
+        summary="DeepSeek V4 Flash with 2-bit experts; unsloth's GGUF, every layer on the CUDA chain",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/dgx-spark.md",
+        resident_gb=7.05, experts_gb=89.77, dense_read_gb=6.69, active_gb=8.79, layers=43,
+        default_pick=False),
+    CatalogModel(
         id="qwen38-flash-next", family="qwen38", name="Qwen3.8-Flash-Next",
         repo="Qwen/Qwen3.8-Flash-Next-FP8", revision="bcd9f01ddc9cff2316eb84281bebcd5b058bddce",
         disk_gb=185.6, ram_min_gb=24, ram_good_gb=32, dense_gb=8.0, rank=50, size_class="large",
@@ -276,6 +286,27 @@ CATALOG = (
         exclude=("dflash/*", "audio_tokenizer/*", "model_mtp.safetensors"),
         prebuilt_since="2.0.0", doc="docs/mimo.md",
         resident_gb=10.82, experts_gb=160.86, dense_read_gb=8.11, active_gb=13.14, layers=48),
+    CatalogModel(
+        id="mimo-v2.6-flash-iq2", family="mimo", name="MiMo-V2.6 Flash IQ2_XXS",
+        repo="Blaze-Workshop/MiMo-V2.6-Flash-MOPD-GGUF",
+        include=("IQ2_XXS-Surgical/*", "mtp-MiMo-V2.6-Flash-MOPD-Q8_0.gguf"), disk_gb=111.5,
+        # the experts 2-bit, the dense part Q8_0 and the MTP layers' file beside it (gguf_import links it; MIMO_MTP=1
+        # drafts with it on the CUDA chain): a DGX Spark 10.2-12.7 tok/s against 6.8 for the official FP8 checkpoint
+        ram_min_gb=16, ram_good_gb=32, dense_gb=6.35, rank=58, size_class="large",
+        summary="MiMo-V2.6 Flash with 2-bit experts and its MTP layers; Blaze-Workshop's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/mimo.md",
+        resident_gb=6.35, experts_gb=102.73, dense_read_gb=5.84, active_gb=9.05, layers=48,
+        default_pick=False),
+    CatalogModel(
+        id="glm-5.3-flash-iq2", family="glm53", name="GLM-5.3-Flash UD-IQ2_XXS",
+        repo="unsloth/GLM-5.3-Flash-GGUF", include=("UD-IQ2_XXS/*",), disk_gb=101.8,
+        # the engine reads the GGUF as it is (glm53.c) and drafts with its MTP layer on the CUDA chain:
+        # a DGX Spark 19.1 tok/s on prose, 27.3 on code (docs/dgx-spark.md)
+        ram_min_gb=16, ram_good_gb=32, dense_gb=6.67, rank=55, size_class="large",
+        summary="GLM-5.3-Flash with 2-bit experts and its MTP layer; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/glm53-flash.md",
+        resident_gb=6.67, experts_gb=95.16, dense_read_gb=6.28, active_gb=8.92, layers=45,
+        default_pick=False),
     CatalogModel(
         id="glm-5.2", family="glm", name="GLM-5.2",
         repo="mastouri/GLM-5.2-colibri-int4-g64-with-int8-mtp", disk_gb=429.3,

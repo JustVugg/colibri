@@ -1103,7 +1103,8 @@ template<> __device__ inline void cc_fa_put16<__half>(__half *d, uint4 r) { *rei
 template<int HD, typename KT>
 __device__ static inline void cc_fa_stage16(__half *skv, const KT *__restrict__ src, int off, int g, int cap, int k0,
                                             int nt, int ring, int tid) {
-    constexpr int LD = HD + 8, EL = 16 / (int)sizeof(KT), NV = CC_FA_BC * HD / EL / 128, NB = NV < 8 ? NV : 8;
+    constexpr int LD = HD + 8, EL = 16 / (int)sizeof(KT), NV = CC_FA_BC * HD / EL / 128,
+                  NB = NV < 8 ? NV : NV % 8 == 0 ? 8 : NV % 6 == 0 ? 6 : 4;   /* 6: head dim 192 in float16 */
     static_assert(HD % EL == 0 && NV % NB == 0, "whole 16-byte loads and whole groups");
     #pragma unroll 1
     for (int b0 = 0; b0 < NV; b0 += NB) {
@@ -4526,6 +4527,12 @@ __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict
         for (int e = tid; e < p.E; e += 256) if (keepg[min(max(e / per, 0), p.n_group - 1)] == 0) pk[e] = NEG;
         __syncthreads();
     }
+    if (p.n_group < 0) {   /* the picks given (CcRoute.n_group -1): a hash-routed layer's, ints in bias at b_off + s*K */
+        if (tid < p.K) {
+            const int g = reinterpret_cast<const int *>(bias)[p.b_off + s * p.K + tid];
+            chosen[tid] = g >= 0 && g < p.E ? g : -1;
+        }
+    } else {
     float mine[4];
     #pragma unroll
     for (int j = 0; j < 4; j++) { int e = tid + 256 * j; mine[j] = e < p.E ? pk[e] : NEG; }
@@ -4549,6 +4556,7 @@ __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict
         if (tid == 0) chosen[k] = c;
         #pragma unroll
         for (int j = 0; j < 4; j++) if (c == tid + 256 * j) mine[j] = NEG;
+    }
     }
     __syncthreads();
     int b = tid < 32 ? chosen[tid] : -1;
@@ -6344,10 +6352,11 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     if (fl > 0 && p->S >= fl && !dec_long && p->sel_row <= 0 &&
         cc_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, 0, nullptr, 0, 0, nullptr, use_two_warps))
         return launched(c, "attn (tensor cores, one pass)");
-    if (fl > 0 && p->S >= fl && !dec_long && c->major >= 7 && p->sel_row <= 0 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 256)) {
+    if (fl > 0 && p->S >= fl && !dec_long && c->major >= 7 && p->sel_row <= 0 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 192 || p->hd == 256)) {   /* 192: MiMo-V2.6's heads */
         dim3 fg((unsigned)((p->S + 16 / G - 1) / (16 / G)), (unsigned)p->KVH);
         if (p->hd == 64) coli_launch(cc_attn_fk<64, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
         else if (p->hd == 128) coli_launch(cc_attn_fk<128, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
+        else if (p->hd == 192) coli_launch(cc_attn_fk<192, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
         else if (((((size_t)p->k_off | (size_t)p->v_off) * sizeof(KT)) | (size_t)kc->d | (size_t)vc->d) % 16 == 0)   /* 16-byte loads */
             coli_launch(cc_attn_fk<256, KT, true>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
         else coli_launch(cc_attn_fk<256, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
@@ -6805,9 +6814,11 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
     if (!c || !l || !ids || !w || !p || p->S < 1 || p->E < 1 || p->E > CC_ROUTE_EMAX || p->K < 1 || p->K > CC_ROUTE_KMAX ||
         p->K > p->E || p->kind < 0 || p->kind > 2 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.f) ||
         (p->n_group > 1 && (p->n_group > 64 || p->E % p->n_group || p->topk_group < 1 || p->topk_group > p->n_group))) return 0;
+    if (p->n_group < 0 && (p->n_group != -1 || p->has_bias || !bias || p->b_off < 0 ||
+                           (size_t)(p->b_off + p->S * p->K) * 4 > bias->bytes)) return 0;   /* the picks given */
     if ((size_t)(p->l_off + (p->S - 1) * p->l_row + p->E) * 4 > l->bytes || (size_t)(p->i_off + (p->S - 1) * p->i_row + p->K) * 4 > ids->bytes ||
         (size_t)(p->w_off + (p->S - 1) * p->w_row + p->K) * 4 > w->bytes) return 0;
-    if (p->E == 256 && p->K <= 32 && (p->kind == 0 || p->kind == 1) && p->n_group <= 1) {
+    if (p->E == 256 && p->K <= 32 && (p->kind == 0 || p->kind == 1) && p->n_group >= 0 && p->n_group <= 1) {
         const char *e = getenv("COLI_CUDA_ROUTE_FAST");
         const bool fast = e ? *e != '0' : (!c->device_profile || (c->kernel_mask & Q36_EXPERT_ROUTE) != 0);
         if (fast) {
@@ -6947,10 +6958,10 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
     if ((p->parts & 2) && (!w || !y || (p->h_off >= 0 && !hy))) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > LS - p->S || ((p->parts & 1) && (LS != p->S || p->lay_s0))) return 0;
-    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts only,
-     * CC_INK2_MOE_ROWS): refused here, not a lost device */
-    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100) ||
-        (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) ||
+    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts,
+     * CC_INK2_MOE_ROWS, or int4, CC_INK2_MOE_ROWS_I4): refused here, not a lost device */
+    if (p->act < 0 || p->act > 2 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100 && p->fmt != 4) ||
+        (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) || (p->act == 2 && !(p->act_a > 0.f)) ||
         (p->esc_off && (p->esc_off % 8 || p->E < 1 || (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes))) return 0;
     if (LS > CC_MOE_FRAME_ROWS && p->E < 1) return 0;
     const bool tiled_experts = cc_uses_feature(c, Q36_EXPERT_MATMUL) && p->fmt == 4 && p->gs == 64 && !p->act && !p->esc_off;
@@ -7369,12 +7380,16 @@ static int cc_attn_w2_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, C
     int G = p->H / p->KVH, fk = 0;
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     fk = fl > 0 && c->major >= 7 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 256);
+    /* MiMo-V2.6's 192-wide heads: a prompt chunk's rows on cc_attn_fk too (a decode step's keep their kernels); its
+     * 11K-token prompt on a GB10 spent 110 of 163 s of device time in cc_attn_k */
+    const int fk192 = fl > 0 && c->major >= 7 && 16 % G == 0 && p->hd == 192;
     if (fl > 0 && p->S >= fl && cc_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, win, sk, so, ring))
         return launched(c, "attn (tensor cores, one pass, window, sinks)");
-    if (fk && p->S >= fl) {
+    if ((fk || fk192) && p->S >= fl) {
         dim3 fg((unsigned)((p->S + 16 / G - 1) / (16 / G)), (unsigned)p->KVH);
         if (p->hd == 64) coli_launch(cc_attn_fk<64, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring);
         else if (p->hd == 128) coli_launch(cc_attn_fk<128, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring);
+        else if (p->hd == 192) coli_launch(cc_attn_fk<192, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring);
         else coli_launch(cc_attn_fk<256, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring);
         return launched(c, "attn (tensor cores, window, sinks)");
     }
@@ -8943,7 +8958,7 @@ static int cc_logit_penalty(CcBuf *logits, size_t off, CcBuf *pen, int n, int ro
     return launched(c, "logit penalty");
 }
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
+static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,

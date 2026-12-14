@@ -116,6 +116,7 @@ COLI_CUDA_DLLEXPORT int coli_cuda_device_count(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_at(int index);
 COLI_CUDA_DLLEXPORT int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_integrated(int device);
+COLI_CUDA_DLLEXPORT int coli_cuda_device_ats(int device);
 /* device < 0 returns aggregate statistics for all configured devices. */
 COLI_CUDA_DLLEXPORT void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes);
 COLI_CUDA_DLLEXPORT void coli_cuda_group_stats(uint64_t *calls, uint64_t *experts, uint64_t *rows,
@@ -203,6 +204,9 @@ COLI_CUDA_DLLEXPORT int coli_cuda_tensor_set_out_scale(ColiCudaTensor *tensor, f
  * weights (or wrapped in place when weights == NULL and file rows are word-aligned);
  * coli_cuda_tensor_free leaves the memory. No cudaMalloc, so none of its rounding
  * (a 576 KiB matrix took 1 MiB) and none of its synchronisation. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
+                                                      const float *scales, int fmt, int I, int O, int device, int gs);
+COLI_CUDA_DLLEXPORT int coli_cuda_upload_g_at_ok(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
                                                    int fmt, int I, int O, int device);
 /* coli_cuda_tensor_upload(_g) into device memory the caller owns (dev_w for the
@@ -383,6 +387,9 @@ COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_bytes(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_alloc_footprint(size_t bytes);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_vram(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_device(const ColiCudaTensor *tensor);
+/* a resident tensor's device copy, its scales and their group size: an engine's own table of routed experts for the
+ * dense chain's cc_moe (glm53_cuchain.h's MTP head). 1, or 0 for none */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_dev(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs);
 
 /* Replace a resident tensor's contents without reallocating its device slot. */
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_update(ColiCudaTensor *tensor,

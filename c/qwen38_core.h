@@ -6223,6 +6223,15 @@ static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
+    /* a card that shares the host's memory (a GB10): the plan's CUDA_EXPERT_GB is the experts and the trunk out of the
+     * shared pool, this chain's own memory not in it, and the placer takes it from that number as a part of the trunk:
+     * Qwen3.8-Flash-Next's int4-g64 experts left 2065 of 24576 to the CPU that way, 35 GB of the memory unused (the
+     * RAM caches brake at what the system keeps, so the number may grow by it) */
+    {   const char *bg=getenv("CUDA_EXPERT_GB"), *gp=getenv("COLI_GPU");
+        if(bg&&*bg&&strcmp(bg,"auto")&&atof(bg)>0&&coli_cuda_device_integrated(gp&&*gp?atoi(gp):0)){
+            char v[32]; snprintf(v,sizeof v,"%.3f",atof(bg)+(double)rb/1073741824.0); setenv("CUDA_EXPERT_GB",v,1);
+        }
+    }
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
     const int ctx=m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx(), first=q38cc_kv_start_of(ctx);
     if(first<ctx)

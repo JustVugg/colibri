@@ -572,7 +572,10 @@ static void ink2cc_recover(Model *m, int upto) {
     if (ch) ch->failed = 1;
     for (int i = 0; i < c->n_state; i++)
         for (int b = 0; b < 4; b++) memset(m->cs[b][i], 0, (size_t)ink_cs_cells(c, b, i) * sizeof(float));
-    if (upto <= 0) return;
+    if (upto <= 0) {   /* nothing to rebuild, but the CPU runs from here on: said, not left to a slow server to tell */
+        fprintf(stderr, "[CUDA] inkling2 chain: a frame failed at the first positions; the CPU runs from here on\n");
+        return;
+    }
     if (m->kvp.tainted || m->kvp.len < upto || !m->kvp.fed)
         ink2cc_fatal("the device was lost with a state its token ids do not describe (audio or an image)");
     fprintf(stderr, "[CUDA] inkling2 chain: the device was lost; rebuilding the state of %d positions on the CPU, "
@@ -874,7 +877,26 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
         ch->dm_state = 1;
     }
     if (rows > ch->dm_rows) return 0;   /* a chunk past the buffers (they fell back to a decode step's): the host's step */
-    return ink2cc_dm_table(ch, m);
+    const int on = ink2cc_dm_table(ch, m);
+    /* CC_INK2_MOE_ROWS takes a GGUF's blocks, CC_INK2_MOE_ROWS_I4 the tier's int4 too: a layer of int4 (fmt 4) in a
+     * prompt chunk's frame of a backend without it failed the chain's first forward, which turned it off for the
+     * server's life (Inkling-2-Mini int4 on a GB10: 4.4 tok/s, 24.5-25.3 with the chain); there such a chunk's
+     * experts are the host's step, a decode step's stay here */
+    if (on && rows > CC_MOE_FRAME_ROWS) {
+        const int L = m->c.n_layers, i4 = (cc_ink2_caps() & CC_INK2_MOE_ROWS_I4) != 0;
+        for (int i = 0; i < L; i++)
+            if (ch->dm_on[i] && ch->dm_fmt[i] < 100 && !(i4 && ch->dm_fmt[i] == 4 && ch->dm_gs[i] >= 16 && ch->dm_gs[i] % 16 == 0 &&
+                                                         (!ch->dm_fmtd[i] || ch->dm_fmtd[i] == 4))) {
+                static int said;
+                if (!said) {
+                    said = 1;
+                    fprintf(stderr, "[CUDA] inkling2 chain: the tier's int4 g64 experts run in the frame for a decode step; "
+                                    "a prompt chunk's are the host's step (the frame's rows take a GGUF's blocks)\n");
+                }
+                return 0;
+            }
+    }
+    return on;
 }
 /* after the frame: a step whose experts ran there (layer i, state layer v), its K/V rows into the
  * host's cache and its books, as moe_ex and ink_vk_moe keep them */
