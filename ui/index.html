@@ -2220,7 +2220,9 @@ async function loadAgents(force){
   try{const r=await fetch(force?'/agents/refresh':'/agents',force?{method:'POST',headers:AH,body:'{}'}:{headers:{'X-Colibri-UI':'1'}});
     if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);AGENTS=await r.json()}
   catch(e){AGENTS=null;if(s){s.dataset.ok='false';s.lastChild.textContent='Non trovo gli agenti: '+e.message}renderAgents();return}
-  if(!ST.agentDir&&AGENTS.win&&AGENTS.win.home){ST.agentDir=AGENTS.win.home;saveST()}
+  const home=(AGENTS.win&&AGENTS.win.home)||(AGENTS.mac&&AGENTS.mac.home);
+  if(!ST.agentDir&&home){ST.agentDir=home;saveST()}
+  if(AGENTS.mac)$('#agentDir').placeholder='/Users/nome/progetto';
   renderAgents()}
 function renderAgents(){
   const g=$('#agentsGrid');if(!g)return;
@@ -2228,7 +2230,7 @@ function renderAgents(){
   if(document.activeElement!==$('#agentDir'))$('#agentDir').value=ST.agentDir||'';
   const list=(AGENTS&&AGENTS.agents)||[];
   g.innerHTML=list.map(a=>{const on=a.installed&&a.wired;
-    const sub=!a.installed?'non installato':!a.wired?'non ancora collegabile':(a.where==='wsl'?'in WSL':'Windows');
+    const sub=!a.installed?'non installato':!a.wired?'non ancora collegabile':(a.where==='wsl'?'in WSL':a.where==='mac'?'macOS':'Windows');
     return `<button class="agent${on?'':' is-off'}" data-id="${esc(a.id)}" ${on?'':'aria-disabled="true"'} title="${on?'Apri '+esc(a.name)+' collegato a colibri':esc(a.name)+': '+sub}"><span class="agent__logo">${AGENT_ICONS[a.id]||''}</span><b>${esc(a.name)}</b><small>${esc(sub)}</small></button>`}).join('');
   const s=$('#agentStatus'),n=list.filter(a=>a.installed&&a.wired).length;
   if(AGENTS&&s&&!s.dataset.busy){s.dataset.ok=String(n>0);s.lastChild.textContent=n?n+(n===1?' agente pronto':' agenti pronti'):'Nessun agente installato'}}
