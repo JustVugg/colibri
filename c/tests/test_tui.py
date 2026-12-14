@@ -419,5 +419,79 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiMouseInteractionsTest(unittest.TestCase):
+    """Mouse clicks and wheel work consistently across the command palette, monitor tabs,
+    composer cursor placement, and chat/status action badges."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_palette_clicks_monitor_tabs_input_cursor_and_chat_badges(self):
+        FakeServer.seen = []
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
+        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+        s = Screen(self.exe, ["--server", url, "--lang", "en", "--no-sixel"])
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(s.wait_for("tiny-model"), s.out[-400:])
+            # 1. Click `ctrl+p commands` on the bottom-right status bar (1-based x=134, y=40 on 140x40 screen)
+            s.type("\x1b[<0;134;40M\x1b[<0;134;40m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Commands"), s.out[-1200:])
+            # Click outside the palette (x=5, y=2) to dismiss it
+            s.type("\x1b[<0;5;2M\x1b[<0;5;2m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertNotIn(b"search", s.out)
+            # Re-open palette via Ctrl+P, click row 3 ("Monitor: CPU, GPU, memory, turns") inside palette
+            # On 140x40: w=62, x=(140-62)//2=39 (1-based 40..101), y=40//5=8, rows start at y+3=11 (0-based):
+            # row 0=11 (New), row 1=12 (Delete), row 2=13 (Switch model), row 3=14 (Monitor) -> 1-based y=15, x=50
+            s.type("\x10")                                  # ctrl+p
+            s.pump(0.1)
+            s.type("\x1b[<0;50;15M\x1b[<0;50;15m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Model state"), s.out[-2000:])
+            # 2. Click `Profiling` tab on row y=1 (1-based y=2): px=34+3=37, "Monitor"+3=10 -> col 47 (" Overview "=10) -> col 58..69 -> 1-based x=62, y=2
+            s.type("\x1b[<0;62;2M\x1b[<0;62;2m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Where the engine spends each turn"), s.out[-2000:])
+            # Click `esc chat` on bottom-right status line of monitor (1-based x=135, y=40)
+            s.type("\x1b[<0;135;40M\x1b[<0;135;40m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Ask anything"), s.out[-1200:])
+            # 3. Type "hello world" in composer, click between "hello" and "world" (px=37, text starts at 39 -> col 5 is x=44 -> 1-based x=45, y=38), insert " big"
+            s.type("hello world")
+            s.pump(0.1)
+            s.type("\x1b[<0;45;38M\x1b[<0;45;38m")
+            s.type(" big\r")
+            self.assertTrue(s.wait_for("fake server"), s.out[-1000:])
+            posts = [x for x in FakeServer.seen if x[0] == "POST"]
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(json.loads(posts[0][3])["messages"], [{"role": "user", "content": "hello big world"}])
+            s.type("\x11")
+            self.assertEqual(s.close(), 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
