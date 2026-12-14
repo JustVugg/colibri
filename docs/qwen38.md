@@ -1406,3 +1406,18 @@ every run that links it, so a text-only run sets `Q38_VISION=0` or
 `Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
 checkpoint, and a copy of the checkpoint without it plus the same tower written
 as an mmproj.
+
+## Calibrating Metal keep-alive on Apple Silicon
+
+Qwen4 can use a second Metal queue to keep the GPU active during decode. This uses the technique described by [Michele Piperno](https://github.com/JustVugg/colibri/issues/2426#issuecomment-7677124278). The normal engine default is off. `Q38_METAL_KEEPALIVE_MS` accepts an idle window of 1–1000 milliseconds. After that window the worker sleeps until the next decode submission.
+
+Build `qwen38` with `make -C c qwen38 METAL=1`. For energy measurements supply the optional macmon executable (its JSON pipe reports CPU and GPU watts). From the repository root:
+
+```sh
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority energy
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority speed --run prompt.txt
+```
+
+Use the cache cap appropriate to your model and memory budget. The first call runs six fresh greedy 160-token decodes, alternating standard Metal and a 200 ms window. It checks matching output hashes before saving the measurements. The speed policy maximizes median decode tok/s. The energy policy minimizes median CPU-plus-GPU joules per output token and uses standard Metal if power coverage is insufficient. Supply `--meter /path/to/macmon` for a non-default installation.
+
+Profiles live in `~/Library/Caches/colibri/qwen4-metal`. The key includes the Mac identity, OS version, engine and GGUF file metadata, model configuration, thread and engine tuning settings, cache cap and meter. Selecting a different priority reuses the saved trials. Use `--refresh` to replace the measurements or `--cache` to select a different local cache directory.
