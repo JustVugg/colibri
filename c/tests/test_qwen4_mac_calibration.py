@@ -1,11 +1,15 @@
 """Profile reuse, invalidation and correctness gates without Metal hardware."""
 import importlib.util
 import plistlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+if sys.platform == 'win32':
+    raise unittest.SkipTest('macOS calibration uses POSIX file locking')
 
 source = Path(__file__).resolve().parents[1]/'tools/qwen4_mac_calibrate.py'
 spec = importlib.util.spec_from_file_location('qwen4_mac_calibrate', source)
