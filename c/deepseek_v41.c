@@ -4830,6 +4830,20 @@ static inline int v41_hc_post_team(int n) {
     return n == 1 ? 1 : 0;
 }
 
+/* The branch reads separate buffers. Each residual row only needs to survive
+ * its own post mix, which reads all streams while writing the same row of h. */
+static void v41_hc_post_rows(float *h, const float *branch, const float *post,
+                             const float *comb, float *residual, int n, int hc, int dim) {
+    size_t row = (size_t)hc * dim;
+    int team = v41_hc_post_team(n);
+    for (int t = 0; t < n; t++) {
+        float *streams = h + (size_t)t * row;
+        memcpy(residual, streams, row * sizeof(float));
+        coli_hc_post_team(streams, branch + (size_t)t * dim, residual,
+                          post + (size_t)t * hc, comb + (size_t)t * hc * hc, hc, dim, team);
+    }
+}
+
 /* Run one chunk: the whole prompt on the first call, one token per call after.
  * Returns the logits of the last position (the caller owns the buffer). */
 /* `image_rows` (or NULL) is the aligner's output for a pending image and `image_at`
@@ -5414,7 +5428,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     int trace_row = (g_trace >= 2 && n > 1) ? 0 : n - 1;
     float *branch_in = xmalloc((size_t)n * dim * sizeof(float), "sublayer input");
     float *branch_out = xmalloc((size_t)n * dim * sizeof(float), "sublayer output");
-    float *residual = xmalloc((size_t)n * hc * dim * sizeof(float), "residual copy");
+    float *residual = xmalloc((size_t)hc * dim * sizeof(float), "residual row");
     float *pre = xmalloc((size_t)n * hc * sizeof(float), "hc pre");
     float *post = xmalloc((size_t)n * hc * sizeof(float), "hc post");
     float *comb = xmalloc((size_t)n * hc * hc * sizeof(float), "hc comb");
@@ -5478,7 +5492,6 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
 
         trace("stream", layer, h + (size_t)trace_row * hc * dim, hc * dim);
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
         for (int t = 0; t < n; t++) {
             hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
                      h + (size_t)t * hc * dim, pre + (size_t)t * hc,
@@ -5500,14 +5513,10 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         attention_run(m, layer, branch_in, n, start_pos, branch_out);
         PH_MARK(PH_ATTN);
         trace("attn_out", layer, branch_out + (size_t)trace_row * dim, dim);
-        for (int t = 0; t < n; t++)
-            coli_hc_post_team(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                              residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                              comb + (size_t)t * hc * hc, hc, dim, v41_hc_post_team(n));
+        v41_hc_post_rows(h, branch_out, post, comb, residual, n, hc, dim);
         /* the attention's own `pre` collapses the FFN input */
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
 
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
         for (int t = 0; t < n; t++) {
             hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
                      h + (size_t)t * hc * dim, pre + (size_t)t * hc,
@@ -5530,10 +5539,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post_team(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                              residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                              comb + (size_t)t * hc * hc, hc, dim, v41_hc_post_team(n));
+        v41_hc_post_rows(h, branch_out, post, comb, residual, n, hc, dim);
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
         PH_MARK(PH_HC);
         if (layer == tail_after && tail > 0 && tail < n)   /* v41_prefill_tail: the prompt's tail from here on */
