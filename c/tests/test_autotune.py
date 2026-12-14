@@ -40,7 +40,7 @@ class AutotuneUnitTest(unittest.TestCase):
         })
         names = [name for name, _ in steps]
         self.assertEqual(names, [
-            "omp-4", "numa-on", "cuda-pipe-1", "cuda-pipe-2",
+            "omp-1", "omp-2", "omp-4", "numa-on", "cuda-pipe-1", "cuda-pipe-2",
             "cuda-sync", "direct-on", "io-pipe-on",
         ])
         keys = {key for _, values in steps for key in values}
@@ -155,7 +155,8 @@ class AutotuneUnitTest(unittest.TestCase):
         limited = plan(cores=48, gpu=False)
         limited["cpu"].update(team_threads=7, limit_threads=7)
         steps = candidate_steps(limited, {"OMP_NUM_THREADS": "7"}, "qwen36")
-        self.assertEqual([name for name, _ in steps if name.startswith("omp-")], ["omp-3"])
+        self.assertEqual([name for name, _ in steps if name.startswith("omp-")],
+                         ["omp-1", "omp-2", "omp-3", "omp-4"])
 
     def test_resource_candidates_only_shrink_the_safe_expert_cache(self):
         p = plan(cores=16, gpu=False, cold=40 * (1024 ** 3))
@@ -344,8 +345,9 @@ class ServeTuneTest(unittest.TestCase):
         FakeServeEngine.reset()
         profile, _ = self.run_serve_tune(prompts=("prompt-a", "prompt-b"))
         self.assertTrue(profile["accepted"])
-        # cores=8 with OMP unset means only omp-4 is offered (8 is already
-        # the implicit default), so the sweep's one candidate must win
+        # cores=8 with OMP unset offers omp-1/omp-2/omp-4 (8 is already the
+        # implicit default). Only omp-4 is faster than the baseline here, so it
+        # is the winner; the two slower candidates are measured and rejected.
         self.assertEqual(profile["winner"]["env"], {"OMP_NUM_THREADS": "4"})
         self.assertAlmostEqual(profile["gain"], 0.10)
         # the resolved plan cap and the family reach every engine launch
@@ -353,12 +355,12 @@ class ServeTuneTest(unittest.TestCase):
             self.assertEqual(launch["cap"], 16)
             self.assertEqual(launch["family"], "fake-family")
             self.assertEqual(launch["env"].get("COLI_TEMP"), "0")
-        # baseline, candidate, confirm-winner, confirm-baseline: one process
+        # baseline, 3 candidates, confirm-winner, confirm-baseline: one process
         # each, not one process per repeat. Every process sees the same
         # rotating prompt order and therefore retains its expert-cache state.
-        self.assertEqual(len(FakeServeEngine.launches), 4)
+        self.assertEqual(len(FakeServeEngine.launches), 6)
         self.assertEqual(FakeServeEngine.sessions,
-                         [["prompt-a", "prompt-b"]] * 4)
+                         [["prompt-a", "prompt-b"]] * 6)
 
     def test_sibling_tune_with_a_gpu_and_two_sockets_launches_only_omp(self):
         FakeServeEngine.reset()
@@ -367,11 +369,11 @@ class ServeTuneTest(unittest.TestCase):
         profile, _ = self.run_serve_tune(arch="qwen36", plan=p,
                                          prompts=("prompt-a", "prompt-b"))
         names = [candidate["name"] for candidate in profile["candidates"]]
-        self.assertEqual(names, ["baseline", "omp-4"])
+        self.assertEqual(names, ["baseline", "omp-1", "omp-2", "omp-4"])
         for launch in FakeServeEngine.launches:
             for key in ("COLI_CUDA_PIPE", "COLI_CUDA_ASYNC", "COLI_NUMA"):
                 self.assertNotIn(key, launch["env"])
-        self.assertEqual(len(FakeServeEngine.launches), 4)
+        self.assertEqual(len(FakeServeEngine.launches), 6)
 
     def test_candidate_that_changes_output_is_disqualified(self):
         FakeServeEngine.reset(drift_on="OMP_NUM_THREADS")

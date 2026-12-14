@@ -71,11 +71,12 @@ class ConcurrencyTest(unittest.TestCase):
 class ServeWiringTest(unittest.TestCase):
     def test_serve_sets_it_from_the_engine_it_started(self):
         """serve() binds the port first (APIServer with no engine), then starts the engine: the concurrency must
-        come from the engine's CAPS there and at each restart, not at the server's creation"""
+        come from the engine's CAPS there and at each restart, not at the server's creation; it is set
+        before the engine is published, since HTTP already runs and a published engine ends "loading\""""
         import inspect
         src = inspect.getsource(srv.serve)
         i = src.index("server.engine = runtime")
-        self.assertIn("set_concurrency(engine_concurrency(runtime", src[i:i + 200])
+        self.assertIn("set_concurrency(engine_concurrency(runtime", src[max(0, i - 600):i])
         self.assertIn("set_concurrency(engine_concurrency(server.engine", inspect.getsource(srv.keep_engine))
 
 

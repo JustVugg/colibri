@@ -16,12 +16,26 @@ vendor's line is quoted. Deviations that are deliberate:
   (`fp8_dequant` / `fp4_dequant` below). The oracle therefore validates the engine's
   arithmetic, not its ability to guess a rounding mode.
 - no distributed anything: world_size == 1, so the parallel/sharded classes collapse.
-- top-k selections break ties by the lowest index (`topk_lowest`), and the indexer
-  never keeps a -inf position. `torch.topk` leaves both unspecified: the relu makes
-  exact 0.0 ties, and a candidate mask can leave fewer finite scores than `index_topk`.
-  Which tied index torch returns differs between its x86 and arm64 kernels, so the
-  reference generated on macOS arm64 disagreed with the one generated on Linux. The
-  engine takes the lowest index and marks an empty slot -1, and so does this file.
+- top-k selections break ties by the lowest index (`topk_lowest`). `torch.topk`
+  leaves that unspecified: the relu makes exact 0.0 ties, a candidate mask makes -inf
+  ties, and which tied index torch returns differs between its x86 and arm64 kernels
+  (the reference generated on macOS arm64 disagreed with the one generated on Linux).
+  The vendor calls `topk(sorted=False)` on the GPU, whose tie order is no more
+  specified, so no reference can claim its picks among ties; lowest-index is the
+  engines' rule and the one rule kept here, in both numerics.
+- in the default numerics the indexer never keeps a -inf position (an empty slot is
+  -1) and an owner layer publishes its index keys only when a compression group
+  completes: deepseek_v41.c's semantics, which ref.json pins.
+
+`RefModel(numerics="vendor")` drops the second half of the first point: it applies the
+activation quantization the vendor forward does, at the same places, with the kernel.py
+rounding (fp8 e4m3 and fp4 e2m1 round-to-nearest-even, the vendor's scale formats).
+Activations are still fp32 between those points; the vendor's bf16 casts are not
+emulated. It also follows the vendor model.py where the last point departs from it:
+an owner layer republishes its index keys on every forward
+(model.py:548-549), and a candidate-masked -inf position that `topk` returns stays a
+pick the attention reads (model.py:580-581 only drops positions past `compress_lens`).
+The default, `numerics="fp32"`, is unchanged.
 """
 from __future__ import annotations
 
@@ -41,6 +55,12 @@ E2M1_MAX = 6.0
 def _pow2(exponent: torch.Tensor) -> torch.Tensor:
     """2**e for an integer tensor, as fp32. torch.ldexp keeps this exact."""
     return torch.ldexp(torch.ones_like(exponent, dtype=torch.float32), exponent)
+
+
+def scale_exponent(scale: torch.Tensor) -> torch.Tensor:
+    """The power of two a ue8m0 scale byte stands for. The release stores the bytes as
+    F8_E8M0 (torch float8_e8m0fnu), older fixtures as U8: read the byte, not the value."""
+    return scale.view(torch.uint8).to(torch.int32) - 127
 
 
 def ue8m0_exponent(amax: torch.Tensor, dtype_max: float) -> torch.Tensor:
@@ -79,7 +99,7 @@ def fp8_dequant_blocked(q: torch.Tensor, scale: torch.Tensor, block: int = 32) -
     """Inverse of fp8_quant_blocked; this is the read path the C engine implements."""
     rows, cols = q.shape
     values = q.to(torch.float32).reshape(rows // block, block, cols // block, block).permute(0, 2, 1, 3)
-    exponent = scale.to(torch.int32) - 127
+    exponent = scale_exponent(scale)
     out = values * _pow2(exponent)[..., None, None]
     return out.permute(0, 2, 1, 3).reshape(rows, cols)
 
@@ -119,7 +139,7 @@ def fp4_dequant_rowgroups(packed: torch.Tensor, scale: torch.Tensor, cols: int, 
     values = E2M1_LEVELS.to(torch.float32)[nibble & 0x7] * torch.where(
         (nibble & 0x8) != 0, -1.0, 1.0
     )
-    exponent = scale.to(torch.int32) - 127
+    exponent = scale_exponent(scale)
     return (values.reshape(rows, cols // group, group) * _pow2(exponent)[..., None]).reshape(rows, cols)
 
 
@@ -136,9 +156,59 @@ def fp8_quant_rowgroups(w: torch.Tensor, group: int = 32):
 
 def fp8_dequant_rowgroups(q: torch.Tensor, scale: torch.Tensor, group: int = 32) -> torch.Tensor:
     rows, cols = q.shape
-    exponent = scale.to(torch.int32) - 127
+    exponent = scale_exponent(scale)
     values = q.to(torch.float32).reshape(rows, cols // group, group)
     return (values * _pow2(exponent)[..., None]).reshape(rows, cols)
+
+
+# ------------------------------------------------- vendor activation quantizers
+# kernel.py act_quant / fp4_act_quant with inplace=True: quantize, then dequantize back.
+# Groups run along the last dim. RefModel(numerics="vendor") calls them where model.py does.
+
+# kernel.py:46, :132 multiply by an fp32 reciprocal, they do not divide by the max
+_INV_E4M3_MAX = torch.tensor(1 / E4M3_MAX, dtype=torch.float32)
+_INV_E2M1_MAX = torch.tensor(1 / E2M1_MAX, dtype=torch.float32)
+_E2M1_MIDS = (E2M1_LEVELS[1:] + E2M1_LEVELS[:-1]) / 2
+
+
+def round_scale(x: torch.Tensor) -> torch.Tensor:
+    """kernel.py fast_round_scale: 2**ceil(log2(x)) read off the fp32 bits, so an exact
+    power of two keeps its exponent and anything above it takes the next one."""
+    bits = x.to(torch.float32).contiguous().view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    return _pow2(exponent)
+
+
+def e2m1_round(v: torch.Tensor) -> torch.Tensor:
+    """The nearest e2m1 level with ties to the even code, as CUDA's cvt.rn.satfinite
+    does for the kernel's fp4 cast. |v| <= 6 already: the kernel clamps first."""
+    a = v.abs().contiguous()
+    lo = torch.bucketize(a, _E2M1_MIDS)              # a tie goes to the lower level
+    hi = torch.bucketize(a, _E2M1_MIDS, right=True)  # a tie goes to the upper level
+    code = torch.where(lo == hi, lo, lo + (lo & 1))  # on a tie keep the even code
+    return torch.where(v < 0, -E2M1_LEVELS[code], E2M1_LEVELS[code])
+
+
+def fp8_act_qdq(x: torch.Tensor, block: int = 32) -> torch.Tensor:
+    """kernel.py act_quant(x, block, "ue8m0", inplace=True): amax floored at 1e-4, a
+    power-of-two scale, e4m3 round-to-nearest-even after a clamp to +-448."""
+    g = x.float().reshape(*x.shape[:-1], -1, block)
+    s = round_scale(g.abs().amax(-1, keepdim=True).clamp_min(1e-4) * _INV_E4M3_MAX)
+    q = (g / s).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn).float()
+    return (q * s).reshape(x.shape)
+
+
+def fp4_act_qdq(x: torch.Tensor, block: int = 32, e4m3_scale: bool = False) -> torch.Tensor:
+    """kernel.py fp4_act_quant(x, block, inplace=True). The default is the indexer's
+    ue8m0 scale (amax floored at 6*2**-126); `e4m3_scale` is the compressed KV's, the
+    scale itself rounded to e4m3 and floored at 2**-9 so an all-zero group keeps one."""
+    g = x.float().reshape(*x.shape[:-1], -1, block)
+    amax = g.abs().amax(-1, keepdim=True)
+    if e4m3_scale:
+        s = (amax.clamp_min(6 * 2**-9) / E2M1_MAX).to(torch.float8_e4m3fn).float()
+    else:
+        s = round_scale(amax.clamp_min(6 * 2**-126) * _INV_E2M1_MAX)
+    return (e2m1_round((g / s).clamp(-E2M1_MAX, E2M1_MAX)) * s).reshape(x.shape)
 
 
 # ------------------------------------------------------------------- primitives
@@ -209,13 +279,16 @@ def topk_lowest(scores: torch.Tensor, k: int) -> torch.Tensor:
     return scores.sort(dim=-1, descending=True, stable=True).indices[..., :k]
 
 
-def indexer_pick(score: torch.Tensor, topk: int, lens, offset: int) -> torch.Tensor:
+def indexer_pick(score: torch.Tensor, topk: int, lens, offset: int,
+                 keep_masked: bool = False) -> torch.Tensor:
     """Indexer.forward's last step: the best `topk` positions of each row, in position
     order, shifted by `offset`, -1 for an empty slot. A -inf position (masked by `lens`
     or by the candidate blocks) is an empty slot, not a pick: it is parked past the end
-    so it sorts last and becomes -1."""
+    so it sorts last and becomes -1. `keep_masked` is the vendor's rule instead: only a
+    position at or past `lens` is empty, so a candidate-masked one below it is a pick."""
     idxs = topk_lowest(score, topk)
-    idxs = torch.where(score.gather(-1, idxs) > -float("inf"), idxs, score.shape[-1])
+    if not keep_masked:
+        idxs = torch.where(score.gather(-1, idxs) > -float("inf"), idxs, score.shape[-1])
     idxs = idxs.sort(dim=-1).values
     return torch.where(idxs < lens, idxs + offset, torch.tensor(-1)).int()
 
@@ -306,7 +379,10 @@ class RefModel:
     """One-batch reference. `w` holds every tensor already dequantized to fp32, keyed by
     the checkpoint's own names, so this class never sees a scale."""
 
-    def __init__(self, cfg: dict, w: dict, ngram: NgramHash | None = None):
+    def __init__(self, cfg: dict, w: dict, ngram: NgramHash | None = None, numerics: str = "fp32"):
+        if numerics not in ("fp32", "vendor"):
+            raise ValueError(f"numerics must be fp32 or vendor, not {numerics!r}")
+        self.vendor = numerics == "vendor"
         self.c = cfg
         self.w = w
         self.ngram = ngram
@@ -327,6 +403,19 @@ class RefModel:
 
     def freqs(self, layer: int) -> torch.Tensor:
         return self.freqs_compress if self.c["compress_ratios"][layer] else self.freqs_window
+
+    # -- vendor numerics: identities unless numerics == "vendor" --------------
+
+    def aq(self, x: torch.Tensor) -> torch.Tensor:
+        """act_quant(x, 32) with ue8m0 scales: the input of every fp8/fp4 linear
+        (model.py:187, :197), the window KV after RoPE (:708, :1044, :1064) and the
+        attention output before wo_a (:787, :1073)."""
+        return fp8_act_qdq(x, 32) if self.vendor else x
+
+    def fp4q(self, x: torch.Tensor, block: int = 32, e4m3_scale: bool = False) -> torch.Tensor:
+        """fp4_act_quant: the indexer's q and k (model.py:546, :553), the compressed
+        latent at block 16 with e4m3 scales (:761)."""
+        return fp4_act_qdq(x, block, e4m3_scale) if self.vendor else x
 
     def reset(self):
         c, hd = self.c, self.c["head_dim"]
@@ -387,23 +476,29 @@ class RefModel:
         return rms_norm(pooled, self.w[p + "norm.weight"], c["norm_eps"])
 
     def indexer(self, layer: int, x, qr, latent, start_pos, offset, compress_len, shared):
-        """model.py Indexer.forward, minus the fp4 activation quantization."""
+        """model.py Indexer.forward; the fp4 activation quantization only in vendor numerics."""
         c = self.c
         p = f"layers.{layer}.attn.indexer."
         ratio = c["compress_ratios"][layer]
         seqlen = x.shape[0]
         end_pos = start_pos + seqlen
-        if layer in c["kv_source_layers"] and latent is not None:
+        owner = layer in c["kv_source_layers"]
+        if owner and latent is not None:
             freqs = (self.freqs(layer)[: seqlen - seqlen % ratio : ratio] if start_pos == 0
                      else self.freqs(layer)[start_pos + 1 - ratio].unsqueeze(0))
             k = rms_norm(latent @ self.w[p + "wk.weight"].T, self.w[p + "k_norm.weight"], c["norm_eps"])
             k = torch.cat([k[..., : -self.rd], apply_rotary(k[..., -self.rd :], freqs)], dim=-1)
+            k = self.fp4q(k)
             base = start_pos // ratio
             self.index_k[layer][base : base + k.shape[0]] = k
+        # model.py:548-549 republishes on every forward; without it a decode step whose
+        # group is still filling reads the keys of whichever owner published last
+        if owner and (latent is not None or self.vendor):
             shared["index_k"] = self.index_k[layer]
         nh, hd = c["index_n_heads"], c["index_head_dim"]
-        q = (qr @ self.w[p + "wq_b.weight"].T).reshape(seqlen, nh, hd)
+        q = (self.aq(qr) @ self.w[p + "wq_b.weight"].T).reshape(seqlen, nh, hd)
         q = torch.cat([q[..., : -self.rd], apply_rotary(q[..., -self.rd :], self.freqs(layer)[start_pos:end_pos])], dim=-1)
+        q = self.fp4q(q)
         index_k = shared["index_k"][: end_pos // ratio]
         weights = (x @ self.w[p + "weights_proj.weight"].T) * (hd**-0.5 * nh**-0.5)
         score = torch.einsum("shd,td->sht", q, index_k)
@@ -418,7 +513,8 @@ class RefModel:
                 score, lens, c["candidate_topk_blocks"], c["candidate_block_size"])
         elif 0 <= c["candidate_source_layer"] < layer:
             score = score.masked_fill(~shared["candidates"], -float("inf"))
-        return indexer_pick(score, min(c["index_topk"], end_pos // ratio), lens, offset)
+        return indexer_pick(score, min(c["index_topk"], end_pos // ratio), lens, offset,
+                            keep_masked=self.vendor)
 
     def attention(self, layer: int, x: torch.Tensor, start_pos: int, shared: dict) -> torch.Tensor:
         c = self.c
@@ -427,12 +523,13 @@ class RefModel:
         nh, win, ratio = c["n_heads"], c["window_size"], c["compress_ratios"][layer]
         freqs_cis = self.freqs(layer)[start_pos : start_pos + seqlen]
 
-        qr = rms_norm(x @ self.w[p + "wq_a.weight"].T, self.w[p + "q_norm.weight"], c["norm_eps"])
-        q = (qr @ self.w[p + "wq_b.weight"].T).reshape(seqlen, nh, hd)
+        xq = self.aq(x)
+        qr = rms_norm(xq @ self.w[p + "wq_a.weight"].T, self.w[p + "q_norm.weight"], c["norm_eps"])
+        q = (self.aq(qr) @ self.w[p + "wq_b.weight"].T).reshape(seqlen, nh, hd)
         q = torch.cat([q[..., :-rd], apply_rotary(q[..., -rd:], freqs_cis)], dim=-1)
 
-        kv = rms_norm(x @ self.w[p + "wkv.weight"].T, self.w[p + "kv_norm.weight"], c["norm_eps"])
-        kv = torch.cat([kv[..., :-rd], apply_rotary(kv[..., -rd:], freqs_cis)], dim=-1)
+        kv = rms_norm(xq @ self.w[p + "wkv.weight"].T, self.w[p + "kv_norm.weight"], c["norm_eps"])
+        kv = self.aq(torch.cat([kv[..., :-rd], apply_rotary(kv[..., -rd:], freqs_cis)], dim=-1))
         ring = self.window[layer]
         if start_pos == 0:
             if seqlen <= win:
@@ -460,6 +557,7 @@ class RefModel:
                 freqs = (self.freqs(layer)[: seqlen - seqlen % ratio : ratio] if start_pos == 0
                          else self.freqs(layer)[start_pos + 1 - ratio].unsqueeze(0))
                 latent = torch.cat([latent[..., :-rd], apply_rotary(latent[..., -rd:], freqs)], dim=-1)
+                latent = self.fp4q(latent, 16, e4m3_scale=True)
                 base = start_pos // ratio
                 self.compress_kv[layer][base : base + latent.shape[0]] = latent
             kv_all = torch.cat([window_kv, shared["compress_kv"][:compress_len]], dim=0)
@@ -468,21 +566,27 @@ class RefModel:
         o = sparse_attn(q, kv_all, self.w[p + "attn_sink"], idxs, hd**-0.5)
         o = torch.cat([o[..., :-rd], apply_rotary(o[..., -rd:], freqs_cis, inverse=True)], dim=-1)
         groups, olora = c["o_groups"], c["o_lora_rank"]
-        o = o.reshape(seqlen, groups, -1)
+        o = self.aq(o.reshape(seqlen, groups, -1))
         wo_a = self.w[p + "wo_a.weight"].reshape(groups, olora, -1)
         o = torch.einsum("sgd,grd->sgr", o, wo_a).reshape(seqlen, groups * olora)
-        return o @ self.w[p + "wo_b.weight"].T
+        return self.aq(o) @ self.w[p + "wo_b.weight"].T
 
     # -- MoE -----------------------------------------------------------------
 
-    def expert(self, prefix: str, x: torch.Tensor) -> torch.Tensor:
+    def expert(self, prefix: str, x: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+        """model.py Expert.forward. `weight` is the routing weight, which the vendor
+        applies before w2 (:851-853), so before w2's input quantization."""
         limit = self.c["swiglu_limit"]
-        gate = x @ self.w[prefix + "w1.weight"].T
-        up = x @ self.w[prefix + "w3.weight"].T
+        xq = self.aq(x)
+        gate = xq @ self.w[prefix + "w1.weight"].T
+        up = xq @ self.w[prefix + "w3.weight"].T
         if limit > 0:
             up = up.clamp(-limit, limit)
             gate = gate.clamp(max=limit)
-        return (F.silu(gate) * up) @ self.w[prefix + "w2.weight"].T
+        h = F.silu(gate) * up
+        if weight is not None:
+            h = weight * h
+        return self.aq(h) @ self.w[prefix + "w2.weight"].T
 
     def moe(self, layer: int, x: torch.Tensor) -> torch.Tensor:
         return self.moe_at(f"layers.{layer}.ffn.", x, self.c["n_activated_experts"])
@@ -501,7 +605,10 @@ class RefModel:
         for token in range(x.shape[0]):
             for k in range(idx.shape[1]):
                 e = int(idx[token, k])
-                y[token] += weights[token, k] * self.expert(p + f"experts.{e}.", x[token : token + 1])[0]
+                if self.vendor:
+                    y[token] += self.expert(p + f"experts.{e}.", x[token : token + 1], weights[token, k])[0]
+                else:
+                    y[token] += weights[token, k] * self.expert(p + f"experts.{e}.", x[token : token + 1])[0]
         return y + self.expert(p + "shared_experts.", x)
 
     # -- block / forward -----------------------------------------------------
@@ -523,7 +630,7 @@ class RefModel:
         c = self.c
         p = f"layers.{layer}.engram."
         rows = self.w[p + "embed.weight"][hash_ids.reshape(-1)].reshape(hash_ids.shape[0], -1)
-        kv = rows @ self.w[p + "wkv.weight"].T
+        kv = self.aq(rows) @ self.w[p + "wkv.weight"].T
         key, value = kv.split([self.hc * self.dim, self.dim], dim=-1)
         key = key.reshape(-1, self.hc, self.dim)
         weight = self.w[p + "q_weight"] * self.w[p + "k_weight"]
@@ -597,10 +704,10 @@ class RefModel:
         eps = c["norm_eps"]
         freqs = self.freqs_window                       # compress_ratio 0: window rope
         seqlen = main_x.shape[0]
-        main_kv = rms_norm(main_x @ w[p + "wkv.weight"].T, w[p + "kv_norm.weight"], eps)
-        main_kv = torch.cat(
+        main_kv = rms_norm(self.aq(main_x) @ w[p + "wkv.weight"].T, w[p + "kv_norm.weight"], eps)
+        main_kv = self.aq(torch.cat(
             [main_kv[..., :-rd],
-             apply_rotary(main_kv[..., -rd:], freqs[start_pos : start_pos + seqlen])], dim=-1)
+             apply_rotary(main_kv[..., -rd:], freqs[start_pos : start_pos + seqlen])], dim=-1))
         ring = self.spec_window[stage]
         if start_pos == 0:
             # prefill seeds the ring and nothing else: the block never runs
@@ -614,11 +721,12 @@ class RefModel:
         block = x.shape[0]
         # the drafts sit at the positions AFTER the one the main model just produced
         bfreqs = freqs[start_pos + seqlen : start_pos + seqlen + block]
-        qr = rms_norm(x @ w[p + "wq_a.weight"].T, w[p + "q_norm.weight"], eps)
-        q = (qr @ w[p + "wq_b.weight"].T).reshape(block, nh, hd)
+        xq = self.aq(x)
+        qr = rms_norm(xq @ w[p + "wq_a.weight"].T, w[p + "q_norm.weight"], eps)
+        q = (self.aq(qr) @ w[p + "wq_b.weight"].T).reshape(block, nh, hd)
         q = torch.cat([q[..., :-rd], apply_rotary(q[..., -rd:], bfreqs)], dim=-1)
-        kv = rms_norm(x @ w[p + "wkv.weight"].T, w[p + "kv_norm.weight"], eps)
-        kv = torch.cat([kv[..., :-rd], apply_rotary(kv[..., -rd:], bfreqs)], dim=-1)
+        kv = rms_norm(xq @ w[p + "wkv.weight"].T, w[p + "kv_norm.weight"], eps)
+        kv = self.aq(torch.cat([kv[..., :-rd], apply_rotary(kv[..., -rd:], bfreqs)], dim=-1))
 
         ring[start_pos % win] = main_kv[0]
         kv_all = torch.cat([ring, kv], dim=0)
@@ -628,10 +736,10 @@ class RefModel:
         o = sparse_attn(q, kv_all, w[p + "attn_sink"], idxs, hd**-0.5)
         o = torch.cat([o[..., :-rd], apply_rotary(o[..., -rd:], bfreqs, inverse=True)], dim=-1)
         groups, olora = c["o_groups"], c["o_lora_rank"]
-        o = o.reshape(block, groups, -1)
+        o = self.aq(o.reshape(block, groups, -1))
         wo_a = w[p + "wo_a.weight"].reshape(groups, olora, -1)
         o = torch.einsum("sgd,grd->sgr", o, wo_a).reshape(block, groups * olora)
-        return o @ w[p + "wo_b.weight"].T
+        return self.aq(o) @ w[p + "wo_b.weight"].T
 
     def spec_forward(self, token_id: int, main_hidden: torch.Tensor, start_pos: int):
         """model.py Transformer.forward_spec.
@@ -645,7 +753,7 @@ class RefModel:
         c, w = self.c, self.w
         stages, block = c["n_mtp_layers"], c["dspark_block_size"]
         hc, eps = self.hc, c["norm_eps"]
-        main_x = rms_norm(main_hidden @ w["mtp.0.main_proj.weight"].T,
+        main_x = rms_norm(self.aq(main_hidden) @ w["mtp.0.main_proj.weight"].T,
                           w["mtp.0.main_norm.weight"], eps)
         # every draft position but the first carries the noise id: the block is
         # generated in one shot, so there is nothing to put there
