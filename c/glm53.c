@@ -1775,8 +1775,16 @@ typedef struct {
     uint64_t used;
     uint8_t *vk_rows;                     /* a GGUF expert held interleaved: the file's rows for the
                                            * Vulkan tier while it reads them (glm53_slot_src) */
+    int pin;                              /* the Vulkan tier's holds (glm53_vk_load_batch to glm53_vk_unhold): the
+                                           * device may be reading the slot, so it is no victim (#3429) */
 } Slot;
 typedef struct LCache { Slot *s; int n, cap; } LCache;
+/* the slots a read may take: the layer's, less those the Vulkan tier holds (at least 1) */
+static int g53_room(const LCache *cache) {
+    int held = 0;
+    for (int j = 0; j < cache->n; j++) held += cache->s[j].pin > 0;
+    return cache->cap - held > 1 ? cache->cap - held : 1;
+}
 static void g53_slot_free(Slot *s) {
 #ifdef COLI_CUDA
     if (s->cu_pinned && s->own) coli_cuda_host_unregister(s->own);
@@ -2435,18 +2443,29 @@ static int g53p_on(void) {
 static void ehit_mark(GModel *m, int layer, int eid);
 static void hits_emit(GModel *m);
 static void emap_emit(GModel *m);
+/* The slot a full layer cache gives up: the least recently used of those the Vulkan tier does not hold (Slot.pin,
+ * #3429), and before it, with tier_first, the least recently used whose expert the tier keeps (vkt_ram_first). Every
+ * slot held (the tier's hooks leave the CPU its top-k, so only a cache of fewer slots): the least recently used. */
+static int g53_victim(GModel *m, LCache *cache, int index, int tier_first) {
+    (void)m;
+    int lru = -1, dev = -1, any = 0;
+    for (int j = 0; j < cache->n; j++) {
+        if (cache->s[j].used < cache->s[any].used) any = j;
+        if (cache->s[j].pin) continue;
+        if (lru < 0 || cache->s[j].used < cache->s[lru].used) lru = j;
+        if (tier_first && cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
+            (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
+    }
+    if (dev >= 0) { XT(ram_gave)(); return dev; }
+    return lru >= 0 ? lru : any;
+}
 static Slot *expert_slot(GModel *m, int layer, int eid) {
     ehit_mark(m, layer, eid);
     Slot *slot = slot_find(m, layer, eid);
     if (slot) return slot;
     LCache *cache = &m->ecache[layer];
     if (cache->n < cache->cap) slot = &cache->s[cache->n++];
-    else {
-        int lru = 0;
-        for (int j = 1; j < cache->n; j++)
-            if (cache->s[j].used < cache->s[lru].used) lru = j;
-        slot = &cache->s[lru];
-    }
+    else slot = &cache->s[g53_victim(m, cache, layer, 0)];
     double t_read0 = now_s();
     expert_read(m, layer, eid, slot);
     m->t_disk += now_s() - t_read0;
@@ -2496,16 +2515,7 @@ static int expert_block_reserve(GModel *m, int index, const int *ids, int here,
         if (hit) { slot_of[i] = (int)(hit - cache->s); continue; }
         Slot *victim;
         if (cache->n < cache->cap) victim = &cache->s[cache->n++];
-        else {   /* il meno usato; prima ancora uno che il tier Vulkan tiene gia' (vkt_ram_first) */
-            int lru = 0, dev = -1;
-            for (int j = 1; j < cache->n; j++)
-                if (cache->s[j].used < cache->s[lru].used) lru = j;
-            for (int j = 0; j < cache->n; j++)
-                if (cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
-                    (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
-            if (dev >= 0) { lru = dev; XT(ram_gave)(); }
-            victim = &cache->s[lru];
-        }
+        else victim = &cache->s[g53_victim(m, cache, index, 1)];   /* il meno usato; prima uno che il tier tiene gia' */
         /* prenotato subito: cosi' la scelta successiva non lo ripesca */
         victim->used = ++m->clock;
         victim->eid = -1;
@@ -2578,9 +2588,9 @@ static int g53la_read_one(GModel *m, int layer, int eid) {
     Slot *victim;
     if (cache->n < cache->cap) victim = &cache->s[cache->n++];
     else {
-        int lru = 0;
-        for (int j = 1; j < cache->n; j++) if (cache->s[j].used < cache->s[lru].used) lru = j;
-        victim = &cache->s[lru];
+        const int v = g53_victim(m, cache, layer, 0);
+        if (cache->s[v].pin) return 0;   /* every slot the tier's: no read ahead */
+        victim = &cache->s[v];
     }
     victim->used = ++m->clock;
     victim->eid = -1;
@@ -2727,13 +2737,18 @@ static void glm53_drop_rows(Slot *slot) { free(slot->vk_rows); slot->vk_rows = N
 static int glm53_vk_load_batch(void *ctx, int index, const int *e, int n, VktExpertSrc *srcs, void **h) {
     GModel *m = ctx;
     LCache *cache = &m->ecache[index];
-    if (n > cache->cap) n = cache->cap;
+    /* held until the tier's release (vk_tier.h), not only until the next read: the device reads a decode step's held
+     * experts in place (COLI_VK_TIER_ATS) while the CPU's misses are read into the same cache (#3429). The CPU keeps
+     * room for a row's top-k besides */
+    const int most = g53_room(cache) - m->c.topk;
+    if (n > most) n = most;
     if (n < 1 || n > 64) return 0;
     int slot_of[64], to_read[64];
     expert_block_read(m, index, e, n, slot_of, to_read);
     for (int u = 0; u < n; u++) {
         Slot *slot = &cache->s[slot_of[u]];
         slot->used = ++m->clock;
+        slot->pin++;
         srcs[u] = glm53_slot_src(m, index, slot); h[u] = slot;
     }
     return n;
@@ -2741,7 +2756,12 @@ static int glm53_vk_load_batch(void *ctx, int index, const int *e, int n, VktExp
 static int glm53_vk_load(void *ctx, int index, int e, VktExpertSrc *src, void **h) {
     return glm53_vk_load_batch(ctx, index, &e, 1, src, h) == 1;
 }
-static void glm53_vk_unhold(void *ctx, void *h) { (void)ctx; glm53_drop_rows((Slot *)h); }
+static void glm53_vk_unhold(void *ctx, void *h) {
+    (void)ctx;
+    Slot *slot = h;
+    if (slot->pin > 0) slot->pin--;
+    if (!slot->pin) glm53_drop_rows(slot);   /* another hold of the same expert still reads its rows */
+}
 /* G53_CPU1 (on): a decode row's CPU experts of a block at once, where each was mlp3_rows' three calls (a parallel
  * region each, split statically over cores of two speeds: some 15 a layer). x quantized once, every expert's gate
  * and up rows in one region handed out dynamically, swiglu_clamped, each activation quantized, every down row in a
@@ -2880,7 +2900,7 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
                        const uint8_t *want, float *ctb, float *sg, float *su, float *tmp,
                        float *xg, int note) {
     const Cfg *c = &m->c;
-    const int D = c->hidden, n = rows * K, block = m->ecache[index].cap;
+    const int D = c->hidden, n = rows * K, block = g53_room(&m->ecache[index]);   /* the tier's holds stay (#3429) */
     int *uq = malloc((size_t)n * sizeof(int)), *rws = malloc((size_t)rows * sizeof(int));
     int *slot_of = malloc((size_t)block * sizeof(int)), *to_read = malloc((size_t)block * sizeof(int));
     if (!uq || !rws || !slot_of || !to_read) { fprintf(stderr, "OOM in the expert tier's CPU share\n"); exit(1); }
@@ -3023,21 +3043,12 @@ static int g53fa_split(GModel *m, int index, const int *ib, int n, uint8_t *want
         for (int k = 0; k < nm; k++) if (miss[k] == ib[i]) dup = 1;
         if (!dup && nm < G53FA_MAX) miss[nm++] = ib[i];
     }
-    if (nm < 1 || nm > cache->cap / 2) return 0;   /* nothing to read, or too much of the cache to hold back */
+    if (nm < 1 || nm > g53_room(cache) / 2) return 0;   /* nothing to read, or too much of the cache to hold back */
     int slots[G53FA_MAX];
     for (int k = 0; k < nm; k++) {   /* expert_block_reserve's victim, without its hit mark (ffn_vk_cpu makes it later) */
         Slot *victim;
         if (cache->n < cache->cap) victim = &cache->s[cache->n++];
-        else {
-            int lru = 0, dev = -1;
-            for (int j = 1; j < cache->n; j++)
-                if (cache->s[j].used < cache->s[lru].used) lru = j;
-            for (int j = 0; j < cache->n; j++)
-                if (cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
-                    (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
-            if (dev >= 0) { lru = dev; XT(ram_gave)(); }
-            victim = &cache->s[lru];
-        }
+        else victim = &cache->s[g53_victim(m, cache, index, 1)];
         victim->used = ++m->clock;
         victim->eid = -1;
         slots[k] = (int)(victim - cache->s);
@@ -3727,8 +3738,9 @@ static int glm53_worker_serve_one(GModel *m, int fd, int weight, int *establishe
      * just before, so most recently) never is. With one slot there is no
      * second half and the blocks run in turn. */
     LCache *cache = &m->ecache[layer];
-    const int block = cache->cap >= 2 ? cache->cap / 2 : 1;
-    const int overlap = cache->cap >= 2;
+    const int room = g53_room(cache);   /* the Vulkan tier's holds stay where they are (#3429) */
+    const int block = room >= 2 ? room / 2 : 1;
+    const int overlap = room >= 2;
     int *slot_of = malloc((size_t)2 * block * sizeof(int));
     int *to_read = malloc((size_t)2 * block * sizeof(int));
     int wide = I;
@@ -4050,7 +4062,7 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     }
 
     LCache *cache = &m->ecache[index];
-    const int block = cache->cap;
+    const int block = g53_room(cache);   /* the Vulkan tier's holds stay where they are (#3429) */
     int *slot_of = malloc((size_t)block * sizeof(int));
     int *to_read = malloc((size_t)block * sizeof(int));
     if (!slot_of || !to_read) { fprintf(stderr, "OOM allocating slots\n"); exit(1); }

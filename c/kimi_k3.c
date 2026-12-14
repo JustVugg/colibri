@@ -3402,7 +3402,7 @@ typedef struct { Tok *T; int *ids; int n, cap;
                  int sp_open, sp_close, sp_sep, sp_eom;
                  int cont; } ChatB;   /* cont: the final turn was left open (continuation) */
 static void cb_special(ChatB *b, int id){
-    if(b->n>=b->cap){ fprintf(stderr,"chat prompt too long\n"); exit(1); }
+    if(b->n>=b->cap){ b->n=b->cap; return; }   /* full: the caller sees n == cap, a prompt past its room (#3423) */
     b->ids[b->n++]=id;
 }
 static void cb_text(ChatB *b, const char *s){
@@ -4123,6 +4123,9 @@ static int k3_serve_poll_cancel(void *context){
  * token. Drop that partial state so a later request cannot reuse it. */
 static void k3_cancel_unpublished_state(Model *m){
     model_state_reset(m);
+    /* the parked conversation's other rows were in the arrays just reset: Metal zeroes them in place and keeps the
+     * pointers, which coli_park_restore would take for the conversation's own; read it again instead (#3430) */
+    coli_park_free(&g_k3_park);
 }
 
 static void serve_data(const char *id, const char *p, int n){
@@ -4332,7 +4335,10 @@ static int k3_ps_marks(const Tok *T, const int *ids, int np, int from, int *mark
 
 static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_out, float **lo_out,
                           K3ReqClock *clk, K3ReqChat *chatinfo, K3ServePoll *poll){
-    int cap=65536, *ids=malloc((size_t)cap*sizeof(int)), np=0;
+    /* room for the context and two more: a prompt that fills the buffer is past the context, so it is answered
+     * CONTEXT_EXCEEDED below instead of cut (a plain prompt) or ending the engine (a chat) (#3423) */
+    int max_ctx=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
+    int cap=(max_ctx>0?max_ctx:0)+2, *ids=malloc((size_t)cap*sizeof(int)), np=0;
     if(!ids){ coli_serve_write_error(stdout,q->id,"out of memory"); return 0; }
     int sp[4]={-1,-1,-1,-1}, chat=0, thinking=0;
     if(m->c.bos>=0) ids[np++]=m->c.bos;
@@ -4354,7 +4360,6 @@ static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_
     } else {
         np+=tok_encode(T,q->payload,q->plen,ids+np,cap-np);
     }
-    int max_ctx=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
     int budget=coli_serve_budget(np,q->max_tok,max_ctx,q->logprobs>0);
     if(budget<0){
         if(np<1){
@@ -4363,7 +4368,7 @@ static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_
             char message[160];
             snprintf(message,sizeof(message),
                      "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
-                     np,q->max_tok,max_ctx);
+                     np,q->max_tok,max_ctx);   /* a full buffer: at least np, as the gateway words it */
             coli_serve_write_error(stdout,q->id,message);
         }
         free(ids); return 0;
@@ -4826,6 +4831,7 @@ int main(int argc, char **argv){
         fclose(wf); wire[wn]=0;
         int thinking=0, wsp[4], n=chat_build_wire(&wt,wire,(int)wn,&thinking,wid,65536,wsp);
         if(n<0){ fprintf(stderr,"invalid K3 chat wire payload\n"); return 1; }
+        if(n>=65536){ fprintf(stderr,"chat prompt too long\n"); return 1; }
         for(int i=0;i<n;i++) printf("%s%d",i?" ":"",wid[i]);
         printf("\n"); free(wire); free(wid); return 0;
     }
@@ -4913,6 +4919,7 @@ int main(int argc, char **argv){
         if(!prompt){ fprintf(stderr,"--chat needs a user message\n"); return 1; }
         if(m.c.bos>=0) ids[np++]=m.c.bos;
         np+=chat_build(&T,sysmsg,prompt,think,ids+np,65536-np,sp);
+        if(np>=65536){ fprintf(stderr,"chat prompt too long\n"); return 1; }
         if(getenv("K3_CHAT_IDS")){
             fprintf(stderr,"[K3] chat ids:");
             for(int i=0;i<np;i++) fprintf(stderr," %d",ids[i]);

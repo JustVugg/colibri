@@ -93,6 +93,16 @@ class GlinerDecideTinyOracle(unittest.TestCase):
         for entry, words in zip(self.ref["split"], got):
             self.assertEqual(words, entry["words"], f"split: {entry['text']!r}")
 
+    def test_a_long_run_without_an_email_is_split_in_linear_time(self):
+        """#3431: the e-mail branch scanned the rest of a run of [a-z0-9._%+-] at every position
+        (400,000 '-': about 30 s before, a tenth of a second after)."""
+        import time
+        started = time.monotonic()
+        got = self.run_strings("--split", ["-" * 400000, "-" * 1000 + "a.b@c.de"], model=False)
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertEqual(got[0], ["-"] * 400000)
+        self.assertEqual(got[1], ["-" * 1000 + "a.b@c.de"])   # the run is the e-mail's local part
+
     def test_every_case_matches_the_reference(self):
         cases = self.ref["cases"]
         tol = self.ref["tolerance"]

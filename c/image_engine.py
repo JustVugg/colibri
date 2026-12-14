@@ -169,6 +169,12 @@ def prepare_edit_reference(data):
                 raise ImageRequestError("The reference image has more than 16,777,216 pixels.", "image")
             if getattr(image, "n_frames", 1) != 1:
                 raise ImageRequestError("The reference image must have one frame.", "image")
+            from PIL import ImageOps
+            try:   # a phone's upright photo is stored sideways with an Orientation tag (#3433)
+                image = ImageOps.exif_transpose(image) or image
+            except Exception:   # noqa: BLE001 - a broken tag: the stored pixels
+                pass
+            width, height = image.size
             # Diffusers QwenImage21Pipeline.calculate_dimensions: target area
             # 1024², aspect ratio preserved before rounding to the 32-pixel grid.
             ratio = width / height
