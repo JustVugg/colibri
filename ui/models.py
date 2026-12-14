@@ -1218,7 +1218,7 @@ def gguf_files(repo):
 
 # ------------------------------------------------------------------ jobs: download, import, switch
 JOBS = {}
-_jlock = threading.Lock()
+_jlock = threading.RLock()   # download_job makes a job while it holds it
 
 
 class Cancelled(BaseException):
@@ -1232,6 +1232,17 @@ def new_job(kind, title, **kw):
     with _jlock:
         JOBS[jid] = job
     return job
+
+
+def download_job(title, dest, **kw):
+    """(job, new): the download already running to `dest`, or a new one. Two starts of one
+    model (two tabs, or the Models page left and opened again) appended to one .part
+    (#3425)."""
+    with _jlock:
+        for j in JOBS.values():
+            if j.get("kind") == "download" and j.get("dest") == dest and j["state"] in ("queued", "downloading", "installing"):
+                return j, False
+        return new_job("download", title, dest=dest, **kw), True
 
 
 def job_view(j):
@@ -1283,7 +1294,9 @@ def run_download(job, repo, revision, files, dest, after=None):
 def start_catalog_download(model_id):
     e = setup_catalog.by_id(model_id)
     dest = os.path.join(roots()[0], e.id)
-    job = new_job("download", e.name, repo=e.repo, dest=dest)
+    job, fresh = download_job(e.name, dest, repo=e.repo)
+    if not fresh:
+        return job
 
     def go():
         try:
@@ -1319,7 +1332,9 @@ def start_gguf_download(repo, stem):
     name = slug(re.sub(r"-gguf$", "", repo.split("/")[-1], flags=re.I) + "-" + v["quant"])
     root = roots()[0]
     dest, out = os.path.join(root, "gguf", name), os.path.join(root, name)
-    job = new_job("download", "%s %s" % (repo.split("/")[-1], v["quant"]), repo=repo, dest=out)
+    job, fresh = download_job("%s %s" % (repo.split("/")[-1], v["quant"]), out, repo=repo)
+    if not fresh:
+        return job
 
     def after(j):
         r = subprocess.run([sys.executable, COLI, "import", os.path.join(dest, v["files"][0]["path"]),

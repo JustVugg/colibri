@@ -661,8 +661,16 @@ static void dw_reload(DW *d) {
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *base, *buf; } Slot;
+/* pin: the Vulkan tier's holds (mimo_vk_load_batch to mimo_vk_release): the device may be reading the slot in place
+ * (COLI_VK_TIER_ATS), so it is no victim (#3429) */
+typedef struct { int eid; uint64_t used; uint8_t *base, *buf; int pin; } Slot;
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
+/* the slots a read may take: the layer's, less those the Vulkan tier holds (at least 1) */
+static int mimo_room(const LCache *lc) {
+    int held = 0;
+    for (int j = 0; j < lc->n; j++) held += lc->s[j].pin > 0;
+    return lc->cap - held > 1 ? lc->cap - held : 1;
+}
 typedef struct { int fd[6]; int64_t off[6]; int contig; } ERef;   /* a GGUF's: down, gate, up blocks in fd/off[0..2] */
 
 typedef struct {
@@ -948,7 +956,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
             uint64_t oldest = UINT64_MAX, dev_oldest = UINT64_MAX;
             int dev = -1;
             for (int s = 0; s < lc->n; s++) {
-                if (lc->s[s].used >= stamp) continue;
+                if (lc->s[s].used >= stamp || lc->s[s].pin) continue;
                 if (lc->s[s].eid >= 0 && XT(ram_first)(li, lc->s[s].eid)) {
                     if (lc->s[s].used < dev_oldest) { dev_oldest = lc->s[s].used; dev = s; }
                 } else if (lc->s[s].used < oldest) { oldest = lc->s[s].used; best = s; }
@@ -1440,18 +1448,24 @@ static VktExpertSrc mimo_vk_src(const Model *m, int li, const uint8_t *buf) {
  * read in parallel, up to the cache's capacity), valid until the next ensure. */
 static int mimo_vk_load_batch(void *ctx, int li, const int *e, int n, VktExpertSrc *srcs, void **h) {
     Model *m = ctx;
-    int cap = m->cache[li].cap;
-    if (n > cap) n = cap;
+    /* held until the tier's release, not only until the next ensure: the CPU's reads of the same step go to other
+     * slots (#3429), and it keeps room for a row's top-k besides */
+    const int most = mimo_room(&m->cache[li]) - m->c.topk;
+    if (n > most) n = most;
     if (n < 1 || n > 64) return 0;
     Slot *sl[64];
     experts_ensure(m, li, e, n, sl);
-    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; }
+    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; sl[i]->pin++; }
     return n;
 }
 static int mimo_vk_load(void *ctx, int li, int e, VktExpertSrc *src, void **h) {
     return mimo_vk_load_batch(ctx, li, &e, 1, src, h) == 1;
 }
-static void mimo_vk_release(void *ctx, void *h) { (void)ctx; (void)h; }
+static void mimo_vk_release(void *ctx, void *h) {
+    (void)ctx;
+    Slot *slot = h;
+    if (slot && slot->pin > 0) slot->pin--;
+}
 
 /* The CPU's experts of one MoE step: every (row, choice) pair i of sel -- or,
  * with a mask, those whose mask[i] is mval -- runs its expert, and its output
@@ -1479,7 +1493,7 @@ static int moe_cpu(Model *m, int li, const float *xn, int n, const int *sel,
     int nu = 0;
     for (int i = 0; i < n * K; i++) if (MIMO_WANT(i) && !seen[sel[i]]) { seen[sel[i]] = 1; uni[nu++] = sel[i]; }
     free(seen);
-    int cap = m->cache[li].cap;
+    int cap = mimo_room(&m->cache[li]);   /* the Vulkan tier's holds stay where they are (#3429) */
     int *row = xmalloc((size_t)n * K * sizeof(int), "expert rows index");
     int *first = xmalloc((size_t)(cap + 1) * sizeof(int), "expert row offsets");
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
@@ -3293,9 +3307,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
+    coli_serve_stdio_init();   /* before the mux too: a buffered stdin hides a second command in the pipe (#3424) */
     if (g_mimo_mux_slots > 1) { serve_mux(m, tokenizer, dir); coli_ps_report(&g_mimo_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos[8];
     int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     /* CAPS: the gateway offers pictures only when the tower actually loaded */

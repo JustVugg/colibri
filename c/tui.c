@@ -262,6 +262,7 @@ static int term_init(void) {
     signal(SIGHUP, on_fatal);
     signal(SIGINT, on_fatal);
     signal(SIGQUIT, on_fatal);
+    signal(SIGPIPE, SIG_IGN);   /* a server that closes while a request is sent (a body over its limit): send fails, the TUI stays (#3426) */
 #endif
     term_on = 1;
     /* alternate screen, no autowrap, bracketed paste, a blinking bar cursor, mouse (POSIX) */
@@ -524,10 +525,13 @@ static int http_start(Http *h, const char *method, const char *path, const char 
     if (body) hl += snprintf(hdr + hl, sizeof hdr - (size_t)hl, "Content-Type: application/json\r\nContent-Length: %lu\r\n", (unsigned long)bl);
     if (*g_key) hl += snprintf(hdr + hl, sizeof hdr - (size_t)hl, "Authorization: Bearer %.255s\r\n", g_key);
     hl += snprintf(hdr + hl, sizeof hdr - (size_t)hl, "\r\n");
-    if (send_all(fd, hdr, (size_t)hl) || (bl && send_all(fd, body, bl))) {
+    if (send_all(fd, hdr, (size_t)hl)) {
         sock_close(fd);
         return -1;
     }
+    /* a body the server stopped reading (over its size limit) may still have its answer, a 400 that says why:
+     * read it as any other (#3426) */
+    if (bl) (void)send_all(fd, body, bl);
 #ifdef _WIN32
     u_long on = 1;
     ioctlsocket(fd, FIONBIO, &on);
@@ -2411,8 +2415,13 @@ static int mon_overview(int x, int y, int w, double t) {
         col += text(x + 2 + col, y + 1, w - 4 - col, b, fg, bg, i == st ? A_BOLD : 0) + 1;
     }
     textr(x + w - 2, y + 1, w - 6 - col, fmt("%s \xc2\xb7 %d slot KV", mname(conv[cur].model), ST.kv_slots), MUTED, S2, 0);
-    static const char *const lit[] = {"Fermo, aspetta una richiesta", "Sta leggendo il prompt", "Sta scrivendo"};
-    static const char *const len_[] = {"Idle, waiting for a request", "Reading the prompt", "Writing"};
+    /* one sentence for each badge above: live_state() returns 3 (queued) too (#3427) */
+    static const char *const lit[] = {"Fermo, aspetta una richiesta", "Sta leggendo il prompt", "Sta scrivendo",
+                                      "Richieste in coda, nessuna ancora accettata", "Errore"};
+    static const char *const len_[] = {"Idle, waiting for a request", "Reading the prompt", "Writing",
+                                       "Requests queued, none accepted yet", "Error"};
+    _Static_assert(sizeof lit / sizeof *lit == sizeof bit / sizeof *bit && sizeof len_ / sizeof *len_ == sizeof ben / sizeof *ben,
+                   "a sentence for each state");
     col = text(x + 2, y + 2, w - 4, IT ? lit[st] : len_[st], INK, S2, A_BOLD) + 2;
     text(x + 2 + col, y + 2, w - 4 - col,
          fmt(T("%d attive su %d \xc2\xb7 %d in coda \xc2\xb7 %s completate \xc2\xb7 %d fallite \xc2\xb7 %d annullate",

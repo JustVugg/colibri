@@ -2262,6 +2262,19 @@ static double q38cc_cpu_probe(Q38CChain *ch, Model *m, int i, const int *ex, int
 static void q38cc_srv_up(Q38CChain *ch, Model *m);
 static void q38cc_head_pool(Q38CChain *ch, Model *m);
 static int q38cc_ms_on(void);
+/* what the plan keeps for the system on a card that shares the host's memory (resource_plan.py's UNIFIED_SYSTEM_*:
+ * 4 GiB, or 4% of the memory if more), in bytes; the RAM caches stop growing there too (q38_cache_grow_ok), the
+ * prefix store's budget kept as well (it fills after them): sized past the pool's guess of their growth (a top-k wave
+ * a layer) they took the rest a step at a time, the memory available down to 1 GB, then 2 GB with the store filling
+ * after them */
+static double q38cc_unified_floor(Model *m) {
+    double total_gb = 0, now_gb = 0;
+    compat_meminfo_gb(&total_gb, &now_gb);
+    const double GiB = 1073741824.0, keep = total_gb * 0.04e9 > 4.0 * GiB ? total_gb * 0.04e9 : 4.0 * GiB;
+    const double brake = keep + (double)q38_ps_plan(m);
+    if (brake / 1e9 > g_q38_ram_floor_gb) g_q38_ram_floor_gb = brake / 1e9;
+    return keep;
+}
 static void q38cc_pool_init(Model *m) {
     Q38CChain *ch = q38cc_of(m);
     const char *on = getenv("COLI_CUDA_CHAIN_POOL"), *gbs = getenv("COLI_CUDA_CHAIN_POOL_GB");
@@ -2278,6 +2291,14 @@ static void q38cc_pool_init(Model *m) {
     if (q38cc_late_want(ch) && !(on && *on == '1')) {
         fprintf(stderr, "[chain] qwen38: no host pool: this card reads the experts in the RAM cache where they are "
                         "(COLI_CUDA_CHAIN_POOL=1: a pool anyway)\n");
+        /* with no pool still what the pool's path does first on a card that shares the memory: the drafter's rows and
+         * cache taken now, and the floor the RAM caches stop growing at raised to what the system keeps (#3428; the
+         * floor stayed at 1 GB on a GB10). q38cc_late_load checks every slot, so the smaller caps this gives are safe */
+        if (q38cc_df(m) && !df_reserve(&g_q38_df, ch->rows, m->kv_cap)) {
+            fprintf(stderr, "[dflash] memory for the drafter's rows and cache refused: drafts off\n");
+            cc_finish(); df_free(&g_q38_df);
+        }
+        q38cc_unified_floor(m);
         return;
     }
     Cfg *c = &m->c; int L = c->layers, E = c->experts;
@@ -2352,17 +2373,7 @@ static void q38cc_pool_init(Model *m) {
      * tier is out of the same RAM already, and the 4 GiB alone went to the page cache and the RAM cache (Qwen3.8-
      * Flash-Next Q6 on a GB10: a 19.25 GiB pool after an 87.5 GB tier, the system left 0 GB) */
     double floor_b = 4.0 * GiB;
-    if (coli_cuda_device_integrated(ch->dev)) {
-        double total_gb = 0, now_gb = 0;
-        compat_meminfo_gb(&total_gb, &now_gb);
-        const double keep = total_gb * 0.04e9 > 4.0 * GiB ? total_gb * 0.04e9 : 4.0 * GiB;
-        floor_b += keep;
-        /* and the RAM caches stop growing there too (q38_cache_grow_ok), the prefix store's budget kept as well (it
-         * fills after them): sized past this pool's guess of their growth (a top-k wave a layer) they took the rest a
-         * step at a time, the memory available down to 1 GB, then 2 GB with the store filling after them */
-        const double brake = keep + (double)q38_ps_plan(m);
-        if (brake / 1e9 > g_q38_ram_floor_gb) g_q38_ram_floor_gb = brake / 1e9;
-    }
+    if (coli_cuda_device_integrated(ch->dev)) floor_b += q38cc_unified_floor(m);
     /* on a card that shares the memory the prefix store's budget too: it fills from the first prompts on, out of what
      * the system keeps (a 10.6k prompt took 3.4 GB of it on a GB10); a card of its own leaves it the host's 4 GiB */
     const double later = (double)q38_state_later(m) + (coli_cuda_device_integrated(ch->dev) ? (double)q38_ps_plan(m) : 0.0);
@@ -2672,7 +2683,7 @@ static int q38cc_stage_table(Q38CChain *ch, Model *m);
  * sum, the experts' table */
 static int q38la_on(void);
 /* the late path (late_on): a card that reads host addresses as they are and shares the host's memory, a GGUF's experts
- * (the RAM cache holds their rows as the file has them; q38cc_late_publish checks each); COLI_CUDA_CHAIN_LATE=0 off.
+ * (the RAM cache holds their rows as the file has them; q38cc_late_load checks each); COLI_CUDA_CHAIN_LATE=0 off.
  * Qwen3.8-Flash-Next Q6 on a GB10 computed 32 missed experts a token on the CPU at 868 us each; the device reads
  * one there in about 31 us (163 GB/s of malloc'd memory) */
 static int q38cc_late_want(Q38CChain *ch) {
@@ -3054,7 +3065,7 @@ static int q38cc_dm_sum(Q38CChain *ch, Model *m, int i, int n, unsigned v, CcBuf
                           : cc_wait_host(ch->dm_hfl, 0, v));
     CcBuf *hy = ch->dm_hy;
     if (ok && v && ch->late_on && hid == ch->dm_hid && !lay_S && n <= Q38CC_DM_ROWS) {
-        /* the experts the host read for the device (q38cc_late_publish): dm_hy2 = the host's row + theirs, the misses
+        /* the experts the host read for the device (q38cc_late_pick, q38cc_late_load): dm_hy2 = the host's row + theirs, the misses
          * first as on the CPU's path; then the card's slots on top */
         CcMoe ml = ms; ml.parts = 3;
         ok = cc_moe_xq(ch->dm_late, ch->mixed, NULL, ch->dm_ids, ch->dm_w, hid, ch->dm_hy2, ch->dm_hy, &ml);
@@ -3614,50 +3625,71 @@ static void q38cc_late_clear(Q38CChain *ch, int E) {
     }
     ch->late_ndirty = 0;
 }
-/* a decode step's missed slots of layer i (dm_dev 0): their experts into the RAM cache (in parallel where the cache
- * holds the step's, q38_expert_get_batch), the rows' addresses into dm_late for the device; a slot whose expert is not
- * there in the file's form stays the host's. Returns the slots left to the host. */
-static int q38cc_late_publish(Q38CChain *ch, Model *m, int i, int n, const int *ids) {
+/* The late path in two halves around the host's share (#3428). The device reads the published rows only after the
+ * host's word (q38cc_dm_sum), so the host's own reads come first and cannot recycle a published slot; the published
+ * experts are at most the layer cache's cap, so each has a slot of its own, and every slot is checked to hold its
+ * expert before any row is published.
+ * q38cc_late_pick: a decode step's missed slots of layer i (dm_dev 0) whose experts the device will take, marked
+ * dm_dev (mark[a] = 1); ex/ne their experts. Returns the slots left to the host. */
+static int q38cc_late_pick(Q38CChain *ch, Model *m, int i, int n, const int *ids, int *ex, int *ne_out, uint8_t *mark) {
     Cfg *c = &m->c; const int E = c->experts, K = c->topk, H = c->hidden, I = c->inter;
-    int left = 0, fg, fd;
+    int left = 0, fg, fd, ne = 0;
+    *ne_out = 0;
+    memset(mark, 0, (size_t)n * K);
     for (int a = 0; a < n * K; a++) left += !ch->dm_dev[a];
     if (!qt_chain_layer_format(i, &fg, &fd) || fg < 100 || fd < 100 ||
         gq_row_bytes(fg - 100, H) % 4 || gq_row_bytes(fd - 100, I) % 4) return left;
-    const double t0 = now_s();
-    int ex[Q38CC_LATE_MAX], ne = 0;
+    LCache *lc = &m->cache[i];
+    q38_cache_grow_ok(lc);   /* low RAM freezes the cap before the step is sized against it */
+    const int most = lc->cap < Q38CC_LATE_MAX ? lc->cap : Q38CC_LATE_MAX;
     for (int a = 0; a < n * K; a++) {
         const int e = ids[a];
         if (ch->dm_dev[a] || e < 0 || e >= E) continue;
         int seen = 0;
         for (int j = 0; j < ne && !seen; j++) seen = ex[j] == e;
-        if (!seen && ne < Q38CC_LATE_MAX) ex[ne++] = e;
-    }
-    Slot *sel[Q38CC_LATE_MAX];
-    if (!(ne >= 2 && q38_expert_get_batch(m, i, ex, ne, sel)))
-        for (int j = 0; j < ne; j++) sel[j] = q38_expert_get(m, i, ex[j]);
-    CcExpert *lt = (CcExpert *)cc_ptr(ch->dm_late) + (size_t)i * E;
-    int *prev = ch->late_prev + (size_t)i * Q38CC_LATE_MAX;
-    int put[Q38CC_LATE_MAX];
-    for (int j = 0; j < ne; j++) {
-        const Slot *sl = sel[j];
-        put[j] = sl && sl->gate.kind == Q38_WEIGHT_GGML && sl->up.kind == Q38_WEIGHT_GGML && sl->down.kind == Q38_WEIGHT_GGML &&
-                 sl->gate.gq_type == fg - 100 && sl->up.gq_type == fg - 100 && sl->down.gq_type == fd - 100 &&
-                 sl->gate.data && sl->up.data && sl->down.data;
-        if (!put[j]) continue;
-        CcExpert x = {sl->gate.data, sl->up.data, sl->down.data, NULL, NULL, NULL, 0, 0};
-        if (!ch->late_prevn[i]) ch->late_dirty[ch->late_ndirty++] = i;
-        lt[ex[j]] = x;
-        prev[ch->late_prevn[i]++] = ex[j];
+        if (!seen && ne < most) ex[ne++] = e;
     }
     left = 0;
     for (int a = 0; a < n * K; a++) {
         if (ch->dm_dev[a]) continue;
         int on = 0;
-        for (int j = 0; j < ne && !on; j++) on = ex[j] == ids[a] && put[j];
-        if (on) { ch->dm_dev[a] = 1; ch->late_slots++; ch->dm_pairs--; } else { left++; ch->late_left++; }
+        for (int j = 0; j < ne && !on; j++) on = ex[j] == ids[a];
+        if (on) { ch->dm_dev[a] = 1; mark[a] = 1; ch->late_slots++; ch->dm_pairs--; } else { left++; ch->late_left++; }
+    }
+    *ne_out = ne;
+    return left;
+}
+/* q38cc_late_load: after the host's share, the picked experts into the RAM cache (in parallel where the cache holds
+ * the step's, q38_expert_get_batch) and the rows' addresses into dm_late for the device. 0 when a slot does not hold
+ * its expert in the file's form: then nothing is published, and the caller gives the marked slots back to the host. */
+static int q38cc_late_load(Q38CChain *ch, Model *m, int i, const int *ex, int ne) {
+    Cfg *c = &m->c; const int E = c->experts;
+    int fg, fd;
+    if (!ne) return 1;
+    const double t0 = now_s();
+    if (!qt_chain_layer_format(i, &fg, &fd)) return 0;
+    Slot *sel[Q38CC_LATE_MAX];
+    if (!(ne >= 2 && q38_expert_get_batch(m, i, ex, ne, sel)))
+        for (int j = 0; j < ne; j++) sel[j] = q38_expert_get(m, i, ex[j]);
+    int ok = 1;
+    for (int j = 0; j < ne && ok; j++) {   /* after every load: a later one may have taken an earlier one's slot */
+        const Slot *sl = sel[j];
+        ok = sl && sl->eid == ex[j] && sl->gate.kind == Q38_WEIGHT_GGML && sl->up.kind == Q38_WEIGHT_GGML &&
+             sl->down.kind == Q38_WEIGHT_GGML && sl->gate.gq_type == fg - 100 && sl->up.gq_type == fg - 100 &&
+             sl->down.gq_type == fd - 100 && sl->gate.data && sl->up.data && sl->down.data;
+    }
+    if (ok) {
+        CcExpert *lt = (CcExpert *)cc_ptr(ch->dm_late) + (size_t)i * E;
+        int *prev = ch->late_prev + (size_t)i * Q38CC_LATE_MAX;
+        for (int j = 0; j < ne; j++) {
+            CcExpert x = {sel[j]->gate.data, sel[j]->up.data, sel[j]->down.data, NULL, NULL, NULL, 0, 0};
+            if (!ch->late_prevn[i]) ch->late_dirty[ch->late_ndirty++] = i;
+            lt[ex[j]] = x;
+            prev[ch->late_prevn[i]++] = ex[j];
+        }
     }
     ch->late_ms += (now_s() - t0) * 1e3;
-    return left;
+    return ok;
 }
 static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk;
@@ -3721,11 +3753,21 @@ static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     /* the device waits for the word wherever a route has no table entry (q38cc_dm_skips): a step whose misses were handed
      * to the device (the late path) still sends it */
     const int had_miss = nmiss;
-    if (ch->late_on && !big && nmiss) nmiss = q38cc_late_publish(ch, m, i, n, ids);   /* the device's, from the RAM cache */
+    int lex[Q38CC_LATE_MAX], lne = 0;
+    uint8_t lmark[Q38CC_LATE_MAX];
+    if (ch->late_on && !big && nmiss && n * K <= Q38CC_LATE_MAX) nmiss = q38cc_late_pick(ch, m, i, n, ids, lex, &lne, lmark);   /* the device's, from the RAM cache */
     if (!npc && !had_miss && q38cc_dm_skips(ch, n, 0)) { ch->dm_skip++; ch->dm_spin_ms += (t1 - t0) * 1e3; return 1; }   /* the device went on */
     if (nmiss && !q38_moe_decode_grouped(m, &m->L[i], i, x, n, ch->host_routed, NULL, 1, 0, ids, w, ch->dm_dev)) {
         fprintf(stderr, "[chain] qwen38: the host's step refused layer %d's experts\n", i);
         return 0;
+    }
+    if (lne && !q38cc_late_load(ch, m, i, lex, lne)) {   /* a slot without its expert: the picked slots are the host's again */
+        for (int a = 0; a < n * K; a++)
+            if (lmark[a]) { ch->dm_dev[a] = 0; ch->late_slots--; ch->dm_pairs++; ch->late_left++; nmiss++; }
+        if (!q38_moe_decode_grouped(m, &m->L[i], i, x, n, ch->host_routed, NULL, 1, 0, ids, w, ch->dm_dev)) {
+            fprintf(stderr, "[chain] qwen38: the host's step refused layer %d's experts\n", i);
+            return 0;
+        }
     }
     if (!nmiss) memset(ch->host_routed, 0, (size_t)n * H * sizeof(float));
     if (npc && big) {   /* a prompt chunk's, by expert */

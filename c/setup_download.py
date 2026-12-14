@@ -187,8 +187,67 @@ def _feed_prefix(hasher, path, length):
             remaining -= len(block)
 
 
-def download_file(url, dest, spec, *, token=None, progress=None, opener=None,
-                  retries=5, timeout=60, verify=True, backoff=(1, 2, 4, 8, 15), notify=None):
+class _PartLock:
+    """Only one writer of `dest.part` at a time, across processes (the UI's jobs and the
+    CLI download to the same place): two appending to one .part made one oversized,
+    interleaved file that each writer's own hash still passed (#3425). An OS lock on
+    `dest.part.lock`, released when the process ends however it ends; a second writer
+    is refused at once rather than made to wait."""
+
+    def __init__(self, dest):
+        self.path = dest + ".part.lock"
+        self.handle = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        handle = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise DownloadError(f"{os.path.basename(self.path[:-len('.part.lock')])}: another download "
+                                "is writing it; wait for it to finish") from None
+        self.handle = handle
+        return self
+
+    def __exit__(self, *exc):
+        handle, self.handle = self.handle, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            handle.close()
+        finally:
+            # shortcut: a writer that opened the lock file just before this unlink can still
+            # lock the old file while a third locks a new one; three starts within that
+            # instant only. Upgrade to a lock file kept for good if that is ever seen.
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+        return False
+
+
+def download_file(url, dest, spec, **kw):
+    """Fetch one file to `dest`, resuming `dest.part`, with no other writer of that
+    .part (_PartLock). See _download_file."""
+    size = int(spec["size"])
+    if (os.path.exists(dest) and os.path.getsize(dest) == size
+            and (not kw.get("verify", True) or verify_file(dest, spec))):
+        return "present"
+    with _PartLock(dest):
+        return _download_file(url, dest, spec, **kw)
+
+
+def _download_file(url, dest, spec, *, token=None, progress=None, opener=None,
+                   retries=5, timeout=60, verify=True, backoff=(1, 2, 4, 8, 15), notify=None):
     """Fetch one file to `dest`, resuming `dest.part`. Returns "present" when it
     was already complete, "downloaded" otherwise. `progress(done, total, fresh)`
     is called as bytes land: `done` is the file offset, `fresh` is how many of
@@ -278,9 +337,11 @@ def download_file(url, dest, spec, *, token=None, progress=None, opener=None,
             hasher, expected = _hasher(spec)
             if have:
                 _feed_prefix(hasher, part, have)
-    if have != size:
-        os.remove(part)
-        raise DownloadError(f"{os.path.basename(dest)}: got {have} bytes, expected {size}; "
+    on_disk = os.path.getsize(part) if os.path.exists(part) else -1
+    if have != size or on_disk != size:   # the file itself, not only what this call counted (#3425)
+        if os.path.exists(part):
+            os.remove(part)
+        raise DownloadError(f"{os.path.basename(dest)}: got {max(have, on_disk)} bytes, expected {size}; "
                             "the partial file was removed, rerun to fetch it again")
     if hasher is not None and hasher.hexdigest() != expected:
         os.remove(part)
@@ -367,7 +428,17 @@ def probe_throughput_windows(url, curl, *, token=None, max_bytes=4 << 20, max_se
     return speed if speed and speed > 0 else None
 
 
-def download_file_windows(url, dest, spec, curl, *, token=None, progress=None, verify=True):
+def download_file_windows(url, dest, spec, curl, **kw):
+    """download_file_windows with no other writer of `dest.part` (_PartLock, #3425)."""
+    size = int(spec["size"])
+    if (os.path.exists(dest) and os.path.getsize(dest) == size
+            and (not kw.get("verify", True) or verify_file(dest, spec))):
+        return "present"
+    with _PartLock(dest):
+        return _download_file_windows(url, dest, spec, curl, **kw)
+
+
+def _download_file_windows(url, dest, spec, curl, *, token=None, progress=None, verify=True):
     """The same contract as download_file, with Windows' curl.exe doing the transfer
     into the same `.part` file (curl's own `-C -` resumes it)."""
     size = int(spec["size"])

@@ -1210,9 +1210,14 @@ function popToggle(btn,pop){btn.addEventListener('click',e=>{e.stopPropagation()
 popToggle($('#exportBtn'),$('#exportPop'));popToggle($('#plusBtn'),$('#plusPop'));
 
 /* ================================================= conversations (kept in this browser) */
-let CONVS=load('colibri.local.convs')||[],cur=null,busy=false,stopFlag=false,abortCtl=null,phase='idle';
+/* #3432: each tab holds its own CONVS, and a save wrote that whole list over what the other tabs had stored.
+   Before a write the stored list is merged in by id: the later change wins (`u`, else `t`), and a deletion is a
+   time in colibri.local.convs.gone that removes every copy changed before it, so a merge does not bring it back. */
+function mergeConvs(mine,stored,gone){const at=new Map(),when=c=>c.u||c.t||0;for(const c of [...mine,...(stored||[])]){if(!c||!c.id||(gone[c.id]||0)>=when(c))continue;const o=at.get(c.id);if(!o||when(c)>when(o))at.set(c.id,c)}return [...at.values()].sort((a,b)=>(b.t||0)-(a.t||0))}
+function goneConvs(){const g=load('colibri.local.convs.gone')||{},old=Date.now()-30*864e5;for(const k in g)if(!(g[k]>=old))delete g[k];return g}
+let CONVS=mergeConvs([],load('colibri.local.convs'),goneConvs()),cur=null,busy=false,stopFlag=false,abortCtl=null,phase='idle';
 const ta=$('#prompt'),send=$('#send'),thread=$('#thread'),stage=$('#stage'),chips=$('#cchips');
-function saveConvs(){let list=CONVS.slice(0,100);while(list.length&&!save('colibri.local.convs',list))list=list.slice(0,Math.floor(list.length*.7))}
+function saveConvs(){if(cur&&CONVS.includes(cur))cur.u=Date.now();CONVS=mergeConvs(CONVS,load('colibri.local.convs'),goneConvs());let list=CONVS.slice(0,100);while(list.length&&!save('colibri.local.convs',list))list=list.slice(0,Math.floor(list.length*.7))}
 function newConv(){cur={id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:'Nuova chat',t:Date.now(),messages:[]};renderThread();renderConvList();$('#topTitle').textContent='Nuova chat';app.dataset.preview='closed'}
 function dayLabel(t){const d=new Date(t),n=new Date();const a=new Date(n.getFullYear(),n.getMonth(),n.getDate()).getTime();if(t>=a)return 'Oggi';if(t>=a-864e5)return 'Ieri';return 'Prima'}
 function renderConvList(){const q=($('#navSearch').value||'').toLowerCase();let html='',last='';
@@ -1221,7 +1226,12 @@ function renderConvList(){const q=($('#navSearch').value||'').toLowerCase();let 
     const time=new Date(c.t).toLocaleTimeString(LOC,{hour:'2-digit',minute:'2-digit'});
     html+=`<div class="navsession ${c===cur?'is-current':''}" data-id="${c.id}"><span>${esc(c.title)}</span><small>${g==='Prima'?new Date(c.t).toLocaleDateString(LOC):time}</small>${CONVS.includes(c)?`<button class="convdel" title="Elimina" data-del="${c.id}">×</button>`:''}</div>`}
   $('#convList').innerHTML=html||'<div class="navlabel">Nessuna conversazione</div>'}
-$('#convList').addEventListener('click',e=>{const d=e.target.closest('[data-del]');if(d){e.stopPropagation();if(busy)return;CONVS=CONVS.filter(c=>c.id!==d.dataset.del);saveConvs();if(cur&&cur.id===d.dataset.del)newConv();renderConvList();return}
+/* another tab saved: its conversations join this list; the one open here follows its newer copy unless it is being written */
+addEventListener('storage',e=>{if(e.key!=='colibri.local.convs'&&e.key!=='colibri.local.convs.gone')return;
+  const open=cur&&CONVS.includes(cur);CONVS=mergeConvs(CONVS,load('colibri.local.convs'),goneConvs());
+  if(open){const n=CONVS.find(c=>c.id===cur.id);if(busy&&n!==cur){if(n)CONVS[CONVS.indexOf(n)]=cur;else CONVS.unshift(cur)}else if(n&&n!==cur){cur=n;renderThread()}}
+  renderConvList()});
+$('#convList').addEventListener('click',e=>{const d=e.target.closest('[data-del]');if(d){e.stopPropagation();if(busy)return;const g=goneConvs();g[d.dataset.del]=Date.now();save('colibri.local.convs.gone',g);CONVS=CONVS.filter(c=>c.id!==d.dataset.del);saveConvs();if(cur&&cur.id===d.dataset.del)newConv();renderConvList();return}
   const s=e.target.closest('.navsession');if(!s||busy)return;const c=CONVS.find(x=>x.id===s.dataset.id);if(!c)return;cur=c;setView('chat');app.dataset.preview='closed';renderThread();renderConvList();$('#topTitle').textContent=c.title});
 $('#navSearch').addEventListener('input',renderConvList);
 $('#newChat').onclick=()=>{if(busy)return;setView('chat');chips.innerHTML='';pending=[];pdocs=[];dchips.innerHTML='';newConv();act('flap')};

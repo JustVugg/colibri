@@ -11,6 +11,10 @@ import io
 import json
 import math
 import os
+try:
+    from image_upright import upright   # EXIF Orientation (#3433)
+except ImportError:   # imported as tools.inkling2_image
+    from tools.image_upright import upright
 
 DEFAULT_TILE = 40
 
@@ -46,6 +50,7 @@ def preprocess(data, model_dir, max_tokens=None):
     from PIL import Image
     img = Image.open(io.BytesIO(data))
     img.load()
+    img = upright(img)
     rgb = _rgb(img, np)
     tile = tile_of(model_dir) if model_dir else DEFAULT_TILE
     h, w = rgb.shape[:2]

@@ -4612,7 +4612,8 @@ def _preprocess_hy4_image(data, max_tokens=None):
         raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
                             "pip install pillow numpy", "messages")
     try:
-        picture = Image.open(io.BytesIO(data)).convert("RGB")
+        from image_upright import upright
+        picture = upright(Image.open(io.BytesIO(data))).convert("RGB")
     except Exception as problem:
         raise APIError(400, f"the picture could not be read ({problem}).", "messages")
     width, height = picture.size
@@ -8530,6 +8531,12 @@ def engine_chats(engine):
     return getattr(engine, "chats", True) is not False
 
 
+def engine_scores(engine):
+    """False only for an engine that said score=0: it returns no log probabilities (no ECHO
+    frames), so /v1/systemone cannot score options on it (#3434)."""
+    return getattr(engine, "scores", True) is not False
+
+
 # Request-scoped frames that show the engine is still working on that request.
 _PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
 
@@ -8716,6 +8723,9 @@ class Engine:
         # means it has nothing else: the generating endpoints answer 400.
         self.decides = self.caps.get("decide") == "1"
         self.chats = self.caps.get("chat") != "0"
+        # score=0: no log probabilities from this engine, so no /v1/systemone through the
+        # logprob channel (hy4_flash, #3434).
+        self.scores = self.caps.get("score") != "0"
         # decide_record=raw: the engine renders the request the way its own reference
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
@@ -9743,6 +9753,8 @@ class APIServer(ThreadingHTTPServer):
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
             return ["systemone", "decision"]
+        if not engine_decides(self.engine) and not engine_scores(self.engine):
+            return ["chat"]   # no log probabilities to score options with (#3434)
         return ["chat", "systemone"]
 
     def jev_model_card(self):
@@ -10415,6 +10427,11 @@ class APIHandler(BaseHTTPRequestHandler):
                                     "questions with calibrated probabilities and does not generate "
                                     "text. POST /v1/systemone instead.",
                                "model", "unsupported_endpoint")
+            if (path == "/v1/systemone" and not engine_decides(self.server.engine)
+                    and not engine_scores(self.server.engine)):
+                raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
+                                    "cannot score the options of POST /v1/systemone.",
+                               "model", "unsupported_endpoint")
             if path == "/v1/images/generations":
                 self.image_generation(body, request_id)
             elif path == "/v1/images/edits":
@@ -10531,6 +10548,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     # evicted. Forget it, so the next request takes it anew.
                     self.server.pinned_prefixes.pop(cache_slot, None)
                 scored = []
+                # An option that starts as another does ("1" and "10", "merge" and "merge
+                # later") holds the shorter one's tokens plus more, so on its tokens alone it
+                # can never score above it. Where the answer ends is then part of the answer:
+                # each option of such a set is read with a newline after it, and that token's
+                # log-probability counts too (#3422). Sets without such a pair are read as
+                # before.
+                end = "\n" if any(a != b and b.startswith(a) for a in choices for b in choices) else ""
                 for option in choices:
                     # Il cliente se n'e andato: smettere subito invece di
                     # macinare le opzioni restanti per nessuno. Con una sola
@@ -10539,7 +10563,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     # al timeout -- e' cosi che sono usciti i primi 429.
                     if self.client_disconnected():
                         raise ClientCancelled()
-                    _, tail = score(prefix + " " + option, False)
+                    _, tail = score(prefix + " " + option + end, False)
                     rows = [e for e in tail if e["pos"] >= n_prefix and e["logprob"] is not None]
                     if not rows:
                         raise APIError(502, "The engine returned no log probabilities for an "
