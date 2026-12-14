@@ -54,6 +54,10 @@ class RegistryScannerTest(unittest.TestCase):
         (self.root / "glue.m").write_text('getenv("COLI_OBJC");\n')
         self.assertEqual(registry.scan_sources(), {"COLI_OBJC": ["glue.m:1"]})
 
+    def test_cuda_headers_are_scanned(self):
+        (self.root / "ops.cuh").write_text('getenv("COLI_CUH");\n')
+        self.assertEqual(registry.scan_sources(), {"COLI_CUH": ["ops.cuh:1"]})
+
     def _registry(self, *names):
         (self.root / "engine.c").write_text("".join('getenv("%s");\n' % n for n in names))
         (self.root / "coli_env.h").write_text(

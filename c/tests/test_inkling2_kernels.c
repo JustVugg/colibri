@@ -82,7 +82,34 @@ static void check_xg64(int D, int I) {
     free(e.p13); free(e.s13); free(e.p2); free(e.s2); free(x); free(g); free(hh); free(gr); free(hr);
 }
 
+static void check_greedy(void) {
+    /* Inkling-2-Mini's real vocabulary also exercises the non-vector tail. */
+    enum { N = 200058 };
+    float *lo = malloc((size_t)N * sizeof(*lo));
+    CHECK(lo != NULL, "greedy test allocation");
+    if (!lo) return;
+    for (int i = 0; i < N; i++) lo[i] = -INFINITY;
+    CHECK(ink2_greedy(lo, N, 0) == 0, "greedy with only negative infinities");
+    lo[18] = -0.f;
+    lo[33] = 0.f;
+    CHECK(ink2_greedy(lo, N, 0) == 18, "greedy signed zero tie");
+    lo[0] = NAN;
+    lo[37] = INFINITY;
+    CHECK(ink2_greedy(lo, N, 0) == 0, "greedy with NaN at index zero");
+    lo[0] = -INFINITY;
+    lo[44] = NAN;
+    lo[N - 1] = INFINITY;
+    CHECK(ink2_greedy(lo, N, 0) == 37, "greedy first maximum across vector blocks");
+    lo[37] = 0x1p-149f;
+    CHECK(ink2_greedy(lo, N, 0) == N - 1, "greedy maximum at last index");
+    lo[N - 1] = -INFINITY;
+    CHECK(ink2_greedy(lo, N, 0) == 37, "greedy subnormal wins");
+    CHECK(ink2_greedy(lo, 3, 0) == 0, "greedy short vector");
+    free(lo);
+}
+
 int main(void) {
+    check_greedy();
 #ifdef INK_HL
     const int Ss[] = { 1, 3, 4, 5, 9 };
     for (int k = 0; k < 5; k++) { check_lanes(Ss[k], 96, 37); check_lanes(Ss[k], 4608, 19); }

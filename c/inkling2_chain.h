@@ -1064,10 +1064,23 @@ static int ink2c_conv_new(Ink2Chain *ch, Model *m) {
                     "are free); the others wait for a place\n", ch->nconv, ch->nconv == 1 ? "" : "s", need / 1073741824.0, fr / 1073741824.0);
     return -1;
 }
-/* the rows of slot's conversation its new place must take from the host: a ring every row, else those it holds */
-static void ink2c_conv_rows(Ink2Chain *ch, Model *m, Ink2cConv *v, int slot) {
+/* the rows of slot's conversation its new place must take from the host: a ring every row, else those it holds. A
+ * slot's K/V have rows of their own (KV_SLOT_CTX, InkSeq.max_t): a place sized for another slot's is sized again */
+static int ink2c_conv_rows(Ink2Chain *ch, Model *m, Ink2cConv *v, int slot) {
+    Cfg *c = &m->c;
     const int held = slot == g_ink_mux_cur, len = held ? m->kv_len : g_ink_mux_seq[slot].kv_len;
-    for (int i = 0; i < ch->NS; i++) { v->dlo[i] = 0; v->dhi[i] = v->cap[i] < m->max_t ? m->max_t : len; }
+    const int mt = held ? m->max_t : g_ink_mux_seq[slot].max_t;
+    for (int i = 0; i < ch->NS; i++) {
+        const int cap = kv_ring_rows(c, i, mt);
+        if (v->cap[i] != cap) {
+            const size_t nb = (size_t)L_KV(c, i) * cap * L_HD(c, i) * (ch->kvh ? 2 : sizeof(float));
+            vkc_free(v->kc[i]); vkc_free(v->vc[i]);
+            v->kc[i] = ink2c_dev_buf(nb); v->vc[i] = ink2c_dev_buf(nb); v->cap[i] = cap;
+            if (!v->kc[i] || !v->vc[i]) { v->cap[i] = 0; return 0; }   /* sized again at its next use */
+        }
+        v->dlo[i] = 0; v->dhi[i] = v->cap[i] < mt ? mt : len;
+    }
+    return 1;
 }
 static int ink2c_conv_get(Ink2Chain *ch, Model *m, int slot, int evict) {
     for (int k = 0; k < ch->nconv; k++) if (ch->conv[k].slot == slot) return k;
@@ -1087,7 +1100,7 @@ static int ink2c_conv_get(Ink2Chain *ch, Model *m, int slot, int evict) {
     if (k < 0) return -1;
     Ink2cConv *v = &ch->conv[k];
     v->slot = slot; v->cs_where = INK2C_HOST; v->host_zero = 0;
-    ink2c_conv_rows(ch, m, v, slot);
+    if (!ink2c_conv_rows(ch, m, v, slot)) { v->slot = -1; return -1; }   /* no room for its rows: it waits, as without a place */
     return k;
 }
 static int ink2c_mux_room(Model *m, int slot) {
