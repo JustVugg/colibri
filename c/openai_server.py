@@ -7260,12 +7260,18 @@ def validate_tools(body):
                                    f"tools.{idx}.function.parameters.required.{position}", "invalid_value")
 
 
+MAX_CHOICES = 16
+
+
 def generation_options(body, limit):
     n = body.get("n", 1)
+    if n is None:
+        n = 1
     if isinstance(n, bool) or not isinstance(n, int):
         raise APIError(400, "`n` must be an integer.", "n", "invalid_value")
-    if n != 1:
-        raise APIError(400, "Colibri currently supports `n=1` only.", "n", "unsupported_value")
+    if not 1 <= n <= MAX_CHOICES:
+        raise APIError(400, f"`n` must be an integer between 1 and {MAX_CHOICES}.",
+                       "n", "invalid_value")
     best_of = body.get("best_of", 1)
     if best_of is not None and (isinstance(best_of, bool) or not isinstance(best_of, int)):
         raise APIError(400, "`best_of` must be an integer.", "best_of", "invalid_value")
@@ -11191,6 +11197,9 @@ class APIHandler(BaseHTTPRequestHandler):
         (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
          stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
             self._generation_request_options(body, chat))
+        n = body.get("n", 1)
+        if n is None:
+            n = 1
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
@@ -11243,108 +11252,118 @@ class APIHandler(BaseHTTPRequestHandler):
                 # the conversation ran on a summary of its first messages (context_compaction)
                 queue_headers["x-colibri-compacted-messages"] = str(compaction["summarized_messages"])
             if not stream:
-                output = []
-                stop_filter = StopFilter(stop_sequences, output.append, ignore_leading_stop,
-                                         track_spans=bool(engine_k))
-                sideband = ToolSideband(ARCH == "kimi" and chat and bool(tools),
-                                        stop_sequences, ignore_leading_stop)
-                # The engine sends an ECHO frame for every prompt position of every
-                # opted-in request, so passing a sink is the retention opt-in.
-                prompt_echoes = []
+                choices = []
+                total_stats = None
+                for choice_index in range(n):
+                    if choice_index > 0 and self.client_disconnected():
+                        raise ClientCancelled()
+                    output = []
+                    stop_filter = StopFilter(stop_sequences, output.append, ignore_leading_stop,
+                                             track_spans=bool(engine_k))
+                    sideband = ToolSideband(ARCH == "kimi" and chat and bool(tools),
+                                            stop_sequences, ignore_leading_stop)
+                    # The engine sends an ECHO frame for every prompt position of every
+                    # opted-in request, so passing a sink is the retention opt-in.
+                    prompt_echoes = []
 
-                def generation_stopped():
-                    return stop_filter.stopped() or sideband.stopped()
+                    def generation_stopped():
+                        return stop_filter.stopped() or sideband.stopped()
 
-                channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
-                stats = self.server.generate(
-                    prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=generation_stopped,
-                    **({"on_tool": sideband.feed} if sideband.enabled else {}),
-                    **({"on_accept": fits} if fit else {}),
-                    **({"audio": audio} if audio else {}),
-                    **({"image": image} if image is not None else {}),
-                    **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                    **_engine_extension_args(engine_k, seed))
-                if channels:
-                    channels.finish()
-                stop_filter.finish()
-                sideband.finish()
-                text = "".join(output)
-                # What the stop filter emitted, before any split or tool-call parse: the
-                # base the rest of the pipeline's maps are chained onto.
-                raw_text = text
-                reasoning = ""
-                answer_spans = tool_spans = None
-                if ARCH == "inkling" and chat:
-                    text, reasoning = ink_split(text, tools)
-                elif ARCH == "inkling":
-                    text = ink_completion_text(text)
-                elif chat:
-                    # #597 item 4: GLM emits reasoning then </think> then the answer. Route the
-                    # reasoning to reasoning_content instead of dumping it (or the raw </think>)
-                    # into the visible answer / tool-call parser.
-                    if engine_k:
-                        reasoning, text, (_thinking_spans, answer_spans) = (
-                            split_thinking_reply_spans(text, enable_thinking,
-                                                       add_generation_prompt))
-                    else:
-                        reasoning, text = split_thinking_reply(text, enable_thinking,
-                                                               add_generation_prompt)
-                # The tool-call parse runs before the logprobs tail because the arrays
-                # describe the string it produces. It reads nothing the tail writes.
-                content, calls, content_spans = None, [], None
-                if chat and tools:
-                    if body.get("strict_tool_calls") and ARCH == "glm":
-                        if stats["length_limited"] and BOX_START in text:
-                            raise APIError(502, "GLM tool call ended at the generation limit.",
-                                           code="invalid_model_tool_call", error_type="server_error")
-                        content, calls = parse_glm_tool_calls_strict(text, tools)
-                    elif engine_k:
-                        content, calls, _box_spans, tool_spans = parse_arch_tool_calls_spans(
-                            text, tools, sideband.reply())
-                    else:
-                        content, calls = parse_arch_tool_calls(text, tools, sideband.reply())
-                # Compose the stages' maps into one raw-stream to returned-string map;
-                # a stage with no map leaves the chain at the last string it vouches for.
-                if chat and answer_spans is not None and engine_k:
-                    chain = _compose_span_maps(stop_filter.spans, answer_spans)
-                    target = text
-                    if tools:
-                        if tool_spans is None:
-                            chain = None
+                    channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
+                    stats = self.server.generate(
+                        prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
+                        self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                        **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                        **({"on_accept": fits} if fit and choice_index == 0 else {}),
+                        **({"audio": audio} if audio else {}),
+                        **({"image": image} if image is not None else {}),
+                        **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
+                        **_engine_extension_args(engine_k, seed))
+                    if channels:
+                        channels.finish()
+                    stop_filter.finish()
+                    sideband.finish()
+                    text = "".join(output)
+                    # What the stop filter emitted, before any split or tool-call parse: the
+                    # base the rest of the pipeline's maps are chained onto.
+                    raw_text = text
+                    reasoning = ""
+                    answer_spans = tool_spans = None
+                    if ARCH == "inkling" and chat:
+                        text, reasoning = ink_split(text, tools)
+                    elif ARCH == "inkling":
+                        text = ink_completion_text(text)
+                    elif chat:
+                        # #597 item 4: GLM emits reasoning then </think> then the answer. Route the
+                        # reasoning to reasoning_content instead of dumping it (or the raw </think>)
+                        # into the visible answer / tool-call parser.
+                        if engine_k:
+                            reasoning, text, (_thinking_spans, answer_spans) = (
+                                split_thinking_reply_spans(text, enable_thinking,
+                                                           add_generation_prompt))
                         else:
-                            chain, target = _compose_span_maps(chain, tool_spans), content
-                    if chain is not None:
-                        content_spans = (target, chain)
-                text, logprobs_obj, length_finish = _completion_choice_fields(
-                    stats, raw_text=raw_text, text=text, chat=chat, engine_k=engine_k,
-                    echo=echo, display_k=display_k, prompt_echoes=prompt_echoes,
-                    stop_spans=stop_filter.spans, content_spans=content_spans,
-                    cache_slot=cache_slot)
-                if generation_stopped():
-                    # The API's stop filter can match in the final allowed token.
-                    # Its observed stop takes precedence over the raw engine cap.
-                    length_finish = "stop"
-                if chat and tools:
-                    message = {"role": "assistant", "content": content or None, "refusal": None}
-                    if reasoning:
-                        message["reasoning_content"] = reasoning
-                    if calls:
-                        message["tool_calls"] = calls
-                    finish = "tool_calls" if calls else length_finish
-                    _tool_trace(request_id, False, finish, stats, calls, text, reasoning)
-                    choice = {"index": 0, "message": message, "logprobs": logprobs_obj,
-                              "finish_reason": finish}
-                else:
-                    _msg = {"role": "assistant", "content": text, "refusal": None}
-                    if reasoning:
-                        _msg["reasoning_content"] = reasoning
-                    choice = ({"index": 0, "message": _msg,
-                               "logprobs": logprobs_obj, "finish_reason": length_finish} if chat else
-                              {"index": 0, "text": text, "logprobs": logprobs_obj,
-                               "finish_reason": length_finish})
+                            reasoning, text = split_thinking_reply(text, enable_thinking,
+                                                                   add_generation_prompt)
+                    # The tool-call parse runs before the logprobs tail because the arrays
+                    # describe the string it produces. It reads nothing the tail writes.
+                    content, calls, content_spans = None, [], None
+                    if chat and tools:
+                        if body.get("strict_tool_calls") and ARCH == "glm":
+                            if stats["length_limited"] and BOX_START in text:
+                                raise APIError(502, "GLM tool call ended at the generation limit.",
+                                               code="invalid_model_tool_call", error_type="server_error")
+                            content, calls = parse_glm_tool_calls_strict(text, tools)
+                        elif engine_k:
+                            content, calls, _box_spans, tool_spans = parse_arch_tool_calls_spans(
+                                text, tools, sideband.reply())
+                        else:
+                            content, calls = parse_arch_tool_calls(text, tools, sideband.reply())
+                    # Compose the stages' maps into one raw-stream to returned-string map;
+                    # a stage with no map leaves the chain at the last string it vouches for.
+                    if chat and answer_spans is not None and engine_k:
+                        chain = _compose_span_maps(stop_filter.spans, answer_spans)
+                        target = text
+                        if tools:
+                            if tool_spans is None:
+                                chain = None
+                            else:
+                                chain, target = _compose_span_maps(chain, tool_spans), content
+                        if chain is not None:
+                            content_spans = (target, chain)
+                    text, logprobs_obj, length_finish = _completion_choice_fields(
+                        stats, raw_text=raw_text, text=text, chat=chat, engine_k=engine_k,
+                        echo=echo, display_k=display_k, prompt_echoes=prompt_echoes,
+                        stop_spans=stop_filter.spans, content_spans=content_spans,
+                        cache_slot=cache_slot)
+                    if generation_stopped():
+                        # The API's stop filter can match in the final allowed token.
+                        # Its observed stop takes precedence over the raw engine cap.
+                        length_finish = "stop"
+                    if chat and tools:
+                        message = {"role": "assistant", "content": content or None, "refusal": None}
+                        if reasoning:
+                            message["reasoning_content"] = reasoning
+                        if calls:
+                            message["tool_calls"] = calls
+                        finish = "tool_calls" if calls else length_finish
+                        _tool_trace(request_id, False, finish, stats, calls, text, reasoning)
+                        choice = {"index": choice_index, "message": message, "logprobs": logprobs_obj,
+                                  "finish_reason": finish}
+                    else:
+                        _msg = {"role": "assistant", "content": text, "refusal": None}
+                        if reasoning:
+                            _msg["reasoning_content"] = reasoning
+                        choice = ({"index": choice_index, "message": _msg,
+                                   "logprobs": logprobs_obj, "finish_reason": length_finish} if chat else
+                                  {"index": choice_index, "text": text, "logprobs": logprobs_obj,
+                                   "finish_reason": length_finish})
+                    choices.append(choice)
+                    if total_stats is None:
+                        total_stats = dict(stats)
+                    else:
+                        total_stats["completion_tokens"] += stats["completion_tokens"]
                 reply = {"id": completion_id, "object": object_name, "created": created,
-                         "model": self.server.model_id, "choices": [choice], "usage": self.usage(stats)}
+                         "model": self.server.model_id, "choices": choices, "usage": self.usage(total_stats)}
                 if compaction:
                     reply["compaction"] = compaction
                 self.send_json(200, reply, request_id, queue_headers)
@@ -11400,10 +11419,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     if time.time() - last_write[0] >= KA_GAP:
                         event(ping)
 
+            current_index = [0]
+
             def emit(text):
-                choice = ({"index": 0, "delta": {"content": text}, "logprobs": None,
+                idx = current_index[0]
+                choice = ({"index": idx, "delta": {"content": text}, "logprobs": None,
                            "finish_reason": None} if chat else
-                          {"index": 0, "text": text, "logprobs": None, "finish_reason": None})
+                          {"index": idx, "text": text, "logprobs": None, "finish_reason": None})
                 event([choice])
 
             traced_reasoning = []         # kept only for COLI_TOOL_TRACE
@@ -11411,11 +11433,9 @@ class APIHandler(BaseHTTPRequestHandler):
             def emit_reasoning(text):     # thinking → reasoning_content deltas (chat only)
                 if tools and os.environ.get("COLI_TOOL_TRACE"):
                     traced_reasoning.append(text)
-                event([{"index": 0, "delta": {"reasoning_content": text},
+                event([{"index": current_index[0], "delta": {"reasoning_content": text},
                         "logprobs": None, "finish_reason": None}])
 
-            splitter = ((ink_stream_split(emit, emit_reasoning) if chat else InklingMarkerStrip(emit))
-                        if ARCH == "inkling" else None)
             # #597 item 4: GLM (chat) streams reasoning then </think> then the answer. Split the
             # reasoning into reasoning_content deltas instead of leaking it — and the raw </think> —
             # into visible content or the tool-call buffer.
@@ -11466,102 +11486,118 @@ class APIHandler(BaseHTTPRequestHandler):
                 ka_thread[0].start()
                 stream_cleanup.callback(ka_thread[0].join, timeout=2)
                 stream_cleanup.callback(ka_stop.set)
-            if chat and tools:
-                # Suppress tool-call markers from the streamed content and parse the authoritative
-                # calls from the FULL reply after generation. Hold back a marker-length tail so a
-                # tool-call marker split across engine chunks is still caught.
-                raw = []
-                sideband = ToolSideband(ARCH == "kimi", stop_sequences,
-                                        ignore_leading_stop)
-                tool_text = ToolTextStream(emit, tools, sideband)
+            total_stats = None
+            for choice_index in range(n):
+                if choice_index > 0:
+                    if not connected or self.client_disconnected():
+                        break
+                    current_index[0] = choice_index
+                    if chat:
+                        event([{"index": choice_index, "delta": {"role": "assistant", "content": ""},
+                                "logprobs": None, "finish_reason": None}])
+                traced_reasoning.clear()
+                splitter = ((ink_stream_split(emit, emit_reasoning) if chat else InklingMarkerStrip(emit))
+                            if ARCH == "inkling" else None)
+                if chat and tools:
+                    # Suppress tool-call markers from the streamed content and parse the authoritative
+                    # calls from the FULL reply after generation. Hold back a marker-length tail so a
+                    # tool-call marker split across engine chunks is still caught.
+                    raw = []
+                    sideband = ToolSideband(ARCH == "kimi", stop_sequences,
+                                            ignore_leading_stop)
+                    tool_text = ToolTextStream(emit, tools, sideband)
 
-                def feed_content(chunk):               # answer text only (post-</think>)
-                    raw.append(chunk)
-                    tool_text.feed(chunk)
-                # #597: keep GLM reasoning out of the tool-call buffer — a think splitter sends it
-                # to reasoning_content and passes only the answer text on to feed_content/parser.
-                think = (_thinking_stream_split(emit_reasoning, feed_content,
-                                                initial_thinking=starts_in_reasoning(
-                                                    enable_thinking, add_generation_prompt))
-                         if glm_think else
-                         # Inkling-2: its turn's parts, a call as INK2_CALL_OPEN + JSON
-                         ink_stream_split(feed_content, emit_reasoning, tools=tools)
-                         if ARCH == "inkling" and chat_flavor() == "inkling2" else None)
-                def emit_tools(chunk):
-                    if dbg_echo:
-                        sys.stderr.write(chunk); sys.stderr.flush()
-                    (think.feed if think else feed_content)(chunk)
-                stop_filter = StopFilter(stop_sequences, emit_tools, ignore_leading_stop)
+                    def feed_content(chunk):               # answer text only (post-</think>)
+                        raw.append(chunk)
+                        tool_text.feed(chunk)
+                    # #597: keep GLM reasoning out of the tool-call buffer — a think splitter sends it
+                    # to reasoning_content and passes only the answer text on to feed_content/parser.
+                    think = (_thinking_stream_split(emit_reasoning, feed_content,
+                                                    initial_thinking=starts_in_reasoning(
+                                                        enable_thinking, add_generation_prompt))
+                             if glm_think else
+                             # Inkling-2: its turn's parts, a call as INK2_CALL_OPEN + JSON
+                             ink_stream_split(feed_content, emit_reasoning, tools=tools)
+                             if ARCH == "inkling" and chat_flavor() == "inkling2" else None)
+                    def emit_tools(chunk):
+                        if dbg_echo:
+                            sys.stderr.write(chunk); sys.stderr.flush()
+                        (think.feed if think else feed_content)(chunk)
+                    stop_filter = StopFilter(stop_sequences, emit_tools, ignore_leading_stop)
 
-                def generation_stopped():
-                    return stop_filter.stopped() or sideband.stopped()
+                    def generation_stopped():
+                        return stop_filter.stopped() or sideband.stopped()
 
-                channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
-                stats = self.server.generate(
-                    prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=generation_stopped,
-                    **({"on_tool": sideband.feed} if sideband.enabled else {}),
-                    on_accept=start_stream, **({"audio": audio} if audio else {}),
-                    **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k, seed))
-                if channels:
-                    channels.finish()
-                stop_filter.finish()
-                sideband.finish()
-                if think:
-                    think.finish()
-                calls = tool_text.finish()             # no tool call happened: the held tail
-                if calls is None:
-                    _content, calls = parse_arch_tool_calls("".join(raw), tools,
-                                                            sideband.reply())
-                for i, tc in enumerate(calls):
-                    event([{"index": 0, "delta": {"tool_calls": [{"index": i, "id": tc["id"],
-                             "type": "function", "function": {"name": tc["function"]["name"],
-                             "arguments": tc["function"]["arguments"]}}]},
-                            "logprobs": None, "finish_reason": None}])
-                finish = "tool_calls" if calls else (
-                    "length" if stats["length_limited"] and not generation_stopped() else "stop")
-                _tool_trace(request_id, True, finish, stats, calls, "".join(raw),
-                            "".join(traced_reasoning))
-            else:
-                if splitter is not None:                   # inkling content/marker splitter
-                    content_split = splitter
-                elif glm_think:                            # GLM <think> reasoning → reasoning_content
-                    content_split = _thinking_stream_split(
-                        emit_reasoning, emit,
-                        initial_thinking=starts_in_reasoning(enable_thinking,
-                                                             add_generation_prompt))
+                    channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
+                    stats = self.server.generate(
+                        prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
+                        self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                        **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                        on_accept=start_stream, **({"audio": audio} if audio else {}),
+                        **({"image": image} if image is not None else {}),
+                        **_engine_extension_args(engine_k, seed))
+                    if channels:
+                        channels.finish()
+                    stop_filter.finish()
+                    sideband.finish()
+                    if think:
+                        think.finish()
+                    calls = tool_text.finish()             # no tool call happened: the held tail
+                    if calls is None:
+                        _content, calls = parse_arch_tool_calls("".join(raw), tools,
+                                                                sideband.reply())
+                    for i, tc in enumerate(calls):
+                        event([{"index": choice_index, "delta": {"tool_calls": [{"index": i, "id": tc["id"],
+                                 "type": "function", "function": {"name": tc["function"]["name"],
+                                 "arguments": tc["function"]["arguments"]}}]},
+                                "logprobs": None, "finish_reason": None}])
+                    finish = "tool_calls" if calls else (
+                        "length" if stats["length_limited"] and not generation_stopped() else "stop")
+                    _tool_trace(request_id, True, finish, stats, calls, "".join(raw),
+                                "".join(traced_reasoning))
                 else:
-                    content_split = None
-                def emit_plain(chunk):
-                    if dbg_echo:
-                        sys.stderr.write(chunk); sys.stderr.flush()
-                    (content_split.feed if content_split else emit)(chunk)
-                stop_filter = StopFilter(stop_sequences, emit_plain, ignore_leading_stop)
-                channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
-                stats = self.server.generate(
-                    prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
-                    on_accept=start_stream, **({"audio": audio} if audio else {}),
-                    **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k, seed))
-                if channels:
-                    channels.finish()
-                stop_filter.finish()
-                if content_split:
-                    content_split.close()
-                finish = "length" if stats["length_limited"] and not stop_filter.stopped() else "stop"
-            # generate() returned, so the prompt was ACCEPTed and start_stream() ran; guard anyway.
-            start_stream()
+                    if splitter is not None:                   # inkling content/marker splitter
+                        content_split = splitter
+                    elif glm_think:                            # GLM <think> reasoning → reasoning_content
+                        content_split = _thinking_stream_split(
+                            emit_reasoning, emit,
+                            initial_thinking=starts_in_reasoning(enable_thinking,
+                                                                 add_generation_prompt))
+                    else:
+                        content_split = None
+                    def emit_plain(chunk):
+                        if dbg_echo:
+                            sys.stderr.write(chunk); sys.stderr.flush()
+                        (content_split.feed if content_split else emit)(chunk)
+                    stop_filter = StopFilter(stop_sequences, emit_plain, ignore_leading_stop)
+                    channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
+                    stats = self.server.generate(
+                        prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
+                        self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                        on_accept=start_stream, **({"audio": audio} if audio else {}),
+                        **({"image": image} if image is not None else {}),
+                        **_engine_extension_args(engine_k, seed))
+                    if channels:
+                        channels.finish()
+                    stop_filter.finish()
+                    if content_split:
+                        content_split.close()
+                    finish = "length" if stats["length_limited"] and not stop_filter.stopped() else "stop"
+                # generate() returned, so the prompt was ACCEPTed and start_stream() ran; guard anyway.
+                start_stream()
+                if total_stats is None:
+                    total_stats = dict(stats)
+                else:
+                    total_stats["completion_tokens"] += stats["completion_tokens"]
+                final_choice = ({"index": choice_index, "delta": {}, "logprobs": None, "finish_reason": finish}
+                                if chat else {"index": choice_index, "text": "", "logprobs": None,
+                                              "finish_reason": finish})
+                event([final_choice])
             ka_stop.set()                          # generation done: stop the keepalive pump
             if ka_thread[0] is not None:
                 ka_thread[0].join(timeout=2)
-            final_choice = ({"index": 0, "delta": {}, "logprobs": None, "finish_reason": finish}
-                            if chat else {"index": 0, "text": "", "logprobs": None,
-                                          "finish_reason": finish})
-            event([final_choice])
-            if include_usage:
-                event([], self.usage(stats))
+            if include_usage and total_stats is not None:
+                event([], self.usage(total_stats))
             if connected:
                 with ka_lock:                          # (#B9) share the pump's lock so [DONE] can't interleave a keepalive write
                     try:
