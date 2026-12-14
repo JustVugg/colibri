@@ -62,7 +62,7 @@ model; leaving it keeps the model serving.
 | `colibri plan qwen4` | what `colibri launch qwen4` would do: the files, the download, the expected speed. Changes nothing |
 | `colibri status` | what is serving, its addresses, the last answer's speed |
 | `colibri stop` | stops the model (and its tunnel) |
-| `colibri monitor` | the running model, live: Overview, Requests, Speed (each answer and where its time went), Memory, Log, Connect; c opens the chat, s stops the model |
+| `colibri monitor` | the running model, live: Overview, Requests, Speed (each answer and where its time went), Memory, Log, Connect; c opens the chat, w the chat page in the browser, s stops the model |
 | `colibri key` | the running launch's API key (`colibri key --new` makes another) |
 | `colibri presets` | the launches you saved (`colibri presets delete NAME`) |
 | `colibri connect` | the apps that can use the model; `colibri connect opencode --write` writes its settings, `--check` sends one prompt and one tool call the way the app does |

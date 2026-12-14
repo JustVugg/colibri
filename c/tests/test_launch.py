@@ -302,5 +302,42 @@ class Connect(unittest.TestCase):
             connect.opencode("http://h:1", None, "m", 1)
 
 
+class MonitorPage(unittest.TestCase):
+    """w in the monitor: the chat page in the browser, or why not."""
+
+    def test_open_page(self):
+        import socket
+        from unittest.mock import patch
+        import monitor
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/"
+        asked = []
+        self.assertEqual(monitor.open_page(url, lambda u: asked.append(u) or True), f"opened {url} in the browser")
+        self.assertEqual(asked, [url])
+        self.assertIn(f"open {url} on this computer", monitor.open_page(url, lambda u: False))
+        listener.close()
+        # refused, as a port with nothing on it is: the freed port itself may be taken again at once by a
+        # server another test runs in this process
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError):
+            self.assertIn("not running", monitor.open_page(url, lambda u: asked.append(u) or True))
+        self.assertEqual(asked, [url])
+
+    def test_no_text_browser_without_a_display(self):
+        """A Linux console: nothing is started in the monitor's terminal, the address is shown instead."""
+        from unittest.mock import patch
+        import monitor
+        if os.name == "nt" or sys.platform == "darwin":
+            self.skipTest("Linux only")
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        with patch.dict(os.environ, env, clear=True), patch("platform.release", return_value="6.8.0-generic"), \
+                patch("subprocess.Popen") as popen, patch("subprocess.call") as call:
+            self.assertFalse(monitor.browser("http://127.0.0.1:8790/"))
+        popen.assert_not_called()
+        call.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

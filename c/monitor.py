@@ -1,13 +1,16 @@
 """`colibri monitor`: the model that is serving, live, in six views. 1 Overview (state, speed, memory, requests at a
 glance), 2 Requests (the answers in flight and the counters), 3 Speed (the last answers: tokens, time, where the time
 went), 4 Memory (RAM, the engine, the graphics cards, the expert tiers), 5 Log (the server's), 6 Connect (what an app
-needs). Left and right, Tab or the numbers move between them; c opens the chat on this model, s stops it, q leaves the
-monitor and the model keeps serving. It reads the server's /health and /profile once a second; nothing else.
+needs). Left and right, Tab or the numbers move between them; c opens the chat on this model, w the chat page in the
+browser, s stops it, q leaves the monitor and the model keeps serving. It reads the server's /health and /profile once a second; nothing else.
 """
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -59,10 +62,20 @@ class Monitor:
         self.cfg = cfg
         self.key = key
         self.base = f"http://127.0.0.1:{cfg['port']}"
+        self.page = f"http://127.0.0.1:{int(cfg['port']) + 790}/"
         self.view = 0
         self.health, self.profile, self.model_id = None, None, None
         self.started = time.time()
         self.note = ""
+        self.polled = None      # when the server was last read
+
+    def watch(self, stop):
+        """Read the server once a second until stop is set. A thread: a server that does not answer holds each request
+        up to its timeout (a closed port on localhost takes seconds on Windows), and the keys must not wait for it."""
+        while not stop.is_set():
+            self.poll()
+            self.polled = time.time()
+            stop.wait(1.0)
 
     def poll(self):
         self.health = _get(self.base + "/health", self.key)
@@ -75,7 +88,7 @@ class Monitor:
     def header(self):
         w = screens.width()
         h = self.health or {}
-        state = h.get("status") or "not answering"
+        state = h.get("status") or ("not answering" if self.polled else "reading")
         tone = GREEN if state == "ok" else RED
         launch = self.cfg.get("launch") or {}
         name = (self.cfg.get("model") or {}).get("name") or self.model_id or "?"
@@ -94,7 +107,7 @@ class Monitor:
         live = h.get("live") or []
         speeds = [turn_speed(t) for t in turns]
         last = next((s for s in reversed(speeds) if s), None)
-        out = [f"  address   {self.base}/v1   (chat page: http://127.0.0.1:{int(self.cfg['port']) + 790})"]
+        out = [f"  address   {self.base}/v1   (chat page: {self.page}, w opens it)"]
         if h.get("context_tokens"):
             out.append(f"  context   {h['context_tokens']:,} tokens   slots {sch.get('active', 0)}/{sch.get('capacity', h.get('kv_slots', 1))} busy"
                        f"   {sch.get('queued', 0)} waiting")
@@ -195,6 +208,7 @@ class Monitor:
         key = self.key
         shown = (key[:10] + "…") if key else "none"
         return [f"  OpenAI API      {self.base}/v1", f"  Anthropic API   {self.base}",
+                f"  chat page       {self.page}   (w opens it in the browser)",
                 f"  model           {self.model_id or '?'}", f"  key             {shown}   (colibri key prints it)",
                 f"  access          {launch.get('access', 'local')}", "",
                 "  colibri connect              the apps and what each needs",
@@ -205,21 +219,62 @@ class Monitor:
         lines = self.header() + body
         room = screens.height() - 2
         lines = lines[:room - 1] + [""] * max(0, room - 1 - len(lines))
-        lines.append(f"{DIM}←→ views   c chat   s stop the model   q leave (the model keeps serving)"
-                     f"{('   ' + self.note) if self.note else ''}{RESET}")
+        # one row, clipped to the width: a note (what w did, the stop question) takes the hint's place
+        text = self.note or "←→ views   c chat   w chat in the browser   s stop the model   q leave (the model keeps serving)"
+        lines.append((YELLOW if self.note else DIM) + clip(text, screens.width() - 1) + RESET)
         screens.draw(lines)
+
+
+def browser(url):
+    """Ask this computer's browser to open url; True when one was asked. Never a text browser in this terminal (the
+    monitor holds it): a Linux without a display only shows the address."""
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if os.name == "nt":
+            os.startfile(url)
+            return True
+        if sys.platform == "darwin":
+            return subprocess.call(["open", url], **quiet) == 0
+        if "microsoft" in platform.release().lower():          # WSL: the Windows browser
+            for cmd in (["wslview", url], ["cmd.exe", "/c", "start", "", url]):
+                if shutil.which(cmd[0]):
+                    return subprocess.call(cmd, cwd="/", **quiet) == 0
+            return False
+        if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", url], start_new_session=True, **quiet)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def open_page(url, opener=browser):
+    """w in the monitor: the chat page in the browser; what happened, for the monitor's last row."""
+    import socket
+    port = int(url.rsplit(":", 1)[1].strip("/"))
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1.0).close()
+    except OSError:
+        return "the chat page is not running (the server started without it): c opens the chat here"
+    if opener(url):
+        return f"opened {url} in the browser"
+    return f"no browser on this screen: open {url} on this computer"
 
 
 def run(cfg, key=None, chat=None):
     """The monitor until q; True when the user asked to stop the model."""
     screens.enable_vt()
     m = Monitor(cfg, key)
+    note_at = 0.0
+    stop = threading.Event()
+    threading.Thread(target=m.watch, args=(stop,), daemon=True).start()
     sys.stdout.write("\x1b[?25l\x1b[2J")
     try:
         while True:
-            m.poll()
             m.draw()
             k = screens.read_key(timeout=1.0)
+            if note_at and time.time() - note_at > 8:   # what w did, shown for a few seconds
+                m.note, note_at = "", 0.0
             if k is None:
                 continue
             if k in ("q", "esc", "ctrl-c"):
@@ -230,12 +285,14 @@ def run(cfg, key=None, chat=None):
                 m.view = (m.view - 1) % len(VIEWS)
             elif k and k.isdigit() and 1 <= int(k) <= len(VIEWS):
                 m.view = int(k) - 1
+            elif k == "w":
+                m.note, note_at = open_page(m.page), time.time()
             elif k == "c" and chat:
                 sys.stdout.write("\x1b[?25h\x1b[2J")
                 chat()
                 sys.stdout.write("\x1b[?25l\x1b[2J")
             elif k == "s":
-                m.note = f"{YELLOW}stop the model? y / n{RESET}"
+                m.note = "stop the model? y / n"
                 m.draw()
                 if screens.read_key() in ("y", "s"):
                     return True
@@ -243,5 +300,6 @@ def run(cfg, key=None, chat=None):
     except KeyboardInterrupt:   # Ctrl+C on Windows arrives as an interrupt: the same as q
         return False
     finally:
+        stop.set()
         sys.stdout.write("\x1b[?25h\x1b[2J\x1b[H")
         sys.stdout.flush()

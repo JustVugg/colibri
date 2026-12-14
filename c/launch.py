@@ -1105,7 +1105,7 @@ def tui_path(cfg=None):
 
 
 def run_monitor(cfg, choice):
-    """The monitor (monitor.py) on the server: c opens the chat (colibri-tui), s stops the model, q leaves it serving."""
+    """The monitor (monitor.py) on the server: c opens the chat (colibri-tui), w the chat page in the browser, s stops the model, q leaves it serving."""
     import monitor
     import setup_flow
     key = choice.get("api_key") or (cfg.get("env") or {}).get("COLI_API_KEY")
