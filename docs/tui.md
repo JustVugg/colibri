@@ -97,9 +97,9 @@ choose by hand.
 | ctrl+n | a new conversation |
 | tab, then the arrows | picks a conversation |
 | tab, then delete | deletes it (enter confirms, esc keeps it) |
-| F2 or ctrl+o | the monitor; tab switches Overview and Profiling |
+| F2 or ctrl+o | the monitor; tab (or a click) switches Overview and Profiling |
 | ctrl+e | the expert map |
-| ctrl+r | shows or hides the reasoning |
+| ctrl+r (or a click on reasoning) | shows or hides the reasoning |
 | ctrl+b | hides the conversations |
 | esc | stops the answer |
 | ctrl+x | drops the files the next message would take |
