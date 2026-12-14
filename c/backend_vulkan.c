@@ -1304,7 +1304,23 @@ static int alloc_buf_mt_q(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void
         .priority = G.prio};
     if (G.has_prio) ai.pNext = &pri;
 #endif
-    const VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    /* The host-visible device memory full: on a card without Resizable BAR a window of a few hundred MiB
+     * that another process can take whole (a browser, the compositor). The system memory the card reads
+     * over PCIe (the tier's host pool's type) instead: a scratch there costs a little speed, where the
+     * refusal stopped the expert batch for good and sent every expert to the CPU (#3330). */
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G.memtype &&
+        G.memtype_sys >= 0 && (uint32_t)G.memtype_sys != memtype) {
+        const int ms = vk_bind_type(0, G.phys, req.memoryTypeBits, (uint32_t)G.memtype_sys);
+        if (ms >= 0 && ms != mt) {
+            ai.memoryTypeIndex = (uint32_t)ms;
+            ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+            static int said;
+            if (ar == VK_SUCCESS && !said++)
+                fprintf(stderr, "[VK] the host-visible device memory refused %.1f MiB: that scratch and the next ones "
+                                "the window refuses go to system memory the device reads over PCIe\n", bytes / 1048576.0);
+        }
+    }
     if (ar != VK_SUCCESS) {
         if (!quiet || (ar != VK_ERROR_OUT_OF_DEVICE_MEMORY && ar != VK_ERROR_OUT_OF_HOST_MEMORY))
             fprintf(stderr, "[VK] vkAllocateMemory failed: %d\n", ar);
@@ -2246,10 +2262,26 @@ static int up_add(VkUp *u, int dev, VkBuffer dst, size_t dst_off, size_t bytes, 
  * holds them at *off. The import spans the whole pages around them; it lives until the
  * slot's fence (up_wait), so src must outlive up_finish. 0 = not here (no imports on this
  * device, the driver refused these pages, COLI_VK_STAGED_FAULT=import): the caller stages. */
+/* Host ranges imported once and kept for the process (coli_vk_host_keep): an upload whose source lies
+ * inside one copies from it with no import of its own. */
+#define UP_KEEP_MAX 256
+typedef struct { uintptr_t base; size_t sz; VkBuffer buf; VkDeviceMemory mem; } UpKeep;
+static UpKeep g_up_keep[2][UP_KEEP_MAX];
+static int g_up_nkeep[2];
+static int up_keep_find(VkUp *u, const void *src, size_t bytes, VkBuffer *buf, VkDeviceSize *off) {
+    const int k = u == &g_up[1];
+    const uintptr_t p = (uintptr_t)src;
+    for (int i = 0; i < g_up_nkeep[k]; i++) {
+        const UpKeep *e = &g_up_keep[k][i];
+        if (p >= e->base && p + bytes <= e->base + e->sz) { *buf = e->buf; *off = (VkDeviceSize)(p - e->base); return 1; }
+    }
+    return 0;
+}
 static int up_import(VkUp *u, const void *src, size_t bytes, VkBuffer *buf, VkDeviceSize *off) {
 #ifdef VK_EXT_external_memory_host
     if (!u->imp_align || !u->imp_props || !bytes || !up_open(u)) return 0;
     if (up_fault("import")) { u->imp_refused++; return 0; }
+    if (up_keep_find(u, src, bytes, buf, off)) return 1;
     size_t al = u->imp_align;
     uintptr_t p = (uintptr_t)src, base = p / al * al, end = (p + bytes + al - 1) / al * al;
     size_t sz = end - base;
@@ -2307,6 +2339,62 @@ static int up_add_host(VkUp *u, const void *src, size_t bytes, int n, const VkBu
         u->imp_bytes += len[i]; u->imp_copies++;
     }
     return 1;
+}
+/* `bytes` at ptr imported as a transfer source once and kept until the process ends, so the staged
+ * uploads that read from inside it (coli_vk_tensor_overwrite_n from an engine's RAM cache) copy with
+ * no import of their own. The range takes its whole pages. 0 = not imported: no imports on this device
+ * (mapped memory or no VK_EXT_external_memory_host), the table full, or the driver refused. */
+int coli_vk_host_keep(const void *ptr, size_t bytes) {
+#ifdef VK_EXT_external_memory_host
+    VkUp *u = &g_up[0];
+    if (!G.ready || !u->on || !ptr || !bytes) return 0;
+    pthread_mutex_lock(&u->mx);
+    int ok = 0;
+    if (u->imp_align && u->imp_props && g_up_nkeep[0] < UP_KEEP_MAX && up_open(u)) {
+        const size_t al = u->imp_align;
+        const uintptr_t p = (uintptr_t)ptr, base = p / al * al, end = (p + bytes + al - 1) / al * al;
+        const size_t sz = end - base;
+        VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = sz,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE;
+        const char *why = "the host pointer's properties";
+        VkResult r = ((PFN_vkGetMemoryHostPointerPropertiesEXT)u->imp_props)(u->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                                             (void *)base, &mp);
+        if (r == VK_SUCCESS && mp.memoryTypeBits && (why = "the buffer", r = vkCreateBuffer(u->dev, &bi, NULL, &b)) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(u->dev, b, &req);
+            uint32_t bits = mp.memoryTypeBits & req.memoryTypeBits, mt = 0;
+            why = "no memory type";
+            if (bits && req.size <= sz) {
+                while (!(bits & (1u << mt))) mt++;
+                VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = (void *)base};
+                VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = sz,
+                    .memoryTypeIndex = mt};
+                why = "the import";
+                if ((r = vkAllocateMemory(u->dev, &ai, NULL, &m)) == VK_SUCCESS && (why = "the binding", r = vkBindBufferMemory(u->dev, b, m, 0)) == VK_SUCCESS) {
+                    g_up_keep[0][g_up_nkeep[0]++] = (UpKeep){base, sz, b, m};
+                    ok = 1;
+                }
+            }
+        }
+        if (!ok) {
+            static int said;
+            if (!said++) fprintf(stderr, "[VK] host range of %.1f MiB not kept: %s refused (%d); its uploads import their pages each time\n",
+                                 sz / 1048576.0, why, (int)r);
+            if (b) vkDestroyBuffer(u->dev, b, NULL);
+            if (m) vkFreeMemory(u->dev, m, NULL);
+        }
+    }
+    pthread_mutex_unlock(&u->mx);
+    return ok;
+#else
+    (void)ptr; (void)bytes;
+    return 0;
+#endif
 }
 /* Always called, also after a failed up_add: the slots sent are waited for. 1 = all on
  * the device; 0 = this upload failed (u->lost: and the device with it). */
@@ -3559,7 +3647,18 @@ static int alloc_hostvis_d2(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, vo
     if (mt < 0) { vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE; return 0; }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt};
-    VKCHECK(vkAllocateMemory(G2.dev, &ai, NULL, mem), "d2 vkAllocateMemory");
+    VkResult ar = vkAllocateMemory(G2.dev, &ai, NULL, mem);
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G2.memtype) {
+        /* the second card's host-visible window full: its system memory, as alloc_buf_mt_q's */
+        const int sys = pick_memtype_sys(G2.phys, req.memoryTypeBits);
+        const int ms = sys >= 0 ? vk_bind_type(1, G2.phys, req.memoryTypeBits, (uint32_t)sys) : -1;
+        if (ms >= 0 && ms != mt) { ai.memoryTypeIndex = (uint32_t)ms; ar = vkAllocateMemory(G2.dev, &ai, NULL, mem); }
+    }
+    if (ar != VK_SUCCESS) {
+        fprintf(stderr, "[VK] d2 vkAllocateMemory failed: %d\n", ar);
+        vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+        return 0;
+    }
     VKCHECK(vkBindBufferMemory(G2.dev, *buf, *mem, 0), "d2 vkBindBufferMemory");
     if (ptr) VKCHECK(vkMapMemory(G2.dev, *mem, 0, bytes, 0, ptr), "d2 vkMapMemory");
     return 1;
@@ -4589,6 +4688,8 @@ size_t coli_vk_tensor_bytes(const ColiVkTensor *t) { return t ? t->wbytes : 0; }
 int coli_vk_device_integrated(void) {
     return G.phys ? vk_integrated(G.phys) : 0;
 }
+int coli_vk_device_metal(void) { return 0; }
+double coli_vk_device_wait_us(void) { return 0.0; }
 /* An integrated GPU with COLI_VK_IGPU_MANY_CU active compute units or more. A device without
  * VK_AMD_shader_core_properties2 reports no count and is treated as having fewer. */
 int coli_vk_device_igpu_many_cu(void) {
@@ -5662,7 +5763,8 @@ static void xb_expert_unlink(ColiVkExpert *e) {   /* its sets, not its tensors *
 void coli_vk_xb_expert_free(ColiVkExpert *e) {
     if (!e) return;
     xb_expert_unlink(e);
-    coli_vk_tensor_free(e->g); coli_vk_tensor_free(e->u); coli_vk_tensor_free(e->d);
+    if (e->g != e->u) coli_vk_tensor_free(e->g);   /* a gateless expert's gate is its up */
+    coli_vk_tensor_free(e->u); coli_vk_tensor_free(e->d);
     free(e);
 }
 
@@ -5953,7 +6055,7 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
                 int k = route[c];
                 const ColiVkTensor *gu[2] = {e->g, e->u};
                 VkDescriptorSet su[2] = {e->s_g, e->s_u};
-                for (int q = 0; q < 2; q++) {
+                for (int q = X->act == COLI_VK_ACT_RELU2 ? 1 : 0; q < 2; q++) {   /* no gate: up alone */
                     int bm, bn;
                     VkPipeline pipe = xb_mm_pipeline(X, gu[q], rows[c], k, &bm, &bn, &cooperative);
                     if (pipe != bound) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); bound = pipe; }
@@ -6743,6 +6845,49 @@ int coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float
     *stride = (size_t)t->rowWords * 4;
     return 1;
 }
+/* n tier tensors' rows and scales again from the caller's memory, their shapes unchanged (the streaming
+ * slots of an engine's own tier, ergo_vktier.h): staged uploads copy straight from the caller's pages
+ * where they import and the rows carry no padding, else through the uploader's staging, all n in one
+ * submission waited for once; mapped memory through the CPU. scales[k] NULL for a format with none (a
+ * block format's, fmt 10/11/14). Not while a batch reads them. 0 = a copy failed. */
+int coli_vk_tensor_overwrite_n(ColiVkTensor *const *t, const void *const *weights, const float *const *scales, int n) {
+    if (!G.ready || n < 1) return 0;
+    static const float one = 1.0f;
+    const int dev = t[0]->dev;
+    for (int k = 0; k < n; k++) if (!t[k] || t[k]->dev != dev || !weights[k]) return 0;
+    if (!g_up[dev].on) {
+        for (int k = 0; k < n; k++) {
+            ColiVkTensor *x = t[k];
+            const size_t rb = cpu_row_bytes(x->fmt, x->I), stride = (size_t)x->rowWords * 4;
+            const size_t sb = scale_floats(x->fmt, x->I, x->O, x->gs) * sizeof(float);
+            if (!x->wmap || !x->smap) return 0;
+            if (rb == stride) memcpy(x->wmap, weights[k], rb * (size_t)x->O);
+            else for (int o = 0; o < x->O; o++) memcpy((uint8_t *)x->wmap + (size_t)o * stride, (const uint8_t *)weights[k] + (size_t)o * rb, rb);
+            memcpy(x->smap, scales[k] ? (const void *)scales[k] : (const void *)&one, scales[k] ? sb : sizeof one);
+        }
+        return 1;
+    }
+    VkUp *u = &g_up[dev];
+    pthread_mutex_lock(&u->mx);
+    int ok = 1;
+    UpRows *rows = calloc((size_t)n, sizeof *rows);
+    if (!rows) ok = 0;
+    for (int k = 0; k < n && ok; k++) {
+        ColiVkTensor *x = t[k];
+        const size_t rb = cpu_row_bytes(x->fmt, x->I), stride = (size_t)x->rowWords * 4;
+        const size_t sb = scales[k] ? scale_floats(x->fmt, x->I, x->O, x->gs) * sizeof(float) : sizeof one;
+        size_t z = 0;
+        rows[k] = (UpRows){weights[k], rb, stride};
+        ok = ((rb == stride && up_add_host(u, weights[k], x->wbytes, 1, &x->wbuf, &z, &z, &x->wbytes)) ||
+              up_add(u, dev, x->wbuf, 0, x->wbytes, up_fill_rows, &rows[k])) &&
+             up_add(u, dev, x->sbuf, 0, sb, up_fill_bytes, scales[k] ? (const void *)scales[k] : (const void *)&one);
+    }
+    ok = up_finish(u, dev) && ok;
+    if (!ok) up_failed(dev, "the tensors are not resident");
+    pthread_mutex_unlock(&u->mx);
+    free(rows);
+    return ok;
+}
 /* coli_vk_tensor_refill in another format (a streaming slot of a tier whose layers mix
  * formats): the tensor takes fmt/I/O/gs when its ranges hold them (tensor_alloc_pad's
  * room), the rows zeroed past their bytes. 0 = no room or no memory. */
@@ -6923,6 +7068,10 @@ void coli_vk_shutdown(void) {
     if (PW.buf) { vkDestroyBuffer(G.dev, PW.buf, NULL); vkFreeMemory(G.dev, PW.mem, NULL); }
     free(PW.cp);
     memset(&PW, 0, sizeof PW);
+    for (int i = 0; i < g_up_nkeep[0]; i++) {   /* the kept host imports (coli_vk_host_keep) */
+        vkDestroyBuffer(G.dev, g_up_keep[0][i].buf, NULL); vkFreeMemory(G.dev, g_up_keep[0][i].mem, NULL);
+    }
+    g_up_nkeep[0] = 0;
     up_destroy(&g_up[0]);
     g_up[0].on = g_up[0].shared = 0; g_up[0].failed = 0; g_up[0].nfams = 0; g_up[0].dev = VK_NULL_HANDLE;
     dev2_shutdown();   /* a device of this instance: it goes first */
@@ -8251,6 +8400,62 @@ static int run_xbatch_v4_bd(void) {
     xb_shutdown(X);
     return bad;
 }
+/* An expert with no gate (COLI_VK_ACT_RELU2, Amazon Ergo's): Q8_0 experts made with up in the gate's
+ * place, x one value in column 0, up's row o that value times q/256, down the identity, so every row
+ * comes back as relu(x * q / 256)^2 exactly, on the decode GEMV and on the prompt's GEMM. */
+static int run_xbatch_relu2_bd(void) {
+    enum { D = 256, I = 256, K = 3 };
+    if (!coli_vk_xb_init(D, I, COLI_VK_ACT_RELU2, 0.f, 0.f, 0.f)) { printf("xbatch relu2 bd: no pass\n"); return 1; }
+    XbCtx *X = &g_xb[0];
+    if (!X->p_gu_bd || !X->p_mv_bd) {
+        printf("xbatch relu2 bd: skipped (no block-format GEMV on this device)\n");
+        xb_shutdown(X);
+        return 0;
+    }
+    int uq[K][I], bad = 0;
+    uint32_t rng = 12345u;   /* its own generator: rand()'s sequence stays the later cases' */
+    ColiVkExpert *ex[K];
+    for (int c = 0; c < K; c++) {
+        ColiVkTensor *t[2];
+        for (int k = 0; k < 2; k++) {
+            const int cols = k ? I : D, outs = k ? D : I;
+            uint8_t *rws; size_t stride; float *sc;
+            if (!coli_vk_tier_tensor(&t[k], 108, cols, outs, 0, &rws, &stride, &sc)) { printf("xbatch relu2 bd: no tensor\n"); return 1; }
+            for (int o = 0; o < outs; o++) {
+                if (!k) { rng = rng * 1664525u + 1013904223u; uq[c][o] = (int)((rng >> 16) % 255u) - 127; v4bd_row(rws + (size_t)o * stride, cols, 0, uq[c][o], 0x1C00); }   /* x 2^-8 */
+                else v4bd_row(rws + (size_t)o * stride, cols, o, 1, 0x3C00);   /* down: the identity */
+            }
+        }
+        if (!coli_vk_tensor_commit(t, 2)) { printf("xbatch relu2 bd: commit failed\n"); return 1; }
+        if (!(ex[c] = coli_vk_xb_expert(t[0], t[0], t[1]))) { printf("xbatch relu2 bd: no expert\n"); return 1; }
+    }
+    static const int dec[K] = {1, 3, 2}, pro[K] = {1, 3, 20};
+    for (int pass = 0; pass < 2 && !bad; pass++) {
+        const int *rows = pass ? pro : dec;
+        int total = 0; for (int c = 0; c < K; c++) total += rows[c];
+        float *x = calloc((size_t)total * D, sizeof(float));
+        const float **xr = malloc((size_t)total * sizeof(*xr)), **yr = malloc((size_t)total * sizeof(*yr));
+        static const float xs[4] = {1.0f, 2.0f, 0.5f, -1.0f};
+        for (int j = 0; j < total; j++) { x[(size_t)j * D] = xs[j % 4]; xr[j] = x + (size_t)j * D; }
+        const unsigned long long gemm0 = X->gemm_experts;
+        double dms = 0;
+        int mism = 0;
+        if (!coli_vk_xb_issue(ex, rows, K, xr) || !coli_vk_xb_join(yr, &dms)) { printf("xbatch relu2 bd: issue/join failed\n"); bad = 1; }
+        for (int c = 0, j = 0; !bad && c < K; c++)
+            for (int r = 0; r < rows[c]; r++, j++)
+                for (int o = 0; o < I; o++) {
+                    const float u = x[(size_t)j * D] * ldexpf((float)uq[c][o], -8), h = u > 0.0f ? u * u : 0.0f;
+                    if (yr[j][o] != h) { if (mism < 5) printf("  relu2 bd mismatch: expert %d row %d [%d]: device %.9g, reference %.9g\n", c, r, o, yr[j][o], h); mism++; }
+                }
+        printf("xbatch relu2 bd D=%d I=%d Q8_0, no gate, rows %d/%d/%d (%llu on a GEMM) | %d of %d values differ from relu(u)^2 | device %.3f ms\n",
+               D, I, rows[0], rows[1], rows[2], X->gemm_experts - gemm0, mism, total * I, dms);
+        if (mism) bad = 1;
+        free(x); free(xr); free(yr);
+    }
+    for (int c = 0; c < K; c++) coli_vk_xb_expert_free(ex[c]);
+    xb_shutdown(X);
+    return bad;
+}
 static int run_xbatch_all(void) {
     int bad = 0;
     if (!coli_vk_xb_init(320, 160, COLI_VK_ACT_SWIGLU, 0.f, 4.f, 25.f)) { printf("xbatch: init failed (gate_up.spv missing?)\n"); return 1; }
@@ -8281,6 +8486,7 @@ static int run_xbatch_all(void) {
     xb_shutdown(&g_xb[0]);
     bad |= run_xbatch_v4();   /* DeepSeek V4's activation, bit for bit */
     bad |= run_xbatch_v4_bd();   /* and on the block routes: the decode kernel and the grouped GEMM */
+    bad |= run_xbatch_relu2_bd();   /* an expert with no gate (Ergo) on the block GEMV and GEMM */
     return bad;
 }
 

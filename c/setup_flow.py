@@ -22,6 +22,7 @@ COLI_SETUP_HOME):
 It installs nothing system-wide. When a package is missing it prints the exact
 command for this system and lets the user run it.
 """
+import platform
 import http.client
 import json
 import os
@@ -410,7 +411,7 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, hy4_flash, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
+                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -459,6 +460,13 @@ def package_hint(kinds, os_info=None, platform_name=None):
 #: (--backend vulkan). A discrete GPU, with its own VRAM, runs Vulkan for every one.
 VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
 
+
+def _backend_label(decision):
+    """the backend as the Engine line says it: a qwen38 CPU build on Apple Silicon is built with
+    Metal (the make arguments add METAL=1), so it says METAL"""
+    b = decision["backend"].upper()
+    return "METAL" if b == "CPU" and str(decision.get("reason", "")).startswith("Apple GPU") else b
+
 #: The engines with a CUDA path on Linux, and what their CUDA build needs, read
 #: from the code (tests/test_setup_flow.py, CudaEngineTable, checks each entry
 #: against the Makefiles and the sources):
@@ -497,6 +505,7 @@ CUDA_ENGINES = {
     "glm53": {"object": "backend_cuda.o"},
     "deepseek_v41": {"object": "backend_cuda.o"},
     "hy4_flash": {"object": "backend_cuda.o"},
+    "ergo": {"object": "backend_cuda.o"},
     "mimo": {"object": "backend_cuda.o"},
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
@@ -667,7 +676,9 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
         # run under a Vulkan setup would look like a GPU one (#2846).
         raise SetupError(f"--backend vulkan: no Vulkan device answered{_no_vulkan_detail(nvidia)}; "
                          "run with --backend auto to see what this machine can use")
-    if not vk and not nvidia:
+    if not vk and not nvidia and host_os() == "darwin" and platform.machine() == "arm64" and family.id == "qwen38":
+        decision["reason"] = "Apple GPU, unified memory; COLI_METAL=0 keeps the CPU"
+    elif not vk and not nvidia:
         decision["reason"] = "no GPU found: the engine runs on the CPU"
     elif nvidia and blocked is None and not decision["missing"]:
         # An NVIDIA card with no path to it and nothing to install that would open one:
@@ -774,17 +785,17 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
 #: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
 #: and newer plus compute_120 PTX.
-WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "mimo", "inkling",
+WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",
                         "olmoe", "laya", "gliner_decide", "qwen_image")
 WINDOWS_CUDA_FLOOR = 80
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
-#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, and v2.2.0's no
-#: qwenimage.exe. With such a release the engine stays on Vulkan.
+#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, v2.2.0's no
+#: qwenimage.exe and v2.4.0's no ergo.exe. With such a release the engine stays on Vulkan.
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
                       "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
-                      "qwen_image": "2.2.0"}
+                      "qwen_image": "2.2.0", "ergo": "2.4.0"}
 
 
 def prebuilt_vulkan(family, tc):
@@ -848,6 +859,11 @@ def make_command(family, backend, tc, make_args=()):
             args.append("VK=1")
         if not any(arg.startswith("CUDA_ARCH=") for arg in make_args):
             args.append(f"CUDA_ARCH={os.environ.get('CUDA_ARCH') or 'native'}")
+    # qwen38 on Apple Silicon: built with its Metal layer (the prompt's matrix products and routed
+    # experts on the GPU, docs/qwen38.md; COLI_METAL=0 at run time keeps the CPU), so that a
+    # refresh keeps it instead of rebuilding a CPU engine over it
+    if family.id == "qwen38" and host_os() == "darwin" and platform.machine() == "arm64" and backend == "cpu":
+        args.append("METAL=1")
     args += list(make_args)
     if host_os() == "win32" and tc.get("msys2"):
         bash = os.path.join(tc["msys2"], "usr", "bin", "bash.exe")
@@ -1259,7 +1275,7 @@ def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed
             following["reason"] = (f"the {BACKEND_NAME[error.backend]} build failed "
                                    f"(full log: {error.log}): using {USING[following['backend']]}")
             decision = following
-            ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
+            ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
                    f"({decision['reason']})")
             for kind, hint in decision["missing"]:
                 ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")
@@ -2302,7 +2318,7 @@ def cmd_setup(a, ui=None):
         decision["reason"] = (f"the {BACKEND_NAME[failed[-1]]} build failed in the last run "
                               f"(log: {log_path(build_log_name(failed[-1]))}): "
                               f"using {USING[decision['backend']]}")
-    ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
+    ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
            f"({decision['reason']})")
     for kind, hint in decision["missing"]:
         ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")

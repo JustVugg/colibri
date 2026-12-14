@@ -173,6 +173,8 @@ static void ref_ew(float *Y, const float *A, const float *B, const float *Cc, co
         else if (p->op == 7) Y[p->y_off + i] = A[p->a_off + i] * p->fc;
         else if (p->op == 8) Y[p->y_off + i] = A[p->a_off + i] + E[p->e_off + i % p->D] * B[p->b_off + i];
         else if (p->op == 12) Y[p->y_off + i] = A[p->a_off + i] * sig(B[p->b_off + i / p->D]);
+        else if (p->op == 10) { int d = i % p->D; Y[p->y_off + i] = E[p->e_off + d] * A[p->a_off + i] + Cc[p->c_off + d] * B[p->b_off + i]; }
+        else if (p->op == 15) { float v = A[p->a_off + i]; Y[p->y_off + i] = v > 0.f ? v * v : 0.f; }
     }
 }
 
@@ -1179,7 +1181,9 @@ int main(void) {
                                                               {16, 4, 128, 64, 0, 0},
                                                               /* six and twelve query heads a kv head (Qwen3.8-27B, Qwen3.8
                                                                * without a selection list): three or six warps a block */
-                                                              {24, 4, 256, 70, 33, 1}, {24, 4, 256, 100, 0, 0}, {48, 4, 256, 37, 5, 1}};
+                                                              {24, 4, 256, 70, 33, 1}, {24, 4, 256, 100, 0, 0}, {48, 4, 256, 37, 5, 1},
+                                                              /* MiMo-V2.6's full layers: 192-wide heads, 16 query heads a kv head */
+                                                              {64, 4, 192, 40, 300, 0}};
         for (auto &k : cs) {
             const int qdim = 2 * k.hd, cap = k.pos_base + k.S + 9, k_off = 32;
             std::vector<float> q = rnd((size_t)k.S * k.H * qdim, 51), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 52),
@@ -1202,7 +1206,9 @@ int main(void) {
          * ring: the tensor cores where the device has them (within 4e-3 of the reference) */
         struct { int H, KV, hd, S, pos_base, win, ring; } cs[] = {{32, 4, 128, 300, 700, 129, 0}, {32, 4, 128, 90, 900, 129, 230},
                                                                   {16, 2, 256, 70, 300, 100, 0}, {8, 8, 64, 33, 0, 20, 0},
-                                                                  {32, 4, 128, 200, 0, 513, 0}};
+                                                                  {32, 4, 128, 200, 0, 513, 0},
+                                                                  /* MiMo-V2.6's windowed layers: 192-wide heads, a window of 128 */
+                                                                  {64, 8, 192, 70, 300, 128, 0}, {64, 8, 192, 40, 100, 128, 250}};
         for (auto &k : cs) {
             const int cap = k.ring ? k.ring : k.pos_base + k.S + 9, k_off = 32, so = 3;
             std::vector<float> q = rnd((size_t)k.S * k.H * k.hd, 71), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 72),
@@ -1412,7 +1418,8 @@ int main(void) {
             {CC_EW_COMBINE, n, 1, 10, 1, 1.f, "COMBINE: the shared expert alone, no residual"}, {CC_EW_SWIGLU, n, 1, 0, 1, 1.f, "SWIGLU"},
             {CC_EW_HC_LOW, n, 1, 0, 1, 4.f, "HC_LOW"}, {CC_EW_HC_MIX, n, C, 0, 1, 4.f, "HC_MIX"}, {CC_EW_HC_INJ, n, 1, 0, 1, 4.f, "HC_INJ"},
             {CC_EW_HC_APPLY, R * C * D, C, 0, 1, 1.f, "HC_APPLY"}, {CC_EW_SCALE, n, 1, 0, 1, 0.25f, "SCALE"}, {CC_EW_GATE_ADD, n, 1, 0, 1, 1.f, "GATE_ADD"},
-            {CC_EW_HEADGATE, n, 1, 0, 1, 1.f, "HEADGATE (LFM3)"} };
+            {CC_EW_HEADGATE, n, 1, 0, 1, 1.f, "HEADGATE (LFM3)"}, {CC_EW_RESGATE, n, 1, 0, 1, 1.f, "RESGATE (Muse, Ergo)"},
+            {CC_EW_RELU2, n, 1, 0, 1, 1.f, "RELU2 (Ergo)"} };
         for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
             CcEw p = {cases[k].op, cases[k].n, D, cases[k].C, cases[k].flags, cases[k].e_row, 0, 0, 0, 0, 0, cases[k].fc};
             std::vector<float> ref = y0;
@@ -1533,6 +1540,33 @@ int main(void) {
             ck(ok && same && wd < 1e-6, cs.what);
             T->free(lb); T->free(bb); T->free(ib); T->free(wb);
         }
+        {   /* the picks given (n_group -1, CC_ROUTE_GIVEN): a hash-routed layer's, their weights as coli_v4_route makes them */
+            const int S = 3, E = 256, K = 6, boff = 5;
+            CcRoute p = {S, E, K, 2, 2, E + 1, boff, 0, 1, K + 2, 3, K + 1, -1, 1, 1, 1.f, 1.5f, 0.f};
+            std::vector<float> l = rnd((size_t)2 + S * (E + 1), 777, 4.f);
+            std::vector<int> given((size_t)boff + S * K);
+            for (int r = 0; r < S; r++) for (int k = 0; k < K; k++) given[boff + r * K + k] = (r * 37 + k * 41 + 11) % E;
+            given[boff + K + 2] = -3;   /* a pick out of range: no weight */
+            CcBuf *lb = up(l), *gb = T->buf(given.size() * 4, CC_DEV), *ib = T->buf(((size_t)1 + S * (K + 2)) * 4, CC_DEV),
+                  *wb = T->buf(((size_t)3 + S * (K + 1)) * 4, CC_DEV);
+            int ok = T->begin() && T->write(gb, 0, given.data(), given.size() * 4) && T->route(lb, gb, ib, wb, &p) && T->submit(1);
+            std::vector<int> gi((size_t)1 + S * (K + 2)); std::vector<float> gw = down(wb, (size_t)3 + S * (K + 1));
+            T->read(ib, 0, gi.data(), gi.size() * 4);
+            int same = 1; double wd = 0;
+            for (int r = 0; r < S; r++) {
+                double sc[8], tot = 0;
+                for (int k = 0; k < K; k++) {
+                    const int g = given[boff + r * K + k], want = g >= 0 && g < E ? g : -1;
+                    same &= gi[1 + r * (K + 2) + k] == want;
+                    const double v = want < 0 ? 0 : l[2 + r * (E + 1) + want];
+                    sc[k] = want < 0 ? 0 : sqrt(v > 20 ? v : log1p(exp(v)));
+                    tot += sc[k];
+                }
+                for (int k = 0; k < K; k++) wd = fmax(wd, fabs(gw[3 + r * (K + 1) + k] - sc[k] / tot * 1.5));
+            }
+            ck(ok && same && wd < 1e-5, "sqrt(softplus), the picks given (a hash-routed layer's), their weights");
+            T->free(lb); T->free(gb); T->free(ib); T->free(wb);
+        }
     }
     printf("moe\n");
     {
@@ -1634,8 +1668,10 @@ int main(void) {
                 std::vector<float> ya = down(yb, (size_t)S * D + 8), yz = down(y2d, (size_t)S * D + 8);
                 ck(oks && maxdiff(ya.data() + 8, rs.data(), (size_t)S * D) < 2e-5 * sc3 + 1e-6, "SiTU-GLU, the scales outside the matrices (Inkling-2's)");
                 ck(oks && !memcmp(ya.data() + 8, yz.data() + 8, (size_t)S * D * 4), "the CUDA tier's int4 rows (planar 2): the bits of the backend's own");
-                CcMoe big = ms; big.S = CC_MOE_FRAME_ROWS + 1;   /* SiTU-GLU's caps past a decode step's rows: refused, not a lost device */
-                ck(!T->moe(t0d, xb, ib, wb, hb, yb, NULL, &big) && T->ready(), "SiTU-GLU past a decode step's rows refused");
+                if (fmt == 2) {   /* int2's SiTU-GLU past a decode step's rows: refused, not a lost device (int4's: below) */
+                    CcMoe big = ms; big.S = CC_MOE_FRAME_ROWS + 1;
+                    ck(!T->moe(t0d, xb, ib, wb, hb, yb, NULL, &big) && T->ready(), "SiTU-GLU past a decode step's rows refused");
+                }
                 for (void *d : own) cudaFree(d);
                 T->free(t0d); T->free(t2d); T->free(y2d);
             }
@@ -1665,6 +1701,63 @@ int main(void) {
                 if (ef >= 2e-3 || ep >= 2e-3) printf("  (prompt rows fmt %d: relative errors %.3g, %.3g)\n", fmt, ef, ep);
                 ck(ok2 && ef < 2e-3, "forty rows: the slots sorted by expert, their GEMMs, the sum in rank order");
                 ck(okp && ep < 2e-3, "forty rows, two experts the host's: its rows plus the device's slots");
+                if (fmt == 4) {   /* Inkling-2's SiTU-GLU and scales over the forty rows (CC_INK2_MOE_ROWS_I4): the f16 tiles
+                                   * against the reference, the CUDA tier's int4 rows (planar 2: each nibble v + 8) the
+                                   * bits of the signed ones */
+                    const int caps = T->size >= offsetof(ColiCudaChainOps, ink2_caps) + sizeof T->ink2_caps && T->ink2_caps ? T->ink2_caps() : 0;
+                    ck((caps & CC_INK2_MOE_ROWS_I4) != 0, "the backend takes int4 experts with Inkling-2's epilogue in a prompt chunk's rows");
+                    const size_t eo = (tab.size() * sizeof(CcExpert) + 255) / 256 * 256, tbb = eo + tab.size() * 8;
+                    std::vector<char> q0(tbb, 0), q2(tbb, 0);
+                    memcpy(q0.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                    memcpy(q2.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                    std::vector<void *> own2;
+                    auto offset_copy = [&](const void *src, size_t bytes, const void **dst) {
+                        std::vector<uint8_t> hb2(bytes); void *d = NULL;
+                        if (cudaMemcpy(hb2.data(), src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+                        for (auto &v : hb2) v ^= 0x88;
+                        if (cudaMalloc(&d, bytes) != cudaSuccess) return 0;
+                        own2.push_back(d);
+                        if (cudaMemcpy(d, hb2.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+                        *dst = d; return 1;
+                    };
+                    CcExpert *z2 = (CcExpert *)q2.data();
+                    int okc = 1;
+                    for (int e = 0; e < E && okc; e++) {
+                        okc = offset_copy(tab[2 + e].g, (size_t)I * D / 2, &z2[2 + e].g) && offset_copy(tab[2 + e].u, (size_t)I * D / 2, &z2[2 + e].u) &&
+                              offset_copy(tab[2 + e].d, (size_t)D * I / 2, &z2[2 + e].d);
+                        z2[2 + e].planar = 2;
+                    }
+                    float *f0 = (float *)(q0.data() + eo), *f2 = (float *)(q2.data() + eo);
+                    for (int e = 0; e < E; e++) { f0[2 * (2 + e)] = f2[2 * (2 + e)] = 0.6f + 0.1f * e; f0[2 * (2 + e) + 1] = f2[2 * (2 + e) + 1] = 1.3f - 0.1f * e; }
+                    const float ca = 6.f, cb = 8.f;
+                    std::vector<float> rg((size_t)S2 * D, 0.f);
+                    for (int s2 = 0; s2 < S2; s2++) for (int k = 0; k < K; k++) {
+                        int e = ids2[s2 * K + k]; if (e < 0) continue;
+                        const float *xr = x2.data() + (size_t)s2 * D;
+                        std::vector<float> h(I);
+                        for (int o = 0; o < I; o++) {
+                            double g = 0, u = 0; for (int i = 0; i < D; i++) { g += xr[i] * G[e][(size_t)o * D + i]; u += xr[i] * U[e][(size_t)o * D + i]; }
+                            g *= f0[2 * (2 + e)]; u *= f0[2 * (2 + e)];
+                            h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                        }
+                        for (int o = 0; o < D; o++) { double v = 0; for (int i = 0; i < I; i++) v += h[i] * Dn[e][(size_t)o * I + i]; rg[(size_t)s2 * D + o] += (float)(w2[s2 * K + k] * v * f0[2 * (2 + e) + 1]); }
+                    }
+                    double scg = 0; for (float v : rg) scg = fmax(scg, fabs(v));
+                    /* buffers of its own: the lanes' check below reads the forty rows' parts 1 in h2b and their sums in y2b */
+                    CcBuf *q0d = T->buf(tbb, CC_DEV), *q2d = T->buf(tbb, CC_DEV), *yqa = T->buf((size_t)S2 * D * 4, CC_DEV), *yqd = T->buf((size_t)S2 * D * 4, CC_DEV);
+                    CcBuf *hqd = T->buf(cc_moe_hid_floats(S2, K, D, I, E) * 4, CC_DEV);
+                    CcMoe mg = m2; mg.act = 1; mg.act_a = ca; mg.act_b = cb; mg.esc_off = (int)eo;
+                    int okg = okc && q0d && q2d && yqa && yqd && hqd && T->begin() && T->write(q0d, 0, q0.data(), tbb) && T->write(q2d, 0, q2.data(), tbb) &&
+                              T->moe(q0d, x2b, i2b, w2b, hqd, yqa, NULL, &mg) && T->moe(q2d, x2b, i2b, w2b, hqd, yqd, NULL, &mg) && T->submit(1);
+                    std::vector<float> ga = okg ? down(yqa, (size_t)S2 * D) : std::vector<float>((size_t)S2 * D, 0.f);
+                    std::vector<float> gz = okg ? down(yqd, (size_t)S2 * D) : std::vector<float>((size_t)S2 * D, 1.f);
+                    double eg = okg ? maxdiff(ga.data(), rg.data(), (size_t)S2 * D) / scg : 1;
+                    if (eg >= 2e-3) printf("  (prompt rows int4 SiTU-GLU: relative error %.3g)\n", eg);
+                    ck(okg && eg < 2e-3, "forty rows of int4 experts: SiTU-GLU, the scales outside the matrices (Inkling-2's)");
+                    ck(okg && !memcmp(ga.data(), gz.data(), (size_t)S2 * D * 4), "forty rows of the CUDA tier's int4 (planar 2): the bits of the signed rows");
+                    for (void *d : own2) cudaFree(d);
+                    T->free(q0d); T->free(q2d); T->free(yqa); T->free(yqd); T->free(hqd);
+                }
                 {   /* a prompt chunk's two lanes (CcMoe.lay_S): the forty rows' parts 1 above, then the sums of
                      * rows 0..15 and 16..39 apart over that layout, each with its own rows' offsets */
                     std::vector<float> yall = down(y2b, (size_t)S2 * D);

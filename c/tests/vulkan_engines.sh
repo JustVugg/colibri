@@ -1336,6 +1336,23 @@ family_hy4() {
     $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
 }
 
+# Amazon Ergo: the tiny model's tokens against transformers' own (ref.json), as on the CPU, with the
+# chain and the expert tier on the device (the release's MXFP4 experts, relu^2 with no gate), the tier
+# streaming through two slots beside eight residents, the tier with no chain, and the dense matrices alone
+family_ergo() {
+  make ergo VK=1
+  $PY tools/make_ergo_tiny.py --output ./ergo_tiny --force
+  $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_EXPECT_LOG="[ergo] Vulkan chain: steps" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_GPU_EXPERT_GB=0.0005 ERGO_VK_STREAM_SLOTS=2 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_GPU_EXPERTS=0 ERGO_EXPECT_LOG="[ergo] Vulkan: 17 of 17 dense matrices on the card" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+}
+
 family_kimi() {
   make kimi_k3 VK=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -2150,17 +2167,19 @@ family_qwen_chain() {
     COLI_USAGE=$PWD/chain.usage $PY -m unittest tests.test_qwen36_vision_serve
   # the routed experts in the frame (vk_dmoe.h): every layer's (the warm start fills the
   # tier), some layers' (a budget of 60 experts of 64, filled round the layers: four whole,
-  # the rest on the host, an eviction that changes the table mid-run), none
+  # the rest on the host, an eviction that changes the table mid-run), none. The budget holds
+  # 118 experts with no streaming slots: COLI_VK_TIER_STREAM_SLOTS asks for them, and they take
+  # half of it as when every expert did not fit (unasked, the residents would take all 64)
   dmoe_gate qwen36 "chain qwen36 the routed experts in the frame" all COLI_DENSE_I8=0 SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
-  dmoe_gate qwen36 "chain qwen36 the routed experts in the frame, some layers" some COLI_VK_TIER_GB=0.00077 COLI_DENSE_I8=0 \
-    SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
+  dmoe_gate qwen36 "chain qwen36 the routed experts in the frame, some layers" some COLI_VK_TIER_GB=0.00077 \
+    COLI_VK_TIER_STREAM_SLOTS=64 COLI_DENSE_I8=0 SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   dmoe_gate qwen36 "chain qwen36 the host's routing (COLI_VK_CHAIN_MOE=0)" none COLI_VK_CHAIN_MOE=0 COLI_DENSE_I8=0 \
     SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   # the same budget with the host pool (COLI_VK_TIER_HOST=1: on a device that shares the
   # host's RAM too): the experts the device leaves in system RAM the CPU computes in place
   # (the hybrid frame, its float form: GQ_EXACT=1, which the CPU run's int4 does not read),
   # every layer's routed experts in the frame again
-  dmoe_gate qwen36 "chain qwen36 the host pool" all COLI_VK_TIER_GB=0.00077 COLI_VK_TIER_HOST=1 GQ_EXACT=1 COLI_DENSE_I8=0 \
+  dmoe_gate qwen36 "chain qwen36 the host pool" all COLI_VK_TIER_GB=0.00077 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_TIER_HOST=1 GQ_EXACT=1 COLI_DENSE_I8=0 \
     SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   grep -q "host pool on, [1-9]" vk.log || { cat vk.log; fail "chain qwen36 the host pool: no expert in the host pool"; }
   grep -q "hybrid layer steps\( ([^)]*)\)\{0,1\}, [1-9][0-9]* host pool pairs on the CPU" vk.log || { cat vk.log; fail "chain qwen36 the host pool: no int4 pair on the CPU"; }
@@ -2244,15 +2263,17 @@ family_qwen_chain() {
   chain_gate qwen38 "chain qwen38 tier off" 1 OMP_NUM_THREADS=2 COLI_VK_TIER=0 SNAP=qwen38_tiny -- 4 8 qwen38_tiny/ref.json
   chain_gate qwen38 "chain qwen38 prefill in chunks of 3" 1 OMP_NUM_THREADS=2 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny -- 4 8 qwen38_tiny/ref.json
   # a prompt layer by layer (q38c_forward_lm; forced here, where no expert stages): the
-  # CPU's tokens, and bit for bit the logits of the same chunks run chunk by chunk
-  V38LW="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny"
+  # CPU's tokens, and bit for bit the logits of the same chunks run chunk by chunk. The budget
+  # holds every expert: the streaming slots asked for (COLI_VK_TIER_STREAM_SLOTS) take half of
+  # it, so some stay in the host pool as the layer-by-layer path wants
+  V38LW="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny"
   chain_gate qwen38 "chain qwen38 a prompt layer by layer" 1 $V38LW COLI_VK_CHAIN_LAYERWISE=1 -- 4 8 qwen38_tiny/ref.json
   grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 a prompt layer by layer: it ran chunk by chunk"; }
   cp vk.f32 lw.f32
   chain_gate qwen38 "chain qwen38 the same prompt chunk by chunk" 1 $V38LW COLI_VK_CHAIN_LAYERWISE=0 -- 4 8 qwen38_tiny/ref.json
   cmp -s lw.f32 vk.f32 || fail "chain qwen38 a prompt layer by layer: other logits than chunk by chunk"
   # one row a chunk, four a segment: the 5-token prompt in two segments, the same logits again
-  V38LW1="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_CHAIN_ROWS=1 COLI_VK_CHAIN_LAYERWISE_ROWS=4 SNAP=qwen38_tiny"
+  V38LW1="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=1 COLI_VK_CHAIN_LAYERWISE_ROWS=4 SNAP=qwen38_tiny"
   chain_gate qwen38 "chain qwen38 a prompt layer by layer in two segments" 1 $V38LW1 COLI_VK_CHAIN_LAYERWISE=1 -- 4 8 qwen38_tiny/ref.json
   grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 a prompt layer by layer in two segments: it ran chunk by chunk"; }
   cp vk.f32 lw.f32
@@ -2269,7 +2290,7 @@ family_qwen_chain() {
   done; done
   # a prompt layer by layer with the MTP head, which wants the rows' final streams back: the
   # logits and the head's drafts (made from those streams) of the same prompt chunk by chunk
-  V38LWM="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_CHAIN_ROWS=3 Q38_MTP=1 SNAP=qwen38_tiny_mtp"
+  V38LWM="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=3 Q38_MTP=1 SNAP=qwen38_tiny_mtp"
   chain_gate qwen38 "chain qwen38 MTP, a prompt layer by layer" 1 $V38LWM COLI_VK_CHAIN_LAYERWISE=1 -- 2 8 qwen38_tiny_mtp/ref.json
   grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 MTP, a prompt layer by layer: it ran chunk by chunk"; }
   cp vk.f32 lw.f32; grep -a "^\[qwen38 MTP\] .*acceptance" vk.log > lw.mtp
@@ -5225,7 +5246,8 @@ case "${1:-}" in
   deepseek)       family_deepseek ;;
   deepseek-sanitize) family_deepseek_sanitize ;;
   kimi)           family_kimi ;;
-  hy4)            family_hy4 ;;
+  hy4)            family_hy4; family_ergo ;;
+  ergo)           family_ergo ;;
   kimi-mimo-sanitize) family_kimi_mimo_sanitize ;;
   mimo-chain)     family_mimo_chain ;;
   mimo-chain-sanitize) family_mimo_chain_sanitize ;;
@@ -5286,5 +5308,5 @@ case "${1:-}" in
   partial-*)      g=${1#partial-}; fn=ptl_family_${g//-/_}
                   declare -F "$fn" >/dev/null || { echo "no partial-chain group ${g}" >&2; exit 2; }
                   "$fn" ;;
-  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
+  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|ergo|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
 esac

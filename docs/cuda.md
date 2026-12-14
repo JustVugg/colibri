@@ -203,6 +203,16 @@ The README's protocol on an RTX PRO 4000 (PCIe 4.0 x8), an i5-13500 and 62 GB of
 
 The chain's room leaves the tier 2305 experts instead of 2392 (15.19 against 15.75 GiB), the head on the card.
 
+### DeepSeek V4 with a checkpoint on the CUDA chain
+
+The same chain takes DeepSeek V4's own checkpoint (FP8 matrices with a scale per 128 x 128 block, FP4 routed experts) where the CUDA tier holds its experts (`DSV4_CUDA=0 COLI_CUDA=1`, the plan's default on a card that shares the host's memory when every routed expert fits):
+
+- **The matrices:** the chain's own copies, FP8 as the backend's fmt=8 tensors with the loader's block scales (the numbers the CPU's kernel multiplies; a decode step's rows on its GEMV, a prompt chunk's as f16 rows on the tiles a GGUF block matrix takes, `COLI_CUDA_F8_TILES`), bf16 as f32 rows.
+- **The routed experts:** the tier takes the checkpoint's FP4 as ggml MXFP4 blocks (`COLI_V4_TIER_MXFP4`): an E2M1 code and a UE8M0 scale per 32 weights either way, the codes moved to the GGUF's places. 12.8 MiB an expert instead of 15.0, and a form the frame's MoE runs (`cc_moe`), so no layer waits for the host.
+- **The engine's FP4 tier** (`DSV4_CUDA` on, its experts' own mirrors) adds the shared expert in its fused call; under a chain, which adds its own, the routed experts go through its group call alone and come back unrounded, as the CPU's MoE returns them there. The chain runs beside it only with `COLI_CUDA_V4_CHAIN=1`, for decode steps (its prompt keeps the engine's expert bank).
+
+DeepSeek V4 Flash REAP on a GB10, all 5,676 experts on the card: decode 4.7 -> 10.2-10.3 tok/s, a 10.7K-token prompt 485 -> 26 s; six greedy tokens of a story with the same picks as the CPU alone, the largest logit difference 3.8-6.7 (the FP4 tier's own path: 2.7-5.5). Beside the FP4 tier: 4.7 -> 7.0 tok/s. The full V4 Flash (167 GB) streamed: no gain beside the FP4 tier, and the CUDA tier holds too few of its experts.
+
 ### DeepSeek V4.1 with a GGUF on CUDA: a prompt on the CUDA chain (`deepseek_v41_cuchain.h`)
 
 On the CUDA tier the CPU ran a prompt's layers: the sparse attention, the hyper-connections and the router were three fifths of a 4104-token prompt of V4.1-Flash UD-IQ1_S (526 s on an RTX PRO 4000). A prompt of more than one chunk (`COLI_CUDA_V41_ROWS`, 256 rows) now runs on the card layer by layer, as the Vulkan chain's `v41c_prompt_lw`, with `cuda_chain.cu`'s ops and their DeepSeek twins (`cuda_dsv4c.cuh`):

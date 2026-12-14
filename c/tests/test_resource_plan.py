@@ -78,14 +78,17 @@ def write_shard(path, tensors, f32_fill=None):
         stream.truncate(base + offset)
 
 
-def write_gguf(path, tensors, arch, blocks):
+def write_gguf(path, tensors, arch, blocks, nextn=0):
     """A GGUF v3 file as tools/gguf_reader.py reads it: (name, ggml type, dims in ggml
-    order) tensors of type 0 (F32) or 8 (Q8_0), the payload extended as write_shard's."""
+    order) tensors of type 0 (F32) or 8 (Q8_0), the payload extended as write_shard's;
+    nextn: its nextn_predict_layers (an MTP head's blocks past the model's)."""
     def text(value):
         return struct.pack("<Q", len(value.encode())) + value.encode()
-    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 2)
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 3 if nextn else 2)
     out += text("general.architecture") + struct.pack("<I", 8) + text(arch)
     out += text(f"{arch}.block_count") + struct.pack("<II", 4, blocks)
+    if nextn:
+        out += text(f"{arch}.nextn_predict_layers") + struct.pack("<II", 4, nextn)
     offset = 0
     for name, kind, dims in tensors:
         count = 1
@@ -221,6 +224,23 @@ class ResourcePlanTest(unittest.TestCase):
             for case in cases:
                 with self.subTest(engine_group=group, case=case[:2]):
                     self.assertEqual(_auto_tune(*case, False, engine_group=group), {})
+
+    def test_unified_memory_streaming_reads_direct_and_queued(self):
+        """A GPU that shares the host's memory, the model streamed from the disk: colibri.c's
+        expert reads O_DIRECT, piped, prefetched and on io_uring (GLM-5.3 on a GB10); a
+        discrete card or a model in memory keeps the generic knobs."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 128 * GB,
+                "free_bytes": 120 * GB}]
+        want = {"DIRECT": "1", "PIPE": "1", "PILOT_REAL": "1", "URING": "1", "PIPE_WORKERS": "32"}
+        tune = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertEqual({k: tune[k]["value"] for k in want}, want)
+        discrete = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=False)
+        self.assertFalse(set(want) & set(discrete))
+        resident = _auto_tune("compute", 1.0, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertFalse(set(want) & set(resident))
+        self.assertEqual(_auto_tune("disk", 0.60, gpu, 1, False, engine_group="glm53", unified=True), {})
 
     def test_v41_gateway_sizes_cap_from_ram_without_auto_tier(self):
         from openai_server import cap_for_arch
@@ -770,6 +790,104 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertTrue(any("share one physical memory" in warning
                             for warning in plan["warnings"]))
 
+    def test_unified_memory_automatic_budgets_leave_the_system_its_share(self):
+        # a model larger than the memory, on a GB10: the tier and the RAM budget together leave the system its share
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(self.model, available_memory=121 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]["budget_bytes"]
+        vram = plan["tiers"]["vram"]["budget_bytes"]
+        from resource_plan import UNIFIED_SYSTEM_GB, UNIFIED_SYSTEM_FRACTION
+        self.assertLessEqual(ram + vram, 121 * GB - max(UNIFIED_SYSTEM_GB * GB, int(121 * GB * UNIFIED_SYSTEM_FRACTION)))
+
+    def test_glm53_mtp_head_bytes(self):
+        # GLM-5.3's MTP head on the card (g53u_mtp_setup): the GGUF's blocks past block_count less nextn_predict_layers,
+        # and the verify's KDA copies; nothing without a head, with GLM53_MTP=0 or GLM53_MTP_CUDA=0, for another family
+        # or a checkpoint that is not a GGUF
+        from resource_plan import glm53_mtp_device_bytes
+        d = self.model / "g53"
+        d.mkdir()
+        tensors = [("blk.0.attn_q.weight", 8, [64, 4]), ("blk.1.ffn_up_exps.weight", 8, [64, 4, 2]),
+                   ("blk.1.nextn.eh_proj.weight", 8, [64, 8])]
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2, nextn=1)
+        (d / "gguf.json").write_text(json.dumps({"gguf": "m.gguf"}))
+        head = (64 * 4 * 2 + 64 * 8) // 32 * 34
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), head + (150 << 20))
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP_CUDA": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "qwen38", {}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(self.model, "glm53", {}), 0)
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), 0)
+
+    def test_unified_memory_counts_a_dflash_drafter(self):
+        # a DFlash2 drafter's weights, context cache and rows come out of the shared pool, not the tier's room
+        from resource_plan import dflash_device_bytes
+        drafter = self.model / "drafter"
+        drafter.mkdir()
+        (drafter / "config.json").write_text(json.dumps({
+            "hidden_size": 256, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 64,
+            "dflash_config": {"target_layer_ids": [1, 2, 3]}}))
+        (drafter / "model.safetensors").write_bytes(b"\0" * 1000)
+        env = {"COLI_DFLASH": str(drafter)}
+        expect = 1000 + 2 * 2 * 128 * 1024 * 4 + 8192 * (3 * 256 + 2 * 256 + 2 * 128 + 64) * 4
+        self.assertEqual(dflash_device_bytes(env, 1024), expect)
+        self.assertEqual(dflash_device_bytes({}, 1024), 0)
+        self.assertEqual(dflash_device_bytes({"COLI_DFLASH": str(self.model / "nothing")}, 1024), 0)
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB, "free_bytes": 128 * GB, "unified_memory": True}]
+        bare = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                          physical_cpus=8, cpu_sockets=1, env={})
+        drafted = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                             physical_cpus=8, cpu_sockets=1, env=env)
+        self.assertEqual(bare["tiers"]["vram"]["budget_bytes"] - drafted["tiers"]["vram"]["budget_bytes"], expect)
+        # the prefix store's budget too: COLI_PREFIX_STORE_MB, 4 GiB unset, none with the store off
+        from resource_plan import prefix_store_bytes
+        self.assertEqual(prefix_store_bytes({}), 4096 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE_MB": "512"}), 512 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE": "0"}), 0)
+        off = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                         physical_cpus=8, cpu_sockets=1, env={"COLI_PREFIX_STORE": "0"})
+        self.assertEqual(off["tiers"]["vram"]["budget_bytes"] - bare["tiers"]["vram"]["budget_bytes"], 4096 << 20)
+        own = [dict(gpus[0], unified_memory=False, free_bytes=8 * GB)]   # a card of its own: the engine reserves it there
+        self.assertEqual(build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env=env)["tiers"]["vram"]["budget_bytes"],
+                         build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env={})["tiers"]["vram"]["budget_bytes"])
+
+    def test_unified_memory_keeps_a_ram_cache_for_a_model_larger_than_the_pool(self):
+        # the tier would take all the pool: the RAM tier keeps its slots (a plan with none is one the engine refuses)
+        from resource_plan import UNIFIED_RAM_SLOTS
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20   # 256 experts of 64 MB: 16 GB of experts, more than the pool below (sparse files)
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(big, available_memory=20 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]
+        self.assertGreater(plan["model"]["expert_bytes"], plan["tiers"]["vram"]["budget_bytes"])
+        self.assertGreaterEqual(ram["cache_slots_per_layer"], 32)
+        self.assertEqual(UNIFIED_RAM_SLOTS, 32)
+        self.assertFalse([w for w in plan["warnings"] if "cannot hold one expert slot" in w])
+        self.assertLessEqual(ram["budget_bytes"] + plan["tiers"]["vram"]["budget_bytes"], 20 * GB - 4 * GB)
+        self.assertEqual(plan["tiers"]["vram"]["card_extra_bytes"], 0)   # not every expert on the card: nothing beside
+
     def test_nvidia_compute_capability_is_read_when_the_driver_has_it(self):
         from resource_plan import _discover_nvidia_gpus
         ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="0, Quadro P2000, 5120, 5000, 6.1\n", stderr="")
@@ -1289,6 +1407,19 @@ memInfo.free:                     23.50 GB (97%)
         write_shard(self.model / "model-mtp.safetensors", head)
         return config
 
+    def test_qwen38_macos_slack_is_half_with_direct_reads(self):
+        # macOS: Qwen3.8's expert reads skip the file cache (F_NOCACHE), half of colibri.c's 2.5 GB slack
+        import resource_plan
+        self.write_qwen38()
+        kwargs = dict(context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        with mock.patch.object(resource_plan.sys, "platform", "linux"):
+            linux = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+        with mock.patch.object(resource_plan.sys, "platform", "darwin"):
+            mac = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+            buffered = build_plan(self.model, env={"Q38_DIRECT": "0"}, **kwargs)["tiers"]["ram"]
+        self.assertEqual(linux["runtime_bytes"] - mac["runtime_bytes"], int(1.25 * GB))
+        self.assertEqual(buffered["runtime_bytes"], linux["runtime_bytes"])
+
     def test_qwen38_mtp_head_is_priced_when_the_engine_attaches_it(self):
         # qwen38_core.h attaches the checkpoint's MTP head by default: its dense
         # tensors stay resident and its experts get a cache of the layers' cap
@@ -1433,10 +1564,20 @@ memInfo.free:                     23.50 GB (97%)
         # qwen36_tier.c reads CUDA_EXPERT_GB as GiB for the card, trunk included.
         # This card shares the host's memory: it gets the plan's budget with the
         # trunk back in, in GiB. A card of its own sizes itself; the user's wins.
-        tier = plan["tiers"]["vram"]["budget_bytes"] + 2 * MiB
+        # Every expert fits: the room the engine needs beside them (its trunk, the arena's rounding, a prompt chunk's
+        # slots) goes with them, the dense bytes past the trunk and at least a GB, within the pool.
+        vram_tier = plan["tiers"]["vram"]
+        self.assertGreaterEqual(vram_tier["budget_bytes"], plan["model"]["expert_bytes"])
+        self.assertEqual(vram_tier["card_extra_bytes"], plan["tiers"]["ram"]["dense_bytes"] - 2 * MiB + GB)
+        tier = vram_tier["budget_bytes"] + 2 * MiB + vram_tier["card_extra_bytes"]
         self.assertEqual(environment["CUDA_EXPERT_GB"], f"{tier / (1 << 30):.3f}")
+        # the engines on the shared tier take the experts' number in GB, with the arena's rounding beside them (at least a GB,
+        # within the pool) and not the trunk (their chain sizes itself apart)
+        self.assertEqual(vram_tier["card_round_bytes"], GB)
+        other = dict(plan, model=dict(plan["model"], family_id="glm53"))
+        self.assertEqual(environment_for_plan(other)["CUDA_EXPERT_GB"], f"{(vram_tier['budget_bytes'] + GB) / GB:.3f}")
         # the units, at a size where GB and GiB differ: 20 GB and a 3 GiB trunk
-        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30)
+        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30, card_extra_bytes=0)
         big = dict(plan, tiers=dict(plan["tiers"], vram=vram))
         self.assertEqual(environment_for_plan(big)["CUDA_EXPERT_GB"], "21.626")
         own = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB,
@@ -1445,6 +1586,31 @@ memInfo.free:                     23.50 GB (97%)
         self.assertNotIn("CUDA_EXPERT_GB", environment_for_plan(own))
         self.assertEqual(environment_for_plan(own, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")
         self.assertEqual(environment_for_plan(plan, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")   # and where it shares memory
+        # DeepSeek V4 on a shared pool that holds every expert: its RAM cache at its least (the engine preloads the
+        # experts onto the device through it); on a card of its own, or with experts left off the card, its own size
+        mm = dict(plan, model=dict(plan["model"], family_id="mimo"))   # MiMo on CUDA: int8 dense, the chain's form
+        self.assertEqual(environment_for_plan(mm)["MIMO_DENSE_BITS"], "8")
+        self.assertEqual(environment_for_plan(mm, {"MIMO_DENSE_BITS": "0"})["MIMO_DENSE_BITS"], "0")
+        self.assertNotIn("MIMO_DENSE_BITS", environment_for_plan(mm, cuda_enabled=False))
+        ds = dict(plan, model=dict(plan["model"], family_id="deepseek_v4"))
+        self.assertEqual(environment_for_plan(ds)["COLI_V4_EXPERT_SLOTS"], "22")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_MOE_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_ATTN_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds, {"COLI_V4_EXPERT_SLOTS": "40"})["COLI_V4_EXPERT_SLOTS"], "40")
+        ds_own = dict(own, model=dict(own["model"], family_id="deepseek_v4"))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(ds_own))
+        short = dict(ds, tiers=dict(ds["tiers"], vram=dict(ds["tiers"]["vram"], budget_bytes=ds["model"]["expert_bytes"] - 1)))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(short))
+        # a checkpoint's experts on the CUDA tier there (MXFP4 blocks, the chain's frame), not the engine's FP4 tier; a
+        # GGUF's (gguf.json beside them) and a pool that holds too few keep theirs, and the user's word wins
+        self.assertEqual(environment_for_plan(ds)["DSV4_CUDA"], "0")
+        self.assertEqual(environment_for_plan(ds, {"DSV4_CUDA": "1"})["DSV4_CUDA"], "1")
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(short))
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(ds_own))
+        with tempfile.TemporaryDirectory() as gdir:
+            (Path(gdir) / "gguf.json").write_text("{}", encoding="utf-8")
+            gg = dict(ds, model=dict(ds["model"], path=gdir))
+            self.assertNotIn("DSV4_CUDA", environment_for_plan(gg))
         self.assertEqual(environment["COLI_GPU"], "0")
         for variable in ("Q38_NATIVE_FP8", "Q38_NATIVE_BF16"):
             with self.subTest(variable=variable), self.assertRaisesRegex(

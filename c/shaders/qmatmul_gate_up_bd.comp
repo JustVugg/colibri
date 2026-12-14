@@ -21,6 +21,8 @@
 //   2  DeepSeek V4: gate and up rounded to bf16 first, then act 0's clamps and
 //      g * sigmoid(g) * u as its CPU computes it (act_v4 below); the route weight,
 //      bf16 and E4M3 rounding that follow run in expert_act_v4.comp
+//   3  relu(u)^2, an expert with no gate (Amazon Ergo): the gate binding is up's own
+//      tensor and is not read for a block format
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256) in;
@@ -193,7 +195,7 @@ void main() {
         } else if (p.fmt >= 100) { // block formats: the scales are in the rows (blockdec.glsl)
             uint units = uint(p.I) >> 5;
             for (uint un = uint(lane); un < units; un += uint(sgsize)) {
-                g += gg_unit(p.fmt, rb * 4u, un, uint(p.I));
+                if (p.act != 3) g += gg_unit(p.fmt, rb * 4u, un, uint(p.I));
                 u += gu_unit(p.fmt, rb * 4u, un, uint(p.I));
             }
         } else { // int4, per-row scale
@@ -210,6 +212,8 @@ void main() {
             h = p.a * situ_tanh(gt / p.a) * (1.0 / (1.0 + exp(-gt))) * (p.b * situ_tanh(ut / p.b));
         } else if (p.act == 2) {
             h = act_v4(gt, ut, p.limit);
+        } else if (p.act == 3) {
+            h = ut > 0.0 ? ut * ut : 0.0;
         } else {
             if (p.limit > 0.0) {
                 if (gt > p.limit) gt = p.limit;

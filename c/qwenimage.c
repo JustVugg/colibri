@@ -46,6 +46,7 @@
 #include <omp.h>
 #endif
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
+#include "compat.h"      /* compat_mem_available_gb: the load's threads */
 #include "coli_env.h"
 #define ST_GGUF   /* a gguf_import folder (gguf.json) reads as the checkpoint (st_gguf.h) */
 #include "st.h"
@@ -207,14 +208,16 @@ static st_tensor *need_tensor(shards *S, const char *name, int64_t n0, int64_t n
     return t;
 }
 
-/* How many layers load at once (COLI_IMG_LOAD_THREADS, default 4): each thread holds
- * one matrix's bf16 bytes while it quantizes them (up to ~140 MB for the text encoder's
- * MLP), so the count bounds the load's transient memory as well as its speed. */
+/* How many layers load at once (COLI_IMG_LOAD_THREADS; default 4, 16 with 16 GB available or
+ * more): each thread holds one matrix's bf16 bytes while it quantizes them (up to ~140 MB for
+ * the text encoder's MLP), so the count bounds the load's transient memory as well as its
+ * speed. A DGX Spark's 20 cores loaded the official Turbo checkpoint's text encoder and
+ * transformer in 38.9 s with 4, 13.6 s with 16 (the same picture). */
 static int qi_load_threads(void){
     static int n = 0;
     if (!n) {
         const char *e = getenv("COLI_IMG_LOAD_THREADS");
-        n = e && atoi(e) > 0 ? atoi(e) : 4;
+        n = e && atoi(e) > 0 ? atoi(e) : compat_mem_available_gb() >= 16.0 ? 16 : 4;
 #ifdef _OPENMP
         if (n > omp_get_max_threads()) n = omp_get_max_threads();
 #endif

@@ -25,6 +25,7 @@ void cut_note(int layer, int eid, const VktExpertSrc *src);
 int  cut_note_ref(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc);
 int  cut_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken);
 int  cut_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken);
+int  cut_takes(int S);
 int  cut_wants(int layer, int eid);
 int  cut_join(const float **rows);
 int cut_join_sum(const float **rows, const float *w, const float **sum);
@@ -76,6 +77,7 @@ static inline void cut_note(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(
 static inline int cut_note_ref(int l,int e,const VktExpertSrc *s,void (*r)(void *),void *c){(void)l;(void)e;(void)s;(void)r;(void)c;return 0;}
 static inline int  cut_issue(int l,const float *x,int S,int K,const int *i,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)t;return 0;}
 static inline int  cut_issue_w(int l,const float *x,int S,int K,const int *i,const float *w,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)t;return 0;}
+static inline int  cut_takes(int S){(void)S;return 0;}
 static inline int  cut_wants(int l,int e){(void)l;(void)e;return 0;}
 static inline int  cut_join(const float **r){(void)r;return 0;}
 static inline int  cut_join_sum(const float **r, const float *w, const float **s){(void)r;(void)w;*s=0;return 0;}

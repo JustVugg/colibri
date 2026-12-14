@@ -33,6 +33,15 @@
 #include "backend_vulkan.h"
 #include "tier.h"
 #include "ggml_quants.h"
+/* the plan's tier budget a CUDA tier on a shared-memory card reads (cu_tier.c defines VKT_PLAN_GB_ENV) */
+static int vkt_plan_gb_set(void) {
+#ifdef VKT_PLAN_GB_ENV
+    const char *g = getenv(VKT_PLAN_GB_ENV), *c = getenv("COLI_VK_TIER_GB");
+    return g && atof(g) > 0 && !(c && *c);
+#else
+    return 0;
+#endif
+}
 /* the tag of the tier's lines: cu_tier.c compiles this file again for a CUDA device as "[CUDA]" */
 #ifndef VKT_TAG
 #define VKT_TAG "[VK]"
@@ -225,6 +234,10 @@ static struct {
     double bw_up, cpu_row_ms;             /* measured: bytes per ms into a slot; CPU ms per (row, expert) */
     double late_prev, late_tc; int late_pairs;   /* the last big step's join: its estimate before, its time, its CPU pairs (vkt_cpu_late) */
     int big, big_fail, big_n, big_taken, said_fwd;
+    /* COLI_VK_TIER_ATS (a CUDA device that reads host memory, a GB10): a decode step's routed experts the device does not
+     * hold, from the engine's RAM (its load hook, else the disk) read by the device where they are, no copy (ats_take) */
+    int ats, an, aeid[64]; VktExpertSrc asrc[64]; void *ah[64]; ColiVkExpert *aex[64]; float *asc[64][3];
+    unsigned long long ats_steps, ats_experts, ats_pairs; double ats_load_ms;
     unsigned sk;                          /* sub-batches issued in this step */
     VSub hf[2];                           /* the two in flight */
     float *sy; size_t csy;                /* the step's device rows, S*K*hidden */
@@ -2935,9 +2948,127 @@ static const float *hy_keep_x(const float *src) {
     T.hy_src[T.hy_nx++] = src;
     return dst;
 }
+#ifndef VKT_ATS_OK
+#define coli_vk_device_ats() (0)
+#define coli_vk_tensor_wrap(...) (0)
+#endif
+/* the experts ats_take read in place, given back: their device structs (the tensors over the engine's bytes) freed, the
+ * engine's holds released; at the step's join, or where the step goes no further */
+static void ats_drop(void) {
+    for (int j = 0; j < T.an; j++) {
+        if (T.aex[j]) coli_vk_xb_expert_free(T.aex[j]);
+        if (T.ah[j] && T.c.release) T.c.release(T.c.load_ctx, T.ah[j]);
+        for (int k = 0; k < 3; k++) { free(T.asc[j][k]); T.asc[j][k] = NULL; }
+        T.aex[j] = NULL; T.ah[j] = NULL;
+    }
+    T.an = 0;
+}
+/* a RAM form whose codes the device holds as they come (convert_par's "the same bytes"): a GGUF's blocks, int8 rows,
+ * int4 pairs already v + 8, fp4 and fp8, bf16, f32; and rows of whole 4-byte words the same size both sides (a Q6_K
+ * row of 256 inputs is 210 bytes: padded on the device) */
+static int ats_kind_ok(VktFmt f, int fmt, int I) {
+    const VktSrc k = f.kind;
+    const int same = k >= VKT_SRC_GGML || k == VKT_SRC_I8_ROW || k == VKT_SRC_I8_GS || k == VKT_SRC_I4U_PAIRS_ROW ||
+                     k == VKT_SRC_I4U_PAIRS_GS || k == VKT_SRC_MXFP4_F32 || k == VKT_SRC_MXFP4_E8M0 || k == VKT_SRC_FP8_GS ||
+                     k == VKT_SRC_FP8_BLOCK || k == VKT_SRC_BF16 || k == VKT_SRC_F32;
+    const size_t rb = coli_vk_tensor_row_bytes(fmt, I);
+    return same && rb % 4 == 0 && src_row_bytes(k, I) == rb;
+}
+static int ats_form_ok(int layer) {
+    const __typeof__(T.form[0]) *f = &T.form[form_of(layer)];
+    return ats_kind_ok(f->gu, f->gu_fmt, T.c.hidden) && ats_kind_ok(f->dn, f->dn_fmt, T.c.inter);
+}
+/* a matrix's scales as the device reads them: the engine's where convert_par copies them as they are (NULL: none),
+ * else a float copy made for the step (*own, freed at ats_drop): ue8m0 to f32, fp8's [O/bs][I/bs] blocks a row each */
+static const void *ats_scales(VktFmt f, int I, int O, const void *scales, float **own) {
+    *own = NULL;
+    if (f.kind == VKT_SRC_BF16 || f.kind == VKT_SRC_F32 || f.kind >= VKT_SRC_GGML) return NULL;
+    if (!scales) return NULL;
+    if (f.kind != VKT_SRC_MXFP4_E8M0 && f.kind != VKT_SRC_FP8_BLOCK) return scales;
+    const size_t nb = ((size_t)I + f.gs - 1) / f.gs;
+    float *sc = malloc((size_t)O * nb * sizeof(float));
+    if (!sc) return NULL;
+    if (f.kind == VKT_SRC_MXFP4_E8M0) {
+        const uint8_t *e = scales;
+        for (size_t i = 0; i < (size_t)O * nb; i++) { uint32_t u = (uint32_t)e[i] << 23; memcpy(&sc[i], &u, 4); }
+    } else {
+        const float *b = scales;
+        for (int o = 0; o < O; o++) memcpy(sc + (size_t)o * nb, b + (size_t)(o / f.gs) * nb, nb * 4);
+    }
+    *own = sc;
+    return sc;
+}
+/* COLI_VK_TIER_ATS: a decode step's pairs whose experts the device does not hold (not resident, not in the hybrid
+ * pool) but the engine's RAM cache does (in_ram), at most 64 experts: the engine's load hook gives each expert's bytes
+ * (held until the join), a tensor over them each (coli_vk_tensor_wrap; the scales the step's own float copy where the
+ * device reads them in another form) and a group as a resident's. The CPU computed
+ * them before: GLM-5.3-Flash UD-IQ2_XXS on a GB10 with a third of its experts off the device spent 62-121 ms a token
+ * there, the disk's reads among them. */
+static int ats_take(int layer, int K, const int *idx, int n, int ng, int *total, int hyb) {
+    const int E = T.c.experts, H = T.c.hidden, F = T.c.inter;
+    const __typeof__(T.form[0]) *f = &T.form[form_of(layer)];
+    int want[64], nw = 0;
+    for (int i = 0; i < n && nw < 64; i++) {
+        const int e = idx[i];
+        if (e < 0 || e >= E || T.map[i] >= 0 || (hyb && T.hy_of[i] >= 0)) continue;
+        if (slot(layer, e)->state == VS_RESIDENT) continue;
+        /* the engine's RAM only: an expert still on the disk stays the CPU's, whose read runs while the device computes
+         * the step (a read here would hold the device back: GLM-5.3-Flash with a third of its experts off the device,
+         * 8.3 -> 10.7 tok/s reading them here, the disk the step's time either way) */
+        if (!T.c.in_ram(T.c.ram_ctx, layer, e)) continue;
+        int seen = 0;
+        for (int j = 0; j < nw && !seen; j++) seen = want[j] == e;
+        if (!seen) want[nw++] = e;
+    }
+    if (!nw) return ng;
+    const double t0 = vkt_now_ms();
+    int got = T.c.load_batch ? T.c.load_batch(T.c.load_ctx, layer, want, nw, T.asrc, T.ah) : 0;
+    if (got < 0) got = 0;
+    for (int j = got; j < nw; j++) {
+        T.ah[j] = NULL;
+        if (!T.c.load(T.c.load_ctx, layer, want[j], &T.asrc[j], &T.ah[j])) { T.ah[j] = NULL; break; }
+        got = j + 1;
+    }
+    T.ats_load_ms += vkt_now_ms() - t0;
+    T.an = got;
+    for (int j = 0; j < got; j++) {
+        T.aeid[j] = want[j]; T.aex[j] = NULL;
+        ColiVkTensor *t[3] = {NULL, NULL, NULL};
+        const void *src[3] = {T.asrc[j].g, T.asrc[j].u, T.asrc[j].d}, *ssrc[3] = {T.asrc[j].gs, T.asrc[j].us, T.asrc[j].ds};
+        int ok = 1;
+        for (int k = 0; k < 3 && ok; k++) {
+            const VktFmt kf = k < 2 ? f->gu : f->dn;
+            const int I = k < 2 ? H : F, O = k < 2 ? F : H;
+            const void *sc = ats_scales(kf, I, O, ssrc[k], &T.asc[j][k]);
+            ok = coli_vk_tensor_wrap(&t[k], k < 2 ? f->gu_fmt : f->dn_fmt, I, O, k < 2 ? f->gu_gs : f->dn_gs, src[k], sc);
+        }
+        if (ok) T.aex[j] = coli_vk_xb_expert(t[0], t[1], t[2]);
+        if (!T.aex[j]) for (int k = 0; k < 3; k++) if (t[k]) coli_vk_tensor_free(t[k]);
+    }
+    int took = 0;
+    for (int i = 0; i < n; i++) {
+        const int e = idx[i];
+        if (e < 0 || e >= E || T.map[i] >= 0 || (hyb && T.hy_of[i] >= 0) || *total >= T.max_dev_rows) continue;
+        int j = 0;
+        while (j < got && T.aeid[j] != e) j++;
+        if (j >= got || !T.aex[j]) continue;
+        int g = T.grp[e];
+        if (g < 0) {
+            if (!grow_groups(ng + 1)) continue;
+            g = ng++; T.grp[e] = g; T.touched[g] = e; T.bex[g] = T.aex[j]; T.brows[g] = 0;
+            T.ats_experts++;
+        }
+        T.brows[g]++; (*total)++; took++;
+        T.map[i] = g;
+    }
+    if (took) { T.ats_steps++; T.ats_pairs += (unsigned long long)took; }
+    (void)K;
+    return ng;
+}
 static int issue(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken) {
     if (S > 0 && K > 0) memset(taken, 0, (size_t)S * K);
     if (!T.on || T.inflight || layer < 0 || layer >= T.c.layers || S < 1 || K < 1) return 0;
+    if (T.an) ats_drop();   /* a step that ended without its join (a lost device): its holds back */
     if (!coli_vk_xb_ready()) {
         if (T.on) { coli_event(VKT_TAG " tier %s: the device stopped answering, the experts stay on the CPU", T.engine); T.on = 0; T.lost = 1; }
         return 0;
@@ -2991,7 +3122,9 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
         T.brows[g]++; total++; rows1 += v->dev;
         T.map[i] = g;                                   /* group for now, row index below */
     }
-    if (!ng && !T.hy_n) return 0;
+    if (T.ats && !T.d2 && S <= VKT_UP_ROWS && layer < T.main_layers && ats_form_ok(layer))
+        ng = ats_take(layer, K, idx, n, ng, &total, hyb);
+    if (!ng && !T.hy_n) { ats_drop(); return 0; }
     /* The balance: when the device has been the slower side, the experts the CPU
      * also holds in RAM beyond the device's share of the step's rows go back to the
      * CPU, whole experts (the CPU reads one once for all its rows); the ones only
@@ -3023,7 +3156,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
             }
             free(gone);
         }
-        if (!ng && !T.hy_n) return 0;
+        if (!ng && !T.hy_n) { ats_drop(); return 0; }
     }
     /* With a second device: the primary device's groups first, then the second's, so each
      * device's batch is a contiguous run of groups and of rows (rows0 rows on the first). */
@@ -3038,6 +3171,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
                 free(newg); free(tr); free(tt); free(tb);
                 for (int g = 0; g < ng; g++) T.grp[T.touched[g]] = -1;
                 for (int i = 0; i < n; i++) T.map[i] = -1;
+                ats_drop();
                 return 0;
             }
             for (int g = 0, a0 = 0, a1 = n0; g < ng; g++) newg[g] = slot(layer, T.touched[g])->dev ? a1++ : a0++;
@@ -3052,6 +3186,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     if (!grow_rows(total)) {
         for (int g = 0; g < ng; g++) T.grp[T.touched[g]] = -1;
         for (int i = 0; i < n; i++) T.map[i] = -1;
+        ats_drop();
         return 0;
     }
     int at = 0;
@@ -3100,7 +3235,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
         for (int p = 0; p < T.hy_n; p++) T.hy_hx[p] = &T.hy_v[p];
         took += T.hy_n;
     }
-    if (!took) return 0;
+    if (!took) { ats_drop(); return 0; }
     T.inflight = 1; T.S = S; T.K = K; T.steps++;
     /* T.full: the batch is in flight with the experts it took: a victim's device copy is
      * freed at its join */
@@ -3111,12 +3246,41 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     T.t_issued = vkt_now_ms();
     return took;
 }
+/* COLI_VK_TIER_DECODE (vkt_takes): 0 leaves decode-sized steps to the CPU, 1 hands them to the tier. Unset: on, and
+ * on Metal by the device's round trip (asked once, at the tier's start: a batch's wait an empty batch measures). A
+ * decode step on the tier waits for the device about twice a layer: on a paravirtual GPU (0.4-0.7 ms a wait) the
+ * CPU's grouped path was faster (Qwen4 UD-Q4_K_XL on a 16 GB Mac VM: 5.4 tok/s on the tier, 8.5-9.2 on the CPU);
+ * under 200 us a wait (Apple Silicon's own GPU) the tier takes them */
+static int tier_decode_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("COLI_VK_TIER_DECODE");
+        if (e && *e) v = *e != '0';
+        else if (!coli_vk_device_metal()) v = 1;
+        else {
+            const double us = coli_vk_device_wait_us();
+            v = us > 0 && us < 200.0;
+            fprintf(stderr, VKT_TAG " tier: a batch's round trip %.0f us on this device: decode steps on %s "
+                            "(COLI_VK_TIER_DECODE sets it)\n", us, v ? "the tier" : "the CPU's grouped path");
+        }
+    }
+    return v;
+}
+int vkt_takes(int S) { return __atomic_load_n(&T.on, __ATOMIC_RELAXED) && (S > VKT_UP_ROWS || tier_decode_on()); }
+/* a step the tier does not take: none of its experts taken, as issue() says when it declines (the engine reads the
+ * mask whatever the return, a device lost included) */
+static int declined(int S, int K, uint8_t *taken) {
+    if (taken && S > 0 && K > 0) memset(taken, 0, (size_t)S * K);
+    return 0;
+}
 int vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken) {
     T.late_pairs = 0;   /* vkt_cpu_late corrects only the join of the step it follows */
+    if (!vkt_takes(S)) return declined(S, K, taken);
     return issue(layer, x, S, K, idx, NULL, taken);
 }
 int vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken) {
     T.late_pairs = 0;
+    if (!vkt_takes(S)) return declined(S, K, taken);
     return issue(layer, x, S, K, idx, w, taken);
 }
 
@@ -3163,6 +3327,7 @@ int vkt_join(const float **rows) {
         if (T.share < 0.05f) T.share = 0.05f;
     }
     T.inflight = 0;
+    ats_drop();   /* the device is done with the engine's bytes */
     int n = T.S * T.K;
     for (int i = 0; i < n; i++)
         rows[i] = !(ok && ok1 && hok) ? NULL : T.map[i] >= 0 ? T.by[T.map[i]]
@@ -3545,11 +3710,24 @@ static void host_init(long long all) {
                         "of the model: the %lld its memory leaves and a copy of its own, from which the routed ones move up, up "
                         "to %d a forward; COLI_VK_TIER_PROMOTE sets it, COLI_VK_TIER_HOST=0 off%s)\n",
                 T.engine, held, human((double)lim, hb, sizeof hb), left, T.promote_rate, hl);
-    else
+    else {
+        /* Short of the experts the device leaves, the others come from the engine's RAM cache or the disk at every
+         * prompt chunk: on a 64 GB laptop a freshly imported Qwen4 GGUF read prompts at 72 tok/s with 8,019 of the
+         * 8,563 experts its card left in the pool, at 169 once the pool held them all (#3325). The room that takes,
+         * where RAM is what it lacks (not the driver's heap): COLI_VK_TIER_HOST_GB, or that much more free RAM. */
+        char hm[160] = "";
+        if (!hh[0] && fit < left) {
+            const double need = (double)left * (double)T.exp_bytes + (double)blk, have = (double)lim;
+            char x[32], y[32];
+            if (need > have) snprintf(hm, sizeof hm, "; the others from the RAM cache or the disk: a pool of %s holds them "
+                                                     "too (COLI_VK_TIER_HOST_GB, or %s more free RAM at the start)",
+                                      human(need, x, sizeof x), human(need - have, y, sizeof y));
+        }
         fprintf(stderr, VKT_TAG " tier %s: host pool on, %d experts in %s of system RAM the device reads over PCIe "
-                        "(the %lld its memory leaves%s%s%s%s; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)\n",
+                        "(the %lld its memory leaves%s%s%s%s%s; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)\n",
                 T.engine, T.dmax[2], human((double)lim, hb, sizeof hb), left, fit < left ? ", not all of them" : "",
-                hh[0] ? ": the driver's heap for it leaves " : "", hh, hl);
+                hh[0] ? ": the driver's heap for it leaves " : "", hh, hl, hm);
+    }
     if (T.ppart)
         fprintf(stderr, VKT_TAG " tier %s: promotions from the host pool, up to %d a forward, each device resident they "
                         "displace copied down into the place the newcomer left (COLI_VK_TIER_PROMOTE_PARTIAL)\n", T.engine, T.promote_rate);
@@ -3761,15 +3939,32 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     int have = coli_vk_mem_budget(&used, &bud);
     double heap_free = have ? (bud - used) * 1e9 : (double)coli_vk_device_local_bytes() * 0.8;
     T.uma = coli_vk_device_shares_ram();
+    {   /* COLI_VK_TIER_ATS (on): see ats_take */
+        const char *ae = getenv("COLI_VK_TIER_ATS");
+        T.ats = T.uma && !(ae && *ae == '0') && T.c.load && T.c.release && T.c.in_ram && coli_vk_device_ats();
+    }
     double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", 1.0) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
     const char *cap = getenv("COLI_VK_TIER_GB");
+#ifdef VKT_PLAN_GB_ENV
+    /* the CUDA tier on a card that shares the host's memory (a GB10): the plan's number for the shared pool
+     * (resource_plan.py's CUDA_EXPERT_GB, GB) where no COLI_VK_TIER_GB is set; the quarter below took 20.6 GiB of
+     * GLM-5.3-Flash UD-IQ2_XXS's 92.5 GB of experts there with 59 GB of the memory unused, 4-6 tok/s */
+    const char *plan_gb = T.uma && !(cap && *cap) ? getenv(VKT_PLAN_GB_ENV) : NULL;
+    if (plan_gb && atof(plan_gb) > 0) want = atof(plan_gb) * 1e9;
+    else
+#endif
     if (cap && *cap) want = atof(cap) * GiB;
     else if (T.uma) {
         double avail = (double)mem_available();
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
         want = ram_room / 4;
+        /* Metal: the tier takes a prompt's chunks only (vkt_takes) and the decode reads the CPU's RAM cache, so a
+         * cache sized to the RAM (--cap) left it nothing and the prompt's cold experts stayed on the CPU (Qwen4
+         * UD-Q4_K_XL on a 16 GB Mac, --cap 95: 15 -> 71 s). Its streaming slots and a few residents at least:
+         * 320 MiB is 64 slots and ~90 residents there, the 14.7 s prompt, four of the RAM cache's slots a layer. */
+        if (coli_vk_device_metal() && !tier_decode_on() && want < 320.0 * 1048576.0) want = 320.0 * 1048576.0;
     } else want = room;
     if (want > room) want = room;
     if (want < 0) want = 0;
@@ -3869,6 +4064,10 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         int want_st = !(se && *se == '0') && T.c.load && T.c.release && T.gemm_rows > 0;
         int slots = sn && *sn ? atoi(sn) : 64;
         if (slots > fit_raw / 2) slots = (int)(fit_raw / 2);
+        /* every expert resident: none is cold, the slots only what the residents leave (DeepSeek V4 Flash UD-Q2_K_XL
+         * on a GB10: 64 slots out of 11,023 left 49 of its 11,008 experts off the card, and their layers' experts out
+         * of the dense chain's frame) */
+        if (!(sn && *sn) && fit_raw >= all && slots > fit_raw - all) slots = (int)(fit_raw - all);
         if (want_st && slots >= 2) {
             if (fit > fit_raw - slots) fit = fit_raw - slots;
             T.st_ok = fit >= 2;
@@ -3912,6 +4111,11 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     }
     const char *bal = getenv("COLI_VK_TIER_BALANCE");
     T.balance = T.c.in_ram != NULL && !(bal && *bal == '0');
+    /* a card that shares the host's memory, the experts a GGUF's blocks: the CPU's integer kernels for its i-quants run at
+     * a few GB/s on an Arm host (IQ2_XXS 7, Q3_K 2.3 on a GB10's), and a step's device time counts the frames queued
+     * before it, so rows went to the CPU that the card would have done sooner (MiMo-V2.6-Flash IQ2_XXS on a GB10: 58%
+     * of them, 6.1-9.5 tok/s against 7.5-10.7 without). COLI_VK_TIER_BALANCE=1 keeps it; its FP8 and int4 balance */
+    if (T.balance && !(bal && *bal) && T.uma && T.form[T.major].gu_fmt >= 100) T.balance = 0;
     T.share = 1.f;
     const char *r = getenv("COLI_VK_TIER_RATE");
     T.rate = r && *r ? atoi(r) : 16;
@@ -3962,7 +4166,8 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
                                  human((double)T.c.chain_bytes, hb, sizeof hb));
     if (T.stage_room) fprintf(stderr, "; %s for a prompt chunk's host pool experts", human((double)T.stage_room, hb, sizeof hb));
     fprintf(stderr, "), %s, %s queue, up to %d promotions per token%s%s",
-            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : "shared RAM: a quarter of what the expert cache leaves")
+            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : vkt_plan_gb_set() ? "shared RAM, the plan's share (CUDA_EXPERT_GB)"
+                                                                     : "shared RAM: a quarter of what the expert cache leaves")
                   : "device memory", coli_vk_xb_queue_shared() ? "shared" : "own", T.rate,
             T.balance ? ", balanced against the CPU" : "", T.sync ? ", uploads awaited (COLI_VK_TIER_SYNC)" : "");
     if (T.st_ok) fprintf(stderr, ", streaming cold experts of prompt steps through %d slots", T.st_slots);
@@ -3972,6 +4177,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
                 T.form[1].gu_fmt, T.xmax, human((double)T.x_bytes, hx, sizeof hx), human((double)T.x_budget, hp, sizeof hp));
     }
     fprintf(stderr, "\n");
+    (void)tier_decode_on();   /* asked here, outside any frame (on Metal it measures the device) */
     d2_init(fit, all, act);   /* COLI_VK_DEV2: the experts after these on a second device */
     host_init(all);           /* and the rest in system RAM the device reads */
     /* hybrid steps: a decode step's or a verify's host pool experts of block types on the CPU,
@@ -4014,6 +4220,9 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.gave_up) fprintf(stderr, " | %llu uploads given up for room the engine gave back", T.gave_up);
     if (T.balance) fprintf(stderr, " | balance: device share %.2f, %llu rows handed to the CPU", T.share, T.handed);
     if (T.chain_served) fprintf(stderr, " | in the dense chain: %llu routed experts with no host step", T.chain_served);
+    if (T.ats_steps)
+        fprintf(stderr, " | read in place from RAM: %llu decode steps, %llu experts, %llu pairs (%.1f ms loading them; "
+                "COLI_VK_TIER_ATS=0: the CPU's)", T.ats_steps, T.ats_experts, T.ats_pairs, T.ats_load_ms);
     if (T.hy_steps || T.hyb_steps) {
         fprintf(stderr, " | hybrid: %llu steps, %llu host pool pairs computed by the CPU in place (%.1f ms, %.0f us a pair)",
                 T.hy_steps, T.hy_pairs, T.hy_ms, T.hy_ms * 1e3 / (double)(T.hy_pairs + T.hyb_pairs));
@@ -4196,8 +4405,8 @@ int vkt_ram_first(int layer, int eid) {
     VSlot *s = __atomic_load_n(&T.s, __ATOMIC_ACQUIRE);
     uint32_t *routed = __atomic_load_n(&T.routed_at, __ATOMIC_ACQUIRE), *seq = __atomic_load_n(&T.layer_seq, __ATOMIC_ACQUIRE);
     int L = T.c.layers, E = T.c.experts;
-    if (!__atomic_load_n(&T.on, __ATOMIC_RELAXED) || !T.excl || !s || !routed || !seq ||
-        layer < 0 || layer >= L || eid < 0 || eid >= E) return 0;
+    if (!__atomic_load_n(&T.on, __ATOMIC_RELAXED) || !T.excl || !s || !routed || !seq || !tier_decode_on() ||
+        layer < 0 || layer >= L || eid < 0 || eid >= E) return 0;   /* the CPU's decode reads them from RAM */
     size_t i = (size_t)layer * E + eid;
     if (__atomic_load_n(&routed[i], __ATOMIC_RELAXED) == __atomic_load_n(&seq[layer], __ATOMIC_ACQUIRE)) return 0;
     return __atomic_load_n(&s[i].state, __ATOMIC_RELAXED) == VS_RESIDENT;

@@ -413,6 +413,43 @@ static const st_gg_name st_gg_mimo_layer[] = {
     {"ffn_gate_inp.weight", "mlp.gate.weight"}, {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
     {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"}, {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
     {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    /* the MTP layers (blk.<L + j> of the mtp-*.gguf beside the model, gguf.json "mtp") */
+    {"nextn.eh_proj.weight", "eh_proj.weight"}, {"nextn.enorm.weight", "enorm.weight"},
+    {"nextn.hnorm.weight", "hnorm.weight"}, {"layer_output_norm.weight", "final_layernorm.weight"},
+    {NULL, NULL}};
+/* the MTP file's layers alone: its embedding and head are the model's (the engine reads the model's) */
+static const st_gg_name st_gg_none_glob[] = {{NULL, NULL}};
+
+/* Amazon Ergo (ergo): llama.cpp's names, as the release names them (ergo.c reads the release).
+ * Two matrices keep the GGUF's orientation under names of their own: the router [E, H] (the
+ * release's gate_kernel is [H, E]) and the shared expert's [out, in] (the release's (in, out)).
+ * The routed experts per expert, the [E][rows][cols] tensors split. */
+static const st_gg_name st_gg_ergo_glob[] = {
+    {"token_embd.weight", "tok_embeddings.weight"}, {"output_norm.weight", "norm.weight"},
+    {"output.weight", "output.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_ergo_layer[] = {
+    {"attn_norm.weight", "attention_norm.weight"}, {"attn_qkv.weight", "attention.wqkv.weight"},
+    {"attn_output.weight", "attention.wo.weight"},
+    {"attn_q_norm.weight", "attention.q_norm.weight"}, {"attn_k_norm.weight", "attention.k_norm.weight"},
+    {"post_attention_norm.weight", "post_attention_norm.weight"}, {"attn_resid_scale.weight", "post_attention_residual.scale"},
+    {"ffn_norm.weight", "ffn_norm.weight"}, {"post_ffw_norm.weight", "post_ffn_norm.weight"},
+    {"ffn_resid_scale.weight", "post_ffn_residual.scale"},
+    {"ffn_up.weight", "feed_forward.up.weight"}, {"ffn_down.weight", "feed_forward.down.weight"},
+    {"ffn_gate_inp.weight", "feed_forward.router.weight"}, {"exp_probs_b.bias", "feed_forward.router_bias"},
+    {"ffn_post_exp_norm.weight", "feed_forward.expert_output_norm.scale"},
+    {"ffn_up_shexp.weight", "feed_forward.shared_up.weight"}, {"ffn_down_shexp.weight", "feed_forward.shared_down.weight"},
+    {"ffn_post_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
+    {"ffn_up_exps.weight", "feed_forward.experts.%d.up"}, {"ffn_down_exps.weight", "feed_forward.experts.%d.down"},
+    /* antirez's DwarfStar GGUF (antirez/ergo-gguf): the same tensors under names of its own, the
+     * matrices in the same orientation (the shared up's rows the release's columns, the router's
+     * too: checked against the release's bytes, layer 1) and the residual gates as released,
+     * not folded (layer 1's attention gate bit for bit) */
+    {"post_attn_norm.weight", "post_attention_norm.weight"}, {"attn_residual.weight", "post_attention_residual.scale"},
+    {"post_ffn_norm.weight", "post_ffn_norm.weight"}, {"ffn_residual.weight", "post_ffn_residual.scale"},
+    {"exp_probs_b.weight", "feed_forward.router_bias"},
+    {"ffn_exp_norm.weight", "feed_forward.expert_output_norm.scale"},
+    {"ffn_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
     {NULL, NULL}};
 
 /* OLMoE (olmoe): conversion/olmo.py OlmoeModel, the checkpoint's names; q and k as the
@@ -511,6 +548,7 @@ static const st_gg_name st_gg_hy4_layer[] = {
 static const st_gg_map st_gguf_maps[] = {
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
+    {"ergo", "layers.%d.", st_gg_ergo_glob, st_gg_ergo_layer, NULL, NULL},
     {"glm-dsa", "model.layers.%d.", st_gg_gdsa_glob, st_gg_gdsa_layer, NULL, NULL},
     {"mistral-large4", "model.layers.%d.", st_gg_ml4_glob, st_gg_ml4_layer, NULL, NULL},
     {"glm5-next", "model.language_model.layers.%d.", st_gg_g5n_glob, st_gg_g5n_layer, NULL, NULL},
@@ -539,6 +577,7 @@ static const st_gg_map *st_gguf_map(const char *arch) {
 static gguf_ctx st_gguf_meta;
 static gguf_ctx st_gguf_head;   /* gguf.json "dspark": a draft head's own GGUF, when there is one */
 static gguf_ctx st_gguf_vis;    /* gguf.json "mmproj": Inkling-2's vision tower, when there is one */
+static gguf_ctx st_gguf_mtp;    /* gguf.json "mtp": MiMo's MTP layers' own GGUF, when there is one */
 static int st_gguf_active;
 
 static int st_gguf_dtype(int type) {
@@ -721,9 +760,11 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
     char *arena = NULL; jval *root = json_parse(buf, &arena);
     jval *gv = root ? json_get(root, "gguf") : NULL, *hv = root ? json_get(root, "dspark") : NULL;
     jval *av = root ? json_get(root, "arch") : NULL, *mv = root ? json_get(root, "mmproj") : NULL;
+    jval *tv = root ? json_get(root, "mtp") : NULL;
     const char *g = gv && gv->t == J_STR ? gv->str : NULL;
     if (!g || !*g) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no \"gguf\" path", gj);
-    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "";
+    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "", tpath[4096] = "";
+    if (tv && tv->t == J_STR && tv->str[0]) gguf_path_join(tpath, sizeof tpath, snap_dir, tv->str);
     if (av && av->t == J_STR) snprintf(jarch, sizeof jarch, "%s", av->str);
     gguf_path_join(path, sizeof path, snap_dir, g);
     if (hv && hv->t == J_STR && hv->str[0]) gguf_path_join(hpath, sizeof hpath, snap_dir, hv->str);
@@ -752,6 +793,14 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         const int was = S->n;
         st_gguf_index(S, H, st_gguf_map("dflash"), hpath, ha, (int)stages - 1, &experts, &renamed, &kept);
         head = S->n - was;
+    }
+    if (tpath[0] && arch && !strcmp(arch, "mimo2")) {   /* MiMo's MTP layers (the Qwen engines read their head themselves) */
+        gguf_ctx *T = &st_gguf_mtp;
+        if (gguf_open(T, tpath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", tpath, T->err);
+        const char *ta = gguf_get_str(T, "general.architecture");
+        if (!ta || strcmp(ta, "mimo2")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not MiMo's MTP layers (architecture '%s')", tpath, ta ? ta : "?");
+        const st_gg_map mt = {"mimo2", map->layer_fmt, st_gg_none_glob, map->layer, NULL, NULL};
+        st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
     }
     int vis = 0;
     if (mpath[0] && arch && (!strcmp(arch, "inkling2") || !strcmp(arch, "inkling2_loop"))) {   /* the vision tower's own file (the other engines read theirs) */
