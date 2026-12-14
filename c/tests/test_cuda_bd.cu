@@ -278,6 +278,32 @@ static void check(int t, int I, int O, int bench) {
             printf(" %d: %.1f us (%.0f GB/s)", S, best * 1e6, (double)mb / best / 1e9);
         }
         printf("\n");
+        /* BENCH_BATCH=n: a decode step's n routed experts of this type and shape in one batched launch
+         * (bd_gemv_i8_bk), each its own copy of the matrix, one row of x */
+        const int nb = getenv("BENCH_BATCH") ? atoi(getenv("BENCH_BATCH")) : 0;
+        if (nb > 0 && nb <= BD_BATCH_MAX) {
+            const uint4 *gq = bd_xq_quant_rows(xd, 1, I, 0);
+            float *yb = NULL;
+            cudaMalloc(&yb, (size_t)nb * O * 4);
+            double best = 1e9;
+            int okb = gq != NULL;
+            for (int k = 0; k < 5 && okb; k++) {
+                cudaDeviceSynchronize(); double t0 = now();
+                for (int j = 0; j < 40 && okb; j++) {
+                    BdBatch P = {};
+                    for (int z = 0; z < nb; z++) {
+                        P.W[z] = (const bd_u32 *)((uint8_t *)wb + mb * ((j * nb + z) % ncopy)); P.y[z] = yb + (size_t)z * O; P.r[z] = 0;
+                    }
+                    okb = bd_gemv_batch_launch(P, nb, fmt, g_tab, I, O, rw, gq, 1, g_smem, 0);
+                }
+                cudaDeviceSynchronize(); double dt = (now() - t0) / 40;
+                if (dt < best) best = dt;
+            }
+            if (okb) printf("  %-8s [%6d x %5d] x %d experts batched: %.1f us (%.0f GB/s)\n", ref_name(t), O, I, nb, best * 1e6,
+                            (double)mb * nb / best / 1e9);
+            else printf("  %-8s batched: not taken\n", ref_name(t));
+            cudaFree(yb);
+        }
         if (wb != wd) cudaFree(wb);
     }
 out:
@@ -491,7 +517,7 @@ static void check_moe(int tg, int td, int S, int K, int E, int D, int I) {
  * ink_vk_moe applies them (gate and up's outputs times the first, down's times the second); NVFP4 (40) through
  * its integer step (bdi_moe_has). A prompt chunk's rows (S past CC_MOE_FRAME_ROWS, CC_INK2_MOE_ROWS) go
  * through the f16 tiles with the same activation and scales (hcg_epi_glu), against the dequantized rows. */
-static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, int esc) {
+static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, int esc, int act = 1) {
     long rg = ref_row_bytes(tg, D), rd = ref_row_bytes(td, I);
     if (rg <= 0 || rd <= 0) return;
     int bg = ref_block_bytes(tg), bdb = ref_block_bytes(td);
@@ -520,6 +546,11 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
         es[2 * e] = esc ? 0.5f + (float)(rnd() % 1000) / 1000.f : 1.f; es[2 * e + 1] = esc ? 0.5f + (float)(rnd() % 1000) / 1000.f : 1.f;
     }
     const float ca = 7.f, cb = 9.f;   /* the caps: in reach of these rows' gate and up */
+    const float cl = 3.f;   /* act 2's limit (GLM-5.3's clamped SwiGLU), under some of these rows' gate and up */
+    auto glu = [&](double g, double u) -> double {
+        if (act == 2) { g = fmin(g, (double)cl); u = fmin(fmax(u, -(double)cl), (double)cl); return g / (1 + exp(-g)) * u; }
+        return ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb);
+    };
     float *x = (float *)malloc((size_t)S * D * 4), *w = (float *)malloc((size_t)S * K * 4), *y = (float *)malloc((size_t)S * D * 4);
     int *ids = (int *)malloc((size_t)S * K * 4);
     for (int i = 0; i < S * D; i++) x[i] = ((int)(rnd() % 20001) - 10000) * (S > 8 ? 1e-5f : 1e-4f);   /* the tiles' f16 range */
@@ -537,8 +568,9 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
     cudaMemcpy(dtab, htab, esc_off + (size_t)E * 8, cudaMemcpyHostToDevice); cudaMemcpy(dx_, x, (size_t)S * D * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, w, (size_t)S * K * 4, cudaMemcpyHostToDevice); cudaMemcpy(di, ids, (size_t)S * K * 4, cudaMemcpyHostToDevice);
     CcMoe mp = {};
-    mp.S = S; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 100 + tg; mp.fmt_d = 100 + td; mp.parts = 3; mp.E = E; mp.act = 1;
-    mp.x_row = D; mp.i_row = K; mp.w_row = K; mp.y_row = D; mp.h_off = -1; mp.esc_off = esc ? (int)esc_off : 0; mp.act_a = ca; mp.act_b = cb;
+    mp.S = S; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 100 + tg; mp.fmt_d = 100 + td; mp.parts = 3; mp.E = E; mp.act = act;
+    mp.x_row = D; mp.i_row = K; mp.w_row = K; mp.y_row = D; mp.h_off = -1; mp.esc_off = esc ? (int)esc_off : 0;
+    mp.act_a = act == 2 ? cl : ca; mp.act_b = act == 2 ? 0.f : cb;
     ok = ok && coli_cuda_moe_async(0, (const CcExpert *)dtab, dx_, di, dw, dh, dy, NULL, &mp, NULL) && cudaDeviceSynchronize() == cudaSuccess;
     cudaMemcpy(y, dy, (size_t)S * D * 4, cudaMemcpyDeviceToHost);
     double worst = 0;
@@ -553,7 +585,7 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
                     ref_quant(x + (size_t)s * D, D, xq, dxs, xss);
                     for (int o = 0; o < I; o++) {
                         double g = es[2 * e] * ref_dot(tg, G + e * gb + o * rg, D, xq, dxs, xss), u = es[2 * e] * ref_dot(tg, U + e * gb + o * rg, D, xq, dxs, xss);
-                        h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                        h[o] = (float)glu(g, u);
                     }
                     ref_quant(h, I, xq, dxs, xss);
                     for (int o = 0; o < D; o++) {
@@ -564,7 +596,7 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
                     for (int o = 0; o < I; o++) {
                         double g = es[2 * e] * ref_fdot(tg, G + e * gb + o * rg, D, x + (size_t)s * D);
                         double u = es[2 * e] * ref_fdot(tg, U + e * gb + o * rg, D, x + (size_t)s * D);
-                        h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                        h[o] = (float)glu(g, u);
                     }
                     for (int o = 0; o < D; o++) {
                         double v = es[2 * e + 1] * ref_fdot(td, Dn + e * db + o * rd, I, h);
@@ -579,8 +611,8 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
     }
     const double tol = S > 8 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles */
     if (!ok || !(worst <= tol))
-        { printf("FAIL moe SiTU %s/%s S %d%s: %s %.3g\n", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst); fails++; }
-    else printf("moe SiTU %-7s/%-7s S %d K %d%s: within %.2g of the %s\n", ref_name(tg), ref_name(td), S, K,
+        { printf("FAIL moe %s %s/%s S %d%s: %s %.3g\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst); fails++; }
+    else printf("moe %s %-7s/%-7s S %d K %d%s: within %.2g of the %s\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, K,
                 esc ? ", the scales outside the blocks" : "", worst, S > 8 ? "dequantized rows (f16 tiles)" : "CPU's integer form");
     cudaFree(dtab); cudaFree(dx_); cudaFree(dw); cudaFree(dy); cudaFree(dh); cudaFree(di);
     for (int i = 0; i < 3 * E; i++) if (tt[i]) coli_cuda_tensor_free(tt[i]);
@@ -847,6 +879,15 @@ int main(void) {
     for (int S : {1, 3, 40}) { check_moe_ink2(40, 40, S, 8, 16, 2048, 768, 1); check_moe_ink2(16, 16, S, 8, 16, 2048, 768, 0); check_moe_ink2(8, 8, S, 8, 16, 1024, 512, 1); }
     check_moe_ink2(19, 42, 40, 8, 16, 2048, 768, 0);   /* the Mini's UD-IQ2_XXS: IQ1_S gate and up, Q2_0 down (hcg's and hcm's tiles) */
     check_moe_ink2(12, 14, 300, 8, 16, 2048, 768, 1);  /* Q4_K and Q6_K at 128-row tiles (32 rows an expert and more) */
+    /* GLM-5.3-Flash's in the chain's frame (act 2, the clamped SwiGLU): UD-IQ2_XXS's IQ2_XXS gate and up with IQ3_XXS down,
+     * and its other layers' IQ2_S and IQ4_XS, at its 4096 x 2048 */
+    for (int S : {1, 2, 8, 40}) check_moe_ink2(16, 18, S, 8, 16, 4096, 2048, 0, 2);
+    check_moe_ink2(22, 23, 2, 8, 16, 4096, 2048, 0, 2);
+    check_moe_ink2(23, 23, 1, 8, 16, 4096, 2048, 0, 2);
+    /* DeepSeek V4 Flash UD-Q2_K_XL's two layers of MXFP4 down (bdi_moe_has: the routed experts' only), its 17-byte blocks at
+     * any byte: IQ2_XS and IQ3_XXS gate and up */
+    for (int S : {1, 2, 8, 40}) check_moe_ink2(17, 39, S, 6, 16, 4096, 2048, 0, 2);
+    check_moe_ink2(18, 39, 3, 6, 16, 4096, 2048, 0, 2);
     /* a prompt's rows of a layer in one call, down by slices (coli_cuda_moe_cols_async): Qwen3.8's shape, 40 experts,
      * the 64-row tiles (S 100) and the 128-row ones (S 2100), against one call of every output */
     for (int g : {42, 16}) for (int S : {100, 2100}) bench_moe(g, 42, S, 10, 40, 2560, 640, 0, 1);
@@ -864,6 +905,12 @@ int main(void) {
     }
     if (bench) {
         printf("BENCH (rows of x: 1 2 3 4)\n");
+        if (getenv("BENCH_T")) {   /* one type and shape: BENCH_T, BENCH_I, BENCH_O */
+            check(atoi(getenv("BENCH_T")), getenv("BENCH_I") ? atoi(getenv("BENCH_I")) : 4096,
+                  getenv("BENCH_O") ? atoi(getenv("BENCH_O")) : 8192, 1);
+            cudaFree(g_tab);
+            return fails != 0;
+        }
         const int bt[] = {12, 14, 8, 17, 22, 16, 21, 23, 11, 10};
         const int bs[][2] = {{2048, 248320}, {2048, 8192}, {8192, 2048}, {2048, 512}};
         for (size_t i = 0; i < sizeof bt / sizeof *bt; i++)

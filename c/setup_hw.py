@@ -1010,7 +1010,9 @@ def format_report(report):
             lines.append(f"          driver manifest: {gpu['vulkan_icd']}")
         shown = True
     for card in gpu.get("nvidia", []):
-        lines.append(f"  GPU     {card['name']} (NVIDIA, {fmt_gb(card.get('total_bytes'))} VRAM"
+        # a card with no memory of its own reports none (a GB10: nvidia-smi says [N/A]): it shares the RAM
+        memory = f"{fmt_gb(card.get('total_bytes'))} VRAM" if card.get("total_bytes") else "shares RAM"
+        lines.append(f"  GPU     {card['name']} (NVIDIA, {memory}"
                      + (f", compute {card['compute_cap']}" if card.get("compute_cap") else "")
                      + (f", driver {card['driver']}" if card.get("driver") else "") + ")")
         shown = True

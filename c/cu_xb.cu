@@ -17,6 +17,7 @@
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"
 #include "cu_tier_ops.h"
+#include "cuda_uma.h"
 #include "vk_alloc.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
 #include "cuda_chain.h"   /* CcExpert: the dense chain's table entry (cu_xb_expert_entry) */
@@ -78,6 +79,7 @@ struct ColiVkTensor {
     uint8_t *hw; float *hs;            /* the host pool's rows and scales as the CPU reads them */
     uint8_t *img;                      /* a device pool tensor's host image until it is committed */
     uint8_t *pimg; size_t pimg_cap;    /* a streaming slot's image page-locked, kept for its refills (COLI_CUDA_TIER_PIN_IMG) */
+    int wrap;                          /* over the caller's host bytes (cu_tensor_wrap): no pool range, nothing to free but itself */
 };
 struct ColiVkExpert { ColiVkTensor *g, *u, *d; };
 
@@ -158,6 +160,7 @@ static size_t cu_device_local_bytes(void) { return C.ready ? C.total : 0; }
 static int cu_mem_budget(double *used_gb, double *budget_gb) {
     size_t fr = 0, tot = 0;
     if (!cu_set() || cudaMemGetInfo(&fr, &tot) != cudaSuccess) return 0;
+    if (C.integrated) { fr = coli_uma_free(fr); if (fr > tot) fr = tot; }
     *used_gb = (double)(tot - fr) / 1e9; *budget_gb = (double)tot / 1e9;
     return 1;
 }
@@ -168,13 +171,13 @@ static int cu_dev_info(int dev, ColiVkDevInfo *out) {
     if (dev == 1) {
         out->name = C2.name; out->integrated = C2.integrated; out->shares_ram = C2.integrated;
         out->local_bytes = C2.total; out->buf_align = CU_ALIGN;
-        if (cudaSetDevice(C2.dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = fr; }
+        if (cudaSetDevice(C2.dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = C2.integrated ? coli_uma_free(fr) : fr; }
         cudaSetDevice(C.dev);
         return 1;
     }
     out->name = C.name; out->integrated = C.integrated; out->shares_ram = C.integrated;
     out->local_bytes = C.total; out->buf_align = CU_ALIGN;
-    if (cu_set() && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = fr; }
+    if (cu_set() && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = C.integrated ? coli_uma_free(fr) : fr; }
     return 1;
 }
 /* COLI_VK_DEV2=auto: the first CUDA device that is not the primary; =<index>: that CUDA device,
@@ -336,6 +339,7 @@ static ColiVkTensor *tensor_new(int k, int fmt, int I, int O, int gs, size_t pad
     return t;
 }
 static void tensor_release(ColiVkTensor *t) {   /* C.mx held */
+    if (t->wrap) { free(t); return; }
     pool_give(t->pool, t->wr); pool_give(t->pool, t->sr);
     C.pool[t->pool].tensors--; C.pool[t->pool].payload -= t->wbytes + t->sbytes;
     if (t->img != t->pimg) free(t->img);
@@ -1173,6 +1177,7 @@ static int cu_xb_sub_fit(int rows, int experts, size_t extra) {
     if (rows > 65535) rows = 65535;
     size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); return 0; }
+    if (C.integrated) fr = coli_uma_free(fr);
     const size_t held = (g_sub[0].cap + g_sub[1].cap) * cu_sub_dev_row();
     size_t by_dev = (fr / 2 + held) / (2 * cu_sub_dev_row()), by_host = extra / (2 * cu_sub_host_row());
     size_t r = (size_t)rows;
@@ -1341,6 +1346,40 @@ static float *cu_xb_step_begin(int S, int K, const float *x) { (void)S; (void)K;
 static const float *cu_xb_step_sum(const float *w, const uint8_t *use, double *ms) { (void)w; (void)use; (void)ms; return NULL; }
 static void cu_xb_step_end(void) {}
 
+/* a device that reads host memory as it is (cudaDevAttrPageableMemoryAccess through the host's page tables: a GB10) */
+static int cu_ats(void) {
+    static int v = -1;
+    if (v < 0) {
+        int p = 0, t = 0;
+        v = C.ready && C.integrated && cudaDeviceGetAttribute(&p, cudaDevAttrPageableMemoryAccess, C.dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&t, cudaDevAttrPageableMemoryAccessUsesHostPageTables, C.dev) == cudaSuccess && p && t;
+        (void)cudaGetLastError();
+    }
+    return v;
+}
+/* a tensor over the caller's host bytes, read by the device where they are (cu_ats): rows of whole 4-byte words as
+ * the device holds them (a GGUF's blocks, the per-row and grouped formats whose codes the tier keeps as they come),
+ * and the scales as the device reads them where the format has any (s); the host pool's flag (pool 5), so an expert
+ * of them is a host one where an entry tells; freed as a struct alone (tensor_release) */
+static int cu_tensor_wrap(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s) {
+    if (!t || !w || !cu_ats() || !cu_fmt_ok(fmt, I, gs) || O < 1 || ((uintptr_t)w & 3) || ((uintptr_t)s & 3)) return 0;
+    const int rw = cu_row_words(fmt, I);
+    if ((size_t)rw * 4 != cu_tensor_row_bytes(fmt, I)) return 0;   /* rows padded on the device: not the caller's bytes */
+    if (!cu_grouped(fmt)) gs = 0;
+    const size_t sf = cu_scale_floats(fmt, I, O, gs);
+    static float one_scale[1] = {1.0f};   /* a format with no scales of its own reads one (the uploader's sc[0] = 1) */
+    if (sf && !s) { if (sf != 1) return 0; s = one_scale; }
+    ColiVkTensor *n = (ColiVkTensor *)calloc(1, sizeof *n);
+    if (!n) return 0;
+    n->fmt = fmt; n->I = I; n->O = O; n->gs = gs; n->pool = 5; n->wrap = 1;
+    n->rowWords = rw; n->wbytes = n->wcap = (size_t)rw * 4 * (size_t)O;
+    n->sbytes = n->scap = sf * sizeof(float);
+    n->w = n->hw = (uint8_t *)w;
+    n->s = n->hs = sf ? (float *)s : NULL;
+    *t = n;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- the table */
 static const CuTierOps g_ops = {
     CU_TIER_OPS_VERSION,
@@ -1356,5 +1395,6 @@ static const CuTierOps g_ops = {
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
     cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin, cu_xb_sub_ready,
+    cu_ats, cu_tensor_wrap,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

@@ -2070,6 +2070,83 @@ def _q38_mtp_igpu_defaults(env, vulkan):
             _vk_flag(env, "COLI_VK_CHAIN") != 2)
 
 
+def dflash_device_bytes(env, context, rows=8192):
+    """What a DFlash2 drafter (COLI_DFLASH=<dir>, dflash_cuda.h) holds on the device: its weights as the
+    directory has them, its context cache (K and V of every drafter layer, f32, for the whole window:
+    df_reserve's cap) and a segment's rows (the target layers' taps, the inputs, K and V: rows of the
+    prompt's layer-major segment). Qwen3.8-Flash-Next's drafter at 128K: 1.2 GB of weights, 5.4 GB of
+    context and 0.7 GB of rows. 0 without a drafter or with a directory the engine would refuse."""
+    path = str((env or {}).get("COLI_DFLASH") or "").strip()
+    if not path or path == "0":
+        return 0
+    try:
+        folder = Path(path).expanduser()
+        cfg = json.loads((folder / "config.json").read_text())
+        D, L = int(cfg["hidden_size"]), int(cfg["num_hidden_layers"])
+        kvo = int(cfg["num_key_value_heads"]) * int(cfg["head_dim"])
+        taps = len((cfg.get("dflash_config") or {}).get("target_layer_ids") or []) or 1
+        weights = sum(f.stat().st_size for f in folder.glob("*.safetensors"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    context_cache = 2 * L * kvo * max(1, int(context)) * 4
+    row_bytes = (taps * D + 2 * D + 2 * kvo + int(cfg["head_dim"])) * 4
+    return int(weights + context_cache + max(1, int(rows)) * row_bytes)
+
+
+def glm53_mtp_device_bytes(model_dir, family_id, env):
+    """What glm53's CUDA chain puts on the card for the MTP head's drafts (g53u_mtp_setup): its block as the GGUF holds it
+    (the layers past block_count less nextn_predict_layers: GLM-5.3-Flash UD-IQ2_XXS's 2.6 GB, its routed experts the most
+    of it) and a verify's copies of the KDA state (about 150 MiB). A GB10 kept 5 GB of its memory with the head on and
+    the tier sized without it. 0 for another family, GLM53_MTP=0 or GLM53_MTP_CUDA=0, or a checkpoint that is not a GGUF
+    (the head then stays on the CPU, and drafts only with GLM53_MTP=1)."""
+    env = env or {}
+    if family_id != "glm53" or str(env.get("GLM53_MTP", "")).strip() == "0" or str(env.get("GLM53_MTP_CUDA", "")).strip() == "0":
+        return 0
+    try:
+        src = _gguf_sources(model_dir) if model_dir else None
+    except (OSError, ValueError):
+        return 0
+    if not src:
+        return 0
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gguf_reader", Path(__file__).resolve().parent / "tools" / "gguf_reader.py")
+    gr = importlib.util.module_from_spec(spec); spec.loader.exec_module(gr)
+    last, total, block = None, 0, re.compile(r"^blk\.(\d+)\.")
+    for part in src[1]:
+        try:
+            reader = gr.GGUFReader(str(part), header_only=True)
+        except (OSError, ValueError):
+            return 0
+        try:
+            if last is None:
+                meta = reader.metadata
+                arch = meta.get("general.architecture", "")
+                blocks, nextn = meta.get(f"{arch}.block_count"), int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+                if not blocks or nextn <= 0:
+                    return 0
+                last = int(blocks) - nextn
+            for t in reader.tensors:
+                m = block.match(t["name"])
+                if m and int(m.group(1)) >= last:
+                    total += int(t["nbytes"])
+        finally:
+            reader.close()
+    return total + (150 << 20) if total else 0
+
+
+def prefix_store_bytes(env):
+    """The prefix store's budget (prefix_store.h coli_ps_init_env): COLI_PREFIX_STORE_MB, else at most 4096 MiB
+    (a quarter of what is free at the first request); 0 with COLI_PREFIX_STORE=0. It fills as prompts are read."""
+    env = env or {}
+    if str(env.get("COLI_PREFIX_STORE", "")).strip() == "0":
+        return 0
+    mb = str(env.get("COLI_PREFIX_STORE_MB", "")).strip()
+    try:
+        return max(0, int(mb)) << 20 if mb else 4096 << 20
+    except ValueError:
+        return 4096 << 20
+
+
 def _q38_mtp_head(info, env, vulkan):
     """Price Qwen3.8's MTP head when the engine attaches it (qwen38_core.h,
     q38_mtp_attach): on by default when the config names one head and the
@@ -2748,6 +2825,16 @@ def memory_limit(*, cgroup_root=Path("/sys/fs/cgroup"),
         return None
     return _cgroup_memory_remaining(cgroup_root=cgroup_root, proc_cgroup_path=proc_cgroup_path,
                                     proc_mountinfo_path=proc_mountinfo_path, whole=True)
+
+
+#: the expert slots a layer the RAM tier keeps on unified memory before the GPU's tier takes the rest of the shared
+#: pool (Qwen3.8-Flash-Next Q6 on a GB10 ran at 30 a layer)
+UNIFIED_RAM_SLOTS = 32
+#: ... and at least this many where that puts every expert on the card (the RAM cache then only stages them)
+UNIFIED_RAM_SLOTS_MIN = 8
+#: what automatic budgets leave the system on unified memory: this many GiB, or this share of the memory if more
+UNIFIED_SYSTEM_GB = 4
+UNIFIED_SYSTEM_FRACTION = 0.04
 
 
 def _host_unified_memory():
@@ -3620,7 +3707,7 @@ def cpu_socket_count():
 
 
 def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_metal,
-               engine_group=None):
+               engine_group=None, unified=False):
     """Derive tuning knobs from the bottleneck classification."""
     tune = {}
     has_gpu = bool(gpus)
@@ -3662,6 +3749,18 @@ def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_meta
     elif not has_gpu and bottleneck_class == "disk":
         tune["PIPE"] = {"value": "1",
                         "reason": "overlap disk reads with resident expert compute"}
+    # A GPU that shares the host's memory (a GB10) streaming from its NVMe: the expert reads
+    # O_DIRECT and queued (the Windows launcher's defaults, plus io_uring's queue). GLM-5.3
+    # int4-g64 (419 GB) on a DGX Spark: buffered reads 0.6 GB/s, ~20 s a token cold; these
+    # 2.2-3.8 GB/s, a 12-token prompt 44 -> 15 s, decode 0.3 -> 0.5 tok/s.
+    if has_gpu and unified and bottleneck_class == "disk":
+        for key, value, reason in (
+                ("DIRECT", "1", "unified-memory GPU streaming from NVMe: O_DIRECT expert reads"),
+                ("PIPE", "1", "overlap disk reads with expert compute"),
+                ("PILOT_REAL", "1", "real cross-layer prefetch loads"),
+                ("URING", "1", "queued expert reads (io_uring)"),
+                ("PIPE_WORKERS", "32", "queue depth for the NVMe")):
+            tune[key] = {"value": value, "reason": reason}
 
     # NUMA: selective interleave for GPU hosts, blanket hint for CPU-only
     if cpu_sockets > 1 and has_gpu:
@@ -4002,16 +4101,59 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     requested_vram = max(0, requested_vram - trunk_placed)
     safe_vram = max(0, safe_vram - trunk_placed)
     requested_vram_before_clamp = requested_vram
-    unified_pool = max(0, available_memory - info["dense_bytes"] - runtime_bytes)
+    # The shared pool keeps the system its share when the budgets are automatic (UNIFIED_SYSTEM_GB, at least
+    # UNIFIED_SYSTEM_FRACTION of the memory): without it the tier took what the RAM tier left and the two together all
+    # of it (Qwen3.8-Flash-Next Q6, 169 GB, on a GB10 with 121 GB: a 101.7 GB tier and an 18.6 GB RAM budget, 0 GB left
+    # to the system). 12% (the RAM budget's elsewhere) cost the same model 15-30% of its decode there against the memory
+    # filled (--ram 112: 24-25 tok/s against 21-23); this keeps about 5 GB. An explicit --ram or --vram keeps its number.
+    unified_keep = max(int(UNIFIED_SYSTEM_GB * GB), int(available_memory * UNIFIED_SYSTEM_FRACTION))
+    unified_avail = max(0, available_memory - unified_keep) if (placement_unified and automatic_ram and vram_gb <= 0) \
+        else available_memory
+    # a DFlash2 drafter's memory (dflash_device_bytes) and the prefix store's (prefix_store_bytes) are the shared
+    # pool's too: Qwen3.8-Flash-Next UD-Q6_K_XL with its drafter at 128K left a GB10 3 GB of its memory after a long
+    # prompt, the tier sized as if neither were there
+    # GLM-5.3's MTP head on the card likewise (glm53_mtp_device_bytes)
+    later_bytes = (dflash_device_bytes(env_now, context) + prefix_store_bytes(env_now) +
+                   glm53_mtp_device_bytes(info.get("path"), resolved.descriptor.id, env_now)) if placement_unified else 0
+    unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes - later_bytes)
+    # ... and the RAM tier keeps a cache of its own before the tier takes the rest: the experts read from the disk
+    # pass through it (the same model with the tier given the whole pool: 0 slots a layer, a plan the engine refuses)
+    ram_floor = 0
+    if placement_unified and automatic_ram and vram_gb <= 0 and per_cap and not geometry.dense:
+        ram_floor = per_cap * min(UNIFIED_RAM_SLOTS, configured_experts or UNIFIED_RAM_SLOTS)
+        # every expert on the card, with the arena's rounding, beats the RAM cache's full floor: down to
+        # UNIFIED_RAM_SLOTS_MIN slots a layer where that is what they need (DeepSeek V4 Flash UD-Q2_K_XL, 90 GB of
+        # experts, on a GB10: the 32-slot floor left 870 of its 11,008 off the card)
+        least = per_cap * min(UNIFIED_RAM_SLOTS_MIN, configured_experts or UNIFIED_RAM_SLOTS_MIN)
+        whole = info["expert_bytes"] + max(GB, info["expert_bytes"] * 3 // 100)
+        if info["expert_bytes"] > 0 and unified_pool - ram_floor < whole <= unified_pool - least:
+            ram_floor = unified_pool - whole
     if placement_unified:
         # Unified devices expose one physical pool to CUDA and the host. Do not
         # let an expert tier consume pages that the RAM tier also believes are
         # available. Dense/runtime reservations are shared exactly once below.
-        requested_vram = min(requested_vram, unified_pool)
-    vram_limit = unified_pool if placement_unified else safe_vram
+        requested_vram = min(requested_vram, max(0, unified_pool - ram_floor))
+    vram_limit = max(0, unified_pool - ram_floor) if placement_unified else safe_vram
     vram_budget = min(requested_vram, vram_limit, info["expert_bytes"])
     vram_experts = int(vram_budget // typical) if typical else 0
     hot_bytes = min(info["expert_bytes"], vram_experts * typical)
+    # A shared pool's tier number is the card's whole allowance (CUDA_EXPERT_GB, its trunk included). A budget cut at
+    # the model's experts left the engine's trunk there, the arena's rounding and a prompt chunk's slots out of it: 550
+    # of Qwen3-Coder-30B UD-Q3_K_XL's 6,144 experts stayed on the CPU of a GB10 (decode 16-29 tok/s, a 10k prompt at
+    # 58). With every expert on the card the room beside them goes with it, within what the pool still has.
+    # The engines on the shared CUDA tier (vk_tier.c as cu_tier.c: GLM-5.3-Flash, MiMo, Inkling, Kimi, DeepSeek V4) size
+    # their chain apart and take CUDA_EXPERT_GB for the experts alone: the arena's rounding is the room they need beside
+    # them (card_round_bytes). Cut at the experts' own bytes, 94 of GLM-5.3-Flash UD-IQ2_XXS's 12,096 stayed off a
+    # GB10's card, a few in nearly every layer, and no layer could run its experts in the chain's frame.
+    card_extra = card_round = 0
+    if placement_unified and info["expert_bytes"] > 0 and vram_budget >= info["expert_bytes"]:
+        room = max(0, min(requested_vram, vram_limit) - vram_budget)
+        rounding = max(GB, info["expert_bytes"] * 3 // 100)
+        beside = max(0, info["dense_bytes"] - trunk_placed) + rounding
+        card_extra = min(room, beside)
+        # the arena's rounding before the RAM cache's floor: with every expert on the card that cache only stages them
+        # (GLM-5.3-Flash with its MTP head on a GB10: the floor took the rounding and 94 experts left the card)
+        card_round = min(max(0, min(requested_vram_before_clamp, unified_pool) - vram_budget), rounding)
     warnings = []
     for gpu in below:
         cc = gpu["compute_cap"]
@@ -4124,7 +4266,7 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
 
     tune = _auto_tune(bottleneck_class, projected_hit, planning_gpus, cpu_sockets,
                       plan_has_metal=False,
-                      engine_group=resolved.descriptor.engine_group)
+                      engine_group=resolved.descriptor.engine_group, unified=unified)
     # DRAFT/PIPE/PIN/NUMA stay colibri.c-only (#1585). These two are the
     # opposite leftover: the engines that size the expert LRU from their own
     # *EXPERT_GB variable, which RAM_GB does not set.
@@ -4182,7 +4324,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                     "warm_expert_bytes": warm_bytes, "cache_slots_per_layer": cap},
             "vram": {"role": "hot-experts", "devices": gpu_plan,
                      "budget_bytes": vram_budget, "hot_expert_bytes": hot_bytes,
-                     "trunk_bytes": trunk_placed,
+                     "trunk_bytes": trunk_placed, "card_extra_bytes": card_extra,
+                     "card_round_bytes": card_round,
                      "expert_capacity": vram_experts, "requires_host_backing": False},
         },
         "expected_bottleneck": bottleneck,
@@ -4271,6 +4414,30 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
         return result
 
     result.setdefault("COLI_CUDA", "1")
+    # MiMo on CUDA: the dense matrices in int8 (MIMO_DENSE_BITS=8), the form the CUDA dense part and its chain multiply; the
+    # official checkpoint's FP8 left them and the chain on the CPU (MiMo-V2.6-Flash on a GB10: 1.6-1.9 -> 3.8-5.0 tok/s).
+    # A GGUF's blocks go up as they are whatever it says.
+    if plan.get("model", {}).get("family_id") == "mimo" and result.get("COLI_CUDA") == "1":
+        result.setdefault("MIMO_DENSE_BITS", "8")
+    # DeepSeek V4 on a shared pool that holds every routed expert: the engine preloads them onto the device (its
+    # resident mirrors), each read through its RAM cache, which then keeps its size beside them: 37.5 GB beside DeepSeek
+    # V4 Flash REAP's 76 GB on a GB10, 1.8 GB of the memory left. The cache at its least instead (the 16 pinned
+    # slots and the 6 routed a layer), as the CUDA tier's GGUF path below takes it.
+    model = plan.get("model", {})
+    if (model.get("family_id") == "deepseek_v4" and model.get("expert_bytes", 0) > 0 and
+            vram["budget_bytes"] >= model["expert_bytes"] and
+            any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device))):
+        result.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        # and a prompt's attention block and MoE batched on the card, the MoE's bank filled from the resident
+        # mirrors (V4_MOE_BANK_RESIDENT): a 128-row chunk-layer's MoE 170 -> 51 ms there
+        result.setdefault("COLI_CUDA_ATTN_BATCH", "1")
+        result.setdefault("COLI_CUDA_MOE_BATCH", "1")
+        # A checkpoint's own experts (not a GGUF's): the CUDA tier instead of the engine's FP4 tier, which takes them
+        # as MXFP4 blocks (the same values), and the dense chain runs every layer with its routed experts in the frame
+        # (deepseek_v4_cuchain.h): DeepSeek V4 Flash REAP on a GB10, decode 4.7 -> 10.1-10.4 tok/s, a 2.6K-token
+        # prompt 116 -> 7 s
+        if not (Path(model.get("path", "")) / "gguf.json").is_file():
+            result.setdefault("DSV4_CUDA", "0")
     if "COLI_GPU" not in result and "COLI_GPUS" not in result:
         key = "COLI_GPU" if len(devices) == 1 else "COLI_GPUS"
         result[key] = ",".join(map(str, devices))
@@ -4280,11 +4447,12 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
     # all the cards, with qwen38's trunk already out: every card would get the
     # total, and the trunk would go twice. So a card of its own gets no number.
     # A card that shares the host's memory keeps one, in the tier's unit: there
-    # the plan's budget is what keeps the tier off the RAM cache's pages.
+    # the plan's budget is what keeps the tier off the RAM cache's pages, with the
+    # room the engine needs beside the experts when they all fit (card_extra_bytes).
     if plan.get("model", {}).get("family_id") not in ("qwen36", "qwen38"):
-        result.setdefault("CUDA_EXPERT_GB", f"{vram['budget_bytes'] / GB:.3f}")
+        result.setdefault("CUDA_EXPERT_GB", f"{(vram['budget_bytes'] + vram.get('card_round_bytes', 0)) / GB:.3f}")
     elif any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device)):
-        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0)
+        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0) + vram.get("card_extra_bytes", 0)
         result.setdefault("CUDA_EXPERT_GB", f"{tier / (1 << 30):.3f}")
     if result.get("PIN"):
         result.setdefault("PIN_GB", f"{vram['budget_bytes'] / GB:.3f}")

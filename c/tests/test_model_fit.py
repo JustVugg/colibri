@@ -147,6 +147,32 @@ class TheMeasurements(unittest.TestCase):
         self.assertGreater(gbs, 0.5)
         self.assertLess(gbs, 5000)
 
+    def test_the_isascii_scan_answers(self):
+        gbs = model_fit._scan_gbs(64 << 10, 1, 0.1, 1, "ascii")
+        self.assertIsNotNone(gbs)
+        self.assertGreater(gbs, 0.5)
+
+    def test_windows_counts_the_cores_with_isascii_in_memchr_terms(self):
+        # the UCRT's memchr reads a fraction of glibc's (#3395): on Windows the probe runs CPython's own
+        # isascii and scales it by the CPU's vector units; elsewhere, or without AVX2, memchr as before
+        calls = []
+        def scan(nbytes, procs, seconds, runs, kernel="find"):
+            calls.append(kernel)
+            return 130.0
+        saved = model_fit._scan_gbs, model_fit._win_vector_class
+        try:
+            model_fit._scan_gbs = scan
+            for vec, want, kernel in (("avx512", 130.0 * 7.3, "ascii"), ("avx2", 130.0 * 4.5, "ascii"),
+                                      ("arm64", 130.0 * 3.3, "ascii"), (None, 130.0, "find")):
+                calls.clear()
+                model_fit._win_vector_class = lambda vec=vec: vec
+                self.assertAlmostEqual(model_fit.measure_cpu_gbs(cpus=4), want, places=1)
+                self.assertEqual(calls, [kernel])
+        finally:
+            model_fit._scan_gbs, model_fit._win_vector_class = saved
+        if os.name != "nt":
+            self.assertIsNone(model_fit._win_vector_class())
+
     def test_the_disk_kind_is_one_of_four(self):
         self.assertIn(model_fit.disk_kind(str(C)), ("nvme", "ssd", "hdd", None))
         self.assertIn(model_fit.disk_kind(str(C / "no" / "such" / "folder")), ("nvme", "ssd", "hdd", None))

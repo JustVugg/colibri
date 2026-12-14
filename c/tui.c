@@ -614,7 +614,7 @@ static int http_get_sync(Http *h, const char *path, double timeout) {
     return h->state == 3 && h->status == 200 && h->buf ? 0 : -1;
 }
 
-static Http hc_chat, hc_health, hc_profile, hc_experts;
+static Http hc_chat, hc_health, hc_profile, hc_experts, hc_models;
 
 /* ---------------------------------------------------------------- what the terminal can draw */
 
@@ -668,7 +668,8 @@ static void probe_terminal(void) {
 /* ---------------------------------------------------------------- keys */
 
 enum { K_NONE, K_CHAR, K_ENTER, K_NEWLINE, K_BACK, K_DEL, K_LEFT, K_RIGHT, K_UP, K_DOWN, K_HOME, K_END,
-       K_PGUP, K_PGDN, K_TAB, K_BTAB, K_ESC, K_CTRL, K_FN, K_WHEELUP, K_WHEELDOWN, K_CLICK, K_DRAG, K_RELEASE, K_PBEGIN, K_PEND };
+       K_PGUP, K_PGDN, K_TAB, K_BTAB, K_ESC, K_CTRL, K_FN, K_WHEELUP, K_WHEELDOWN, K_CLICK, K_DRAG, K_RELEASE, K_PBEGIN, K_PEND,
+       K_RCLICK };
 enum { KM_SHIFT = 1, KM_ALT = 2, KM_CTRL = 4 };
 typedef struct {
     int k, mod, x, y;
@@ -677,7 +678,7 @@ typedef struct {
 
 #ifdef _WIN32
 static WCHAR hi_surrogate;
-static int win_button;
+static int win_button, win_rbutton;
 
 static int term_keys(Key *out, int max, int ms) {
     if (WaitForSingleObject(hin, (DWORD)ms) != WAIT_OBJECT_0) return 0;
@@ -692,12 +693,14 @@ static int term_keys(Key *out, int max, int ms) {
             MOUSE_EVENT_RECORD *m = &rec[i].Event.MouseEvent;
             k.x = m->dwMousePosition.X;
             k.y = m->dwMousePosition.Y - win_top;
-            int left = (m->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+            int left = (m->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0,
+                right = (m->dwButtonState & RIGHTMOST_BUTTON_PRESSED) != 0;
             if (m->dwEventFlags == MOUSE_WHEELED) k.k = (SHORT)HIWORD(m->dwButtonState) > 0 ? K_WHEELUP : K_WHEELDOWN;
             else if (m->dwEventFlags == MOUSE_MOVED) { if (left) k.k = K_DRAG; }
+            else if (right && !win_rbutton) k.k = K_RCLICK;
             else if (left && !win_button) k.k = K_CLICK;
             else if (!left && win_button) k.k = K_RELEASE;
-            if (m->dwEventFlags != MOUSE_WHEELED) win_button = left;
+            if (m->dwEventFlags != MOUSE_WHEELED) { win_button = left; win_rbutton = right; }
             if (k.k) out[n++] = k;
             continue;
         }
@@ -729,7 +732,7 @@ static int term_keys(Key *out, int max, int ms) {
             for (DWORD j = i + 1; j < nr && !more; j++)
                 more = rec[j].EventType == KEY_EVENT && rec[j].Event.KeyEvent.bKeyDown;
             if (more) { k.k = K_CHAR; k.cp = '\n'; }
-            else k.k = (k.mod & KM_CTRL) ? K_NEWLINE : K_ENTER;
+            else k.k = (k.mod & (KM_CTRL | KM_SHIFT | KM_ALT)) ? K_NEWLINE : K_ENTER;   /* shift, ctrl or alt: a line break */
             break;
         }
         case VK_BACK: k.k = K_BACK; break;
@@ -787,17 +790,55 @@ static int csi_mod(int p) {
     return r;
 }
 
-/* one key from the front of ib: the bytes it used, or 0 while it is not complete
+/* a function key by the number before a CSI sequence's ~ (xterm, tmux, rxvt, PuTTY, st: 11-15 are F1-F5,
+   17-21 F6-F10, 23 and 24 F11 and F12), 0 none */
+static int csi_fn(int p) {
+    if (p >= 11 && p <= 15) return p - 10;
+    if (p >= 17 && p <= 21) return p - 11;
+    if (p == 23 || p == 24) return p - 12;
+    return 0;
+}
+/* a key by its code with its modifiers, as CSI u (kitty, WezTerm, Ghostty, foot, iTerm2) and xterm's
+   modifyOtherKeys (ESC [ 27 ; mod ; code ~) send it: enter with shift, ctrl or alt a line break */
+static void code_key(Key *k, int code, int mod) {
+    k->mod = mod;
+    if (code == 13) k->k = mod ? K_NEWLINE : K_ENTER;
+    else if (code == 9) k->k = mod & KM_SHIFT ? K_BTAB : K_TAB;
+    else if (code == 127 || code == 8) k->k = K_BACK;
+    else if (code == 27) k->k = K_ESC;
+    else if (code >= 0x20 && code < 0x110000) {
+        if ((mod & KM_CTRL) && code < 0x80 && isalpha(code)) {
+            k->k = K_CTRL;
+            k->cp = (uint32_t)tolower(code);
+            k->mod = mod & ~KM_CTRL;
+        } else {
+            k->k = K_CHAR;
+            k->cp = (uint32_t)code;
+        }
+    }
+}
+
+/* one key from the front of b (n bytes): the bytes it used, or 0 while it is not complete
    (with force, an unfinished sequence counts as the key it starts with) */
-static int parse_key(Key *k, int force) {
-    const unsigned char *b = ib;
-    int n = ibn;
+static int parse_at(const unsigned char *b, int n, Key *k, int force) {
     memset(k, 0, sizeof *k);
     if (b[0] == 0x1b) {
         if (n == 1) {
             if (!force) return 0;
             k->k = K_ESC;
             return 1;
+        }
+        if (b[1] == '[' && n > 2 && b[2] == '[') {   /* the Linux console's F1-F5: ESC [ [ A..E */
+            if (n < 4) {
+                if (!force) return 0;
+                k->k = K_ESC;
+                return 1;
+            }
+            if (b[3] >= 'A' && b[3] <= 'E') {
+                k->k = K_FN;
+                k->cp = (uint32_t)(b[3] - 'A' + 1);
+            }
+            return 4;
         }
         if (b[1] == '[') {
             int i = 2;
@@ -816,9 +857,10 @@ static int parse_key(Key *k, int force) {
                 if (fin == '~' && p[0] == 201) { in_paste = 0; k->k = K_PEND; }
                 return i + 1;
             }
-            if (lt) { /* SGR mouse: wheel, left press and release, motion with the left button held */
+            if (lt) { /* SGR mouse: wheel, left press and release, motion with the left button held, right press */
                 if (p[0] & 64) k->k = (p[0] & 1) ? K_WHEELDOWN : K_WHEELUP;
                 else if ((p[0] & 3) == 0) k->k = (p[0] & 32) ? K_DRAG : fin == 'M' ? K_CLICK : K_RELEASE;
+                else if ((p[0] & 3) == 2 && !(p[0] & 32) && fin == 'M') k->k = K_RCLICK;
                 k->x = p[1] - 1;
                 k->y = p[2] - 1;
                 return i + 1;
@@ -832,6 +874,11 @@ static int parse_key(Key *k, int force) {
             case 'H': k->k = K_HOME; break;
             case 'F': k->k = K_END; break;
             case 'Z': k->k = K_BTAB; break;
+            case 'P': case 'Q': case 'R': case 'S':   /* xterm's F1-F4 with a modifier: ESC [ 1 ; mod P */
+                k->k = K_FN;
+                k->cp = (uint32_t)(fin - 'P' + 1);
+                break;
+            case 'u': code_key(k, p[0], csi_mod(p[1])); break;
             case '~':
                 switch (p[0]) {
                 case 1: case 7: k->k = K_HOME; break;
@@ -839,8 +886,14 @@ static int parse_key(Key *k, int force) {
                 case 3: k->k = K_DEL; break;
                 case 5: k->k = K_PGUP; break;
                 case 6: k->k = K_PGDN; break;
+                case 27: code_key(k, p[2], csi_mod(p[1])); break;
                 case 200: in_paste = 1; k->k = K_PBEGIN; break;
-                default: break;
+                default:
+                    if (csi_fn(p[0])) {
+                        k->k = K_FN;
+                        k->cp = (uint32_t)csi_fn(p[0]);
+                    }
+                    break;
                 }
                 break;
             default: break;
@@ -865,7 +918,29 @@ static int parse_key(Key *k, int force) {
             }
             return 3;
         }
-        return 1; /* alt + a key: the key follows on its own */
+        /* alt + a key: ESC, then the key */
+        if (in_paste) return 1;
+        if (b[1] == 0x1b) {   /* ESC ESC [ ...: alt + an arrow where the terminal sends it so */
+            if (n > 2 && (b[2] == '[' || b[2] == 'O')) {
+                int u = parse_at(b + 1, n - 1, k, force);
+                if (!u) return 0;
+                k->mod |= KM_ALT;
+                return u + 1;
+            }
+            return 1;
+        }
+        if (b[1] == '\r' || b[1] == '\n') { k->k = K_NEWLINE; k->mod = KM_ALT; return 2; }   /* alt+enter: a line break */
+        if (b[1] == 0x7f || b[1] == 0x08) { k->k = K_BACK; k->mod = KM_ALT; return 2; }      /* alt+backspace: a word */
+        if (b[1] >= 0x20) {   /* alt + a character (macOS's option as meta: b and f move by words) */
+            uint32_t c;
+            int l = u8dec(b + 1, n - 1, &c);
+            if (!l) return force ? 1 : 0;
+            k->k = K_CHAR;
+            k->cp = c;
+            k->mod = KM_ALT;
+            return 1 + l;
+        }
+        return 1; /* alt + a control key: the key follows on its own */
     }
     if (b[0] == '\r' || b[0] == '\n') {
         if (in_paste) {
@@ -897,6 +972,7 @@ static int parse_key(Key *k, int force) {
     k->cp = c;
     return l;
 }
+static int parse_key(Key *k, int force) { return parse_at(ib, ibn, k, force); }
 
 static int term_keys(Key *out, int max, int ms) {
     struct pollfd p = {0, POLLIN, 0};
@@ -2624,6 +2700,10 @@ static int mon_profiling(int x, int y, int w, double t) {
     return y - y0;
 }
 
+/* where the monitor drew its tabs (row 1, tab i from mon_tab_x[i] to mon_tab_x[i + 1] - 1) and its status line's
+   esc chat (from mon_esc_x on row H - 1): a click there acts */
+static int mon_tab_x[3], mon_esc_x = 1 << 30;
+
 static void draw_monitor(int x0, double t) {
     int px = x0 + 3, pr = W - 3, w = pr - px;
     clip(x0, 0, W, H);
@@ -2631,8 +2711,10 @@ static void draw_monitor(int x0, double t) {
     static const char *const tabs_it[] = {"Panoramica", "Profiling"}, *const tabs_en[] = {"Overview", "Profiling"};
     for (int i = 0; i < 2; i++) {
         const char *s = fmt(" %s ", IT ? tabs_it[i] : tabs_en[i]);
+        mon_tab_x[i] = px + col;
         col += text(px + col, 1, w - col, s, i == mon_tab ? ACCT : MUTED, i == mon_tab ? SELBG : BG, i == mon_tab ? A_BOLD : 0) + 1;
     }
+    mon_tab_x[2] = px + col - 1;
     const char *stt = !g_live ? fmt(T("demo: numeri simulati \xc2\xb7 %s", "demo: simulated numbers \xc2\xb7 %s"), mname(conv[cur].model))
                       : ST.ok ? fmt(T("motore raggiungibile \xc2\xb7 %s", "engine reachable \xc2\xb7 %s"), ST.arch)
                               : T("il motore non risponde", "the engine does not answer");
@@ -2651,6 +2733,7 @@ static void draw_monitor(int x0, double t) {
     text(px, H - 1, w / 2, fmt("Monitor \xc2\xb7 %s", mname(conv[cur].model)), MUTED, BG, 0);
     const char *keys = T("tab schede \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 scorri \xc2\xb7 esc chat", "tab tabs \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 scroll \xc2\xb7 esc chat");
     textr(pr, H - 1, w / 2, keys, MUTED, BG, 0);
+    mon_esc_x = pr - strw("esc chat");
 }
 
 /* ---------------------------------------------------------------- live: the answers and the numbers from coli serve */
@@ -3051,17 +3134,48 @@ static void parse_experts(void) {
     exp_seq = seq;
 }
 
+/* /v1/models: the served model's id and whether it draws pictures; 1 when either changed */
+static int models_parse(const char *buf, int n) {
+    if (json_parse(buf, n) <= 0) return 0;
+    char id[96], was[96];
+    int draws = 0, m0 = jat(jget(0, "data"), 0), caps = jget(m0, "capabilities");
+    snprintf(was, sizeof was, "%s", live_model);
+    if (jstr(jget(m0, "id"), id, sizeof id)) snprintf(live_model, sizeof live_model, "%s", id);
+    for (int i = 0; jat(caps, i) >= 0; i++)   /* an image model (Qwen-Image): the server refuses chat for it */
+        if (jstr(jat(caps, i), id, sizeof id) && !strcmp(id, "image_generation")) draws = 1;
+    int changed = strcmp(was, live_model) || draws != live_draws;
+    live_draws = draws;
+    return changed;
+}
+
 /* every frame: the answer streaming in, the polls the page makes */
 static void live_tick(double t) {
+    static int models_stale;   /* /health failed: the server may come back with another model */
     if (!g_live) return;
     live_stream(t);
     if (hc_health.state == 1 || hc_health.state == 2) http_pump(&hc_health);
-    if (hc_health.state == 3) { if (hc_health.status == 200) parse_health(); else ST.ok = 0; hc_health.state = 0; }
-    if (hc_health.state == -1) { ST.ok = 0; hc_health.state = 0; }
+    if (hc_health.state == 3) {
+        if (hc_health.status == 200) {
+            parse_health();
+            if (models_stale && ST.ok && hc_models.state == 0) {   /* back: ask which model it serves now */
+                models_stale = 0;
+                http_start(&hc_models, "GET", "/v1/models", NULL);
+            }
+        } else { ST.ok = 0; models_stale = 1; }
+        hc_health.state = 0;
+    }
+    if (hc_health.state == -1) { ST.ok = 0; models_stale = 1; hc_health.state = 0; }
     if (hc_health.state == 0 && t >= next_health) {
         next_health = t + (gen.on || show_mon ? 1.0 : 2.0);
-        if (http_start(&hc_health, "GET", "/health", NULL)) ST.ok = 0;
+        if (http_start(&hc_health, "GET", "/health", NULL)) { ST.ok = 0; models_stale = 1; }
     }
+    if (hc_models.state == 1 || hc_models.state == 2) http_pump(&hc_models);
+    if (hc_models.state == 3) {
+        if (hc_models.status == 200 && models_parse(hc_models.buf, (int)hc_models.n))
+            toast(fmt("%s: %s", T("Il server ora serve", "The server now serves"), live_model));
+        hc_models.state = 0;
+    }
+    if (hc_models.state == -1) { hc_models.state = 0; models_stale = 1; }
     if (hc_profile.state == 1 || hc_profile.state == 2) http_pump(&hc_profile);
     if (hc_profile.state == 3) { if (hc_profile.status == 200) parse_profile(); hc_profile.state = 0; }
     if (hc_profile.state == -1) hc_profile.state = 0;
@@ -3090,14 +3204,7 @@ static int live_probe(void) {
     h.fd = BAD_SOCK;
     if (http_get_sync(&h, "/health", 3.0)) { free(h.buf); return 0; }
     int ok = json_parse(h.buf, (int)h.n) > 0 && jget(0, "status") >= 0;
-    if (ok && !http_get_sync(&h, "/v1/models", 3.0) && json_parse(h.buf, (int)h.n) > 0) {
-        char id[96];
-        int m0 = jat(jget(0, "data"), 0), caps = jget(m0, "capabilities");
-        if (jstr(jget(m0, "id"), id, sizeof id)) snprintf(live_model, sizeof live_model, "%s", id);
-        live_draws = 0;   /* an image model (Qwen-Image): the server refuses chat for it */
-        for (int i = 0; jat(caps, i) >= 0; i++)
-            if (jstr(jat(caps, i), id, sizeof id) && !strcmp(id, "image_generation")) live_draws = 1;
-    }
+    if (ok && !http_get_sync(&h, "/v1/models", 3.0)) models_parse(h.buf, (int)h.n);
     free(h.buf);
     return ok;
 }
@@ -3245,13 +3352,18 @@ static int draw_vl(const VL *v, int x, int y, uint32_t fg, uint32_t bg, int w) {
    a code line the screen wrapped comes out as two. Each answer and each code block has a copy button
    instead, which copies the text the model wrote; a picture's opens it. The frame records where it
    drew them, the click looks there. */
-enum { HIT_TEXT, HIT_CODE, HIT_OPEN, HIT_PATH };
+/* the reasoning's time (it unfolds), the newer-messages mark (back to the bottom), the attachments' ctrl+x, the
+   status line's ctrl+p or esc, a failed answer's retry: clickable too */
+enum { HIT_TEXT, HIT_CODE, HIT_OPEN, HIT_PATH, HIT_REASON, HIT_BOTTOM, HIT_DROP_ATT, HIT_STATUS, HIT_RETRY };
 #define NHITS 160
 typedef struct { int x0, x1, y, cid, mi, blk, what; } Hit;
 static Hit hits[NHITS];
 static int nhits, hit_y0, hit_y1;
 static void hit_add(int x0, int x1, int y, int cid, int mi, int blk, int what) {
     if (nhits < NHITS && y >= hit_y0 && y < hit_y1) hits[nhits++] = (Hit){x0, x1, y, cid, mi, blk, what};
+}
+static void hit_put(int x0, int x1, int y, int what) {   /* outside the chat: the activity and status lines */
+    if (nhits < NHITS) hits[nhits++] = (Hit){x0, x1, y, -1, -1, -1, what};
 }
 /* the k-th ``` block of a message, without its fences (malloc'd) */
 static char *md_code(const char *s, int k) {
@@ -3387,14 +3499,26 @@ static int msg_draw(const Conv *c, int mi, int x, int y, int w, int draw, double
                     put(x + col, y, spin_cp(t), ACC, BG, 0);
                     col += 2;
                 }
-                text(x + col, y, w - col, meta, MUTED, BG, 0);
+                int mw = text(x + col, y, w - col, meta, MUTED, BG, 0);
+                if (!live && m->reason && m->reason_s > 0) hit_add(x + col, x + col + mw, y, c->id, mi, -1, HIT_REASON);
+                col += mw;
             }
+            int right = x + w;
             if (!live && ((m->text && *m->text) || m->ppath)) {   /* the whole answer, as the model wrote it */
                 const char *lab = m->ppath ? T(" copia percorso ", " copy path ") : copy_label();
                 int lw = strw(lab);
                 if (lw < w - col - 2) {
                     textr(x + w, y, lw, lab, MUTED, BG, 0);
                     hit_add(x + w - lw, x + w, y, c->id, mi, -1, m->ppath ? HIT_PATH : HIT_TEXT);
+                    right -= lw + 1;
+                }
+            }
+            if (m->err && !live && !gen.on && mi == c->n - 1) {   /* a failed turn, the conversation's last: again */
+                const char *lab = T(" riprova ", " retry ");
+                int lw = strw(lab);
+                if (lw < right - x - col - 2) {
+                    textr(right, y, lw, lab, INK, S3, 0);
+                    hit_add(right - lw, right, y, c->id, mi, -1, HIT_RETRY);
                 }
             }
         }
@@ -3470,16 +3594,17 @@ static void draw_welcome(int x, int y0, int y1, int w) {
     y += 2;
     y += centered(x, y, w, T("Risponde il modello sul tuo computer, niente esce da qui.",
                              "The model on your computer answers; nothing leaves this machine."), MUTED);
-    centered(x, y + 1, w, T("ctrl+p comandi \xc2\xb7 ctrl+e esperti \xc2\xb7 tab conversazioni",
-                            "ctrl+p commands \xc2\xb7 ctrl+e experts \xc2\xb7 tab conversations"), FAINT);
+    centered(x, y + 1, w, T("ctrl+p comandi \xc2\xb7 / un comando per nome \xc2\xb7 ctrl+e esperti \xc2\xb7 tab conversazioni",
+                            "ctrl+p commands \xc2\xb7 / a command by name \xc2\xb7 ctrl+e experts \xc2\xb7 tab conversations"), FAINT);
 }
 
 static void draw_chat(const Conv *c, int x, int y0, int y1, int w, double t) {
     nhits = 0;
     clip(x, y0, x + w, y1);
-    if (c->n == 0) {
+    if (c->n == 0) {   /* nothing to scroll: a scroll kept here would push the first answer off the bottom */
         draw_welcome(x, y0, y1, w);
         chat_maxscroll = 0;
+        scroll = 0;
         clip_all();
         return;
     }
@@ -3500,11 +3625,17 @@ static void draw_chat(const Conv *c, int x, int y0, int y1, int w, double t) {
     clip_all();
     if (scroll > 0) {
         const char *s = fmt(" \xe2\x86\x93 %s ", T("più recenti: pagina giù", "newer: page down"));
-        textr(x + w, y1 - 1, w, s, INK, S3, 0);
+        int sw = textr(x + w, y1 - 1, w, s, INK, S3, 0);
+        hit_add(x + w - sw, x + w, y1 - 1, c->id, -1, -1, HIT_BOTTOM);
     }
 }
 
 static int side_w, side_new_y = -1, side_item_y[64], side_item_c[64], side_items, box_top;
+/* the sidebar's list scrolls on its own (the wheel over it): its first conversation shown, how many fit, and
+   whether the next frame brings the current one into view (it moved by a key, a click, a new conversation) */
+static int side_scroll, side_vis = 1, side_follow = 1;
+/* a right click on a conversation: its menu (Close conversation), where it opened */
+static struct { int open, cid, x, y, gx, gy, gw; } ctx;
 
 static const char *age(time_t when) {
     long s = (long)(time(NULL) - when);
@@ -3526,14 +3657,23 @@ static void draw_sidebar(int sw, double t) {
 
     int top = 5, vis = (H - 1 - top) / 3;
     if (vis < 1) vis = 1;
-    int first = cur - vis + 1;
-    if (first < 0) first = 0;
+    if (vis > 64) vis = 64;
+    side_vis = vis;
+    if (side_follow) {   /* the current conversation in view, the list still otherwise */
+        if (cur < side_scroll) side_scroll = cur;
+        if (cur >= side_scroll + vis) side_scroll = cur - vis + 1;
+        side_follow = 0;
+    }
+    if (side_scroll > nconv - vis) side_scroll = nconv - vis;
+    if (side_scroll < 0) side_scroll = 0;
+    int first = side_scroll;
     side_items = 0;
     for (int i = first; i < nconv && i < first + vis && side_items < 64; i++) {
         const Conv *c = &conv[i];
-        int y = top + (i - first) * 3, sel = i == cur, working = gen.on && gen.cid == c->id;
+        int y = top + (i - first) * 3, sel = i == cur, working = gen.on && gen.cid == c->id, menu = ctx.open && ctx.cid == c->id;
         uint32_t bg = sel ? (del_pending == c->id ? 0x4a2229 : focus == F_SIDE ? 0x323232 : S3) : SIDE;
-        if (sel) {
+        if (menu) bg = SELBG;
+        if (sel || menu) {
             fill(0, y, sw, 2, bg);
             put(0, y, 0x258c, ACC, bg, 0);
             put(0, y + 1, 0x258c, ACC, bg, 0);
@@ -3558,7 +3698,17 @@ static void draw_sidebar(int sw, double t) {
         side_item_y[side_items] = y;
         side_item_c[side_items++] = i;
     }
+    /* more conversations above or below the ones shown */
+    if (first > 0) textr(sw - 2, top - 1, 14, fmt("\xe2\x86\x91 %d", first), FAINT, SIDE, 0);
+    if (nconv - first - vis > 0) textr(sw - 2, H - 1, 14, fmt("\xe2\x86\x93 %d", nconv - first - vis), FAINT, SIDE, 0);
     clip_all();
+}
+/* the conversation (its index) a sidebar cell shows, -1 none */
+static int side_conv_at(int x, int y) {
+    if (!side_w || x >= side_w) return -1;
+    for (int i = 0; i < side_items; i++)
+        if (y == side_item_y[i] || y == side_item_y[i] + 1) return side_item_c[i];
+    return -1;
 }
 
 static uint32_t heat_rgb(float v) {
@@ -3656,6 +3806,18 @@ static void in_cut(int a, int b) {
     inlen -= b - a;
     inb[inlen] = 0;
     incur = a;
+}
+/* words: what lies between blanks (ctrl+w's) */
+static int in_blank(int i) { return inb[i] == ' ' || inb[i] == '\n' || inb[i] == '\t'; }
+static int prev_word(int i) {
+    while (i > 0 && in_blank(i - 1)) i--;
+    while (i > 0 && !in_blank(i - 1)) i--;
+    return i;
+}
+static int next_word(int i) {
+    while (i < inlen && in_blank(i)) i++;
+    while (i < inlen && !in_blank(i)) i++;
+    return i;
 }
 
 /* ---------------------------------------------------------------- files: dropped on the terminal */
@@ -4005,32 +4167,67 @@ static void draw_input(int x, int y, int w, int rows, int top, const int *starts
     }
 }
 
+/* where draw_main last drew the input: its text's first column and row, its width, the first of its visual
+   lines shown and how many (a click in it, and up and down, go by them) */
+static int in_x, in_y, in_w = 1, in_top, in_rows;
+
+/* the input's byte at visual line r, column col (the character there, or the line's end) */
+static int in_at(int r, int col) {
+    int starts[256], crow, ccol, n = in_layout(in_w, starts, 256, &crow, &ccol);
+    if (r < 0) return 0;
+    if (r >= n) return inlen;
+    int a = starts[r], b = r + 1 < n ? starts[r + 1] : inlen, i = a, c = 0;
+    while (i < b && inb[i] != '\n') {
+        const char *q = inb + i;
+        int cw = wcw(u8next(&q));
+        if (c + cw > col) break;
+        c += cw;
+        i = (int)(q - inb);
+    }
+    if (i == b && r + 1 < n && b > a && inb[b - 1] != '\n') i = prev_char(b);   /* a wrapped line: the next starts at b */
+    return i;
+}
+/* the cursor a visual line up or down in the input, at its column: 0 on its first or last line */
+static int in_vmove(int d) {
+    int starts[256], crow, ccol, n = in_layout(in_w, starts, 256, &crow, &ccol);
+    if (ccol >= in_w) { crow++; ccol = 0; }
+    if (crow + d < 0 || crow + d >= n) return 0;
+    incur = in_at(crow + d, ccol);
+    return 1;
+}
+
 /* ---------------------------------------------------------------- the palette */
 
+/* the commands: ctrl+p's list and the input's /name (one table, one way to run them: cmd_run) */
 typedef struct {
-    const char *it, *en, *key;
+    const char *it, *en, *key, *slash;
     int id;
 } Cmd;
 static const Cmd CMDS[] = {
-    {"Nuova conversazione", "New conversation", "ctrl+n", 1},
-    {"Elimina la conversazione", "Delete the conversation", "tab, canc", 11},
-    {"Cambia modello", "Switch model", "", 2},
-    {"Monitor: CPU, GPU, memoria, turni", "Monitor: CPU, GPU, memory, turns", "F2", 10},
-    {"Mappa degli esperti", "Expert map", "ctrl+e", 3},
-    {"Mostra il ragionamento", "Show the reasoning", "ctrl+r", 4},
-    {"Copia l'ultima risposta", "Copy the last answer", "ctrl+y", 12},
-    {"Copia l'ultimo blocco di codice", "Copy the last code block", "ctrl+k", 13},
-    {"Conversazioni a lato", "Conversations sidebar", "ctrl+b", 5},
-    {"Colibrì: le sue mosse", "Hummingbird: its moves", "", 8},
-    {"Mostra o nascondi il colibrì", "Show or hide the hummingbird", "", 9},
-    {"Language: English", "Lingua: italiano", "", 6},
-    {"Esci", "Quit", "ctrl+q", 7},
+    {"Nuova conversazione", "New conversation", "ctrl+n", "new", 1},
+    {"Cambia conversazione", "Switch conversation", "tab", "chats", 14},
+    {"Elimina la conversazione", "Delete the conversation", "tab, canc", "delete", 11},
+    {"Riprova l'ultimo messaggio", "Retry the last message", "", "retry", 15},
+    {"Cambia modello", "Switch model", "", "model", 2},
+    {"Monitor: CPU, GPU, memoria, turni", "Monitor: CPU, GPU, memory, turns", "F2", "monitor", 10},
+    {"Mappa degli esperti", "Expert map", "ctrl+e", "experts", 3},
+    {"Mostra il ragionamento", "Show the reasoning", "ctrl+r", "reasoning", 4},
+    {"Copia l'ultima risposta", "Copy the last answer", "ctrl+y", "copy", 12},
+    {"Copia l'ultimo blocco di codice", "Copy the last code block", "ctrl+k", "code", 13},
+    {"Conversazioni a lato", "Conversations sidebar", "ctrl+b", "sidebar", 5},
+    {"Colibrì: le sue mosse", "Hummingbird: its moves", "", "moves", 8},
+    {"Mostra o nascondi il colibrì", "Show or hide the hummingbird", "", "bird", 9},
+    {"Language: English", "Lingua: italiano", "", "lang", 6},
+    {"Esci", "Quit", "ctrl+q", "quit", 7},
 };
 #define NCMDS ((int)(sizeof CMDS / sizeof CMDS[0]))
+#define PAL_MAX 512   /* the most rows a list takes (the conversations' can be long) */
 
+/* the palette: mode 0 the commands, 1 the models, 2 the hummingbird's moves, 3 the conversations */
 static struct {
     int open, mode, sel, fn;
     char f[64];
+    int x, y, w, h, first, rows;   /* where the last frame drew it: a click finds its rows there */
 } pal;
 
 static int contains(const char *hay, const char *needle) {
@@ -4044,9 +4241,13 @@ static int contains(const char *hay, const char *needle) {
 }
 static int pal_items(int *ids) {
     int n = 0;
-    if (pal.mode == 0) {
+    if (pal.mode == 0) {   /* by the label, or by the /name (typed with its slash or without) */
+        const char *f = pal.f[0] == '/' ? pal.f + 1 : pal.f;
         for (int i = 0; i < NCMDS; i++)
-            if (contains(IT ? CMDS[i].it : CMDS[i].en, pal.f)) ids[n++] = i;
+            if ((pal.f[0] != '/' && contains(IT ? CMDS[i].it : CMDS[i].en, f)) || contains(CMDS[i].slash, f)) ids[n++] = i;
+    } else if (pal.mode == 3) {
+        for (int i = 0; i < nconv && n < PAL_MAX; i++)
+            if (contains(conv[i].title, pal.f) || contains(mname(conv[i].model), pal.f)) ids[n++] = i;
     } else if (pal.mode == 1) {
         for (int i = g_live ? LIVE_MODEL : 0; i < (g_live ? LIVE_MODEL + 1 : NMODELS); i++)
             if (contains(mname(i), pal.f)) ids[n++] = i;
@@ -4061,6 +4262,7 @@ static void pal_open(int mode) {
     pal.open = 1;
     pal.mode = mode;
     if (mode == 1) pal.sel = conv[cur].model;
+    if (mode == 3) pal.sel = cur;
 }
 
 static void new_conv(void) {
@@ -4070,12 +4272,26 @@ static void new_conv(void) {
         cur = 0;
     }
     scroll = 0;
+    side_follow = 1;
     focus = F_INPUT;
     m_act(0, now_s());
 }
 
-/* a copy button, or the keys: the answer (whole) or one of its code blocks to the clipboard, a picture opened */
+static void retry_turn(int cid, int mi, double t);
+/* a copy button, or the keys: the answer (whole) or one of its code blocks to the clipboard, a picture opened;
+   the other marks a click acts on */
 static void hit_run(const Hit *h) {
+    switch (h->what) {
+    case HIT_REASON:
+        show_reason = !show_reason;
+        toast(show_reason ? T("Ragionamento visibile", "Reasoning shown") : T("Ragionamento nascosto", "Reasoning hidden"));
+        return;
+    case HIT_BOTTOM: scroll = 0; return;
+    case HIT_DROP_ATT: if (natt) { att_clear(); toast(T("Allegati tolti", "Attachments dropped")); } return;
+    case HIT_STATUS: if (gen.on) gen_stop(now_s()); else pal_open(0); return;
+    case HIT_RETRY: retry_turn(h->cid, h->mi, now_s()); return;
+    default: break;
+    }
     Conv *c = conv_by_id(h->cid);
     if (!c || h->mi < 0 || h->mi >= c->n) return;
     const Msg *m = &c->m[h->mi];
@@ -4108,20 +4324,15 @@ static void copy_last(int code) {
     toast(code ? T("Nessun blocco di codice da copiare", "No code block to copy") : T("Nessuna risposta da copiare", "No answer to copy"));
 }
 
-static void pal_run(int id) {
-    if (pal.mode == 2) {
-        pal.open = 0;
-        m_act(id, now_s());
-        return;
-    }
-    if (pal.mode == 1) {
-        conv[cur].model = cur_model = id;
-        pal.open = 0;
-        toast(fmt("%s: %s", T("Modello", "Model"), mname(id)));
-        return;
-    }
+static void retry_last(double t);
+static void switch_conv(int to);
+/* command i of CMDS, from the palette or from the input's /name */
+static void cmd_run(int i) {
     pal.open = 0;
-    switch (CMDS[id].id) {
+    if (i < 0 || i >= NCMDS) return;
+    switch (CMDS[i].id) {
+    case 14: pal_open(3); break;
+    case 15: retry_last(now_s()); break;
     case 1: new_conv(); break;
     case 2: pal_open(1); break;
     case 3: show_map = !show_map; break;
@@ -4141,9 +4352,30 @@ static void pal_run(int id) {
     default: break;
     }
 }
+static void pal_run(int id) {
+    if (pal.mode == 2) {
+        pal.open = 0;
+        m_act(id, now_s());
+        return;
+    }
+    if (pal.mode == 1) {
+        conv[cur].model = cur_model = id;
+        pal.open = 0;
+        toast(fmt("%s: %s", T("Modello", "Model"), mname(id)));
+        return;
+    }
+    if (pal.mode == 3) {   /* a conversation picked */
+        pal.open = 0;
+        switch_conv(id);
+        focus = F_INPUT;
+        return;
+    }
+    cmd_run(id);
+}
 
 static void pal_key(const Key *k) {
-    int ids[64], n = pal_items(ids);
+    static int ids[PAL_MAX];
+    int n = pal_items(ids);
     switch (k->k) {
     case K_ESC: pal.open = 0; break;
     case K_UP: if (pal.sel > 0) pal.sel--; break;
@@ -4174,12 +4406,8 @@ static void pal_key(const Key *k) {
     }
 }
 
-static void draw_palette(void) {
-    int ids[64], n = pal_items(ids), rows = n < 10 ? (n ? n : 1) : 10;
-    int w = W - 8 < 62 ? W - 8 : 62, h = rows + 5, x = (W - w) / 2, y = H / 5;
-    if (y + h > H - 1) y = H - 1 - h;
-    if (y < 1) y = 1;
-    clip_all();
+/* a bordered box (the palette, the slash list, a menu) */
+static void frame_box(int x, int y, int w, int h) {
     fill(x, y, w, h, S2);
     put(x, y, 0x250c, LINE, S2, 0);
     put(x + w - 1, y, 0x2510, LINE, S2, 0);
@@ -4191,12 +4419,24 @@ static void draw_palette(void) {
         put(x, y + r, 0x2502, LINE, S2, 0);
         put(x + w - 1, y + r, 0x2502, LINE, S2, 0);
     }
-    text(x + 2, y + 1, w - 10, pal.mode == 2 ? T("Colibrì", "Hummingbird") : pal.mode ? T("Modelli", "Models") : T("Comandi", "Commands"),
-         INK, S2, A_BOLD);
+}
+
+static void draw_palette(void) {
+    static int ids[PAL_MAX];
+    int n = pal_items(ids), rows = n < 10 ? (n ? n : 1) : 10;
+    int w = W - 8 < 62 ? W - 8 : 62, h = rows + 5, x = (W - w) / 2, y = H / 5;
+    if (y + h > H - 1) y = H - 1 - h;
+    if (y < 1) y = 1;
+    clip_all();
+    frame_box(x, y, w, h);
+    pal.x = x; pal.y = y; pal.w = w; pal.h = h; pal.rows = 0; pal.first = 0;
+    const char *head = pal.mode == 2 ? T("Colibrì", "Hummingbird") : pal.mode == 3 ? T("Conversazioni", "Conversations")
+                       : pal.mode ? T("Modelli", "Models") : T("Comandi", "Commands");
+    text(x + 2, y + 1, w - 10, head, INK, S2, A_BOLD);
     textr(x + w - 2, y + 1, 4, "esc", FAINT, S2, 0);
     put(x + 2, y + 2, 0x203a, ACC, S2, A_BOLD);
     if (pal.fn) text(x + 4, y + 2, w - 6, pal.f, INK, S2, 0);
-    else text(x + 4, y + 2, w - 6, T("cerca", "search"), FAINT, S2, 0);
+    else text(x + 4, y + 2, w - 6, pal.mode ? T("cerca", "search") : T("cerca, o /nome", "search, or /name"), FAINT, S2, 0);
     cur_show = 1;
     cur_x = x + 4 + strw(pal.f);
     cur_y = y + 2;
@@ -4207,6 +4447,8 @@ static void draw_palette(void) {
     if (pal.sel >= n) pal.sel = n - 1;
     int first = pal.sel - rows + 1;
     if (first < 0) first = 0;
+    pal.first = first;
+    pal.rows = rows;
     for (int r = 0; r < rows && first + r < n; r++) {
         int i = ids[first + r], sel = first + r == pal.sel, yy = y + 3 + r;
         uint32_t bg = sel ? SELBG : S2;
@@ -4214,10 +4456,14 @@ static void draw_palette(void) {
         const char *label, *right;
         if (pal.mode == 0) {
             label = IT ? CMDS[i].it : CMDS[i].en;
-            right = CMDS[i].key;
+            right = *CMDS[i].key ? fmt("/%s \xc2\xb7 %s", CMDS[i].slash, CMDS[i].key) : fmt("/%s", CMDS[i].slash);
         } else if (pal.mode == 2) {
             label = IT ? ACTS[i].it : ACTS[i].en;
             right = "";
+        } else if (pal.mode == 3) {   /* a conversation: its title; its model, and its age or that it is writing */
+            label = conv[i].title;
+            right = gen.on && gen.cid == conv[i].id ? fmt("%s \xc2\xb7 %s", mname(conv[i].model), T("al lavoro", "working"))
+                                                     : fmt("%s \xc2\xb7 %s", mname(conv[i].model), age(conv[i].upd));
         } else {
             label = mname(i);
             right = i == conv[cur].model ? T("attuale", "current")
@@ -4225,8 +4471,186 @@ static void draw_palette(void) {
                                          : "System One";
         }
         int rw = strw(right);
+        if (rw > w / 2) rw = w / 2;
         text(x + 4, yy, w - 8 - rw, label, sel ? ACCT : SOFT, bg, sel ? A_BOLD : 0);
         textr(x + w - 3, yy, rw, right, FAINT, bg, 0);
+    }
+}
+
+/* the mouse on the palette: a row runs, the wheel moves the selection, esc or a click outside closes it.
+   Nothing under it is selected while it is open. */
+static void pal_mouse(const Key *k) {
+    static int ids[PAL_MAX];
+    int n = pal_items(ids);
+    switch (k->k) {
+    case K_WHEELUP: if (pal.sel > 0) pal.sel--; break;
+    case K_WHEELDOWN: if (pal.sel < n - 1) pal.sel++; break;
+    case K_CLICK: {
+        int r = k->y - (pal.y + 3);
+        if (k->x < pal.x || k->x >= pal.x + pal.w || k->y < pal.y || k->y >= pal.y + pal.h) pal.open = 0;
+        else if (k->y == pal.y + 1 && k->x >= pal.x + pal.w - 6) pal.open = 0;   /* its esc */
+        else if (r >= 0 && r < pal.rows && pal.first + r < n) {
+            pal.sel = pal.first + r;
+            pal_run(ids[pal.sel]);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ---------------------------------------------------------------- /commands in the input */
+
+/* A message that starts with / and holds one word (no second /, no blank: not a path like /v1/chat or
+   /tmp/a.pdf) names a command: a list above the input shows the ones it matches, the name's start first,
+   then the rest by name or label. up and down choose, tab completes, enter runs it, esc hides the list. */
+static struct {
+    int hide, sel, n, x, y, w, rows, first;
+    int ids[NCMDS];
+    char last[48];
+} sl;
+
+static int slash_token(void) {
+    if (!inlen || inb[0] != '/' || inlen > 40) return 0;
+    for (int i = 1; i < inlen; i++)
+        if (inb[i] == '/' || inb[i] == ' ' || inb[i] == '\n' || inb[i] == '\t') return 0;
+    return 1;
+}
+static int starts_with(const char *s, const char *p) {   /* ASCII letters in either case */
+    while (*p && tolower((unsigned char)*s) == tolower((unsigned char)*p)) s++, p++;
+    return !*p;
+}
+static int slash_items(int *ids) {
+    const char *f = inb + 1;
+    int n = 0;
+    for (int i = 0; i < NCMDS; i++)
+        if (starts_with(CMDS[i].slash, f)) ids[n++] = i;
+    for (int i = 0; i < NCMDS; i++)
+        if (!starts_with(CMDS[i].slash, f) && (contains(CMDS[i].slash, f) || contains(IT ? CMDS[i].it : CMDS[i].en, f)))
+            ids[n++] = i;
+    return n;
+}
+/* the command a whole /name names, -1 none */
+static int slash_exact(const char *name) {
+    for (int i = 0; i < NCMDS; i++)
+        if (starts_with(CMDS[i].slash, name) && strlen(CMDS[i].slash) == strlen(name)) return i;
+    return -1;
+}
+static int slash_open(void) {
+    return focus == F_INPUT && !pal.open && !show_mon && !ctx.open && !del_pending && paste_at < 0 && !sl.hide && slash_token();
+}
+static void draw_slash(int x, int ybottom, int maxw) {
+    sl.n = 0;
+    if (!slash_open()) return;
+    if (strcmp(sl.last, inb)) { snprintf(sl.last, sizeof sl.last, "%.40s", inb); sl.sel = 0; }   /* a new filter: from the top */
+    sl.n = slash_items(sl.ids);
+    int rows = sl.n < 8 ? (sl.n ? sl.n : 1) : 8, w = maxw < 64 ? maxw : 64, h = rows + 2, y = ybottom - h;
+    if (y < 1) y = 1;
+    if (sl.sel >= sl.n) sl.sel = sl.n ? sl.n - 1 : 0;
+    int first = sl.sel - rows + 1 > 0 ? sl.sel - rows + 1 : 0;
+    sl.x = x; sl.y = y; sl.w = w; sl.rows = rows; sl.first = first;
+    clip_all();
+    frame_box(x, y, w, h);
+    if (!sl.n) {
+        text(x + 2, y + 1, w - 4, T("nessun comando: invio lo dice", "no command: enter says so"), MUTED, S2, 0);
+        return;
+    }
+    for (int r = 0; r < rows && first + r < sl.n; r++) {
+        const Cmd *c = &CMDS[sl.ids[first + r]];
+        int sel = first + r == sl.sel, yy = y + 1 + r;
+        uint32_t bg = sel ? SELBG : S2;
+        if (sel) fill(x + 1, yy, w - 2, 1, bg);
+        int col = text(x + 2, yy, 14, fmt("/%s", c->slash), sel ? ACCT : INK, bg, A_BOLD);
+        int kw = strw(c->key);
+        textr(x + w - 2, yy, kw, c->key, FAINT, bg, 0);
+        text(x + 2 + (col > 12 ? col + 1 : 13), yy, w - 18 - kw, IT ? c->it : c->en, sel ? INK : SOFT, bg, 0);
+    }
+}
+/* the list's keys while it shows: 1 taken */
+static int slash_key(const Key *k) {
+    if (!slash_open()) return 0;
+    int n = slash_items(sl.ids);
+    switch (k->k) {
+    case K_UP: if (sl.sel > 0) sl.sel--; return 1;
+    case K_DOWN: if (sl.sel < n - 1) sl.sel++; return 1;
+    case K_PGUP: sl.sel = 0; return 1;
+    case K_PGDN: sl.sel = n ? n - 1 : 0; return 1;
+    case K_ESC: sl.hide = 1; return 1;
+    case K_TAB:
+        if (n) {
+            snprintf(inb, sizeof inb, "/%s", CMDS[sl.ids[sl.sel < n ? sl.sel : 0]].slash);
+            inlen = incur = (int)strlen(inb);
+            sl.sel = 0;
+        }
+        return 1;
+    case K_ENTER:
+        if (!n) return 0;   /* send_input says it is not a command */
+        {
+            int i = sl.ids[sl.sel < n ? sl.sel : 0];
+            inlen = incur = 0;
+            inb[0] = 0;
+            cmd_run(i);
+        }
+        return 1;
+    default: return 0;
+    }
+}
+/* a click on the list: the row's command; 1 taken (a click elsewhere goes on as before) */
+static int slash_click(const Key *k) {
+    if (!sl.n || !slash_open() || k->x < sl.x || k->x >= sl.x + sl.w || k->y < sl.y || k->y > sl.y + sl.rows + 1) return 0;
+    int r = k->y - sl.y - 1;
+    if (r >= 0 && r < sl.rows && sl.first + r < sl.n) {
+        int i = sl.ids[sl.first + r];
+        inlen = incur = 0;
+        inb[0] = 0;
+        cmd_run(i);
+    }
+    return 1;
+}
+
+/* ---------------------------------------------------------------- a conversation's menu (right click) */
+
+static void draw_ctx(void) {
+    if (!ctx.open) return;
+    if (!conv_by_id(ctx.cid)) { ctx.open = 0; return; }
+    const char *lab = T("Chiudi conversazione", "Close conversation");
+    int w = strw(lab) + 4, h = 3, x = ctx.x, y = ctx.y;
+    if (x + w > W) x = W - w;
+    if (y + h > H) y = H - h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    ctx.gx = x; ctx.gy = y; ctx.gw = w;
+    clip_all();
+    frame_box(x, y, w, h);
+    fill(x + 1, y + 1, w - 2, 1, SELBG);
+    text(x + 2, y + 1, w - 4, lab, ACCT, SELBG, A_BOLD);
+}
+static void conv_delete(int id, double t);
+static void ctx_close(double t) {
+    ctx.open = 0;
+    if (!conv_by_id(ctx.cid)) return;
+    conv_delete(ctx.cid, t);
+    toast(T("Conversazione chiusa", "Conversation closed"));
+}
+/* the keys and the mouse while the menu is open: enter or a click on it closes the conversation, a right click on
+   another conversation moves it there, esc or a click elsewhere puts it away. 1 taken. */
+static int ctx_key(const Key *k, double t) {
+    if (!ctx.open) return 0;
+    switch (k->k) {
+    case K_RCLICK: {
+        int i = side_conv_at(k->x, k->y);
+        if (i >= 0) { ctx.cid = conv[i].id; ctx.x = k->x; ctx.y = k->y; }
+        else ctx.open = 0;
+        return 1;
+    }
+    case K_CLICK:
+        if (k->y == ctx.gy + 1 && k->x > ctx.gx && k->x < ctx.gx + ctx.gw - 1) ctx_close(t);
+        else ctx.open = 0;
+        return 1;
+    case K_ENTER: ctx_close(t); return 1;
+    case K_UP: case K_DOWN: case K_DRAG: case K_RELEASE: case K_WHEELUP: case K_WHEELDOWN: return 1;
+    case K_PBEGIN: case K_PEND: ctx.open = 0; return 0;   /* a paste goes to the input as always */
+    default: ctx.open = 0; return 1;
     }
 }
 
@@ -4268,6 +4692,7 @@ static void draw_main(int x0, double t) {
     int chat_y1 = zone ? box_y - zone : act_y - 1, alim = M.shown ? pr - ax - (BOX + 40) / g_cw - 2 : pr - ax;
     if (chat_y1 < 5) chat_y1 = 5;
     box_top = box_y;
+    in_x = px + 2; in_y = box_y + 1; in_w = iw; in_top = top; in_rows = rows;
     M.comp_l = px * g_cw;
     M.comp_t = box_y * g_ch;
     M.comp_w = (pr - px) * g_cw;
@@ -4294,7 +4719,8 @@ static void draw_main(int x0, double t) {
         for (int i = 0; i < natt && o < (int)sizeof s - 1; i++)
             o += snprintf(s + o, sizeof s - (size_t)o, "%s%s", i ? " \xc2\xb7 " : "", att[i].name);
         int col = text(ax, act_y, alim, s, ACCT, BG, 0);
-        text(ax + col, act_y, alim - col, T("  ctrl+x li toglie", "  ctrl+x drops them"), FAINT, BG, 0);
+        int dw = text(ax + col, act_y, alim - col, T("  ctrl+x li toglie", "  ctrl+x drops them"), FAINT, BG, 0);
+        if (dw > 2) hit_put(ax + col + 2, ax + col + dw, act_y, HIT_DROP_ATT);
     } else {
         for (int i = c->n - 1; i >= 0; i--) {
             const Msg *m = &c->m[i];
@@ -4310,20 +4736,26 @@ static void draw_main(int x0, double t) {
     draw_input(px, box_y, pr - px, rows, top, starts, n, crow, ccol);
     clip_all();
     if (M.shown) m_draw(t);
+    if (!inlen || inb[0] != '/') sl.hide = 0;   /* esc hid the list for this /word only */
+    draw_slash(px, box_y, pr - px);
     clip(x0, 0, W, H);
 
     /* the status line */
     const char *mn = mname(c->model);
     int col = text(px, status_y, pr - px, mn, MUTED, BG, 0);
-    text(px + col + 2, status_y, 6, g_live ? "live" : "demo", g_live ? (ST.ok ? 0x4ad08a : 0xff7a88) : PLUM, BG, 0);
+    /* the server's state in a symbol and a word, not in the colour alone */
+    const char *lv = !g_live ? "demo" : ST.ok ? "\xe2\x97\x8f live" : T("\xe2\x97\x8b non risponde", "\xe2\x97\x8b offline");
+    text(px + col + 2, status_y, 16, lv, g_live ? (ST.ok ? 0x4ad08a : 0xff7a88) : PLUM, BG, 0);
     const char *ctx = mctx(c->model) ? fmt("%s/%s", ksize(c->used), ksize(mctx(c->model))) : "System One";
     int working = gen.on && gen.cid == c->id;
     const char *l1 = fmt("%s \xc2\xb7 ", ctx), *l2 = working ? "esc" : "ctrl+p",
                *l3 = fmt(" %s", working ? T("ferma", "stop") : T("comandi", "commands"));
     int x = pr - strw(l1) - strw(l2) - strw(l3);
     x += text(x, status_y, pr - x, l1, MUTED, BG, 0);
+    int xc = x;
     x += text(x, status_y, pr - x, l2, INK, BG, A_BOLD);
-    text(x, status_y, pr - x, l3, MUTED, BG, 0);
+    x += text(x, status_y, pr - x, l3, MUTED, BG, 0);
+    hit_put(xc, x, status_y, HIT_STATUS);   /* ctrl+p commands, or esc stop */
 }
 
 static char last_title[200];
@@ -4352,6 +4784,7 @@ static void render(double t) {
     if (side_w) draw_sidebar(side_w, t);
     draw_main(side_w, t);
     if (pal.open) draw_palette();
+    draw_ctx();
 
     /* the window's title follows the conversation */
     char title[200];
@@ -4376,6 +4809,15 @@ static void send_input(double t) {
         incur = inlen;
     }
     if (!inlen && !natt) return;
+    if (!natt && slash_token()) {   /* a /name: a command (the list was hidden, or none matched), never a message */
+        int i = slash_exact(inb + 1);
+        if (i >= 0) {
+            inlen = incur = 0;
+            inb[0] = 0;
+            cmd_run(i);
+        } else toast(fmt(T("Comando sconosciuto: %s (ctrl+p li elenca)", "Unknown command: %s (ctrl+p lists them)"), inb));
+        return;
+    }
     if (gen.on) {
         toast(T("Aspetta la fine della risposta (esc la ferma)", "Wait for the answer to end (esc stops it)"));
         return;
@@ -4431,38 +4873,74 @@ static void send_input(double t) {
     if (g_live) live_send(c, t);
     else gen_start(c, t);
     conv_to_top(cur);
+    side_follow = 1;
 }
 
+static void msg_free(Msg *m) {
+    free(m->text);
+    free(m->reason);
+    free(m->docs);
+    free(m->files);
+    for (int j = 0; j < m->nimg; j++) free(m->img[j]);
+    free(m->img);
+    free(m->pic);
+    free(m->ppath);
+    free(m->thumb);
+}
+
+/* a conversation closed, the current one or another: the current stays where it is, with its scroll */
 static void conv_delete(int id, double t) {
     int i = 0;
     while (i < nconv && conv[i].id != id) i++;
     if (i == nconv) return;
     if (gen.on && gen.cid == id) gen_stop(t);
     Conv *c = &conv[i];
-    for (int k = 0; k < c->n; k++) {
-        Msg *m = &c->m[k];
-        free(m->text);
-        free(m->reason);
-        free(m->docs);
-        free(m->files);
-        for (int j = 0; j < m->nimg; j++) free(m->img[j]);
-        free(m->img);
-        free(m->pic);
-        free(m->ppath);
-        free(m->thumb);
-    }
+    for (int k = 0; k < c->n; k++) msg_free(&c->m[k]);
     free(c->m);
     memmove(conv + i, conv + i + 1, sizeof(Conv) * (size_t)(nconv - i - 1));
     nconv--;
     if (!nconv) conv_push_top(T("Nuova conversazione", "New conversation"), cur_model);
-    if (cur >= nconv) cur = nconv - 1;
-    scroll = 0;
+    if (i < cur) cur--;
+    else if (i == cur) {
+        if (cur >= nconv) cur = nconv - 1;
+        scroll = 0;
+    }
+    side_follow = 1;
 }
 
 static void switch_conv(int to) {
     if (to < 0 || to >= nconv || to == cur) return;
     cur = to;
     scroll = 0;
+    side_follow = 1;
+}
+
+/* a failed answer, the conversation's last, asked again: it goes, and the message before it (its documents and
+   pictures with it) goes to the model again */
+static void retry_turn(int cid, int mi, double t) {
+    Conv *c = conv_by_id(cid);
+    if (gen.on) {
+        toast(T("Aspetta la fine della risposta (esc la ferma)", "Wait for the answer to end (esc stops it)"));
+        return;
+    }
+    if (!c || mi < 1 || mi != c->n - 1 || c->m[mi].kind != M_ASSIST || !c->m[mi].err || c->m[mi - 1].kind != M_USER) {
+        toast(T("Niente da riprovare", "Nothing to retry"));
+        return;
+    }
+    msg_free(&c->m[mi]);
+    c->n--;
+    cur = (int)(c - conv);
+    scroll = 0;
+    focus = F_INPUT;
+    c->upd = time(NULL);
+    if (g_live) live_send(c, t);
+    else gen_start(c, t);
+    conv_to_top(cur);
+    side_follow = 1;
+}
+static void retry_last(double t) {
+    const Conv *c = &conv[cur];
+    retry_turn(c->id, c->n - 1, t);
 }
 
 static void on_key(const Key *k, double t) {
@@ -4483,6 +4961,23 @@ static void on_key(const Key *k, double t) {
         }
         return;
     }
+    if (ctx_key(k, t)) return;
+    if (k->k == K_RCLICK) {   /* on a conversation in the sidebar: its menu */
+        int i = pal.open ? -1 : side_conv_at(k->x, k->y);
+        if (i >= 0) {
+            ctx.open = 1;
+            ctx.cid = conv[i].id;
+            ctx.x = k->x;
+            ctx.y = k->y;
+        }
+        return;
+    }
+    if (pal.open && (k->k == K_CLICK || k->k == K_WHEELUP || k->k == K_WHEELDOWN || k->k == K_DRAG || k->k == K_RELEASE)) {
+        if (k->k != K_DRAG && k->k != K_RELEASE) pal_mouse(k);   /* nothing under the palette is selected */
+        sel.down = 0;
+        return;
+    }
+    if (k->k == K_CLICK && slash_click(k)) return;
     if (k->k == K_CLICK && M.shown && !show_mon && k->x >= M.hc0 && k->x < M.hc1 && k->y >= M.hr0 && k->y < M.hr1 && !pal.open) {
         M.down = 1;
         M.dpx = k->x * g_cw + g_cw / 2.0;
@@ -4555,9 +5050,26 @@ static void on_key(const Key *k, double t) {
         mon_scroll = 0;
         return;
     }
+    if ((k->k == K_WHEELUP || k->k == K_WHEELDOWN) && side_w && k->x < side_w) {   /* the wheel over the sidebar: its list */
+        side_scroll += k->k == K_WHEELUP ? -1 : 1;
+        return;
+    }
+    if (!side_w && focus == F_SIDE) focus = F_INPUT;   /* the sidebar went (ctrl+b, a narrow terminal) */
     if (show_mon) {
         int page = H / 2;
         switch (k->k) {
+        case K_CLICK:   /* its tabs, its esc chat, and the sidebar beside it (a conversation, or a new one: the chat) */
+            if (k->y == 1 && k->x >= mon_tab_x[0] && k->x < mon_tab_x[2]) {
+                int tab = k->x >= mon_tab_x[1];
+                if (tab != mon_tab) { mon_tab = tab; mon_scroll = 0; }
+            } else if (k->y == H - 1 && k->x >= mon_esc_x) {
+                show_mon = 0;
+            } else if (side_w && k->x < side_w) {
+                int i = side_conv_at(k->x, k->y);
+                if (k->y == side_new_y) { new_conv(); show_mon = 0; }
+                else if (i >= 0) { switch_conv(i); focus = F_INPUT; show_mon = 0; }
+            }
+            return;
         case K_ESC: show_mon = 0; return;
         case K_TAB: case K_BTAB: case K_LEFT: case K_RIGHT: mon_tab = !mon_tab; mon_scroll = 0; return;
         case K_UP: mon_scroll = mon_scroll > 0 ? mon_scroll - 1 : 0; return;
@@ -4609,6 +5121,12 @@ static void on_key(const Key *k, double t) {
         }
         return;
     }
+    if (slash_key(k)) return;
+    if (focus == F_SIDE && (k->k == K_PGUP || k->k == K_PGDN || k->k == K_HOME || k->k == K_END)) {   /* through the list */
+        int to = k->k == K_HOME ? 0 : k->k == K_END ? nconv - 1 : cur + (k->k == K_PGUP ? -side_vis : side_vis);
+        switch_conv(to < 0 ? 0 : to >= nconv ? nconv - 1 : to);
+        return;
+    }
     switch (k->k) {
     case K_FN: if (k->cp == 1) pal_open(0); return;
     case K_ESC:
@@ -4617,23 +5135,26 @@ static void on_key(const Key *k, double t) {
         else focus = F_INPUT;
         return;
     case K_TAB:
-    case K_BTAB:
+    case K_BTAB:   /* to the sidebar and back; without it (a narrow terminal, ctrl+b) the conversations' list */
         if (side_w) focus = focus == F_INPUT ? F_SIDE : F_INPUT;
+        else pal_open(3);
         return;
-    case K_WHEELUP: scroll += 3; return;
+    case K_WHEELUP: scroll = scroll + 3 < chat_maxscroll ? scroll + 3 : chat_maxscroll; return;
     case K_WHEELDOWN: scroll = scroll > 3 ? scroll - 3 : 0; return;
-    case K_PGUP: scroll += H / 2; return;
+    case K_PGUP: scroll = scroll + H / 2 < chat_maxscroll ? scroll + H / 2 : chat_maxscroll; return;
     case K_PGDN: scroll = scroll > H / 2 ? scroll - H / 2 : 0; return;
     case K_CLICK:
         for (int i = 0; i < nhits; i++)
             if (k->y == hits[i].y && k->x >= hits[i].x0 && k->x < hits[i].x1) { hit_run(&hits[i]); return; }
         if (side_w && k->x < side_w) {
+            int i = side_conv_at(k->x, k->y);
             if (k->y == side_new_y) new_conv();
-            for (int i = 0; i < side_items; i++)
-                if (k->y == side_item_y[i] || k->y == side_item_y[i] + 1) switch_conv(side_item_c[i]);
+            else if (i >= 0) switch_conv(i);
             focus = F_INPUT;
         } else if (k->y >= box_top) {
             focus = F_INPUT;
+            if (k->y >= in_y && k->y < in_y + in_rows)   /* the cursor where the click landed */
+                incur = in_at(in_top + k->y - in_y, k->x > in_x ? k->x - in_x : 0);
         }
         return;
     default: break;
@@ -4650,17 +5171,29 @@ static void on_key(const Key *k, double t) {
         if (k->k == K_ENTER) return;
     }
     switch (k->k) {
-    case K_CHAR: in_insert(k->cp); break;
+    case K_CHAR:
+        if (k->mod & KM_ALT) {   /* alt + a letter: b and f move by words, d cuts the next; never a character */
+            if (k->cp == 'b') incur = prev_word(incur);
+            else if (k->cp == 'f') incur = next_word(incur);
+            else if (k->cp == 'd') in_cut(incur, next_word(incur));
+            break;
+        }
+        in_insert(k->cp);
+        break;
     case K_NEWLINE: in_insert('\n'); break;
     case K_ENTER: send_input(t); break;
-    case K_BACK: if (incur) in_cut(prev_char(incur), incur); break;
+    case K_BACK:
+        if (k->mod & (KM_ALT | KM_CTRL)) in_cut(prev_word(incur), incur);   /* the word before the cursor */
+        else if (incur) in_cut(prev_char(incur), incur);
+        break;
     case K_DEL: if (incur < inlen) in_cut(incur, next_char(incur)); break;
-    case K_LEFT: incur = prev_char(incur); break;
-    case K_RIGHT: incur = next_char(incur); break;
+    case K_LEFT: incur = k->mod & (KM_CTRL | KM_ALT) ? prev_word(incur) : prev_char(incur); break;
+    case K_RIGHT: incur = k->mod & (KM_CTRL | KM_ALT) ? next_word(incur) : next_char(incur); break;
     case K_HOME: incur = 0; break;
     case K_END: incur = inlen; break;
-    case K_UP: if (scroll < chat_maxscroll) scroll += 2; break;
-    case K_DOWN: scroll = scroll > 2 ? scroll - 2 : 0; break;
+    /* up and down move through a message of several lines first, then scroll the chat */
+    case K_UP: if (!in_vmove(-1) && scroll < chat_maxscroll) scroll += 2; break;
+    case K_DOWN: if (!in_vmove(1)) scroll = scroll > 2 ? scroll - 2 : 0; break;
     default: break;
     }
 }
@@ -4703,9 +5236,9 @@ int main(int argc, char **argv) {
                    "  --sixel, --no-sixel   draw the hummingbird as a picture or in half blocks\n"
                    "                 (default: a picture when the terminal draws sixel)\n"
                    "  --version      the version\n\n"
-                   "  enter send, ctrl+j new line, ctrl+p commands, ctrl+n new conversation,\n"
-                   "  ctrl+e expert map, ctrl+r reasoning, ctrl+b sidebar, tab conversations,\n"
-                   "  F2 or ctrl+o monitor, esc stop, pgup/pgdn scroll, ctrl+q quit\n", COLI_VERSION);
+                   "  enter send, ctrl+j (shift+enter, alt+enter) new line, ctrl+p commands, /name a command,\n"
+                   "  ctrl+n new conversation, ctrl+e expert map, ctrl+r reasoning, ctrl+b sidebar,\n"
+                   "  tab conversations, F2 or ctrl+o monitor, esc stop, pgup/pgdn scroll, ctrl+q quit\n", COLI_VERSION);
             return strcmp(argv[i], "--help") && strcmp(argv[i], "-h") ? 2 : 0;
         }
     }
