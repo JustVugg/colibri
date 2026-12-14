@@ -107,5 +107,90 @@ class WslFind(unittest.TestCase):
         self.assertIn("COLI_HOME=%s\n" % home, out)
 
 
+class MacHost(unittest.TestCase):
+    """the UI on macOS: agents from the login shell's PATH, opened in Terminal through a
+    .command script; the shell and `open` are stand-ins, HOME a temporary directory"""
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.folder = os.path.join(self.home, "progetto")
+        os.makedirs(self.folder)
+        self.bin = os.path.join(self.home, ".local", "bin")
+        os.makedirs(self.bin)
+        self.claude = os.path.join(self.bin, "claude")
+        with open(self.claude, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(self.claude, 0o755)
+        self.opened = []
+        agents._cache.update(t=0.0, v=None)
+        agents._last_launch[0] = 0.0
+        shell_out = ("COLI_AGENT claude=%s\nCOLI_AGENT pi=/nonexistent/pi\nalias opencode=x\n"
+                     "COLI_PATH=/login/bin:/usr/bin\n" % self.claude)
+
+        def opened(cmd, **kw):
+            self.opened.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        patches = [mock.patch.object(agents, "ON_WIN", False), mock.patch.object(agents, "ON_MAC", True),
+                   mock.patch.dict(os.environ, {"HOME": self.home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh"}),
+                   mock.patch.object(agents, "_run", lambda cmd, timeout=20: shell_out if cmd[1:2] == ["-lic"] else ""),
+                   mock.patch.object(agents, "_models", lambda backend: {"q38": 65536}),
+                   mock.patch.object(agents.subprocess, "run", opened)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_agents_found_on_the_login_shells_path(self):
+        info = agents.detect(force=True)
+        by = {a["id"]: a for a in info["agents"]}
+        self.assertEqual((by["claude"]["installed"], by["claude"]["where"], by["claude"]["path"]), (True, "mac", self.claude))
+        self.assertFalse(by["pi"]["installed"], "a program that is not there")
+        self.assertFalse(by["opencode"]["installed"], "an alias line is not a path")
+        self.assertEqual(info["mac"], {"home": self.home})
+        self.assertEqual(agents._cache["mac_path"], "/login/bin:/usr/bin")
+
+    def test_claude_opens_in_terminal_in_the_folder(self):
+        ok, msg = agents.launch("claude", "q38", "~/progetto", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
+        self.assertTrue(ok, msg)
+        script = os.path.join(self.home, ".cache", "colibri-agents", "claude.command")
+        self.assertEqual(self.opened, [["open", "-a", "Terminal", script]])
+        with open(script) as f:
+            text = f.read()
+        self.assertIn("cd '%s' || exit 1" % os.path.realpath(self.folder), text)
+        self.assertIn("export PATH='%s':'/login/bin:/usr/bin'" % self.bin, text)
+        self.assertIn("export ANTHROPIC_BASE_URL='http://127.0.0.1:8000'", text)
+        self.assertEqual(os.stat(script).st_mode & 0o777, 0o700)
+
+    def _opencode(self, version):
+        prog = os.path.join(self.bin, "opencode")
+        with open(prog, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(prog, 0o755)
+        found = "COLI_AGENT opencode=%s\nCOLI_PATH=/usr/bin\n" % prog
+        run = lambda cmd, timeout=20: found if cmd[1:2] == ["-lic"] else (version if cmd[1:] == ["--version"] else "")
+        with mock.patch.object(agents, "_run", run):
+            agents._cache.update(t=0.0, v=None)
+            ok, msg = agents.launch("opencode", "q38", self.folder, "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
+        self.assertTrue(ok, msg)
+        with open(os.path.join(self.home, ".cache", "colibri-agents", "opencode.command")) as f:
+            return f.read().splitlines()[-2]
+
+    def test_opencode_2_gets_a_private_server_and_its_model_from_the_config(self):
+        # opencode 2 has no -m on its main command; its background service never sees the env
+        self.assertTrue(self._opencode("opencode v2.4.4\n").endswith("/opencode' '--standalone'"))
+
+    def test_opencode_1_keeps_the_model_flag(self):
+        self.assertTrue(self._opencode("1.14.2\n").endswith("/opencode' '-m' 'colibri-ui/q38'"))
+
+    def test_a_windows_path_or_a_missing_folder_is_refused(self):
+        ok, msg = agents.launch("claude", "q38", "C:\\Users\\u", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
+        self.assertFalse(ok)
+        self.assertIn("/Users/nome/progetto", msg)
+        ok, msg = agents.launch("claude", "q38", "/nonexistent/dir", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
+        self.assertFalse(ok)
+        self.assertIn("non esiste", msg)
+        self.assertEqual(self.opened, [])
+
+
 if __name__ == "__main__":
     unittest.main()
