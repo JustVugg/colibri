@@ -145,7 +145,10 @@ elif os.path.exists(_here_glm):
     TOOLS = os.path.join(HERE, "tools")
 else:
     GLM = os.path.join(_LIBEXEC, "colibri" + _EXE)
-    TOOLS = os.path.join(_LIBEXEC, "tools")
+    # A source checkout before its first build has no engine here but has its
+    # tools/, which `coli convert` and `coli mirror` run without the engine.
+    _here_tools = os.path.join(HERE, "tools")
+    TOOLS = _here_tools if os.path.isdir(_here_tools) else os.path.join(_LIBEXEC, "tools")
     sys.path.insert(0, _LIBEXEC)   # so `import resource_plan`, `doctor`, `openai_server` still resolve
 
 # No invented default: a path from whoever's machine this was written on is worse than
