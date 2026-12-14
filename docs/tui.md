@@ -97,6 +97,7 @@ choose by hand.
 | ctrl+n | a new conversation |
 | tab, then the arrows | picks a conversation |
 | tab, then delete | deletes it (enter confirms, esc keeps it) |
+| right-click on a conversation | opens its context menu (`Close conversation`) |
 | F2 or ctrl+o | the monitor; tab switches Overview and Profiling |
 | ctrl+e | the expert map |
 | ctrl+r | shows or hides the reasoning |
