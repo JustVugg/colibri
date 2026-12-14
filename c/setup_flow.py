@@ -1458,6 +1458,69 @@ def _pid_alive(pid):
         return False
 
 
+def _process_start_time(pid):
+    """When `pid` started, in time.time() seconds; None when it cannot be read."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            k32.GetProcessTimes.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                    return None
+                created = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+                return created / 1e7 - 11644473600         # 100 ns ticks since 1601
+            finally:
+                k32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read()
+        with open("/proc/uptime", "rb") as handle:
+            uptime = float(handle.read().split()[0])
+        ticks = int(stat[stat.rindex(b")") + 2:].split()[19])   # field 22, starttime
+        return time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        if os.path.isdir("/proc/self"):
+            return None
+    try:   # no /proc (macOS, the BSDs): elapsed time as [[DD-]HH:]MM:SS
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5, stdin=subprocess.DEVNULL).stdout.strip()
+        days, _, clock = out.rpartition("-")
+        seconds = 0
+        for part in clock.split(":"):
+            seconds = seconds * 60 + int(part)
+        return time.time() - seconds - int(days or 0) * 86400
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def pidfile_outlived_its_serve(path, pid):
+    """`pid` started after the pidfile at `path` was written: the serve that wrote it is gone
+    (SIGKILL, OOM) and another process reuses its PID, which `coli stop` must not kill and
+    `coli start` must not take for a running server (#3383). False when a time is unreadable."""
+    started = _process_start_time(pid)
+    try:
+        written = os.path.getmtime(path)
+    except OSError:
+        return False
+    # shortcut: Linux/macOS rebuild the start from the clock now, so a wall clock stepped
+    # forward since the serve started can misread it as stale; coli stop's cmdline scan
+    # still finds such a serve. 2 s covers ps's one-second resolution.
+    return started is not None and started > written + 2
+
+
 def _get_json(url, timeout=2.0, *, require_colibri=False):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
@@ -1535,6 +1598,8 @@ def server_status(cfg):
         with open(serve_pidfile(port), encoding="utf-8") as handle:
             pid = int(handle.read().split()[0])
     except (OSError, ValueError, IndexError):
+        pid = None
+    if pid is not None and pidfile_outlived_its_serve(serve_pidfile(port), pid):
         pid = None
     started = _BACKGROUND_STARTS.get(port)
     if pid is None and started is not None and started.poll() is None:

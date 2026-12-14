@@ -6169,7 +6169,7 @@ typedef struct {
     int draft[2], ndraft, cur, vstart;
     unsigned long long s_drafts, s_accepted; double s_tdraft;
     int *sequence; uint64_t *keys; float *resume, *vision, *vision_new, *logits;
-    double started, s_attn, s_ffn, s_disk, s_head; uint64_t s_fw; long s_miss;
+    double started, decode0, s_attn, s_ffn, s_disk, s_head; uint64_t s_fw; long s_hits, s_miss;   /* decode0: tok_s's clock */
     const char *why, *rewind_setting;
 } G53Turn;
 /* may this step draft: the head on, one turn at a time (KV_SLOTS > 1 interleaves sessions on the chain's copies), the
@@ -6303,7 +6303,7 @@ static int g53_turn_start(GModel *m, Tok *tokenizer, ServeReq *q0, G53Turn *t) {
     serve_line("ACCEPT %llu %d\n", q->id, t->prompt_tokens);
     t->started = now_s();
     t->s_attn = m->t_attn; t->s_ffn = m->t_ffn; t->s_disk = m->t_disk; t->s_head = m->t_head;
-    t->s_fw = m->forwards; t->s_miss = m->miss;
+    t->s_fw = m->forwards; t->s_hits = m->hits; t->s_miss = m->miss;
     t->emitted = 0; t->limited = 0;
     /* 0 con logprobs>0 = "leggi e fermati" (modalita jev), non un default da
      * riempire: e' cosi che un menu chiuso non paga un passo di decodifica per
@@ -6455,6 +6455,7 @@ static int g53_turn_start(GModel *m, Tok *tokenizer, ServeReq *q0, G53Turn *t) {
                            t->rewind_setting && atoi(t->rewind_setting);
     t->in_blank = 0;
     t->step = 0;
+    t->decode0 = now_s();
     t->ndraft = 0; t->cur = 0;
     t->session->mtp_from = t->session->mtp_done = -1;   /* the head's rows start with this turn's decode */
     t->s_drafts = m->mtp.drafts; t->s_accepted = m->mtp.accepted; t->s_tdraft = m->mtp.t_draft;
@@ -6648,7 +6649,8 @@ static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
      * turno che il client ha ricevuto per intero. `limited` resta 0 -- non e'
      * stato il limite di token a fermarlo -- e la storia e' gia' stata scritta
      * sopra, quindi lo slot resta quello che e'. */
-    const double elapsed = now_s() - t->started;
+    const double now = now_s(), elapsed = now - t->started, dec = now - t->decode0;
+    const long th = m->hits - t->s_hits, tm = m->miss - t->s_miss;   /* this turn's share, not the process's */
     hits_emit(m);
     {
         const double disk = m->t_disk - t->s_disk, ffn = m->t_ffn - t->s_ffn;
@@ -6658,8 +6660,8 @@ static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
                    (unsigned long long)(m->forwards - t->s_fw));
     }
     serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d\n", q->id, t->emitted,
-               elapsed > 0 ? t->emitted / elapsed : 0.0,
-               m->miss + m->hits ? 100.0 * m->hits / (double)(m->hits + m->miss) : 0.0,
+               dec > 0 ? t->emitted / dec : 0.0,
+               th + tm ? 100.0 * th / (double)(th + tm) : 0.0,
                rss_gb(), t->prompt_tokens, t->limited);
     if (t->emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
         fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",

@@ -13,6 +13,12 @@ from contextlib import contextmanager
 MAX_BODY = 32 << 20
 
 
+class UnsupportedParameterError(ValueError):
+    def __init__(self, message, param=None):
+        super().__init__(message)
+        self.param = param
+
+
 def _text_of(content):
     if isinstance(content, str):
         return content
@@ -43,11 +49,25 @@ def _user_content(content):
             if u:
                 parts.append({"type": "image_url", "image_url": {"url": u}})
                 img = True
+        elif t == "input_file":
+            raise UnsupportedParameterError("`input_file` content parts are not supported.", param="input")
     return parts if img else "".join(x["text"] for x in parts)
 
 
 def to_chat(body):
     """(chat request, names of the freeform tools)"""
+    if not isinstance(body, dict):
+        raise ValueError("request body must be a JSON object")
+    if body.get("previous_response_id") is not None:
+        raise UnsupportedParameterError(
+            "`previous_response_id` is not supported: colibri is stateless; pass the full `input` history instead.",
+            param="previous_response_id",
+        )
+    if body.get("conversation") is not None:
+        raise UnsupportedParameterError(
+            "`conversation` is not supported: colibri is stateless; pass the full `input` history instead.",
+            param="conversation",
+        )
     msgs, tools, custom = [], [], set()
     if body.get("instructions"):
         msgs.append({"role": "system", "content": body["instructions"]})
@@ -92,6 +112,16 @@ def to_chat(body):
             asst = None
             out = it.get("output")
             msgs.append({"role": "tool", "tool_call_id": it.get("call_id") or "", "content": out if isinstance(out, str) else _text_of(out)})
+        elif ty == "item_reference":
+            raise UnsupportedParameterError(
+                "`item_reference` input items are not supported; pass the full item content instead.",
+                param="input",
+            )
+        elif ty == "input_file":
+            raise UnsupportedParameterError(
+                "`input_file` input items are not supported.",
+                param="input",
+            )
     # the chat templates take one system message, first: the instructions and the developer
     # messages ahead of the conversation joined into it, a later one as the user's
     head, rest, started = [], [], False
@@ -334,14 +364,37 @@ def gateway_connection(backend, timeout=3600):
     return http.client.HTTPConnection(backend.hostname, backend.port or 80, timeout=timeout)
 
 
+def body_length(h):
+    """The request body's length on handler h, by the gateway's rule (read_json): one Content-Length
+    of digits and no Transfer-Encoding (#3381). There is no decoder for either here, and a body read
+    by a guessed length leaves bytes that the kept-alive connection parses as the next request, so
+    anything else gets 400 and the connection closed; None then, the answer already sent."""
+    lengths = h.headers.get_all("Content-Length") or []
+    if h.headers.get_all("Transfer-Encoding"):
+        msg = "Transfer-Encoding is not supported; send one Content-Length."
+    elif len(lengths) > 1:
+        msg = "Multiple Content-Length headers are not supported."
+    elif lengths and not (lengths[0].strip().isascii() and lengths[0].strip().isdigit()):
+        msg = "Invalid Content-Length header."   # int() would take a sign, "_" or other scripts' digits
+    else:
+        return int(lengths[0]) if lengths else 0
+    h.close_connection = True
+    _err(h, 400, msg)
+    return None
+
+
 def serve(h, backend, auth=None):
     """POST /v1/responses on handler h, against the colibri gateway at `backend` (a parsed URL)"""
-    n = int(h.headers.get("Content-Length") or 0)
+    n = body_length(h)
+    if n is None:
+        return
     if n <= 0 or n > MAX_BODY:
         return _err(h, 413 if n > MAX_BODY else 400, "request body missing or too large")
     try:
         body = json.loads(h.rfile.read(n))
         chat, custom = to_chat(body)
+    except UnsupportedParameterError as e:
+        return _err(h, 400, str(e), err_code="unsupported_parameter", param=e.param)
     except (ValueError, TypeError, AttributeError) as e:
         return _err(h, 400, "not a Responses request: %s" % e)
     headers = {"Content-Type": "application/json"}
@@ -440,8 +493,13 @@ def serve(h, backend, auth=None):
             resp.close()
 
 
-def _err(h, code, msg):
-    b = json.dumps({"error": {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error"}}).encode()
+def _err(h, code, msg, err_code=None, param=None):
+    err = {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error"}
+    if err_code is not None:
+        err["code"] = err_code
+    if param is not None:
+        err["param"] = param
+    b = json.dumps({"error": err}).encode()
     h.send_response(code)
     h.send_header("Content-Type", "application/json")
     h.send_header("Content-Length", str(len(b)))

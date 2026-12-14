@@ -21,6 +21,10 @@ PROTOCOL_VERSION = 1
 # environment, not a flag: a command-line secret shows in the process list.
 TOKEN_ENV = "COLI_CLUSTER_TOKEN"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+# snapshot() only hides a stale node: forget it after this many stale_after periods, and
+# cap the registry, so an open registration cannot grow the coordinator without bound (#3375).
+EVICT_AFTER_STALE = 10
+MAX_NODES = 1024
 
 
 class ClusterRegistry:
@@ -50,9 +54,19 @@ class ClusterRegistry:
         record.update(node_id=node_id, protocol_version=PROTOCOL_VERSION, port=port,
                       last_seen=time.time())
         with self._lock:
+            now = time.monotonic()
+            self._evict(now)
+            if node_id not in self._nodes and len(self._nodes) >= MAX_NODES:
+                raise ValueError(f"the registry is full ({MAX_NODES} nodes)")
             self._nodes[node_id] = record
-            self._last_seen[node_id] = time.monotonic()
+            self._last_seen[node_id] = now
         return record
+
+    def _evict(self, now):
+        """Caller holds the lock."""
+        cutoff = self.stale_after * EVICT_AFTER_STALE
+        for node_id in [n for n, seen in self._last_seen.items() if now - seen > cutoff]:
+            del self._nodes[node_id], self._last_seen[node_id]
 
     def heartbeat(self, node_id):
         with self._lock:
@@ -66,6 +80,7 @@ class ClusterRegistry:
     def snapshot(self):
         now = time.monotonic()
         with self._lock:
+            self._evict(now)
             nodes = [dict(node) for node_id, node in self._nodes.items()
                      if now - self._last_seen[node_id] <= self.stale_after]
         nodes.sort(key=lambda node: (node["role"], node["node_id"]))

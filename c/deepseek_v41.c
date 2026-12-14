@@ -6110,6 +6110,7 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
  * stderr report its share. */
 typedef struct {
     double turn_started, disk0, expert0, attn0, engram0;
+    double decode_started;   /* the prompt read: DONE's tok_s is the decode rate, prefill excluded */
     uint64_t forwards0, hits0, miss0, ebytes0;
     uint64_t mir_bytes0[V41_MIR_REPS], mir_reads0[V41_MIR_REPS];
     int n_prompt, budget;
@@ -6425,6 +6426,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
                  n_prompt, cmd->max_tokens, c->max_positions);
         coli_serve_write_error(stdout, cmd->id,
                                n_prompt < 1 ? "EMPTY_PROMPT" : message);
+        free(*pending_image); *pending_image = NULL;   /* refused with its SUBMIT, not the next request's */
         coli_serve_command_dispose(cmd); return 0;
     }
     if (cmd->max_tokens > budget)
@@ -6594,6 +6596,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         }
     }
     rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->decode_started = now_s();
     rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
     rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
     memcpy(rq->mir_bytes0, mir_bytes0, sizeof mir_bytes0); memcpy(rq->mir_reads0, mir_reads0, sizeof mir_reads0);
@@ -6619,10 +6622,10 @@ static void v41_mux_finish(Model *m, V41MuxReq *r) {
     r->active = 0;
     if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
     if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.turn_started;
+    double t1 = now_s(), wall = t1 - r->rq.turn_started, decode = t1 - r->rq.decode_started;
     uint64_t turn_hits = m->hits - r->rq.hits0, turn_miss = m->miss - r->rq.miss0;
     ColiServeDone done = {
-        r->emitted, wall > 0 ? r->emitted / wall : 0.0,
+        r->emitted, decode > 0 ? r->emitted / decode : 0.0,
         (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
         rss_gb(), r->rq.n_prompt, r->limited,
     };
@@ -6680,7 +6683,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                    coli_serve_write_error(stdout, command.id, "bad submit header");
+                    free(pending_image); pending_image = NULL;
+                }
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 int patch_in = 3 * c->vision_patch * c->vision_patch;
@@ -6707,6 +6713,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
+                free(pending_image); pending_image = NULL;
                 coli_serve_command_dispose(&command);
             } else {
                 V41MuxReq *t = &rq[command.slot];
@@ -6780,8 +6787,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         if (result == COLI_SERVE_READ_NOMEM) {
             coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT)
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                 coli_serve_write_error(stdout, command.id, "bad submit header");
+                free(pending_image); pending_image = NULL;
+            }
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -6986,10 +6995,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - turn_started;
+        double t1 = now_s(), wall = t1 - turn_started, decode = t1 - rq.decode_started;
         uint64_t turn_hits = m->hits - hits0, turn_miss = m->miss - miss0;
         ColiServeDone done = {
-            emitted, wall > 0 ? emitted / wall : 0.0,
+            emitted, decode > 0 ? emitted / decode : 0.0,
             (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
             rss_gb(), n_prompt, limited,
         };
