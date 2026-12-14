@@ -726,13 +726,13 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
             checks.append(_check("model.family", "fail", str(error)))
     else:
         checks.append(_check("model.family", "skip", "family detection requires a valid config"))
-    tokenizer = model / "tokenizer.json"
-    if not tokenizer.is_file():
-        compat_tok = model / "tokenizer-compat" / "tokenizer.json"
-        if compat_tok.is_file():
-            tokenizer = compat_tok
-    checks.append(_check("model.tokenizer", "pass" if tokenizer.is_file() else "fail",
-                         f"{tokenizer.relative_to(model).as_posix()} found" if tokenizer.is_file() else "tokenizer.json is missing"))
+    candidates = ("tokenizer.json",)
+    if resolved is not None:
+        family = resolved.descriptor
+        candidates = (family.tokenizer_file,) + family.tokenizer_fallbacks
+    found = next((name for name in candidates if (model / name).is_file()), None)
+    checks.append(_check("model.tokenizer", "pass" if found else "fail",
+                         f"{found} found" if found else f"{candidates[0]} is missing"))
     if model.is_dir() and os.access(model, os.W_OK):
         checks.append(_check("storage.persistence", "pass", "model directory can store usage and KV state"))
     elif model.is_dir():
