@@ -9677,6 +9677,9 @@ class APIServer(ThreadingHTTPServer):
         self.allowed_hosts = tuple(
             h.strip().lower() for h in allowed_hosts if h and h.strip())
         self.created = int(time.time())
+        # the other model names requests used, each logged once (check_model)
+        self.other_model_names = set()
+        self.other_model_lock = threading.Lock()
         # Hashes of the states /v1/systemone scored lately: a state seen again is
         # worth a photo, one seen once is probably a feed (systemone's pin rule).
         self._states_seen = collections.OrderedDict()
@@ -10253,9 +10256,24 @@ class APIHandler(BaseHTTPRequestHandler):
         return body
 
     def check_model(self, body):
+        """One gateway serves one model, so any name reaches it (#3436): the name the
+        chat shows ("Qwen4-35b-A3b" for qwen4-35b-a3b-colibri), Claude Code's own
+        claude-* names, a name an app was set up with before. The answer always carries
+        the served id. Each other name is logged once, so a client set up for some other
+        model is still visible."""
         model = body.get("model")
-        if model != self.server.model_id:
-            raise APIError(404, f"The model `{model}` does not exist.", "model", "model_not_found")
+        if model is not None and not isinstance(model, str):
+            raise APIError(400, "`model` must be a string.", "model", "invalid_type")
+        if not model or model == self.server.model_id:
+            return
+        seen = self.server.other_model_names
+        with self.server.other_model_lock:
+            first = model not in seen and len(seen) < 64
+            if first:
+                seen.add(model)
+        if first:
+            sys.stderr.write(f"[api] a request named the model {model[:120]!r}: this server runs "
+                             f"{self.server.model_id}, which answers it\n")
 
     def do_GET(self):
         request_id = "req_" + uuid.uuid4().hex
@@ -10402,10 +10420,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.log_error("request read deadline exceeded")
                 return
             path = urlsplit(self.path).path
-            # A client written for Jev sends "jev-latest": on that route the
-            # served model answers whatever name was asked for.
-            if path != "/v1/systemone":
-                self.check_model(body)
+            self.check_model(body)
             if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
                                     "does not chat: POST /v1/images/generations instead.",
