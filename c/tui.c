@@ -3480,6 +3480,7 @@ static void draw_chat(const Conv *c, int x, int y0, int y1, int w, double t) {
     if (c->n == 0) {
         draw_welcome(x, y0, y1, w);
         chat_maxscroll = 0;
+        scroll = 0;
         clip_all();
         return;
     }
@@ -3505,6 +3506,14 @@ static void draw_chat(const Conv *c, int x, int y0, int y1, int w, double t) {
 }
 
 static int side_w, side_new_y = -1, side_item_y[64], side_item_c[64], side_items, box_top;
+static int side_scroll, side_vis = 1;
+
+static void side_keep_visible(void) {
+    int vis = side_vis > 0 ? side_vis : 1;
+    if (cur < side_scroll) side_scroll = cur;
+    if (cur >= side_scroll + vis) side_scroll = cur - vis + 1;
+    if (side_scroll < 0) side_scroll = 0;
+}
 
 static const char *age(time_t when) {
     long s = (long)(time(NULL) - when);
@@ -3526,8 +3535,12 @@ static void draw_sidebar(int sw, double t) {
 
     int top = 5, vis = (H - 1 - top) / 3;
     if (vis < 1) vis = 1;
-    int first = cur - vis + 1;
-    if (first < 0) first = 0;
+    side_vis = vis;
+    int max_first = nconv > vis ? nconv - vis : 0;
+    if (side_scroll > max_first) side_scroll = max_first;
+    if (side_scroll < 0) side_scroll = 0;
+    int first = side_scroll;
+    if (first > 0) textr(sw - 2, 4, sw - 4, fmt("\xe2\x86\x91 %d", first), FAINT, SIDE, 0);
     side_items = 0;
     for (int i = first; i < nconv && i < first + vis && side_items < 64; i++) {
         const Conv *c = &conv[i];
@@ -3558,6 +3571,8 @@ static void draw_sidebar(int sw, double t) {
         side_item_y[side_items] = y;
         side_item_c[side_items++] = i;
     }
+    if (first + vis < nconv)
+        textr(sw - 2, H - 1, sw - 4, fmt("\xe2\x86\x93 %d %s", nconv - (first + vis), T("altre", "more")), FAINT, SIDE, 0);
     clip_all();
 }
 
@@ -4013,6 +4028,7 @@ typedef struct {
 } Cmd;
 static const Cmd CMDS[] = {
     {"Nuova conversazione", "New conversation", "ctrl+n", 1},
+    {"Cambia conversazione", "Switch conversation", "tab", 14},
     {"Elimina la conversazione", "Delete the conversation", "tab, canc", 11},
     {"Cambia modello", "Switch model", "", 2},
     {"Monitor: CPU, GPU, memoria, turni", "Monitor: CPU, GPU, memory, turns", "F2", 10},
@@ -4050,6 +4066,9 @@ static int pal_items(int *ids) {
     } else if (pal.mode == 1) {
         for (int i = g_live ? LIVE_MODEL : 0; i < (g_live ? LIVE_MODEL + 1 : NMODELS); i++)
             if (contains(mname(i), pal.f)) ids[n++] = i;
+    } else if (pal.mode == 3) {
+        for (int i = 0; i < nconv && n < 64; i++)
+            if (contains(conv[i].title, pal.f) || contains(mname(conv[i].model), pal.f)) ids[n++] = i;
     } else {
         for (int i = 0; i < NACTS; i++)
             if (contains(IT ? ACTS[i].it : ACTS[i].en, pal.f)) ids[n++] = i;
@@ -4061,6 +4080,7 @@ static void pal_open(int mode) {
     pal.open = 1;
     pal.mode = mode;
     if (mode == 1) pal.sel = conv[cur].model;
+    if (mode == 3) pal.sel = cur < 64 ? cur : 0;
 }
 
 static void new_conv(void) {
@@ -4069,6 +4089,7 @@ static void new_conv(void) {
         conv_push_top(T("Nuova conversazione", "New conversation"), cur_model);
         cur = 0;
     }
+    side_scroll = 0;
     scroll = 0;
     focus = F_INPUT;
     m_act(0, now_s());
@@ -4108,7 +4129,15 @@ static void copy_last(int code) {
     toast(code ? T("Nessun blocco di codice da copiare", "No code block to copy") : T("Nessuna risposta da copiare", "No answer to copy"));
 }
 
+static void switch_conv(int to);
+
 static void pal_run(int id) {
+    if (pal.mode == 3) {
+        pal.open = 0;
+        switch_conv(id);
+        focus = F_INPUT;
+        return;
+    }
     if (pal.mode == 2) {
         pal.open = 0;
         m_act(id, now_s());
@@ -4134,6 +4163,7 @@ static void pal_run(int id) {
     case 11: del_pending = conv[cur].id; break;
     case 12: copy_last(0); break;
     case 13: copy_last(1); break;
+    case 14: pal_open(3); break;
     case 9:
         M.shown = !M.shown;
         if (M.shown) m_idle(now_s());
@@ -4167,6 +4197,7 @@ static void pal_key(const Key *k) {
         }
         break;
     case K_CTRL:
+        if (k->cp == 'l') full_redraw = 1;
         if (k->cp == 'q') running = 0;
         if (k->cp == 'p' || k->cp == 'c' || k->cp == 'q') pal.open = 0;
         break;
@@ -4191,7 +4222,11 @@ static void draw_palette(void) {
         put(x, y + r, 0x2502, LINE, S2, 0);
         put(x + w - 1, y + r, 0x2502, LINE, S2, 0);
     }
-    text(x + 2, y + 1, w - 10, pal.mode == 2 ? T("Colibrì", "Hummingbird") : pal.mode ? T("Modelli", "Models") : T("Comandi", "Commands"),
+    text(x + 2, y + 1, w - 10,
+         pal.mode == 3 ? T("Conversazioni", "Conversations")
+         : pal.mode == 2 ? T("Colibrì", "Hummingbird")
+         : pal.mode ? T("Modelli", "Models")
+                    : T("Comandi", "Commands"),
          INK, S2, A_BOLD);
     textr(x + w - 2, y + 1, 4, "esc", FAINT, S2, 0);
     put(x + 2, y + 2, 0x203a, ACC, S2, A_BOLD);
@@ -4215,6 +4250,12 @@ static void draw_palette(void) {
         if (pal.mode == 0) {
             label = IT ? CMDS[i].it : CMDS[i].en;
             right = CMDS[i].key;
+        } else if (pal.mode == 3) {
+            label = conv[i].title;
+            right = fmt("%s \xc2\xb7 %s", mname(conv[i].model),
+                        i == cur ? T("attuale", "current")
+                        : (gen.on && gen.cid == conv[i].id) ? T("al lavoro", "working")
+                                                            : age(conv[i].upd));
         } else if (pal.mode == 2) {
             label = IT ? ACTS[i].it : ACTS[i].en;
             right = "";
@@ -4431,6 +4472,7 @@ static void send_input(double t) {
     if (g_live) live_send(c, t);
     else gen_start(c, t);
     conv_to_top(cur);
+    side_scroll = 0;
 }
 
 static void conv_delete(int id, double t) {
@@ -4456,13 +4498,17 @@ static void conv_delete(int id, double t) {
     nconv--;
     if (!nconv) conv_push_top(T("Nuova conversazione", "New conversation"), cur_model);
     if (cur >= nconv) cur = nconv - 1;
+    side_keep_visible();
     scroll = 0;
 }
 
 static void switch_conv(int to) {
-    if (to < 0 || to >= nconv || to == cur) return;
-    cur = to;
-    scroll = 0;
+    if (to < 0 || to >= nconv) return;
+    if (to != cur) {
+        cur = to;
+        scroll = 0;
+    }
+    side_keep_visible();
 }
 
 static void on_key(const Key *k, double t) {
@@ -4619,11 +4665,26 @@ static void on_key(const Key *k, double t) {
     case K_TAB:
     case K_BTAB:
         if (side_w) focus = focus == F_INPUT ? F_SIDE : F_INPUT;
+        else pal_open(3);
         return;
-    case K_WHEELUP: scroll += 3; return;
-    case K_WHEELDOWN: scroll = scroll > 3 ? scroll - 3 : 0; return;
-    case K_PGUP: scroll += H / 2; return;
-    case K_PGDN: scroll = scroll > H / 2 ? scroll - H / 2 : 0; return;
+    case K_WHEELUP:
+        if (side_w && k->x < side_w) { if (side_scroll > 0) side_scroll--; }
+        else scroll = scroll + 3 < chat_maxscroll ? scroll + 3 : chat_maxscroll;
+        return;
+    case K_WHEELDOWN:
+        if (side_w && k->x < side_w) {
+            int max_first = nconv > side_vis ? nconv - side_vis : 0;
+            if (side_scroll < max_first) side_scroll++;
+        } else scroll = scroll > 3 ? scroll - 3 : 0;
+        return;
+    case K_PGUP:
+        if (focus == F_SIDE) switch_conv(cur > side_vis ? cur - side_vis : 0);
+        else scroll = scroll + H / 2 < chat_maxscroll ? scroll + H / 2 : chat_maxscroll;
+        return;
+    case K_PGDN:
+        if (focus == F_SIDE) switch_conv(cur + side_vis < nconv ? cur + side_vis : nconv - 1);
+        else scroll = scroll > H / 2 ? scroll - H / 2 : 0;
+        return;
     case K_CLICK:
         for (int i = 0; i < nhits; i++)
             if (k->y == hits[i].y && k->x >= hits[i].x0 && k->x < hits[i].x1) { hit_run(&hits[i]); return; }
@@ -4646,6 +4707,8 @@ static void on_key(const Key *k, double t) {
         if (k->k == K_DEL || k->k == K_BACK) { del_pending = conv[cur].id; return; }
         if (k->k == K_UP) { switch_conv(cur - 1); return; }
         if (k->k == K_DOWN) { switch_conv(cur + 1); return; }
+        if (k->k == K_HOME) { switch_conv(0); return; }
+        if (k->k == K_END) { switch_conv(nconv - 1); return; }
         focus = F_INPUT;
         if (k->k == K_ENTER) return;
     }
