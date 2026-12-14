@@ -161,6 +161,27 @@ class MacHost(unittest.TestCase):
         self.assertIn("export ANTHROPIC_BASE_URL='http://127.0.0.1:8000'", text)
         self.assertEqual(os.stat(script).st_mode & 0o777, 0o700)
 
+    def _opencode(self, version):
+        prog = os.path.join(self.bin, "opencode")
+        with open(prog, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(prog, 0o755)
+        found = "COLI_AGENT opencode=%s\nCOLI_PATH=/usr/bin\n" % prog
+        run = lambda cmd, timeout=20: found if cmd[1:2] == ["-lic"] else (version if cmd[1:] == ["--version"] else "")
+        with mock.patch.object(agents, "_run", run):
+            agents._cache.update(t=0.0, v=None)
+            ok, msg = agents.launch("opencode", "q38", self.folder, "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
+        self.assertTrue(ok, msg)
+        with open(os.path.join(self.home, ".cache", "colibri-agents", "opencode.command")) as f:
+            return f.read().splitlines()[-2]
+
+    def test_opencode_2_gets_a_private_server_and_its_model_from_the_config(self):
+        # opencode 2 has no -m on its main command; its background service never sees the env
+        self.assertTrue(self._opencode("opencode v2.4.4\n").endswith("/opencode' '--standalone'"))
+
+    def test_opencode_1_keeps_the_model_flag(self):
+        self.assertTrue(self._opencode("1.14.2\n").endswith("/opencode' '-m' 'colibri-ui/q38'"))
+
     def test_a_windows_path_or_a_missing_folder_is_refused(self):
         ok, msg = agents.launch("claude", "q38", "C:\\Users\\u", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
         self.assertFalse(ok)

@@ -300,6 +300,15 @@ def _plan(agent, where, model, ctx, key, backend, ui):
     raise ValueError("agent not wired")
 
 
+def _opencode_major(a):
+    """opencode's major version where this process can run it (macOS, WSL from WSL, Windows from
+    Windows), else None"""
+    if not (a["where"] == "mac" or (a["where"] == "wsl") != ON_WIN):
+        return None
+    m = re.search(r"(\d+)\.\d+", _run([a["path"], "--version"], 30))
+    return int(m.group(1)) if m else None
+
+
 def launch(agent, model, folder, key, backend, ui):
     """Open `agent` in a new terminal window, pointed at colibri's `backend` with `model`, in
     `folder` (a Windows path; on macOS an absolute one). Returns (ok, message)."""
@@ -345,6 +354,10 @@ def launch(agent, model, folder, key, backend, ui):
                            "il suo 127.0.0.1. Con networkingMode=mirrored in %%USERPROFILE%%\\.wslconfig "
                            "(poi wsl --shutdown) WSL lo vede" % (a["name"], url))
     env, argv = _plan(agent, a["where"], model, ctx, key, backend, ui)
+    if agent == "opencode" and (_opencode_major(a) or 0) >= 2:
+        # opencode 2 has no -m on its main command, and its TUI talks to a background service
+        # that never sees this environment: a private server reads the config (its "model")
+        argv = ["--standalone"]
     # the agent's home: as the agent has it, and as this process writes its files
     if a["where"] == "mac":
         home_a = home_h = os.path.expanduser("~")
