@@ -266,7 +266,10 @@ static inline void spec_gate_describe(const SpecGate *g, int src, char *buf, siz
     SPEC_PUT(", rho %.2f", g->rho);
     if (g->d_w[src] > 0.0) SPEC_PUT(", %.1f ms per extra draft", 1e3 * g->d[src]);
     SPEC_PUT(", acceptance by position");
-    for (int j = 0; j < 5; j++) SPEC_PUT(" %.2f", g->acc[src][j]);
+    int positions = 5;
+    for (int j = positions; j < SPEC_MAX_DRAFTS; j++)
+        if (g->prop[src][j]) positions = j + 1;
+    for (int j = 0; j < positions; j++) SPEC_PUT(" %.2f", g->acc[src][j]);
 #undef SPEC_PUT
 }
 

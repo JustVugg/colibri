@@ -1198,6 +1198,25 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     return sp;
 }
 
+/* Allow two 20-digit counters and the percentage at each draft position. */
+#define Q38_DEPTH_BUFSZ (48 + 64 * Q38_SPEC_SNAPS)
+static void q38_spec_depth(const Q38Spec *sp, char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = 0;
+    if (sp->depth == 1) return;
+    int n = 3;   /* keep the native head's three columns, extend through the last proposal */
+    for (int j = n; j < Q38_SPEC_SNAPS; j++)
+        if (sp->depth_prop[j]) n = j + 1;
+    int at = snprintf(buf, cap, " | %s, by position:", sp->depth ? "fixed depth" : "depth by the gate");
+    for (int j = 0; j < n && at >= 0 && (size_t)at < cap; j++) {
+        int w = snprintf(buf + at, cap - (size_t)at, " %d %.1f%% (%llu/%llu)", j + 1,
+                         sp->depth_prop[j] ? 100.0 * sp->depth_hit[j] / sp->depth_prop[j] : 0.0,
+                         (unsigned long long)sp->depth_hit[j], (unsigned long long)sp->depth_prop[j]);
+        if (w < 0) break;
+        at += w;
+    }
+}
+
 /* Acceptance and tokens per forward, colibri.c's speculation line: a run's
  * at the end, a serve turn's after its DONE (stderr, never the wire). Tokens
  * are the decode tokens fed after the prompt, forwards the ones that fed them;
@@ -1205,20 +1224,15 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
  * than one, and prompt lookup has a line of its own. */
 static void q38_spec_report(const Model *m, const Q38Spec *sp, const char *scope) {
     if (m->mtp || q38_df_on()) {
-        char depth[160] = "";
-        if (sp->depth != 1) {
-            int at = snprintf(depth, sizeof depth, " | %s, by position:", sp->depth ? "fixed depth" : "depth by the gate");
-            for (int j = 0; j < 3 && at < (int)sizeof depth; j++)
-                at += snprintf(depth + at, sizeof depth - (size_t)at, " %d %.1f%% (%llu/%llu)", j + 1,
-                               sp->depth_prop[j] ? 100.0 * sp->depth_hit[j] / sp->depth_prop[j] : 0.0,
-                               (unsigned long long)sp->depth_hit[j], (unsigned long long)sp->depth_prop[j]);
-        }
+        char depth[Q38_DEPTH_BUFSZ];
+        q38_spec_depth(sp, depth, sizeof depth);
         fprintf(stderr, "[qwen38 MTP] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | "
                         "acceptance %.1f%% (%llu/%llu drafts) | wiring %c%s%s%s%s\n", scope,
                 sp->forwards ? (double)sp->tokens / sp->forwards : 0.0,
                 (unsigned long long)sp->forwards, (unsigned long long)sp->tokens,
                 sp->drafts ? 100.0 * sp->accepted / sp->drafts : 0.0,
-                (unsigned long long)sp->accepted, (unsigned long long)sp->drafts, m->mtp_wiring,
+                (unsigned long long)sp->accepted, (unsigned long long)sp->drafts,
+                q38_df_on() ? '-' : m->mtp_wiring,   /* no native wiring, possibly NUL, for DFlash */
                 sp->force ? ", Q38_MTP_FORCE=" : "",
                 sp->force == 'r' ? "reject" : sp->force == 'a' ? "accept" : sp->force == 'm' ? "mixed" :
                 sp->force == 'c' ? "cycle" : sp->force == 'w' ? "row" : "", depth,

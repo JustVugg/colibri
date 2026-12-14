@@ -327,6 +327,31 @@ static int t_forward_features(int mode, float *features) {
     q38_model_free(&m); qt_shutdown();
     return ok;
 }
+static void t_df_report(void) {
+    Q38Spec sp = {0};
+    char depth[Q38_DEPTH_BUFSZ], gate[384];
+    spec_gate_init(&sp.gate, 0);
+    sp.depth = 7;
+    for (int j = 0; j < 7; j++) {
+        sp.depth_prop[j] = 10;
+        sp.depth_hit[j] = 9 - j;
+    }
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 6 40.0% (4/10) 7 30.0% (3/10)") != NULL, "seven draft positions");
+    sp.depth = 0;
+    sp.depth_prop[6] = sp.depth_hit[6] = UINT64_MAX;
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 7 100.0% (18446744073709551615/18446744073709551615)") != NULL, "auto depth and wide counters");
+    memset(sp.depth_prop, 0, sizeof sp.depth_prop);
+    memset(sp.depth_hit, 0, sizeof sp.depth_hit);
+    sp.depth = 3;
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 3 0.0% (0/0)") && !strstr(depth, " 4 "), "native MTP keeps three positions");
+    spec_gate_result(&sp.gate, SPEC_SRC_MTP, 7, 6);
+    spec_gate_describe(&sp.gate, SPEC_SRC_MTP, gate, sizeof gate);
+    tk(strstr(gate, " 0.67 0.33") != NULL, "gate includes sixth and seventh conditional rates");
+}
+
 /* A picture's 3D rope positions (m->mpos) through the chain: the angles it writes for its rows
  * (q38_rope_at) are the ones the CPU turns by (q38_rope3), so a forward over rows whose three axes
  * differ is as near the CPU's as the chain's forward of the same rows without them is to the
@@ -511,6 +536,7 @@ int main(void) {
     t_df_policy();
     t_df_capture();
     t_host_share();
+    t_df_report();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);
     setenv("NOSTREAM", "1", 1);
