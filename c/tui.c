@@ -729,7 +729,7 @@ static int term_keys(Key *out, int max, int ms) {
             for (DWORD j = i + 1; j < nr && !more; j++)
                 more = rec[j].EventType == KEY_EVENT && rec[j].Event.KeyEvent.bKeyDown;
             if (more) { k.k = K_CHAR; k.cp = '\n'; }
-            else k.k = (k.mod & KM_CTRL) ? K_NEWLINE : K_ENTER;
+            else k.k = (k.mod & (KM_CTRL | KM_SHIFT | KM_ALT)) ? K_NEWLINE : K_ENTER;
             break;
         }
         case VK_BACK: k.k = K_BACK; break;
@@ -800,6 +800,15 @@ static int parse_key(Key *k, int force) {
             return 1;
         }
         if (b[1] == '[') {
+            if (n >= 3 && b[2] == '[') { /* Linux console F1..F5: ESC [ [ A..E */
+                if (n < 4) {
+                    if (!force) return 0;
+                    k->k = K_ESC;
+                    return 1;
+                }
+                if (b[3] >= 'A' && b[3] <= 'E') { k->k = K_FN; k->cp = (uint32_t)(b[3] - 'A' + 1); }
+                return 4;
+            }
             int i = 2;
             while (i < n && !(b[i] >= 0x40 && b[i] <= 0x7e)) i++;
             if (i >= n) {
@@ -832,6 +841,13 @@ static int parse_key(Key *k, int force) {
             case 'H': k->k = K_HOME; break;
             case 'F': k->k = K_END; break;
             case 'Z': k->k = K_BTAB; break;
+            case 'P': case 'Q': case 'R': case 'S': k->k = K_FN; k->cp = (uint32_t)(fin - 'P' + 1); break;
+            case 'u':
+                if (p[0] == 13) k->k = k->mod ? K_NEWLINE : K_ENTER;
+                else if (p[0] == 27) k->k = K_ESC;
+                else if (p[0] == 9) k->k = (k->mod & KM_SHIFT) ? K_BTAB : K_TAB;
+                else if (p[0] == 127 || p[0] == 8) k->k = K_BACK;
+                break;
             case '~':
                 switch (p[0]) {
                 case 1: case 7: k->k = K_HOME; break;
@@ -839,6 +855,13 @@ static int parse_key(Key *k, int force) {
                 case 3: k->k = K_DEL; break;
                 case 5: k->k = K_PGUP; break;
                 case 6: k->k = K_PGDN; break;
+                case 11: case 12: case 13: case 14: case 15: k->k = K_FN; k->cp = (uint32_t)(p[0] - 10); break;
+                case 17: case 18: case 19: case 20: case 21: k->k = K_FN; k->cp = (uint32_t)(p[0] - 11); break;
+                case 23: case 24: k->k = K_FN; k->cp = (uint32_t)(p[0] - 12); break;
+                case 27:
+                    k->mod = csi_mod(p[1]);
+                    if (p[2] == 13) k->k = k->mod ? K_NEWLINE : K_ENTER;
+                    break;
                 case 200: in_paste = 1; k->k = K_PBEGIN; break;
                 default: break;
                 }
@@ -865,7 +888,27 @@ static int parse_key(Key *k, int force) {
             }
             return 3;
         }
-        return 1; /* alt + a key: the key follows on its own */
+        if (!in_paste) {
+            if (b[1] == '\r' || b[1] == '\n') { k->k = K_NEWLINE; k->mod = KM_ALT; return 2; }
+            if (b[1] == 0x7f || b[1] == 0x08) { k->k = K_BACK; k->mod = KM_ALT; return 2; }
+            if (b[1] == 'b' || b[1] == 'B') { k->k = K_LEFT; k->mod = KM_ALT; return 2; }
+            if (b[1] == 'f' || b[1] == 'F') { k->k = K_RIGHT; k->mod = KM_ALT; return 2; }
+            if (b[1] == 'd' || b[1] == 'D') { k->k = K_DEL; k->mod = KM_ALT; return 2; }
+            if (b[1] >= 0x20) {
+                uint32_t ac;
+                int al = u8dec(b + 1, n - 1, &ac);
+                if (!al) {
+                    if (!force) return 0;
+                    al = 1;
+                    ac = 0xFFFD;
+                }
+                k->k = K_CHAR;
+                k->mod = KM_ALT;
+                k->cp = ac;
+                return 1 + al;
+            }
+        }
+        return 1;
     }
     if (b[0] == '\r' || b[0] == '\n') {
         if (in_paste) {
@@ -3657,6 +3700,20 @@ static void in_cut(int a, int b) {
     inb[inlen] = 0;
     incur = a;
 }
+static int is_word_byte(char c) {
+    unsigned char u = (unsigned char)c;
+    return u >= 0x80 || isalnum(u) || u == '_';
+}
+static int prev_word(int i) {
+    while (i > 0 && !is_word_byte(inb[i - 1])) i = prev_char(i);
+    while (i > 0 && is_word_byte(inb[i - 1])) i = prev_char(i);
+    return i;
+}
+static int next_word(int i) {
+    while (i < inlen && !is_word_byte(inb[i])) i = next_char(i);
+    while (i < inlen && is_word_byte(inb[i])) i = next_char(i);
+    return i;
+}
 
 /* ---------------------------------------------------------------- files: dropped on the terminal */
 
@@ -3977,6 +4034,28 @@ static int in_layout(int w, int *starts, int maxl, int *crow, int *ccol) {
         s = p;
     }
     return n;
+}
+
+static int in_move_vert(int dir) {
+    int iw = W - side_w - 9;
+    if (iw < 1) iw = 1;
+    int starts[256], crow, ccol, n = in_layout(iw, starts, 256, &crow, &ccol);
+    if (ccol >= iw && crow + 1 < n) { crow++; ccol = 0; }
+    int tr = crow + dir;
+    if (tr < 0 || tr >= n) return 0;
+    int a = starts[tr], b = tr + 1 < n ? starts[tr + 1] : inlen;
+    if (b > a && inb[b - 1] == '\n') b--;
+    int col = 0;
+    const char *s = inb + a;
+    while (s < inb + b) {
+        const char *p = s;
+        int cw = wcw(u8next(&p));
+        if (col + cw > ccol) break;
+        col += cw;
+        s = p;
+    }
+    incur = (int)(s - inb);
+    return 1;
 }
 
 static void draw_input(int x, int y, int w, int rows, int top, const int *starts, int n, int crow, int ccol) {
@@ -4650,17 +4729,17 @@ static void on_key(const Key *k, double t) {
         if (k->k == K_ENTER) return;
     }
     switch (k->k) {
-    case K_CHAR: in_insert(k->cp); break;
+    case K_CHAR: if (!(k->mod & KM_ALT)) in_insert(k->cp); break;
     case K_NEWLINE: in_insert('\n'); break;
     case K_ENTER: send_input(t); break;
-    case K_BACK: if (incur) in_cut(prev_char(incur), incur); break;
-    case K_DEL: if (incur < inlen) in_cut(incur, next_char(incur)); break;
-    case K_LEFT: incur = prev_char(incur); break;
-    case K_RIGHT: incur = next_char(incur); break;
+    case K_BACK: if (incur) in_cut((k->mod & (KM_ALT | KM_CTRL)) ? prev_word(incur) : prev_char(incur), incur); break;
+    case K_DEL: if (incur < inlen) in_cut(incur, (k->mod & (KM_ALT | KM_CTRL)) ? next_word(incur) : next_char(incur)); break;
+    case K_LEFT: incur = (k->mod & (KM_ALT | KM_CTRL)) ? prev_word(incur) : prev_char(incur); break;
+    case K_RIGHT: incur = (k->mod & (KM_ALT | KM_CTRL)) ? next_word(incur) : next_char(incur); break;
     case K_HOME: incur = 0; break;
     case K_END: incur = inlen; break;
-    case K_UP: if (scroll < chat_maxscroll) scroll += 2; break;
-    case K_DOWN: scroll = scroll > 2 ? scroll - 2 : 0; break;
+    case K_UP: if (!in_move_vert(-1) && scroll < chat_maxscroll) scroll += 2; break;
+    case K_DOWN: if (!in_move_vert(1)) scroll = scroll > 2 ? scroll - 2 : 0; break;
     default: break;
     }
 }

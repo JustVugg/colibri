@@ -419,5 +419,69 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiKeysAndMultilineNavTest(unittest.TestCase):
+    """CSI F1/F2 sequences, modified Enter/Alt sequences, word jumps, and Up/Down cursor navigation
+    across multi-line prompts."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_csi_f1_f2_modified_enter_word_edits_and_multiline_up_down(self):
+        FakeServer.seen = []
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
+        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+        s = Screen(self.exe, ["--server", url, "--lang", "en", "--no-sixel"])
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(s.wait_for("tiny-model"), s.out[-400:])
+            # CSI F1 (\x1b[11~) opens Commands palette; Esc closes it
+            s.out = b""
+            s.type("\x1b[11~")
+            self.assertTrue(s.wait_for("Commands"), s.out[-800:])
+            s.type("\x1b")
+            s.pump(0.1)
+            # CSI F2 (\x1b[12~) toggles Monitor; Esc closes it
+            s.out = b""
+            s.type("\x1b[12~")
+            self.assertTrue(s.wait_for("Model state"), s.out[-1200:])
+            s.type("\x1b")
+            s.pump(0.1)
+            # Compose a 3-line prompt using Alt+Enter (\x1b\r) and CSI-u Shift+Enter (\x1b[13;2u)
+            s.type("first line")
+            s.type("\x1b\r")                                # Alt+Enter -> newline (must NOT submit!)
+            s.type("second wrong")
+            s.type("\x1b\x7f")                              # Alt+Backspace -> deletes "wrong"
+            s.type("line")
+            s.type("\x1b[13;2u")                            # CSI-u Shift+Enter -> newline
+            s.type("third end")
+            s.pump(0.1)
+            self.assertFalse(any(x[0] == "POST" for x in FakeServer.seen))
+            # Move cursor left one word (Alt+b -> before "end") and up one line (K_UP -> inside "second line")
+            s.type("\x1bb")                                 # Alt+b: before "end" (col 6)
+            s.type("\x1b[A")                                # Up arrow: row 2 -> row 1 at col 6 ("second| line")
+            s.type(" mid")                                  # inserts " mid" -> "second mid line"
+            s.type("\x1b[B")                                # Down arrow: back to row 2
+            s.type("\r")                                    # Enter: now sends all 3 edited lines!
+            self.assertTrue(s.wait_for("fake server"), s.out[-800:])
+            posts = [x for x in FakeServer.seen if x[0] == "POST"]
+            self.assertEqual(len(posts), 1)
+            req = json.loads(posts[0][3])
+            self.assertEqual(req["messages"], [{"role": "user", "content": "first line\nsecond mid line\nthird end"}])
+            s.type("\x11")
+            self.assertEqual(s.close(), 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
