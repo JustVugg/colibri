@@ -240,6 +240,8 @@ def run(cfg, key=None, chat=None):
                 if screens.read_key() in ("y", "s"):
                     return True
                 m.note = ""
+    except KeyboardInterrupt:   # Ctrl+C on Windows arrives as an interrupt: the same as q
+        return False
     finally:
         sys.stdout.write("\x1b[?25h\x1b[2J\x1b[H")
         sys.stdout.flush()

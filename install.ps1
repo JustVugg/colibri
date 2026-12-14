@@ -119,7 +119,7 @@ exit /b %ERRORLEVEL%
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 
-if (-not $NoLaunch -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+if (-not $NoLaunch -and -not $env:COLIBRI_NO_LAUNCH -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
   Write-Host ""
   & (Join-Path $home_ "bin\colibri.cmd") launch
 }

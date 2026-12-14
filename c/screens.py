@@ -20,6 +20,9 @@ WIN = os.name == "nt"
 BOLD, DIM, REV, RESET = "\x1b[1m", "\x1b[2m", "\x1b[7m", "\x1b[0m"
 GREEN, YELLOW, RED, CYAN = "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m"
 TONE = {"ok": GREEN, "tight": YELLOW, "no": RED, "dim": DIM, "accent": CYAN, "": ""}
+# the classic Windows console's font (Consolas) has no star or tick; Windows Terminal, and every other terminal, do
+PLAIN = WIN and not os.environ.get("WT_SESSION")
+STAR, TICK = ("*", "+") if PLAIN else ("\u2605", "\u2713")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
@@ -344,7 +347,7 @@ class Stages:
         bar_w = max(10, min(30, w - 60))
         for k in self.order:
             st = self.state[k]
-            mark = {"wait": "  ", "run": "› ", "done": "✓ ", "skip": "- ", "warn": "! "}[st["status"]]
+            mark = {"wait": "  ", "run": "› ", "done": TICK + " ", "skip": "- ", "warn": "! "}[st["status"]]
             color = {"wait": DIM, "run": CYAN, "done": GREEN, "skip": DIM, "warn": YELLOW}[st["status"]]
             line = f"  {color}{mark}{self.words[k]:<10}{RESET} "
             if st["pct"] is not None and st["status"] == "run":

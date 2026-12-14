@@ -376,14 +376,14 @@ def model_rows(m, text):
         if it["kind"] == "source":
             s = it["source"]
             right, tone = fit_words(r) if r else (f"{'GGUF':>9}  {'pick a version':<20} {'':<10}", "")
-            label = ("★ " if r and r.get("recommended") else "  ") + s.name
+            label = (screens.STAR + " " if r and r.get("recommended") else "  ") + s.name
             ver = r["entry"].name[len(s.name):].strip() if r and r["entry"].name.startswith(s.name) else s.default
             rows.append({"label": label, "right": right, "tone": tone, "value": ("source", s.key),
                          "note": f"{s.summary}  ·  suggested version {ver}  ·  enter: every version"})
         else:
             e = r["entry"]
             right, tone = fit_words(r)
-            label = ("★ " if r.get("recommended") else "  ") + e.name
+            label = (screens.STAR + " " if r.get("recommended") else "  ") + e.name
             rows.append({"label": label, "right": right, "tone": tone, "value": ("entry", e.id),
                          "note": e.summary + (f"  ({r['reason']})" if tone == "no" and r.get("reason") else "")})
     if text.strip():
@@ -413,7 +413,7 @@ def version_rows(m, source, vs):
         e = launch_models.entry_for(source, v, vision=False, save=False)
         r = m.judge(e)
         right, tone = fit_words(r)
-        mark = "★ " if default and v["label"] == default["label"] else "  "
+        mark = screens.STAR + " " if default and v["label"] == default["label"] else "  "
         rows.append({"label": f"{mark}{v['label']}", "right": right, "tone": tone, "value": ("version", v["label"]),
                      "note": f"{v['files']} file{'s' if v['files'] > 1 else ''}"
                              + (f"  ·  {r['est']['where']}" if r.get("est") else
@@ -482,12 +482,12 @@ HELP = {
              "The speed is what this computer should reach in a chat (its RAM and disk measured, the graphics\n"
              "card); the last column says whether it fits. 'tight', 'streams' and 'too large' are warnings, not a\n"
              "block: a model larger than the memory reads its experts from the disk, slower.\n"
-             "★ is the model colibri would pick here. A GGUF model opens its list of versions.\n"
+             "The star marks the model colibri would pick here. A GGUF model opens its list of versions.\n"
              "The last row searches the Hugging Face Hub: any GGUF of an architecture colibri runs can be launched;\n"
              "its architecture is read from the file's first megabytes before anything is downloaded.\n"
              "Tab: model files you already have.",
     "version": "The versions of this model in its GGUF repository: fewer bits, a smaller download and less memory,\n"
-               "a little less quality. ★ is the one colibri suggests. The size includes the MTP head when the\n"
+               "a little less quality. The star marks the one colibri suggests. The size includes the MTP head when the\n"
                "repository has one. The download resumes if it stops; the GGUF is then linked, nothing is converted.",
     "folder": "Where the model's files go. A model already there is not downloaded again.",
     "context": "How much of the conversation the model keeps. More context takes more memory; automatic lets the\n"
