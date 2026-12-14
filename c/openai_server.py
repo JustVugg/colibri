@@ -8007,6 +8007,41 @@ def _cluster_stats(fields):
     return out
 
 
+def _cached_tokens(fields, prompt_tokens):
+    """Cached prompt-token count from a STAT/DONE tail: either a `cached=<n>`
+    key=value token (shared serve protocol extension) or a bare non-negative
+    integer right after `length_limited` (DeepSeek V4's positional prefix_reused).
+    Returns None when the engine did not report a cached-token count."""
+    for entry in fields[7:]:
+        key, sep, value = entry.partition("=")
+        if sep and key == "cached" and value.isascii() and value.isdigit():
+            count = int(value)
+            return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    if len(fields) > 7 and fields[7].isascii() and fields[7].isdigit():
+        count = int(fields[7])
+        return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    return None
+
+
+def _parse_stat_fields(fields):
+    if len(fields) < 5 or fields[0] != "STAT":
+        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
+    prompt_tokens = int(fields[5]) if len(fields) > 5 else 0
+    stats = {
+        "completion_tokens": int(fields[1]),
+        "tokens_per_second": float(fields[2]),
+        "cache_hit_percent": float(fields[3]),
+        "rss_gb": float(fields[4]),
+        "prompt_tokens": prompt_tokens,
+        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
+        **_cluster_stats(fields),
+    }
+    cached = _cached_tokens(fields, prompt_tokens)
+    if cached is not None:
+        stats["cached_tokens"] = cached
+    return stats
+
+
 def read_engine_turn(stream, sentinel, on_bytes, caps=None):
     pending = b""
     while True:
@@ -8038,17 +8073,7 @@ def read_engine_turn(stream, sentinel, on_bytes, caps=None):
             break
         if caps is not None:
             caps.update(entry.partition("=")[::2] for entry in fields[1:] if "=" in entry)
-    if len(fields) < 5 or fields[0] != "STAT":
-        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-    return {
-        "completion_tokens": int(fields[1]),
-        "tokens_per_second": float(fields[2]),
-        "cache_hit_percent": float(fields[3]),
-        "rss_gb": float(fields[4]),
-        "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-        **_cluster_stats(fields),
-    }
+    return _parse_stat_fields(fields)
 
 
 def model_arch(model):
@@ -8771,17 +8796,7 @@ class Engine:
 
     @staticmethod
     def _stats(fields):
-        if len(fields) < 5 or fields[0] != "STAT":
-            raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-        return {
-            "completion_tokens": int(fields[1]),
-            "tokens_per_second": float(fields[2]),
-            "cache_hit_percent": float(fields[3]),
-            "rss_gb": float(fields[4]),
-            "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-            "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-            **_cluster_stats(fields),
-        }
+        return _parse_stat_fields(fields)
 
     def _fail_pending(self, error):
         with self.pending_lock:
@@ -11585,8 +11600,11 @@ class APIHandler(BaseHTTPRequestHandler):
     def usage(stats):
         prompt = stats["prompt_tokens"]
         completion = stats["completion_tokens"]
-        return {"prompt_tokens": prompt, "completion_tokens": completion,
-                "total_tokens": prompt + completion}
+        out = {"prompt_tokens": prompt, "completion_tokens": completion,
+               "total_tokens": prompt + completion}
+        if "cached_tokens" in stats:
+            out["prompt_tokens_details"] = {"cached_tokens": stats["cached_tokens"]}
+        return out
 
     def chat_completion(self, body, request_id):
         body = lift_chat_template_kwargs(body)

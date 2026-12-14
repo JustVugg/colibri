@@ -3193,7 +3193,7 @@ static int run_serve(Model *m, Tok *tok) {
         done.rss_gb = rss_gb();
         done.prompt_tokens = n_prompt;
         done.length_limited = (!stopped_eos && !cancelled && gen >= budget && budget > 0) ? 1 : 0;
-        coli_serve_write_done(stdout, cmd.id, &done);
+        coli_serve_write_done_cached(stdout, cmd.id, &done, 0);
         if (g_hy4_usage[0]) rt_save(g_hy4_usage, 1);   /* each turn: a server is stopped, not left to exit (USAGE_SAVE=0 skips it) */
 #ifdef COLI_CUDA
         hy4u_report();

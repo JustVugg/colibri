@@ -4607,7 +4607,7 @@ static void serve_hits(Model *m) {
 }
 
 /* When a request's prefill began, and the counters then: DONE and PROF report its share. */
-typedef struct { double t0, f0, e0, s0, a0; uint64_t h0, m0; } InkReqClock;
+typedef struct { double t0, f0, e0, s0, a0; uint64_t h0, m0; int cached_tokens; } InkReqClock;
 
 /* A request's prompt into the state the Model holds: its tokens and audio, the
  * budget, the prefix reuse and the photos, the prefill and its read-out. 1 with the
@@ -4956,6 +4956,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
     if (!reuse) state_reset(m);
     clk->t0 = now_s();
     clk->h0 = m->hits; clk->m0 = m->miss;
+    clk->cached_tokens = reuse;
     /* per-turn phase snapshot for the PROF line (timers accumulate globally) */
     clk->f0 = m->t_fill; clk->e0 = m->t_expert; clk->s0 = m->t_shared; clk->a0 = m->t_attn;
     /* `reuse` is the ABSOLUTE position of the first fresh token: attention and
@@ -5094,7 +5095,7 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
     ColiServeDone done={gen,dt>0?gen/dt:0.0,
                         tot?100.0*(m->hits-h0)/tot:0.0,rss_gb(),np,limited};
     char done_line[256];
-    int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),q->id,&done);
+    int done_bytes=coli_serve_format_done_cached(done_line,sizeof(done_line),q->id,&done,clk.cached_tokens);
     if(done_bytes>0) fwrite(done_line,1,(size_t)done_bytes,stdout);
     /* PROF: per-turn phase timings for the dashboard (gateway schema — we map
      * expert_wait -> shared-expert compute, lm_head folded into 0). */
@@ -5254,7 +5255,7 @@ static void ink_mux_finish(Model *m, InkMuxReq *r) {
     ColiServeDone done = {r->gen, dt > 0 ? r->gen/dt : 0.0,
                           tot ? 100.0*(m->hits - r->clk.h0)/tot : 0.0, rss_gb(), r->np, r->limited};
     char done_line[256];
-    int done_bytes = coli_serve_format_done(done_line, sizeof(done_line), r->q.id, &done);
+    int done_bytes = coli_serve_format_done_cached(done_line, sizeof(done_line), r->q.id, &done, r->clk.cached_tokens);
     if (done_bytes > 0) fwrite(done_line, 1, (size_t)done_bytes, stdout);
     printf("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %d\n", dt, r->np, r->gen,
            m->t_fill - r->clk.f0, m->t_shared - r->clk.s0, m->t_expert - r->clk.e0, m->t_attn - r->clk.a0,

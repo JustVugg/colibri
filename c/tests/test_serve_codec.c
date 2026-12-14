@@ -367,6 +367,38 @@ static void test_load_fail_kinds_and_line(void)
     fclose(output);
 }
 
+static void test_done_cached_tokens_golden_bytes(void)
+{
+    FILE *output = tmpfile();
+    assert(output);
+    binary_stream(output);
+
+    ColiServeDone zero = {3, 1.25, 50.0, 1.25, 7, 0};
+    ColiServeDone partial = {3, 1.25, 50.0, 1.25, 7, 1};
+    ColiServeDone clamped = {1, 2.0, 100.0, 1.0, 7, 0};
+
+    assert(coli_serve_write_done_cached(output, "req-0", &zero, 0));
+    assert(coli_serve_write_done_cached(output, "req-5", &partial, 5));
+    assert(coli_serve_write_done_cached(output, "req-hi", &clamped, 99));
+    assert(coli_serve_write_done_cached(output, "req-neg", &clamped, -4));
+
+    char line[128];
+    assert(coli_serve_format_done_cached(line, sizeof(line), "req-5", &partial, 5) ==
+           (int)strlen("DONE req-5 STAT 3 1.250 50.0 1.25 7 1 cached=5\n"));
+    assert(strcmp(line, "DONE req-5 STAT 3 1.250 50.0 1.25 7 1 cached=5\n") == 0);
+
+    static const unsigned char expected[] =
+        "DONE req-0 STAT 3 1.250 50.0 1.25 7 0 cached=0\n"
+        "DONE req-5 STAT 3 1.250 50.0 1.25 7 1 cached=5\n"
+        "DONE req-hi STAT 1 2.000 100.0 1.00 7 0 cached=7\n"
+        "DONE req-neg STAT 1 2.000 100.0 1.00 7 0 cached=0\n";
+    unsigned char actual[sizeof(expected) + 16];
+    size_t count = read_output(output, actual, sizeof(actual));
+    assert(count == sizeof(expected) - 1);
+    assert(memcmp(actual, expected, count) == 0);
+    fclose(output);
+}
+
 int main(void)
 {
     test_submit_and_controls();
@@ -374,6 +406,7 @@ int main(void)
     test_extension_combinations();
     test_invalid_headers_and_bodies();
     test_writer_golden_bytes();
+    test_done_cached_tokens_golden_bytes();
     test_ready_caps_golden_bytes();
     test_decide_and_decision();
     test_allocation_failures_are_fatal_to_the_caller();

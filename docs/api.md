@@ -148,6 +148,18 @@ non-empty `logit_bias`, and `suffix` infill. The optional `modalities` array
 accepts text output only; malformed values and requests for other output
 modalities receive a named 400 rather than silently returning text.
 
+### `prompt_tokens_details.cached_tokens`
+
+When the engine reports prompt-prefix reuse on its `DONE` frame (all generation
+engines), `usage` on `/v1/chat/completions`, `/v1/completions` (both JSON and
+streaming with `stream_options.include_usage: true`), and the Responses shim
+includes `prompt_tokens_details: {"cached_tokens": <n>}` (or
+`input_tokens_details.cached_tokens` on `/v1/responses`), giving the exact
+number of prompt tokens served from the engine's KV prefix cache, pinned
+snapshot, prefix store, or cross-slot adoption (`0` on a cold prefill). Older
+engines that omit the count from `DONE` omit `prompt_tokens_details` rather
+than fabricating `0`.
+
 ### `seed`
 
 On an engine that seeds its requests, `seed` (any signed 64-bit integer) starts

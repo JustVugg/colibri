@@ -11209,7 +11209,7 @@ static void serve_ctx_free(Model *m, ServeCtx *s){
 }
 
 typedef struct {
-    int active, pending, emitted, maximum, prompt_tokens, length_limited;
+    int active, pending, emitted, maximum, prompt_tokens, cached_tokens, length_limited;
     int spec;                            /* single-slot speculation (#492): decode runs through
                                             spec_decode chunks instead of the shared batch */
     float *spec_logit;                   /* continuation logits between chunks; NULL = the last
@@ -11411,9 +11411,9 @@ static void mux_done(Model *m, ServeCtx *sc, ServeReq *r){
     if(g_cluster_n){ int64_t tx,rx; double cl=cluster_window(&r->pb,&tx,&rx);
         printf(" %.3f %lld %lld",cl,(long long)tx,(long long)rx); }
     printf("\n");
-    printf("DONE %llu STAT %d %.2f %.1f %.2f %d %d",r->id,r->emitted,
+    printf("DONE %llu STAT %d %.2f %.1f %.2f %d %d cached=%d",r->id,r->emitted,
            r->emitted/dt,(dh+dm)>0?100.0*dh/(dh+dm):0.0,rss_gb(),
-           r->prompt_tokens,r->length_limited);
+           r->prompt_tokens,r->length_limited,r->cached_tokens);
     cluster_stat_suffix(&r->pb,dt,r->emitted);
     printf("\n");
     fflush(stdout);
@@ -11822,6 +11822,8 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
         }
     }
     int add=nt-sc->len;
+    int cached = echo ? ((echo_pin && prefix > 0 && prefix < nt) ? prefix : 0)
+                      : (add > 0 ? sc->len : (sc->len > 0 ? sc->len - 1 : 0));
     if(add>0) memcpy(sc->hist+sc->len,tmp+sc->len,(size_t)add*sizeof(int));
     fprintf(stderr,"[API] KV slot %d prefix %d/%d token, prefill %d\n",sub.slot,sc->len,nt,add);
     free(tmp);
@@ -11843,7 +11845,7 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
         coli_prompt_break_log(brk.control==1,sc->len,nt);
         if(brk.control==1){ printf("ERROR %llu CANCELLED\n",sub.id); fflush(stdout); return 0; }
         ServeReq *r=&req[sub.slot]; memset(r,0,sizeof(*r));
-        r->id=sub.id; r->prompt_tokens=nt; r->started=now_s(); r->hits0=m->hits; r->miss0=m->miss;
+        r->id=sub.id; r->prompt_tokens=nt; r->cached_tokens=cached; r->started=now_s(); r->hits0=m->hits; r->miss0=m->miss;
         prof_base(m,&r->pb);
         mux_done(m,sc,r);
         return 1;
@@ -11857,7 +11859,7 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
     ServeReq *r=&req[sub.slot]; memset(r,0,sizeof(*r));
     r->id=sub.id; r->maximum=sub.max_tokens; r->temp=sub.temperature; r->top_p=sub.top_p;
     r->logprobs=sub.logprobs;
-    r->prompt_tokens=nt; r->started=now_s(); r->hits0=m->hits; r->miss0=m->miss;
+    r->prompt_tokens=nt; r->cached_tokens=cached; r->started=now_s(); r->hits0=m->hits; r->miss0=m->miss;
     prof_base(m,&r->pb);                 /* a few loads: cheap enough to always track */
     /* Clamp to the KV room WITHOUT flagging: length_limited must mean "the
      * limit is what stopped us", not "the request asked for more than the

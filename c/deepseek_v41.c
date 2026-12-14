@@ -6112,7 +6112,7 @@ typedef struct {
     double turn_started, disk0, expert0, attn0, engram0;
     uint64_t forwards0, hits0, miss0, ebytes0;
     uint64_t mir_bytes0[V41_MIR_REPS], mir_reads0[V41_MIR_REPS];
-    int n_prompt, budget;
+    int n_prompt, cached_tokens, budget;
 } V41Req;
 
 /* A request's prompt into the state the Model holds: its tokens and image, the budget,
@@ -6580,7 +6580,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
         else {
             ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
+            coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
         }
         fflush(stdout);
         coli_serve_command_dispose(cmd);
@@ -6595,7 +6595,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
     }
     rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
     rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
-    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->cached_tokens = reuse; rq->budget = budget;
     memcpy(rq->mir_bytes0, mir_bytes0, sizeof mir_bytes0); memcpy(rq->mir_reads0, mir_reads0, sizeof mir_reads0);
     return 1;
 }
@@ -6626,7 +6626,7 @@ static void v41_mux_finish(Model *m, V41MuxReq *r) {
         (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
         rss_gb(), r->rq.n_prompt, r->limited,
     };
-    coli_serve_write_done(stdout, r->id, &done);
+    coli_serve_write_done_cached(stdout, r->id, &done, r->rq.cached_tokens);
     ph_report(r->emitted);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0,
@@ -6993,7 +6993,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
             rss_gb(), n_prompt, limited,
         };
-        coli_serve_write_done(stdout, command.id, &done);
+        coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
         ph_report(emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0,

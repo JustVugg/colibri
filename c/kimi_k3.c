@@ -4184,7 +4184,7 @@ static void serve_hits(Model *m){
 }
 
 /* When a request's prefill began, and the counters then: DONE and PROF report its share. */
-typedef struct { double t0, a0, e0, d0, h0; uint64_t hit0, miss0; } K3ReqClock;
+typedef struct { double t0, a0, e0, d0, h0; uint64_t hit0, miss0; int cached_tokens; } K3ReqClock;
 /* What a request's decoding needs from its start: the chat framing it was given. */
 typedef struct { int chat, thinking, sp[4]; } K3ReqChat;
 
@@ -4449,7 +4449,7 @@ static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_
     { int r=k3u_prefill_rows(m); if(r>0 && !g_lfp) chunk=r; }   /* the CUDA chain's */
 #endif
     clk->t0=now_s(); clk->a0=m->t_attn; clk->e0=m->t_moe; clk->d0=m->t_eload; clk->h0=m->t_head;
-    clk->hit0=m->hits; clk->miss0=m->miss;
+    clk->hit0=m->hits; clk->miss0=m->miss; clk->cached_tokens=reuse;
     float *lo=NULL;
     /* `i` is the ABSOLUTE position: attention and the MLA Lc/Rc slots are
      * position-indexed, so the loop starts at `reuse`, not at 0. */
@@ -4561,7 +4561,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     ColiServeDone done={gen,decode>0?gen/decode:0.0,
                         total?100.0*hits/total:0.0,rss_gb(),np,limited};
     char done_line[256];
-    int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),q->id,&done);
+    int done_bytes=coli_serve_format_done_cached(done_line,sizeof(done_line),q->id,&done,clk.cached_tokens);
     if(done_bytes>0) fwrite(done_line,1,(size_t)done_bytes,stdout);
     double moe=m->t_moe-e0, disk=m->t_eload-d0;
     printf("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %d\n",
@@ -4623,7 +4623,7 @@ static void k3_mux_finish(Model *m, K3MuxReq *r, int slot){
     uint64_t hits=m->hits-r->clk.hit0, misses=m->miss-r->clk.miss0, total=hits+misses;
     ColiServeDone done={r->gen,decode>0?r->gen/decode:0.0,total?100.0*hits/total:0.0,rss_gb(),r->np,r->limited};
     char done_line[256];
-    int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),r->q.id,&done);
+    int done_bytes=coli_serve_format_done_cached(done_line,sizeof(done_line),r->q.id,&done,r->clk.cached_tokens);
     if(done_bytes>0) fwrite(done_line,1,(size_t)done_bytes,stdout);
     double moe=m->t_moe-r->clk.e0, disk=m->t_eload-r->clk.d0;
     printf("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %d\n",
