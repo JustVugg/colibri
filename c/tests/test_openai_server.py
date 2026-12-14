@@ -997,6 +997,17 @@ class TemplateTest(unittest.TestCase):
                 with patch.dict("openai_server.os.environ", {"COLI_TEMP": invalid}):
                     self.assertEqual(generation_options({}, 8)[1], 0.7)
 
+    def test_coli_top_p_is_the_default_for_requests_that_omit_top_p(self):
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "0.95"}):
+            self.assertEqual(generation_options({}, 8)[2], 0.95)
+            self.assertEqual(generation_options({"top_p": 0.5}, 8)[2], 0.5)
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "1"}):
+            self.assertEqual(generation_options({}, 8)[2], 1.0)
+        for invalid in ("malformed", "0", "-0.5", "1.5", "nan", "1e999"):
+            with self.subTest(invalid=invalid):
+                with patch.dict("openai_server.os.environ", {"COLI_TOP_P": invalid}):
+                    self.assertEqual(generation_options({}, 8)[2], 0.9)
+
     def test_validates_stop_sequences(self):
         self.assertEqual(generation_options({"stop": "END"}, 8)[4], ("END",))
         self.assertEqual(generation_options({"stop": ["ONE", "TWO"]}, 8)[4],
