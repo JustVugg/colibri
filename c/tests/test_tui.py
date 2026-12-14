@@ -419,5 +419,91 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiConversationNavAndScrollTest(unittest.TestCase):
+    """Tab opens the searchable conversation picker when the sidebar is hidden or below 90 columns,
+    sidebar scrolling works independently of chat messages, and scrolling up on an empty conversation
+    does not break stream auto-follow."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_hidden_sidebar_picker_sidebar_wheel_and_empty_chat_scroll_clamp(self):
+        # 1. Hidden sidebar (ctrl+b): Tab opens searchable Conversations picker and switches conversation
+        s = Screen(self.exe, ["--demo", "--lang", "en", "--no-sixel"])
+        try:
+            self.assertTrue(s.wait_for("Ask anything"), s.out[-400:])
+            s.type("\x02")                                  # ctrl+b: hide sidebar
+            s.pump(0.1)
+            s.type("\t")                                    # tab: opens Conversations picker when side_w == 0
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Conversations"), s.out[-1500:])
+            self.assertTrue(s.wait_for("README in Japanese"), s.out[-1500:])
+            s.type("Japanese\r")                            # filter & select
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Translate to Japanese"), s.out[-2000:])
+            # Show sidebar again (ctrl+b), create 10 conversations on a 20-row window to test overflow & wheel
+            import fcntl
+            import struct
+            import termios
+            fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 110, 1100, 400))
+            s.type("\x02")                                  # ctrl+b: show sidebar
+            for i in range(6):
+                s.type("\x0e")                              # ctrl+n: new conversation (reuses empty top unless filled)
+                s.type("topic %d\r" % i)
+                s.pump(0.05)
+                s.type("\x1b")                              # esc: stop demo stream immediately
+                s.pump(0.05)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("more"), s.out[-2500:])   # ↓ N more overflow indicator in sidebar
+            # Mouse wheel down over sidebar (x=5, y=8 -> 1-based 6;9) scrolls sidebar to show ↑ indicator
+            s.type("\x1b[<65;6;9M\x1b[<65;6;9M")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("↑"), s.out[-2000:])
+            s.type("\x11")
+            self.assertEqual(s.close(), 0)
+        finally:
+            if os.path.exists("/proc/%d" % s.pid):
+                s.close()
+
+        # 2. Empty conversation: PgUp and WheelUp before first message must keep scroll == 0 so long stream stays at bottom
+        LongAnswerServer.seen = []
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), LongAnswerServer)
+        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+        s2 = Screen(self.exe, ["--server", url, "--lang", "en", "--no-sixel"])
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(s2.wait_for("tiny-model"), s2.out[-400:])
+            s2.type("\x1b[5~\x1b[5~\x1b[<64;60;15M")        # PgUp x2 + WheelUp on empty welcome screen
+            s2.pump(0.1)
+            s2.type("write a function\r")
+            self.assertTrue(wait_until(lambda: any(x[0] == "POST" for x in LongAnswerServer.seen), s2))
+            s2.pump(0.8)
+            s2.out = b""
+            s2.type("\x0c")
+            self.assertTrue(s2.wait_for("The end."), s2.out[-2000:])
+            self.assertNotIn(b"newer: page down", s2.out)   # stayed pinned to bottom!
+            s2.type("\x11")
+            self.assertEqual(s2.close(), 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

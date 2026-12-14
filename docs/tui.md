@@ -95,7 +95,7 @@ choose by hand.
 | ctrl+j | a new line in the message |
 | ctrl+p (F1) | the commands: a new conversation, the model, the monitor, the map, the language |
 | ctrl+n | a new conversation |
-| tab, then the arrows | picks a conversation |
+| tab, then the arrows | picks a conversation (opens the conversation picker when the sidebar is hidden or below 90 columns) |
 | tab, then delete | deletes it (enter confirms, esc keeps it) |
 | F2 or ctrl+o | the monitor; tab switches Overview and Profiling |
 | ctrl+e | the expert map |
