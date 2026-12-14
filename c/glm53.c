@@ -749,6 +749,17 @@ typedef struct {
     float *kda_scratch;
     int filled;                           /* posizioni gia' in cache */
     int cap;
+    /* the MTP head's drafts (g53_mtp_*): the nextn block's cache from mtp_from (its rows start with the turn's decode,
+     * no prefill), the main positions whose (hidden, next token) pair it holds up to mtp_done; the main model's last
+     * rows' hidden (hrow, positions hrow_pos..hrow_pos + hrow_n); keep: a verify's rows (2 or 3), the KDA state after each
+     * but the last kept (the CUDA chain's on the card, the CPU's in kst[r] / kwin[r], keep_cpu its rows) for a rejected
+     * draft */
+    GLayerState mtp;
+    int mtp_from, mtp_done;
+    float *hrow; int hrow_pos, hrow_n;
+    int keep, keep_cpu;
+    float **kst[2], **kwin[2];
+    int mtp_cpu;   /* the head's drafts on the CPU (no chain, or the chain's head declined) */
 } GSession;
 
 typedef struct {
@@ -786,6 +797,20 @@ typedef struct {
     int has_vision;
     ColiVisionTower vision;
     ColiVisionBlock *vblocks;
+    /* the MTP head (num_nextn_predict_layers, the checkpoint's layer n_layers): eh_proj [enorm(embed(token)); hnorm(h)],
+     * one MLA block with its indexer and MoE (no hyper-connections), shared_head.norm, the model's head. Its routed
+     * experts are read the first time a draft picks them, and run on the CPU (g53_mtp_*) */
+    struct {
+        int on;
+        GLayer l;
+        Mat eh;
+        const float *enorm, *hnorm, *norm;
+        unsigned char *loaded;
+        int swap, prenorm, cpu_ok;   /* cpu_ok: GLM53_MTP=1, the head drafts on the CPU too (there a draft costs more than it gains on a GB10) */
+        float p2;   /* a second draft where the head gives the first this probability or more (GLM53_MTP_P2, 0.95; above 1: none) */
+        unsigned long long drafts, accepted, verifies, rollbacks;
+        double t_draft, t_part[5];   /* t_part (GLM53_MTP_PROF): eh_proj, the block's attention, its MoE, the head, the verify */
+    } mtp;
 } GModel;
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 static void glm53_vk_report(const GModel *m, const char *scope);   /* the tier's lines of a run or turn */
@@ -1566,8 +1591,9 @@ static void kda_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
 }
 
 /* ---------- MLA + indexer con k-pool ---------- */
-static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
-                      float *out, GLayerState *st, int base) {
+/* mla_layer with the rows before `from` not in the cache (the MTP head's block: its rows start with a turn's decode) */
+static void mla_layer_from(const Cfg *c, const GLayer *l, const float *x, int tokens,
+                           float *out, GLayerState *st, int base, int from) {
     const int H = c->n_heads, QK = c->qk_nope, V = c->v_head;
     const int IH = c->index_nh, ID = c->index_hd;
     const int seen = base + tokens;
@@ -1581,7 +1607,10 @@ static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
     float *gates = st->igates;
     float *head_w = malloc((size_t)tokens * IH * sizeof(float));
     unsigned char *valid = malloc((size_t)seen);
-    memset(valid, 1, (size_t)seen);
+    if (from > base) from = base;
+    if (from < 0) from = 0;
+    memset(valid, 0, (size_t)from);
+    memset(valid + from, 1, seen > from ? (size_t)(seen - from) : 0);
 
     /* Le proiezioni leggono solo la riga del proprio token: tutte in blocco. */
     mm(qa, &l->qa, x, tokens);
@@ -1704,6 +1733,10 @@ static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
 
     free(context); free(selected); free(valid); free(head_w);
     free(iq); free(absorbed); free(queries); free(qa);
+}
+static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
+                      float *out, GLayerState *st, int base) {
+    mla_layer_from(c, l, x, tokens, out, st, base, 0);
 }
 
 /* ---------- FFN: denso oppure MoE ---------- */
@@ -2391,7 +2424,7 @@ static double now_s(void);
  * before the routed experts (attention, mixes, router), the routing, the look-ahead, the tier's issue, the
  * CPU's experts (their reads included), the wait for the device's, the weighted sum, the rest of the layer
  * (the shared expert's frame, the branch sum). Decode rows only (one row). */
-enum { G53P_FRAME, G53P_ROUTE, G53P_LA, G53P_ISSUE, G53P_CPU, G53P_JOIN, G53P_SUM, G53P_TAIL, G53P_N };
+enum { G53P_FRAME, G53P_ROUTE, G53P_LA, G53P_ISSUE, G53P_CPU, G53P_JOIN, G53P_SUM, G53P_TAIL, G53P_HEAD, G53P_EDGE, G53P_PICK, G53P_N };
 static double g53p_t[G53P_N];
 static int g53p_on(void) {
     static int on = -1;
@@ -2488,8 +2521,10 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
     const int reads = expert_block_reserve(m, index, ids, here, slot_of, to_read);
     double t_batch0;
     t_batch0 = now_s();
+    /* the team only for reads to share: a block wholly in the cache (the tier's in-place reads, COLI_VK_TIER_ATS) forked it
+     * for nothing, about 0.5 ms a decode step on a GB10 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if (reads > 1)
 #endif
     for (int r = 0; r < reads; r++) {
         const int i = to_read[r];
@@ -4216,6 +4251,88 @@ static void g53_dho_finish(GModel *m, int fit_n, int fit_tail, int partial) {
 }
 #endif
 
+/* An MLA layer's attention (q_a/q_b, the latent kv_a, kv_b absorbed, o) with its k-pooled indexer: the model's
+ * DSA layers and the MTP head's block (layer n_layers) */
+static void load_mla(GModel *m, GLayer *l, int i) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix;
+    const int64_t D = c->hidden, H = c->n_heads, IH = c->index_nh;
+    l->qa = load_mat(m, c->q_lora, D, "%slayers.%d.self_attn.q_a_proj.weight", P, i);
+    l->qa_ln = load_f32(m, c->q_lora, "%slayers.%d.self_attn.q_a_layernorm.weight", P, i);
+    l->qb = load_mat(m, H * c->qk_nope, c->q_lora, "%slayers.%d.self_attn.q_b_proj.weight", P, i);
+    l->kva = load_mat(m, c->kv_lora, D, "%slayers.%d.self_attn.kv_a_proj_with_mqa.weight", P, i);
+    l->kva_ln = load_f32(m, c->kv_lora, "%slayers.%d.self_attn.kv_a_layernorm.weight", P, i);
+    {
+        char kvb_name[512];
+        snprintf(kvb_name, sizeof(kvb_name),
+                 "%slayers.%d.self_attn.kv_b_proj.weight", P, i);
+        absorb_kvb(m, l, kvb_name);
+    }
+    l->o = load_mat(m, D, H * c->v_head, "%slayers.%d.self_attn.o_proj.weight", P, i);
+    l->iwq = load_mat(m, IH * c->index_hd, c->q_lora, "%slayers.%d.self_attn.indexer.wq_b.weight", P, i);
+    l->iwk = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.wk.weight", P, i);
+    l->iwp = load_mat(m, IH, D, "%slayers.%d.self_attn.indexer.weights_proj.weight", P, i);
+    l->ik_nw = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.weight", P, i);
+    l->ik_nb = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.bias", P, i);
+    if (m->c.index_kpool > 1) {
+        l->ikpa = load_f32(m, (int64_t)c->index_kpool * c->index_hd,
+                           "%slayers.%d.self_attn.indexer.index_kpool_compress_ape", P, i);
+        l->ikpg = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.index_kpool_compress_gate", P, i);
+    }
+}
+/* a MoE layer's router (its pick bias) and shared expert */
+static void load_moe_trunk(GModel *m, GLayer *l, int i) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix;
+    const int64_t D = c->hidden, shared = (int64_t)c->moe_inter * c->n_shared;
+    char probe[256];
+    l->router = load_f32(m, c->n_experts * D, "%slayers.%d.mlp.gate.weight", P, i);
+    l->rbias = st_find(&m->S, (snprintf(probe, sizeof(probe),
+                "%slayers.%d.mlp.gate.e_score_correction_bias", P, i), probe))
+               ? load_f32(m, c->n_experts, "%s", probe) : NULL;
+    l->rg = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.gate_proj.weight", P, i);
+    l->ru = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.up_proj.weight", P, i);
+    l->rd = load_mat(m, D, shared, "%slayers.%d.mlp.shared_experts.down_proj.weight", P, i);
+}
+/* The MTP head (num_nextn_predict_layers, layer n_layers of the checkpoint or a GGUF's blk.N.nextn.*): its dense
+ * matrices loaded now (the CUDA build multiplies them on the card, cu_dense.h), its routed experts the first time a
+ * draft picks them, kept on the CPU. GLM53_MTP=0: no drafts. */
+static void g53_mtp_load(GModel *m) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix, *e = getenv("GLM53_MTP");
+    const int L = c->n_layers, D = c->hidden, E = c->n_experts;
+    char probe[512];
+    memset(&m->mtp, 0, sizeof m->mtp);
+    if (c->n_mtp < 1 || E < 1 || c->kv_lora < 1 || (e && *e == '0')) return;
+#ifndef COLI_CUDA
+    if (!(e && *e == '1')) return;   /* only the CUDA chain's head pays off by default */
+#endif
+    snprintf(probe, sizeof probe, "%slayers.%d.eh_proj.weight", P, L);
+    if (!st_find(&m->S, probe)) {
+        fprintf(stderr, "[glm53] the config declares an MTP head and the checkpoint has none (%s): no drafts\n", probe);
+        return;
+    }
+    GLayer *l = &m->mtp.l;
+    l->in_ln = load_f32(m, D, "%slayers.%d.input_layernorm.weight", P, L);
+    l->post_ln = load_f32(m, D, "%slayers.%d.post_attention_layernorm.weight", P, L);
+    load_mla(m, l, L);
+    load_moe_trunk(m, l, L);
+    l->eg = calloc((size_t)E, sizeof(Mat)); l->eu = calloc((size_t)E, sizeof(Mat)); l->ed = calloc((size_t)E, sizeof(Mat));
+    m->mtp.loaded = calloc((size_t)E, 1);
+    if (!l->eg || !l->eu || !l->ed || !m->mtp.loaded) { fprintf(stderr, "OOM loading the MTP head\n"); exit(1); }
+    m->mtp.eh = load_mat(m, D, 2 * (int64_t)D, "%slayers.%d.eh_proj.weight", P, L);
+    m->mtp.enorm = load_f32(m, D, "%slayers.%d.enorm.weight", P, L);
+    m->mtp.hnorm = load_f32(m, D, "%slayers.%d.hnorm.weight", P, L);
+    m->mtp.norm = load_f32(m, D, "%slayers.%d.shared_head.norm.weight", P, L);
+    m->mtp.swap = getenv("GLM53_MTP_SWAP") && atoi(getenv("GLM53_MTP_SWAP"));
+    m->mtp.prenorm = getenv("GLM53_MTP_PRENORM") && atoi(getenv("GLM53_MTP_PRENORM"));
+    m->mtp.cpu_ok = e && *e == '1';
+    { const char *p2 = getenv("GLM53_MTP_P2"); m->mtp.p2 = p2 && *p2 ? (float)atof(p2) : 0.95f; }
+    m->mtp.on = 1;
+    fprintf(stderr, "[glm53] MTP head: layer %d drafts a token a decode step on the CUDA chain, verified with it "
+                    "(GLM53_MTP=0: none, 1: on the CPU too)\n", L);
+}
+
 static void model_load_range(GModel *m, const char *dir, int layer_begin,
                              int layer_end, int load_io) {
     load_cfg(&m->c, dir);
@@ -4228,7 +4345,6 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
      * [(2+hc)*hc, hc*hidden], come in hyper_connections.h. */
     const Cfg *c = &m->c;
     const int64_t D = c->hidden, hc = c->hc_mult, hc_mix = (2 + hc) * hc;
-    const int64_t H = c->n_heads, IH = c->index_nh, shared = (int64_t)c->moe_inter * c->n_shared;
     char probe[256];
 
     if (layer_end < 0 || layer_end > m->c.n_layers) layer_end = m->c.n_layers;
@@ -4287,28 +4403,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
         l->hc_ffn_base = load_f32(m, hc_mix, "%slayers.%d.hc_ffn_base", P, i);
         l->hc_ffn_scale = load_f32(m, 3, "%slayers.%d.hc_ffn_scale", P, i);
         if (m->c.is_full[i]) {
-            l->qa = load_mat(m, c->q_lora, D, "%slayers.%d.self_attn.q_a_proj.weight", P, i);
-            l->qa_ln = load_f32(m, c->q_lora, "%slayers.%d.self_attn.q_a_layernorm.weight", P, i);
-            l->qb = load_mat(m, H * c->qk_nope, c->q_lora, "%slayers.%d.self_attn.q_b_proj.weight", P, i);
-            l->kva = load_mat(m, c->kv_lora, D, "%slayers.%d.self_attn.kv_a_proj_with_mqa.weight", P, i);
-            l->kva_ln = load_f32(m, c->kv_lora, "%slayers.%d.self_attn.kv_a_layernorm.weight", P, i);
-            {
-                char kvb_name[512];
-                snprintf(kvb_name, sizeof(kvb_name),
-                         "%slayers.%d.self_attn.kv_b_proj.weight", P, i);
-                absorb_kvb(m, l, kvb_name);
-            }
-            l->o = load_mat(m, D, H * c->v_head, "%slayers.%d.self_attn.o_proj.weight", P, i);
-            l->iwq = load_mat(m, IH * c->index_hd, c->q_lora, "%slayers.%d.self_attn.indexer.wq_b.weight", P, i);
-            l->iwk = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.wk.weight", P, i);
-            l->iwp = load_mat(m, IH, D, "%slayers.%d.self_attn.indexer.weights_proj.weight", P, i);
-            l->ik_nw = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.weight", P, i);
-            l->ik_nb = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.bias", P, i);
-            if (m->c.index_kpool > 1) {
-                l->ikpa = load_f32(m, (int64_t)c->index_kpool * c->index_hd,
-                                   "%slayers.%d.self_attn.indexer.index_kpool_compress_ape", P, i);
-                l->ikpg = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.index_kpool_compress_gate", P, i);
-            }
+            load_mla(m, l, i);
         } else {
             l->kq = load_mat(m, c->kda_proj, D, "%slayers.%d.self_attn.q_proj.weight", P, i);
             l->kk = load_mat(m, c->kda_proj, D, "%slayers.%d.self_attn.k_proj.weight", P, i);
@@ -4357,13 +4452,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
             l->du = load_mat(m, c->dense_inter, D, "%slayers.%d.mlp.up_proj.weight", P, i);
             l->dd = load_mat(m, D, c->dense_inter, "%slayers.%d.mlp.down_proj.weight", P, i);
         } else {
-            l->router = load_f32(m, c->n_experts * D, "%slayers.%d.mlp.gate.weight", P, i);
-            l->rbias = st_find(&m->S, (snprintf(probe, sizeof(probe),
-                        "%slayers.%d.mlp.gate.e_score_correction_bias", P, i), probe))
-                       ? load_f32(m, c->n_experts, "%s", probe) : NULL;
-            l->rg = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.gate_proj.weight", P, i);
-            l->ru = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.up_proj.weight", P, i);
-            l->rd = load_mat(m, D, shared, "%slayers.%d.mlp.shared_experts.down_proj.weight", P, i);
+            load_moe_trunk(m, l, i);
             /* Gli esperti quantizzati restano su disco: sono il 97% dei byte
              * e nessuna macchina li tiene in RAM. Un checkpoint f32, come le
              * fixture degli oracoli, e' piccolo e si carica tutto. */
@@ -4379,6 +4468,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
             }
         }
     }
+    if (load_io && layer_begin == 0 && layer_end == m->c.n_layers) g53_mtp_load(m);
     vision_load(m);
 #ifdef COLI_METAL
     /* Metal is runtime opt-in. Failure is non-fatal: the existing CPU path
@@ -4577,7 +4667,10 @@ static void session_close(const GModel *m, GSession *s) {
         GLayerState *st = &s->layer[i];
         free(st->latent); free(st->ikeys); free(st->igates);
         free(st->kda_state); free(st->kda_window);
+        for (int r = 0; r < 2; r++) if (s->kst[r]) { free(s->kst[r][i]); free(s->kwin[r][i]); }
     }
+    for (int r = 0; r < 2; r++) { free(s->kst[r]); free(s->kwin[r]); }
+    free(s->mtp.latent); free(s->mtp.ikeys); free(s->mtp.igates); free(s->hrow);
     free(s->kda_scratch);
     free(s->layer);
     free(s);
@@ -4657,6 +4750,15 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
     if (!collapsed || !normed || !branch || !post || !comb) {
         fprintf(stderr, "OOM allocating forward-pass temporaries\n"); exit(1);
     }
+    /* an MTP verify's rows on the CPU (g53_mtp_verify, 2 or 3): each KDA layer a row at a time, its state and window after
+     * each row but the last kept in kst[r] / kwin[r] for g53_mtp_rollback */
+    const int keep = s->keep == start + 1 && (n == 2 || n == 3) && begin == 0 && end == c->n_layers;
+    s->keep_cpu = 0;
+    for (int r = 0; keep && r + 1 < n; r++)
+        if (!s->kst[r] && (!(s->kst[r] = calloc((size_t)c->n_layers, sizeof(float *))) ||
+                           !(s->kwin[r] = calloc((size_t)c->n_layers, sizeof(float *))))) {
+            fprintf(stderr, "OOM allocating the verify's KDA copies\n"); exit(1);
+        }
 
     for (int i = begin; i < end; i++) {
         if (g_layer_halt && i > from && g_layer_halt(g_layer_halt_arg)) {
@@ -4684,6 +4786,18 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
                  * conversazione, e azzerarlo qui vorrebbe dire ricominciare
                  * la ricorrenza a ogni token generato. */
                 if (c->is_full[i]) mla_layer(c, l, normed, n, branch, st, start);
+                else if (keep) {
+                    const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
+                    for (int r = 0; r < n; r++) {
+                        kda_layer(c, l, normed + (size_t)r * D, 1, branch + (size_t)r * D, st->kda_state, st->kda_window, s->kda_scratch);
+                        if (r + 1 == n) break;
+                        if (!s->kst[r][i] && (!(s->kst[r][i] = malloc(ns * sizeof(float))) || !(s->kwin[r][i] = malloc(nw * sizeof(float))))) {
+                            fprintf(stderr, "OOM allocating the verify's KDA copies\n"); exit(1);
+                        }
+                        memcpy(s->kst[r][i], st->kda_state, ns * sizeof(float));
+                        memcpy(s->kwin[r][i], st->kda_window, nw * sizeof(float));
+                    }
+                }
                 else kda_layer(c, l, normed, n, branch, st->kda_state, st->kda_window,
                                s->kda_scratch);
             } else {
@@ -4700,6 +4814,7 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
         }
     }
     free(comb); free(post); free(branch); free(normed); free(collapsed);
+    s->keep_cpu = keep ? n : 0;
     return streams;
 }
 #ifdef COLI_VULKAN
@@ -4847,6 +4962,7 @@ static void glm_echo(unsigned long long id, int pos, int token,
 static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n,
                                 const float *vision, int n_vision, int need) {
     coli_team_mode(n <= 8);   /* COLI_TEAM_PIN=1: a decode step's (or a verify's few rows) team pinned, a prompt's free */
+    double te = g53p_on() && n == 1 ? now_s() : 0;   /* G53_PHASES: the rows in and out of the layers, the head */
     const Cfg *c = &m->c;
     const int H = c->hc_mult;
     const int start = s->filled;   /* NON 'base': nel ciclo dei layer e' gia' preso */
@@ -4891,8 +5007,10 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
         exit(1);
     }
 
+    if (te) G53P_MARK(G53P_EDGE, te);
     float *through = run_layers(m, s, streams, next, n, start,
                                 m->layer_begin, m->layer_end);
+    if (te) te = now_s();
     if (!through) {                   /* fermato fra i layer: `filled` non avanza */
         free(next); free(streams);
         return NULL;
@@ -4912,12 +5030,20 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
         }
     for (int t = 0; t < n; t++)
         rms(normed + (size_t)t * D, collapsed + (size_t)t * D, m->final_norm, D, c->eps);
+    if (m->mtp.on) {   /* the MTP head's input: the last rows' hidden (after the final norm; GLM53_MTP_PRENORM before it) */
+        const int k = n < 3 ? n : 3;
+        if (!s->hrow && !(s->hrow = malloc((size_t)3 * D * sizeof(float)))) { fprintf(stderr, "OOM\n"); exit(1); }
+        memcpy(s->hrow, (m->mtp.prenorm ? collapsed : normed) + (size_t)(n - k) * D, (size_t)k * D * sizeof(float));
+        s->hrow_pos = start + n - k; s->hrow_n = k;
+    }
 
     float *logits = malloc((size_t)n * c->vocab * sizeof(float));
+    if (te) G53P_MARK(G53P_EDGE, te);
     double t_head0 = now_s();
     if (need < 1 || need > n) need = n;
     mm(logits + (size_t)(n - need) * c->vocab, &m->head, normed + (size_t)(n - need) * D, need);
     m->t_head += now_s() - t_head0;
+    if (te) G53P_MARK(G53P_HEAD, te);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     {   /* DUMP=<path> (VK=1 and CUDA=1 builds): every logits row computed, raw f32, for the chains' gates */
         static FILE *dump; static int said;
@@ -4930,6 +5056,7 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
     free(normed); free(collapsed);
     free(next); free(streams);
     s->filled = start + n;
+    if (te) G53P_MARK(G53P_EDGE, te);
     return logits;
 }
 
@@ -5103,6 +5230,133 @@ static float *forward(GModel *m, const int *tokens, int n,
     float *logits = forward_span(m, s, tokens, n, vision, n_vision);
     session_close(m, s);
     return logits;
+}
+
+/* ---------- the MTP head's drafts ----------
+ * A decode step feeds the token it picked (`next`, position p) and the head's draft d of p + 1 together; the main model's
+ * two rows give p + 1's distribution and, when the pick there is d, p + 2's: two tokens for about the cost of one (a
+ * GB10's dense GEMVs take 2 rows in the time of 1, the routed experts the union of their picks). A pick other than d
+ * puts the KDA state back to where the first row left it (the CUDA chain's copies on the card, run_layers' on the
+ * CPU; the latent rows are by position) and drops the second row. The head's input for a main position i is that
+ * row's hidden (after the final norm) and the token at i + 1: eh_proj [enorm(embed(t)); hnorm(h)], its block (MLA with
+ * the k-pooled indexer, then the MoE, no hyper-connections), shared_head.norm, the model's head. Its cache starts with
+ * the turn's decode (no prompt rows). Greedy or sampled alike: the pick at p + 1 is drawn from the main model's row as
+ * without a draft, the draft only decides whether p + 2's row is used. */
+static void g53_mtp_ffn(GModel *m, const float *x, int rows, float *out) {
+    const Cfg *c = &m->c;
+    const int D = c->hidden, E = c->n_experts, K = c->topk, I = c->moe_inter, W = c->moe_inter * (c->n_shared > 1 ? c->n_shared : 1);
+    GLayer *l = &m->mtp.l;
+    float *sc = malloc((size_t)rows * E * sizeof(float)), *sg = malloc((size_t)rows * W * sizeof(float));
+    float *su = malloc((size_t)rows * W * sizeof(float)), *tmp = malloc((size_t)D * sizeof(float));
+    int *pick = malloc((size_t)K * sizeof(int)); float *pw = malloc((size_t)K * sizeof(float));
+    if (!sc || !sg || !su || !tmp || !pick || !pw) { fprintf(stderr, "OOM in the MTP head\n"); exit(1); }
+    g53_router_dots(l->router, E, D, x, rows, sc);
+    mlp3_rows(out, x, rows, &l->rg, &l->ru, &l->rd, c->swiglu_limit, sg, su);
+    for (int t = 0; t < rows; t++) {   /* ffn_layer_ex's picks: the bias for the choice, the sigmoid for the weight */
+        float *score = sc + (size_t)t * E, total = 0.f;
+        for (int e = 0; e < E; e++) score[e] = sigmoidf_(score[e]);
+        for (int k = 0; k < K; k++) {
+            int best = -1; float value = -INFINITY;
+            for (int e = 0; e < E; e++) {
+                int used = 0;
+                for (int j = 0; j < k; j++) if (pick[j] == e) { used = 1; break; }
+                const float choice = score[e] + (l->rbias ? l->rbias[e] : 0.f);
+                if (!used && choice > value) { value = choice; best = e; }
+            }
+            pick[k] = best < 0 ? 0 : best; pw[k] = score[pick[k]]; total += pw[k];
+        }
+        for (int k = 0; k < K; k++) {
+            const int e = pick[k];
+            if (!m->mtp.loaded[e]) {   /* its first pick: read, and kept on the CPU */
+                const char *P = m->prefix; const int Ly = c->n_layers;
+                l->eg[e] = load_mat(m, I, D, "%slayers.%d.mlp.experts.%d.gate_proj.weight", P, Ly, e);
+                l->eu[e] = load_mat(m, I, D, "%slayers.%d.mlp.experts.%d.up_proj.weight", P, Ly, e);
+                l->ed[e] = load_mat(m, D, I, "%slayers.%d.mlp.experts.%d.down_proj.weight", P, Ly, e);
+                l->eg[e].resident = l->eu[e].resident = l->ed[e].resident = 0;
+                m->mtp.loaded[e] = 1;
+            }
+            mlp3(tmp, x + (size_t)t * D, &l->eg[e], &l->eu[e], &l->ed[e], c->swiglu_limit, sg, su);
+            const float w = pw[k] / (total + 1e-20f) * c->routed_scale;
+            float *dst = out + (size_t)t * D;
+            for (int d = 0; d < D; d++) dst[d] += w * tmp[d];
+        }
+    }
+    free(pw); free(pick); free(tmp); free(su); free(sg); free(sc);
+}
+/* the pairs (h[r], tok[r]) of main positions pos.. through the head at its rows pos..; the last row's draft (its
+ * argmax), -1 when the head cannot run */
+static int g53_mtp_run(GModel *m, GSession *s, const float *h, const int *tok, int rows, int pos) {
+    const Cfg *c = &m->c; const int D = c->hidden;
+    GLayer *l = &m->mtp.l;
+    if (!s->mtp.latent) {
+        s->mtp.latent = malloc((size_t)s->cap * c->kv_lora * sizeof(float));
+        s->mtp.ikeys = malloc((size_t)s->cap * c->index_hd * sizeof(float));
+        s->mtp.igates = malloc((size_t)s->cap * c->index_hd * sizeof(float));
+        if (!s->mtp.latent || !s->mtp.ikeys || !s->mtp.igates) {
+            free(s->mtp.latent); free(s->mtp.ikeys); free(s->mtp.igates);
+            s->mtp.latent = s->mtp.ikeys = s->mtp.igates = NULL;
+            return -1;
+        }
+    }
+    if (pos + rows > s->cap) return -1;
+    float *cat = malloc((size_t)rows * 2 * D * sizeof(float)), *x = malloc((size_t)rows * D * sizeof(float));
+    float *nrm = malloc((size_t)rows * D * sizeof(float)), *br = malloc((size_t)rows * D * sizeof(float));
+    float *lo = malloc((size_t)c->vocab * sizeof(float));
+    if (!cat || !x || !nrm || !br || !lo) { fprintf(stderr, "OOM in the MTP head\n"); exit(1); }
+    for (int r = 0; r < rows; r++) {
+        float *e = cat + (size_t)r * 2 * D + (m->mtp.swap ? D : 0), *hh = cat + (size_t)r * 2 * D + (m->mtp.swap ? 0 : D);
+        rms(e, m->embed + (size_t)tok[r] * D, m->mtp.enorm, D, c->eps);
+        rms(hh, h + (size_t)r * D, m->mtp.hnorm, D, c->eps);
+    }
+    double tp = now_s(), tq;
+#define G53MTP_PART(k) (tq = now_s(), m->mtp.t_part[k] += tq - tp, tp = tq)
+    mm(x, &m->mtp.eh, cat, rows);
+    G53MTP_PART(0);
+    for (int r = 0; r < rows; r++) rms(nrm + (size_t)r * D, x + (size_t)r * D, l->in_ln, D, c->eps);
+    mla_layer_from(c, l, nrm, rows, br, &s->mtp, pos, s->mtp_from);
+    G53MTP_PART(1);
+    for (size_t i = 0; i < (size_t)rows * D; i++) x[i] += br[i];
+    for (int r = 0; r < rows; r++) rms(nrm + (size_t)r * D, x + (size_t)r * D, l->post_ln, D, c->eps);
+    g53_mtp_ffn(m, nrm, rows, br);
+    G53MTP_PART(2);
+    for (size_t i = 0; i < (size_t)rows * D; i++) x[i] += br[i];
+    rms(nrm, x + (size_t)(rows - 1) * D, m->mtp.norm, D, c->eps);
+    mm(lo, &m->head, nrm, 1);
+    G53MTP_PART(3);
+#undef G53MTP_PART
+    int best = 0;
+    for (int i = 1; i < c->vocab; i++) if (lo[i] > lo[best]) best = i;
+    free(lo); free(br); free(nrm); free(x); free(cat);
+    return best;
+}
+/* a rejected draft: the session back to the verify's row r (of its rows starting at vstart), its KDA state as that row
+ * left it */
+static void g53_mtp_rollback(GModel *m, GSession *s, int vstart, int r) {
+    const Cfg *c = &m->c;
+    int done = 0;
+#ifdef COLI_CUDA
+    done = g53u_rollback(m, s, r);
+#endif
+    if (!done && s->keep_cpu > r + 1 && s->kst[r]) {
+        const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
+        for (int i = 0; i < c->n_layers; i++) {
+            if (c->is_full[i] || !s->kst[r][i]) continue;
+            memcpy(s->layer[i].kda_state, s->kst[r][i], ns * sizeof(float));
+            memcpy(s->layer[i].kda_window, s->kwin[r][i], nw * sizeof(float));
+        }
+#ifdef COLI_CUDA
+        g53u_host_wrote(s);
+#endif
+        done = 1;
+    }
+    if (!done) {
+        fprintf(stderr, "[glm53] MTP: a rejected draft with no state kept to go back to -- stopping (GLM53_MTP=0: no drafts)\n");
+        exit(1);
+    }
+    s->keep_cpu = 0;
+    s->filled = vstart + r + 1;
+    if (s->hrow_pos == vstart && s->hrow_n > r + 1) s->hrow_n = r + 1;
+    m->mtp.rollbacks++;
 }
 
 /* ---------- CLI ----------
@@ -5910,10 +6164,87 @@ typedef struct {
     GSession *session;
     int room, total, prompt_tokens, image_here, emitted, limited, budget, cached, common, shared, plain, pinned;
     int n_vision, n_new, reused, rows, ctl, input_eof, keep_blank, in_blank, step;
+    /* the MTP head's drafts the main model verified in logits' rows 1..ndraft (rows ndraft + 1, the verify's first row at
+     * vstart); cur: the row the next pick reads, the drafts before it taken */
+    int draft[2], ndraft, cur, vstart;
+    unsigned long long s_drafts, s_accepted; double s_tdraft;
     int *sequence; uint64_t *keys; float *resume, *vision, *vision_new, *logits;
     double started, s_attn, s_ffn, s_disk, s_head; uint64_t s_fw; long s_miss;
     const char *why, *rewind_setting;
 } G53Turn;
+/* may this step draft: the head on, one turn at a time (KV_SLOTS > 1 interleaves sessions on the chain's copies), the
+ * whole model here, not the Vulkan chain (no copies there), no GLM53_REWIND snapshot, the hidden of position filled - 1
+ * at hand, room for two rows */
+static int g53_mtp_ready(const GModel *m, const G53Turn *t) {
+    const GSession *s = t->session;
+    if (!m->mtp.on || g_g53_mux || t->keep_blank || m->layer_begin != 0 || m->layer_end != m->c.n_layers) return 0;
+    if (s->mtp_cpu && !m->mtp.cpu_ok) return 0;
+#ifdef COLI_VULKAN
+    if (g_vk_chain) return 0;
+#endif
+    return s->hrow_n > 0 && s->hrow_pos + s->hrow_n == s->filled && s->filled + 3 <= s->cap;
+}
+/* `next` at position p = filled: the head's draft of p + 1 from the pairs it lacks, a second of p + 2 where the head is
+ * sure of the first (on the CUDA chain: its block run again on its own draft and output), then the main model's rows for
+ * next and the drafts; NULL = no draft this step (the caller feeds next alone) */
+static float *g53_mtp_verify(GModel *m, G53Turn *t, int next) {
+    GSession *s = t->session;
+    const int p = s->filled, D = m->c.hidden;
+    if (s->mtp_from < 0 || s->mtp_done < s->hrow_pos || s->mtp_done > p - 1 + 1 || s->mtp_from > s->mtp_done)
+        s->mtp_from = s->mtp_done = s->hrow_pos;   /* a turn's first step, or pairs whose hidden is gone: a new window */
+    const double t0 = now_s();
+    int d = -1;
+    float prob = 0.f;
+    for (int tries = 0; tries < 2; tries++) {
+        const int rows = p - s->mtp_done;
+        if (rows < 1 || rows > 3) { s->mtp_from = s->mtp_done = p; return NULL; }
+        int tok[3];
+        for (int r = 0; r < rows; r++) tok[r] = t->sequence[s->mtp_done + r + 1];
+        const float *h = s->hrow + (size_t)(s->mtp_done - s->hrow_pos) * D;
+#ifndef COLI_CUDA
+        s->mtp_cpu = 1;
+#else
+        if (!s->mtp_cpu) {   /* the CUDA chain's head (its rows from the window's first at 0) */
+            d = g53u_mtp_draft(m, s, h, tok, rows, s->mtp_done - s->mtp_from, &prob);
+            if (d >= 0) break;
+            s->mtp_from = s->mtp_done = s->hrow_pos;   /* its rows gone, or the CPU's head from here on: a new window */
+            if (d == -1) s->mtp_cpu = 1;
+            continue;
+        }
+#endif
+        if (!m->mtp.cpu_ok) { m->mtp.t_draft += now_s() - t0; return NULL; }   /* no CUDA chain head: no drafts by default */
+        d = g53_mtp_run(m, s, h, tok, rows, s->mtp_done);
+        break;
+    }
+    s->mtp_done = p;
+    (void)prob;
+    if (d < 0) { m->mtp.t_draft += now_s() - t0; return NULL; }
+    int toks[3] = {next, d, -1}, nd = 1;
+#ifdef COLI_CUDA
+    if (!s->mtp_cpu && prob >= m->mtp.p2 && p + 3 <= s->cap) {   /* the head again, on its own draft and output */
+        const int d1[1] = {d};
+        const int d2 = g53u_mtp_draft(m, s, NULL, d1, 1, p - s->mtp_from, NULL);
+        if (d2 >= 0) { toks[2] = d2; nd = 2; }
+    }
+#endif
+    m->mtp.t_draft += now_s() - t0;
+    s->keep = p + 1; s->keep_cpu = 0;
+    const double tv = now_s();
+    float *fed = forward_span(m, s, toks, nd + 1, NULL, 0);
+    m->mtp.t_part[4] += now_s() - tv;
+    s->keep = 0;
+    if (!fed) return NULL;
+    m->mtp.verifies++;
+    t->draft[0] = toks[1]; t->draft[1] = toks[2]; t->ndraft = nd; t->cur = 0; t->vstart = p;
+    return fed;
+}
+/* the turn ends with drafts pending (row cur's pick not made): the session back to that row, its logits the tail's */
+static void g53_mtp_settle(GModel *m, G53Turn *t) {
+    if (t->ndraft <= 0) return;
+    g53_mtp_rollback(m, t->session, t->vstart, t->cur);
+    if (t->cur) memmove(t->logits, t->logits + (size_t)t->cur * m->c.vocab, (size_t)m->c.vocab * sizeof(float));
+    t->rows = 1; t->ndraft = 0; t->cur = 0;
+}
 static int g53_turn_start(GModel *m, Tok *tokenizer, ServeReq *q0, G53Turn *t) {
     memset(t, 0, sizeof *t);
     t->q = *q0;
@@ -6124,6 +6455,9 @@ static int g53_turn_start(GModel *m, Tok *tokenizer, ServeReq *q0, G53Turn *t) {
                            t->rewind_setting && atoi(t->rewind_setting);
     t->in_blank = 0;
     t->step = 0;
+    t->ndraft = 0; t->cur = 0;
+    t->session->mtp_from = t->session->mtp_done = -1;   /* the head's rows start with this turn's decode */
+    t->s_drafts = m->mtp.drafts; t->s_accepted = m->mtp.accepted; t->s_tdraft = m->mtp.t_draft;
     return 1;
 }
 static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
@@ -6153,7 +6487,9 @@ static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
     }
     if (t->ctl != SERVE_CTL_NONE) return 0;
     if (t->total >= t->room) { t->limited = 1; return 0; }
-    const float *row = t->logits + (size_t)(t->rows - 1) * m->c.vocab;
+    /* a verify's rows (draft >= 0): the first is this pick's; the second the next one's when the pick is the draft */
+    const float *row = t->logits + (size_t)(t->ndraft > 0 ? t->cur : t->rows - 1) * m->c.vocab;
+    double tk = g53p_on() && t->step ? now_s() : 0;   /* G53_PHASES: the pick, its text out */
     int next = sample_token(row, m->c.vocab);
     char lptail[1024]; lptail[0] = 0;
     if (q->logprobs > 0)
@@ -6162,6 +6498,20 @@ static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
      * ciclo descrive la posizione `filled`, ed e' quello che il turno dopo
      * riprende se il suo prompt e' questa storia esatta. */
     if (is_stop(next)) return 0;
+    int accepted = 0;
+    if (t->ndraft > 0) {
+        m->mtp.drafts++;
+        if (next == t->draft[t->cur]) {   /* the session holds it already; the next row is the next pick's */
+            accepted = 1; m->mtp.accepted++;
+            if (++t->cur == t->ndraft) {   /* every draft taken: the last row's pick has no draft */
+                memmove(t->logits, t->logits + (size_t)t->cur * m->c.vocab, (size_t)m->c.vocab * sizeof(float));
+                t->rows = 1; t->ndraft = 0; t->cur = 0;
+            }
+        } else {   /* the rows after this one go */
+            g53_mtp_rollback(m, t->session, t->vstart, t->cur);
+            t->rows = 1; t->ndraft = 0; t->cur = 0;
+        }
+    }
     t->keys[t->total] = (uint64_t)(uint32_t)next;
     t->sequence[t->total++] = next;
     t->emitted++;
@@ -6188,7 +6538,11 @@ static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
         }
     }
     t->in_blank = blank;
-    float *fed = forward_span(m, t->session, &next, 1, NULL, 0);
+    if (tk) G53P_MARK(G53P_PICK, tk);
+    if (accepted) { t->step++; return 1; }   /* the verify fed it: no forward */
+    float *fed = g53_mtp_ready(m, t) ? g53_mtp_verify(m, t, next) : NULL;
+    if (fed) { free(t->logits); t->logits = fed; t->rows = t->ndraft + 1; t->step++; return 1; }
+    fed = forward_span(m, t->session, &next, 1, NULL, 0);
     free(t->logits);
     t->logits = fed;
     t->rows = 1;
@@ -6198,6 +6552,18 @@ static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
 static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
     ServeReq *q = &t->q;
     (void)tokenizer;
+    g53_mtp_settle(m, t);
+    if (m->mtp.on && m->mtp.drafts > t->s_drafts) {
+        const unsigned long long nd = m->mtp.drafts - t->s_drafts, na = m->mtp.accepted - t->s_accepted;
+        fprintf(stderr, "[glm53] MTP turn: %llu drafts, %llu accepted (%.0f%%), %.2f ms a draft on the head\n", nd, na,
+                100.0 * na / nd, 1e3 * (m->mtp.t_draft - t->s_tdraft) / nd);
+        if (getenv("GLM53_MTP_PROF")) {   /* since the start: eh_proj, attention, MoE, head, a verify's forward, ms each */
+            const double v = (double)(m->mtp.verifies ? m->mtp.verifies : 1);
+            fprintf(stderr, "[glm53] MTP parts (ms a step): eh %.2f attention %.2f moe %.2f head %.2f verify %.2f\n",
+                    1e3 * m->mtp.t_part[0] / v, 1e3 * m->mtp.t_part[1] / v, 1e3 * m->mtp.t_part[2] / v,
+                    1e3 * m->mtp.t_part[3] / v, 1e3 * m->mtp.t_part[4] / v);
+        }
+    }
     free(t->vision);
     /* Il turno dopo riprende da qui se il suo prompt e' questa storia esatta.
      * Dopo un prefill interrotto `logits` e' NULL e non c'e' niente da
@@ -6299,7 +6665,7 @@ static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
         fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
                 1e3 * (m->t_disk - t->s_disk) / t->emitted, (double)(m->miss - t->s_miss) / t->emitted);
     if (t->emitted > 0 && g53p_on()) {   /* G53_PHASES: a decode token's parts, ms (every turn's under KV_SLOTS > 1) */
-        static const char *nm[G53P_N] = {"frame", "route", "lookahead", "issue", "cpu", "join", "sum", "tail"};
+        static const char *nm[G53P_N] = {"frame", "route", "lookahead", "issue", "cpu", "join", "sum", "tail", "head", "edge", "pick"};
         double all = 0; char line[512]; int o = 0;
         for (int k = 0; k < G53P_N; k++) all += g53p_t[k];
         for (int k = 0; k < G53P_N && o < (int)sizeof line - 40; k++)

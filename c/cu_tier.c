@@ -56,6 +56,10 @@ static const CuTierOps *cut_ops(void) {
  * host pool keeps its own sizing */
 #define coli_vk_window_trunk_first_on() (0)
 #define coli_vk_device_metal() (0)   /* a CUDA device */
+#define VKT_PLAN_GB_ENV "CUDA_EXPERT_GB"   /* a shared-memory card's tier budget: the plan's (vk_tier.c, in GB) */
+#define VKT_ATS_OK 1   /* a decode step's other experts read by the device from the engine's RAM (vk_tier.c, COLI_VK_TIER_ATS) */
+#define coli_vk_device_ats() (cut_ops()->ats ? cut_ops()->ats() : 0)
+#define coli_vk_tensor_wrap(...) (cut_ops()->tensor_wrap ? cut_ops()->tensor_wrap(__VA_ARGS__) : 0)
 #define coli_vk_device_wait_us() (0.0)
 #define VKT_NO_GIVE_BACK 1   /* vkt_give_back: the dense chain that asks is Vulkan's */
 #define coli_vk_block_elems(...) (cut_ops()->block_elems(__VA_ARGS__))

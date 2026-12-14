@@ -33,10 +33,72 @@ class TuiBuildTest(unittest.TestCase):
             self.assertTrue(os.path.exists(exe))
 
 
+class Grid:
+    """The cells the TUI's output leaves on a terminal of rows x cols: it writes only the cells that changed, so a
+    word on the screen can arrive cut by cursor moves (the cells it kept from the frame before). Cursor positions,
+    the text between them, a full clear; the rest of its escapes skipped."""
+
+    def __init__(self, rows, cols):
+        self.rows, self.cols, self.y, self.x, self.pending = rows, cols, 0, 0, b""
+        self.cells = [[" "] * cols for _ in range(rows)]
+
+    def feed(self, data):
+        import unicodedata
+        data = self.pending + data
+        i, n = 0, len(data)
+        while i < n:
+            c = data[i]
+            if c == 0x1b:
+                if i + 1 >= n:
+                    break
+                k = data[i + 1]
+                if k == ord("["):
+                    j = i + 2
+                    while j < n and not 0x40 <= data[j] <= 0x7e:
+                        j += 1
+                    if j >= n:
+                        break
+                    params, fin = data[i + 2:j].decode("latin-1"), chr(data[j])
+                    if fin == "H":
+                        p = (params.split(";") + ["", ""])[:2]
+                        self.y, self.x = int(p[0] or 1) - 1, int(p[1] or 1) - 1
+                    elif fin == "J" and params == "2":
+                        self.cells = [[" "] * self.cols for _ in range(self.rows)]
+                    i = j + 1
+                    continue
+                if k in (ord("]"), ord("P")):   # a title (to BEL or ST), a sixel picture (to ST)
+                    ends = [e for e in (data.find(b"\x07", i) if k == ord("]") else -1, data.find(b"\x1b\\", i)) if e >= 0]
+                    if not ends:
+                        break
+                    e = min(ends)
+                    i = e + (1 if data[e] == 7 else 2)
+                    continue
+                i += 2
+                continue
+            if c < 0x20:
+                i += 1
+                continue
+            ln = 1 if c < 0x80 else 2 if c < 0xe0 else 3 if c < 0xf0 else 4
+            if i + ln > n:
+                break
+            ch = data[i:i + ln].decode("utf-8", "replace")
+            w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if 0 <= self.y < self.rows and 0 <= self.x < self.cols:
+                self.cells[self.y][self.x] = ch
+                if w == 2 and self.x + 1 < self.cols:
+                    self.cells[self.y][self.x + 1] = ""
+            self.x += w
+            i += ln
+        self.pending = data[i:]
+
+    def shows(self, text):
+        return any(text in "".join(row) for row in self.cells)
+
+
 class Screen:
     """The TUI in a pseudo-terminal: what it wrote, the keys we type."""
 
-    def __init__(self, exe, args, env=None):
+    def __init__(self, exe, args, env=None, rows=40, cols=140):
         import pty
         import fcntl
         import struct
@@ -44,8 +106,9 @@ class Screen:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.execve(exe, [exe] + args, {**os.environ, "LANG": "C.UTF-8", **(env or {})})
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 1400, 800))
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * 10, rows * 20))
         self.out = b""
+        self.grid = Grid(rows, cols)
 
     def pump(self, seconds):
         end = time.time() + seconds
@@ -59,12 +122,23 @@ class Screen:
                 if not chunk:
                     return
                 self.out += chunk
+                self.grid.feed(chunk)
 
     def wait_for(self, text, seconds=10):
         end = time.time() + seconds
         while time.time() < end and text.encode() not in self.out:
             self.pump(0.1)
         return text.encode() in self.out
+
+    def wait_shows(self, text, seconds=10):
+        """text on one row of the screen as it stands now"""
+        end = time.time() + seconds
+        while time.time() < end and not self.grid.shows(text):
+            self.pump(0.1)
+        return self.grid.shows(text)
+
+    def screen(self):
+        return "\n".join("".join(row).rstrip() for row in self.grid.cells)
 
     def type(self, data):
         os.write(self.fd, data.encode() if isinstance(data, str) else data)
@@ -124,6 +198,9 @@ class FakeServer(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         self.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+        self.stream_reply()
+
+    def stream_reply(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -418,6 +495,266 @@ class TuiCopyAndPictureTest(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+class FlakyServer(FakeServer):
+    """The first chat request fails (a 500 with the engine's message), the next ones stream."""
+    fails = 1
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        self.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+        if FlakyServer.fails > 0:
+            FlakyServer.fails -= 1
+            data = json.dumps({"error": {"message": "engine busy"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.stream_reply()
+
+
+class OtherModelServer(FakeServer):
+    """The same server restarted with another model."""
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.seen.append(("GET", self.path, None, None))
+            self.reply({"object": "list", "data": [{"id": "other-model"}]})
+        else:
+            super().do_GET()
+
+
+def sgr(x, y, button=0, press=True):
+    """an SGR mouse report for the cell (x, y), counted from 0"""
+    return "\x1b[<%d;%d;%d%s" % (button, x + 1, y + 1, "M" if press else "m")
+
+
+def click(x, y):
+    return sgr(x, y) + sgr(x, y, press=False)
+
+
+def messages(seen):
+    return [json.loads(x[3])["messages"] for x in seen if x[0] == "POST"]
+
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiInteractionTest(unittest.TestCase):
+    """The keys terminals send (F keys, enter with a modifier, alt), the input's words and lines, /commands, the
+    conversations' menu and list, the mouse on the palette, the monitor and the input, the server's state and a
+    failed turn retried (#3397-#3402). On a 140 x 40 screen the sidebar is 34 columns wide: the chat starts at
+    column 37, the input's text at 39 on row 37 (one line), the status line is row 39."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def demo(self, **kw):
+        s = Screen(self.exe, ["--demo", "--lang", "en", "--no-sixel"], {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, **kw)
+        self.assertTrue(s.wait_shows("Ask anything"), s.screen())
+        s.pump(0.3)
+        return s
+
+    def serve(self, handler, **kw):
+        handler.seen = []
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        url = "http://127.0.0.1:%d" % httpd.server_address[1]
+        s = Screen(self.exe, ["--server", url, "--lang", "en", "--no-sixel"], {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, **kw)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.assertTrue(s.wait_shows("tiny-model"), s.screen())
+        s.pump(0.3)
+        return s, httpd
+
+    def quit(self, s):
+        s.type("\x11")
+        self.assertEqual(s.close(), 0)
+
+    def test_function_keys_as_terminals_send_them(self):
+        s = self.demo()
+        for keys in ("\x1b[12~", "\x1b[[B", "\x1b[1;2Q"):      # F2: xterm and tmux, the Linux console, xterm with shift
+            s.out = b""
+            s.type(keys)
+            self.assertTrue(s.wait_shows("simulated numbers"), (keys, s.screen()))
+            s.type("\x1b")
+            s.pump(0.3)
+        s.out = b""
+        s.type("\x1b[11~")                                   # F1: the commands
+        self.assertTrue(s.wait_shows("Commands"), s.screen())
+        s.type("\x1b")
+        self.quit(s)
+
+    def test_enter_with_a_modifier_is_a_line_break(self):
+        s, _ = self.serve(FakeServer)
+        s.type("line one")
+        s.type("\x1b\r")                                     # alt+enter
+        s.type("line two")
+        s.type("\x1b[13;2u")                                 # shift+enter, CSI u
+        s.type("line three")
+        s.type("\x1b[27;2;13~")                              # shift+enter, modifyOtherKeys
+        s.type("line four")
+        s.pump(0.3)
+        self.assertEqual(messages(FakeServer.seen), [])      # nothing sent yet
+        s.type("\r")
+        self.assertTrue(s.wait_shows("fake server"), s.screen())
+        self.assertEqual(messages(FakeServer.seen),
+                         [[{"role": "user", "content": "line one\nline two\nline three\nline four"}]])
+        self.quit(s)
+
+    def test_words_and_lines_in_the_input(self):
+        s, _ = self.serve(FakeServer)
+        s.type("alpha beta gamma")
+        s.type("\x1bb")                                      # alt+b: before gamma
+        s.type("NEW ")
+        s.type("\x1b[1;5D\x1b[1;5D")                         # ctrl+left twice: before beta
+        s.type("\x1b\x7f")                                   # alt+backspace: alpha goes
+        s.type("\x1bf")                                      # alt+f: after beta
+        s.type("!")
+        s.type("\r")
+        self.assertTrue(s.wait_shows("fake server"), s.screen())
+        s.pump(0.5)
+        s.type("first\nsecond")                              # two lines (ctrl+j)
+        s.type("\x1b[A!")                                    # up: the end of the first line
+        s.type("\x1b[B?")                                    # down: the end of the second
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: len(messages(FakeServer.seen)) == 2, s), s.out[-400:])
+        sent = [m[-1]["content"] for m in messages(FakeServer.seen)]
+        self.assertEqual(sent, ["beta! NEW gamma", "first!\nsecond?"])
+        self.quit(s)
+
+    def test_a_click_puts_the_cursor_in_the_input(self):
+        s, _ = self.serve(FakeServer)
+        s.type("abcdef")
+        s.pump(0.3)
+        s.type(click(41, 37))                                # the cell of c
+        s.type("X\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], "abXcdef")
+        self.quit(s)
+
+    def test_slash_commands(self):
+        s = self.demo()
+        s.type("/mo")
+        self.assertTrue(s.wait_shows("/monitor"), s.screen())   # the list above the input
+        s.out = b""
+        s.type("\x1b[B\r")                                   # down: /monitor, enter runs it
+        self.assertTrue(s.wait_shows("simulated numbers"), s.screen())
+        s.type("\x1b")
+        s.pump(0.3)
+        s.type("/exp\t")                                     # tab completes /experts
+        s.pump(0.3)
+        s.out = b""
+        s.type("\r")
+        self.assertTrue(s.wait_shows("layers \u00b7"), s.screen())   # the expert map
+        self.quit(s)
+
+    def test_an_unknown_command_is_not_sent_and_a_path_is(self):
+        s, _ = self.serve(FakeServer)
+        s.type("/foo\r")
+        self.assertTrue(s.wait_shows("Unknown command: /foo"), s.screen())
+        self.assertEqual(messages(FakeServer.seen), [])
+        s.type("\x15/v1/chat/completions\r")                 # ctrl+u, then a path: a message
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], "/v1/chat/completions")
+        self.quit(s)
+
+    def test_a_failed_turn_is_retried(self):
+        FlakyServer.fails = 1
+        s, _ = self.serve(FlakyServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("engine busy"), s.screen())
+        self.assertTrue(s.wait_shows("retry"), s.screen())     # the button on the failed answer
+        s.type("/retry")
+        s.pump(0.3)
+        s.type("\r")
+        self.assertTrue(s.wait_shows("fake server"), s.screen())
+        self.assertEqual(messages(FlakyServer.seen), [[{"role": "user", "content": "hi"}]] * 2)
+        self.quit(s)
+
+    def test_offline_said_in_words_and_the_model_read_again(self):
+        s, httpd = self.serve(FakeServer)
+        port = httpd.server_address[1]
+        httpd.shutdown()
+        httpd.server_close()
+        self.assertTrue(s.wait_shows("○ offline", 15), s.screen())
+        other = ThreadingHTTPServer(("127.0.0.1", port), OtherModelServer)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        try:
+            self.assertTrue(s.wait_shows("now serves: other-model", 15), s.screen())
+            self.assertTrue(s.wait_shows("● live"), s.screen())
+            self.quit(s)
+        finally:
+            other.shutdown()
+            other.server_close()
+
+    def test_a_right_click_closes_a_conversation_and_keeps_the_current_one(self):
+        s = self.demo()                                      # three conversations, rows 5, 8 and 11
+        s.type(click(4, 11))                                 # the third one
+        self.assertTrue(s.wait_for("\x1b]0;colibri: README in Japanese"), s.out[-400:])   # the window's title
+        s.type(sgr(4, 5, button=2))                          # a right click on the first
+        self.assertTrue(s.wait_shows("Close conversation"), s.screen())
+        s.type("\x1b")                                       # esc: nothing closed
+        s.pump(0.3)
+        self.assertNotIn(b"Conversation closed", s.out)
+        s.type(sgr(4, 5, button=2))
+        self.assertTrue(s.wait_shows("Close conversation"), s.screen())
+        s.pump(0.2)
+        s.out = b""
+        s.type(click(7, 6))                                  # the menu's row
+        self.assertTrue(s.wait_shows("Conversation closed"), s.screen())
+        s.pump(0.3)
+        self.assertNotIn(b"\x1b]0;", s.out)                   # the window's title did not change: the same conversation
+        self.quit(s)
+
+    def test_the_palette_and_the_monitor_take_clicks(self):
+        s = self.demo()
+        s.type("\x10ling")                                   # ctrl+p, one row: the language
+        self.assertTrue(s.wait_shows("Lingua"), s.screen())
+        s.type(click(50, 11))                                # the palette's first row (x 39, y 8, 62 wide)
+        self.assertTrue(s.wait_shows("Chiedi qualcosa"), s.screen())   # Italian now
+        s.type("\x1b[12~")                                   # the monitor
+        self.assertTrue(s.wait_shows("Panoramica"), s.screen())
+        s.type(click(60, 1))                                 # its second tab
+        self.assertTrue(s.wait_shows("Dove il motore spende"), s.screen())
+        s.out = b""
+        s.type(click(132, 39))                               # esc chat
+        self.assertTrue(s.wait_shows("Chiedi qualcosa"), s.screen())
+        s.out = b""
+        s.type(click(136, 39))                               # the status line's ctrl+p
+        self.assertTrue(s.wait_shows("Comandi"), s.screen())
+        self.quit(s)
+
+    def test_tab_lists_the_conversations_on_a_narrow_terminal(self):
+        s = self.demo(cols=80, rows=24)                       # no sidebar below 90 columns
+        s.type("\t")
+        self.assertTrue(s.wait_shows("Conversations"), s.screen())
+        s.type("readme\r")
+        self.assertTrue(s.wait_for("\x1b]0;colibri: README in Japanese"), s.out[-400:])   # the window's title
+        self.quit(s)
+
+    def test_the_sidebar_scrolls_on_its_own_and_an_empty_chat_does_not(self):
+        s, _ = self.serve(LongAnswerServer, rows=16, cols=100)   # three conversations fit
+        for k in range(4):
+            if k:
+                s.type("\x0e")                               # ctrl+n
+            s.type("\x1b[5~" * 3)                            # page up on an empty conversation
+            s.type("question %d\r" % k)
+            self.assertTrue(wait_until(lambda: len(messages(LongAnswerServer.seen)) == k + 1, s), s.out[-400:])
+            s.pump(1.5)
+        self.assertNotIn(b"newer: page down", s.out)          # every answer pinned to the bottom
+        self.assertTrue(s.wait_shows("↓ 1"), s.screen())  # one more below
+        s.out = b""
+        s.type(sgr(5, 8, button=65))                         # the wheel down over the sidebar
+        self.assertTrue(s.wait_shows("↑ 1"), s.screen())
+        self.quit(s)
 
 if __name__ == "__main__":
     unittest.main()

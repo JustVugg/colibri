@@ -334,6 +334,9 @@ int dsv4_cuda_expert_bank_set_shared(Dsv4CudaExpertSet *set,Dsv4CudaTensor *sg,
                                      Dsv4CudaTensor *su,Dsv4CudaTensor *sd);
 /* Same upload on the device's aux stream: overlaps the compute stream (the
  * double-buffer prefetch worker uses it), drained before returning. */
+/* a bank slot copied from resident fp4 mirrors on the bank's device (0: refused, or an older DLL) */
+int dsv4_cuda_expert_bank_copy(Dsv4CudaExpertSet *set,int expert,Dsv4CudaTensor *gate_src,Dsv4CudaTensor *up_src,
+        Dsv4CudaTensor *down_src,Dsv4CudaTensor **gate,Dsv4CudaTensor **up,Dsv4CudaTensor **down);
 int dsv4_cuda_expert_bank_upload_aux(Dsv4CudaExpertSet *set,int expert,
         const uint8_t*gw,const uint8_t*gs,const uint8_t*uw,const uint8_t*us,
         const uint8_t*dw,const uint8_t*ds,

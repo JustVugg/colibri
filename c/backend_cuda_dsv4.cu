@@ -1,4 +1,5 @@
 #include "backend_cuda_dsv4.h"
+#include "cuda_uma.h"
 #include "ledger_map.h"   /* LEDGER_OUT: the memory map and the window Ledger reads */
 #include <chrono>
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
@@ -1174,6 +1175,11 @@ extern "C" long long dsv4_cuda_mem_free_mb(int device){
     if(!ok(cudaSetDevice(device),"select meminfo device"))return -1;
     size_t free_b=0,total_b=0;
     if(!ok(cudaMemGetInfo(&free_b,&total_b),"device meminfo"))return -1;
+    /* shared memory (GB10): the page cache the host gives back is free too (cuda_uma.h); cudaMemGetInfo's MemFree put
+     * DeepSeek V4 Flash REAP's resident experts at 37.7 GB free with 100 GB available, and onto the cache */
+    int integrated=0;
+    if(cudaDeviceGetAttribute(&integrated,cudaDevAttrIntegrated,device)!=cudaSuccess){cudaGetLastError();integrated=0;}
+    if(integrated)free_b=coli_uma_free(free_b);
     return (long long)(free_b>>20);
 }
 
@@ -5258,12 +5264,14 @@ static int bank_upload_stream(Dsv4CudaExpertSet*set,int e,
      * sources are safe under cudaMemcpyAsync (the copy is staged before it
      * returns with respect to the host buffer). */
     cudaStream_t s=use_aux?c->aux:c->stream;
-    if(!ok(cudaMemcpyAsync(fc1,gw,w1,cudaMemcpyHostToDevice,s),"expert gate upload")||
-       !ok(cudaMemcpyAsync(fc1+w1,uw,w1,cudaMemcpyHostToDevice,s),"expert up upload")||
-       !ok(cudaMemcpyAsync(fc1s,gs,s1,cudaMemcpyHostToDevice,s),"expert gate scale upload")||
-       !ok(cudaMemcpyAsync(fc1s+s1,us,s1,cudaMemcpyHostToDevice,s),"expert up scale upload")||
-       !ok(cudaMemcpyAsync(fc2,dw,w2,cudaMemcpyHostToDevice,s),"expert down upload")||
-       !ok(cudaMemcpyAsync(fc2s,ds,s2,cudaMemcpyHostToDevice,s),"expert down scale upload"))return 0;
+    /* cudaMemcpyDefault: the source is host memory (the store's slabs) or a resident mirror on this device
+     * (dsv4_cuda_expert_bank_copy); unified addressing tells them apart */
+    if(!ok(cudaMemcpyAsync(fc1,gw,w1,cudaMemcpyDefault,s),"expert gate upload")||
+       !ok(cudaMemcpyAsync(fc1+w1,uw,w1,cudaMemcpyDefault,s),"expert up upload")||
+       !ok(cudaMemcpyAsync(fc1s,gs,s1,cudaMemcpyDefault,s),"expert gate scale upload")||
+       !ok(cudaMemcpyAsync(fc1s+s1,us,s1,cudaMemcpyDefault,s),"expert up scale upload")||
+       !ok(cudaMemcpyAsync(fc2,dw,w2,cudaMemcpyDefault,s),"expert down upload")||
+       !ok(cudaMemcpyAsync(fc2s,ds,s2,cudaMemcpyDefault,s),"expert down scale upload"))return 0;
 #ifdef COLI_DSV4_DEEPGEMM
     dg_pack_weight_scale<<<(2*I*(H/32/4)+255)/256,256,0,s>>>(set->bank_fc1_dg_scale,fc1s,e,2*I,H/32);
     dg_pack_weight_scale<<<(H*(I/32/4)+255)/256,256,0,s>>>(set->bank_fc2_dg_scale,fc2s,e,H,I/32);
@@ -5279,6 +5287,18 @@ static int bank_upload_stream(Dsv4CudaExpertSet*set,int e,
         free(g);free(u);free(d);return 0;
     }
     *gate=g;*up=u;*down=d;return 1;
+}
+
+/* A bank slot filled from a resident expert's fp4 mirrors on the bank's device, a copy on the card: a prompt's
+ * batched MoE over experts the device holds already (a GB10 holding every expert of DeepSeek V4 Flash REAP ran a
+ * prompt token by token, 10 tok/s), without reading them from the store again */
+extern "C" int dsv4_cuda_expert_bank_copy(Dsv4CudaExpertSet*set,int e,Dsv4CudaTensor*g,Dsv4CudaTensor*u,Dsv4CudaTensor*d,
+        Dsv4CudaTensor**gate,Dsv4CudaTensor**up,Dsv4CudaTensor**down){
+    if(!set||!g||!u||!d||g->fmt!=4||u->fmt!=4||d->fmt!=4||g->device!=set->device||u->device!=set->device||
+       d->device!=set->device||g->O!=set->I||g->I!=set->H||u->O!=set->I||u->I!=set->H||d->O!=set->H||d->I!=set->I||
+       !g->w||!g->scale||!u->w||!u->scale||!d->w||!d->scale)return 0;
+    return bank_upload_stream(set,e,(const uint8_t*)g->w,g->scale,(const uint8_t*)u->w,u->scale,(const uint8_t*)d->w,d->scale,
+                              gate,up,down,0);
 }
 
 extern "C" int dsv4_cuda_expert_bank_upload(Dsv4CudaExpertSet*set,int e,

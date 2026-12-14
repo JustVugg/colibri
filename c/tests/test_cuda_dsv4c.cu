@@ -333,6 +333,47 @@ static void test_index(int S, int pos_base, int ratio, int IH, int ID, int topk,
     for (CcBuf *b : {qb, kb, wb, scb, mb, lb, lb2, scb2}) T->free(b);
 }
 
+/* a prompt chunk's rows of the indexer's scores (ccd_score_tile_k) against a row a block (ccd_score_k,
+ * COLI_CUDA_DS_SCORE_TILE=0) on random floats: the same bits, with and without the mask */
+static void test_score_tile(int S, int pos_base, int ratio, int IH, int ID, int width) {
+    const int qrow = IH * ID + 5, wrow = IH + 3, krow = ID + 7, scrow = width + 2;
+    std::vector<float> q((size_t)S * qrow + 1), w((size_t)S * wrow + 2), k((size_t)width * krow + 3);
+    for (auto &v : q) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    for (auto &v : k) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    for (auto &v : w) v = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+    std::vector<unsigned char> mk((size_t)S * scrow + 3);
+    for (auto &v : mk) v = (unsigned char)(rnd() % 3 != 0);
+    CcBuf *qb = upf(q), *kb = upf(k), *wb = upf(w), *mb = T->buf(mk.size(), CC_DEV);
+    CcBuf *a = T->buf((size_t)S * scrow * 4, CC_DEV), *b = T->buf((size_t)S * scrow * 4, CC_DEV);
+    CcBuf *am = T->buf((size_t)S * scrow * 4, CC_DEV), *bm = T->buf((size_t)S * scrow * 4, CC_DEV);
+    CcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, 0, scrow, 0.25f, 0, 0};
+    CcDsScore sm = sp; sm.mask_row = scrow; sm.mask_off = 3;
+    int ok = T->begin() && T->write(mb, 0, mk.data(), mk.size()) && T->ds_score(qb, wb, kb, NULL, a, &sp) &&
+             T->ds_score(qb, wb, kb, mb, am, &sm) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_DS_SCORE_TILE", "0");
+#else
+    setenv("COLI_CUDA_DS_SCORE_TILE", "0", 1);
+#endif
+    ok = ok && T->begin() && T->ds_score(qb, wb, kb, NULL, b, &sp) && T->ds_score(qb, wb, kb, mb, bm, &sm) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_DS_SCORE_TILE", "");
+#else
+    unsetenv("COLI_CUDA_DS_SCORE_TILE");
+#endif
+    auto ga = down<float>(a, (size_t)S * scrow), gb = down<float>(b, (size_t)S * scrow);
+    auto gam = down<float>(am, (size_t)S * scrow), gbm = down<float>(bm, (size_t)S * scrow);
+    int same = 1;
+    for (int r = 0; r < S; r++)
+        for (int j = 0; j < width; j++) {
+            const size_t at = (size_t)r * scrow + j;
+            same &= !memcmp(&ga[at], &gb[at], 4) && !memcmp(&gam[at], &gbm[at], 4);
+        }
+    char m[200]; snprintf(m, sizeof m, "index scores S %d pos %d ratio %d IH %d ID %d width %d: the tiled kernel's bits", S, pos_base, ratio, IH, ID, width);
+    ck(ok && same, m);
+    for (CcBuf *x : {qb, kb, wb, mb, a, b, am, bm}) T->free(x);
+}
+
 static void test_engram(int S, int H, int D) {
     const int kvrow = (H + 1) * D + 2, xrow = H * D + 3;
     const float eps = 1e-6f;
@@ -490,6 +531,8 @@ int main(void) {
     printf("index\n");
     test_index(1, 63, 4, 64, 128, 8, 4, 2, 0); test_index(5, 40, 4, 8, 16, 6, 3, 2, 1); test_index(3, 900, 4, 64, 128, 512, 16, 8, 0);
     test_index(2, 130, 1, 4, 8, 20, 5, 3, 1);
+    test_index(40, 900, 4, 64, 128, 512, 16, 8, 0);   /* a prompt chunk's rows: the tiled scores */
+    test_score_tile(40, 1000, 4, 64, 128, 300); test_score_tile(9, 70, 4, 48, 64, 21); test_score_tile(64, 4000, 4, 64, 128, 1001);
     printf("engram\n"); test_engram(3, 4, 64); test_engram(2, 4, 5120);
     if (T->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof T->ds_swiglu && T->ds_round && T->ds_swiglu) {
         printf("DeepSeek V4's roundings\n");

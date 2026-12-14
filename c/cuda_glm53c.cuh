@@ -640,6 +640,36 @@ __global__ void __launch_bounds__(256) ccg_hgemv_rows_k(const float *x, const fl
         }
     }
 }
+/* ccg_hgemv_rows_k for NS rows (2 to 4: a speculative verify's) in one pass, each warp's output row of w read once for
+ * all of them, each row's sum in ccg_hgemv_rows_k's order (lane, lane + 32, ..., the same butterfly): the same bits
+ * (COLI_CUDA_MLA_HGN=0: a row at a time). GLM-5.3-Flash's MTP verify on a GB10 read k_b's and v_b's 33 MB twice a
+ * layer for its two rows: 280 us a call against 145 for one row. */
+template <int NS>
+__global__ void __launch_bounds__(256) ccg_hgemv_rowsn_k(const float *x, const float *w, float *y, const float *g, CcHgemv p) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, nsg = 8, total = p.H * p.n, stride = (int)gridDim.x * nsg;
+    for (int og = (int)blockIdx.x * nsg + (int)(threadIdx.x >> 5); og < total; og += stride) {
+        const int h = og / p.n, o = og - h * p.n;
+        const long row = (long)h * p.hstride + p.hoff + o;
+        const float *wr = w + p.w_off + row * p.I;
+        float a[NS];
+        #pragma unroll
+        for (int s = 0; s < NS; s++) a[s] = 0.f;
+        for (int i = lane; i < p.I; i += 32) {
+            const float wv = wr[i];
+            #pragma unroll
+            for (int s = 0; s < NS; s++) a[s] += wv * x[p.x_off + s * p.x_row + h * p.x_seg + i];
+        }
+        #pragma unroll
+        for (int s = 0; s < NS; s++) {
+            float tot = cg_warp_sum(a[s]);
+            if (lane == 0) {
+                if (p.has_gate) tot *= 1.f / (1.f + expf(-g[p.g_off + s * p.g_row + h * p.n + o]));
+                y[p.y_off + s * p.y_row + h * p.y_seg + o] = tot;
+            }
+        }
+    }
+}
 /* mode 0 for a prompt chunk's rows (COLI_CUDA_MLA_HGT, on): a block 8 rows by 32 outputs of a head, the head's
  * rows of w and the rows of x in shared memory 256 columns at a time, a warp 4 rows by 8 outputs. Each output's
  * lanes take ccg_hgemv_rows_k's columns in its order (lane, lane + 32, ...: 256 is a multiple of 32) into the
@@ -920,8 +950,13 @@ static int cc_mla_hgemv(CcBuf *w, CcBuf *x, CcBuf *y, CcBuf *gate, const CcHgemv
     else {
         long rows = (long)p->H * p->n, wg = (rows + 7) / 8;
         if (wg > 4096) wg = 4096;
-        coli_launch(ccg_hgemv_rows_k, dim3((unsigned)wg, (unsigned)p->S), 256, 0, c->stream, fp(x), fp(w), fpw(y),
-                    p->has_gate ? fp(gate) : fp(x), *p);
+        const char *tn = getenv("COLI_CUDA_MLA_HGN");   /* each call: the test runs both kernels */
+        const float *gp = p->has_gate ? fp(gate) : fp(x);
+        if (p->S >= 2 && p->S <= 4 && !(tn && *tn == '0')) {   /* a verify's rows: w read once for them */
+            if (p->S == 2) coli_launch(ccg_hgemv_rowsn_k<2>, dim3((unsigned)wg), 256, 0, c->stream, fp(x), fp(w), fpw(y), gp, *p);
+            else if (p->S == 3) coli_launch(ccg_hgemv_rowsn_k<3>, dim3((unsigned)wg), 256, 0, c->stream, fp(x), fp(w), fpw(y), gp, *p);
+            else coli_launch(ccg_hgemv_rowsn_k<4>, dim3((unsigned)wg), 256, 0, c->stream, fp(x), fp(w), fpw(y), gp, *p);
+        } else coli_launch(ccg_hgemv_rows_k, dim3((unsigned)wg, (unsigned)p->S), 256, 0, c->stream, fp(x), fp(w), fpw(y), gp, *p);
     }
     return launched(c, "mla hgemv");
 }

@@ -1536,7 +1536,10 @@ static void ink2cc_recover(Model *m, int upto) {
     }
     for (int i = 0; i < c->n_state; i++)
         for (int b = 0; b < 4; b++) memset(m->cs[b][i], 0, (size_t)ink_cs_cells(c, b, i) * sizeof(float));
-    if (upto <= 0) return;
+    if (upto <= 0) {   /* nothing to rebuild, but the CPU runs from here on: said, not left to a slow server to tell */
+        fprintf(stderr, "[CUDA] inkling2 chain: a frame failed at the first positions; the CPU runs from here on\n");
+        return;
+    }
     if (m->kvp.tainted || m->kvp.len < upto || !m->kvp.fed)
         ink2cc_fatal("the device was lost with a state its token ids do not describe (audio or an image)");
     fprintf(stderr, "[CUDA] inkling2 chain: the device was lost; rebuilding the state of %d positions on the CPU, "
@@ -1936,11 +1939,23 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
     }
     if (!ink2cc_dm_table(ch, m)) return 0;
     if (rows <= CC_MOE_FRAME_ROWS) return 1;
+    /* CC_INK2_MOE_ROWS takes a GGUF's blocks, CC_INK2_MOE_ROWS_I4 the tier's int4 too (any group a multiple of 16): a
+     * layer of int4 a backend without it cannot run in a prompt chunk's frame is the host's step, a decode step's stay here */
+    const int i4 = (cc_ink2_caps() & CC_INK2_MOE_ROWS_I4) != 0;
+#define INK2CC_I4_ROWS(i) (i4 && ch->dm_fmt[i] == 4 && ch->dm_gs[i] >= 16 && ch->dm_gs[i] % 16 == 0 && (!ch->dm_fmtd[i] || ch->dm_fmtd[i] == 4))
     /* Prompt chunks / large mux steps (rows > CC_MOE_FRAME_ROWS): cc_moe supports GGUF (fmt >= 100,
      * CC_INK2_MOE_ROWS) and grouped int4-g64 (fmt == 4); refuse other formats before entering the frame. */
     if (rows <= ch->dm_rows) {
         for (int i = 0; i < L; i++)
-            if (ch->dm_on[i] && ch->dm_fmt[i] < 100 && ch->dm_fmt[i] != 4) return 0;
+            if (ch->dm_on[i] && ch->dm_fmt[i] < 100 && !INK2CC_I4_ROWS(i)) {
+                static int said;
+                if (!said) {
+                    said = 1;
+                    fprintf(stderr, "[CUDA] inkling2 chain: the tier's int4 g64 experts run in the frame for a decode step; "
+                                    "a prompt chunk's are the host's step (the frame's rows take a GGUF's blocks)\n");
+                }
+                return 0;
+            }
         return 1;
     }
     /* rows > ch->dm_rows (e.g. dm_rows fell back to CC_MOE_FRAME_ROWS or packed prefill > dm_rows):
@@ -1950,8 +1965,9 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
     const int gguf_rows = ink2cc_moe_rows_want(0) && (cc_ink2_caps() & CC_INK2_MOE_ROWS);
     for (int i = 0; i < L; i++) {
         if (!ch->dm_on[i]) return 0;
-        if (ch->dm_fmt[i] != 4 && !(gguf_rows && ch->dm_fmt[i] >= 100)) return 0;
+        if (!INK2CC_I4_ROWS(i) && !(gguf_rows && ch->dm_fmt[i] >= 100)) return 0;
     }
+#undef INK2CC_I4_ROWS
     return ink2cc_dmoe_pf_reserve(ch, m, rows);
 }
 /* after the frame: a step whose experts ran there (layer i, state layer v), its K/V rows into the

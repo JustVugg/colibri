@@ -273,6 +273,9 @@ typedef int             (*fn_expert_bank_upload)(Dsv4CudaExpertSet *set, int exp
                                                  Dsv4CudaTensor **gate, Dsv4CudaTensor **up, Dsv4CudaTensor **down);
 typedef int             (*fn_expert_bank_set_shared)(Dsv4CudaExpertSet *set, Dsv4CudaTensor *sg,
                                                      Dsv4CudaTensor *su, Dsv4CudaTensor *sd);
+typedef int             (*fn_expert_bank_copy)(Dsv4CudaExpertSet *set, int expert, Dsv4CudaTensor *g, Dsv4CudaTensor *u,
+                                               Dsv4CudaTensor *d, Dsv4CudaTensor **gate, Dsv4CudaTensor **up,
+                                               Dsv4CudaTensor **down);
 typedef int             (*fn_expert_bank_upload_aux)(Dsv4CudaExpertSet *set, int expert,
                             const uint8_t *gw, const uint8_t *gs, const uint8_t *uw, const uint8_t *us,
                             const uint8_t *dw, const uint8_t *ds,
@@ -422,6 +425,7 @@ static struct {
     fn_expert_bank_set_shared expert_bank_set_shared;
     fn_expert_bank_upload_tp2 expert_bank_upload_tp2;
     fn_expert_bank_upload_aux expert_bank_upload_aux; /* optional (older DLLs) */
+    fn_expert_bank_copy expert_bank_copy; /* optional (older DLLs) */
     fn_expert_set_free expert_set_free;
     fn_expert_set_upload_hash expert_set_upload_hash;
     fn_resident_route_moe resident_route_moe;
@@ -674,6 +678,7 @@ static int dsv4_cuda_resolve(const char *dllname){
     g_dsv4.mirror_check = (fn_mirror_check)GetProcAddress(g_dsv4.dll, "dsv4_cuda_mirror_check");
     g_dsv4.upload_fence = (fn_upload_fence)GetProcAddress(g_dsv4.dll, "dsv4_cuda_upload_fence");
     g_dsv4.expert_bank_upload_aux = (fn_expert_bank_upload_aux)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_upload_aux");
+    g_dsv4.expert_bank_copy = (fn_expert_bank_copy)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_copy");
     g_dsv4.expert_bank_slots = (fn_expert_bank_slots)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_slots");
     g_dsv4.expert_bank_slot_bytes = (fn_expert_bank_slot_bytes)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_slot_bytes");
     g_dsv4.peer_access = (fn_peer_access)GetProcAddress(g_dsv4.dll, "dsv4_cuda_peer_access");
@@ -1314,6 +1319,13 @@ int dsv4_cuda_expert_bank_upload(Dsv4CudaExpertSet *set, int expert,
     if(!g_dsv4.available) return 0;
     return g_dsv4.expert_bank_upload(set, expert, gate_weight, gate_scale, up_weight, up_scale,
                                      down_weight, down_scale, gate, up, down);
+}
+
+int dsv4_cuda_expert_bank_copy(Dsv4CudaExpertSet *set, int expert, Dsv4CudaTensor *g, Dsv4CudaTensor *u,
+                               Dsv4CudaTensor *d, Dsv4CudaTensor **gate, Dsv4CudaTensor **up, Dsv4CudaTensor **down){
+    /* Optional export: an older DLL refuses, and the resident layer's prompt keeps the token pipeline */
+    if(!g_dsv4.available || !g_dsv4.expert_bank_copy) return 0;
+    return g_dsv4.expert_bank_copy(set, expert, g, u, d, gate, up, down);
 }
 
 int dsv4_cuda_expert_bank_upload_aux(Dsv4CudaExpertSet *set, int expert,
