@@ -431,6 +431,7 @@ code.inl{font-family:var(--mono);font-size:.86em;padding:2px 6px;border-radius:6
 .md{display:flex;flex-direction:column;gap:10px;line-height:1.65}
 .md p{margin:0}.md ul,.md ol{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:5px}
 .md a{color:var(--accent-text)}
+.md hr{width:100%;border:0;border-top:1px solid var(--line);margin:4px 0}
 .mdh{margin:6px 0 0;font-size:16px;font-weight:800;color:var(--ink)}
 h3.mdh{font-size:18px}
 .codeblock{border-radius:12px;overflow:hidden;background:var(--code-bg);border:1px solid var(--line-soft)}
@@ -1556,6 +1557,7 @@ function mdBlock(text){const mt=mathCut(text),lines=esc(mt.s).split('\n');let ou
     out+=`<div class="tablewrap"><table class="table mdtable"><thead><tr>${rows[0].map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;table=[]}};
   for(const ln of lines){let m;
     if(/^\s*\|.*\|\s*$/.test(ln)){flushP();flushL();table.push(ln);continue}else flushT();
+    if(/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(ln)){flushP();flushL();out+='<hr>';continue}
     if((m=ln.match(/^(#{1,4})\s+(.*)/))){flushP();flushL();out+=`<h${m[1].length+2} class="mdh">${inline(m[2])}</h${m[1].length+2}>`;continue}
     if((m=ln.match(/^\s*[-*]\s+(.*)/))){flushP();if(list!=='ul'){flushL();out+='<ul>';list='ul'}out+=`<li>${inline(m[1])}</li>`;continue}
     if((m=ln.match(/^\s*\d+[.)]\s+(.*)/))){flushP();if(list!=='ol'){flushL();out+='<ol>';list='ol'}out+=`<li>${inline(m[1])}</li>`;continue}
