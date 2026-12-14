@@ -419,5 +419,77 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiContextMenuTest(unittest.TestCase):
+    """Right-clicking a conversation opens a context menu with `Close conversation` that closes
+    active or inactive conversations while preserving keyboard and left-click interactions."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_right_click_context_menu_closes_inactive_and_active_conversations(self):
+        s = Screen(self.exe, ["--demo", "--lang", "en", "--no-sixel"])
+        try:
+            self.assertTrue(s.wait_for("Ask anything"), s.out[-400:])
+            # Demo starts with 3 conversations at rows y=5..6 (0), y=8..9 (1: Le Chonk on 24 GB), y=11..12 (2: README in Japanese)
+            # First switch active conversation to #2 (README in Japanese) by left-clicking (x=10, y=12 -> 1-based 11;13)
+            s.type("\x1b[<0;11;13M\x1b[<0;11;13m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Translate to Japanese"), s.out[-2000:])
+            # Right-click conversation #0 (above active conversation #2) at 1-based (10, 6) -> opens context menu
+            s.type("\x1b[<2;10;6M\x1b[<2;10;6m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Close conversation"), s.out[-1200:])
+            # Press Esc to dismiss without closing
+            s.type("\x1b")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Why is it faster"), s.out[-2000:])
+            self.assertNotIn(b"Close conversation", s.out)
+            # Right-click conversation #0 again at (10, 6) -> menu at x=9, y=5 (0-based), item row at y=6 -> 1-based y=7, x=15
+            s.type("\x1b[<2;10;6M\x1b[<2;10;6m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Close conversation"), s.out[-1200:])
+            s.type("\x1b[<0;15;7M\x1b[<0;15;7m")            # click `Close conversation`
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Conversation closed"), s.out[-2000:])
+            # Active conversation is still "README in Japanese", and "Why is it faster" is gone!
+            self.assertTrue(s.wait_for("Translate to Japanese"), s.out[-2000:])
+            self.assertNotIn(b"Why is it faster", s.out)
+            # Right-click the remaining second row (y=8 -> 1-based 9) and press Enter to close via keyboard
+            s.type("\x1b[<2;10;9M\x1b[<2;10;9m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Close conversation"), s.out[-1200:])
+            s.type("\r")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Conversation closed"), s.out[-2000:])
+            s.type("\x11")
+            self.assertEqual(s.close(), 0)
+        finally:
+            if os.path.exists("/proc/%d" % s.pid):
+                s.close()
+
+
 if __name__ == "__main__":
     unittest.main()

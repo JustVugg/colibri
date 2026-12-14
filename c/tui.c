@@ -668,7 +668,7 @@ static void probe_terminal(void) {
 /* ---------------------------------------------------------------- keys */
 
 enum { K_NONE, K_CHAR, K_ENTER, K_NEWLINE, K_BACK, K_DEL, K_LEFT, K_RIGHT, K_UP, K_DOWN, K_HOME, K_END,
-       K_PGUP, K_PGDN, K_TAB, K_BTAB, K_ESC, K_CTRL, K_FN, K_WHEELUP, K_WHEELDOWN, K_CLICK, K_DRAG, K_RELEASE, K_PBEGIN, K_PEND };
+       K_PGUP, K_PGDN, K_TAB, K_BTAB, K_ESC, K_CTRL, K_FN, K_WHEELUP, K_WHEELDOWN, K_CLICK, K_RCLICK, K_DRAG, K_RELEASE, K_PBEGIN, K_PEND };
 enum { KM_SHIFT = 1, KM_ALT = 2, KM_CTRL = 4 };
 typedef struct {
     int k, mod, x, y;
@@ -677,7 +677,7 @@ typedef struct {
 
 #ifdef _WIN32
 static WCHAR hi_surrogate;
-static int win_button;
+static int win_button, win_rbutton;
 
 static int term_keys(Key *out, int max, int ms) {
     if (WaitForSingleObject(hin, (DWORD)ms) != WAIT_OBJECT_0) return 0;
@@ -693,11 +693,13 @@ static int term_keys(Key *out, int max, int ms) {
             k.x = m->dwMousePosition.X;
             k.y = m->dwMousePosition.Y - win_top;
             int left = (m->dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+            int right = (m->dwButtonState & RIGHTMOST_BUTTON_PRESSED) != 0;
             if (m->dwEventFlags == MOUSE_WHEELED) k.k = (SHORT)HIWORD(m->dwButtonState) > 0 ? K_WHEELUP : K_WHEELDOWN;
             else if (m->dwEventFlags == MOUSE_MOVED) { if (left) k.k = K_DRAG; }
+            else if (right && !win_rbutton) k.k = K_RCLICK;
             else if (left && !win_button) k.k = K_CLICK;
             else if (!left && win_button) k.k = K_RELEASE;
-            if (m->dwEventFlags != MOUSE_WHEELED) win_button = left;
+            if (m->dwEventFlags != MOUSE_WHEELED) { win_button = left; win_rbutton = right; }
             if (k.k) out[n++] = k;
             continue;
         }
@@ -816,9 +818,10 @@ static int parse_key(Key *k, int force) {
                 if (fin == '~' && p[0] == 201) { in_paste = 0; k->k = K_PEND; }
                 return i + 1;
             }
-            if (lt) { /* SGR mouse: wheel, left press and release, motion with the left button held */
+            if (lt) { /* SGR mouse: wheel, left press and release, motion with the left button held, right press */
                 if (p[0] & 64) k->k = (p[0] & 1) ? K_WHEELDOWN : K_WHEELUP;
                 else if ((p[0] & 3) == 0) k->k = (p[0] & 32) ? K_DRAG : fin == 'M' ? K_CLICK : K_RELEASE;
+                else if ((p[0] & 3) == 2 && !(p[0] & 32) && fin == 'M') k->k = K_RCLICK;
                 k->x = p[1] - 1;
                 k->y = p[2] - 1;
                 return i + 1;
@@ -3505,6 +3508,16 @@ static void draw_chat(const Conv *c, int x, int y0, int y1, int w, double t) {
 }
 
 static int side_w, side_new_y = -1, side_item_y[64], side_item_c[64], side_items, box_top;
+static struct {
+    int open, cid, x, y, w, h, sel;
+} ctx_menu;
+
+static int side_conv_at(int x, int y) {
+    if (!side_w || x < 0 || x >= side_w) return -1;
+    for (int i = 0; i < side_items; i++)
+        if (y == side_item_y[i] || y == side_item_y[i] + 1) return side_item_c[i];
+    return -1;
+}
 
 static const char *age(time_t when) {
     long s = (long)(time(NULL) - when);
@@ -3532,11 +3545,14 @@ static void draw_sidebar(int sw, double t) {
     for (int i = first; i < nconv && i < first + vis && side_items < 64; i++) {
         const Conv *c = &conv[i];
         int y = top + (i - first) * 3, sel = i == cur, working = gen.on && gen.cid == c->id;
-        uint32_t bg = sel ? (del_pending == c->id ? 0x4a2229 : focus == F_SIDE ? 0x323232 : S3) : SIDE;
-        if (sel) {
+        int ctx_sel = ctx_menu.open && ctx_menu.cid == c->id;
+        uint32_t bg = sel ? (del_pending == c->id ? 0x4a2229 : focus == F_SIDE ? 0x323232 : S3) : (ctx_sel ? SELBG : SIDE);
+        if (sel || ctx_sel) {
             fill(0, y, sw, 2, bg);
-            put(0, y, 0x258c, ACC, bg, 0);
-            put(0, y + 1, 0x258c, ACC, bg, 0);
+            if (sel) {
+                put(0, y, 0x258c, ACC, bg, 0);
+                put(0, y + 1, 0x258c, ACC, bg, 0);
+            }
         }
         int rw;
         if (working) {
@@ -4326,6 +4342,35 @@ static void draw_main(int x0, double t) {
     text(x, status_y, pr - x, l3, MUTED, BG, 0);
 }
 
+static void draw_ctx_menu(void) {
+    if (!conv_by_id(ctx_menu.cid)) { ctx_menu.open = 0; return; }
+    const char *lab = T("Chiudi conversazione", "Close conversation");
+    int w = strw(lab) + 6, h = 3;
+    int x = ctx_menu.x, y = ctx_menu.y;
+    if (x + w > W - 1) x = W - 1 - w;
+    if (x < 1) x = 1;
+    if (y + h > H - 1) y = H - 1 - h;
+    if (y < 1) y = 1;
+    ctx_menu.x = x;
+    ctx_menu.y = y;
+    ctx_menu.w = w;
+    ctx_menu.h = h;
+    if (img_new.on && x + w > img_new.c0 && y + h > img_new.r0) img_new.on = 0;
+    clip_all();
+    fill(x, y, w, h, S2);
+    put(x, y, 0x250c, LINE, S2, 0);
+    put(x + w - 1, y, 0x2510, LINE, S2, 0);
+    put(x, y + h - 1, 0x2514, LINE, S2, 0);
+    put(x + w - 1, y + h - 1, 0x2518, LINE, S2, 0);
+    hline(x + 1, y, w - 2, 0x2500, LINE, S2);
+    hline(x + 1, y + h - 1, w - 2, 0x2500, LINE, S2);
+    put(x, y + 1, 0x2502, LINE, S2, 0);
+    put(x + w - 1, y + 1, 0x2502, LINE, S2, 0);
+    uint32_t bg = ctx_menu.sel == 0 ? SELBG : S2;
+    fill(x + 1, y + 1, w - 2, 1, bg);
+    text(x + 3, y + 1, w - 5, lab, ctx_menu.sel == 0 ? ACCT : SOFT, bg, ctx_menu.sel == 0 ? A_BOLD : 0);
+}
+
 static char last_title[200];
 
 static void render(double t) {
@@ -4352,6 +4397,7 @@ static void render(double t) {
     if (side_w) draw_sidebar(side_w, t);
     draw_main(side_w, t);
     if (pal.open) draw_palette();
+    if (ctx_menu.open) draw_ctx_menu();
 
     /* the window's title follows the conversation */
     char title[200];
@@ -4451,12 +4497,20 @@ static void conv_delete(int id, double t) {
         free(m->ppath);
         free(m->thumb);
     }
+    int was_cur = i == cur;
     free(c->m);
     memmove(conv + i, conv + i + 1, sizeof(Conv) * (size_t)(nconv - i - 1));
     nconv--;
-    if (!nconv) conv_push_top(T("Nuova conversazione", "New conversation"), cur_model);
-    if (cur >= nconv) cur = nconv - 1;
-    scroll = 0;
+    if (!nconv) {
+        conv_push_top(T("Nuova conversazione", "New conversation"), cur_model);
+        cur = 0;
+        was_cur = 1;
+    } else if (i < cur) {
+        cur--;
+    } else if (cur >= nconv) {
+        cur = nconv - 1;
+    }
+    if (was_cur) scroll = 0;
 }
 
 static void switch_conv(int to) {
@@ -4481,6 +4535,52 @@ static void on_key(const Key *k, double t) {
             conv_delete(id, t);
             toast(T("Conversazione eliminata", "Conversation deleted"));
         }
+        return;
+    }
+    if (k->k == K_RCLICK) {
+        if (!pal.open) {
+            int ci = side_conv_at(k->x, k->y);
+            if (ci >= 0) {
+                ctx_menu.open = 1;
+                ctx_menu.cid = conv[ci].id;
+                ctx_menu.x = k->x;
+                ctx_menu.y = k->y;
+                ctx_menu.sel = 0;
+                sel.down = sel.on = 0;
+            } else {
+                ctx_menu.open = 0;
+            }
+        }
+        return;
+    }
+    if (ctx_menu.open) {
+        if (k->k == K_ESC) { ctx_menu.open = 0; return; }
+        if (k->k == K_UP || k->k == K_DOWN) { ctx_menu.sel = 0; return; }
+        if (k->k == K_ENTER) {
+            int id = ctx_menu.cid;
+            ctx_menu.open = 0;
+            conv_delete(id, t);
+            toast(T("Conversazione chiusa", "Conversation closed"));
+            return;
+        }
+        if (k->k == K_CLICK) {
+            if (k->x >= ctx_menu.x && k->x < ctx_menu.x + ctx_menu.w &&
+                k->y >= ctx_menu.y && k->y < ctx_menu.y + ctx_menu.h) {
+                if (k->y == ctx_menu.y + 1) {
+                    int id = ctx_menu.cid;
+                    ctx_menu.open = 0;
+                    conv_delete(id, t);
+                    toast(T("Conversazione chiusa", "Conversation closed"));
+                }
+            } else {
+                ctx_menu.open = 0;
+            }
+            return;
+        }
+        if (k->k == K_DRAG || k->k == K_RELEASE || k->k == K_WHEELUP || k->k == K_WHEELDOWN) return;
+        if (k->k == K_CTRL && k->cp == 'l') { full_redraw = 1; return; }
+        if (k->k == K_CTRL && k->cp == 'q') { running = 0; return; }
+        ctx_menu.open = 0;
         return;
     }
     if (k->k == K_CLICK && M.shown && !show_mon && k->x >= M.hc0 && k->x < M.hc1 && k->y >= M.hr0 && k->y < M.hr1 && !pal.open) {
@@ -4629,8 +4729,8 @@ static void on_key(const Key *k, double t) {
             if (k->y == hits[i].y && k->x >= hits[i].x0 && k->x < hits[i].x1) { hit_run(&hits[i]); return; }
         if (side_w && k->x < side_w) {
             if (k->y == side_new_y) new_conv();
-            for (int i = 0; i < side_items; i++)
-                if (k->y == side_item_y[i] || k->y == side_item_y[i] + 1) switch_conv(side_item_c[i]);
+            int ci = side_conv_at(k->x, k->y);
+            if (ci >= 0) switch_conv(ci);
             focus = F_INPUT;
         } else if (k->y >= box_top) {
             focus = F_INPUT;
