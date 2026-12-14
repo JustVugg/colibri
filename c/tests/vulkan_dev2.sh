@@ -62,7 +62,9 @@ d2_case() {
   local x=()
   local D2_X=1 D2_SMALL=0
   case $kind in
-    big)   x=(COLI_VK_TIER_GEMM_ROWS=2); D2_X=4 ;;
+    # the slots asked for (COLI_VK_TIER_STREAM_SLOTS): four times the budget can hold every expert, and unasked
+    # the residents then take it all and leave the second device nothing
+    big)   x=(COLI_VK_TIER_GEMM_ROWS=2 COLI_VK_TIER_STREAM_SLOTS=64); D2_X=4 ;;
     evict) x=(COLI_VK_EXPERTS2=${D2_E2:-2}) ;;
     fault) x=(COLI_VK_DEV2_FAULT=2) ;;
     # the devices short of the experts too (COLI_VK_EXPERTS2): with room for all of them,

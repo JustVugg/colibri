@@ -335,15 +335,15 @@ static void test_hgemv_at(int trans, int S, int H, int n, int I, int gate) {
     snprintf(what, sizeof what, "hgemv float trans %d S %d H %d n %d I %d gate %d: err %.2e", trans, S, H, n, I, gate, e);
     ck(ok && e < 2e-6, what);
 #ifdef _WIN32
-    _putenv_s("COLI_CUDA_MLA_HGT", "0");
+    _putenv_s("COLI_CUDA_MLA_HGT", "0"); _putenv_s("COLI_CUDA_MLA_HGN", "0");
 #else
-    setenv("COLI_CUDA_MLA_HGT", "0", 1);
+    setenv("COLI_CUDA_MLA_HGT", "0", 1); setenv("COLI_CUDA_MLA_HGN", "0", 1);
 #endif
     const int ok0 = T->begin() && T->zero(yb, 0, (size_t)S * yrow) && T->mla_hgemv(wb, xb, yb, gate ? gb : NULL, &p) && T->submit(1);
 #ifdef _WIN32
-    _putenv_s("COLI_CUDA_MLA_HGT", "");
+    _putenv_s("COLI_CUDA_MLA_HGT", ""); _putenv_s("COLI_CUDA_MLA_HGN", "");
 #else
-    unsetenv("COLI_CUDA_MLA_HGT");
+    unsetenv("COLI_CUDA_MLA_HGT"); unsetenv("COLI_CUDA_MLA_HGN");
 #endif
     std::vector<float> y0 = down<float>(yb, (size_t)S * yrow);
     snprintf(what, sizeof what, "hgemv float trans %d S %d n %d I %d: the warp an output and the default, the same bits", trans, S, n, I);
@@ -483,6 +483,8 @@ int main(void) {
     test_mla_core(64, 512, 0, 16, 50, 0, 0); test_mla_core(24, 128, 16, 40, 130, 3, 1);
     test_hgemv_at(0, 33, 4, 512, 192, 0); test_hgemv_at(0, 16, 2, 256, 512, 0); test_hgemv_at(0, 20, 3, 20, 128, 1);
     test_hgemv_at(0, 9, 5, 37, 300, 1); test_hgemv_at(1, 12, 3, 24, 128, 0);
+    /* a verify's 2 and 4 rows: w read once for them (ccg_hgemv_rowsn_k), the bits of a row at a time */
+    test_hgemv_at(0, 2, 4, 512, 256, 0); test_hgemv_at(0, 4, 3, 37, 300, 1); test_hgemv_at(0, 2, 64, 512, 256, 0);
     printf("kpool\n");
     test_kpool(3, 20, 4, 16, 2, 8, 1); test_kpool(2, 9, 1, 16, 4, 8, 1); test_kpool(4, 300, 4, 64, 4, 64, 1);
     test_kpool(1, 2, 4, 16, 2, 4, 0); test_kpool(2, 30, 16, 16, 2, 6, 1); test_kpool(2, 1000, 4, 32, 4, 128, 1);
