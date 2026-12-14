@@ -78,6 +78,13 @@ class DuckDuckGoTest(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(asked, list(web._DDG_PAGES))
 
+    def test_no_results_then_a_bot_check_is_still_no_results(self):
+        # The html page answered (no results); only the lite page checked. That is no results,
+        # not "both pages checking".
+        (rows, _), asked = self.run_search((200, "<html></html>"), (202, BOT))
+        self.assertEqual(rows, [])
+        self.assertEqual(asked, list(web._DDG_PAGES))
+
 
 if __name__ == "__main__":
     unittest.main()
