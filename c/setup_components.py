@@ -28,6 +28,7 @@ runs the engines from there: nothing is built. COLIBRI_FEED points at another in
 """
 import hashlib
 import json
+import re
 import os
 import shutil
 import sys
@@ -41,7 +42,20 @@ if HERE not in sys.path:
 import setup_hw  # noqa: E402
 
 INDEX_NAME = "colibri-components.json"
+SIGNATURE_SUFFIX = ".sig"
 MANIFEST_NAME = "engine-component.json"
+#: The release's signing keys (Ed25519, hex): an index is used only when one of them signed it
+#: (colibri-components.json.sig: "ed25519 <key hex> <signature base64>"), so a package's SHA-256 in it can be trusted.
+#: Their secret halves stay on the maintainer's machines under a passphrase (tools/release_sign.py), never in the
+#: repository or in CI: the release job uploads an unsigned index, and `release_sign.py release TAG` signs it once
+#: every archive it names is the file GitHub holds. The second key is kept offline, apart from the first: it signs
+#: when the first is lost, and a release it signs can drop the first from this list.
+#: COLIBRI_FEED_KEY adds one more (a feed you built and signed yourself); COLIBRI_FEED_UNSIGNED=1 takes an index with
+#: no signature at all (a build tried on this machine), and says so.
+TRUSTED_KEYS = (
+    "b27cbb09f7098b55b954fc4d1856e3eb76e1069dd8590210b243fb7fdc771373",   # the release key
+    "d4dfd3f8ca02e775e0ff3ab4ea0ef459ac623a44cdf4c08b3b3afc0ddd2c9d1c",   # the offline spare
+)
 SCHEMA_VERSION = 1
 RELEASE_DOWNLOAD = "https://github.com/JustVugg/colibri/releases"
 
@@ -98,32 +112,158 @@ def _fetch(url, timeout=60):
 def feed_location(version):
     """Where the index is: COLIBRI_FEED (URL, folder or file), else this version's release, else the latest."""
     explicit = os.environ.get("COLIBRI_FEED")
+    if not explicit:   # the feed the install script was given (a build tried before it is published)
+        try:
+            with open(os.path.join(default_setup_home(), "feed"), encoding="utf-8") as f:
+                explicit = f.read().strip()
+        except OSError:
+            explicit = None
     if explicit:
         return [explicit]
+    latest = f"{RELEASE_DOWNLOAD}/latest/download/{INDEX_NAME}"
+    if not version or version == "latest":
+        return [latest]
     tag = version if str(version).startswith("v") else f"v{version}"
-    return [f"{RELEASE_DOWNLOAD}/download/{tag}/{INDEX_NAME}", f"{RELEASE_DOWNLOAD}/latest/download/{INDEX_NAME}"]
+    return [f"{RELEASE_DOWNLOAD}/download/{tag}/{INDEX_NAME}", latest]
 
 
-def load_index(version, fetch=None):
-    """The index and the base it names its archives against (a URL or a folder)."""
+def trusted_keys():
+    keys = [k.lower() for k in TRUSTED_KEYS]
+    extra = os.environ.get("COLIBRI_FEED_KEY", "").strip().lower()
+    if extra:
+        keys.append(extra)
+    return keys
+
+
+def check_signature(raw, sig_text, keys=None):
+    """The key (hex) that signed `raw` (the index's bytes as published), or a ComponentError naming why not."""
+    import base64
+    import sig_ed25519
+    keys = trusted_keys() if keys is None else keys
+    parts = (sig_text or "").split()
+    if len(parts) != 3 or parts[0] != "ed25519":
+        raise ComponentError("the index's signature file is not one colibri writes")
+    key = parts[1].lower()
+    if key not in keys:
+        raise ComponentError(f"the index is signed with a key this colibri does not trust ({key[:16]}...)")
+    try:
+        ok = sig_ed25519.verify(bytes.fromhex(key), raw, base64.b64decode(parts[2], validate=True))
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ComponentError("the index's signature does not match it: it was changed after it was signed")
+    return key
+
+
+def plain_name(name):
+    """A file name with no folder in it (an index names its archives and package folders so)."""
+    return (isinstance(name, str) and bool(name) and name not in (".", "..")
+            and os.path.basename(name) == name and "/" not in name and "\\" not in name)
+
+
+STATE_NAME = "update-state.json"
+
+
+def update_state(setup_home=None):
+    """<setup home>/update-state.json: {"accepted": the newest release whose signed index this computer took from
+    GitHub, "skipped": releases rolled back here, not offered again}; a damaged or missing file reads as empty."""
+    try:
+        with open(os.path.join(setup_home or default_setup_home(), STATE_NAME), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_update_state(state, setup_home=None):
+    home = setup_home or default_setup_home()
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(home, STATE_NAME)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, path)
+
+
+def pinned_for(entry, setup_home=None):
+    """The engine package `colibri update --rollback` went back to, when it is of `entry`'s kind and whole; else None."""
+    folder = update_state(setup_home).get("pinned")
+    if not folder or not os.path.isdir(folder):
+        return None
+    try:
+        manifest = verify_package(folder)
+    except ComponentError:
+        return None
+    return folder if same_kind(manifest, entry) else None
+
+
+def load_index(version, fetch=None, out=None, allow_older=False):
+    """The index and the base it names its archives against (a URL or a folder), its signature checked. The index
+    read from a version's own release must be that version, and one from GitHub older than the newest this computer
+    already took is refused (an older signed release served again), unless `allow_older` (a release asked for by
+    number). A feed of your own (COLIBRI_FEED) is taken as it is."""
     fetch = fetch or _fetch
     errors = []
+    tag = None
+    if version and version != "latest":
+        tag = version if str(version).startswith("v") else f"v{version}"
+    state = update_state()
+    floor = None if allow_older else state.get("accepted")
     for where in feed_location(version):
         try:
             if where.startswith(("http://", "https://")):
-                data = json.loads(fetch(where).decode("utf-8"))
+                raw = fetch(where)
+                try:
+                    sig = fetch(where + SIGNATURE_SUFFIX).decode("utf-8")
+                except (OSError, ValueError):
+                    sig = None
                 base = where.rsplit("/", 1)[0]
             else:
                 path = os.path.join(where, INDEX_NAME) if os.path.isdir(where) else where
-                with open(path, encoding="utf-8") as f:
-                    data = json.load(f)
+                with open(path, "rb") as f:
+                    raw = f.read()
+                try:
+                    with open(path + SIGNATURE_SUFFIX, encoding="utf-8") as f:
+                        sig = f.read()
+                except OSError:
+                    sig = None
                 base = os.path.dirname(os.path.abspath(path))
+            data = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError) as error:
             errors.append(f"{where}: {error}")
             continue
+        if sig is None:
+            if os.environ.get("COLIBRI_FEED_UNSIGNED") != "1":
+                errors.append(f"{where}: no signature ({INDEX_NAME}{SIGNATURE_SUFFIX}); COLIBRI_FEED_UNSIGNED=1 takes it unsigned")
+                continue
+            (out or print)(f"  {where}: unsigned index taken (COLIBRI_FEED_UNSIGNED=1)")
+        else:
+            try:
+                check_signature(raw, sig)
+            except ComponentError as error:
+                errors.append(f"{where}: {error}")
+                continue
         if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION or not isinstance(data.get("engines"), list):
             errors.append(f"{where}: not an index of colibri's engine packages")
             continue
+        if tag and where == f"{RELEASE_DOWNLOAD}/download/{tag}/{INDEX_NAME}" and data.get("version") != tag[1:]:
+            errors.append(f"{where}: the index there is version {data.get('version')}, not {tag[1:]}")
+            continue
+        entries = data["engines"] + list(data.get("terminals") or [])
+        if not all(isinstance(e, dict) and plain_name(e.get("archive")) and plain_name(e.get("package") or e.get("archive"))
+                   for e in entries):
+            errors.append(f"{where}: an archive or package name in the index is not a plain file name")
+            continue
+        official = where.startswith(RELEASE_DOWNLOAD + "/")
+        if official and floor and version_tuple(data.get("version")) < version_tuple(floor):
+            errors.append(f"{where}: release {data.get('version')} is older than {floor}, which this computer already "
+                          "took; an older release served again is not taken")
+            continue
+        if official and sig is not None and version_tuple(data.get("version")) > version_tuple(state.get("accepted")):
+            try:
+                save_update_state(dict(state, accepted=data.get("version")))
+            except OSError:
+                pass
         return data, base
     raise ComponentError("no index of the release's engine packages could be read (" + "; ".join(errors) + ")")
 
@@ -142,6 +282,17 @@ def _sm_runs(sm, archs):
         if kind == "sm" and int(number) == sm:
             return True
         if kind == "compute" and int(number) <= sm:   # PTX: the driver compiles it for newer cards
+            return True
+    return False
+
+
+def rocm_runtime():
+    """Whether ROCm's HIP runtime can be loaded here (a ROCm package's engines need it)."""
+    import ctypes.util
+    if ctypes.util.find_library("amdhip64"):
+        return True
+    for base in (os.environ.get("ROCM_PATH"), "/opt/rocm"):
+        if base and any(os.path.exists(os.path.join(base, d, "libamdhip64.so")) for d in ("lib", "lib64")):
             return True
     return False
 
@@ -165,6 +316,8 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
     engine = engine or getattr(family, "engine_artifact", None)
     engines = [e for e in index.get("engines", []) if e.get("platform") == platform
                and (not engine or not e.get("engines") or engine in e["engines"])]
+    if any("hip" in (e.get("backends") or []) for e in engines) and not rocm_runtime():
+        engines = [e for e in engines if "hip" not in (e.get("backends") or [])]   # they need ROCm's runtime to start
     out = {"entry": None, "backend": "cpu", "gpu": None, "reason": "", "candidates": []}
     if not engines:
         out["reason"] = f"the release has no engine package for {platform or 'this system'}"
@@ -211,6 +364,17 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
             return out
         if requested == "cuda":
             raise ComponentError(out["reason"] or "no CUDA package of this release runs on this machine")
+    amd = vk and re.search(r"\b(AMD|Radeon)\b", vk.get("name") or "", re.I)
+    if amd and requested in ("auto", "cuda", "hip") and platform.startswith("linux") and family.id in cuda_engines:
+        rocm = next((e for e in engines if "hip" in (e.get("backends") or [])), None)
+        if rocm and rocm_runtime():
+            # the engine's CUDA path, compiled for ROCm: where Vulkan runs too, the faster measured here
+            both = "vulkan" in (rocm.get("backends") or []) and requested == "auto"
+            out.update(entry=rocm, backend="cuda", gpu=vk.get("name"), candidates=["cuda", "vulkan"] if both else [],
+                       reason=f"{vk.get('name')} through ROCm (HIP)" + ("; Vulkan too, the faster measured here" if both else ""))
+            return out
+        if requested == "hip":
+            raise ComponentError("no ROCm runtime (libamdhip64) on this machine, or no ROCm package in this release")
     if vk and requested in ("auto", "vulkan", "cuda"):
         integrated = vk.get("type") == "integrated"
         entry = first("vulkan")
@@ -322,6 +486,35 @@ def installed(setup_home):
             except (OSError, ValueError):
                 rows.append((path, None))
     return rows
+
+
+def same_kind(a, b):
+    """Two package manifests of the same platform, flavor and engines (versions of one package)."""
+    return bool(a and b) and a.get("platform") == b.get("platform") and a.get("flavor") == b.get("flavor") \
+        and sorted(a.get("engines") or []) == sorted(b.get("engines") or [])
+
+
+def prune(setup_home, like, keep, out=print):
+    """The engine packages of `like`'s kind (a manifest) but those in `keep` (folders), removed; the folders gone.
+    A folder another program holds (an engine still running on Windows) stays, and is named."""
+    root = components_root(setup_home)
+    keep = {os.path.realpath(k) for k in keep if k}
+    gone = []
+    for name in os.listdir(root) if os.path.isdir(root) else []:
+        if name.startswith(".trash-"):   # what an earlier prune could not finish
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    for path, manifest in installed(setup_home):
+        if os.path.realpath(path) in keep or not same_kind(manifest, like):
+            continue
+        trash = os.path.join(root, f".trash-{os.path.basename(path)}-{os.getpid()}")
+        try:
+            os.rename(path, trash)   # first out of the list, in one step; refused while a file in it is in use
+        except OSError:
+            out(f"  {os.path.basename(path)} is in use: it goes at the next update")
+            continue
+        shutil.rmtree(trash, ignore_errors=True)
+        gone.append(path)
+    return gone
 
 
 def default_setup_home():

@@ -222,11 +222,62 @@ class Install(unittest.TestCase):
         subprocess.run([sys.executable, tool, "engine", "--platform", "linux-x86_64", "--flavor", "vulkan",
                         "--backends", "vulkan,cpu", "--version", "9.9.9", "--bin-dir", self.bins, "--out", self.dist],
                        check=True, capture_output=True)
-        subprocess.run([sys.executable, tool, "index", "--version", "9.9.9", "--dir", self.dist], check=True, capture_output=True)
+        self.key = os.path.join(root, "test.key")
+        with open(self.key, "w") as f:
+            f.write("11" * 32)
+        subprocess.run([sys.executable, tool, "index", "--version", "9.9.9", "--dir", self.dist, "--sign-key", self.key],
+                       check=True, capture_output=True)
+        import sig_ed25519
+        self.saved = {k: os.environ.get(k) for k in ("COLIBRI_FEED_KEY", "COLIBRI_FEED_UNSIGNED")}
+        os.environ["COLIBRI_FEED_KEY"] = sig_ed25519.public_key(bytes.fromhex("11" * 32)).hex()
+        os.environ.pop("COLIBRI_FEED_UNSIGNED", None)
         self.home = os.path.join(root, "home")
 
     def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
+
+    def _load(self):
+        os.environ["COLIBRI_FEED"] = self.dist
+        try:
+            return sc.load_index("9.9.9", out=lambda *_: None)
+        finally:
+            del os.environ["COLIBRI_FEED"]
+
+    def test_signed_index_is_taken(self):
+        index, _ = self._load()
+        self.assertEqual(index["version"], "9.9.9")
+        with open(os.path.join(self.dist, "colibri-terminals.txt")) as f:
+            self.assertEqual(f.read(), "")   # no terminal bundle in this feed: the list is empty, not missing
+
+    def test_index_changed_after_signing_is_refused(self):
+        path = os.path.join(self.dist, "colibri-components.json")
+        with open(path) as f:
+            data = json.load(f)
+        data["engines"][0]["sha256"] = "0" * 64
+        with open(path, "w") as f:
+            json.dump(data, f, indent=1)
+        with self.assertRaises(sc.ComponentError) as caught:
+            self._load()
+        self.assertIn("changed after it was signed", str(caught.exception))
+
+    def test_unknown_key_is_refused(self):
+        os.environ["COLIBRI_FEED_KEY"] = "22" * 32
+        with self.assertRaises(sc.ComponentError) as caught:
+            self._load()
+        self.assertIn("does not trust", str(caught.exception))
+
+    def test_unsigned_index_only_when_asked(self):
+        os.remove(os.path.join(self.dist, "colibri-components.json.sig"))
+        with self.assertRaises(sc.ComponentError):
+            self._load()
+        os.environ["COLIBRI_FEED_UNSIGNED"] = "1"
+        index, _ = self._load()
+        self.assertEqual(index["version"], "9.9.9")
 
     def test_index_install_and_verify(self):
         os.environ["COLIBRI_FEED"] = self.dist
@@ -265,7 +316,8 @@ class Install(unittest.TestCase):
         subprocess.run([sys.executable, tool, "engine", "--platform", "linux-x86_64", "--flavor", "cuda13",
                         "--backends", "cuda,vulkan,cpu", "--version", "9.9.9", "--bin-dir", self.bins, "--out", dist,
                         "--split"], check=True, capture_output=True)
-        subprocess.run([sys.executable, tool, "index", "--version", "9.9.9", "--dir", dist], check=True, capture_output=True)
+        subprocess.run([sys.executable, tool, "index", "--version", "9.9.9", "--dir", dist, "--sign-key", self.key],
+                       check=True, capture_output=True)
         os.environ["COLIBRI_FEED"] = dist
         try:
             index, base = sc.load_index("9.9.9")
@@ -293,3 +345,102 @@ class Install(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IndexChecks(unittest.TestCase):
+    """What load_index refuses beyond the signature: an index served at a version's address that is another
+    version, and archive or package names with a folder in them."""
+
+    def setUp(self):
+        import sig_ed25519
+        self.tmp = tempfile.TemporaryDirectory()
+        self.seed = bytes.fromhex("33" * 32)
+        self.saved = {k: os.environ.get(k) for k in ("COLIBRI_FEED_KEY", "COLIBRI_FEED", "COLIBRI_FEED_UNSIGNED", "COLI_SETUP_HOME")}
+        os.environ["COLIBRI_FEED_KEY"] = sig_ed25519.public_key(self.seed).hex()
+        os.environ["COLI_SETUP_HOME"] = self.tmp.name
+        for k in ("COLIBRI_FEED", "COLIBRI_FEED_UNSIGNED"):
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def served(self, by_url):
+        """fetch(): url -> bytes, each index signed with the test key"""
+        import base64
+        import sig_ed25519
+        files = {}
+        for url, index in by_url.items():
+            raw = json.dumps(index).encode()
+            files[url] = raw
+            files[url + sc.SIGNATURE_SUFFIX] = (f"ed25519 {sig_ed25519.public_key(self.seed).hex()} "
+                                                f"{base64.b64encode(sig_ed25519.sign(self.seed, raw)).decode()}").encode()
+
+        def fetch(url):
+            if url not in files:
+                raise OSError(f"404 {url}")
+            return files[url]
+        return fetch
+
+    def index(self, version, archive="colibri-engine-x.tar.gz", package=None):
+        entry = {"archive": archive, "platform": "linux-x86_64", "sha256": "0" * 64, "bytes": 1}
+        if package:
+            entry["package"] = package
+        return {"schema_version": 1, "version": version, "engines": [entry], "terminals": []}
+
+    def test_an_older_index_at_a_version_s_address_is_refused(self):
+        tag = f"{sc.RELEASE_DOWNLOAD}/download/v2.5.0/{sc.INDEX_NAME}"
+        latest = f"{sc.RELEASE_DOWNLOAD}/latest/download/{sc.INDEX_NAME}"
+        fetch = self.served({tag: self.index("2.4.0"), latest: self.index("2.4.0")})
+        index, _ = sc.load_index("2.5.0", fetch=fetch)       # the tag's is refused; the latest one is what it is
+        self.assertEqual(index["version"], "2.4.0")
+        with self.assertRaises(sc.ComponentError) as caught:
+            sc.load_index("2.5.0", fetch=self.served({tag: self.index("2.4.0")}))
+        self.assertIn("not 2.5.0", str(caught.exception))
+        index, _ = sc.load_index("v2.5.0", fetch=self.served({tag: self.index("2.5.0")}))
+        self.assertEqual(index["version"], "2.5.0")
+
+    def test_names_with_a_folder_are_refused(self):
+        latest = f"{sc.RELEASE_DOWNLOAD}/latest/download/{sc.INDEX_NAME}"
+        for archive, package in (("../evil.tar.gz", None), ("sub/x.tar.gz", None), ("..\\x.zip", None),
+                                 ("ok.tar.gz", "../../outside"), ("ok.tar.gz", "..")):
+            with self.assertRaises(sc.ComponentError, msg=(archive, package)) as caught:
+                sc.load_index("latest", fetch=self.served({latest: self.index("2.5.0", archive, package)}))
+            self.assertIn("plain file name", str(caught.exception))
+        index, _ = sc.load_index("latest", fetch=self.served({latest: self.index("2.5.0", "ok.tar.gz", "2.5.0-x")}))
+        self.assertEqual(index["engines"][0]["package"], "2.5.0-x")
+
+
+class ReplayFloor(IndexChecks):
+    """A signed index from GitHub older than the newest this computer took is refused, unless asked for by number."""
+
+    def test_an_older_release_served_again_is_refused(self):
+        latest = f"{sc.RELEASE_DOWNLOAD}/latest/download/{sc.INDEX_NAME}"
+        sc.load_index("latest", fetch=self.served({latest: self.index("2.5.0")}))
+        self.assertEqual(sc.update_state()["accepted"], "2.5.0")
+        with self.assertRaises(sc.ComponentError) as caught:
+            sc.load_index("latest", fetch=self.served({latest: self.index("2.4.0")}))
+        self.assertIn("older than 2.5.0", str(caught.exception))
+        index, _ = sc.load_index("latest", fetch=self.served({latest: self.index("2.4.0")}), allow_older=True)
+        self.assertEqual(index["version"], "2.4.0")
+        self.assertEqual(sc.update_state()["accepted"], "2.5.0")   # going back by request does not lower the floor
+        sc.load_index("latest", fetch=self.served({latest: self.index("2.6.0")}))
+        self.assertEqual(sc.update_state()["accepted"], "2.6.0")
+
+    def test_a_feed_of_your_own_has_no_floor(self):
+        sc.save_update_state({"accepted": "9.0.0"})
+        folder = os.path.join(self.tmp.name, "feed")
+        os.makedirs(folder)
+        fetch = self.served({"x": self.index("2.4.0")})
+        with open(os.path.join(folder, sc.INDEX_NAME), "wb") as f:
+            f.write(fetch("x"))
+        with open(os.path.join(folder, sc.INDEX_NAME + sc.SIGNATURE_SUFFIX), "wb") as f:
+            f.write(fetch("x" + sc.SIGNATURE_SUFFIX))
+        os.environ["COLIBRI_FEED"] = folder
+        index, _ = sc.load_index("latest")
+        self.assertEqual(index["version"], "2.4.0")
+        self.assertEqual(sc.update_state()["accepted"], "9.0.0")

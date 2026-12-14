@@ -4006,6 +4006,17 @@ def _stop_environ(pid):
     pairs=[t for t in out.split() if "=" in t and t.split("=",1)[0].replace("_","").isalnum()]
     return b"\0".join(t.encode("utf-8","replace") for t in pairs)+b"\0"
 
+def cmd_stop_all(a):
+    """`colibri stop`: the server, and the tunnel `colibri launch` opened for it."""
+    rc=cmd_stop(a)
+    try:
+        import launch
+        if launch.stop_tunnel(): print("  stopped the Cloudflare tunnel")
+    except Exception:
+        pass
+    return rc
+
+
 def cmd_stop(a):
     """Shut down a running `coli serve` AND its engine — one command, no pkill.
     The engine re-execs itself for OMP tuning, so its process is named `exe`,
@@ -4607,9 +4618,8 @@ def main():
     pui.add_argument("--no-browser",action="store_true",help="don't open the browser")
     # One-step setup (setup_flow.py). No `common` parent: --model here names a
     # catalog entry, not a model directory, and nothing below loads an engine.
-    pset=sub.add_parser("setup",aliases=["launch"],help="one step: detect hardware, pick a model, build or fetch "
-                        "the engine, download with resume, then start the chat (launch: the same, a terminal "
-                        "bundle's name for it)")
+    pset=sub.add_parser("setup",help="one step: detect hardware, pick a model, build or fetch "
+                        "the engine, download with resume, then start the chat")
     pset.add_argument("--yes","-y",action="store_true",
                       help="non-interactive: take the recommendation and every default")
     pset.add_argument("--model",dest="pick",default=None,metavar="ID",
@@ -4695,14 +4705,33 @@ def main():
     pc.add_argument("--group-size",type=int,default=None,
         help="int4 scale group size: 64 (default, group-scaled quality) or 0 (legacy per-row)")
     pc.add_argument("--no-mtp",action="store_true",help="skip the MTP head (no speculative drafts)")
+    try:
+        import launch, connect, commands
+    except ModuleNotFoundError as error:
+        # the slim container image (docker/Dockerfile.slim) carries what serving needs: no launch, connect or update
+        if error.name not in ("launch", "connect", "commands"):
+            raise
+        launch = connect = commands = None
+    if launch and len(sys.argv) > 2 and sys.argv[1] == "plan" and not sys.argv[2].startswith("-"):
+        sys.exit(launch.plan_main(sys.argv[2:]))   # `colibri plan qwen4`: what launch would do
+    if launch:
+        launch.add_parser(sub)
+        connect.add_parser(sub)
+        commands.add_parsers(sub)
     a=ap.parse_args()
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
-    if a.cmd in ("setup","launch","start","status","logs"):
+    if a.cmd in ("launch","key","presets"):
+        sys.exit(launch.run(a))
+    if a.cmd=="connect":
+        sys.exit(connect.run(a))
+    if a.cmd in ("update","components","models","downloads","monitor","complete","verify-index"):
+        sys.exit(commands.run(a, ap))
+    if a.cmd in ("setup","start","status","logs"):
         import setup_flow
-        flow={"setup":setup_flow.cmd_setup,"launch":setup_flow.cmd_setup,"start":setup_flow.cmd_start,
+        flow={"setup":setup_flow.cmd_setup,"start":setup_flow.cmd_start,
               "status":setup_flow.cmd_status,"logs":setup_flow.cmd_logs}[a.cmd]
         sys.exit(setup_flow.run(flow,a))
     if a.cmd=="mcp":

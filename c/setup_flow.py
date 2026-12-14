@@ -1262,7 +1262,11 @@ def engine_from_package(ui, family, hw, requested):
         if pick["entry"] is None:
             raise SetupError(pick["reason"])
         ui.say(f"\nEngine: {family.engine_artifact} with {USING[pick['backend']]} ({pick['reason']})")
-        folder = setup_components.install(pick["entry"], base, setup_home(), index.get("version") or version, out=ui.say)
+        folder = setup_components.pinned_for(pick["entry"], setup_home())
+        if folder:   # `colibri update --rollback` chose it: kept until an update installs another
+            ui.say(f"  the engine package rolled back to: {os.path.basename(folder)}")
+        else:
+            folder = setup_components.install(pick["entry"], base, setup_home(), index.get("version") or version, out=ui.say)
     except setup_components.ComponentError as error:
         raise SetupError(str(error))
     engine = engine_path(folder, family)
@@ -2678,6 +2682,15 @@ def cmd_status(a):
         if server.get("tokens_per_second"):
             print(f"{'speed':<10}{server['tokens_per_second']} tok/s on the last answer "
                   "(prompt time included)")
+        launched = (load_config() or {}).get("launch") or {}
+        if launched:
+            import launch
+            print(f"{'launch':<10}{launch.plan_line(launched)}")
+            if launched.get("access") in ("lan", "tailscale"):
+                for line in launch.access_lines(load_config(), launched, tunnel=False)[:1]:
+                    print(f"{'access':<10}{line.strip()}")
+            if launched.get("api_key"):
+                print(f"{'key':<10}{launched['api_key'][:14]}...  (colibri key prints it)")
     return 0
 
 

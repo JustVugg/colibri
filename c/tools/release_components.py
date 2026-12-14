@@ -316,6 +316,13 @@ def cmd_index(a):
     path = os.path.join(a.dir, "colibri-components.json")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(index, f, indent=1)
+    # the same terminals as plain lines, "platform archive sha256", for the install scripts (a shell has no JSON
+    # parser); they check the archive's SHA-256 against this, then the bundle's Python checks the signed index
+    with open(os.path.join(a.dir, "colibri-terminals.txt"), "w", encoding="utf-8", newline="\n") as f:
+        for t in terminals:
+            f.write(f"{t['platform']} {t['archive']} {t['sha256']}\n")
+    if getattr(a, "sign_key", None):   # a feed tried before it is published; a release is signed by release_sign.py release
+        subprocess.run([sys.executable, os.path.join(HERE, "release_sign.py"), "sign", path, "--key", a.sign_key], check=True)
     print(f"{path}: {len(engines)} engine packages, {len(terminals)} terminal bundles")
 
 
@@ -350,6 +357,8 @@ def main(argv=None):
     i = sub.add_parser("index")
     i.add_argument("--version", required=True)
     i.add_argument("--dir", required=True)
+    i.add_argument("--sign-key", help="sign the index with this key file here (a feed to try; a release's index is "
+                                       "signed on the maintainer's machine: release_sign.py release TAG)")
     a = p.parse_args(argv)
     os.makedirs(getattr(a, "out", None) or a.dir, exist_ok=True)
     {"engine": cmd_engine, "terminal": cmd_terminal, "python": cmd_python, "index": cmd_index}[a.cmd](a)

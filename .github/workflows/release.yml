@@ -8,8 +8,9 @@ on:
   pull_request:
     paths: ['.github/workflows/release.yml']
 
+# Read-only for every build job; only the release job below writes, and it holds no signing key.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # The version in the archives' names: the tag, or a stand-in on a pull request.
@@ -754,10 +755,42 @@ jobs:
             dist/components/colibri-*.zip
             dist/components/colibri-*.json
 
+
+  # Linux's AMD engine packages (colibri-engine-<version>-linux-x86_64-rocm-<engine>): the CUDA backend compiled for
+  # ROCm through backend_gpu_compat.h (HIP=1), one build for every Radeon it lists (RDNA2, RDNA3, Strix Halo, RDNA4),
+  # and Vulkan beside it. It needs ROCm's runtime on the machine (the setup takes it where libamdhip64 answers;
+  # elsewhere an AMD card runs the Vulkan package).
+  hip-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    container: rocm/dev-ubuntu-24.04:6.4.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vulkan headers and the shader compiler
+        run: apt-get update -q && apt-get install -y -q libvulkan-dev glslc python3 make
+      - name: Build the engines with HIP and Vulkan
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo laya gliner_decide; do
+            make -j"$(nproc)" $t HIP=1 VK=1 ARCH=x86-64-v3 HIP_ARCH="gfx1030 gfx1100 gfx1101 gfx1102 gfx1151 gfx1200 gfx1201"
+          done
+      - name: Engine packages
+        run: |
+          python3 c/tools/release_components.py engine --platform linux-x86_64 --flavor rocm --backends hip,vulkan,cpu \
+            --archs gfx1030,gfx1100,gfx1101,gfx1102,gfx1151,gfx1200,gfx1201 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-linux-x86_64-rocm
+          path: |
+            dist/components/colibri-*.tar.gz
+            dist/components/colibri-*.json
   release:
-    needs: [build, cuda-windows, cuda-linux, cuda-linux-arm]
+    needs: [build, cuda-windows, cuda-linux, cuda-linux-arm, hip-linux]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -771,9 +804,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=${GITHUB_REF#refs/tags/}
-          # the engine packages' and terminal bundles' index (setup_components.py reads it), from their sidecars
+          # the engine packages' and terminal bundles' index (setup_components.py reads it), from their sidecars, and
+          # the terminals as plain lines for the install scripts. The index goes up UNSIGNED: no terminal and no
+          # install script takes it until the maintainer runs `python3 c/tools/release_sign.py release $TAG` on
+          # their own machine, which checks every archive it names against the file GitHub holds and signs it there.
+          # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
+          test ! -e artifacts/colibri-components.json.sig
           rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json
+          # the install scripts, as this release's own files (releases/latest/download/install.sh)
+          cp install.sh install.ps1 artifacts/
           # SHA256SUMS: lets anyone verify a download against what CI built. Named in
           # the response to #527 (Defender ML false positive) — the checksums are the
           # public, permanent form of the release-vs-artifact comparison done there.
@@ -798,11 +838,18 @@ jobs:
           # idempotent, so upload when the release exists and write notes only
           # when creating one. Notes a human already published are never
           # overwritten by the CHANGELOG fallback.
+          #
+          # A new release is a draft: nobody sees it (releases/latest skips drafts) until the maintainer has signed
+          # its index and published it (release_sign.py release does both). An upload to a release that was signed
+          # before replaces its index, and the old signature then no longer matches: terminals refuse it until it
+          # is signed again.
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists — uploading artifacts to it"
             gh release upload "$TAG" artifacts/* --clobber
           else
             gh release create "$TAG" artifacts/* \
+              --draft \
               --title "colibri ${TAG}" \
               --notes "$NOTES"
           fi
+          echo "NEXT: on the maintainer's machine, python3 c/tools/release_sign.py release $TAG"
