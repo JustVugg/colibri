@@ -507,7 +507,39 @@ static void plan_table(void) {
     free(m->L); free(c->is_attn); free(m);
 }
 
+/* With orthogonal keys and queries, sign(0) leaves the gate at sigmoid(0).
+ * The other streams exercise both signs below the magnitude floor. */
+static void t_ple_gate(void) {
+    Model m = {0};
+    Layer l = {0};
+    int id = 1;
+    int64_t hist[2] = {0};
+    float emb = 1.f, key[] = {1,0, 1,0, 1,0}, val[] = {2,-2};
+    float hyp[] = {0,1, 1e-8f,1, -1e-8f,1}, prm[18] = {0};
+    float ring[18] = {0}, conv[12] = {0}, cpu[6], gpu[6], norm[6];
+    m.c.hidden = 2; m.c.hc_count = 3; m.c.hc_width = 6; m.c.eps = 1e-6f;
+    m.c.ple_convk = 2; m.c.ngram_size = 3;
+    m.c.ple_dim = m.c.ngram_heads = m.c.ngram_head_dim = 1;
+    m.ple_pref = &emb; m.ple_pref_rows = 1; m.ple_history = hist; m.PLE_conv_state = ring;
+    m.L = &l;
+    l.ple_key = (Q38Weight){.data=key, .rows=6, .cols=1, .kind=Q38_WEIGHT_F32};
+    l.ple_value = (Q38Weight){.data=val, .rows=2, .cols=1, .kind=Q38_WEIGHT_F32};
+    l.ple_norm_key = prm; l.ple_norm_query = prm + 6; l.ple_norm_conv = prm + 12;
+    l.ple_conv = conv;
+    q38_ple(&m, &id, 1, hyp, cpu);
+    tk(cpu[0] == 1.f && cpu[1] == -1.f, "PLE zero dot product passes half the value");
+    tk(fabsf(cpu[2] - 1.0005f) < 1e-6f && fabsf(cpu[4] - 0.9995f) < 1e-6f,
+       "PLE small nonzero dots retain the signed floor");
+    CcBuf k = {.d=key}, h = {.d=hyp}, v = {.d=val}, p = {.d=prm}, g = {.d=gpu}, n = {.d=norm};
+    CcPle op = {0, 1, 3, 2, 2, 3, 0, 0, 0, -1, 0, 1e-6f, 0, 0, 0};
+    fcc_init(0);
+    tk(fcc_ple(&k, &h, &v, &p, &g, &n, NULL, NULL, &op) && gpu[0] == 1.f && gpu[1] == -1.f,
+       "chain PLE gate agrees at zero");
+    fcc_shutdown();
+}
+
 int main(void) {
+    t_ple_gate();
     t_df_policy();
     t_df_capture();
     t_host_share();
