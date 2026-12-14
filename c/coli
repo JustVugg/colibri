@@ -601,6 +601,9 @@ def cuda_device_order(env):
 def env_for_engine(a, arch, plan=None):
     if arch == "glm":
         return env_for(a)
+    if getattr(a, "adapter", None):
+        sys.exit(f"{C.yel}--adapter:{C.r} LoRA adapters run on the GLM-5.2 family only for now, "
+                 f"not {family_by_id(arch).display_name}")
     explicit_env = set(os.environ)
     env = cuda_device_order(os.environ.copy())
     env.pop(_PROFILE_CAP_ENV,None)
@@ -1174,6 +1177,7 @@ def env_for(a):
                                                         # COLI_TEMP, non TEMP: ROCm e Windows leggono $TEMP come dir temporanea (#509)
     if a.repin: e["REPIN"]=str(a.repin)
     if a.ctx: e["CTX"]=str(a.ctx)
+    if getattr(a, "adapter", None): e["ADAPTER"]=os.path.abspath(os.path.expanduser(a.adapter))
     if a.auto_tier:
         from resource_plan import build_plan, environment_for_plan, format_bytes
         vulkan=vulkan_gpu(a,"glm")
@@ -4417,6 +4421,8 @@ def main():
     common.add_argument("--no-tune-profile",action="store_true",
                         help="ignore a saved measured tuning profile")
     common.add_argument("--ctx",type=int,default=0)
+    common.add_argument("--adapter",default=None,metavar="DIR",
+                        help="LoRA adapter directory (Hugging Face PEFT or colibri-lora-v1); GLM-5.2 family, CPU builds")
     common.add_argument("--gpu",default=None,help="auto, none, or a device list such as 0,1")
     common.add_argument("--vram",type=float,default=0,help="total VRAM budget in GB (0=auto)")
     common.add_argument("--policy",choices=("quality","balanced","experimental-fast"),
