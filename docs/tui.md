@@ -92,7 +92,9 @@ choose by hand.
 | key | does |
 |---|---|
 | enter | sends the message |
-| ctrl+j | a new line in the message |
+| ctrl+j (shift+enter, alt+enter) | a new line in the message |
+| up, down | moves across lines in a multi-line message, or scrolls the chat |
+| ctrl+left, ctrl+right (alt+b, alt+f) | moves by word in the message |
 | ctrl+p (F1) | the commands: a new conversation, the model, the monitor, the map, the language |
 | ctrl+n | a new conversation |
 | tab, then the arrows | picks a conversation |
