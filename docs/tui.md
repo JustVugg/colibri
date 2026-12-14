@@ -91,7 +91,8 @@ choose by hand.
 
 | key | does |
 |---|---|
-| enter | sends the message |
+| enter | sends the message (or runs a `/command`) |
+| `/` | lists the `/commands` (`up`/`down` picks, `tab` completes, `enter` runs, `esc` closes): `/new`, `/delete`, `/model`, `/monitor`, `/experts`, `/reasoning`, `/copy`, `/code`, `/sidebar`, `/moves`, `/bird`, `/lang`, `/help`, `/quit` |
 | ctrl+j | a new line in the message |
 | ctrl+p (F1) | the commands: a new conversation, the model, the monitor, the map, the language |
 | ctrl+n | a new conversation |

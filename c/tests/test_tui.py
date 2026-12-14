@@ -419,5 +419,79 @@ class TuiCopyAndPictureTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+
+@unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
+class TuiSlashCommandTest(unittest.TestCase):
+    """Typing `/` opens the slash-command list with descriptions, autocomplete, keyboard navigation
+    and direct `/command` execution using the existing command table."""
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.exe, r = build(cls.dir.name)
+        if r.returncode:
+            raise AssertionError(r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_slash_discovery_autocomplete_navigation_and_execution(self):
+        s = Screen(self.exe, ["--demo", "--lang", "en", "--no-sixel"])
+        try:
+            self.assertTrue(s.wait_for("Ask anything"), s.out[-400:])
+            # Typing `/` displays available commands and descriptions
+            s.type("/")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")                                  # ctrl+l: full redraw to inspect the whole frame
+            self.assertTrue(s.wait_for("/new"), s.out[-1200:])
+            self.assertTrue(s.wait_for("Switch model"), s.out[-1200:])
+            # Filtering `/m`, navigating with Down arrow to `/monitor`, autocompleting with Tab, running with Enter
+            s.type("m")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("/model"), s.out[-1200:])
+            self.assertTrue(s.wait_for("/monitor"), s.out[-1200:])
+            self.assertNotIn(b"/new", s.out)
+            s.type("\x1b[B\t")                              # down: /model -> /monitor, tab: autocompletes /monitor
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("/monitor"), s.out[-1200:])
+            self.assertNotIn(b"/model", s.out)
+            s.out = b""
+            s.type("\r")                                    # enter: opens the monitor
+            self.assertTrue(s.wait_for("Model state"), s.out[-1200:])
+            s.type("\x1b")                                  # esc: back to chat
+            s.pump(0.2)
+            # Esc dismisses the slash popup; `/lang` toggles language; `/quit` exits cleanly
+            s.type("/lang")
+            s.pump(0.1)
+            s.type("\x1b")                                  # esc hides popup, keeps `/lang`
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("/lang"), s.out[-800:])
+            self.assertNotIn(b"tab complete", s.out)        # popup is dismissed
+            s.type("\r")                                    # enter still runs exact `/lang`
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Lingua: italiano"), s.out[-800:])
+            # Unknown slash command reports a toast instead of sending a fake chat turn
+            s.type("/nosuchcmd\r")
+            s.pump(0.1)
+            s.out = b""
+            s.type("\x0c")
+            self.assertTrue(s.wait_for("Comando sconosciuto: /nosuchcmd"), s.out[-800:])
+            s.type("\x15")                                  # ctrl+u clears input
+            s.type("/quit\r")
+            self.assertEqual(s.close(), 0)
+        finally:
+            if os.path.exists("/proc/%d" % s.pid):
+                s.close()
+
+
 if __name__ == "__main__":
     unittest.main()
