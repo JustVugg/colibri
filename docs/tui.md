@@ -43,8 +43,9 @@ The release archives carry it next to `coli`.
   context it holds. They live in the TUI's memory: closing it forgets them.
 - **The answer** as it streams, its markdown drawn (bold, code, lists). The
   reasoning is folded behind its time; `ctrl+r` opens it. Under the answer, its
-  tokens, tok/s and seconds. Each answer has a **copy** button on its first line,
-  and each code block one on its header, which also names the language.
+  tokens, tok/s and seconds. Each answer has a **copy** button on its first line
+  (and a **retry** button when a turn failed), and each code block one on its
+  header, which also names the language.
 - **A picture**, when the server runs an image model (Qwen-Image): the message
   is the prompt, sent to `/v1/images/generations`, and the answer is the
   picture drawn in half blocks (two pixels a cell, in any 24-bit colour

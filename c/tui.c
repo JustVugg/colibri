@@ -614,7 +614,7 @@ static int http_get_sync(Http *h, const char *path, double timeout) {
     return h->state == 3 && h->status == 200 && h->buf ? 0 : -1;
 }
 
-static Http hc_chat, hc_health, hc_profile, hc_experts;
+static Http hc_chat, hc_health, hc_profile, hc_experts, hc_models;
 
 /* ---------------------------------------------------------------- what the terminal can draw */
 
@@ -2699,6 +2699,8 @@ static void live_send(Conv *c, double t) {
             free(m->text);
             m->text = xstrdup(T("Il motore non risponde: è acceso `coli serve`?", "The engine does not answer: is `coli serve` running?"));
             m->err = 1;
+            ST.ok = 0;
+            next_health = 0;
             gen.img = 0;
             gen_finish(c, m, t, 1);
         }
@@ -2747,6 +2749,8 @@ static void live_send(Conv *c, double t) {
         free(m->text);
         m->text = xstrdup(T("Il motore non risponde: è acceso `coli serve`?", "The engine does not answer: is `coli serve` running?"));
         m->err = 1;
+        ST.ok = 0;
+        next_health = 0;
         gen_finish(c, m, t, 1);
     }
     next_experts = 0;
@@ -2857,7 +2861,12 @@ static void live_stream(double t) {
     if (!c) { gen.on = 0; http_close(&hc_chat); return; }
     Msg *m = &c->m[gen.mi];
     http_pump(&hc_chat);
-    if (hc_chat.state == -1) { live_fail(c, m, T("La connessione col motore si è interrotta.", "The connection to the engine dropped."), t); return; }
+    if (hc_chat.state == -1) {
+        ST.ok = 0;
+        next_health = 0;
+        live_fail(c, m, T("La connessione col motore si è interrotta.", "The connection to the engine dropped."), t);
+        return;
+    }
     if (hc_chat.state < 2) return;
     if (hc_chat.status != 200) {
         if (hc_chat.state != 3) return;
@@ -3051,17 +3060,32 @@ static void parse_experts(void) {
     exp_seq = seq;
 }
 
+static void parse_models(const char *buf, int n) {
+    if (!buf || json_parse(buf, n) <= 0) return;
+    char id[96];
+    int m0 = jat(jget(0, "data"), 0), caps = jget(m0, "capabilities");
+    if (jstr(jget(m0, "id"), id, sizeof id)) snprintf(live_model, sizeof live_model, "%s", id);
+    live_draws = 0;   /* an image model (Qwen-Image): the server refuses chat for it */
+    for (int i = 0; jat(caps, i) >= 0; i++)
+        if (jstr(jat(caps, i), id, sizeof id) && !strcmp(id, "image_generation")) live_draws = 1;
+}
+
 /* every frame: the answer streaming in, the polls the page makes */
 static void live_tick(double t) {
     if (!g_live) return;
     live_stream(t);
+    int was_ok = ST.ok;
     if (hc_health.state == 1 || hc_health.state == 2) http_pump(&hc_health);
     if (hc_health.state == 3) { if (hc_health.status == 200) parse_health(); else ST.ok = 0; hc_health.state = 0; }
     if (hc_health.state == -1) { ST.ok = 0; hc_health.state = 0; }
+    if (!was_ok && ST.ok && hc_models.state == 0) http_start(&hc_models, "GET", "/v1/models", NULL);
     if (hc_health.state == 0 && t >= next_health) {
-        next_health = t + (gen.on || show_mon ? 1.0 : 2.0);
+        next_health = t + (gen.on || show_mon || !ST.ok ? 1.0 : 2.0);
         if (http_start(&hc_health, "GET", "/health", NULL)) ST.ok = 0;
     }
+    if (hc_models.state == 1 || hc_models.state == 2) http_pump(&hc_models);
+    if (hc_models.state == 3) { if (hc_models.status == 200) parse_models(hc_models.buf, (int)hc_models.n); hc_models.state = 0; }
+    if (hc_models.state == -1) hc_models.state = 0;
     if (hc_profile.state == 1 || hc_profile.state == 2) http_pump(&hc_profile);
     if (hc_profile.state == 3) { if (hc_profile.status == 200) parse_profile(); hc_profile.state = 0; }
     if (hc_profile.state == -1) hc_profile.state = 0;
@@ -3090,14 +3114,7 @@ static int live_probe(void) {
     h.fd = BAD_SOCK;
     if (http_get_sync(&h, "/health", 3.0)) { free(h.buf); return 0; }
     int ok = json_parse(h.buf, (int)h.n) > 0 && jget(0, "status") >= 0;
-    if (ok && !http_get_sync(&h, "/v1/models", 3.0) && json_parse(h.buf, (int)h.n) > 0) {
-        char id[96];
-        int m0 = jat(jget(0, "data"), 0), caps = jget(m0, "capabilities");
-        if (jstr(jget(m0, "id"), id, sizeof id)) snprintf(live_model, sizeof live_model, "%s", id);
-        live_draws = 0;   /* an image model (Qwen-Image): the server refuses chat for it */
-        for (int i = 0; jat(caps, i) >= 0; i++)
-            if (jstr(jat(caps, i), id, sizeof id) && !strcmp(id, "image_generation")) live_draws = 1;
-    }
+    if (ok && !http_get_sync(&h, "/v1/models", 3.0)) parse_models(h.buf, (int)h.n);
     free(h.buf);
     return ok;
 }
@@ -3245,7 +3262,7 @@ static int draw_vl(const VL *v, int x, int y, uint32_t fg, uint32_t bg, int w) {
    a code line the screen wrapped comes out as two. Each answer and each code block has a copy button
    instead, which copies the text the model wrote; a picture's opens it. The frame records where it
    drew them, the click looks there. */
-enum { HIT_TEXT, HIT_CODE, HIT_OPEN, HIT_PATH };
+enum { HIT_TEXT, HIT_CODE, HIT_OPEN, HIT_PATH, HIT_RETRY };
 #define NHITS 160
 typedef struct { int x0, x1, y, cid, mi, blk, what; } Hit;
 static Hit hits[NHITS];
@@ -3391,10 +3408,19 @@ static int msg_draw(const Conv *c, int mi, int x, int y, int w, int draw, double
             }
             if (!live && ((m->text && *m->text) || m->ppath)) {   /* the whole answer, as the model wrote it */
                 const char *lab = m->ppath ? T(" copia percorso ", " copy path ") : copy_label();
-                int lw = strw(lab);
+                int lw = strw(lab), rx = x + w;
                 if (lw < w - col - 2) {
-                    textr(x + w, y, lw, lab, MUTED, BG, 0);
-                    hit_add(x + w - lw, x + w, y, c->id, mi, -1, m->ppath ? HIT_PATH : HIT_TEXT);
+                    textr(rx, y, lw, lab, MUTED, BG, 0);
+                    hit_add(rx - lw, rx, y, c->id, mi, -1, m->ppath ? HIT_PATH : HIT_TEXT);
+                    rx -= lw + 1;
+                }
+                if (m->err && mi == c->n - 1 && !gen.on) {
+                    const char *rlab = T(" riprova ", " retry ");
+                    int rw = strw(rlab);
+                    if (rw < rx - (x + col) - 2) {
+                        textr(rx, y, rw, rlab, ACCT, S2, A_BOLD);
+                        hit_add(rx - rw, rx, y, c->id, mi, -1, HIT_RETRY);
+                    }
                 }
             }
         }
@@ -4020,6 +4046,7 @@ static const Cmd CMDS[] = {
     {"Mostra il ragionamento", "Show the reasoning", "ctrl+r", 4},
     {"Copia l'ultima risposta", "Copy the last answer", "ctrl+y", 12},
     {"Copia l'ultimo blocco di codice", "Copy the last code block", "ctrl+k", 13},
+    {"Riprova l'ultimo turno", "Retry the last turn", "", 14},
     {"Conversazioni a lato", "Conversations sidebar", "ctrl+b", 5},
     {"Colibrì: le sue mosse", "Hummingbird: its moves", "", 8},
     {"Mostra o nascondi il colibrì", "Show or hide the hummingbird", "", 9},
@@ -4074,10 +4101,50 @@ static void new_conv(void) {
     m_act(0, now_s());
 }
 
+static void msg_free(Msg *m) {
+    free(m->text);
+    free(m->reason);
+    free(m->docs);
+    free(m->files);
+    for (int j = 0; j < m->nimg; j++) free(m->img[j]);
+    free(m->img);
+    free(m->pic);
+    free(m->ppath);
+    free(m->thumb);
+    memset(m, 0, sizeof *m);
+}
+
+static void retry_turn(Conv *c, int mi, double t) {
+    if (!c || mi < 1 || mi != c->n - 1) return;
+    if (gen.on) {
+        toast(T("Aspetta la fine della risposta (esc la ferma)", "Wait for the answer to end (esc stops it)"));
+        return;
+    }
+    if (c->m[mi].kind != M_ASSIST || !c->m[mi].err || c->m[mi - 1].kind != M_USER) {
+        toast(T("Nessun turno fallito da riprovare", "No failed turn to retry"));
+        return;
+    }
+    msg_free(&c->m[mi]);
+    c->n--;
+    scroll = 0;
+    if (g_live) live_send(c, t);
+    else gen_start(c, t);
+}
+
+static void retry_last(double t) {
+    Conv *c = &conv[cur];
+    if (c->n >= 2 && c->m[c->n - 1].kind == M_ASSIST && c->m[c->n - 1].err) retry_turn(c, c->n - 1, t);
+    else toast(T("Nessun turno fallito da riprovare", "No failed turn to retry"));
+}
+
 /* a copy button, or the keys: the answer (whole) or one of its code blocks to the clipboard, a picture opened */
-static void hit_run(const Hit *h) {
+static void hit_run(const Hit *h, double t) {
     Conv *c = conv_by_id(h->cid);
     if (!c || h->mi < 0 || h->mi >= c->n) return;
+    if (h->what == HIT_RETRY) {
+        retry_turn(c, h->mi, t);
+        return;
+    }
     const Msg *m = &c->m[h->mi];
     switch (h->what) {
     case HIT_TEXT: copied(T("Risposta copiata", "Answer copied"), m->text ? m->text : ""); break;
@@ -4097,11 +4164,11 @@ static void copy_last(int code) {
             int nb = md_blocks(m->text);
             if (!nb) continue;
             Hit h = {0, 0, 0, c->id, i, nb - 1, HIT_CODE};
-            hit_run(&h);
+            hit_run(&h, 0);
         } else {
             if ((!m->text || !*m->text) && !m->ppath) continue;
             Hit h = {0, 0, 0, c->id, i, -1, m->ppath && (!m->text || !*m->text) ? HIT_PATH : HIT_TEXT};
-            hit_run(&h);
+            hit_run(&h, 0);
         }
         return;
     }
@@ -4134,6 +4201,7 @@ static void pal_run(int id) {
     case 11: del_pending = conv[cur].id; break;
     case 12: copy_last(0); break;
     case 13: copy_last(1); break;
+    case 14: retry_last(now_s()); break;
     case 9:
         M.shown = !M.shown;
         if (M.shown) m_idle(now_s());
@@ -4167,6 +4235,7 @@ static void pal_key(const Key *k) {
         }
         break;
     case K_CTRL:
+        if (k->cp == 'l') full_redraw = 1;
         if (k->cp == 'q') running = 0;
         if (k->cp == 'p' || k->cp == 'c' || k->cp == 'q') pal.open = 0;
         break;
@@ -4315,7 +4384,8 @@ static void draw_main(int x0, double t) {
     /* the status line */
     const char *mn = mname(c->model);
     int col = text(px, status_y, pr - px, mn, MUTED, BG, 0);
-    text(px + col + 2, status_y, 6, g_live ? "live" : "demo", g_live ? (ST.ok ? 0x4ad08a : 0xff7a88) : PLUM, BG, 0);
+    const char *st_s = !g_live ? "demo" : ST.ok ? "\xe2\x97\x8f live" : T("\xe2\x97\x8b non risponde", "\xe2\x97\x8b offline");
+    text(px + col + 2, status_y, 20, st_s, g_live ? (ST.ok ? 0x4ad08a : 0xff7a88) : PLUM, BG, 0);
     const char *ctx = mctx(c->model) ? fmt("%s/%s", ksize(c->used), ksize(mctx(c->model))) : "System One";
     int working = gen.on && gen.cid == c->id;
     const char *l1 = fmt("%s \xc2\xb7 ", ctx), *l2 = working ? "esc" : "ctrl+p",
@@ -4439,18 +4509,7 @@ static void conv_delete(int id, double t) {
     if (i == nconv) return;
     if (gen.on && gen.cid == id) gen_stop(t);
     Conv *c = &conv[i];
-    for (int k = 0; k < c->n; k++) {
-        Msg *m = &c->m[k];
-        free(m->text);
-        free(m->reason);
-        free(m->docs);
-        free(m->files);
-        for (int j = 0; j < m->nimg; j++) free(m->img[j]);
-        free(m->img);
-        free(m->pic);
-        free(m->ppath);
-        free(m->thumb);
-    }
+    for (int k = 0; k < c->n; k++) msg_free(&c->m[k]);
     free(c->m);
     memmove(conv + i, conv + i + 1, sizeof(Conv) * (size_t)(nconv - i - 1));
     nconv--;
@@ -4626,7 +4685,7 @@ static void on_key(const Key *k, double t) {
     case K_PGDN: scroll = scroll > H / 2 ? scroll - H / 2 : 0; return;
     case K_CLICK:
         for (int i = 0; i < nhits; i++)
-            if (k->y == hits[i].y && k->x >= hits[i].x0 && k->x < hits[i].x1) { hit_run(&hits[i]); return; }
+            if (k->y == hits[i].y && k->x >= hits[i].x0 && k->x < hits[i].x1) { hit_run(&hits[i], t); return; }
         if (side_w && k->x < side_w) {
             if (k->y == side_new_y) new_conv();
             for (int i = 0; i < side_items; i++)
@@ -4745,6 +4804,7 @@ int main(int argc, char **argv) {
     }
     if (g_live) {
         memset(&ST, 0, sizeof ST);
+        ST.ok = 1;
         ST.capacity = 1;
         ST.ctx = live_ctx;
         conv_push_top(T("Nuova conversazione", "New conversation"), LIVE_MODEL);
