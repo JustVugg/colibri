@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+#else
+#define MKDIR(p) mkdir((p),0700)
+#endif
 
 #include "../lora.h"
 
@@ -38,7 +45,7 @@ static void naive_apply(int S,int O,int I,int rank,float scale,
 typedef struct { const char *name; int bf16, O, I; const float *v; } PeftT;
 static int write_peft(const char *dir, const char *config, const PeftT *ts, int n){
     char path[1200];
-    snprintf(path,sizeof(path),"mkdir -p %s",dir); if(system(path)) return -1;
+    MKDIR(dir);   /* may exist already; the fopen below reports a real failure */
     snprintf(path,sizeof(path),"%s/adapter_config.json",dir);
     FILE *f=fopen(path,"wb"); if(!f) return -1;
     fputs(config,f); fclose(f);
