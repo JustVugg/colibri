@@ -72,6 +72,71 @@ static id<MTLBuffer> g_etab[Q38M_ETABS];
 static int g_etab_e[Q38M_ETABS];
 
 
+static double q38m_now(void);
+/* One small GPU dispatch at a time, only while the decode queue is active. */
+static pthread_mutex_t ka_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ka_wake = PTHREAD_COND_INITIALIZER;
+static double ka_deadline;
+static id<MTLCommandQueue> ka_queue;
+static id<MTLComputePipelineState> ka_pipeline;
+static id<MTLBuffer> ka_buffer;
+static int ka_enabled;
+static double ka_window;
+
+static void *ka_worker(void *unused) {
+    pthread_mutex_lock(&ka_lock);
+    for (;;) {
+        while (q38m_now() >= ka_deadline)
+            pthread_cond_wait(&ka_wake, &ka_lock);
+        pthread_mutex_unlock(&ka_lock);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [ka_queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ka_pipeline];
+            [enc setBuffer:ka_buffer offset:0 atIndex:0];
+            const unsigned iterations = 500000;
+            [enc setBytes:&iterations length:sizeof iterations atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr,"[metal] Qwen4 keep-alive failed\n");
+                return NULL;
+            }
+        }
+        pthread_mutex_lock(&ka_lock);
+    }
+    return NULL;
+}
+
+static void ka_init(id<MTLLibrary> lib) {
+    const char *mode = getenv("Q38_METAL_KEEPALIVE_MS");
+    if (!mode || !*mode) return;
+    char *end;
+    long ms = strtol(mode, &end, 10);
+    if (*end || ms <= 0 || ms > 1000) return;
+    ka_window = ms / 1000.0;
+    id<MTLFunction> fn = [lib newFunctionWithName:@"colibri_keepalive"];
+    if (!fn) return;
+    ka_pipeline = [g_dev newComputePipelineStateWithFunction:fn error:NULL];
+    ka_queue = [g_dev newCommandQueue];
+    ka_buffer = [g_dev newBufferWithLength:32 * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+    pthread_t thread;
+    if (ka_pipeline && ka_queue && ka_buffer && !pthread_create(&thread,NULL,ka_worker,NULL)) {
+        pthread_detach(thread);
+        ka_enabled = 1;
+        fprintf(stderr,"[metal] Qwen4 keep-alive %ld ms ready\n", ms);
+    }
+}
+static void ka_touch(void) {
+    if (!ka_enabled) return;
+    pthread_mutex_lock(&ka_lock);
+    ka_deadline = q38m_now() + ka_window;
+    pthread_cond_signal(&ka_wake);
+    pthread_mutex_unlock(&ka_lock);
+}
+
 static int q38m_init_locked(void) {
     if (g_state) return g_state > 0;
     g_state = -1;
@@ -122,6 +187,7 @@ static int q38m_init_locked(void) {
             fprintf(stderr, "[metal] qwen38: the kernels do not build: %s\n", err.localizedDescription.UTF8String);
             return 0;
         }
+        ka_init(lib);
         id<MTLFunction> fm = [lib newFunctionWithName:@"q36_dot_gq_mm"], fs = [lib newFunctionWithName:@"q38m_silu_mul"];
         g_mm = fm ? [g_dev newComputePipelineStateWithFunction:fm error:&err] : nil;
         g_silu = fs ? [g_dev newComputePipelineStateWithFunction:fs error:&err] : nil;
@@ -1634,6 +1700,7 @@ int q38m_dec_flush(void) {
         if (g_denc) {
             double t0 = q38m_now();
             [g_denc endEncoding];
+            ka_touch();
             ok = q38m_wait(g_dcb, "a decode step's layers");
             g_dec_gpu += g_dcb.GPUEndTime - g_dcb.GPUStartTime;
             g_denc = nil;
