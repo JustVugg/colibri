@@ -23,6 +23,7 @@ FILES = [
     "qwen36", "qwen36.exe",
     "qwen38", "qwen38.exe",
     "tests/qwen4_moe_layers", "tests/qwen4_moe_layers.exe",
+    "tests/qwen38_ple_cache_bench", "tests/qwen38_ple_cache_bench.exe",
     "glm53", "glm53.exe",
     "glm", "glm.exe",                       # pre-rename name of the colibri engine
     "iobench", "iobench.exe",
