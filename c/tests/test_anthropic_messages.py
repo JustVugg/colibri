@@ -37,6 +37,8 @@ class FakeEngine:
                  on_tool=None, image=None):
         self.prompts.append(prompt)
         self.images.append(image)
+        if on_accept is not None:
+            on_accept({"prompt_tokens": 11})
         self.emitted = 0
         for chunk in self.script:
             on_text(chunk)
@@ -877,6 +879,62 @@ class MessagesHTTPTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("one image per request", json.load(caught.exception)["error"]["message"])
         self.assertEqual(self.engine.images, [])
+
+    def test_count_tokens_validates_tools_and_tool_choice(self):
+        bad_schema = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"properties": 5}}],
+        }
+        with self.assertRaises(HTTPError) as caught:
+            self.post(bad_schema, path="/v1/messages/count_tokens")
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+
+        bad_choice = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {}}}],
+            "tool_choice": {"type": "tool", "name": "nope"},
+        }
+        with self.assertRaises(HTTPError) as caught2:
+            self.post(bad_choice, path="/v1/messages/count_tokens")
+        self.addCleanup(caught2.exception.close)
+        self.assertEqual(caught2.exception.code, 400)
+
+        missing_tools = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "any"},
+        }
+        with self.assertRaises(HTTPError) as caught3:
+            self.post(missing_tools, path="/v1/messages/count_tokens")
+        self.addCleanup(caught3.exception.close)
+        self.assertEqual(caught3.exception.code, 400)
+
+    def test_streaming_context_length_exceeded_returns_400_before_200(self):
+        class ContextRejectEngine:
+            def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
+                         cancelled=None, grammar=None, stopped=None, on_accept=None,
+                         on_tool=None, image=None):
+                err = APIError(400, "prompt too long", "messages", "context_length_exceeded")
+                err.context = (9000, 8192)
+                raise err
+
+        saved_engine = self.server.engine
+        self.server.engine = ContextRejectEngine()
+        try:
+            body = self.base_body(stream=True)
+            with self.assertRaises(HTTPError) as caught:
+                self.post(body)
+            self.addCleanup(caught.exception.close)
+            self.assertEqual(caught.exception.code, 400)
+            payload = json.load(caught.exception)
+            self.assertEqual(payload["type"], "error")
+            self.assertIn("9000", payload["error"]["message"])
+            self.assertIn("8192", payload["error"]["message"])
+        finally:
+            self.server.engine = saved_engine
 
 
 if __name__ == "__main__":

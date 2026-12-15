@@ -2668,29 +2668,18 @@ static float rand_f32(void) {
     return (float)((x * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
 }
 
+static void hy4_probs(const float *lg, int V, float temp, float top_p, float *p);
+static int hy4_sample_from(const float *p, int V, int skip);
+
 static int sample_token(const float *logits, int vocab, float temp, float top_p) {
     if (temp <= 1e-6f) {
         int best = 0; float bv = logits[0];
         for (int i = 1; i < vocab; i++) if (logits[i] > bv) { bv = logits[i]; best = i; }
         return best;
     }
-    float lmax = logits[0];
-    for (int i = 1; i < vocab; i++) if (logits[i] > lmax) lmax = logits[i];
     float *probs = (float *)xmalloc((size_t)vocab * sizeof(float), "probs");
-    double sum = 0.0;
-    for (int i = 0; i < vocab; i++) {
-        float p = expf((logits[i] - lmax) / temp);
-        probs[i] = p; sum += (double)p;
-    }
-    float inv = (float)(1.0 / sum);
-    for (int i = 0; i < vocab; i++) probs[i] *= inv;
-    (void)top_p;
-    float r = rand_f32(), cdf = 0.0f;
-    int picked = vocab - 1;
-    for (int i = 0; i < vocab; i++) {
-        cdf += probs[i];
-        if (r <= cdf) { picked = i; break; }
-    }
+    hy4_probs(logits, vocab, temp, top_p, probs);
+    int picked = hy4_sample_from(probs, vocab, -1);
     free(probs);
     return picked;
 }
@@ -2816,27 +2805,65 @@ static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
     return nd > 0 ? (nd < k ? nd : k) : 0;
 }
 
-/* p = softmax(logits / temp) */
-static void hy4_probs(const float *lg, int V, float temp, float *p) {
+typedef struct { float p; int id; } Hy4ProbPair;
+
+static int cmp_hy4_prob_desc(const void *a, const void *b) {
+    const Hy4ProbPair *pa = (const Hy4ProbPair *)a, *pb = (const Hy4ProbPair *)b;
+    if (pb->p > pa->p) return 1;
+    if (pb->p < pa->p) return -1;
+    return pa->id - pb->id;
+}
+
+/* p = softmax(logits / temp), truncated to nucleus top_p and renormalized when 0 < top_p < 1 */
+static void hy4_probs(const float *lg, int V, float temp, float top_p, float *p) {
     float mx = lg[0];
-    for (int i = 1; i < V; i++) if (lg[i] > mx) mx = lg[i];
+    int best = 0;
+    for (int i = 1; i < V; i++) if (lg[i] > mx) { mx = lg[i]; best = i; }
     double z = 0.0;
     for (int i = 0; i < V; i++) { p[i] = expf((lg[i] - mx) / temp); z += p[i]; }
     const float inv = (float)(1.0 / z);
     for (int i = 0; i < V; i++) p[i] *= inv;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        if (p[best] >= top_p) {
+            memset(p, 0, (size_t)V * sizeof(float));
+            p[best] = 1.0f;
+            return;
+        }
+        const float thresh = 1e-6f;
+        int nc = 0;
+        double sum_hi = 0.0;
+        for (int i = 0; i < V; i++) if (p[i] >= thresh) { nc++; sum_hi += p[i]; }
+        int use_thresh = (nc > 0 && sum_hi >= (double)top_p);
+        int count = use_thresh ? nc : V;
+        Hy4ProbPair *cand = (Hy4ProbPair *)xmalloc((size_t)count * sizeof(*cand), "topp cand");
+        int w = 0;
+        for (int i = 0; i < V; i++) {
+            if (!use_thresh || p[i] >= thresh) cand[w++] = (Hy4ProbPair){p[i], i};
+        }
+        qsort(cand, (size_t)count, sizeof(*cand), cmp_hy4_prob_desc);
+        double kept = 0.0;
+        int n = 0;
+        while (n < count && (n == 0 || kept < (double)top_p)) kept += cand[n++].p;
+        memset(p, 0, (size_t)V * sizeof(float));
+        const float inv_kept = kept > 0.0 ? (float)(1.0 / kept) : 1.0f;
+        for (int i = 0; i < n; i++) p[cand[i].id] = cand[i].p * inv_kept;
+        free(cand);
+    }
 }
 
 /* A token from p with `skip` (-1: none) left out and the rest renormalized. */
 static int hy4_sample_from(const float *p, int V, int skip) {
-    const float r = rand_f32() * (1.0f - (skip >= 0 ? p[skip] : 0.0f));
+    const float rem = 1.0f - (skip >= 0 ? p[skip] : 0.0f);
+    if (rem <= 0.0f) return skip >= 0 ? skip : 0;
+    const float r = rand_f32() * rem;
     float cdf = 0.0f;
     int last = -1;
     for (int i = 0; i < V; i++) {
-        if (i == skip) continue;
+        if (i == skip || p[i] <= 0.0f) continue;
         cdf += p[i]; last = i;
         if (r <= cdf) return i;
     }
-    return last < 0 ? 0 : last;
+    return last < 0 ? (skip >= 0 ? skip : 0) : last;
 }
 
 static int hy4_argmax(const float *lg, int V) {
@@ -2996,16 +3023,22 @@ static const char *hy4_place_picture(Model *m, const int *ids, int n) {
 
 /* ----------------------------------------------------------- SERVE=1 loop ---- */
 
-/* A CANCEL for request id (1) or a STOP (2) waiting on stdin, else 0; never blocks. */
+/* A CANCEL or STOP for request id (1) waiting on stdin, else 0; never blocks. */
 static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
-    if (!coli_serve_stdin_ready()) return 0;
-    ColiServeCommand ctl;
-    memset(&ctl, 0, sizeof(ctl));
     int r = 0;
-    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
-        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
-        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
-        coli_serve_command_dispose(&ctl);
+    while (!r && coli_serve_stdin_ready()) {
+        ColiServeCommand ctl;
+        memset(&ctl, 0, sizeof(ctl));
+        ColiServeReadResult rr = coli_serve_read_command(stdin, prof, &ctl);
+        if (rr == COLI_SERVE_READ_OK) {
+            if ((ctl.kind == COLI_SERVE_COMMAND_CANCEL || ctl.kind == COLI_SERVE_COMMAND_STOP) &&
+                strcmp(ctl.id, id) == 0)
+                r = 1;
+            coli_serve_command_dispose(&ctl);
+        } else {
+            coli_serve_command_dispose(&ctl);
+            if (rr == COLI_SERVE_READ_EOF || rr == COLI_SERVE_READ_BAD_FRAME) break;
+        }
     }
     return r;
 }
@@ -3039,11 +3072,7 @@ static int run_serve(Model *m, Tok *tok) {
             coli_serve_command_dispose(&cmd);
             continue;
         }
-        if (cmd.kind == COLI_SERVE_COMMAND_STOP) {
-            coli_serve_command_dispose(&cmd);
-            break;
-        }
-        if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
+        if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
             coli_serve_command_dispose(&cmd);
             continue;
         }
@@ -3149,14 +3178,14 @@ static int run_serve(Model *m, Tok *tok) {
                         const int a = hy4_argmax(lg, c->vocab);
                         if (a != drafts[acc]) { next = a; break; }
                     } else {
-                        hy4_probs(lg, c->vocab, temp, m->dfly_prob);
+                        hy4_probs(lg, c->vocab, temp, cmd.top_p, m->dfly_prob);
                         if (!(rand_f32() < m->dfly_prob[drafts[acc]])) { next = hy4_sample_from(m->dfly_prob, c->vocab, drafts[acc]); break; }
                     }
                 }
                 if (next < 0) {
                     const float *lg = m->dfly_logits + (size_t)nd * (size_t)c->vocab;
                     if (temp <= 1e-6f) next = hy4_argmax(lg, c->vocab);
-                    else { hy4_probs(lg, c->vocab, temp, m->dfly_prob); next = hy4_sample_from(m->dfly_prob, c->vocab, -1); }
+                    else { hy4_probs(lg, c->vocab, temp, cmd.top_p, m->dfly_prob); next = hy4_sample_from(m->dfly_prob, c->vocab, -1); }
                 }
                 m->dfly_rounds++; m->dfly_drafted += nd; m->dfly_accepted += acc;
                 for (int i = 0; i < acc; i++) {
@@ -3207,7 +3236,6 @@ static int run_serve(Model *m, Tok *tok) {
                     (double)(m->dfly_rounds + m->dfly_accepted) / (double)m->dfly_rounds,
                     1e3 * m->dfly_draft_s / (double)m->dfly_rounds, 1e3 * m->dfly_verify_s / (double)m->dfly_rounds);
         coli_serve_command_dispose(&cmd);
-        if (cancelled == 2) break;
     }
 
     free(ids);

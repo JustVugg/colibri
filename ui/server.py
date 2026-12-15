@@ -93,7 +93,10 @@ class Handler(BaseHTTPRequestHandler):
             if o.netloc.lower() != (self.headers.get("Host") or "").strip().lower():
                 return None
         tok = self._cookie_value(SESSION_COOKIE)
-        if not tok or not self.session_token or not hmac.compare_digest(tok, self.session_token):
+        if not tok or not self.session_token:
+            return None
+        if not hmac.compare_digest(tok.encode("utf-8", "surrogateescape"),
+                                    self.session_token.encode("utf-8", "surrogateescape")):
             return None
         key = self._gateway_key()
         return ("Bearer " + key) if key else None
@@ -129,11 +132,24 @@ class Handler(BaseHTTPRequestHandler):
                            "(--allow-remote-ui, or COLI_UI_ALLOW_REMOTE=1, lifts it)", self.client_address[0])
             return False
         hosts = {"127.0.0.1:%d" % self.port, "localhost:%d" % self.port}
-        if self.headers.get("Host") not in hosts:
+        host_raw = (self.headers.get("Host") or "").strip()
+        hname = host_name(host_raw)
+        if not (host_raw.lower() in hosts or "*" in self.allowed_hosts or (hname and hname in self.allowed_hosts)):
+            self.log_error("page-only route refused for Host %r: add it with --allowed-host (or COLI_ALLOWED_HOSTS)",
+                           host_raw)
             return False
         origin = self.headers.get("Origin")
         if origin is not None and origin not in {"http://" + h for h in hosts}:
-            return False
+            try:
+                o = urllib.parse.urlparse(origin)
+            except ValueError:
+                self.log_error("page-only route refused for Origin %r", origin)
+                return False
+            oname = (o.hostname or "").lower()
+            if not (o.scheme in ("http", "https") and oname and
+                    (oname in self.allowed_hosts or ("*" in self.allowed_hosts and o.netloc.lower() == host_raw.lower()))):
+                self.log_error("page-only route refused for Origin %r", origin)
+                return False
         if post and (self.headers.get("X-Colibri-UI") != "1" or not (self.headers.get("Content-Type") or "").startswith("application/json")):
             return False
         return True
