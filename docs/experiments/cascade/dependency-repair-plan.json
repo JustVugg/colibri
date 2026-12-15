@@ -1,0 +1,17 @@
+{
+  "id": "CASCADE-Q36-G5-DEPS-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prior": "full-regression-results.json and full-regression-summary.json remain unchanged and unsuccessful",
+  "attribution": "The no-hand-listed-header failure names exactly the two sampler rules Cascade edited. This violates the existing generated-dependency policy documented by test_makefile_deps.py.",
+  "minimal_fix": "Remove qwen36_sample.h from those two explicit prerequisite lists; retain source prerequisite, -MMD/-MP and Make's automatic .d inclusion",
+  "unchanged": "Production source/header, compiler math flags, test assertions, all other Make rules and historical outcomes",
+  "validation": [
+    "Existing exact test_no_generated_rule_lists_headers_by_hand must pass",
+    "Fresh Make builds of the two sampler fixtures must generate .d files naming qwen36_sample.h",
+    "make -q target must be current before hypothetical header update",
+    "make -q -W actual-generated-header-path target must require rebuild after hypothetical header update"
+  ],
+  "budget": {"maximum_total_wall_s": 90, "GPU_jobs": 0, "automatic_retry": false},
+  "not_authorized_by_this_plan": "No repeat full build/suite, fixture geometry substitution, unrelated OLMOE/Vulkan test repair or GPU launch",
+  "G5": "HOLD: this closes one specific Make integration defect only; C suite timeout and remaining failures/fixtures are not waived"
+}

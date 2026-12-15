@@ -26,7 +26,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from prefix_serve_harness import ServeEngine, ensure_byte_tokenizer   # noqa: E402
 
-ENGINE = HERE.parent / "qwen36"
+ENGINE = Path(os.environ.get("QWEN36_ENGINE",
+                            HERE.parent / ("qwen36.exe" if sys.platform == "win32" else "qwen36")))
 FIXTURE = Path(os.environ.get("QWEN36_TINY", HERE.parent / "qwen36_tiny_v128_c"))
 REQUIRED = os.environ.get("QWEN36_TINY_REQUIRED") == "1"
 

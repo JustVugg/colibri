@@ -1,0 +1,569 @@
+{
+  "experiment": "CASCADE-Q36-G5-DISCRIMINATE-001",
+  "plan_sha256": "46036a5588ab1819aa91a3fe4ab4c2ce81af5c0c637bae2babb7605262a4ac10",
+  "runner_sha256": "65ff52b7c972358f8a469480d45aae849be9b373999a23b395378673a6eb0f22",
+  "prior_receipt_sha256": "0487e6ee3caf9b64465dcd944635a3c27cb5ca96d0f64326ec531f9ad0534698",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-discriminate-j6wdm7hn",
+  "cells": [
+    {
+      "source": "baseline",
+      "configuration": "original",
+      "source_commit": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+      "identity_checks": [
+        {
+          "path": "c/tests/test_cli_output.py",
+          "expected_sha256": "be405ab4202588147bc1448ad629ff58a278180498ac7f5fad136ba1c71a9b51",
+          "observed_sha256": "be405ab4202588147bc1448ad629ff58a278180498ac7f5fad136ba1c71a9b51",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_byte_overflow.py",
+          "expected_sha256": "b0428b4a847432cbe6f9c74484467c2456070c7fc253ebfe2434192476729133",
+          "observed_sha256": "b0428b4a847432cbe6f9c74484467c2456070c7fc253ebfe2434192476729133",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_internal_types.py",
+          "expected_sha256": "67f7faabeb474b575f49604991d77a48768c54dfd5f168127e27ef915758cf32",
+          "observed_sha256": "67f7faabeb474b575f49604991d77a48768c54dfd5f168127e27ef915758cf32",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_split_path.py",
+          "expected_sha256": "d475210729ecedaf6f2f33b619e48cba4c1d5aad756005186e9d6aa528149bd3",
+          "observed_sha256": "d475210729ecedaf6f2f33b619e48cba4c1d5aad756005186e9d6aa528149bd3",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_wide_values.py",
+          "expected_sha256": "dff623a822cee458df03156eb1a6354e1806f0330f035e9c035d52eca877432f",
+          "observed_sha256": "dff623a822cee458df03156eb1a6354e1806f0330f035e9c035d52eca877432f",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_mimo_chat_template.py",
+          "expected_sha256": "02c152105553038fb43cc923d63b3415abd6a4c813c898ef97eeafa491482815",
+          "observed_sha256": "02c152105553038fb43cc923d63b3415abd6a4c813c898ef97eeafa491482815",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen3_coder_chat_template.py",
+          "expected_sha256": "411ba00040b303a6caa9111933735fcc8e523e83063650bd933c87ee15dcd3f5",
+          "observed_sha256": "411ba00040b303a6caa9111933735fcc8e523e83063650bd933c87ee15dcd3f5",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen_image_cli.py",
+          "expected_sha256": "4f9a5b1791fcc5b389cd0af6ec1aabc4a8fbc151625da6a16c9087005a1610c1",
+          "observed_sha256": "4f9a5b1791fcc5b389cd0af6ec1aabc4a8fbc151625da6a16c9087005a1610c1",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_setup_flow.py",
+          "expected_sha256": "7459486e7dfc0937235b91891b894335cc7b605231fd6643a0094fb5bf3a781a",
+          "observed_sha256": "7459486e7dfc0937235b91891b894335cc7b605231fd6643a0094fb5bf3a781a",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_st_gguf_expert_count.py",
+          "expected_sha256": "0a181e5a7636f71a54b59fb9f9f57184ee145463577d6b3ac736b7a2f2be6087",
+          "observed_sha256": "0a181e5a7636f71a54b59fb9f9f57184ee145463577d6b3ac736b7a2f2be6087",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/mimo_v26_chat_template.jinja",
+          "expected_sha256": "0e893640014bd5bd74a34bd9c102c35be4d560a839af428e7924146c539c7f82",
+          "observed_sha256": "0e893640014bd5bd74a34bd9c102c35be4d560a839af428e7924146c539c7f82",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/qwen3_coder_chat_template.jinja",
+          "expected_sha256": "e14eb779d4a91789ec3a5e6a9d00e29ce6b475783931d2e9c00a10910f1f0829",
+          "observed_sha256": "e14eb779d4a91789ec3a5e6a9d00e29ce6b475783931d2e9c00a10910f1f0829",
+          "passed": true
+        }
+      ],
+      "selector": "1",
+      "CC": null,
+      "wall_s": 12.772133999998914,
+      "exit_code": 1,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "private_log": "cell-0.log",
+      "log_sha256": "59c10ba34d1df3a7449cab151f9924fe57254094551b51a22279374313ebaf75",
+      "tests_run": 8,
+      "outcomes": [
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "3cf55b41fcd059d25823c3b53eb38fdd222835876bca13efff5230b73b1e91b5"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "3cf55b41fcd059d25823c3b53eb38fdd222835876bca13efff5230b73b1e91b5"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "3cf55b41fcd059d25823c3b53eb38fdd222835876bca13efff5230b73b1e91b5"
+        },
+        {
+          "id": "setUpClass (tests.test_gguf_byte_overflow.GgufByteOverflow)",
+          "status": "error",
+          "private_detail_sha256": "fc06c9c7e684f1185d811eb7ca22ee77b54761b4e5ae97bd341142abba260258"
+        },
+        {
+          "id": "setUpClass (tests.test_gguf_internal_types.GgufInternalTypes)",
+          "status": "error",
+          "private_detail_sha256": "17c7d9ab583a9d670978fe224a92ec2e94a9d7d83941652d1050f3b923fadb20"
+        },
+        {
+          "id": "setUpClass (tests.test_gguf_split_path.GgufSplitPath)",
+          "status": "error",
+          "private_detail_sha256": "ebf0e7832dea594ea7b453efd8804e3d9189da93a8ead129579e8716c252ba7d"
+        },
+        {
+          "id": "setUpClass (tests.test_gguf_wide_values.GgufWideValues)",
+          "status": "error",
+          "private_detail_sha256": "e2abce7f9ed9b3decc48d86d6aee3a4421e066beb29bb6b1f242dcdc51b4aa93"
+        },
+        {
+          "id": "setUpClass (tests.test_st_gguf_expert_count.FusedExpertCount)",
+          "status": "error",
+          "private_detail_sha256": "c06a8f60d513e3d8fc417b6555a34c8ab83314aba813681bfb697f0504d5c548"
+        },
+        {
+          "id": "tests.test_mimo_chat_template.MimoTemplateTest.test_template_fixture_is_the_release",
+          "status": "failure",
+          "private_detail_sha256": "068e4fe368dc64543f9d0a79d10ccff2c39da222784088129986872a53ffce5f"
+        },
+        {
+          "id": "tests.test_qwen3_coder_chat_template.Qwen3CoderTemplateTest.test_template_fixture_is_the_release",
+          "status": "failure",
+          "private_detail_sha256": "d1a2a68067d3295ca949890c1661132cca6e2ca4c49fbb87c995aa6826064ed3"
+        },
+        {
+          "id": "tests.test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+          "status": "failure",
+          "private_detail_sha256": "d5ebc200f5fbe8d7486a860b711b26953661192e210f98e8df2bda91954911d8"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+          "status": "error",
+          "private_detail_sha256": "2616dad36f3adb1593d9d30199de185c2c3932a06a3fe7481ec59c9144fffac6"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+          "status": "error",
+          "private_detail_sha256": "baad6dd5c1ebf87fbba97ea96e148ba920d567c9f66c0196667bf78127271303"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+          "status": "error",
+          "private_detail_sha256": "be02ac236245e96e0c6fbbdc90859411ca457c25f1f06896b2df9942220be2c4"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_start_status_stop",
+          "status": "failure",
+          "private_detail_sha256": "94a677acbc8ee0ff3c57ef959fe19a50e4e2e88721fc28813cd8bd7e6ccb9dad"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_start_status_stop",
+          "status": "error",
+          "private_detail_sha256": "69c9849e3feb50539dde31d4aaf52a13480e20602da9661a07f9460a25859439"
+        }
+      ],
+      "counts": {
+        "pass": 0,
+        "skip": 0,
+        "failure": 4,
+        "error": 9,
+        "subtest_failure": 3
+      },
+      "private_outcomes_sha256": "f9be80c7db0234f5b6dd6b861a0d444024ad3a8870e4093ca9d69a22a7032c30"
+    },
+    {
+      "source": "retained",
+      "configuration": "corrected",
+      "source_commit": "4eb227b872e01225b1ea9c4fb9293201bf279505",
+      "identity_checks": [
+        {
+          "path": "c/tests/test_cli_output.py",
+          "expected_sha256": "fe3058106145f6cb3f02966281e2c0cfb3b4d4ef3c9d234ac1322f338e8d98f2",
+          "observed_sha256": "fe3058106145f6cb3f02966281e2c0cfb3b4d4ef3c9d234ac1322f338e8d98f2",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_byte_overflow.py",
+          "expected_sha256": "ad508cb5842d2754cf6eb5668c6c5491e594894c406a94faf9a78132ab68bfad",
+          "observed_sha256": "ad508cb5842d2754cf6eb5668c6c5491e594894c406a94faf9a78132ab68bfad",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_internal_types.py",
+          "expected_sha256": "ea7477c6f6e8bacf5442beab584b6dd620b7983bb0fd529d47a9f03d19fbb145",
+          "observed_sha256": "ea7477c6f6e8bacf5442beab584b6dd620b7983bb0fd529d47a9f03d19fbb145",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_split_path.py",
+          "expected_sha256": "2b571d0df4abee87cba1f73b61c766e27cd8bbf6cae704143c5e517debb07e6a",
+          "observed_sha256": "2b571d0df4abee87cba1f73b61c766e27cd8bbf6cae704143c5e517debb07e6a",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_wide_values.py",
+          "expected_sha256": "a6df5c7b008d2bfb55e9c9898f7e4f0c1123a62a19f8817e6f52cd5afbbd0e6e",
+          "observed_sha256": "a6df5c7b008d2bfb55e9c9898f7e4f0c1123a62a19f8817e6f52cd5afbbd0e6e",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_mimo_chat_template.py",
+          "expected_sha256": "6921a63b659096d794ec03bfc218e81b335d5f511c11451205fe4cc5c58052e3",
+          "observed_sha256": "6921a63b659096d794ec03bfc218e81b335d5f511c11451205fe4cc5c58052e3",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen3_coder_chat_template.py",
+          "expected_sha256": "668e15157917858bc73793a339d69605d99c5ddd8f488443af5b350a9b6bdee4",
+          "observed_sha256": "668e15157917858bc73793a339d69605d99c5ddd8f488443af5b350a9b6bdee4",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen_image_cli.py",
+          "expected_sha256": "db4c1833f48a00beef031557adea59296e657985fe76964056d8a988e2e63eb7",
+          "observed_sha256": "db4c1833f48a00beef031557adea59296e657985fe76964056d8a988e2e63eb7",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_setup_flow.py",
+          "expected_sha256": "262700a408dfc4dbed2500d5f562dac4472ebe2ae5f9613eec9874bf64fbb7a9",
+          "observed_sha256": "262700a408dfc4dbed2500d5f562dac4472ebe2ae5f9613eec9874bf64fbb7a9",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_st_gguf_expert_count.py",
+          "expected_sha256": "ef275ff6c198d2e395642e38e7ced0c0b81d405fb08212ed3f359973beafce48",
+          "observed_sha256": "ef275ff6c198d2e395642e38e7ced0c0b81d405fb08212ed3f359973beafce48",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/mimo_v26_chat_template.jinja",
+          "expected_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+          "observed_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/qwen3_coder_chat_template.jinja",
+          "expected_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+          "observed_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+          "passed": true
+        }
+      ],
+      "selector": "1",
+      "CC": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+      "wall_s": 27.681338399997912,
+      "exit_code": 1,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "private_log": "cell-1.log",
+      "log_sha256": "992313a1b07f4392c8cc459b0cfcc987e41332c4b3ab049fe5d4d531fbaaf2e7",
+      "tests_run": 16,
+      "outcomes": [
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "7e7f8ca17cefdfc09a19d3193c8933c25bf923465452313a02522d7a6268b652"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "7e7f8ca17cefdfc09a19d3193c8933c25bf923465452313a02522d7a6268b652"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "7e7f8ca17cefdfc09a19d3193c8933c25bf923465452313a02522d7a6268b652"
+        },
+        {
+          "id": "tests.test_gguf_byte_overflow.GgufByteOverflow.test_byte_count",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_file_types_still_open",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_ids_past_the_table_are_refused",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_interleaved_ids_are_refused",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_split_path.GgufSplitPath.test_parent_names",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_wide_values.GgufWideValues.test_header_alone_keeps_offsets_in_int64",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_wide_values.GgufWideValues.test_unsigned_64_bit_values",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_st_gguf_expert_count.FusedExpertCount.test_fused_expert_dimension",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_mimo_chat_template.MimoTemplateTest.test_template_fixture_is_the_release",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen3_coder_chat_template.Qwen3CoderTemplateTest.test_template_fixture_is_the_release",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+          "status": "failure",
+          "private_detail_sha256": "9130039f1212a391c8437d02ac759bf41819770af77171d86bd767cd099e6ac4"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+          "status": "error",
+          "private_detail_sha256": "719263f3500a115c380f28f0d55f9792eb030891d3af19a938e5233380a6a09e"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+          "status": "error",
+          "private_detail_sha256": "f7f0ea23c21b2c4bff7155a800a9d3bd8ef88dedc88f2d78f46f04aa75b1032b"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_start_status_stop",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "counts": {
+        "pass": 12,
+        "skip": 0,
+        "failure": 1,
+        "error": 2,
+        "subtest_failure": 3
+      },
+      "private_outcomes_sha256": "e2a37f87dfc9cb0223d32e12000c577cce64f4aff1d05128bb3d0197be419552"
+    },
+    {
+      "source": "baseline",
+      "configuration": "corrected",
+      "source_commit": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+      "identity_checks": [
+        {
+          "path": "c/tests/test_cli_output.py",
+          "expected_sha256": "fe3058106145f6cb3f02966281e2c0cfb3b4d4ef3c9d234ac1322f338e8d98f2",
+          "observed_sha256": "fe3058106145f6cb3f02966281e2c0cfb3b4d4ef3c9d234ac1322f338e8d98f2",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_byte_overflow.py",
+          "expected_sha256": "ad508cb5842d2754cf6eb5668c6c5491e594894c406a94faf9a78132ab68bfad",
+          "observed_sha256": "ad508cb5842d2754cf6eb5668c6c5491e594894c406a94faf9a78132ab68bfad",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_internal_types.py",
+          "expected_sha256": "ea7477c6f6e8bacf5442beab584b6dd620b7983bb0fd529d47a9f03d19fbb145",
+          "observed_sha256": "ea7477c6f6e8bacf5442beab584b6dd620b7983bb0fd529d47a9f03d19fbb145",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_split_path.py",
+          "expected_sha256": "2b571d0df4abee87cba1f73b61c766e27cd8bbf6cae704143c5e517debb07e6a",
+          "observed_sha256": "2b571d0df4abee87cba1f73b61c766e27cd8bbf6cae704143c5e517debb07e6a",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_gguf_wide_values.py",
+          "expected_sha256": "a6df5c7b008d2bfb55e9c9898f7e4f0c1123a62a19f8817e6f52cd5afbbd0e6e",
+          "observed_sha256": "a6df5c7b008d2bfb55e9c9898f7e4f0c1123a62a19f8817e6f52cd5afbbd0e6e",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_mimo_chat_template.py",
+          "expected_sha256": "6921a63b659096d794ec03bfc218e81b335d5f511c11451205fe4cc5c58052e3",
+          "observed_sha256": "6921a63b659096d794ec03bfc218e81b335d5f511c11451205fe4cc5c58052e3",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen3_coder_chat_template.py",
+          "expected_sha256": "668e15157917858bc73793a339d69605d99c5ddd8f488443af5b350a9b6bdee4",
+          "observed_sha256": "668e15157917858bc73793a339d69605d99c5ddd8f488443af5b350a9b6bdee4",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_qwen_image_cli.py",
+          "expected_sha256": "db4c1833f48a00beef031557adea59296e657985fe76964056d8a988e2e63eb7",
+          "observed_sha256": "db4c1833f48a00beef031557adea59296e657985fe76964056d8a988e2e63eb7",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_setup_flow.py",
+          "expected_sha256": "262700a408dfc4dbed2500d5f562dac4472ebe2ae5f9613eec9874bf64fbb7a9",
+          "observed_sha256": "262700a408dfc4dbed2500d5f562dac4472ebe2ae5f9613eec9874bf64fbb7a9",
+          "passed": true
+        },
+        {
+          "path": "c/tests/test_st_gguf_expert_count.py",
+          "expected_sha256": "ef275ff6c198d2e395642e38e7ced0c0b81d405fb08212ed3f359973beafce48",
+          "observed_sha256": "ef275ff6c198d2e395642e38e7ced0c0b81d405fb08212ed3f359973beafce48",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/mimo_v26_chat_template.jinja",
+          "expected_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+          "observed_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+          "passed": true
+        },
+        {
+          "path": "c/tests/fixtures/qwen3_coder_chat_template.jinja",
+          "expected_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+          "observed_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+          "passed": true
+        }
+      ],
+      "selector": "1",
+      "CC": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+      "wall_s": 27.41800870001316,
+      "exit_code": 1,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "private_log": "cell-2.log",
+      "log_sha256": "d0f065ec5f08422d535b2d4a20ae85e0afd38920a6e43566c9d03a720e099cb1",
+      "tests_run": 16,
+      "outcomes": [
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "a684d991e593da50ad850471959498da4b3f1b2fd290d84f6abc738c7acc6280"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "a684d991e593da50ad850471959498da4b3f1b2fd290d84f6abc738c7acc6280"
+        },
+        {
+          "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+          "status": "subtest_failure",
+          "private_detail_sha256": "a684d991e593da50ad850471959498da4b3f1b2fd290d84f6abc738c7acc6280"
+        },
+        {
+          "id": "tests.test_gguf_byte_overflow.GgufByteOverflow.test_byte_count",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_file_types_still_open",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_ids_past_the_table_are_refused",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_internal_types.GgufInternalTypes.test_interleaved_ids_are_refused",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_split_path.GgufSplitPath.test_parent_names",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_wide_values.GgufWideValues.test_header_alone_keeps_offsets_in_int64",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_gguf_wide_values.GgufWideValues.test_unsigned_64_bit_values",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_st_gguf_expert_count.FusedExpertCount.test_fused_expert_dimension",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_mimo_chat_template.MimoTemplateTest.test_template_fixture_is_the_release",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen3_coder_chat_template.Qwen3CoderTemplateTest.test_template_fixture_is_the_release",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+          "status": "failure",
+          "private_detail_sha256": "14d20c5e548df947ff8c5124dc8f6d04e4ee572b82c74fd17abb17771e2326a6"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+          "status": "error",
+          "private_detail_sha256": "cbd825c88fff37139153477d48147a719bde2424e0cd7d1e2c8e3ef159074858"
+        },
+        {
+          "id": "tests.test_setup_flow.ServerControl.test_start_status_stop",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "counts": {
+        "pass": 13,
+        "skip": 0,
+        "failure": 1,
+        "error": 1,
+        "subtest_failure": 3
+      },
+      "private_outcomes_sha256": "12d375046b2ae03f79827c22e8a5579c57452759840dfb481ae366c57d13ce84"
+    }
+  ],
+  "complete": true,
+  "G5": "HOLD: discrimination only; required model/full-suite fixtures unresolved",
+  "GPU_model_starts": 0,
+  "production_changes": false,
+  "promoted": false,
+  "wall_s": 76.76552839999204
+}

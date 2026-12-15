@@ -1,0 +1,57 @@
+{
+  "experiment": "CASCADE-Q36-G5-GENERATE-001",
+  "source_commit": "1cbb508717d5ee23132aeff230b92bbd3e4fae4c",
+  "plan_sha256": "5364374e226fdd62cd654dc7d7172210312a165791633976066b83a63b4704e4",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-erycqcu9",
+  "steps": [
+    {
+      "name": "create-private-venv",
+      "command": [
+        "C:\\ProgramData\\anaconda3\\python.exe",
+        "-m",
+        "venv",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-erycqcu9\\venv"
+      ],
+      "exit_code": 0,
+      "wall_s": 4.798505600003409,
+      "private_log": "create-private-venv.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "owned_job_closed": true
+    },
+    {
+      "name": "resolve-binary-dependencies",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-erycqcu9\\venv\\Scripts\\python.exe",
+        "-m",
+        "pip",
+        "install",
+        "--dry-run",
+        "--ignore-installed",
+        "--only-binary=:all:",
+        "--no-input",
+        "--index-url",
+        "https://pypi.org/simple",
+        "--report",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-erycqcu9\\resolution.json",
+        "torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp313-cp313-win_amd64.whl#sha256=404a7ab2fffaf2ca069e662f331eb46313692b2f1630df2720094284f390ccef",
+        "transformers==5.24.1",
+        "safetensors==0.8.0",
+        "numpy==2.2.6"
+      ],
+      "exit_code": 1,
+      "wall_s": 0.7932469999941532,
+      "private_log": "resolve-binary-dependencies.log",
+      "log_sha256": "a8e06b707edd5b66a1462cbb52c534c1405aecbf04e756cd3b63ab7f417c0d8f",
+      "owned_job_closed": true
+    }
+  ],
+  "complete": false,
+  "GPU_model_starts": 0,
+  "installed_changes": false,
+  "G5": "HOLD: fixture provisioning only",
+  "wall_s": 5.599243100004969,
+  "error": {
+    "type": "RuntimeError",
+    "message": "resolve-binary-dependencies failed; preserve log, no automatic retry"
+  }
+}

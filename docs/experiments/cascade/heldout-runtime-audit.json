@@ -1,0 +1,133 @@
+{
+  "experiment": "CASCADE-Q36-G3-001",
+  "runs": [
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 0,
+      "measured_requests": 2,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1,
+      "measured_requests": 2,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 1,
+      "radix": 1,
+      "measured_requests": 2,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 1,
+      "radix": 0,
+      "measured_requests": 2,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_long",
+      "repeat": 0,
+      "radix": 0,
+      "measured_requests": 0,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    },
+    {
+      "phase": "profile",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1,
+      "measured_requests": 2,
+      "checks": {
+        "log_hash": true,
+        "memory_hash": true,
+        "chain_activated": true,
+        "sample_count": true,
+        "working_set_peak": true,
+        "private_peak": true,
+        "device_sample_peak": true,
+        "owned_cleanup": true,
+        "no_runtime_fallback": true,
+        "coli_cuda.dll_identity": true,
+        "cudart64_12.dll_identity": true
+      },
+      "passed": true
+    }
+  ],
+  "scope": "Private captured stderr/memory receipts, not physical GPU exclusion or exact instantaneous VRAM",
+  "passed": true
+}

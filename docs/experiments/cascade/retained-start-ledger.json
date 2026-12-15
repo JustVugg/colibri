@@ -1,0 +1,26 @@
+{
+  "experiment": "CASCADE-Q36-G4-001",
+  "maximum_starts": 4,
+  "attempts": [
+    {
+      "prefix": 0,
+      "radix": 0,
+      "selector": null
+    },
+    {
+      "prefix": 0,
+      "radix": 1,
+      "selector": "1"
+    },
+    {
+      "prefix": 1,
+      "radix": 1,
+      "selector": "1"
+    },
+    {
+      "prefix": 1,
+      "radix": 0,
+      "selector": "0"
+    }
+  ]
+}

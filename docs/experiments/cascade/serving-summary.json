@@ -1,0 +1,148 @@
+{
+  "experiment": "CASCADE-Q36-SERVE-001",
+  "scope": "native SUBMIT/DATA/DONE serving, not HTTP/OpenCode agent latency",
+  "production_changed": false,
+  "promoted": false,
+  "aggregate_model_gain": null,
+  "G2": "bounded native sampled-serving screen; not G3-G5 or reviewed integration",
+  "correctness": "Paired exact emitted bytes, token hashes/counts, prompt counts, stop/limit and sampler RNG call counts",
+  "rng_state_limit": "No extra final libc rand probe; exact seeded trajectory and sampler draw counts, not an independent RNG-state dump",
+  "backend_provenance": {
+    "kind": "retained installed reference binary, copied read-only to private staging",
+    "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+    "source_revision_of_binary": null,
+    "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+    "same_backend_all_arms": true,
+    "copied_files": [
+      "coli_cuda.dll",
+      "cudart64_12.dll"
+    ]
+  },
+  "blocks": [
+    {
+      "block": "short",
+      "prompt_tokens": 51,
+      "baseline_sampler_fraction_request": 0.6393628536662208,
+      "baseline_sampler_fraction_decode": 0.6578889560923405,
+      "estimated_clock_pair_overhead_s": 3.9685e-08,
+      "estimated_total_clock_overhead_s": 1.26992e-06,
+      "same_build_request_rate_changes_pct": [
+        130.30330041664993,
+        129.6295693716239
+      ],
+      "median_pair_request_rate_change_pct": 129.9664348941369,
+      "greedy_control_changes_pct": [
+        -0.2896187947972306,
+        0.021415139511105075
+      ],
+      "summaries_by_radix_flag": {
+        "0": {
+          "median_load_s": 5.965793900002609,
+          "median_sampled_decode_tokens_s": 28.111,
+          "median_sampled_request_tokens_s": 27.328530931029803,
+          "median_sampled_ttft_s": 0.05606445000739768,
+          "median_sampled_wall_s": 1.1709377000006498,
+          "empirical_sampled_request_p95_s_n2": 1.1714913000032539,
+          "median_inter_DATA_s": 0.03595009999116883,
+          "empirical_inter_DATA_p95_s": 0.036472599997068755,
+          "inter_DATA_count": 62,
+          "median_native_prefill_processing_tokens_s": 1580.9613567500928,
+          "median_engine_peak_working_set_bytes": 2773690368.0,
+          "median_engine_sampled_peak_private_bytes": 8408614912.0,
+          "median_total_gpu_sampled_peak_used_bytes": 9185689600.0
+        },
+        "1": {
+          "median_load_s": 5.946842400007881,
+          "median_sampled_decode_tokens_s": 67.124,
+          "median_sampled_request_tokens_s": 62.846491815666454,
+          "median_sampled_ttft_s": 0.03507030000764644,
+          "median_sampled_wall_s": 0.5091791000086232,
+          "empirical_sampled_request_p95_s_n2": 0.5101657000050182,
+          "median_inter_DATA_s": 0.015280100000381935,
+          "empirical_inter_DATA_p95_s": 0.015719900009571575,
+          "inter_DATA_count": 62,
+          "median_native_prefill_processing_tokens_s": 1589.5244033661504,
+          "median_engine_peak_working_set_bytes": 2773585920.0,
+          "median_engine_sampled_peak_private_bytes": 8396294144.0,
+          "median_total_gpu_sampled_peak_used_bytes": 9189064704.0
+        }
+      },
+      "decision": "promising_requires_held_out_confirmation",
+      "confidence": "two pairs per workload, no population confidence interval"
+    },
+    {
+      "block": "long",
+      "prompt_tokens": 1437,
+      "baseline_sampler_fraction_request": 0.5170138402560047,
+      "baseline_sampler_fraction_decode": 0.656634863018177,
+      "estimated_clock_pair_overhead_s": 3.9685e-08,
+      "estimated_total_clock_overhead_s": 1.26992e-06,
+      "same_build_request_rate_changes_pct": [
+        85.39536667506427,
+        86.49381176089499
+      ],
+      "median_pair_request_rate_change_pct": 85.94458921797963,
+      "greedy_control_changes_pct": [
+        0.15923419023815555,
+        0.34881372180060044
+      ],
+      "summaries_by_radix_flag": {
+        "0": {
+          "median_load_s": 5.943204950002837,
+          "median_sampled_decode_tokens_s": 27.959,
+          "median_sampled_request_tokens_s": 22.039164355195553,
+          "median_sampled_ttft_s": 0.33072105000610463,
+          "median_sampled_wall_s": 1.4519749500032049,
+          "empirical_sampled_request_p95_s_n2": 1.4565273000043817,
+          "median_inter_DATA_s": 0.03601824999350356,
+          "empirical_inter_DATA_p95_s": 0.03829490000498481,
+          "inter_DATA_count": 62,
+          "median_native_prefill_processing_tokens_s": 4679.346967540303,
+          "median_engine_peak_working_set_bytes": 2773501952.0,
+          "median_engine_sampled_peak_private_bytes": 9522597888.0,
+          "median_total_gpu_sampled_peak_used_bytes": 10017914880.0
+        },
+        "1": {
+          "median_load_s": 5.943969699997979,
+          "median_sampled_decode_tokens_s": 67.56,
+          "median_sampled_request_tokens_s": 40.98025412016169,
+          "median_sampled_ttft_s": 0.3096369999984745,
+          "median_sampled_wall_s": 0.780863899999531,
+          "empirical_sampled_request_p95_s_n2": 0.7810057000024244,
+          "median_inter_DATA_s": 0.015192649996606633,
+          "empirical_inter_DATA_p95_s": 0.015576600009808317,
+          "inter_DATA_count": 62,
+          "median_native_prefill_processing_tokens_s": 4683.155997982883,
+          "median_engine_peak_working_set_bytes": 2773719040.0,
+          "median_engine_sampled_peak_private_bytes": 9523109888.0,
+          "median_total_gpu_sampled_peak_used_bytes": 10016522240.0
+        }
+      },
+      "decision": "promising_requires_held_out_confirmation",
+      "confidence": "two pairs per workload, no population confidence interval"
+    }
+  ],
+  "cost": {
+    "starts_including_failed_setup": 11,
+    "diagnostic_wall_s": 16.71332419999817,
+    "screen_wall_s": 63.763358899988816,
+    "failed_setup_wall_s": 7.282074600007036,
+    "build_total_wall_s": null,
+    "observed_prior_compile_oracle_s_rounded": 113.91
+  },
+  "limitations": [
+    "One recipient/model/hardware/quantisation, full-sort sampled regime only; no universal nucleus gain",
+    "Native protocol latency, not HTTP/OpenCode/full-agent latency; public synthetic prompt bytes are fixed",
+    "Desktop left active, no physical GPU exclusion; greedy controls diagnose but cannot eliminate drift",
+    "Retained backend source revision unknown; this is not a freshly compiled integration-base CUDA backend",
+    "No full-vector forward-state comparison or task-quality/tool/cancellation/API regression in this trial",
+    "Prefill interval wraps q36_serve_start, including native tokenization/setup, not pure GPU prefill kernel time",
+    "Native decode tok/s includes sampling; inter-DATA intervals are not guaranteed individual token ITLs",
+    "Request empirical p95 has only two observations per arm; inter-DATA intervals are correlated, not independent population-tail samples",
+    "Load time is fresh-process startup with warm OS/file/driver caches, not a controlled cold-cache or power-cold measurement",
+    "GPU used memory is device-wide and sampled at nominal50ms; exact process VRAM allocation peak unmeasured",
+    "Peak RSS is the engine working-set high-water; private bytes are sampled, no helper children expected",
+    "Unknown aggregate workload weights and other models: no aggregate gain or saved engineering-hours claimed",
+    "Configured full-suite G5, held-out G3 and retained shared implementation G4 are pending"
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "experiment": "CASCADE-Q36-G3-001",
+  "scope": "held-out native Qwen3.5-9B prompt/context/seed confirmation; not other models or G4/G5",
+  "production_changed": false,
+  "promoted": false,
+  "blocks": [
+    {
+      "id": "heldout_mid",
+      "prompt_tokens": 263,
+      "pairs": [
+        {
+          "block": "heldout_mid",
+          "repeat": 0,
+          "exact_outputs_tokens_stops_rng_calls": true,
+          "request_rate_change_pct": 122.15011960300939,
+          "greedy_control_change_pct": 0.24937825761190968
+        },
+        {
+          "block": "heldout_mid",
+          "repeat": 1,
+          "exact_outputs_tokens_stops_rng_calls": true,
+          "request_rate_change_pct": 123.08347490554654,
+          "greedy_control_change_pct": 0.5179354000049985
+        }
+      ],
+      "candidate_on_profile": {
+        "sampler_s": 0.0867088,
+        "prefill_and_setup_s": 0.0964904,
+        "decode_wall_s": 0.4429671,
+        "request_wall_s": 0.539859600001364,
+        "decode_remainder_not_GPU_time_s": 0.3562583,
+        "sampler_fraction_request": 0.16061361139040767,
+        "sampler_fraction_decode": 0.19574546281202373,
+        "largest_observed_wall_interval": "native_decode_remainder_not_GPU_time",
+        "full_sampler_elimination_request_gain_upper_pct": 19.134645685219787
+      },
+      "prediction_check": {
+        "both_request_pairs_positive": true,
+        "candidate_fraction_below_preregistered_30pct": true
+      },
+      "decision": "context_seed_confirmation_only; G4/G5 and other-model coverage remain pending",
+      "radix_0": {
+        "median_sampled_wall_s": 1.205856299995503,
+        "median_sampled_decode_tokens_s": 28.883,
+        "median_sampled_ttft_s": 0.12140219999855617,
+        "median_engine_peak_rss_bytes": 2773551104.0,
+        "median_total_device_sampled_peak_bytes": 9356279808.0
+      },
+      "radix_1": {
+        "median_sampled_wall_s": 0.5416739499996766,
+        "median_sampled_decode_tokens_s": 72.0275,
+        "median_sampled_ttft_s": 0.09998015000019222,
+        "median_engine_peak_rss_bytes": 2773583872.0,
+        "median_total_device_sampled_peak_bytes": 9356279808.0
+      }
+    },
+    {
+      "id": "heldout_long",
+      "pairs": [],
+      "decision": "deferred_capacity_no_retry",
+      "observed_error": {
+        "type": "RuntimeError",
+        "message": "native request error: ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048"
+      }
+    }
+  ],
+  "screen_complete": false,
+  "screen_failure": {
+    "type": "RuntimeError",
+    "message": "native request error: ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048"
+  },
+  "prediction_longer_context_dilutes_gain": null,
+  "context_prediction_status": "not assessed when long workload is capacity-rejected; do not reuse pilot as a substitute replicate",
+  "partial_continuation": {
+    "id": "CASCADE-Q36-G3-CONTINUE-001",
+    "parent_experiment": "CASCADE-Q36-G3-001",
+    "authority": "Standing explicit autonomous-development approval; this decision does not retry the failed workload",
+    "source_evidence": "heldout-screen.json",
+    "observed_failure": "Native request ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048",
+    "decision": "Cancel heldout_long and all remaining starts for that block; preserve original inputs, context cap and partial evidence. Profile only the already completed heldout_mid block.",
+    "eligible_profile_blocks": [
+      "heldout_mid"
+    ],
+    "cancelled_blocks": [
+      "heldout_long"
+    ],
+    "additional_starts_maximum": 1,
+    "same_prompt_seed_and_artifacts_required": true,
+    "retry_failed_block": false,
+    "claim": "Partial held-out context/seed evidence only; no long-block or full G3 pass"
+  },
+  "cost": {
+    "starts": 6,
+    "maximum_starts": 10,
+    "screen_wall_s": 38.2541773999983,
+    "profile_wall_s": 7.481686500002979,
+    "postprocessing_and_preservation_wall_s": null
+  },
+  "limits": [
+    "New contexts/prompts/seed on one Qwen3.5-9B model, not held-out architecture/hardware/precision",
+    "Same retained CUDA backend source revision remains unknown; hashes match",
+    "Native protocol, not HTTP/agent latency; desktop coexistence, not physical exclusion",
+    "Two paired process repetitions per block; no population confidence interval",
+    "Only candidate-on profiled on held-out inputs; pilot baseline fractions belong to different workloads",
+    "Decode remainder is a wall interval including forward/transport; it is not measured GPU kernel time",
+    "The CPU-sampler elimination ceiling excludes possible transfer/synchronization effects of device sampling; those are unisolated",
+    "No full-vector forward-state, cancellation/tool/API or configured G5 regression qualification"
+  ]
+}

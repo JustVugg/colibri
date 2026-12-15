@@ -1,0 +1,2486 @@
+{
+  "experiment": "CASCADE-Q36-G5-CONFIGURED-002",
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "scope": "Read-only inventory after all C-build/Python stages; does not reconstruct availability at timeout",
+  "configured_entries": 295,
+  "available_entries": 135,
+  "available_with_depfile": 135,
+  "missing": [
+    "tests/test_qwen36_qpack.exe",
+    "tests/test_xdna_qt_state.exe",
+    "tests/test_qwen38_tokenizer.exe",
+    "tests/test_qwen38_native_weights.exe",
+    "tests/test_segment_runtime.exe",
+    "tests/test_segment_conformance.exe",
+    "tests/test_sample_nan.exe",
+    "tests/test_temp_env.exe",
+    "tests/test_kv_alloc.exe",
+    "tests/test_kv_share_kv8.exe",
+    "tests/test_kv_disk.exe",
+    "tests/test_e8_kernel.exe",
+    "tests/test_e4m3_vector.exe",
+    "tests/test_stop_ids.exe",
+    "tests/test_sparse_attn.exe",
+    "tests/test_index_topk.exe",
+    "tests/test_expert_ffn.exe",
+    "tests/test_xf16.exe",
+    "tests/test_xf_sse2_int16.exe",
+    "tests/test_xf_avx_i8.exe",
+    "tests/test_fmaf_exact.exe",
+    "tests/test_nofma_sse2.exe",
+    "tests/test_nofma_avx.exe",
+    "tests/test_int2_g32.exe",
+    "tests/test_lowbit_g16.exe",
+    "tests/test_xl16.exe",
+    "tests/test_vq2_g32.exe",
+    "tests/test_vq2r16.exe",
+    "tests/test_vq1_g64.exe",
+    "tests/test_vk_alloc.exe",
+    "tests/test_rans.exe",
+    "tests/test_int3.exe",
+    "tests/test_int3_load.exe",
+    "tests/test_fp8_passthrough.exe",
+    "tests/test_cuda_fmt_guard.exe",
+    "tests/test_cuda_lut_gate.exe",
+    "tests/test_ledger_map.exe",
+    "tests/test_fp8_load.exe",
+    "tests/test_qt_addrow.exe",
+    "tests/test_logit_nan.exe",
+    "tests/test_router_nan.exe",
+    "tests/test_i4_acc512.exe",
+    "tests/test_glm53_live_prefix.exe",
+    "tests/test_glm53_serve_framing.exe",
+    "tests/test_glm53_fp8_load.exe",
+    "tests/test_glm53_nucleus.exe",
+    "tests/test_compat_direct.exe",
+    "tests/test_compat_overlapped.exe",
+    "tests/test_st_shared_read.exe",
+    "tests/test_compat_prefetch.exe",
+    "tests/test_expert_store_ops.exe",
+    "tests/test_native_quant.exe",
+    "tests/test_affine_quant.exe",
+    "tests/test_qpack.exe",
+    "tests/test_qpack_layout_oom.exe",
+    "tests/test_affine_dequant.exe",
+    "tests/test_edge_runtime.exe",
+    "tests/test_route_trace.exe",
+    "tests/test_cli_args.exe",
+    "tests/test_oracle.exe",
+    "tests/test_qwen36_tier_int8.exe",
+    "tests/test_qwen36_tier_gguf.exe",
+    "tests/test_qwen36_tier_multidev.exe",
+    "tests/test_qwen36_tier_scale_budget.exe",
+    "tests/test_qwen36_tier_shutdown.exe",
+    "tests/test_qwen36_tier_release.exe",
+    "tests/test_qwen36_tier_invariants.exe",
+    "tests/test_qwen36_tier_take_error.exe",
+    "tests/test_qwen36_tier_fill_wait.exe",
+    "tests/test_qwen36_tier_autoplace.exe",
+    "tests/test_qwen36_tier_init_failure.exe",
+    "tests/test_qwen36_tier_fp8.exe",
+    "tests/test_qwen36_tier_stream.exe",
+    "tests/test_qwen36_tier_rollback.exe",
+    "tests/test_qwen36_tier_dense.exe",
+    "tests/test_qwen36_dnproj_batch.exe",
+    "tests/test_qwen36_tier_withdraw.exe",
+    "tests/test_qwen36_tier_layer_home.exe",
+    "tests/test_qwen36_tier_replan.exe",
+    "tests/test_qwen36_tier_promote.exe",
+    "tests/test_qwen36_tier_host_pool.exe",
+    "tests/test_qwen36_tier_hold.exe",
+    "tests/test_qwen36_tier_int8_engine.exe",
+    "tests/test_qwen36_dn_gpu.exe",
+    "tests/test_qwen36_cuda_profile.exe",
+    "tests/test_qwen36_ckpt_same_file_win.exe",
+    "tests/test_qwen36_cuda_chain.exe",
+    "tests/test_qwen36_trunk_dense.exe",
+    "tests/test_qwen36_tier_int8_decode.exe",
+    "tests/test_qwen36_cache_policy.exe",
+    "tests/test_qwen36_global_cache.exe",
+    "tests/test_qwen36_selected_loader.exe",
+    "tests/test_qwen36_layer_loader.exe",
+    "tests/test_qwen36_advice_schedule.exe",
+    "tests/test_qwen36_fast_experts.exe",
+    "tests/test_qwen36_prefetch_ring.exe",
+    "tests/test_qwen36_expert_file.exe",
+    "tests/test_qwen36_expert_convert.exe",
+    "tests/test_serve_poll.exe",
+    "tests/test_rss_anon.exe",
+    "tests/test_mem_available.exe",
+    "tests/test_exact_dot.exe",
+    "tests/test_798_guards.exe",
+    "tests/test_dsa_select.exe",
+    "tests/test_corpus_draft.exe",
+    "tests/test_cap_precedence.exe",
+    "tests/test_mirror_stripe_split.exe",
+    "tests/test_v4_hybrid_policy.exe",
+    "tests/test_k3_fill_budget.exe",
+    "tests/test_v4_gpu_devices.exe",
+    "tests/test_v4_bank_pair.exe",
+    "tests/test_v4_topk.exe",
+    "tests/test_ram_clamp.exe",
+    "tests/test_cap_mixed_width.exe",
+    "tests/test_eslot_inflight.exe",
+    "tests/test_glm_cache_index.exe",
+    "tests/test_ssd_probe.exe",
+    "tests/test_matmul_f32.exe",
+    "tests/test_matmul_f16.exe",
+    "tests/test_pipe_block.exe",
+    "tests/test_pilot_ring.exe",
+    "tests/test_moe_gs_guard.exe",
+    "tests/test_omp_tune.exe",
+    "tests/test_env_registry.exe",
+    "tests/test_compat_env.exe",
+    "tests/test_kvb_notice.exe",
+    "tests/test_gsgemv.exe",
+    "tests/test_qgemv.exe",
+    "tests/test_kv16.exe",
+    "tests/test_kv16_integer.exe",
+    "tests/test_olmoe_dot_i8_16.exe",
+    "tests/test_shard_kvb_refuse.exe",
+    "tests/test_qwen36_loader.exe",
+    "tests/test_kv_prefix.exe",
+    "tests/test_glm53_image_key.exe",
+    "tests/test_kimi_request_state.exe",
+    "tests/test_kimi_cuda_expert.exe",
+    "tests/test_colibri_read_trust.exe",
+    "tests/test_inkling_read_trust.exe",
+    "tests/test_olmoe_read_trust.exe",
+    "tests/test_xdna_execution.exe",
+    "tests/test_xdna_failure.exe",
+    "tests/test_gsgemv_sse41.exe",
+    "tests/test_qgemv_sse41.exe",
+    "tests/test_olmoe_dot_i8_16_sse41.exe",
+    "tests/test_st_f16_bf16_simd_sse41.exe",
+    "tests/test_i4_grouped_sse41.exe",
+    "tests/test_i4_grouped_sse41_o1.exe",
+    "tests/test_i4_grouped_sse41_no_contract.exe",
+    "tests/test_idot_ssse3.exe",
+    "tests/test_int_kernel_exact_ssse3.exe",
+    "tests/test_v4_gpu_devices.exe",
+    "tests/test_v4_hybrid_policy.exe",
+    "tests/test_k3_fill_budget.exe",
+    "tests/test_v4_bank_pair.exe",
+    "tests/test_deepseek_v4.exe",
+    "tests/test_v4_ownership.exe",
+    "tests/test_v4_serve_framing.exe",
+    "tests/test_segment_adapters_registration.exe",
+    "tests/test_edge_adapters_registration.exe"
+  ],
+  "artifacts": [
+    {
+      "binary": "tests/test_dsv4_mhc.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 65674,
+      "sha256": "a4c093bf3765afe44e62b8ede87e6a88c803299310cb62df9040afd3ff9468cd",
+      "MZ_signature": true,
+      "depfile_sha256": "d456c2ea483c295fc8384d52c6d330e09c3b4052270b2a74d63ff6ab1c0f3d41"
+    },
+    {
+      "binary": "tests/test_dsv4_quant.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 422887,
+      "sha256": "175189b13d4432ce4fc1524c686c4301603d33901763d487a42e4e3e68920b06",
+      "MZ_signature": true,
+      "depfile_sha256": "b794137577a03adb2a62922e0c91c778d3f91ab33839c953ca8d2857cc1c16bb"
+    },
+    {
+      "binary": "tests/test_qi_gemm.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 470935,
+      "sha256": "cd87730c7319a876acfe076fd7d8f966aaf1e46b7f61810c8ee9cc6643d1605c",
+      "MZ_signature": true,
+      "depfile_sha256": "286277fd10d4a4bdc0c8e1101696f386b1eae15a7b8ffba0aa1ea39103ee9e72"
+    },
+    {
+      "binary": "tests/test_spec_draft.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 91818,
+      "sha256": "9f4650a64f6bbd959b23e26a68cf52a7ef503b9f8e3e117f2512ba5dcfc1db3f",
+      "MZ_signature": true,
+      "depfile_sha256": "baed11d427412b9386bb4dec348c6be3242050b9c592544310ddd02f7952f55c"
+    },
+    {
+      "binary": "tests/test_qwen38_spec_alloc.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 361446,
+      "sha256": "a167fea89eec5d0001f1af757dd4d598b950f616373587f63c287c9785166f7b",
+      "MZ_signature": true,
+      "depfile_sha256": "84447d701fef6965e6991a339fde5e8444b5c66bf30f828822d2378f9f5c01ab"
+    },
+    {
+      "binary": "tests/test_qwen36_ctx.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2342558,
+      "sha256": "667c8d897f6d8ef6475b067962401782ebb40b9be15c5c9490e01a67b988bcae",
+      "MZ_signature": true,
+      "depfile_sha256": "aae4d9bc01d59fe37e8315696fc99d900fdfb821e69c3c20ba341223cf274f7c"
+    },
+    {
+      "binary": "tests/test_qwen36_prefill_control.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2348626,
+      "sha256": "bfbe15745a14edb4e2dee65d9fac52625efd56c82170446542d5fba4288fff94",
+      "MZ_signature": true,
+      "depfile_sha256": "ed34f1b094fac376794d6891585bfefeeb6afb309aa2556f7480b1bdf762b32e"
+    },
+    {
+      "binary": "tests/test_qwen36_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2348039,
+      "sha256": "6d4811951e16b4fd48b9803815be273805d98dc2d532c3fffe7ade00501abee4",
+      "MZ_signature": true,
+      "depfile_sha256": "4bd7eebc22d8d4600dbdf97b56563fa6e974d3d5a522b411e2ade99a44a96120"
+    },
+    {
+      "binary": "tests/test_qwen36_weight_alloc.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 505434,
+      "sha256": "7ea4f956b9d7eecd2f3ba93ffc5a97db85b29acd2e7347aa79bed5d42e6de972",
+      "MZ_signature": true,
+      "depfile_sha256": "c1ad8e5809f172f04f7e36a7d76e556fb1167cda2077b172d81b3973ac401fab"
+    },
+    {
+      "binary": "tests/test_qwen36_cache_route.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2346249,
+      "sha256": "684a749cf67605af78a2c7fecd293691cd09e1acc3c16a23e1cae4b3d5212a12",
+      "MZ_signature": true,
+      "depfile_sha256": "c3cf191ae4ab8796e61691f7a2302d7e666f26e65b30c3d8dc362d9a470b5e70"
+    },
+    {
+      "binary": "tests/test_qwen36_dense_batch.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2341610,
+      "sha256": "75f140e114229e1f098c5397f21cd93925ef87aaef733ceb599b7c80d485d630",
+      "MZ_signature": true,
+      "depfile_sha256": "cb8c2ad41b365b4285dd2d4a9aa13a2e97dd71bd806cb55f07394ebc24f90530"
+    },
+    {
+      "binary": "tests/test_qwen36_qpack.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_json_escape.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2338383,
+      "sha256": "e290db95092a0a8989235064773140c3581310792368de34d6218e703023beae",
+      "MZ_signature": true,
+      "depfile_sha256": "239a116493dd4f691c0d5b1ef8158e798b3d22f1e94cf5f7fa04f4145b6d03ee"
+    },
+    {
+      "binary": "tests/test_qwen36_dense_affine.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2344734,
+      "sha256": "e6059992c53069d5a0c119167f8b3f05712b01678b46a546eeec01d9c49dd6c6",
+      "MZ_signature": true,
+      "depfile_sha256": "8b1bc5136986d6c35566b1476400581c2f6b521cdcbcb59bbc6b6a377f7dac3e"
+    },
+    {
+      "binary": "tests/test_qwen36_tok_merges.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2342419,
+      "sha256": "3ac580b1af780a316499e8287272d5a9ff89135d8709539afb14c7f87eec9973",
+      "MZ_signature": true,
+      "depfile_sha256": "2c5bbd5a6fc611200faf5d2b1ae59f383b6b467ed63a91b4254e44def2eb69bf"
+    },
+    {
+      "binary": "tests/test_qwen36_eos.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2294872,
+      "sha256": "4d68ac906dc358f5b3831c8aa2d7b835610f129e27100737fba23c070809eee9",
+      "MZ_signature": true,
+      "depfile_sha256": "0188f4543c87754a7f40ac065df50df367d5341772765732ab523ead44f854d1"
+    },
+    {
+      "binary": "tests/test_qwen36_mtp_depth.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2296276,
+      "sha256": "8196e48fc8f254192624ec1c896804aa41ee3cc2918e79268401eb7796c1ae22",
+      "MZ_signature": true,
+      "depfile_sha256": "935eb7f1beab135d9f61664c8ed0d0e008b21b037e635b2d0bb979e16eaff28d"
+    },
+    {
+      "binary": "tests/test_qwen36_tok_truncated.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2337307,
+      "sha256": "47f65d2049c07f77adf926f7f57654567fe14165f57a77b4f786f2440c0a484c",
+      "MZ_signature": true,
+      "depfile_sha256": "c49a83ea0fa1fabdf80ac577a1d8840965b976366f3c3d6fe79b5f10b74ef449"
+    },
+    {
+      "binary": "tests/test_qwen36_encode_oom.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2337912,
+      "sha256": "a810486bf57b3f86ac19c75b0530ab137b77d2dc3983b3e7fcdec59251cc74e1",
+      "MZ_signature": true,
+      "depfile_sha256": "1a9316670777fa3977d3d9154fa5a61cc2083565dd6bcac3da776d8f05ebafa4"
+    },
+    {
+      "binary": "tests/test_qwen36_slot_int8.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2339617,
+      "sha256": "61dac4a480fd086b4e65b2dbde5b5992138ea29aaf5115faed5bf9a7045be5c3",
+      "MZ_signature": true,
+      "depfile_sha256": "29506bfdc60dfb3d0c9da1fcdfaba3603d66f843ca9239bc0f9e4b35385153b0"
+    },
+    {
+      "binary": "tests/test_qwen36_cap_precedence.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2336284,
+      "sha256": "f1166613375adf55b43c51a32320996b4302852f24513a48603d5d8a1333cd32",
+      "MZ_signature": true,
+      "depfile_sha256": "ecd4cc54627d618008be411a4b8e589b0b3e6af181a703536d17a1b89107efc4"
+    },
+    {
+      "binary": "tests/test_qwen36_dense_idot.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2337983,
+      "sha256": "dfd8a712f848426fc9e67c55608b71885a3f527ea26b83e627f7b58f10c3403c",
+      "MZ_signature": true,
+      "depfile_sha256": "cc32035a8cfb7ec7dbdc1e2a44f6cb37e247292dbbbf1821b39c6164397cf3bf"
+    },
+    {
+      "binary": "tests/test_qwen36_tokenizer.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2296667,
+      "sha256": "303a30fd8f988080c58d7978cad9408f148aca632ce997cbbf032d93f4c730e5",
+      "MZ_signature": true,
+      "depfile_sha256": "a1095b209e8c8cf80b24c33b53dc8ead29cb398af7dbd86d738eb0326885c668"
+    },
+    {
+      "binary": "tests/test_qwen36_tokenizer_flint.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2294675,
+      "sha256": "e7a42d92396495692072c1f823936a727355f98c6e4d07e4811db43637ca308e",
+      "MZ_signature": true,
+      "depfile_sha256": "34b1dd22209b2f17a26e9914e0694d2b05a5031f993d10a5601bbb1e5b83580c"
+    },
+    {
+      "binary": "tests/test_qwen36_tokenizer_o200k.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2294675,
+      "sha256": "27486d9c0f6e1f6e8685d8633b38e3ec1d5e658a10ce37daa59e1c9b53db9a85",
+      "MZ_signature": true,
+      "depfile_sha256": "5c8a795bf48709e03e608ad6fed793d7cfbc160aa6f772d2a0de45982c8cbe70"
+    },
+    {
+      "binary": "tests/test_qwen36_sample.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 179257,
+      "sha256": "e5bf613fa744745534deb790f8a89665db3879a9707bde912991a04400bd87bb",
+      "MZ_signature": true,
+      "depfile_sha256": "fecfb83043c37d56261897c56c393c31ae9a18ff18d8e356f8155f01cf1f4f19"
+    },
+    {
+      "binary": "tests/test_qwen36_sample_radix.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 159728,
+      "sha256": "8e43e5b628b2ca7b925f22aa488830357ac2d9526071b9dc765c6b4b9d68f439",
+      "MZ_signature": true,
+      "depfile_sha256": "659e873b06115e1ae2ab994b1472bc72c736a798876ba2adb6bee444d75ecfb8"
+    },
+    {
+      "binary": "tests/test_serve_sentinel.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 68569,
+      "sha256": "f473df4240f8b646d80de88d8d430ae19cb86a23a06c38724b153db6bb7707c7",
+      "MZ_signature": true,
+      "depfile_sha256": "7a1c11b3569d635d2befa46e4933b82b8ae78779b823d6072a5cea9b56ee2ef8"
+    },
+    {
+      "binary": "tests/test_cluster_protocol.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2025093,
+      "sha256": "2caac037c1c9257d48ff0dfdd009bcdd593ec8085dadbb27e407ba715b0325bb",
+      "MZ_signature": true,
+      "depfile_sha256": "b85e7739894ed589df3618eec492f21e74897d2462027da74305462e68d6bf3b"
+    },
+    {
+      "binary": "tests/test_dsv41_cluster_protocol.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1694462,
+      "sha256": "0b2211bda712be1846675e727894daa051e2374c3f102b304827fe30ecd4d2af",
+      "MZ_signature": true,
+      "depfile_sha256": "0a332f4e40b6e6c7aeaaf2341a3a499da72584e8860727c4b4653802adc206f8"
+    },
+    {
+      "binary": "tests/test_ue8m0.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 65770,
+      "sha256": "8ec6d9db5c33ba3e371d51410272d39833b69e6063a147e4c594d9b35a9cf56d",
+      "MZ_signature": true,
+      "depfile_sha256": "c50b06326f7400db7b4e3fcaa01fbdc928f418fa5bf07aba596461c48700a379"
+    },
+    {
+      "binary": "tests/test_xdna_qt_state.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xdna_prepared_state.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 477546,
+      "sha256": "893ea4b6338cdbcdfd56e86f49c02f0097adc4dfe9054eec41ce81df60c23852",
+      "MZ_signature": true,
+      "depfile_sha256": "afff4c1ab9f494e9aa2a9069652e6cbe18992b6392930fc4158e1303e5b7848f"
+    },
+    {
+      "binary": "tests/test_xdna_registry.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 464262,
+      "sha256": "83d3bcee6d813dc656f89df85a10e25eb0200ec6bb17ead722a8d04f97ddddf7",
+      "MZ_signature": true,
+      "depfile_sha256": "399319f43b8ad110ec70b7ce04dfe7bfc9e07318f8c97658a97ba949e443cd10"
+    },
+    {
+      "binary": "tests/test_json.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 76159,
+      "sha256": "1d5906ca938eefc8272ea8bad9754423834915d318e2cadeb5a4a9496b6c8123",
+      "MZ_signature": true,
+      "depfile_sha256": "68f5fd304f638a1a39286951eaf87996281b03e5ef4d84162d340531ae3a24c5"
+    },
+    {
+      "binary": "tests/test_tok_o200k.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 185487,
+      "sha256": "d0aaa1f1a52f8614029a3d7f199f24e04215abf1a30b1da40264e49c15b01ca5",
+      "MZ_signature": true,
+      "depfile_sha256": "847f80b9221cc995a5d40bbcd7324dacfa0ce49d5b1f323ba25ac7b886b90bef"
+    },
+    {
+      "binary": "tests/test_tok_gpt2.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 525306,
+      "sha256": "e5bef612cfb4fd48dca5cab9de1f4ecad409266f062ac2e6b01a7106ad442da4",
+      "MZ_signature": true,
+      "depfile_sha256": "c04137689e0ea0a44adfd8899cfafdf8d37528eaed51e2a7ef0679b6414e0122"
+    },
+    {
+      "binary": "tests/test_tok_deepseek.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 185507,
+      "sha256": "b93d3d95233821c4105c4f42d0047e1dc41f39ac184395a87811bc3eb926f2cf",
+      "MZ_signature": true,
+      "depfile_sha256": "e107fe140923a2a6577b90b2a828c38bb779f40dcf16a59bb4d9409fe73d3293"
+    },
+    {
+      "binary": "tests/test_tok_tekken.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 183951,
+      "sha256": "6353b5be623976e10f492bb0cf7547dbb5e0d4f880a9160591936cbe72ad85fd",
+      "MZ_signature": true,
+      "depfile_sha256": "050a0bd6404dce1a785c6404edabefc7f8410cbd1c0312ef973e3835b3843c3b"
+    },
+    {
+      "binary": "tests/test_k3_ram_budget.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1533980,
+      "sha256": "2ff84885be555de3e221a20423edae6ba2e3fe7e1cd7e72810969d8636322984",
+      "MZ_signature": true,
+      "depfile_sha256": "e8414c679fd37cfe477b59168a29b0ac3259e0f7bf74a8da83e93f37645e5a99"
+    },
+    {
+      "binary": "tests/test_k3_mmap.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1540677,
+      "sha256": "f4dc4d9705ce11fc1e93a4656183f800da8959395b51b436c2a05035fc5e8ae5",
+      "MZ_signature": true,
+      "depfile_sha256": "3bc2e25a50e430cef8964efab0df932587802bc280fbb5c0edf54f0a4a8826b5"
+    },
+    {
+      "binary": "tests/test_tok_kimi_tiny.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 182028,
+      "sha256": "0f5e69c3136e9b478a2637e5b77177dda89719f7b845d2976b3635c99ac4566f",
+      "MZ_signature": true,
+      "depfile_sha256": "4bedfa99f30d92166da81717c6af1c4099aaa76c044903d11f65ecd5e6278489"
+    },
+    {
+      "binary": "tests/test_st_pread.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 251035,
+      "sha256": "7dc63fc0dececf3948f316fcc3eb7a526d1b660c4d2a8dbe6037e00975b50675",
+      "MZ_signature": true,
+      "depfile_sha256": "ebf44e872ba86e74cac3c6ecc24d1f679b11a9fdc53834914f36a2779bc7c2c0"
+    },
+    {
+      "binary": "tests/test_st_slice.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 253743,
+      "sha256": "035682e6d8c48285d562304e9fa201aba160906efe1e4ef9c6a91ff44015a34f",
+      "MZ_signature": true,
+      "depfile_sha256": "dde6bc996f252067baa5c9984bd3ce12c8225e50b154c41fa6129870054a46d6"
+    },
+    {
+      "binary": "tests/test_qwen38_tokenizer.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen38_config.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 219348,
+      "sha256": "607792b3f9d0f39eab739204a010183e4f0298d9280870f5e804149ae92c18fa",
+      "MZ_signature": true,
+      "depfile_sha256": "7dce8ab26d794a7df967e875de4c333fadb5040c69b55713c7c7c69e587375d9"
+    },
+    {
+      "binary": "tests/test_qwen38_ple_gguf.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 681218,
+      "sha256": "2e23ce0ad1306f7d291fbf301916ba2b491b7d82f96f7dac39461bdeef643b58",
+      "MZ_signature": true,
+      "depfile_sha256": "75ae4d828652892ac3b5776a3a826f48473acd5fc177e11eaa54d5bdbd023736"
+    },
+    {
+      "binary": "tests/test_dsv41_serve_budget.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1694452,
+      "sha256": "4f018c79500434d8d500a49d156594e7b2d40eae6a8624dddd715d8eb6c24d0b",
+      "MZ_signature": true,
+      "depfile_sha256": "6a9a882e6e63b52a3252ef110ef64ec0c41bce10999e1ddcaf5db5358c87a7d4"
+    },
+    {
+      "binary": "tests/test_dsv41_untrusted_load.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1694966,
+      "sha256": "16735f19bb8c5b03f5df794f965cc4b55a1698e0d6b9bb04df5e15b4e1533d19",
+      "MZ_signature": true,
+      "depfile_sha256": "6a43fa63f2d98b538758ed6c16d571caff1fc985360a92c0ee8f3218dd26b1cc"
+    },
+    {
+      "binary": "tests/test_dsv41_scratch_pool.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1696704,
+      "sha256": "176c48c3428964e975da7b3cd716d2685eea509a7385a134197c1a1cf7259c79",
+      "MZ_signature": true,
+      "depfile_sha256": "9e98394d2c9880d89caa1bf319f68537403c3ce9dedab337728d248bbeb95bb6"
+    },
+    {
+      "binary": "tests/test_dsv41_candidate_ids.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1699695,
+      "sha256": "a87faac11dee42faffe031e11b2a5230d736fb0ab834f1fefd29fc71b51e8f4c",
+      "MZ_signature": true,
+      "depfile_sha256": "afbbbf83a1d605f24ec008211d114fa02e32b717f80904e9b722fa02ba5451c3"
+    },
+    {
+      "binary": "tests/test_dsv41_engram_stage.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1704694,
+      "sha256": "56044be78a2172f8d6805e6a70ad7b0e848267e99505ceeb9a715f1b8688ccde",
+      "MZ_signature": true,
+      "depfile_sha256": "187497a758a56c712c5b5e00bc5be988fbcb92e03fced4bb21b9c0cd73d66365"
+    },
+    {
+      "binary": "tests/test_dsv41_hc_post_team.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1700981,
+      "sha256": "9e877dfebcf63f79530d8d25d99bd0572de862c6aeb2c44a2e980ca6cb0df54c",
+      "MZ_signature": true,
+      "depfile_sha256": "6450b6fcb65b3434b1393ed75046b4096f1e0ed8b6316eebaee97832856b9b55"
+    },
+    {
+      "binary": "tests/test_qwen38_idot.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1137145,
+      "sha256": "5f6289c14ca9b5dc0b18daee6612e4a516aed884d5f7b3ab86bf4ef151445d49",
+      "MZ_signature": true,
+      "depfile_sha256": "0939e4870a2865883129c954a1ffa9d9bdc1cef15bdb9a0ee1ce62b748a4fb58"
+    },
+    {
+      "binary": "tests/test_draft_vocab.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 86466,
+      "sha256": "8d7df0b90744cf4e1fa956d2caa7f52e50a42bf6427b2fa8ab0a361bd09683db",
+      "MZ_signature": true,
+      "depfile_sha256": "d401a873a4c3d0cb89024db4ea84d9f1db8feee45caa193c91fb0419f7ed8edb"
+    },
+    {
+      "binary": "tests/test_qwen38_draft_head.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1198330,
+      "sha256": "d378de39c2c78eddf3b853756727602a53b3f5382fe1107b221a85cda7837757",
+      "MZ_signature": true,
+      "depfile_sha256": "2a4d6f79a966552107a74a3646704900bcf92b5f951c8c65c77d6d5d57f664f1"
+    },
+    {
+      "binary": "tests/test_qwen38_int4_experts.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1412578,
+      "sha256": "b2e859a6df171dc41c2d0732893c90a7c277a1fb048172c100b76d4f9fb634dd",
+      "MZ_signature": true,
+      "depfile_sha256": "2ab44a1a26ac36c972210b3ee922902e2768b1694d7fd30836114c3fa6714643"
+    },
+    {
+      "binary": "tests/test_qwen38_mxfp4_experts.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1402938,
+      "sha256": "119e6605311156aab45eb5e2ab680bab1638a5f7bbf4378aa20245e48ee07628",
+      "MZ_signature": true,
+      "depfile_sha256": "bc649c472439bc3ccaad9e9322cddfb9cbb2a7b87f204748fb6d13d551356b3e"
+    },
+    {
+      "binary": "tests/test_qwen38_igpu_defaults.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 179481,
+      "sha256": "31af17ec5a8046191bb9a6472cfc207890c8145aba7d1af4329a9ec734f1c147",
+      "MZ_signature": true,
+      "depfile_sha256": "67b4d63af91adf8531eba672c06503f89fec899772057545218314fd9a92e60b"
+    },
+    {
+      "binary": "tests/test_qwen38_cache_grow_floor.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 628813,
+      "sha256": "2a440aa78d48b69c1fb45c094d981f91cd80a2fae5ef91e46dd757bba6bb9e17",
+      "MZ_signature": true,
+      "depfile_sha256": "3a4ade68225b48e6502ab33cc523e1d5e411d904751998877a0df14bb04922ce"
+    },
+    {
+      "binary": "tests/test_qwen38_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 206235,
+      "sha256": "a8ddb7ebb44114e50f1951199aacd490f5489088b0f76abd6ff467d9718e6043",
+      "MZ_signature": true,
+      "depfile_sha256": "ed7f85952522fd52d7c64aa6ce73019551eb7f8aa486966817ec518ff8c254c0"
+    },
+    {
+      "binary": "tests/test_qwen38_vision.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 481612,
+      "sha256": "a5efbf0a37d8f37d7611b89a0ff107a3fc345fd14c255ffcf1d8d42e137d9429",
+      "MZ_signature": true,
+      "depfile_sha256": "f18e00094dd1ce9670772db05184b1b043cf7acf2f4d9949968c49a334ed9618"
+    },
+    {
+      "binary": "tests/test_qwenimage_encoder.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 575246,
+      "sha256": "9ca399794171731febf864884f0f4f170f32ef9f05d276f92abea3f880cb3c37",
+      "MZ_signature": true,
+      "depfile_sha256": "550450ee70599c12378cd3de1b95c991e97581e6dbee2cc7be23aec4c5ffdbce"
+    },
+    {
+      "binary": "tests/test_qwen38_prefix.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 190641,
+      "sha256": "92ad5083b53a8b7e153e72b4999e3e2d17667ffebee1af602b2c140daec0d83d",
+      "MZ_signature": true,
+      "depfile_sha256": "2e0db9215cf910f3be05cab7f813aa704d7f7593195f9b52240757988017f4f9"
+    },
+    {
+      "binary": "tests/test_qwen38_metrics.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 179873,
+      "sha256": "773d0871538bddaad0086a70aeaf8bd6186e3c5a8a0c4e9ddb0121f1906eb2cc",
+      "MZ_signature": true,
+      "depfile_sha256": "d82c7333ed16d2e4cfd1612e29bad4b805a0756057c674ff8d211f1dc8b16375"
+    },
+    {
+      "binary": "tests/test_qwen38_ple_reads.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 707412,
+      "sha256": "08e259a406dd9452324ecb731f05e09a8b7918abf58b33f5faa94eca9aaa38a0",
+      "MZ_signature": true,
+      "depfile_sha256": "16f577a5c1314a15ad2a461e23c86e3c1e2aebe43966bd3231f403ffe9a1fcd0"
+    },
+    {
+      "binary": "tests/test_qwen38_native_weights.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_st_map.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 222762,
+      "sha256": "a99da568d1826c3e31c8eb4693421f97d0c126ed1ca2d75b329a5b7b209c0400",
+      "MZ_signature": true,
+      "depfile_sha256": "7ed871f4eefafc009bddd232b473ac516485f288e30ef593cdd3baffc02689fc"
+    },
+    {
+      "binary": "tests/test_dup_name_refusal.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 222314,
+      "sha256": "ea5df330227157e99f4074e3cfadf44c8341ab4481b2bb053cb3a00b961d1833",
+      "MZ_signature": true,
+      "depfile_sha256": "a83ea58ca2fe9f46f79cef7210a7e534a5efae3eec3aaeef4f750866dc891d6e"
+    },
+    {
+      "binary": "tests/test_st_shape.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 223646,
+      "sha256": "98466e1dddbe016db0fc62c2ed22f6ce65849fb347d38b0cd79184d6cfabecfd",
+      "MZ_signature": true,
+      "depfile_sha256": "331b906a1579f8cfc76afee0aac2dd5988bd3c2fc22bdddd68b3cfebdfa7898d"
+    },
+    {
+      "binary": "tests/test_st_f16_bf16_simd.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 102181,
+      "sha256": "3e8085db58a32f0fd98df1e2c89c0c76087c492adb6f8fc60ad98f6bb9c8b323",
+      "MZ_signature": true,
+      "depfile_sha256": "7a71e2e61808fe993053b94210c7ec2260dd4495f074164786a8bbcad459f0b2"
+    },
+    {
+      "binary": "tests/test_st.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 60760,
+      "sha256": "2fa2ce8d016b02314961830eec335b21ceea692cdde1ab85a4e41edf0ec526f5",
+      "MZ_signature": true,
+      "depfile_sha256": "20d69b6214c7bb14c729cb42e54abb3a6ee777e83079723f14962d82cd94ac67"
+    },
+    {
+      "binary": "tests/test_st_mirror.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 179893,
+      "sha256": "6bcb1eea9d029166d8ff22d772dacc3cb378309db3d160724e3213b48c565207",
+      "MZ_signature": true,
+      "depfile_sha256": "531550728210ef5669bafd45c8cebaac7c261deb77502a5b7a30a9988aa39360"
+    },
+    {
+      "binary": "tests/test_st_mirror_gguf.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 150192,
+      "sha256": "764d46b34afc2d98469b4cb32908947cbcd2fba235e7ad5867e70c3e3a12068b",
+      "MZ_signature": true,
+      "depfile_sha256": "d604ebe20faca9f2253be4c93ac6f7a900fa7dcfa254fd1ef5a911b9846e4be7"
+    },
+    {
+      "binary": "tests/test_st_overlay.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 179417,
+      "sha256": "12ba180ffce4673d235c49bd8e96a09ab7fb7a2c454b9b24be8629de76708032",
+      "MZ_signature": true,
+      "depfile_sha256": "593fe8cd7a7389fb3ad991cdfb61385fbbd28a9a0f9f8dcd2cc32eb7f5d568b6"
+    },
+    {
+      "binary": "tests/test_compat_mem.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 61734,
+      "sha256": "ce5f37041bba1d6ef434cd326c58858e167de98859b59eb0a205aea2883b41b9",
+      "MZ_signature": true,
+      "depfile_sha256": "7ad26f74762989bc367c0394c5bfe52508ad4732aac42fbab3fd9f5d877d9495"
+    },
+    {
+      "binary": "tests/test_compat_rss.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 130411,
+      "sha256": "05a1b4e6a5c05ceec677f339455c33238726aee53be902d4092db10d2cd5c9ad",
+      "MZ_signature": true,
+      "depfile_sha256": "646414a58b0129b8f757d1bd9c4d684edcb42f07fb6abc12f7c899307c19a4b9"
+    },
+    {
+      "binary": "tests/test_compat_cgroup.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 81375,
+      "sha256": "78aec1ef6097741df209a0c15693520c9d5803e50a247d071cf8a59591b6cb82",
+      "MZ_signature": true,
+      "depfile_sha256": "990951df939413f507e9eec62ac69dc091ddb269826baf9a9a7d7a1091ffbbaf"
+    },
+    {
+      "binary": "tests/test_st_missing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 60718,
+      "sha256": "eaf0dedec2bc40a49cd3538499bd8850ac211f39191e49ab929336a70eb25fa8",
+      "MZ_signature": true,
+      "depfile_sha256": "799b3da99453a22040dc821d0a3cb569db64992d440b1f6c4943aeb10fe2c2fd"
+    },
+    {
+      "binary": "tests/test_st_range_rep.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 177238,
+      "sha256": "9a688187b314a54eaf80afd9044095773344d77d2695309c4c6ea10004377270",
+      "MZ_signature": true,
+      "depfile_sha256": "bf4cb426f256044d9d2fe2ff211e0a3cb4311131868814ad59f1ad24ea1570bd"
+    },
+    {
+      "binary": "tests/test_tier.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 61230,
+      "sha256": "09fd684ffa75d5fc7cbcf96d405848b442aa14d6e732abb1411f04f9da0322f9",
+      "MZ_signature": true,
+      "depfile_sha256": "0b0a55fb30f60dbfe10b103458c265a8b6d90da121411e99140a2347f8adfb44"
+    },
+    {
+      "binary": "tests/test_grammar.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 99431,
+      "sha256": "6baaeaa5a854502c4fac54f052f95060aeb1b047daca0e6deddd272e7ed7cded",
+      "MZ_signature": true,
+      "depfile_sha256": "d3303a13f843628b9b4df01ac87040d8e406cba1792b20597fb0ed5d6c14bb0e"
+    },
+    {
+      "binary": "tests/test_own_file.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 71005,
+      "sha256": "8c02126681c6fb1298d90546631165b4ed5b7396e32dcd513e1943a8762e1bd7",
+      "MZ_signature": true,
+      "depfile_sha256": "e44419cd9884a0552eb62e8a7913c0e9d1015aa4c0329c22ac8a1d25906a05e4"
+    },
+    {
+      "binary": "tests/test_rope_invfreq.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2027134,
+      "sha256": "96c463d4e4572421a7f397bd7f6e812a510cd145c22d16c3bce55f1b061a0c91",
+      "MZ_signature": true,
+      "depfile_sha256": "74d28095c389106111cd333043bd9dc75777b18edbc0dad8dd9a5ce020bb35db"
+    },
+    {
+      "binary": "tests/test_grammar_cache.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2026244,
+      "sha256": "de7467960ceff9fe2a1b5de7587c33e4ae77fece9853b2ff0d8fbf1273ba7670",
+      "MZ_signature": true,
+      "depfile_sha256": "c35842ed6e3b318d50f390a330b109719e435ce42e20ad4b1a4b7612571173f1"
+    },
+    {
+      "binary": "tests/test_gq_r16.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 963065,
+      "sha256": "7bad8e54ba6758a43cae2f172f11b2eb24d30434ed8b6cad6e2736cf9c67e8c1",
+      "MZ_signature": true,
+      "depfile_sha256": "b6d52768bceedfa27727f07090b0c75724d641a874e0e0bfda59a983664f6f22"
+    },
+    {
+      "binary": "tests/test_gq_signs.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 929047,
+      "sha256": "a1de86976c17c172e7fecdfea453b4546e1497878f7ee068e630c1c24b67e8e7",
+      "MZ_signature": true,
+      "depfile_sha256": "037a43b6811656730adac684480fd5ea396289a0847cbd68e506f02776959567"
+    },
+    {
+      "binary": "tests/test_gq_rows_exact.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 910337,
+      "sha256": "d9c943289e56fc2ba8822e7bb621683312ef33e5f949b8ec4af02845a16bbfd0",
+      "MZ_signature": true,
+      "depfile_sha256": "a1f54a9ea1e8749fb1c6718d6be4eb478e47a776c2b6a10fb76ca2d8e1752de1"
+    },
+    {
+      "binary": "tests/test_gq_q2_k.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 745845,
+      "sha256": "8f557cd37b168f95062dd69919debf564e53fa16864d49f93243dcc312e0c73d",
+      "MZ_signature": true,
+      "depfile_sha256": "7057b676d1cebadfc2246fab1dc765b5adbd4242b2ca9822f42fb0a4991147c3"
+    },
+    {
+      "binary": "tests/test_qwen36_attn_grouped.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2426450,
+      "sha256": "b3bd60ea0a82efddae80ae41df59ff91fc24f363c8e9228339e6bbb31d717c79",
+      "MZ_signature": true,
+      "depfile_sha256": "f70869985160711dea75d730354301bc967a84004ce44752f8c2da674f721f15"
+    },
+    {
+      "binary": "tests/test_gq_f32_fused.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 508009,
+      "sha256": "63f0ef987fe1d70a21d28d32e7fe7e80463805ed876559a87e2e654b92d94ad7",
+      "MZ_signature": true,
+      "depfile_sha256": "c7a9fc3509e9d65ec9f2d83cca543fea3591683b6605e2bec618ffbec79f4dd3"
+    },
+    {
+      "binary": "tests/test_gq_matmul2.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 962822,
+      "sha256": "3123b5802a8fc5cd7ae5f1c32fb03a25504c4f0922f02d06700645626a24761c",
+      "MZ_signature": true,
+      "depfile_sha256": "d29bf641032a057687e29e9120db6454aaeb9afc8b539d264d76eca4ed0cdf0f"
+    },
+    {
+      "binary": "tests/test_gq_grid512.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 275057,
+      "sha256": "f5359fed868f9d9770774fa5587321232b59cf766d102abf130d909cae92def1",
+      "MZ_signature": true,
+      "depfile_sha256": "925a3868cd08e6c5ee1cbd32fb1f67df1ac5ac6862f9aac333ca11bf76d4c3c9"
+    },
+    {
+      "binary": "tests/test_rows_f8.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 609299,
+      "sha256": "7a4b929117408fbc12bf452c07635e4c548a366b5ce2f561f45330f58662e750",
+      "MZ_signature": true,
+      "depfile_sha256": "2db37a6469e7b7bd480ae33ce98a1f41a3f768c10fa855fd2cd181c9302c4c49"
+    },
+    {
+      "binary": "tests/test_tile16.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 940307,
+      "sha256": "36d966934dc7a90fc16ed4d52380895265b07b86b2433f82bbb1324486fccd99",
+      "MZ_signature": true,
+      "depfile_sha256": "a2b0bbab6b331aed8c80265a49de959c40ab1f53ab8777e4ade83cdc324bb38c"
+    },
+    {
+      "binary": "tests/test_idot_r16.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 491542,
+      "sha256": "200d5aa6672a7dac02a7cd01a7c09fd162808bf7ec6c00dc35018f528664fb29",
+      "MZ_signature": true,
+      "depfile_sha256": "e4208413f6c1b4745caa18a9da2b6c37e138cb2143c18315bd39e160a5024094"
+    },
+    {
+      "binary": "tests/test_glm_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1986532,
+      "sha256": "5cc457c5b62dac58a8448a627113f75c35b30eb22b32d27688cc89b19aab3e01",
+      "MZ_signature": true,
+      "depfile_sha256": "a663f39141d3880f15aff63570094c5c654cfe00786c86f8587be49738b0257f"
+    },
+    {
+      "binary": "tests/test_logprob_status.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1992247,
+      "sha256": "7b147dc7f36bba33070d48bfccc350ba1078a1da6892c3db7a94203fe81698e2",
+      "MZ_signature": true,
+      "depfile_sha256": "94e71dd32c677590abccc467914d95f503b929269b089abbea9e0438d2def771"
+    },
+    {
+      "binary": "tests/test_ablate_mode.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2046926,
+      "sha256": "9c1ab82ddcf1c56192801ad1035fa3e5f8135e8ff30dba1b4ef633b14765e731",
+      "MZ_signature": true,
+      "depfile_sha256": "4118cf90492512baf599e61d5fe5832a3b513d14788ed5b30d208b5d57448594"
+    },
+    {
+      "binary": "tests/test_ablate.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 78538,
+      "sha256": "7658790ac81ca1448e09336cd1d7f749b9b0a21eb3c000316adf37539747393a",
+      "MZ_signature": true,
+      "depfile_sha256": "f1f8432de5583d53bdc24afd36bca179161328f265d4e4c3018ec4afd73756e6"
+    },
+    {
+      "binary": "tests/test_degrade_zero.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 71804,
+      "sha256": "e1605efe14eed376f0739575a5d44354bdba3985ee11b46df76e16cc1e1c64e5",
+      "MZ_signature": true,
+      "depfile_sha256": "d3d855c577a99dc48401b3036affd8635cd3d06cd7d63632d7c49d2b0ed5330c"
+    },
+    {
+      "binary": "tests/test_schema_gbnf.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 123961,
+      "sha256": "a647ded05b4eb6579633bfdccf6ce9e2e489285d98ff4cdc59a010353710d6a4",
+      "MZ_signature": true,
+      "depfile_sha256": "a77fed9e67b914065483f4fe634f5d3395965556aac737c3c5e27a416506470c"
+    },
+    {
+      "binary": "tests/test_spec_decode_state.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2079158,
+      "sha256": "76a3218d60f3081261bf7d534a679964478f5562bef9a06df40f2d437f7fa5d2",
+      "MZ_signature": true,
+      "depfile_sha256": "eafe4ae3b7e707ead84de2cf3769040a187da76cf2ca2dc4a671ea018d7a1fab"
+    },
+    {
+      "binary": "tests/test_decode_batch.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 76169,
+      "sha256": "008049c82e988a607bf3e032327636d2b12862b38a3e1dce72f528ebefdc190c",
+      "MZ_signature": true,
+      "depfile_sha256": "893650444c5d75c7e968f4c62b04e6e82db4bba7af0f91533ad3fb4ea4f2d9b5"
+    },
+    {
+      "binary": "tests/test_pin_pool.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 70840,
+      "sha256": "78e1082524268de58ffee12a88fbb62688af54b02cf78ea45ecce5e7f21ca9d6",
+      "MZ_signature": true,
+      "depfile_sha256": "b44043287e442196a33b8098585b4f2899a53e4cc9be20a95a33dbf1f22da2e6"
+    },
+    {
+      "binary": "tests/test_prefix_store.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 103591,
+      "sha256": "c2160cd8e4935665cfc4a56650dc913042e184be12822cdcee1084b8082b1014",
+      "MZ_signature": true,
+      "depfile_sha256": "5d0fdff5a683e8217b712f88b37392e002ab98e27e644aa9a8d9ec6ee0861adf"
+    },
+    {
+      "binary": "tests/test_serve_codec.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 93177,
+      "sha256": "67f71c32b734a1d4be448b166c25e4f3335763ba8b4bd2aea5b34d3d789f7123",
+      "MZ_signature": true,
+      "depfile_sha256": "3d873cfafe7a58f5f99dbe4656d69a80d811be909c5abba5617396c03695d453"
+    },
+    {
+      "binary": "tests/test_serve_budget.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 60738,
+      "sha256": "4a76a81df12f592d3a9178442cd51cecf348664d191b7890a7163a72cfafe9bd",
+      "MZ_signature": true,
+      "depfile_sha256": "a2813f7cfbdf768fbc8f19fbaca2a62cb7f68b398910d71f52e6daf35435112e"
+    },
+    {
+      "binary": "tests/test_cpu_check.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 142853,
+      "sha256": "5830711d53b5a77e18e29432aa26ebfebc0da4495e65d78c3833aec3a8c0d43e",
+      "MZ_signature": true,
+      "depfile_sha256": "62ef8e72a3631119cd19183ad98d2a8bb114333fd1de5c9f5b943f697dfa28a7"
+    },
+    {
+      "binary": "tests/test_segment_runtime.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_segment_conformance.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_inkling_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1711906,
+      "sha256": "b563565ed1118c8b1a01d92f1758bc893a85e00454f854ede56b75ad5dd4f364",
+      "MZ_signature": true,
+      "depfile_sha256": "28fd546fb51ac64ed97c4c5d5eca0410f99f1151e44d06e68b66bb49f6d87597"
+    },
+    {
+      "binary": "tests/test_inkling_shared_batch.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1710053,
+      "sha256": "342f9b283fc3a2dcd5aecc3676d40b0c0f39cc5bb485b7a7b1f7223c8d55b4aa",
+      "MZ_signature": true,
+      "depfile_sha256": "b076eaab2fa504dbf6bdea969ba4df2515e37e12c71e9304ad0bc59fb2cadde7"
+    },
+    {
+      "binary": "tests/test_inkling2_kernels.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1718628,
+      "sha256": "2c913fecaaa4447c296d819615e19f4c3e93f0b7eb5ed46e54dcdfc759889e1d",
+      "MZ_signature": true,
+      "depfile_sha256": "aa9c5fe72a0743e8913518a2c46535a11de61d8068447cc189f7352d37d2d644"
+    },
+    {
+      "binary": "tests/test_inkling_cache_index.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1719631,
+      "sha256": "4e1f39f48f8416aa0cc72706d08e66bdcc924e776f4b218a11a2b6c21a5c0b9c",
+      "MZ_signature": true,
+      "depfile_sha256": "a9893997ab0ec10e8836794401c1f65f0172a53253d5fee0ecd99ef0381f6b51"
+    },
+    {
+      "binary": "tests/test_kimi_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1536833,
+      "sha256": "87f12f71730ea4ba44e05367e51eedc2414e35b5767a3e1b6993476875006f21",
+      "MZ_signature": true,
+      "depfile_sha256": "61a0d701071d766f921df270ef32503ae3ff4fcc064d2d7eccc1bd01a5379d4b"
+    },
+    {
+      "binary": "tests/test_kimi_cache_index.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1534757,
+      "sha256": "a80db82197592e135314cf805bd8a1eac03b6c66a1c99e2b6d4a885bf3be38b3",
+      "MZ_signature": true,
+      "depfile_sha256": "df496c23ee3ab7f48f759127801f1683e280c6a02b3743fb4c968310b73acbd9"
+    },
+    {
+      "binary": "tests/test_k3_chat_tools.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1533425,
+      "sha256": "f63fa9b64a9b8004a139fc63c429731f7fcb1b9a1686700ffddfba6f5f312f1b",
+      "MZ_signature": true,
+      "depfile_sha256": "31f50e8742ead71927ecabe2dbab8d1bd4ac1f7001527be335cf267d6d993f52"
+    },
+    {
+      "binary": "tests/test_olmoe_matmul_q.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1825784,
+      "sha256": "bfa617d9c95ecf7870a93d2a302691805e198d3048fc072f70ddb269cda150ee",
+      "MZ_signature": true,
+      "depfile_sha256": "9ed6606b84e4927124c2c3d61114a0d6a1e2d19cf2d7e4ccdbd15119d5f36640"
+    },
+    {
+      "binary": "tests/test_olmoe_moe_by_expert.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1828511,
+      "sha256": "9c8ce05ae47ccd6be02d7d5350a3f883ae10edbe6e23fb579fa03bcdd5d1801c",
+      "MZ_signature": true,
+      "depfile_sha256": "d96e48cffec206bf616f5ae25d3adf45e6b798a5bb7cbfa67bf9c4262f0ee176"
+    },
+    {
+      "binary": "tests/test_olmoe_serve_framing.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1823630,
+      "sha256": "4ac12fcfaad5d2d7655f0adc0afe295d2f9918ceb5fae52990c216dc82c91644",
+      "MZ_signature": true,
+      "depfile_sha256": "ddd17dc93494f83c72a3c90b71a7be20a34322bfbdc2e4c39bcff267d8adb3a7"
+    },
+    {
+      "binary": "tests/test_olmoe_expert_store.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1834391,
+      "sha256": "50123f8f8e6bf9ef9f8ce7ad1bb0b855f174a7b3ffcb3405879e434315eb2b9e",
+      "MZ_signature": true,
+      "depfile_sha256": "ef4aba2161fe84fd7ed28a6a955cc510afd90064e24412d6c444bc747637a5fb"
+    },
+    {
+      "binary": "tests/test_olmoe_segment_lifecycle.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1235595,
+      "sha256": "fbb7c86dcb1c5a20357f1220afc34be5bdb619b7daf1cee81e47afd4fd9c04b6",
+      "MZ_signature": true,
+      "depfile_sha256": "a18394bdd08e022c7b4305b2670c2e40e8a6e97cde5f2d697636d2e921641899"
+    },
+    {
+      "binary": "tests/test_olmoe_cache_index.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1833512,
+      "sha256": "f22ae5834f15434e32dfe3b9039adaf45e64b7968e81caa60814afeb926a7b38",
+      "MZ_signature": true,
+      "depfile_sha256": "7ced9a64f24ae791fe929e74993237c15c02d163e5e14cbf86a709e8940f3bae"
+    },
+    {
+      "binary": "tests/test_olmoe_load_diagnostic.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 1777842,
+      "sha256": "1505c861f15802388b33dcf815d88e87d4b6950d597a0621767df36e86e369ec",
+      "MZ_signature": true,
+      "depfile_sha256": "a7f83d071b8e15f1fdb05b2a18e43035e6fe374b9a0810a44efdd1fcb01b3815"
+    },
+    {
+      "binary": "tests/test_qwen36_cache_index.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2344198,
+      "sha256": "66e761637c4abc011310337899dddbc72396a005c85351cfed8d946ab74f183c",
+      "MZ_signature": true,
+      "depfile_sha256": "9102d69bee2a42edcdb48cffc2b39df9a179a8f93530392185e0ff5ff555c1c9"
+    },
+    {
+      "binary": "tests/test_qwen36_gguf_hold.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2350052,
+      "sha256": "71ae5e6f2e7da52f47f8a40247ff874ff0a50b9bee5685b71450d32b810b57be",
+      "MZ_signature": true,
+      "depfile_sha256": "8da37d2d73e52dbc4f011a7fdddf94fb97d1e8d45ad5492c1d385f59d35526af"
+    },
+    {
+      "binary": "tests/test_qwen36_embedding.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 249292,
+      "sha256": "eda8e9fea2462b0289307e3bd93dbdeeeb39b3d3dd69cdfb1a5cc1009e89ef92",
+      "MZ_signature": true,
+      "depfile_sha256": "321f6a0e17327620c0d4a4d0f13ecc50af89d76b749ff778c04d945728578fbf"
+    },
+    {
+      "binary": "tests/test_qwen36_dense_file.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2361403,
+      "sha256": "d1e156b98df1cc8930496bea7e908d83068ed1d6d9bf55432d33de10397563b1",
+      "MZ_signature": true,
+      "depfile_sha256": "6ea4a70fb23d8fc08aeb31b4c696ac59d5a4bd9495292411c1004a2746b8b9cd"
+    },
+    {
+      "binary": "tests/test_idot.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2033365,
+      "sha256": "1000d45830405d7073b0201a197236a97ee4cb92e5eb8817d04d82c5c9cf2ed8",
+      "MZ_signature": true,
+      "depfile_sha256": "8898932ea52e2569dc541e9a2f348541a802849830c0592c8fba732b14d45975"
+    },
+    {
+      "binary": "tests/test_i4r16.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2059631,
+      "sha256": "ad3fba31a1e0e4c91779afc1b4a7be9a82b5cf8e58be2bcf4ec66d159aae0809",
+      "MZ_signature": true,
+      "depfile_sha256": "087e8f6af5f9b0d3259ee2d359c6b41ad222b38637dc2c7536c88284c87d905e"
+    },
+    {
+      "binary": "tests/test_i4_grouped.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2020661,
+      "sha256": "7965db5bf1e9e821ad7348ed15db70e4631add22b62eec27b4278fc16d21d512",
+      "MZ_signature": true,
+      "depfile_sha256": "35879c73860b05124b0ba0b6516d72d2159abb95aa4c92470dcf6f7d58c1f647"
+    },
+    {
+      "binary": "tests/test_lora.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 474733,
+      "sha256": "16e32268a85cc279d69e86fa86a8a1c06a5aae619db7f9840b63d451bed1e5e3",
+      "MZ_signature": true,
+      "depfile_sha256": "c694681097500492e4fff0ef69a21d6f9dadafcc624083dc78e026f3f6d4b6e2"
+    },
+    {
+      "binary": "tests/test_train_linear.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2047971,
+      "sha256": "acf55ceffb1899ba6d46add50cc858606037a839b929d66d9b93b35f801e9dea",
+      "MZ_signature": true,
+      "depfile_sha256": "f7bfc6e07d47452bd14717e892a1d442b0819aaf3758a75e05ac59695cada262"
+    },
+    {
+      "binary": "tests/test_train_tiny.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2083324,
+      "sha256": "6754427f9f6430047d5983c4b46e3ffa178c2f480941611d294abb9e60d66783",
+      "MZ_signature": true,
+      "depfile_sha256": "3229fa4cbdef0b2d7215ef4c50bd6c497202f566259114fed3d0164b8039d855"
+    },
+    {
+      "binary": "tests/test_train_resume.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2087821,
+      "sha256": "fd62dc15930f7858f1fd4d41f9bf04c17ea67051187569e303bf95bf7514deb9",
+      "MZ_signature": true,
+      "depfile_sha256": "97f23eef0f9b172a3e08b51e9a528c03a646cbc68f4f737ec8bf9686f13caa68"
+    },
+    {
+      "binary": "tests/test_stops.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2031422,
+      "sha256": "b5aaa25ade1dae1482a34cd86f30716f9c4ba19eed0a4c3d091355e051968776",
+      "MZ_signature": true,
+      "depfile_sha256": "e31974d89e024c2248fe369b9de74a249af8176837328d29cbed136d2085ecca"
+    },
+    {
+      "binary": "tests/test_cfg_topk.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2026787,
+      "sha256": "b9b8e1384cc52d74fadada9778d269a5df19289e32b41558b15403a0cc6d77ee",
+      "MZ_signature": true,
+      "depfile_sha256": "781cf5b5e9bd0318a520701dc7a4225976d1033c8a6a097f3a8c2f2c8c0f64b0"
+    },
+    {
+      "binary": "tests/test_topp.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 2031883,
+      "sha256": "613d53868e9e3408d9b63e6449387485afe2d87b49565d65272fe9ef6625e66a",
+      "MZ_signature": true,
+      "depfile_sha256": "cb1fd8d99e9c784689bcda0c09f358c852e6252d3674c9f64cb3b113dd524f5c"
+    },
+    {
+      "binary": "tests/test_sample_nan.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_temp_env.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv_alloc.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv_fp8.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 74922,
+      "sha256": "9d2ba85f7f5e196280de7c15060ebc45739e85ed65fbe24240f15d07015138a4",
+      "MZ_signature": true,
+      "depfile_sha256": "3ebd58efc8dcc280ff8854e9e321143a3111dafe8ba1aece56bcc9521c4dc09a"
+    },
+    {
+      "binary": "tests/test_kv_tq.exe",
+      "available": true,
+      "depfile_available": true,
+      "passed_credit": false,
+      "bytes": 140192,
+      "sha256": "44ffa300aae5ce1679392062e76412127cae35a028feff3fc12338aa5e0d3cfa",
+      "MZ_signature": true,
+      "depfile_sha256": "7c25b81736cc35ae759b96fa6c65d3c78da7fb475c9e20ed82bc33839f33e463"
+    },
+    {
+      "binary": "tests/test_kv_share_kv8.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv_disk.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_e8_kernel.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_e4m3_vector.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_stop_ids.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_sparse_attn.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_index_topk.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_expert_ffn.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xf16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xf_sse2_int16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xf_avx_i8.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_fmaf_exact.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_nofma_sse2.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_nofma_avx.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_int2_g32.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_lowbit_g16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xl16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_vq2_g32.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_vq2r16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_vq1_g64.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_vk_alloc.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_rans.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_int3.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_int3_load.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_fp8_passthrough.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_cuda_fmt_guard.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_cuda_lut_gate.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_ledger_map.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_fp8_load.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qt_addrow.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_logit_nan.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_router_nan.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_i4_acc512.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm53_live_prefix.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm53_serve_framing.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm53_fp8_load.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm53_nucleus.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_compat_direct.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_compat_overlapped.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_st_shared_read.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_compat_prefetch.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_expert_store_ops.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_native_quant.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_affine_quant.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qpack.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qpack_layout_oom.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_affine_dequant.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_edge_runtime.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_route_trace.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_cli_args.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_oracle.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_int8.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_gguf.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_multidev.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_scale_budget.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_shutdown.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_release.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_invariants.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_take_error.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_fill_wait.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_autoplace.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_init_failure.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_fp8.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_stream.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_rollback.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_dense.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_dnproj_batch.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_withdraw.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_layer_home.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_replan.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_promote.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_host_pool.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_hold.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_int8_engine.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_dn_gpu.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_cuda_profile.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_ckpt_same_file_win.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_cuda_chain.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_trunk_dense.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_tier_int8_decode.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_cache_policy.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_global_cache.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_selected_loader.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_layer_loader.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_advice_schedule.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_fast_experts.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_prefetch_ring.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_expert_file.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_expert_convert.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_serve_poll.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_rss_anon.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_mem_available.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_exact_dot.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_798_guards.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_dsa_select.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_corpus_draft.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_cap_precedence.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_mirror_stripe_split.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_hybrid_policy.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_k3_fill_budget.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_gpu_devices.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_bank_pair.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_topk.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_ram_clamp.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_cap_mixed_width.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_eslot_inflight.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm_cache_index.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_ssd_probe.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_matmul_f32.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_matmul_f16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_pipe_block.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_pilot_ring.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_moe_gs_guard.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_omp_tune.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_env_registry.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_compat_env.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kvb_notice.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_gsgemv.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qgemv.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv16_integer.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_olmoe_dot_i8_16.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_shard_kvb_refuse.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qwen36_loader.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kv_prefix.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_glm53_image_key.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kimi_request_state.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_kimi_cuda_expert.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_colibri_read_trust.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_inkling_read_trust.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_olmoe_read_trust.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xdna_execution.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_xdna_failure.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_gsgemv_sse41.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_qgemv_sse41.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_olmoe_dot_i8_16_sse41.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_st_f16_bf16_simd_sse41.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_i4_grouped_sse41.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_i4_grouped_sse41_o1.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_i4_grouped_sse41_no_contract.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_idot_ssse3.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_int_kernel_exact_ssse3.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_gpu_devices.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_hybrid_policy.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_k3_fill_budget.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_bank_pair.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_deepseek_v4.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_ownership.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_v4_serve_framing.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_segment_adapters_registration.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    },
+    {
+      "binary": "tests/test_edge_adapters_registration.exe",
+      "available": false,
+      "depfile_available": false,
+      "passed_credit": false
+    }
+  ],
+  "reuse_gate": "Any later continuation must freeze a separate bounded plan, verify source/build/dependency identity and binary completeness before execution; no rebuild/test retry launched here",
+  "G5": "HOLD; no available binary is credited as executed/passed",
+  "GPU_jobs": 0,
+  "native_test_processes_started": 0
+}

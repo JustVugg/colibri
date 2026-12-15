@@ -1,0 +1,148 @@
+{
+  "id": "CASCADE-Q36-G3-001",
+  "version": 1,
+  "approval": "CASCADE-AUTH-20261129-001",
+  "authority": "Standing explicit user approval for autonomous development; disjoint bounded successor, not reset of prior ledger",
+  "source_prior": "serving-summary.json",
+  "procedure": "ADAPTIVE_TRANSFER_DOE G3 bounded held-out confirmation",
+  "model": {
+    "inventory": "recipient-inventory.json",
+    "model": "Qwen3.5-9B",
+    "engine_family": "qwen36",
+    "weights_sha256": "b2ccc477f0a2449de299bef560b63e498cae94a2f3a3bae13df01168d77773e6",
+    "precision": "Original Q6_K/F32 tensor mix; native Q36 arithmetic unchanged across arms",
+    "not_literal_qwen36_35b": true
+  },
+  "environment": {
+    "SERVE": "1",
+    "SERVE_BATCH": "1",
+    "KV_SLOTS": "1",
+    "SEED": "73",
+    "Q36_MAXT": "2048",
+    "COLI_KV_PREFIX": "0",
+    "COLI_LOOKUP": "0",
+    "Q36_MTP": "0",
+    "COLI_CUDA_CHAIN": "1",
+    "OMP_NUM_THREADS": "8",
+    "COLI_NO_OMP_TUNE": "1",
+    "USAGE_SAVE": "0",
+    "COLI_CUDA": "1"
+  },
+  "artifacts": {
+    "candidate.exe": {
+      "bytes": 3219992,
+      "sha256": "30228d805608ec20bc09f45b2182eee38cb70e398a6500bf9dd651a94f2c2670"
+    },
+    "coli_cuda.dll": {
+      "bytes": 118558208,
+      "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+    },
+    "cudart64_12.dll": {
+      "bytes": 573952,
+      "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+    },
+    "original.exe": {
+      "bytes": 3218595,
+      "sha256": "487d4e29eaa9cb286545c0e01b71acb1dc3f04fbef66ceed5900bf124fcce169"
+    }
+  },
+  "new_build": false,
+  "workload_blocks": [
+    {
+      "id": "heldout_mid",
+      "prompt_key": "heldout_mid",
+      "utf8_sha256": "9dde810892ce8f099da439c5cdcfbe6f4fa846eed5175f83894a6bfbfda2b006",
+      "utf8_bytes": 936,
+      "native_tokens": null,
+      "max_tokens": 32,
+      "sample_temperature": 0.7,
+      "top_p": 1.0,
+      "context_cap": 2048
+    },
+    {
+      "id": "heldout_long",
+      "prompt_key": "heldout_long",
+      "utf8_sha256": "2bb9933c1f6aaa0ead6b74641e7a96cb681b9803f43bf671c85c7c0f6de21625",
+      "utf8_bytes": 7012,
+      "native_tokens": null,
+      "max_tokens": 32,
+      "sample_temperature": 0.7,
+      "top_p": 1.0,
+      "context_cap": 2048
+    }
+  ],
+  "held_out_dimensions": [
+    "new semantic prompt bytes",
+    "new history lengths",
+    "seed73 rather than42"
+  ],
+  "fixed_dimensions": [
+    "same original Qwen3.5-9B weights/depth",
+    "Q6_K/F32 mix",
+    "prefix off",
+    "concurrency1",
+    "speculation off",
+    "temperature.7/top_p1",
+    "same compiler/executable/backend"
+  ],
+  "prediction": {
+    "request_rate": "Positive useful gain should persist in both new blocks; longer prefill should dilute total-request gain",
+    "greedy_control": "No mechanism effect; large contrast indicates drift, not radix improvement",
+    "candidate_on_sampler_fraction_request_upper_hypothesis": 0.3,
+    "candidate_fraction_basis": "Inferred from pilot baseline sampler time and request latency reduction, not measured candidate-on fraction",
+    "numeric_request_gain": null,
+    "correctness": "Same emitted bytes/token hashes, counts/stops, sampler RNG calls at fixed seed; profile-on preserves the profile-off candidate trajectory"
+  },
+  "screen": {
+    "process_order_per_block": [
+      0,
+      1,
+      1,
+      0
+    ],
+    "pairs_per_block": 2,
+    "requests": [
+      "same original short greedy warmup,8 tokens,excluded",
+      "held-out greedy control,32 tokens",
+      "held-out full-sort sample,32 tokens"
+    ],
+    "profile": 0,
+    "scope": "trace-free native protocol, not HTTP/agent"
+  },
+  "reprofile": {
+    "processes_per_promising_block": 1,
+    "radix": 1,
+    "profile": 1,
+    "separate_from_screen": true,
+    "same_request_sequence": true,
+    "report": "sampler/request and sampler/decode fractions; timer overhead separately; do not sum overlapping GPU/host time"
+  },
+  "decision": {
+    "correctness_failure": "HOLD immediately; retain partials, no retry",
+    "capacity_or_route_failure": "HOLD, do not trim prompt/context/depth or fall back to CPU",
+    "clear_loss": "Reject that workload and cancel its reprofile",
+    "positive": "Advance only scoped context/seed confirmation; not full G3 shape/depth/precision coverage or G4/G5",
+    "noise": "No automatic augmentation; preserve both pairs and controls"
+  },
+  "budget": {
+    "screen_starts": 8,
+    "profile_starts": 2,
+    "maximum_starts": 10,
+    "maximum_total_wall_s": 900,
+    "maximum_process_wall_s": 240,
+    "timed_gpu_families": 1,
+    "automatic_retry": false
+  },
+  "preservation": [
+    "prior plans/ledgers/results untouched",
+    "installed files/models and Dory workspace untouched",
+    "no foreign process termination or display/driver changes",
+    "desktop coexistence disclosed"
+  ],
+  "open_limits": [
+    "one recipient/hardware",
+    "retained backend binary source revision unknown",
+    "no full-vector forward-state, API/tools/cancel/G5 qualification",
+    "no shared production/default change"
+  ]
+}

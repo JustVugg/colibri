@@ -108,7 +108,8 @@ class LauncherTest(unittest.TestCase):
         os.remove(Path(self.model) / "processor" / "tokenizer.json")
         with self.assertRaises(SystemExit) as caught:
             self.cli.need_model(self.model, engine=str(STUB))
-        self.assertIn("processor/tokenizer.json", str(caught.exception))
+        self.assertIn(str(Path(self.model) / "processor" / "tokenizer.json"),
+                      str(caught.exception))
         (Path(self.model) / "processor" / "tokenizer.json").write_text("{}")
         self.cli.need_model(self.model, engine=str(STUB))      # no exit
         # and a root tokenizer.json is not what an image model is asked for

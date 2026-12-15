@@ -1,0 +1,35 @@
+{
+  "id": "CASCADE-Q36-G5-FIXTURE-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "reference": "discrimination-results.json retains original and corrected baseline failures; no historical result is replaced",
+  "purpose": "Repair test isolation/path/owned-server lifecycle prerequisites, not inference speed or full G5",
+  "allowed_changes": [
+    "Isolate the physical-core-default test from ambient environment, as its hybrid/default siblings already do; keep expected6 unchanged",
+    "Assert the complete expected native processor/tokenizer.json path, retaining SystemExit and success-path checks",
+    "Capture all Popen objects created by the stand-in ServerControl fixture and wait for owned server termination before temporary-directory cleanup"
+  ],
+  "forbidden": [
+    "production sampler/launcher changes",
+    "loosening numeric, byte-identity, expected thread-count or protocol assertions",
+    "catching/ignoring cleanup failures",
+    "editing prior raw/negative evidence"
+  ],
+  "validation": {
+    "selected": [
+      "tests.test_cli_output.OmpThreadsForEveryEngineTest",
+      "tests.test_qwen_image_cli.LauncherTest",
+      "tests.test_setup_flow.ServerControl"
+    ],
+    "environment": "Private canonical Git-blob snapshot; explicit pinned CC; deliberately retain OMP_NUM_THREADS=2 and COLI_NO_OMP_TUNE=1 to verify default-test isolation; no forced COLI_VULKAN",
+    "process_ownership": "Windows kill-on-close Job for the test tree; per-fixture captured Popen processes must be waited, not merely sent TerminateProcess",
+    "stop": "Any failure/timeout is retained; no automatic experimental retry",
+    "maximum_wall_s": 240,
+    "GPU_model_starts": 0
+  },
+  "fixture_provisioning_next": {
+    "method": "Use existing make_qwen36_tiny.py full-reference128-vocab and convert_qwen36.py recipes in a private CPU dependency environment",
+    "constraints": "Pin dependencies and generated-file hashes; mandatory seed/dump/teacher-forcing/snapshot/control checks may not skip; no replacement with self-derived C oracle",
+    "cost_gate": "Inspect dependency availability/download size before installation; keep original Python/install/models unchanged"
+  },
+  "G5": "HOLD until configured full-suite and required model/API/tool/cancel checks actually pass"
+}

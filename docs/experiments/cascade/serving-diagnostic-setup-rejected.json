@@ -1,0 +1,86 @@
+{
+  "experiment": "CASCADE-Q36-SERVE-001",
+  "phase": "diagnostic",
+  "disposition": "setup rejected; no measured model requests; preserved before launch-environment repair",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "source_build": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+  "artifacts": {
+    "candidate.exe": {
+      "bytes": 3219992,
+      "sha256": "30228d805608ec20bc09f45b2182eee38cb70e398a6500bf9dd651a94f2c2670"
+    },
+    "coli_cuda.dll": {
+      "bytes": 118558208,
+      "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+    },
+    "cudart64_12.dll": {
+      "bytes": 573952,
+      "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+    },
+    "original.exe": {
+      "bytes": 3218595,
+      "sha256": "487d4e29eaa9cb286545c0e01b71acb1dc3f04fbef66ceed5900bf124fcce169"
+    }
+  },
+  "conditions": {
+    "SERVE": "1",
+    "SERVE_BATCH": "1",
+    "KV_SLOTS": "1",
+    "SEED": "42",
+    "Q36_MAXT": "2048",
+    "COLI_KV_PREFIX": "0",
+    "COLI_LOOKUP": "0",
+    "Q36_MTP": "0",
+    "COLI_CUDA_CHAIN": "1",
+    "OMP_NUM_THREADS": "8",
+    "COLI_NO_OMP_TUNE": "1",
+    "USAGE_SAVE": "0"
+  },
+  "runs": [
+    {
+      "block": "short",
+      "repeat": 0,
+      "radix": 0,
+      "requests": [],
+      "complete": false,
+      "load_s": 4.701831400001538,
+      "loaded_modules": {
+        "coli_cuda.dll": {
+          "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-serving-25idokkb\\c\\coli_cuda.dll",
+          "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+        },
+        "cudart64_12.dll": {
+          "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-serving-25idokkb\\c\\cudart64_12.dll",
+          "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+        }
+      },
+      "memory": {
+        "samples": 97,
+        "target_interval_s": 0.05,
+        "observer_api_seconds": 0.011090200001490302,
+        "engine_peak_working_set_bytes": 7552585728,
+        "engine_sampled_peak_private_bytes": 7596064768,
+        "total_device_sampled_peak_used_bytes": 2130210816,
+        "total_device_min_used_bytes": 2123886592,
+        "total_device_util_range_pct": [
+          4,
+          5
+        ],
+        "scope": "engine process; total GPU includes desktop/foreign allocations. Sampled GPU peak is a lower bound, not isolated process VRAM."
+      },
+      "private_native_log_sha256": "717e438cbcf9808f69534ab1ab0d57822eb9aa6f689510edf0fd1390a3a1e200",
+      "exit_code": 0,
+      "owned_process_exited": true
+    }
+  ],
+  "complete_pairs": [],
+  "complete": false,
+  "model_gain": null,
+  "production_changed": false,
+  "isolation": "one experimental engine at a time; desktop remains active, no exclusive physical-GPU claim",
+  "error": {
+    "type": "RuntimeError",
+    "message": "required full CUDA chain not reached; no CPU fallback trial"
+  },
+  "total_wall_seconds": 7.282074600007036
+}

@@ -1,0 +1,31 @@
+{
+  "id": "CASCADE-Q36-G5-C-CONTINUE-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "scope": "Complete original configured native C block from sealed cache, without repeating Python/full builds or launching recipient GPU work",
+  "source_block": "Original full-regression-results.json e434b69a canonical private build tree and exact Make command/flags. Later branch changes are test/Python/Make-metadata only; verify all tracked C/header/include bytes against original source and current HEAD.",
+  "preservation": "Original unsuccessful receipt, source tree,135-entry post-run cache inventory and negatives remain. Make naturally writes new build artifacts, not source. Do not edit original Makefile, force timestamps, use -B/-k or discard cached files.",
+  "preflight": [
+    "Verify every sealed available binary/depfile hash, PE section bounds and current native source identity",
+    "Verify current compiler version against recorded retained serving toolchain; seal current compiler hash without claiming historical compiler-byte reconstruction",
+    "Run original inventory and non-forced Make dry-run; all295 configured entries and exact expanded flags must match",
+    "No sealed cached test binary may be planned for recompilation; unexpected invalidation is HOLD before release",
+    "Record missing/remaining commands and any unsealed artifact uncertainty; cache availability has no executed-test credit"
+  ],
+  "execution": [
+    "Require successful preflight and prefix-fixture-binding-results.json before release",
+    "Use original exact Make build command with4 compiler jobs to build only what Make finds missing/outdated",
+    "Stop build on first error/timeout, preserve evidence; no retry or Python-suite rerun",
+    "Only after complete build, run all configured native entries serially, per-binary logs/statuses/skip ledger and60s ceiling",
+    "Continue test failures within total execution budget, never turn exit0+skip text into full passed coverage"
+  ],
+  "budget": {
+    "maximum_preflight_s": 60,
+    "maximum_remaining_build_s": 1200,
+    "maximum_C_execution_s": 600,
+    "maximum_C_binary_s": 60,
+    "maximum_total_s": 1900,
+    "GPU_jobs": 0,
+    "automatic_retry": false
+  },
+  "G5": "HOLD: completed native execution is only one block; prior Python Make/Vulkan negatives and actual-recipient HTTP/tools/cancel/default/rollback scope remain independently unresolved"
+}

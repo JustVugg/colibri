@@ -1,0 +1,11 @@
+{
+  "id": "CASCADE-Q36-G5-CONFIGURED-002",
+  "extends": "full-regression-plan.json",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "Make_OS": "Windows_NT",
+  "setup_correction": "Original preflight inventories295 C binaries but recursive Makefile.deepseek-v4 rejects the sanitized environment without OS. Pass actual native OS explicitly on the Make command line so recursive invocations inherit it.",
+  "preserved_negative": "full-regression-preflight.json,1.08s,exit2 in dry-run; no C compilation or test workload launched",
+  "unchanged": "All TEST_BINS, existing Make exclusions, source/tests/fixtures, math flags, required78-method gate and budgets from the parent frozen plan",
+  "admission": "New successful dry-run receipt required before any compilation; original failed admission never reused",
+  "G5": "HOLD; setup correction is not full regression or actual-recipient qualification"
+}

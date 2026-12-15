@@ -1,0 +1,19 @@
+{
+  "id": "CASCADE-Q36-C-CACHE-INVALIDATION-001",
+  "failed_preflight_sha256": "957c459fd4819e5d24f34b3a7f1a818ac632baae70a43207f8a6611fac07ca92",
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "planned_cached_rebuild": [
+    "tests/test_olmoe_segment_lifecycle.exe"
+  ],
+  "private_log_basename": "cache-invalidation-diagnostic.log",
+  "private_log_sha256": "aa626a78d84915e0cbdf9dc0961368993b0d767f24f6a2a81c7d37428783a031",
+  "dry_run_only": true,
+  "native_compilations": 0,
+  "Make_explanation": [
+    "Prerequisite '.build-config' is newer than target 'tests/segment_runtime_nocuda.o'.",
+    "Prerequisite 'tests/segment_runtime_nocuda.o' is newer than target 'tests/test_olmoe_segment_lifecycle.exe'."
+  ],
+  "decision": "Preserve failed admission; allow only the named shared-object/test refresh in a separately frozen v2 plan. Never fake timestamps or blanket-rebuild cache.",
+  "old_failure_waived": false,
+  "G5": "HOLD"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "CASCADE-AUTH-20261129-001",
+  "authority": "user message in this session",
+  "verbatim": "Appproved all for authonomous development",
+  "applies_to": "CASCADE-Q36-SERVE-001 and isolated development/qualification toward the active goal",
+  "interpretation": "Proceed with the published bounded local serving trial and private builds; serialize experimental GPU work and record ambient desktop activity. This is not proof of GPU exclusivity.",
+  "preservation": [
+    "No installed runtime, profile, model or Dory working-tree changes",
+    "No termination of unowned processes or interruption of applications",
+    "No driver/display changes, reboot, external host provisioning or spending",
+    "No self-reviewed integration, deployment or invented performance gain"
+  ]
+}

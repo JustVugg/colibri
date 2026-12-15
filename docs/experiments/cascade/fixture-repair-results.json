@@ -1,0 +1,170 @@
+{
+  "experiment": "CASCADE-Q36-G5-FIXTURE-001",
+  "source_commit": "50c7698be4031f740a799bff19220e40f3ff5010",
+  "plan_sha256": "16cf75bd4a1651fe6fbbb8956fc4816bb80ec037a44dba80707d0f61ccf40a8d",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-fixture-repair-4diovs_h",
+  "complete": true,
+  "GPU_model_starts": 0,
+  "G5": "HOLD: targeted fixture repair only",
+  "production_changes": false,
+  "old_negatives_waived": false,
+  "hostile_environment": {
+    "OMP_NUM_THREADS": "2",
+    "COLI_NO_OMP_TUNE": "1"
+  },
+  "exit_code": 0,
+  "owned_job_closed": true,
+  "wall_s": 29.237657699995907,
+  "private_log_sha256": "fda2ee82e34b71e5be0b30584b3a5c357cda751933634c99b37584f4a4548b54",
+  "tests_run": 28,
+  "outcomes": [
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_a_cuda_vulkan_build_without_its_dll_takes_gpu_on_vulkan",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_a_hybrid_cpu_gets_its_performance_cores",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_auto_tier_plans_the_vulkan_device_gpu_selects",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_explicit_setting_still_wins",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_glm_auto_tier_on_a_vulkan_build",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_gpu_on_a_vulkan_build_selects_the_vulkan_device",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_kill_switch_is_honoured",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_qwen38_gpu_flags_need_the_cuda_build",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_tune_plans_the_vulkan_device_gpu_selects",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_v4_blocktime_only_for_an_active_team_on_windows",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_v4_delegates_thread_team_to_runtime",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_v4_gets_memory_bound_affinity_defaults",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_v4_libomp_team_sleeps_when_idle_on_windows",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen_image_cli.LauncherTest.test_ctx_is_refused_for_an_image_model",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen_image_cli.LauncherTest.test_dispatch",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen_image_cli.LauncherTest.test_image_commands_share_the_completion_machinery",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_actual_protected_colibri_health_remains_ready_without_a_pidfile",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_finish_no_start_does_not_launch_or_write_started_state",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_finish_reports_selected_port_after_fallback",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_foreign_http_health_does_not_prevent_starting_the_configured_server",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_live_pid_without_health_is_still_loading",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_old_colibri_product_header_still_marks_the_server_ready",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_setup_flow.ServerControl.test_start_status_stop",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "counts": {
+    "pass": 28,
+    "skip": 0,
+    "failure": 0,
+    "error": 0,
+    "subtest_failure": 0
+  },
+  "private_outcomes_sha256": "037aaff593d6b035b471fe2522d62ef0e03899a0254cf166b479c6b00821bf70"
+}

@@ -1,0 +1,14 @@
+{
+  "id": "CASCADE-Q36-G3-CONTINUE-001",
+  "parent_experiment": "CASCADE-Q36-G3-001",
+  "authority": "Standing explicit autonomous-development approval; this decision does not retry the failed workload",
+  "source_evidence": "heldout-screen.json",
+  "observed_failure": "Native request ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048",
+  "decision": "Cancel heldout_long and all remaining starts for that block; preserve original inputs, context cap and partial evidence. Profile only the already completed heldout_mid block.",
+  "eligible_profile_blocks": ["heldout_mid"],
+  "cancelled_blocks": ["heldout_long"],
+  "additional_starts_maximum": 1,
+  "same_prompt_seed_and_artifacts_required": true,
+  "retry_failed_block": false,
+  "claim": "Partial held-out context/seed evidence only; no long-block or full G3 pass"
+}

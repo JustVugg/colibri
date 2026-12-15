@@ -1,0 +1,66 @@
+{
+  "id": "CASCADE-V4-HELPER-SUMMARY-001",
+  "raw_negative_sha256": "4f85b926e72d6f289713e67273a7f6e2bd6bdc8823a2f7f35eaee809bf25d1b8",
+  "continuation_sha256": "bb2d8f09df67d1b2bd5d1ea742e1416fec34c2c2c24a9b35d1cfbecd70a41de2",
+  "private_candidate_patch_sha256": "b810d3321ee8be535801364e4149162d3344798f90780deea10b97ed6d365b6e",
+  "decision": "SCOPED_HELPER_PASS_PRIVATE_ONLY; no full-link/regression/G5 claim",
+  "original_checker_HOLD_retained": true,
+  "scope": "Private two-accessor packaging, exact object symbols, preprocessed resident ownership, original-body CPU oracle, child Make stand-in dependency checks and static parent request/link membership. No parent link or resident object/engine build executed.",
+  "stages": {
+    "S0-source": true,
+    "S1-preprocess": true,
+    "S2-symbols": true,
+    "S3-reference": true,
+    "S4-behavior": true,
+    "S5-wiring": true
+  },
+  "behavior": {
+    "checks": 12967,
+    "matched": true,
+    "GPU_calls": 0
+  },
+  "helper_nm": "__mingw_snprintf U         \ncoli_v4_layer_gpu T 0 \ncoli_v4_layer_gpu_set T 100 \nstrcmp U         \n",
+  "fake_make_compile_counts": [
+    1,
+    1,
+    2,
+    3
+  ],
+  "parent_request_and_link_static_membership_count": 2,
+  "original_objects_unchanged": true,
+  "changed_original_private_inputs": [
+    "Makefile",
+    "Makefile.deepseek-v4",
+    "deepseek_v4.c"
+  ],
+  "private_native_input_preservation_verified_after_execution": true,
+  "valid_x86_64_PE": true,
+  "total_preprocess_commands": 2,
+  "total_compilations": 3,
+  "total_links": 1,
+  "total_helper_runs": 1,
+  "total_fake_make_commands": 4,
+  "initial_executor_wall_s": 1.4157988999941153,
+  "continuation_executor_wall_s": 4.526579400000628,
+  "sum_nonoverlapping_executor_wall_s": 5.942378299994743,
+  "cost_scope": "Executor walls only, not calendar/development time; nested command times not additive. Functional evidence, not inference speed.",
+  "remaining_original_unresolved_names": [
+    "coli_v4_engine_config",
+    "coli_v4_gpu_resident_first",
+    "coli_v4_head_cache_load",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "coli_v4_indexer_compressed_values",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "native_regression_execution_credit": 0,
+  "GPU_jobs": 0,
+  "default_changed": false,
+  "repository_native_source_changed": false,
+  "installed_changed": false,
+  "reviewed_integration": false,
+  "full_regression_retries": 0,
+  "G5": "HOLD; nine other V4 names, original Python negatives, partial G3 and actual-recipient qualification remain open"
+}

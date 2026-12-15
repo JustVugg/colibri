@@ -1,0 +1,60 @@
+{
+  "id": "CASCADE-Q36-G5-C-CONTINUE-002",
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "driver_commit": "bea89aecbe7565d0b43c1884f12a87a67890d345",
+  "complete": false,
+  "error": {
+    "type": "AssertionError",
+    "message": "C build HOLD, no retry"
+  },
+  "C_build_complete": false,
+  "configured_raw_entries": 295,
+  "configured_unique_entries": 291,
+  "duplicate_aliases": {
+    "tests/test_v4_hybrid_policy.exe": 2,
+    "tests/test_k3_fill_budget.exe": 2,
+    "tests/test_v4_gpu_devices.exe": 2,
+    "tests/test_v4_bank_pair.exe": 2
+  },
+  "unique_entries_executed": 0,
+  "status_counts": {
+    "pass": 0,
+    "failed": 0,
+    "zero_exit_with_skip_text_not_full_pass_credit": 0
+  },
+  "negative_native_events": [],
+  "skip_native_events": [],
+  "sealed_cache_verified": 135,
+  "native_sources_verified": 666,
+  "preserved_prior_artifacts": [
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.exe",
+      "before_sha256": "fbb7c86dcb1c5a20357f1220afc34be5bdb619b7daf1cee81e47afd4fd9c04b6",
+      "saved_relative_path": "sealed-before-v2/tests/test_olmoe_segment_lifecycle.exe"
+    },
+    {
+      "path": "tests/segment_runtime_nocuda.o",
+      "before_sha256": "251c7a8965b3c972c5c7da996f81f0460a09910bbc0bac3a57722dd0c3475835",
+      "saved_relative_path": "sealed-before-v2/tests/segment_runtime_nocuda.o"
+    },
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.d",
+      "before_sha256": "a18394bdd08e022c7b4305b2670c2e40e8a6e97cde5f2d697636d2e921641899",
+      "saved_relative_path": "sealed-before-v2/tests/test_olmoe_segment_lifecycle.d"
+    }
+  ],
+  "refreshed_artifacts": [],
+  "other_cached_entries_preserved": null,
+  "wall_s": 499.1766989000025,
+  "GPU_jobs": 0,
+  "G5": "HOLD: evaluate native negatives/skips plus unresolved original Python inspection and actual-recipient HTTP/tool/cancel/default/rollback scope",
+  "old_full_suite_receipt_waived": false,
+  "promoted": false,
+  "remaining": [
+    "Native success applies to the exact source/build/artifact scope, not missing dependencies/backends",
+    "Duplicate aliases are not extra tests/independent replicates; zero exit with skip text is not full passed coverage",
+    "Original Python Make/Vulkan negatives remain unresolved despite focused non-reproduction",
+    "Actual-recipient audit remains disabled until remaining evidence is evaluated and separately released",
+    "Partial G3, other-model transfer, unknown CUDA backend source revision and reviewed integration remain open"
+  ]
+}

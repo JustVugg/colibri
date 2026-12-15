@@ -1,0 +1,24 @@
+{
+  "id": "CASCADE-Q36-G5-ENABLED-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prior": "qwen-mandatory-results.json remains incomplete/HOLD with78 passes and1 capability skip; do not rerun or relabel it",
+  "purpose": "Execute exactly the78 actually-run methods under radix1 using the same pinned private host/fixtures; no rebuild, default-arm repeat, assertion change or fixture regeneration",
+  "expected_methods": 78,
+  "sorted_method_list_sha256": "e7a1a77d242f908def5473119608490ed539172a3a33895b7e74cbb95dcae52f",
+  "capability_ledger": {
+    "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_changed_turn_reuses_up_to_where_it_changes",
+    "prior_status": "skip",
+    "reason": "Existing RESUMES_MIDWAY=False guard; recurrent Qwen is not an attention-only arbitrary-midway-state restorer",
+    "source": "c/tests/prefix_serve_harness.py:394-403 and c/tests/test_qwen36_prefix_serve.py",
+    "identity_gate": "Both capability/contract source files must be byte-identical to integration-base Git blobs before the continuation",
+    "credit": "No midway-restoration capability or passing-test credit; prior skip remains visible"
+  },
+  "gates": {
+    "fixtures": "All independently generated file hashes and prior host hash still match",
+    "methods": "Only exact frozen78 IDs, each must pass; no skips or unexpected method counts",
+    "stop": "Any failure/skip/identity mismatch stops with raw evidence and no retry",
+    "source": "Reuse prior source1e5c1308 private host; source/build blocking explicit"
+  },
+  "budget": {"maximum_wall_s": 360, "GPU_jobs": 0, "automatic_retry": false},
+  "G5": "HOLD: selected generated-fixture/local API checks only, not configured full suite or actual-recipient HTTP/tool/cancel/default/rollback audit"
+}
