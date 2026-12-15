@@ -77,6 +77,9 @@ typedef struct {                       /* one work-sharing construct */
     atomic_ullong next_ull;            /* the same for a loop over unsigned long long (a 64-bit */
     unsigned long long end_ull, step_ull;   /* index where long has 32 bits: MinGW) */
     int up;
+    int stat;                          /* a static schedule (schedule(runtime) after omp_set_schedule): */
+    unsigned long long niters, schunk; /* each thread computes its own chunks of the niters iterations */
+    unsigned long long start_ull, incr_ull;   /* from its number; schunk 0: one block a thread */
     atomic_ullong claim, id;           /* the construct that claimed the slot, and the one ready in it */
     atomic_int left;                   /* threads that have not left it yet */
 } OsWork;
@@ -89,6 +92,7 @@ typedef struct {
     unsigned long long seq;            /* regions run (the master's) */
     void (*fn)(void *); void *data;    /* this region */
     int nthreads, icv, level, active;
+    unsigned sched; int sched_chunk;   /* the master's run-sched-var, the workers' too */
     int pre;                           /* the region opens inside a shared loop (construct 0) */
     _Alignas(64) atomic_int running;   /* workers still inside the region */
     _Alignas(64) atomic_int bar_count;
@@ -106,6 +110,9 @@ typedef struct {
     OsWork *cur;           /* the loop it takes chunks from */
     int solo;              /* a region of one thread opened inside a shared loop: [solo_s, solo_e) is */
     long solo_s, solo_e;   /* its whole range, the first chunk asked for (os_t is saved around a region) */
+    unsigned sched;        /* run-sched-var (omp_set_schedule): kind, 0 for libgomp's default (dynamic, */
+    int sched_chunk;       /* chunks of one); a region's threads take the master's */
+    unsigned long long sk; /* static chunks this thread took from the loop it is in */
 } OsThread;
 
 static _Thread_local OsThread os_t;
@@ -223,7 +230,7 @@ static void *os_worker(void *arg) {
         }
         seen = atomic_load(&g->go);
         os_t = (OsThread){ .team = p, .tid = i + 1, .n = p->nthreads, .level = p->level,
-                           .active = p->active, .icv = p->icv, .ws = p->pre, .cur = p->pre ? &p->ws[0] : NULL };
+                           .active = p->active, .icv = p->icv, .sched = p->sched, .sched_chunk = p->sched_chunk, .ws = p->pre, .cur = p->pre ? &p->ws[0] : NULL };
         p->fn(p->data);
         os_t.team = NULL; os_t.cur = NULL;
         if (atomic_fetch_sub(&p->running, 1) == 1) os_wake(p);
@@ -267,12 +274,50 @@ static void os_loop_init(OsWork *w, long start, long end, long incr, long chunk,
     long long span, past;
     w->cas = __builtin_mul_overflow((long long)n + 1, (long long)step, &span) ||
              __builtin_add_overflow((long long)end, span, &past) || past > LONG_MAX || past < LONG_MIN;
+    w->stat = 0;
     atomic_store_explicit(&w->next, start, memory_order_relaxed);
     atomic_store_explicit(&w->left, n, memory_order_relaxed);
 }
 static int os_empty(long start, long end, long incr) { return incr > 0 ? start >= end : start <= end; }
 
-typedef struct { long start, end, incr, chunk; } OsLoop;
+/* A static schedule's slot: the loop as niters iterations from start by incr, which each thread
+ * cuts by its own number (os_static_next); chunk 0: one block a thread */
+static void os_static_init(OsWork *w, unsigned long long niters, unsigned long long start, unsigned long long incr,
+                           long chunk, int n) {
+    w->stat = 1; w->niters = niters; w->schunk = chunk > 0 ? (unsigned long long)chunk : 0;
+    w->start_ull = start; w->incr_ull = incr;
+    atomic_store_explicit(&w->left, n, memory_order_relaxed);
+}
+/* iterations of a long loop: |end - start| / |incr|, rounded up, 0 when it is empty */
+static unsigned long long os_niters(long start, long end, long incr) {
+    if (os_empty(start, end, incr)) return 0;
+    const unsigned long long span = incr > 0 ? (unsigned long long)end - (unsigned long long)start
+                                             : (unsigned long long)start - (unsigned long long)end;
+    const unsigned long long st = incr > 0 ? (unsigned long long)incr : 0ULL - (unsigned long long)incr;
+    return span / st + (span % st != 0);
+}
+/* This thread's next chunk of a static loop, as iteration numbers [*i0, *i1): libgomp's split,
+ * one block a thread (the first niters % n threads one iteration more) or chunks dealt in turn */
+static int os_static_next(const OsWork *w, unsigned long long *i0, unsigned long long *i1) {
+    const unsigned long long n = (unsigned long long)os_t.n, t = (unsigned long long)os_t.tid, N = w->niters;
+    if (!w->schunk) {
+        if (os_t.sk++) return 0;
+        const unsigned long long q = N / n, r = N % n, s = t * q + (t < r ? t : r), e = s + q + (t < r);
+        if (s >= e) return 0;
+        *i0 = s; *i1 = e;
+        return 1;
+    }
+    const unsigned long long c = t + os_t.sk++ * n, chunks = N / w->schunk + (N % w->schunk != 0);
+    if (c >= chunks) return 0;
+    *i0 = c * w->schunk;
+    *i1 = N - *i0 > w->schunk ? *i0 + w->schunk : N;
+    return 1;
+}
+/* run-sched-var: 1 static, 2 dynamic, 3 guided, 4 auto (omp_sched_t, the monotonic bit dropped) */
+static unsigned os_sched_kind(void) { return os_t.sched ? os_t.sched & 0x7fffffffu : 2; }
+static long os_sched_chunk(void) { return os_t.sched ? os_t.sched_chunk : 1; }
+
+typedef struct { long start, end, incr, chunk; int runtime; } OsLoop;
 /* A parallel region; pre: a loop shared from its start (GOMP_parallel_loop_*), whose body
  * takes its chunks with the _next calls alone. */
 static void os_parallel(void (*fn)(void *), void *data, unsigned num_threads, const OsLoop *pre) {
@@ -287,7 +332,7 @@ static void os_parallel(void (*fn)(void *), void *data, unsigned num_threads, co
     }
     if (!p) {   /* a team of one: the region runs here, a loop's whole range in one chunk */
         os_t = (OsThread){ .team = NULL, .tid = 0, .n = 1, .level = saved.level + 1,
-                           .active = saved.active, .icv = saved.icv };
+                           .active = saved.active, .icv = saved.icv, .sched = saved.sched, .sched_chunk = saved.sched_chunk };
         if (pre && !os_empty(pre->start, pre->end, pre->incr)) { os_t.solo = 1; os_t.solo_s = pre->start; os_t.solo_e = pre->end; }
         fn(data);
         os_t = saved;
@@ -295,21 +340,28 @@ static void os_parallel(void (*fn)(void *), void *data, unsigned num_threads, co
     }
     p->fn = fn; p->data = data; p->nthreads = n; p->icv = os_icv();
     p->level = saved.level + 1; p->active = saved.active + 1; p->pre = pre != NULL;
+    p->sched = saved.sched; p->sched_chunk = saved.sched_chunk;
     atomic_fetch_add(&os_threads_busy, n);
     atomic_store(&p->running, n - 1);
     const unsigned long long s = ++p->seq;
     if (pre) {   /* construct 0, claimed and ready before anyone starts (every slot is free between regions) */
         const unsigned long long me = s << OS_KBITS;
-        atomic_store(&p->ws[0].claim, me);
-        os_loop_init(&p->ws[0], pre->start, pre->end, pre->incr, pre->chunk, n);
-        atomic_store(&p->ws[0].id, me);
+        OsWork *w = &p->ws[0];
+        atomic_store(&w->claim, me);
+        if (pre->runtime && os_sched_kind() == 1) {   /* os_t is still the master's: its schedule */
+            w->end = pre->end; w->incr = pre->incr;
+            os_static_init(w, os_niters(pre->start, pre->end, pre->incr), (unsigned long long)pre->start,
+                           (unsigned long long)pre->incr, os_sched_chunk(), n);
+        } else os_loop_init(w, pre->start, pre->end, pre->incr,
+                            pre->runtime ? (os_sched_kind() == 4 ? 1 : os_sched_chunk()) : pre->chunk, n);
+        atomic_store(&w->id, me);
     }
     for (int i = 0; i < n - 1; i++) {   /* the worker counts itself asleep before it reads go: one of the two sees the other */
         OsGo *g = &p->go[i];
         atomic_store(&g->go, s);
         if (atomic_load(&g->sleeping)) { pthread_mutex_lock(&g->mu); pthread_cond_signal(&g->cv); pthread_mutex_unlock(&g->mu); }
     }
-    os_t = (OsThread){ .team = p, .tid = 0, .n = n, .level = p->level, .active = p->active, .icv = saved.icv,
+    os_t = (OsThread){ .team = p, .tid = 0, .n = n, .level = p->level, .active = p->active, .icv = saved.icv, .sched = saved.sched, .sched_chunk = saved.sched_chunk,
                        .ws = p->pre, .cur = p->pre ? &p->ws[0] : NULL };
     fn(data);
     OS_WAIT(p, atomic_load(&p->running) == 0);
@@ -324,11 +376,11 @@ void GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, unsigne
 }
 #define OS_PARALLEL_LOOP(name)                                                                        \
     void name(void (*fn)(void *), void *data, unsigned nt, long s, long e, long i, long c, unsigned f) { \
-        (void)f; const OsLoop l = { s, e, i, c }; os_parallel(fn, data, nt, &l);                       \
+        (void)f; const OsLoop l = { s, e, i, c, 0 }; os_parallel(fn, data, nt, &l);                       \
     }
 #define OS_PARALLEL_RUNTIME(name)                                                                     \
     void name(void (*fn)(void *), void *data, unsigned nt, long s, long e, long i, unsigned f) {       \
-        (void)f; const OsLoop l = { s, e, i, 1 }; os_parallel(fn, data, nt, &l);                       \
+        (void)f; const OsLoop l = { s, e, i, 1, 1 }; os_parallel(fn, data, nt, &l);                       \
     }
 OS_PARALLEL_LOOP(GOMP_parallel_loop_dynamic)
 OS_PARALLEL_LOOP(GOMP_parallel_loop_nonmonotonic_dynamic)
@@ -385,6 +437,13 @@ static bool os_loop_next(long *istart, long *iend) {
         os_t.solo = 0; *istart = os_t.solo_s; *iend = os_t.solo_e;
         return true;
     }
+    if (w->stat) {   /* the last chunk ends at the loop's own bound */
+        unsigned long long i0, i1;
+        if (!os_static_next(w, &i0, &i1)) return false;
+        *istart = (long)(w->start_ull + i0 * w->incr_ull);
+        *iend = i1 >= w->niters ? w->end : (long)(w->start_ull + i1 * w->incr_ull);
+        return true;
+    }
     long s, e;
     if (w->cas) {
         s = atomic_load_explicit(&w->next, memory_order_relaxed);
@@ -431,18 +490,40 @@ bool GOMP_loop_nonmonotonic_guided_start(long s, long e, long i, long c, long *a
 bool GOMP_loop_nonmonotonic_guided_next(long *a, long *b) { return os_loop_next(a, b); }
 bool GOMP_loop_guided_start(long s, long e, long i, long c, long *a, long *b) { return os_loop_start(s, e, i, c, a, b); }
 bool GOMP_loop_guided_next(long *a, long *b) { return os_loop_next(a, b); }
-/* runtime: libgomp's default run-sched-var, dynamic with chunks of one */
-bool GOMP_loop_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_start(s, e, i, 1, a, b); }
+/* runtime: the calling thread's run-sched-var (omp_set_schedule), libgomp's default dynamic with
+ * chunks of one; static as libgomp splits it, auto as dynamic, guided in chunks of its size */
+static bool os_loop_runtime_start(long start, long end, long incr, long *a, long *b) {
+    const unsigned kind = os_sched_kind();
+    if (kind != 1 || !os_t.team) return os_loop_start(start, end, incr, kind == 4 ? 1 : os_sched_chunk(), a, b);
+    unsigned long long me; int first;
+    OsWork *w = os_enter(&me, &first);
+    if (first) {
+        w->end = end; w->incr = incr;
+        os_static_init(w, os_niters(start, end, incr), (unsigned long long)start, (unsigned long long)incr,
+                       os_sched_chunk(), os_t.n);
+        os_publish(w, me);
+    }
+    os_t.cur = w; os_t.sk = 0;
+    return os_loop_next(a, b);
+}
+bool GOMP_loop_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_runtime_start(s, e, i, a, b); }
 bool GOMP_loop_runtime_next(long *a, long *b) { return os_loop_next(a, b); }
-bool GOMP_loop_nonmonotonic_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_start(s, e, i, 1, a, b); }
+bool GOMP_loop_nonmonotonic_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_runtime_start(s, e, i, a, b); }
 bool GOMP_loop_nonmonotonic_runtime_next(long *a, long *b) { return os_loop_next(a, b); }
-bool GOMP_loop_maybe_nonmonotonic_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_start(s, e, i, 1, a, b); }
+bool GOMP_loop_maybe_nonmonotonic_runtime_start(long s, long e, long i, long *a, long *b) { return os_loop_runtime_start(s, e, i, a, b); }
 bool GOMP_loop_maybe_nonmonotonic_runtime_next(long *a, long *b) { return os_loop_next(a, b); }
 /* unsigned long long loops (libgomp's loop_ull.c): incr and step wrap below zero when counting
  * down; the next chunk is cut to what is left, and the loop is done when next reaches end */
 static bool os_ull_next(unsigned long long *istart, unsigned long long *iend) {
     OsWork *w = os_t.cur;
     if (!w) return false;
+    if (w->stat) {
+        unsigned long long i0, i1;
+        if (!os_static_next(w, &i0, &i1)) return false;
+        *istart = w->start_ull + i0 * w->incr_ull;
+        *iend = i1 >= w->niters ? w->end_ull : w->start_ull + i1 * w->incr_ull;
+        return true;
+    }
     unsigned long long s = atomic_load_explicit(&w->next_ull, memory_order_relaxed), e;
     do {
         if (s == w->end_ull) return false;
@@ -466,7 +547,7 @@ static bool os_ull_start(bool up, unsigned long long start, unsigned long long e
     unsigned long long me; int first;
     OsWork *w = os_enter(&me, &first);
     if (first) {
-        w->up = up; w->end_ull = end; w->step_ull = chunk * incr;
+        w->up = up; w->end_ull = end; w->step_ull = chunk * incr; w->stat = 0;
         atomic_store_explicit(&w->next_ull, empty ? end : start, memory_order_relaxed);
         atomic_store_explicit(&w->left, os_t.n, memory_order_relaxed);
         os_publish(w, me);
@@ -484,6 +565,32 @@ bool GOMP_loop_ull_dynamic_start(bool up, unsigned long long s, unsigned long lo
     return os_ull_start(up, s, e, i, c, a, b);
 }
 bool GOMP_loop_ull_dynamic_next(unsigned long long *a, unsigned long long *b) { return os_ull_next(a, b); }
+/* schedule(runtime) over unsigned long long: vk_tier.c's host_pairs, static or dynamic as its
+ * omp_set_schedule chose */
+static bool os_ull_runtime_start(bool up, unsigned long long start, unsigned long long end, unsigned long long incr,
+                                 unsigned long long *a, unsigned long long *b) {
+    const unsigned kind = os_sched_kind();
+    if (kind != 1 || !os_t.team)
+        return os_ull_start(up, start, end, incr, kind == 4 ? 1 : (unsigned long long)os_sched_chunk(), a, b);
+    unsigned long long me; int first;
+    OsWork *w = os_enter(&me, &first);
+    if (first) {
+        const int empty = up ? start >= end : start <= end;
+        const unsigned long long span = up ? end - start : start - end, st = up ? incr : 0ULL - incr;
+        w->up = up; w->end_ull = end;
+        os_static_init(w, empty ? 0 : span / st + (span % st != 0), start, incr, os_sched_chunk(), os_t.n);
+        os_publish(w, me);
+    }
+    os_t.cur = w; os_t.sk = 0;
+    return os_ull_next(a, b);
+}
+#define OS_ULL_RUNTIME(start_name, next_name)                                                              \
+    bool start_name(bool up, unsigned long long s, unsigned long long e, unsigned long long i,               \
+                    unsigned long long *a, unsigned long long *b) { return os_ull_runtime_start(up, s, e, i, a, b); } \
+    bool next_name(unsigned long long *a, unsigned long long *b) { return os_ull_next(a, b); }
+OS_ULL_RUNTIME(GOMP_loop_ull_runtime_start, GOMP_loop_ull_runtime_next)
+OS_ULL_RUNTIME(GOMP_loop_ull_nonmonotonic_runtime_start, GOMP_loop_ull_nonmonotonic_runtime_next)
+OS_ULL_RUNTIME(GOMP_loop_ull_maybe_nonmonotonic_runtime_start, GOMP_loop_ull_maybe_nonmonotonic_runtime_next)
 void GOMP_loop_end_nowait(void) { os_loop_end_nowait(); }
 void GOMP_loop_end(void) { os_loop_end_nowait(); GOMP_barrier(); }
 
@@ -523,6 +630,22 @@ int omp_get_max_threads(void) { os_init(); return os_icv(); }
 void omp_set_num_threads(int n) { os_init(); os_t.icv = n > 0 ? (n > OS_MAX ? OS_MAX : n) : os_t.icv; }
 int omp_in_parallel(void) { return os_t.active > 0; }
 int omp_get_level(void) { return os_t.level; }
+/* run-sched-var, the calling thread's, as libgomp keeps it: kind is omp_sched_t (omp.h is not
+ * needed here, the enum is passed as an int); static takes 0 for its default split, dynamic and
+ * guided at least 1, auto no chunk, an unknown kind changes nothing */
+void omp_set_schedule(unsigned kind, int chunk) {
+    switch (kind & 0x7fffffffu) {
+        case 1: if (chunk < 1) chunk = 0; os_t.sched_chunk = chunk; break;
+        case 2: case 3: if (chunk < 1) chunk = 1; os_t.sched_chunk = chunk; break;
+        case 4: break;
+        default: return;
+    }
+    os_t.sched = kind;
+}
+void omp_get_schedule(unsigned *kind, int *chunk) {
+    *kind = os_t.sched ? os_t.sched : 2;
+    *chunk = os_t.sched ? os_t.sched_chunk : 1;
+}
 void omp_set_max_active_levels(int n) { os_init(); if (n >= 0) __atomic_store_n(&os_max_active, n, __ATOMIC_RELAXED); }
 int omp_get_max_active_levels(void) { os_init(); return __atomic_load_n(&os_max_active, __ATOMIC_RELAXED); }
 int omp_get_num_procs(void) { os_init(); return os_procs_n; }

@@ -209,6 +209,47 @@ static void nested_loops(void) {
           b, b < 0 ? 1 : atomic_load(&hits[b]), (int)inner);
 }
 
+/* schedule(runtime) after omp_set_schedule, as vk_tier.c's host_pairs: static splits the loop as
+ * libgomp does (one block a thread, the first N % t threads one iteration more; or chunks dealt
+ * round-robin), dynamic in chunks of the size given; long and unsigned long long, up and down;
+ * workers take the master's schedule */
+static int static_owner(int k, int t, int chunk) {   /* libgomp's static split of N iterations */
+    if (chunk > 0) return (k / chunk) % t;
+    const int q = N / t, r = N % t;
+    return k < r * (q + 1) ? k / (q + 1) : r + (k - r * (q + 1)) / q;
+}
+static void runtime_schedules(int t) {
+    for (int c = 0; c <= 3; c += 3) {
+        omp_set_schedule(omp_sched_static, c);
+        omp_sched_t kind; int got;
+        omp_get_schedule(&kind, &got);
+        CHECK(kind == omp_sched_static && got == c, "omp_get_schedule: %d, %d for static, %d", (int)kind, got, c);
+        #pragma omp parallel for schedule(runtime) num_threads(t)
+        for (int i = N - 1; i >= 0; i--) work(N - 1 - i);
+        int bad_k = -1;
+        for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, c)) { bad_k = k; break; }
+        CHECK(bad_k < 0, "runtime static %d, %d threads, long down: iteration %d ran on %d, not %d", c, t, bad_k,
+              bad_k < 0 ? 0 : atomic_load(&who[bad_k]), bad_k < 0 ? 0 : static_owner(bad_k, t, c));
+        const unsigned long long base = ULLONG_MAX - N - 1;
+        #pragma omp parallel for schedule(runtime) num_threads(t)
+        for (unsigned long long i = base; i < base + N; i++) work((int)(i - base));
+        bad_k = -1;
+        for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, c)) { bad_k = k; break; }
+        CHECK(bad_k < 0, "runtime static %d, %d threads, unsigned long long: iteration %d ran on %d", c, t, bad_k,
+              bad_k < 0 ? 0 : atomic_load(&who[bad_k]));
+        reset();
+        #pragma omp parallel for schedule(runtime) num_threads(t)
+        for (int i = 2; i < N; i += 5) atomic_fetch_add(&hits[i], 1);
+        for (int i = 0; i < N; i++)
+            if (atomic_load(&hits[i]) != (i >= 2 && (i - 2) % 5 == 0)) { CHECK(0, "runtime static %d, step 5, %d threads: iteration %d", c, t, i); break; }
+    }
+    omp_set_schedule(omp_sched_dynamic, 8);
+    #pragma omp parallel for schedule(runtime) num_threads(t)
+    for (unsigned long long i = ULLONG_MAX - N - 1; i < ULLONG_MAX - 1; i++) work((int)(i - (ULLONG_MAX - N - 1)));
+    int b = split_bad(8, t); CHECK(b < 0, "runtime dynamic 8, %d threads, unsigned long long: split wrong at %d", t, b);
+    omp_set_schedule(omp_sched_dynamic, 1);
+}
+
 /* two active levels allowed: the nested region gets a team of its own; an atomic update of a type
  * no instruction updates at once goes through GOMP_atomic_start/end */
 static void levels_and_atomics(void) {
@@ -290,8 +331,8 @@ int main(int argc, char **argv) {
     printf("runtime: %s, GOMP_SPINCOUNT=%s\n", omp_spin_runtime, getenv("GOMP_SPINCOUNT") ? getenv("GOMP_SPINCOUNT") : "(default)");
     pthread_t wd; pthread_create(&wd, NULL, watchdog, NULL); pthread_detach(wd);
     const double t0 = omp_get_wtime();
-    for (int t = 1; t <= 8; t++) { loops(t); constructs(t); numbers(t); }
-    loops(16); constructs(16); numbers(16);
+    for (int t = 1; t <= 8; t++) { loops(t); constructs(t); numbers(t); runtime_schedules(t); }
+    loops(16); constructs(16); numbers(16); runtime_schedules(16);
     nested_loops();
     levels_and_atomics();
     set_threads();
