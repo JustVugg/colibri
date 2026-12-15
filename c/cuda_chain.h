@@ -742,6 +742,9 @@ typedef struct ColiCudaChainOps {
     /* kvqp: a 4-bit K/V cache in pages (CcKvPg) */
     int  (*kvqp)(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh, CcBuf *sel,
                  CcBuf *sel2, const CcKvq *p, const CcKvPg *g);
+    /* attn_q: a prompt chunk's rows with selection lists (CcAttn, cap the cache's) over a kvq cache's codes ka, va of
+     * kbits, vbits as they are; 1 launched, 0 failed, -1 not taken (the caller's float16 copies then) */
+    int  (*attn_q)(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1123,6 +1126,11 @@ static inline int cc_kvqp_ready(void) {
 static inline int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh,
                           CcBuf *sel, CcBuf *sel2, const CcKvq *p, const CcKvPg *g) {
     return cc_kvqp_ready() ? cc_ops()->kvqp(a, b, ka, va, hk, hv, pt, kh, vh, sel, sel2, p, g) : 0;
+}
+static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!cc_kvq_ready() || t->size < offsetof(ColiCudaChainOps, attn_q) + sizeof t->attn_q || !t->attn_q) return -1;
+    return t->attn_q(q, ka, va, o, sel, p, kbits, vbits);
 }
 /* the backend's routed experts' scratch in the caller's device memory (p, bytes), p NULL: its own again; 0 where the
  * module has no such op */

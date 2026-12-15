@@ -1134,6 +1134,40 @@ int main(void) {
         const double d = ok ? maxdiff(down(ob, ref.size()).data(), ref.data(), ref.size()) : 1;
         char what[160]; snprintf(what, sizeof what, "41 rows with ascending selection lists on the tensor cores, against the reference (|d| %.1e)", d);
         ck(ok && d < 4e-3, what);
+        if (T->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof T->copy_regions_h && T->kvh()) {
+            /* and from float16 caches (a block per (row, kv head) over the row's own list, cc_attn_sg) */
+            std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+            kv16_pack(kh.data(), kc.data(), (int64_t)kc.size()); kv16_pack(vh.data(), vc.data(), (int64_t)vc.size());
+            CcBuf *khb = T->buf(kh.size() * 2, CC_DEV), *vhb = T->buf(vh.size() * 2, CC_DEV), *oh = T->buf(ref.size() * 4, CC_DEV);
+            int okh = ok && khb && vhb && oh && T->begin() && T->write(khb, 0, kh.data(), kh.size() * 2) &&
+                      T->write(vhb, 0, vh.data(), vh.size() * 2) && T->attn_h(qb, khb, vhb, oh, qb, sb, &p) && T->submit(1);
+            const double dh = okh ? maxdiff(down(oh, ref.size()).data(), ref.data(), ref.size()) : 1;
+            snprintf(what, sizeof what, "the same rows from float16 caches, against the reference (|d| %.1e)", dh);
+            ck(okh && dh < 4e-3, what);
+            T->free(khb); T->free(vhb); T->free(oh);
+        }
+        if (T->size >= offsetof(ColiCudaChainOps, attn_q) + sizeof T->attn_q && T->attn_q && T->kvq) {
+            /* and over a kvq cache's codes as they are (attn_q): the bits of its float16 copies (mode 2) through attn_h */
+            setenv("COLI_CUDA_ATTN_SG", "2", 1);   /* attn_h's float16 copies through cc_attn_sg too */
+            const int bits[3][2] = {{4, 4}, {8, 4}, {8, 8}};
+            for (int bi = 0; bi < 3; bi++) {
+                const int kbits = bits[bi][0], vbits = bits[bi][1];
+                CcAttn pq = p; pq.has_gate = 0;
+                CcBuf *ka = T->buf(cc_kvq_bytes(KV, cap, hd, kbits), CC_DEV), *va = T->buf(cc_kvq_bytes(KV, cap, hd, vbits), CC_DEV);
+                CcBuf *kh = T->buf((size_t)KV * cap * hd * 2, CC_DEV), *vh = T->buf((size_t)KV * cap * hd * 2, CC_DEV);
+                CcBuf *oa = T->buf(ref.size() * 4, CC_DEV), *ob2 = T->buf(ref.size() * 4, CC_DEV);
+                const CcKvq put = {0, hd, KV, cap, cap, 0, 0, 0, 0, 0, hd, cap * hd, 0, 0, kbits, vbits};
+                const CcKvq rng = {2, hd, KV, cap, cap, 0, 0, 0, 0, cap, 0, 0, 0, 0, kbits, vbits};
+                int okq = ka && va && kh && vh && oa && ob2 && T->begin() && T->kvq(kb, vb, ka, va, NULL, NULL, NULL, NULL, &put) &&
+                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq) &&
+                          T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) == 1 && T->submit(1);
+                const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
+                snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
+                ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                T->free(ka); T->free(va); T->free(kh); T->free(vh); T->free(oa); T->free(ob2);
+            }
+            unsetenv("COLI_CUDA_ATTN_SG");
+        }
         T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
     }
     {   /* a decode's or a verify's rows over many positions: in blocks of positions (cc_attn_dec_k) */

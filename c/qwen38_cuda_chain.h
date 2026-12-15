@@ -74,7 +74,7 @@ typedef struct {
     int kvq, ikw, kq_layer, kq_upto;
     CcBuf *kq_sel, *kq_rk, *kq_rv, *kq_uk, *kq_uv;
     CcBuf *kq_ring, *kq_misc;   /* the layers' rings (ik their views) and kq_uk, kq_uv, kq_sel (views) in one allocation each */
-    unsigned long long kq_gathers, kq_ranges, kq_range_pos;
+    unsigned long long kq_gathers, kq_ranges, kq_range_pos, kq_direct;
     /* the 4-bit mirrors in pages (q38cc_kpg_on, CcKvPg): the whole context's in host memory (hkc, hvc), the card a pool of
      * kpg.slots pages (kc, vc) and each layer's page table (kpt) */
     int kpg, kpg_cap; CcKvPg kpg_g;
@@ -106,6 +106,7 @@ typedef struct {
      * rows, injections, routes and weights, the experts' sums; the groups, their chunks, those that
      * went chunk by chunk after all */
     CcBuf *mg_x, *mg_y, *mg_inj, *mg_ids, *mg_w; unsigned long long mg_groups, mg_chunks, mg_declined;
+    CcBuf *mg_big; int mg_big_rows, mg_big_max; unsigned long long mg_big_n;   /* q38cc_mg_big: a prompt's larger groups' scratch */
     CcBuf *hyper_up, *ones_at; int ones_n;     /* a step's streams on their way in (q38cc_hyper_in); the rows of ones written in ones_at */
     /* a lane chunk's layer's pooled experts lane A routes most, copied over for the card's call
      * (q38cc_lane_stage): ls_i the layer (-1 none), ls_e its ls_n experts (ls_mark by expert:
@@ -2155,6 +2156,7 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
          * step's selected rows, or a prompt chunk's positions up to its last, layer i's kept from its last chunk), its
          * output rotated back and gated (the gate reads the unrotated output) */
         const CcKvq qr = {3, D, KVH, ch->cap, n, QH, pb, 0, 0, 0, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
+        int qd = -1;
         ok = cc_kvq(ch->q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &qr);
         at.has_gate = 0;
         if (ok && n <= 8) {
@@ -2165,6 +2167,10 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
             ok = ok && cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->kq_sel, &at);
             ch->kq_layer = -1;   /* the buffers the prompt's positions were in */
             ch->kq_gathers++;
+        } else if (ok && !ch->kpg && (qd = cc_attn_q(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->sel, &at, ch->kvq, q38cc_kvq_vbits())) >= 0) {
+            ok = qd;   /* the codes read as they are (cc_attn_q): no float16 copies of the positions */
+            ch->kq_layer = -1;
+            ch->kq_direct++;
         } else if (ok) {
             const int from = ch->kq_layer == i && ch->kq_upto <= pb ? ch->kq_upto : 0;
             const CcKvq r = {2, D, KVH, ch->cap, pb + n - from, QH, from, 0, 0, ch->cap, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
@@ -6075,9 +6081,12 @@ static int q38cc_moe_group_on(void) {
 }
 /* the outputs of down a slice G rows' routed experts take in a chunk's scratch (dm_hid): the gate's
  * and up's outputs of every slot, then down's for the slice (cc_moe_cols), a multiple of 128; 0 none */
+static CcBuf *q38cc_ghid(const Q38CChain *ch) {
+    return ch->mg_hid ? ch->mg_hid : ch->mg_big && cc_bytes(ch->mg_big) > cc_bytes(ch->dm_hid) ? ch->mg_big : ch->dm_hid;
+}
 static int q38cc_group_cols(const Q38CChain *ch, const Model *m, int G) {
     const Cfg *c = &m->c;
-    const size_t A = (size_t)G * c->topk, cap = cc_bytes(ch->mg_hid ? ch->mg_hid : ch->dm_hid) / 4, ints = cc_moe_hid_floats(G, c->topk, 0, 0, c->experts);
+    const size_t A = (size_t)G * c->topk, cap = cc_bytes(q38cc_ghid(ch)) / 4, ints = cc_moe_hid_floats(G, c->topk, 0, 0, c->experts);
     if (!A || ints >= cap || (cap - ints) / A <= (size_t)c->inter) return 0;
     size_t cols = ((cap - ints) / A - (size_t)c->inter) / 128 * 128;
     const size_t all = ((size_t)c->hidden + 127) / 128 * 128;
@@ -6089,6 +6098,48 @@ static int q38cc_group_cols(const Q38CChain *ch, const Model *m, int G) {
  * 4180-token prompt's chunks of 2048, 2048 and 84 rows decoded a layer's experts three times
  * (Qwen3.8's 512 experts of 2560 x 640 in Q2_0, test_cuda_bd's BENCH_MOE on an RTX PRO 4000: 9.4,
  * 9.4 and 4.4 ms, against 11.7 ms for the 4180 rows in one call) */
+/* A prompt's groups past what a chunk's scratch (dm_hid) holds: where the card has the room free, a scratch for up to
+ * COLI_CUDA_CHAIN_MOE_GROUP_ROWS rows (16384; 0 off) with 512 of down's outputs a slice, kept for the prompt and
+ * given back at its end (q38cc_mg_big_free). A group's tiles decode each expert's weights once for its rows: an 88K
+ * prompt's groups of 4096 rows on an RTX PRO 4000 had each of Qwen4's 256 experts 128 rows a group, ~7.6 s of the
+ * prompt's 30.5 s of kernels in its experts. 1 the room is there (or was), 0 not */
+static int q38cc_mg_big(Q38CChain *ch, Model *m, int want_rows) {
+    Cfg *c = &m->c; const int K = c->topk, H = c->hidden, C = c->hc_count;
+    if (ch->mg_big_max < 0) return 0;
+    if (!ch->mg_big_max) {
+        const char *e = getenv("COLI_CUDA_CHAIN_MOE_GROUP_ROWS");
+        const int v = e && *e ? atoi(e) : 16384;
+        ch->mg_big_max = v > 0 ? v : -1;
+        if (v <= 0) return 0;
+    }
+    int G = want_rows < ch->mg_big_max ? want_rows : ch->mg_big_max;
+    if (G <= ch->mg_big_rows) return 1;
+    const size_t hid = (cc_moe_hid_floats(G, K, 0, 0, c->experts) + (size_t)G * K * ((size_t)c->inter + 512)) * 4,
+                 rest = (size_t)G * (2 * (size_t)H + C + 2 * (size_t)K) * 4, need = hid + rest;
+    size_t fr = 0, tot = 0;
+    /* the card's free memory past what the frames may want: a GiB and a sixteenth of the card (the mirrors grew for the
+     * request before its prompt runs) */
+    if (!coli_cuda_mem_info(ch->dev, &fr, &tot) || fr < need + ((size_t)1 << 30) + tot / 16) return ch->mg_big_rows > 0;
+    if (!cc_reserve(&ch->mg_big, hid, CC_DEV) || !cc_reserve(&ch->mg_x, (size_t)G * H * 4, CC_DEV) ||
+        !cc_reserve(&ch->mg_y, (size_t)G * H * 4, CC_DEV) || !cc_reserve(&ch->mg_inj, (size_t)G * C * 4, CC_DEV) ||
+        !cc_reserve(&ch->mg_ids, (size_t)G * K * 4, CC_DEV) || !cc_reserve(&ch->mg_w, (size_t)G * K * 4, CC_DEV)) return 0;
+    if (!ch->mg_big_n++)
+        fprintf(stderr, "[chain] qwen38: a prompt's routed experts in groups of up to %d rows, %.2f GiB of the card's free memory "
+                        "for their scratch while the prompt runs (COLI_CUDA_CHAIN_MOE_GROUP_ROWS sets the rows, 0 off)\n",
+                G, (double)need / (1 << 30));
+    ch->mg_big_rows = G;
+    return 1;
+}
+/* the larger groups' scratch back to the card (the prompt's end) */
+static void q38cc_mg_big_free(Q38CChain *ch) {
+    if (!ch->mg_big) return;
+    if (!cc_lost()) cc_finish();
+    cc_free(ch->mg_big); ch->mg_big = NULL; ch->mg_big_rows = 0;
+    if (!ch->mg_hid) {   /* the group's rows' buffers too where they are not the loan's views */
+        cc_free(ch->mg_x); cc_free(ch->mg_y); cc_free(ch->mg_inj); cc_free(ch->mg_ids); cc_free(ch->mg_w);
+        ch->mg_x = ch->mg_y = ch->mg_inj = ch->mg_ids = ch->mg_w = NULL;
+    }
+}
 static int q38cc_moe_group_rows(Q38CChain *ch, Model *m, int c0, int end, int rows) {
     Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, K = c->topk;
     if (!q38cc_moe_group_on() || !cc_moe_cols_ready() || end - c0 <= rows || ch->dm_fmt < 100) return 0;
@@ -6101,6 +6152,10 @@ static int q38cc_moe_group_rows(Q38CChain *ch, Model *m, int c0, int end, int ro
         const int kc = ch->mg_cap / rows;
         if (kc < 2) return 0;
         const int ng = (kmax + kc - 1) / kc;
+        kmax = (kmax + ng - 1) / ng;
+    } else if (kmax > 2 && q38cc_mg_big(ch, m, kmax * rows) && ch->mg_big_rows >= 2 * rows) {
+        /* the larger groups: the rows left in groups of about the same size */
+        const int kc = ch->mg_big_rows / rows, ng = (kmax + kc - 1) / kc;
         kmax = (kmax + ng - 1) / ng;
     }
     for (int k = kmax; k >= 2; k--) {
@@ -6141,7 +6196,7 @@ static int q38cc_moe_group(Q38CChain *ch, Model *m, Layer *l, int i, int c0, int
     /* the next staged layer's copy where it does not cover this layer's places, beside these experts */
     const int early = stg && last && q38cc_ring_on();
     if (early && !q38cc_stage_part(ch, m, i + 1, i, 1)) return 0;
-    CcBuf *ghid = ch->mg_hid ? ch->mg_hid : ch->dm_hid;
+    CcBuf *ghid = q38cc_ghid(ch);
     int r = cc_moe_cols(ch->lm_tab, ch->mg_x, ch->mg_ids, ch->mg_w, ghid, ch->mg_y, &mp, q38cc_group_cols(ch, m, G));
     if (r < 0) {   /* not taken: each chunk's rows as their own call, the same ops as q38cc_dm_layer_lm's */
         ch->mg_declined++;
@@ -6307,6 +6362,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
     /* the arena's loan (q38cc_lend) ends here unless the MTP head's prefill reads the segment's streams where they
      * are: then at the next forward */
     if (ch->lend_base && (r != 1 || !ch->lz_h)) q38cc_lend_back(ch, m);
+    q38cc_mg_big_free(ch);
     return r;
 }
 /* a prompt run layer by layer stopped with the device alive: said, a few times (the caller's step then goes as a
@@ -8054,6 +8110,9 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: the 4-bit K/V read in float16: %llu steps' selected rows, %llu prompt chunks' positions (%.1f "
                         "a chunk on average)\n", ch->kq_gathers, ch->kq_ranges,
                 ch->kq_ranges ? (double)ch->kq_range_pos / (double)ch->kq_ranges : 0.0);
+    if (ch->kq_direct)
+        fprintf(stderr, "[chain] qwen38: %llu prompt chunks' attention read the K/V codes as they are, the rows' own selections "
+                        "(COLI_CUDA_ATTN_SG=0: float16 copies)\n", ch->kq_direct);
     if (ch->kpg && ch->kp_resolves) {   /* the pages brought into the pools (each table's fourth control int) since they were laid out */
         unsigned long long fills = 0;
         for (int i = 0; i < m->c.layers + (ch->mtp_on ? 1 : 0); i++) {
