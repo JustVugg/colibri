@@ -348,9 +348,9 @@ def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     """The KV the engine allocates for the planner's float32 state of a context: qwen36.c keeps
     K and V as float16 (kv16.h) unless Q36_KV=f32, a served qwen38 its K and V (halved: their
     float32 bytes, PlannerGeometry.halved_state_bytes; the index keys stay float32) unless
-    Q38_KV=f32. Only the cache's sizing takes it; chat_context keeps the float32 steps, so the
-    default context stays what it was: a wider one would grow the CUDA chain's mirrors on the card
-    further at a request without max_tokens (#2900)."""
+    Q38_KV=f32. The cache's sizing takes it, and chat_context where CUDA does not run the model:
+    there the float32 steps stay, since a wider default context would grow the CUDA chain's mirrors
+    on the card further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
     if family_id == "qwen38" and (env.get("Q38_KV") or "").strip() != "f32":
@@ -3822,6 +3822,19 @@ CHAT_CONTEXT_AGENT_SHARE = 0.25
 CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo")
 
 
+def _chat_state_bytes(family_id, geometry, env):
+    """A step's conversation state as chat_context counts it: as the engine holds it (K and V as
+    float16 where it rounds them, _engine_state_bytes), and the planner's float32 bytes where CUDA
+    runs the model (COLI_CUDA=1), so a card's mirrors do not follow a wider default context
+    (#2900). Counted as float32 everywhere, Qwen4-35B-A3B's 65536 (3.0 GB, 1.7 as the engine holds
+    it) wanted 12.1 GB of free memory: a 29 GB box with a Radeon 780M and less than that free
+    started at 32768 and refused a coding agent's 48174-token prompt (#3436)."""
+    if (env.get("COLI_CUDA") or "").strip() == "1":
+        return geometry.context_state_bytes
+    return _engine_state_bytes(family_id, geometry.context_state_bytes, env,
+                               getattr(geometry, "halved_state_bytes", 0))
+
+
 def chat_context(model, env=None, kv_slots=1, available=None):
     """(context, reason) for a text model whose context nobody set; (None, reason) leaves
     the engine its own default. `available`: bytes, measured when not given (RAM_GB, when
@@ -3860,13 +3873,13 @@ def chat_context(model, env=None, kv_slots=1, available=None):
             break
         workspace = geometry.workspace_bytes if family.id in CHAT_CONTEXT_WORKSPACE else 0
         share = CHAT_CONTEXT_AGENT_SHARE if step <= CHAT_CONTEXT_AGENT else CHAT_CONTEXT_SHARE
-        if geometry.context_state_bytes * kv_slots + workspace > share * budget:
+        if _chat_state_bytes(family.id, geometry, env) * kv_slots + workspace > share * budget:
             break
         chosen = step
     if chosen == base:
         return None, f"{base} tokens is what {budget / GB:.1f} GB allows"
     geometry = planner_geometry(resolved, chosen)
-    state = geometry.context_state_bytes * kv_slots
+    state = _chat_state_bytes(family.id, geometry, env) * kv_slots
     workspace = (f" and {geometry.workspace_bytes / GB:.1f} GB of prompt workspace"
                  if family.id in CHAT_CONTEXT_WORKSPACE else "")
     return chosen, (f"{chosen} tokens of context ({state / GB:.1f} GB of conversation state"
@@ -4294,6 +4307,31 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
         "ssd_probe_gbs": probe_gbs,
         "ssd_probe_state": probe_state,
     }
+
+
+def plan_has_cache_slot(plan):
+    """Whether a plan leaves the expert cache a slot a layer (what Qwen3.8 needs to start)."""
+    cap = plan["tiers"]["ram"].get("cache_slots_per_layer")
+    return isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
+
+
+def largest_context(build, context, low=4096, step=1024):
+    """The largest context below `context` (a multiple of `step`, `low` at least) whose plan,
+    build(c), leaves the expert cache a slot a layer; None when not even `low` does. The
+    conversation state comes out of the same RAM as the cache, so the slots only fall as the
+    context grows, and a bisection takes a few plans. For a launch the plan refused: Qwen4-35B-A3B
+    at --ctx 128000 on a 29 GB box left the cache no slot, and the refusal named no context that
+    would start (#3436)."""
+    if context <= low or not plan_has_cache_slot(build(low)):
+        return None
+    lo, hi = low // step, (context - 1) // step
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if plan_has_cache_slot(build(mid * step)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * step
 
 
 def environment_for_plan(plan, env=None, cuda_enabled=True):

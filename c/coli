@@ -847,11 +847,14 @@ def env_for_engine(a, arch, plan=None):
             cuda_on = plan_cuda_enabled(a, arch, env)
             env=environment_for_plan(plan,env,cuda_enabled=cuda_on)
         except (OSError,ValueError,json.JSONDecodeError) as error:
-            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}")
+            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}{plan_context_hint(a,env,vulkan,plan)}")
         # Outside the try on purpose: this only prints, and a display helper
         # that stumbled inside it would be reported as "invalid resource plan"
         # and take the launch down with it.
-        if not cuda_on: report_unapplied_vram_tier(plan, gpu_off_by_request)
+        if not cuda_on:
+            try: vk_build = vulkan_binary(engine_for_gpu_check(a))
+            except Exception: vk_build = False   # it only chooses the words
+            report_unapplied_vram_tier(plan, gpu_off_by_request, vk_build, env_flag_on(env, "COLI_VULKAN"))
         if plan_must_not_choose_omp:
             # environment_for_plan supplies the physical-core default used by
             # the other engines. V4 deliberately computes logical CPUs minus
@@ -1085,12 +1088,18 @@ def plan_cuda_enabled(a, arch, env):
     return cuda_binary(engine_for_gpu_check(a))
 
 
-def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
+def report_unapplied_vram_tier(plan, gpu_off_by_request=False, vulkan_build=False, vulkan_on=False):
     """Say so when a real VRAM tier from the plan is not going into the launch.
 
     After plan_cuda_enabled() there are only two ways to get here, and the user
     can act on exactly one of them, so the notice says which: the GPU was turned
     off by request, or the engine binary has no GPU backend to turn on.
+
+    A Vulkan build is neither: the plan's tier is CUDA's, and the Vulkan engine
+    sizes its own on the device it opens (vk_tier.c, its [VK] tier line says how
+    much). With COLI_VULKAN on there is nothing to say; without it, the one thing
+    to do is to turn it on. #3436's Radeon 780M was told to rebuild with CUDA=1
+    while its Vulkan engine ran on the device.
 
     Being told matters because `coli plan` and `coli doctor` print the VRAM tier
     as part of the plan and --auto-tier is documented as applying that plan. In
@@ -1110,15 +1119,56 @@ def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
         return
     if not devices or budget <= 0:
         return
+    if vulkan_build and vulkan_on and not gpu_off_by_request:
+        return
     where = ", ".join(f"{d['index']}:{d.get('name') or 'GPU'}" for d in devices)
     why = ("--gpu none turns the GPU off, so the tier is not applied. Drop it "
            "to use the plan as printed."
            if gpu_off_by_request else
+           "the engine is a Vulkan build and COLI_VULKAN is not on. --gpu auto (or "
+           "COLI_VULKAN=1) runs it on the device, whose expert tier sizes itself there."
+           if vulkan_build else
            "the engine binary has no GPU backend, so there is nothing to apply "
            "it with. Rebuild the engine with CUDA=1 to use it.")
     print(f"  {C.yel}[PLAN] the plan's VRAM tier is not being applied{C.r}\n"
           f"  {C.dim}{budget / GB:.1f} GB on {where} stays unused: {why}{C.r}",
           file=sys.stderr)
+
+
+def env_flag_on(env, name):
+    """An engine's integer switch (COLI_VULKAN, ...): on when it reads as a number other than 0."""
+    try: return int((env.get(name) or "0").strip()) != 0
+    except ValueError: return False
+
+
+def plan_context_hint(a, env, vulkan, plan):
+    """For a plan that left the expert cache no slot a layer (Qwen3.8 does not start so): the
+    largest --ctx whose plan leaves one on this machine as it is now (the refused plan's RAM,
+    disk and devices), as lines to add to the refusal; "" when the plan has its slot, or when
+    nothing can be said. #3436: Qwen4-35B-A3B at --ctx 128000 on a 29 GB box was refused with
+    no context named that would start."""
+    try:
+        from resource_plan import GB, build_plan, largest_context, plan_has_cache_slot
+        if not plan or plan_has_cache_slot(plan):
+            return ""
+        ram, ctx, devices, vram = resource_request(a, env)
+        same = dict(policy=a.policy, kv_slots=requested_kv_slots(a, env), env=vulkan_plan_env(a, vulkan),
+                    available_memory=plan["memory"]["available_bytes"],
+                    available_disk=plan["tiers"]["disk"]["available_bytes"],
+                    gpus=[{k: v for k, v in d.items() if k not in ("reserve_bytes", "usable_bytes")}
+                          for d in plan["tiers"]["vram"]["devices"]])
+        fit = largest_context(lambda c: build_plan(a.model, ram, c, [] if vulkan else devices, vram, **same), ctx)
+        r = plan["tiers"]["ram"]
+        room = (f"the {r['budget_bytes'] / GB:.1f} GB of RAM the plan has now "
+                f"({r['dense_bytes'] / GB:.1f} GB of it the dense part)")
+        if fit:
+            return (f"\n  {ctx} tokens of context take {r['sequence_state_bytes'] / GB:.1f} GB of conversation "
+                    f"state: in {room} the expert cache gets no slot.\n  --ctx {fit} is the most that starts "
+                    f"now; closing what else holds the RAM gives more.")
+        return (f"\n  not even 4096 tokens of context leave the expert cache a slot in {room}: "
+                f"close what else holds the RAM, or take a smaller model.")
+    except Exception:      # only words for the refusal: never a second error in its place
+        return ""
 
 
 def env_for(a):

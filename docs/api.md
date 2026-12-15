@@ -749,7 +749,11 @@ coding agents, which do not run on less. DeepSeek V4.1 and MiMo, whose expert ca
 the plan sizes and which do not start without a slot a layer, count the prompt's
 workspace beside the state: V4.1 prefills a prompt in one forward (about 200 KB a
 token), so a 64 GB box gets 65536 tokens rather than the 262144 its 6.4 KB a token of
-state allowed, which left the cache nothing. The startup log says which
+state allowed, which left the cache nothing. The state is counted as the engine
+holds it: Qwen3.6 and Qwen3.8 (Qwen4 among them) keep K and V as float16, so
+Qwen4-35B-A3B's 65536 tokens are 1.7 GB, not the 3.0 of float32 values. Where
+CUDA runs the model (`COLI_CUDA=1`) the float32 count stays, since the card's
+copies of the cache follow the context. The startup log says which
 (`[gateway] 65536 tokens of context ...`), and `GET /v1/models` reports it as
 `context_length` (and `max_model_len`), where agents read it.
 
