@@ -340,10 +340,11 @@ CUDA_GENCODE += -gencode arch=compute_121,code=sm_121
 endif
 endif
 else ifeq ($(CUDA_ARCH),portable-pre-ampere)
-# DeepSeek V4's Pascal/Turing preset, the same list as Makefile.deepseek-v4's
+# DeepSeek V4's Pascal/Volta/Turing preset, the same list as Makefile.deepseek-v4's
 # (see the reasoning there): the Windows coli_cuda_dsv4.dll is built here, and
 # the loader's "no usable backend" message names this preset with NO_TC=1.
-CUDA_GENCODE = -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 \
+CUDA_GENCODE = -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 \
+               -gencode arch=compute_75,code=sm_75 \
                -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 \
                -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 \
                -gencode arch=compute_90,code=compute_90
@@ -1232,7 +1233,7 @@ deepgemm-fetch $(DEEPGEMM_STAMP):
 # cuda-dll. Two flavours ship side by side and the loader picks at runtime by
 # compute capability: coli_cuda_dsv4.dll is the GENERIC build (plain CUDA
 # kernels, any sm_80+ card; CUDA_ARCH=portable for a fat binary,
-# CUDA_ARCH=portable-pre-ampere NO_TC=1 adds Pascal and Turing) and
+# CUDA_ARCH=portable-pre-ampere NO_TC=1 adds Pascal, Volta and Turing) and
 # coli_cuda_dsv4_dg.dll the DeepGEMM sm_120a build (tensor-core prefill paths;
 # needs the sm120 DeepGEMM checkout at DEEPGEMM_HOME, see
 # patches-deepgemm-sm120-msvc.patch). Both need -lcuda for the TMA driver API.
