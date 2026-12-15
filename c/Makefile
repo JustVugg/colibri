@@ -163,6 +163,19 @@ $(warning $(DETECT_CC) has no lib$(OMP_LIB).a, so the -static -fopenmp link will
 endif
 endif
 endif
+# MinGW's libgomp never spins: its barriers and the end of every parallel region wait on a
+# semaphore (config/posix/bar.c), so OMP_WAIT_POLICY and GOMP_SPINCOUNT do nothing here, and an
+# empty region costs 52 us at 8 threads and 82 at 16 (Ryzen 9 7940HX, Windows 11; 2-3 on Linux).
+# A gcc build links omp_spin.c instead: the same OpenMP calls, with a team that spins between
+# regions, from a libgomp.a of its own (omp_spin/) that -fopenmp's -lgomp finds before MinGW's,
+# so a call it does not implement fails the link instead of reaching MinGW's runtime.
+# OMP_SPIN=0 links MinGW's libgomp. clang links LLVM's libomp, which spins already (#2286).
+ifneq ($(OMP_SPIN),0)
+ifeq (,$(findstring clang,$(notdir $(DETECT_CC))))
+OMP_SPIN_LIB := omp_spin/libgomp.a
+LDFLAGS += -Lomp_spin
+endif
+endif
 ifeq ($(LTO),1)
 CFLAGS  += -flto
 LDFLAGS += -flto
@@ -610,6 +623,16 @@ TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_ownership$(EXE) \
 	tests/test_v4_serve_framing$(EXE) \
 	tests/test_segment_adapters_registration$(EXE) \
 	tests/test_edge_adapters_registration$(EXE)
+endif
+
+# omp_spin.c's runtime for the gcc builds on Windows (OMP_SPIN_LIB, above). Every NAME$(EXE)
+# rule has it as a prerequisite, so no binary links MinGW's libgomp because it was built first.
+ifneq ($(OMP_SPIN_LIB),)
+$(OMP_SPIN_LIB): omp_spin.c
+	@mkdir -p omp_spin
+	$(CC) $(CFLAGS) -c omp_spin.c -o omp_spin/omp_spin.o
+	$(AR) rcs $@ omp_spin/omp_spin.o
+$(addsuffix $(EXE),$(RULE_NAMES)): $(OMP_SPIN_LIB)
 endif
 
 # Windows CUDA/HIP DLL path: host links the loader, NOT cudart or amdhip64.
@@ -3328,6 +3351,10 @@ tests/test_compat_overlapped$(EXE): tests/test_compat_overlapped.c
 
 tests/test_st_shared_read$(EXE): tests/test_st_shared_read.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# omp_spin.c linked ahead of the platform's OpenMP runtime: its calls are omp_spin.c's
+tests/test_omp_spin$(EXE): tests/test_omp_spin.c omp_spin.c
+	$(CC) $(CFLAGS) $< omp_spin.c -o $@ $(LDFLAGS)
 
 tests/test_compat_prefetch$(EXE): tests/test_compat_prefetch.c $(if $(IS_WIN),tests/compat_prefetch_module.dll)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
