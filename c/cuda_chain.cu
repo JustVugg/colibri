@@ -2405,6 +2405,145 @@ __global__ static void __launch_bounds__(128) cc_dnrec_split_k(const float *__re
         #pragma unroll
         for (int i = 0; i < KQ; i++) if (v0 + c < p.VD) st[sb + (P * i + qt) * p.VD + v0 + c] = col[c][i];
 }
+#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
+/* sm_70 decode and verify rows (S < CC_DNREC_ROWS, or a verify's copies) in one launch: cc_dnrec_k keeps a
+ * thread's column of the state, KD floats, in local memory on sm_70 (2808 bytes of stack, 103 microseconds a call, 30
+ * layers a token). Here the state is in registers, cc_dnrec_split_k<KD, 16, 8, 4>'s layout (8 threads share
+ * 4 columns, thread qt of a group the rows 8 i + qt) and its arithmetic, cc_dnprep_k's norms, beta and decay
+ * and cc_dnnorm_k's gated RMSNorm in the same kernel: a row here is the prompt path's row, bit for bit. One
+ * block of 256 a value head: 32 groups of 4 columns. SN: the rows' own copies, as cc_dnrec_k. */
+template <int KD, bool SN>
+__global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__restrict__ cv, const float *__restrict__ ab,
+        const float *__restrict__ z, float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y,
+        float *__restrict__ snap, CcDnRec p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    COLI_PDL_WAIT();
+    constexpr int P = 8, C = 4, KQ = KD / P;
+    __shared__ __align__(16) float qs[KD];
+    __shared__ __align__(16) float ks[KD];
+    __shared__ float os[2][128];
+    __shared__ float bsh, dsh;
+    __shared__ unsigned long long tab[64], tabx;   /* the copies' addresses: the table is host memory, one read each a block */
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int grp = t / P, qt = t % P, v0 = grp * C;
+    const bool own = v0 < p.VD;   /* VD % 4 == 0: a group is all in or all out */
+    const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
+    const int sb = p.st_off + h * KD * p.VD, nb = p.snap_off + h * KD * p.VD;
+    float col[C][KQ];
+    const unsigned long long *snap_tab = reinterpret_cast<const unsigned long long *>(snap + p.snap_off);
+    if (SN && t < p.snap_n && t < 64) tab[t] = snap_tab[t];   /* over PCIe: issued first, the barrier of row 0 joins it */
+    /* the state next: in flight while the first row's q and k are normalised */
+    #pragma unroll
+    for (int i = 0; i < KQ; i++) {
+        float4 f = own ? *reinterpret_cast<const float4 *>(st + sb + (P * i + qt) * p.VD + v0) : make_float4(0.f, 0.f, 0.f, 0.f);
+        col[0][i] = f.x; col[1][i] = f.y; col[2][i] = f.z; col[3][i] = f.w;
+    }
+    float nw[4], zr[4];   /* warp 0's norm weights, and the row's z: read before the row, off the norm's path */
+    #pragma unroll
+    for (int j = 0; j < 4; j++) nw[j] = warp == 0 && lane + 32 * j < p.VD ? prm[p.prm_off + 2 * p.VH + lane + 32 * j] : 0.f;
+    for (int s = 0; s < p.S; s++) {
+        const int b = s & 1;
+        if (warp == 0)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) zr[j] = lane + 32 * j < p.VD ? z[p.z_off + s * p.z_row + h * p.VD + lane + 32 * j] : 0.f;
+        float4 vf = own ? *reinterpret_cast<const float4 *>(cv + p.cv_off + s * p.cv_row + 2 * p.Ktot + h * p.VD + v0)
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
+        if (warp < 2) {   /* warp 0 q, warp 1 k: cc_dnprep_k's sums */
+            const int isk = warp;
+            const int cb = p.cv_off + s * p.cv_row + isk * p.Ktot + kh * KD;
+            float a = 0.f;
+            for (int k = lane; k < KD; k += 32) { float x = cv[cb + k]; a += x * x; }
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) a += cc_shfl_xor(a, m);
+            const float sc = 1.f / sqrtf(a + 1e-6f) * (isk ? 1.f : p.qscale);
+            float *dst = isk ? ks : qs;
+            for (int k = lane; k < KD; k += 32) dst[k] = cv[cb + k] * sc;
+        } else if (SN && t == 65) {
+            if (s >= 64 && s < p.snap_n) tabx = snap_tab[s];   /* rows past the shared table: one read a row */
+        } else if (t == 64) {
+            const float alog = prm[p.prm_off + h], dtb = prm[p.prm_off + p.VH + h];
+            const float bv = ab[p.b_off + s * p.b_row + h], av = ab[p.a_off + s * p.a_row + h];
+            bsh = 1.f / (1.f + expf(-bv));
+            dsh = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
+        }
+        __syncthreads();
+        const float decay = dsh, beta = bsh;
+        const float vin[C] = {vf.x, vf.y, vf.z, vf.w};
+        float kv[C], o[C];
+        #pragma unroll
+        for (int c = 0; c < C; c++) kv[c] = 0.f;
+        #pragma unroll
+        for (int i = 0; i < KQ; i++) {
+            const float kk = ks[P * i + qt];
+            #pragma unroll
+            for (int c = 0; c < C; c++) { col[c][i] *= decay; kv[c] += kk * col[c][i]; }
+        }
+        #pragma unroll
+        for (int c = 0; c < C; c++) {
+            #pragma unroll
+            for (int m = 1; m < P; m <<= 1) kv[c] += cc_shfl_xor(kv[c], m);
+            kv[c] = (vin[c] - kv[c]) * beta;   /* the column's delta */
+            o[c] = 0.f;
+        }
+        #pragma unroll
+        for (int i = 0; i < KQ; i++) {
+            const float kk = ks[P * i + qt], qq = qs[P * i + qt];
+            #pragma unroll
+            for (int c = 0; c < C; c++) { col[c][i] += kk * kv[c]; o[c] += qq * col[c][i]; }
+        }
+        #pragma unroll
+        for (int c = 0; c < C; c++) {
+            #pragma unroll
+            for (int m = 1; m < P; m <<= 1) o[c] += cc_shfl_xor(o[c], m);
+            if (qt == 0 && own) os[b][v0 + c] = o[c];
+        }
+        if (own && s == p.snap_row) {
+            #pragma unroll
+            for (int i = 0; i < KQ; i++)
+                *reinterpret_cast<float4 *>(snap + nb + (P * i + qt) * p.VD + v0) = make_float4(col[0][i], col[1][i], col[2][i], col[3][i]);
+        }
+        if (SN && own && s < p.snap_n) {   /* a verify's row s: its own copy (the table's address s) */
+            float *dst = (float *)(uintptr_t)(s < 64 ? tab[s] : tabx) + h * KD * p.VD;
+            if (((uintptr_t)dst & 15) == 0) {
+                #pragma unroll
+                for (int i = 0; i < KQ; i++)
+                    *reinterpret_cast<float4 *>(dst + (P * i + qt) * p.VD + v0) = make_float4(col[0][i], col[1][i], col[2][i], col[3][i]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < KQ; i++)
+                    #pragma unroll
+                    for (int c = 0; c < C; c++) dst[(P * i + qt) * p.VD + v0 + c] = col[c][i];
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {   /* the row's gated RMSNorm, cc_dnnorm_k's sums; the other warps go on to the next row */
+            float oo = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) { const int c = lane + 32 * j; if (c < p.VD) oo += os[b][c] * os[b][c]; }
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) oo += cc_shfl_xor(oo, m);
+            const float rr = 1.f / sqrtf(oo / (float)p.VD + p.eps);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int c = lane + 32 * j;
+                if (c >= p.VD) continue;
+                const float zv = zr[j];
+                const float gt = (p.flags & 1) ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv));
+                y[p.y_off + s * p.y_row + h * p.VD + c] = os[b][c] * rr * nw[j] * gt;
+            }
+        }
+    }
+    if (t == 0) COLI_PDL_TRIGGER();
+    if (own) {
+        #pragma unroll
+        for (int i = 0; i < KQ; i++)
+            *reinterpret_cast<float4 *>(st + sb + (P * i + qt) * p.VD + v0) = make_float4(col[0][i], col[1][i], col[2][i], col[3][i]);
+    }
+#else
+    __trap();   /* the host takes this kernel on sm 7.0 only */
+#endif
+}
+#endif
 /* one thread per channel, the rows in order, the channel's ring in registers */
 __global__ static void cc_dnconv_tiled_k(const float *__restrict__ xin, const float *__restrict__ w, float *__restrict__ ring,
                                    float *__restrict__ o, float *__restrict__ snap, CcDnConv p, int fast = 1) {
@@ -5291,6 +5430,25 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     if ((p->snap_row >= 0 || p->snap_n > 0) && !snap) return 0;
     if (p->snap_n > 0 && (p->snap_row >= 0 || p->snap_n > p->S || p->snap_off % 2 || ((size_t)p->snap_off + 2 * (size_t)p->snap_n) * 4 > snap->bytes)) return 0;
     if (p->snap_n > 0 && c->down_seq != c->down_joined && !cc_join_down(c)) return 0;
+#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
+    /* sm 7.0: the rows that would take cc_dnrec_k (or cc_dnrec_prepared_k) go to cc_dnrec_dec_k, the state in
+     * registers (COLI_CUDA_DNREC_DEC=0: dev's kernels). Its float4s need the offsets below in fours; the buffers'
+     * bases are cudaMalloc's, 256-byte aligned */
+    static int dec_on = -1, dec_rows_on = -1;
+    if (dec_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_DEC"); dec_on = !(e && *e == '0'); }
+    if (dec_rows_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_ROWS"); dec_rows_on = !(e && *e == '0'); }
+    if (c->major == 7 && c->minor == 0 && dec_on && (KD == 64 || KD == 128) && p->VD % 4 == 0 && p->st_off % 4 == 0 &&
+        p->cv_off % 4 == 0 && p->cv_row % 4 == 0 && p->Ktot % 4 == 0 && (p->snap_row < 0 || p->snap_off % 4 == 0) &&
+        (p->snap_n > 0 || p->S < CC_DNREC_ROWS || !dec_rows_on)) {
+        const float *a = fp(cv), *b = fp(ab), *zz = fp(z), *pr = fp(prm);
+        float *s = fpw(st), *yy = fpw(y), *sn = fpw(snap);
+#define CC_DD(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_dec_k<KD_, true>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); \
+                        else coli_launch(cc_dnrec_dec_k<KD_, false>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); } while (0)
+        if (KD == 64) CC_DD(64); else CC_DD(128);
+#undef CC_DD
+        return launched(c, "dnrec dec");
+    }
+#endif
     const bool prepare_recurrence = cc_uses_feature(c, Q36_DNREC) && p->snap_n == 0 && KD == 128 && p->VD == 128;
     if (prepare_recurrence && p->S < CC_DNREC_ROWS)
         return cc_dnrec_prepared(cv, ab, z, st, prm, y, snap, p);
