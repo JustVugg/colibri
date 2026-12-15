@@ -174,7 +174,10 @@ class Qwen38PrefixStoreTest(unittest.TestCase):
     def test_the_same_prompt_asked_again(self):
         """A prompt asked again after another conversation had the slot: its answer-start checkpoint (COLI_PS_ANSWER) serves
         it, and it reads only the answer's opening; the bytes and the logits a fresh read's."""
-        e = self.spawn()
+        # COLI_PARK=0: the other conversation takes the slot. With parking on, a request this much shorter than the
+        # first parks it (q38_park: its rows kept apart, the 6 lookup rows a plain engine pads with) and the prompt
+        # comes back from the park, not the store this test is about
+        e = self.spawn(COLI_PARK="0")
         # a chat template's reply opening after "<|im_start|>assistant\n" (q38_answer_start): the engine cuts the prompt there
         p1 = SYSTEM + OPEN + Q1 + OPEN + b"assistant\n="
         e.ask("a1", p1, max_tok=6)

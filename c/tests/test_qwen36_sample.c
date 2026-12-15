@@ -5,6 +5,7 @@
  * over the range of rand() so that the draws land anywhere in the nucleus, then four draws in a row from one
  * srand(), as the engine draws the tokens of a reply. */
 #include "../qwen36_sample.h"
+#include "sample_cand_ref.h"
 
 static int ref_desc(const void *a, const void *b) {
     const SampleProb *x = a, *y = b;
@@ -70,6 +71,48 @@ int main(void) {
                 }
             }
         }
+    }
+    /* Q36_GPU_SAMPLE: the nucleus from the card's candidate list (the bucket rule with one bucket of margin more,
+     * tests/sample_cand_ref.h) draws serve_sample's tokens for the same srand, over the same rows; a list the walk
+     * cannot finish in (one candidate; no margin) says so (-1) instead of drawing */
+    {
+        SampleCand *cd = malloc((size_t)V * sizeof *cd);
+        SampleProb *rk = malloc((size_t)V * sizeof *rk);
+        int cand_cases = 0, cand_fail = 0, short_ok = 1, nomargin_short = 0, maxn = 0;
+        for (int trial = 0; trial < 13; trial++) {
+            srand(500 + trial);
+            for (int i = 0; i < V; i++) {
+                double u = (rand() + 0.5) / ((double)RAND_MAX + 1);
+                lo[i] = (float)(-2.0 * log(-log(u)));
+                if (trial == 11) lo[i] = floorf(lo[i] * 2.0f) * 0.5f;
+            }
+            if (trial == 12) for (int i = 0; i < 50; i++) lo[(i * 4967 + 13) % V] = 30.0f;
+            else for (int i = 0; i < 25; i++) lo[rand() % V] += (float)((2 + trial) * (1.0 - i / 30.0) * 2.5);
+            for (int a = 0; a < 4; a++) for (int b = 0; b < 3; b++) {
+                float mx; double sum, kept = 0; int last, flags;
+                int m = sample_cand_ref(lo, V, temps[a], tops[b], 2, V, cd, &mx, &sum, &last, &flags);
+                if (m > maxn) maxn = m;
+                int n = flags ? -1 : serve_nucleus_cand(cd, m, mx, sum, last, temps[a], tops[b], rk, &kept);
+                for (int d = 0; d < 8; d++) {
+                    unsigned seed = (7000u + (unsigned)(trial * 100 + a * 10 + b) * 8u + (unsigned)d) * 2654435761u;
+                    srand(seed); int want = serve_sample(lo, V, temps[a], tops[b]);
+                    srand(seed); int got = n < 0 ? -1 : serve_draw(rk, n, kept);
+                    cand_cases++;
+                    if (want != got) { cand_fail++; if (cand_fail <= 5) printf("FAIL cand trial %d T %.1f top_p %.2f draw %d: %d instead of %d (n %d)\n", trial, temps[a], tops[b], d, got, want, n); }
+                }
+                double k2;
+                if (m > 1 && serve_nucleus_cand(cd, 1, mx, sum, last, temps[a], tops[b], rk, &k2) >= 0 && rk[0].p < tops[b] * sum) short_ok = 0;
+                int m0 = sample_cand_ref(lo, V, temps[a], tops[b], 0, V, cd, &mx, &sum, &last, &flags);
+                if (!flags && last < 255 && serve_nucleus_cand(cd, m0, mx, sum, last, temps[a], tops[b], rk, &k2) < 0) nomargin_short++;
+            }
+        }
+        printf("card candidates: %d of %d draws as serve_sample (lists up to %d tokens); no margin refused %d lists\n",
+               cand_cases - cand_fail, cand_cases, maxn, nomargin_short);
+        if (cand_fail) failures += cand_fail;
+        if (!short_ok) { failures++; printf("FAIL a one-candidate list short of the cut was not refused\n"); }
+        if (!nomargin_short) { failures++; printf("FAIL a list without margin (the walk ends in its last bucket) was never refused\n"); }
+        cases += cand_cases;
+        free(cd); free(rk);
     }
     srand(1);
     int arg = 0;

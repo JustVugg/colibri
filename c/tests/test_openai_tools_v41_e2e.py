@@ -212,16 +212,19 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
     fixtures/dsv41_encoding_caseN.json and .txt are copies of
     encoding/tests/test_input_N.json and test_output_N.txt from the
     DeepSeek-V4.1-Flash reference: a conversation and the exact prompt its
-    encoder produces for it. The gateway renders a GENERATION prompt, so where
-    a case ends on an assistant turn the comparison drops that turn and
-    expects the assistant header plus the thinking cue the reference itself
-    appends after the preceding user turn.
+    encoder produces for it. A case that ends on an assistant turn is a
+    finished conversation: the reference closes that turn with EOS and appends
+    nothing, and the gateway renders it as the open turn of a continuation
+    (add_generation_prompt=False), the same bytes without the EOS. Where such a
+    case answers a plain user turn, the generation prompt is checked too: the
+    trailing turn dropped, the assistant header plus the thinking cue the
+    reference appends after the preceding user turn.
 
-    Two of the five reference cases are not modelled by the gateway and are
-    not copied here: case 3 and case 4 use the `latest_reminder` role and the
-    internal classification `task` tokens. Case 5 carries multimodal content
-    blocks, which the gateway expands into image placeholders upstream of the
-    renderer (expand_dsv41_images), so its test runs the expander first.
+    Case 3 covers the `latest_reminder` role and tools declared on a
+    mid-conversation system message, case 4 the `action` task token. Case 5
+    carries multimodal content blocks, which the gateway expands into image
+    placeholders upstream of the renderer (expand_dsv41_images), so its test
+    runs the expander first.
     """
 
     @staticmethod
@@ -239,15 +242,16 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
         payload, vendor = self._case(number)
         messages = payload["messages"]
         thinking = payload.get("thinking_mode") == "thinking"
-        expected = vendor
-        if messages[-1].get("role") == "assistant":
-            messages = messages[:-1]
-            head = vendor.rfind(ASSISTANT) + len(ASSISTANT)
-            expected = vendor[:head] + ("<think>" if thinking else "</think>")
+        trailing = messages[-1].get("role") == "assistant"
         rendered = openai_server.render_chat_dsv41(
             messages, enable_thinking=thinking, reasoning_effort=reasoning_effort,
-            tools=payload.get("tools"))
-        self.assertEqual(rendered, expected)
+            tools=payload.get("tools"), add_generation_prompt=not trailing)
+        self.assertEqual(rendered + (openai_server.DSV41_EOS if trailing else ""), vendor)
+        if trailing and len(messages) > 1 and not messages[-2].get("task"):
+            head = vendor.rfind(ASSISTANT) + len(ASSISTANT)
+            self.assertEqual(openai_server.render_chat_dsv41(
+                messages[:-1], enable_thinking=thinking, reasoning_effort=reasoning_effort,
+                tools=payload.get("tools")), vendor[:head] + ("<think>" if thinking else "</think>"))
 
     def test_case1_tools_and_tool_result_in_thinking_mode(self):
         # two tools declared, an assistant turn with a DSML call, a tool result
@@ -255,6 +259,12 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
 
     def test_case2_plain_multi_turn_chat(self):
         self._assert_case(2)
+
+    def test_case3_latest_reminder_and_tools_on_a_mid_system_message(self):
+        self._assert_case(3)
+
+    def test_case4_action_task(self):
+        self._assert_case(4)
 
     def test_case5_image_blocks_through_the_image_expander(self):
         # three text parts around two images, in thinking mode at the reference's "max"
@@ -325,6 +335,140 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
             openai_server.ARCH = "glm"
         self.assertEqual(calls, [])
         self.assertEqual(content, "here you go")
+
+
+class Dsv41ReferenceRenderRules(unittest.TestCase):
+    """Rules of encoding.py's encoder that the five vendor cases do not pin down."""
+
+    BOS, EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
+
+    @staticmethod
+    def effort_line(budget):
+        return (f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more "
+                f"thorough the reasoning)\n\n")
+
+    def render(self, *args, **kwargs):
+        import openai_server
+        return openai_server.render_chat_dsv41(*args, **kwargs)
+
+    def test_effort_table_and_integer_budget(self):
+        for effort, budget in ((None, 75), ("none", 75), ("minimal", 50), ("low", 50),
+                               ("medium", 75), ("high", 75), ("max", 100), ("xhigh", 100),
+                               (1, 1), (42, 42), (100, 100)):
+            with self.subTest(effort=effort):
+                self.assertEqual(
+                    self.render([{"role": "user", "content": "question"}],
+                                enable_thinking=True, reasoning_effort=effort),
+                    self.BOS + "<｜System｜>" + self.effort_line(budget)
+                    + "<｜User｜>question<｜Assistant｜><think>")
+
+    def test_unknown_effort_is_a_400_in_both_modes(self):
+        import openai_server
+        for effort in (-1, 0, 101, "ultra", True, False, 1.5, ["high"]):
+            for thinking in (True, False):
+                with self.subTest(effort=effort, thinking=thinking):
+                    with self.assertRaises(openai_server.APIError) as caught:
+                        self.render([{"role": "user", "content": "q"}],
+                                    enable_thinking=thinking, reasoning_effort=effort)
+                    self.assertEqual((caught.exception.status, caught.exception.param),
+                                     (400, "reasoning_effort"))
+
+    def test_mid_conversation_system_message(self):
+        prompt = self.render([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "system", "content": "mid sys"},
+        ], enable_thinking=True, reasoning_effort=88)
+        self.assertEqual(prompt, self.BOS + "<｜System｜>" + self.effort_line(88)
+                         + "sys<｜User｜>q1<｜Assistant｜></think>a1" + self.EOS
+                         + "<｜System｜>mid sys<｜Assistant｜><think>")
+
+    def test_tool_results_do_not_end_the_current_turn(self):
+        # find_last_user_index skips a user turn made only of tool results, so the turn
+        # that called the tool is still the current one and keeps its (empty) reasoning
+        messages = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "value"},
+        ]
+        prompt = self.render(messages, enable_thinking=True)
+        self.assertIn("<｜User｜>q1<｜Assistant｜></think>a1" + self.EOS, prompt)
+        self.assertIn("<｜User｜>q2<｜Assistant｜><think></think>", prompt)
+        self.assertTrue(prompt.endswith("<tool_result>value</tool_result><｜Assistant｜><think>"))
+        later = self.render(messages + [{"role": "user", "content": "q3"}], enable_thinking=True)
+        self.assertIn("<｜User｜>q2<｜Assistant｜></think>", later)
+        self.assertTrue(later.endswith("q3<｜Assistant｜><think>"))
+
+    def test_no_think_tag_on_a_turn_the_reference_gives_no_header(self):
+        # the transition follows a user turn only; an assistant turn right after the
+        # leading system message carries neither <｜Assistant｜> nor </think>
+        self.assertEqual(
+            self.render([{"role": "system", "content": "sys"},
+                         {"role": "assistant", "content": "hi"},
+                         {"role": "user", "content": "q"}]),
+            self.BOS + "<｜System｜>syshi" + self.EOS + "<｜User｜>q<｜Assistant｜></think>")
+
+    def test_non_action_task_ends_on_its_token(self):
+        for thinking, head in ((False, ""), (True, "<｜System｜>" + self.effort_line(75))):
+            with self.subTest(thinking=thinking):
+                prompt = self.render([{"role": "user", "content": "classify me", "task": "query"}],
+                                     enable_thinking=thinking)
+                self.assertEqual(prompt, self.BOS + head + "<｜User｜>classify me<｜query｜>")
+
+    def test_trailing_reminder_sits_in_the_assistant_slot(self):
+        for thinking, head, cue in ((True, "<｜System｜>" + self.effort_line(75), "<think>"),
+                                    (False, "", "</think>")):
+            with self.subTest(thinking=thinking):
+                self.assertEqual(
+                    self.render([{"role": "user", "content": "q"},
+                                 {"role": "latest_reminder", "content": "R"}],
+                                enable_thinking=thinking),
+                    self.BOS + head + "<｜User｜>q<｜Assistant｜>" + cue + "<｜latest_reminder｜>R")
+                # after an assistant turn no header is open: the generation cue is still due
+                self.assertEqual(
+                    self.render([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a"},
+                                 {"role": "latest_reminder", "content": "R"}],
+                                enable_thinking=thinking),
+                    self.BOS + head + "<｜User｜>q<｜Assistant｜>" + cue
+                    + ("</think>" if thinking else "") + "a" + self.EOS
+                    + "<｜latest_reminder｜>R<｜Assistant｜>" + cue)
+
+    def test_unknown_task_and_bad_message_tools_are_400s(self):
+        import openai_server
+        for messages, param in (
+                ([{"role": "user", "content": "x", "task": "nope"}], "messages.0.task"),
+                ([{"role": "user", "content": "x", "task": ["query"]}], "messages.0.task"),
+                ([{"role": "system", "content": "s", "tools": 5},
+                  {"role": "user", "content": "x"}], "messages.0.tools")):
+            with self.subTest(param=param):
+                with self.assertRaises(openai_server.APIError) as caught:
+                    self.render(messages)
+                self.assertEqual((caught.exception.status, caught.exception.param), (400, param))
+
+    def test_text_parts_join_with_a_blank_line(self):
+        prompt = self.render([{"role": "user", "content": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}])
+        self.assertEqual(prompt, self.BOS + "<｜User｜>a\n\nb<｜Assistant｜></think>")
+
+    def test_image_placeholder_in_text_is_a_400(self):
+        import openai_server
+        placeholder = openai_server.DSV41_IMAGE_PLACEHOLDER
+        for messages, param in (
+                ([{"role": "user", "content": "x" + placeholder}], "messages.0.content"),
+                ([{"role": "user", "content": [{"type": "text", "text": placeholder}]}],
+                 "messages.0.content.0.text"),
+                ([{"role": "assistant", "content": "a", "reasoning_content": placeholder}],
+                 "messages.0.reasoning_content")):
+            with self.subTest(param=param):
+                with self.assertRaises(openai_server.APIError) as caught:
+                    openai_server.expand_dsv41_images(messages, None)
+                self.assertEqual((caught.exception.status, caught.exception.param), (400, param))
 
 
 if __name__ == "__main__":

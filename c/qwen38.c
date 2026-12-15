@@ -1231,6 +1231,13 @@ static void q38_spec_report(const Model *m, const Q38Spec *sp, const char *scope
         }
 #endif
     }
+    if ((m->mtp || q38_df_on()) && g_q38_soft.rows)
+        fprintf(stderr, "[qwen38 MTP sampled] %s: expected keep %.1f%% drawn vs %.1f%% argmax over %llu rows | "
+                        "drawn drafts kept %llu/%llu (COLI_SPEC_SOFT=%s)\n", scope,
+                100.0 * g_q38_soft.keep_drawn, 100.0 * g_q38_soft.keep_point,
+                (unsigned long long)g_q38_soft.rows, (unsigned long long)g_q38_soft.drawn_kept,
+                (unsigned long long)g_q38_soft.drawn_drafts,
+                g_q38_soft.mode == 2 ? "auto" : g_q38_soft.mode ? "1" : "0");
     if (!sp->gate.off && ((m->mtp && sp->depth == 0) || sp->lookup)) {
         char g[384];
         spec_gate_describe(&sp->gate, m->mtp && sp->depth == 0 ? SPEC_SRC_MTP : SPEC_SRC_LOOKUP, g, sizeof g);
@@ -1255,8 +1262,12 @@ static Q38Spec g_q38_run_spec;   /* generate()'s, reported by main() */
  * row), as qwen36 and colibri.c write it; it used to be the last row only. */
 static FILE *g_dump = NULL; static int g_dump_init = 0; static long g_dump_rows = 0;
 static void dump_logits(const float *lo, int n) {
-    if (!g_dump_init) { g_dump_init = 1; const char *p = getenv("DUMP"); if (p && *p) g_dump = fopen(p, "wb"); }
+    if (!g_dump_init) { g_dump_init = 1; g_dump_rows = 0; const char *p = getenv("DUMP"); if (p && *p) g_dump = fopen(p, "wb"); }
     if (g_dump) { fwrite(lo, sizeof(float), (size_t)n, g_dump); fflush(g_dump); g_dump_rows++; }
+}
+static int dump_on(void) {
+    const char *p = getenv("DUMP"), *l = getenv("COLI_LOGIT_DUMP");
+    return (p && *p) || (l && *l);
 }
 
 static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
@@ -1269,6 +1280,7 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     reset_recurrent(m);
     ensure_kv(m);
     m->kv_len = 0;
+    q38_qsa_pk_drop_from(m->qsa_pk, c->layers, 0, c->idx_ratio);
     for (int i = 0; i < np; i++) out[i] = prompt[i];
     float *logit = step(m, prompt, np, 0);
     q38_tm_snapshot_prefill(m);        /* COLI_TIMERS: decode bank starts here */
@@ -1299,13 +1311,35 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         if (m->draft_vocab) draft_vocab_count_token(m->draft_vocab, best);
         /* the steps' own picks (greedy), the last token's logits kept: a verify that reaches it has them */
         /* DUMP: every row's logits, none of them picked on the card without them */
-        int max_spec = 1 + (sp->on ? (sp->depth ? sp->depth : (q38_df_on() ? Q38_SPEC_ROWS - 1 : 3)) : 0);
-        if (sp->lookup && 1 + sp->lookup_max > max_spec) max_spec = 1 + sp->lookup_max;
-        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > max_spec);
+        int max_v = 1;
+        if (sp->on) { int m0 = (q38_df_on() ? Q38_SPEC_ROWS - 1 : (sp->depth > 0 ? sp->depth : 3)) + 1; if (m0 > max_v) max_v = m0; }
+        if (sp->lookup) { int m1 = sp->lookup_max + 1; if (m1 > max_v) max_v = m1; }
+        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > max_v);
         logit = q38_spec_step(m, sp, best, len - 1, n_new - 1 - s);
         picked = logit ? sp->next_tok : -1;
     }
     q38_spec_end(m, sp);
+}
+
+/* Q38_TF_TOPK=<file> (default off): per row tf_nll() scores, the top-K (id, log-prob), the target's log-prob
+ * (the very term the TF-NLL sums) and log Z, for a paired KL / top-1 check of two arms with
+ * tools/q38_tf_kl.py, which documents the little-endian layout. The printed TF-NLL does not change. */
+enum { Q38_TF_K = 32 };
+static void q38_tf_topk_row(FILE *f, const float *logit, int vocab, int pos, int target, float mx, double Z) {
+    int k = vocab < Q38_TF_K ? vocab : Q38_TF_K, n = 0;
+    int32_t id[Q38_TF_K];
+    for (int v = 0; v < vocab; v++) {   /* descending; a tie keeps the lower id first, like generate()'s argmax */
+        if (n == k && !(logit[v] > logit[id[k - 1]])) continue;
+        int j = n < k ? n++ : k - 1;
+        while (j > 0 && logit[v] > logit[id[j - 1]]) { id[j] = id[j - 1]; j--; }
+        id[j] = v;
+    }
+    double lz = log(Z), lp[Q38_TF_K];
+    for (int j = 0; j < k; j++) lp[j] = (double)logit[id[j]] - mx - lz;
+    int32_t head[2] = {pos, target};
+    double tl[2] = {(double)logit[target] - mx - lz, mx + lz};   /* target log-prob as tf_nll() sums it; log Z */
+    fwrite(head, sizeof head, 1, f); fwrite(tl, sizeof tl, 1, f);
+    fwrite(id, sizeof id[0], (size_t)k, f); fwrite(lp, sizeof lp[0], (size_t)k, f);
 }
 
 static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out) {
@@ -1316,21 +1350,53 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     }
     m->max_t = q38_context_total(c, np, nfull - np, "PPL");
     q38_validate_ids(c, full, nfull, "full_ids");
+    const char *tk = getenv("Q38_TF_TOPK");
+    FILE *tf = tk && *tk ? fopen(tk, "wb") : NULL;
+    if (tk && *tk && !tf) { perror(tk); exit(1); }
+    if (tf) {
+        int32_t h[4] = {c->vocab < Q38_TF_K ? c->vocab : Q38_TF_K, c->vocab, np, nfull};
+        fwrite("Q38TFTK1", 8, 1, tf); fwrite(h, sizeof h, 1, tf);
+    }
+    /* Q38_LOGITS_DUMP=<file>: a line per scored position, teacher forced: position, the
+     * forced token's NLL, log Z, then the top 32 as id:logit (tools/q38_logit_cmp.py) */
+    const char *dp = getenv("Q38_LOGITS_DUMP");
+    FILE *df = dp && *dp ? fopen(dp, "w") : NULL;
+    if (dp && *dp && !df) { perror(dp); exit(1); }
     reset_recurrent(m);
     ensure_kv(m);
     m->kv_len = 0;
+    q38_qsa_pk_drop_from(m->qsa_pk, c->layers, 0, c->idx_ratio);
     double nll = 0; int scored = 0;
     float *logit = step(m, full, np, 0);
     for (int i = np; i < nfull; i++) {
         float mx = logit[0]; for (int v = 1; v < c->vocab; v++) if (logit[v] > mx) mx = logit[v];
         double Z = 0; for (int v = 0; v < c->vocab; v++) Z += exp((double)logit[v] - mx);
         nll += -((double)logit[full[i]] - mx - log(Z));
+        if (tf) q38_tf_topk_row(tf, logit, c->vocab, i, full[i], mx, Z);
+        if (df) {
+            int top[32]; int nt = 0;   /* insertion into a sorted top 32: fine for a test */
+            for (int v = 0; v < c->vocab; v++) {
+                if (nt == 32 && logit[v] <= logit[top[31]]) continue;
+                int j = nt < 32 ? nt++ : 31;
+                while (j > 0 && logit[top[j - 1]] < logit[v]) { top[j] = top[j - 1]; j--; }
+                top[j] = v;
+            }
+            fprintf(df, "%d %.6f %.6f", i, -((double)logit[full[i]] - mx - log(Z)), mx + log(Z));
+            for (int j = 0; j < nt; j++) fprintf(df, " %d:%.6f", top[j], logit[top[j]]);
+            fputc('\n', df);
+        }
         scored++;
         free(logit); logit = NULL;
         if (i == nfull - 1) break;
         logit = step(m, &full[i], 1, i);
     }
     if (logit) free(logit);
+    if (df) fclose(df);
+    if (tf) {
+        int bad = ferror(tf);
+        if (fclose(tf) != 0 || bad) { fprintf(stderr, "Q38_TF_TOPK: writing %s failed\n", tk); exit(1); }
+        fprintf(stderr, "[tf-topk] %d rows x top-%d -> %s\n", scored, c->vocab < Q38_TF_K ? c->vocab : Q38_TF_K, tk);
+    }
     *nll_out = nll / scored;
     return scored;
 }
@@ -1521,61 +1587,34 @@ static void serve_data_lp(const char *id, const char *p, int n, const char *tail
     fputc('\n',stdout); fflush(stdout);
 }
 
-/* temperature + top-p sampler. The nucleus is the head of the probabilities in
- * descending order (ties by id), and the tokens at or above a threshold are such a
- * head: when their mass covers top_p only they are sorted, else the threshold goes
- * down. A full qsort of the ~250k vocabulary per token took ~22 ms on one thread, 2-3
- * tokens a forward with MTP: most of a chat's time beyond the forward at temperature
- * > 0. The same probabilities, the same head in the same order, the same draw. With
- * top_p >= 1 there is no nucleus: the draw walks the vocabulary in id order (the same
- * distribution, without the sort). */
-typedef struct { float p; int id; } SampleProb;
-static int sample_prob_desc(const void *a, const void *b){
-    const SampleProb *x=(const SampleProb*)a,*y=(const SampleProb*)b;
-    if(x->p!=y->p) return x->p>y->p?-1:1;
-    return (x->id>y->id)-(x->id<y->id);
-}
-static float *g_serve_samp_p = NULL;
-static SampleProb *g_serve_samp_head = NULL;
-static int g_serve_samp_cap = 0;
-static void serve_sample_cleanup(void){
-    free(g_serve_samp_p); g_serve_samp_p = NULL;
-    free(g_serve_samp_head); g_serve_samp_head = NULL;
-    g_serve_samp_cap = 0;
-}
-static int serve_sample(const float *lo, int V, float temp, float top_p){
-    coli_logit_dump(lo, V);
-    if(temp<=0.f) return argmax_first(lo, V);
-    if(V > g_serve_samp_cap){
-        if(!g_serve_samp_cap) atexit(serve_sample_cleanup);
-        float *np = (float*)realloc(g_serve_samp_p, (size_t)V * sizeof(float));
-        SampleProb *nh = (SampleProb*)realloc(g_serve_samp_head, (size_t)V * sizeof(SampleProb));
-        if(!np || !nh){ fprintf(stderr,"OOM sampling\n"); exit(1); }
-        g_serve_samp_p = np; g_serve_samp_head = nh; g_serve_samp_cap = V;
-    }
-    float *p=g_serve_samp_p; SampleProb *head=g_serve_samp_head; float mx=lo[0];
-    for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
-    double sum=0;
-    for(int i=0;i<V;i++){ p[i]=expf((lo[i]-mx)/temp); sum+=p[i]; }
-    int pick=0;
-    if(!(top_p>0.f&&top_p<1.f)){
-        double r=((double)rand()/RAND_MAX)*sum, acc=0; pick=V-1;
-        for(int i=0;i<V;i++){ acc+=p[i]; if(acc>=r){ pick=i; break; } }
-    } else {
-        const double cut=top_p*sum; const float ths[3]={1e-4f,1e-9f,0.f};
-        double kept=0; int n=0;
-        for(int a=0;a<3;a++){
-            int m=0;
-            for(int i=0;i<V;i++) if(p[i]>=ths[a]) head[m++]=(SampleProb){p[i],i};
-            qsort(head,(size_t)m,sizeof(SampleProb),sample_prob_desc);
-            kept=0; n=0;
-            while(n<m&&kept<cut) kept+=head[n++].p;
-            if(kept>=cut||m==V) break;           /* else the nucleus reaches below the threshold */
+#include "qwen36_sample.h"   /* serve_sample writes COLI_LOGIT_DUMP's [LOGITS] line itself */
+
+/* The caller's pick when a verify's MTP / DFlash2 draft waits for it (spec_exact.h).
+ * The drafts are settled by the caller's picks (q38_spec_step): a pick equal to the next
+ * draft stands it. With the draft drawn from the drafter's q, the pick is the settle of that
+ * row -- the draft with probability min(1, p/q), else a token of the residual, which is
+ * never the draft -- so the emitted tokens follow p as a plain serve_sample would. With
+ * an argmax draft the pick stays the plain serve_sample (the same rand() draws as
+ * without drafts); the row only tells the gate what each rule would have kept. */
+static int q38_spec_pick(Q38Spec *sp,const float *lo,int V,float temp,float top_p) {
+    sp->temp=temp; sp->top_p=top_p;   /* the next verify drafts at the request's sampling */
+    if(temp>0.f&&sp->q_ok&&sp->ahead_n&&sp->ahead_i<sp->ahead_n&&sp->ahead_src==SPEC_SRC_MTP){
+        int i=sp->ahead_i;
+        float *p=(float*)malloc((size_t)V*sizeof(float));
+        if(p&&!spec_exact_target(p,lo,V,temp,top_p)){
+            spec_soft_gate_observe(&g_q38_soft,p,V,&sp->q[i-1]);
+            if(sp->drawn){
+                coli_logit_dump(lo,V);
+                double keep=q38_rand01(),res=q38_rand01();
+                int kept,tok=spec_exact_settle(p,V,&sp->q[i-1],sp->ids[i],keep,res,&kept);
+                g_q38_soft.drawn_drafts++; if(kept) g_q38_soft.drawn_kept++;
+                free(p);
+                return tok;
+            }
         }
-        double r=((double)rand()/RAND_MAX)*kept, acc=0; pick=head[0].id;
-        for(int i=0;i<n;i++){ acc+=head[i].p; if(acc>=r){ pick=head[i].id; break; } }
+        free(p);
     }
-    return pick;
+    return serve_sample(lo,V,temp,top_p);
 }
 
 /* Chat turns end on <|im_end|>, base completions on <|endoftext|>. Resolve
@@ -1931,7 +1970,9 @@ static int q38_prefix_restore(Model *m,const int *ids,int len){
        memcmp(g_q38_prefix.ids,ids,(size_t)g_q38_prefix.len*sizeof(int))||
        !kv_prefix_holds(&m->kvp,g_q38_prefix.ids,g_q38_prefix.len))return 0;
     q38_prefix_copy_state(m,0);m->kv_len=g_q38_prefix.len;
-    m->kvp.len=g_q38_prefix.len;return g_q38_prefix.len;
+    m->kvp.len=g_q38_prefix.len;
+    q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,m->kv_len,m->c.idx_ratio);
+    return g_q38_prefix.len;
 }
 
 static const float *q38_prefix_cached_logits(Model *m){
@@ -2080,7 +2121,20 @@ static int q38_serve_budget(int np, int max_tok, int max_ctx, int read_only){
 typedef struct {
     double started; uint64_t hits, misses; Q38Timers timers; QtCounters qt;
     uint64_t prefill_hits, prefill_misses; Q38Timers prefill_timers; QtCounters prefill_qt;
+    unsigned long long mask[3], prefill_mask[3];   /* Q38_EXPERT_MASK's counters (q38_mask_snap) */
 } Q38ReqClock;
+
+/* Q38_EXPERT_MASK: a request's routed picks of masked layers, those outside the mask (they miss
+ * when every allowed expert is resident) and TAU's replacements, prefill and decode;
+ * Q38_ROUTE_TAU: the picks VRAM did not hold and it kept, and those it replaced */
+static void q38_mask_request(const Q38ReqClock *clk,const char *id){
+    if(!g_q38_mask&&!(g_q38_route_tau>0))return;
+    unsigned long long now[3];q38_mask_snap(now);
+    const unsigned long long *b=clk->mask,*p=clk->prefill_mask;
+    fprintf(stderr,"%s request %s: routed prefill %llu, decode %llu | %s prefill %llu, decode %llu | "
+            "replaced prefill %llu, decode %llu\n",g_q38_mask?"[mask]":"[route-tau]",id,p[0]-b[0],now[0]-p[0],
+            g_q38_mask?"outside the mask":"not in VRAM, kept",p[1]-b[1],now[1]-p[1],p[2]-b[2],now[2]-p[2]);
+}
 
 static QtCounters q38_qt_delta(const QtCounters *after,const QtCounters *before){
     QtCounters d={after->hits-before->hits,after->miss-before->miss,after->uploads-before->uploads,
@@ -2174,6 +2228,12 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
     /* a chain's segment is the one its own layer-by-layer prompt takes (q38cc_lm_rows), so it
      * does the same work as when it took the prompt in one call */
     const int seg=coli_prompt_segment_rows(chain?8192:2048);
+    /* Q38_PLE_AHEAD: the PLE rows read on a thread while the forwards run (q38_pla_start), a quarter
+     * segment at a time and one segment ahead. The forwards are the ones below either way (their row
+     * counts pick the chain's path, and so its arithmetic); each waits for its rows chunk by chunk where
+     * it reads them (q38_pla_need), so the first one waits for its first piece, not its segment */
+    const int piece=(seg+3)/4;
+    if(np-from>piece)q38_pla_start(m,ids+from,np-from,piece,seg+piece,chain);
     if(!ctl){
         float *lo=NULL;
         for(int at=from;at<np;){
@@ -2183,6 +2243,7 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
             if(!next)break;
             at+=n;
         }
+        q38_pla_end();
         return lo;
     }
     Q38PinState *st=NULL;
@@ -2211,6 +2272,7 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
         }
         free(lo);lo=next;at+=n;
     }
+    q38_pla_end();
     q38_pin_state_free(st);
     return lo;
 }
@@ -2241,7 +2303,7 @@ static void q38_park_free_rows(void){
 }
 /* rows [0, n) of an attention layer's K, V (head by head) and index keys, between the cache and a copy */
 static void q38_park_rows(Model *m,int i,int n,int out){
-    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
+    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim*sizeof(float);   /* ID in bytes */
     const size_t es=q38_kv_es();   /* the caches' elements: halves or floats, a park's as the Model's */
     for(int h=0;h<c->kv_heads;h++){
         void *k=q38_kv_at(m->K[i],(size_t)h*m->kv_cap*D),*v=q38_kv_at(m->V[i],(size_t)h*m->kv_cap*D);
@@ -2249,15 +2311,23 @@ static void q38_park_rows(Model *m,int i,int n,int out){
         if(out){memcpy(pk,k,(size_t)n*D*es);memcpy(pv,v,(size_t)n*D*es);}
         else{memcpy(k,pk,(size_t)n*D*es);memcpy(v,pv,(size_t)n*D*es);}
     }
-    if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID*sizeof(float));
-    else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID*sizeof(float));
+    if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID);
+    else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID);
+}
+static int q38_park_spec_pad(const Model *m){
+    const int lk=q38_env_positive_int("COLI_LOOKUP_DRAFTS",5,Q38_SPEC_ROWS-1);
+    return (m->mtp||q38_df_on())?Q38_SPEC_ROWS:(1+lk);
 }
 static void q38_park(Model *m,int np,int max_tok){
     const char *e=getenv("COLI_PARK"),*mn=getenv("COLI_PARK_MIN");
+    const int spec_pad=q38_park_spec_pad(m);
     const int H=m->kvp.len,gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
     if((e&&*e=='0')||g_q38_park.on||!m->kvp.fed||m->kvp.tainted||H<least||m->kv_len!=H||
-       g_pending_image.present||np+gen+Q38_SPEC_ROWS>=H)return;
-    const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
+       g_pending_image.present||np+gen+spec_pad>=H)return;
+#ifdef COLI_CUDA
+    if(g_q38_kv_defer)q38cc_bank_back(m);   /* Q38_KV_HOSTBANK=0: parking copies host rows, so bring the bank back first */
+#endif
+    const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+spec_pad;
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
     g_q38_park.nl=L;
     g_q38_park.K=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));g_q38_park.V=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));
@@ -2287,12 +2357,13 @@ static void q38_unpark(Model *m){
     if(!g_q38_park.on)return;
     q38_prefix_cache_dispose(&g_q38_prefix);   /* the request's snapshot; the conversation's comes back below */
     g_q38_prefix=g_q38_park.snap;memset(&g_q38_park.snap,0,sizeof g_q38_park.snap);
-    if(m->kv_len+Q38_SPEC_ROWS>g_q38_park.rows||m->kv_cap<g_q38_park.len){
+    if(m->kv_len+q38_park_spec_pad(m)>g_q38_park.rows||m->kv_cap<g_q38_park.len){
         if(getenv("COLI_PREFIX_LOG"))
             fprintf(stderr,"[PREFIX] the request wrote past the rows kept apart: the conversation will be read again\n");
         q38_prefix_cache_invalidate();q38_park_free_rows();return;
     }
     for(int i=0;i<g_q38_park.nl;i++)if(m->K[i]&&g_q38_park.K[i])q38_park_rows(m,i,g_q38_park.rows,0);
+    q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,0,m->c.idx_ratio);
     q38_pin_state_copy(m,&g_q38_park.st,0);
     memcpy(m->kvp.fed,g_q38_park.fed,(size_t)g_q38_park.len*sizeof(int));
     m->kvp.len=g_q38_park.len;m->kvp.tainted=0;m->kv_len=g_q38_park.kv_len;
@@ -2316,7 +2387,7 @@ static void q38_park_decide(Model *m,const int *ids,int np,int max_tok){
     while(a<top&&g_q38_park.fed[a]==ids[a])a++;
     const int b=kv_prefix_common(&m->kvp,ids,np);
     if(a>b){q38_unpark(m);return;}
-    const int gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,n=np+gen+Q38_SPEC_ROWS;
+    const int gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,n=np+gen+q38_park_spec_pad(m);
     if(n<=g_q38_park.rows){
         if(getenv("COLI_PREFIX_LOG"))
             fprintf(stderr,"[PREFIX] the %d-token conversation stays parked: this request's %d rows fit the %d kept apart\n",
@@ -2347,13 +2418,25 @@ static void q38_park_decide(Model *m,const int *ids,int np,int max_tok){
 #include "prefix_store.h"
 static ColiPrefixStore g_q38_ps;
 static int g_q38_ps_init;
+/* Q38_KV_HOSTBANK=0: no host bank holds the attention rows, the CUDA chain's mirrors do. The
+ * store then reads them off the card for a save and writes them back on a take (q38_ps_parts_at),
+ * so a sub-agent's call between two turns of a conversation no longer costs that conversation its
+ * prefix. Only with the chain up, its mirrors as long as the slot and the device not lost. */
+static int q38_ps_dev_on(Model *m){
+#ifdef COLI_CUDA
+    Q38CChain *ch=q38cc_of(m);
+    return g_q38_kv_defer&&ch&&ch->ok&&ch->cap>0&&!cc_lost();
+#else
+    (void)m;return 0;
+#endif
+}
 static int q38_ps_on(const Model *m){
     if(!g_q38_ps_init){
         const char *e=getenv("COLI_KV_PREFIX");
         g_q38_ps_init=1;
         coli_ps_init_env(&g_q38_ps,e&&*e=='0',compat_mem_available_gb()*1024.0);
     }
-    return g_q38_ps.on&&!(m->vis_map&&m->vis_rows_n>0);
+    return g_q38_ps.on&&(!g_q38_kv_defer||q38_ps_dev_on((Model *)m))&&!(m->vis_map&&m->vis_rows_n>0);
 }
 /* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
 static size_t q38_ps_plan(const Model *m){ q38_ps_on(m); return g_q38_ps.on?g_q38_ps.budget:0; }
@@ -2370,6 +2453,108 @@ static int q38_ps_parts(const Model *m,ColiPsPart *parts){
     }
     return n;
 }
+/* The card-only attention layers' rows (Q38_KV_HOSTBANK=0) as host buffers of P positions, head after
+ * head: K, V, then the index keys, layer after layer as in mem. */
+typedef struct { char *mem; int *layer; int n, P; } Q38PsDev;   /* K and V at q38_kv_es() bytes an element, index keys float */
+static void q38_ps_dev_free(Q38PsDev *d){ free(d->mem); free(d->layer); memset(d,0,sizeof *d); }
+/* q38_ps_parts with the card-only layers in their places (the same row sizes and heads, so the same
+ * layout as a host bank's), their buffers P positions long; P 0: no buffers, the layout only. The
+ * part count; 0 when the buffers cannot be had. Without g_q38_kv_defer: q38_ps_parts. */
+static int q38_ps_parts_at(Model *m,ColiPsPart *parts,int P,Q38PsDev *d){
+    memset(d,0,sizeof *d);
+    if(!g_q38_kv_defer)return q38_ps_parts(m,parts);
+    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*q38_kv_es(),ID=(size_t)c->idx_dim*sizeof(float),KVH=(size_t)c->kv_heads;
+    const size_t per=2*KVH*(size_t)P*D+(size_t)P*ID;   /* bytes a card-only layer takes (a host bank's row sizes) */
+    int nd=0,n=0;
+    for(int i=0;i<c->layers;i++)nd+=c->is_attn[i]&&!m->K[i];
+    if(nd&&!(d->layer=(int*)malloc((size_t)nd*sizeof(int))))return 0;
+    if(nd&&P>0&&!(d->mem=(char*)malloc((size_t)nd*per))){q38_ps_dev_free(d);return 0;}
+    d->P=P;
+    for(int i=0;i<q38_layer_rows(m);i++){
+        if(m->K[i]&&m->V[i]&&m->IK[i]){
+            parts[n++]=(ColiPsPart){m->K[i],D,m->kv_cap,c->kv_heads,(size_t)m->kv_cap*D,1};
+            parts[n++]=(ColiPsPart){m->V[i],D,m->kv_cap,c->kv_heads,(size_t)m->kv_cap*D,1};
+            parts[n++]=(ColiPsPart){m->IK[i],ID,m->kv_cap,1,0,1};
+        }else if(i<c->layers&&c->is_attn[i]){
+            char *k=d->mem?d->mem+(size_t)d->n*per:NULL,*v=k?k+KVH*P*D:NULL,*ik=v?v+KVH*P*D:NULL;
+            d->layer[d->n++]=i;
+            parts[n++]=(ColiPsPart){k,D,P,c->kv_heads,(size_t)P*D,1};
+            parts[n++]=(ColiPsPart){v,D,P,c->kv_heads,(size_t)P*D,1};
+            parts[n++]=(ColiPsPart){ik,ID,P,1,0,1};
+        }
+    }
+    return n;
+}
+#ifdef COLI_CUDA
+/* positions [0, P) of the card's mirrors into d's buffers: 0 when the mirrors hold fewer, or a read fails */
+static int q38_ps_dev_read(Model *m,Q38PsDev *d){
+    Q38CChain *ch=q38cc_of(m);const Cfg *c=&m->c;
+    const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim,KVH=(size_t)c->kv_heads,P=(size_t)d->P,cnt=P*D;
+    const int h16=q38_kv16();   /* the buffers hold what a host bank would: halves under Q38_KV=f16 */
+    void *t=NULL;   /* a head's values in the mirror's form when it is not the buffers' */
+    float *ftmp=NULL,*sctmp=NULL;
+    int8_t *q8tmp=NULL;
+    int ok=d->n==0||(d->mem&&q38_ps_dev_on(m));
+    if(ok&&d->n&&ch->kvh==2){
+        ok=(q8tmp=(int8_t*)malloc(cnt))!=NULL&&(sctmp=(float*)malloc(P*sizeof(float)))!=NULL&&
+           (ftmp=(float*)malloc(cnt*sizeof(float)))!=NULL;
+    }else if(ok&&d->n&&ch->kvh!=h16)ok=(t=malloc(cnt*(ch->kvh?sizeof(uint16_t):sizeof(float))))!=NULL;
+    for(int j=0;j<d->n&&ok;j++){
+        const int i=d->layer[j];
+        char *K=d->mem+(size_t)j*(2*KVH*cnt*q38_kv_es()+P*ID*sizeof(float)),*V=K+KVH*cnt*q38_kv_es(),*IK=V+KVH*cnt*q38_kv_es();
+        ok=ch->kc[i]&&ch->kv_valid[i]>=(int)P;
+        for(size_t k=0;k<KVH&&ok;k++){
+            const size_t at=k*(size_t)ch->cap*D;   /* in floats (cc_read's); a head of halves starts at at / 2 */
+            for(int w=0;w<2&&ok;w++){
+                CcBuf *src=w?ch->vc[i]:ch->kc[i];void *dst=(w?V:K)+k*cnt*q38_kv_es();
+                if(ch->kvh==2){
+                    const size_t sc_off=(size_t)KVH*(size_t)ch->cap*D/4u+k*(size_t)ch->cap;
+                    ok=cc_read(src,at/4u,q8tmp,cnt)&&cc_read(src,sc_off,sctmp,P*sizeof(float));
+                    if(ok){
+                        for(size_t pos=0;pos<P;pos++){
+                            float s=sctmp[pos];
+                            for(size_t dd=0;dd<D;dd++)ftmp[pos*D+dd]=(float)q8tmp[pos*D+dd]*s;
+                        }
+                        if(h16)kv16_pack((uint16_t*)dst,ftmp,(int64_t)cnt);
+                        else memcpy(dst,ftmp,cnt*sizeof(float));
+                    }
+                }else if(ch->kvh==h16)ok=cc_read(src,h16?at/2:at,dst,cnt*q38_kv_es());
+                else if(ch->kvh)ok=cc_read(src,at/2,t,cnt*2)&&(kv16_unpack((float*)dst,(const uint16_t*)t,(int64_t)cnt),1);
+                else ok=cc_read(src,at,t,cnt*4)&&(kv16_pack((uint16_t*)dst,(const float*)t,(int64_t)cnt),1);
+            }
+        }
+        ok=ok&&cc_read(ch->ik[i],0,IK,P*ID*4);
+    }
+    free(t);free(ftmp);free(q8tmp);free(sctmp);
+    return ok;
+}
+/* d's positions [from[layer], P) up to the card's mirrors, their watermarks to P (the pooled keys made
+ * again from the first block written); 0 when a write fails */
+static int q38_ps_dev_write(Model *m,Q38PsDev *d){
+    Q38CChain *ch=q38cc_of(m);const Cfg *c=&m->c;
+    const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim,KVH=(size_t)c->kv_heads,P=(size_t)d->P,cnt=P*D;
+    const int R=c->idx_ratio>0?c->idx_ratio:1;
+    int ok=d->n==0||(d->mem&&q38_ps_dev_on(m));
+    if(ok&&d->n>0&&P>0&&!q38cc_mirror(ch,m,(int)P))ok=0;
+    for(int j=0;j<d->n&&ok;j++){
+        const int i=d->layer[j];
+        const size_t t0=ch->kv_valid[i]<0?0:(size_t)ch->kv_valid[i];
+        if(!ch->kc[i]){ok=0;break;}
+        if(t0>=P)continue;
+        const char *K=d->mem+(size_t)j*(2*KVH*cnt*q38_kv_es()+P*ID*sizeof(float)),*V=K+KVH*cnt*q38_kv_es();
+        const float *IK=(const float*)(V+KVH*cnt*q38_kv_es());
+        for(size_t k=0;k<KVH&&ok;k++){
+            const size_t dst=(k*(size_t)ch->cap+t0)*D,src=k*cnt+t0*D;
+            ok=q38cc_kv_up(ch,ch->kc[i],dst,(const Q38Kv*)K,src,(P-t0)*D)&&q38cc_kv_up(ch,ch->vc[i],dst,(const Q38Kv*)V,src,(P-t0)*D);
+        }
+        ok=ok&&cc_write(ch->ik[i],t0*ID,IK+t0*ID,(P-t0)*ID*4);
+        if(!ok)break;
+        ch->kv_valid[i]=(int)P;
+        if(ch->pk_valid[i]>(int)t0/R)ch->pk_valid[i]=(int)t0/R;
+    }
+    return ok;
+}
+#endif
 /* ids[0, P) as the Model holds them now, with its state at P (a pin's: the devices' newest first); or, with `given`
  * (the store owns it from here on), the rows [0, P) the Model holds and that state at P, a checkpoint of any length */
 static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
@@ -2389,18 +2574,34 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
     }
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
     if(!parts){q38_pin_state_free(given);return 0;}
-    const int np=q38_ps_parts(m,parts);
+    Q38PsDev dev;
+    int np=q38_ps_parts_at(m,parts,0,&dev);   /* the layout only: the cost before any copy off the card */
+    q38_ps_dev_free(&dev);
     Q38PinState *st=given;
     size_t rec=0,conv=0,ple=0;
     int kept=0;
     double avail=-1;
-    if(q38_prefix_geometry(m,&rec,&conv,&ple)&&(given||q38_pin_state_copy(m,&st,1))){
-        q38_pf_mark("store: state copied",P,0);
+    if(!np||!q38_prefix_geometry(m,&rec,&conv,&ple)){q38_pin_state_free(given);st=NULL;}
+    else{
         size_t sb=sizeof *st+ple*sizeof(float);
         for(int i=0;i<m->c.layers;i++)if(!m->c.is_attn[i])sb+=(rec+conv)*sizeof(float);
+        const size_t cost=coli_ps_cost(parts,np,P,sb);
         avail=compat_mem_available_gb()*1024.0;
-        kept=coli_ps_save(&g_q38_ps,ids,P,parts,np,st,sb,q38_pin_state_free,avail);
-    }else q38_pin_state_free(st);
+        if(cost<=g_q38_ps.budget&&g_q38_kv_defer){
+            const double need_mb=(double)cost/1048576.0;
+            if(avail>=0&&avail-need_mb<COLI_PS_RAM_FLOOR_MB)np=0;
+            else if(!(np=q38_ps_parts_at(m,parts,P,&dev)))np=0;
+#ifdef COLI_CUDA
+            else if(!q38_ps_dev_read(m,&dev))np=0;
+#endif
+            if(!np&&log)fprintf(stderr,"[PREFIX] store: checkpoint at %d not kept: the card's rows could not be read "
+                                       "(%.0f MiB needed, %.0f MiB of RAM free)\n",P,need_mb,avail);
+        }
+        if(np&&cost<=g_q38_ps.budget&&(given||q38_pin_state_copy(m,&st,1))){
+            q38_pf_mark("store: state copied",P,0);
+            kept=coli_ps_save(&g_q38_ps,ids,P,parts,np,st,sb,q38_pin_state_free,avail);
+        }else q38_pin_state_free(st);
+    }
     if(log){
         char held[32];   /* bytes below a MiB: a small store does not read as an empty one */
         if(g_q38_ps.bytes<1048576)snprintf(held,sizeof held,"%zu bytes",g_q38_ps.bytes);
@@ -2409,6 +2610,7 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
                 P,kept?"kept":"not kept",held,coli_ps_live_ckpts(&g_q38_ps),avail,COLI_PS_RAM_FLOOR_MB);
         fflush(stderr);
     }
+    q38_ps_dev_free(&dev);
     free(parts);
     return kept;
 }
@@ -2458,9 +2660,11 @@ static void q38_ps_save_answer(Model *m){
     const int P=g_q38_prefix.len;
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
     if(!parts)return;
-    const int nparts=q38_ps_parts(m,parts);
+    Q38PsDev dev;
+    const int nparts=q38_ps_parts_at(m,parts,0,&dev);   /* the layout only (the card-only layers' places too) */
+    q38_ps_dev_free(&dev);
     int have=0;
-    if(coli_ps_layout(&g_q38_ps,parts,nparts)){
+    if(nparts&&coli_ps_layout(&g_q38_ps,parts,nparts)){
         ColiPsHit h;
         have=coli_ps_lookup(&g_q38_ps,g_q38_prefix.ids,P,P,1,&h)==P;
         coli_ps_hit_free(&h);
@@ -2472,18 +2676,21 @@ static void q38_ps_save_answer(Model *m){
 }
 /* The deepest prefix the store holds of ids[0, np), when it reaches past `floor` positions (the slot
  * holds `held`): its rows and state put back, the record and the chains told. The positions now
- * held; 0 when nothing. */
+ * held; 0 when nothing; -1 when the card write failed and the slot was cleared. */
 static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     if(!q38_ps_on(m)||np<2)return 0;
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
     if(!parts)return 0;
-    const int nparts=q38_ps_parts(m,parts);
-    if(!coli_ps_layout(&g_q38_ps,parts,nparts)){free(parts);return 0;}
+    Q38PsDev dev;
+    int nparts=q38_ps_parts_at(m,parts,0,&dev);   /* the layout only */
+    q38_ps_dev_free(&dev);
+    if(!nparts||!coli_ps_layout(&g_q38_ps,parts,nparts)){free(parts);return 0;}
     ColiPsHit h;
     const int P=coli_ps_lookup(&g_q38_ps,ids,np,np-1,1,&h);
     Q38PinState *st=P>0&&h.ck>=0?(Q38PinState*)g_q38_ps.ck[h.ck].state:NULL;
-    if(P<=floor||!st||st->n_layers!=m->c.layers||(m->mtp&&!st->mtp_pend)||P>m->kv_cap||
-       !coli_ps_parts_hold(parts,nparts,P)){coli_ps_hit_free(&h);free(parts);return 0;}
+    if(P>floor&&st&&g_q38_kv_defer)nparts=q38_ps_parts_at(m,parts,P,&dev);   /* the card-only layers' buffers, P long */
+    if(P<=floor||!st||st->n_layers!=m->c.layers||(m->mtp&&!st->mtp_pend)||P>m->kv_cap||!nparts||
+       !coli_ps_parts_hold(parts,nparts,P)){q38_ps_dev_free(&dev);coli_ps_hit_free(&h);free(parts);return 0;}
     q38_prefix_settle(m);   /* the chain's prompt-end snapshot is the host's before the state moves */
     /* the whole blocks the slot holds already (its record shares them with the prompt; the MTP
      * head's rows stand below its own length) stay in place, on the host and in the mirrors. The
@@ -2495,6 +2702,7 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     if(m->mtp&&keep>common-1)keep=common-1;
     coli_ps_load_from(&g_q38_ps,&h,parts,nparts,keep);
     keep=coli_ps_kept(&g_q38_ps,&h,keep);
+    q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,keep,m->c.idx_ratio);
     free(parts);
     q38_pin_state_copy(m,&st,0);
     m->kv_len=P;
@@ -2507,7 +2715,22 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,keep);
     q38cc_mtp_host(m,keep);
+    /* card-only rows: nothing on the host goes up again, so they go up from here. A mirror short of
+     * `keep` would take rows the buffers do not hold (below keep they were not loaded) */
+    if(g_q38_kv_defer){
+        int ok=1;
+        for(int j=0;j<dev.n&&ok;j++)ok=q38cc_of(m)->kv_valid[dev.layer[j]]>=keep;
+        if(!ok||!q38_ps_dev_write(m,&dev)){
+            fprintf(stderr,"[PREFIX] store: the card's rows could not be written back: the prompt is read whole\n");
+            m->kv_len=0;
+            kv_prefix_clear(&m->kvp);
+            q38cc_rollback(m,-1,0);
+            q38_ps_dev_free(&dev);coli_ps_hit_free(&h);
+            return -1;
+        }
+    }
 #endif
+    q38_ps_dev_free(&dev);
     if(getenv("COLI_PREFIX_LOG")){
         fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint, %d rows in place; the slot held %d)\n",
                 P,np,h.depth,g_q38_ps.B,keep,held);
@@ -2592,7 +2815,7 @@ static uint64_t q38_psd_dir_stamp(uint64_t h,const char *dir,const char *sfx){
 /* Q38_PREFIX_DISK=1 with the store on: the directory and the identity, worked out once a serve. */
 static int q38_psd_on(Model *m){
     const char *e=getenv("Q38_PREFIX_DISK");
-    if(!e||atoi(e)<1||!q38_ps_on(m))return 0;
+    if(!e||atoi(e)<1||!q38_ps_on(m)||g_q38_kv_defer)return 0;   /* Q38_KV_HOSTBANK=0 keeps checkpoints in RAM only (file restore writes host rows) */
     if(!g_q38_psd_dir[0]){
         const char *dir=getenv("Q38_PREFIX_DIR"),*snap=getenv("SNAP");
         if(dir&&*dir)snprintf(g_q38_psd_dir,sizeof g_q38_psd_dir,"%s",dir);
@@ -2667,6 +2890,18 @@ static int q38_psd_on(Model *m){
         }
         { unsigned char kv=(unsigned char)q38_kv16(); h=q38_psd_fnv(h,&kv,1); }   /* Q38_KV unset follows SERVE: hash what the rows hold */
         h=q38_psd_fnv(h,__DATE__ " " __TIME__,sizeof(__DATE__ " " __TIME__));   /* this build: a kernel change changes a state's bits */
+        /* Q38_EXPERT_MASK routes differently: its allow table (not its path) in the identity; unset adds nothing */
+        if(g_q38_mask)h=q38_psd_fnv(h,g_q38_mask,(size_t)g_q38_mask_layers*g_q38_mask_experts);
+        if(g_q38_mask&&g_q38_mask_from){   /* a soft variant routes differently again */
+            h=q38_psd_fnv(h,&g_q38_mask_from,sizeof g_q38_mask_from);h=q38_psd_fnv(h,&g_q38_mask_tau,sizeof g_q38_mask_tau);
+        }
+        if(g_q38_route_tau>0){   /* Q38_ROUTE_TAU routes differently too; unset adds nothing */
+            h=q38_psd_fnv(h,"route-tau",10);h=q38_psd_fnv(h,&g_q38_route_tau,sizeof g_q38_route_tau);
+        }
+        if(g_q38_route_bias>0||g_q38_route_bias_file>0){   /* Q38_ROUTE_BIAS(_FILE) route differently as well; unset adds nothing */
+            h=q38_psd_fnv(h,"route-bias",11);h=q38_psd_fnv(h,&g_q38_route_bias,sizeof g_q38_route_bias);
+            h=q38_psd_fnv(h,&g_q38_route_bias_file,sizeof g_q38_route_bias_file);
+        }
         g_q38_psd_id=h;
     }
     return g_q38_psd_dir[0]!='-';
@@ -2934,6 +3169,7 @@ static int q38_psd_restore(Model *m,const char *path,const int *ids,int P,int np
 #undef Q38_PSD_GET
     if(ok)q38_pin_state_copy(m,&st,0);   /* the state on the host, the devices told to take it up */
     m->kv_len=ok?P:0;
+    q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,0,m->c.idx_ratio);
     kv_prefix_clear(&m->kvp);
     if(ok)kv_prefix_record(&m->kvp,ids,0,P);
 #ifdef COLI_VULKAN
@@ -3061,7 +3297,9 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
         q38_head_pin(m,ids,h,lo);
         free(lo);
         from=h;
+        double t0=now_s();
         if(q38_ps_save(m,ids,from))q38_psd_mark(m,ids,from);
+        Q38_PFP("store save at %d: %.1f ms\n",from,(now_s()-t0)*1e3);
     }
     if(snap_ok){   /* in pieces where its messages start, the state there kept for later requests (q38_ps_save) */
         int marks[2],nm=q38_ps_marks(m,ids,np,from,marks);
@@ -3071,7 +3309,9 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
             if(!lo)return NULL;
             free(lo);
             from=marks[k];
+            double t0=now_s();
             if(q38_ps_save(m,ids,from))q38_psd_mark(m,ids,from);
+            Q38_PFP("store save at %d: %.1f ms\n",from,(now_s()-t0)*1e3);
         }
     }
     const int a=snap_ok?q38_answer_start(ids,np):-1;
@@ -3132,7 +3372,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if(lone) q38c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
 #endif
     q38_pf_mark(NULL,0,0);
+    double pf_e=now_s();
     encode_text_n(q->payload,(size_t)q->plen,&ids,&np); /* byte-counted prompt; qwen38 adds no BOS */
+    if(np>8)Q38_PFP("encode %d tokens: %.1f ms\n",np,(now_s()-pf_e)*1e3);
     q38_pf_mark("encoded",np,0);
     if(g_pending_image.present&&!lone){
         /* a picture's answer turns by its 3D rope positions (q38_vision_attach) for as long as it
@@ -3174,9 +3416,10 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     }
     printf("ACCEPT %s %d\n",q->id,np); fflush(stdout);
     q38_pf_mark("accepted",np,0);
+    double pf_a=now_s();
     if(lone)q38_park_decide(m,ids,np,q->max_tok);   /* a conversation parked by the last request: back, kept or dropped */
     q38_pf_mark("park decided",np,0);
-    clk->started=now_s(); clk->hits=m->hits; clk->misses=m->miss; clk->timers=m->timers; qt_counters(&clk->qt);
+    clk->started=now_s(); clk->hits=m->hits; clk->misses=m->miss; clk->timers=m->timers; qt_counters(&clk->qt); q38_mask_snap(clk->mask);
     /* Prima gli scatti CHIESTI, e il piu profondo: sono punti di ritorno che
      * il client ha dichiarato, e battono la cache automatica, che insegue solo
      * l'ultimo prompt. Se nessuno serve, si ricade su quella. */
@@ -3203,6 +3446,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         int live=kv_prefix_reuse(&m->kvp,ids,np);
         if(live>0&&m->kv_len==live)reuse=live;
     }
+    const float *reuse_lo = NULL;
     if(!reuse)reused_from="a pin";
     if(!reuse){
         int ps=coli_pin_best(&g_q38_pins,ids,np);
@@ -3213,23 +3457,30 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             if(st && kv_prefix_holds(&m->kvp,k->ids,k->len) &&
                q38_pin_state_copy(m,&st,0)){
                 m->kv_len=k->len; m->kvp.len=k->len;
-                reuse=k->len; pin_lo=k->logit;
+                q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,k->len,m->c.idx_ratio);
+                reuse=k->len; pin_lo=k->logit; reuse_lo=k->logit;
                 coli_pin_touch(&g_q38_pins,ps);
                 break;
             }
             k->len=0;
             ps=coli_pin_best(&g_q38_pins,ids,np);
         }
+    } else if(reuse==np && g_q38_prefix.valid && g_q38_prefix.len==np &&
+              g_q38_prefix.ids && memcmp(g_q38_prefix.ids,ids,(size_t)np*sizeof(int))==0){
+        reuse_lo=q38_prefix_cached_logits(m);
     }
-    if(!reuse&&!prefix_off){ reuse=q38_prefix_restore(m,ids,np); reused_from="the prompt-end snapshot"; }
+    if(!reuse&&!prefix_off){
+        reuse=q38_prefix_restore(m,ids,np);
+        if(reuse){ reused_from="the prompt-end snapshot"; reuse_lo=q38_prefix_cached_logits(m); }
+    }
     q38_pf_mark("reuse looked up",reuse,np);
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, this one's before another took the slot or on the other slot (q38_ps_take) */
     if(!q->logprobs&&!prefix_off&&!(m->vis_map&&m->vis_rows_n>0)){
         int got=q38_ps_take(m,ids,np,reuse);
         q38_pf_mark("store taken",got,np);
-        if(got<0){reuse=0;pin_lo=NULL;}   /* a file failed part way: the slot is empty */
-        else if(got){reuse=got;pin_lo=NULL;reused_from="the store";}
+        if(got<0){reuse=0;pin_lo=NULL;reuse_lo=NULL;}   /* a file failed part way: the slot is empty */
+        else if(got){reuse=got;pin_lo=NULL;reuse_lo=NULL;reused_from="the store";}
     }
     if(getenv("COLI_PREFIX_LOG")){
         if(reuse)
@@ -3247,16 +3498,17 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
      * "prompt identico": li non c'e nessun token fresco da leggere. */
     g_echo_k=q->logprobs; g_echo_id=q->id;
     g_echo_pin_logit=(reuse>0&&reuse<np)
-                     ? (pin_lo?pin_lo:q38_prefix_cached_logits(m)) : NULL;
+                     ? (pin_lo?pin_lo:reuse_lo) : NULL;
     float *lo=NULL;
     ColiPromptBreak ctl={.poll=q38_prompt_poll,.id=q->id},*pc=lone?&ctl:NULL;
     /* the prompt-end snapshot where the answer starts (q38_serve_prefill_at): not for an echo
      * (its logits per row), a pin (its own) or a picture's rows */
     int snapped=0;const int snap_ok=!prefix_off&&!q->logprobs&&!q->pin&&!(m->vis_map&&m->vis_rows_n>0);
     if(reuse==np){
-        const float *cached=q38_prefix_cached_logits(m);
+        const float *cached=reuse_lo;
         if(!cached){
             q38_prefix_cache_invalidate();reset_recurrent(m);m->kv_len=0;
+            q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,0,m->c.idx_ratio);
             lo=q38_serve_prefill(m,ids,0,np,pc);reuse=0;
         }else{
             lo=falloc(m->c.vocab);
@@ -3270,9 +3522,11 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         /* A miss invalidates the snapshot before reset so no later request can
          * pair its recurrent state with the old token record. */
         q38_prefix_cache_invalidate();reset_recurrent(m);m->kv_len=0;
+        q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,0,m->c.idx_ratio);
         lo=q38_serve_prefill_at(m,ids,0,np,pc,snap_ok,&snapped);
     }
     g_echo_k=0; g_echo_id=NULL; g_echo_pin_logit=NULL;   /* la lettura e finita col prefill */
+    double pf_b=now_s();
     if(ctl.control){
         /* stopped while reading: what was read stays the live state; a STOP ends the turn
          * with no token, a CANCEL with the error the gateway waits for */
@@ -3308,13 +3562,169 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         fprintf(stderr,"[qwen38 prefix] cache disabled for request %s (state snapshot unavailable)\n",q->id);
     if(getenv("Q38_PREFIX_LOG"))
         fprintf(stderr,"[qwen38 prefix] request=%s reused=%d/%d\n",q->id,reuse,np);
+    Q38_PFP("request %d tokens (reuse %d): accept->prefill done %.1f ms, snapshot save %.1f ms\n",np,reuse,(pf_b-pf_a)*1e3,(now_s()-pf_b)*1e3);
     if(m->draft_vocab)draft_vocab_begin(m->draft_vocab,ids,np,reuse);
     /* the prompt has been read: what follows is the decode's share of the request */
     clk->prefill_hits=m->hits; clk->prefill_misses=m->miss; clk->prefill_timers=m->timers;
-    qt_counters(&clk->prefill_qt);
+    qt_counters(&clk->prefill_qt); q38_mask_snap(clk->prefill_mask);
     q38_pf_mark("serve start done",np,0);
     *ids_out=ids; *np_out=np; *lo_out=lo;
     return 1;
+}
+
+#ifdef COLI_CUDA
+/* Q38_GPU_SAMPLE: draw from the GPU-extracted nucleus candidates (cc_sample_rows); falls back to reading
+ * the full logit row from ch->outdev when the candidate list cannot stand for the row. */
+static int q38_spec_pick_card(Q38Spec *sp, int V, float temp, float top_p) {
+    sp->temp = temp; sp->top_p = top_p;
+    const CcSampleHdr *h; const CcSampleCand *cd;
+    const int r = sp->card_row;
+    if (q38cc_card_row(sp->card_m, r, sp->card_seq, &h, &cd)) {
+        if (!h->flags && h->n > 0 && temp == sp->card_t && top_p == sp->card_p) {
+            const int need_mtp_settle = (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP);
+            if (!need_mtp_settle && h->picked > 0 && h->picked <= V) return h->picked - 1;
+            SampleProb *rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+            double kept = 0.0;
+            int n = rank ? serve_nucleus_cand((const SampleCand *)cd, h->n, h->mx, h->sum, h->last, temp, top_p, rank, &kept) : -1;
+            if (n > 0) {
+                if (need_mtp_settle) {
+                    const int i = sp->ahead_i;
+                    const SpecQ *q = &sp->q[i - 1];
+                    const int draft = sp->ids[i];
+                    /* Update soft gate stats directly from sparse nucleus (exact P(t) = rank[j].p / kept). */
+                    double p_top = 0.0, ov = 0.0, pd = 0.0;
+                    for (int j = 0; j < n; j++) {
+                        double pj = rank[j].p / kept;
+                        if (rank[j].id == q->id[0]) p_top = pj;
+                        if (rank[j].id == draft) pd = pj;
+                        double qj = specq_prob(q, rank[j].id);
+                        if (qj > 0.0) ov += (pj < qj ? pj : qj);
+                    }
+                    spec_soft_gate_observe_ab(&g_q38_soft, ov, p_top);
+                    if (sp->drawn) {
+                        double keep = q38_rand01();
+                        double res  = q38_rand01();
+                        double qd = specq_prob(q, draft);
+                        g_q38_soft.drawn_drafts++;
+                        if (qd > 0.0 && keep * qd <= pd) {
+                            g_q38_soft.drawn_kept++;
+                            free(rank);
+                            return draft;
+                        }
+                        double rtot = 0.0;
+                        for (int j = 0; j < n; j++) {
+                            double d = rank[j].p / kept - specq_prob(q, rank[j].id);
+                            if (d > 0.0) rtot += d;
+                        }
+                        int tok = rank[0].id;
+                        if (rtot > 0.0) {
+                            double thr = res * rtot, acc = 0.0;
+                            for (int j = 0; j < n; j++) {
+                                double d = rank[j].p / kept - specq_prob(q, rank[j].id);
+                                if (d > 0.0) { acc += d; if (acc >= thr) { tok = rank[j].id; break; } }
+                            }
+                        }
+                        free(rank);
+                        return tok;
+                    }
+                }
+                double u = q38cc_sample_u(sp->card_m);
+                int tok = u >= 0.0 ? serve_draw_u(rank, n, kept, u) : serve_draw(rank, n, kept);
+                free(rank);
+                return tok;
+            }
+            free(rank);
+        }
+        float *row = falloc(V);
+        if (q38cc_logit_row(sp->card_m, r, sp->card_seq, row)) {
+            int tok = q38_spec_pick(sp, row, V, temp, top_p);
+            free(row);
+            return tok;
+        }
+        free(row);
+    }
+    fprintf(stderr, "[chain] qwen38: GPU sample row unavailable; aborting\n");
+    exit(1);
+}
+#endif
+
+static void q38_pen_reset(Model *m) {
+    static int env_init = 0, env_win = 256;
+    static float env_pres = 0.f, env_rep = 1.f;
+    if (!env_init) {
+        env_init = 1;
+        const char *ep = getenv("Q38_PRESENCE_PENALTY");
+        const char *er = getenv("Q38_REPEAT_PENALTY");
+        const char *ew = getenv("Q38_REPEAT_LAST_N");
+        if (ep && *ep) env_pres = (float)atof(ep);
+        if (er && *er) env_rep = (float)atof(er);
+        if (ew && *ew) { int w = atoi(ew); if (w >= 0) env_win = w; }
+        if (env_pres < 0.f) env_pres = 0.f;
+        if (env_rep < 1.f) env_rep = 1.f;
+        if (env_win > 2048) env_win = 2048;
+        if (env_pres > 0.f || env_rep > 1.f)
+            fprintf(stderr, "[qwen38] logit penalty active: presence=%.2f repeat=%.2f window=%d\n",
+                    env_pres, env_rep, env_win);
+    }
+    m->pen_pres = env_pres;
+    m->pen_rep = env_rep;
+    m->pen_win = env_win;
+    m->pen_n = 0;
+    m->pen_ring_pos = 0;
+    m->pen_ring_len = 0;
+    if (env_pres <= 0.f && env_rep <= 1.f) return;
+    if (!m->pen_ids) m->pen_ids = (int *)malloc(2048 * sizeof(int));
+    if (env_win > 0 && !m->pen_ring) m->pen_ring = (int *)malloc((size_t)env_win * sizeof(int));
+    if (!m->pen_seen) {
+        m->pen_seen = (uint32_t *)calloc((size_t)m->c.vocab, sizeof(uint32_t));
+        m->pen_stamp = 0;
+    }
+    if (++m->pen_stamp == 0 && m->pen_seen) {
+        memset(m->pen_seen, 0, (size_t)m->c.vocab * sizeof(uint32_t));
+        m->pen_stamp = 1;
+    }
+}
+static void q38_pen_push(Model *m, int tk) {
+    if ((m->pen_pres <= 0.f && m->pen_rep <= 1.f) || !m->pen_ids || !m->pen_seen) return;
+    if ((unsigned)tk >= (unsigned)m->c.vocab) return;
+    if (m->pen_win <= 0) {
+        if (m->pen_seen[tk] != m->pen_stamp && m->pen_n < 2048) {
+            m->pen_seen[tk] = m->pen_stamp;
+            m->pen_ids[m->pen_n++] = tk;
+        }
+        return;
+    }
+    if (!m->pen_ring) return;
+    m->pen_ring[m->pen_ring_pos] = tk;
+    m->pen_ring_pos = (m->pen_ring_pos + 1) % m->pen_win;
+    if (m->pen_ring_len < m->pen_win) m->pen_ring_len++;
+    if (++m->pen_stamp == 0) {
+        memset(m->pen_seen, 0, (size_t)m->c.vocab * sizeof(uint32_t));
+        m->pen_stamp = 1;
+    }
+    int n = 0;
+    for (int i = 0; i < m->pen_ring_len; i++) {
+        int id = m->pen_ring[i];
+        if ((unsigned)id < (unsigned)m->c.vocab && m->pen_seen[id] != m->pen_stamp && n < 2048) {
+            m->pen_seen[id] = m->pen_stamp;
+            m->pen_ids[n++] = id;
+        }
+    }
+    m->pen_n = n;
+}
+static void q38_pen_apply_cpu(const Model *m, float *lo, int V, float temp) {
+    if (!lo || temp <= 0.f || m->pen_n <= 0 || !m->pen_ids) return;
+    const float pp = m->pen_pres, rp = m->pen_rep;
+    if (pp <= 0.f && rp <= 1.f) return;
+    for (int i = 0; i < m->pen_n; i++) {
+        int id = m->pen_ids[i];
+        if ((unsigned)id < (unsigned)V) {
+            float v = lo[id];
+            if (rp > 1.f) v = v > 0.f ? v / rp : v * rp;
+            if (pp > 0.f) v -= pp;
+            lo[id] = v;
+        }
+    }
 }
 
 static int serve_one_turn(Model *m, ServeReq *q);
@@ -3333,10 +3743,15 @@ static int serve_one_turn(Model *m, ServeReq *q){
     /* Q38_MTP=1: the head drafts and a verify forward checks it; every token
      * is still sampled from the exact logits below, greedy or not. */
     Q38Spec spec=q38_spec_begin(m,ids,np);
-    spec.greedy=q->temp<=0.f&&q->logprobs<=0;   /* every pick the argmax and nothing else read: a step's pick may come without its logits */
+    spec.greedy=q->temp<=0.f&&q->logprobs<=0&&!dump_on();   /* every pick the argmax and nothing else read: a step's pick may come without its logits (DUMP reads them) */
+    spec.temp=q->temp; spec.top_p=q->top_p;
+#ifdef COLI_CUDA
+    spec.card=!spec.greedy&&q->temp>0.f&&q->top_p>0.f&&q->top_p<1.f&&q->logprobs<=0&&!dump_on();
+#endif
     int picked=-1;
     double first_token_at=0.0,last_token_at=0.0;
     unsigned char sbuf[16]; int sbn=0;
+    q38_pen_reset(m);
     for(int s=0;s<q->max_tok;s++){
         while(!input_eof&&coli_stdin_readable()){
             int control=serve_read_req(stdin,stdout,NULL,q->id);
@@ -3345,8 +3760,12 @@ static int serve_one_turn(Model *m, ServeReq *q){
             if(control==3)cancelled=1;
         }
         if(cancelled||stopped)break;
-        dump_logits(lo, m->c.vocab);
-        int tk = picked>=0 ? picked : serve_sample(lo, m->c.vocab, q->temp, q->top_p);
+        if(!spec.card_valid) dump_logits(lo, m->c.vocab);
+        int tk = picked>=0 ? picked
+#ifdef COLI_CUDA
+               : spec.card_valid ? q38_spec_pick_card(&spec, m->c.vocab, q->temp, q->top_p)
+#endif
+               : (q38_pen_apply_cpu(m, lo, m->c.vocab, q->temp), q38_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p));
         char lptail[1024]; lptail[0]=0;
         if(q->logprobs>0) coli_logprob_tail(lptail,sizeof lptail,lo,m->c.vocab,tk,q->logprobs);
         free(lo); lo=NULL;
@@ -3368,6 +3787,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
         free(chunk);free(token);
         serve_hits_live(m);
         gen++;
+        q38_pen_push(m, tk);
         while(!input_eof&&coli_stdin_readable()){
             int control=serve_read_req(stdin,stdout,NULL,q->id);
             if(control<0){input_eof=1;break;}
@@ -3427,6 +3847,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
     serve_hits(m);
     q38_tm_report_bank(&timers,"request");
     q38_report_request_split(m,&clk,q->id);
+    q38_mask_request(&clk,q->id);
     {char scope[96];snprintf(scope,sizeof scope,"turn %s",q->id);q38_spec_report(m,&spec,scope);q38_vocab_report(m,scope);}
     q38_spec_free(&spec);
     return input_eof?-1:0;
@@ -3462,6 +3883,7 @@ static size_t q38_state_later(Model *m){
     for(int i=0;i<c->layers;i++)
         if(c->is_attn[i])kv+=t*pos;
         else dn+=((size_t)c->dn_vheads*c->dn_kdim*c->dn_vdim+(size_t)c->dn_conv_dim*(c->dn_convk-1))*sizeof(float);
+    if(g_q38_kv_defer)kv=0;   /* Q38_KV_HOSTBANK=0: attention rows live on the card only */
     int n=g_q38_mux_slots>1?g_q38_mux_slots:1;
     size_t mtp=q38_layer_rows(m)>c->layers&&n==1?t*pos:0;
     return kv*(size_t)n+dn*(size_t)(n-1)+mtp;
@@ -3541,6 +3963,7 @@ static void q38_mux_finish(Model *m,Q38MuxReq *r){
     serve_hits(m);
     q38_tm_report_bank(&timers,"request");
     q38_report_request_split(m,&r->clk,r->q.id);
+    q38_mask_request(&r->clk,r->q.id);
     /* the slot's conversation as the turn left it, for its next turn on another slot (one as long
      * as a parked one at least: COLI_PARK_MIN) */
     q38_psd_flush(m);
@@ -3797,8 +4220,9 @@ static void serve_loop(Model *m){
 #endif
     fputs("\x01\x01READY\x01\x01\n",stdout);
     /* between READY and STAT: the gateway reads it in the handshake, so it knows
-     * the served modalities before the first request (docs/serve_protocol.md) */
-    printf("CAPS vision=%d\n",m->vis_ready?1:0);
+     * the served modalities before the first request (docs/serve_protocol.md); ctx is
+     * the context this engine holds, which the gateway compacts to when it is lower */
+    printf("CAPS vision=%d ctx=%d\n",m->vis_ready?1:0,max_ctx);
     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());
     fflush(stdout);
     serve_emap(m);                       /* after READY and STAT: the boot reader discards what precedes them */
@@ -3860,6 +4284,9 @@ static void q38_dho_start(Model *m) {
 
 #ifndef QWEN38_TEST_SERVE
 int main(int argc, char **argv) {
+    /* DUMP: a fresh file each run (the engine tests call main() again in one process) */
+    if (g_dump) fclose(g_dump);
+    g_dump = NULL; g_dump_init = 0;
     coli_env_check(CE_QWEN38, "qwen38");
     coli_env_dump(CE_QWEN38, "qwen38");
     /* Physical-core team sizing, as colibri/inkling/kimi_k3/olmoe/deepseek-v41
@@ -3870,6 +4297,7 @@ int main(int argc, char **argv) {
      * the hot team (omp_tune.h), which re-runs the engine once with libgomp's settings. */
     coli_omp_hot_team(argv, "qwen38", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));
     coli_omp_tune_threads("qwen38");
+    sp_init();   /* the spinning team's size is this thread's choice, whichever thread dispatches first */
     /* The sampler draws from libc's rand() (glibc seeds it with 1: the same sequence every run);
      * SEED seeds it as on qwen36, mimo, inkling and deepseek_v41 (coli_env.h). */
     { const char *seed = getenv("SEED");
@@ -4064,6 +4492,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[qwen38] KV_SLOTS=%d: the MTP head stays unloaded and nothing drafts "
                         "(speculation follows one conversation)\n", g_q38_mux_slots);
     else q38_mtp_attach(&m, cap);       /* Q38_MTP=1: the checkpoint's MTP head drafts (qwen38_core.h) */
+#ifdef COLI_CUDA
+    {   /* Q38_KV_HOSTBANK=0: keep the attention layers' K/V rows on the card only (q38_kv_bank_pos_bytes) */
+        const char *hb = getenv("Q38_KV_HOSTBANK");
+        g_q38_kv_defer = 0;   /* tests start the engine again in one process */
+        if (hb && *hb == '0') {
+            if (serve_mode && g_q38_mux_slots == 1 && q38cc_env_on()) {
+                g_q38_kv_defer = 1;
+                fprintf(stderr, "[qwen38] Q38_KV_HOSTBANK=0: the attention layers' K/V rows on the card only, no host bank "
+                                "(%.0f KiB a position less in RAM; the prefix store reads them off the card)\n",
+                                q38_kv_bank_pos_bytes(&m) / 1024.0);
+            } else
+                fprintf(stderr, "[qwen38] Q38_KV_HOSTBANK=0 needs serve, KV_SLOTS=1 and COLI_CUDA_CHAIN=1: the host bank stays\n");
+        }
+    }
+#endif
     q38_act_init(&m);                   /* Q38_ACT_STATS: the experts' input statistics, for a calibrated quantizer */
     q38_cov_init(&m);                   /* Q38_ACT_COV: their input second moments, for the error-compensating one */
     q38_dump_init(&m);                  /* Q38_ACT_DUMP: their inputs and routes, row by row */
@@ -4081,6 +4524,9 @@ int main(int argc, char **argv) {
         if (head) fprintf(stderr, "[gguf] the MTP head's %d tensors (%s*) stay unread: it is not attached\n", head, hp);
         if (unused && getenv("GGUF_STRICT") && getenv("GGUF_STRICT")[0] == '1') return 3;
     }
+    /* Q38_EXPERT_MASK: route among a per-layer allow-list only (qwen38_core.h), before the
+     * tier starts so its warm start plans the allowed experts and nothing else */
+    if (!q38_mask_load(&m.c) || !q38_route_tau_load(&m.c) || !q38_route_bias_load(&m.c)) { q38_model_free(&m); free_tokenizer(); return 1; }
     q38_tier_start(&m, cap);   /* COLI_CUDA=1: hot experts stream to VRAM (qwen36_tier.c) */
     if (g_q38_mux_slots>1 && m.dn_dev) {
         m.dn_dev=0;
@@ -4093,7 +4539,12 @@ int main(int argc, char **argv) {
     /* COLI_CUDA_CHAIN=1: every layer on the device as one chain (qwen38_cuda_chain.h), set up
      * now that the tier placed the trunk and the CPU holds its int8 rows (the chain's own
      * copies of the rest come from the same bytes) */
-    if (q38cc_env_on() && q38cc_setup(&m, g_q38_mux_slots)) { g_cuda_chain=1; atexit(cc_shutdown); }
+    if (q38cc_env_on() && q38cc_setup(&m, g_q38_mux_slots)) { g_cuda_chain=1; atexit(cc_shutdown); sp_quiet(); }   /* the chain's threads spin: the team sleeps between its CPU jobs */
+    if (g_q38_kv_defer && !g_cuda_chain) {   /* the chain did not come up: the host runs attention, from its bank */
+        fprintf(stderr, "[qwen38] Q38_KV_HOSTBANK=0: no CUDA chain, so the host bank stays\n");
+        g_q38_kv_defer = 0;
+    }
+    if (g_cuda_chain && !q38_trunk_host_keep()) q38_trunk_card_only(&m, 1);
     q38_df_attach(&m);   /* COLI_DFLASH=<dir>: DFlash2's drafter, in the MTP head's place */
     /* The MTP head stays on the CPU beside the CUDA chain, and its drafts cost more than they
      * save there (an RTX PRO 4000, Qwen3.8-Flash-Next IQ2_XS with the host pool: plain decode
@@ -4114,6 +4565,7 @@ int main(int argc, char **argv) {
         if(!g_q38_mtp_dump){perror(getenv("Q38_MTP_DUMP"));return 1;}
     }
     q38_vocab_decide(&m, snap);   /* the draft list or the whole vocabulary, before COLI_VK_DENSE_HOST releases the lm_head rows */
+    q38_mask_tier_report(&m.c);         /* Q38_EXPERT_MASK: did every allowed expert fit */
     q38_expert_report(&m, cap);         /* expert format, bytes per expert, what the cache costs */
 #ifdef COLI_VULKAN
     /* After the trunk is int8: those rows upload at their first matmul. No
@@ -4138,17 +4590,9 @@ int main(int argc, char **argv) {
     g_capture_last_logit=ref_logits!=NULL||(getenv("DUMP")&&*getenv("DUMP"));
     if(is_ref){g_q38_mtp_oracle=full;g_q38_mtp_oracle_n=nfull;}   /* Q38_MTP_FORCE=accept|mixed */
     int64_t hist = q38_telemetry_init(snap, &m);
-    if (g_q38_gguf_tier || g_q38_i4_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
+    if (g_q38_gguf_tier || g_q38_i4_tier || g_q38_mx4_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
 #ifdef COLI_CUDA
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
-    if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
-        const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
-        if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
-            m.mtp = 0;
-            q38cc_head_card_free(&m);
-            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
-        }
-    }
     if (g_cuda_chain) q38cc_pool_init(&m);    /* the experts the card leaves, in RAM it reads over the bus */
 #endif
     q38_vocab_init(snap, &m);
@@ -4174,6 +4618,7 @@ int main(int argc, char **argv) {
             q38_model_free(&m); rt_destroy(); return 1; }
         coli_rt_term_arm();   /* SIGTERM must reach the save below (#1629) */
         serve_loop(&m);
+        q38_mask_report();
         rt_save(g_q38_usage, 0);
         q38_vocab_save(&m);
         q38_prefix_cache_release(&m);
@@ -4188,6 +4633,7 @@ int main(int argc, char **argv) {
         double tot = m.hits + m.miss;
         printf("TF-NLL: %.4f nats/token over %d tokens | ppl = %.2f\n", nll, scored, exp(nll));
         qt_stats();   /* VRAM tier hits/misses/swaps, if on */
+        q38_mask_report();
         printf("Expert cache hit rate: %.1f%% (hit=%llu miss=%llu)\n", tot?100.0*m.hits/tot:0.0,
                (unsigned long long)m.hits, (unsigned long long)m.miss);
         printf("Speed: %.2f tok/s (%.1fs for %d tokens) | PEAK RSS: %.2f GB\n", scored/dt, dt, scored, rss_gb());
@@ -4294,6 +4740,7 @@ int main(int argc, char **argv) {
     tm_report(&m);
     fprintf(stderr, "\nPEAK RSS: %.2f GB\n", rss_gb());
     qt_stats();   /* VRAM tier hits/misses/swaps, if on */
+    q38_mask_report();
     fprintf(stderr, "Expert cache hit rate: %.1f%% (hit=%llu miss=%llu)\n", tot?100.0*m.hits/tot:0.0,
            (unsigned long long)m.hits, (unsigned long long)m.miss);
     fprintf(stderr, "Speed: %.2f tok/s (%.1fs for %d tokens)\n", n_new/dt, dt, n_new);
@@ -4893,7 +5340,7 @@ static int q38_segment_session_state_bytes(const Cfg *c,uint32_t begin,
         if(c->is_attn[layer]){
             if(q38_u64_mul((uint64_t)c->kv_heads,context,&cells)||
                q38_u64_mul(cells,(uint64_t)c->head_dim,&cells)||
-               q38_u64_mul(cells,2u*sizeof(float),&bytes)||
+               q38_u64_mul(cells,2u*q38_kv_es(),&bytes)||
                q38_u64_add(&total,bytes)||
                q38_u64_mul(context,(uint64_t)c->idx_dim,&cells)||
                q38_u64_mul(cells,sizeof(float),&bytes)||q38_u64_add(&total,bytes))return -1;
@@ -5036,7 +5483,7 @@ static int qwen38_segment_session_create(void *impl,void **out,const ColiSegment
         size_t cells,bytes;
         if(c->is_attn[i]){
             if(coli_segment_size_mul((size_t)c->kv_heads,s->context_tokens,&cells)||coli_segment_size_mul(cells,(size_t)c->head_dim,&cells))goto oom;
-            if(coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;
+            if(coli_segment_size_mul(cells,q38_kv_es(),&bytes))goto oom;
             s->K[i]=(Q38Kv*)calloc(cells,q38_kv_es());s->V[i]=(Q38Kv*)calloc(cells,q38_kv_es());
             if(coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->idx_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;s->IK[i]=(float*)calloc(cells,sizeof(float));
             if(!s->K[i]||!s->V[i]||!s->IK[i])goto oom;
@@ -5155,6 +5602,9 @@ static int qwen38_segment_session_restore(void *impl,ColiSegmentReadFn rf,void *
     int rc=coli_segment_spans_restore_checked(
         sp,n,h.payload_hash,rf,rd,qwen38_segment_payload_valid,s,error,es);
     free(sp);if(rc)return rc;
+    pthread_mutex_lock(&s->engine->run_lock);
+    q38_qsa_pk_drop_from(s->engine->model.qsa_pk,s->engine->model.c.layers,0,s->engine->model.c.idx_ratio);
+    pthread_mutex_unlock(&s->engine->run_lock);
     s->position=h.position;return 0;
 }
 

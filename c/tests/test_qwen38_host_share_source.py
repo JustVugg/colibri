@@ -52,12 +52,13 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         self.h = read("qwen38_cuda_chain.h")
 
     def test_route_hands_the_share_over_at_the_signal(self):
-        f = body(self.h, "static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, "
-                         "struct Q38CCSrv *sv, int hs, int *posted) {")
-        sig = find(f, "cc_signal(ch->dm_dfl, 0, *v)", where="q38cc_dm_route")
-        srv = find(f, "q38cc_srv_post(sv, i, n, *v,", sig, where="q38cc_dm_route")
-        hs = find(f, "q38cc_hs_post(ch, m, i, n, *v)) *posted = 2;", sig, where="q38cc_dm_route")
-        shared = find(f, "q38cc_shared(ch, m, l, i, n)", sig, where="q38cc_dm_route")
+        # q38cc_dm_route and q38cc_dm_route_gu are q38cc_dm_route_sh with the shared expert's whole or gate-up half
+        f = body(self.h, "static int q38cc_dm_route_sh(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, "
+                         "struct Q38CCSrv *sv, int hs, int *posted,")
+        sig = find(f, "cc_signal(ch->dm_dfl, 0, *v)", where="q38cc_dm_route_sh")
+        srv = find(f, "q38cc_srv_post(sv, i, n, *v,", sig, where="q38cc_dm_route_sh")
+        hs = find(f, "q38cc_hs_post(ch, m, i, n, *v)) *posted = 2;", sig, where="q38cc_dm_route_sh")
+        shared = find(f, "q38cc_shared(ch, m, l, i, n)", sig, where="q38cc_dm_route_sh")
         self.assertLess(srv, hs)
         self.assertLess(hs, shared)
         self.assertIn("if (posted) *posted = 0;", f)
@@ -67,16 +68,20 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         route = find(f, "q38cc_dm_route(ch, m, l, i, n, &vw, sv, hs, posted)", where="q38cc_dm_layer")
         card = find(f, "q38cc_dm_card(ch, m, i, n)", route, where="q38cc_dm_layer")
         find(f, "q38cc_dm_layer_b(ch, m, i, n, vw)", card, where="q38cc_dm_layer")   # the word the device waits for
-        self.assertIn("*v = *posted ? 0 : vw;", f)
+        self.assertIn("*v = posted && *posted ? 0 : vw;", f)   # posted NULL: a graph segment's call
         # the other steps (a prompt's, the lanes', layer-major) ask for no hand-over
-        self.assertEqual(self.h.count("q38cc_dm_route(ch, m, l, i, n, v, NULL, 0, NULL)"), 2)
+        self.assertEqual(len(re.findall(r"q38cc_dm_route(?:_gu)?\(ch, m, l, i, n, v, NULL, 0, NULL\)", self.h)), 2)   # _gu: the gate-up half
         # the forward posts nothing to the pool's server itself any more: the route does
         self.assertEqual(len(re.findall(r"q38cc_srv_post\(sv, i, n,", self.h)), 1)
+        # the layer after a share the thread serves stays op by op, as after one the recording thread serves
+        self.assertIn("!pend_v && !after_hs && (!pending || routed == ch->dm_y)", self.h)
 
     def test_the_forward_serves_only_what_nobody_took(self):
         h = self.h
         self.assertIn("const int hs = dm && q38cc_hs_on(ch, n);", h)
-        self.assertIn("ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_used);", h)
+        # the layer's own handover (hs_prev: the next layer stays op by op), every one joined (hs_used)
+        self.assertIn("ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_prev);", h)
+        self.assertIn("hs_used |= hs_prev;", h)
         f = body(h, "static int q38cc_dm_step(Q38CChain *ch, Model *m, Layer *l, int i, int n, Q38CCSrv *sv, int hs, int *pend_i, "
                     "unsigned *pend_v,")
         lay = find(f, "q38cc_dm_layer(ch, m, l, i, n, &v, sv, hs, &posted)", where="q38cc_dm_step")

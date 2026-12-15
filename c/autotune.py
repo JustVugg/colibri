@@ -192,7 +192,18 @@ def candidate_steps(plan: dict, base_env: dict, arch: str = "glm") -> list[tuple
     cores = max(1, int(cpu.get("limit_threads", cpu.get("physical_cores", os.cpu_count() or 1))))
     current_threads = int(base_env.get("OMP_NUM_THREADS", cores))
     if not base_env.get("COLI_NO_OMP_TUNE"):
-        for threads in dict.fromkeys((cores, max(1, cores // 2))):
+        # The optimum thread count is topology-dependent and the sweep must see
+        # both ends. A small, sync-overhead-bound model (the V4 tiny fixture is
+        # the poster child) is fastest at 1 thread, while a large disk-bound MoE
+        # wants every core; the old two-point sweep (cores, cores//2) could never
+        # observe the low end, so it left a multi-fold gain untuned on small
+        # models. Sweep a bounded geometric set from 1 up to cores. The search
+        # stays O(log cores); the gain floor and the OutputDrift contract still
+        # decide, so a value that is wrong for a given topology is simply not
+        # kept.
+        omp_values = sorted({t for t in (1, 2, 4, cores // 4, cores // 2, cores)
+                             if 1 <= t <= cores})
+        for threads in omp_values:
             if threads != current_threads:
                 steps.append((f"omp-{threads}", {"OMP_NUM_THREADS": str(threads)}))
     sockets = int(plan.get("cpu", {}).get("sockets", 1))
