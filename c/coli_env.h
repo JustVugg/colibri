@@ -793,6 +793,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM53_VERBOSE",                    CE_BOOL  , CE_GLM53                                        , 0             , NULL},
     {"GLM_SEGMENT_DBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GLM_SEGMENT_EBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
+    {"GOMP_SPINCOUNT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_HY4, 0, NULL},   /* omp_spin.c, the Windows gcc builds' OpenMP runtime (libgomp reads it everywhere else) */
     {"GPU_DEV",                          CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"GQ_EXACT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"GQ_NODECODE", CE_STR, CE_QWEN, 0, NULL},
@@ -918,6 +919,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_HY4 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
     {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
+    {"OMP_WAIT_POLICY", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_HY4, 0, NULL},   /* omp_spin.c, as GOMP_SPINCOUNT */
     {"OPENAI",                           CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
     {"ORACLE_STRICT", CE_BOOL, CE_COLIBRI, 0, NULL},
     {"ORACLE_TF_MAX_MISMATCHES",          CE_INT   , CE_COLIBRI | CE_QWEN, 0             , NULL},

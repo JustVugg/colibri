@@ -22,10 +22,11 @@
  *
  * libgomp's semantics, kept: OMP_NUM_THREADS (its first value) or the CPUs the process may run
  * on; omp_set_num_threads for the regions the calling thread starts; a nested region runs on
- * one thread unless OMP_MAX_ACTIVE_LEVELS, OMP_NESTED or omp_set_max_active_levels allow more
- * levels; a thread waits by spinning GOMP_SPINCOUNT times (default 300000, 30 billion under
- * OMP_WAIT_POLICY=active, 0 under passive; at most 1000 while more threads run than CPUs), then
- * sleeps; OMP_STACKSIZE / GOMP_STACKSIZE size the workers' stacks. Regions started at once from
+ * one thread unless omp_set_max_active_levels allows more levels; a thread waits by spinning
+ * GOMP_SPINCOUNT times (default 300000, 30 billion under OMP_WAIT_POLICY=active, 0 under
+ * passive; at most 1000 while more threads run than CPUs), then sleeps. It reads no other
+ * variable: OMP_NESTED, OMP_MAX_ACTIVE_LEVELS and OMP_STACKSIZE, which no engine or launcher
+ * sets, keep their defaults (one active level, the system's thread stack). Regions started at once from
  * different threads each get a team, as with libgomp, up to OS_POOLS of them; a region that finds
  * none free runs on its own thread. Portable C11 and pthreads: the tests run it on Linux, where
  * the engines keep libgomp. */
@@ -112,7 +113,6 @@ static OsPool os_pools[OS_POOLS];
 static pthread_once_t os_once = PTHREAD_ONCE_INIT;
 static int os_default = 1, os_procs_n = 1, os_max_active = 1;
 static long long os_spin = 300000;
-static size_t os_stack;
 static atomic_int os_threads_busy;     /* threads in active regions, every team */
 static pthread_mutex_t os_critical_mu = PTHREAD_MUTEX_INITIALIZER, os_atomic_mu = PTHREAD_MUTEX_INITIALIZER,
                        os_name_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -158,19 +158,6 @@ static int os_parse_spin(const char *s, long long *out) {
     return 1;
 }
 
-/* "512", "4M": OMP_STACKSIZE (B, K, M, G; K when no unit) */
-static size_t os_parse_stack(const char *s) {
-    char *e; unsigned long long v = strtoull(s, &e, 10);
-    if (e == s) return 0;
-    while (*e == ' ') e++;
-    unsigned long long m = 1024;
-    switch (os_lower((unsigned char)*e)) {
-        case 'b': m = 1; break; case 'k': m = 1024; break;
-        case 'm': m = 1024ULL * 1024; break; case 'g': m = 1024ULL * 1024 * 1024; break;
-    }
-    return (size_t)(v * m);
-}
-
 static void os_init_env(void) {
     os_procs_n = os_procs();
     os_default = os_procs_n > OS_MAX ? OS_MAX : os_procs_n;
@@ -181,9 +168,6 @@ static void os_init_env(void) {
     else if (wp && os_is(wp, "passive")) os_spin = 0;
     long long sc;
     if ((e = getenv("GOMP_SPINCOUNT")) && *e && os_parse_spin(e, &sc)) os_spin = sc;
-    if ((e = getenv("OMP_NESTED")) && (os_is(e, "true") || os_is(e, "1"))) os_max_active = INT_MAX;
-    if ((e = getenv("OMP_MAX_ACTIVE_LEVELS")) && *e) { long v = strtol(e, NULL, 10); if (v >= 0) os_max_active = v > INT_MAX ? INT_MAX : (int)v; }
-    if (((e = getenv("OMP_STACKSIZE")) && *e) || ((e = getenv("GOMP_STACKSIZE")) && *e)) os_stack = os_parse_stack(e);
     for (int i = 0; i < OS_POOLS; i++) {
         pthread_mutex_init(&os_pools[i].mu, NULL);
         pthread_cond_init(&os_pools[i].cv, NULL);
@@ -256,7 +240,6 @@ static void os_grow(OsPool *p, int want) {
         pthread_cond_init(&p->go[a->i].cv, NULL);
         pthread_attr_t at; pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-        if (os_stack) pthread_attr_setstacksize(&at, os_stack);
         pthread_t th;
         int rc = pthread_create(&th, &at, os_worker, a);
         pthread_attr_destroy(&at);
