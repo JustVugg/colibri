@@ -29,6 +29,12 @@ reverse proxy show a peer that is not loopback; there, and only if you want the 
 reachable that way, start the UI with `--allow-remote-ui` (or `COLI_UI_ALLOW_REMOTE=1`, which `coli serve`
 passes on). That gives anyone who can reach the port those routes, with no key.
 
+A reverse proxy on the same machine shows a loopback peer, so a request carrying `X-Forwarded-For`,
+`Forwarded`, `X-Real-IP`, `X-Forwarded-Host` or `X-Forwarded-Proto` counts as remote: no session cookie
+(so no `COLI_API_KEY` from it) and no page-only routes. Have the proxy forward the public `Host`;
+`--proxied-as-local` (or `COLI_UI_PROXIED_AS_LOCAL=1`) treats such requests as local, only if everyone
+who can reach the proxy may use the key.
+
 ## What it does
 
 - **Chat**: streaming, the reasoning in its own block (open or closed while it streams, the
