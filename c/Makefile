@@ -629,13 +629,16 @@ TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_ownership$(EXE) \
 endif
 
 # omp_spin.c's runtime for the gcc builds on Windows (OMP_SPIN_LIB, above). Every NAME$(EXE)
-# rule has it as a prerequisite, so no binary links MinGW's libgomp because it was built first.
+# rule has it as a prerequisite (the names with a dash too, which RULE_NAMES leaves out:
+# qpack-inspect, qwen36-canonical, colibri-tui), so no binary links MinGW's libgomp because it
+# was built first.
 ifneq ($(OMP_SPIN_LIB),)
+OMP_SPIN_EXES := $(shell sed -n 's|^\([A-Za-z0-9_/.-]*\)\$$(EXE):.*|\1|p' $(firstword $(MAKEFILE_LIST)))
 $(OMP_SPIN_LIB): omp_spin.c
 	@mkdir -p omp_spin
 	$(CC) $(CFLAGS) -c omp_spin.c -o omp_spin/omp_spin.o
 	$(AR) rcs $@ omp_spin/omp_spin.o
-$(addsuffix $(EXE),$(RULE_NAMES)): $(OMP_SPIN_LIB)
+$(addsuffix $(EXE),$(OMP_SPIN_EXES)): $(OMP_SPIN_LIB)
 endif
 
 # Windows CUDA/HIP DLL path: host links the loader, NOT cudart or amdhip64.

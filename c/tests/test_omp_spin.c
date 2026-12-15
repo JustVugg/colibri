@@ -237,6 +237,12 @@ static void runtime_schedules(int t) {
         for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, c)) { bad_k = k; break; }
         CHECK(bad_k < 0, "runtime static %d, %d threads, unsigned long long: iteration %d ran on %d", c, t, bad_k,
               bad_k < 0 ? 0 : atomic_load(&who[bad_k]));
+        #pragma omp parallel for schedule(runtime) num_threads(t)
+        for (unsigned long long i = base + N; i > base; i--) work((int)(base + N - i));
+        bad_k = -1;
+        for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, c)) { bad_k = k; break; }
+        CHECK(bad_k < 0, "runtime static %d, %d threads, unsigned long long down: iteration %d ran on %d", c, t, bad_k,
+              bad_k < 0 ? 0 : atomic_load(&who[bad_k]));
         reset();
         #pragma omp parallel for schedule(runtime) num_threads(t)
         for (int i = 2; i < N; i += 5) atomic_fetch_add(&hits[i], 1);
@@ -247,6 +253,13 @@ static void runtime_schedules(int t) {
     #pragma omp parallel for schedule(runtime) num_threads(t)
     for (unsigned long long i = ULLONG_MAX - N - 1; i < ULLONG_MAX - 1; i++) work((int)(i - (ULLONG_MAX - N - 1)));
     int b = split_bad(8, t); CHECK(b < 0, "runtime dynamic 8, %d threads, unsigned long long: split wrong at %d", t, b);
+    omp_set_schedule(omp_sched_auto, 0);   /* libgomp runs auto as static, one block a thread */
+    #pragma omp parallel for schedule(runtime) num_threads(t)
+    for (int i = 0; i < N; i++) work(i);
+    int bad_k = -1;
+    for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, 0)) { bad_k = k; break; }
+    CHECK(bad_k < 0, "runtime auto, %d threads: iteration %d ran on %d, not %d", t, bad_k,
+          bad_k < 0 ? 0 : atomic_load(&who[bad_k]), bad_k < 0 ? 0 : static_owner(bad_k, t, 0));
     omp_set_schedule(omp_sched_dynamic, 1);
 }
 
@@ -283,11 +296,20 @@ static void set_threads(void) {
         { n = omp_get_num_threads(); inner = omp_get_max_threads(); }
     }
     CHECK(n == 3 && omp_get_max_threads() == 3 && inner == 3, "omp_set_num_threads(3): team %d, max %d, inside %d", n, omp_get_max_threads(), inner);
+    omp_set_num_threads(0);   /* libgomp: under 1 means 1 */
+    CHECK(omp_get_max_threads() == 1, "omp_set_num_threads(0): max %d, not 1", omp_get_max_threads());
     omp_set_num_threads(before);
+#ifdef _WIN32
+    /* the clock MinGW's libgomp reads, milliseconds (_ftime64): what omp_tune.h's probe times with */
+    double a = omp_get_wtime(), z;
+    while ((z = omp_get_wtime()) == a) {}
+    CHECK(z - a > 0.0005, "omp_get_wtime moved by %.6f s: not MinGW libgomp's millisecond clock", z - a);
+#endif
 }
 
-/* teams started at once from several threads, each its own loop */
-#define MASTERS 4
+/* teams started at once from more threads than there are teams (omp_spin.c's OS_POOLS, 8): the
+ * regions that find none free run on their own thread, each its own loop */
+#define MASTERS 10
 static atomic_int mhits[MASTERS][N];
 static void *master(void *arg) {
     const int m = (int)(size_t)arg;
@@ -333,6 +355,7 @@ int main(int argc, char **argv) {
     const double t0 = omp_get_wtime();
     for (int t = 1; t <= 8; t++) { loops(t); constructs(t); numbers(t); runtime_schedules(t); }
     loops(16); constructs(16); numbers(16); runtime_schedules(16);
+    loops(24); constructs(24); numbers(24); runtime_schedules(24);   /* more threads than 16 */
     nested_loops();
     levels_and_atomics();
     set_threads();

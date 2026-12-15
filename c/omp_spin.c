@@ -43,6 +43,7 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <sys/timeb.h>
 #else
 #include <unistd.h>
 #endif
@@ -315,9 +316,16 @@ static int os_static_next(const OsWork *w, unsigned long long *i0, unsigned long
     *i1 = N - *i0 > w->schunk ? *i0 + w->schunk : N;
     return 1;
 }
-/* run-sched-var: 1 static, 2 dynamic, 3 guided, 4 auto (omp_sched_t, the monotonic bit dropped) */
-static unsigned os_sched_kind(void) { return os_t.sched ? os_t.sched & 0x7fffffffu : 2; }
-static long os_sched_chunk(void) { return os_t.sched ? os_t.sched_chunk : 1; }
+/* run-sched-var: 1 static, 2 dynamic, 3 guided (omp_sched_t, the monotonic bit dropped); auto is
+ * static with libgomp's default split (one block a thread), as libgomp runs it */
+static unsigned os_sched_kind(void) {
+    const unsigned k = os_t.sched ? os_t.sched & 0x7fffffffu : 2;
+    return k == 4 ? 1 : k;
+}
+static long os_sched_chunk(void) {
+    if (!os_t.sched) return 1;
+    return (os_t.sched & 0x7fffffffu) == 4 ? 0 : os_t.sched_chunk;
+}
 
 typedef struct { long start, end, incr, chunk; int runtime; } OsLoop;
 /* A parallel region; pre: a loop shared from its start (GOMP_parallel_loop_*), whose body
@@ -355,7 +363,7 @@ static void os_parallel(void (*fn)(void *), void *data, unsigned num_threads, co
             os_static_init(w, os_niters(pre->start, pre->end, pre->incr), (unsigned long long)pre->start,
                            (unsigned long long)pre->incr, os_sched_chunk(), n);
         } else os_loop_init(w, pre->start, pre->end, pre->incr,
-                            pre->runtime ? (os_sched_kind() == 4 ? 1 : os_sched_chunk()) : pre->chunk, n);
+                            pre->runtime ? os_sched_chunk() : pre->chunk, n);
         atomic_store(&w->id, me);
     }
     for (int i = 0; i < n - 1; i++) {   /* the worker counts itself asleep before it reads go: one of the two sees the other */
@@ -496,7 +504,7 @@ bool GOMP_loop_guided_next(long *a, long *b) { return os_loop_next(a, b); }
  * chunks of one; static as libgomp splits it, auto as dynamic, guided in chunks of its size */
 static bool os_loop_runtime_start(long start, long end, long incr, long *a, long *b) {
     const unsigned kind = os_sched_kind();
-    if (kind != 1 || !os_t.team) return os_loop_start(start, end, incr, kind == 4 ? 1 : os_sched_chunk(), a, b);
+    if (kind != 1 || !os_t.team) return os_loop_start(start, end, incr, os_sched_chunk(), a, b);
     unsigned long long me; int first;
     OsWork *w = os_enter(&me, &first);
     if (first) {
@@ -573,7 +581,7 @@ static bool os_ull_runtime_start(bool up, unsigned long long start, unsigned lon
                                  unsigned long long *a, unsigned long long *b) {
     const unsigned kind = os_sched_kind();
     if (kind != 1 || !os_t.team)
-        return os_ull_start(up, start, end, incr, kind == 4 ? 1 : (unsigned long long)os_sched_chunk(), a, b);
+        return os_ull_start(up, start, end, incr, (unsigned long long)os_sched_chunk(), a, b);
     unsigned long long me; int first;
     OsWork *w = os_enter(&me, &first);
     if (first) {
@@ -629,7 +637,7 @@ void GOMP_critical_name_end(void **pptr) { pthread_mutex_unlock(os_name_lock(ppt
 int omp_get_thread_num(void) { return os_t.tid; }
 int omp_get_num_threads(void) { return os_t.n > 0 ? os_t.n : 1; }
 int omp_get_max_threads(void) { os_init(); return os_icv(); }
-void omp_set_num_threads(int n) { os_init(); os_t.icv = n > 0 ? (n > OS_MAX ? OS_MAX : n) : os_t.icv; }
+void omp_set_num_threads(int n) { os_init(); os_t.icv = n > 0 ? (n > OS_MAX ? OS_MAX : n) : 1; }   /* libgomp: n < 1 means 1 */
 int omp_in_parallel(void) { return os_t.active > 0; }
 int omp_get_level(void) { return os_t.level; }
 /* run-sched-var, the calling thread's, as libgomp keeps it: kind is omp_sched_t (omp.h is not
@@ -651,8 +659,21 @@ void omp_get_schedule(unsigned *kind, int *chunk) {
 void omp_set_max_active_levels(int n) { os_init(); if (n >= 0) __atomic_store_n(&os_max_active, n, __ATOMIC_RELAXED); }
 int omp_get_max_active_levels(void) { os_init(); return __atomic_load_n(&os_max_active, __ATOMIC_RELAXED); }
 int omp_get_num_procs(void) { os_init(); return os_procs_n; }
+/* MinGW's libgomp reads the wall clock in milliseconds (its time.o imports _ftime64): the same
+ * clock here, so what the engines time with it reads as before (omp_tune.h's team probe sees its
+ * sub-millisecond regions as 0 and keeps the team, as it did); elsewhere a monotonic clock */
 double omp_get_wtime(void) {
+#ifdef _WIN32
+    struct __timeb64 tb;
+    _ftime64(&tb);
+    return (double)tb.time + (double)tb.millitm * 1e-3;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
 }
+
+/* libgomp reads its environment when the program loads, before main: so here, so a setenv in main
+ * (colibri.c and inkling.c set OMP_WAIT_POLICY / GOMP_SPINCOUNT for a re-exec) changes nothing */
+__attribute__((constructor)) static void os_ctor(void) { os_init(); }
