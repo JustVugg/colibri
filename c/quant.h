@@ -1506,13 +1506,60 @@ static inline float mx4_dot_row(const uint8_t *w, const uint8_t *scl, const floa
     }
     return a;
 }
+#ifdef __AVX2__
+/* mx4_dot_row (I % 32 == 0) of one weight row against n <= 4 activation rows xr[0..n): each group's
+ * nibbles are decoded once for all of them, and every output sees mx4_dot_row's own multiply, FMAs
+ * and adds in its order, so its bits. y[a*ys] gets row a's. */
+static inline void mx4_dot_n(const uint8_t *w, const uint8_t *scl, const float *const *xr, int I, int n,
+                             float *y, int64_t ys){
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc[4]={_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps()};
+    for(int g=0;g<I/32;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const __m256 w0=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0));
+        const __m256 w1=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8)));
+        const __m256 w2=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1));
+        const __m256 w3=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8)));
+        const __m256 sc=_mm256_set1_ps(mx4_scale(scl[g])*0.5f);
+        for(int a=0;a<n;a++){
+            const float *xg=xr[a]+g*32;
+            __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),w0);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),w1,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),w2,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),w3,ga);
+            acc[a]=_mm256_fmadd_ps(ga,sc,acc[a]);
+        }
+    }
+    for(int a=0;a<n;a++)y[(int64_t)a*ys]=hsum256(acc[a]);
+}
+#endif
+/* weight row o against n activation rows xr[a], into y[a*ys]: mx4_dot_row's bits, a group decoded
+ * once for up to four rows where AVX2 has mx4_dot_n (a prompt's tokens, an MTP verify) */
+static inline void mx4_dot_rows(const uint8_t *w, const uint8_t *scl, const float *const *xr, int I, int n,
+                                float *y, int64_t ys){
+#ifdef __AVX2__
+    if(n>1&&I%32==0){
+        for(int a=0;a<n;a+=4)mx4_dot_n(w,scl,xr+a,I,n-a<4?n-a:4,y+(int64_t)a*ys,ys);
+        return;
+    }
+#endif
+    for(int a=0;a<n;a++)y[(int64_t)a*ys]=mx4_dot_row(w,scl,xr[a],I);
+}
 static void matmul_mxfp4(float *y, const float *x, const uint8_t *q4, const uint8_t *e8s,
                          int S, int I, int O){
     int rb=(I+1)/2, ng=(I+31)/32;
     #pragma omp parallel for schedule(static)
     for(int o=0;o<O;o++)
-        for(int s=0;s<S;s++)
-            y[(int64_t)s*O+o]=mx4_dot_row(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,x+(int64_t)s*I,I);
+        for(int s=0;s<S;s+=4){
+            const float *xr[4];
+            const int n=S-s<4?S-s:4;
+            for(int a=0;a<n;a++)xr[a]=x+(int64_t)(s+a)*I;
+            mx4_dot_rows(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,xr,I,n,y+(int64_t)s*O+o,O);
+        }
 }
 /* weight rows [r0,r1) for n activation rows xr[a]: y[a*ys + o], on the calling thread (a
  * parallel region's item); each element is matmul_mxfp4's for that row */
@@ -1520,8 +1567,7 @@ static void matmul_mxfp4_rows(float *y, int ys, const uint8_t *q4, const uint8_t
                               int r0, int r1, const float *const *xr, int n){
     int rb=(I+1)/2, ng=(I+31)/32;
     for(int o=r0;o<r1;o++)
-        for(int a=0;a<n;a++)
-            y[(int64_t)a*ys+o]=mx4_dot_row(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,xr[a],I);
+        mx4_dot_rows(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,xr,I,n,y+o,ys);
 }
 
 /* IDOT variant of matmul_mxfp4: per-32-group int8 activation quantization +
