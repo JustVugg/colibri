@@ -354,10 +354,13 @@ static void sleepers(int t) {
 }
 
 /* a lost wake-up hangs: fail instead, after 240 s (OMP_SPIN_TEST_WATCHDOG=<s> under a slow sanitizer) */
+static int watchdog_secs(void) {
+    const char *e = getenv("OMP_SPIN_TEST_WATCHDOG");
+    return e && atoi(e) > 0 ? atoi(e) : 240;
+}
 static void *watchdog(void *arg) {
     (void)arg;
-    const char *e = getenv("OMP_SPIN_TEST_WATCHDOG");
-    const int secs = e && atoi(e) > 0 ? atoi(e) : 240;
+    const int secs = watchdog_secs();
     for (int s = 0; s < 2 * secs; s++) nap_us(500000);
     fprintf(stderr, "FAIL: still running after %d s\n", secs);
     exit(1);
@@ -379,7 +382,7 @@ int main(int argc, char **argv) {
     masters();
     sleepers(4); sleepers(8);
     const double dt = omp_get_wtime() - t0;
-    CHECK(dt > 0 && dt < 240, "omp_get_wtime: %.3f s", dt);
+    CHECK(dt > 0 && dt < watchdog_secs(), "omp_get_wtime: %.3f s", dt);
     /* what a region costs: printed, not judged */
     const int reps = 5000; static volatile int sink;
     double r0 = omp_get_wtime();
