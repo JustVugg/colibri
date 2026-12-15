@@ -144,7 +144,7 @@ CFLAGS  = -D_FILE_OFFSET_BITS=64 -O3 -march=$(ARCH) -fopenmp -Wall -Wextra -Wno-
 # #pragma comment(lib,"psapi.lib") for MSVC, but MinGW gcc ignores that pragma
 # (warns), so link psapi explicitly or the build fails undefined-reference on
 # modern GCC (e.g. 16.x under UCRT). Harmless where the pragma also resolves it.
-LDFLAGS = -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
+LDFLAGS = $(OMP_SPIN_LFLAGS) -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
 # The -static link needs libgomp.a. Since gcc 16 MSYS2 ships it in its own package
 # (mingw-w64-ucrt-x86_64-libgomp) instead of pulling it in with gcc, so a fresh
 # install has -fopenmp but no archive, and the link stops with a bare
@@ -165,15 +165,18 @@ endif
 endif
 # MinGW's libgomp never spins: its barriers and the end of every parallel region wait on a
 # semaphore (config/posix/bar.c), so OMP_WAIT_POLICY and GOMP_SPINCOUNT do nothing here, and an
-# empty region costs 52 us at 8 threads and 82 at 16 (Ryzen 9 7940HX, Windows 11; 2-3 on Linux).
+# empty region costs 44 us at 16 threads (Ryzen 9 7940HX, Windows 11; about 1 us spinning).
 # A gcc build links omp_spin.c instead: the same OpenMP calls, with a team that spins between
 # regions, from a libgomp.a of its own (omp_spin/) that -fopenmp's -lgomp finds before MinGW's,
-# so a call it does not implement fails the link instead of reaching MinGW's runtime.
-# OMP_SPIN=0 links MinGW's libgomp. clang links LLVM's libomp, which spins already (#2286).
+# so a call it does not implement fails the link instead of reaching MinGW's runtime (ld takes
+# every -L for every -l, so OMP_SPIN_LFLAGS leads LDFLAGS). OMP_SPIN=0 links MinGW's libgomp.
+# clang (its MinGW triple says windows-gnu, gcc's mingw32) links LLVM's libomp, which spins (#2286).
 ifneq ($(OMP_SPIN),0)
+ifneq (,$(findstring mingw,$(TRIPLET)))
 ifeq (,$(findstring clang,$(notdir $(DETECT_CC))))
 OMP_SPIN_LIB := omp_spin/libgomp.a
-LDFLAGS += -Lomp_spin
+OMP_SPIN_LFLAGS := -Lomp_spin
+endif
 endif
 endif
 ifeq ($(LTO),1)
@@ -3353,8 +3356,11 @@ tests/test_st_shared_read$(EXE): tests/test_st_shared_read.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # omp_spin.c linked ahead of the platform's OpenMP runtime: its calls are omp_spin.c's
-tests/test_omp_spin$(EXE): tests/test_omp_spin.c omp_spin.c
-	$(CC) $(CFLAGS) $< omp_spin.c -o $@ $(LDFLAGS)
+tests/omp_spin.o: omp_spin.c
+	$(CC) $(CFLAGS) -c omp_spin.c -o $@
+
+tests/test_omp_spin$(EXE): tests/test_omp_spin.c tests/omp_spin.o
+	$(CC) $(CFLAGS) $< tests/omp_spin.o -o $@ $(LDFLAGS)
 
 tests/test_compat_prefetch$(EXE): tests/test_compat_prefetch.c $(if $(IS_WIN),tests/compat_prefetch_module.dll)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
