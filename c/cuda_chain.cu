@@ -694,7 +694,7 @@ __global__ static void cc_rope_f16_k(float *__restrict__ x, float *__restrict__ 
  * of them at an offset that is a multiple of four. */
 __device__ __forceinline__ float cc_kvf(const float *p, size_t i) { return p[i]; }
 __device__ __forceinline__ float4 cc_kv4(const float *p, size_t i) { return *reinterpret_cast<const float4 *>(p + i); }
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(COLI_HIP_NO_KVH)
 __device__ __forceinline__ float cc_kvf(const __half *p, size_t i) { return __half2float(p[i]); }
 __device__ __forceinline__ float4 cc_kv4(const __half *p, size_t i) {
     uint2 u = *reinterpret_cast<const uint2 *>(p + i);
@@ -2405,6 +2405,168 @@ __global__ static void __launch_bounds__(128) cc_dnrec_split_k(const float *__re
         #pragma unroll
         for (int i = 0; i < KQ; i++) if (v0 + c < p.VD) st[sb + (P * i + qt) * p.VD + v0 + c] = col[c][i];
 }
+#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))   /* CUDA only, as the split recurrence's dispatch */
+/* The recurrence a key head at a time: a block takes CC_KH_CB columns of the VPK value heads that share a key head, a
+ * thread one column of each over its row group's KD / CC_KH_RG rows. cc_dnrec_split_k's time goes to shared memory and
+ * shuffles, not to arithmetic: here a q or k value read once feeds VPK heads, a token's k row goes into registers once
+ * for both its uses, the two cross-row-group sums have arrays of their own (2 __syncthreads a token, no shuffles), and
+ * the rows' q, k, v, beta and decay come CC_KH_TB tokens at a time, copied by cp.async while the block before computes.
+ * KH x VD / CC_KH_CB blocks (64 for 16 key heads of 128 columns), run only where every one of them is resident at once:
+ * each walks the whole chunk, so a second wave would double the time (cc_dnrec_kh_ok). Per head and column the arithmetic
+ * of cc_dnrec_split_k (the state decayed, k's dot, the delta, q's dot), its sums in another order.
+ * COLI_CUDA_DNREC_KH=0: cc_dnrec_split_k. */
+#define CC_KH_CB 32
+#define CC_KH_RG 4
+#define CC_KH_TB 8
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#define CC_KH_ASYNC 1
+#else
+#define CC_KH_ASYNC 0
+#endif
+__device__ __forceinline__ void cc_kh_cp16(float *smem, const float *gmem) {
+#if CC_KH_ASYNC
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+    *reinterpret_cast<float4 *>(smem) = *reinterpret_cast<const float4 *>(gmem);
+#endif
+}
+__device__ __forceinline__ void cc_kh_cp4(float *smem, const float *gmem) {
+#if CC_KH_ASYNC
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+    *smem = *gmem;
+#endif
+}
+__device__ __forceinline__ void cc_kh_commit() {
+#if CC_KH_ASYNC
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cc_kh_wait_prev() {   /* every group but the newest landed */
+#if CC_KH_ASYNC
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+template <int VPK>
+__global__ static void __launch_bounds__(CC_KH_CB * CC_KH_RG) cc_dnrec_kh_k(const float *__restrict__ cv, const float *__restrict__ qk,
+        const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
+    COLI_PDL_WAIT();
+    constexpr int KD = 128, CB = CC_KH_CB, RG = CC_KH_RG, RPG = KD / RG, TB = CC_KH_TB, NT = CB * RG;
+    __shared__ __align__(16) float sq[2][TB][KD];
+    __shared__ __align__(16) float sk[2][TB][KD];
+    __shared__ __align__(16) float sv[2][TB][VPK][CB];
+    __shared__ float sbt[2][TB][VPK], sdc[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
+    const int ncb = p.VD / CB, kh = blockIdx.x / ncb, cb = blockIdx.x % ncb;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    int hd[VPK];   /* the value heads of key head kh: tiled (flags 4, a GGUF's: h % KH) or in runs of VPK */
+    #pragma unroll
+    for (int j = 0; j < VPK; j++) hd[j] = (p.flags & 4) ? kh + j * p.KH : kh * VPK + j;
+    float s[VPK][RPG];
+    #pragma unroll
+    for (int j = 0; j < VPK; j++)
+        #pragma unroll
+        for (int r = 0; r < RPG; r++) s[j][r] = st[p.st_off + (size_t)hd[j] * KD * p.VD + (size_t)(rg * RPG + r) * p.VD + col];
+    const int nblk = (p.S + TB - 1) / TB;
+    auto stage = [&](int k) {   /* tokens [k TB, k TB + TB) into buffer k & 1 */
+        const int bb = k & 1, t0 = k * TB;
+        for (int q = tid; q < TB * 2 * (KD / 4); q += NT) {
+            const int i = q / (KD / 2), w = q % (KD / 2), isk = w / (KD / 4), jj = (w % (KD / 4)) * 4;
+            if (t0 + i < p.S) cc_kh_cp16(isk ? &sk[bb][i][jj] : &sq[bb][i][jj], qk + (((size_t)(t0 + i) * 2 + isk) * p.KH + kh) * KD + jj);
+        }
+        for (int q = tid; q < TB * VPK * (CB / 4); q += NT) {
+            const int i = q / (VPK * (CB / 4)), w = q % (VPK * (CB / 4)), j = w / (CB / 4), jj = (w % (CB / 4)) * 4;
+            if (t0 + i < p.S)
+                cc_kh_cp16(&sv[bb][i][j][jj], cv + p.cv_off + (size_t)(t0 + i) * p.cv_row + 2 * p.Ktot + (size_t)hd[j] * p.VD + cb * CB + jj);
+        }
+        for (int q = tid; q < 2 * TB * VPK; q += NT) {
+            const int isd = q / (TB * VPK), w = q % (TB * VPK), i = w / VPK, j = w % VPK;
+            if (t0 + i < p.S) cc_kh_cp4(isd ? &sdc[bb][i][j] : &sbt[bb][i][j], bd + 2 * ((size_t)(t0 + i) * p.VH + hd[j]) + isd);
+        }
+    };
+    if (nblk > 0) stage(0);
+    cc_kh_commit();
+    for (int k = 0; k < nblk; k++) {
+        /* buffer (k + 1) & 1 was read by block k - 1, whose last token's second __syncthreads every thread passed */
+        if (k + 1 < nblk) stage(k + 1);
+        cc_kh_commit();
+        cc_kh_wait_prev();
+        __syncthreads();
+        const int bb = k & 1, n = min(TB, p.S - k * TB);
+        for (int i = 0; i < n; i++) {
+            const int t = k * TB + i;
+            float kc[RPG], dc[VPK], kv[VPK], o[VPK];
+            #pragma unroll
+            for (int r = 0; r < RPG; r++) kc[r] = sk[bb][i][rg * RPG + r];
+            #pragma unroll
+            for (int j = 0; j < VPK; j++) { dc[j] = sdc[bb][i][j]; kv[j] = 0.f; o[j] = 0.f; }
+            #pragma unroll
+            for (int r = 0; r < RPG; r++)
+                #pragma unroll
+                for (int j = 0; j < VPK; j++) { s[j][r] *= dc[j]; kv[j] = fmaf(kc[r], s[j][r], kv[j]); }
+            #pragma unroll
+            for (int j = 0; j < VPK; j++) rkv[j][rg][c] = kv[j];
+            __syncthreads();
+            float dl[VPK];
+            #pragma unroll
+            for (int j = 0; j < VPK; j++)   /* the column's delta */
+                dl[j] = (sv[bb][i][j][c] - ((rkv[j][0][c] + rkv[j][1][c]) + (rkv[j][2][c] + rkv[j][3][c]))) * sbt[bb][i][j];
+            #pragma unroll
+            for (int r = 0; r < RPG; r++) {
+                const float qr = sq[bb][i][rg * RPG + r];
+                #pragma unroll
+                for (int j = 0; j < VPK; j++) { s[j][r] = fmaf(kc[r], dl[j], s[j][r]); o[j] = fmaf(qr, s[j][r], o[j]); }
+            }
+            #pragma unroll
+            for (int j = 0; j < VPK; j++) ro[j][rg][c] = o[j];
+            if (t == p.snap_row)
+                #pragma unroll
+                for (int j = 0; j < VPK; j++)
+                    #pragma unroll
+                    for (int r = 0; r < RPG; r++) snap[p.snap_off + (size_t)hd[j] * KD * p.VD + (size_t)(rg * RPG + r) * p.VD + col] = s[j][r];
+            __syncthreads();
+            for (int j = rg; j < VPK; j += RG)   /* row group j writes head j's output */
+                y[p.y_off + (size_t)t * p.y_row + (size_t)hd[j] * p.VD + col] = (ro[j][0][c] + ro[j][1][c]) + (ro[j][2][c] + ro[j][3][c]);
+        }
+    }
+    if (tid == 0) COLI_PDL_TRIGGER();
+    #pragma unroll
+    for (int j = 0; j < VPK; j++)
+        #pragma unroll
+        for (int r = 0; r < RPG; r++) st[p.st_off + (size_t)hd[j] * KD * p.VD + (size_t)(rg * RPG + r) * p.VD + col] = s[j][r];
+}
+/* cc_dnrec_kh_k for these heads on this device: Ampere or later (cp.async), every block resident at once */
+template <int VPK>
+static int cc_dnrec_kh_fits(int dev, int blocks) {
+    static int known[64];   /* 0 not asked, 1 yes, 2 no */
+    if (dev < 0 || dev >= 64) return 0;
+    if (!known[dev]) {
+        int major = 0, sms = 0, per = 0;
+        const int yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && major >= 8 &&
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, cc_dnrec_kh_k<VPK>, CC_KH_CB * CC_KH_RG, 0) == cudaSuccess &&
+                        (long long)per * sms >= blocks;
+        if (!yes) (void)cudaGetLastError();
+        known[dev] = yes ? 1 : 2;
+    }
+    return known[dev] == 1;
+}
+/* the value heads a key head has where cc_dnrec_kh_k takes the call, else 0 */
+static int cc_dnrec_kh_vpk(const CcDnRec *p, int KD) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("COLI_CUDA_DNREC_KH"); off = e && *e == '0'; }
+    if (off || KD != 128 || p->KH <= 0 || p->VH % p->KH || p->VD % CC_KH_CB || p->snap_n > 0) return 0;
+    const int vpk = p->VH / p->KH, blocks = p->KH * (p->VD / CC_KH_CB);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    switch (vpk) {
+    case 1: return cc_dnrec_kh_fits<1>(dev, blocks) ? 1 : 0;
+    case 2: return cc_dnrec_kh_fits<2>(dev, blocks) ? 2 : 0;
+    case 3: return cc_dnrec_kh_fits<3>(dev, blocks) ? 3 : 0;
+    case 4: return cc_dnrec_kh_fits<4>(dev, blocks) ? 4 : 0;
+    default: return 0;
+    }
+}
+#endif
 /* one thread per channel, the rows in order, the channel's ring in registers */
 __global__ static void cc_dnconv_tiled_k(const float *__restrict__ xin, const float *__restrict__ w, float *__restrict__ ring,
                                    float *__restrict__ o, float *__restrict__ snap, CcDnConv p, int fast = 1) {
@@ -2839,6 +3001,120 @@ __global__ static void __launch_bounds__(256) cc_qsa_score_t(const float *__rest
         }
     }
 }
+/* cc_qsa_score_t's scores on the tensor cores, for an indexer of 4 heads of 128 dims: the scores of 16 rows by 32
+ * blocks are one GEMM a head (K = 128), the positive part of each head's added after. 3xTF32: each operand split into
+ * a TF32 high and low part, hi x hi + hi x lo + lo x hi, keeps FP32's accuracy; the sums in another order, so a score
+ * can move in its last bits and a near tie select the other block. A warp a head, its 16 rows' queries in registers;
+ * a block of 128 threads takes 16 rows by CC_QTC_IT x 32 blocks, the keys split once into shared memory a half of
+ * their dims at a time. Ampere or later (mma.sync); COLI_CUDA_QSA_TC=0: cc_qsa_score_t. Grid: x = rows / 16,
+ * y = the most blocks / (CC_QTC_IT x 32). */
+#define CC_QTC_QT 16
+#define CC_QTC_NB 32
+#define CC_QTC_IT 8
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#define CC_QTC_ON 1
+#else
+#define CC_QTC_ON 0
+#endif
+__device__ __forceinline__ unsigned cc_tf32(float x) {
+#if CC_QTC_ON
+    unsigned r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+#else
+    return __float_as_uint(x);
+#endif
+}
+__device__ __forceinline__ void cc_mma_tf32(float *c, const unsigned *a, const unsigned *b) {
+#if CC_QTC_ON
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)c; (void)a; (void)b;
+#endif
+}
+__global__ static void __launch_bounds__(128, 2) cc_qsa_score_tc(const float *__restrict__ src, const float *__restrict__ pk,
+                                                                 float *__restrict__ sc, CcQsa p) {
+    COLI_PDL_WAIT();
+#if CC_QTC_ON
+    constexpr int ID = 128, IQ = 4, BK = ID / 2;
+    __shared__ __align__(16) union { uint2 k[CC_QTC_NB][BK]; float red[IQ][CC_QTC_QT][CC_QTC_NB + 1]; } U;
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int q0 = blockIdx.x * CC_QTC_QT, bfirst = blockIdx.y * CC_QTC_IT * CC_QTC_NB;
+    int my = 0;   /* row q0 + lane's blocks to score (0: it takes them all, no scores) */
+    if (lane < CC_QTC_QT && q0 + lane < p.S) {
+        const int vis = p.pos_base + q0 + lane + 1, blocks = vis / p.R, take = min(blocks, p.budget / p.R);
+        my = take < blocks ? blocks : 0;
+    }
+    int hi = my;
+    #pragma unroll
+    for (int o = 8; o > 0; o >>= 1) hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+    hi = __shfl_sync(0xffffffffu, hi, 0);
+    if (bfirst >= hi) return;   /* every thread alike: the block leaves whole */
+    float qv[16][4];
+    {
+        const bool r0 = q0 + gid < p.S, r1 = q0 + gid + 8 < p.S;
+        const float *qa = src + p.q_off + (size_t)(r0 ? q0 + gid : 0) * p.q_row + h * ID + tig;
+        const float *qb = src + p.q_off + (size_t)(r1 ? q0 + gid + 8 : 0) * p.q_row + h * ID + tig;
+        #pragma unroll
+        for (int s = 0; s < 16; s++) {
+            qv[s][0] = r0 ? qa[8 * s] : 0.f; qv[s][1] = r1 ? qb[8 * s] : 0.f;
+            qv[s][2] = r0 ? qa[8 * s + 4] : 0.f; qv[s][3] = r1 ? qb[8 * s + 4] : 0.f;
+        }
+    }
+    for (int it = 0; it < CC_QTC_IT; it++) {
+        const int b0 = bfirst + it * CC_QTC_NB;
+        if (b0 >= hi) break;
+        float acc[4][4];
+        #pragma unroll
+        for (int n = 0; n < 4; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+        #pragma unroll
+        for (int kh = 0; kh < 2; kh++) {
+            __syncthreads();
+            for (int i = t; i < CC_QTC_NB * (BK / 4); i += 128) {
+                const int r = i >> 4, cc = i & 15;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (b0 + r < hi) v = reinterpret_cast<const float4 *>(pk + p.pk_off + (size_t)(b0 + r) * ID + kh * BK)[cc];
+                const int cs = (cc ^ (r & 3)) * 4;
+                const unsigned h0 = cc_tf32(v.x), h1 = cc_tf32(v.y), h2 = cc_tf32(v.z), h3 = cc_tf32(v.w);
+                uint2 *d = &U.k[r][cs];
+                d[0] = make_uint2(h0, cc_tf32(v.x - __uint_as_float(h0))); d[1] = make_uint2(h1, cc_tf32(v.y - __uint_as_float(h1)));
+                d[2] = make_uint2(h2, cc_tf32(v.z - __uint_as_float(h2))); d[3] = make_uint2(h3, cc_tf32(v.w - __uint_as_float(h3)));
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int s = 0; s < 8; s++) {
+                const int sg = kh * 8 + s;
+                unsigned ah[4], al[4];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) { ah[u] = cc_tf32(qv[sg][u]); al[u] = cc_tf32(qv[sg][u] - __uint_as_float(ah[u])); }
+                const int swz = (gid & 3) << 2, c0 = (8 * s + tig) ^ swz, c1 = (8 * s + 4 + tig) ^ swz;
+                #pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const uint2 *kr = &U.k[n * 8 + gid][0];
+                    const uint2 k0 = kr[c0], k1 = kr[c1];
+                    const unsigned bh[2] = {k0.x, k1.x}, bl[2] = {k0.y, k1.y};
+                    cc_mma_tf32(acc[n], al, bh); cc_mma_tf32(acc[n], ah, bl); cc_mma_tf32(acc[n], ah, bh);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int n = 0; n < 4; n++) {   /* each head's positive part */
+            const int cc = n * 8 + 2 * tig;
+            U.red[h][gid][cc] = fmaxf(acc[n][0], 0.f); U.red[h][gid][cc + 1] = fmaxf(acc[n][1], 0.f);
+            U.red[h][gid + 8][cc] = fmaxf(acc[n][2], 0.f); U.red[h][gid + 8][cc + 1] = fmaxf(acc[n][3], 0.f);
+        }
+        __syncthreads();
+        for (int e = t; e < CC_QTC_QT * CC_QTC_NB; e += 128) {
+            const int r = e >> 5, cc = e & 31, nb = __shfl_sync(0xffffffffu, my, r), b = b0 + cc;
+            if (q0 + r >= p.S || b >= nb) continue;
+            sc[(size_t)(q0 + r) * 2 * p.nbmax + b] = ((U.red[0][r][cc] + U.red[1][r][cc]) + (U.red[2][r][cc] + U.red[3][r][cc])) / sqrtf((float)ID);
+        }
+    }
+#endif
+}
 /* chain_qsa.comp: mode 0 one block of 128 per block key; mode 1 one block per query row (its scores
  * cc_qsa_score_k's) */
 __global__ static void __launch_bounds__(128) cc_qsa_k(const float *__restrict__ src, const float *__restrict__ w,
@@ -2866,7 +3142,7 @@ __global__ static void __launch_bounds__(128) cc_qsa_k(const float *__restrict__
         __syncthreads();
         for (int d = tid; d < p.ID; d += 128) pool[d] = pool[d] * rr * (1.f + w[p.w_off + d]);
         __syncthreads();
-        int cb = blockIdx.x * 2 * p.half_;
+        int cb = p.cs_off + blockIdx.x * 2 * p.half_;
         for (int d = tid; d < p.ID; d += 128) {
             float v = pool[d];
             if (d < p.half_) {
@@ -5340,10 +5616,16 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
              * Keep the standard split-column dot products and sequential state updates. */
             if (prepare_recurrence) cc_dnrec_prep_k<<<grid1((size_t)p->S * 2 * p->KH, 8), 256, 0, c->stream>>>(a, b, pr, qk, *p);
             else coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
+            const int vpk = cc_dnrec_kh_vpk(p, KD);   /* a key head's value heads together where every block fits at once */
+            const dim3 gk((unsigned)(p->KH * (p->VD / CC_KH_CB))), bk(CC_KH_CB, CC_KH_RG);
             dim3 g((unsigned)p->VH, (unsigned)((p->VD + cb - 1) / cb));
             #define CC_DS(P_, C_) do { if (KD == 64) coli_launch(cc_dnrec_split_k<64, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); \
                                         else coli_launch(cc_dnrec_split_k<128, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); } while (0)
-            switch (cfg) {
+            if (vpk == 1) coli_launch(cc_dnrec_kh_k<1>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
+            else if (vpk == 2) coli_launch(cc_dnrec_kh_k<2>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
+            else if (vpk == 3) coli_launch(cc_dnrec_kh_k<3>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
+            else if (vpk == 4) coli_launch(cc_dnrec_kh_k<4>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
+            else switch (cfg) {
             case 81: CC_DS(8, 1); break;   case 82: CC_DS(8, 2); break;   case 84: CC_DS(8, 4); break;
             case 162: CC_DS(16, 2); break; case 41: CC_DS(4, 1); break;
             case 42: CC_DS(4, 2); break;   default: CC_DS(8, 4); break;
@@ -5513,7 +5795,23 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
         static int fast = -1;   /* COLI_CUDA_QSA_FAST (on): a decode step's scores in staged tiles, the selections on 256 threads */
         if (fast < 0) { const char *e = getenv("COLI_CUDA_QSA_FAST"); fast = !(e && *e == '0'); }
         const size_t sd = ((size_t)32 * (p->ID + 1) + (size_t)p->IQ * p->ID) * 4;
-        if (st && p->S >= 32 && mb > 0 && (size_t)((mb + CC_QST - 1) / CC_QST * CC_QST) * p->ID * 4 <= pk->bytes - (size_t)p->pk_off * 4)
+        static int tc_on = -1;   /* COLI_CUDA_QSA_TC (on): a prompt chunk's scores on the tensor cores where the indexer is 4 x 128 */
+        if (tc_on < 0) {
+            const char *e = getenv("COLI_CUDA_QSA_TC");
+            int dev = 0, major = 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+            (void)e; (void)dev; (void)major; tc_on = 0;   /* no mma.sync: the kernel's body is empty there */
+#else
+            tc_on = !(e && *e == '0') && cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8;
+            (void)cudaGetLastError();
+#endif
+        }
+        if (st && tc_on && p->S >= 32 && mb > 0 && p->IQ == 4 && p->ID == 128 && p->pk_off % 4 == 0 &&
+            (size_t)mb * p->ID * 4 <= pk->bytes - (size_t)p->pk_off * 4)
+            coli_launch(cc_qsa_score_tc, dim3((unsigned)((p->S + CC_QTC_QT - 1) / CC_QTC_QT), (unsigned)((mb + CC_QTC_IT * CC_QTC_NB - 1) / (CC_QTC_IT * CC_QTC_NB))),
+                        128, 0, c->stream, fp(src), fp(pk), fpw(sc), *p);
+        else if (st && p->S >= 32 && mb > 0 && (size_t)((mb + CC_QST - 1) / CC_QST * CC_QST) * p->ID * 4 <= pk->bytes - (size_t)p->pk_off * 4)
             coli_launch(cc_qsa_score_t, dim3((unsigned)((mb + CC_QST - 1) / CC_QST), (unsigned)((p->S + CC_QST - 1) / CC_QST)), 256, 0, c->stream,
                         fp(src), fp(pk), fpw(sc), *p);
         else if (fast && p->IQ <= CC_QSA_IQ_MAX && sd <= 48 * 1024)
@@ -5710,6 +6008,14 @@ extern "C" size_t coli_cuda_hcm_scratch_trim(int device);
 static size_t cc_moe_scratch_trim(void) {
     CcCtx *c = live();
     return c ? coli_cuda_hcm_scratch_trim(c->device) : 0;
+}
+/* device memory of the caller's (p, bytes) as the backend's scratch of the routed experts on this stream; p NULL: no more */
+extern "C" int coli_cuda_hcm_scratch_lend(int device, void *stream, void *p, size_t bytes);
+static int cc_moe_scratch_lend(void *p, size_t bytes) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!p) cc_finish();   /* the calls that read it end before it goes back */
+    return coli_cuda_hcm_scratch_lend(c->device, (void *)c->stream, p, bytes);
 }
 /* a hyper-connection read's up projection and mix (coli_cuda_tensor_gemm_hcmix_async): -1 not taken */
 static int cc_matmul_hcmix(ColiCudaTensor *t, CcBuf *x, size_t x_off, CcBuf *hn, CcBuf *y, int n, int H, int C, float fc) {
@@ -6293,7 +6599,7 @@ static int cc_matmul_rows(ColiCudaTensor *t, CcBuf *ids, CcBuf *x, CcBuf *y, int
 /* copy_regions_h: float32 regions of src (offsets and lengths in floats) into a float16 cache
  * (in halves), each value rounded to the nearest float16: a step's K and V rows into the
  * mirrors of a float16 KV cache, whose values rope_f16 has already rounded */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(COLI_HIP_NO_KVH)   /* on AMD too: the float16 and 4-bit caches' kernels are plain CUDA-C (no tensor cores) */
 __global__ static void cc_copy_grid_h_k(__half *__restrict__ d, const float *__restrict__ s, CcGrid g) {
     COLI_PDL_WAIT();
     long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -6330,11 +6636,394 @@ static int cc_attn_wh(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcB
     return cc_attn_w2_t<__half>(q, kc, vc, o, gate, snk, w, ring);
 }
 static int cc_kvh(void) { return 1; }
+/* ---- kvq: a 4-bit K/V cache (CcKvq, cuda_chain.h) ----------------------------------- */
+/* the orthonormal Walsh-Hadamard transform (Sylvester order, times 1/16) of x's 256 values, a thread a value: its own
+ * inverse, so a row rotated twice is the row */
+__device__ static inline void cc_wht256(float *x) {
+    const int t = threadIdx.x;
+    for (int h = 1; h < 256; h <<= 1) {
+        __syncthreads();
+        const float a = x[t], b = x[t ^ h];
+        __syncthreads();
+        x[t] = (t & h) ? b - a : a + b;
+    }
+    __syncthreads();
+    x[t] *= 0.0625f;
+    __syncthreads();
+}
+/* cc_kvq_scales_at (cuda_chain.h, host code) in device code: head dim 256 */
+__device__ static inline size_t cc_kvq_sc(int KVH, int cap, int bits) { return ((size_t)KVH * cap * 32 * bits + 255) / 256 * 256; }
+/* mode 0: a block a (row, head, K or V); its row rotated, then a warp a block of 32: d = the value of the largest
+ * magnitude / -8, q = min(15, (int)(x / d + 8.5)) (ggml's q4_0); keys of kbits 8: d = the largest magnitude / 127,
+ * q = round(x / d) (ggml's q8_0) */
+__global__ static void __launch_bounds__(256) cc_kvq_put_k(const float *__restrict__ a, const float *__restrict__ b,
+        unsigned char *__restrict__ ka, unsigned char *__restrict__ va, CcKvq p) {
+    COLI_PDL_WAIT();
+    __shared__ float x[256];
+    const int s = blockIdx.x, h = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const float *src = (blockIdx.z ? b : a) + (size_t)s * p.q_row + (size_t)h * p.q_seg;
+    unsigned char *dst = blockIdx.z ? va : ka;
+    const int bits = blockIdx.z ? p.vbits : p.kbits;
+    x[t] = src[t];
+    cc_wht256(x);
+    const float v = x[t];
+    const size_t row = (size_t)h * p.cap + p.pos_base + s;
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) { const float u = cc_shfl_xor(m, o); if (fabsf(u) > fabsf(m) || (fabsf(u) == fabsf(m) && u > m)) m = u; }
+    float d;
+    if (bits == 16) {   /* float16 after the rotation: the path's own error, without the codes' */
+        reinterpret_cast<__half *>(dst)[row * 256 + t] = __float2half_rn(v);
+        d = 1.f;
+    } else if (bits == 8) {
+        d = fabsf(m) / 127.f;
+        const float id = d != 0.f ? 1.f / d : 0.f;
+        dst[row * 256 + t] = (unsigned char)(signed char)__float2int_rn(v * id);
+    } else {
+        d = m / -8.f;
+        const float id = d != 0.f ? 1.f / d : 0.f;
+        int q = (int)(v * id + 8.5f);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        const int hi = __shfl_down_sync(0xffffffffu, q, 16, 32);
+        if (lane < 16) dst[row * 128 + w * 16 + lane] = (unsigned char)(q | (hi << 4));
+    }
+    if (lane == 0) reinterpret_cast<__half *>(dst + cc_kvq_sc(p.KVH, p.cap, bits))[row * 8 + w] = __float2half_rn(d);
+}
+/* row r's value e of a 4-bit (or 8-bit) cache */
+__device__ static inline float cc_kvq_at(const unsigned char *c, const __half *sc, size_t r, int e, int bits) {
+    const int bk = e >> 5, k = e & 31;
+    if (bits == 16) return __half2float(reinterpret_cast<const __half *>(c)[r * 256 + e]);
+    if (bits == 8) return (float)(signed char)c[r * 256 + e] * __half2float(sc[r * 8 + bk]);
+    const unsigned char by = c[r * 128 + bk * 16 + (k & 15)];
+    return (float)((k < 16 ? by & 15 : by >> 4) - 8) * __half2float(sc[r * 8 + bk]);
+}
+/* row r of ka and va into rows o of kh and vh: 128 threads, two values each */
+__device__ static inline void cc_kvq_row(const unsigned char *ka, const unsigned char *va, const __half *ks, const __half *vs,
+                                         __half *kh, __half *vh, size_t r, size_t o, int kb, int vb) {
+    const int e = 2 * threadIdx.x;
+    reinterpret_cast<__half2 *>(kh + o * 256)[threadIdx.x] = __floats2half2_rn(cc_kvq_at(ka, ks, r, e, kb), cc_kvq_at(ka, ks, r, e + 1, kb));
+    reinterpret_cast<__half2 *>(vh + o * 256)[threadIdx.x] = __floats2half2_rn(cc_kvq_at(va, vs, r, e, vb), cc_kvq_at(va, vs, r, e + 1, vb));
+}
+/* mode 1: a block a (list entry, row) */
+__global__ static void __launch_bounds__(128) cc_kvq_gather_k(const unsigned char *__restrict__ ka, const unsigned char *__restrict__ va,
+        __half *__restrict__ kh, __half *__restrict__ vh, const int *__restrict__ sel, int *__restrict__ sel2, CcKvq p) {
+    COLI_PDL_WAIT();
+    const int j = blockIdx.x, s = blockIdx.y;
+    const size_t lb = (size_t)p.sel_off + (size_t)s * p.sel_row;
+    const int c = sel[lb];
+    int n = c >= 0 ? c : p.pos_base + s + 1;
+    if (n > p.lmax) n = p.lmax;
+    if (j == 0 && threadIdx.x == 0) sel2[lb] = n;
+    if (j >= n) return;
+    const int t = c >= 0 ? sel[lb + 1 + j] : j;
+    if (threadIdx.x == 0) sel2[lb + 1 + j] = s * p.lmax + j;
+    const __half *ks = reinterpret_cast<const __half *>(ka + cc_kvq_sc(p.KVH, p.cap, p.kbits));
+    const __half *vs = reinterpret_cast<const __half *>(va + cc_kvq_sc(p.KVH, p.cap, p.vbits));
+    const size_t cap2 = (size_t)p.S * p.lmax;
+    for (int h = 0; h < p.KVH; h++)
+        cc_kvq_row(ka, va, ks, vs, kh, vh, (size_t)h * p.cap + t, (size_t)h * cap2 + (size_t)s * p.lmax + j, p.kbits, p.vbits);
+}
+/* mode 2: a block a (position, head) */
+__global__ static void __launch_bounds__(128) cc_kvq_range_k(const unsigned char *__restrict__ ka, const unsigned char *__restrict__ va,
+        __half *__restrict__ kh, __half *__restrict__ vh, CcKvq p) {
+    COLI_PDL_WAIT();
+    const int t = p.pos_base + blockIdx.x, h = blockIdx.y;
+    const __half *ks = reinterpret_cast<const __half *>(ka + cc_kvq_sc(p.KVH, p.cap, p.kbits));
+    const __half *vs = reinterpret_cast<const __half *>(va + cc_kvq_sc(p.KVH, p.cap, p.vbits));
+    cc_kvq_row(ka, va, ks, vs, kh, vh, (size_t)h * p.cap + t, (size_t)h * p.lmax + t, p.kbits, p.vbits);
+}
+/* modes 3 and 4: a block a (row, query head) */
+__global__ static void __launch_bounds__(256) cc_kvq_rot_k(float *__restrict__ a, const float *__restrict__ g, CcKvq p) {
+    COLI_PDL_WAIT();
+    __shared__ float x[256];
+    const int s = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    float *r = a + (p.mode == 3 ? (size_t)s * p.q_row + (size_t)h * p.q_seg : (size_t)s * p.o_row + (size_t)h * 256);
+    x[t] = r[t];
+    cc_wht256(x);
+    float v = x[t];
+    if (p.mode == 4) v *= 1.f / (1.f + expf(-g[(size_t)s * p.q_row + (size_t)h * p.q_seg + p.g_off + t]));
+    r[t] = v;
+}
+static int cc_kvq(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *kh, CcBuf *vh, CcBuf *sel, CcBuf *sel2, const CcKvq *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !p || p->D != 256 || p->S < 1 || p->KVH < 1 || (p->mode <= 2 && ((p->kbits != 4 && p->kbits != 8 && p->kbits != 16) || (p->vbits != 4 && p->vbits != 8 && p->vbits != 16)))) return 0;
+    const size_t qb = cc_kvq_bytes(p->KVH, p->cap, 256, p->kbits), qv = cc_kvq_bytes(p->KVH, p->cap, 256, p->vbits),
+                 hb = (size_t)p->KVH * p->lmax * 256 * 2;
+    switch (p->mode) {
+    case 0: {
+        const size_t need = ((size_t)(p->S - 1) * p->q_row + (size_t)(p->KVH - 1) * p->q_seg + 256) * 4;
+        if (!a || !b || !ka || !va || p->cap < 1 || p->pos_base < 0 || p->pos_base + p->S > p->cap || ka->bytes < qb || va->bytes < qv ||
+            a->bytes < need || b->bytes < need) return 0;
+        coli_launch(cc_kvq_put_k, dim3((unsigned)p->S, (unsigned)p->KVH, 2u), 256, 0, c->stream, fp(a), fp(b),
+                    reinterpret_cast<unsigned char *>(fpw(ka)), reinterpret_cast<unsigned char *>(fpw(va)), *p);
+        return launched(c, "kvq put");
+    }
+    case 1: {
+        const size_t sb = ((size_t)p->sel_off + (size_t)p->S * p->sel_row) * 4;
+        if (!ka || !va || !kh || !vh || !sel || !sel2 || sel == sel2 || p->lmax < 1 || p->sel_row < 2 || ka->bytes < qb || va->bytes < qv ||
+            kh->bytes < hb * p->S || vh->bytes < hb * p->S || sel->bytes < sb || sel2->bytes < sb) return 0;
+        coli_launch(cc_kvq_gather_k, dim3((unsigned)p->lmax, (unsigned)p->S), 128, 0, c->stream,
+                    reinterpret_cast<const unsigned char *>(fp(ka)), reinterpret_cast<const unsigned char *>(fp(va)),
+                    reinterpret_cast<__half *>(fpw(kh)), reinterpret_cast<__half *>(fpw(vh)), (const int *)fp(sel), (int *)fpw(sel2), *p);
+        return launched(c, "kvq gather");
+    }
+    case 2:
+        if (!ka || !va || !kh || !vh || p->pos_base < 0 || p->pos_base + p->S > p->cap || p->pos_base + p->S > p->lmax ||
+            ka->bytes < qb || va->bytes < qv || kh->bytes < hb || vh->bytes < hb) return 0;
+        coli_launch(cc_kvq_range_k, dim3((unsigned)p->S, (unsigned)p->KVH), 128, 0, c->stream,
+                    reinterpret_cast<const unsigned char *>(fp(ka)), reinterpret_cast<const unsigned char *>(fp(va)),
+                    reinterpret_cast<__half *>(fpw(kh)), reinterpret_cast<__half *>(fpw(vh)), *p);
+        return launched(c, "kvq range");
+    case 3:
+    case 4: {
+        if (!a || p->QH < 1) return 0;
+        const size_t na = p->mode == 3 ? ((size_t)(p->S - 1) * p->q_row + (size_t)(p->QH - 1) * p->q_seg + 256) * 4
+                                       : ((size_t)(p->S - 1) * p->o_row + (size_t)p->QH * 256) * 4;
+        if (a->bytes < na) return 0;
+        if (p->mode == 4 && (!b || b->bytes < ((size_t)(p->S - 1) * p->q_row + (size_t)(p->QH - 1) * p->q_seg + p->g_off + 256) * 4)) return 0;
+        coli_launch(cc_kvq_rot_k, dim3((unsigned)p->S, (unsigned)p->QH), 256, 0, c->stream, fpw(a), p->mode == 4 ? fp(b) : nullptr, *p);
+        return launched(c, p->mode == 3 ? "kvq query" : "kvq output");
+    }
+    default: return 0;
+    }
+}
+/* ---- kvqp: the 4-bit cache in pages (CcKvPg, cuda_chain.h) ------------------------------ */
+/* the two caches a position can be read from: the pool's (dk, dv at pcap positions) and the host's (hk, hv at cap) */
+struct CcKvpView {
+    const unsigned char *dk, *dv, *hk, *hv;
+    const __half *dks, *dvs, *hks, *hvs;
+    const int *pt;
+    int pg, pcap, cap;
+};
+/* position t of head h into rows o of kh and vh, from the pool where its page is there */
+__device__ static inline void cc_kvp_row(const CcKvpView &w, __half *kh, __half *vh, int h, int t, size_t o, int kb, int vb) {
+    const int sl = w.pt[t / w.pg];
+    if (sl >= 0) cc_kvq_row(w.dk, w.dv, w.dks, w.dvs, kh, vh, (size_t)h * w.pcap + (size_t)sl * w.pg + t % w.pg, o, kb, vb);
+    else cc_kvq_row(w.hk, w.hv, w.hks, w.hvs, kh, vh, (size_t)h * w.cap + t, o, kb, vb);
+}
+/* mode 0: cc_kvq_put_k's codes into the host's cache, and the pool's where the row's page is there */
+__global__ static void __launch_bounds__(256) cc_kvp_put_k(const float *__restrict__ a, const float *__restrict__ b,
+        unsigned char *__restrict__ ka, unsigned char *__restrict__ va, unsigned char *__restrict__ hk,
+        unsigned char *__restrict__ hv, const int *__restrict__ pt, CcKvq p, CcKvPg g) {
+    COLI_PDL_WAIT();
+    __shared__ float x[256];
+    const int s = blockIdx.x, h = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const float *src = (blockIdx.z ? b : a) + (size_t)s * p.q_row + (size_t)h * p.q_seg;
+    const int bits = blockIdx.z ? p.vbits : p.kbits, pos = p.pos_base + s, sl = pt[pos / g.pg], pcap = g.slots * g.pg;
+    x[t] = src[t];
+    cc_wht256(x);
+    const float v = x[t];
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) { const float u = cc_shfl_xor(m, o); if (fabsf(u) > fabsf(m) || (fabsf(u) == fabsf(m) && u > m)) m = u; }
+    for (int k = 0; k < 2; k++) {   /* the host's, then the pool's */
+        if (k && sl < 0) break;
+        unsigned char *dst = k ? (blockIdx.z ? va : ka) : (blockIdx.z ? hv : hk);
+        const int cap = k ? pcap : p.cap;
+        const size_t row = (size_t)h * cap + (k ? (size_t)sl * g.pg + pos % g.pg : (size_t)pos);
+        float d;
+        if (bits == 16) {
+            reinterpret_cast<__half *>(dst)[row * 256 + t] = __float2half_rn(v);
+            d = 1.f;
+        } else if (bits == 8) {
+            d = fabsf(m) / 127.f;
+            const float id = d != 0.f ? 1.f / d : 0.f;
+            dst[row * 256 + t] = (unsigned char)(signed char)__float2int_rn(v * id);
+        } else {
+            d = m / -8.f;
+            const float id = d != 0.f ? 1.f / d : 0.f;
+            int q = (int)(v * id + 8.5f);
+            q = q < 0 ? 0 : (q > 15 ? 15 : q);
+            const int hi = __shfl_down_sync(0xffffffffu, q, 16, 32);
+            if (lane < 16) dst[row * 128 + w * 16 + lane] = (unsigned char)(q | (hi << 4));
+        }
+        if (lane == 0) reinterpret_cast<__half *>(dst + cc_kvq_sc(p.KVH, cap, bits))[row * 8 + w] = __float2half_rn(d);
+    }
+}
+/* mode 1: cc_kvq_gather_k's, a position from the pool or the host's */
+__global__ static void __launch_bounds__(128) cc_kvp_gather_k(CcKvpView w, __half *__restrict__ kh, __half *__restrict__ vh,
+        const int *__restrict__ sel, int *__restrict__ sel2, CcKvq p) {
+    COLI_PDL_WAIT();
+    const int j = blockIdx.x, s = blockIdx.y;
+    const size_t lb = (size_t)p.sel_off + (size_t)s * p.sel_row;
+    const int c = sel[lb];
+    int n = c >= 0 ? c : p.pos_base + s + 1;
+    if (n > p.lmax) n = p.lmax;
+    if (j == 0 && threadIdx.x == 0) sel2[lb] = n;
+    if (j >= n) return;
+    const int t = c >= 0 ? sel[lb + 1 + j] : j;
+    if (threadIdx.x == 0) sel2[lb + 1 + j] = s * p.lmax + j;
+    const size_t cap2 = (size_t)p.S * p.lmax;
+    for (int h = 0; h < p.KVH; h++) cc_kvp_row(w, kh, vh, h, t, (size_t)h * cap2 + (size_t)s * p.lmax + j, p.kbits, p.vbits);
+}
+/* mode 2: cc_kvq_range_k's */
+__global__ static void __launch_bounds__(128) cc_kvp_range_k(CcKvpView w, __half *__restrict__ kh, __half *__restrict__ vh, CcKvq p) {
+    COLI_PDL_WAIT();
+    const int t = p.pos_base + blockIdx.x, h = blockIdx.y;
+    cc_kvp_row(w, kh, vh, h, t, (size_t)h * p.lmax + t, p.kbits, p.vbits);
+}
+/* an exclusive prefix sum of one int a thread over a block of 1024 (total: the sum) */
+__device__ static int cc_kvp_scan(int v, int *ws, int *total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o, 32); if (lane >= o) x += y; }
+    if (lane == 31) ws[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int t = ws[lane];
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, t, o, 32); if (lane >= o) t += y; }
+        ws[lane] = t;
+    }
+    __syncthreads();
+    *total = ws[31];
+    const int ex = x - v + (w > 0 ? ws[w - 1] : 0);
+    __syncthreads();
+    return ex;
+}
+/* mode 5, one block of 1024: (1) the lists' pages: those in the pool marked used by this call, each one missing claimed
+ * once (-1 -> -2); (2) a slot for each claimed page, from the hand on, among those this call does not use (a page used by
+ * every step stays); (3) the table: the slot's old page out, the new one in; the pages short of a slot stay the host's.
+ * The fills (page, slot) for mode 5's copy */
+__global__ static void __launch_bounds__(1024) cc_kvp_resolve_k(int *__restrict__ pt, const int *__restrict__ sel, CcKvq p, CcKvPg g) {
+    COLI_PDL_WAIT();
+    int *const pslot = pt, *const spage = pt + g.pages, *const sep = spage + g.slots, *const ctl = sep + g.slots;
+    int *const fpage = ctl + 4, *const fslot = fpage + g.slots;
+    __shared__ int s_n, s_taken, s_last, ws[32];
+    const int ep = ctl[0] + 1;
+    if (threadIdx.x == 0) { s_n = 0; s_taken = 0; s_last = -1; }
+    __syncthreads();
+    for (int s = 0; s < p.S; s++) {
+        const size_t lb = (size_t)p.sel_off + (size_t)s * p.sel_row;
+        const int c = sel[lb];
+        int n = c >= 0 ? c : p.pos_base + s + 1;
+        if (n > p.lmax) n = p.lmax;
+        for (int j = threadIdx.x; j < n; j += blockDim.x) {
+            const int t = c >= 0 ? sel[lb + 1 + j] : j, b = t / g.pg;
+            if (t < 0 || b >= g.pages) continue;
+            const int sl = ((volatile int *)pslot)[b];
+            if (sl >= 0) sep[sl] = ep;
+            else if (sl == -1 && atomicCAS(&pslot[b], -1, -2) == -1) {
+                const int k = atomicAdd(&s_n, 1);
+                if (k < g.slots) fpage[k] = b; else pslot[b] = -1;
+            }
+        }
+    }
+    __syncthreads();
+    const int nmiss = s_n < g.slots ? s_n : g.slots, hand = ctl[1];
+    for (int base = 0; base < g.slots && s_taken < nmiss; base += blockDim.x) {
+        const int i = base + (int)threadIdx.x, sl = (hand + i) % g.slots;
+        const int free_ = i < g.slots && sep[sl] != ep;
+        int tot;
+        const int r = cc_kvp_scan(free_, ws, &tot), k = s_taken + r;
+        if (free_ && k < nmiss) { fslot[k] = sl; atomicMax(&s_last, i); }
+        __syncthreads();
+        if (threadIdx.x == 0) s_taken = s_taken + tot < nmiss ? s_taken + tot : nmiss;
+        __syncthreads();
+    }
+    const int taken = s_taken;
+    for (int k = threadIdx.x; k < nmiss; k += blockDim.x) {
+        const int b = fpage[k];
+        if (k >= taken) { pslot[b] = -1; continue; }
+        const int sl = fslot[k], old = spage[sl];
+        if (old >= 0) pslot[old] = -1;
+        spage[sl] = b; pslot[b] = sl; sep[sl] = ep;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { ctl[0] = ep; ctl[1] = s_last >= 0 ? (hand + s_last + 1) % g.slots : hand; ctl[2] = taken; ctl[3] += taken; }
+}
+/* mode 5's copy: a block a fill (those past the resolve's count return), its page's rows of every head, K's codes and
+ * scales, then V's, from the host's cache into the slot's */
+__global__ static void __launch_bounds__(256) cc_kvp_fill_k(const int *__restrict__ pt, unsigned char *__restrict__ ka,
+        unsigned char *__restrict__ va, const unsigned char *__restrict__ hk, const unsigned char *__restrict__ hv, CcKvq p, CcKvPg g) {
+    COLI_PDL_WAIT();
+    const int *ctl = pt + g.pages + 2 * g.slots, *fpage = ctl + 4, *fslot = fpage + g.slots;
+    const int k = blockIdx.x;
+    if (k >= ctl[2]) return;
+    const int b = fpage[k], sl = fslot[k], pcap = g.slots * g.pg;
+    for (int z = 0; z < 2; z++) {
+        const int bits = z ? p.vbits : p.kbits, rb = 32 * bits;   /* a row's code bytes */
+        const unsigned char *src = z ? hv : hk;
+        unsigned char *dst = z ? va : ka;
+        const size_t hsc = cc_kvq_sc(p.KVH, p.cap, bits), dsc = cc_kvq_sc(p.KVH, pcap, bits);
+        for (int h = 0; h < p.KVH; h++) {
+            const size_t hr = (size_t)h * p.cap + (size_t)b * g.pg, dr = (size_t)h * pcap + (size_t)sl * g.pg;
+            const unsigned *cs = reinterpret_cast<const unsigned *>(src + hr * rb);
+            unsigned *cd = reinterpret_cast<unsigned *>(dst + dr * rb);
+            for (int i = threadIdx.x; i < g.pg * rb / 4; i += blockDim.x) cd[i] = cs[i];
+            const unsigned *ss = reinterpret_cast<const unsigned *>(src + hsc + hr * 16);
+            unsigned *sd = reinterpret_cast<unsigned *>(dst + dsc + dr * 16);
+            for (int i = threadIdx.x; i < g.pg * 4; i += blockDim.x) sd[i] = ss[i];
+        }
+    }
+}
+/* mode 6: no page in the pool */
+__global__ static void cc_kvp_reset_k(int *__restrict__ pt, CcKvPg g) {
+    COLI_PDL_WAIT();
+    const int n = g.pages + 2 * g.slots + 4;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        pt[i] = i < g.pages + g.slots ? -1 : 0;
+}
+static int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh, CcBuf *sel,
+                   CcBuf *sel2, const CcKvq *p, const CcKvPg *g) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !p || !g || g->pg < 1 || g->slots < 1 || g->pages < 1 || !pt || pt->bytes < cc_kvpg_ints(g) * 4) return 0;
+    if (p->mode == 6) {
+        coli_launch(cc_kvp_reset_k, dim3(64u), 256, 0, c->stream, (int *)fpw(pt), *g);
+        return launched(c, "kvqp reset");
+    }
+    const int pcap = g->slots * g->pg;
+    if (p->D != 256 || p->S < 1 || p->KVH < 1 || (p->kbits != 4 && p->kbits != 8 && p->kbits != 16) ||
+        (p->vbits != 4 && p->vbits != 8 && p->vbits != 16) || p->cap < 1 || (size_t)g->pages * g->pg < (size_t)p->cap) return 0;
+    if (!ka || !va || !hk || !hv || ka->bytes < cc_kvq_bytes(p->KVH, pcap, 256, p->kbits) || va->bytes < cc_kvq_bytes(p->KVH, pcap, 256, p->vbits) ||
+        hk->bytes < cc_kvq_bytes(p->KVH, p->cap, 256, p->kbits) || hv->bytes < cc_kvq_bytes(p->KVH, p->cap, 256, p->vbits)) return 0;
+    unsigned char *dk = reinterpret_cast<unsigned char *>(fpw(ka)), *dv = reinterpret_cast<unsigned char *>(fpw(va));
+    unsigned char *hkp = reinterpret_cast<unsigned char *>(fpw(hk)), *hvp = reinterpret_cast<unsigned char *>(fpw(hv));
+    CcKvpView w = {dk, dv, hkp, hvp,
+                   reinterpret_cast<const __half *>(dk + cc_kvq_scales_at(p->KVH, pcap, 256, p->kbits)),
+                   reinterpret_cast<const __half *>(dv + cc_kvq_scales_at(p->KVH, pcap, 256, p->vbits)),
+                   reinterpret_cast<const __half *>(hkp + cc_kvq_scales_at(p->KVH, p->cap, 256, p->kbits)),
+                   reinterpret_cast<const __half *>(hvp + cc_kvq_scales_at(p->KVH, p->cap, 256, p->vbits)),
+                   (const int *)fp(pt), g->pg, pcap, p->cap};
+    const size_t hb = (size_t)p->KVH * p->lmax * 256 * 2;
+    switch (p->mode) {
+    case 0: {
+        const size_t need = ((size_t)(p->S - 1) * p->q_row + (size_t)(p->KVH - 1) * p->q_seg + 256) * 4;
+        if (!a || !b || p->pos_base < 0 || p->pos_base + p->S > p->cap || a->bytes < need || b->bytes < need) return 0;
+        coli_launch(cc_kvp_put_k, dim3((unsigned)p->S, (unsigned)p->KVH, 2u), 256, 0, c->stream, fp(a), fp(b), dk, dv, hkp, hvp,
+                    (const int *)fp(pt), *p, *g);
+        return launched(c, "kvqp put");
+    }
+    case 1: {
+        const size_t sb = ((size_t)p->sel_off + (size_t)p->S * p->sel_row) * 4;
+        if (!kh || !vh || !sel || !sel2 || sel == sel2 || p->lmax < 1 || p->sel_row < 2 || kh->bytes < hb * p->S || vh->bytes < hb * p->S ||
+            sel->bytes < sb || sel2->bytes < sb) return 0;
+        coli_launch(cc_kvp_gather_k, dim3((unsigned)p->lmax, (unsigned)p->S), 128, 0, c->stream, w,
+                    reinterpret_cast<__half *>(fpw(kh)), reinterpret_cast<__half *>(fpw(vh)), (const int *)fp(sel), (int *)fpw(sel2), *p);
+        return launched(c, "kvqp gather");
+    }
+    case 2:
+        if (!kh || !vh || p->pos_base < 0 || p->pos_base + p->S > p->cap || p->pos_base + p->S > p->lmax || kh->bytes < hb || vh->bytes < hb) return 0;
+        coli_launch(cc_kvp_range_k, dim3((unsigned)p->S, (unsigned)p->KVH), 128, 0, c->stream, w,
+                    reinterpret_cast<__half *>(fpw(kh)), reinterpret_cast<__half *>(fpw(vh)), *p);
+        return launched(c, "kvqp range");
+    case 5: {
+        const size_t sb = ((size_t)p->sel_off + (size_t)p->S * p->sel_row) * 4;
+        if (!sel || p->lmax < 1 || p->sel_row < 2 || sel->bytes < sb) return 0;
+        coli_launch(cc_kvp_resolve_k, dim3(1u), 1024, 0, c->stream, (int *)fpw(pt), (const int *)fp(sel), *p, *g);
+        if (!launched(c, "kvqp resolve")) return 0;
+        coli_launch(cc_kvp_fill_k, dim3((unsigned)g->slots), 256, 0, c->stream, (const int *)fp(pt), dk, dv,
+                    (const unsigned char *)hkp, (const unsigned char *)hvp, *p, *g);
+        return launched(c, "kvqp fill");
+    }
+    default: return 0;
+    }
+}
 #else
 static int cc_copy_regions_h(CcBuf *, CcBuf *, const CcRegion *, int) { return 0; }
 static int cc_attn_h(CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, const CcAttn *) { return 0; }
 static int cc_attn_wh(CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, const CcAttnW *, int) { return 0; }
 static int cc_kvh(void) { return 0; }
+static int cc_kvq(CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, const CcKvq *) { return 0; }
+static int cc_kvqp(CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, CcBuf *, const CcKvq *,
+                   const CcKvPg *) { return 0; }
 #endif
 /* ---- the decision engines' encoders: shaders/chain_enc.comp ------------------------
  * Its six modes as kernels, the shader's arithmetic but for two choices that keep a row
@@ -6785,5 +7474,8 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_moe_xq,
     cc_moe_scratch_trim,
     cc_host_down_n,
+    cc_kvq,
+    cc_moe_scratch_lend,
+    cc_kvqp,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

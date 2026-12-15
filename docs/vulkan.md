@@ -2697,7 +2697,8 @@ keep the device's reads. `COLI_VK_HYBRID=0` turns it off, `COLI_VK_HYBRID_THREAD
 pairs' team (the engine thread's, OpenMP's, by default), `COLI_VK_HOST_POOL_IMPORT=0` keeps
 the host pool in the driver's memory (its blocks are the process's own pages, imported,
 where VK_EXT_external_memory_host is there: the driver's host-visible memory without
-HOST_CACHED is write-combined for the CPU), `COLI_VK_HYBRID_SCHED=dynamic`
+HOST_CACHED is write-combined for the CPU; on Linux's amdgpu drivers, RADV and AMD's open-source one, the
+driver's memory by default, see below), `COLI_VK_HYBRID_SCHED=dynamic`
 hands the rows out in chunks instead of equal shares (for cores that do not run at one
 speed; libgomp's dynamic handing cost a third of a step on 12 equal cores). colibri's int4
 pairs and int8 rows take kernels without the unpack and with four sums in flight
@@ -3730,6 +3731,15 @@ straight from host memory` line says imports are on, and the exit report counts 
 imported bytes and copies and the refused ones. On Lavapipe the results are the same bits
 either way. On a discrete card it removes a host copy of every uploaded byte, which matters
 most for the tier's warm start and the trunk's placement; its speed there was not measured.
+
+On Linux's amdgpu drivers (RADV, AMD's open-source driver) neither the staged uploads nor the
+host pool import by default: the kernel keeps imported pages as user pointers and checks them
+again in every command submission, so every submit grows with the bytes imported. An RX 6650 XT
+(RADV, Mesa 26.3, PCIe 4.0 x16, an i5-8400) with Qwen3.8 IQ3_XXS and 6.5 GB of host pool
+imported decoded at 3.5 tok/s, two thirds of the engine's thread inside the submit's ioctl;
+with the driver's memory and staged copies, 18 to 28. `[VK] host pool: the driver's memory` and
+`[VK] staged uploads: every copy through the staging` say so at the start;
+`COLI_VK_HOST_POOL_IMPORT=1` and `COLI_VK_UP_IMPORT=1` import there anyway.
 
 **The rule** (`place_decide` in `backend_vulkan.c`). `COLI_VK_STAGED=1` stages,
 `COLI_VK_STAGED=0` keeps the mapped path. Unset: staged when the host-visible

@@ -165,6 +165,7 @@ typedef struct {
     int group_pending; size_t group_pending_bytes;   /* async expert-group in flight (Inc.4) */
     void *moe_tab; size_t moe_tab_cap; float *moe_host; size_t moe_host_cap;   /* group_moe_launch's table and row ids */
     struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* half scratch per stream for hcm_mix_k & hcm_moe (hcm_scr_get: grown as a call needs) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_lent;      /* a caller's room for it (coli_cuda_hcm_scratch_lend), first */
     bd_u32 *bdtab;          /* blockdec_host.h's table, made with the first block-format tensor */
     size_t smem_optin;      /* shared bytes a block may ask for (the block GEMVs past 48 KiB) */
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
@@ -5605,6 +5606,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
  * then read again. 1 done, -1 not taken (another type, few rows, a K the tiles would split), 0 a failure */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
+    if (ctx->hcm_lent.p && ctx->hcm_lent.st == st && ctx->hcm_lent.cap >= need) return ctx->hcm_lent.p;
     int k = -1;
     for (int i = 0; i < 4 && k < 0; i++) if (ctx->hcm_scr[i].p && ctx->hcm_scr[i].st == st) k = i;
     if (k >= 0 && ctx->hcm_scr[k].cap >= need) return ctx->hcm_scr[k].p;
@@ -5631,6 +5633,16 @@ static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
 
 /* the streams' scratch back to the card (hcm_scr_get grows it again at the next call that needs it), each stream's
  * kernels done first; the bytes freed */
+/* A caller's device memory as the scratch of the stream's calls while it lends it (p NULL: no more), before the
+ * stream's own: a chain's long prompt lends a part of what it borrows from its expert arena, where the card's free
+ * memory is a few MiB short of a group's (an 8 GB card, 24 MiB asked and 19-27 free: 163-241 of 280 layer steps
+ * chunk by chunk). The caller ends the stream's work before it takes the room back. */
+extern "C" int coli_cuda_hcm_scratch_lend(int device, void *stream, void *p, size_t bytes) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx) return 0;
+    ctx->hcm_lent.st = (cudaStream_t)stream; ctx->hcm_lent.p = p; ctx->hcm_lent.cap = p ? bytes : 0;
+    return 1;
+}
 extern "C" size_t coli_cuda_hcm_scratch_trim(int device) {
     DeviceContext *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;

@@ -75,6 +75,38 @@ typedef struct { int nseg, per_row, x_off, x_row, x_seg, half_, cs_off, cs_row; 
  * head-major, K[(kvh*cap + t)*hd + d]; sel_row > 0: a selection list per row) */
 typedef struct { int S, H, KVH, hd, pos_base, cap, q_off, q_row, q_seg, g_off, g_row, g_seg, has_gate,
                  o_off, o_row, sel_off, sel_row; float scale; int k_off, v_off; } CcAttn;
+/* kvq: a K/V cache in 4 bits, each head's row of D (256) rotated by the orthonormal Walsh-Hadamard matrix first
+ * (the scores and the weighted sums are the same in the rotated basis: the query goes in rotated, the output comes
+ * back through it), then q4_0 blocks of 32 (a float16 scale d, the codes q in 0..15, x = (q - 8) d), or for the keys
+ * with kbits 8 q8_0 blocks (x = q d, q in -127..127). A cache of cap positions: KVH * cap rows of D * bits / 8 bytes of
+ * codes (row h * cap + t; 4 bits: byte j of a block element j low, j + 16 high), then from cc_kvq_scales_at(KVH, cap,
+ * D, bits) their KVH * cap * D / 32 float16 scales.
+ * mode 0 (put): S rows of a (K) and b (V), head h of row s at s * q_row + h * q_seg floats, into ka and va at positions
+ *   pos_base + s.
+ * mode 1 (gather): S rows' selection lists in sel (sel_off, sel_row; -1: positions 0..pos_base + s) read from ka, va
+ *   into kh, vh (float16, a cache of S * lmax positions, row s's entry j at s * lmax + j), the lists in sel2 pointing
+ *   there; lmax at least the longest list.
+ * mode 2 (range): positions pos_base .. pos_base + S - 1 of ka, va into kh, vh at the same positions, a float16 cache
+ *   of lmax positions.
+ * mode 3 (query): S rows' QH heads of a rotated in place, head h of row s at s * q_row + h * q_seg.
+ * mode 4 (output): S rows' QH heads of a (row s * o_row, head h * D) rotated back, then times sigmoid of the gate,
+ *   b's s * q_row + h * q_seg + g_off. */
+typedef struct { int mode, D, KVH, cap, S, QH, pos_base, sel_off, sel_row, lmax, q_row, q_seg, g_off, o_row, kbits, vbits; } CcKvq;
+/* kvqp: a 4-bit cache in pages (CcKvq's modes 0-2 and two more). The whole cache, cap positions, in host memory the device
+ * reads and writes (hk, hv: CC_DOWN buffers in kvq's layout); on the device a pool of `slots` pages of `pg` positions (ka,
+ * va: kvq's layout at slots * pg positions, a page's rows at slot * pg) and pt, the page table (cc_kvpg_ints ints: each
+ * page's slot, -1 none; each slot's page; each slot's last use; 4 control ints; 2 * slots of a resolve's fills).
+ * mode 0 (put): into the host's cache, and the pool's where the page is there;
+ * modes 1, 2 (gather, range): each position from the pool where its page is there, else from the host's;
+ * mode 5 (resolve): the pages S rows' lists select (sel, as mode 1's) into the pool, each in a slot no list of this call
+ *   uses, the oldest first, its rows copied from the host's; pages past the free slots stay the host's;
+ * mode 6 (reset): an empty pool (no page in it). */
+typedef struct { int pg, slots, pages; } CcKvPg;
+static inline size_t cc_kvpg_ints(const CcKvPg *g) { return (size_t)g->pages + 4 * (size_t)g->slots + 4; }
+static inline size_t cc_kvq_scales_at(int KVH, int cap, int D, int bits) { return ((size_t)KVH * cap * D * bits / 8 + 255) / 256 * 256; }
+static inline size_t cc_kvq_bytes(int KVH, int cap, int D, int bits) {
+    return cc_kvq_scales_at(KVH, cap, D, bits) + ((size_t)KVH * cap * (D / 32) * 2 + 255) / 256 * 256;
+}
 /* The same with Flint's two (vk_chain.h VkcAttnW's win and sink): a sliding window of win
  * positions (row s sees max(0, pos - win + 1)..pos; 0 = all), and with sink a logit per head
  * at snk[sink_off + h] that joins the softmax's denominator only. No selection list. */
@@ -114,7 +146,8 @@ typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_of
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
                  int src_off, w_off, pk_off, nb;
-                 int sel_out; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns) */
+                 int sel_out; int cs_off; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns);
+                                                      * cs_off (mode 0): the first block's angles at cs[cs_off] (a module with kvq) */
 /* chain_ple.comp (mode 0: the gate over S*C (row, stream) pairs; mode 1: the convolution) */
 typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row, snap_off; float eps;
                  int prm_off, conv_off, ring_off; } CcPle;
@@ -702,6 +735,13 @@ typedef struct ColiCudaChainOps {
     /* host_down_n: host_up_n from the device into page-locked host memory (dst[i] the host's, src[i] the
      * device's), host_up_done's tickets */
     int  (*host_down_n)(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket);
+    /* kvq: a 4-bit K/V cache's ops (CcKvq) */
+    int  (*kvq)(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *kh, CcBuf *vh, CcBuf *sel, CcBuf *sel2, const CcKvq *p);
+    /* moe_scratch_lend: device memory (p, bytes) as the backend's routed experts' scratch on the chain's stream; p NULL ends it */
+    int  (*moe_scratch_lend)(void *p, size_t bytes);
+    /* kvqp: a 4-bit K/V cache in pages (CcKvPg) */
+    int  (*kvqp)(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh, CcBuf *sel,
+                 CcBuf *sel2, const CcKvq *p, const CcKvPg *g);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1066,6 +1106,30 @@ static inline int cc_attn_wr(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *ga
 static inline int cc_kvh_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof t->copy_regions_h && t->kvh && t->kvh();
+}
+/* a 4-bit K/V cache (CcKvq): 1 when the module has its ops and the float16 attention they read through (kvh) */
+static inline int cc_kvq_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, kvq) + sizeof t->kvq && t->kvq && cc_kvh_ready();
+}
+static inline int cc_kvq(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *kh, CcBuf *vh, CcBuf *sel, CcBuf *sel2, const CcKvq *p) {
+    return cc_kvq_ready() ? cc_ops()->kvq(a, b, ka, va, kh, vh, sel, sel2, p) : 0;
+}
+/* the paged 4-bit cache (CcKvPg): 1 when the module has its op */
+static inline int cc_kvqp_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_kvq_ready() && t->size >= offsetof(ColiCudaChainOps, kvqp) + sizeof t->kvqp && t->kvqp;
+}
+static inline int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh,
+                          CcBuf *sel, CcBuf *sel2, const CcKvq *p, const CcKvPg *g) {
+    return cc_kvqp_ready() ? cc_ops()->kvqp(a, b, ka, va, hk, hv, pt, kh, vh, sel, sel2, p, g) : 0;
+}
+/* the backend's routed experts' scratch in the caller's device memory (p, bytes), p NULL: its own again; 0 where the
+ * module has no such op */
+static inline int cc_moe_scratch_lend(void *p, size_t bytes) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, moe_scratch_lend) + sizeof t->moe_scratch_lend && t->moe_scratch_lend
+           ? t->moe_scratch_lend(p, bytes) : 0;
 }
 static inline int cc_attn_h(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
     return cc_kvh_ready() ? cc_ops()->attn_h(q, kc, vc, o, gate, sel, p) : 0;
