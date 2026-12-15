@@ -35,14 +35,20 @@ static void reset(void) { for (int i = 0; i < N; i++) atomic_store(&hits[i], 0);
 static int bad(int want) { for (int i = 0; i < N; i++) if (atomic_load(&hits[i]) != want) return i; return -1; }
 
 /* How a dynamic loop was split: who[k] ran logical iteration k. Each run of c iterations from
- * the loop's start went to one thread, and with t > 1 threads and enough work more than one
- * thread took some (a runtime that hands the whole rest to the first thread is exact, and
- * serial). -1 when so, else the first iteration that breaks it. */
-static atomic_int who[N];
+ * the loop's start went to one thread, and with t > 1 threads more than one thread took some (a
+ * runtime that hands the whole rest to the first thread is exact, and serial). The thread that
+ * runs iteration 0 holds it until a second thread has run one (10 s at most): a runtime that
+ * deals chunks always lets one through, however late the others wake, while one that gave the
+ * first thread everything leaves none. -1 when so, else the first iteration that breaks it. */
+static atomic_int who[N], started;
 static void work(int k) {   /* k: the iteration's place in the loop's own order */
     for (volatile int d = 0; d < 400; d++) {}
     atomic_store(&who[k], omp_get_thread_num());
+    atomic_fetch_or(&started, 1 << omp_get_thread_num());
+    if (k == 0 && omp_get_num_threads() > 1)
+        for (int w = 0; w < 10000 && __builtin_popcount((unsigned)atomic_load(&started)) < 2; w++) nap_us(1000);
 }
+static void split_start(void) { atomic_store(&started, 0); }
 static int split_bad(int c, int t) {
     int other = 0;
     for (int k = 0; k < N; k++) {
@@ -82,12 +88,15 @@ static void loops(int t) {
     #pragma omp parallel for schedule(dynamic, 5) num_threads(t)
     for (unsigned long long i = base + N; i > base; i--) atomic_fetch_add(&hits[i - 1 - base], 1);
     b = bad(1); CHECK(b < 0, "unsigned long long down, %d threads: iteration %d", t, b);
+    split_start();
     #pragma omp parallel for schedule(dynamic, 5) num_threads(t)
     for (unsigned long long i = base; i < base + N; i++) work((int)(i - base));
     b = split_bad(5, t); CHECK(b < 0, "unsigned long long up, %d threads: split wrong at %d", t, b);
+    split_start();
     #pragma omp parallel for schedule(dynamic, 5) num_threads(t)
     for (unsigned long long i = base + N; i > base; i--) work((int)(base + N - i));
     b = split_bad(5, t); CHECK(b < 0, "unsigned long long down, %d threads: split wrong at %d", t, b);
+    split_start();
     #pragma omp parallel for schedule(dynamic, 7) num_threads(t)
     for (int i = N - 1; i >= 0; i--) work(N - 1 - i);
     b = split_bad(7, t); CHECK(b < 0, "long down, %d threads: split wrong at %d", t, b);
@@ -224,6 +233,7 @@ static void runtime_schedules(int t) {
         omp_sched_t kind; int got;
         omp_get_schedule(&kind, &got);
         CHECK(kind == omp_sched_static && got == c, "omp_get_schedule: %d, %d for static, %d", (int)kind, got, c);
+        split_start();
         #pragma omp parallel for schedule(runtime) num_threads(t)
         for (int i = N - 1; i >= 0; i--) work(N - 1 - i);
         int bad_k = -1;
@@ -231,12 +241,14 @@ static void runtime_schedules(int t) {
         CHECK(bad_k < 0, "runtime static %d, %d threads, long down: iteration %d ran on %d, not %d", c, t, bad_k,
               bad_k < 0 ? 0 : atomic_load(&who[bad_k]), bad_k < 0 ? 0 : static_owner(bad_k, t, c));
         const unsigned long long base = ULLONG_MAX - N - 1;
+        split_start();
         #pragma omp parallel for schedule(runtime) num_threads(t)
         for (unsigned long long i = base; i < base + N; i++) work((int)(i - base));
         bad_k = -1;
         for (int k = 0; k < N; k++) if (atomic_load(&who[k]) != static_owner(k, t, c)) { bad_k = k; break; }
         CHECK(bad_k < 0, "runtime static %d, %d threads, unsigned long long: iteration %d ran on %d", c, t, bad_k,
               bad_k < 0 ? 0 : atomic_load(&who[bad_k]));
+        split_start();
         #pragma omp parallel for schedule(runtime) num_threads(t)
         for (unsigned long long i = base + N; i > base; i--) work((int)(base + N - i));
         bad_k = -1;
@@ -250,10 +262,12 @@ static void runtime_schedules(int t) {
             if (atomic_load(&hits[i]) != (i >= 2 && (i - 2) % 5 == 0)) { CHECK(0, "runtime static %d, step 5, %d threads: iteration %d", c, t, i); break; }
     }
     omp_set_schedule(omp_sched_dynamic, 8);
+    split_start();
     #pragma omp parallel for schedule(runtime) num_threads(t)
     for (unsigned long long i = ULLONG_MAX - N - 1; i < ULLONG_MAX - 1; i++) work((int)(i - (ULLONG_MAX - N - 1)));
     int b = split_bad(8, t); CHECK(b < 0, "runtime dynamic 8, %d threads, unsigned long long: split wrong at %d", t, b);
     omp_set_schedule(omp_sched_auto, 0);   /* libgomp runs auto as static, one block a thread */
+    split_start();
     #pragma omp parallel for schedule(runtime) num_threads(t)
     for (int i = 0; i < N; i++) work(i);
     int bad_k = -1;
@@ -339,10 +353,13 @@ static void sleepers(int t) {
     }
 }
 
-static void *watchdog(void *arg) {   /* a lost wake-up hangs: fail instead */
+/* a lost wake-up hangs: fail instead, after 240 s (OMP_SPIN_TEST_WATCHDOG=<s> under a slow sanitizer) */
+static void *watchdog(void *arg) {
     (void)arg;
-    for (int s = 0; s < 480; s++) nap_us(500000);
-    fprintf(stderr, "FAIL: still running after 240 s\n");
+    const char *e = getenv("OMP_SPIN_TEST_WATCHDOG");
+    const int secs = e && atoi(e) > 0 ? atoi(e) : 240;
+    for (int s = 0; s < 2 * secs; s++) nap_us(500000);
+    fprintf(stderr, "FAIL: still running after %d s\n", secs);
     exit(1);
     return NULL;
 }
@@ -364,7 +381,7 @@ int main(int argc, char **argv) {
     const double dt = omp_get_wtime() - t0;
     CHECK(dt > 0 && dt < 240, "omp_get_wtime: %.3f s", dt);
     /* what a region costs: printed, not judged */
-    const int reps = 20000; static volatile int sink;
+    const int reps = 5000; static volatile int sink;
     double r0 = omp_get_wtime();
     for (int r = 0; r < reps; r++) {
         #pragma omp parallel num_threads(8)
