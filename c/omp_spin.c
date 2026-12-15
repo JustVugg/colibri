@@ -13,11 +13,13 @@
  *
  * What it implements is what the engines call, and the forms gcc picks for the same loops
  * elsewhere (tests/test_omp_spin.c covers each entry): GOMP_parallel and the combined
- * GOMP_parallel_loop_*, GOMP_barrier, the dynamic, guided and runtime loops (each a run of chunks
- * from one counter), those over unsigned long long (a 64-bit index, where MinGW's long has 32
- * bits: qwen38's), single, critical and atomic, and omp_get_thread_num, omp_get_num_threads,
- * omp_get_max_threads, omp_set_num_threads, omp_in_parallel, omp_set_max_active_levels,
- * omp_get_max_active_levels, omp_get_level, omp_get_num_procs, omp_get_wtime. A call to anything
+ * GOMP_parallel_loop_*, GOMP_barrier, the dynamic and guided loops (each a run of chunks from one
+ * counter), the runtime loops under the schedule omp_set_schedule chose (vk_tier.c's; static split
+ * as libgomp splits it), the dynamic and runtime ones over unsigned long long too (a 64-bit index,
+ * where MinGW's long has 32 bits: qwen38's, vk_tier.c's), single, critical and atomic, and omp_get_thread_num,
+ * omp_get_num_threads, omp_get_max_threads, omp_set_num_threads, omp_set_schedule,
+ * omp_get_schedule, omp_in_parallel, omp_set_max_active_levels, omp_get_max_active_levels,
+ * omp_get_level, omp_get_num_procs, omp_get_wtime. A call to anything
  * else fails at the link (there is no other libgomp to take it from), never silently.
  *
  * libgomp's semantics, kept: OMP_NUM_THREADS (its first value) or the CPUs the process may run
