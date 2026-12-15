@@ -164,7 +164,7 @@ typedef struct {
     size_t tensor_count, tensor_bytes;
     int group_pending; size_t group_pending_bytes;   /* async expert-group in flight (Inc.4) */
     void *moe_tab; size_t moe_tab_cap; float *moe_host; size_t moe_host_cap;   /* group_moe_launch's table and row ids */
-    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* persistent half scratch per stream for hcm_mix_k & hcm_moe (never regrown) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* half scratch per stream for hcm_mix_k & hcm_moe (hcm_scr_get: grown as a call needs) */
     bd_u32 *bdtab;          /* blockdec_host.h's table, made with the first block-format tensor */
     size_t smem_optin;      /* shared bytes a block may ask for (the block GEMVs past 48 KiB) */
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
@@ -5507,6 +5507,7 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * scratch the stream allocates and frees in its own order. COLI_CUDA_HCM_TILE and
  * COLI_CUDA_HCM_SPLIT (2 ..) force a tile and a split K. 0: not taken. COLI_CUDA_BD_HCM=0 keeps
  * the other tiles. */
+static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
                     ColiCudaTensor *tu = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -5553,9 +5554,16 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
     BdXqHeld *hh = nullptr;
     void *xs = hcm_xh_scratch(st, n * 2, &hh);   /* the stream's f16 x, kept for the next GEMM of the same x */
-    const size_t sb = xs ? part : n * 2 + part;
+    size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
-    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) {
+        /* a full card: no splits (their partial sums are the larger part), and without x's bytes either the caller's
+         * GEMV, whose kernels a decode step has loaded. Not the float tiles: their first launch on a card with 11 MiB
+         * free was refused for memory and every launch after it failed (the chain called the device lost). */
+        (void)cudaGetLastError(); scr = NULL;
+        ns = 1; kc = I; part = 0; sb = xs ? 0 : n * 2;
+        if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); t_hcd_nomem = 1; return 0; }
+    }
     long long n4 = (long long)(n / 4);
     void *xdst = xs ? xs : scr;
     if (!(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
@@ -5599,11 +5607,20 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
 static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
     int k = -1;
     for (int i = 0; i < 4 && k < 0; i++) if (ctx->hcm_scr[i].p && ctx->hcm_scr[i].st == st) k = i;
-    if (k >= 0) return ctx->hcm_scr[k].cap >= need ? ctx->hcm_scr[k].p : nullptr;
-    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
-    if (k < 0) return nullptr;
+    if (k >= 0 && ctx->hcm_scr[k].cap >= need) return ctx->hcm_scr[k].p;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return nullptr; }
+    if (k >= 0) {
+        /* a larger call than the stream's first (a prompt's chunks in one group after a chunk alone): the scratch grows.
+         * It stayed at its first size and each larger call asked cudaMallocAsync, which a card full of experts refused:
+         * the group then ran chunk by chunk (324 of 480 on 7.4 GiB of free VRAM, a 12564-token prompt). The stream's
+         * kernels that read the old one end first. */
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        (void)cudaFree(ctx->hcm_scr[k].p);
+        ctx->hcm_scr[k].p = nullptr; ctx->hcm_scr[k].cap = 0;
+    }
+    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
+    if (k < 0) return nullptr;
     size_t cap = need < ((size_t)8 << 20) ? ((size_t)8 << 20) : need;
     void *p = nullptr;
     if (cudaMalloc(&p, cap) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
@@ -5612,6 +5629,21 @@ static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
 }
 #endif
 
+/* the streams' scratch back to the card (hcm_scr_get grows it again at the next call that needs it), each stream's
+ * kernels done first; the bytes freed */
+extern "C" size_t coli_cuda_hcm_scratch_trim(int device) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    size_t n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!ctx->hcm_scr[i].p) continue;
+        if (cudaStreamSynchronize(ctx->hcm_scr[i].st) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+        (void)cudaFree(ctx->hcm_scr[i].p);
+        n += ctx->hcm_scr[i].cap;
+        ctx->hcm_scr[i].st = nullptr; ctx->hcm_scr[i].p = nullptr; ctx->hcm_scr[i].cap = 0;
+    }
+    return n;
+}
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -5663,7 +5695,9 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        /* no memory for the scratch is not a lost device: not taken, the caller's matmul and mix apart (a 4 GB card full
+         * to the last MiB answered 0 here, and the chain gave the prompt to the CPU) */
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
         scr_tmp = 1;
     }
     long long n4 = (long long)(n / 4);
@@ -5699,7 +5733,9 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;
+    t_hcd_nomem = 0;
     if (hcm_gemm(ctx, t, y, x, S, st)) return 1;   /* Q8_0 and the K-quants: f16 mma.sync, loads apart from decoding */
+    if (t_hcd_nomem) { t_hcd_nomem = 0; return 0; }   /* no memory for x's f16 copy: the GEMV (hcm_gemm) */
     if (!hcg_ok(ctx) || t->I % HCG_BK) return 0;
     dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
     const float *bt = reinterpret_cast<const float *>(tab);
@@ -7279,6 +7315,26 @@ static inline void hcm_moe_attr_once(F fn) {
     }
 }
 #endif
+/* Q38_LM_PROF=1: hcm_moe's device time by part, each waited for, said once at the process's end */
+static double g_hcm_prof[4]; static unsigned long long g_hcm_prof_n[3];
+static void hcm_prof_say(void) {
+    if (g_hcm_prof_n[0])
+        fprintf(stderr, "[CUDA] Q38_LM_PROF: the f16 tiles of the routed experts, %llu calls (%llu rows, %llu tiles of the gate's and "
+                        "up's): %.1f ms the rows' halves, %.1f ms the gate and up, %.1f ms the hidden rows' halves, %.1f ms down and the sums\n",
+                g_hcm_prof_n[0], g_hcm_prof_n[1], g_hcm_prof_n[2], g_hcm_prof[0], g_hcm_prof[1], g_hcm_prof[2], g_hcm_prof[3]);
+}
+static int hcm_prof_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_PROF"); on = e && *e && *e != '0'; if (on) atexit(hcm_prof_say); }
+    return on;
+}
+static double hcm_prof_now(cudaStream_t st) {
+    (void)cudaStreamSynchronize(st);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();   /* MSVC has no clock_gettime */
+}
+/* hcm_moe found no memory for its scratch (the halves of the rows and of the hidden rows): none of its kernels
+ * was launched, the sort's alone were. coli_cuda_moe_cols_async answers -1 then (not taken), not 0. */
+static thread_local int t_hcm_nomem;
 static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st,
                    const bd_u32 *btab, int cols = 0, const float *w = nullptr, float *y = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -7291,14 +7347,30 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) {
+            (void)cudaGetLastError(); t_hcm_nomem = 1;
+            static int said;
+            if (!said) {
+                said = 1;
+                size_t fr = 0, tot = 0;
+                (void)cudaMemGetInfo(&fr, &tot); (void)cudaGetLastError();
+                fprintf(stderr, "[CUDA] no memory for a call's routed experts' scratch (%.1f MiB for %d rows, %.1f MiB free on the card): "
+                                "its rows go in smaller calls\n", need / 1048576.0, p->S, fr / 1048576.0);
+            }
+            return 0;
+        }
         scr_tmp = 1;
     }
     __half *xh = (__half *)scr, *hh = xh + (nx + 63) / 64 * 64;
     long long n4 = (long long)(nx / 4);
+    const int prof = hcm_prof_on() && p->S >= 512;
+    double tp = prof ? hcm_prof_now(st) : 0;
+    #define HCM_PROF(k_) do { if (prof) { const double tn_ = hcm_prof_now(st); g_hcm_prof[k_] += tn_ - tp; tp = tn_; } } while (0)
     coli_launch(hcm_half_rows_k, (unsigned)((n4 + 255) / 256), 256, 0, st, x + p->x_off, p->x_row, reinterpret_cast<uint2 *>(xh), p->S, p->D);
     dim3 gg((unsigned)((2 * p->I + 127) / 128), (unsigned)m.T);
     const int rwg = (int)(rbg / 4), rwd = (int)(rbd / 4);
+    HCM_PROF(0);
+    if (prof) { g_hcm_prof_n[0]++; g_hcm_prof_n[1] += (unsigned long long)p->S; g_hcm_prof_n[2] += (unsigned long long)m.T; }
     #define HCM_MOE_C(K_, BM_, TT_, ...) case TT_: hcm_moe_attr_once<decltype(&K_<TT_, BM_>), BM_>(K_<TT_, BM_>); coli_launch(K_<TT_, BM_>, __VA_ARGS__); break
     #define HCM_MOE(K_, BM_, T_, ...) do { switch (T_) { \
         HCM_MOE_C(K_, BM_, 8, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 12, __VA_ARGS__); \
@@ -7315,7 +7387,9 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     } else {
         HCM_MOE(hcm_moe_gu_k, 64, tg, gg, 256, HcmTile<64, 128>::SMEM, st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
     }
+    HCM_PROF(1);
     coli_launch(hcm_half_k, (unsigned)((h4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(hid), reinterpret_cast<uint2 *>(hh), h4);
+    HCM_PROF(2);
     for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
         CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
         if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
@@ -7325,6 +7399,8 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
                                   (const float *)nullptr, y, m, q);
     }
+    HCM_PROF(3);
+    #undef HCM_PROF
     #undef HCM_MOE
     #undef HCM_MOE_C
     cudaError_t le = cudaGetLastError();
@@ -8029,7 +8105,14 @@ extern "C" int coli_cuda_moe_cols_async(int device, const CcExpert *tab, const f
         !hcm_moe_able(bc, p, btab)) return -1;
     CcMoe q = *p; q.D = cols < p->D ? cols : p->D;   /* the sort's integers after the slots' I and a slice's outputs */
     MoeSort m = moe_sort_of(hid, &q);
-    return moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y) ? 1 : 0;
+    /* No memory for the tiles' scratch is not a lost device: the sort wrote hid alone, which the caller's own calls
+     * write again. A card full of experts refused the 40 MB a group of 1024 rows asks (the scratch held is a
+     * chunk's), the chain called the device lost and the CPU read a 12564-token prompt (Qwen4-35B-A3B IQ3_XXS, 7.4
+     * GiB free, every expert in the host pool, 512 rows a chunk: past 25 minutes against 10 s). */
+    t_hcm_nomem = 0;
+    const int r = moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y);
+    if (!r && t_hcm_nomem) return -1;
+    return r ? 1 : 0;
 }
 
 /* sm_89 Qwen3.6 native INT4-g64 experts and their INT8 and float projections.

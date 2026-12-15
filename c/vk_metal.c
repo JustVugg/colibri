@@ -417,6 +417,11 @@ int vkm_mm(const ColiVkTensor *t, q36_tensor *x, q36_tensor *y, int S) {
     q36_tensor *bufs[4] = {x, t->w, t->sc, y};
     return q36_chain_run("vkc_qmv", bufs, 4, &a, sizeof a, groups((uint64_t)t->O, 8), (uint32_t)S, 1, 256, 1, 1);
 }
+int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc) {
+    (void)epi; (void)fc;
+    return vkc_matmul(t, x, xo, y, yo, S) ? -1 : 0;   /* the caller's element-wise step follows */
+}
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     if (!vkc_ready() || !t || !x || !y || S < 1) return 0;
     size_t xb = (size_t)S * t->I * 4, yb = (size_t)S * t->O * 4;

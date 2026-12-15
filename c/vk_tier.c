@@ -198,6 +198,7 @@ static struct {
      * the issue (hy_keep_x: an engine may free x once the issue returns, as DeepSeek V4 does),
      * hy_src their sources, hy_nx how many */
     int hybrid, hy_n, chy, cho; int *hy_of;
+    int cold;                            /* the hybrid tables mark the experts outside device and host pool (vkt_cold_on) */
     int hy_big;                          /* a prompt step's host pool experts of at most hy_big rows on the CPU too (0: none) */
     unsigned long long hyb_steps, hyb_pairs;
     VktHostExpert *hy_v; const VktHostExpert **hy_hx; const float **hy_x;
@@ -3615,6 +3616,14 @@ static void host_init(long long all) {
     if (left <= 0) return;
     const double GiB = 1073741824.0;
     double want = g && *g ? atof(g) * GiB : (double)mem_available() - 4.0 * GiB - (double)T.c.ram_later;
+    /* 4 GiB of the RAM stay free. Where that leaves the pool short of the experts the device leaves, down to 1.5 for
+     * as much as holds them all, else 2: a pool short of a few experts ends every prompt chunk's frame for the host
+     * (the others from the RAM cache or the disk). Qwen4-35B-A3B IQ3_XXS, 7.4 GiB of free VRAM and 19 GB of RAM: 6096
+     * of 7724 experts in the pool, 2.01 GiB short, a 12564-token prompt in 57 s against 31 with them all. */
+    if (!(g && *g)) {
+        const double need = (double)left * (double)T.exp_bytes + (double)((size_t)256 << 20);
+        if (want < need) want = want + 2.5 * GiB >= need ? need : want + 2.0 * GiB;
+    }
     /* The driver's heap for the system RAM the device reads (coli_vk_tier_host_heap_room) is
      * not all the RAM: about half of it on Windows, three quarters with NVIDIA's on Linux.
      * Past its room the pool's blocks are refused, and the experts planned there were in
@@ -3943,7 +3952,18 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         const char *ae = getenv("COLI_VK_TIER_ATS");
         T.ats = T.uma && !(ae && *ae == '0') && T.c.load && T.c.release && T.c.in_ram && coli_vk_device_ats();
     }
-    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", 1.0) * GiB;
+    /* the reserve: 1 GiB, and half of it on a discrete card of 8.5 GiB or less (0.625 under Windows, whose driver
+     * pages a card's memory to RAM near its end): a gigabyte is an eighth of such a card and about 900 of
+     * Qwen4-35B-A3B's IQ3_XXS experts (7.4 GiB free, 131072 positions: 29-30 -> 36-38 tok/s at 0.3) */
+    double reserve_def = 1.0;
+    if (!T.uma && coli_vk_device_local_bytes() > 0 && (double)coli_vk_device_local_bytes() <= 8.5 * GiB) {
+#ifdef _WIN32
+        reserve_def = 0.625;
+#else
+        reserve_def = 0.5;
+#endif
+    }
+    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
     const char *cap = getenv("COLI_VK_TIER_GB");
@@ -4186,6 +4206,11 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
      * (hy_act_v4); Kimi K3's SiTU stays on the device. */
     const char *hy = getenv("COLI_VK_HYBRID");
     T.hybrid = T.dmax[2] > 0 && (T.c.act == VKT_ACT_SWIGLU || T.c.act == VKT_ACT_SWIGLU_V4) && !(hy && *hy == '0');
+    /* and the experts neither holds, by the engine (VktConfig.cold_rows), in the dense chain's hybrid steps: a
+     * discrete card short of its experts with a host pool short of the rest. A pool that holds every expert
+     * (T.full) has none; a second device's experts are not the chain's device's. */
+    const char *hc = getenv("COLI_VK_HYBRID_COLD");
+    T.cold = T.c.cold_rows && !T.uma && !T.d2 && !T.full && T.c.act == VKT_ACT_SWIGLU && !(hy && *hy == '0') && !(hc && *hc == '0');
     /* and a prompt step's host pool experts of at most COLI_VK_HYBRID_BIG_ROWS rows */
     const char *hbr = getenv("COLI_VK_HYBRID_BIG_ROWS");
     T.hy_big = hbr && *hbr ? atoi(hbr) : 2;
@@ -4353,7 +4378,12 @@ static int dev_entry_hybrid(int layer, int e, uint32_t *o, VktHostExpert *hx) {
     VSlot *v = slot(layer, e);
     memset(o, 0, COLI_VK_XB_ENTRY * sizeof *o);
     memset(hx, 0, sizeof *hx);
-    if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex) return 0;
+    if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex) {
+        /* neither the device nor the host pool: the engine's (queued, on its way out, never taken) */
+        if (!T.cold || layer >= T.main_layers || (v->state == VS_RESIDENT && v->dev != 0)) return 0;
+        hx->g = VKT_HX_COLD;
+        return 1;
+    }
     if (host_view(layer, e, hx)) return 1;
     return coli_vk_xb_expert_entry(v->ex, o) ? 1 : -1;
 }
@@ -4393,7 +4423,12 @@ void vkt_dev_count(int layer, int S, int K, const int *idx) {
 }
 /* T.full: the promotions that landed into the slot table, at a frame's start (vk_dmoe.h)
  * where nothing reads the experts: the table read next has them. */
-void vkt_settle(void) { if (T.on && T.full) quiesce(); }
+void vkt_settle(void) { if (T.on && (T.full || T.cold)) quiesce(); }
+int vkt_cold_on(void) { return T.on && T.cold; }
+int vkt_cold_rows(int layer, int eid, const float *const *x, int n, float *out) {
+    if (!T.on || !T.cold || layer < 0 || layer >= T.main_layers || eid < 0 || eid >= T.c.experts || n < 1 || !x || !out) return 0;
+    return T.c.cold_rows(T.c.load_ctx, layer, eid, x, n, out);
+}
 int vkt_layers(void) { return T.on ? T.c.layers : 0; }
 static VSlot *g_old_slots;   /* the slot table of the tier shut down last (vkt_shutdown) */
 static uint32_t *g_old_routed, *g_old_seq;

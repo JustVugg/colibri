@@ -153,6 +153,8 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_resident cut_resident
 #define vkt_score cut_score
 #define vkt_settle cut_settle
+#define vkt_cold_on cut_cold_on
+#define vkt_cold_rows cut_cold_rows
 #define vkt_shutdown cut_shutdown
 #define vkt_stage_room cut_stage_room
 #define vkt_step_rows cut_step_rows
