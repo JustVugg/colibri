@@ -71,10 +71,10 @@ typedef struct {
      * beside the pooled keys; what the attention reads in float16 (kq_rk, kq_rv): a step's selected rows (their lists
      * kq_sel) or a prompt chunk's positions (layer kq_layer's up to kq_upto, -1 none); the host's rows on their way up
      * (kq_uk, kq_uv) */
-    int kvq, ikw, kq_layer, kq_upto;
+    int kvq, ikw, kq_layer, kq_upto, kc_layer, kc_upto;   /* kc_*: kq_rk, kq_rv holding codes (q38cc_kc_attn) */
     CcBuf *kq_sel, *kq_rk, *kq_rv, *kq_uk, *kq_uv;
     CcBuf *kq_ring, *kq_misc;   /* the layers' rings (ik their views) and kq_uk, kq_uv, kq_sel (views) in one allocation each */
-    unsigned long long kq_gathers, kq_ranges, kq_range_pos, kq_direct;
+    unsigned long long kq_gathers, kq_ranges, kq_range_pos, kq_direct, kq_code_pos;
     /* the 4-bit mirrors in pages (q38cc_kpg_on, CcKvPg): the whole context's in host memory (hkc, hvc), the card a pool of
      * kpg.slots pages (kc, vc) and each layer's page table (kpt) */
     int kpg, kpg_cap; CcKvPg kpg_g;
@@ -917,7 +917,7 @@ static void q38cc_free_own(Q38CChain *ch, Model *m) {
     cc_free(ch->prm); ch->prm = NULL;
     CcBuf **kq[] = {&ch->kq_sel, &ch->kq_rk, &ch->kq_rv, &ch->kq_uk, &ch->kq_uv, &ch->kq_misc};
     for (size_t a = 0; a < sizeof kq / sizeof *kq; a++) { cc_free(*kq[a]); *kq[a] = NULL; }
-    ch->kq_layer = -1;
+    ch->kq_layer = ch->kc_layer = -1;
 }
 
 /* The parameters the kernels read (norm weights, the DeltaNet constants, the PLE's), in
@@ -1089,7 +1089,7 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
         fprintf(stderr, "[chain] qwen38: the CUDA backend neither holds a float16 cache nor rounds to one (Q38_KV=f16); the chain stays off\n");
         return NULL;
     }
-    ch->kvq = q38cc_kvq_on(m); ch->kq_layer = -1;
+    ch->kvq = q38cc_kvq_on(m); ch->kq_layer = ch->kc_layer = -1;
     if (ch->kvq)
         fprintf(stderr, "[chain] qwen38: the K/V mirrors quantized (each head's row Walsh-Hadamard rotated, blocks of 32; the keys "
                         "in %d bits, the values in %d), the index keys pooled (COLI_CUDA_KV_Q4=0: float16)\n", ch->kvq, q38cc_kvq_vbits());
@@ -1450,7 +1450,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         }
         cc_free(ch->kq_ring); ch->kq_ring = NULL;
         cc_free(ch->kv_block); ch->kv_block = NULL;
-        if (ch->kvq) { cc_free(ch->kq_rk); cc_free(ch->kq_rv); ch->kq_rk = ch->kq_rv = NULL; ch->kq_layer = -1; q38cc_kvq_misc_free(ch); }   /* q38cc_kvq_bufs' at the new capacity */
+        if (ch->kvq) { cc_free(ch->kq_rk); cc_free(ch->kq_rv); ch->kq_rk = ch->kq_rv = NULL; ch->kq_layer = ch->kc_layer = -1; q38cc_kvq_misc_free(ch); }   /* q38cc_kvq_bufs' at the new capacity */
         if (ch->stage_full) {   /* the staging's end the last growth's mirrors had: the staging's again */
             ch->dm_stage_size = ch->stage_full; ch->stage_full = 0;
             if (ch->own) ch->stage_dirty = 1; else ch->dm_read = 0;
@@ -1593,7 +1593,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     if (rbase) {   /* the float16 reads after the carved layers */
         cc_free(ch->kq_rk); cc_free(ch->kq_rv);
         ch->kq_rk = cc_buf_view(rbase, rbx / 2); ch->kq_rv = cc_buf_view(rbase + rbx / 2, rbx / 2);
-        ch->kq_layer = -1;
+        ch->kq_layer = ch->kc_layer = -1;
         if (!q38cc_kvq_misc_up(ch, c, rbase + rbx + ringb)) { q38cc_mirror_free(ch, c); return 0; }
     }
     ch->cap = want;
@@ -1628,7 +1628,7 @@ static int q38cc_kvq_bufs(Q38CChain *ch, Model *m, int S, int rows) {
     if (!ch->kq_misc) ok = q38cc_kvq_misc_up(ch, c, NULL);   /* the host's rows on their way up and a step's lists */
     if (ok && (cc_bytes(ch->kq_rk) < need || cc_bytes(ch->kq_rv) < need)) {
         cc_finish();   /* the frames that read the old ones */
-        ch->kq_layer = -1;
+        ch->kq_layer = ch->kc_layer = -1;
         cc_free(ch->kq_rk); cc_free(ch->kq_rv); ch->kq_rk = ch->kq_rv = NULL;
         ok = cc_reserve(&ch->kq_rk, need, CC_DEV) && cc_reserve(&ch->kq_rv, need, CC_DEV);
         if (!ok && !cc_lost()) { (void)q38cc_mirror_give(ch, m); ok = cc_reserve(&ch->kq_rk, need, CC_DEV) && cc_reserve(&ch->kq_rv, need, CC_DEV); }
@@ -1835,7 +1835,7 @@ static void q38cc_rollback(Model *m, int slot, int len) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ok) return;
     int R = m->c.idx_ratio > 0 ? m->c.idx_ratio : 1;
-    ch->kq_layer = -1;
+    ch->kq_layer = ch->kc_layer = -1;
     for (int i = 0; i < m->c.layers; i++) {
         if (ch->kv_valid[i] > len) ch->kv_valid[i] = len;
         if (ch->pk_valid[i] > len / R) ch->pk_valid[i] = len / R;
@@ -1902,6 +1902,7 @@ static int q38cc_push_kvq(Q38CChain *ch, Model *m, int i, int pos_base) {
     if (ch->pk_valid[i] > pos_base / R) ch->pk_valid[i] = pos_base / R;   /* blocks this step rewrites */
     if (ch->kv_valid[i] >= pos_base) return 1;
     if (ch->kq_layer == i) ch->kq_layer = -1;
+    if (ch->kc_layer == i) ch->kc_layer = -1;
     const int t0 = ch->kv_valid[i], P = Q38CC_KVQ_UP;
     const size_t ub = (size_t)P * KVH * D * 4;
     float *hk = (float *)malloc(ub), *hv = (float *)malloc(ub);
@@ -2039,6 +2040,33 @@ static int q38cc_apply_read(Q38CChain *ch, Model *m, CcBuf *inj_ap, GatedResidua
     return q38cc_gr_apply(ch, m, inj_ap, n) && q38cc_gr_read(ch, m, g, norm_off, n, inj);
 }
 static int q38cc_side_on(void);
+/* a prompt chunk's attention over mirrors in pages: the host's codes of positions 0 .. pb + n - 1 (those since layer i's
+ * last chunk: kc_layer, kc_upto) copied up into kq_rk and kq_rv laid out as a kvq cache of ch->cap positions (the room
+ * the float16 copies of the positions take holds them: 4 or 8 bits against 16), then cc_attn_q over them. An 88K
+ * prompt's chunks on an 8 GB card read their positions in float16 (cc_attn_f2) in 12.1 s of attention, 7.1 s the
+ * codes on a card that holds the mirrors whole. 1 done, 0 failed, -1 not taken (nothing launched) */
+static int q38cc_kc_attn(Q38CChain *ch, Model *m, int i, int n, int pb, const CcAttn *at0) {
+    Cfg *c = &m->c; const int KVH = c->kv_heads, kb = ch->kvq, vb = q38cc_kvq_vbits(), capc = ch->cap, hc = ch->kpg_cap;
+    if (kb == 16 || vb == 16 || pb + n > capc || pb + n > hc || !ch->hkc[i] || !ch->hvc[i] ||
+        cc_bytes(ch->kq_rk) < cc_kvq_bytes(KVH, capc, 256, kb) || cc_bytes(ch->kq_rv) < cc_kvq_bytes(KVH, capc, 256, vb)) return -1;
+    CcAttn at = *at0; at.cap = capc;
+    if (!cc_attn_q_ready()) return -1;
+    const int from = ch->kc_layer == i && ch->kc_upto <= pb ? ch->kc_upto : 0, cnt = pb + n - from;
+    ch->kq_layer = -1;   /* the float16 copies the buffers held */
+    ch->kc_layer = -1;
+    int ok = 1;
+    for (int kv = 0; ok && kv < 2; kv++) {
+        const int bits = kv ? vb : kb;
+        const size_t rowb = (size_t)256 * bits / 8, ds = cc_kvq_scales_at(KVH, capc, 256, bits), hs = cc_kvq_scales_at(KVH, hc, 256, bits);
+        CcBuf *dst = kv ? ch->kq_rv : ch->kq_rk, *src = kv ? ch->hvc[i] : ch->hkc[i];
+        for (int h = 0; ok && h < KVH; h++)
+            ok = cc_copy(dst, ((size_t)h * capc + from) * rowb / 4, src, ((size_t)h * hc + from) * rowb / 4, (size_t)cnt * rowb / 4) &&
+                 cc_copy(dst, (ds + ((size_t)h * capc + from) * 16) / 4, src, (hs + ((size_t)h * hc + from) * 16) / 4, (size_t)cnt * 16 / 4);
+    }
+    const int r = ok ? cc_attn_q(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->sel, &at, kb, vb) : 0;
+    if (r > 0) { ch->kc_layer = i; ch->kc_upto = pb + n; ch->kq_direct++; ch->kq_code_pos += (unsigned long long)cnt; }
+    return r;
+}
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
@@ -2165,18 +2193,19 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
             ok = q38cc_kvq_at(ch, m, i, NULL, NULL, ch->kq_rk, ch->kq_rv, ch->sel, ch->kq_sel, g);   /* q38cc_kvq_bufs' */
             at.cap = n * lmax;
             ok = ok && cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->kq_sel, &at);
-            ch->kq_layer = -1;   /* the buffers the prompt's positions were in */
+            ch->kq_layer = ch->kc_layer = -1;   /* the buffers the prompt's positions were in */
             ch->kq_gathers++;
         } else if (ok && !ch->kpg && (qd = cc_attn_q(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->sel, &at, ch->kvq, q38cc_kvq_vbits())) >= 0) {
             ok = qd;   /* the codes read as they are (cc_attn_q): no float16 copies of the positions */
-            ch->kq_layer = -1;
             ch->kq_direct++;
+        } else if (ok && ch->kpg && (qd = q38cc_kc_attn(ch, m, i, n, pb, &at)) >= 0) {
+            ok = qd;   /* in pages: the host's codes of the positions up (only those since the layer's last chunk), read as they are */
         } else if (ok) {
             const int from = ch->kq_layer == i && ch->kq_upto <= pb ? ch->kq_upto : 0;
             const CcKvq r = {2, D, KVH, ch->cap, pb + n - from, QH, from, 0, 0, ch->cap, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
             ok = q38cc_kvq_at(ch, m, i, NULL, NULL, ch->kq_rk, ch->kq_rv, NULL, NULL, r) &&   /* q38cc_kvq_bufs' */
                  cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->sel, &at);
-            ch->kq_layer = ok ? i : -1; ch->kq_upto = pb + n;
+            ch->kq_layer = ok ? i : -1; ch->kq_upto = pb + n; ch->kc_layer = -1;
             ch->kq_ranges++; ch->kq_range_pos += (unsigned long long)(pb + n - from);
         }
         const CcKvq og = {4, D, KVH, ch->cap, n, QH, pb, 0, 0, 0, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
@@ -8112,7 +8141,7 @@ static void q38cc_report(Model *m) {
                 ch->kq_ranges ? (double)ch->kq_range_pos / (double)ch->kq_ranges : 0.0);
     if (ch->kq_direct)
         fprintf(stderr, "[chain] qwen38: %llu prompt chunks' attention read the K/V codes as they are, the rows' own selections "
-                        "(COLI_CUDA_ATTN_SG=0: float16 copies)\n", ch->kq_direct);
+                        "(%llu positions' codes up from the host's pages; COLI_CUDA_ATTN_SG=0: float16 copies)\n", ch->kq_direct, ch->kq_code_pos);
     if (ch->kpg && ch->kp_resolves) {   /* the pages brought into the pools (each table's fourth control int) since they were laid out */
         unsigned long long fills = 0;
         for (int i = 0; i < m->c.layers + (ch->mtp_on ? 1 : 0); i++) {

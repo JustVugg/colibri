@@ -1127,10 +1127,12 @@ static inline int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, C
                           CcBuf *sel, CcBuf *sel2, const CcKvq *p, const CcKvPg *g) {
     return cc_kvqp_ready() ? cc_ops()->kvqp(a, b, ka, va, hk, hv, pt, kh, vh, sel, sel2, p, g) : 0;
 }
-static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
+static inline int cc_attn_q_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
-    if (!cc_kvq_ready() || t->size < offsetof(ColiCudaChainOps, attn_q) + sizeof t->attn_q || !t->attn_q) return -1;
-    return t->attn_q(q, ka, va, o, sel, p, kbits, vbits);
+    return cc_kvq_ready() && t->size >= offsetof(ColiCudaChainOps, attn_q) + sizeof t->attn_q && t->attn_q;
+}
+static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
+    return cc_attn_q_ready() ? cc_ops()->attn_q(q, ka, va, o, sel, p, kbits, vbits) : -1;
 }
 /* the backend's routed experts' scratch in the caller's device memory (p, bytes), p NULL: its own again; 0 where the
  * module has no such op */
