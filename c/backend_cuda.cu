@@ -7330,8 +7330,7 @@ static int hcm_prof_on(void) {
 }
 static double hcm_prof_now(cudaStream_t st) {
     (void)cudaStreamSynchronize(st);
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();   /* MSVC has no clock_gettime */
 }
 /* hcm_moe found no memory for its scratch (the halves of the rows and of the hidden rows): none of its kernels
  * was launched, the sort's alone were. coli_cuda_moe_cols_async answers -1 then (not taken), not 0. */

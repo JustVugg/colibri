@@ -421,7 +421,8 @@ static void plan_table(void) {
     /* the formula against the card: 4.10 GiB at the defaults and 32768 positions on the RTX 3070, a build that kept
      * the DeltaNet state twice and 5 copies of a verify's (3.76 here, without the model's own matrices). The state
      * counts once now and the copies are what the drafter asks (q38cc_max_snaps): the MTP head's 3 drafts at the
-     * defaults, 3.56 GiB; all Q38_SPEC_SNAPS for a DFlash drafter, 67 MiB a copy (30 DeltaNet layers and a sixteenth) more.
+     * defaults, 3.56 GiB, and 47 MiB of the backend's f16 copies of a long prompt's group (its rows and hidden rows in the
+     * arena's loan): 3.62; all Q38_SPEC_SNAPS for a DFlash drafter, 67 MiB a copy (30 DeltaNet layers and a sixteenth) more.
      * 0.65 MiB a row (the model's own matrices are not in this model, a few MiB there) */
     { Q38CCPlan a = dflt, b = dflt; b.rows = 1024;
       char *df0 = getenv("COLI_DFLASH"), *dr0 = getenv("Q38_MTP_DRAFTS");
@@ -429,7 +430,7 @@ static void plan_table(void) {
       unsetenv("COLI_DFLASH"); unsetenv("Q38_MTP_DRAFTS");
       const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;   /* the reserve's sixteenth more */
       const double full = (double)q38cc_reserve_plan(m, &a) / GiB, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
-      tk(q38cc_max_snaps(m, 1) == 3 && full > 3.50 && full < 3.62, "the defaults at 32768 positions ask 3.56 GiB: the state once and the MTP head's 3 copies");
+      tk(q38cc_max_snaps(m, 1) == 3 && full > 3.58 && full < 3.67, "the defaults at 32768 positions ask 3.62 GiB: the state once, the MTP head's 3 copies, a group's f16 copies");
       setenv("COLI_DFLASH", "dflash2", 1);
       const double dfl = (double)q38cc_reserve_plan(m, &a) / GiB;
       tk(fabs(dfl - full - (Q38_SPEC_SNAPS - 3) * snap) < 0.01, "a DFlash drafter asks every copy, 67 MiB each more than the head's 3");
@@ -442,15 +443,23 @@ static void plan_table(void) {
       Q38CCPlan l = dflt; l.lm = 2048;
       tk(q38cc_reserve_plan(m, &l) < q38cc_reserve_plan(m, &a), "a shorter segment asks for less"); }
 
-    int bad_fit = 0, bad_mono = 0, bad_order = 0, bad_keep = 0, bad_same = 0, none = 0, plans = 0;
+    /* the steps before the last two (the staging, the mirrors' first capacity): what they give up is kept here */
+    const int K0 = Q38CC_KEEP_STAGE | Q38CC_KEEP_KV;
+    int bad_fit = 0, bad_mono = 0, bad_order = 0, bad_keep = 0, bad_same = 0, none = 0, plans = 0, last = 0, bad_last = 0;
     for (int ctx = 8192; ctx <= 1048576; ctx *= 2) {
         Q38CCPlan base = dflt; base.ctx = ctx;
         const size_t asked = q38cc_reserve_plan(m, &base);
         int prev = -1;
         for (size_t room = 22 * GiB; room >= GiB; room -= GiB / 4) {          /* less and less room */
             Q38CCPlan p; int step = -1;
-            const size_t rb = q38cc_plan_fit(m, &base, 0, room, &p, &step);
-            if (!rb) { none++; prev = 1 << 30; continue; }
+            const size_t rb = q38cc_plan_fit(m, &base, K0, room, &p, &step);
+            if (!rb) {   /* then the last two steps: the staging and the mirrors' start lowered, nothing else changed */
+                none++; prev = 1 << 30;
+                Q38CCPlan q; int qs;
+                const size_t rq = q38cc_plan_fit(m, &base, 0, room, &q, &qs);
+                if (rq) { last++; if (rq > room || q.ctx > ctx || q.stage > base.stage || (q.ctx == ctx && q.stage == base.stage)) bad_last++; }
+                continue;
+            }
             plans++;
             if (rb > room || rb != q38cc_reserve_plan(m, &p)) bad_fit++;
             if (step < prev) bad_mono++;                                       /* less room, an earlier step */
@@ -464,14 +473,15 @@ static void plan_table(void) {
             if (p.ctx != ctx || p.stage != base.stage || p.kvh != base.kvh) bad_keep++;
             /* what the user set */
             Q38CCPlan k; int ks;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &k, &ks) && k.rows != base.rows) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_LM, room, &k, &ks) && k.lm != base.lm) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_HEAD, room, &k, &ks) && !k.head) bad_keep++;
-            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS | Q38CC_KEEP_LM | Q38CC_KEEP_HEAD, room, &k, &ks) && asked > room) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_ROWS, room, &k, &ks) && k.rows != base.rows) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_LM, room, &k, &ks) && k.lm != base.lm) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_HEAD, room, &k, &ks) && !k.head) bad_keep++;
+            if (q38cc_plan_fit(m, &base, K0 | Q38CC_KEEP_ROWS | Q38CC_KEEP_LM | Q38CC_KEEP_HEAD, room, &k, &ks) && asked > room) bad_keep++;
         }
     }
-    printf("  %d plans, %d rooms with none\n", plans, none);
+    printf("  %d plans, %d rooms with none, %d of them a plan with the staging or the mirrors' start lowered\n", plans, none, last);
     tk(plans > 200 && none > 0, "the table has rooms that fit a plan and rooms that fit none");
+    tk(last > 0 && !bad_last, "where none fits, the staging or the mirrors' first capacity lowered, within the room");
     tk(!bad_fit, "a plan's reserve is within the room, and is the reserve of that plan");
     tk(!bad_mono, "less room never gives an earlier step");
     tk(!bad_same, "room for what was asked leaves the plan as it is");
@@ -503,7 +513,9 @@ static void plan_table(void) {
            "a byte short of 256 rows and a 256-row segment: the head off, and the largest rows and segment that fit without it"); }
       tk(!q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &p, &step) || p.rows == 2048,
          "COLI_CUDA_CHAIN_ROWS set: its rows or no plan");
-      tk(!q38cc_plan_fit(m, &base, 0, GiB, &p, &step), "65536 positions into 1 GiB: no plan"); }
+      tk(!q38cc_plan_fit(m, &base, K0, GiB, &p, &step), "65536 positions into 1 GiB, the staging and the mirrors' start kept: no plan");
+      tk(q38cc_plan_fit(m, &base, 0, GiB, &p, &step) && p.ctx < 65536 && p.rows == 256 && !p.head,
+         "65536 positions into 1 GiB: the mirrors start lower, 256 rows, the head off"); }
     free(m->L); free(c->is_attn); free(m);
 }
 
