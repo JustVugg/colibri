@@ -484,6 +484,52 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     d->blocks++; d->ms += (now_s() - t0) * 1e3;
     return k;
 }
+/* The cache's rows [0, n) on the host, every layer's K and V, head by head: a prefix store checkpoint's, so a
+ * conversation the target takes from the store drafts from its first step instead of standing down until a
+ * prompt from position 0 (#3442). The rows are the drafter's own: kept only while they are ids[0, n)'s. */
+typedef struct { int n, L, KV, hd; float *k, *v; } DfRows;
+static void df_rows_free(DfRows *r) { free(r->k); free(r->v); memset(r, 0, sizeof *r); }
+static size_t df_rows_bytes(const DfRows *r) { return r->k ? 2 * (size_t)r->n * r->L * r->KV * r->hd * sizeof(float) : 0; }
+/* rows [0, n) into r when the cache holds them as ids[0, n)'s; 0 (r empty) otherwise */
+static int df_rows_save(DfDrafter *d, const int *ids, int n, DfRows *r) {
+    memset(r, 0, sizeof *r);
+    if (!d->on || n < 1 || !ids || d->len < n || n > d->cap || memcmp(d->ids, ids, (size_t)n * sizeof(int))) return 0;
+    const size_t per = (size_t)n * d->hd, all = (size_t)d->L * d->KV * per;
+    r->k = (float *)malloc(all * sizeof(float)); r->v = (float *)malloc(all * sizeof(float));
+    int ok = r->k && r->v;
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
+        const size_t src = (size_t)lh * d->cap * d->hd;
+        ok = cc_read(d->kc, src, r->k + (size_t)lh * per, per * sizeof(float)) &&
+             cc_read(d->vc, src, r->v + (size_t)lh * per, per * sizeof(float));
+    }
+    if (!ok) { df_rows_free(r); return 0; }
+    r->n = n; r->L = d->L; r->KV = d->KV; r->hd = d->hd;
+    return 1;
+}
+/* r's rows back into the cache as ids[0, r->n)'s: the next forward from r->n finds them its own (df_note).
+ * 0 when r has none or another drafter's shape; a failed write leaves the cache empty. */
+static int df_rows_load(DfDrafter *d, const DfRows *r, const int *ids) {
+    if (!d->on || !r->k || !ids || r->L != d->L || r->KV != d->KV || r->hd != d->hd || r->n < 1 || r->n > d->cap) return 0;
+    if (r->n > d->ids_cap) {
+        int c = d->ids_cap ? d->ids_cap : 1024;
+        while (c < r->n) c *= 2;
+        int *t = (int *)realloc(d->ids, (size_t)c * sizeof(int));
+        if (!t) return 0;
+        d->ids = t; d->ids_cap = c;
+    }
+    const size_t per = (size_t)r->n * d->hd;
+    int ok = cc_begin();
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
+        const size_t dst = (size_t)lh * d->cap * d->hd;
+        ok = cc_write(d->kc, dst, r->k + (size_t)lh * per, per * sizeof(float)) &&
+             cc_write(d->vc, dst, r->v + (size_t)lh * per, per * sizeof(float));
+    }
+    ok = cc_submit(1) && ok;
+    if (!ok) { d->len = 0; return 0; }
+    memcpy(d->ids, ids, (size_t)r->n * sizeof(int));
+    d->len = r->n; d->fed = 0;
+    return 1;
+}
 static void df_report(const DfDrafter *d) {
     if (!d->on && !d->blocks) return;
     fprintf(stderr, "[dflash] %llu blocks (%.2f ms each), %llu context rows (%.3f ms each)\n", d->blocks,
