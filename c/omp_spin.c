@@ -296,7 +296,7 @@ static void os_parallel(void (*fn)(void *), void *data, unsigned num_threads, co
     os_init();
     const OsThread saved = os_t;
     int n = num_threads ? (num_threads > OS_MAX ? OS_MAX : (int)num_threads) : os_icv();
-    OsPool *p = n > 1 && saved.active < os_max_active ? os_take() : NULL;
+    OsPool *p = n > 1 && saved.active < __atomic_load_n(&os_max_active, __ATOMIC_RELAXED) ? os_take() : NULL;
     if (p) {
         os_grow(p, n - 1);
         if (n > p->nworkers + 1) n = p->nworkers + 1;
@@ -540,8 +540,8 @@ int omp_get_max_threads(void) { os_init(); return os_icv(); }
 void omp_set_num_threads(int n) { os_init(); os_t.icv = n > 0 ? (n > OS_MAX ? OS_MAX : n) : os_t.icv; }
 int omp_in_parallel(void) { return os_t.active > 0; }
 int omp_get_level(void) { return os_t.level; }
-void omp_set_max_active_levels(int n) { os_init(); if (n >= 0) os_max_active = n; }
-int omp_get_max_active_levels(void) { os_init(); return os_max_active; }
+void omp_set_max_active_levels(int n) { os_init(); if (n >= 0) __atomic_store_n(&os_max_active, n, __ATOMIC_RELAXED); }
+int omp_get_max_active_levels(void) { os_init(); return __atomic_load_n(&os_max_active, __ATOMIC_RELAXED); }
 int omp_get_num_procs(void) { os_init(); return os_procs_n; }
 double omp_get_wtime(void) {
     struct timespec ts;
