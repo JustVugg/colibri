@@ -694,6 +694,12 @@ typedef struct ColiCudaChainOps {
     /* moe_xq: moe with x's rows quantized already in xq (router_route's, x's rows packed from its start), the same bits; an xq
      * it cannot read (too small, another layout) left aside. 1 done, 0 a failure */
     int (*moe_xq)(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p);
+    /* moe_scratch_trim: the backend's scratch of the routed experts and the mixes back to the card, the streams' kernels
+     * done first (it grows again as a call needs); the bytes freed */
+    size_t (*moe_scratch_trim)(void);
+    /* host_down_n: host_up_n from the device into page-locked host memory (dst[i] the host's, src[i] the
+     * device's), host_up_done's tickets */
+    int  (*host_down_n)(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -831,6 +837,11 @@ static inline int cc_moe_xq(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *
     if (xq && o && o->size >= offsetof(ColiCudaChainOps, moe_xq) + sizeof o->moe_xq && o->moe_xq) return o->moe_xq(tab, x, xq, ids, w, hid, y, hy, p);
     return cc_moe(tab, x, ids, w, hid, y, hy, p);
 }
+static inline size_t cc_moe_scratch_trim(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, moe_scratch_trim) + sizeof o->moe_scratch_trim && o->moe_scratch_trim
+           ? o->moe_scratch_trim() : 0;
+}
 static inline int cc_signal(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->signal(flag, word, v) : 0; }
 static inline int cc_wait_host(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->wait_host(flag, word, v) : 0; }
 /* A hybrid step's wait (cc_wait_host on word 0) has a bound: the device that stopped waiting
@@ -874,6 +885,13 @@ static inline int cc_host_up_many(void *const *dst, const void *const *src, cons
     if (t && t->size >= offsetof(ColiCudaChainOps, host_up_n) + sizeof t->host_up_n && t->host_up_n) return t->host_up_n(dst, src, bytes, n, ticket);
     for (int i = 0; i < n; i++) if (!cc_host_up(dst[i], src[i], bytes[i], ticket)) return 0;
     return 1;
+}
+static inline int cc_host_down_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_host_up_ready() && t->size >= offsetof(ColiCudaChainOps, host_down_n) + sizeof t->host_down_n && t->host_down_n;
+}
+static inline int cc_host_down_many(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket) {
+    return n > 0 && cc_host_down_ready() ? cc_ops()->host_down_n(dst, src, bytes, n, ticket) : 0;
 }
 static inline int cc_moe_cols_ready(void) {
     const ColiCudaChainOps *t = cc_ops();

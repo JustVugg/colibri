@@ -805,7 +805,10 @@ int main(void) {
         char *spec = strdup(getenv("BENCH_MOE")), *save = NULL;
         for (char *tok = strtok_r(spec, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             int tg = 0, td = 0, S = 0;
-            if (sscanf(tok, "%d:%d:%d", &tg, &td, &S) == 3) bench_moe(tg, td, S, 10, 512, 2560, 640, 10);
+            /* BENCH_MOE_SHAPE="K:E:D:I": another model's (Qwen4: 8:256:2048:512) */
+            int K = 10, E = 512, D = 2560, I = 640;
+            if (getenv("BENCH_MOE_SHAPE") && sscanf(getenv("BENCH_MOE_SHAPE"), "%d:%d:%d:%d", &K, &E, &D, &I) != 4) { K = 10; E = 512; D = 2560; I = 640; }
+            if (sscanf(tok, "%d:%d:%d", &tg, &td, &S) == 3) bench_moe(tg, td, S, K, E, D, I, 10);
         }
         free(spec); cudaFree(g_tab);
         printf(fails ? "FAILED: %d\n" : "OK\n", fails);

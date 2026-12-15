@@ -5694,6 +5694,12 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
                                                      (void *)c->stream))) { c->lost = 1; return 0; }
     return 1;
 }
+/* the backend's scratch of the routed experts and the mixes back to the card (it grows again as a call needs); the bytes */
+extern "C" size_t coli_cuda_hcm_scratch_trim(int device);
+static size_t cc_moe_scratch_trim(void) {
+    CcCtx *c = live();
+    return c ? coli_cuda_hcm_scratch_trim(c->device) : 0;
+}
 /* a hyper-connection read's up projection and mix (coli_cuda_tensor_gemm_hcmix_async): -1 not taken */
 static int cc_matmul_hcmix(ColiCudaTensor *t, CcBuf *x, size_t x_off, CcBuf *hn, CcBuf *y, int n, int H, int C, float fc) {
     CcCtx *c = live();
@@ -6012,7 +6018,7 @@ static int cc_up_batch_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_UP_BATCH"); on = !(e && *e == '0'); }
     return on;
 }
-static int cc_host_up_n(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket) {
+static int cc_host_xfer_n(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket, int down) {
     CcCtx *c = live();
     if (!c || !dst || !src || !bytes || n < 1 || !ticket) return 0;
     for (int i = 0; i < n; i++) if (!dst[i] || !src[i]) return 0;
@@ -6040,11 +6046,18 @@ static int cc_host_up_n(void *const *dst, const void *const *src, const size_t *
     }
 #endif
     for (int i = 0; i < n && !sent; i++)
-        if (!cc_ok(c, cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, c->cs), "host up")) return 0;
+        if (!cc_ok(c, cudaMemcpyAsync(dst[i], src[i], bytes[i], down ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, c->cs), "host up")) return 0;
     if (!cc_ok(c, cudaEventRecord(ev, c->cs), "host up mark")) return 0;
-    for (int i = 0; i < n; i++) g_st.bytes_up += bytes[i];
+    for (int i = 0; i < n && !down; i++) g_st.bytes_up += bytes[i];
     *ticket = t;
     return 1;
+}
+static int cc_host_up_n(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket) {
+    return cc_host_xfer_n(dst, src, bytes, n, ticket, 0);
+}
+/* host_up_n the other way: device bytes into page-locked host memory, the same stream and tickets */
+static int cc_host_down_n(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket) {
+    return cc_host_xfer_n(dst, src, bytes, n, ticket, 1);
 }
 static int cc_host_up_done(unsigned ticket) {
     CcCtx *c = live();
@@ -6755,5 +6768,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_kv_store,
     cc_router_route,
     cc_moe_xq,
+    cc_moe_scratch_trim,
+    cc_host_down_n,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

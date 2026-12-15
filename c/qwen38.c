@@ -1166,6 +1166,7 @@ static void q38_df_attach(Model *m) {
 #else
 static int q38_df_on(void) { return 0; }
 #endif
+static SpecGate g_q38_gate_last; static int g_q38_gate_kept;   /* the last request's gate (spec_gate_carry) */
 static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     Q38Spec sp; memset(&sp, 0, sizeof sp);
     sp.on = m->mtp || q38_df_on();
@@ -1187,8 +1188,10 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     sp.lk_force = q38_spec_force_mode("COLI_LOOKUP_FORCE", getenv("COLI_LOOKUP_FORCE"), Q38_SPEC_ROWS - 1, 1,
                                       &sp.lk_force_row);
     spec_gate_init(&sp.gate, !q38_env_bool("COLI_SPEC_GATE", 1));
+    if (g_q38_gate_kept) spec_gate_carry(&sp.gate, &g_q38_gate_last, 4.0);
     if (q38_df_on() && !sp.gate.off) sp.gate.since_plain = SPEC_REFRESH;   /* DFlash2: a request's first step plain, T(1) measured */
     sp.pstep = q38_env_bool("Q38_MTP_PSTEP", q38_df_on() ? 1 : m->mtp_pstep);   /* off by default: measured 1-5% slower on the Vulkan chain at depth 2; on beside the CUDA chain's card head (q38_mtp_card_defaults) */
+    sp.pfirst = q38_env_bool("Q38_MTP_PFIRST", 1);
     if (sp.lookup && prompt && np > 0) {
         sp.hist_cap = np + 256;
         sp.hist = (int *)malloc((size_t)sp.hist_cap * sizeof(int));
@@ -2173,7 +2176,14 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
     if(g_echo_k>0||(m->vis_map&&m->vis_rows_n>0))return step(m,ids+from,np-from,from);
     /* a chain's segment is the one its own layer-by-layer prompt takes (q38cc_lm_rows), so it
      * does the same work as when it took the prompt in one call */
-    const int seg=coli_prompt_segment_rows(chain?8192:2048);
+    int seg_def=chain?8192:2048;
+#ifdef COLI_CUDA
+    /* the CUDA chain reads a prompt longer than its segment in the experts' arena's loan (q38cc_lend), up to 16384
+     * rows a segment: one forward then, where RAM has the rows' streams twice over (32 KiB a row), so the experts
+     * the card lacks cross the bus once and not once a segment */
+    if(g_cuda_chain&&np-from>8192&&q38cc_lend_on()&&compat_mem_available_gb()>=3.0)seg_def=Q38CC_LEND_SEG;
+#endif
+    const int seg=coli_prompt_segment_rows(seg_def);
     if(!ctl){
         float *lo=NULL;
         for(int at=from;at<np;){
@@ -3428,6 +3438,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
     q38_tm_report_bank(&timers,"request");
     q38_report_request_split(m,&clk,q->id);
     {char scope[96];snprintf(scope,sizeof scope,"turn %s",q->id);q38_spec_report(m,&spec,scope);q38_vocab_report(m,scope);}
+    g_q38_gate_last = spec.gate; g_q38_gate_kept = 1;
     q38_spec_free(&spec);
     return input_eof?-1:0;
 }
@@ -4143,10 +4154,15 @@ int main(int argc, char **argv) {
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
     if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
         const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
+        /* Fewer than half of the main experts on the card: one draft a verify, not the card head's three. The second
+         * row then costs a quarter of a step (the routes it adds are mostly the card's: 82 % of them with 18 % of the
+         * experts resident) and seven drafts in ten stand, where the deeper drafts stood one time in seven. It used
+         * to turn the head off here: Qwen4-35B-A3B IQ3_XXS on 7.4 GiB of free VRAM, 131072 positions, 52-61 tok/s
+         * without the drafts and 64-67 with one. Q38_MTP=0 turns them off, Q38_MTP_DRAFTS sets the depth. */
         if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
-            m.mtp = 0;
-            q38cc_head_card_free(&m);
-            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
+            m.mtp_drafts = 1;   /* by its probability too (Q38_MTP_PFIRST): a doubtful one leaves a plain step */
+            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: one draft a verify (<50%% main experts on card; "
+                            "Q38_MTP_DRAFTS sets the depth, Q38_MTP=0 turns it off)\n");
         }
     }
     if (g_cuda_chain) q38cc_pool_init(&m);    /* the experts the card leaves, in RAM it reads over the bus */
@@ -4289,6 +4305,7 @@ int main(int argc, char **argv) {
     if (g_ttft >= 0) fprintf(stderr, "TTFT: %.2f s (time to first token)\n", g_ttft);
     q38_spec_report(&m, &g_q38_run_spec, "run");
     q38_vocab_report(&m, "run");
+    g_q38_gate_last = g_q38_run_spec.gate; g_q38_gate_kept = 1;
     q38_spec_free(&g_q38_run_spec);
     if (g_q38_mtp_dump) { fclose(g_q38_mtp_dump); g_q38_mtp_dump = NULL; }
     tm_report(&m);
@@ -4787,8 +4804,8 @@ static void q38_vk_tier_start(Model *m,int cap){
     }
     g_q38_vk_slot_bytes=ram_expert;
     /* the chain's own mirrors, and every expert's room: the planned places come out of what is past them (#3325) */
-    const size_t chain_own=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m)):0;
     const size_t every_expert=ram_expert*(size_t)c->experts*(size_t)c->layers;
+    const size_t chain_own=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m),q38_vk_dense_bytes(m)+every_expert):0;
     int igpu=q38_mtp_igpu_wanted(m,coli_vk_device_igpu_many_cu(),g_vk_chain==COLI_VK_CHAIN_ON);
     VktConfig vc={.engine="qwen38",.layers=c->layers,.experts=c->experts,.hidden=H,.inter=F,.topk=c->topk,
                   .gate_up=f,.down=fd,.act=VKT_ACT_SWIGLU,

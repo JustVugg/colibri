@@ -53,6 +53,9 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
  * verify copied after that row: one copy slot per row but the last. */
 #define Q38_SPEC_ROWS 8
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
+/* the drafts a verify may take where the device holds its state copies for no more (the CUDA chain beside a
+ * card short of the experts, q38cc_forward); 0: Q38_SPEC_ROWS - 1 */
+static int g_q38_spec_cap;
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
 typedef struct {
@@ -5080,11 +5083,13 @@ static void q38cc_places_plan_at_tier(Model *m);
  * (q38cc_reserve_fit, qwen38_cuda_chain.h: a chunk's rows, a layer-major segment, the MTP head, in that order) */
 static Model *g_q38cc_fit_model;
 static size_t q38cc_reserve_fit(size_t room);
+static size_t q38cc_reserve_planned(size_t room);   /* qwen38_cuda_chain.h */
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
+    qt_trunk_offer_plan(q38cc_reserve_planned);   /* the mirrors' first capacity for the room the trunk leaves */
     const int ctx=m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx(), first=q38cc_kv_start_of(ctx);
     if(first<ctx)
         fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d of the context's %d positions, grown as a "
@@ -7716,6 +7721,7 @@ typedef struct {
      * hand out (its draft ids[ahead_i] must be the caller's pick) */
     int ahead_n, ahead_i, ahead_pos, ahead_src, head_ok;
     int pstep;                   /* Q38_MTP_PSTEP: the verify's depth from the drafts' own probabilities */
+    int pfirst;                  /* Q38_MTP_PFIRST: the first draft's too (none: a plain step) */
     float ahead_p[Q38_SPEC_ROWS];/* those probabilities, for the gate once the verify is judged */
     int ids[Q38_SPEC_ROWS];
     float *ahead_logit, *ahead_streams;
@@ -7944,9 +7950,13 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
              * The first stays (the head pass that made it is a plain step's too). */
             int known=1;
             for(int j=0;j<k;j++)known=known&&sp->ahead_p[j]>=0.0f;
-            if(sp->pstep&&sp->depth&&known&&!sp->force&&k>1){   /* a fixed depth: see qwen36.c */
+            if(sp->pstep&&sp->depth&&known&&!sp->force&&(k>1||sp->pfirst)){   /* a fixed depth: see qwen36.c */
                 int kp=spec_gate_pick_p(&sp->gate,SPEC_SRC_MTP,k,sp->ahead_p,NULL);
-                k=kp<1?1:kp;
+                /* none: a plain step, where the first draft's own probability leaves a verify's second row worth
+                 * less than it costs (Q38_MTP_PFIRST; the head's pass that made it is that step's too). Qwen4-35B-A3B
+                 * IQ3_XXS on an RTX PRO 4000, a 300-token answer: 217 drafts for 91 accepted, a second row
+                 * 1.24 times a step */
+                k=kp<1&&!sp->pfirst?1:kp;
             }
             t_verify+=now_s()-t_first;   /* the deeper drafts are the gate's d, not the verify's */
             if(sp->force)for(int j=1;j<=k;j++){
@@ -7957,7 +7967,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     }
     if(!k){
         sp->forwards++;
-        double t0=now_s();
+        double t0=t_verify?t_verify:now_s();   /* with the head's pass, where a draft was made and left */
         if(sp->greedy){m->greedy_out=&sp->next_tok;m->greedy_done=0;}
         float *logit=step(m,&tok,1,pos);
         m->greedy_out=NULL;
@@ -7968,6 +7978,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     /* the head reads its pending rows before the verify's: the MTP draft did, a
      * lookup verify has them take `tok` here */
     if(!t_verify)t_verify=now_s();
+    if(g_q38_spec_cap>0&&k>g_q38_spec_cap)k=g_q38_spec_cap;   /* the drafts past the device's copies go unverified */
     if(m->mtp&&src!=SPEC_SRC_MTP&&m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos)
         q38_mtp_take_pending(m,tok,NULL,NULL);
     /* the rows no draft above asked for, asked together: the head's last draft's (known only as

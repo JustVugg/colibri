@@ -3480,6 +3480,14 @@ static void host_init(long long all) {
     if (left <= 0) return;
     const double GiB = 1073741824.0;
     double want = g && *g ? atof(g) * GiB : (double)mem_available() - 4.0 * GiB - (double)T.c.ram_later;
+    /* 4 GiB of the RAM stay free. Where that leaves the pool short of the experts the device leaves, down to 1.5 for
+     * as much as holds them all, else 2: a pool short of a few experts ends every prompt chunk's frame for the host
+     * (the others from the RAM cache or the disk). Qwen4-35B-A3B IQ3_XXS, 7.4 GiB of free VRAM and 19 GB of RAM: 6096
+     * of 7724 experts in the pool, 2.01 GiB short, a 12564-token prompt in 57 s against 31 with them all. */
+    if (!(g && *g)) {
+        const double need = (double)left * (double)T.exp_bytes + (double)((size_t)256 << 20);
+        if (want < need) want = want + 2.5 * GiB >= need ? need : want + 2.0 * GiB;
+    }
     /* The driver's heap for the system RAM the device reads (coli_vk_tier_host_heap_room) is
      * not all the RAM: about half of it on Windows, three quarters with NVIDIA's on Linux.
      * Past its room the pool's blocks are refused, and the experts planned there were in
@@ -3804,7 +3812,18 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     int have = coli_vk_mem_budget(&used, &bud);
     double heap_free = have ? (bud - used) * 1e9 : (double)coli_vk_device_local_bytes() * 0.8;
     T.uma = coli_vk_device_shares_ram();
-    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", 1.0) * GiB;
+    /* the reserve: 1 GiB, and half of it on a discrete card of 8.5 GiB or less (0.625 under Windows, whose driver
+     * pages a card's memory to RAM near its end): a gigabyte is an eighth of such a card and about 900 of
+     * Qwen4-35B-A3B's IQ3_XXS experts (7.4 GiB free, 131072 positions: 29-30 -> 36-38 tok/s at 0.3) */
+    double reserve_def = 1.0;
+    if (!T.uma && coli_vk_device_local_bytes() > 0 && (double)coli_vk_device_local_bytes() <= 8.5 * GiB) {
+#ifdef _WIN32
+        reserve_def = 0.625;
+#else
+        reserve_def = 0.5;
+#endif
+    }
+    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
     const char *cap = getenv("COLI_VK_TIER_GB");
