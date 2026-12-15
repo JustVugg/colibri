@@ -468,8 +468,10 @@ denoising, 7.5 s of VAE (6.1 s of it on the device; 8.0 s on the CPU). At 1024x1
 the VAE takes 24 s on the 780M against the CPU's 28 to 30: an integrated GPU's f32
 products gain little there, a discrete card's more. Loading went from 34 s to 7.5 s in this release: four
 layers at once, each matrix quantized straight from its bf16 rows
-(`COLI_IMG_LOAD_THREADS` sets how many; each holds one matrix's bf16 bytes, up to
-about 140 MB, while it quantizes). On a 1024x1024 step the 780M spends half the
+(`COLI_IMG_LOAD_THREADS` sets how many, 4 by default and 16 with 16 GB available or
+more; each holds one matrix's bf16 bytes, up to about 140 MB, while it quantizes; a DGX
+Spark loads the Turbo checkpoint in 13.6 s with 16 against 38.9 with 4). On a 1024x1024
+step the 780M spends half the
 time in the attention (the image tokens over each other, 4096 of them), the other
 half in the matrices. A discrete card has not been measured on this path yet; the
 matrices-one-by-one path took a 512x512 step in 4.5 s on an RTX 5060 Ti 16 GB

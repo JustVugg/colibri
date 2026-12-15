@@ -1189,11 +1189,11 @@ hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda.h cuda_chain.h cu_t
 		-L"$(HIP_LIB_DIR)" -lamdhip64 \
 		backend_cuda.cu cuda_chain.cu cu_xb.cu -o coli_hip.dll
 
-backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h .build-config
+backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h cuda_uma.h .build-config
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink.cu -o $@
 
-backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_route.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
+backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_uma.h cuda_route.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda.cu -o $@
 
@@ -1205,14 +1205,14 @@ cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_route.cuh cuda_dsv4c.cuh cuda_glm5
 
 # The routed-expert tier on a CUDA device: vk_tier.c's logic (cu_tier.c compiles it again,
 # cu_tier.h) over the device side in cu_xb.cu (cu_tier_ops.h).
-cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_chain.h vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
+cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_uma.h cuda_chain.h vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cu_xb.cu -o $@
 cu_tier.o: cu_tier.c vk_tier.c vk_tier.h cu_tier.h cu_tier_ops.h .build-config
 	$(CC) $(CFLAGS) -c cu_tier.c -o $@
 
 
-backend_cuda_dsv4.o: backend_cuda_dsv4.cu backend_cuda_dsv4.h backend_cuda_dsv4_quant.cuh ledger_map.h .build-config $(DSV4_DEEPGEMM_DEP)
+backend_cuda_dsv4.o: backend_cuda_dsv4.cu backend_cuda_dsv4.h cuda_uma.h backend_cuda_dsv4_quant.cuh ledger_map.h .build-config $(DSV4_DEEPGEMM_DEP)
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_dsv4.cu -o $@
 
@@ -1935,7 +1935,9 @@ mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 # machine with a card: make CUDA=1 mimo-cuda-chain-check
 .PHONY: mimo-cuda-chain-check
 mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
-	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
+	$(PYTHON) tools/make_mimo_tiny.py --output ./mimo_tiny_mtp --force --mtp 3
+	cp mimo_tiny/ref.json mimo_tiny_mtp/ref.json
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny --mtp-fixture ./mimo_tiny_mtp
 
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs
@@ -3348,6 +3350,10 @@ tests/deepseek_v4_native_quant.o: deepseek_v4.c .build-config
 tests/test_affine_quant$(EXE): tests/test_affine_quant.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# quant.h's CPU MXFP4 matmuls (float and int8 activations) against a double reference: AVX2, NEON or the scalar loop
+tests/test_mxfp4_cpu$(EXE): tests/test_mxfp4_cpu.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_qpack$(EXE): tests/test_qpack.c tests/qpack.o
 	$(CC) $(CFLAGS) tests/test_qpack.c tests/qpack.o -o $@ $(LDFLAGS)
 # qpack.c as its own object, compiled with the flags this test gave it on the
@@ -3650,6 +3656,10 @@ tests/test_qwen36_tier_int8$(EXE): tests/test_qwen36_tier_int8.c qwen36_tier.c
 # A GGUF's experts on the same fake backend (qt_init_gguf): the file's rows as the backend's
 # block formats, each layer's own types, and swaps only between same-typed layers.
 tests/test_qwen36_tier_gguf$(EXE): tests/test_qwen36_tier_gguf.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# int4 experts with group scales in the tier's arena (coli_cuda_tensor_upload_g_at), and without it
+tests/test_qwen36_tier_int4_arena$(EXE): tests/test_qwen36_tier_int4_arena.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
 # Same fake backend (tests/qwen36_fake_cuda.h), two devices: proves the tier's

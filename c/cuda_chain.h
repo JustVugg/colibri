@@ -125,7 +125,8 @@ typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row
  * picks, the lower expert on a tie, in rank order into ids (i_off + s*i_row, -1 for a
  * slot no finite pick fills), their scores into w (w_off + s*w_row), divided by their
  * sum plus norm_eps with norm 1 (when that is above 0) or norm 2 (from K > 1 only),
- * times scale. ids holds ints. */
+ * times scale. ids holds ints. n_group -1 (CC_ROUTE_GIVEN): the picks are given, K ints a row in bias at
+ * b_off + s*K (has_bias 0), only their weights computed. */
 /* the bytes of a row of I inputs in the backend's quantized form (cuda_bd.cuh's bd_x_bytes(I, 1): int8 codes, a scale per
  * 32, code sums per 16), I a multiple of 128: cc_router_route's xq, a row after another */
 static inline size_t cc_xq_row_bytes(int I) { return (size_t)(I / 16 + I / 128 + 1) * 16 + (size_t)(I / 32) * 4 + (size_t)(I / 16) * 4; }
@@ -156,7 +157,8 @@ typedef struct { const void *g, *u, *d; const float *gs, *us, *ds; int planar, h
  * 128 x 128 block: the tier's formats; 100 + t a GGUF's ggml type t, fmt_d down's, the types
  * with cuda_bd.cuh's integer step), D and I multiples of 32 up to CC_MOE_DIM_MAX. hid holds S*K rows of
  * I floats (act 0 silu(gate) * up; act 1 SiTU-GLU, act_a * tanh(g / act_a) * sigmoid(g) *
- * act_b * tanh(u / act_b), Inkling-2's, a decode step's rows only) and then S*K rows of D (down's
+ * act_b * tanh(u / act_b), Inkling-2's, a decode step's rows only; act 2 silu(min(g, act_a)) * clamp(u, -act_a, act_a),
+ * GLM-5.3's, with CC_MOE_CLAMP) and then S*K rows of D (down's
  * output). parts 1: the experts the table holds; parts 2: y (y_off + s*y_row) = the
  * host's row (hy at h_off + s*D, h_off >= 0; else 0) plus each slot the table holds,
  * w * down's output, in rank order (the CPU tier's order: its misses, then the device's
@@ -186,7 +188,7 @@ typedef struct {
 /* the ggml types cc_moe takes for a GGUF's experts (CcMoe.fmt >= 100: cuda_bd.cuh's integer step) */
 static inline int cc_moe_block_type(int t) {
     return t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 ||
-           t == 21 || t == 22 || t == 23 || t == 29 || t == 42;
+           t == 21 || t == 22 || t == 23 || t == 29 || t == 39 || t == 42;
 }
 /* More rows than this (a prompt chunk): the slots sorted by expert and each expert's rows
  * through the tensor cores' GEMM where the device has it (gate and up, then down); hid
@@ -704,6 +706,9 @@ typedef struct ColiCudaChainOps {
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
+#define CC_INK2_MOE_ROWS_I4 8   /* and the tier's int4 experts (any group a multiple of 16; nibbles v + 8 read as the GEMV's) */
+#define CC_MOE_CLAMP 16   /* cc_moe's act 2, the clamped SwiGLU (GLM-5.3's), in a decode step's rows and a GGUF's prompt rows */
+#define CC_ROUTE_GIVEN 32   /* cc_route with n_group -1: the picks given (ints in bias at b_off + s*K), the weights computed: a hash-routed layer's */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
