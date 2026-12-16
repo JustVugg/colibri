@@ -646,7 +646,12 @@ static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int
     ColiCudaTensor *aw[5] = {ch->t_q[i], ch->t_r[i], ch->t_ag[i], ch->t_k[i], ch->t_v[i]};
     CcBuf *ay[5] = {ch->q, ch->r, ch->gt, ch->kvs, ch->kvs};
     const size_t ayo[5] = {0, 0, 0, 0, vs};
-    int ok = sep ? cc_matmul_n(aw, 3, ch->nq, 0, ay, ayo, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
+    /* a lone row's k and v of their own rows in the same launch (cc_matmul_nx), as the reference engine's takes an
+     * input a projection */
+    CcBuf *ax[5] = {ch->nq, ch->nq, ch->nq, xk, xv};
+    const size_t axo[5] = {0, 0, 0, 0, 0};
+    int ok = sep && n == 1 && !ch->mx_rows ? cc_matmul_nx(aw, 5, ax, axo, ay, ayo)
+           : sep ? cc_matmul_n(aw, 3, ch->nq, 0, ay, ayo, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
                    cc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n)
                  : cc_matmul_n(aw, 5, ch->nq, 0, ay, ayo, n);
     ok = ok && cc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)2 * R, n);

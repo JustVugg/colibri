@@ -386,6 +386,38 @@ static void test_sconv_add(int C, int CK, int add) {
     for (CcBuf *b : bs) T->free(b);
 }
 
+/* matmul_multi_x: one row's Q8_0 matmuls, each of its own x, in one launch against each alone: the same bits */
+static void test_multi_x(int I) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, matmul_multi_x) + sizeof T->matmul_multi_x && T->matmul_multi_x)) return;
+    const int n = 5, Os[5] = {3072, 384, 3072, 1024, 1024}, rb = I / 32 * 34;
+    static const uint16_t scl[3] = {0x2400, 0x2800, 0x2C00};
+    ColiCudaTensor *t[5] = {}; CcBuf *x[5], *y1[5], *y2[5];
+    size_t xo[5], yo[5];
+    int ok = 1;
+    for (int k = 0; k < n; k++) {
+        std::vector<uint8_t> w8((size_t)Os[k] * rb);
+        for (int o = 0; o < Os[k]; o++) for (int b = 0; b < I / 32; b++) {
+            uint8_t *blk = w8.data() + (size_t)o * rb + (size_t)b * 34;
+            memcpy(blk, &scl[(o + b + k) % 3], 2);
+            for (int j = 0; j < 32; j++) blk[2 + j] = (uint8_t)(int8_t)(rnd() % 241 - 120);
+        }
+        ok = ok && coli_cuda_tensor_upload(&t[k], w8.data(), NULL, 108, I, Os[k], 0);
+        x[k] = k < 3 ? (k == 0 ? upf(fvec((size_t)I + 8, 2.f)) : x[0]) : upf(fvec((size_t)I + 8, 2.f));
+        xo[k] = k < 3 ? 0 : 4 * (k - 2);
+        y1[k] = T->buf((size_t)Os[k] * 4 + 64, CC_DEV); y2[k] = T->buf((size_t)Os[k] * 4 + 64, CC_DEV); yo[k] = 4;
+    }
+    ok = ok && T->begin() && T->matmul_multi_x(t, n, x, xo, y1, yo) == 1 && T->submit(1);
+    for (int k = 0; k < n && ok; k++) ok = T->begin() && T->matmul(t[k], x[k], xo[k], y2[k], yo[k], 1) && T->submit(1);
+    size_t d = 0;
+    for (int k = 0; k < n && ok; k++) {
+        std::vector<float> a = down(y1[k], 4, Os[k]), b = down(y2[k], 4, Os[k]);
+        for (int o = 0; o < Os[k]; o++) d += memcmp(&a[o], &b[o], 4) != 0;
+    }
+    printf("  %s matmul_multi_x Q8_0 I %d, 5 matrices, 3 inputs: %zu outputs differ from each alone\n", ok && !d ? "ok  " : "FAIL", I, d);
+    if (!ok || d) fails++;
+    for (int k = 0; k < n; k++) { if (k == 0 || k >= 3) T->free(x[k]); T->free(y1[k]); T->free(y2[k]); coli_cuda_tensor_free(t[k]); }
+}
+
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
     int xo = 4, row = per_row * n + 3, wo = 6, nseg = rows * per_row;
     std::vector<float> x = fvec((size_t)xo + (size_t)rows * row, 3.f), w = fvec((size_t)wo + (size_t)per_row * n, 2.f), ref = x;
@@ -626,6 +658,7 @@ int main(void) {
     test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
+    test_multi_x(2304); test_multi_x(1024);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

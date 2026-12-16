@@ -2030,8 +2030,10 @@ static int bd_gemv_xs(int I, int nr) {
 /* ep[k]: an elementwise op on matrix k's outputs as they are written, cuda_chain.cu's cc_ew_k in place with the same
  * float operations (so the same bits as the GEMV then the op): 0 none, 1 CC_EW_HC_LOW t = v / fc, t * sigmoid(t),
  * 2 CC_EW_HC_INJ 2 * sigmoid(v / fc) */
+/* xm[k]: matrix k's own row of x (NULL: the launch's x), one row, the blocks quantizing it themselves (the reference
+ * engine's multi-projection GEMV takes an input a projection): each output the bits of its own launch on that x */
 struct BdMulti { const bd_u32 *W[BD_MULTI_MAX]; float *y[BD_MULTI_MAX]; int O[BD_MULTI_MAX], b0[BD_MULTI_MAX + 1], n;
-                 int ep[BD_MULTI_MAX]; float fc[BD_MULTI_MAX]; };
+                 int ep[BD_MULTI_MAX]; float fc[BD_MULTI_MAX]; const float *xm[BD_MULTI_MAX]; };
 /* Q8_0 rows of one row of x, NW warps a block (bd_gemv_i8_k's and bd_gemv_i8_mk's form for S 1, P.n matrices, ep as there):
  * each lane's steps (MS at most) of its row loaded first, before x's quantization in the block (or gq's, x quantized once),
  * and through the grid-stride the next pass's loads in flight while this pass sums (COLI_BD_Q8_EARLY). bdi_step<8>'s
@@ -2072,7 +2074,7 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_q8e_mk(BdMulti P, int 
         uint4 *xq = bd_sm4;
         float *dx = reinterpret_cast<float *>(xq + qr);
         int *xs = reinterpret_cast<int *>(dx + nb);
-        bdx_quant(x, 1, I, xq, dx, xs);
+        bdx_quant(P.xm[m] ? P.xm[m] : x, 1, I, xq, dx, xs);
         X = {xq, dx, xs, qr, nb};
     }
     __syncthreads();
@@ -2343,7 +2345,7 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
         uint4 *xq = bd_sm4 + TW / 4;
         float *dx = reinterpret_cast<float *>(xq + nr * qr);
         int *xs = reinterpret_cast<int *>(dx + nr * nb);
-        bdx_quant(x + (size_t)s0 * I, nrow, I, xq, dx, xs);
+        bdx_quant((P.xm[m] ? P.xm[m] : x) + (size_t)s0 * I, nrow, I, xq, dx, xs);
         X = {xq, dx, xs, qr, nb};
     }
     __syncthreads();   /* the tables, and the quantized rows */
@@ -2506,6 +2508,9 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
     /* past BD_GEMV_NR rows (a lookup's verify, up to 8) only the split form: its bits for every S, as the GEMV's are the
      * multi launch's elsewhere */
     if (S > BD_GEMV_NR && !split_on) return 0;
+    bool xm = false;
+    for (int k = 0; k < P.n; k++) xm |= P.xm[k] != nullptr;
+    if (xm && (S != 1 || split_on)) return 0;   /* inputs a matrix: one row, its blocks quantizing it (below) */
     if (split_on) {
         /* x quantized in each block where its rows fit in shared memory (no bdx_quant_k launch), else once */
         /* the blocks' sums (red, static: 8 warps x NR rows x 32) count against the block's shared memory too: past 48 KiB
@@ -2560,6 +2565,7 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
 #undef BD_MKS
         return 1;
     }
+    if (xm) return 0;
     const uint4 *gq = bd_xq_quant(x, S, I, st);
     if (!gq) return 0;
     if (T == 8 && nw == 2 && bd_q8_early_on() && (I / 32 + lpr - 1) / lpr <= 8) {

@@ -789,6 +789,9 @@ typedef struct ColiCudaChainOps {
     int  (*ink2_post)(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p);
     /* ink2_sconv_add: CcSconvAdd's op (a may be NULL without add). 1 done, 0 failed */
     int  (*ink2_sconv_add)(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p);
+    /* matmul_multi_x: y[k] at yo[k] = x[k] W[k]^T for one row, n tensors (2 to 6) of one type and width, each its own x
+     * (at xo[k]), in one launch, each output the bits of its own matmul. 1 done, 0 failed, -1 not taken */
+    int  (*matmul_multi_x)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -932,6 +935,17 @@ static inline int cc_matmul_n_ew(ColiCudaTensor *const *w, int n, CcBuf *x, size
     }
     for (int k = 0; k < n; k++) if (!o->matmul(w[k], x, xo, y[k], yo[k], S)) return 0;
     for (int k = 0; ew && k < n; k++) if (ew[k] && !o->ew(y[k], y[k], NULL, NULL, NULL, ew[k])) return 0;
+    return 1;
+}
+/* one row's n matmuls, each of its own x, in one launch where the backend takes them, else one by one: the same bits */
+static inline int cc_matmul_nx(ColiCudaTensor *const *w, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo) {
+    const ColiCudaChainOps *o = cc_ops();
+    if (!o) return 0;
+    if (n > 1 && o->size >= offsetof(ColiCudaChainOps, matmul_multi_x) + sizeof o->matmul_multi_x && o->matmul_multi_x) {
+        const int r = o->matmul_multi_x(w, n, x, xo, y, yo);
+        if (r >= 0) return r;
+    }
+    for (int k = 0; k < n; k++) if (!o->matmul(w[k], x[k], xo[k], y[k], yo[k], 1)) return 0;
     return 1;
 }
 /* n matmuls of the same x in one launch where the backend takes them, else one by one: the same bits either way */

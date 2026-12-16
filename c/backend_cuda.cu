@@ -6679,8 +6679,20 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
  * step's or a verify's: BD_GEMV_NR rows at most), in one launch (bd_gemv_multi_launch: x quantized once, every
  * output the bits of its own GEMV). 0: not taken here (fewer than 2 tensors, another type or width, rows bd_mmg_k
  * takes, GQ_EXACT's float form, COLI_CUDA_MULTI=0): the caller's matmuls do them. */
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc);
 extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
                                             const int *ep, const float *fc) {
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, x_dev, nullptr, S, stream, ep, fc);
+}
+/* the same for one row with each tensor's own x (xs[k]) */
+extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream) {
+    if (!xs) return 0;
+    for (int k = 0; k < n; k++) if (!xs[k] || ((uintptr_t)xs[k] & 15)) return 0;
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, xs[0], xs, 1, stream, nullptr, nullptr);
+}
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
@@ -6702,7 +6714,7 @@ extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, flo
         if (!mmq_too && bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
 #endif
         P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
-        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f;
+        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f; P.xm[k] = xs ? xs[k] : nullptr;
     }
     P.n = n;
     DeviceContext *bc = find_ctx(t[0]->device);

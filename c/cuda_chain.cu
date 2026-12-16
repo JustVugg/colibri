@@ -37,6 +37,7 @@ extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, cons
 extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu, float *y_dev, const float *x_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
                                             const int *ep, const float *fc);
+extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream);
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
@@ -6253,6 +6254,28 @@ static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo,
     g_st.matmuls += (unsigned long long)n; g_st.ops++;
     return 1;
 }
+/* matmul_multi_x: one row, each tensor its own x (x[k] at xo[k]), one launch; -1 not taken */
+static int cc_matmul_multi_x(ColiCudaTensor *const *w, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !w || !x || !xo || !y || !yo || n < 2 || n > 6) return c ? -1 : 0;
+    float *yd[6]; const float *xd[6];
+    int fmt0 = -1, I0 = 0;
+    for (int k = 0; k < n; k++) {
+        int fmt, I, O;
+        if (!w[k] || !x[k] || !y[k] || !coli_cuda_tensor_shape(w[k], &fmt, &I, &O) || coli_cuda_tensor_device(w[k]) != c->device) return 0;
+        if (fmt < 100 || (k && (fmt != fmt0 || I != I0))) return -1;
+        fmt0 = fmt; I0 = I;
+        if ((size_t)(xo[k] + (size_t)I) * 4 > x[k]->bytes || (size_t)(yo[k] + (size_t)O) * 4 > y[k]->bytes) return 0;
+        (void)fp(x[k]);
+        cc_down_access(y[k]);
+        yd[k] = y[k]->d + yo[k]; xd[k] = x[k]->d + xo[k];
+    }
+    if (c->lost) return 0;
+    g_mm_last.x = nullptr;
+    if (!coli_cuda_tensor_multi_xs_async(w, n, yd, xd, (void *)c->stream)) return -1;
+    g_st.matmuls += (unsigned long long)n; g_st.ops++;
+    return 1;
+}
 static int cc_matmul_glu(ColiCudaTensor *wg, ColiCudaTensor *wu, CcBuf *x, CcBuf *y, int S) {
     CcCtx *c = live();
     if (!c || !wg || !wu || !x || !y || S < 1) return 0;
@@ -9255,5 +9278,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_ctrl,
     cc_ink2_post,
     cc_ink2_sconv_add,
+    cc_matmul_multi_x,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
