@@ -54,6 +54,43 @@ static int serve_top_k(void){
     }
     return k;
 }
+/* The top-k head without the vocabulary's exponentials: the k largest logits in one pass
+ * (a sorted window of k), then p only for the logits within a hundredth of a temperature
+ * of the k-th (p is monotone in the logit, and a logit lower by more than that has a p
+ * strictly below the k-th's, so no tie of the full sort is missed), sorted as the full
+ * sort orders them (p descending, ids ascending). The same head, the same kept mass and
+ * the same draw as the path below: on Qwen4's 248,320 tokens 0.9-1.0 ms a token there,
+ * the whole vocabulary through expf on one thread, against one pass of compares here.
+ * 0: not taken (k above SAMPLE_FAST_K, or no room), the path below then. */
+#define SAMPLE_FAST_K 256
+static int serve_sample_topk_fast(const float *lo, int V, float temp, float top_p, int k, int nucleus, SampleProb *head){
+    if(k <= 0 || k > SAMPLE_FAST_K) return -1;
+    float win[SAMPLE_FAST_K]; int n = 0;            /* the k largest logits so far, descending */
+    for(int i=0;i<V;i++){
+        const float l = lo[i];
+        if(n == k && !(l > win[k-1])) continue;
+        int j = n < k ? n++ : k-1;
+        while(j > 0 && win[j-1] < l){ win[j] = win[j-1]; j--; }
+        win[j] = l;
+    }
+    const float mx = win[0], lk = win[n-1] - 0.01f*temp, pk = expf((win[n-1]-mx)/temp);
+    int m = 0;
+    for(int i=0;i<V;i++)
+        if(lo[i] >= lk){
+            const float p = expf((lo[i]-mx)/temp);
+            if(p >= pk) head[m++] = (SampleProb){p, i};
+        }
+    qsort(head,(size_t)m,sizeof(SampleProb),sample_prob_desc);
+    const int nk = m<k ? m : k;
+    double mass=0;
+    for(int i=0;i<nk;i++) mass+=head[i].p;
+    const double cut = nucleus ? top_p*mass : mass;
+    double kept=0; int nn=0;
+    while(nn<nk&&kept<cut) kept+=head[nn++].p;
+    double r=((double)rand()/RAND_MAX)*kept, acc=0; int pick=head[0].id;
+    for(int i=0;i<nn;i++){ acc+=head[i].p; if(acc>=r){ pick=head[i].id; break; } }
+    return pick;
+}
 static int serve_sample_k(const float *lo, int V, float temp, float top_p, int top_k){
     coli_logit_dump(lo, V);
     if(temp<=0.f) return argmax_first(lo, V);
@@ -66,6 +103,7 @@ static int serve_sample_k(const float *lo, int V, float temp, float top_p, int t
     }
     const int k = top_k > 0 && top_k < V ? top_k : 0;
     const int nucleus = top_p > 0.f && top_p < 1.f;
+    { const int fast = serve_sample_topk_fast(lo, V, temp, top_p, k, nucleus, g_serve_samp_head); if(fast >= 0) return fast; }
     float *p=g_serve_samp_p; SampleProb *head=g_serve_samp_head; float mx=lo[0];
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
     double sum=0;
