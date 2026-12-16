@@ -81,6 +81,9 @@ typedef struct {
     CcBuf **hkc, **hvc, **kpt;
     int *kpg_dirty;   /* a layer's pool laid out again (q38cc_mirror): its table emptied before its next use */
     int *kh_keep;     /* a layer's rows whose codes a growth of the mirrors left in the host's pages (q38cc_push_kvq) */
+    /* hkv_lo, hkv_hi: a layer's rows [lo, hi) whose float16 K and V the host does not hold, their codes in the host's
+     * pages alone (Q38_HOST_KV_CODES, q38cc_kv_down); q38cc_host_kv decodes them where the host reads its rows */
+    int *hkv_lo, *hkv_hi; unsigned long long hkv_skip, hkv_fill;
     int *kh_was;      /* q38cc_mirror's: kv_valid before a growth */
     unsigned long long kh_kept;   /* the rows those pushes did not code again */
     unsigned long long kp_resolves;
@@ -177,6 +180,7 @@ typedef struct {
     /* hns: a layer-major segment's next read normed by its apply (Q38_HC_SEG_NORM): its factors, gn * C floats, then the f16
      * rows from half hns_xo; hns_tag[k] the norm (its offset + 1) chunk k's rows (hns_n[k] of them) hold, 0 none */
     CcBuf *hns; size_t hns_xo; int hns_use, hns_tag[64], hns_n[64];
+    int qsc_in_carve; unsigned long long qsc_carved;   /* mirror growths that carved a chunk's QSA scores with them (Q38_QSC_CARVE) */
     unsigned long long hc_apn, hc_segn;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
@@ -400,6 +404,8 @@ static int q38cc_env_on(void) { const char *e = getenv("COLI_CUDA_CHAIN"); retur
  * whether K and V are float16 there */
 typedef struct { int rows, lm, head, head_card, ctx, kvh, kvq; size_t stage; } Q38CCPlan;
 static int g_q38cc_rows_fit;   /* the rows q38cc_reserve_fit lowered a chunk to (0: the default's) */
+#define Q38CC_ROWS_SHORT 1024
+static int g_q38cc_rows_short;   /* a card short of the experts: a chunk's rows at most these (q38cc_reserve_planned; 0: none) */
 static int q38cc_rows_env(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     if (!(e && *e) && g_q38cc_rows_fit) return g_q38cc_rows_fit;
@@ -414,6 +420,7 @@ static int q38cc_rows_for_card(int dev) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     if (e && *e) return q38cc_rows_env();
     if (g_q38cc_rows_fit) return g_q38cc_rows_fit;   /* what q38cc_reserve_fit lowered the card's default to */
+    const int rs = g_q38cc_rows_short;
     /* the card's size once: every step asks (a decode step three times), and cudaMemGetInfo took 20-47 us each on an
      * RTX PRO 4000, between a token's pick and the next step's first launch */
     static size_t tots[8];
@@ -428,10 +435,10 @@ static int q38cc_rows_for_card(int dev) {
          * 5.6 GiB the experts 512 rows cost show in the decode (17.9 s and 51-55 tok/s at 256, 13.6-13.8 s and 48-53
          * at 512), so a 6 GB card keeps 256 (19 GB of RAM, six E-cores of an i5-13500) */
         if (tot <= ((size_t)7 << 30)) return 256;
-        if (tot <= ((size_t)13 << 30)) return 512;
-        if (tot <= ((size_t)17 << 30)) return 1024;
+        if (tot <= ((size_t)13 << 30)) return rs && rs < 512 ? rs : 512;
+        if (tot <= ((size_t)17 << 30)) return rs && rs < 1024 ? rs : 1024;
     }
-    return 2048;
+    return rs && rs < 2048 ? rs : 2048;
 }
 /* COLI_CUDA_CHAIN_LM_PIPE (q38cc_forward_lm's first pass): 0 waits for each chunk's frame before recording the next */
 static int q38cc_lm_pipe_on(void) {
@@ -820,6 +827,23 @@ static size_t q38cc_reserve_planned(size_t room) {
     const char *e = getenv("COLI_CUDA_KV_START");
     g_q38cc_kv_start_fit = 0;
     if (m && g_q38_mux_slots <= 1 && room) q38cc_kv_bits_at(m, room);   /* the mirrors' bits from the room the trunk leaves */
+    /* a card whose room is short of the experts beside the chain: a chunk's rows at most Q38_ROWS_SHORT (the card's size
+     * picks them, and a 24 GB card with 8 GB free took 2048: 1.1 GiB more of the chain's for good, the experts' arena
+     * 1.95 GB. Qwen4-35B-A3B IQ3_XXS there, 2048 / 1024 / 512 rows: decode 66.5 / 75.2 / 78.4 tok/s, an 88k-token prompt
+     * 30.4 / 28.8 / 31.8 s, decode after it 39.1 / 39.1 / 45.2). COLI_CUDA_CHAIN_ROWS sets the rows by hand;
+     * Q38_ROWS_SHORT=0: the card's size alone */
+    g_q38cc_rows_short = 0;
+    if (m && room && g_q38_mux_slots <= 1) {
+        static int cap = -1;
+        if (cap < 0) { const char *e2 = getenv("Q38_ROWS_SHORT"); cap = e2 && *e2 ? atoi(e2) : Q38CC_ROWS_SHORT; if (cap < 0) cap = 0; }
+        const size_t ex = (size_t)m->c.layers * (size_t)m->c.experts * q38cc_gguf_stride(m);
+        if (cap && ex && room < ex + q38cc_reserve_bytes(m)) {
+            g_q38cc_rows_short = cap;
+            fprintf(stderr, "[chain] qwen38: the card is short of the experts (%.2f GiB of them, %.2f GiB left by the trunk): a prompt "
+                            "chunk's rows at most %d, the room the experts' (Q38_ROWS_SHORT sets it, 0 off)\n", ex / 1073741824.0,
+                    room / 1073741824.0, cap);
+        }
+    }
     if (!m || (e && *e) || g_q38_mux_slots > 1) return 0;
     const size_t experts = (size_t)m->c.layers * (size_t)m->c.experts * q38cc_gguf_stride(m);
     if (!experts) return 0;
@@ -1106,7 +1130,7 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     Q38CC_ARR(o_iqn, size_t); Q38CC_ARR(o_ikn, size_t); Q38CC_ARR(o_conv, size_t); Q38CC_ARR(o_dn, size_t);
     Q38CC_ARR(t_sg, ColiCudaTensor *); Q38CC_ARR(t_dn_ba, ColiCudaTensor *); Q38CC_ARR(rec, CcBuf *); Q38CC_ARR(ring, CcBuf *); Q38CC_ARR(rec_snap[0], CcBuf *);
     Q38CC_ARR(ring_snap[0], CcBuf *); Q38CC_ARR(kc, CcBuf *); Q38CC_ARR(vc, CcBuf *); Q38CC_ARR(ik, CcBuf *); Q38CC_ARR(pk, CcBuf *);
-    Q38CC_ARR(hkc, CcBuf *); Q38CC_ARR(hvc, CcBuf *); Q38CC_ARR(kpt, CcBuf *); Q38CC_ARR(kpg_dirty, int); Q38CC_ARR(kh_keep, int); Q38CC_ARR(kh_was, int);
+    Q38CC_ARR(hkc, CcBuf *); Q38CC_ARR(hvc, CcBuf *); Q38CC_ARR(kpt, CcBuf *); Q38CC_ARR(kpg_dirty, int); Q38CC_ARR(kh_keep, int); Q38CC_ARR(kh_was, int); Q38CC_ARR(hkv_lo, int); Q38CC_ARR(hkv_hi, int);
     Q38CC_ARR(kv_valid, int); Q38CC_ARR(pk_valid, int); Q38CC_ARR(attn_ord, int);
 #undef Q38CC_ARR
     const int want_snap0 = mux_slots <= 1 && q38cc_max_snaps(m, q38cc_mtp_planned(m)) > 0;
@@ -1328,6 +1352,9 @@ static void q38cc_mirror_free(Q38CChain *ch, const Cfg *c) {
 static int q38cc_promote_settle(Q38CChain *ch, Model *m);
 static int q38cc_pool_entry(Q38CChain *ch, Model *m, int i, int k, CcExpert *x);
 static void q38cc_lend_back(Q38CChain *ch, Model *m);
+static void q38cc_host_kv_upto(Model *m, int upto);
+static void q38cc_hkv_cut(Q38CChain *ch, const Model *m, int len);
+static void q38cc_hkv_decode(Q38CChain *ch, Model *m, int i, int a, int b);
 static int q38cc_late_want(Q38CChain *ch);
 static DfDrafter *q38cc_df(Model *m);
 /* The exact arena's last `bytes` (from its end at the start, ar_end) for the K/V mirrors: the slots there leave the
@@ -1445,6 +1472,22 @@ static int q38cc_ring_up(Q38CChain *ch, const Cfg *c, int iw, char *at) {   /* a
     cc_free(ch->kq_ring); ch->kq_ring = nr; ch->ikw = iw;   /* NULL: the rings are the carve's */
     return 1;
 }
+/* the room of each of a 4-bit cache's two reads (kq_rk, kq_rv) at cap positions: a prompt chunk's positions in float16,
+ * or with the mirrors in pages their codes alone (q38cc_kc_attn copies them there as they are: 144 bytes a position and
+ * head against 512), and a decode step's selected rows in float16 at least (8 rows' lists). An 8 GB card at 131072
+ * positions held 268 MiB of float16 room the prompts never filled, carved from the experts' arena (Q38_KQ_CODES=0: the
+ * float16 room) */
+static size_t q38cc_kq_room(const Q38CChain *ch, const Cfg *c, int cap) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_KQ_CODES"); on = !(e && *e == '0'); }
+    const size_t gb = (size_t)c->kv_heads * 8 * (size_t)(q38cc_selrow(c) - 1) * c->head_dim * 2;
+    size_t rb = (size_t)c->kv_heads * (size_t)cap * c->head_dim * 2;
+    if (on && ch->kpg && c->head_dim == 256 && cc_attn_q_ready()) {
+        const size_t a = cc_kvq_bytes(c->kv_heads, cap, 256, ch->kvq), b = cc_kvq_bytes(c->kv_heads, cap, 256, q38cc_kvq_vbits());
+        rb = a > b ? a : b;
+    }
+    return ((rb > gb ? rb : gb) + 255) / 256 * 256;
+}
 static int q38cc_kh_keep_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_KH_KEEP"); on = !(e && *e == '0'); }
@@ -1475,7 +1518,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     size_t per = kvb + kvbv + ikb;   /* a layer's K, V and index keys */
     /* a 4-bit cache's float16 reads (q38cc_kvq_bufs) at the new capacity: where the arena gives the mirrors their room,
      * after them in it too (a long prompt at 65536 positions found 128 MiB of them nowhere else on an 8 GB card) */
-    size_t rbx = ch->kvq ? 2 * (((size_t)c->kv_heads * want * c->head_dim * 2 + 255) / 256 * 256) : 0;
+    size_t rbx = ch->kvq ? 2 * q38cc_kq_room(ch, c, want) : 0;
     int n_attn = 0;
     for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) n_attn += q38cc_attn_at(c, i);
     /* and its rings and kq_misc after them, where the carve is: from the card's free memory they took the 5 MiB a long
@@ -1484,6 +1527,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     const size_t ringb = ch->kvq ? ((size_t)n_attn * c->idx_dim * ch->ikw * 4 + 255) / 256 * 256 : 0;
     const size_t xb = ch->kvq ? ringb + q38cc_kvq_misc_bytes(c) : 0;
     char *carved = NULL, *rbase = NULL; int from_free = n_attn;   /* rbase: the float16 reads' room in the carve */
+    size_t qscb = 0;   /* a chunk's QSA scores in the carve too, where the card's free memory does not hold them */
     /* the mirrors in pages: the host's pages (hkc, hvc) stay as they are, the rows they hold need no codes again */
     int *kept = grow && ch->kpg && !ch->conv ? ch->kh_was : NULL;
     if (kept) for (int i = 0; i <= c->layers; i++) kept[i] = ch->kv_valid[i] > ch->kh_keep[i] ? ch->kv_valid[i] : ch->kh_keep[i];
@@ -1507,13 +1551,21 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         size_t fr = 0, tot = 0;
         if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
         /* the chain's buffers that grow with a chunk, the driver's own; a 4-bit cache's float16 positions (q38cc_kvq_bufs) */
-        const size_t keep = ((size_t)512 << 20) + (ch->kvq ? 2 * (size_t)c->kv_heads * want * c->head_dim * 2 : 0);
+        const size_t keep = ((size_t)512 << 20) + rbx;
         /* and a chunk's QSA scores at the new capacity (cc_reserve below takes them while the old ones are held: 2048
          * rows at 131072 positions are half a GiB) */
         const size_t qsc = ch->rows > 0 ? (size_t)q38cc_qsa_rows(c, want, ch->rows) * 2 * (size_t)nbmax * 4 : 0;
         from_free = fr > keep + qsc ? (int)((fr - keep - qsc) / per) : 0;
         if (from_free > n_attn) from_free = n_attn;
-        if (from_free < n_attn && !(carved = q38cc_arena_carve(ch, m, (size_t)(n_attn - from_free) * per + rbx + xb))) from_free = n_attn;
+        /* an 8 GB card at 1024 rows: the mirrors' growth to 131072 positions carved, the scores' 256 MiB then refused by
+         * the free memory, an 88k-token prompt on the per-matrix path (Q38_QSC_CARVE=0: the free memory's) */
+        static int qcv = -1;
+        if (qcv < 0) { const char *e = getenv("Q38_QSC_CARVE"); qcv = !(e && *e == '0'); }
+        if (qcv && from_free < n_attn && qsc && fr < keep + qsc) qscb = (qsc + 255) / 256 * 256 + 256;
+        if (from_free < n_attn && !(carved = q38cc_arena_carve(ch, m, (size_t)(n_attn - from_free) * per + rbx + xb + qscb))) from_free = n_attn;
+        if (!carved) qscb = 0;
+        /* the scores at the old capacity: where the last growth carved them, their room is this carve's now */
+        if (qscb || (carved && ch->qsc_in_carve)) { cc_free(ch->qsc); ch->qsc = NULL; ch->qsc_in_carve = 0; }
         if (carved && rbx) rbase = carved + (size_t)(n_attn - from_free) * per;
         ch->kv_grows++;
         fprintf(stderr, "[chain] qwen38: the K/V mirrors grow from %d to %d positions (%d of %d layers from free memory, %.2f GiB of "
@@ -1648,6 +1700,15 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     ch->cap = want;
     if (ch->kpg) for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) ch->kpg_dirty[i] = 1;   /* the pools anew */
     if (kept) { if (q38cc_kh_keep_on()) for (int i = 0; i <= c->layers; i++) ch->kh_keep[i] = kept[i]; kept = NULL; }
+    if (grow && qscb) {
+        const size_t qo = ((size_t)(n_attn - from_free) * per + rbx + xb + 255) / 256 * 256;
+        ch->qsc = cc_buf_view(carved + qo, qscb - 256);
+        if (ch->qsc) {
+            ch->qsc_in_carve = 1; ch->qsc_carved++;
+            fprintf(stderr, "[chain] qwen38: a chunk's QSA scores at %d positions (%.0f MiB) carved with the mirrors: the card's free memory "
+                            "is short of them (Q38_QSC_CARVE=0: the free memory's)\n", want, (qscb - 256) / 1048576.0);
+        }
+    }
     if (grow && ch->rows > 0 && !q38cc_qsc_reserve(ch, m, ch->rows, want)) {   /* the chunk's QSA scores (the scratch's at the start) */
         fprintf(stderr, "[chain] qwen38: device memory for the QSA scores at %d positions refused; the per-matrix path\n", want);
         q38cc_mirror_free(ch, c); return 0;
@@ -1672,7 +1733,7 @@ static int q38cc_kvq_bufs(Q38CChain *ch, Model *m, int S, int rows) {
     /* one pair of float16 buffers for both reads (a step's selected rows, a prompt chunk's positions), as large as this
      * forward's need: its rows' lists (8 a call at most), or for a prompt's chunks the positions up to the mirrors'
      * capacity; the card's free memory is a long prompt's streams' too (q38cc_forward_lm_run) */
-    const size_t gb = (size_t)KVH * (S < 8 ? S : 8) * lmax * D * 2, rb = (size_t)KVH * ch->cap * D * 2;
+    const size_t gb = (size_t)KVH * (S < 8 ? S : 8) * lmax * D * 2, rb = q38cc_kq_room(ch, c, ch->cap);
     const size_t need = S > 8 && rb > gb ? rb : gb;
     int ok = 1;
     if (!ch->kq_misc) ok = q38cc_kvq_misc_up(ch, c, NULL);   /* the host's rows on their way up and a step's lists */
@@ -1899,10 +1960,12 @@ static void q38cc_host_wrote(Model *m, int zero) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ok) return;
     ch->dn_where = Q38CC_HOST; ch->host_zero = zero; ch->snap_valid = 0;
+    q38cc_hkv_cut(ch, m, 0);   /* the host wrote its rows (a prefix's, a park's): theirs, not the pages' */
 }
 static void q38cc_cpu_step(Model *m, int pos_base) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ok) return;
+    q38cc_host_kv_upto(m, pos_base);   /* the CPU's attention reads the rows before its own */
     if (!q38cc_sync_one(m, ch)) { q38cc_recover(m, m->kv_len); return; }
     ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0;
     int R = m->c.idx_ratio > 0 ? m->c.idx_ratio : 1;
@@ -1917,6 +1980,7 @@ static void q38cc_rollback(Model *m, int slot, int len) {
     if (!ch || !ch->ok) return;
     int R = m->c.idx_ratio > 0 ? m->c.idx_ratio : 1;
     ch->kq_layer = ch->kc_layer = -1;
+    q38cc_hkv_cut(ch, m, len);
     for (int i = 0; i < m->c.layers; i++) {
         if (ch->kv_valid[i] > len) ch->kv_valid[i] = len;
         if (ch->kh_keep[i] > len) ch->kh_keep[i] = len;
@@ -1992,6 +2056,14 @@ static int q38cc_push_kvq(Q38CChain *ch, Model *m, int i, int pos_base) {
     int tc = t0;
     if (ch->kpg && ch->kh_keep[i] > t0) { tc = ch->kh_keep[i] < pos_base ? ch->kh_keep[i] : pos_base; ch->kh_kept += (unsigned long long)(tc - t0); }
     ch->kh_keep[i] = 0;
+    if (i < c->layers && ch->hkv_lo && ch->hkv_hi[i] > ch->hkv_lo[i] && tc < pos_base && ch->hkv_hi[i] > tc) {   /* rows the host left to the codes */
+        if (!cc_lost()) cc_finish();
+        const int a = ch->hkv_lo[i] > tc ? ch->hkv_lo[i] : tc, b = ch->hkv_hi[i] < pos_base ? ch->hkv_hi[i] : pos_base;
+        q38cc_hkv_decode(ch, m, i, a, b);
+        if (a <= ch->hkv_lo[i]) ch->hkv_lo[i] = b; else if (b >= ch->hkv_hi[i]) ch->hkv_hi[i] = a;
+        else { q38cc_hkv_decode(ch, m, i, b, ch->hkv_hi[i]); ch->hkv_hi[i] = a; }
+        if (ch->hkv_hi[i] <= ch->hkv_lo[i]) ch->hkv_lo[i] = ch->hkv_hi[i] = 0;
+    }
     const size_t ub = (size_t)P * KVH * D * 4;
     float *hk = (float *)malloc(ub), *hv = (float *)malloc(ub);
     int ok = hk && hv && cc_bytes(ch->kq_uk) >= ub && cc_bytes(ch->kq_uv) >= ub;   /* q38cc_kvq_bufs' */
@@ -2576,10 +2648,104 @@ static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, G
 }
 /* Layer i's new K/V and index-key rows (an attention layer's) into the host's caches once
  * their frame is done */
+/* the host's float16 K and V left to the pages' codes (Q38_HOST_KV_CODES=0: written as before): with the mirrors in
+ * pages, where their growth keeps the codes (Q38_KH_KEEP), one conversation, no prefix store (its blocks copy the
+ * host's rows). An 8 GB card's 88k-token prompt wrote 2.75 GiB of host rows nothing read, taken from the host pool's
+ * experts (2239 of them the host's from then on, decode 39 tok/s against 66 before it) */
+static int g_q38cc_ps_store;   /* qwen38.c's q38_ps_on: the prefix store on */
+static int q38cc_hkv_lazy(const Q38CChain *ch, const Model *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HOST_KV_CODES"); on = !(e && *e == '0'); }
+    return on && ch->kpg && !ch->conv && q38cc_kh_keep_on() && m->c.head_dim == 256 && g_q38_mux_slots <= 1 && !g_q38cc_ps_store &&
+           ch->kvq && ch->kvq != 16 && q38cc_kvq_vbits() != 16;
+}
+/* row r of a kvq cache's codes (cc_kvq_at's values, cuda_chain.cu) at x, rotated back (the orthonormal transform is its
+ * own inverse: cc_wht256's butterflies and 1/16) */
+static void q38cc_kvq_row_host(const unsigned char *base, size_t sc_off, size_t r, int bits, float *x) {
+    const uint16_t *sc = (const uint16_t *)(base + sc_off);
+    for (int e = 0; e < 256; e++) {
+        const int bk = e >> 5, k = e & 31;
+        if (bits == 8) x[e] = (float)(signed char)base[r * 256 + e] * f16_to_f32(sc[r * 8 + bk]);
+        else {
+            const unsigned char by = base[r * 128 + bk * 16 + (k & 15)];
+            x[e] = (float)((k < 16 ? by & 15 : by >> 4) - 8) * f16_to_f32(sc[r * 8 + bk]);
+        }
+    }
+    for (int h = 1; h < 256; h <<= 1)
+        for (int t = 0; t < 256; t++)
+            if (!(t & h)) { const float a = x[t], b = x[t + h]; x[t] = a + b; x[t + h] = a - b; }
+    for (int e = 0; e < 256; e++) x[e] *= 0.0625f;
+}
+/* layer i's host rows [a, b) of K and V from the pages' codes */
+static void q38cc_hkv_decode(Q38CChain *ch, Model *m, int i, int a, int b) {
+    const Cfg *c = &m->c; const int KVH = c->kv_heads, hc = ch->kpg_cap, kb = ch->kvq, vb = q38cc_kvq_vbits();
+    if (b > hc) b = hc;
+    if (a >= b || !ch->hkc[i] || !ch->hvc[i]) return;
+    const unsigned char *hk = (const unsigned char *)cc_ptr(ch->hkc[i]), *hv = (const unsigned char *)cc_ptr(ch->hvc[i]);
+    const size_t sk = cc_kvq_scales_at(KVH, hc, 256, kb), sv = cc_kvq_scales_at(KVH, hc, 256, vb);
+    #pragma omp parallel for schedule(static)
+    for (int t = a; t < b; t++) {
+        float x[256];
+        for (int h = 0; h < KVH; h++) {
+            const size_t r = (size_t)h * hc + t, dst = ((size_t)h * m->kv_cap + t) * 256;
+            q38cc_kvq_row_host(hk, sk, r, kb, x); q38_kv_put(m->K[i], dst, x, 256);
+            q38cc_kvq_row_host(hv, sv, r, vb, x); q38_kv_put(m->V[i], dst, x, 256);
+        }
+    }
+    ch->hkv_fill += (unsigned long long)(b - a);
+}
+/* the host's rows below `upto` (INT_MAX: all) decoded where only the pages held them: before the host reads its K and V
+ * (a CPU step, a park, the prefix store) */
+static void q38cc_host_kv_upto(Model *m, int upto) {
+    Q38CChain *ch = g_cuda_chain || q38cc_of(m) ? q38cc_of(m) : NULL;
+    if (!ch || !ch->hkv_lo) return;
+    int any = 0;
+    for (int i = 0; i < m->c.layers; i++) any |= ch->hkv_hi[i] > ch->hkv_lo[i];
+    if (!any) return;
+    if (!cc_lost()) cc_finish();   /* the frames that put the codes */
+    for (int i = 0; i < m->c.layers; i++) {
+        if (ch->hkv_hi[i] <= ch->hkv_lo[i]) continue;
+        const int b = ch->hkv_hi[i] < upto ? ch->hkv_hi[i] : upto;
+        q38cc_hkv_decode(ch, m, i, ch->hkv_lo[i], b);
+        ch->hkv_lo[i] = ch->hkv_hi[i] = 0;
+    }
+}
+static void q38cc_host_kv(Model *m) { q38cc_host_kv_upto(m, INT_MAX); }
+/* rows from len on no longer the conversation's (a rollback): their codes need no decoding */
+static void q38cc_hkv_cut(Q38CChain *ch, const Model *m, int len) {
+    if (!ch->hkv_lo) return;
+    for (int i = 0; i < m->c.layers; i++) {
+        if (ch->hkv_hi[i] > len) ch->hkv_hi[i] = len;
+        if (ch->hkv_hi[i] <= ch->hkv_lo[i]) ch->hkv_lo[i] = ch->hkv_hi[i] = 0;
+    }
+}
 static void q38cc_kv_down(Q38CChain *ch, Model *m, int i, int n, int pb) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim, ID = c->idx_dim;
     if (!q38cc_attn_at(c, i)) return;
     const float *kv = (const float *)cc_ptr(ch->kvd) + (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
+    /* the mirrors in pages: the rows' codes are in the host's pages already (the frame put them there), the host's
+     * float16 K and V not written; their index keys are (the pooled keys are made from them) */
+    static int vfy = -1;   /* Q38_HKV_VERIFY=1 (a check): the host's rows written, the pages' decoded rows against them */
+    if (vfy < 0) { const char *e = getenv("Q38_HKV_VERIFY"); vfy = e && *e == '1'; }
+    if (vfy && i < c->layers && ch->kpg && ch->hkc[i] && n > 0) {
+        const unsigned char *hk = (const unsigned char *)cc_ptr(ch->hkc[i]);
+        const size_t sk = cc_kvq_scales_at(c->kv_heads, ch->kpg_cap, 256, ch->kvq);
+        float x[256]; double e2 = 0, r2 = 0;
+        for (int s = 0; s < n; s++) {
+            q38cc_kvq_row_host(hk, sk, (size_t)pb + s, ch->kvq, x);   /* head 0 */
+            for (int d = 0; d < 256; d++) { const double v = kv[(size_t)s * kvo + d]; e2 += (x[d] - v) * (x[d] - v); r2 += v * v; }
+        }
+        static int shown = 0;
+        if (shown++ < 12) fprintf(stderr, "[chain] qwen38: Q38_HKV_VERIFY layer %d rows %d..%d: the pages' K decoded, relative error %.4f\n",
+                                  i, pb, pb + n, r2 > 0 ? sqrt(e2 / r2) : 0.0);
+    }
+    if (!vfy && i < c->layers && q38cc_hkv_lazy(ch, m)) {
+        for (int s = 0; s < n; s++) memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
+        if (ch->hkv_hi[i] <= ch->hkv_lo[i]) { ch->hkv_lo[i] = pb; ch->hkv_hi[i] = pb + n; }
+        else { if (pb < ch->hkv_lo[i]) ch->hkv_lo[i] = pb; if (pb + n > ch->hkv_hi[i]) ch->hkv_hi[i] = pb + n; }
+        ch->hkv_skip += (unsigned long long)n;
+        return;
+    }
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pb + s) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
@@ -2946,7 +3112,11 @@ static int q38cc_pb_rewrite(Q38CChain *ch, Model *m, int want) {
 static void q38cc_loan_check(Q38CChain *ch, Model *m, int rows) {
     if (ch->ln_nb < 1 || !ch->pool_of) return;
     if (rows < 64) { if (++ch->ln_tick & 63) return; rows = 256; }   /* a decode step: every 64th, for the steps until the next */
-    const double blk = (double)((size_t)256 << 20), ahead = (double)rows * ch->ln_tokb;
+    /* the host's K and V left to the pages (q38cc_hkv_lazy): a row's index keys alone come to the host's RAM */
+    const Cfg *lc = &m->c;
+    const double full = 2.0 * lc->kv_heads * lc->head_dim * q38_kv_es() + (double)lc->idx_dim * sizeof(float);
+    const double tokb = q38cc_hkv_lazy(ch, m) && full > 0 ? ch->ln_tokb * ((double)lc->idx_dim * sizeof(float) / full) : ch->ln_tokb;
+    const double blk = (double)((size_t)256 << 20), ahead = (double)rows * tokb;
     const double av = compat_mem_available_gb() * 1e9;
     if (av - ahead >= ch->ln_floor) return;
     int nr = (int)((ch->ln_floor + ahead - av) / blk) + 1;
@@ -8737,6 +8907,9 @@ static void q38cc_report(Model *m) {
     if (ch->l1_async)
         fprintf(stderr, "[chain] qwen38: Q38_LM_L1_ASYNC: %llu layer-major segments' last layers waited once, their streams down in "
                         "one buffer (Q38_LM_L1_ASYNC=0: each chunk waited for)\n", ch->l1_async);
+    if (ch->hkv_skip)
+        fprintf(stderr, "[chain] qwen38: Q38_HOST_KV_CODES: %llu rows' K and V left to the host's pages' codes (not in the host's RAM), %llu "
+                        "decoded back where the host read them\n", ch->hkv_skip, ch->hkv_fill);
     if (ch->kh_kept)
         fprintf(stderr, "[chain] qwen38: Q38_KH_KEEP: %llu rows' codes left in the host's pages by the mirrors' growths, not coded again "
                         "(Q38_KH_KEEP=0: every row again)\n", ch->kh_kept);

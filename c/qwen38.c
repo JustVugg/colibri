@@ -2275,6 +2275,9 @@ static void q38_park(Model *m,int np,int max_tok){
        g_pending_image.present||np+gen+Q38_SPEC_ROWS>=H)return;
     const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
+#ifdef COLI_CUDA
+    q38cc_host_kv(m);   /* rows the host left to the chain's pages */
+#endif
     g_q38_park.nl=L;
     g_q38_park.K=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));g_q38_park.V=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));
     g_q38_park.IK=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.fed=(int*)malloc((size_t)H*sizeof(int));
@@ -2368,6 +2371,9 @@ static int q38_ps_on(const Model *m){
         const char *e=getenv("COLI_KV_PREFIX");
         g_q38_ps_init=1;
         coli_ps_init_env(&g_q38_ps,e&&*e=='0',compat_mem_available_gb()*1024.0);
+#ifdef COLI_CUDA
+        g_q38cc_ps_store=g_q38_ps.on;   /* its blocks copy the host's K and V: the chain writes them (q38cc_hkv_lazy) */
+#endif
     }
     return g_q38_ps.on&&!(m->vis_map&&m->vis_rows_n>0);
 }
@@ -2403,6 +2409,9 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
         q38_pin_state_free(given);
         return 0;
     }
+#ifdef COLI_CUDA
+    q38cc_host_kv(m);   /* rows the host left to the chain's pages, before the store copies them */
+#endif
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
     if(!parts){q38_pin_state_free(given);return 0;}
     const int np=q38_ps_parts(m,parts);
@@ -2472,6 +2481,9 @@ static void q38_ps_save_answer(Model *m){
     if(!on||!q38_ps_on(m)||!g_q38_prefix.valid||g_q38_prefix.owner!=m||g_q38_prefix.len<2||!g_q38_prefix.ids||
        g_q38_prefix.len>=m->kv_len||!kv_prefix_holds(&m->kvp,g_q38_prefix.ids,g_q38_prefix.len))return;
     const int P=g_q38_prefix.len;
+#ifdef COLI_CUDA
+    q38cc_host_kv(m);   /* rows the host left to the chain's pages, before the store copies them */
+#endif
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
     if(!parts)return;
     const int nparts=q38_ps_parts(m,parts);
