@@ -792,6 +792,9 @@ typedef struct ColiCudaChainOps {
     /* matmul_multi_x: y[k] at yo[k] = x[k] W[k]^T for one row, n tensors (2 to 6) of one type and width, each its own x
      * (at xo[k]), in one launch, each output the bits of its own matmul. 1 done, 0 failed, -1 not taken */
     int  (*matmul_multi_x)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo);
+    /* ink2_mix_nw: ink2_mix_n's nq mixes (no cat), each output RMS-normalised with its weight (prm at nw_off[j], eps) in
+     * place of the mix, one launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_mix_nw)(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps, const CcInk2Mix *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1163,6 +1166,12 @@ static inline int cc_ink2_sconv_add(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, C
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_sconv_add) + sizeof o->ink2_sconv_add && o->ink2_sconv_add
            ? o->ink2_sconv_add(x, w, ring, a, y, p) : -1;
+}
+static inline int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps,
+                                 const CcInk2Mix *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof o->ink2_mix_nw && o->ink2_mix_nw
+           ? o->ink2_mix_nw(x, blk, prm, y, nq, qs, nw_off, eps, p) : -1;
 }
 static inline int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
     const ColiCudaChainOps *o = cc_ops();

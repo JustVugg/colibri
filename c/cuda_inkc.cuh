@@ -192,7 +192,9 @@ __global__ static void ccg_relattn_join_k(const float *part, const float *tau, f
 /* the outputs of up to four queries (ink2_mix_n): query z's at y[z], its weights qs floats on from the one before; cat:
  * each output's RMS norm (no weight, cat_eps) also into half cat_half of the gates' concatenated rows, slot cat_z0 + z
  * ([slot][S][2 D]), as the reference engine's residual mix with its controllers' input (k_ink_attn_res_3x_cat_rms) */
-typedef struct { float *y[4]; float *cat; int qs, cat_z0, cat_half; float cat_eps; } CcMixY;
+/* nw: each output RMS-normalised with its weight (prm at nw_off[z], nw_eps) in place of the mix, as the reference engine's
+ * residual mix with its norm weights (k_ink_attn_res_mix's nw) */
+typedef struct { float *y[4]; float *cat; int qs, cat_z0, cat_half; float cat_eps; int nw, nw_off[4]; float nw_eps; } CcMixY;
 __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const float *prm, CcMixY ys, CcInk2Mix p) {
     COLI_PDL_WAIT();
     const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
@@ -245,13 +247,19 @@ __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const fl
         yb[d] = v;
         ss += v * v;
     }
-    if (!ys.cat) return;
+    if (!ys.cat && !ys.nw) return;
     ss = cc_wsum(ss);
     __syncthreads();
     if (ln == 0) pms[wp] = ss;
     __syncthreads();
     float tot = 0.f;
     for (int g = 0; g < 8; g++) tot += pms[g];
+    if (ys.nw) {
+        const float inv = rsqrtf(tot / (float)p.D + ys.nw_eps);
+        const float *w = prm + ys.nw_off[blockIdx.z];
+        for (int d = tid; d < p.D; d += 256) yb[d] = yb[d] * inv * w[d];
+        return;
+    }
     const float inv = rsqrtf(tot / (float)p.D + ys.cat_eps);
     float *cb = ys.cat + ((long)(ys.cat_z0 + blockIdx.z) * p.S + s) * 2 * p.D + (long)ys.cat_half * p.D;
     for (int d = tid; d < p.D; d += 256) cb[d] = yb[d] * inv;
@@ -1100,7 +1108,7 @@ static int cc_ink2_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2M
     if (!c || !p || !x || !prm || !y || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) || y == x || y == blk) return 0;
     if (p->S == 0) return 1;
     dim3 g; cg_grid(p->S, &g);
-    CcMixY ys = {{fpw(y), nullptr, nullptr, nullptr}, nullptr, 0, 0, 0, 0.f};
+    CcMixY ys = {{fpw(y), nullptr, nullptr, nullptr}, nullptr, 0, 0, 0, 0.f, 0, {0, 0, 0, 0}, 0.f};
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix");
 }
@@ -1111,7 +1119,7 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     CcCtx *c = live();
     if (!c || !p || !x || !prm || !y || nq < 1 || nq > 4 || qs < 0 || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) ||
         (cat && (cat_z0 < 0 || cat_half < 0 || cat_half > 1 || (size_t)(cat_z0 + nq) * p->S * 2 * p->D * 4 > cat->bytes))) return 0;
-    CcMixY ys = {{nullptr, nullptr, nullptr, nullptr}, cat ? fpw(cat) : nullptr, qs, cat_z0, cat_half, cat_eps};
+    CcMixY ys = {{nullptr, nullptr, nullptr, nullptr}, cat ? fpw(cat) : nullptr, qs, cat_z0, cat_half, cat_eps, 0, {0, 0, 0, 0}, 0.f};
     for (int j = 0; j < nq; j++) {
         if (!y[j] || y[j] == x || y[j] == blk) return 0;
         ys.y[j] = fpw(y[j]);
@@ -1122,6 +1130,24 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     g.z = (unsigned)nq;
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix n");
+}
+/* ink2_mix_nw: ink2_mix_n's mixes, each output RMS-normalised with its weight (prm at nw_off[j], eps) where the mix was */
+static int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps,
+                          const CcInk2Mix *p) {
+    CcCtx *c = live();
+    if (!c || !p || !x || !prm || !y || !nw_off || nq < 1 || nq > 4 || qs < 0 || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 ||
+        (p->nb > 0 && !blk)) return 0;
+    CcMixY ys = {{nullptr, nullptr, nullptr, nullptr}, nullptr, qs, 0, 0, 0.f, 1, {0, 0, 0, 0}, eps};
+    for (int j = 0; j < nq; j++) {
+        if (!y[j] || y[j] == x || y[j] == blk || nw_off[j] < 0 || (size_t)(nw_off[j] + p->D) * 4 > prm->bytes) return 0;
+        ys.y[j] = fpw(y[j]); ys.nw_off[j] = nw_off[j];
+    }
+    if (p->S == 0) return 1;
+    dim3 g; cg_grid(p->S, &g);
+    if (g.y > 1) return -1;
+    g.z = (unsigned)nq;
+    coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
+    return launched(c, "ink2 mix nw");
 }
 /* The loop's gates of a decode step (up to CC_CTRL_ROWS rows), G of them at once, as the reference engine's controllers
  * (k_ink_ctrl_3x_down, k_ink_ctrl_3x_apply) on the f32 matrices: gate c's concatenated norms (cat slot z0 + c, ink2_mix_n's)

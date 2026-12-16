@@ -202,8 +202,8 @@ static void test_relattn(int S, int pos_base, int window, int cap, int hd, int d
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
 }
 
-static void test_mix(int S, int D, int nb) {
-    int bro = (nb + 2) * D, xo = 5, bo = 7, wo = 3, yo = 2;
+static void test_mix(int S, int D, int nb, int al = 0) {   /* al: offsets in fours (the float4 form) */
+    int bro = (nb + 2) * D, xo = al ? 4 : 5, bo = al ? 8 : 7, wo = al ? 4 : 3, yo = al ? 4 : 2;
     float eps = 1e-6f, scale = 1.f / sqrtf((float)D);
     std::vector<float> x = fvec((size_t)xo + (size_t)S * D, 2.f), blk = fvec((size_t)bo + (size_t)S * bro, 2.f), q = fvec((size_t)wo + D, 1.f);
     std::vector<float> ref((size_t)S * D);
@@ -226,7 +226,7 @@ static void test_mix(int S, int D, int nb) {
     CcInk2Mix p = {S, D, nb, xo, D, bo, bro, wo, yo, D, eps, scale};
     int ok = T->begin() && T->ink2_mix(bx, bb, bw, by, &p) && T->submit(1);
     std::vector<float> y = down(by, yo, ref.size());
-    char what[96]; snprintf(what, sizeof what, "ink2 mix S %d D %d nb %d", S, D, nb);
+    char what[96]; snprintf(what, sizeof what, "ink2 mix S %d D %d nb %d%s", S, D, nb, al ? ", float4" : "");
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-5, what);
     /* ink2_mix_n: three and four queries in one launch, each the bits of its own ink2_mix */
     if (T->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof T->ink2_mix_n && T->ink2_mix_n) {
@@ -263,6 +263,36 @@ static void test_mix(int S, int D, int nb) {
             }
             printf("  %s %s, %d queries in one launch: %zu floats differ from each alone\n", okn && !diff ? "ok  " : "FAIL", what, nq, diff);
             if (!okn || diff) fails++;
+            /* ink2_mix_nw: the same mixes, each RMS-normalised with its weight in place, against the mix's own output
+             * normalised in double */
+            if (T->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof T->ink2_mix_nw && T->ink2_mix_nw) {
+                std::vector<float> nwv = fvec((size_t)nq * D + 8, 1.f);
+                CcBuf *bnw = upf(nwv), *zs[4] = {nullptr, nullptr, nullptr, nullptr};
+                int off[4];
+                for (int j = 0; j < nq; j++) { zs[j] = T->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV); off[j] = 4 + j * D; }
+                /* the norm weights in their own buffer: the mix's queries are read from prm too, so they go there */
+                std::vector<float> both(qn); both.resize((size_t)wo + (size_t)nq * D + (size_t)nq * D + 8);
+                for (int j = 0; j < nq; j++) { off[j] = wo + nq * D + j * D; for (int d = 0; d < D; d++) both[(size_t)off[j] + d] = nwv[(size_t)4 + j * D + d]; }
+                CcBuf *bboth = upf(both);
+                int okw = T->begin() && T->ink2_mix_nw(bx, bb, bboth, zs, nq, D, off, 1e-5f, &p) == 1 && T->submit(1);
+                double werr = 0, wmax = 0;
+                for (int j = 0; j < nq && okw; j++) {
+                    std::vector<float> yn = down(ys[j], yo, ref.size()), zn = down(zs[j], yo, ref.size());
+                    for (int s2 = 0; s2 < S; s2++) {
+                        double ss = 0;
+                        for (int d = 0; d < D; d++) ss += (double)yn[(size_t)s2 * D + d] * yn[(size_t)s2 * D + d];
+                        const double inv = 1.0 / sqrt(ss / D + 1e-5);
+                        for (int d = 0; d < D; d++) {
+                            const double r = yn[(size_t)s2 * D + d] * inv * both[(size_t)off[j] + d], g = zn[(size_t)s2 * D + d];
+                            werr = fmax(werr, fabs(r - g)); wmax = fmax(wmax, fabs(r));
+                        }
+                    }
+                }
+                char ww[200]; snprintf(ww, sizeof ww, "%s, %d queries with their norm weights", what, nq);
+                check(okw ? werr / (wmax > 0 ? wmax : 1) : 1e30, 2e-6, ww);
+                for (int j = 0; j < nq; j++) T->free(zs[j]);
+                T->free(bnw); T->free(bboth);
+            }
             for (int j = 0; j < nq; j++) T->free(ys[j]);
             T->free(bwn);
         }

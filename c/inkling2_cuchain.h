@@ -801,6 +801,18 @@ static int ink2cc_mix_of(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_
 static int ink2cc_mix(Ink2CuChain *ch, CcBuf *part, int nb, size_t qo, CcBuf *y, int n, int D) {
     return ink2cc_mix_of(ch, ch->blk, part, nb, qo, y, n, D);
 }
+/* nq mixes of the same states with their norms: y[j] = norm(mix j) with the weight at nw[j], one launch (ink2_mix_nw, the
+ * reference engine's mix with its norm weights); -1 not taken. COLI_INK2_MIX_NORM=0: the mixes then the norms */
+static int ink2cc_mix_nw(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_t qo, size_t qs, CcBuf *const *y, const size_t *nw,
+                         int nq, int n, int D, float eps) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_MIX_NORM"); on = !(e && *e == '0'); }
+    if (!on) return -1;
+    CcInk2Mix p = {n, D, nb, 0, D, 0, ch->maxb * D, (int)qo, 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+    int off[4];
+    for (int j = 0; j < nq; j++) off[j] = (int)nw[j];
+    return cc_ink2_mix_nw(part, blk, ch->prm, y, nq, (int)qs, off, eps, &p);
+}
 /* nq mixes of the same states, query j's at qo + j qs into y[j]: one launch (ink2_mix_n), or one a query */
 static int ink2cc_mix_n(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_t qo, size_t qs, CcBuf *const *y, int nq, int n, int D) {
     CcInk2Mix p = {n, D, nb, 0, D, 0, ch->maxb * D, (int)qo, 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
@@ -1069,6 +1081,12 @@ static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
             return ok && ink2cc_attn_pre(ch, m, i, v, 1, n);
         }
     } else if (ok && msg) ok = ink2cc_mix_n(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, n, D);
+    if (ok && x2->aq && !msg) {   /* the mixes straight into the norms the projections read */
+        CcBuf *ny[3] = {ch->nq, ch->nk, ch->nv};
+        const size_t nw[3] = {ch->o_n1[i], ch->o_n2[i], ch->o_n3[i]};
+        const int r = ink2cc_mix_nw(ch, ch->blk, ch->x, B, ch->o_aq[i], D, ny, nw, local ? 1 : 3, n, D, c->eps);
+        if (r >= 0) return r && ink2cc_attn_pre(ch, m, i, v, !local, n);
+    }
     if (ok && x2->aq) {
         CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv};
         ok = ink2cc_mix_n(ch, ch->blk, ch->x, B, ch->o_aq[i], D, hy, local ? 1 : 3, n, D);
@@ -1115,11 +1133,20 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         int r = ink2cc_mix_cat(ch, m, ch->blk, ch->res, b_after, ch->o_mq[i], D, hy, 1, 3, 0, n);
         if (r == 1) r = cc_ink2_ctrl(&ch->t_lg[((size_t)i * 4 + 3) * 3], 1, ch->hn2, 3, ch->lz, hy, mg, hy, n, D);
         if (r != 1) return 0;   /* the messages' halves are there only on this path (ink2cc_seg0's) */
-    } else ok = ok && ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
-         (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n));
-    ok = ok &&
-         ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
-         cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
+    } else if (ok && !msg) {   /* the mix straight into the norm the router and the experts read */
+        CcBuf *ny[1] = {ch->nq};
+        const size_t nw[1] = {ch->o_post[i]};
+        const int r = ink2cc_mix_nw(ch, ch->blk, ch->res, b_after, ch->o_mq[i], 0, ny, nw, 1, n, D, c->eps);
+        if (r == 0) return 0;
+        ok = r == 1 ? 1 : ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
+                          ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps);
+    } else {
+        ok = ok && ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
+             (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
+             ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps);
+    }
+    if (ok && msg && ink2cc_ctrl_on(ch, m, n)) ok = ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps);
+    ok = ok && cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
     if (dl) {
         const int ko = v * ch->dm_rows * K;
         CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
