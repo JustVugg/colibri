@@ -1248,9 +1248,13 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
 /* A prompt chunk's QSA selection takes its rows in turns of these many: its scores (qsc) hold 2 floats a compressed
  * block a row, past a long context the chunk's largest buffer (2048 rows at 131072 positions, ratio 4: half a GiB; at
  * 1048576, 4 GiB): COLI_CUDA_QSA_MB (256) MiB of them at once, 32 rows at least */
+/* On a card short of the experts, 32 MiB: the scores are carved from the experts' arena with the mirrors there
+ * (Q38_QSC_CARVE), and an 88k-token prompt's 256 MiB of them stayed out of it for the conversation's decode. A
+ * selection a few rows at a time is a few more launches over the same work, the same bits (every row its own). */
 static int q38cc_qsa_rows(const Cfg *c, int cap, int rows) {
-    static long mb = -1;
-    if (mb < 0) { const char *e = getenv("COLI_CUDA_QSA_MB"); mb = e && *e ? atol(e) : 256; if (mb < 1) mb = 1; }
+    static long mb_env = -1;
+    if (mb_env < 0) { const char *e = getenv("COLI_CUDA_QSA_MB"); mb_env = e && *e ? atol(e) : 0; if (mb_env < 0) mb_env = 0; }
+    const long mb = mb_env > 0 ? mb_env : g_q38cc_kv_short ? 32 : 256;
     const size_t nb = (size_t)cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, per = 2 * nb * 4;
     size_t r = ((size_t)mb << 20) / per;
     if (r < 32) r = 32;
