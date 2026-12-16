@@ -69,6 +69,64 @@ __global__ static void ccg_sconv_add_k(const float *x, const float *w, float *ri
 #pragma unroll
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
+/* ink2_moe_join's kernel: the backend's moe_sum_k for one row (eight slots a pass, the sum in the slots' order), then
+ * ccg_sconv_add_k's convolution of that sum, a thread a channel (the reference engine's k_ink_moe_reduce8_sconv_m1) */
+__global__ static void __launch_bounds__(256) ccg_ink2_moe_join_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        const float *__restrict__ w, const float *__restrict__ hid, const float *__restrict__ cw, float *__restrict__ ring,
+        const float *__restrict__ a, float *__restrict__ y, CcMoe p, CcSconvAdd q) {
+    COLI_PDL_WAIT();
+    const int d = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (d >= p.D) return;
+    const size_t dn = (size_t)p.K * p.I;
+    float v = 0.f;
+    for (int k0 = 0; k0 < p.K; k0 += 8) {
+        int e[8];
+        bool on[8];
+        float wk[8], hk[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) e[j] = k0 + j < p.K ? ids[p.i_off + k0 + j] : -1;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) on[j] = e[j] >= 0 && tab[p.t_off + e[j]].g;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            wk[j] = on[j] ? w[p.w_off + k0 + j] : 0.f;
+            hk[j] = on[j] ? hid[dn + (size_t)(k0 + j) * p.D + d] : 0.f;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) if (on[j]) v += wk[j] * hk[j];
+    }
+    const long c = d;
+    const int nh = q.CK - 1;
+    float hist[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[q.ring_off + c * nh + k] : 0.f;
+    const float *wc = cw + q.w_off + c * q.CK;
+    const float cur = v;
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+    acc += wc[q.CK - 1] * cur;
+    const float val = (acc + cur) / q.fc;
+    y[q.y_off + c] = q.add ? a[q.a_off + c] + val : val;
+#pragma unroll
+    for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) ring[q.ring_off + c * nh + k] = hist[k];
+}
+static int cc_ink2_moe_join(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y, const CcMoe *p,
+                            const CcSconvAdd *q) {
+    CcCtx *c = live();
+    if (!c || !p || !q || !tab || !ids || !w || !hid || !cw || !ring || !y || (q->add && !a)) return 0;
+    if (p->S != 1 || p->h_off >= 0 || p->esc_off || p->lay_S > 1 || p->lay_s0 || p->K < 1 || p->K > 32 || p->D < 1 || q->C != p->D ||
+        q->CK < 1 || q->CK > 9) return -1;
+    if ((size_t)(p->t_off + p->E) * sizeof(CcExpert) > tab->bytes || (size_t)(p->i_off + p->K) * 4 > ids->bytes ||
+        (size_t)(p->w_off + p->K) * 4 > w->bytes || ((size_t)p->K * p->I + (size_t)p->K * p->D) * 4 > hid->bytes) return -1;
+    coli_launch(ccg_ink2_moe_join_k, dim3((unsigned)((p->D + 255) / 256)), 256, 0, c->stream, (const CcExpert *)tab->d,
+                (const int *)fp(ids), fp(w), fp(hid), fp(cw), fpw(ring), q->add ? fp(a) : nullptr, fpw(y), *p, *q);
+    return launched(c, "ink2 moe join");
+}
 static int cc_ink2_sconv_add(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !w || !ring || !y || (p->add && !a) || p->CK < 1 || p->CK > 9 || p->C < 1) return 0;

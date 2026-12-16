@@ -871,8 +871,24 @@ static void ink2cc_moe_of(Ink2CuChain *ch, Model *m, int i, int v, int n, CcMoe 
     mp->E = E; mp->fmt_d = ch->dm_fmtd[i];
     mp->esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp->act_a = c->gate_cap; mp->act_b = c->up_cap;
 }
+/* a lone decode row's routed sum, its convolution and the stream's add in one launch at the join (ink2_moe_join, the
+ * reference engine's k_ink_moe_reduce8_sconv_m1): layer i's experts then leave the sum to the join. COLI_INK2_MOE_JOIN=0:
+ * cc_moe's sum, then the join */
+static int ink2cc_moe_join_on(Ink2CuChain *ch, Model *m, int i, int n) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_MOE_JOIN"); on = !(e && *e == '0'); }
+    return on && n == 1 && !ch->mx_rows && !m->L[i].xgsc && cc_ink2_moe_join_ok();
+}
 static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;
+    if (routed == ch->dm_y && ink2cc_moe_join_on(ch, m, i, n)) {
+        CcMoe mp;
+        ink2cc_moe_of(ch, m, i, v, n, &mp);
+        mp.parts = 2;
+        CcSconvAdd q = {D, c->conv_k, 0, (int)ch->o_cw[3][i], (int)ch->o_csd[(size_t)3 * ch->NS + v], 0, 0, 1,
+                        (float)sqrt((double)(c->conv_k + 1))};
+        return cc_ink2_moe_join(ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->prm, ch->rings, ch->res, ch->x, &mp, &q) == 1;
+    }
     const int r = ink2cc_sconv_add(ch, routed, 3, ch->res, ch->x, n, D, i, v, c);
     if (r >= 0) return r;
     CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
@@ -1242,6 +1258,7 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
         CcMoe mp;
         ink2cc_moe_of(ch, m, i, v, n, &mp);
+        if (ink2cc_moe_join_on(ch, m, i, n)) mp.parts = 1;   /* the sum in the join (ink2cc_join) */
         return ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
                cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     }

@@ -798,6 +798,11 @@ typedef struct ColiCudaChainOps {
     /* ink2_norm_n: nn (1 to 3) RMS norms of S rows of D, y[k] = x[k] normalised with its weight (w at w_off[k]), one
      * launch. 1 done, 0 failed, -1 not taken */
     int  (*ink2_norm_n)(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps);
+    /* ink2_moe_join: one row's cc_moe parts 2 (p: S 1, h_off -1, no scales outside the matrices, hid as its parts 1 left
+     * it) and ink2_sconv_add of that sum (q, its x_off unused) in one launch, the reference engine's
+     * k_ink_moe_reduce8_sconv_m1: the same bits as the two. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_moe_join)(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y, const CcMoe *p,
+                          const CcSconvAdd *q);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1175,6 +1180,14 @@ static inline int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const 
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof o->ink2_mix_nw && o->ink2_mix_nw
            ? o->ink2_mix_nw(x, blk, prm, y, nq, qs, nw_off, eps, p) : -1;
+}
+static inline int cc_ink2_moe_join_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_moe_join) + sizeof o->ink2_moe_join && o->ink2_moe_join;
+}
+static inline int cc_ink2_moe_join(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y,
+                                   const CcMoe *p, const CcSconvAdd *q) {
+    return cc_ink2_moe_join_ok() ? cc_ops()->ink2_moe_join(tab, ids, w, hid, cw, ring, a, y, p, q) : -1;
 }
 static inline int cc_ink2_norm_n(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps) {
     const ColiCudaChainOps *o = cc_ops();

@@ -456,6 +456,38 @@ static void test_sconv_add(int C, int CK, int add) {
     for (CcBuf *b : bs) T->free(b);
 }
 
+/* ink2_moe_join against cc_moe's parts 2 then ink2_sconv_add: the same bits (a slot off the device, one -1) */
+static void test_moe_join(int D, int K, int E) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_moe_join) + sizeof T->ink2_moe_join && T->ink2_moe_join)) return;
+    const int I = 64, CK = 4, nh = CK - 1, t_off = E, io = 3 * K;
+    std::vector<CcExpert> tab((size_t)2 * E);
+    for (int e = 0; e < 2 * E; e++) { memset(&tab[e], 0, sizeof tab[e]); tab[e].g = (e % 7 == 3) ? nullptr : (const void *)(uintptr_t)64; }
+    std::vector<int> ids((size_t)io + K);
+    for (int k = 0; k < K; k++) ids[io + k] = k == 2 ? -1 : (k * 5 + 1) % E;
+    std::vector<float> w = fvec((size_t)io + K, 1.f), hid = fvec((size_t)K * I + (size_t)K * D, 1.f), cw = fvec((size_t)4 + (size_t)D * CK, 0.5f),
+                       ring = fvec((size_t)2 + (size_t)D * nh, 1.f), a = fvec((size_t)D, 1.f), y = fvec((size_t)D, 1.f);
+    CcBuf *bt = T->buf(tab.size() * sizeof(CcExpert), CC_DEV), *bi = T->buf(ids.size() * 4, CC_DEV);
+    int ok = bt && bi && T->begin() && T->write(bt, 0, tab.data(), tab.size() * sizeof(CcExpert)) && T->write(bi, 0, ids.data(), ids.size() * 4) && T->submit(1);
+    CcBuf *bw = upf(w), *bh = upf(hid), *bc = upf(cw), *R1 = upf(ring), *R2 = upf(ring), *A = upf(a), *Y1 = upf(y), *Y2 = upf(y),
+          *my = T->buf((size_t)D * 4, CC_DEV);
+    CcMoe mp;
+    memset(&mp, 0, sizeof mp);
+    mp.S = 1; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 1; mp.parts = 2; mp.t_off = t_off; mp.x_row = D; mp.i_off = io; mp.i_row = K;
+    mp.w_off = io; mp.w_row = K; mp.y_row = D; mp.h_off = -1; mp.E = E;
+    CcSconvAdd q = {D, CK, 0, 4, 2, 0, 0, 1, sqrtf((float)(CK + 1))};
+    ok = ok && T->begin() && T->ink2_moe_join(bt, bi, bw, bh, bc, R1, A, Y1, &mp, &q) == 1 && T->submit(1);
+    ok = ok && T->begin() && T->moe(bt, nullptr, bi, bw, bh, my, nullptr, &mp) && T->ink2_sconv_add(my, bc, R2, A, Y2, &q) == 1 && T->submit(1);
+    std::vector<float> y1 = down(Y1, 0, D), y2 = down(Y2, 0, D), r1 = down(R1, 0, ring.size()), r2 = down(R2, 0, ring.size());
+    size_t dy = 0, dr = 0;
+    for (int i = 0; i < D; i++) dy += memcmp(&y1[i], &y2[i], 4) != 0;
+    for (size_t i = 0; i < r1.size(); i++) dr += memcmp(&r1[i], &r2[i], 4) != 0;
+    const int good = ok && !dy && !dr;
+    printf("  %s ink2 moe join D %d K %d: %zu outputs, %zu ring floats differ\n", good ? "ok  " : "FAIL", D, K, dy, dr);
+    if (!good) fails++;
+    CcBuf *bs[11] = {bt, bi, bw, bh, bc, R1, R2, A, Y1, Y2, my};
+    for (CcBuf *b : bs) T->free(b);
+}
+
 /* matmul_multi_x: one row's Q8_0 matmuls, each of its own x, in one launch against each alone: the same bits */
 static void test_multi_x(int I) {
     if (!(T->size >= offsetof(ColiCudaChainOps, matmul_multi_x) + sizeof T->matmul_multi_x && T->matmul_multi_x)) return;
@@ -759,6 +791,7 @@ int main(void) {
     test_ctrl(1, 2304, 3, 0, 1); test_ctrl(1, 2304, 1, 3, 1); test_ctrl(8, 2304, 3, 0, 1); test_ctrl(3, 512, 1, 3, 1);
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
+    test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32);
     test_multi_x(2304); test_multi_x(1024);
     test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
