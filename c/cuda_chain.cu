@@ -9096,6 +9096,11 @@ static int cc_relattn_split(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_RELATTN_SPLIT"); on = !(e && *e == '0'); }
     return on;
 }
+/* COLI_CUDA_RELATTN_GQA=0: a decode step's split on ccg_relattn_k's (head, row, tile) blocks. Read at each call (the tests). */
+static int cc_relattn_gqa_on(void) {
+    const char *e = getenv("COLI_CUDA_RELATTN_GQA");
+    return !(e && *e == '0');
+}
 /* COLI_CUDA_RELATTN_TILE: the rows from which a step's Inkling attention runs ccg_relattn_tile_k (9, past the split
  * decode's 8; 0 never); COLI_CUDA_RELATTN_TILE_DEC=1: the split decode a block a KV head and tile with its query heads
  * (ccg_relattn_split_k) instead of a block a (head, row, tile) (ccg_relattn_k). Read at each call (the tests). */

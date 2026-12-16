@@ -605,6 +605,115 @@ __global__ static void __launch_bounds__(256) ccg_relattn_split_k(const float *_
         for (int e = 0; e < ND; e++) { const int d = dg + 128 * e; if (d < p.hd) pz[2 + d] = oacc[u * ND + e]; }
     }
 }
+/* A decode step's partials as the flash-decoding split over the KV heads: a block of four warps a (KV head, tile, row),
+ * tile z the row's positions z * 128 on (ccg_relattn_k's tiles, whatever the tile count: the same bits on every path),
+ * each warp a position at a time with its G query heads, a lane four of the 128 dims (K and V read once, whole lines,
+ * for the G heads), the tile's relative bias in shared memory first. The partials as ccg_relattn_k's (max, sum,
+ * weighted V), ccg_relattn_join_k joins them. ktab: the rows' rings and positions from the tables (relattn_rows), row
+ * s's own K/V at s; whole1, a row whose positions fit one tile left to ccg_relattn_rows_k. A block a (head, row, tile)
+ * with a thread a position walking its K row alone took 70 us a call on Inkling-2-Mini's decode. */
+__device__ __forceinline__ void ccg_ld4(const float *p, float4 &v) { v = *reinterpret_cast<const float4 *>(p); }
+__device__ __forceinline__ void ccg_ld4(const __half *p, float4 &v) {
+    const __half2 a = reinterpret_cast<const __half2 *>(p)[0], b = reinterpret_cast<const __half2 *>(p)[1];
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    v = make_float4(fa.x, fa.y, fb.x, fb.y);
+}
+template <typename KT, int G>
+__global__ static void __launch_bounds__(128) ccg_relattn_gqa_k(const float *__restrict__ q, const KT *kc, const KT *vc,
+        const float *__restrict__ kvs, const float *__restrict__ r, const float *__restrict__ relp, const float *__restrict__ tau,
+        CcRelAttn p, float *__restrict__ part, const int *__restrict__ pb_ptr, const unsigned long long *ktab,
+        const unsigned long long *vtab, int whole1) {
+    COLI_PDL_WAIT();
+    const int kvh = (int)blockIdx.x, z = (int)blockIdx.y, s = (int)blockIdx.z, nc = (int)gridDim.y;
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int qpos;
+    if (ktab) {
+        kc = (const KT *)ktab[s]; vc = (const KT *)vtab[s];
+        p.pos_base = pb_ptr[s]; p.ks_off += s * p.kv_row; p.vs_off += s * p.kv_row; qpos = p.pos_base;
+    } else {
+        if (pb_ptr) p.pos_base = *pb_ptr;
+        qpos = p.pos_base + s;
+    }
+    const int t0 = p.window > 0 ? max(0, qpos - p.window + 1) : 0;
+    const int n = qpos - t0 + 1, b = z * 128, e = min(n, b + 128);
+    if (ktab && whole1 && n <= 128) return;
+    const float ts = tau[p.tau_off + s];
+    __shared__ float rs_s[G][64], bias_s[G][128];
+    __shared__ float sm_m[4], sm_l[4], sm_a[4][128];
+    float4 qv[G];
+#pragma unroll
+    for (int g = 0; g < G; g++) qv[g] = *reinterpret_cast<const float4 *>(q + p.q_off + (long)s * p.q_row + (kvh * G + g) * 128 + lane * 4);
+    for (int j = tid; j < G * p.d_rel; j += 128) {
+        const int g = j / p.d_rel, c = j - g * p.d_rel;
+        rs_s[g][c] = r[p.r_off + (long)s * p.r_row + (kvh * G + g) * p.d_rel + c];
+    }
+    __syncthreads();
+    const int cn = max(0, e - b);
+    for (int j = tid; j < G * cn; j += 128) {
+        const int g = j / cn, i = j - g * cn, dist = qpos - (t0 + b + i);
+        float bs = 0.f;
+        if (dist < p.ext) for (int c = 0; c < p.d_rel; c++) bs += rs_s[g][c] * relp[p.relp_off + c * p.ext + dist];
+        bias_s[g][i] = bs;
+    }
+    __syncthreads();
+    float m[G], l[G], a[G][4];
+#pragma unroll
+    for (int g = 0; g < G; g++) { m[g] = -3.0e38f; l[g] = 0.f; a[g][0] = a[g][1] = a[g][2] = a[g][3] = 0.f; }
+    for (int i = warp; i < cn; i += 4) {
+        const int t = t0 + b + i;
+        float4 k4, v4;
+        if (t < p.pos_base) {
+            const long o = ((long)kvh * p.cap + t % p.cap) * 128 + lane * 4;
+            ccg_ld4(kc + p.k_off + o, k4); ccg_ld4(vc + p.v_off + o, v4);
+        } else {
+            const long o = (long)(t - p.pos_base) * p.kv_row + kvh * 128 + lane * 4;
+            ccg_ld4(kvs + p.ks_off + o, k4); ccg_ld4(kvs + p.vs_off + o, v4);
+        }
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            const float d = cc_wsum(qv[g].x * k4.x + qv[g].y * k4.y + qv[g].z * k4.z + qv[g].w * k4.w);
+            const float sc = ts * (d * p.scale + bias_s[g][i]);
+            const float mn = fmaxf(m[g], sc), al = expf(m[g] - mn), pe = expf(sc - mn);
+            l[g] = l[g] * al + pe;
+            a[g][0] = a[g][0] * al + pe * v4.x; a[g][1] = a[g][1] * al + pe * v4.y;
+            a[g][2] = a[g][2] * al + pe * v4.z; a[g][3] = a[g][3] * al + pe * v4.w;
+            m[g] = mn;
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        __syncthreads();
+        if (lane == 0) { sm_m[warp] = m[g]; sm_l[warp] = l[g]; }
+        sm_a[warp][lane * 4 + 0] = a[g][0]; sm_a[warp][lane * 4 + 1] = a[g][1];
+        sm_a[warp][lane * 4 + 2] = a[g][2]; sm_a[warp][lane * 4 + 3] = a[g][3];
+        __syncthreads();
+        float mg = -3.0e38f;
+        for (int w = 0; w < 4; w++) if (sm_l[w] > 0.f) mg = fmaxf(mg, sm_m[w]);
+        float wt[4], lt = 0.f;
+        for (int w = 0; w < 4; w++) { wt[w] = sm_l[w] > 0.f ? expf(sm_m[w] - mg) : 0.f; lt += sm_l[w] * wt[w]; }
+        float *pp = part + (((long)s * p.H + kvh * G + g) * nc + z) * (128 + 2);
+        if (tid == 0) { pp[0] = mg; pp[1] = lt; }
+        pp[2 + tid] = sm_a[0][tid] * wt[0] + sm_a[1][tid] * wt[1] + sm_a[2][tid] * wt[2] + sm_a[3][tid] * wt[3];
+    }
+}
+/* the split on ccg_relattn_gqa_k when it applies (heads of 128, up to 4 query heads a KV head, float4 offsets) */
+static int cc_relattn_gqa(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                          const CcRelAttn *p, int nc, float *part, const int *pb, const unsigned long long *kt,
+                          const unsigned long long *vt, int whole1) {
+    const int G = p->H / p->KVH;
+    if (G < 1 || G > 4 || p->hd != 128 || p->d_rel > 64 || !cc_relattn_gqa_on() || (p->q_off | p->q_row | p->k_off | p->v_off |
+        p->ks_off | p->vs_off | p->kv_row) % 4) return 0;
+    const dim3 gg((unsigned)p->KVH, (unsigned)nc, (unsigned)p->S);
+    const float *kf = kt ? nullptr : fp(kc), *vf = kt ? nullptr : fp(vc);
+#define CC_RGQA(G_) do { \
+        if (g_cc_rel16) coli_launch(ccg_relattn_gqa_k<__half, G_>, gg, 128, 0, c->stream, fp(q), (const __half *)kf, (const __half *)vf, \
+                                    fp(kvs), fp(r), fp(relp), fp(tau), *p, part, pb, kt, vt, whole1); \
+        else coli_launch(ccg_relattn_gqa_k<float, G_>, gg, 128, 0, c->stream, fp(q), kf, vf, fp(kvs), fp(r), fp(relp), fp(tau), *p, \
+                         part, pb, kt, vt, whole1); } while (0)
+    switch (G) { case 1: CC_RGQA(1); break; case 2: CC_RGQA(2); break; case 3: CC_RGQA(3); break; default: CC_RGQA(4); break; }
+#undef CC_RGQA
+    return 1;
+}
 /* the rings' pointers as the kernels take them: float32, or float16 under relattn_kv16 (g_cc_rel16) */
 #define CC_KF(b) ((const float *)fp(b))
 #define CC_KH(b) ((const __half *)fp(b))
@@ -621,6 +730,7 @@ static void cc_relattn_split_launch(int nd, dim3 g, cudaStream_t st, CcBuf *q, C
 static int cc_relattn_split_tiles(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                                   const CcRelAttn *p, int nc, float *part, const int *pb) {
     const int G = p->H / p->KVH;
+    if (cc_relattn_gqa(c, q, kc, vc, kvs, r, relp, tau, p, nc, part, pb, nullptr, nullptr, 0)) return 1;
     if (G < 1 || G > 4 || !cc_relattn_tile_dec()) return 0;
     int rb = 24 / G;
     while (rb > 1 && 4096 / p->hd - rb + 1 < 4) rb--;
@@ -807,7 +917,7 @@ __global__ static void ccg_ink2_dconv_rows_k(float *x, const float *dyn, const f
 template <typename KT>
 __global__ static void ccg_relattn_rows_k(const float *q, const unsigned long long *ktab, const unsigned long long *vtab, float *o,
                                           const float *kvs, const float *r, const float *relp, const float *tau, CcRelAttn p,
-                                          const int *pos, float *part, int whole1) {
+                                          const int *pos, float *part, int whole1, int gqa) {
     COLI_PDL_WAIT();
     const int h = (int)blockIdx.x, s = (int)blockIdx.y, tid = (int)threadIdx.x;
     const KT *kc = (const KT *)ktab[s], *vc = (const KT *)vtab[s];
@@ -826,6 +936,7 @@ __global__ static void ccg_relattn_rows_k(const float *q, const unsigned long lo
     __syncthreads();
     float m = -3.0e38f, l = 0.f, acc0 = 0.f, acc1 = 0.f;
     if (part && whole1 && n <= 128 && blockIdx.z) return;   /* whole1: a row in one tile runs it whole, below */
+    if (part && gqa && !(whole1 && n <= 128)) return;      /* gqa: ccg_relattn_gqa_k took the split rows */
     if (part && !(whole1 && n <= 128)) {
         const int z = (int)blockIdx.z, b0 = z * 128;
         if (b0 < n) ccg_relattn_tile(kc, vc, kvs, relp, a, qs, rs, pe, red, pt, kvh, qpos, t0, n, ts, b0, tid, m, l, acc0, acc1);
@@ -893,10 +1004,15 @@ static int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBu
     const unsigned long long *kt = cc_rows_tab(ktab, tab_off), *vt = cc_rows_tab(vtab, tab_off);
     const int *ps = (const int *)fp(pos);
     float *pp = part && nc >= 2 ? fpw(part) : nullptr;
-    const dim3 g((unsigned)p->H, (unsigned)p->S, (unsigned)(pp ? nc : 1));
     const int w1 = whole1 != 0;
-    if (g_cc_rel16) coli_launch(ccg_relattn_rows_k<__half>, g, 128, 0, c->stream, fp(q), kt, vt, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, ps, pp, w1);
-    else coli_launch(ccg_relattn_rows_k<float>, g, 128, 0, c->stream, fp(q), kt, vt, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, ps, pp, w1);
+    /* the split rows on ccg_relattn_gqa_k (the lone decode's kernel, its tiles: the same bits); the rest a row whole1
+     * runs whole here, one block a (head, row) */
+    const int gqa = pp && cc_relattn_gqa(c, q, nullptr, nullptr, kvs, r, relp, tau, p, nc, pp, ps, kt, vt, w1);
+    const dim3 g((unsigned)p->H, (unsigned)p->S, (unsigned)(pp && !gqa ? nc : 1));
+    if (!gqa || w1) {
+        if (g_cc_rel16) coli_launch(ccg_relattn_rows_k<__half>, g, 128, 0, c->stream, fp(q), kt, vt, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, ps, pp, w1, gqa);
+        else coli_launch(ccg_relattn_rows_k<float>, g, 128, 0, c->stream, fp(q), kt, vt, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, ps, pp, w1, gqa);
+    }
     if (pp) coli_launch(ccg_relattn_rows_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, (const float *)pp, fp(tau), fpw(o), *p, nc,
                         ps, w1);
     return launched(c, pp ? "relattn rows split" : "relattn rows");

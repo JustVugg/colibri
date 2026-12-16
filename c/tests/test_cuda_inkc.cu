@@ -155,6 +155,28 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         }
         T->free(bkh); T->free(bvh);
     }
+    if (H / KVH <= 4 && S <= 8 && nc >= 2 && hd == 128) {   /* the split decode on blocks of four warps a (KV head, part, row) */
+        setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
+        int okg = T->begin() && T->relattn(bq, bk, bv, bo, bs, brr, bp, bt, &p) && T->submit(1);
+        std::vector<float> yg = down(bo, 0, ref.size());
+        char wg[200]; snprintf(wg, sizeof wg, "%s, split a KV head's query heads at once", what);
+        check(okg ? rel_to_max(yg.data(), ref.data(), ref.size()) : 1e30, 2e-5, wg);
+        if (T->size >= offsetof(ColiCudaChainOps, relattn_kv16) + sizeof T->relattn_kv16 && T->relattn_kv16) {
+            std::vector<uint16_t> kh(nr), vh(nr);
+            kv16_pack(kh.data(), kr.data(), (int64_t)nr); kv16_pack(vh.data(), vr.data(), (int64_t)nr);
+            CcBuf *bkh = T->buf((nr + 1) / 2 * 4, CC_DEV), *bvh = T->buf((nr + 1) / 2 * 4, CC_DEV);
+            const int was = T->relattn_kv16(1);
+            int okh = bkh && bvh && T->begin() && T->write(bkh, 0, kh.data(), nr * 2) && T->write(bvh, 0, vh.data(), nr * 2) &&
+                      T->relattn(bq, bkh, bvh, bo, bs, brr, bp, bt, &p) && T->submit(1);
+            std::vector<float> yh = down(bo, 0, ref.size());
+            T->relattn_kv16(was);
+            char wh[220]; snprintf(wh, sizeof wh, "%s, split a KV head's query heads at once, float16 rings", what);
+            check(okh ? rel_to_max(yh.data(), ref.data(), ref.size()) : 1e30, 4e-3, wh);
+            T->free(bkh); T->free(bvh);
+        }
+        unsetenv("COLI_CUDA_RELATTN_TILE");
+    }
+    setenv("COLI_CUDA_RELATTN_GQA", "0", 1);   /* the rest: the split as it was */
     if (H / KVH <= 4 && S <= 8 && nc >= 2) {   /* the split decode: on the KV heads and a block a (head, row, tile) */
         setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
         setenv("COLI_CUDA_RELATTN_TILE_DEC", "1", 1);   /* opt-in: the test turns it on */
@@ -171,6 +193,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         printf("  %s %s: split on the KV heads and a block a (head, row, tile): %zu of %zu floats differ\n", diff ? "FAIL" : "ok  ", what, diff, ys.size());
         if (diff) fails++;
     }
+    unsetenv("COLI_CUDA_RELATTN_GQA");
     CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bo};
     for (CcBuf *b : all) T->free(b);
 }
@@ -409,6 +432,13 @@ int main(void) {
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);
     test_relattn_h(70, 1100, 1024, 1024, 128, 16, 1024, 1, 6, 2);
     test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);
+    /* Inkling-2-Mini's decode: 24 heads on 8 KV heads of 128, d_rel 16, ext 1024, the sink; a global layer at 650 and
+     * 13500 positions, a sliding one over its window of 512 on a wrapped ring, and two and eight rows */
+    test_relattn_h(1, 650, 0, 651, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(1, 13500, 0, 13501, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(1, 3000, 512, 512, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(2, 900, 0, 902, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(8, 2047, 512, 512, 128, 16, 1024, 0, 24, 8);
     test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);
     test_relattn_h(30, 300, 0, 400, 32, 8, 100, 0, 8, 4);
     test_relattn_h(19, 140, 100, 100, 64, 16, 100, 1, 8, 2);
