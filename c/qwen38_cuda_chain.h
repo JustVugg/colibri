@@ -174,6 +174,10 @@ typedef struct {
     CcBuf *emb, *embd, *keys, *val, *gated, *normv;   /* emb: the PLE rows the host writes, embd: on the device */
     CcBuf *mixd, *lgd, *kvd, *outd, *hypd, *find, *routed, *cs, *pcs;
     CcBuf *hyps;   /* a layer-major segment's streams down at its last layer, its chunks without a wait each (q38cc_l1_seg_ok) */
+    /* hns: a layer-major segment's next read normed by its apply (Q38_HC_SEG_NORM): its factors, gn * C floats, then the f16
+     * rows from half hns_xo; hns_tag[k] the norm (its offset + 1) chunk k's rows (hns_n[k] of them) hold, 0 none */
+    CcBuf *hns; size_t hns_xo; int hns_use, hns_tag[64], hns_n[64];
+    unsigned long long hc_apn, hc_segn;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
     CcBuf *cs2, *pcs2, *kvd2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs and kvd (q38cc_lm_pipe) */
@@ -1401,7 +1405,7 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
 static size_t q38cc_lstride(const Q38CChain *ch, int i);
 static size_t q38cc_mirror_give(Q38CChain *ch, Model *m) {
     if (ch->lend_base) return 0;
-    CcBuf **b[] = {&ch->hyper_all, &ch->mg_x, &ch->mg_y, &ch->mg_inj, &ch->mg_ids, &ch->mg_w, &ch->mg_hid};
+    CcBuf **b[] = {&ch->hyper_all, &ch->mg_x, &ch->mg_y, &ch->mg_inj, &ch->mg_ids, &ch->mg_w, &ch->mg_hid, &ch->hns};
     size_t n = 0;
     /* the rows the host still waits for come down first (q38cc_streams_lazy) */
     if (ch->lz_h && ch->hyper_all && !cc_lost() && cc_read(ch->hyper_all, 0, (float *)ch->lz_h, (size_t)ch->lz_n * m->c.hc_width * 4)) ch->lazy_back++;
@@ -2076,10 +2080,59 @@ static int q38cc_hc_ronly_on(void) {   /* Q38_HC_RONLY=0: a prompt chunk's hn in
 static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
     return q38cc_gr_read_x(ch, m, g, norm_off, n, inj, NULL, NULL, NULL, NULL, NULL);
 }
+static int q38cc_apn_on(void) {   /* Q38_HC_APPLY_NORM=0: a prompt chunk's apply, then its next read's norm */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HC_APPLY_NORM"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the halves where a chunk's f16 rows follow its n * C factors in one buffer (16 bytes aligned) */
+static size_t q38cc_apn_xo(size_t factors) { return (2 * factors + 7) & ~(size_t)7; }
+/* a read of rows their apply normed (apply_norm_r): down and inject from the f16 rows at half xo of X, the factors (at
+ * float fo of X) into hn's start for the mix from the residual. 1 done, 0 failed, -1 not taken (what was launched the
+ * full read writes again) */
+static int q38cc_gr_read_h(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj, CcBuf *X, size_t fo, size_t xo) {
+    Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
+    const int a0 = cc_matmul_h(q38cc_t(ch, &g->down), X, xo, ch->low, 0, n);
+    if (a0 <= 0) return a0;
+    const int a1 = inj ? cc_matmul_h(q38cc_t(ch, &g->inject), X, xo, inj, 0, n) : 1;
+    if (a1 <= 0) return a1;
+    CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+    CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+    if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) || (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij))) return 0;
+    if (X != ch->hn || fo) { if (!cc_copy(ch->hn, 0, X, fo, (size_t)n * C)) return 0; }
+    return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
+                             1.f, 1, ch->mixed, n, H, C, (float)C);
+}
+/* a layer-major segment's chunk at hoff, n rows: its next read's norm (norm_off) already made by its apply (hns) */
+static int q38cc_hns_has(const Q38CChain *ch, size_t norm_off, int n) {
+    if (!ch->hns || ch->hyp != ch->hyper_all || ch->rows < 1 || ch->hoff % ch->rows) return 0;
+    const int k = ch->hoff / ch->rows;
+    return k >= 0 && k < 64 && ch->hns_tag[k] == (int)norm_off + 1 && ch->hns_n[k] == n;
+}
 static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
                            const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
     CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
+    /* a segment's chunk whose apply made this norm (q38cc_lm_apply): the read from its f16 rows and factors */
+    if (!pe && n > 8 && q38cc_hns_has(ch, norm_off, n)) {
+        const int k = ch->hoff / ch->rows;
+        ch->hns_tag[k] = 0;
+        const int h = q38cc_gr_read_h(ch, m, g, norm_off, n, inj, ch->hns, (size_t)ch->hoff * C, ch->hns_xo + (size_t)ch->hoff * W);
+        if (h == 0) return 0;
+        if (h > 0) { ch->hc_segn++; return 1; }
+    }
+    /* a prompt chunk's apply and this read's norm in one pass (cc_apply_norm_r): the factors at hn's start, the f16 rows
+     * after them, the read from those (q38cc_gr_read_h); the rows' read as below where that is not taken */
+    if (pe && n > 8) {
+        const size_t xo = q38cc_apn_xo((size_t)n * C);
+        if (!q38cc_hc_ronly_on() || !q38cc_apn_on() || (xo + (size_t)n * W) * 2 > cc_bytes(ch->hn)) return -1;
+        const int r = cc_apply_norm_r(q38cc_hb(ch), a, b, cb, e, pe, ch->prm, &np, ch->hn, 0, ch->hn, xo);
+        if (r <= 0) return r;
+        const int h = q38cc_gr_read_h(ch, m, g, norm_off, n, inj, ch->hn, 0, xo);
+        if (h == 0) return 0;
+        if (h > 0) { ch->hc_apn++; return 1; }
+        pe = NULL;   /* the apply done: the read as below */
+    }
     int pq = 0;   /* the apply and the norm (and hn's codes) done in one launch */
     if (pe) {
         if (n > 8) return -1;
@@ -2514,13 +2567,11 @@ static int q38cc_moe_apply(Q38CChain *ch, Model *m, int n, CcBuf *routed) {
 /* moe_apply then gr_read of g: one launch for the combine, the apply and the norm where the backend takes it */
 static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, GatedResidual *g, size_t norm_off, CcBuf *inj) {
     Cfg *c = &m->c;
-    if (n <= 8) {
-        if (!cc_side_join()) return 0;
-        CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
-                   q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
-        const int r = q38cc_gr_read_x(ch, m, g, norm_off, n, inj, &cb, ch->inj_m, routed, ch->ds, ch->sgd);
-        if (r >= 0) return r;
-    }
+    if (!cc_side_join()) return 0;
+    CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
+               q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+    const int r = q38cc_gr_read_x(ch, m, g, norm_off, n, inj, &cb, ch->inj_m, routed, ch->ds, ch->sgd);
+    if (r >= 0) return r;
     return q38cc_moe_apply(ch, m, n, routed) && q38cc_gr_read(ch, m, g, norm_off, n, inj);
 }
 /* Layer i's new K/V and index-key rows (an attention layer's) into the host's caches once
@@ -3440,6 +3491,7 @@ static void q38cc_lend_back(Q38CChain *ch, Model *m) {
     if (alive) cc_finish();
     cc_free(ch->hyper_all); cc_free(ch->mg_x); cc_free(ch->mg_y); cc_free(ch->mg_inj); cc_free(ch->mg_ids); cc_free(ch->mg_w); cc_free(ch->mg_hid);
     ch->hyper_all = ch->mg_x = ch->mg_y = ch->mg_inj = ch->mg_ids = ch->mg_w = ch->mg_hid = NULL; ch->mg_cap = 0; ch->mg_wide = 0;
+    cc_free(ch->hns); ch->hns = NULL; ch->hns_use = 0;
     if (alive) (void)cc_moe_scratch_lend(NULL, 0);   /* the backend's scratch its own again (q38cc_forward_lm's loan) */
     char *base = ch->lend_base; const size_t bytes = ch->lend_bytes, limit = ch->ar_bytes;
     ch->ar_bytes = ch->lend_ar_bytes;
@@ -6752,6 +6804,58 @@ static int q38cc_lm_async_on(void) {
  * wait each, and the host's copy into the caller's rows after the layer's one wait, on the team. Each chunk's frame
  * waited for and its 64 MiB copied into fresh pages one by one left the card idle: an 88k-token prompt's 11 segments,
  * 4 chunks each, 17 ms a chunk on an RTX PRO 4000. Q38_LM_L1_ASYNC=0: chunk by chunk */
+/* a layer-major segment of gn rows: each apply makes its next read's norm into hns where that has room (Q38_HC_SEG_NORM=0:
+ * each read norms its rows); the tags of the segment before dropped */
+static int q38cc_hns_seg(Q38CChain *ch, Model *m, int gn) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HC_SEG_NORM"); on = !(e && *e == '0'); }
+    memset(ch->hns_tag, 0, sizeof ch->hns_tag);
+    ch->hns_use = 0;
+    const Cfg *c = &m->c;
+    if (!on || !q38cc_hc_ronly_on() || !q38cc_apn_on() || ch->rows < 1 || gn > 64 * ch->rows || c->hc_count < 1) return 0;
+    const size_t xo = q38cc_apn_xo((size_t)gn * c->hc_count), bytes = (xo + (size_t)gn * c->hc_width) * 2;
+    if (cc_bytes(ch->hns) < bytes) {
+        /* a card that holds its mirrors whole, beside a GiB (an 8 GB card's room is the experts' arena's) */
+        size_t fr = 0, tot = 0;
+        if (ch->kpg || !coli_cuda_mem_info(ch->dev, &fr, &tot) || fr < bytes + ((size_t)1 << 30) || !cc_reserve(&ch->hns, bytes, CC_DEV)) return 0;
+    }
+    ch->hns_xo = xo; ch->hns_use = 1;
+    return 1;
+}
+/* a layer-major chunk's apply pe (its a, b, cb, e) with its next read's norm (norm_off) into hns, that read's from there
+ * (q38cc_hns_has): 1 done, 0 failed, -1 not taken (nothing launched: the apply alone) */
+static int q38cc_lm_apply_n(Q38CChain *ch, Model *m, const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, size_t norm_off, int n) {
+    const Cfg *c = &m->c; const int H = c->hidden, W = c->hc_width, C = c->hc_count;
+    if (!ch->hns_use || ch->hyp != ch->hyper_all || n <= 8 || ch->hoff % ch->rows) return -1;
+    const int k = ch->hoff / ch->rows;
+    if (k < 0 || k >= 64) return -1;
+    ch->hns_tag[k] = 0;
+    CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
+    const int r = cc_apply_norm_r(q38cc_hb(ch), a, b, cb, e, pe, ch->prm, &np, ch->hns, (size_t)ch->hoff * C, ch->hns,
+                                  ch->hns_xo + (size_t)ch->hoff * W);
+    if (r > 0) { ch->hns_tag[k] = (int)norm_off + 1; ch->hns_n[k] = n; }
+    return r;
+}
+/* a layer-major chunk's attention apply (layer i), its MLP read's norm made by it where taken */
+static int q38cc_lm_attn_apply(Q38CChain *ch, Model *m, int i, int n) {
+    const Cfg *c = &m->c;
+    CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+    const int r = q38cc_lm_apply_n(ch, m, &ap, ch->inj_a, ch->blk, NULL, NULL, ch->o_mn[i], n);
+    return r >= 0 ? r : q38cc_gr_apply(ch, m, ch->inj_a, n);
+}
+/* a layer-major chunk's combine and apply (layer i), layer i + 1's attention read's norm made by it where nothing
+ * between writes the streams (the PLE layer, the drafter's taps) */
+static int q38cc_lm_moe_apply(Q38CChain *ch, Model *m, int i, int n, CcBuf *routed) {
+    const Cfg *c = &m->c;
+    if (i + 1 < c->layers && i + 1 != c->ple_layer && !q38cc_df(m) && ch->hns_use) {
+        if (!cc_side_join()) return 0;
+        CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
+                   q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+        const int r = q38cc_lm_apply_n(ch, m, &cb, ch->inj_m, routed, ch->ds, ch->sgd, ch->o_an[i + 1], n);
+        if (r >= 0) return r;
+    }
+    return q38cc_moe_apply(ch, m, n, routed);
+}
 static int q38cc_l1_seg_ok(Q38CChain *ch, size_t bytes) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_LM_L1_ASYNC"); on = !(e && *e == '0'); }
@@ -6806,6 +6910,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, L = c->layers, E = c->experts, V = c->vocab, K = c->topk;
     int half = c->rotary_dim / 2;
     ch->hyp = NULL; ch->hoff = 0;
+    memset(ch->hns_tag, 0, sizeof ch->hns_tag); ch->hns_use = 0;
     const double t_pre = now_s();
     if (!q38cc_dm_begin(ch, m, rows)) { ch->lm_no[0]++; return cc_lost() ? -1 : 0; }
     if (!q38cc_lm_take(ch, m, rows)) { ch->lm_no[1]++; return 0; }   /* the pool's experts on the CPU (a short prompt's) */
@@ -6991,6 +7096,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
         if (!up ||
             !q38cc_push_state(ch, m, pos_base + g0) || !q38cc_stage_from(ch, m, 0)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, -1); }
         ch->lm_up_ms += (now_s() - t_up) * 1e3;
+        (void)q38cc_hns_seg(ch, m, gn);
         for (int i = 0; i < L; i++) {
             /* a served prompt's STOP or CANCEL between two layers (prompt_break.h): 2, the caller
              * declines the step and q38_serve_prefill puts back the state it copied */
@@ -7037,7 +7143,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 Q38CC_LM_MARK(1);
                 ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, 0));
                 Q38CC_LM_MARK(c->is_attn[i] ? 2 : 3);
-                ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
+                ok = ok && q38cc_lm_attn_apply(ch, m, i, n);
                 Q38CC_LM_MARK(4);
                 double t0 = now_s();
                 ok = ok && cc_submit(!pipe) && (!pipe || cc_mark(k & 1, 0));
@@ -7099,7 +7205,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 else ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
                           q38cc_dm_layer_lm(ch, m, l, i, n, c0 == g0, c0 + n >= g0 + gn);
                 if (prof) { cc_finish(); const double tn = now_s(); ch->lm_prof_ms[7] += (tn - tp) * 1e3; tp = tn; }
-                ok = ok && q38cc_moe_apply(ch, m, n, ch->dm_y);
+                ok = ok && q38cc_lm_moe_apply(ch, m, i, n, ch->dm_y);
                 if (prof) { cc_finish(); const double tn = now_s(); ch->lm_prof_ms[8] += (tn - tp) * 1e3; tp = tn; }
                 if (ok) q38cc_df_tap(m, ch, i, n, c0 - g0);
                 /* the streams down (q38cc_forward reserved hypd): a lazy segment's last row only */
@@ -8521,6 +8627,9 @@ static void q38cc_report(Model *m) {
                 ch->lm_prof_ms[1], ch->lm_prof_ms[2], ch->lm_prof_ms[3], ch->lm_prof_ms[4], ch->lm_prof_ms[5], ch->lm_prof_ms[6],
                 ch->lm_prof_rows[1], ch->lm_prof_rows[0], ch->lm_prof_ms[7], ch->lm_prof_ms[8], ch->lm_prof_ms[9], ch->lm_prof_ms[10],
                 ch->lm_bk_ms[0], ch->lm_bk_ms[1], ch->lm_bk_ms[2], ch->lm_bk_ms[3], ch->lm_bk_ms[4]);
+    if (ch->hc_apn || ch->hc_segn)
+        fprintf(stderr, "[chain] qwen38: Q38_HC_APPLY_NORM: %llu hyper-connection reads of a prompt chunk normed by its apply in one pass, "
+                        "%llu of a layer-major segment's chunk (Q38_HC_SEG_NORM)\n", ch->hc_apn, ch->hc_segn);
     if (ch->hc_ronly)
         fprintf(stderr, "[chain] qwen38: Q38_HC_RONLY: %llu hyper-connection reads of a prompt chunk with hn never in floats (the norm's "
                         "factors and f16 copy, the mix from the residual)\n", ch->hc_ronly);

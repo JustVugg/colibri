@@ -138,6 +138,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_OLMOE | CE_DSV4 | CE_GLM53 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_QWENIMAGE | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
     {"COLI_CUDA_ADDNORM", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_APPLY_NORM", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_APPLY_NORM_R", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_ASYNC", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ASYNC_DOWN", CE_BOOL, CE_QWEN, 0, NULL}, /* Large device-to-host copies on the copy stream. Default on. */
     {"COLI_CUDA_ATTN",                   CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -1013,7 +1014,9 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_EXPERT_PARTIAL", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_EXPERT_PREFETCH",              CE_BOOL  , CE_QWEN38                                       , 0             , NULL},
     {"Q38_FP8_KERNEL", CE_STR, CE_QWEN38, 0, NULL},
+    {"Q38_HC_APPLY_NORM", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_HC_RONLY", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_HC_SEG_NORM", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_HEAD_PIN_MARKS", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_ILV16", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_KH_KEEP", CE_BOOL, CE_QWEN38, 0, NULL},

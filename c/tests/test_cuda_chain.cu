@@ -2299,6 +2299,56 @@ int main(void) {
             }
             coli_cuda_tensor_free(td);
         }
+        /* the apply and the next read's norm in one pass (apply_norm_r, matmul_h): the residual's rows from an offset, a
+         * plain apply and a combine's, streams of 256 and 2048; against the apply (ew), norm_r, matmul_pub and
+         * matmul_hcmix_r: the rows, the factors, down's products and the mix, to the bit */
+        if (T->size >= offsetof(ColiCudaChainOps, matmul_h) + sizeof T->matmul_h && T->apply_norm_r && T->matmul_h) {
+            for (int Hs : {256, 2048}) {
+                const int Os = C * Hs, Od = 64, Ro = 4;
+                std::vector<uint8_t> u8((size_t)Os * (I / 32) * 34), d8((size_t)Od * (Os / 32) * 34);
+                for (size_t q = 0; q < u8.size(); q += 34) {
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(u8.data() + q, &dh, 2);
+                    for (int k = 0; k < 32; k++) u8[q + 2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+                for (size_t q = 0; q < d8.size(); q += 34) {
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(d8.data() + q, &dh, 2);
+                    for (int k = 0; k < 32; k++) d8[q + 2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+                ColiCudaTensor *tu = NULL, *td = NULL;
+                ck(coli_cuda_tensor_upload(&tu, u8.data(), NULL, 108, I, Os, 0) && coli_cuda_tensor_upload(&td, d8.data(), NULL, 108, Os, Od, 0),
+                   "Q8_0 up and down tensors of the streams resident");
+                for (int S : {300, 100})
+                    for (int comb = 0; comb < 2; comb++) {
+                        std::vector<float> x = rnd((size_t)S * I, 51 + S), R = rnd((size_t)Ro + (size_t)S * Os, 52 + comb), w = rnd((size_t)3 + Os, 53, 0.2f);
+                        std::vector<float> a = rnd((size_t)S * C, 54), b = rnd((size_t)S * Hs, 55), cv = rnd((size_t)S * Hs, 56), e = rnd((size_t)S, 57);
+                        CcBuf *xb = up(x), *ra = up(R), *rb2 = up(R), *wb = up(w), *ab = up(a), *bb = up(b), *cb = up(cv), *eb = up(e);
+                        CcBuf *ha = T->buf((size_t)S * Os * 4, CC_DEV), *fr = T->buf((size_t)S * C * 4 + 64, CC_DEV), *xh = T->buf((size_t)S * Os * 2 + 64, CC_DEV);
+                        CcBuf *la = T->buf((size_t)S * Od * 4, CC_DEV), *lb = T->buf((size_t)S * Od * 4, CC_DEV);
+                        CcBuf *ya = T->buf((size_t)S * Hs * 4, CC_DEV), *yb = T->buf((size_t)S * Hs * 4, CC_DEV);
+                        CcEw pe = {comb ? CC_EW_COMBINE_HC_APPLY : CC_EW_HC_APPLY, S * Os, Hs, C, comb ? 1 | 2 | 4 | 8 : 0, 1, Ro, 0, 0, 0, 0, 1.f};
+                        CcNorm np = {S * C, Hs, C, Ro, Os, Hs, 0, Os, Hs, 3, C, CC_NORM_ADD1, 1e-6f, 1.f};
+                        int ok = T->begin() && T->ew(ra, ab, bb, comb ? cb : NULL, comb ? eb : NULL, &pe) && T->norm_r(ra, wb, ha, &np) == 1 &&
+                                 T->matmul_pub(td, ha, la, 0, S) == 1 &&
+                                 T->matmul_hcmix_r(tu, xb, ra, Ro, Os, ha, wb, 3, 1.f, 1, ya, S, Hs, C, (float)C) == 1 && T->submit(1);
+                        int r1 = ok && T->begin() ? T->apply_norm_r(rb2, ab, bb, comb ? cb : NULL, comb ? eb : NULL, &pe, wb, &np, fr, 0, xh, 0) : 0;
+                        int r2 = r1 == 1 ? T->matmul_h(td, xh, 0, lb, 0, S) : 0;
+                        int r3 = r2 == 1 ? T->matmul_hcmix_r(tu, xb, rb2, Ro, Os, fr, wb, 3, 1.f, 1, yb, S, Hs, C, (float)C) : 0;
+                        ok = ok && r3 == 1 && T->submit(1);
+                        std::vector<float> Ra = down(ra, R.size()), Rb = down(rb2, R.size()), fa = down(ha, (size_t)S * C), fb = down(fr, (size_t)S * C);
+                        std::vector<float> pa = down(la, (size_t)S * Od), pb = down(lb, (size_t)S * Od), ma = down(ya, (size_t)S * Hs), mb = down(yb, (size_t)S * Hs);
+                        char what[200];
+                        snprintf(what, sizeof what, "%d rows, streams of %d, %s then the norm in one pass (%d %d %d): rows, factors, down and mix to the bit",
+                                 S, Hs, comb ? "a combine's apply" : "the apply", r1, r2, r3);
+                        ck(ok && !memcmp(Ra.data(), Rb.data(), Ra.size() * 4) && !memcmp(fa.data(), fb.data(), fa.size() * 4) &&
+                           !memcmp(pa.data(), pb.data(), pa.size() * 4) && !memcmp(ma.data(), mb.data(), ma.size() * 4), what);
+                        T->free(xb); T->free(ra); T->free(rb2); T->free(wb); T->free(ab); T->free(bb); T->free(cb); T->free(eb);
+                        T->free(ha); T->free(fr); T->free(xh); T->free(la); T->free(lb); T->free(ya); T->free(yb);
+                    }
+                coli_cuda_tensor_free(tu); coli_cuda_tensor_free(td);
+            }
+        }
         coli_cuda_tensor_free(tq);
     }
     printf("hadamard\n");
@@ -2353,7 +2403,7 @@ int main(void) {
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
-        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 58, "the counters saw the frames, ops and matmuls");   /* 8 of them the checks of hn never in floats */
+        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 90, "the counters saw the frames, ops and matmuls");   /* 8 of them the checks of hn never in floats, 32 of the apply and norm in one pass */
         setenv("COLI_GPU_FAIL_AFTER", "0", 1);
         std::vector<float> w = rnd(64, 81), ones(8, 1.f);
         ColiCudaTensor *t = NULL;

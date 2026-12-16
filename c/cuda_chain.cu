@@ -45,6 +45,7 @@ extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *id
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs);
 extern "C" int coli_cuda_load_module(void);
 extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream);
+extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
                                                    const float *w, float post, int add1, int S, int H, int C, float fc, void *stream);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
@@ -5754,6 +5755,21 @@ static int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n
     if (r == 0) c->lost = 1;
     return r;
 }
+/* matmul_h: a prompt chunk's n rows from f16 rows the caller made (xh, halves from xh_off, I a row): -1 not taken */
+static int cc_matmul_h(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !t || !xh || !y || n < 1) return c ? -1 : 0;
+    int fmt, I, O;
+    if (!coli_cuda_tensor_shape(t, &fmt, &I, &O) || coli_cuda_tensor_device(t) != c->device) return -1;
+    if ((xh_off + (size_t)n * I) * 2 > xh->bytes || (yo + (size_t)n * O) * 4 > y->bytes || (xh_off & 7)) return 0;
+    cc_down_access(y);
+    const __half *xp = reinterpret_cast<const __half *>(fp(xh)) + xh_off;
+    if (c->lost) return 0;
+    const int r = coli_cuda_tensor_gemm_h_async(t, y->d + yo, xp, n, (void *)c->stream);
+    if (r > 0) { g_st.matmuls++; g_st.ops++; }
+    if (r == 0) c->lost = 1;
+    return r;
+}
 static int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
                              int add1, CcBuf *y, int n, int H, int C, float fc) {
     CcCtx *c = live();
@@ -6756,6 +6772,176 @@ __global__ static void cc_combapply4_k(float *__restrict__ y, const float *__res
     float4 yv = *reinterpret_cast<float4 *>(y + p.y_off + i);
     yv.x += av * t.x; yv.y += av * t.y; yv.z += av * t.z; yv.w += av * t.w;
     *reinterpret_cast<float4 *>(y + p.y_off + i) = yv;
+}
+/* apply_norm_r: a prompt chunk's hyper-connection apply (CC_EW_HC_APPLY or CC_EW_COMBINE_HC_APPLY, cc_hcapply4_k's and
+ * cc_combapply4_k's expressions) and the next read's norm_r over the rows it writes (cc_norm_wk's with CC_NORM_R), a
+ * block a stream's segment: thread t's elements t + 256 k are cc_norm_wk's lane t & 31, group t >> 5, so its sums of
+ * squares fold in that kernel's order (the same bits); the factor into r[g], the normed outputs' f16 into yh. The rows
+ * read once, where the apply and the norm read them twice */
+__global__ static void __launch_bounds__(256) cc_applynorm_r_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+                                                              const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
+                                                              const float *__restrict__ w, CcNorm p, float *__restrict__ rout,
+                                                              __half *__restrict__ yh) {
+    COLI_PDL_WAIT();
+    __shared__ float part_s[8][33];
+    __shared__ float r_s;
+    const int g = blockIdx.x, t = threadIdx.x, lane = t & 31, mg = t >> 5;
+    const int row = g / p.per_row, j = g - row * p.per_row;
+    const int xb = p.x_off + row * p.x_row + j * p.x_seg, yb = p.y_off + row * p.y_row + j * p.y_seg;
+    const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    const float av = a[pe.a_off + row * pe.C + j];
+    const bool comb = pe.op == CC_EW_COMBINE_HC_APPLY;
+    const float gg = comb && (pe.flags & 4) ? cc_sig(e[pe.e_off + row * pe.e_row]) : 1.f;
+    float xv[8], acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int d = t + 256 * k;
+        xv[k] = 0.f;
+        if (d < p.D) {
+            float tv;
+            if (comb) {
+                tv = 0.f;
+                if (pe.flags & 1) tv = b[pe.b_off + row * pe.D + d];
+                if (pe.flags & 2) tv = tv + gg * cv[pe.c_off + row * pe.D + d];
+            } else tv = b[pe.b_off + row * pe.D + d];
+            float yv = y[xb + d];
+            yv += av * tv;
+            y[xb + d] = yv;
+            xv[k] = yv;
+            float v = yv; acc += v * v;
+        }
+    }
+    part_s[mg][lane] = acc;
+    __syncthreads();
+    if (mg == 0) {
+        float pt[8];
+        #pragma unroll
+        for (int m = 0; m < 8; m++) pt[m] = part_s[m][lane];
+        #pragma unroll
+        for (int m = 0; m < 4; m++) pt[m] += pt[m + 4];
+        #pragma unroll
+        for (int m = 0; m < 2; m++) pt[m] += pt[m + 2];
+        pt[0] += pt[1];
+        float v = pt[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v = v + __shfl_down_sync(0xffffffffu, v, off);
+        const float tot = __shfl_sync(0xffffffffu, v, 0);
+        const float r = 1.f / sqrtf(tot / (float)p.D + p.eps);
+        if (lane == 0) { r_s = r; rout[g] = r; }
+    }
+    __syncthreads();
+    const float r = r_s;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int d = t + 256 * k;
+        if (d >= p.D) continue;
+        const float wk = w[wb + d];
+        const float wv = (p.flags & 1) ? 1.f + wk : wk;
+        const float o = xv[k] * wv * r * p.post;
+        yh[yb + d] = cc_h16(o);
+    }
+}
+/* cc_applynorm_r_k four elements a thread (D a multiple of 4 up to 2048, every offset of whole float4s, the f16 rows' of
+ * whole half quads): the rows read and written as float4s, kept in shared memory, the sums of squares from there in
+ * cc_norm_wk's order (the same bits) */
+__global__ static void __launch_bounds__(256) cc_applynorm_r4_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+                                                               const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
+                                                               const float *__restrict__ w, CcNorm p, float *__restrict__ rout,
+                                                               __half *__restrict__ yh) {
+    COLI_PDL_WAIT();
+    __shared__ __align__(16) float ys[2048];
+    __shared__ float part_s[8][33];
+    __shared__ float r_s;
+    const int g = blockIdx.x, t = threadIdx.x, lane = t & 31, mg = t >> 5;
+    const int row = g / p.per_row, j = g - row * p.per_row;
+    const int xb = p.x_off + row * p.x_row + j * p.x_seg, yb = p.y_off + row * p.y_row + j * p.y_seg;
+    const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    const float av = a[pe.a_off + row * pe.C + j];
+    const bool comb = pe.op == CC_EW_COMBINE_HC_APPLY;
+    const float gg = comb && (pe.flags & 4) ? cc_sig(e[pe.e_off + row * pe.e_row]) : 1.f;
+    for (int d = 4 * t; d < p.D; d += 1024) {
+        float4 tv;
+        if (comb) {
+            tv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (pe.flags & 1) tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
+            if (pe.flags & 2) {
+                const float4 c4 = *reinterpret_cast<const float4 *>(cv + pe.c_off + row * pe.D + d);
+                tv.x = tv.x + gg * c4.x; tv.y = tv.y + gg * c4.y; tv.z = tv.z + gg * c4.z; tv.w = tv.w + gg * c4.w;
+            }
+        } else tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
+        float4 yv = *reinterpret_cast<const float4 *>(y + xb + d);
+        yv.x += av * tv.x; yv.y += av * tv.y; yv.z += av * tv.z; yv.w += av * tv.w;
+        *reinterpret_cast<float4 *>(y + xb + d) = yv;
+        *reinterpret_cast<float4 *>(ys + d) = yv;
+    }
+    __syncthreads();
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = lane + 32 * mg + 256 * k;
+        if (i < p.D) { const float v = ys[i]; acc += v * v; }
+    }
+    part_s[mg][lane] = acc;
+    __syncthreads();
+    if (mg == 0) {
+        float pt[8];
+        #pragma unroll
+        for (int m = 0; m < 8; m++) pt[m] = part_s[m][lane];
+        #pragma unroll
+        for (int m = 0; m < 4; m++) pt[m] += pt[m + 4];
+        #pragma unroll
+        for (int m = 0; m < 2; m++) pt[m] += pt[m + 2];
+        pt[0] += pt[1];
+        float v = pt[0];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v = v + __shfl_down_sync(0xffffffffu, v, off);
+        const float tot = __shfl_sync(0xffffffffu, v, 0);
+        const float r = 1.f / sqrtf(tot / (float)p.D + p.eps);
+        if (lane == 0) { r_s = r; rout[g] = r; }
+    }
+    __syncthreads();
+    const float r = r_s;
+    const bool add1 = (p.flags & 1) != 0;
+    for (int d = 4 * t; d < p.D; d += 1024) {
+        const float4 wk = *reinterpret_cast<const float4 *>(w + wb + d), xv = *reinterpret_cast<const float4 *>(ys + d);
+        const float o0 = xv.x * (add1 ? 1.f + wk.x : wk.x) * r * p.post, o1 = xv.y * (add1 ? 1.f + wk.y : wk.y) * r * p.post;
+        const float o2 = xv.z * (add1 ? 1.f + wk.z : wk.z) * r * p.post, o3 = xv.w * (add1 ? 1.f + wk.w : wk.w) * r * p.post;
+        __half2 h01 = __halves2half2(cc_h16(o0), cc_h16(o1)), h23 = __halves2half2(cc_h16(o2), cc_h16(o3));
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned *>(&h01); u.y = *reinterpret_cast<unsigned *>(&h23);
+        *reinterpret_cast<uint2 *>(yh + yb + d) = u;
+    }
+}
+static int cc_apply_norm_r_on(void) {
+    static int on = -1;   /* COLI_CUDA_APPLY_NORM_R=0: the apply, then norm_r */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_APPLY_NORM_R"); on = !(e && *e == '0'); }
+    return on;
+}
+/* 1 done, 0 failed, -1 not taken (nothing launched): the apply pe (its rows where the norm p reads them), norm_r's
+ * factors into r from r_off, the f16 outputs into xh (halves) from xh_off */
+static int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
+                           CcBuf *r, size_t r_off, CcBuf *xh, size_t xh_off) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !y || !a || !b || !w || !p || !pe || !r || !xh || !cc_apply_norm_r_on()) return c ? -1 : 0;
+    const bool comb = pe->op == CC_EW_COMBINE_HC_APPLY;
+    if ((pe->op != CC_EW_HC_APPLY && !comb) || (comb && (((pe->flags & 2) && !cb) || ((pe->flags & 4) && !e) || !(pe->flags & 1))) ||
+        (p->flags & ~CC_NORM_ADD1) || p->D < 1 || p->D > 8 * 256 || p->per_row != pe->C || p->D != pe->D || p->nseg < 1 ||
+        p->nseg % p->per_row || pe->n != p->nseg * p->D || p->x_seg != p->D || p->x_row != pe->C * pe->D || p->x_off != pe->y_off)
+        return -1;
+    const int rows = p->nseg / p->per_row;
+    if ((size_t)(pe->y_off + pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes ||
+        (xh_off + (size_t)p->y_off + (size_t)(rows - 1) * p->y_row + (size_t)(p->per_row - 1) * p->y_seg + p->D) * 2 > xh->bytes) return 0;
+    static int vec = -1;   /* COLI_CUDA_EW_VEC=0: an element a thread here too */
+    if (vec < 0) { const char *ev = getenv("COLI_CUDA_EW_VEC"); vec = !(ev && *ev == '0'); }
+    const bool v4 = vec && p->D % 4 == 0 && p->x_off % 4 == 0 && p->x_row % 4 == 0 && p->w_off % 4 == 0 && pe->b_off % 4 == 0 &&
+                    pe->c_off % 4 == 0 && (xh_off + (size_t)p->y_off) % 4 == 0 && p->y_row % 4 == 0 && p->y_seg % 4 == 0 &&
+                    ((uintptr_t)fp(w) & 15) == 0 && ((uintptr_t)fp(y) & 15) == 0 && ((uintptr_t)fp(b) & 15) == 0 &&
+                    (!cb || ((uintptr_t)fp(cb) & 15) == 0) && ((uintptr_t)fp(xh) & 7) == 0;
+    if (v4) coli_launch(cc_applynorm_r4_k, dim3((unsigned)p->nseg), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                        comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
+    else coli_launch(cc_applynorm_r_k, dim3((unsigned)p->nseg), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
+    return launched(c, "apply and norm_r") ? 1 : 0;
 }
 static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
@@ -8560,5 +8746,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_matmul_pub,
     cc_matmul_hcmix_r,
     cc_copy_down,
+    cc_apply_norm_r,
+    cc_matmul_h,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

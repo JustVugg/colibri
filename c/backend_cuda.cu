@@ -5533,9 +5533,9 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * the other tiles. */
 static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
-                    ColiCudaTensor *tu = nullptr, bool pub = false) {
+                    ColiCudaTensor *tu = nullptr, bool pub = false, const __half *xg = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; return 0;
+    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; (void)xg; return 0;
 #else
     static int on = -1, ftile = 0, fsplit = 0;
     if (on < 0) {
@@ -5577,9 +5577,10 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     ns = (I + kc - 1) / kc;
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
     BdXqHeld *hh = nullptr;
-    void *xs = hcm_xh_scratch(st, n * 2, &hh);   /* the stream's f16 x, kept for the next GEMM of the same x */
+    /* xg: the caller's f16 rows (matmul_h), else the stream's f16 x, kept for the next GEMM of the same x */
+    void *xs = xg ? (void *)xg : hcm_xh_scratch(st, n * 2, &hh);
     /* pub: x's published copy alone (x's floats never written: cc_norm_r), else not taken, nothing launched */
-    if (pub && !(xs && hh && hh->x == x && hh->S == S && hh->I == I)) return 0;
+    if (pub && !xg && !(xs && hh && hh->x == x && hh->S == S && hh->I == I)) return 0;
     size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
     if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) {
@@ -5592,7 +5593,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     }
     long long n4 = (long long)(n / 4);
     void *xdst = xs ? xs : scr;
-    if (!pub && !(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
+    if (!pub && !xg && !(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
         hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xdst), n4);
         if (xs) *hh = {x, S, I};
     }
@@ -6977,6 +6978,26 @@ extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, 
 #endif
 }
 
+/* a prompt chunk's S rows from f16 rows the caller made (xh_dev, I halves a row: cuda_chain.cu's matmul_h after
+ * apply_norm_r), the f16 tiles of hcm_gemm with no conversion; -1 not taken (nothing launched) */
+extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)xh_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !xh_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)xh_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches, as the published rows' */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, nullptr, S, (cudaStream_t)stream, nullptr, true, (const __half *)xh_dev)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (the caller's rows)") ? 1 : 0;
+#endif
+}
 /* A resident tensor's device copy for the dense chain's routed experts (cuda_chain.cu's
  * table of CcExpert): its weights, its scales and the scales' group size (fmt 4). */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs) {
