@@ -151,6 +151,7 @@ typedef struct {
     CcBuf *mg_hid;
     unsigned long long lends, lend_out, lend_pool, lend_file, lend_rows, lend_down, lend_groups; double lend_ms, lend_back_ms; int lend_said[8];
     double lm_pre_ms, lm_up_ms, lm_post_ms;   /* a layer-major prompt before its first segment, its segments' streams up, after its last layer */
+    double lm_fin_ms, lm_pick_ms;             /* of lm_post_ms: the wait for the last frames, the promotions picked */
     unsigned long long lmh_pool_layers, lmh_pool_experts; double lmh_pool_bytes;
     double lm_attn_ms, lm_moe_ms, lm_all_ms;   /* a layer-major prompt's first passes, its other layers' expert passes, all of it */
     unsigned long long lm_no[4];               /* prompts it declined: the tables, the table not staged, the hybrid layers, the streams */
@@ -279,6 +280,9 @@ typedef struct {
     int32_t *vslot, *owner;              /* [L*E] an expert's slot (-1), [ar_n] a slot's expert (-1) */
     uint8_t *busy;                       /* [ar_n] a newcomer's bytes on their way */
     uint32_t *heat; uint32_t heat_tick;  /* [L*E] this conversation's routes, halved every Q38CC_DECAY rows */
+    /* pk_once: q38cc_promote_pick takes an expert once a call (pk_seen [L*E] at pk_stamp): a layer-major prompt's picks
+     * after its last layer, the last chunk's routes again a chunk's worth of times */
+    uint32_t *pk_seen; uint32_t pk_stamp; int pk_once;
     int hp_rows;                         /* a prompt's rows since the last decode step (q38cc_heat_prompt) */
     int spec_pre;                        /* the deepest verify's copies were asked for (q38cc_forward) */
     int lm_mshyb;                        /* this layer-major prompt's staging: the hybrid layers' misses (q38cc_stage_table) */
@@ -2989,6 +2993,11 @@ static int q38cc_pr_read(Model *m, int i, int e, char *dst, int64_t gb, int64_t 
     return 1;
 }
 static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n);
+static int q38cc_pick_once_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_PICK_ONCE"); on = !(e && *e == '0'); }
+    return on;
+}
 static void q38cc_promote_books(Q38CChain *ch, Model *m, int n) {
     for (int i = 0; i < m->c.layers; i++) if (ch->dm_ran[i]) q38cc_heat_layer(ch, m, i, n);
     q38cc_heat_tick(ch, m, n);
@@ -3001,6 +3010,14 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
     uint32_t **hist = rt_counts_all();
     #define Q38CC_HIST(j) (hist && hist[(j) / E] ? hist[(j) / E][(j) % E] : 0u)
     if (q38cc_braked(ch)) return;
+    uint32_t *seen = NULL, stamp = 0;
+    if (ch->pk_once) {
+        if (!ch->pk_seen) ch->pk_seen = (uint32_t *)calloc((size_t)L * E, sizeof(uint32_t));
+        if (ch->pk_seen) {
+            if (!++ch->pk_stamp) { memset(ch->pk_seen, 0, (size_t)L * E * sizeof(uint32_t)); ch->pk_stamp = 1; }
+            seen = ch->pk_seen; stamp = ch->pk_stamp;
+        }
+    }
     int done = 0, nu = 0, b0 = ch->npend, file = 0;   /* nu: the copies gathered for one call, from pending entry b0; file: from the file */
     void *ud[3 * Q38CC_UP_BATCH]; const void *us[3 * Q38CC_UP_BATCH]; size_t ub[3 * Q38CC_UP_BATCH];
     void *xd[3 * Q38CC_UP_BATCH]; const void *xs[3 * Q38CC_UP_BATCH]; size_t xb[3 * Q38CC_UP_BATCH];   /* the swaps' residents down */
@@ -3013,6 +3030,7 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
             if (e < 0 || e >= E) continue;
             int k = i * E + e;
             if (ch->dm_res[k] != 2 && !(ch->promo_partial && !ch->dm_res[k] && !ch->pr_fly[k])) continue;   /* on the card, or on its way */
+            if (seen) { if (seen[k] == stamp) continue; seen[k] = stamp; }   /* its draws already made this call */
             /* a free slot, else the coldest of 64 drawn (none on its way); the exact arena's of the
              * layer's size class, and a slot carved from its room before any resident goes */
             int s = -1, v = -1;
@@ -7026,10 +7044,17 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     free(cs_all);
     const double t_post = now_s();
     if (!cc_finish()) return -1;
+    const double t_pick = now_s();
+    ch->lm_fin_ms += (t_pick - t_post) * 1e3;
     if (ch->own && ch->promo_rate > 0 && nlast > 0) {   /* the picks chunk by chunk ran after each chunk */
         memset(ch->dm_ran, 1, (size_t)L);
+        /* each expert once a call (Q38_LM_PICK_ONCE): the same routes each call, an expert as many times as its rows route
+         * to it, each a draw of 64 slots (an 88k-token prompt on an 8 GB card: 1.7 s of the host's after its last layer) */
+        ch->pk_once = q38cc_pick_once_on();
         for (int k = 0; k < (S + rows - 1) / rows; k++) q38cc_promote_pick(ch, m, nlast);
+        ch->pk_once = 0;
     }
+    ch->lm_pick_ms += (now_s() - t_pick) * 1e3;
     memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * V * sizeof(float));
     if (want_streams && g_q38cc_streams_lazy && q38cc_lazy_on()) {   /* the last segment's rows wait in hyper_all */
         const int g0 = (S - 1) / SEG * SEG;
@@ -8349,8 +8374,8 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: layer-major prompts: %.1f ms in all, %.1f ms the layers' first passes (attention, DeltaNet), "
                         "%.1f ms the expert passes of layers not hybrid; %llu with a chunk's frame in flight in the first passes "
                         "(COLI_CUDA_CHAIN_LM_PIPE=0: each waited for); %.1f ms before the first segment, %.1f ms the segments' streams up, "
-                        "%.1f ms after the last layer\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms, ch->lm_pipe, ch->lm_pre_ms, ch->lm_up_ms,
-                ch->lm_post_ms);
+                        "%.1f ms after the last layer (%.1f its last frames, %.1f the promotions picked)\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms,
+                ch->lm_pipe, ch->lm_pre_ms, ch->lm_up_ms, ch->lm_post_ms, ch->lm_fin_ms, ch->lm_pick_ms);
     if (q38cc_lm_prof() && ch->lm_all_ms > 0)
         fprintf(stderr, "[chain] qwen38: Q38_LM_PROF: the first passes' device time, each part waited for: %.1f ms the PLE, %.1f ms the "
                         "streams' read, %.1f ms attention, %.1f ms DeltaNet, %.1f ms the streams' write; the expert passes: %.1f ms the groups' "
