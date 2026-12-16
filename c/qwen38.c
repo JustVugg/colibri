@@ -2187,6 +2187,9 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
     if(g_cuda_chain&&np-from>8192&&q38cc_lend_on()&&compat_mem_available_gb()>=3.0)seg_def=Q38CC_LEND_SEG;
 #endif
     const int seg=coli_prompt_segment_rows(seg_def);
+#ifdef COLI_CUDA
+    if(np-from>seg)q38cc_kv_hint(m,np);   /* the K/V mirrors for the whole prompt, not grown between its calls */
+#endif
     if(!ctl){
         float *lo=NULL;
         for(int at=from;at<np;){
