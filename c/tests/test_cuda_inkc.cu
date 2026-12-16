@@ -504,7 +504,8 @@ static void test_rows_attn(int R, int H, int KVH, int hd, int dr, int ext, int w
     int top = 0; for (int s = 0; s < R; s++) if (pos[s] > top) top = pos[s];
     const int nmax = window > 0 ? window : top + 1, need = (nmax + 127) / 128;
     int nc = 1; if (split && need > 1) { nc = 4; while (nc < need) nc <<= 1; }
-    CcBuf *part = nc >= 2 ? T->buf((size_t)R * H * nc * (hd + 2) * 4, CC_DEV) : NULL;
+    /* the partials' room for the split-K's 32 parts too (ccg_relattn_gqa_k's, as the chain reserves it) */
+    CcBuf *part = nc >= 2 ? T->buf((size_t)R * H * (nc > 32 ? nc : 32) * (hd + 2) * 4, CC_DEV) : NULL;
     CcBuf *kt = addr_tab(kb), *vt = addr_tab(vb), *bpos = T->buf((size_t)R * 4, CC_UP);
     memcpy(T->ptr(bpos), pos.data(), (size_t)R * 4);
     if (kv16) T->relattn_kv16(1);

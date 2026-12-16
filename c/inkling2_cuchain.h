@@ -1498,7 +1498,8 @@ static int ink2cc_mux_step(Model *m, const InkRow *rows, const int *ids, int S, 
          * layer's its window's; their partials' room reserved here, not in the frame */
         int need = (top + 1 + 127) / 128, ng = 1;
         if (need > 1) { ng = 4; while (ng < need) ng <<= 1; }
-        const int nl = c->window > 0 ? (c->window + 127) / 128 : 1, nm = ng > nl ? ng : nl;
+        const int nl = c->window > 0 ? (c->window + 127) / 128 : 1, nm0 = ng > nl ? ng : nl, nm = nm0 >= 2 && nm0 < 32 ? 32 : nm0;   /* 32: the
+            * split-K parts of ccg_relattn_gqa_k */
         int hd_max = 0;
         for (int li = 0; li < c->n_layers; li++) if (L_HD(c, li) > hd_max) hd_max = L_HD(c, li);
         int split = nm >= 2 && cc_reserve(&ch->rel_part, (size_t)S * ch->hmax * nm * (hd_max + 2) * sizeof(float), CC_DEV);
@@ -1610,6 +1611,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
             if (nc_need > 1) { nc_glob = 4; while (nc_glob < nc_need) nc_glob <<= 1; }
             int nc_loc = c->window > 0 ? (c->window + 127) / 128 : 1;   /* a sliding layer's tiles, as ink2cc_attn_dyn_pb takes them */
             int nc_max = nc_glob > nc_loc ? nc_glob : nc_loc;
+            if (nc_max >= 2 && nc_max < 32) nc_max = 32;   /* ccg_relattn_gqa_k's split-K parts (cc_relattn_gqa_nsp) */
             if (nc_max >= 2) {
                 int hd_max = 0;
                 for (int li = 0; li < L; li++) if (L_HD(c, li) > hd_max) hd_max = L_HD(c, li);

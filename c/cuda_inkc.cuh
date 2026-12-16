@@ -685,7 +685,9 @@ __global__ static void __launch_bounds__(128) ccg_relattn_gqa_k(const float *__r
         qpos = p.pos_base + s;
     }
     const int t0 = p.window > 0 ? max(0, qpos - p.window + 1) : 0;
-    const int n = qpos - t0 + 1, b = z * 128, e = min(n, b + 128);
+    /* the positions in nc even parts, split z the z-th (the reference engine's split-K: its count fixed, each part's
+     * length from the row's own positions), its bias a 128-position chunk at a time */
+    const int n = qpos - t0 + 1, per = (n + nc - 1) / nc, b = min(n, z * per), e = min(n, b + per);
     if (ktab && whole1 && n <= 128) return;
     const float ts = tau[p.tau_off + s];
     __shared__ float rs_s[G][64], bias_s[G][128];
@@ -697,20 +699,21 @@ __global__ static void __launch_bounds__(128) ccg_relattn_gqa_k(const float *__r
         const int g = j / p.d_rel, c = j - g * p.d_rel;
         rs_s[g][c] = r[p.r_off + (long)s * p.r_row + (kvh * G + g) * p.d_rel + c];
     }
+    float m[G], l[G], a[G][4];
+#pragma unroll
+    for (int g = 0; g < G; g++) { m[g] = -3.0e38f; l[g] = 0.f; a[g][0] = a[g][1] = a[g][2] = a[g][3] = 0.f; }
+    for (int b0 = b; b0 < e; b0 += 128) {
     __syncthreads();
-    const int cn = max(0, e - b);
+    const int cn = min(128, e - b0);
     for (int j = tid; j < G * cn; j += 128) {
-        const int g = j / cn, i = j - g * cn, dist = qpos - (t0 + b + i);
+        const int g = j / cn, i = j - g * cn, dist = qpos - (t0 + b0 + i);
         float bs = 0.f;
         if (dist < p.ext) for (int c = 0; c < p.d_rel; c++) bs += rs_s[g][c] * relp[p.relp_off + c * p.ext + dist];
         bias_s[g][i] = bs;
     }
     __syncthreads();
-    float m[G], l[G], a[G][4];
-#pragma unroll
-    for (int g = 0; g < G; g++) { m[g] = -3.0e38f; l[g] = 0.f; a[g][0] = a[g][1] = a[g][2] = a[g][3] = 0.f; }
     for (int i = warp; i < cn; i += 4) {
-        const int t = t0 + b + i;
+        const int t = t0 + b0 + i;
         float4 k4, v4;
         if (t < p.pos_base) {
             const long o = ((long)kvh * p.cap + t % p.cap) * 128 + lane * 4;
@@ -730,6 +733,7 @@ __global__ static void __launch_bounds__(128) ccg_relattn_gqa_k(const float *__r
             m[g] = mn;
         }
     }
+    }
 #pragma unroll
     for (int g = 0; g < G; g++) {
         __syncthreads();
@@ -746,13 +750,25 @@ __global__ static void __launch_bounds__(128) ccg_relattn_gqa_k(const float *__r
         pp[2 + tid] = sm_a[0][tid] * wt[0] + sm_a[1][tid] * wt[1] + sm_a[2][tid] * wt[2] + sm_a[3][tid] * wt[3];
     }
 }
+/* the split's parts on ccg_relattn_gqa_k: a decode step's a sliding layer's 16, a global layer's 32 (the reference engine's
+ * split-K counts for one row), where the kernel applies and the partials' room (part_bytes) holds them; else nc. The
+ * callers that must give the same bits (relattn_pb's lone row and relattn_rows' rows) give room for 32 parts a row */
+static int cc_relattn_gqa_ok(const CcRelAttn *p) {
+    const int G = p->H / p->KVH;
+    return G >= 1 && G <= 4 && p->hd == 128 && p->d_rel <= 64 && cc_relattn_gqa_on() && !((p->q_off | p->q_row | p->k_off | p->v_off |
+           p->ks_off | p->vs_off | p->kv_row) % 4);
+}
+static int cc_relattn_gqa_nsp(const CcRelAttn *p, int nc, size_t part_bytes) {
+    if (nc < 2 || !cc_relattn_gqa_ok(p)) return nc;
+    const int want = p->window > 0 ? 16 : 32;
+    return (size_t)p->S * p->H * want * (p->hd + 2) * sizeof(float) <= part_bytes ? want : nc;
+}
 /* the split on ccg_relattn_gqa_k when it applies (heads of 128, up to 4 query heads a KV head, float4 offsets) */
 static int cc_relattn_gqa(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                           const CcRelAttn *p, int nc, float *part, const int *pb, const unsigned long long *kt,
                           const unsigned long long *vt, int whole1) {
     const int G = p->H / p->KVH;
-    if (G < 1 || G > 4 || p->hd != 128 || p->d_rel > 64 || !cc_relattn_gqa_on() || (p->q_off | p->q_row | p->k_off | p->v_off |
-        p->ks_off | p->vs_off | p->kv_row) % 4) return 0;
+    if (!cc_relattn_gqa_ok(p)) return 0;
     const dim3 gg((unsigned)p->KVH, (unsigned)nc, (unsigned)p->S);
     const float *kf = kt ? nullptr : fp(kc), *vf = kt ? nullptr : fp(vc);
 #define CC_RGQA(G_) do { \
@@ -837,7 +853,7 @@ static int cc_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBu
      * (COLI_CUDA_RELATTN_SPLIT=0: a block a (head, row) over every tile). Inkling-2-Mini Q4_K_XL at about 650
      * positions on an RTX PRO 4000: a block a head ran its tiles one after another */
     const int split = cc_relattn_split();
-    const int nmax = p->window > 0 ? p->window : p->pos_base + p->S, nc = (nmax + 127) / 128;
+    const int nmax = p->window > 0 ? p->window : p->pos_base + p->S, nc = cc_relattn_gqa_nsp(p, (nmax + 127) / 128, (size_t)-1);
     if (split && p->S <= 8 && nc >= 2) {
         float *part = NULL;
         const size_t pb = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
@@ -880,6 +896,7 @@ static int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, C
     CcCtx *c = live();
     if (!c || !p || !pb_buf || p->hd > 256 || p->hd < 1 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
     if (p->S <= 0) return 1;
+    if (part_buf) nc = cc_relattn_gqa_nsp(p, nc, part_buf->bytes);
     if (part_buf && nc >= 2) {
         if (!cc_relattn_split_tiles(c, q, kc, vc, kvs, r, relp, tau, p, nc, fpw(part_buf), (const int *)fp(pb_buf)))
             CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, fpw(part_buf),
@@ -1053,6 +1070,7 @@ static int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBu
     if (p->S <= 0) return 1;
     const unsigned long long *kt = cc_rows_tab(ktab, tab_off), *vt = cc_rows_tab(vtab, tab_off);
     const int *ps = (const int *)fp(pos);
+    if (part) nc = cc_relattn_gqa_nsp(p, nc, part->bytes);
     float *pp = part && nc >= 2 ? fpw(part) : nullptr;
     const int w1 = whole1 != 0;
     /* the split rows on ccg_relattn_gqa_k (the lone decode's kernel, its tiles: the same bits); the rest a row whole1
