@@ -2380,8 +2380,10 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     if (sr > n) sr = n;
     if (sr < 1) { free(rg); free(ri); return 0; }
     const int side = n <= 8 && q38cc_side_on() && cc_side_begin();   /* a decode step's or a verify's rows: a prompt's GEMMs fill the card */
-    /* a decode step's or a verify's rows: each norm and its rope in one launch (cc_norm_rope, the same bits) */
-    const int nrope = half && n <= 8;
+    /* each norm and its rope in one launch (cc_norm_rope, the same bits): a decode step's or a verify's rows, and a prompt
+     * chunk's where the heads are 256 values or fewer (its warp a head; a block a head for the prompt's thousands of them
+     * was slower than cc_norm's warps then cc_rope) */
+    const int nrope = half && (n <= 8 || (D <= 256 && ID <= 256));
     int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     if (ok) {
         const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, ch->cs, &ri_, 0) : -1;
