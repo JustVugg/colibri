@@ -3101,7 +3101,26 @@ __global__ static void __launch_bounds__(256) cc_dntc_prep_k(const float *__rest
 }
 /* cc_dntc_prep_k a block per (chunk, key head): its value heads' VPK share the k and q images and the Gram products
  * (cc_dntc_prep_k makes them once a value head), warps j and VPK + j value head j's A, T and P; the same bits */
-template <int VPK>
+/* RAW: q and k straight from the convolution's rows (cv), each row's l2 norm here as cc_dnprep_k takes it (the same
+ * sums in the same order: lane l the squares of elements l, l + 32, l + 64, l + 96, then the shuffles), the same bits */
+__device__ __forceinline__ void cc_tc_l2(float4 &v, float scale) {
+    const int lane = threadIdx.x & 31;
+    float a = 0.f;
+    #pragma unroll
+    for (int mm = 0; mm < 4; mm++) {   /* element lane + 32 mm: lane (lane >> 2) + 8 mm's float4, its (lane & 3)th */
+        const int src = (lane >> 2) + 8 * mm;
+        const float e0 = __shfl_sync(0xffffffffu, v.x, src), e1 = __shfl_sync(0xffffffffu, v.y, src),
+                    e2 = __shfl_sync(0xffffffffu, v.z, src), e3 = __shfl_sync(0xffffffffu, v.w, src);
+        const int cmp = lane & 3;
+        const float x = cmp == 0 ? e0 : cmp == 1 ? e1 : cmp == 2 ? e2 : e3;
+        a += x * x;
+    }
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) a += cc_shfl_xor(a, m);
+    const float sc = 1.f / sqrtf(a + 1e-6f) * scale;
+    v.x = v.x * sc; v.y = v.y * sc; v.z = v.z * sc; v.w = v.w * sc;
+}
+template <int VPK, bool RAW>
 __global__ static void __launch_bounds__(256) cc_dntc_prepk_k(const float *__restrict__ qk, const float *__restrict__ ab,
         const float *__restrict__ prm, uint16_t *__restrict__ ti, float *__restrict__ te, float4 *__restrict__ sc,
         uint16_t *__restrict__ kq, uint16_t *__restrict__ pi, int t0, CcDnRec p) {
@@ -3128,9 +3147,15 @@ __global__ static void __launch_bounds__(256) cc_dntc_prepk_k(const float *__res
         #pragma unroll
         for (int m = 0; m < NP; ++m) {
             const int pp = tid + 256 * m, t = pp / (GTS / 4), r = (pp % (GTS / 4)) * 4;
-            const float *row = qk + ((size_t)(tb + t) * 2) * nk * GTS + (size_t)qh * GTS + r;
-            kv[m] = t < n ? *reinterpret_cast<const float4 *>(row + (size_t)nk * GTS) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float *row = RAW ? qk + p.cv_off + (size_t)(tb + t) * p.cv_row + (size_t)qh * GTS + r
+                                   : qk + ((size_t)(tb + t) * 2) * nk * GTS + (size_t)qh * GTS + r;
+            const size_t ko = RAW ? (size_t)p.Ktot : (size_t)nk * GTS;
+            kv[m] = t < n ? *reinterpret_cast<const float4 *>(row + ko) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4 *>(row) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (RAW) {   /* a warp a row (GTS / 4 lanes of float4s) */
+            #pragma unroll
+            for (int m = 0; m < NP; ++m) { cc_tc_l2(kv[m], 1.f); cc_tc_l2(qv[m], p.qscale); }
         }
         uint16_t *img = kq + ((size_t)ch * nk + qh) * 4 * GCH * GTS;
         #pragma unroll
@@ -3387,12 +3412,25 @@ static size_t cc_dntc_bytes(int nk, int nv, int nb) {
            (size_t)nb * nk * 4 * CC_TC_CH * CC_TC_HS * 2 + (size_t)nb * nv * 2 * CC_TC_CH * CC_TC_CH * 2 + 16;
 }
 /* 1 launched, 0 not taken here (the caller runs cc_dnrec_kh_k): needs the q / k arrays of cc_dnprep_k in qk */
+/* raw: the rows' q and k from cv (no cc_dnprep_k before it), the preparation's norms; only a block per key head
+ * (2 or 4 value heads a key head) takes it, else 0 and nothing launched */
+static int cc_dntc_raw_on(void) {   /* COLI_CUDA_DNTC_RAW=0: cc_dnprep_k's arrays */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_DNTC_RAW"); on = !(e && *e == '0'); }
+    return on;
+}
+static int cc_dntc_perk_on(void) {   /* COLI_CUDA_DNTC_PREPK=0: a prep block a value head */
+    static int perk = -1;
+    if (perk < 0) { const char *e = getenv("COLI_CUDA_DNTC_PREPK"); perk = !(e && *e == '0'); }
+    return perk;
+}
 static int cc_dntc_run(CcCtx *c, const float *cv, const float *ab, const float *prm, const float *qk, float *st, float *y,
-                       const CcDnRec *p, int KD) {
+                       const CcDnRec *p, int KD, int raw = 0) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_DNREC_TC"); on = !(e && *e == '0'); }
     if (!on || KD != CC_TC_HS || p->VD != CC_TC_HS || p->KH <= 0 || p->VH % p->KH || p->snap_row >= 0 || p->snap_n > 0 ||
         p->S < 2 * CC_TC_CH || (p->y_row % 4) || (p->y_off % 4) || (p->st_off % 4)) return 0;
+    if (raw && (!cc_dntc_perk_on() || (p->VH / p->KH != 2 && p->VH / p->KH != 4) || (p->cv_off % 4) || (p->cv_row % 4) || (p->Ktot % 4))) return 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void)cudaGetLastError(); return 0; }
     static int known[16];   /* 0 not asked, else 1 + the column tiles a head */
@@ -3410,8 +3448,10 @@ static int cc_dntc_run(CcCtx *c, const float *cv, const float *ab, const float *
                  cudaFuncSetAttribute(cc_dntc_scan_k<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
                  cudaFuncSetAttribute(cc_dntc_scan_k<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
                  cudaFuncSetAttribute(cc_dntc_prep_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess &&
-                 cudaFuncSetAttribute(cc_dntc_prepk_k<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess &&
-                 cudaFuncSetAttribute(cc_dntc_prepk_k<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess;
+                 cudaFuncSetAttribute(cc_dntc_prepk_k<2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_prepk_k<4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_prepk_k<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_prepk_k<4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess;
             if (!ok) (void)cudaGetLastError();
         }
         known[dev] = ok ? 1 + ntl : -1;
@@ -3447,13 +3487,13 @@ static int cc_dntc_run(CcCtx *c, const float *cv, const float *ab, const float *
         float4 *sc = reinterpret_cast<float4 *>(q + ((tiB + teB + 15) & ~(size_t)15));
         uint16_t *kq = reinterpret_cast<uint16_t *>(q + ((tiB + teB + 15) & ~(size_t)15) + scB);
         uint16_t *pi = reinterpret_cast<uint16_t *>(q + ((tiB + teB + 15) & ~(size_t)15) + scB + kqB);
-        static int perk = -1;   /* COLI_CUDA_DNTC_PREPK=0: a prep block a value head */
-        if (perk < 0) { const char *e = getenv("COLI_CUDA_DNTC_PREPK"); perk = !(e && *e == '0'); }
-        const int vpk = nv / nk;
-        if (perk && vpk == 2)
-            coli_launch(cc_dntc_prepk_k<2>, dim3((unsigned)nch, (unsigned)nk), dim3(256), cc_tc_prep_smem, c->stream, qk, ab, prm, ti, te, sc, kq, pi, t0, *p);
-        else if (perk && vpk == 4)
-            coli_launch(cc_dntc_prepk_k<4>, dim3((unsigned)nch, (unsigned)nk), dim3(256), cc_tc_prep_smem, c->stream, qk, ab, prm, ti, te, sc, kq, pi, t0, *p);
+        const int vpk = nv / nk, perk = cc_dntc_perk_on();
+        const float *qs = raw ? cv : qk;
+        #define CC_TC_PREPK(V_, R_) coli_launch(cc_dntc_prepk_k<V_, R_>, dim3((unsigned)nch, (unsigned)nk), dim3(256), cc_tc_prep_smem, c->stream, \
+                                                qs, ab, prm, ti, te, sc, kq, pi, t0, *p)
+        if (perk && vpk == 2) { if (raw) CC_TC_PREPK(2, true); else CC_TC_PREPK(2, false); }
+        else if (perk && vpk == 4) { if (raw) CC_TC_PREPK(4, true); else CC_TC_PREPK(4, false); }
+        #undef CC_TC_PREPK
         else coli_launch(cc_dntc_prep_k, dim3((unsigned)nch, (unsigned)nv), dim3(256), cc_tc_prep_smem, c->stream, qk, ab, prm, ti, te, sc, kq, pi, t0, *p);
         #define CC_TC_SCAN(N_) coli_launch(cc_dntc_scan_k<N_>, dim3((unsigned)(nv * N_)), dim3((CC_TC_CW / N_) * 32), cc_tc_scan_smem, c->stream, \
                                            st, cv, (const uint16_t *)ti, (const float *)te, (const float4 *)sc, (const uint16_t *)kq, (const uint16_t *)pi, y, t0, nch, *p)
@@ -6544,9 +6584,12 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
             const int nvb = (p->S * 2 * p->KH + 3) / 4, nbb = (p->S * p->VH + 127) / 128;
             /* The tiled recurrence prepares the same q/k and beta/decay arrays in a different grid.
              * Keep the standard split-column dot products and sequential state updates. */
-            if (prepare_recurrence) cc_dnrec_prep_k<<<grid1((size_t)p->S * 2 * p->KH, 8), 256, 0, c->stream>>>(a, b, pr, qk, *p);
+            /* the chunks on the tensor cores, q and k normalised in their preparation (no cc_dnprep_k) where it takes them */
+            int tc = !prepare_recurrence && cc_dntc_raw_on() && cc_dntc_run(c, a, b, pr, qk, s, yy, p, KD, 1);
+            if (tc) {}
+            else if (prepare_recurrence) cc_dnrec_prep_k<<<grid1((size_t)p->S * 2 * p->KH, 8), 256, 0, c->stream>>>(a, b, pr, qk, *p);
             else coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
-            const int tc = !prepare_recurrence && cc_dntc_run(c, a, b, pr, qk, s, yy, p, KD);   /* the chunks on the tensor cores */
+            if (!tc) tc = !prepare_recurrence && cc_dntc_run(c, a, b, pr, qk, s, yy, p, KD);
             const int vpk = tc ? 0 : cc_dnrec_kh_vpk(p, KD);   /* a key head's value heads together where every block fits at once */
             const dim3 gk((unsigned)(p->KH * (p->VD / CC_KH_CB))), bk(CC_KH_CB, CC_KH_RG);
             dim3 g((unsigned)p->VH, (unsigned)((p->VD + cb - 1) / cb));
