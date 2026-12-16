@@ -2393,7 +2393,7 @@ tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # qwen38's serve sampler (temperature, COLI_TOP_K, top_p) draws the same tokens as a sort of the whole vocabulary.
-tests/test_qwen38_sample$(EXE): tests/test_qwen38_sample.c qwen38_sample.h
+tests/test_qwen38_sample$(EXE): tests/test_qwen38_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Reproducible local timing evidence; intentionally not a noisy CI perf gate.
