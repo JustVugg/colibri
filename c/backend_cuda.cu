@@ -6182,6 +6182,72 @@ __global__ static void __launch_bounds__(256) router_route_k(const float *__rest
     __threadfence();
     cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));
 }
+/* router_route_k with a warp an output (COLI_CUDA_ROUTER_WARP, on): the warp's lane l plays f32_gemv_k's threads l, l + 32,
+ * .. l + 224 (each its loads and fused multiply-adds in the same order), the tree's steps of 128 down to 32 in the lane's
+ * registers and those of 16 down to 1 by shuffles, so each logit is f32_gemv_k's bit for bit; then the routes as there.
+ * router_route_k spent a block of 256 threads and eight barriers on each of 256 outputs of each row: 15 us a layer for
+ * Qwen4-35B-A3B's 256 x 2048 router on an RTX PRO 4000 Blackwell (the reference engine's routes 6 us) */
+#define RRW_WARPS 8   /* 256 threads: cr_route_256w's 8 warps, a row each (S <= 8) */
+__global__ static void __launch_bounds__(32 * RRW_WARPS) router_route_w(const float *__restrict__ W, const float *__restrict__ x, int I,
+        float *l, const float *__restrict__ bias, int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+        int *__restrict__ ids2, float *__restrict__ w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+        uint4 *__restrict__ gxq, unsigned *count) {
+    COLI_PDL_WAIT();
+    __shared__ unsigned last;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, o = blockIdx.x * RRW_WARPS + wp;
+    if (o < p.E) {
+        const float *wr = W + (size_t)o * I;
+        for (int s = 0; s < p.S; s++) {
+            const float *xr = x + (size_t)s * I;
+            float part[8];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {   /* f32_gemv_k's thread lane + 32 j */
+                int i = lane + 32 * j;
+                float sum = 0.f;
+                for (; i + 7 * 256 < I; i += 8 * 256) {
+                    float a[8], b[8];
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+                }
+                for (; i < I; i += 256) sum = fmaf(xr[i], wr[i], sum);
+                part[j] = sum;
+            }
+            /* the tree: n = 128, 64, 32 between a lane's own threads, then 16 .. 1 across the lanes */
+            #pragma unroll
+            for (int j = 0; j < 4; j++) part[j] += part[j + 4];
+            #pragma unroll
+            for (int j = 0; j < 2; j++) part[j] += part[j + 2];
+            part[0] += part[1];
+            float t = part[0];
+            #pragma unroll
+            for (int n = 16; n; n >>= 1) { const float u = __shfl_down_sync(0xffffffffu, t, n); if (lane < n) t += u; }
+            if (lane == 0) l[p.l_off + s * p.l_row + o] = t;
+        }
+    }
+    if (gxq && lane == 0) {   /* x's blocks of 32 quantized as router_route_k's blocks o < I / 32 did, a warp a block */
+        for (int q = blockIdx.x * RRW_WARPS + wp; q < I / 32; q += gridDim.x * RRW_WARPS)
+            for (int s = 0; s < p.S; s++) {
+                uint4 *row = gxq + (size_t)s * (bd_x_bytes(I, 1) / 16);
+                float *rdx = reinterpret_cast<float *>(row + bd_xq_row(I));
+                bdx_quant_block(x + (size_t)s * I, I, 0, q, row, rdx, reinterpret_cast<int *>(rdx + I / 32));
+            }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(count, 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *count = 0u;
+    __threadfence();
+    cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));   /* as router_route_k's 8 warps: a row each */
+}
+static int router_warp_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ROUTER_WARP"); on = !(e && *e == '0'); }
+    return on;
+}
 /* router_route_k's launch: t an f32 matrix of p->E = 256 rows of I >= 1024 (tensor_gemm_async's f32_gemv_k), S of 1 to 8
  * rows of x (I floats each, packed), the logits at l as p says (l_off, l_row); ids2 and w2 (or none), xd with nx = I (or
  * none), flag's word v (or none), gxq (S rows of bd_x_bytes(I, 1), I a multiple of 128, or none) as router_route_k takes
@@ -6194,6 +6260,10 @@ extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float
         p->E != 256 || t->O != p->E || t->I < 1024 || (!ids2) != (!w2) || (xd && nx != t->I) || (gxq && t->I % 128)) return -1;
     DeviceContext *ctx = find_ctx(t->device);
     if (!select_ctx(ctx)) return 0;
+    if (router_warp_on())
+        coli_launch(router_route_w, dim3((unsigned)((t->O + RRW_WARPS - 1) / RRW_WARPS)), 32 * RRW_WARPS, 0, (cudaStream_t)stream, (const float *)t->weights,
+                    x, t->I, l, bias, ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
+    else
     coli_launch(router_route_k, dim3((unsigned)t->O, (unsigned)p->S), 256, 0, (cudaStream_t)stream, (const float *)t->weights, x, t->I, l, bias,
                 ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
     return cuda_ok(cudaGetLastError(), "chain router and routes launch");

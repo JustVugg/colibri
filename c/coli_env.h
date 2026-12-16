@@ -320,6 +320,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RESID",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER",                 CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER_ROUTE", CE_BOOL, CE_QWEN, 0, NULL}, /* A qwen38 decode step's router and its routes in one launch, x quantized there for the routed experts; 0: two launches. */
+    {"COLI_CUDA_ROUTER_WARP", CE_BOOL, CE_QWEN38, 0, NULL}, /* A decode step's router and routes with a warp an output, the same bits; 0: a block an output. */
     {"COLI_CUDA_ROUTE_COPY_WIDE", CE_BOOL, CE_QWEN, 0, NULL}, /* A decode step's route kernel copies its rows to the host with the whole block (256 threads); 0: a warp a row. */
     {"COLI_CUDA_ROUTE_FAST", CE_BOOL, CE_QWEN, 0, NULL}, /* Specialized router for 256 experts. Defaults to the active profile. */
     {"COLI_CUDA_ROUTE_WARP", CE_BOOL, CE_QWEN, 0, NULL}, /* The 256-expert router with a warp a row (cc_route_256w_k); 0: a block of 256. */
