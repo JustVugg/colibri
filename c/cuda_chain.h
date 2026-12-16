@@ -69,6 +69,7 @@ typedef struct { int rows, D, x_off, t_off, y_off, wp_off, w_off, flags; float e
 #define CC_NORM_NOW  2
 #define CC_NORM_L2   4
 #define CC_NORM_PRESCALE 8   /* scale by w, then normalise (Muse Spark; cc_muse_ready) */
+#define CC_NORM_R 16         /* norm_r (cuda_chain.cu): each segment's factor at y[segment], the outputs in f16 alone */
 /* chain_rope.comp */
 typedef struct { int nseg, per_row, x_off, x_row, x_seg, half_, cs_off, cs_row; } CcRope;
 /* chain_attn.comp (k_off/v_off: where the layer's cache starts in kc/vc; the cache
@@ -745,6 +746,14 @@ typedef struct ColiCudaChainOps {
     /* attn_q: a prompt chunk's rows with selection lists (CcAttn, cap the cache's) over a kvq cache's codes ka, va of
      * kbits, vbits as they are; 1 launched, 0 failed, -1 not taken (the caller's float16 copies then) */
     int  (*attn_q)(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits);
+    /* norm_r: norm_half without y's floats: each segment's factor r at y[segment] (its outputs x w r post) and y's f16 copy
+     * published for matmul_pub; matmul_pub: a prompt chunk's rows from x's published copy alone; matmul_hcmix_r: the up
+     * projection and mix from the residual R (rows R_row floats from R_off) and norm_r's factors in r, the norm's weights at
+     * w[w_off] (add1: 1 + w). Each: 1 done, 0 failed, -1 not taken (nothing launched) */
+    int  (*norm_r)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p);
+    int  (*matmul_pub)(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n);
+    int  (*matmul_hcmix_r)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                           int add1, CcBuf *y, int n, int H, int C, float fc);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -807,6 +816,20 @@ static inline int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, 
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, moe_sum_wait) + sizeof o->moe_sum_wait && o->moe_sum_wait ?
            o->moe_sum_wait(tab, ids, w, hid, y, hy, flag, word, v, p) : -1;
+}
+static inline int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, norm_r) + sizeof o->norm_r && o->norm_r ? o->norm_r(x, w, y, p) : -1;
+}
+static inline int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_pub) + sizeof o->matmul_pub && o->matmul_pub ? o->matmul_pub(t, x, y, yo, n) : -1;
+}
+static inline int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
+                                    float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_hcmix_r) + sizeof o->matmul_hcmix_r && o->matmul_hcmix_r
+           ? o->matmul_hcmix_r(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc) : -1;
 }
 static inline int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();

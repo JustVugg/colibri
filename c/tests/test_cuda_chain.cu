@@ -2264,6 +2264,41 @@ int main(void) {
             ck(ok && !memcmp(a.data(), b.data(), a.size() * 4), what);
             T->free(xb); T->free(hb); T->free(mb); T->free(ya); T->free(yb);
         }
+        /* hn never in floats (norm_r, matmul_pub, matmul_hcmix_r): the residual's rows (wider, from an offset) normed by
+         * stream with 1 + w, a Q8_0 down of the four streams from the f16 copy and the mix from the residual, against
+         * norm_half, matmul and matmul_hcmix, to the bit */
+        if (T->size >= offsetof(ColiCudaChainOps, matmul_hcmix_r) + sizeof T->matmul_hcmix_r && T->matmul_hcmix_r) {
+            const int Od = 64, Wr = O + 8, Ro = 4;
+            std::vector<uint8_t> d8((size_t)Od * (O / 32) * 34);
+            for (int o = 0; o < Od; o++)
+                for (int b = 0; b < O / 32; b++) {
+                    uint8_t *blk = d8.data() + ((size_t)o * (O / 32) + b) * 34;
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(blk, &dh, 2);
+                    for (int k = 0; k < 32; k++) blk[2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+            ColiCudaTensor *td = NULL;
+            ck(coli_cuda_tensor_upload(&td, d8.data(), NULL, 108, O, Od, 0), "a Q8_0 down of the four streams resident");
+            for (int S : {300, 100}) {
+                std::vector<float> x = rnd((size_t)S * I, 43), R = rnd((size_t)Ro + (size_t)S * Wr, 44), w = rnd((size_t)3 + C * H, 45, 0.2f);
+                CcBuf *xb = up(x), *rb = up(R), *wb = up(w), *ha = T->buf((size_t)S * O * 4, CC_DEV), *hb = T->buf((size_t)S * O * 4, CC_DEV);
+                CcBuf *la = T->buf((size_t)S * Od * 4, CC_DEV), *lb = T->buf((size_t)S * Od * 4, CC_DEV);
+                CcBuf *ya = T->buf((size_t)S * H * 4, CC_DEV), *yb = T->buf((size_t)S * H * 4, CC_DEV);
+                CcNorm np = {S * C, H, C, Ro, Wr, H, 0, O, H, 3, C, CC_NORM_ADD1, 1e-6f, 1.f};
+                int ok = T->begin() && T->norm_half(rb, wb, ha, &np) == 1 && T->matmul(td, ha, 0, la, 0, S) &&
+                         T->matmul_hcmix(tq, xb, 0, ha, ya, S, H, C, (float)C) == 1 && T->submit(1);
+                int r1 = ok && T->begin() ? T->norm_r(rb, wb, hb, &np) : 0, r2 = r1 == 1 ? T->matmul_pub(td, hb, lb, 0, S) : 0;
+                int r3 = r2 == 1 ? T->matmul_hcmix_r(tq, xb, rb, Ro, Wr, hb, wb, 3, 1.f, 1, yb, S, H, C, (float)C) : 0;
+                ok = ok && r3 == 1 && T->submit(1);
+                std::vector<float> a = down(la, (size_t)S * Od), b = down(lb, (size_t)S * Od), c = down(ya, (size_t)S * H), d = down(yb, (size_t)S * H);
+                char what[200];
+                snprintf(what, sizeof what, "%d rows, hn never in floats (%d %d %d): down from the norm's f16 copy and the mix from the residual, to the bit",
+                         S, r1, r2, r3);
+                ck(ok && !memcmp(a.data(), b.data(), a.size() * 4) && !memcmp(c.data(), d.data(), c.size() * 4), what);
+                T->free(xb); T->free(rb); T->free(wb); T->free(ha); T->free(hb); T->free(la); T->free(lb); T->free(ya); T->free(yb);
+            }
+            coli_cuda_tensor_free(td);
+        }
         coli_cuda_tensor_free(tq);
     }
     printf("hadamard\n");
@@ -2318,7 +2353,7 @@ int main(void) {
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
-        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 50, "the counters saw the frames, ops and matmuls");
+        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 58, "the counters saw the frames, ops and matmuls");   /* 8 of them the checks of hn never in floats */
         setenv("COLI_GPU_FAIL_AFTER", "0", 1);
         std::vector<float> w = rnd(64, 81), ones(8, 1.f);
         ColiCudaTensor *t = NULL;

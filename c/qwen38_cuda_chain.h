@@ -147,6 +147,7 @@ typedef struct {
     /* mg_wide: the loan's mg_x, mg_inj, mg_ids and mg_w hold the segment's rows (its hybrid layers' mixed rows,
      * injections and routes from q38cc_lmh_routes, read again by the groups: Q38_LM_ROUTE_ONCE) */
     int mg_wide; unsigned long long mg_wide_layers;
+    unsigned long long hc_ronly;   /* a prompt chunk's hyper-connection reads with hn never in floats (Q38_HC_RONLY) */
     char *lend_base; size_t lend_bytes, lend_ar_bytes, lend_bump;
     CcBuf *mg_hid;
     unsigned long long lends, lend_out, lend_pool, lend_file, lend_rows, lend_down, lend_groups; double lend_ms, lend_back_ms; int lend_said[8];
@@ -2014,6 +2015,11 @@ static int q38cc_ho(const Q38CChain *ch, int W) { return ch->hyp ? ch->hoff * W 
  * launched (the caller's apply then q38cc_gr_read), else gr_read's own result */
 static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
                            const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e);
+static int q38cc_hc_ronly_on(void) {   /* Q38_HC_RONLY=0: a prompt chunk's hn in floats */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HC_RONLY"); on = !(e && *e == '0'); }
+    return on;
+}
 static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
     return q38cc_gr_read_x(ch, m, g, norm_off, n, inj, NULL, NULL, NULL, NULL, NULL);
 }
@@ -2037,6 +2043,24 @@ static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t nor
     CcBuf *hy[2] = {ch->low, inj};
     const size_t hyo[2] = {0, 0};
     const CcEw *hew[2] = {&lo, inj ? &ij : NULL};
+    /* a prompt chunk's rows with hn never in floats (Q38_HC_RONLY): the norm writes its factors (r a row and stream, at
+     * hn's start) and hn's f16 copy, down's and inject's GEMMs read the copy, the up projection's mix each value of hn
+     * from the residual as the norm makes it (the same bits). Where a part is not taken, the whole read as below */
+    if (!pq && n > 8 && q38cc_hc_ronly_on()) {
+        const int nr = cc_norm_r(q38cc_hb(ch), ch->prm, ch->hn, &np);
+        if (nr == 0) return 0;
+        if (nr > 0) {
+            const int a0 = cc_matmul_pub(hw[0], ch->hn, ch->low, 0, n), a1 = a0 > 0 && inj ? cc_matmul_pub(hw[1], ch->hn, inj, 0, n) : 1;
+            if (a0 == 0 || a1 == 0) return 0;
+            if (a0 > 0 && a1 > 0) {
+                if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) || (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij))) return 0;
+                const int f = cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
+                                                np.post, (np.flags & CC_NORM_ADD1) != 0, ch->mixed, n, H, C, (float)C);
+                if (f == 0) return 0;
+                if (f > 0) { ch->hc_ronly++; return 1; }
+            }
+        }
+    }
     /* a prompt chunk's rows: the norm writes hn's f16 copy for down's and inject's GEMMs (cc_norm_half), which follow it
      * at once, then their HC_LOW and HC_INJ (matmul_multi's fallback order: the same bits) */
     const int nh = n > 8 ? cc_norm_half(q38cc_hb(ch), ch->prm, ch->hn, &np) : -1;
@@ -8384,6 +8408,9 @@ static void q38cc_report(Model *m) {
                 ch->lm_prof_ms[1], ch->lm_prof_ms[2], ch->lm_prof_ms[3], ch->lm_prof_ms[4], ch->lm_prof_ms[5], ch->lm_prof_ms[6],
                 ch->lm_prof_rows[1], ch->lm_prof_rows[0], ch->lm_prof_ms[7], ch->lm_prof_ms[8], ch->lm_prof_ms[9], ch->lm_prof_ms[10],
                 ch->lm_bk_ms[0], ch->lm_bk_ms[1], ch->lm_bk_ms[2], ch->lm_bk_ms[3], ch->lm_bk_ms[4]);
+    if (ch->hc_ronly)
+        fprintf(stderr, "[chain] qwen38: Q38_HC_RONLY: %llu hyper-connection reads of a prompt chunk with hn never in floats (the norm's "
+                        "factors and f16 copy, the mix from the residual)\n", ch->hc_ronly);
     if (ch->mg_wide_layers)
         fprintf(stderr, "[chain] qwen38: Q38_LM_ROUTE_ONCE: %llu hybrid layer steps read their segment's mixer rows once, for the routes and "
                         "the groups (Q38_LM_ROUTE_ONCE=0: again in each group)\n", ch->mg_wide_layers);

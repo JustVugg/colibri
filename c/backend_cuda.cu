@@ -5241,6 +5241,9 @@ struct HcmArgs {
     const bd_u32 *tab;   /* the decoders' table (bd_table): IQ2_S's grid */
     const float *hn; float fc;   /* MIX: the hyper-connection read's normalized streams (rows of 4 O) and its divisor */
     HcgEpi ep;           /* a routed expert's activation and scales (hcm_moe; zero: silu(g) * u, no scale) */
+    /* MIX with mr: hn not written, each value from the residual's streams as the norm makes it: hn points at them
+     * (rows mrow floats apart), ((x wv) r) post, wv = 1 + w (madd1) or w (mw: the norm's weights, 4 O), r = mr[row 4 + b] */
+    const float *mr, *mw; float mpost; int mrow, madd1;
 };
 /* MIX (BN 128): Qwen3.8's hyper-connection read's up projection and its mix in one pass. The block's
  * weight rows are four streams' 32 outputs from n0 (row b O + n0 + i, output i of stream b, O the
@@ -5278,7 +5281,7 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
         for (int i = t; i < 4 * M; i += 256) {
             const int r = i >> 2;
             const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
-            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(A.hn + row * (size_t)(4 * O) + (size_t)(i & 3) * O + n0));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + (size_t)(i & 3) * O + n0));
         }
     }
     const __half *Xp[NX]; unsigned xd[NX]; bool xl[NX];
@@ -5394,10 +5397,19 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
                 const int rl = (t >> 5) + 8 * k, r = 128 * pass + rl;
                 if (r >= M || n0 + dd >= O) continue;
                 const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
-                const float *hr = A.hn + row * (size_t)(4 * O) + n0 + dd;
+                const float *hr = A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + n0 + dd;
                 float v = 0.f;
-                #pragma unroll
-                for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                if (A.mr) {   /* the norm's own expression for each of the row's four values */
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        const float wk = A.mw[(size_t)b * O + n0 + dd], wv = A.madd1 ? 1.f + wk : wk;
+                        const float hv = hr[(size_t)b * O] * wv * A.mr[row * 4 + b] * A.mpost;
+                        v += sg[rl][b * 32 + dd] * hv;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                }
                 A.y[row * A.ldy + n0 + dd] = v / A.fc;
             }
         }
@@ -5435,10 +5447,12 @@ __global__ static void __launch_bounds__(256, (HcmTile<BM, BN>::MINB)) hcm_dense
  * x = H / 32, y = S / BM */
 template<int T, int BM>
 __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_mix_k(float *__restrict__ y, const __half *__restrict__ xh,
-        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab) {
+        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab,
+        const float *__restrict__ mr, const float *__restrict__ mw, float mpost, int mrow, int madd1) {
     COLI_PDL_WAIT();
     const int m0 = blockIdx.y * BM;
     HcmArgs A = {y, H, nullptr, xh, I, nullptr, m0, S - m0 < BM ? S - m0 : BM, (int)blockIdx.x * 32, 0, I / HCM_BK, w, nullptr, rw, H, tab, hn, fc};
+    A.mr = mr; A.mw = mw; A.mpost = mpost; A.mrow = mrow; A.madd1 = madd1;
     hcm_body<T, BM, 128, false, true>(A);
 }
 /* a split K's partial sums, in the order of the splits */
@@ -5517,9 +5531,9 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * the other tiles. */
 static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
-                    ColiCudaTensor *tu = nullptr) {
+                    ColiCudaTensor *tu = nullptr, bool pub = false) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; return 0;
+    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; return 0;
 #else
     static int on = -1, ftile = 0, fsplit = 0;
     if (on < 0) {
@@ -5562,6 +5576,8 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
     BdXqHeld *hh = nullptr;
     void *xs = hcm_xh_scratch(st, n * 2, &hh);   /* the stream's f16 x, kept for the next GEMM of the same x */
+    /* pub: x's published copy alone (x's floats never written: cc_norm_r), else not taken, nothing launched */
+    if (pub && !(xs && hh && hh->x == x && hh->S == S && hh->I == I)) return 0;
     size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
     if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) {
@@ -5574,7 +5590,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     }
     long long n4 = (long long)(n / 4);
     void *xdst = xs ? xs : scr;
-    if (!(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
+    if (!pub && !(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
         hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xdst), n4);
         if (xs) *hh = {x, S, I};
     }
@@ -5663,10 +5679,29 @@ extern "C" size_t coli_cuda_hcm_scratch_trim(int device) {
     }
     return n;
 }
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream) {
+    return hcmix_go(t, mixed, x, hn, S, H, C, fc, stream, nullptr, nullptr, 1.f, 0, 0);
+}
+/* the mix from the residual's streams R (rows R_row floats apart) and the norm's r (4 a row) and weights (4 H): hn never
+ * written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only. -1 not taken */
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; return -1;
+    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream;
+    return -1;
+#else
+    if (!R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
+    return hcmix_go(t, mixed, x, R, S, H, C, fc, stream, r, w, post, R_row, add1);
+#endif
+}
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)mr; (void)mw; (void)mpost; (void)mrow; (void)madd1;
+    return -1;
 #else
     if (fault_injected()) return 0;
     if (!t || !mixed || !x || !hn || C != 4 || H < 32 || H % 32 || t->O != C * H || ((uintptr_t)x & 15)) return -1;
@@ -5674,6 +5709,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX"); on = !(e && *e == '0'); }
     DeviceContext *ctx = find_ctx(t->device);
     if (!on || !select_ctx(ctx) || t->fmt < 100) return -1;
+    if (S <= BD_GEMV_MAX_S && mr) return -1;
     if (S <= BD_GEMV_MAX_S) {   /* a decode step's or a verify's rows: the GEMV's products and the mix in one launch */
         /* COLI_CUDA_HCMIX_DEC=0: the GEMV and the ew apart (the same bits); never where bd_tensor_gemv takes the float
          * form (COLI_CUDA_BD_FLOAT=1, GQ_EXACT=1) */
@@ -5731,7 +5767,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_); \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributePreferredSharedMemoryCarveout, 100); \
             (void)cudaGetLastError(); set_ |= 1u << dev_; } \
-        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab); } while (0)
+        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab, mr, mw, mpost, mrow, madd1); } while (0)
     #define HCMIX_T(BM_) do { switch (tt) { \
         case 1: HCMIX_GO(1, BM_); break;   case 30: HCMIX_GO(30, BM_); break; case 8: HCMIX_GO(8, BM_); break; \
         case 12: HCMIX_GO(12, BM_); break; case 13: HCMIX_GO(13, BM_); break; case 23: HCMIX_GO(23, BM_); break; \
@@ -6910,6 +6946,27 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
 
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     return !fault_injected() && tensor_gemm_async(t, y_dev, x_dev, S, stream);
+}
+/* y = x W^T for a prompt chunk's rows from x's published f16 copy (coli_cuda_hcm_x_publish; x's floats are not read, a
+ * norm that wrote the copy alone: cc_norm_r): where tensor_gemm_async would take these rows to hcm_gemm. 1 done, -1 not
+ * taken (nothing launched: the caller's floats then), 0 a failure */
+extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)x_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !x_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)x_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, x_dev, S, (cudaStream_t)stream, nullptr, true)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (published rows)") ? 1 : 0;
+#endif
 }
 
 /* A resident tensor's device copy for the dense chain's routed experts (cuda_chain.cu's

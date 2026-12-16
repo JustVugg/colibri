@@ -44,6 +44,9 @@ extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *id
 /* and the routed experts' kernels (cc_moe), on the same terms, and a resident tensor's device copy */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs);
 extern "C" int coli_cuda_load_module(void);
+extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream);
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream);
 extern "C" int coli_cuda_moe_cols_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
@@ -467,6 +470,8 @@ __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict
     for (int off = 16; off > 0; off >>= 1) v = v + __shfl_down_sync(0xffffffffu, v, off);
     const float tot = __shfl_sync(0xffffffffu, v, 0);
     float r = (p.flags & 4) ? 1.f / sqrtf(tot + p.eps) : 1.f / sqrtf(tot / (float)p.D + p.eps);
+    const bool rout = (p.flags & CC_NORM_R) != 0;   /* norm_r: the factor alone, the outputs in f16 */
+    if (rout && lane == 0) y[g] = r;
     #pragma unroll
     for (int m = 0; m < 8; m++) {
         #pragma unroll
@@ -476,7 +481,7 @@ __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict
             const float wk = wt ? w[wb + i] : 0.f;
             float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wk : wk);
             const float o = xv[m][k] * (pre ? wk : wv) * r * p.post;
-            y[yb + i] = o;
+            if (!rout) y[yb + i] = o;
             if (yh) yh[yb + i] = cc_h16(o);
         }
     }
@@ -5688,6 +5693,51 @@ static int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     g_mm_last = {yy, S, I, t_cc_seq, c->stream};   /* the next matmul of y: its f16 copy is here */
     return 1;
 }
+/* norm_half without the outputs' floats (cc_norm_wk with CC_NORM_R): segment g's factor r at y[g], the outputs' f16 copy
+ * published as y's for matmul_pub (whose GEMMs read it alone) */
+static int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !x || !y || !w || !p || p->nseg < 64 || p->D < 1 || p->D > 8 * 256 || p->per_row < 1 || c->device_profile || p->eps < 0.f) return -1;
+    static int wk = -1, on = -1;
+    if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NORM_HALF"); on = !(e && *e == '0'); }
+    if (!wk || !on || (p->flags & (8 | CC_NORM_R)) || p->nseg % p->per_row || p->y_off || p->y_seg != p->D || p->y_row != p->per_row * p->D) return -1;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if ((size_t)S * I * 4 > y->bytes || I % 4) return -1;
+    float *yy = fpw(y);
+    __half *yh = (__half *)coli_cuda_hcm_x_publish((void *)c->stream, yy, S, I);
+    if (!yh) return -1;
+    CcNorm q = *p; q.flags |= CC_NORM_R;
+    coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), yy, q, yh);
+    return launched(c, "norm factors and f16 copy");
+}
+static int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !t || !x || !y || n < 1) return c ? -1 : 0;
+    int fmt, I, O;
+    if (!coli_cuda_tensor_shape(t, &fmt, &I, &O) || coli_cuda_tensor_device(t) != c->device) return -1;
+    if ((size_t)n * I * 4 > x->bytes || (yo + (size_t)n * O) * 4 > y->bytes) return 0;
+    cc_down_access(y);
+    (void)fp(x);
+    if (c->lost) return 0;
+    const int r = coli_cuda_tensor_gemm_pub_async(t, y->d + yo, x->d, n, (void *)c->stream);
+    if (r > 0) { g_st.matmuls++; g_st.ops++; }
+    if (r == 0) c->lost = 1;
+    return r;
+}
+static int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                             int add1, CcBuf *y, int n, int H, int C, float fc) {
+    CcCtx *c = live();
+    if (!c || !t || !x || !R || !r || !w || !y || n < 1) return c ? -1 : 0;
+    if ((R_off + (size_t)n * R_row) * 4 > R->bytes || (size_t)n * C * 4 > r->bytes || (w_off + (size_t)C * H) * 4 > w->bytes ||
+        (size_t)n * H * 4 > y->bytes) return 0;
+    if (c->lost) return 0;
+    const int k = coli_cuda_tensor_gemm_hcmix_r_async(t, fpw(y), fp(x), fp(R) + R_off, R_row, fp(r), fp(w) + w_off, post, add1, n, H, C, fc,
+                                                      (void *)c->stream);
+    if (k > 0) { g_st.matmuls++; g_st.ops++; }
+    if (k == 0) c->lost = 1;
+    return k;
+}
 static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p) {
     CcCtx *c = live();
     if (!c || !x || !t || !w || !y || !p || p->rows < 1 || p->D < 1) return 0;
@@ -8477,5 +8527,8 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_moe_scratch_lend,
     cc_kvqp,
     cc_attn_q,
+    cc_norm_r,
+    cc_matmul_pub,
+    cc_matmul_hcmix_r,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
