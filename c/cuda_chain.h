@@ -809,6 +809,11 @@ typedef struct ColiCudaChainOps {
                          CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat, float cat_eps);
     /* ink2_softcap: x's n floats from off = tanh(x / cap) * cap in place (Inkling-2's logits on the card). 1 done, 0 failed */
     int  (*ink2_softcap)(CcBuf *x, size_t off, long n, float cap);
+    /* ink2_topk: the exact top 128 of x's n floats, the larger first (of two equal the lower index), into out: int n_out,
+     * int over (1: more than 4096 at the threshold, nothing written), then n_out (float, int index) pairs, as the
+     * reference engine's head hands its sampler candidates. scr: (8196 + 2 x 4096) ints of device memory, zero at first.
+     * 1 done, 0 failed */
+    int  (*ink2_topk)(CcBuf *x, long n, CcBuf *scr, CcBuf *out);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1200,6 +1205,13 @@ static inline int cc_ink2_softcap_ok(void) {
 }
 static inline int cc_ink2_softcap(CcBuf *x, size_t off, long n, float cap) {
     return cc_ink2_softcap_ok() ? cc_ops()->ink2_softcap(x, off, n, cap) : 0;
+}
+static inline int cc_ink2_topk_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_topk) + sizeof o->ink2_topk && o->ink2_topk;
+}
+static inline int cc_ink2_topk(CcBuf *x, long n, CcBuf *scr, CcBuf *out) {
+    return cc_ink2_topk_ok() ? cc_ops()->ink2_topk(x, n, scr, out) : 0;
 }
 static inline int cc_ink2_moe_join_ok(void) {
     const ColiCudaChainOps *o = cc_ops();

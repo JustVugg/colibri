@@ -65,6 +65,8 @@ typedef struct {
     int cs_where, host_zero;
     CcBuf *x, *res, *blk, *hq, *hk, *hv, *nq, *nk, *nv, *q, *kvs, *r, *gt, *ctx, *a, *mo, *dyn, *ts, *lg, *fin;
     CcBuf *h2d, *lgd, *kvd, *csd, *outd, *xd, *routed;
+    CcBuf *lgv_d, *tk_scr, *tk_out;   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
+    int tk_zeroed, cand_now;          /* tk_scr's counts zeroed; this forward hands its sampler the top 128 */
     CcBuf *xpre, *xprev, *pblk, *msg[4], *hn2, *lz, *lf, *lgv;   /* the loop's passes */
     /* the routed experts in the frame: the table ([L][E] CcExpert, then the scales' pairs at
      * dm_esc_off bytes), per layer whether it runs there and cc_moe's formats; the ids [NS][8][K]
@@ -250,7 +252,8 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     for (int v = 0; v < ch->NS; v++) { cc_free(ch->kc[v]); cc_free(ch->vc[v]); ch->kc[v] = ch->vc[v] = NULL; }
     ch->t_lm = NULL;
-    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl};
+    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out};
+    ch->tk_zeroed = 0;
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
     ch->dm_read = 0; ch->dm_state = -1;
     cc_free(ch->rings); ch->rings = NULL;
@@ -514,6 +517,9 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
            cc_reserve(&ch->h2d, r * D * 4, CC_DOWN) && cc_reserve(&ch->lgd, r * E * 4, CC_DOWN) &&
            cc_reserve(&ch->kvd, 2 * r * ch->kvo_max * 4, CC_DOWN) && cc_reserve(&ch->csd, (ch->csd_n ? ch->csd_n : 1) * 4, CC_DOWN) &&
            cc_reserve(&ch->outd, (size_t)c->unpad_vocab * 4, CC_DOWN) && cc_reserve(&ch->routed, r * D * 4, CC_UP) &&
+           cc_reserve(&ch->lgv_d, (size_t)c->unpad_vocab * 4, CC_DEV) &&
+           cc_reserve(&ch->tk_scr, (size_t)(8192 + 4) * 4 + (size_t)4096 * 8, CC_DEV) &&
+           cc_reserve(&ch->tk_out, (size_t)(2 + 2 * 128) * 4, CC_DOWN) &&
            cc_reserve(&ch->pb_dev, sizeof(int), CC_DEV) &&
            (c->loop_p <= 1 ||
             (cc_reserve(&ch->xpre, r * D * 4, CC_DEV) && cc_reserve(&ch->xprev, r * D * 4, CC_DEV) &&
@@ -1120,7 +1126,7 @@ static unsigned long long ink2g_fp(Ink2CuChain *ch) {
                     ch->q, ch->kvs, ch->r, ch->gt, ch->ctx, ch->a, ch->mo, ch->dyn, ch->ts, ch->lg, ch->fin, ch->outd, ch->pb_dev, ch->rel_part,
                     ch->h2d, ch->lgd, ch->kvd, ch->routed, ch->xpre, ch->xprev, ch->pblk,
                     ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], ch->hn2, ch->lz, ch->lf, ch->lgv,
-                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl};
+                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl, ch->lgv_d, ch->tk_scr, ch->tk_out};
     unsigned long long h = 0xcbf29ce484222325ULL;
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->rows);
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->vs_off);
@@ -1327,8 +1333,13 @@ static int ink2cc_cap_dev(const Model *m) {
     if (on < 0) { const char *e = getenv("COLI_INK2_HEAD_CAP"); on = !(e && *e == '0'); }
     return on && m->c.v2 && m->c.logit_cap > 0 && cc_ink2_softcap_ok();
 }
-/* lm_head of nl rows of fin into outd, their softcap on the card where ink2cc_cap_dev */
+/* lm_head of nl rows of fin into outd, their softcap on the card where ink2cc_cap_dev; a decode row handing its sampler
+ * candidates (cand_now): the logits on the card (lgv_d) and their top 128 to tk_out, as the reference engine's head */
 static int ink2cc_head(Ink2CuChain *ch, Model *m, int nl) {
+    if (ch->cand_now && nl == 1)
+        return cc_matmul(ch->t_lm, ch->fin, 0, ch->lgv_d, 0, 1) &&
+               cc_ink2_softcap(ch->lgv_d, 0, m->c.unpad_vocab, m->c.logit_cap) &&
+               cc_ink2_topk(ch->lgv_d, m->c.unpad_vocab, ch->tk_scr, ch->tk_out);
     return cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, nl) &&
            (!ink2cc_cap_dev(m) || cc_ink2_softcap(ch->outd, 0, (long)nl * m->c.unpad_vocab, m->c.logit_cap));
 }
@@ -1367,7 +1378,7 @@ static int ink2cc_full_ops(Ink2CuChain *ch, Model *m, int n, int last, int nc_gl
 }
 static int ink2cc_full_run(Ink2CuChain *ch, Model *m, int n, int last, int nc_glob, unsigned long long fp, int mx) {
     const unsigned long long key = 1ULL + (unsigned long long)n + ((unsigned long long)(last ? 1 : 0) << 8) +
-                                   ((unsigned long long)nc_glob << 10) +
+                                   ((unsigned long long)nc_glob << 10) + ((unsigned long long)(ch->cand_now != 0) << 41) +
                                    (mx ? (1ULL << 40) + ((unsigned long long)ch->mx_nc_loc << 32) : 0);   /* a multiplexed step's own */
     fp = ink2g_mix(fp, cc_graph_scratch());
     Ink2CcGraph *w = ch->gr_full, *e = NULL, *old = w;
@@ -1734,8 +1745,15 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         if (coli_prompt_break()) { free(xfin); free(dq); return 0; }
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0, R = ch->rows;
         int dmoe = ink2cc_dmoe(ch, m, n);   /* the table read (and uploaded) before the frame begins */
+        /* a decode row whose sampler takes candidates (Model.cand_req): the head's top 128 on the card (ink2cc_head) */
+        ch->cand_now = m->cand_req && !mx && S == 1 && c0 + n == S && ink2cc_cap_dev(m) && cc_ink2_topk_ok() && ch->lgv_d &&
+                       ch->tk_scr && ch->tk_out;
         if (!cc_begin() || !cc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float)) ||
             !(mx ? ink2cc_mux_push(ch, m, n) : ink2cc_push_state(ch, m))) goto lost;
+        if (ch->cand_now && !ch->tk_zeroed) {
+            if (!cc_zero(ch->tk_scr, 0, 8192 + 4)) goto lost;
+            ch->tk_zeroed = 1;
+        }
         ndq = 0;
         {   /* attention's tau: the global layers' log-length scale, then 1 for the sliding ones */
             float tau[2 * 512];
@@ -1864,7 +1882,16 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         if (mx) for (int s = 0; s < n; s++) { ch->mx_conv[s]->cs_where = INK2CC_DEV; ch->mx_conv[s]->host_zero = 0; }
         else { ch->cs_where = INK2CC_DEV; ch->host_zero = 0; }
         if (want_x) memcpy(xfin + (size_t)c0 * D, cc_ptr(ch->xd), (size_t)n * D * sizeof(float));
-        if (last) {
+        if (last && ch->cand_now) {   /* the candidates; past ink2_topk's room every logit, as below */
+            const int *o = (const int *)cc_ptr(ch->tk_out);
+            if (!o[1] && o[0] > 0) {
+                m->cand_n = o[0] < 128 ? o[0] : 128;
+                for (int k = 0; k < m->cand_n; k++) { memcpy(&m->cand_v[k], &o[2 + 2 * k], 4); m->cand_i[k] = o[3 + 2 * k]; }
+            } else {
+                if (!cc_begin() || !cc_copy(ch->outd, 0, ch->lgv_d, 0, (size_t)c->unpad_vocab) || !cc_submit(1)) goto lost;
+                memcpy(logit, cc_ptr(ch->outd), (size_t)c->unpad_vocab * sizeof(float));
+            }
+        } else if (last) {
             const int nl = mx ? n : 1;
             memcpy(logit, cc_ptr(ch->outd), (size_t)nl * c->unpad_vocab * sizeof(float));
             if (!ink2cc_cap_dev(m)) ink2_head_post(c, logit, (int64_t)nl * c->unpad_vocab);

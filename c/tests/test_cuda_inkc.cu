@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <algorithm>
 #include "../backend_cuda.h"
 #include "../cuda_chain.h"
 #include "../kv16.h"
@@ -456,6 +457,40 @@ static void test_sconv_add(int C, int CK, int add) {
     for (CcBuf *b : bs) T->free(b);
 }
 
+/* ink2_topk against a sort on the host: the larger first, of two equal the lower index; ties (values rounded to a few
+ * levels), fewer values than 128, more equal ones than its room (over), three calls on one scratch */
+static void test_topk(long n, int levels, int expect_over) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_topk) + sizeof T->ink2_topk && T->ink2_topk)) return;
+    CcBuf *scr = T->buf((size_t)(8192 + 4) * 4 + (size_t)4096 * 8, CC_DEV), *out = T->buf((size_t)(2 + 256) * 4, CC_DEV);
+    int ok = scr && out && T->begin() && T->zero(scr, 0, 8192 + 4) && T->submit(1);
+    for (int call = 0; call < 3 && ok; call++) {
+        std::vector<float> x = fvec((size_t)n, 20.f);
+        if (levels > 0) for (auto &v : x) v = floorf(v * levels / 20.f);
+        if (call == 1 && n > 10) x[n / 2] = -INFINITY;
+        CcBuf *X = upf(x);
+        ok = T->begin() && T->ink2_topk(X, n, scr, out) == 1 && T->submit(1);
+        std::vector<float> o = down(out, 0, 2 + 256);
+        int no, over; memcpy(&no, &o[0], 4); memcpy(&over, &o[1], 4);
+        std::vector<long> idx((size_t)n);
+        for (long i = 0; i < n; i++) idx[(size_t)i] = i;
+        std::stable_sort(idx.begin(), idx.end(), [&](long a, long b) { return x[(size_t)a] > x[(size_t)b]; });
+        const int want = n < 128 ? (int)n : 128;
+        size_t bad = 0;
+        if (expect_over) bad = over != 1;
+        else {
+            bad += over != 0 || no != want;
+            for (int k = 0; k < want && !bad; k++) {
+                int id; float v; memcpy(&v, &o[2 + 2 * k], 4); memcpy(&id, &o[3 + 2 * k], 4);
+                bad += id != (int)idx[(size_t)k] || memcmp(&v, &x[(size_t)idx[(size_t)k]], 4) != 0;
+            }
+        }
+        printf("  %s ink2 topk n %ld levels %d call %d: %d out, over %d\n", ok && !bad ? "ok  " : "FAIL", n, levels, call, no, over);
+        if (!ok || bad) fails++;
+        T->free(X);
+    }
+    T->free(scr); T->free(out);
+}
+
 /* ink2_softcap against the host's tanhf(x / cap) * cap (ink2_head_post) */
 static void test_softcap(long n, float cap) {
     if (!(T->size >= offsetof(ColiCudaChainOps, ink2_softcap) + sizeof T->ink2_softcap && T->ink2_softcap)) return;
@@ -853,6 +888,7 @@ int main(void) {
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32); test_moe_join(2304, 8, 64, 1);
     test_softcap(200000, 30.f); test_softcap(1000, 15.f);
+    test_topk(200058, 0, 0); test_topk(200058, 4000, 0); test_topk(50, 0, 0); test_topk(10000, 1, 1);
     test_mix_pre(1, 2304, 5, 9, 1); test_mix_pre(1, 2304, 0, 3, 0); test_mix_pre(4, 512, 15, 15, 1);
     test_multi_x(2304); test_multi_x(1024);
     test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);

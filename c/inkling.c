@@ -291,6 +291,12 @@ typedef struct {
     /* A multiplexed decode step (ink_step_rows): row s is the token at
      * mux_rows[s].pos of mux_rows[s].seq; NULL in every other forward. */
     const InkRow *mux_rows;
+    /* cand_req: the next forward may hand its sampler the top 128 of its logits in place of all of them (a decode step's
+     * sampling with neither logprobs nor a repeat penalty); cand_n > 0: it did, cand_v/cand_i the larger first (of two equal
+     * the lower id), and the logits it returned are not to be read */
+    int cand_req, cand_n;
+    float cand_v[128];
+    int cand_i[128];
 } Model;
 
 /* ---------- utility ---------- */
@@ -3990,6 +3996,7 @@ static void ink_pin_state_restore(Model *m, const InkPinState *st){
 static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
                       const uint8_t *dmel, int naud) {
     Cfg *c = &m->c; int D = c->hidden;
+    m->cand_n = 0;
     float *x = falloc((int64_t)S*D);
     float *arow = (dmel && naud > 0) ? falloc(D) : NULL;
     int aidx = 0, used_img = 0;
@@ -4106,7 +4113,7 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
         free(normed); free(logits);
     }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (chain_logit) { free(x); free(last); return chain_logit; }   /* the chain's last frame ran the head */
+    if (chain_logit) { free(x); free(last); free(logit); return chain_logit; }   /* the chain's last frame ran the head */
 #endif
     rmsnorm_row(last, x + (int64_t)(S-1)*D, m->final_norm, D, c->eps);
     for (int d = 0; d < D; d++) last[d] /= c->mup;
@@ -4443,6 +4450,28 @@ static int sample_logits(const float *logit, int n, float temp, float top_p) {
     for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
     free(c);
     return pick;
+}
+
+/* sample_logits over the forward's top 128 (Model.cand_*), as the reference engine's sampler takes its head's candidates:
+ * the greedy pick the same id (the largest, of two equal the lower id); a temperature's draw over them alone */
+static int sample_cands(const Model *m, float temp, float top_p) {
+    const int n = m->cand_n;
+    if (temp <= 0.f || n < 2) return m->cand_i[0];
+    double p[128], sum = 0;
+    for (int i = 0; i < n; i++) { p[i] = expf((m->cand_v[i] - m->cand_v[0]) / temp); sum += p[i]; }
+    double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
+    double acc = 0; int k = 0;
+    while (k < n && acc < cut) acc += p[k++];
+    double r = rng_next() * acc, run = 0;
+    int pick = m->cand_i[0];
+    for (int i = 0; i < k; i++) { run += p[i]; if (run >= r) { pick = m->cand_i[i]; break; } }
+    return pick;
+}
+/* whether a decode step may take the candidates: COLI_INK2_TOPK (on), no logprobs, no repeat penalty, no logit dump */
+static int ink_cand_ok(int logprobs, float rep) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_TOPK"); on = !(e && *e == '0') && !getenv("COLI_LOGIT_DUMP"); }
+    return on && logprobs <= 0 && rep <= 1.f;
 }
 
 /* REP_PEN, or the engine's default: 1.1 for Inkling, off for Inkling-2. Its tool calls repeat the
@@ -5068,8 +5097,12 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         }
     } else
     for (int s = 0; s < q->max_tok && !cancelled; s++) {
-        apply_rep_penalty(logit, c->unpad_vocab, hist, nhist, rep);
-        int tk = sample_logits(logit, c->unpad_vocab, q->temp, q->top_p);
+        int tk;
+        if (m->cand_n > 0) tk = sample_cands(m, q->temp, q->top_p);   /* the forward's top 128 (ink_cand_ok) */
+        else {
+            apply_rep_penalty(logit, c->unpad_vocab, hist, nhist, rep);
+            tk = sample_logits(logit, c->unpad_vocab, q->temp, q->top_p);
+        }
         char lptail[1024]; lptail[0] = 0;
         if (q->logprobs > 0) coli_logprob_tail(lptail, sizeof lptail, logit, c->unpad_vocab, tk, q->logprobs);
         free(logit); logit = NULL;
@@ -5086,7 +5119,9 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
             if (r > 0) { cancelled = 1; limited = 0; }
         }
         if (cancelled || s == q->max_tok - 1) break;
+        m->cand_req = ink_cand_ok(q->logprobs, rep);
         logit = step(m, &tk, 1, len - 1, NULL); forwards++;
+        m->cand_req = 0;
     }
     free(logit);
     double dt = now_s() - t0;

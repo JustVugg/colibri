@@ -1356,6 +1356,115 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix n");
 }
+/* ink2_topk: the exact top CC_TOPK_K of n floats (a row of logits) as the reference engine's head gives its sampler its
+ * candidates (k_ink_hs_threshold, k_ink_hs_cand, k_ink_hs_sort): the floats' order as unsigned keys, a histogram of the
+ * top 12 bits and of the next 12 in the bin the K-th falls in, the floats at or past that threshold gathered, then sorted
+ * in one block, the larger first, of two equal the lower index (the host's argmax's first). out: int n_out, int over
+ * (more than CC_TOPK_CAP gathered: none written), then n_out (float value, int index) pairs. scr: 2 x 4096 counts, 4
+ * ints, CC_TOPK_CAP keys; the counts zero before (cudaMemset at its allocation) and after (the sort clears them) */
+#define CC_TOPK_K 128
+#define CC_TOPK_CAP 4096
+__device__ __forceinline__ unsigned ccg_fkey(float v) {
+    if (v != v) return 0u;
+    const unsigned u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ static void __launch_bounds__(256) ccg_topk_hist_k(const float *__restrict__ x, long n, int *scr, int lvl) {
+    COLI_PDL_WAIT();
+    __shared__ int h[4096];
+    for (int i = threadIdx.x; i < 4096; i += 256) h[i] = 0;
+    __syncthreads();
+    int *g = scr + lvl * 4096, *misc = scr + 8192;
+    const unsigned hb = lvl ? (unsigned)misc[0] : 0u;
+    for (long i = (long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long)gridDim.x * 256) {
+        const unsigned k = ccg_fkey(x[i]);
+        if (!lvl) atomicAdd(&h[k >> 20], 1);
+        else if ((k >> 20) == hb) atomicAdd(&h[(k >> 8) & 4095u], 1);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 4096; i += 256) if (h[i]) atomicAdd(&g[i], h[i]);
+}
+/* the bin, from the top, where the count reaches the K-th (lvl 1: K less what the bins above level 0's held) */
+__global__ static void __launch_bounds__(1024) ccg_topk_sel_k(int *scr, int lvl, long n) {
+    COLI_PDL_WAIT();
+    __shared__ int part[1024];
+    const int t = (int)threadIdx.x, *g = scr + lvl * 4096;
+    int *misc = scr + 8192;
+    long want = lvl ? (long)CC_TOPK_K - misc[1] : (long)CC_TOPK_K;
+    if (want > n) want = n;
+    if (want < 1) want = 1;
+    int s = 0;   /* thread t: bins 4095 - 4t .. 4092 - 4t, from the top */
+    for (int j = 0; j < 4; j++) s += g[4095 - 4 * t - j];
+    part[t] = s;
+    __syncthreads();
+    for (int o = 1; o < 1024; o <<= 1) { const int v = t >= o ? part[t - o] : 0; __syncthreads(); part[t] += v; __syncthreads(); }
+    const int incl = part[t], excl = incl - s;
+    if (excl < want && incl >= want) {
+        int c = excl, b = 4095 - 4 * t;
+        for (int j = 0; j < 4; j++, b--) { if (c + g[b] >= want) break; c += g[b]; }
+        if (!lvl) { misc[0] = b; misc[1] = c; }
+        else misc[2] = (int)(((unsigned)misc[0] << 20) | ((unsigned)b << 8));
+    }
+}
+__global__ static void __launch_bounds__(256) ccg_topk_gather_k(const float *__restrict__ x, long n, int *scr) {
+    COLI_PDL_WAIT();
+    int *misc = scr + 8192;
+    unsigned long long *keys = reinterpret_cast<unsigned long long *>(scr + 8192 + 4);
+    const unsigned T = (unsigned)misc[2];
+    for (long i = (long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long)gridDim.x * 256) {
+        const unsigned k = ccg_fkey(x[i]);
+        if (k < T) continue;
+        const int at = atomicAdd(&misc[3], 1);
+        if (at < CC_TOPK_CAP) keys[at] = ((unsigned long long)k << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)i);
+    }
+}
+__global__ static void __launch_bounds__(1024) ccg_topk_sort_k(int *scr, int *out) {
+    COLI_PDL_WAIT();
+    __shared__ unsigned long long sk[CC_TOPK_CAP];
+    int *misc = scr + 8192;
+    const unsigned long long *keys = reinterpret_cast<const unsigned long long *>(scr + 8192 + 4);
+    const int t = (int)threadIdx.x, cnt = misc[3], over = cnt > CC_TOPK_CAP, m = over ? 0 : cnt;
+    int P = 1;
+    while (P < m) P <<= 1;
+    for (int i = t; i < P; i += 1024) sk[i] = i < m ? keys[i] : 0ull;
+    __syncthreads();
+    for (int k = 2; k <= P; k <<= 1)   /* bitonic, the larger first */
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = t; i < P; i += 1024) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const unsigned long long a = sk[i], b = sk[l];
+                    const bool desc = (i & k) == 0;
+                    if (desc ? a < b : a > b) { sk[i] = b; sk[l] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    const int no = m < CC_TOPK_K ? m : CC_TOPK_K;
+    for (int i = t; i < no; i += 1024) {
+        const unsigned k = (unsigned)(sk[i] >> 32), u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+        out[2 + 2 * i] = (int)u;
+        out[3 + 2 * i] = (int)(0xFFFFFFFFu - (unsigned)(sk[i] & 0xFFFFFFFFull));
+    }
+    if (t == 0) { out[0] = no; out[1] = over; }
+    for (int i = t; i < 8192; i += 1024) scr[i] = 0;   /* the counts for the next row */
+    __syncthreads();
+    if (t < 4) misc[t] = 0;
+}
+static int cc_ink2_topk(CcBuf *x, long n, CcBuf *scr, CcBuf *out) {
+    CcCtx *c = live();
+    if (!c || !x || !scr || !out || n < 1 || (size_t)n * 4 > x->bytes ||
+        scr->bytes < (size_t)(8192 + 4) * 4 + (size_t)CC_TOPK_CAP * 8 || out->bytes < (size_t)(2 + 2 * CC_TOPK_K) * 4) return 0;
+    int *s = (int *)fpw(scr);
+    const unsigned gb = (unsigned)(((n + 255) / 256) < 128 ? (n + 255) / 256 : 128);
+    coli_launch(ccg_topk_hist_k, dim3(gb), 256, 0, c->stream, fp(x), n, s, 0);
+    coli_launch(ccg_topk_sel_k, dim3(1), 1024, 0, c->stream, s, 0, n);
+    coli_launch(ccg_topk_hist_k, dim3(gb), 256, 0, c->stream, fp(x), n, s, 1);
+    coli_launch(ccg_topk_sel_k, dim3(1), 1024, 0, c->stream, s, 1, n);
+    coli_launch(ccg_topk_gather_k, dim3(gb), 256, 0, c->stream, fp(x), n, s);
+    coli_launch(ccg_topk_sort_k, dim3(1), 1024, 0, c->stream, s, (int *)fpw(out));
+    return launched(c, "ink2 topk");
+}
 /* ink2_softcap: x[off..off+n) = tanh(x / cap) * cap in place (Inkling-2's logits, ink2_head_post's line) */
 __global__ static void __launch_bounds__(256) ccg_ink2_softcap_k(float *x, long n, float cap) {
     COLI_PDL_WAIT();
