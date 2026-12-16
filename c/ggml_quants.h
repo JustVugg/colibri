@@ -863,8 +863,55 @@ static inline __m256i gq_grid4(const uint8_t *g0, const uint8_t *g1, const uint8
  * gather there (one Zen 4 core, x86-64-v3 build: IQ2_S 2.50 -> 3.11 GB/s, IQ3_S 2.15 ->
  * 4.14). Where the index is a plain byte or field (IQ2_XXS, IQ2_XS, IQ3_XXS) the loads
  * were faster: gq_grid4 stays. */
+/* Gather or loads, per thread (another engine's cpu_gather_fast_here): a gather is faster on an Intel performance
+ * core with AVX-VNNI (Alder Lake, Sapphire Rapids and later: CPUID 7.1 EAX bit 4, and on a hybrid part CPUID 1Ah core
+ * type 40h) and on AMD Zen 4/5 (told by AVX-512: one Zen 4 core, IQ3_S 2.15 -> 4.14 GB/s with it); an E-core (type
+ * 20h), an older Intel core (slow gathers, or the Downfall microcode's) and AMD Zen 2/3 gather slower than they
+ * assemble the entries from loads. An i5-13500, the eight-row kernels (gq_rows_f8) on an expert's 1024 gate and
+ * up rows of 2048, one token: IQ3_S 724 -> 500 us on an E-core, IQ2_S 687 -> 350; 136-139 and 130-131 on a P-core
+ * either way, with the gather.
+ * Probed once a thread (the OpenMP teams and the CPU pool pin theirs); COLI_IQ_GATHER=1 / 0 sets it everywhere.
+ * The same entries in the same lanes: the same bits. */
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+static int gq_gather_probe(void) {
+    const char *e = getenv("COLI_IQ_GATHER");
+    if (e && *e) return *e != '0';
+    unsigned a, b, c, d;
+    if (!__get_cpuid(0, &a, &b, &c, &d) || a < 7) return 0;
+    const int intel = b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu, top = (int)a;
+    if (!intel) { __cpuid_count(7, 0, a, b, c, d); return (b >> 16) & 1; }   /* AMD Zen 4/5 (AVX-512) gather fast, Zen 2/3 slow */
+    __cpuid_count(7, 1, a, b, c, d);
+    if (!((a >> 4) & 1)) return 0;   /* no AVX-VNNI: before Alder Lake */
+    __cpuid_count(7, 0, a, b, c, d);
+    if (!((d >> 15) & 1) || top < 0x1a) return 1;   /* not hybrid: every core a performance one */
+    __cpuid_count(0x1a, 0, a, b, c, d);
+    return (a >> 24) == 0x40;
+}
+#else
+static int gq_gather_probe(void) { const char *e = getenv("COLI_IQ_GATHER"); return !(e && *e == '0'); }
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int gq_gather_v = -1;
+#else
+static __thread int gq_gather_v = -1;
+#endif
+static inline int gq_gather_here(void) { int v = gq_gather_v; if (v < 0) v = gq_gather_v = gq_gather_probe(); return v; }
 static inline __m256i gq_gather8x4(const uint8_t *grid, __m128i ix) { return _mm256_i32gather_epi64((const long long *)grid, ix, 8); }
 static inline __m256i gq_gather4x8(const uint8_t *grid, __m256i ix) { return _mm256_i32gather_epi32((const int *)grid, ix, 4); }
+/* IQ3_S's eight grid entries of sub-block ib from loads: index k = qs[8 ib + k] | bit k of qh[ib] << 8 */
+static inline __m256i gq_iq3s_grid_ld(const uint8_t *qs, unsigned h) {
+    const uint32_t *G = (const uint32_t *)(const void *)GGML_IQ3S_GRID; uint64_t u; memcpy(&u, qs, 8);
+    return _mm256_setr_epi32((int)G[(u & 255) | (h << 8 & 256)], (int)G[(u >> 8 & 255) | (h << 7 & 256)],
+                             (int)G[(u >> 16 & 255) | (h << 6 & 256)], (int)G[(u >> 24 & 255) | (h << 5 & 256)],
+                             (int)G[(u >> 32 & 255) | (h << 4 & 256)], (int)G[(u >> 40 & 255) | (h << 3 & 256)],
+                             (int)G[(u >> 48 & 255) | (h << 2 & 256)], (int)G[(u >> 56 & 255) | (h << 1 & 256)]);
+}
+static inline __m256i gq_iq3s_grid(const uint8_t *qs, unsigned h) {
+    const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)qs));
+    const __m256i hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)h), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi32(1));
+    return gq_gather4x8(GGML_IQ3S_GRID, _mm256_or_si256(lo, _mm256_slli_epi32(hi, 8)));
+}
 /* 32 bytes -> low nibbles and high nibbles as two 32-byte vectors */
 /* 16 bytes -> 32 values: low nibbles then high nibbles, looked up in tab */
 static inline __m256i gq_nib16_lut(const uint8_t *p, __m128i tab) {
@@ -929,9 +976,7 @@ GQ_SB_FN __m256i gq_sb_iq3_s(const uint8_t *b, float d, int ib, float *s) {
     const uint8_t *qs = b + 2, *qh = b + 66, *sg = b + 74, *sc = b + 106;
     int v = (sc[ib >> 1] >> (4 * (ib & 1))) & 0x0F; s[0] = s[1] = d * (float)(1 + 2 * v);
     /* element k = 8 ib + j: index qs[k] | ((qh[ib] >> j) & 1) << 8 */
-    const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(qs + 8 * ib)));
-    const __m256i hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(qh[ib]), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi32(1));
-    return gq_signs4(gq_gather4x8(GGML_IQ3S_GRID, _mm256_or_si256(lo, _mm256_slli_epi32(hi, 8))), gq_rd32(sg + 4 * ib));
+    return gq_signs4(gq_iq3s_grid(qs + 8 * ib, qh[ib]), gq_rd32(sg + 4 * ib));
 }
 GQ_SB_FN __m256i gq_sb_iq1_s(const uint8_t *b, float d, int ib, float *s) {
     const uint8_t *qs = b + 2, *qhp = b + 34;
@@ -1003,6 +1048,16 @@ GQ_SB_FN __m256i gq_sbu_iq2_s(const uint8_t *b, float d, int ib, float *s, __m25
     *sg = gq_pm1_4(gq_rd32(sgn + 4 * ib));
     return gq_gather8x4(GGML_IQ2S_GRID, _mm_or_si128(lo, _mm_slli_epi32(hi, 8)));
 }
+/* the same from loads (gq_gather_here): index k = qs[4 ib + k] | bits 2k, 2k+1 of qh[ib] << 8 */
+GQ_SB_FN __m256i gq_sbu_iq2_s_ld(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
+    const uint8_t *qs = b + 2, *sgn = b + 34, *qh = b + 66, *sc = b + 74;
+    for (int h = 0; h < 2; h++) { int si = 2 * ib + h; int v = (sc[si >> 1] >> (4 * (si & 1))) & 0x0F; s[h] = d * (0.5f + (float)v) * 0.25f; }
+    const uint8_t *q = qs + 4 * ib; const unsigned h = qh[ib];
+    uint64_t g[4];
+    for (int k = 0; k < 4; k++) memcpy(&g[k], GGML_IQ2S_GRID + 8 * (size_t)(q[k] | (h >> (2 * k) & 3) << 8), 8);
+    *sg = gq_pm1_4(gq_rd32(sgn + 4 * ib));
+    return _mm256_setr_epi64x((long long)g[0], (long long)g[1], (long long)g[2], (long long)g[3]);
+}
 GQ_SB_FN __m256i gq_sbu_iq3_xxs(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
     const uint8_t *q = b + 2 + 8 * ib; const uint32_t a = gq_rd32(b + 66 + 4 * ib);
     s[0] = s[1] = d * (0.5f + (float)(a >> 28)) * 0.5f;
@@ -1015,10 +1070,15 @@ GQ_SB_FN __m256i gq_sbu_iq3_xxs(const uint8_t *b, float d, int ib, float *s, __m
 GQ_SB_FN __m256i gq_sbu_iq3_s(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
     const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74, *sc = b + 106;
     int v = (sc[ib >> 1] >> (4 * (ib & 1))) & 0x0F; s[0] = s[1] = d * (float)(1 + 2 * v);
-    const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(qs + 8 * ib)));
-    const __m256i hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(qh[ib]), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi32(1));
     *sg = gq_pm1_4(gq_rd32(sgn + 4 * ib));
-    return gq_gather4x8(GGML_IQ3S_GRID, _mm256_or_si256(lo, _mm256_slli_epi32(hi, 8)));
+    return gq_iq3s_grid(qs + 8 * ib, qh[ib]);
+}
+/* the same from loads, for the cores whose gather is slow (gq_gather_here; gq_fdot_sb256 picks the row kernel) */
+GQ_SB_FN __m256i gq_sbu_iq3_s_ld(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
+    const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74, *sc = b + 106;
+    int v = (sc[ib >> 1] >> (4 * (ib & 1))) & 0x0F; s[0] = s[1] = d * (float)(1 + 2 * v);
+    *sg = gq_pm1_4(gq_rd32(sgn + 4 * ib));
+    return gq_iq3s_grid_ld(qs + 8 * ib, qh[ib]);
 }
 /* The K-quants' sub-blocks: 32 elements, their two group scales s[] and mins m[]
  * (sw and mw of the unpack: dequantized value = s * w - m). */
@@ -2016,8 +2076,10 @@ GQ_DOT_SBV(gq_dot_iq4_xs, 136, gq_bd_iq4_xs, GQ_DEC_S(gq_sb_iq4_xs), 0, (void)0,
 GQ_DOT_SBV(gq_dot_iq2_xxs, 66, gq_bd_f16, GQ_DEC_U(gq_sbu_iq2_xxs), 0, (void)0, gq_bs8_iq2_xxs(b, d))
 GQ_DOT_SBV(gq_dot_iq2_xs, 74, gq_bd_f16, GQ_DEC_U(gq_sbu_iq2_xs), 1, gq_bs16_iq2(b + 66, d, &lo, &hi), _mm256_setzero_ps())
 GQ_DOT_SBV(gq_dot_iq2_s, 82, gq_bd_f16, GQ_DEC_U(gq_sbu_iq2_s), 1, gq_bs16_iq2(b + 74, d, &lo, &hi), _mm256_setzero_ps())
+GQ_DOT_SBV(gq_dot_iq2_s_ld, 82, gq_bd_f16, GQ_DEC_U(gq_sbu_iq2_s_ld), 1, gq_bs16_iq2(b + 74, d, &lo, &hi), _mm256_setzero_ps())
 GQ_DOT_SBV(gq_dot_iq3_xxs, 98, gq_bd_f16, GQ_DEC_U(gq_sbu_iq3_xxs), 0, (void)0, gq_bs8_iq3_xxs(b, d))
 GQ_DOT_SBV(gq_dot_iq3_s, 110, gq_bd_f16, GQ_DEC_U(gq_sbu_iq3_s), 0, (void)0, gq_bs8_iq3_s(b, d))
+GQ_DOT_SBV(gq_dot_iq3_s_ld, 110, gq_bd_f16, GQ_DEC_U(gq_sbu_iq3_s_ld), 0, (void)0, gq_bs8_iq3_s(b, d))
 GQ_DOT_SBV(gq_dot_iq1_s, 50, gq_bd_f16, GQ_DEC_S(gq_sb_iq1_s), 0, (void)0, gq_bs8_iq1_s(b, d))
 GQ_DOT_SBV(gq_dot_iq1_m, 56, gq_bd_iq1_m, GQ_DEC_S(gq_sb_iq1_m), 1, gq_bs16_iq1_m(b, d, &lo, &hi), _mm256_setzero_ps())
 /* The K-quants the same way, with gq_dot_i8's min term accumulated per row in its
@@ -2059,8 +2121,8 @@ typedef void (*gq_fdot_fn)(float *, int, const uint8_t *, const int8_t *, const 
 static inline gq_fdot_fn gq_fdot_sb256(int t) {
     switch (t) {
     case GQ_IQ4_XS: return gq_dot_iq4_xs;   case GQ_IQ2_XXS: return gq_dot_iq2_xxs;
-    case GQ_IQ2_XS: return gq_dot_iq2_xs;   case GQ_IQ2_S: return gq_dot_iq2_s;
-    case GQ_IQ3_XXS: return gq_dot_iq3_xxs; case GQ_IQ3_S: return gq_dot_iq3_s;
+    case GQ_IQ2_XS: return gq_dot_iq2_xs;   case GQ_IQ2_S: return gq_gather_here() ? gq_dot_iq2_s : gq_dot_iq2_s_ld;
+    case GQ_IQ3_XXS: return gq_dot_iq3_xxs; case GQ_IQ3_S: return gq_gather_here() ? gq_dot_iq3_s : gq_dot_iq3_s_ld;
     case GQ_IQ1_S: return gq_dot_iq1_s;     case GQ_IQ1_M: return gq_dot_iq1_m;
     default: return NULL;
     }
@@ -4228,10 +4290,13 @@ GQ_SB_FN __m256i gq_ug_iq3_xxs(const uint8_t *b, int ib, __m256i *sg) {
 }
 GQ_SB_FN __m256i gq_ug_iq3_s(const uint8_t *b, int ib, __m256i *sg) {
     const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74;
-    const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(qs + 8 * ib)));
-    const __m256i hi = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(qh[ib]), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)), _mm256_set1_epi32(1));
     *sg = gq_f8_pm(gq_rd32(sgn + 4 * ib));
-    return gq_gather4x8(GGML_IQ3S_GRID, _mm256_or_si256(lo, _mm256_slli_epi32(hi, 8)));
+    return gq_iq3s_grid(qs + 8 * ib, qh[ib]);
+}
+GQ_SB_FN __m256i gq_ug_iq3_s_ld(const uint8_t *b, int ib, __m256i *sg) {   /* from loads (gq_gather_here) */
+    const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74;
+    *sg = gq_f8_pm(gq_rd32(sgn + 4 * ib));
+    return gq_iq3s_grid_ld(qs + 8 * ib, qh[ib]);
 }
 GQ_SB_FN __m256i gq_ug_iq2_xxs(const uint8_t *b, int ib, __m256i *sg) {
     const uint8_t *qs = b + 2, *G = GGML_IQ2XXS_GRID;
@@ -4251,6 +4316,14 @@ GQ_SB_FN __m256i gq_ug_iq2_s(const uint8_t *b, int ib, __m256i *sg) {
     const __m128i hi = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(qh[ib]), _mm_setr_epi32(0, 2, 4, 6)), _mm_set1_epi32(3));
     *sg = gq_f8_pm(gq_rd32(sgn + 4 * ib));
     return gq_gather8x4(GGML_IQ2S_GRID, _mm_or_si128(lo, _mm_slli_epi32(hi, 8)));
+}
+GQ_SB_FN __m256i gq_ug_iq2_s_ld(const uint8_t *b, int ib, __m256i *sg) {   /* from loads (gq_gather_here) */
+    const uint8_t *qs = b + 2, *sgn = b + 34, *qh = b + 66;
+    const uint8_t *q = qs + 4 * ib; const unsigned h = qh[ib];
+    uint64_t g[4];
+    for (int k = 0; k < 4; k++) memcpy(&g[k], GGML_IQ2S_GRID + 8 * (size_t)(q[k] | (h >> (2 * k) & 3) << 8), 8);
+    *sg = gq_f8_pm(gq_rd32(sgn + 4 * ib));
+    return _mm256_setr_epi64x((long long)g[0], (long long)g[1], (long long)g[2], (long long)g[3]);
 }
 /* the eight rows' scales of sub-block ib, gq_sb_*'s products on lanes (sv1 the second 16's) */
 #define GQ_F8_SV static inline __attribute__((always_inline)) void
@@ -4322,9 +4395,11 @@ GQ_SB_FN void NAME(GQ_F8_ARGS) { \
 }
 GQ_F8R(gq_f8_iq3_xxs, 98, gq_ug_iq3_xxs, gq_sv_iq3_xxs, 0)
 GQ_F8R(gq_f8_iq3_s, 110, gq_ug_iq3_s, gq_sv_iq3_s, 0)
+GQ_F8R(gq_f8_iq3_s_ld, 110, gq_ug_iq3_s_ld, gq_sv_iq3_s, 0)
 GQ_F8R(gq_f8_iq2_xxs, 66, gq_ug_iq2_xxs, gq_sv_iq2_xxs, 0)
 GQ_F8R(gq_f8_iq2_xs, 74, gq_ug_iq2_xs, gq_sv_iq2_xs, 1)
 GQ_F8R(gq_f8_iq2_s, 82, gq_ug_iq2_s, gq_sv_iq2_s, 1)
+GQ_F8R(gq_f8_iq2_s_ld, 82, gq_ug_iq2_s_ld, gq_sv_iq2_s, 1)
 GQ_F8R(gq_f8_iq1_s, 50, gq_ug_iq1_s, gq_sv_iq1_s, 0)
 #define GQ_F8_N(CALL) do { switch (n) { case 1: { const int S = 1; CALL; } break; case 2: { const int S = 2; CALL; } break; \
         case 3: { const int S = 3; CALL; } break; default: { const int S = 4; CALL; } break; } } while (0)
@@ -4348,6 +4423,7 @@ static inline int gq_f8_ok(int t, int I) {
  * y[s * ystride + r]. R a multiple of 8, gq_f8_ok(t, I). */
 static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *row, int64_t rb, int t, int I, int R) {
 #ifdef GQ_F8_ON
+    const int ga = gq_gather_here();   /* the grid lookups by gather or by loads, this thread's core */
     for (int r0 = 0; r0 + 8 <= R; r0 += 8)
         for (int s0 = 0; s0 < a->S; s0 += 4) {
             const int n = a->S - s0 < 4 ? a->S - s0 : 4;
@@ -4357,9 +4433,9 @@ static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *ro
             case GQ_IQ4_XS: GQ_F8_N(gq_f8_iq4_xs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ2_XXS: GQ_F8_N(gq_f8_iq2_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ2_XS: GQ_F8_N(gq_f8_iq2_xs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
-            case GQ_IQ2_S: GQ_F8_N(gq_f8_iq2_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_IQ2_S: if (ga) GQ_F8_N(gq_f8_iq2_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); else GQ_F8_N(gq_f8_iq2_s_ld(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_XXS: GQ_F8_N(gq_f8_iq3_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
-            case GQ_IQ3_S: GQ_F8_N(gq_f8_iq3_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_IQ3_S: if (ga) GQ_F8_N(gq_f8_iq3_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); else GQ_F8_N(gq_f8_iq3_s_ld(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ1_S: GQ_F8_N(gq_f8_iq1_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q4_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 0)); break;
             case GQ_Q5_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 1)); break;
