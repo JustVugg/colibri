@@ -795,6 +795,9 @@ typedef struct ColiCudaChainOps {
     /* ink2_mix_nw: ink2_mix_n's nq mixes (no cat), each output RMS-normalised with its weight (prm at nw_off[j], eps) in
      * place of the mix, one launch. 1 done, 0 failed, -1 not taken */
     int  (*ink2_mix_nw)(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps, const CcInk2Mix *p);
+    /* ink2_norm_n: nn (1 to 3) RMS norms of S rows of D, y[k] = x[k] normalised with its weight (w at w_off[k]), one
+     * launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_norm_n)(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1172,6 +1175,11 @@ static inline int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const 
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof o->ink2_mix_nw && o->ink2_mix_nw
            ? o->ink2_mix_nw(x, blk, prm, y, nq, qs, nw_off, eps, p) : -1;
+}
+static inline int cc_ink2_norm_n(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_norm_n) + sizeof o->ink2_norm_n && o->ink2_norm_n
+           ? o->ink2_norm_n(x, y, w, w_off, nn, S, D, eps) : -1;
 }
 static inline int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
     const ColiCudaChainOps *o = cc_ops();

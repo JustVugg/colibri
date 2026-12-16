@@ -361,6 +361,44 @@ static int cc_ink2_mix4_go(CcCtx *c, CcBuf *x, CcBuf *blk, CcBuf *prm, const CcM
     return 1;
 }
 
+/* ink2_norm_n's kernel: the reference engine's k_ink_rms_norm_3x, a block a (row, norm), float4 */
+typedef struct { const float *x[3]; float *y[3]; int w_off[3]; } CcNormN;
+__global__ static void __launch_bounds__(256) ccg_ink2_norm_n_k(CcNormN a, const float *w, int D, float eps) {
+    COLI_PDL_WAIT();
+    const int m = (int)blockIdx.x, c = (int)blockIdx.y, tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
+    __shared__ float sh[8];
+    const float4 *x4 = reinterpret_cast<const float4 *>(a.x[c] + (long)m * D);
+    float4 *y4 = reinterpret_cast<float4 *>(a.y[c] + (long)m * D);
+    const float4 *w4 = reinterpret_cast<const float4 *>(w + a.w_off[c]);
+    const int D4 = D >> 2;
+    float ss = 0.f;
+    for (int i = tid; i < D4; i += 256) { const float4 v = x4[i]; ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
+    ss = cc_wsum(ss);
+    if (ln == 0) sh[wp] = ss;
+    __syncthreads();
+    float tot = 0.f;
+    for (int g = 0; g < 8; g++) tot += sh[g];
+    const float inv = rsqrtf(tot / (float)D + eps);
+    for (int i = tid; i < D4; i += 256) {
+        const float4 v = x4[i], g = w4[i];
+        y4[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
+    }
+}
+static int cc_ink2_norm_n(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps) {
+    CcCtx *c = live();
+    if (!c || !x || !y || !w || !w_off || nn < 1 || nn > 3 || S < 0 || D < 1) return 0;
+    if (D % 4) return -1;
+    CcNormN a = {};
+    for (int k = 0; k < nn; k++) {
+        if (!x[k] || !y[k] || w_off[k] < 0 || w_off[k] % 4 || (size_t)(w_off[k] + D) * 4 > w->bytes || (size_t)S * D * 4 > x[k]->bytes ||
+            (size_t)S * D * 4 > y[k]->bytes) return 0;
+        a.x[k] = fp(x[k]); a.y[k] = fpw(y[k]); a.w_off[k] = w_off[k];
+    }
+    if (S == 0) return 1;
+    coli_launch(ccg_ink2_norm_n_k, dim3((unsigned)S, (unsigned)nn), 256, 0, c->stream, a, fp(w), D, eps);
+    return launched(c, "ink2 norm n");
+}
+
 /* one block of 256 per segment */
 __global__ static void ccg_ink2_clip_k(float *x, const float *w, CcInk2Clip p) {
     COLI_PDL_WAIT();

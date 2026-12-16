@@ -448,6 +448,35 @@ static void test_multi_x(int I) {
     for (int k = 0; k < n; k++) { if (k == 0 || k >= 3) T->free(x[k]); T->free(y1[k]); T->free(y2[k]); coli_cuda_tensor_free(t[k]); }
 }
 
+/* ink2_norm_n: nn RMS norms in one launch against double */
+static void test_norm_n(int nn, int S, int D) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_norm_n) + sizeof T->ink2_norm_n && T->ink2_norm_n)) return;
+    const float eps = 1e-6f;
+    std::vector<float> w = fvec((size_t)4 + 3 * D, 1.f);
+    CcBuf *bw = upf(w), *bx[3] = {}, *by[3] = {};
+    std::vector<std::vector<float>> xs(nn);
+    int off[3];
+    for (int k = 0; k < nn; k++) { xs[k] = fvec((size_t)S * D, 3.f); bx[k] = upf(xs[k]); by[k] = T->buf((size_t)S * D * 4, CC_DEV); off[k] = 4 + k * D; }
+    int ok = T->begin() && T->ink2_norm_n(bx, by, bw, off, nn, S, D, eps) == 1 && T->submit(1);
+    double err = 0, mx = 0;
+    for (int k = 0; k < nn && ok; k++) {
+        std::vector<float> y = down(by[k], 0, (size_t)S * D);
+        for (int s2 = 0; s2 < S; s2++) {
+            double ss = 0;
+            for (int d = 0; d < D; d++) ss += (double)xs[k][(size_t)s2 * D + d] * xs[k][(size_t)s2 * D + d];
+            const double inv = 1.0 / sqrt(ss / D + eps);
+            for (int d = 0; d < D; d++) {
+                const double r = xs[k][(size_t)s2 * D + d] * inv * w[(size_t)off[k] + d];
+                err = fmax(err, fabs(r - y[(size_t)s2 * D + d])); mx = fmax(mx, fabs(r));
+            }
+        }
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 norm n %d norms of %d rows of %d", nn, S, D);
+    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, 2e-6, what);
+    for (int k = 0; k < nn; k++) { T->free(bx[k]); T->free(by[k]); }
+    T->free(bw);
+}
+
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
     int xo = 4, row = per_row * n + 3, wo = 6, nseg = rows * per_row;
     std::vector<float> x = fvec((size_t)xo + (size_t)rows * row, 3.f), w = fvec((size_t)wo + (size_t)per_row * n, 2.f), ref = x;
@@ -690,6 +719,7 @@ int main(void) {
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_multi_x(2304); test_multi_x(1024);
+    test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

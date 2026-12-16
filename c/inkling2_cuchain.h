@@ -594,6 +594,20 @@ static int ink2cc_norm(CcBuf *x, CcBuf *w, size_t wo, CcBuf *y, int rows, int D,
     CcNorm p = {rows, D, 1, 0, D, D, 0, D, D, (int)wo, 0, 0, eps, 1.f};
     return cc_norm(x, w, y, &p);
 }
+/* nn norms of n rows in one launch (ink2_norm_n, the reference engine's rms_norm_3x), else one at a time.
+ * COLI_INK2_NORM_N=0: one at a time */
+static int ink2cc_norm_n(CcBuf *const *x, CcBuf *w, const size_t *wo, CcBuf *const *y, int nn, int rows, int D, float eps) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_NORM_N"); on = !(e && *e == '0'); }
+    if (on) {
+        int off[3];
+        for (int k = 0; k < nn; k++) off[k] = (int)wo[k];
+        const int r = cc_ink2_norm_n(x, y, w, off, nn, rows, D, eps);
+        if (r >= 0) return r;
+    }
+    for (int k = 0; k < nn; k++) if (!ink2cc_norm(x[k], w, wo[k], y[k], rows, D, eps)) return 0;
+    return 1;
+}
 /* a static short convolution through bank `bank` and its scale: (conv + input) / sqrt(K + 1);
  * the taps of weight layer i, the state of state layer v */
 static int ink2cc_sconv(Ink2CuChain *ch, CcBuf *x, size_t xo, int n, int C, int bank, int i, int v, const Cfg *c) {
@@ -1075,10 +1089,9 @@ static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
             CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv}, *mg[3] = {ch->msg[0], ch->msg[1], ch->msg[2]};
             if (ink2cc_mix_cat(ch, m, ch->blk, ch->x, B, ch->o_aq[i], local ? 0 : D, hy, 3, 0, 0, n) != 1 ||
                 cc_ink2_ctrl(&ch->t_lg[(size_t)i * 4 * 3], 3, ch->hn2, 0, ch->lz, hy, mg, hy, n, D) != 1) return 0;
-            ok = ink2cc_norm(ch->hq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps) &&
-                 ink2cc_norm(ch->hk, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
-                 ink2cc_norm(ch->hv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
-            return ok && ink2cc_attn_pre(ch, m, i, v, 1, n);
+            CcBuf *nx[3] = {ch->hq, ch->hk, ch->hv}, *ny[3] = {ch->nq, ch->nk, ch->nv};
+            const size_t nw[3] = {ch->o_n1[i], local ? ch->o_n1[i] : ch->o_n2[i], local ? ch->o_n1[i] : ch->o_n3[i]};
+            return ink2cc_norm_n(nx, ch->prm, nw, ny, 3, n, D, c->eps) && ink2cc_attn_pre(ch, m, i, v, 1, n);
         }
     } else if (ok && msg) ok = ink2cc_mix_n(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, n, D);
     if (ok && x2->aq && !msg) {   /* the mixes straight into the norms the projections read */
@@ -1098,9 +1111,9 @@ static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         iq = ch->hq; ik = ch->hk; iv = ch->hv;
     }
     const int sep = !local || msg;
-    ok = ok && ink2cc_norm(iq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps);
-    if (sep) ok = ok && ink2cc_norm(ik, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
-                      ink2cc_norm(iv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
+    CcBuf *nx[3] = {iq, ik, iv}, *ny[3] = {ch->nq, ch->nk, ch->nv};
+    const size_t nw[3] = {ch->o_n1[i], local ? ch->o_n1[i] : ch->o_n2[i], local ? ch->o_n1[i] : ch->o_n3[i]};
+    ok = ok && ink2cc_norm_n(nx, ch->prm, nw, ny, sep ? 3 : 1, n, D, c->eps);
     return ok && ink2cc_attn_pre(ch, m, i, v, sep, n);
 }
 static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, int n, int dl, int B, int lp) {
@@ -1145,7 +1158,11 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
              (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
              ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps);
     }
-    if (ok && msg && ink2cc_ctrl_on(ch, m, n)) ok = ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps);
+    if (ok && msg && ink2cc_ctrl_on(ch, m, n)) {
+        CcBuf *nx[1] = {ch->hq}, *ny[1] = {ch->nq};
+        const size_t nw[1] = {ch->o_post[i]};
+        ok = ink2cc_norm_n(nx, ch->prm, nw, ny, 1, n, D, c->eps);
+    }
     ok = ok && cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
     if (dl) {
         const int ko = v * ch->dm_rows * K;
