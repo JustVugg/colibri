@@ -807,6 +807,8 @@ typedef struct ColiCudaChainOps {
      * the two. 1 done, 0 failed, -1 not taken */
     int  (*ink2_mix_pre)(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nqa, int qsa, const CcInk2Mix *pa, CcBuf *xb, CcBuf *bb,
                          CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat, float cat_eps);
+    /* ink2_softcap: x's n floats from off = tanh(x / cap) * cap in place (Inkling-2's logits on the card). 1 done, 0 failed */
+    int  (*ink2_softcap)(CcBuf *x, size_t off, long n, float cap);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1191,6 +1193,13 @@ static inline int cc_ink2_mix_pre(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nq
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_pre) + sizeof o->ink2_mix_pre && o->ink2_mix_pre
            ? o->ink2_mix_pre(xa, ba, ya, nqa, qsa, pa, xb, bb, yb, nqb, qsb, pb, prm, cat, cat_eps) : -1;
+}
+static inline int cc_ink2_softcap_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_softcap) + sizeof o->ink2_softcap && o->ink2_softcap;
+}
+static inline int cc_ink2_softcap(CcBuf *x, size_t off, long n, float cap) {
+    return cc_ink2_softcap_ok() ? cc_ops()->ink2_softcap(x, off, n, cap) : 0;
 }
 static inline int cc_ink2_moe_join_ok(void) {
     const ColiCudaChainOps *o = cc_ops();

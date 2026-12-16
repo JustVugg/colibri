@@ -1320,6 +1320,18 @@ static int ink2cc_seg(Ink2CuChain *ch, Model *m, int st, int seg, int gr_on, uns
                     : ink2cc_seg1_ops(ch, m, i, v, pass, n, dl, B, lp);
 }
 
+/* Inkling-2's logits' softcap on the card after lm_head, in the step's graph (the reference engine keeps the logits on the
+ * card); the host then copies them as they are. COLI_INK2_HEAD_CAP=0: ink2_head_post on the host */
+static int ink2cc_cap_dev(const Model *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_HEAD_CAP"); on = !(e && *e == '0'); }
+    return on && m->c.v2 && m->c.logit_cap > 0 && cc_ink2_softcap_ok();
+}
+/* lm_head of nl rows of fin into outd, their softcap on the card where ink2cc_cap_dev */
+static int ink2cc_head(Ink2CuChain *ch, Model *m, int nl) {
+    return cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, nl) &&
+           (!ink2cc_cap_dev(m) || cc_ink2_softcap(ch->outd, 0, (long)nl * m->c.unpad_vocab, m->c.logit_cap));
+}
 /* Whole-forward ops (all steps + final join + output mix + final norm + lm_head) for single-graph capture. */
 static int ink2cc_full_ops(Ink2CuChain *ch, Model *m, int n, int last, int nc_glob, int mx) {
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, blkn = c->res_block > 0 ? c->res_block : 1;
@@ -1349,7 +1361,7 @@ static int ink2cc_full_ops(Ink2CuChain *ch, Model *m, int n, int last, int nc_gl
         CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, nl * D, c->mup};
         CcNorm fp = {nl, D, 1, mx ? 0 : (n - 1) * D, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
         ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
-             cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, nl);
+             ink2cc_head(ch, m, nl);
     }
     return ok;
 }
@@ -1834,12 +1846,12 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
                 CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, n * D, c->mup};
                 CcNorm fp = {n, D, 1, 0, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
                 ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
-                     cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, n);
+                     ink2cc_head(ch, m, n);
             } else if (ok && last) {
                 CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, D, c->mup};
                 CcNorm fp = {1, D, 1, (n - 1) * D, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
                 ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
-                     cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, 1);
+                     ink2cc_head(ch, m, 1);
             }
         }
         double t0 = now_s();
@@ -1855,7 +1867,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         if (last) {
             const int nl = mx ? n : 1;
             memcpy(logit, cc_ptr(ch->outd), (size_t)nl * c->unpad_vocab * sizeof(float));
-            ink2_head_post(c, logit, (int64_t)nl * c->unpad_vocab);
+            if (!ink2cc_cap_dev(m)) ink2_head_post(c, logit, (int64_t)nl * c->unpad_vocab);
         }
     }
     if (want_x) { memcpy(xh, xfin, (size_t)S * D * sizeof(float)); free(xfin); }

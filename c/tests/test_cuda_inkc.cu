@@ -456,6 +456,23 @@ static void test_sconv_add(int C, int CK, int add) {
     for (CcBuf *b : bs) T->free(b);
 }
 
+/* ink2_softcap against the host's tanhf(x / cap) * cap (ink2_head_post) */
+static void test_softcap(long n, float cap) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_softcap) + sizeof T->ink2_softcap && T->ink2_softcap)) return;
+    std::vector<float> x = fvec((size_t)n + 3, 40.f);
+    CcBuf *X = upf(x);
+    int ok = T->begin() && T->ink2_softcap(X, 3, n, cap) == 1 && T->submit(1);
+    std::vector<float> y = down(X, 0, (size_t)n + 3);
+    double err = 0;
+    for (long i = 0; i < n + 3 && ok; i++) {
+        const float r = i < 3 ? x[i] : tanhf(x[i] / cap) * cap;
+        err = fmax(err, fabs((double)r - y[i]));
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 softcap n %ld cap %g", n, cap);
+    check(ok ? err / cap : 1e30, 1e-6, what);
+    T->free(X);
+}
+
 /* ink2_mix_pre against two ink2_mix_n with their norms beside them: the same bits (a: 4 queries, half 1; b: 3, half 0;
  * qsb 0 a sliding layer's one query for the three) */
 static void test_mix_pre(int S, int D, int nba, int nbb, int qsb0) {
@@ -835,6 +852,7 @@ int main(void) {
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32); test_moe_join(2304, 8, 64, 1);
+    test_softcap(200000, 30.f); test_softcap(1000, 15.f);
     test_mix_pre(1, 2304, 5, 9, 1); test_mix_pre(1, 2304, 0, 3, 0); test_mix_pre(4, 512, 15, 15, 1);
     test_multi_x(2304); test_multi_x(1024);
     test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);

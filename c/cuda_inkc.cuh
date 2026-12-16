@@ -1356,6 +1356,18 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix n");
 }
+/* ink2_softcap: x[off..off+n) = tanh(x / cap) * cap in place (Inkling-2's logits, ink2_head_post's line) */
+__global__ static void __launch_bounds__(256) ccg_ink2_softcap_k(float *x, long n, float cap) {
+    COLI_PDL_WAIT();
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] = tanhf(x[i] / cap) * cap;
+}
+static int cc_ink2_softcap(CcBuf *x, size_t off, long n, float cap) {
+    CcCtx *c = live();
+    if (!c || !x || n < 1 || !(cap > 0.f) || (off + (size_t)n) * 4 > x->bytes) return 0;
+    coli_launch(ccg_ink2_softcap_k, dim3((unsigned)((n + 255) / 256)), 256, 0, c->stream, fpw(x) + off, n, cap);
+    return launched(c, "ink2 softcap");
+}
 /* ink2_mix_pre: a loop step's two mixes with their norms into the gates' rows in one launch (ccg_ink2_mix_pre_k) */
 static int cc_ink2_mix_pre(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nqa, int qsa, const CcInk2Mix *pa, CcBuf *xb, CcBuf *bb,
                            CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat, float cat_eps) {
