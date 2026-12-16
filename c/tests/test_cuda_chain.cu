@@ -1371,6 +1371,17 @@ int main(void) {
         ck(T->begin() && T->dnconv(ib, wb, rb, ob, NULL, &p1) && T->submit(1) && maxdiff(down(ob, out.size()).data(), ro.data(), out.size()) < 1e-5 && maxdiff(down(rb, ring.size()).data(), rr.data(), ring.size()) == 0, "the other order, from the carried ring");
         T->free(ib); T->free(wb); T->free(rb); T->free(ob); T->free(sb);
     }
+    for (int order = 0; order < 2; order++) {   /* a prompt's rows (cc_dnconv_run_k: runs of 32, the last one short) */
+        const int CD = 512, CK = 4, S = 100, PD = CD + 16;
+        std::vector<float> in = rnd((size_t)S * PD, 57 + order), w = rnd((size_t)CD * CK, 59), ring = rnd((size_t)CD * (CK - 1), 60), out((size_t)S * CD), snap(4);
+        std::vector<float> rr = ring, ro = out, rs = snap;
+        CcDnConv p = {S, CD, CK, 0, PD, 0, CD, -1, order, 0, 0, 0};
+        ref_dnconv(in.data(), w.data(), rr.data(), ro.data(), rs.data(), &p);
+        CcBuf *ib = up(in), *wb = up(w), *rb = up(ring), *ob = T->buf(out.size() * 4, CC_DEV);
+        ck(T->begin() && T->dnconv(ib, wb, rb, ob, NULL, &p) && T->submit(1) && maxdiff(down(ob, out.size()).data(), ro.data(), out.size()) < 1e-5 &&
+           maxdiff(down(rb, ring.size()).data(), rr.data(), ring.size()) == 0, order ? "100 rows, the other order: outputs and the ring" : "100 rows: outputs and the ring");
+        T->free(ib); T->free(wb); T->free(rb); T->free(ob);
+    }
     if (T->size >= offsetof(ColiCudaChainOps, lfm3) + sizeof T->lfm3 && T->lfm3 && T->lfm3()) {   /* LFM3's gated convolution */
         const int CD = 200, CK = 7, S = 5;
         std::vector<float> in = rnd((size_t)S * 3 * CD, 54), w = rnd((size_t)CD * CK, 55), ring = rnd((size_t)CD * (CK - 1), 56), out((size_t)S * CD), snap((size_t)CD * (CK - 1));

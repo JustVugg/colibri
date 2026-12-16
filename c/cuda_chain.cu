@@ -2255,6 +2255,48 @@ __global__ static void cc_dnconv_rows_k(const float *__restrict__ xin, const flo
     long long ib = p.in_off + (long long)s * p.in_row;
     o[p.out_off + (long long)s * p.out_row + c] = p.order == 2 ? xin[ib + c + p.CD] * acc : acc / (1.f + expf(-acc));
 }
+/* cc_dnconv_rows_k with CK 4 (orders 0 and 1) as runs: a thread four channels (float4s) down CC_DNCONV_RUN rows, the
+ * three inputs before each row in registers (each input read once, not four times), each output the same expression
+ * as cc_dnconv_rows_k's (the same bits) */
+#define CC_DNCONV_RUN 32
+__global__ static void __launch_bounds__(128) cc_dnconv_run_k(const float *__restrict__ xin, const float *__restrict__ w,
+                                                              const float *__restrict__ ring, float *__restrict__ o, CcDnConv p) {
+    COLI_PDL_WAIT();
+    const int c0 = 4 * ((int)blockIdx.x * 128 + (int)threadIdx.x);
+    if (c0 >= p.CD) return;
+    const int s0 = (int)blockIdx.y * CC_DNCONV_RUN, s1 = min(s0 + CC_DNCONV_RUN, p.S);
+    float wr[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int k = 0; k < 4; k++) wr[i][k] = w[p.w_off + (c0 + i) * 4 + k];
+    auto in = [&](int r) -> float4 {
+        if (r >= 0) return *reinterpret_cast<const float4 *>(xin + p.in_off + (long long)r * p.in_row + c0);
+        const long long rb = (long long)p.ring_off + (long long)c0 * 3 + 3 + r;
+        return make_float4(ring[rb], ring[rb + 3], ring[rb + 6], ring[rb + 9]);
+    };
+    float4 a0 = in(s0 - 3), a1 = in(s0 - 2), a2 = in(s0 - 1);
+    for (int s = s0; s < s1; s++) {
+        const float4 x = in(s);
+        const float xv[4] = {x.x, x.y, x.z, x.w}, v0[4] = {a0.x, a0.y, a0.z, a0.w}, v1[4] = {a1.x, a1.y, a1.z, a1.w},
+                    v2[4] = {a2.x, a2.y, a2.z, a2.w};
+        float r[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float acc;
+            if (p.order != 1) { acc = 0.f; acc += wr[i][0] * v0[i]; acc += wr[i][1] * v1[i]; acc += wr[i][2] * v2[i]; acc += wr[i][3] * xv[i]; }
+            else { acc = wr[i][3] * xv[i]; acc += wr[i][0] * v0[i]; acc += wr[i][1] * v1[i]; acc += wr[i][2] * v2[i]; }
+            r[i] = acc / (1.f + expf(-acc));
+        }
+        *reinterpret_cast<float4 *>(o + p.out_off + (long long)s * p.out_row + c0) = make_float4(r[0], r[1], r[2], r[3]);
+        a0 = a1; a1 = a2; a2 = x;
+    }
+}
+static int cc_dnconv_run_on(void) {   /* COLI_CUDA_DNCONV_RUN=0: cc_dnconv_rows_k */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_DNCONV_RUN"); on = !(e && *e == '0'); }
+    return on;
+}
 __global__ static void cc_dnconv_ring_k(const float *__restrict__ xin, float *__restrict__ ring, float *__restrict__ snap, CcDnConv p) {
     COLI_PDL_WAIT();
     long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -6303,8 +6345,13 @@ static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, 
     if (cc_uses_feature(c, Q36_DNCONV) && p->order != 2 && p->snap_n == 0)
         return cc_dnconv_tiled(in, w, ring, out, snap, p);
     if (p->S > 16 && p->S < 65536 && p->snap_n == 0) {   /* a prompt's rows apart, then the ring past them */
-        dim3 g((unsigned)((p->CD + 127) / 128), (unsigned)p->S);
-        coli_launch(cc_dnconv_rows_k, g, 128, 0, c->stream, fp(in), fp(w), fp(ring), fpw(out), *p);
+        if (cc_dnconv_run_on() && p->CK == 4 && p->order != 2 && p->CD % 4 == 0 && ((p->in_off | p->in_row | p->out_off | p->out_row) & 3) == 0) {
+            dim3 g((unsigned)((p->CD / 4 + 127) / 128), (unsigned)((p->S + CC_DNCONV_RUN - 1) / CC_DNCONV_RUN));
+            coli_launch(cc_dnconv_run_k, g, 128, 0, c->stream, fp(in), fp(w), fp(ring), fpw(out), *p);
+        } else {
+            dim3 g((unsigned)((p->CD + 127) / 128), (unsigned)p->S);
+            coli_launch(cc_dnconv_rows_k, g, 128, 0, c->stream, fp(in), fp(w), fp(ring), fpw(out), *p);
+        }
         coli_launch(cc_dnconv_ring_k, grid1((size_t)p->CD, 128), 128, 0, c->stream, fp(in), fpw(ring), fpw(snap), *p);
         return launched(c, "dnconv");
     }
