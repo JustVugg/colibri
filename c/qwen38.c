@@ -1195,6 +1195,7 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     if (q38_df_on() && !sp.gate.off) sp.gate.since_plain = SPEC_REFRESH;   /* DFlash2: a request's first step plain, T(1) measured */
     sp.pstep = q38_env_bool("Q38_MTP_PSTEP", q38_df_on() ? 1 : m->mtp_pstep);   /* off by default: measured 1-5% slower on the Vulkan chain at depth 2; on beside the CUDA chain's card head (q38_mtp_card_defaults) */
     sp.pfirst = q38_env_bool("Q38_MTP_PFIRST", 1);
+    {const char *e=getenv("Q38_MTP_MINP"); sp.minp = e&&*e ? (float)atof(e) : m->mtp_minp;}   /* 0.5 beside the CUDA chain's card head (q38_mtp_card_defaults) */
     if (sp.lookup && prompt && np > 0) {
         sp.hist_cap = np + 256;
         sp.hist = (int *)malloc((size_t)sp.hist_cap * sizeof(int));
@@ -4309,6 +4310,9 @@ int main(int argc, char **argv) {
          * without the drafts and 64-67 with one. Q38_MTP=0 turns them off, Q38_MTP_DRAFTS sets the depth. */
         if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
             m.mtp_drafts = 1;   /* by its probability too (Q38_MTP_PFIRST): a doubtful one leaves a plain step */
+            /* and judged by the gate's costs, not by Q38_MTP_MINP's 0.5: a verify's second row costs more here (the same
+             * model on 8 GB free: answers 75.8/67.3 tok/s against 74.0/66.9, 88k 52.5/63.5 against 52.1/59.2) */
+            if (!(getenv("Q38_MTP_MINP") && *getenv("Q38_MTP_MINP"))) m.mtp_minp = 0.f;
             fprintf(stderr, "[qwen38] speculative decoding with the MTP head: one draft a verify (<50%% main experts on card; "
                             "Q38_MTP_DRAFTS sets the depth, Q38_MTP=0 turns it off)\n");
         }

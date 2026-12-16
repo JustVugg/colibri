@@ -350,6 +350,7 @@ typedef struct {
     int mtp, mtp_wiring;
     int mtp_drafts;                   /* drafts per verify when Q38_MTP_DRAFTS is unset */
     int mtp_pstep;                    /* the verify's depth from the drafts' probabilities when Q38_MTP_PSTEP is unset */
+    float mtp_minp;                   /* Q38_MTP_MINP when unset (q38_mtp_card_defaults) */
     size_t mtp_expert_bytes;          /* one routed expert of the head, gate, up and down (0 when fused) */
     char mtp_prefix[32];
     float *mtp_norm_emb, *mtp_norm_hid;
@@ -7802,6 +7803,7 @@ typedef struct {
     int ahead_n, ahead_i, ahead_pos, ahead_src, head_ok;
     int pstep;                   /* Q38_MTP_PSTEP: the verify's depth from the drafts' own probabilities */
     int pfirst;                  /* Q38_MTP_PFIRST: the first draft's too (none: a plain step) */
+    float minp;                  /* Q38_MTP_MINP: the drafts verified while each one's probability is at least this (0: the gate's) */
     float ahead_p[Q38_SPEC_ROWS];/* those probabilities, for the gate once the verify is judged */
     int ids[Q38_SPEC_ROWS];
     float *ahead_logit, *ahead_streams;
@@ -8015,7 +8017,8 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
             double t_first=now_s();
             for(int j=1;j<k;j++){
                 /* the drafts so far leave no next draft that could pass */
-                if(sp->pstep&&sp->depth&&!sp->force&&!spec_gate_deeper_p(&sp->gate,SPEC_SRC_MTP,j,sp->ahead_p)){k=j;break;}
+                if(sp->minp>0.f&&!sp->force){if(sp->ahead_p[j-1]<sp->minp){k=j;break;}}
+                else if(sp->pstep&&sp->depth&&!sp->force&&!spec_gate_deeper_p(&sp->gate,SPEC_SRC_MTP,j,sp->ahead_p)){k=j;break;}
                 double t0=now_s();
                 m->mtp_p=-1.0f;
                 {int seq[Q38_SPEC_ROWS];seq[0]=tok;memcpy(seq+1,d,(size_t)j*sizeof(int));q38_ple_advise(m,seq,j+1,j);}   /* the last draft's */
@@ -8030,7 +8033,13 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
              * The first stays (the head pass that made it is a plain step's too). */
             int known=1;
             for(int j=0;j<k;j++)known=known&&sp->ahead_p[j]>=0.0f;
-            if(sp->pstep&&sp->depth&&known&&!sp->force&&(k>1||sp->pfirst)){   /* a fixed depth: see qwen36.c */
+            if(sp->minp>0.f&&known&&!sp->force){
+                /* the reference engine's rule (its --spec-min-p): the window grows by a draft while that draft's
+                 * probability under the head is at least minp; the first's too (none: a plain step) */
+                int kp=0;
+                while(kp<k&&sp->ahead_p[kp]>=sp->minp)kp++;
+                k=kp;
+            } else if(sp->pstep&&sp->depth&&known&&!sp->force&&(k>1||sp->pfirst)){   /* a fixed depth: see qwen36.c */
                 int kp=spec_gate_pick_p(&sp->gate,SPEC_SRC_MTP,k,sp->ahead_p,NULL);
                 /* none: a plain step, where the first draft's own probability leaves a verify's second row worth
                  * less than it costs (Q38_MTP_PFIRST; the head's pass that made it is that step's too). Qwen4-35B-A3B
@@ -8273,19 +8282,19 @@ static void q38_mtp_igpu_defaults(Model *m){
 }
 
 /* The values for the MTP head beside the CUDA chain with its layer and its routed experts on the
- * card (q38cc_head_card): three drafts a verify, the verify's depth from their probabilities (the
- * gate's spec_gate_pick_p). A draft then costs 0.6 ms on the card where a verify row costs a few:
- * Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000, 512-token answers with the card's draft list
- * (DRAFT_VOCAB_CARD_TOP), 74.1-74.8 tok/s against 67.9-68.4 by the gate's depth; the 128-token
- * bench's answers 63.0-65.0 against 58.5-60.1 at two drafts. Q38_MTP_DRAFTS
- * and Q38_MTP_PSTEP override them. */
+ * card (q38cc_head_card): the reference engine's window (its --spec 3 --spec-min-p 0.5): up to two
+ * drafts a verify, each verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
+ * Qwen4-35B-A3B IQ3_XXS on an RTX PRO 4000, the whole card, decode tok/s against three drafts by the
+ * gate's depth (spec_gate_pick_p): answers 135.6/150.9 -> 136.3/152.3, a 12k prompt 125.0/126.0 ->
+ * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override
+ * them (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
 static void q38_mtp_card_defaults(Model *m){
-    const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP");
-    if(!(drafts&&*drafts))m->mtp_drafts=3;
+    const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP"),*minp=getenv("Q38_MTP_MINP");
+    m->mtp_minp=minp&&*minp?(float)atof(minp):0.5f;
+    if(!(drafts&&*drafts))m->mtp_drafts=m->mtp_minp>0.f?2:3;
     if(!(pstep&&*pstep))m->mtp_pstep=1;
-    fprintf(stderr,"[qwen38] MTP drafts per verify %s, the verify's depth by their probabilities %s (the head on the card; "
-                   "Q38_MTP_DRAFTS, Q38_MTP_PSTEP set them)\n",drafts&&*drafts?drafts:"3",
-            pstep&&*pstep?pstep:"1");
+    fprintf(stderr,"[qwen38] MTP drafts per verify %d, verified while each one's probability is at least %.2f (the head on the card; "
+                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",m->mtp_drafts,m->mtp_minp);
 }
 
 static int q38_tm_enabled(void) {
