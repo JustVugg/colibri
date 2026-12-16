@@ -4396,6 +4396,126 @@ __global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restri
     for (int t = t0 + tid; t < visible; t += 256) sel[lb + 1 + n0 + t - t0] = t;
     if (tid == 0) sel[lb] = n0 + visible - t0;
 }
+/* cc_qsa_sel_k's selection with each row's keys read once, as the reference engine's register top-k: 1024 threads hold up
+ * to CC_QSR_PER consecutive blocks' keys in registers (rows of up to 1024 * CC_QSR_PER blocks), per-warp histograms, the
+ * digit from a scan of the 256 bins from the top, then one scan of the threshold's ties and one of the picks: each
+ * thread writes its own run of blocks. The same rule (radix threshold, ties to the lowest block, blocks ascending):
+ * identical lists. cc_qsa_sel_k's 256 threads walked an 88k-token row's 22k blocks 256 at a time with two block
+ * scans each to write them (COLI_CUDA_QSA_SEL_REG=0: cc_qsa_sel_k) */
+#define CC_QSR_T 1024
+#define CC_QSR_PER 33
+__device__ static int cc_qsr_excl(int v, int *s_warp, int *total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) s_warp[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = s_warp[lane];
+        int z = w;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, z, o); if (lane >= o) z += y; }
+        s_warp[lane] = z - w;
+        if (lane == 31) s_warp[32] = z;
+    }
+    __syncthreads();
+    const int r = s_warp[warp] + x - v;
+    *total = s_warp[32];
+    __syncthreads();
+    return r;
+}
+template <int PER>
+__global__ static void __launch_bounds__(CC_QSR_T) cc_qsa_sel_reg(const float *__restrict__ scg, int *__restrict__ sel, CcQsa p) {
+    COLI_PDL_WAIT();
+    __shared__ int hist[CC_QSR_T / 32][256];
+    __shared__ int s_warp[33];
+    __shared__ int s_digit, s_above;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, s = blockIdx.x;
+    const int visible = p.pos_base + s + 1, blocks = visible / p.R, take = min(blocks, p.budget / p.R);
+    const int lb = p.sel_out + s * p.sel_row;
+    if (take >= blocks) {
+        if (t == 0) sel[lb] = -1;
+        return;
+    }
+    const float *sc = scg + (size_t)s * 2 * p.nbmax;
+    const int per = (blocks + CC_QSR_T - 1) / CC_QSR_T;   /* <= PER (the caller checks) */
+    const int b0 = t * per, b1 = b0 + per < blocks ? b0 + per : blocks;
+    unsigned key[PER];
+    #pragma unroll
+    for (int j = 0; j < PER; ++j) key[j] = b0 + j < b1 ? cc_qsa_key(sc[b0 + j]) : 0u;
+    unsigned prefix = 0u;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const unsigned hi = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        #pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            if (b0 + j >= b1) break;
+            if ((key[j] & hi) == (prefix & hi)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (t < 256) {   /* the warps' histograms into warp 0's */
+            int a = 0;
+            for (int w2 = 0; w2 < CC_QSR_T / 32; ++w2) a += hist[w2][t];
+            hist[0][t] = a;
+        }
+        __syncthreads();
+        /* the digit: the first bin from the top where the count above reaches take (bin 0 when none of 255..1 does) */
+        int v = 0, x = 0;
+        if (t < 256) {
+            v = hist[0][255 - t];
+            x = v;
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+            if (lane == 31) s_warp[warp] = x;
+        }
+        __syncthreads();
+        if (t < 256) {
+            int inc = x;
+            for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
+            const int before = above + inc - v;
+            if (before < take && (above + inc >= take || t == 255)) { s_digit = 255 - t; s_above = before; }
+        }
+        __syncthreads();
+        prefix |= (unsigned)s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const int eq_budget = take - above;
+    int gt = 0, eq = 0;
+    #pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        if (b0 + j >= b1) break;
+        if (key[j] > prefix) gt++;
+        else if (key[j] == prefix) eq++;
+    }
+    int tot;
+    const int eq_before = cc_qsr_excl(eq, s_warp, &tot);
+    int my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    int wpos = cc_qsr_excl(gt + my_eq, s_warp, &tot);
+    int eq_left = my_eq;
+    #pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int b = b0 + j;
+        if (b >= b1) break;
+        if (key[j] > prefix || (key[j] == prefix && eq_left-- > 0)) {
+            for (int r = 0; r < p.R; r++) sel[lb + 1 + wpos * p.R + r] = b * p.R + r;
+            wpos++;
+        }
+    }
+    const int n0 = take * p.R, t0 = blocks * p.R;
+    for (int q = t0 + t; q < visible; q += CC_QSR_T) sel[lb + 1 + n0 + q - t0] = q;
+    if (t == 0) sel[lb] = n0 + visible - t0;
+}
+static int cc_qsa_sel_reg_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_QSA_SEL_REG"); on = !(e && *e == '0'); }
+    return on;
+}
 /* cc_qsa_sel_k's selection split over a cluster of CC_QCL_N blocks of 1024 threads (sm_90 and later), as the reference
  * engine's decode top-k: each block a run of the row's blocks' keys in its shared memory, the four radix passes' histograms
  * pushed to every block of the cluster through distributed shared memory, then the blocks' counts above and at the
@@ -7423,7 +7543,12 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
              * Blackwell with the blocks) */
             if (!(cap == 0 && p->S <= CC_ATTN_DEC_ROWS && cc_qsa_sel_cluster(c->stream, (const float *)fp(sc), (int *)sel->d, *p, mb)))
 #endif
-            coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, (size_t)cap * 4, c->stream, (const float *)fp(sc), (int *)sel->d, *p, cap);
+            {
+            if (p->S > CC_ATTN_DEC_ROWS && mb > 0 && mb <= CC_QSR_T * CC_QSR_PER && cc_qsa_sel_reg_on())   /* a prompt chunk's rows */
+                coli_launch(cc_qsa_sel_reg<CC_QSR_PER>, (unsigned)p->S, CC_QSR_T, 0, c->stream, (const float *)fp(sc), (int *)sel->d, *p);
+            else
+                coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, (size_t)cap * 4, c->stream, (const float *)fp(sc), (int *)sel->d, *p, cap);
+            }
         }
         else coli_launch(cc_qsa_k, (unsigned)p->S, 128, 0, c->stream, fp(src), nullptr, fpw(pk), nullptr, fpw(sc), (int *)sel->d, *p);
     } else return 0;
