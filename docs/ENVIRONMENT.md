@@ -68,6 +68,7 @@ knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
+| `COLI_CUDA_HCMIX_BM` | 128 | a prompt chunk's hyper-connection up projection and mix in one pass (`hcm_mix_k`): its tiles of 128 rows past 128 rows too, two blocks a multiprocessor (the epilogue's sigmoids in 64-row passes fit the main loop's 40 KB), so a block's mix runs under the other's products. Qwen4-35B-A3B on an RTX PRO 4000, an 88k-token prompt: 1126 -> 948 ms of the kernel, the same bits. `256`: 256-row tiles past 128 rows, one a multiprocessor. |
 | `COLI_CUDA_HCMIX_DEC` | on | a decode step's or a verify's hyper-connection up projection and mix in one launch (bd_gemv_hcmix_k): each product the GEMV's bits, the mix CC_EW_HC_MIX's, the product never written; not with `COLI_CUDA_BD_FLOAT=1` or `GQ_EXACT=1`. `0`: the GEMV and the ew apart. |
 | `COLI_CUDA_MOE_DEDUP` | off | `1`: a verify's rows (2 to 4) on the CUDA chain's GGUF experts read an expert two rows route to once, the first row's blocks computing its gate, up and down for every row that routes to it (each output the per-row kernels' bits). Off: Qwen4's 2-row verifies were slower with it (the L2 already served the second read). |
 | `COLI_CUDA_NORM_HALF` | on | a prompt chunk's hyper-connection norm (qwen38's CUDA chain) also writes its output's f16 copy for the down and inject GEMMs that follow it, the copy hcm_half_k would have made: the same bits, a pass over the chunk's 4 x hidden rows fewer. `0`: the GEMM makes its own copy. |

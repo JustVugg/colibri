@@ -5377,8 +5377,10 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     } else if constexpr (MIX) {   /* the products' sigmoids through shared memory, 128 rows at a time, then each output's four streams in order */
         asm volatile("cp.async.wait_all;\n");
         float (*sg)[129] = reinterpret_cast<float (*)[129]>(hcm_sm);
+        /* PR rows a pass: 64 for a 128-row tile, whose sigmoids then fit the main loop's 40 KB, two blocks a multiprocessor */
+        constexpr int PR = BM == 128 ? 64 : 128;
         #pragma unroll
-        for (int pass = 0; pass < (BM + 127) / 128; pass++) {
+        for (int pass = 0; pass < (BM + PR - 1) / PR; pass++) {
             __syncthreads();   /* the main loop's stages, or the pass before, read */
             #pragma unroll
             for (int i = 0; i < 4; i++)
@@ -5386,15 +5388,15 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
                 for (int j = 0; j < NJ; j++)
                     #pragma unroll
                     for (int e = 0; e < 4; e += 2) {
-                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - 128 * pass, cl = wc * WN + j * 8 + tig * 2;
-                        if (r < 0 || r >= 128) continue;
+                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - PR * pass, cl = wc * WN + j * 8 + tig * 2;
+                        if (r < 0 || r >= PR) continue;
                         sg[r][cl] = 1.f / (1.f + expf(-acc[i][j][e]));
                         sg[r][cl + 1] = 1.f / (1.f + expf(-acc[i][j][e + 1]));
                     }
             __syncthreads();
             const int dd = t & 31;
-            for (int k = 0; k < 16; k++) {
-                const int rl = (t >> 5) + 8 * k, r = 128 * pass + rl;
+            for (int k = 0; k < PR / 8; k++) {
+                const int rl = (t >> 5) + 8 * k, r = PR * pass + rl;
                 if (r >= M || n0 + dd >= O) continue;
                 const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
                 const float *hr = A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + n0 + dd;
@@ -5742,7 +5744,13 @@ static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float
     if (!tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S || t->I % HCM_BK) return -1;
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
      * sums are the whole K */
-    const int big = S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
+    /* 128-row tiles past 128 rows too, two blocks a multiprocessor: the epilogue in 64-row passes fits the main loop's
+     * 40 KB, and a block's mix runs under the other's products (Qwen4-35B-A3B on an RTX PRO 4000, an 88k-token prompt:
+     * 1126 -> 948 ms of hcm_mix_k, the same bits). COLI_CUDA_HCMIX_BM=256: 256-row tiles past 128 rows, one a
+     * multiprocessor */
+    static int bm128 = -1;
+    if (bm128 < 0) { const char *e = getenv("COLI_CUDA_HCMIX_BM"); bm128 = !(e && atoi(e) == 256); }
+    const int big = !bm128 && S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
     const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
     if (blocks < slots && t->I / 512 >= 2) return -1;
     cudaStream_t st = (cudaStream_t)stream;
@@ -5761,7 +5769,7 @@ static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float
     const bd_u32 *wv = (const bd_u32 *)t->weights, *tab = bd_table(ctx);
     const __half *xh = (const __half *)scr;
     #define HCMIX_GO(T_, BM_) do { \
-        constexpr size_t sm_ = HcmTile<BM_, 128>::SMEM > (size_t)128 * 129 * 4 ? HcmTile<BM_, 128>::SMEM : (size_t)128 * 129 * 4; \
+        constexpr size_t pr_ = BM_ == 128 ? 64 : 128, sm_ = HcmTile<BM_, 128>::SMEM > pr_ * 129 * 4 ? HcmTile<BM_, 128>::SMEM : pr_ * 129 * 4; \
         static unsigned set_ = 0; int dev_ = 0; (void)cudaGetDevice(&dev_); \
         if (dev_ < 32 && !(set_ & (1u << dev_))) { \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_); \
