@@ -456,6 +456,42 @@ static void test_sconv_add(int C, int CK, int add) {
     for (CcBuf *b : bs) T->free(b);
 }
 
+/* ink2_mix_pre against two ink2_mix_n with their norms beside them: the same bits (a: 4 queries, half 1; b: 3, half 0;
+ * qsb 0 a sliding layer's one query for the three) */
+static void test_mix_pre(int S, int D, int nba, int nbb, int qsb0) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_mix_pre) + sizeof T->ink2_mix_pre && T->ink2_mix_pre)) return;
+    const int maxb = 16, qsb = qsb0 ? D : 0;
+    std::vector<float> xa = fvec((size_t)S * D, 2.f), xb = fvec((size_t)S * D, 2.f), ba = fvec((size_t)S * maxb * D, 2.f),
+                       bb = fvec((size_t)S * maxb * D, 2.f), prm = fvec((size_t)8 * D, 1.f);
+    CcBuf *XA = upf(xa), *XB = upf(xb), *BA = upf(ba), *BB = upf(bb), *P = upf(prm);
+    CcBuf *y1[7], *y2[7], *C1 = T->buf((size_t)4 * S * 2 * D * 4, CC_DEV), *C2 = T->buf((size_t)4 * S * 2 * D * 4, CC_DEV);
+    for (int j = 0; j < 7; j++) { y1[j] = T->buf((size_t)S * D * 4, CC_DEV); y2[j] = T->buf((size_t)S * D * 4, CC_DEV); }
+    const float sc = 1.f / sqrtf((float)D);
+    CcInk2Mix pa = {S, D, nba, 0, D, 0, maxb * D, 0, 0, D, 1e-6f, sc}, pb = {S, D, nbb, 0, D, 0, maxb * D, 4 * D, 0, D, 1e-6f, sc};
+    int ok = C1 && C2 && T->begin() && T->ink2_mix_pre(XA, BA, y1, 4, D, &pa, XB, BB, y1 + 4, 3, qsb, &pb, P, C1, 1e-5f) == 1 && T->submit(1);
+    ok = ok && T->begin() && T->ink2_mix_n(XA, BA, P, y2, 4, D, C2, 0, 1, 1e-5f, &pa) == 1 &&
+         T->ink2_mix_n(XB, BB, P, y2 + 4, 3, qsb, C2, 0, 0, 1e-5f, &pb) == 1 && T->submit(1);
+    size_t dy = 0, dc = 0;
+    for (int j = 0; j < 7 && ok; j++) {
+        std::vector<float> a = down(y1[j], 0, (size_t)S * D), b = down(y2[j], 0, (size_t)S * D);
+        for (size_t k = 0; k < a.size(); k++) dy += memcmp(&a[k], &b[k], 4) != 0;
+    }
+    if (ok) {
+        std::vector<float> a = down(C1, 0, (size_t)4 * S * 2 * D), b = down(C2, 0, (size_t)4 * S * 2 * D);
+        for (int z = 0; z < 4; z++) for (int s = 0; s < S; s++) for (int h = 0; h < 2; h++) {
+            if (z == 3 && h == 0) continue;   /* slot 3's state half is not the mixes' */
+            for (int d = 0; d < D; d++) { const size_t k = (((size_t)z * S + s) * 2 + h) * D + d; dc += memcmp(&a[k], &b[k], 4) != 0; }
+        }
+    }
+    const int good = ok && !dy && !dc;
+    printf("  %s ink2 mix pre S %d D %d nb %d %d%s: %zu outputs, %zu norms differ\n", good ? "ok  " : "FAIL", S, D, nba, nbb,
+           qsb0 ? "" : ", one query", dy, dc);
+    if (!good) fails++;
+    for (int j = 0; j < 7; j++) { T->free(y1[j]); T->free(y2[j]); }
+    CcBuf *bs[7] = {XA, XB, BA, BB, P, C1, C2};
+    for (CcBuf *b : bs) T->free(b);
+}
+
 /* ink2_moe_join against cc_moe's parts 2 then ink2_sconv_add: the same bits (a slot off the device, one -1) */
 static void test_moe_join(int D, int K, int E, int esc = 0) {
     if (!(T->size >= offsetof(ColiCudaChainOps, ink2_moe_join) + sizeof T->ink2_moe_join && T->ink2_moe_join)) return;
@@ -799,6 +835,7 @@ int main(void) {
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32); test_moe_join(2304, 8, 64, 1);
+    test_mix_pre(1, 2304, 5, 9, 1); test_mix_pre(1, 2304, 0, 3, 0); test_mix_pre(4, 512, 15, 15, 1);
     test_multi_x(2304); test_multi_x(1024);
     test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);

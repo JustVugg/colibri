@@ -1174,10 +1174,24 @@ static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
     CcBuf *iq = ch->x, *ik = ch->x, *iv = ch->x;
     const int ctrl = ok && msg && ink2cc_ctrl_on(ch, m, n);
     if (ctrl) {   /* the reference engine's controllers: the messages with their norms (the MLP gate's slot 3 too) */
-        if (ink2cc_mix_cat(ch, m, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, 0, 1, n) != 1) return 0;
+        CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv}, *mg[3] = {ch->msg[0], ch->msg[1], ch->msg[2]};
+        /* the messages' and the projections' mixes in one launch (ink2_mix_pre, the reference engine's
+         * k_ink_attn_res_3x_cat_rms); COLI_INK2_MIX_PRE=0 or not taken: one launch each */
+        static int pre_on = -1;
+        if (pre_on < 0) { const char *e = getenv("COLI_INK2_MIX_PRE"); pre_on = !(e && *e == '0'); }
+        int pre = -1;
+        if (pre_on && x2->aq) {
+            CcInk2Mix pa = {n, D, nprev, 0, D, 0, ch->maxb * D, (int)(ch->o_lq + (size_t)(i - ls) * 4 * D), 0, D, 1e-6f,
+                            (float)(1.0 / sqrt((double)D))};
+            CcInk2Mix pb = {n, D, B, 0, D, 0, ch->maxb * D, (int)ch->o_aq[i], 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+            pre = cc_ink2_mix_pre(ch->xprev, ch->pblk, ch->msg, 4, D, &pa, ch->x, ch->blk, hy, 3, local ? 0 : D, &pb, ch->prm, ch->hn2,
+                                  c->eps);
+            if (pre == 0) return 0;
+        }
+        if (pre < 0 && ink2cc_mix_cat(ch, m, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, 0, 1, n) != 1)
+            return 0;
         if (x2->aq) {
-            CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv}, *mg[3] = {ch->msg[0], ch->msg[1], ch->msg[2]};
-            if (ink2cc_mix_cat(ch, m, ch->blk, ch->x, B, ch->o_aq[i], local ? 0 : D, hy, 3, 0, 0, n) != 1 ||
+            if ((pre < 0 && ink2cc_mix_cat(ch, m, ch->blk, ch->x, B, ch->o_aq[i], local ? 0 : D, hy, 3, 0, 0, n) != 1) ||
                 cc_ink2_ctrl(&ch->t_lg[(size_t)i * 4 * 3], 3, ch->hn2, 0, ch->lz, hy, mg, hy, n, D) != 1) return 0;
             CcBuf *nx[3] = {ch->hq, ch->hk, ch->hv}, *ny[3] = {ch->nq, ch->nk, ch->nv};
             const size_t nw[3] = {ch->o_n1[i], local ? ch->o_n1[i] : ch->o_n2[i], local ? ch->o_n1[i] : ch->o_n3[i]};

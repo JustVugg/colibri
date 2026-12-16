@@ -330,11 +330,9 @@ __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const fl
  * as float4, each state's sum of squares and its dots with the queries in one pass and one barrier, the softmax in one
  * thread, then each query's output (its norm beside it or in place, as there). Each query's sums in the same order
  * whatever nq: the bits of its own launch. D, the offsets, the rows and qs in fours; nb + 1 states up to 16 */
-__global__ static void __launch_bounds__(256) ccg_ink2_mix4_k(const float *x, const float *blk, const float *prm, CcMixY ys,
-                                                              CcInk2Mix p, int nq) {
-    COLI_PDL_WAIT();
-    const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
-    if (s >= p.S) return;
+__device__ __forceinline__ void ccg_ink2_mix4_row(const float *x, const float *blk, const float *prm, const CcMixY &ys,
+                                                  const CcInk2Mix &p, int nq, int s) {
+    const int tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
     __shared__ float s_wred[16][5][8], s_prob[4][16], s_rr[16], sh[8];
     const float *xb = x + p.x_off + (long)s * p.x_row, *bb = blk ? blk + p.b_off + (long)s * p.b_row : xb;
     const int D4 = p.D >> 2, ns = p.nb + 1;
@@ -411,6 +409,36 @@ __global__ static void __launch_bounds__(256) ccg_ink2_mix4_k(const float *x, co
             for (int i = tid; i < D4; i += 256) { const float4 v = yb[i]; cb[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv); }
         }
     }
+}
+__global__ static void __launch_bounds__(256) ccg_ink2_mix4_k(const float *x, const float *blk, const float *prm, CcMixY ys,
+                                                              CcInk2Mix p, int nq) {
+    COLI_PDL_WAIT();
+    const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x);
+    if (s >= p.S) return;
+    ccg_ink2_mix4_row(x, blk, prm, ys, p, nq, s);
+}
+/* ink2_mix_pre's kernel, the reference engine's k_ink_attn_res_3x_cat_rms: a block a (row, c), mix c of a (its query
+ * c, written to a's y[c] and its norm to cat slot c's half 1) then, c under b's nq, mix c of b (half 0): each one ccg_ink2_mix4_row with
+ * one query, the bits of the mixes' own launches (a query's sums do not depend on the others) */
+struct CcMixPre { const float *xa, *ba, *xb, *bb; CcMixY ya, yb; CcInk2Mix pa, pb; int nqa, nqb; };
+__device__ __forceinline__ CcMixY ccg_mix_one(const CcMixY &y, int c) {
+    CcMixY o = y;
+    o.y[0] = y.y[c]; o.cat_z0 = y.cat_z0 + c;
+    o.nw_off[0] = y.nw_off[c];
+    return o;
+}
+__global__ static void __launch_bounds__(256) ccg_ink2_mix_pre_k(const float *prm, CcMixPre a) {
+    COLI_PDL_WAIT();
+    const int s = (int)blockIdx.x, c = (int)blockIdx.y;
+    if (s >= a.pa.S || c >= a.nqa) return;
+    CcInk2Mix p = a.pa;
+    p.w_off += c * a.ya.qs;
+    ccg_ink2_mix4_row(a.xa, a.ba, prm, ccg_mix_one(a.ya, c), p, 1, s);
+    if (c >= a.nqb) return;
+    __syncthreads();
+    p = a.pb;
+    p.w_off += c * a.yb.qs;
+    ccg_ink2_mix4_row(a.xb, a.bb, prm, ccg_mix_one(a.yb, c), p, 1, s);
 }
 /* the mix's launch in the reference engine's form where it applies (COLI_INK2_MIX4=0: a block a query, scalar) */
 static int cc_ink2_mix4_go(CcCtx *c, CcBuf *x, CcBuf *blk, CcBuf *prm, const CcMixY &ys, const CcInk2Mix *p, int nq) {
@@ -1327,6 +1355,37 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     g.z = (unsigned)nq;
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix n");
+}
+/* ink2_mix_pre: a loop step's two mixes with their norms into the gates' rows in one launch (ccg_ink2_mix_pre_k) */
+static int cc_ink2_mix_pre(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nqa, int qsa, const CcInk2Mix *pa, CcBuf *xb, CcBuf *bb,
+                           CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat, float cat_eps) {
+    CcCtx *c = live();
+    if (!c || !pa || !pb || !xa || !xb || !prm || !ya || !yb || !cat) return 0;
+    if (!cc_ink2_mix4_on() || nqa < 1 || nqa > 4 || nqb < 0 || nqb > nqa || qsa < 0 || qsb < 0 || pa->S != pb->S || pa->D != pb->D ||
+        pa->S < 1 || pa->S > 65535 || pa->nb < 0 || pa->nb > 15 || pb->nb < 0 || pb->nb > 15 || (pa->nb > 0 && !ba) || (pb->nb > 0 && !bb) ||
+        (size_t)nqa * pa->S * 2 * pa->D * 4 > cat->bytes || ((uintptr_t)fpw(cat) & 15)) return -1;
+    const CcInk2Mix *ps[2] = {pa, pb};
+    const int qss[2] = {qsa, qsb};
+    for (int k = 0; k < 2; k++) {
+        const CcInk2Mix *p = ps[k];
+        if ((p->D | p->x_off | p->x_row | p->b_off | p->b_row | p->w_off | p->y_off | p->y_row | qss[k]) % 4) return -1;
+    }
+    CcMixPre a;
+    memset(&a, 0, sizeof a);
+    a.xa = fp(xa); a.ba = pa->nb > 0 ? fp(ba) : nullptr; a.xb = fp(xb); a.bb = pb->nb > 0 ? fp(bb) : nullptr;
+    a.pa = *pa; a.pb = *pb; a.nqa = nqa; a.nqb = nqb;
+    a.ya.cat = a.yb.cat = fpw(cat); a.ya.cat_eps = a.yb.cat_eps = cat_eps;
+    a.ya.qs = qsa; a.yb.qs = qsb; a.ya.cat_half = 1; a.yb.cat_half = 0;
+    for (int j = 0; j < nqa; j++) {
+        if (!ya[j] || ya[j] == xa || ya[j] == ba || ((uintptr_t)fpw(ya[j]) & 15)) return 0;
+        a.ya.y[j] = fpw(ya[j]);
+    }
+    for (int j = 0; j < nqb; j++) {
+        if (!yb[j] || yb[j] == xb || yb[j] == bb || ((uintptr_t)fpw(yb[j]) & 15)) return 0;
+        a.yb.y[j] = fpw(yb[j]);
+    }
+    coli_launch(ccg_ink2_mix_pre_k, dim3((unsigned)pa->S, (unsigned)nqa), 256, 0, c->stream, fp(prm), a);
+    return launched(c, "ink2 mix pre");
 }
 /* ink2_mix_nw: ink2_mix_n's mixes, each output RMS-normalised with its weight (prm at nw_off[j], eps) where the mix was */
 static int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps,
