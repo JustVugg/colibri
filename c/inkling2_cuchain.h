@@ -877,7 +877,8 @@ static void ink2cc_moe_of(Ink2CuChain *ch, Model *m, int i, int v, int n, CcMoe 
 static int ink2cc_moe_join_on(Ink2CuChain *ch, Model *m, int i, int n) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_INK2_MOE_JOIN"); on = !(e && *e == '0'); }
-    return on && n == 1 && !ch->mx_rows && !m->L[i].xgsc && cc_ink2_moe_join_ok();
+    (void)m; (void)i;
+    return on && n == 1 && !ch->mx_rows && cc_ink2_moe_join_ok();
 }
 static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;

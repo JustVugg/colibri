@@ -798,8 +798,7 @@ typedef struct ColiCudaChainOps {
     /* ink2_norm_n: nn (1 to 3) RMS norms of S rows of D, y[k] = x[k] normalised with its weight (w at w_off[k]), one
      * launch. 1 done, 0 failed, -1 not taken */
     int  (*ink2_norm_n)(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps);
-    /* ink2_moe_join: one row's cc_moe parts 2 (p: S 1, h_off -1, no scales outside the matrices, hid as its parts 1 left
-     * it) and ink2_sconv_add of that sum (q, its x_off unused) in one launch, the reference engine's
+    /* ink2_moe_join: one row's cc_moe parts 2 (p: S 1, h_off -1, hid as its parts 1 left it) and ink2_sconv_add of that sum (q, its x_off unused) in one launch, the reference engine's
      * k_ink_moe_reduce8_sconv_m1: the same bits as the two. 1 done, 0 failed, -1 not taken */
     int  (*ink2_moe_join)(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y, const CcMoe *p,
                           const CcSconvAdd *q);

@@ -70,7 +70,7 @@ __global__ static void ccg_sconv_add_k(const float *x, const float *w, float *ri
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 /* ink2_moe_join's kernel: the backend's moe_sum_k for one row (eight slots a pass, the sum in the slots' order), then
- * ccg_sconv_add_k's convolution of that sum, a thread a channel (the reference engine's k_ink_moe_reduce8_sconv_m1) */
+ * ccg_sconv_add_k's convolution of that sum (down's scales outside the matrices as moe_sum_k takes them), a thread a channel (the reference engine's k_ink_moe_reduce8_sconv_m1) */
 __global__ static void __launch_bounds__(256) ccg_ink2_moe_join_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
         const float *__restrict__ w, const float *__restrict__ hid, const float *__restrict__ cw, float *__restrict__ ring,
         const float *__restrict__ a, float *__restrict__ y, CcMoe p, CcSconvAdd q) {
@@ -90,6 +90,8 @@ __global__ static void __launch_bounds__(256) ccg_ink2_moe_join_k(const CcExpert
         #pragma unroll
         for (int j = 0; j < 8; j++) {
             wk[j] = on[j] ? w[p.w_off + k0 + j] : 0.f;
+            if (p.esc_off > 0 && on[j])   /* down's scale outside its matrix (the backend's moe_esc) */
+                wk[j] *= reinterpret_cast<const float2 *>(reinterpret_cast<const char *>(tab) + p.esc_off)[p.t_off + e[j]].y;
             hk[j] = on[j] ? hid[dn + (size_t)(k0 + j) * p.D + d] : 0.f;
         }
         #pragma unroll
@@ -119,7 +121,8 @@ static int cc_ink2_moe_join(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf 
                             const CcSconvAdd *q) {
     CcCtx *c = live();
     if (!c || !p || !q || !tab || !ids || !w || !hid || !cw || !ring || !y || (q->add && !a)) return 0;
-    if (p->S != 1 || p->h_off >= 0 || p->esc_off || p->lay_S > 1 || p->lay_s0 || p->K < 1 || p->K > 32 || p->D < 1 || q->C != p->D ||
+    if (p->S != 1 || p->h_off >= 0 || p->esc_off < 0 || (p->esc_off && (p->esc_off % 8 || p->E < 1 ||
+        (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes)) || p->lay_S > 1 || p->lay_s0 || p->K < 1 || p->K > 32 || p->D < 1 || q->C != p->D ||
         q->CK < 1 || q->CK > 9) return -1;
     if ((size_t)(p->t_off + p->E) * sizeof(CcExpert) > tab->bytes || (size_t)(p->i_off + p->K) * 4 > ids->bytes ||
         (size_t)(p->w_off + p->K) * 4 > w->bytes || ((size_t)p->K * p->I + (size_t)p->K * p->D) * 4 > hid->bytes) return -1;
