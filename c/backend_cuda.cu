@@ -5654,8 +5654,11 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (tt == 21 && !bd_table(ctx)) tt = 0;
     if (!tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S || t->I % HCM_BK) return -1;
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
-     * sums are the whole K */
-    const int big = S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
+     * sums are the whole K. Not where K is 256 or less (Qwen4-35B-A3B's up projections, 256 to 4 x 2048): eight steps of
+     * K leave a 256-row block, one a multiprocessor (80 KB), waiting on its loads and its epilogue's streams, where two
+     * 128-row blocks overlap them: a 45k-token prompt's 1,760 calls 0.559 -> 0.429 s on an RTX 5080, the same sums (a
+     * block's rows are only partitioned) */
+    const int big = S > 128 && t->I > 256 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
     const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
     if (blocks < slots && t->I / 512 >= 2) return -1;
     cudaStream_t st = (cudaStream_t)stream;
