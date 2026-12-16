@@ -187,6 +187,7 @@ typedef struct { float *f; uint16_t *h; void *dev;
 #ifdef COLI_CUDA
                  void *cut; int cutf;/* the backend's tensor (ColiCudaTensor) and its format, where
                                       * Inkling-2's CUDA chain moved the matrix (inkling2_cuchain.h) */
+                 void *cut8;          /* its fp8 twin for the chain's decode rows (ink2cc_af8), NULL without */
 #endif
                } Wt;
 
@@ -3162,6 +3163,7 @@ static void ink_vk_tier_start(Model *m) {
 static size_t ink2cc_plan_bytes(const Model *m);   /* inkling2_cuchain.h */
 static int ink2cc_wanted(const Cfg *c);             /* inkling2_cuchain.h */
 static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O);   /* inkling2_cuchain.h */
+static ColiCudaTensor *ink2cc_af8(Wt *w, int I, int O);   /* inkling2_cuchain.h */
 /* Inkling-2 from a GGUF on the CUDA build: the attention's block-format matrices and the head on
  * the device as the file has them (cuda_bd.cuh; matmul_w reads W.cut), before the tier measures
  * what memory is left. The backend's bf16 path (load_w) takes none of them. */
@@ -3189,6 +3191,7 @@ static void ink2_cuda_gguf_dense(Model *m) {
             if (!w->gq || w->cut) continue;
             n++;
             if (ink2cc_mat(w, I6[j], O6[j])) { up++; bytes += (double)w->qn; }
+            if (l && ink2cc_wanted(c)) ink2cc_af8(w, I6[j], O6[j]);   /* the chain's decode rows' fp8 twin, before the tier sizes */
         }
     }
     if (n) fprintf(stderr, "[CUDA] inkling2: %d of the GGUF's %d dense matrices on the device as the file has them (%.2f GB)%s\n",

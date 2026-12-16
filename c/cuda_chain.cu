@@ -9290,5 +9290,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_mix_pre,
     cc_ink2_softcap,
     cc_ink2_topk,
+    cc_ink2_f8mv,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

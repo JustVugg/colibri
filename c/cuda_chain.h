@@ -814,6 +814,10 @@ typedef struct ColiCudaChainOps {
      * reference engine's head hands its sampler candidates. scr: (8196 + 2 x 4096) ints of device memory, zero at first.
      * 1 done, 0 failed */
     int  (*ink2_topk)(CcBuf *x, long n, CcBuf *scr, CcBuf *out);
+    /* ink2_f8mv: y[i] (+yo[i]) = x[i] (+xo[i]) W[i]^T for one row through n (1 to 5) fmt 8 tensors of one scale each and
+     * one input width, in one launch (the reference engine's k_ink_gemv_multi_fp8_m1_l1). 1 done, 0 failed, -1 not
+     * these tensors (nothing launched). xh: room for three inputs as halves (3 x I x 2 bytes, device memory) */
+    int  (*ink2_f8mv)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo, CcBuf *xh);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1205,6 +1209,14 @@ static inline int cc_ink2_softcap_ok(void) {
 }
 static inline int cc_ink2_softcap(CcBuf *x, size_t off, long n, float cap) {
     return cc_ink2_softcap_ok() ? cc_ops()->ink2_softcap(x, off, n, cap) : 0;
+}
+static inline int cc_ink2_f8mv_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_f8mv) + sizeof o->ink2_f8mv && o->ink2_f8mv;
+}
+static inline int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo,
+                               CcBuf *xh) {
+    return cc_ink2_f8mv_ok() ? cc_ops()->ink2_f8mv(t, n, x, xo, y, yo, xh) : -1;
 }
 static inline int cc_ink2_topk_ok(void) {
     const ColiCudaChainOps *o = cc_ops();

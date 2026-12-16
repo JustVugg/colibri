@@ -1356,6 +1356,91 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix n");
 }
+/* ink2_f8mv: a decode row's projections through fp8 matrices of one scale each (fmt 8 tensors whose block scales are
+ * all one value), up to 5 in a launch, as the reference engine's k_ink_gemv_multi_fp8_m1_l1: a warp a row, its 16-byte
+ * steps loaded before the wait on the kernel in front (up to six a lane), each two weights to half2 against two of the
+ * row's inputs as halves, two half2 sums, the scale at the end. y[pi][row] = scale * sum */
+__device__ __forceinline__ __half2 ccg_e4m3x2_h2(unsigned p);   /* below, with the loop gates */
+struct CcF8Mv { const unsigned char *W[5]; const float *sc[5]; const __half2 *X[5]; float *Y[5]; int cumN[6]; int count; };
+__device__ __forceinline__ void ccg_f8mv_acc(const uint4 &wv, const uint4 *__restrict__ x4, int i16, __half2 &acc0, __half2 &acc1) {
+    const uint4 xa = __ldg(x4 + i16 * 2 + 0), xb = __ldg(x4 + i16 * 2 + 1);
+    acc0 = __hfma2(ccg_e4m3x2_h2(wv.x & 0xFFFFu), *reinterpret_cast<const __half2 *>(&xa.x), acc0);
+    acc1 = __hfma2(ccg_e4m3x2_h2(wv.x >> 16), *reinterpret_cast<const __half2 *>(&xa.y), acc1);
+    acc0 = __hfma2(ccg_e4m3x2_h2(wv.y & 0xFFFFu), *reinterpret_cast<const __half2 *>(&xa.z), acc0);
+    acc1 = __hfma2(ccg_e4m3x2_h2(wv.y >> 16), *reinterpret_cast<const __half2 *>(&xa.w), acc1);
+    acc0 = __hfma2(ccg_e4m3x2_h2(wv.z & 0xFFFFu), *reinterpret_cast<const __half2 *>(&xb.x), acc0);
+    acc1 = __hfma2(ccg_e4m3x2_h2(wv.z >> 16), *reinterpret_cast<const __half2 *>(&xb.y), acc1);
+    acc0 = __hfma2(ccg_e4m3x2_h2(wv.w & 0xFFFFu), *reinterpret_cast<const __half2 *>(&xb.z), acc0);
+    acc1 = __hfma2(ccg_e4m3x2_h2(wv.w >> 16), *reinterpret_cast<const __half2 *>(&xb.w), acc1);
+}
+/* the inputs as halves (the reference engine's k_ink_f32_to_h2), up to three of them, one a grid row */
+struct CcF2H { const float *x[3]; __half2 *y[3]; };
+__global__ static void __launch_bounds__(256) ccg_f2h2_k(CcF2H p, int K2) {
+    COLI_PDL_WAIT();
+    const int i = (int)(blockIdx.x * 256 + threadIdx.x), j = (int)blockIdx.y;
+    if (i < K2) { const float2 v = reinterpret_cast<const float2 *>(p.x[j])[i]; p.y[j][i] = __floats2half2_rn(v.x, v.y); }
+}
+__global__ static void __launch_bounds__(256) ccg_ink2_f8mv_k(CcF8Mv mp, int K) {
+    const int lane = (int)threadIdx.x & 31, grow = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+    if (grow >= mp.cumN[mp.count]) { COLI_PDL_WAIT(); return; }
+    int pi = 0;
+    while (pi + 1 < mp.count && grow >= mp.cumN[pi + 1]) ++pi;
+    const int lrow = grow - mp.cumN[pi], k16 = K >> 4;
+    const uint4 *wr = reinterpret_cast<const uint4 *>(mp.W[pi] + (size_t)lrow * K);
+    /* the row's weights are constants: their loads before the wait (programmatic dependent launch), as theirs */
+    uint4 w[6];
+#pragma unroll
+    for (int j = 0; j < 6; j++) w[j] = lane + 32 * j < k16 ? __ldg(wr + lane + 32 * j) : make_uint4(0u, 0u, 0u, 0u);
+    COLI_PDL_WAIT();
+    const uint4 *x4 = reinterpret_cast<const uint4 *>(mp.X[pi]);
+    __half2 acc0 = __float2half2_rn(0.f), acc1 = __float2half2_rn(0.f);
+#pragma unroll
+    for (int j = 0; j < 6; j++) if (lane + 32 * j < k16) ccg_f8mv_acc(w[j], x4, lane + 32 * j, acc0, acc1);
+    for (int i = lane + 192; i < k16; i += 32) ccg_f8mv_acc(__ldg(wr + i), x4, i, acc0, acc1);
+    const float2 f0 = __half22float2(acc0), f1 = __half22float2(acc1);
+    float s = (f0.x + f0.y) + (f1.x + f1.y);
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
+    if (lane == 0) mp.Y[pi][lrow] = s * *mp.sc[pi];
+}
+/* -1: not these tensors (other than fmt 8, inputs of other widths or not a multiple of 16): the caller's matmuls */
+static int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo,
+                        CcBuf *xh) {
+    CcCtx *c = live();
+    if (!c || !t || n < 1 || n > 5 || !xh) return 0;
+    CcF8Mv mp = {};
+    CcF2H cv = {};
+    int K = -1, nx = 0;
+    const float *xs[5];
+    mp.cumN[0] = 0;
+    for (int i = 0; i < n; i++) {
+        int f, I, O;
+        const void *w;
+        const float *sc;
+        if (!t[i] || !coli_cuda_tensor_shape(t[i], &f, &I, &O) || f != 8 || !coli_cuda_tensor_dev(t[i], &w, &sc, nullptr) || !w || !sc ||
+            (K >= 0 && I != K) || I % 16 || ((uintptr_t)w & 15))
+            return -1;
+        K = I;
+        if (!x[i] || !y[i] || (xo[i] + (size_t)I) * 4 > x[i]->bytes || (yo[i] + (size_t)O) * 4 > y[i]->bytes || xo[i] % 4) return 0;
+        mp.W[i] = (const unsigned char *)w; mp.sc[i] = sc; mp.Y[i] = fpw(y[i]) + yo[i];
+        xs[i] = fp(x[i]) + xo[i];
+        mp.cumN[i + 1] = mp.cumN[i] + O;
+    }
+    if (xh->bytes < (size_t)3 * K * 2) return 0;
+    for (int i = 0; i < n; i++) {   /* each distinct input once to halves in xh */
+        int j = 0;
+        while (j < nx && cv.x[j] != xs[i]) j++;
+        if (j == nx) {
+            if (nx == 3) return -1;
+            cv.x[nx] = xs[i]; cv.y[nx] = reinterpret_cast<__half2 *>(reinterpret_cast<char *>(fpw(xh)) + (size_t)nx * K * 2); nx++;
+        }
+        mp.X[i] = cv.y[j];
+    }
+    mp.count = n;
+    coli_launch(ccg_f2h2_k, dim3((unsigned)((K / 2 + 255) / 256), (unsigned)nx), 256, 0, c->stream, cv, K / 2);
+    coli_launch(ccg_ink2_f8mv_k, dim3((unsigned)((mp.cumN[n] + 7) / 8)), 256, 0, c->stream, mp, K);
+    return launched(c, "ink2 f8mv");
+}
 /* ink2_topk: the exact top CC_TOPK_K of n floats (a row of logits) as the reference engine's head gives its sampler its
  * candidates (k_ink_hs_threshold, k_ink_hs_cand, k_ink_hs_sort): the floats' order as unsigned keys, a histogram of the
  * top 12 bits and of the next 12 in the bin the K-th falls in, the floats at or past that threshold gathered, then sorted

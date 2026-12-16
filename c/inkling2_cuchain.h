@@ -56,6 +56,7 @@ typedef struct {
     int maxb, hmax, kvo_max, qo_max, ro_max, dyn_max;
     CcBuf *prm;
     size_t *o_n1, *o_n2, *o_n3, *o_post, *o_qc, *o_rc, *o_relp, *o_cw[4], *o_aq, *o_mq, *o_rb, o_outq, o_final, o_lq;
+    ColiCudaTensor **t8;   /* a layer's six attention matrices' fp8 twins (ink2cc_af8: q, r, gate, k, v, o), NULL where none */
     ColiCudaTensor *t_lm, **t_q, **t_k, **t_v, **t_r, **t_o, **t_ag, **t_sink, **t_router, **t_wp[2];
     ColiCudaTensor **t_lg;                     /* the loop's gates, [layer][q, k, v, mlp][down, forget, gain] */
     int NS;                                    /* state layers (n_state): kc, vc, cap, dlo, dhi, o_csd by them */
@@ -65,7 +66,7 @@ typedef struct {
     int cs_where, host_zero;
     CcBuf *x, *res, *blk, *hq, *hk, *hv, *nq, *nk, *nv, *q, *kvs, *r, *gt, *ctx, *a, *mo, *dyn, *ts, *lg, *fin;
     CcBuf *h2d, *lgd, *kvd, *csd, *outd, *xd, *routed;
-    CcBuf *lgv_d, *tk_scr, *tk_out;   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
+    CcBuf *lgv_d, *tk_scr, *tk_out, *f8xh;   /* f8xh: ink2_f8mv's inputs as halves */   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
     int tk_zeroed, cand_now;          /* tk_scr's counts zeroed; this forward hands its sampler the top 128 */
     CcBuf *xpre, *xprev, *pblk, *msg[4], *hn2, *lz, *lf, *lgv;   /* the loop's passes */
     /* the routed experts in the frame: the table ([L][E] CcExpert, then the scales' pairs at
@@ -216,7 +217,8 @@ static Ink2CuChain *ink2cc_new(Model *m) {
         !INK2CC_ARS(dhi, int)) return NULL;
 #undef INK2CC_ARR
 #undef INK2CC_ARS
-    if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->t_lg = calloc((size_t)L * 12, sizeof(void *)))) return NULL;
+    if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->t_lg = calloc((size_t)L * 12, sizeof(void *))) ||
+        !(ch->t8 = calloc((size_t)L * 6, sizeof(void *)))) return NULL;
     return ch;
 }
 
@@ -252,7 +254,7 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     for (int v = 0; v < ch->NS; v++) { cc_free(ch->kc[v]); cc_free(ch->vc[v]); ch->kc[v] = ch->vc[v] = NULL; }
     ch->t_lm = NULL;
-    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out};
+    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh};
     ch->tk_zeroed = 0;
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
     ch->dm_read = 0; ch->dm_state = -1;
@@ -359,19 +361,116 @@ static int ink2cc_lg8(ColiCudaTensor **t, const float *w, int I, int O, float sc
     free(q); free(scs);
     return ok;
 }
-/* gate g's three matrices: fp8 (or f32 where the device has no fmt 8, or switched off) */
-static int ink2cc_lg(ColiCudaTensor **t, const float *wd, const float *wf, const float *wg, int D, int R) {
-    if (!wd || !wf || !wg) return 0;
-    static int lut = -1;   /* fmt 8 tensors want the e4m3 table on the device (deepseek_v4_cuchain.h does the same) */
-    if (lut < 0 && ink2cc_lg_on()) {
+/* fmt 8 tensors want the e4m3 table on the device (deepseek_v4_cuchain.h does the same): 1 there */
+static int ink2cc_f8_lut(void) {
+    static int lut = -1;
+    if (lut < 0) {
         float tb[256];
         for (int k = 0; k < 256; k++) tb[k] = (k & 0x7F) == 0x7F ? NAN : ink2cc_e4m3_val(k);
         lut = coli_cuda_fp8_set_lut(tb);
-        /* a prompt chunk's rows of the gates on the f16 tiles, as the reference engine's prompt runs its fp8 controllers
+        /* a prompt chunk's rows of fp8 matrices on the f16 tiles, as the reference engine's prompt runs its fp8 matrices
          * on the tensor cores (deepseek_v4_cuchain.h sets it too) */
         if (lut == 1) setenv("COLI_CUDA_F8_TILES", "1", 0);
     }
-    if (ink2cc_lg_on() && lut == 1) {
+    return lut;
+}
+/* e4m3fn nearest v, ties to the even code, past 448 448 (the hardware's satfinite conversion): ink2cc_e4m3's codes
+ * (the same for every float) from the float's bits, for the attention's hundreds of millions of weights */
+static inline unsigned char ink2cc_e4m3_fast(float v) {
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    const unsigned char sg = (u >> 31) ? 0x80 : 0;
+    u &= 0x7FFFFFFFu;
+    if (u > 0x7F800000u) return 0x7F;
+    float a;
+    memcpy(&a, &u, 4);
+    if (a >= 448.f) return sg | 0x7E;
+    if (a < 0.015625f) return sg | (unsigned char)(int)rintf(a * 512.f);   /* below 2^-6: steps of 2^-9 */
+    int E = (int)(u >> 23) - 120;
+    uint32_t mt = u & 0x7FFFFFu, mm = mt >> 20, rem = mt & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mm & 1))) mm++;
+    if (mm == 8) { mm = 0; E++; }
+    return sg | (unsigned char)((E << 3) | (int)mm);
+}
+static float ink2cc_h2f(uint16_t h) {
+    const uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, mt = h & 1023;
+    float f;
+    if (e == 0) f = ldexpf((float)mt, -24);
+    else if (e == 31) f = mt ? NAN : INFINITY;
+    else f = ldexpf((float)(mt | 1024), (int)e - 25);
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u |= s;
+    memcpy(&f, &u, 4);
+    return f;
+}
+/* an attention matrix in fp8 as the reference engine's dense path keeps it (quant_q8row_tensor, quant_bf16_tensor):
+ * e4m3 of w / sc, sc = max(amax / 448, 1e-12) over the matrix, held as an fmt 8 tensor whose block scales are all sc;
+ * from a GGUF's Q8_0 blocks each value q * (d / sc), as theirs q * (a row's scale / sc). Kept beside the file's form
+ * (W.cut8): a decode row reads the fp8 one, a prompt chunk the file's blocks on the int8 tiles (the fp8 one's f16 tiles
+ * measured slower there). NULL: another form, a device without the e4m3 table or COLI_INK2_ATTN_FP8=0 */
+static int ink2cc_af8_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_ATTN_FP8"); on = !(e && *e == '0'); }
+    return on;
+}
+static ColiCudaTensor *ink2cc_af8(Wt *w, int I, int O) {
+    if (w->cut8) return (ColiCudaTensor *)w->cut8;
+    if (!ink2cc_af8_on() || I % 32 || ink2cc_f8_lut() != 1) return NULL;
+    const size_t n = (size_t)I * O;
+    const uint8_t *q80 = NULL;
+    uint8_t *rows = NULL;
+    if (!w->f && !w->h && w->gq) {
+        const int b = gq_r16_base(w->gqt), ty = b >= 0 ? b : w->gqt;
+        if (ty != 8) return NULL;   /* Q8_0 alone */
+        if (b >= 0) {
+            const int Og = (O + 15) / 16 * 16;
+            if (w->qn < (int64_t)Og * gq_row_bytes(w->gqt, I) || !(rows = malloc((size_t)gq_row_bytes(ty, I) * (size_t)Og))) return NULL;
+            gq_r16_unpack(w->gqt, rows, w->gq, Og, I);
+            q80 = rows;
+        } else q80 = (const uint8_t *)w->gq;
+    } else if (!w->f && !w->h) return NULL;
+    unsigned char *q = malloc(n);
+    const int nb = I / 32;
+    if (!q) { free(rows); return NULL; }
+    float amax = 0.f;
+    #pragma omp parallel for schedule(static) reduction(max : amax)
+    for (long r = 0; r < (long)O; r++) {
+        float m = 0.f;
+        for (int k = 0; k < I; k++) {
+            float v;
+            if (w->f) v = w->f[(size_t)r * I + k];
+            else if (w->h) { const uint32_t u = (uint32_t)w->h[(size_t)r * I + k] << 16; memcpy(&v, &u, 4); }
+            else { const uint8_t *bk = q80 + ((size_t)r * nb + k / 32) * 34; v = (float)(int8_t)bk[2 + k % 32] * ink2cc_h2f((uint16_t)(bk[0] | bk[1] << 8)); }
+            m = fmaxf(m, fabsf(v));
+        }
+        if (m > amax) amax = m;
+    }
+    const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f), inv = 1.0f / sc;
+    #pragma omp parallel for schedule(static)
+    for (long r = 0; r < (long)O; r++)
+        for (int k = 0; k < I; k++) {
+            float v;
+            if (w->f) v = w->f[(size_t)r * I + k] * inv;
+            else if (w->h) { const uint32_t u = (uint32_t)w->h[(size_t)r * I + k] << 16; memcpy(&v, &u, 4); v *= inv; }
+            else { const uint8_t *bk = q80 + ((size_t)r * nb + k / 32) * 34; v = (float)(int8_t)bk[2 + k % 32] * (ink2cc_h2f((uint16_t)(bk[0] | bk[1] << 8)) * inv); }
+            q[(size_t)r * I + k] = ink2cc_e4m3_fast(v);
+        }
+    free(rows);
+    const int bi = (I + 127) / 128, bo = (O + 127) / 128;
+    float *scs = malloc(sizeof *scs * (size_t)bi * bo);
+    ColiCudaTensor *t = NULL;
+    for (size_t k = 0; scs && k < (size_t)bi * bo; k++) scs[k] = sc;
+    const int ok = scs && coli_cuda_tensor_upload(&t, q, scs, 8, I, O, g_ink_cuda_dev);
+    free(q); free(scs);
+    if (!ok) return NULL;
+    w->cut8 = t;
+    return t;
+}
+/* gate g's three matrices: fp8 (or f32 where the device has no fmt 8, or switched off) */
+static int ink2cc_lg(ColiCudaTensor **t, const float *wd, const float *wf, const float *wg, int D, int R) {
+    if (!wd || !wf || !wg) return 0;
+    if (ink2cc_lg_on() && ink2cc_f8_lut() == 1) {
         const float sd = ink2cc_lg_scale(wd, (size_t)2 * D * R, NULL, 0), sgf = ink2cc_lg_scale(wf, (size_t)D * R, wg, (size_t)D * R);
         if (ink2cc_lg8(&t[0], wd, 2 * D, R, sd) && ink2cc_lg8(&t[1], wf, R, D, sgf) && ink2cc_lg8(&t[2], wg, R, D, sgf)) return 1;
         for (int j = 0; j < 3; j++) if (t[j]) { coli_cuda_tensor_free(t[j]); t[j] = NULL; }
@@ -395,6 +494,9 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     for (int i = 0; i < L && !what; i++) {
         Layer *l = &m->L[i]; Ink2Layer *x2 = l->x2;
         int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
+        ColiCudaTensor **t8 = &ch->t8[(size_t)i * 6];
+        t8[0] = ink2cc_af8(&l->q, D, H * hd); t8[1] = ink2cc_af8(&l->r, D, H * dr); t8[2] = ink2cc_af8(&l->ag, D, H * hd);
+        t8[3] = ink2cc_af8(&l->k, D, kvo); t8[4] = ink2cc_af8(&l->v, D, kvo); t8[5] = ink2cc_af8(&l->o, H * hd, D);
         if (!(ch->t_q[i] = ink2cc_mat(&l->q, D, H * hd)) || !(ch->t_k[i] = ink2cc_mat(&l->k, D, kvo)) ||
             !(ch->t_v[i] = ink2cc_mat(&l->v, D, kvo)) || !(ch->t_r[i] = ink2cc_mat(&l->r, D, H * dr)) ||
             !(ch->t_o[i] = ink2cc_mat(&l->o, H * hd, D)) || !(ch->t_ag[i] = ink2cc_mat(&l->ag, D, H * hd)))
@@ -518,6 +620,7 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
            cc_reserve(&ch->kvd, 2 * r * ch->kvo_max * 4, CC_DOWN) && cc_reserve(&ch->csd, (ch->csd_n ? ch->csd_n : 1) * 4, CC_DOWN) &&
            cc_reserve(&ch->outd, (size_t)c->unpad_vocab * 4, CC_DOWN) && cc_reserve(&ch->routed, r * D * 4, CC_UP) &&
            cc_reserve(&ch->lgv_d, (size_t)c->unpad_vocab * 4, CC_DEV) &&
+           cc_reserve(&ch->f8xh, (size_t)3 * (ch->qo_max > D ? ch->qo_max : D) * 2, CC_DEV) &&
            cc_reserve(&ch->tk_scr, (size_t)(8192 + 4) * 4 + (size_t)4096 * 8, CC_DEV) &&
            cc_reserve(&ch->tk_out, (size_t)(2 + 2 * 128) * 4, CC_DOWN) &&
            cc_reserve(&ch->pb_dev, sizeof(int), CC_DEV) &&
@@ -734,7 +837,10 @@ static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int
      * input a projection */
     CcBuf *ax[5] = {ch->nq, ch->nq, ch->nq, xk, xv};
     const size_t axo[5] = {0, 0, 0, 0, 0};
-    int ok = sep && n == 1 && !ch->mx_rows ? cc_matmul_nx(aw, 5, ax, axo, ay, ayo)
+    /* a lone row through the fp8 matrices (ink2cc_af8): the five in one launch of the reference engine's kernel */
+    const int f8 = n == 1 && !ch->mx_rows ? cc_ink2_f8mv(&ch->t8[(size_t)i * 6], 5, ax, axo, ay, ayo, ch->f8xh) : -1;
+    int ok = f8 >= 0 ? f8
+           : sep && n == 1 && !ch->mx_rows ? cc_matmul_nx(aw, 5, ax, axo, ay, ayo)
            : sep ? cc_matmul_n(aw, 3, ch->nq, 0, ay, ayo, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
                    cc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n)
                  : cc_matmul_n(aw, 5, ch->nq, 0, ay, ayo, n);
@@ -833,6 +939,17 @@ static int ink2cc_attn_dyn_pb(Ink2CuChain *ch, Model *m, int i, int v, int n, in
            cc_ink2_kv_put(ch->kc[v], ch->vc[v], ch->kvs, ch->pb_dev, n, KV, hd, cap, (int)vs);
 }
 /* attention post-relattn (independent of pb): gate, K/V host-staging copy, o_proj */
+/* the attention's output projection: a lone row through its fp8 matrix (ink2cc_af8) by the reference engine's kernel */
+static int ink2cc_wo(Ink2CuChain *ch, int i, int n) {
+    if (n == 1 && !ch->mx_rows) {
+        ColiCudaTensor *t[1] = {ch->t8[(size_t)i * 6 + 5]};
+        CcBuf *x[1] = {ch->ctx}, *y[1] = {ch->a};
+        const size_t z[1] = {0};
+        const int r = cc_ink2_f8mv(t, 1, x, z, y, z, ch->f8xh);
+        if (r >= 0) return r;
+    }
+    return cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
+}
 static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvdst, size_t ko, size_t vstride) {
     Cfg *c = &m->c;
     int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
@@ -841,7 +958,7 @@ static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvds
     return cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate) &&
            cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) &&
            cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo) &&
-           cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
+           ink2cc_wo(ch, i, n);
 }
 /* state layer v's new K/V rows (kv: K, then V vstride floats on) into the host's cache, as
  * ink2_attention writes them */
@@ -1126,7 +1243,7 @@ static unsigned long long ink2g_fp(Ink2CuChain *ch) {
                     ch->q, ch->kvs, ch->r, ch->gt, ch->ctx, ch->a, ch->mo, ch->dyn, ch->ts, ch->lg, ch->fin, ch->outd, ch->pb_dev, ch->rel_part,
                     ch->h2d, ch->lgd, ch->kvd, ch->routed, ch->xpre, ch->xprev, ch->pblk,
                     ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], ch->hn2, ch->lz, ch->lf, ch->lgv,
-                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl, ch->lgv_d, ch->tk_scr, ch->tk_out};
+                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl, ch->lgv_d, ch->tk_scr, ch->tk_out, ch->f8xh};
     unsigned long long h = 0xcbf29ce484222325ULL;
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->rows);
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->vs_off);
