@@ -133,7 +133,8 @@ typedef struct {
     /* Q38_LM_MISS_AHEAD: a long segment's hybrid layer's misses (pa_mn, pa_ml) read from the file by threads (pa_th)
      * into the staging's bounce (ms_bounce) as its first pass runs; pa_bbusy[0]: a copy from it the host has not seen
      * end may still read it */
-    int pa_mlayer, pa_mn, *pa_ml, pa_th_on, pa_th_bad, pa_bbusy[2], pa_next; pthread_t pa_th[4];
+    int pa_mlayer, pa_mn, *pa_ml, pa_th_on, pa_th_bad, pa_bbusy[2], pa_next; pthread_t pa_th[32]; double pa_join_ms;
+    int pa_done, pa_fetched; unsigned long long pa_early;   /* reads ended (or skipped); the misses' copy issued in the first pass */
     uint8_t *pa_skip;   /* an expert the routes skipped: not read if its read has not started (the reader's next claim) */
     Model *pa_m; size_t pa_st; int64_t pa_gb, pa_db; unsigned long long pa_mlayers, pa_mexperts;
     /* Q38_LM_HYBRID_CARD: the segment's layer with every expert its rows take on the card (lmh_full: residents, the
@@ -4833,16 +4834,21 @@ static int q38cc_ms_load(Q38CChain *ch, Model *m, int i, int nc) {
     if (ch->pa_layer == i) cap -= ch->pa_np;   /* the places before the pooled experts copied ahead */
     if (cap > E) cap = E;
     if (ch->pa_mlayer == i) {   /* every miss of the layer read ahead (q38cc_pa_miss_start): all of them to their places */
-        for (int j = 0; j < ch->pa_mn; j++)   /* the ones these routes skip: not read where not started (unread bytes in their places, which no route reads) */
-            if (!cnt[ch->pa_ml[j]]) __atomic_store_n(&ch->pa_skip[j], 1, __ATOMIC_RELEASE);
+        if (!ch->pa_fetched)
+            for (int j = 0; j < ch->pa_mn; j++)   /* the ones these routes skip: not read where not started (unread bytes in their places, which no route reads) */
+                if (!cnt[ch->pa_ml[j]]) __atomic_store_n(&ch->pa_skip[j], 1, __ATOMIC_RELEASE);
+        const double tj = now_s();
         const int ok = q38cc_pa_miss_join(ch), nm = ch->pa_mn;
+        ch->pa_join_ms += (now_s() - tj) * 1e3;
         if (ok && st && nm <= cap) {
             for (int q = 0; q < nc; q++) cnt[cand[q]] = 0;
             const double t0 = now_s();
             const size_t pg = Q38CC_PAD(gb), span = 2 * pg + (size_t)db;
-            const CcFetch f = {cc_ptr(q38cc_pa_buf(ch)), 0, (size_t)(nm - 1) * st + span};
-            if (!cc_fetch(ch->dm_stage, &f, 1)) return 0;
-            ch->pa_bbusy[0] = 1;
+            if (!ch->pa_fetched) {   /* not up already (q38cc_pa_miss_poll) */
+                const CcFetch f = {cc_ptr(q38cc_pa_buf(ch)), 0, (size_t)(nm - 1) * st + span};
+                if (!cc_fetch(ch->dm_stage, &f, 1)) return 0;
+                ch->pa_bbusy[0] = 1;
+            }
             const char *dbase = (const char *)cc_dev_addr(ch->dm_stage);
             CcExpert *img = (CcExpert *)cc_ptr(ch->ms_img);
             memset(img, 0, (size_t)E * sizeof *img);
@@ -5032,10 +5038,12 @@ static void *q38cc_pa_reader(void *arg) {
     for (;;) {
         const int j = __atomic_fetch_add(&ch->pa_next, 1, __ATOMIC_ACQ_REL);
         if (j >= ch->pa_mn) break;
-        if (__atomic_load_n(&ch->pa_skip[j], __ATOMIC_ACQUIRE)) continue;
-        if (!q38cc_pr_read(ch->pa_m, ch->pa_mlayer, ch->pa_ml[j], bh + (size_t)j * ch->pa_st, ch->pa_gb, ch->pa_db))
+        if (!__atomic_load_n(&ch->pa_skip[j], __ATOMIC_ACQUIRE) &&
+            !q38cc_pr_read(ch->pa_m, ch->pa_mlayer, ch->pa_ml[j], bh + (size_t)j * ch->pa_st, ch->pa_gb, ch->pa_db))
             __atomic_store_n(&ch->pa_th_bad, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&ch->pa_done, 1, __ATOMIC_ACQ_REL);
     }
+    gguf_direct_release();   /* the thread's aligned read buffer: a reader lives one layer step */
     return NULL;
 }
 static int q38cc_pa_miss_join(Q38CChain *ch) {
@@ -5073,14 +5081,31 @@ static int q38cc_pa_miss_start(Q38CChain *ch, Model *m, int i, int gn) {
         ch->pa_bbusy[0] = ch->pa_bbusy[1] = 0;
     }
     ch->pa_m = m; ch->pa_st = st; ch->pa_gb = gb; ch->pa_db = db; ch->pa_mn = nm; ch->pa_mlayer = i; ch->pa_th_bad = 0; ch->pa_next = 0;
+    ch->pa_done = 0; ch->pa_fetched = 0;
     memset(ch->pa_skip, 0, (size_t)nm);
-    /* four readers, each a read in flight (the file's reads wait on the drive, not on the cores) */
-    const int nt = nm < 4 ? nm : 4;
+    /* readers, each a read in flight (the file's reads wait on the drive, not on the cores): Q38_LM_MISS_THREADS */
+    static int ntw = -1;
+    if (ntw < 0) { const char *e = getenv("Q38_LM_MISS_THREADS"); ntw = e && *e ? atoi(e) : 4; if (ntw < 1) ntw = 1; if (ntw > 32) ntw = 32; }
+    const int nt = nm < ntw ? nm : ntw;
     for (int t = 0; t < nt; t++) {
         if (pthread_create(&ch->pa_th[t], NULL, q38cc_pa_reader, ch)) break;
         ch->pa_th_on = t + 1;
     }
     if (!ch->pa_th_on) { ch->pa_mlayer = -1; ch->pa_mn = 0; }
+    return 1;
+}
+/* in the first pass, between its chunks: the layer's misses all read (q38cc_pa_miss_start) go up at once, beside the
+ * pass, instead of after the routes with the card waiting for them (8-10 ms a layer step on an 8 GB card's 88K
+ * prompt); the routes then only point the table at them. 1 issued or not yet, 0 failed */
+static int q38cc_pa_miss_poll(Q38CChain *ch, Model *m) {
+    if (!ch->pa_th_on || ch->pa_fetched || ch->pa_mlayer < 0 || __atomic_load_n(&ch->pa_done, __ATOMIC_ACQUIRE) < ch->pa_mn) return 1;
+    if (!q38cc_pa_miss_join(ch)) { ch->pa_mlayer = -1; return 1; }   /* a read failed: the routes' misses as before */
+    int64_t gb = 0, db = 0;
+    if (!q38cc_pool_types(m, ch->pa_mlayer, &gb, &db)) return 1;
+    const size_t pg = Q38CC_PAD(gb), span = 2 * pg + (size_t)db;
+    const CcFetch f = {cc_ptr(q38cc_pa_buf(ch)), 0, (size_t)(ch->pa_mn - 1) * ch->pa_st + span};
+    if (!cc_fetch(ch->dm_stage, &f, 1)) return 0;
+    ch->pa_bbusy[0] = 1; ch->pa_fetched = 1; ch->pa_early++;
     return 1;
 }
 /* A hybrid layer's pooled experts that the segment's rows take, into the staging once a segment, after the misses'
@@ -6854,6 +6879,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (!ok) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (pipe) { pend = k & 1; pend_n = n; pend_pb = pb; }
                 else q38cc_kv_down(ch, m, i, n, pb);
+                if (!q38cc_pa_miss_poll(ch, m)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
             if (pipe) {
@@ -8326,8 +8352,8 @@ static void q38cc_report(Model *m) {
         if (ch->pa_layers)
             fprintf(stderr, "[chain] qwen38: Q38_LM_POOL_AHEAD: %llu hybrid layer steps' pooled experts (%llu, %.1f GiB) copied as their "
                             "first pass ran, %llu of them read by the routes, %llu copied after them; %llu steps' misses (%llu) read from "
-                            "the file beside it (Q38_LM_POOL_AHEAD=0: after the routes)\n",
-                    ch->pa_layers, ch->pa_experts, ch->pa_bytes / (1 << 30), ch->pa_used, ch->pa_after, ch->pa_mlayers, ch->pa_mexperts);
+                            "the file beside it, %.1f ms waited for the reads after the routes, %llu steps' copied in the pass (Q38_LM_POOL_AHEAD=0: after the routes)\n",
+                    ch->pa_layers, ch->pa_experts, ch->pa_bytes / (1 << 30), ch->pa_used, ch->pa_after, ch->pa_mlayers, ch->pa_mexperts, ch->pa_join_ms, ch->pa_early);
         fprintf(stderr, "[chain] qwen38: Q38_LM_HYBRID_POOL: %llu hybrid layer steps had %llu pooled experts (%.1f GiB) copied to the "
                         "card once a segment (Q38_LM_HYBRID_POOL=0: each chunk reads them over the bus)\n",
                 ch->lmh_pool_layers, ch->lmh_pool_experts, ch->lmh_pool_bytes / 1073741824.0);

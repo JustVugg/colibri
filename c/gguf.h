@@ -440,6 +440,17 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
  * into an aligned buffer of its own and copies the n bytes out: the bytes are gguf_read's.
  * No twin, an aligned buffer refused or a short read: gguf_read. Safe in parallel. */
 #define GGUF_DIRECT_ALIGN 4096
+#if (defined(O_DIRECT) || defined(__APPLE__)) && !defined(_WIN32)
+/* the aligned buffer gguf_read_direct keeps per thread, up to 64 MiB */
+static __thread void *gguf_tl_buf;
+static __thread size_t gguf_tl_cap;
+#endif
+/* a thread that ends gives its read buffer back (one that lives a short while: it would leak it) */
+static inline void gguf_direct_release(void) {
+#if (defined(O_DIRECT) || defined(__APPLE__)) && !defined(_WIN32)
+    free(gguf_tl_buf); gguf_tl_buf = NULL; gguf_tl_cap = 0;
+#endif
+}
 static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
 #if (defined(O_DIRECT) || defined(__APPLE__)) && !defined(_WIN32)
     if (off < 0 || n < 0 || off > t->nbytes || n > t->nbytes - off) return -1;
@@ -450,14 +461,13 @@ static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, 
     const uint64_t a1 = (pos + (uint64_t)n + GGUF_DIRECT_ALIGN - 1) & ~(uint64_t)(GGUF_DIRECT_ALIGN - 1);
     /* the aligned buffer kept by the thread up to 64 MiB: each read's own above 128 KiB was an mmap, its pages
      * faulted in and an munmap (an expert's three tensors, three times a read) */
-    static __thread void *tl_buf; static __thread size_t tl_cap;
     const size_t need = (size_t)(a1 - a0);
     void *buf = NULL;
     int own = 1;
-    if (need <= tl_cap) { buf = tl_buf; own = 0; }
+    if (need <= gguf_tl_cap) { buf = gguf_tl_buf; own = 0; }
     else if (need <= ((size_t)64 << 20)) {
         void *nb = NULL;
-        if (posix_memalign(&nb, GGUF_DIRECT_ALIGN, need) == 0 && nb) { free(tl_buf); tl_buf = nb; tl_cap = need; buf = nb; own = 0; }
+        if (posix_memalign(&nb, GGUF_DIRECT_ALIGN, need) == 0 && nb) { free(gguf_tl_buf); gguf_tl_buf = nb; gguf_tl_cap = need; buf = nb; own = 0; }
     }
     if (!buf && (posix_memalign(&buf, GGUF_DIRECT_ALIGN, need) != 0 || !buf)) return gguf_read(g, t, dst, off, n);
     uint64_t got = 0;
