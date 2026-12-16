@@ -173,6 +173,9 @@ typedef struct {
     CcBuf *mixq, *mixq_src; int mixq_n;
     CcBuf *emb, *embd, *keys, *val, *gated, *normv;   /* emb: the PLE rows the host writes, embd: on the device */
     CcBuf *mixd, *lgd, *kvd, *outd, *hypd, *find, *routed, *cs, *pcs;
+    CcBuf *hyps;   /* a layer-major segment's streams down at its last layer, its chunks without a wait each (q38cc_l1_seg_ok) */
+    unsigned long long l1_async;   /* the segments whose last layer took that */
+    pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
     CcBuf *cs2, *pcs2, *kvd2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs and kvd (q38cc_lm_pipe) */
     CcBuf *outdev, *gpick;   /* a greedy caller's logits on the card and their picks down (q38cc_greedy_ok) */
     unsigned long long greedy_rows;
@@ -6704,10 +6707,12 @@ static int q38cc_lmh_table(Q38CChain *ch, Model *m, int i, int there) {
 static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                                 float *hyper_h, int want_streams, float *logit, int rows);
 /* q38cc_forward_lm_run, its time in lm_all_ms */
+static void q38cc_l1_join(Q38CChain *ch);
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                             float *hyper_h, int want_streams, float *logit, int rows) {
     const double t0 = now_s();
     const int r = q38cc_forward_lm_run(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
+    q38cc_l1_join(ch);   /* the caller's rows whole */
     ch->lm_all_ms += (now_s() - t0) * 1e3;
     if (ch->lm_mshyb) { ch->lm_mshyb = 0; ch->stage_dirty = 1; }   /* the next prompt's staging as its layers want it */
     if (r <= 0 && ch->lm_saids++ < 4)   /* not taken, or stopped, with the device alive: why */
@@ -6730,6 +6735,36 @@ static int q38cc_lm_async_on(void) {
 }
 /* the books of layer i's chunks [from, to) of the segment at g0 (their routes in lm_bkd), once their frames are done:
  * the loop's own books (q38cc_dm_books' for one layer), chunk by chunk */
+/* a layer-major segment's last layer when the caller wants its rows' streams (the MTP head's): the chunks' streams into
+ * one buffer of the segment's rows (pinned, at most 512 MiB and an eighth of the RAM free), so the chunks go without a
+ * wait each, and the host's copy into the caller's rows after the layer's one wait, on the team. Each chunk's frame
+ * waited for and its 64 MiB copied into fresh pages one by one left the card idle: an 88k-token prompt's 11 segments,
+ * 4 chunks each, 17 ms a chunk on an RTX PRO 4000. Q38_LM_L1_ASYNC=0: chunk by chunk */
+static int q38cc_l1_seg_ok(Q38CChain *ch, size_t bytes) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_L1_ASYNC"); on = !(e && *e == '0'); }
+    if (!on || bytes > ((size_t)512 << 20)) return 0;
+    if (cc_bytes(ch->hyps) >= bytes) return 1;
+    if ((double)bytes * 8 > compat_mem_available_gb() * 1e9) return 0;
+    return cc_reserve(&ch->hyps, bytes, CC_DOWN);
+}
+/* the copy into the caller's rows on a thread of its own while the card runs the next segment (the host's 256 MiB into
+ * fresh pages held the card 24 ms a segment); joined before the next segment's last layer writes hyps again and before
+ * the prompt's forward returns */
+static void *q38cc_l1_main(void *p) {
+    Q38CChain *ch = (Q38CChain *)p;
+    memcpy(ch->l1_dst, ch->l1_src, (size_t)ch->l1_n * ch->l1_W * sizeof(float));
+    return NULL;
+}
+static void q38cc_l1_join(Q38CChain *ch) {
+    if (ch->l1_live) { pthread_join(ch->l1_th, NULL); ch->l1_live = 0; }
+}
+static void q38cc_l1_start(Q38CChain *ch, float *dst, const float *src, int n, int W) {
+    q38cc_l1_join(ch);
+    ch->l1_dst = dst; ch->l1_src = src; ch->l1_n = n; ch->l1_W = W;
+    if (pthread_create(&ch->l1_th, NULL, q38cc_l1_main, ch) == 0) ch->l1_live = 1;
+    else q38cc_l1_main(ch);
+}
 static void q38cc_lm_books_after(Q38CChain *ch, Model *m, int i, int g0, int from, int to, int rows) {
     Cfg *c = &m->c; const int E = c->experts, K = c->topk;
     for (int c0 = from; c0 < to; c0 += rows) {
@@ -6743,7 +6778,7 @@ static void q38cc_lm_books_after(Q38CChain *ch, Model *m, int i, int g0, int fro
             if (ch->dm_res[(size_t)i * E + idv[j]] >= 2) ch->pool_reads++;
             else if (!ch->dm_res[(size_t)i * E + idv[j]]) ch->host_misses++;
         }
-        if (ch->own && ch->promo_rate > 0 && !ch->promo_partial) q38cc_heat_ids(ch, m, i, n, idv);
+        if (ch->own && ch->promo_rate > 0 && !ch->promo_partial) { q38cc_heat_ids(ch, m, i, n, idv); if (i == c->layers - 1) q38cc_heat_tick(ch, m, n); }
         ch->dn_where = Q38CC_DEV; ch->host_zero = 0;
     }
 }
@@ -7022,8 +7057,18 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             /* the group's chunks without a wait each (cc_submit(0)), their routes into lm_bkd for the books once the
              * layer's last frame is waited for: one wait a layer. Each chunk's frame waited for its own and the host
              * kept its books between, the card idle: an 88K prompt on an 8 GB card, 172 waits a layer */
-            const int async_ok = q38cc_lm_async_on() && !host_i && !q38cc_lm_prof() && i != L - 1 && !q38cc_df(m) &&
+            /* the last layer too where its chunks' streams have the segment's buffer (q38cc_l1_seg_ok) */
+            const int l1 = i == L - 1;
+            if (l1) q38cc_l1_join(ch);   /* the segment before's copy out of hyps */
+            const int async_ok = q38cc_lm_async_on() && !host_i && !q38cc_lm_prof() && !q38cc_df(m) &&
+                                 (!l1 || !want_streams || lazy || q38cc_l1_seg_ok(ch, (size_t)gn * W * 4)) &&
                                  cc_reserve(&ch->lm_bkd, (size_t)gn * K * sizeof(int), CC_DOWN);
+            if (async_ok && l1) ch->l1_async++;
+            /* the deferred chunks' rows from..to of the last layer: their streams to the caller, the last chunk's rows */
+            #define Q38CC_L1_FLUSH(from, to) do { if (l1 && (to) > (from)) { \
+                if (want_streams && !lazy) q38cc_l1_start(ch, hyper_h + (size_t)(from) * W, (const float *)cc_ptr(ch->hyps) + (size_t)((from) - g0) * W, (to) - (from), W); \
+                if (want_streams && lazy && (from) <= S - 1 && S - 1 < (to)) memcpy(hyper_h + (size_t)(S - 1) * W, cc_ptr(ch->hypd), (size_t)W * 4); \
+                nlast = (to) - ((to) - 1 - (from)) / rows * rows - (from); } } while (0)
             int n_def = 0, def_from = g0;
             for (int c0 = g0, gs = g0, ge = g0; c0 < g0 + gn; c0 += rows) {
                 int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows;
@@ -7047,7 +7092,10 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (ok) q38cc_df_tap(m, ch, i, n, c0 - g0);
                 /* the streams down (q38cc_forward reserved hypd): a lazy segment's last row only */
                 const int last_in = c0 <= S - 1 && S - 1 < c0 + n;
-                if (ok && want_streams && i == L - 1 && !lazy) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W);
+                const int def = async_ok && c0 < ge;   /* this chunk without its own wait */
+                if (ok && want_streams && i == L - 1 && !lazy)
+                    ok = def ? cc_copy(ch->hyps, (size_t)(c0 - g0) * W, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W)
+                             : cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W);
                 if (ok && want_streams && i == L - 1 && lazy && last_in) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(S - 1 - g0) * W, (size_t)W);
                 int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = n - lo0;
                 if (ok && i == L - 1 && lo0 < n && c0 + n > S - nlogits) {
@@ -7056,7 +7104,6 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                          cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)lo0 * H, ch->outd, (size_t)dst * V, lo_n);
                 }
                 double t0 = now_s();
-                const int def = async_ok && c0 < ge;
                 if (def) {
                     ok = ok && cc_copy(ch->lm_bkd, (size_t)(c0 - g0) * K, ch->dm_idsd, (size_t)i * ch->rows * K, (size_t)n * K) && cc_submit(0);
                     m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0;
@@ -7068,7 +7115,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 ok = ok && cc_submit(1);   /* the frame's stream: the next staged layer's copy goes on beside the next frames */
                 m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
                 if (!ok || (host_i && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) { if (hyb_i) q38cc_lmh_end(ch); free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
-                if (n_def) { q38cc_lm_books_after(ch, m, i, g0, def_from, c0, rows); n_def = 0; }   /* the frames before this one, done too */
+                if (n_def) { q38cc_lm_books_after(ch, m, i, g0, def_from, c0, rows); Q38CC_L1_FLUSH(def_from, c0); n_def = 0; }   /* the frames before this one, done too */
                 if (want_streams && i == L - 1 && !lazy) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);   /* the frame is done */
                 if (want_streams && i == L - 1 && lazy && last_in) memcpy(hyper_h + (size_t)(S - 1) * W, cc_ptr(ch->hypd), (size_t)W * 4);
                 if (prof) { const double tn = now_s(); ch->lm_prof_ms[9] += (tn - tp) * 1e3; tp = tn; }
@@ -7102,8 +7149,10 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (!cc_finish()) { if (hyb_i) q38cc_lmh_end(ch); free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 ch->wait_ms += (now_s() - t0) * 1e3;
                 q38cc_lm_books_after(ch, m, i, g0, def_from, g0 + gn, rows);
+                Q38CC_L1_FLUSH(def_from, g0 + gn);
                 ch->lm_async_layers++;
             }
+            #undef Q38CC_L1_FLUSH
             if (full_i && !q38cc_lmh_table(ch, m, i, 0)) { q38cc_lmh_end(ch); free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
             if (hyb_i) q38cc_lmh_end(ch);
             if (!host_i) ch->lm_moe_ms += (now_s() - tm) * 1e3;
@@ -8564,6 +8613,9 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: the K/V mirrors in pages: %llu steps' selections resolved, %llu pages of %d positions brought to "
                         "the pools since they were laid out\n", ch->kp_resolves, fills, ch->kpg_g.pg);
     }
+    if (ch->l1_async)
+        fprintf(stderr, "[chain] qwen38: Q38_LM_L1_ASYNC: %llu layer-major segments' last layers waited once, their streams down in "
+                        "one buffer (Q38_LM_L1_ASYNC=0: each chunk waited for)\n", ch->l1_async);
     if (ch->kh_kept)
         fprintf(stderr, "[chain] qwen38: Q38_KH_KEEP: %llu rows' codes left in the host's pages by the mirrors' growths, not coded again "
                         "(Q38_KH_KEEP=0: every row again)\n", ch->kh_kept);
