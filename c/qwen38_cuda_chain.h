@@ -317,7 +317,7 @@ typedef struct {
     unsigned long long host_misses, pr_from_file;
     int32_t *chg; int nchg;              /* table entries rewritten since the last write ([L*E] at most) */
     unsigned rng;
-    unsigned long long promos, promo_victims;
+    unsigned long long promos, promo_victims, lm_books_late;
     unsigned long long pool_reads;   /* slots a step's table read from the pool */
     /* the brake (q38cc_braked): the routes and pool reads of the last Q38CC_PROMO_WIN frames;
      * at promo_hits percent on the card or more nothing moves (the baselines: the counters at
@@ -7160,6 +7160,18 @@ static void q38cc_l1_start(Q38CChain *ch, float *dst, const float *src, int n, i
     if (pthread_create(&ch->l1_th, NULL, q38cc_l1_main, ch) == 0) ch->l1_live = 1;
     else q38cc_l1_main(ch);
 }
+/* A layer-major segment's layer ended with the host's one wait for its expert pass, then the books of its chunks' routes,
+ * and only then the next layer's first pass went: the card idle for the wait's return, the books and the launches, about
+ * 2 ms at each of an 88k-token prompt's layer boundaries on an RTX PRO 4000 Blackwell (the reference engine's prompt
+ * has no host wait between its layers). With the first pass's frame in flight the books of layer i wait instead for the
+ * end of layer i + 1's first pass, whose last wait has layer i's experts done, and its routes (lm_bkd) are still layer
+ * i's: layer i + 1's expert pass writes them. The segment's last layer keeps its wait (its streams go to the host).
+ * COLI_CUDA_LM_BOOKS_LATE=0: the wait at each layer's end */
+static int q38cc_lm_books_late_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_BOOKS_LATE"); on = !(e && *e == '0'); }
+    return on;
+}
 static void q38cc_lm_books_after(Q38CChain *ch, Model *m, int i, int g0, int from, int to, int rows) {
     Cfg *c = &m->c; const int E = c->experts, K = c->topk;
     for (int c0 = from; c0 < to; c0 += rows) {
@@ -7384,10 +7396,13 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             !q38cc_push_state(ch, m, pos_base + g0) || !q38cc_stage_from(ch, m, 0)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, -1); }
         ch->lm_up_ms += (now_s() - t_up) * 1e3;
         (void)q38cc_hns_seg(ch, m, gn);
+        /* a layer's books after the next layer's first pass is on its way (q38cc_lm_books_late_on): bk_i's chunks from..to */
+        int bk_i = -1, bk_from = 0, bk_to = 0;
+        #define Q38CC_BOOKS_LATE() do { if (bk_i >= 0) { q38cc_lm_books_after(ch, m, bk_i, g0, bk_from, bk_to, rows); ch->lm_async_layers++; bk_i = -1; } } while (0)
         for (int i = 0; i < L; i++) {
             /* a served prompt's STOP or CANCEL between two layers (prompt_break.h): 2, the caller
              * declines the step and q38_serve_prefill puts back the state it copied */
-            if (coli_prompt_break()) { cc_finish(); free(cs_all); return 2; }
+            if (coli_prompt_break()) { cc_finish(); Q38CC_BOOKS_LATE(); free(cs_all); return 2; }
             Layer *l = &m->L[i];
             /* the layer's attention (or DeltaNet) for every chunk first, then its experts for every
              * chunk: a chunk's experts read only its own rows, and the layer's copy over the bus runs
@@ -7447,6 +7462,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 const double t0 = now_s();
                 Q38CC_LM_DRAIN();
                 ch->wait_ms += (now_s() - t0) * 1e3;
+                Q38CC_BOOKS_LATE();   /* the layer before's experts ran before this pass's last chunk; lm_bkd still theirs */
                 ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0;
             }
             #undef Q38CC_LM_DRAIN
@@ -7550,7 +7566,11 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 Q38CC_BK(4);
                 if (prof) ch->lm_prof_ms[10] += (now_s() - tp) * 1e3;
             }
-            if (n_def) {   /* the layer's one wait, then the books of its chunks */
+            if (n_def && pipe && !hyb_i && i < L - 1 && q38cc_lm_books_late_on()) {   /* no wait: the next layer's first pass goes first */
+                bk_i = i; bk_from = def_from; bk_to = g0 + gn;
+                ch->dn_where = Q38CC_DEV; ch->host_zero = 0;   /* as the books leave them */
+                ch->lm_books_late++;
+            } else if (n_def) {   /* the layer's one wait, then the books of its chunks */
                 const double t0 = now_s();
                 if (!cc_finish()) { if (hyb_i) q38cc_lmh_end(ch); free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 ch->wait_ms += (now_s() - t0) * 1e3;
@@ -7563,6 +7583,8 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             if (hyb_i) q38cc_lmh_end(ch);
             if (!host_i) ch->lm_moe_ms += (now_s() - tm) * 1e3;
         }
+        Q38CC_BOOKS_LATE();
+        #undef Q38CC_BOOKS_LATE
         if (q38cc_df(m)) {   /* the segment's rows into the drafter's cache */
             if (!q38cc_frame_begin(ch)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, -1); }
             ch->hyp = NULL; ch->hoff = 0;
@@ -8939,6 +8961,9 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: Q38_LM_HYBRID_CARD: %llu hybrid layer steps ran with every expert their rows took on the "
                         "card (the staging held the misses and the pooled ones), %llu with the host's slots (Q38_LM_HYBRID_CARD=0: all)\n",
                 ch->lmh_full_layers, ch->lmh_part_layers);
+    if (ch->lm_books_late)
+        fprintf(stderr, "[chain] qwen38: %llu layer-major layers' books kept after the next layer's first pass, no wait at their end "
+                        "(COLI_CUDA_LM_BOOKS_LATE=0: each waited for)\n", ch->lm_books_late);
     if (ch->lmh_pool_layers)
         if (ch->lm_async_layers)
             fprintf(stderr, "[chain] qwen38: COLI_CUDA_CHAIN_LM_ASYNC: %llu layer-major expert passes waited once (%llu chunks without a "
