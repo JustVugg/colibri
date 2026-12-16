@@ -2731,6 +2731,567 @@ static int cc_dnrec_kh_fits(int dev, int blocks) {
     }
     return known[dev] == 1;
 }
+/* The recurrence of a prompt chunk in chunks of 32 tokens on the tensor cores (the WY form): within a chunk
+ * T = (I + A)^-1, A[t][i] = beta_t exp(g_t - g_i) k_t.k_i (i < t), the state's products and the update as
+ * matrix products, every product split in f16 hi / lo images (three mma, small terms first) of operands scaled
+ * by powers of two, so the sums stay within ~1e-6 of the f32 ones. cc_dntc_prep_k: a block per (chunk, value
+ * head), the Gram products, T, P = exp(g_t - g_i) q_t.k_i, the token scalars, written as the scan stages
+ * them; cc_dntc_scan_k: a block per (value head, column tile), the state slice in registers across every chunk
+ * of a super-block of 2048 tokens, the next chunk's operands copied by cp.async during this one. The rows' q
+ * and k come normalised from cc_dnprep_k (q times qscale). cc_dnrec_kh_k's per-token form took 1.64 s of an
+ * 88k-token prompt of Qwen3.8 on an RTX PRO 4000; this one is ~0.7. COLI_CUDA_DNREC_TC=0: cc_dnrec_kh_k. */
+#define CC_TC_CH 32
+#define CC_TC_HS 128
+#define CC_TC_GSB 2048
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#define CC_TC_SM80 1
+#else
+#define CC_TC_SM80 0
+#endif
+constexpr int CC_TC_GTP = CC_TC_CH + 1;          /* padded rows of the Gram arrays */
+constexpr int CC_TC_KP = CC_TC_HS + 8;           /* f16 k / q rows: 272 B, a ldmatrix's 8 rows on 8 distinct 16-B lanes */
+constexpr int CC_TC_VP = CC_TC_HS + 4;           /* f32 v rows */
+constexpr int CC_TC_PP = CC_TC_CH + 8;           /* f16 T / P rows */
+constexpr int CC_TC_CW = CC_TC_HS / 16;          /* warps a head: 16 value columns each */
+/* the scan's shared memory: k / q hi / lo and the token scalars double-buffered, v, T and P once (staged for the
+ * next chunk after this one's last read of them): 97,808 B, within the 101,376 B of a 99-KB card */
+constexpr size_t cc_tc_scan_smem = 2 * (4 * CC_TC_CH * CC_TC_KP * 2 + CC_TC_CH * 16) + CC_TC_CH * CC_TC_VP * 4 + 4 * CC_TC_CH * CC_TC_PP * 2 + 16;
+constexpr size_t cc_tc_prep_smem = (size_t)4 * CC_TC_CH * CC_TC_KP * 2 + 2 * CC_TC_CH * CC_TC_GTP * 4;
+static_assert(cc_tc_scan_smem == 97808, "cc_dntc_scan_k: the shared-memory plan");
+static_assert(CC_TC_CH * CC_TC_GTP * 4 <= 4 * CC_TC_CH * CC_TC_KP * 2, "cc_dntc_prep_k: A fits where the images were");
+__device__ __forceinline__ void cc_tc_cp4(void *smem, const void *gmem) {
+#if CC_TC_SM80
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+    *(float *)smem = *(const float *)gmem;
+#endif
+}
+__device__ __forceinline__ void cc_tc_cp16(void *smem, const void *gmem) {
+#if CC_TC_SM80
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(smem)), "l"(gmem));
+#else
+    *reinterpret_cast<float4 *>(smem) = *reinterpret_cast<const float4 *>(gmem);
+#endif
+}
+__device__ __forceinline__ void cc_tc_commit() {
+#if CC_TC_SM80
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cc_tc_wait_all() {
+#if CC_TC_SM80
+    asm volatile("cp.async.wait_all;\n" ::);
+#endif
+}
+/* the warp's largest of non-negative floats (their bits order as unsigned integers), under the full mask */
+__device__ __forceinline__ float cc_tc_wmax(float v) {
+#if CC_TC_SM80
+    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(v)));
+#else
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+#endif
+}
+__device__ __forceinline__ float cc_tc_pow2(int e) { return __int_as_float((e + 127) << 23); }
+/* the power of two that puts m = max |x| in [2^14, 2^15): f16 hi never overflows and the low part stays normal */
+__device__ __forceinline__ int cc_tc_sexp(float m) {
+    if (m == 0.0f) return 0;
+    const int e = 14 - ((__float_as_int(m) >> 23) - 127);
+    return e < -40 ? -40 : (e > 40 ? 40 : e);
+}
+__device__ __forceinline__ void cc_tc_ldsm(uint32_t (&r)[4], const void *smem) {
+#if CC_TC_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(smem)));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void)smem; __trap();
+#endif
+}
+__device__ __forceinline__ void cc_tc_ldsm_t(uint32_t (&r)[4], const void *smem) {
+#if CC_TC_SM80
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(smem)));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u; (void)smem; __trap();
+#endif
+}
+__device__ __forceinline__ void cc_tc_mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if CC_TC_SM80
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)c; (void)a; (void)b0; (void)b1; __trap();
+#endif
+}
+/* a split product's three passes, small terms first: lo.hi, hi.lo, hi.hi */
+__device__ __forceinline__ void cc_tc_mma3(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0, uint32_t bh1,
+                                           uint32_t bl0, uint32_t bl1) {
+    cc_tc_mma(c, al, bh0, bh1);
+    cc_tc_mma(c, ah, bl0, bl1);
+    cc_tc_mma(c, ah, bh0, bh1);
+}
+/* x0, x1 -> packed f16 hi and lo = f16(x - hi) */
+__device__ __forceinline__ void cc_tc_split(float x0, float x1, uint32_t &hi, uint32_t &lo) {
+    union { __half2 h; uint32_t u; } cv;
+    cv.h = __floats2half2_rn(x0, x1);
+    hi = cv.u;
+    const float2 r = __half22float2(cv.h);
+    cv.h = __floats2half2_rn(x0 - r.x, x1 - r.y);
+    lo = cv.u;
+}
+__device__ __forceinline__ void cc_tc_split4(uint16_t *hi, uint16_t *lo, float4 v, float scale) {
+    uint32_t h0, l0, h1, l1;
+    cc_tc_split(v.x * scale, v.y * scale, h0, l0);
+    cc_tc_split(v.z * scale, v.w * scale, h1, l1);
+    *reinterpret_cast<uint2 *>(hi) = make_uint2(h0, h1);
+    *reinterpret_cast<uint2 *>(lo) = make_uint2(l0, l1);
+}
+__device__ __forceinline__ float4 cc_tc_lds128(const float4 *p) {
+    float4 v;
+#if CC_TC_SM80
+    asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"((unsigned)__cvta_generic_to_shared(p)));
+#else
+    v = *p;
+#endif
+    return v;
+}
+/* X^T = S^T K^T and QS^T = S^T Q^T: A = the state x sA split per k16 step, B = the k and q images by ldmatrix */
+__device__ __forceinline__ void cc_tc_prod_state(const float (&s)[16][4], float sA, const uint16_t *kh, const uint16_t *kl,
+                                                 const uint16_t *qh, const uint16_t *ql, float (&xt)[4][4], float (&qs)[4][4]) {
+    const int lane = threadIdx.x & 31;
+    const int off = (8 * (lane >> 4) + (lane & 7)) * CC_TC_KP + 8 * ((lane >> 3) & 1);
+    #pragma unroll
+    for (int kk = 0; kk < CC_TC_HS / 16; ++kk) {
+        uint32_t ah[4], al[4];
+        cc_tc_split(s[2 * kk][0] * sA, s[2 * kk][1] * sA, ah[0], al[0]);
+        cc_tc_split(s[2 * kk][2] * sA, s[2 * kk][3] * sA, ah[1], al[1]);
+        cc_tc_split(s[2 * kk + 1][0] * sA, s[2 * kk + 1][1] * sA, ah[2], al[2]);
+        cc_tc_split(s[2 * kk + 1][2] * sA, s[2 * kk + 1][3] * sA, ah[3], al[3]);
+        #pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int o = off + 16 * hf * CC_TC_KP + 16 * kk;
+            uint32_t bh[4], bl[4];
+            cc_tc_ldsm(bh, kh + o);
+            cc_tc_ldsm(bl, kl + o);
+            cc_tc_mma3(xt[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            cc_tc_mma3(xt[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            cc_tc_ldsm(bh, qh + o);
+            cc_tc_ldsm(bl, ql + o);
+            cc_tc_mma3(qs[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            cc_tc_mma3(qs[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+    }
+}
+/* o^T += (sD D^T)(P^T images), and D^T += (sY Y^T)(T^T images): the tiles above the diagonal left out */
+__device__ __forceinline__ void cc_tc_prod_dt(const float (&dt)[4][4], float sD, const uint16_t *ph, const uint16_t *pl, float (&ot)[4][4]) {
+    const int lane = threadIdx.x & 31;
+    const int off = (8 * (lane >> 4) + (lane & 7)) * CC_TC_PP + 8 * ((lane >> 3) & 1);
+    #pragma unroll
+    for (int ks = 0; ks < CC_TC_CH / 16; ++ks) {
+        uint32_t ah[4], al[4];
+        cc_tc_split(dt[2 * ks][0] * sD, dt[2 * ks][1] * sD, ah[0], al[0]);
+        cc_tc_split(dt[2 * ks][2] * sD, dt[2 * ks][3] * sD, ah[1], al[1]);
+        cc_tc_split(dt[2 * ks + 1][0] * sD, dt[2 * ks + 1][1] * sD, ah[2], al[2]);
+        cc_tc_split(dt[2 * ks + 1][2] * sD, dt[2 * ks + 1][3] * sD, ah[3], al[3]);
+        #pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            if (ks == 1 && hf == 0) continue;
+            const int o = off + 16 * hf * CC_TC_PP + 16 * ks;
+            uint32_t bh[4], bl[4];
+            cc_tc_ldsm(bh, ph + o);
+            cc_tc_ldsm(bl, pl + o);
+            cc_tc_mma3(ot[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            cc_tc_mma3(ot[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+    }
+}
+/* S^T += Dd^T K: B = the k images read the other way by ldmatrix.trans */
+__device__ __forceinline__ void cc_tc_update(float (&s)[16][4], const float (&dd)[4][4], const uint16_t *kh, const uint16_t *kl) {
+    const int lane = threadIdx.x & 31;
+    const int off = (8 * ((lane >> 3) & 1) + (lane & 7)) * CC_TC_KP + 8 * (lane >> 4);
+    #pragma unroll
+    for (int ks = 0; ks < CC_TC_CH / 16; ++ks) {
+        uint32_t ah[4], al[4];
+        cc_tc_split(dd[2 * ks][0], dd[2 * ks][1], ah[0], al[0]);
+        cc_tc_split(dd[2 * ks][2], dd[2 * ks][3], ah[1], al[1]);
+        cc_tc_split(dd[2 * ks + 1][0], dd[2 * ks + 1][1], ah[2], al[2]);
+        cc_tc_split(dd[2 * ks + 1][2], dd[2 * ks + 1][3], ah[3], al[3]);
+        #pragma unroll
+        for (int hf = 0; hf < CC_TC_HS / 16; ++hf) {
+            const int o = off + 16 * ks * CC_TC_KP + 16 * hf;
+            uint32_t bh[4], bl[4];
+            cc_tc_ldsm_t(bh, kh + o);
+            cc_tc_ldsm_t(bl, kl + o);
+            cc_tc_mma3(s[2 * hf], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            cc_tc_mma3(s[2 * hf + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+    }
+}
+/* the key head of value head vh, and whether vh is its first (that block writes the key head's k / q images) */
+__device__ __forceinline__ int cc_tc_khead(const CcDnRec &p, int vh, bool *first) {
+    if (p.flags & 4) { *first = vh < p.KH; return vh % p.KH; }
+    const int vpk = p.VH / p.KH;
+    *first = vh % vpk == 0;
+    return vh / vpk;
+}
+__global__ static void __launch_bounds__(256) cc_dntc_prep_k(const float *__restrict__ qk, const float *__restrict__ ab,
+        const float *__restrict__ prm, uint16_t *__restrict__ ti, float *__restrict__ te, float4 *__restrict__ sc,
+        uint16_t *__restrict__ kq, uint16_t *__restrict__ pi, int t0, CcDnRec p) {
+    COLI_PDL_WAIT();
+    constexpr int GCH = CC_TC_CH, GTS = CC_TC_HS, GTP = CC_TC_GTP, KP = CC_TC_KP;
+    extern __shared__ __align__(16) float gsm[];
+    uint16_t *im = reinterpret_cast<uint16_t *>(gsm);   /* [4][GCH][KP]  k hi, k lo, q hi, q lo (x 2^8) */
+    float *skk = gsm + 4 * GCH * KP / 2;                /* [GCH][GTP]  k_t.k_i */
+    float *sqk = skk + GCH * GTP;                       /* [GCH][GTP]  q_t.k_i */
+    float *sa = gsm;                                    /* A, over the images once they are read */
+    const int vh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nk = p.KH, nv = p.VH;
+    bool first;
+    const int qh = cc_tc_khead(p, vh, &first);
+    const int tb = t0 + ch * GCH, n = min(GCH, p.S - tb), i = lane;
+    const bool pv = warp < 2 && i < n;
+    float b = 0.0f, gam = 0.0f;
+    if (pv) {
+        const float alog = prm[p.prm_off + vh], dtb = prm[p.prm_off + nv + vh];
+        gam = ((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(ab[p.a_off + (size_t)(tb + i) * p.a_row + vh] + dtb);
+        b = 1.0f / (1.0f + expf(-ab[p.b_off + (size_t)(tb + i) * p.b_row + vh]));
+    }
+    {
+        constexpr int NP = GCH * GTS / 4 / 256;
+        float4 kv[NP], qv[NP];
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int pp = tid + 256 * m, t = pp / (GTS / 4), r = (pp % (GTS / 4)) * 4;
+            const float *row = qk + ((size_t)(tb + t) * 2) * nk * GTS + (size_t)qh * GTS + r;
+            kv[m] = t < n ? *reinterpret_cast<const float4 *>(row + (size_t)nk * GTS) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qv[m] = t < n ? *reinterpret_cast<const float4 *>(row) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        uint16_t *img = kq + ((size_t)ch * nk + qh) * 4 * GCH * GTS;
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int pp = tid + 256 * m, t = pp / (GTS / 4), r = (pp % (GTS / 4)) * 4, o = t * KP + r;
+            cc_tc_split4(im + o, im + GCH * KP + o, kv[m], 256.0f);
+            cc_tc_split4(im + 2 * GCH * KP + o, im + 3 * GCH * KP + o, qv[m], 256.0f);
+            if (first) {
+                cc_tc_split4(img + t * GTS + r, img + GCH * GTS + t * GTS + r, kv[m], 256.0f);
+                cc_tc_split4(img + 2 * GCH * GTS + t * GTS + r, img + 3 * GCH * GTS + t * GTS + r, qv[m], 256.0f);
+            }
+        }
+    }
+    __syncthreads();
+    {   /* the Gram products on the tensor cores: warp w takes product w >> 2 (k.k, q.k), a 16 x 16 tile; x 2^16 */
+        const int pr = warp >> 2, mt = (warp >> 1) & 1, np = warp & 1;
+        const uint16_t *ah_ = im + 2 * pr * GCH * KP + (16 * mt + (lane & 7) + 8 * ((lane >> 3) & 1)) * KP + 8 * (lane >> 4);
+        const uint16_t *bh_ = im + (16 * np + 8 * (lane >> 4) + (lane & 7)) * KP + 8 * ((lane >> 3) & 1);
+        float c[2][4] = {};
+        #pragma unroll
+        for (int kk = 0; kk < GTS / 16; ++kk) {
+            uint32_t ah[4], al[4], bh[4], bl[4];
+            cc_tc_ldsm(ah, ah_ + 16 * kk);
+            cc_tc_ldsm(al, ah_ + GCH * KP + 16 * kk);
+            cc_tc_ldsm(bh, bh_ + 16 * kk);
+            cc_tc_ldsm(bl, bh_ + GCH * KP + 16 * kk);
+            cc_tc_mma3(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            cc_tc_mma3(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+        float *g = pr ? sqk : skk;
+        const int gid = lane >> 2, tig = lane & 3;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int t = 16 * mt + gid + 8 * (q >> 1), ii = 16 * np + 8 * j + 2 * tig + (q & 1);
+                g[t * GTP + ii] = ii <= t ? c[j][q] * cc_tc_pow2(-16) : 0.0f;
+            }
+    }
+    __syncthreads();
+    if (warp >= 2) return;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {   /* the chunk's running sum of the log decays */
+        const float u = __shfl_up_sync(0xffffffffu, gam, o);
+        if (lane >= o) gam += u;
+    }
+    if (warp >= 1) {   /* P x 2^8 as f16 hi / lo, and the token scalars */
+        uint16_t *Ph = pi + ((size_t)ch * nv + vh) * 2 * GCH * GCH, *Pl = Ph + GCH * GCH;
+        #pragma unroll
+        for (int t = 0; t < GCH; ++t) {
+            const float gt = __shfl_sync(0xffffffffu, gam, t);
+            const float pv2 = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
+            const __half hi = __float2half_rn(pv2);
+            Ph[t * GCH + i] = __half_as_ushort(hi);
+            Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(pv2 - __half2float(hi)));
+        }
+        const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
+        sc[((size_t)ch * nv + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        return;
+    }
+    float *a = sa;
+    #pragma unroll
+    for (int t = 0; t < GCH; ++t) {
+        const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
+        a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+    }
+    __syncwarp();
+    /* T = (I + A)^-1 by forward substitution, lane i its column in registers */
+    float tv[GCH];
+    tv[0] = i == 0 ? 1.0f : 0.0f;
+    #pragma unroll
+    for (int t = 1; t < GCH; ++t) {
+        float v = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < t; ++k) v = fmaf(-a[t * GTP + k], tv[k], v);
+        tv[t] = i < t ? v : (i == t ? 1.0f : 0.0f);
+    }
+    float mt4[4] = {};
+    #pragma unroll
+    for (int t = 0; t < GCH; ++t) mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
+    const int et = cc_tc_sexp(cc_tc_wmax(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3]))));
+    const float sT = cc_tc_pow2(et);
+    uint16_t *Th = ti + ((size_t)ch * nv + vh) * 2 * GCH * GCH, *Tl = Th + GCH * GCH;
+    #pragma unroll
+    for (int t = 0; t < GCH; ++t) {
+        const float x = tv[t] * sT;
+        const __half hi = __float2half_rn(x);
+        Th[t * GCH + i] = __half_as_ushort(hi);
+        Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+    }
+    if (i == 0) te[(size_t)ch * nv + vh] = cc_tc_pow2(-et);
+}
+/* a block per (value head, column tile of 128 / NTL), GTC_CW / NTL warps of 16 columns, the state slice in registers */
+template <int NTL>
+__global__ static void __launch_bounds__(CC_TC_CW * 32, 1) cc_dntc_scan_k(float *__restrict__ st, const float *__restrict__ cv,
+        const uint16_t *__restrict__ tig_, const float *__restrict__ teg, const float4 *__restrict__ scg, const uint16_t *__restrict__ kqg,
+        const uint16_t *__restrict__ pig, float *__restrict__ y, int t0, int nch, CcDnRec p) {
+    COLI_PDL_WAIT();
+    constexpr int GCH = CC_TC_CH, GTS = CC_TC_HS, KP = CC_TC_KP, VP = CC_TC_VP, PP = CC_TC_PP, NT = (CC_TC_CW / NTL) * 32;
+    extern __shared__ __align__(16) unsigned char cc_tc_sm[];
+    uint16_t *kh = reinterpret_cast<uint16_t *>(cc_tc_sm);              /* [2][GCH][KP]  k x 2^8 hi */
+    uint16_t *kl = kh + 2 * GCH * KP;
+    uint16_t *qh = kl + 2 * GCH * KP;
+    uint16_t *ql = qh + 2 * GCH * KP;
+    float *sv = reinterpret_cast<float *>(ql + 2 * GCH * KP);           /* [GCH][VP]  v */
+    uint16_t *th = reinterpret_cast<uint16_t *>(sv + GCH * VP);         /* [GCH][PP]  T x 2^et hi / lo */
+    uint16_t *tl = th + GCH * PP;
+    uint16_t *ph = tl + GCH * PP;                                       /* [GCH][PP]  P x 2^8 hi / lo */
+    uint16_t *pl = ph + GCH * PP;
+    float4 *sc = reinterpret_cast<float4 *>(pl + GCH * PP);             /* [2][GCH]  beta, exp(g), exp(gL - g), g */
+    float *ste = reinterpret_cast<float *>(sc + 2 * GCH);               /* [2]  2^-et */
+    const int nk = p.KH, nv = p.VH, vh = blockIdx.x / NTL, cb = (blockIdx.x % NTL) * (GTS / NTL);
+    bool first;
+    const int qhd = cc_tc_khead(p, vh, &first);
+    (void)first;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const float *vrow = cv + p.cv_off + 2 * (size_t)p.Ktot + (size_t)vh * GTS + cb;
+    auto stage = [&](int ch, int b, int parts) {
+        const int c_t0 = t0 + ch * GCH, n = min(GCH, p.S - c_t0);
+        if (parts & 1) {
+            const uint16_t *img = kqg + ((size_t)ch * nk + qhd) * 4 * GCH * GTS;
+            #pragma unroll
+            for (int m = 0; m < 4 * GCH * GTS / 8 / NT; ++m) {
+                const int pc = tid + NT * m, imx = pc / (GCH * GTS / 8), t = (pc % (GCH * GTS / 8)) / (GTS / 8), r = (pc % (GTS / 8)) * 8;
+                uint16_t *dst = (imx == 0 ? kh : imx == 1 ? kl : imx == 2 ? qh : ql) + (b * GCH + t) * KP + r;
+                cc_tc_cp16(dst, img + (imx * GCH + t) * GTS + r);
+            }
+            if (tid < GCH) cc_tc_cp16(sc + b * GCH + tid, scg + ((size_t)ch * nv + vh) * GCH + tid);
+            if (tid == 0) cc_tc_cp4(ste + b, teg + (size_t)ch * nv + vh);
+        }
+        if (parts & 2) {
+            #pragma unroll
+            for (int m = 0; m < GCH * (GTS / NTL) / 4 / NT; ++m) {
+                const int pp = tid + NT * m, t = pp / (GTS / NTL / 4), r = (pp % (GTS / NTL / 4)) * 4;
+                float *dst = sv + t * VP + r;
+                if (t < n) cc_tc_cp16(dst, vrow + (size_t)(c_t0 + t) * p.cv_row + r);
+                else *reinterpret_cast<float4 *>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            #pragma unroll
+            for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
+                const int pc = tid + NT * m, imx = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), ii = (pc % (GCH / 8)) * 8;
+                const size_t src = ((((size_t)ch * nv + vh) * 2 + imx) * GCH + t) * GCH + ii;
+                const int dst = t * PP + ii;
+                cc_tc_cp16((imx ? tl : th) + dst, tig_ + src);
+                cc_tc_cp16((imx ? pl : ph) + dst, pig + src);
+            }
+        }
+        cc_tc_commit();
+    };
+    const int c0 = 16 * warp, ca = cb + c0;
+    float *sbase = st + p.st_off + (size_t)vh * GTS * GTS;
+    float s[16][4];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float *q = sbase + (size_t)(8 * j + 2 * tig) * GTS + ca + gid;
+        s[j][0] = q[0]; s[j][1] = q[GTS]; s[j][2] = q[8]; s[j][3] = q[GTS + 8];
+    }
+    stage(0, 0, 3);
+    for (int ch = 0; ch < nch; ++ch) {
+        const int b = ch & 1, c_t0 = t0 + ch * GCH, n = min(GCH, p.S - c_t0);
+        cc_tc_wait_all();
+        __syncthreads();
+        if (ch + 1 < nch) stage(ch + 1, b ^ 1, 1);
+        const uint16_t *bkh = kh + b * GCH * KP, *bkl = kl + b * GCH * KP, *bqh = qh + b * GCH * KP, *bql = ql + b * GCH * KP;
+        const float4 *bsc = sc + b * GCH;
+        /* (a) X^T = S^T K^T and QS^T = S^T Q^T, the state x 2^es */
+        float m8[8] = {};
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) m8[(2 * j + (q >> 1)) & 7] = fmaxf(m8[(2 * j + (q >> 1)) & 7], fabsf(s[j][q]));
+        const float mm = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
+        const int es = cc_tc_sexp(cc_tc_wmax(mm));
+        float xt[4][4] = {}, qs[4][4] = {};
+        cc_tc_prod_state(s, cc_tc_pow2(es), bkh, bkl, bqh, bql, xt, qs);
+        /* (b) Y^T = beta_i (V^T - e'_i X^T) */
+        const float eS = cc_tc_pow2(-(8 + es));
+        float yt[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float4 s0 = cc_tc_lds128(bsc + 8 * nt + 2 * tig), s1 = cc_tc_lds128(bsc + 8 * nt + 2 * tig + 1);
+            const float *v = sv + (8 * nt + 2 * tig) * VP + c0 + gid;
+            const float e0 = s0.y * eS, e1 = s1.y * eS;
+            yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], v[0]);
+            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[VP]);
+            yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], v[8]);
+            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[VP + 8]);
+        }
+        /* (c) D^T = Y^T T^T */
+        float my4[4] = {};
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) my4[q] = fmaxf(my4[q], fabsf(yt[nt][q]));
+        const int ey = cc_tc_sexp(cc_tc_wmax(fmaxf(fmaxf(my4[0], my4[1]), fmaxf(my4[2], my4[3]))));
+        float dt[4][4] = {};
+        cc_tc_prod_dt(yt, cc_tc_pow2(ey), th, tl, dt);
+        const float sYT = cc_tc_pow2(-ey) * ste[b];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) dt[nt][q] *= sYT;
+        /* (d) o^T = e_t QS^T + D^T P^T */
+        float md4[4] = {};
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) md4[q] = fmaxf(md4[q], fabsf(dt[nt][q]));
+        const int ed = cc_tc_sexp(cc_tc_wmax(fmaxf(fmaxf(md4[0], md4[1]), fmaxf(md4[2], md4[3]))));
+        const float sD = cc_tc_pow2(ed), sO = cc_tc_pow2(ed + 8), sOi = cc_tc_pow2(-(ed + 8)), eO = cc_tc_pow2(ed - es);
+        float ot[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float e0 = cc_tc_lds128(bsc + 8 * nt + 2 * tig).y * eO, e1 = cc_tc_lds128(bsc + 8 * nt + 2 * tig + 1).y * eO;
+            ot[nt][0] = qs[nt][0] * e0; ot[nt][1] = qs[nt][1] * e1; ot[nt][2] = qs[nt][2] * e0; ot[nt][3] = qs[nt][3] * e1;
+        }
+        cc_tc_prod_dt(dt, sD, ph, pl, ot);
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int t = 8 * nt + 2 * tig + (q & 1);
+                if (t < n) y[p.y_off + (size_t)(c_t0 + t) * p.y_row + (size_t)vh * GTS + ca + gid + 8 * (q >> 1)] = ot[nt][q] * sOi;
+            }
+        __syncthreads();   /* v, T and P of this chunk are dead: the next chunk's land during (e) */
+        if (ch + 1 < nch) stage(ch + 1, 0, 2);
+        /* (e) S^T = eL S^T + Dd^T K, Dd^T = exp(gL - g_i) D^T */
+        const float sPre = cc_tc_lds128(bsc + GCH - 1).y * sO;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) s[j][q] *= sPre;
+        float dd[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float f0 = cc_tc_lds128(bsc + 8 * nt + 2 * tig).z * sD, f1 = cc_tc_lds128(bsc + 8 * nt + 2 * tig + 1).z * sD;
+            dd[nt][0] = dt[nt][0] * f0; dd[nt][1] = dt[nt][1] * f1; dd[nt][2] = dt[nt][2] * f0; dd[nt][3] = dt[nt][3] * f1;
+        }
+        cc_tc_update(s, dd, bkh, bkl);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) s[j][q] *= sOi;
+    }
+    if (tid == 0) COLI_PDL_TRIGGER();
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float *q = sbase + (size_t)(8 * j + 2 * tig) * GTS + ca + gid;
+        q[0] = s[j][0]; q[GTS] = s[j][1]; q[8] = s[j][2]; q[GTS + 8] = s[j][3];
+    }
+}
+/* the prep's scratch for a super-block (one a device, grown as needed and kept): T images, their scales, the token
+ * scalars, the k / q images, the P images */
+static size_t cc_dntc_bytes(int nk, int nv, int nb) {
+    return (size_t)nb * nv * 2 * CC_TC_CH * CC_TC_CH * 2 + (size_t)nb * nv * 4 + (size_t)nb * nv * CC_TC_CH * 16 +
+           (size_t)nb * nk * 4 * CC_TC_CH * CC_TC_HS * 2 + (size_t)nb * nv * 2 * CC_TC_CH * CC_TC_CH * 2 + 16;
+}
+/* 1 launched, 0 not taken here (the caller runs cc_dnrec_kh_k): needs the q / k arrays of cc_dnprep_k in qk */
+static int cc_dntc_run(CcCtx *c, const float *cv, const float *ab, const float *prm, const float *qk, float *st, float *y,
+                       const CcDnRec *p, int KD) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_DNREC_TC"); on = !(e && *e == '0'); }
+    if (!on || KD != CC_TC_HS || p->VD != CC_TC_HS || p->KH <= 0 || p->VH % p->KH || p->snap_row >= 0 || p->snap_n > 0 ||
+        p->S < 2 * CC_TC_CH || (p->y_row % 4) || (p->y_off % 4) || (p->st_off % 4)) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void)cudaGetLastError(); return 0; }
+    static int known[16];   /* 0 not asked, else 1 + the column tiles a head */
+    if (!known[dev]) {
+        int major = 0, sms = 0, smem = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        int ntl = 1;   /* the most of 1, 2, 4, 8 tiles a head that keep the heads' blocks within one wave */
+        while (ntl < 8 && p->VH * ntl * 2 <= sms) ntl *= 2;
+        int ok = major >= 8 && (size_t)smem >= cc_tc_scan_smem;
+        if (ok) {
+            ok = cudaFuncSetAttribute(cc_dntc_scan_k<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_scan_k<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_scan_k<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_scan_k<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_scan_smem) == cudaSuccess &&
+                 cudaFuncSetAttribute(cc_dntc_prep_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)cc_tc_prep_smem) == cudaSuccess;
+            if (!ok) (void)cudaGetLastError();
+        }
+        known[dev] = ok ? 1 + ntl : -1;
+    }
+    if (known[dev] < 0) return 0;
+    const int ntl = known[dev] - 1;
+    static unsigned char *bufs[16];
+    static size_t sizes[16];
+    const int nb = (p->S < CC_TC_GSB ? p->S + CC_TC_CH - 1 : CC_TC_GSB) / CC_TC_CH;
+    const size_t need = cc_dntc_bytes(p->KH, p->VH, nb);
+    if (!bufs[dev] || sizes[dev] < need) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(c->stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return 0; }
+        /* what this chunk's rows need (the chain's reserve counts it for its rows, cc_dntc_bytes): a larger call
+         * grows it, the stream's kernels that read the old one done first */
+        unsigned char *np = nullptr;
+        if (bufs[dev]) {
+            if (cudaStreamSynchronize(c->stream) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+            (void)cudaFree(bufs[dev]); bufs[dev] = nullptr; sizes[dev] = 0;
+        }
+        if (cudaMalloc((void **)&np, need) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        sizes[dev] = need;
+        bufs[dev] = np;
+    }
+    const int nv = p->VH, nk = p->KH;
+    for (int t0 = 0; t0 < p->S; t0 += CC_TC_GSB) {
+        const int nch = ((p->S - t0 < CC_TC_GSB ? p->S - t0 : CC_TC_GSB) + CC_TC_CH - 1) / CC_TC_CH;
+        unsigned char *q = bufs[dev];
+        const size_t tiB = (size_t)nch * nv * 2 * CC_TC_CH * CC_TC_CH * 2, teB = (size_t)nch * nv * 4, scB = (size_t)nch * nv * CC_TC_CH * 16,
+                     kqB = (size_t)nch * nk * 4 * CC_TC_CH * CC_TC_HS * 2;
+        uint16_t *ti = reinterpret_cast<uint16_t *>(q);
+        float *te = reinterpret_cast<float *>(q + tiB);
+        float4 *sc = reinterpret_cast<float4 *>(q + ((tiB + teB + 15) & ~(size_t)15));
+        uint16_t *kq = reinterpret_cast<uint16_t *>(q + ((tiB + teB + 15) & ~(size_t)15) + scB);
+        uint16_t *pi = reinterpret_cast<uint16_t *>(q + ((tiB + teB + 15) & ~(size_t)15) + scB + kqB);
+        coli_launch(cc_dntc_prep_k, dim3((unsigned)nch, (unsigned)nv), dim3(256), cc_tc_prep_smem, c->stream, qk, ab, prm, ti, te, sc, kq, pi, t0, *p);
+        #define CC_TC_SCAN(N_) coli_launch(cc_dntc_scan_k<N_>, dim3((unsigned)(nv * N_)), dim3((CC_TC_CW / N_) * 32), cc_tc_scan_smem, c->stream, \
+                                           st, cv, (const uint16_t *)ti, (const float *)te, (const float4 *)sc, (const uint16_t *)kq, (const uint16_t *)pi, y, t0, nch, *p)
+        if (ntl == 8) CC_TC_SCAN(8);
+        else if (ntl == 4) CC_TC_SCAN(4);
+        else if (ntl == 2) CC_TC_SCAN(2);
+        else CC_TC_SCAN(1);
+        #undef CC_TC_SCAN
+    }
+    return 1;
+}
 /* the value heads a key head has where cc_dnrec_kh_k takes the call, else 0 */
 static int cc_dnrec_kh_vpk(const CcDnRec *p, int KD) {
     static int off = -1;
@@ -5807,12 +6368,14 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
              * Keep the standard split-column dot products and sequential state updates. */
             if (prepare_recurrence) cc_dnrec_prep_k<<<grid1((size_t)p->S * 2 * p->KH, 8), 256, 0, c->stream>>>(a, b, pr, qk, *p);
             else coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
-            const int vpk = cc_dnrec_kh_vpk(p, KD);   /* a key head's value heads together where every block fits at once */
+            const int tc = !prepare_recurrence && cc_dntc_run(c, a, b, pr, qk, s, yy, p, KD);   /* the chunks on the tensor cores */
+            const int vpk = tc ? 0 : cc_dnrec_kh_vpk(p, KD);   /* a key head's value heads together where every block fits at once */
             const dim3 gk((unsigned)(p->KH * (p->VD / CC_KH_CB))), bk(CC_KH_CB, CC_KH_RG);
             dim3 g((unsigned)p->VH, (unsigned)((p->VD + cb - 1) / cb));
             #define CC_DS(P_, C_) do { if (KD == 64) coli_launch(cc_dnrec_split_k<64, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); \
                                         else coli_launch(cc_dnrec_split_k<128, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); } while (0)
-            if (vpk == 1) coli_launch(cc_dnrec_kh_k<1>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
+            if (tc) {}
+            else if (vpk == 1) coli_launch(cc_dnrec_kh_k<1>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
             else if (vpk == 2) coli_launch(cc_dnrec_kh_k<2>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
             else if (vpk == 3) coli_launch(cc_dnrec_kh_k<3>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);
             else if (vpk == 4) coli_launch(cc_dnrec_kh_k<4>, gk, bk, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p);

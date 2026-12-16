@@ -723,6 +723,12 @@ static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
                      q38cc_kvq_scratch(c, cap);
     else b += (size_t)n_attn * (2 * kvo * cap * (p->kvh ? 2 : F) + (idx * cap + idx * nb) * F);
     b += (size_t)(L + head - n_attn) * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
+    if (L + head > n_attn && c->dn_kdim == 128 && c->dn_vdim == 128) {
+        /* the prep's scratch of a chunk's rows on the tensor cores (cuda_chain.cu, cc_dntc_bytes): a 32-row chunk's T
+         * and P images, their scales and scalars a value head, its k / q images a key head; at most 2048 rows */
+        size_t nb = ((size_t)(p->rows < 2048 ? p->rows : 2048) + 31) / 32, nv = (size_t)c->dn_vheads, nk = (size_t)c->dn_kheads;
+        b += nb * (nv * (2 * 32 * 32 * 2 * 2 + 4 + 32 * 16) + nk * 4 * 32 * 128 * 2) + 16;
+    }
     size_t W = c->hc_width, H = c->hidden, E = c->experts;
     b += (size_t)p->rows * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
     /* a verify's copies of the DeltaNet state and rings (q38cc_spec_slots), the routed experts'

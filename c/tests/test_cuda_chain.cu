@@ -134,7 +134,7 @@ static void ref_dnconv(const float *in, const float *w, float *ring, float *out,
 static float softplus(float x) { if (x > 20.f) return x; float e = expf(x); return e < 1e-4f ? e - 0.5f * e * e : logf(1.f + e); }
 static void ref_dnrec(int KD, const float *cv, const float *ab, const float *z, float *st, const float *prm, float *y, float *snap, const CcDnRec *p) {
     for (int h = 0; h < p->VH; h++) {
-        int kh = h / (p->VH / p->KH); float *S = st + p->st_off + h * KD * p->VD;
+        int kh = (p->flags & 4) ? h % p->KH : h / (p->VH / p->KH); float *S = st + p->st_off + h * KD * p->VD;
         float alog = prm[p->prm_off + h], dtb = prm[p->prm_off + p->VH + h]; const float *nw = prm + p->prm_off + 2 * p->VH;
         for (int s = 0; s < p->S; s++) {
             const float *cb = cv + p->cv_off + s * p->cv_row; float qn[256], kn[256], qa = 0.f, ka = 0.f;
@@ -142,7 +142,7 @@ static void ref_dnrec(int KD, const float *cv, const float *ab, const float *z, 
             float qsc = 1.f / sqrtf(qa + 1e-6f) * p->qscale, ksc = 1.f / sqrtf(ka + 1e-6f);
             for (int k = 0; k < KD; k++) { qn[k] *= qsc; kn[k] *= ksc; }
             float bv = ab[p->b_off + s * p->b_row + h], av = ab[p->a_off + s * p->a_row + h];
-            float beta = 1.f / (1.f + expf(-bv)), decay = expf(-expf(alog) * softplus(av + dtb));
+            float beta = 1.f / (1.f + expf(-bv)), decay = expf(((p->flags & 2) ? alog : -expf(alog)) * softplus(av + dtb));
             float o[128], ms = 0.f;
             for (int v = 0; v < p->VD; v++) {
                 float vin = cb[2 * p->Ktot + h * p->VD + v], kvs = 0.f;
@@ -1403,6 +1403,28 @@ int main(void) {
         ref_dnrec(KD, cv.data(), ab.data(), z.data(), rst.data(), prm.data(), ry.data(), rs.data(), &p2);
         ck(T->begin() && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p2) && T->submit(1) && maxdiff(down(yb, y.size()).data(), ry.data(), y.size()) < 1e-4 && maxdiff(down(sb, st.size()).data(), rst.data(), st.size()) < 1e-4, "the sigmoid gate, from the carried state");
         T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb); T->free(nb);
+    }
+    /* a prompt chunk's rows in chunks of 32 on the tensor cores (cc_dntc_run, KD 128, no snapshot): a part chunk at the
+     * end, value heads in runs and tiled, A itself, two super-blocks of 2048 */
+    for (int it = 0; it < 3; it++) {
+        const int KD = 128, S = it == 0 ? 77 : it == 1 ? 300 : 2100, flags = it == 0 ? 0 : it == 1 ? 5 : 6;
+        const int VH = 8, KH = 4, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;
+        std::vector<float> cv = rnd((size_t)S * CD, 71 + it), ab = rnd((size_t)S * 2 * VH, 74 + it), z = rnd((size_t)S * vd, 77 + it),
+                           st = rnd((size_t)VH * KD * VD, 80 + it, 0.1f);
+        std::vector<float> prm(2 * VH + VD); unsigned s = 83 + it;
+        for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&s); prm[VH + h] = 0.2f * frand(&s); }
+        for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&s);
+        std::vector<float> y((size_t)S * vd), rst = st, ry = y;
+        CcDnRec p = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, flags, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0};
+        ref_dnrec(KD, cv.data(), ab.data(), z.data(), rst.data(), prm.data(), ry.data(), NULL, &p);
+        CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf(y.size() * 4, CC_DEV);
+        char what[96];
+        snprintf(what, sizeof what, "KD 128: %d rows in chunks of 32, flags %d, the state carried", S, flags);
+        const bool ok = T->begin() && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p) && T->submit(1);
+        const double dy = ok ? maxdiff(down(yb, y.size()).data(), ry.data(), y.size()) : 1e9, ds = ok ? maxdiff(down(sb, st.size()).data(), rst.data(), st.size()) : 1e9;
+        if (dy >= 1e-4 || ds >= 1e-4 || getenv("COLI_TEST_DNTC_DIFF")) printf("  outputs %.3g, state %.3g apart\n", dy, ds);
+        ck(ok && dy < 1e-4 && ds < 1e-4, what);
+        T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb);
     }
     /* a verify's rows with a copy after each (snap_n, the copies' addresses in a mapped table): one
      * dispatch of the convolution and one of the recurrence give the bits of a dispatch a row (each
