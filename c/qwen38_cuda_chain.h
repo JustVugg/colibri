@@ -327,11 +327,24 @@ static int q38cc_rows_env(void) {
     int r = e && *e ? atoi(e) : 2048;
     return r < 1 ? 1 : r > 8192 ? 8192 : r;
 }
+/* The rows the chain's reserve was sized for in this load (q38cc_plan_now's first plan; reset by q38cc_rows_plan_reset as
+ * the tier offers the chain): the prompts run at them. The reserve asks at the tier's start, and a load that has not opened
+ * the device yet cannot read its size there, so the reserve was sized for 2048 rows while the prompts, which read the size,
+ * ran 1024 on a 16 GB card: Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5080 held 4.63 GiB for the chain (2048 rows) and read a
+ * 45k-token prompt in 1024-row chunks, its routed experts in calls of about 80 rows an expert (half their 128-row tiles),
+ * in 8.1-8.3 s; at the rows the reserve holds 7.4-7.8, the experts the card holds the same (7175 -> 7150). */
+static int g_q38cc_rows_plan;
+static void q38cc_rows_plan_reset(void) { g_q38cc_rows_plan = 0; }
+static int q38cc_rows_card(int dev);
 /* Card-sized prompt chunk rows when COLI_CUDA_CHAIN_ROWS is unset: <=12 GiB GPUs keep ~0.9 GiB more VRAM for experts. */
 static int q38cc_rows_for_card(int dev) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     if (e && *e) return q38cc_rows_env();
     if (g_q38cc_rows_fit) return g_q38cc_rows_fit;   /* what q38cc_reserve_fit lowered the card's default to */
+    if (g_q38cc_rows_plan) return g_q38cc_rows_plan;   /* what the reserve holds */
+    return q38cc_rows_card(dev);
+}
+static int q38cc_rows_card(int dev) {
     /* the card's size once: every step asks (a decode step three times), and cudaMemGetInfo took 20-47 us each on an
      * RTX PRO 4000, between a token's pick and the next step's first launch */
     static size_t tots[8];
@@ -629,7 +642,8 @@ static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
 /* the plan the engine runs with: what the environment sets, else the defaults or what q38cc_reserve_fit lowered them to */
 static Q38CCPlan q38cc_plan_now(Model *m) {
     const Cfg *c = &m->c; Q38CCPlan p;
-    p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows(); p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
+    p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows();
+    if (!g_q38cc_rows_plan) g_q38cc_rows_plan = p.rows;   /* the rows the reserve is sized for: the prompts' */ p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
     p.stage = q38cc_prompt_stage_bytes(m); p.kvh = q38cc_kvh();
     p.ctx = q38cc_kv_start_of(m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx());   /* the mirrors' first capacity */
     if (c->max_positions > 0 && p.ctx > c->max_positions) p.ctx = c->max_positions;
