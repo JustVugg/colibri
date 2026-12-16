@@ -2092,6 +2092,7 @@ static int q38cc_push_kvq(Q38CChain *ch, Model *m, int i, int pos_base) {
             #pragma omp parallel for schedule(static)
             for (int b = bA; b < bB; b++) {
                 float *pl = pk + (size_t)(b - bA) * ID;
+                if (q38_ikp(m, i) && b < m->ikp_n[i]) { memcpy(pl, m->IKP[i] + (size_t)b * ID, (size_t)ID * sizeof(float)); continue; }
                 memset(pl, 0, (size_t)ID * sizeof(float));
                 for (int r = 0; r < R; r++) { const float *raw = m->IK[i] + (size_t)(b * R + r) * ID; for (int d = 0; d < ID; d++) pl[d] += raw[d] / R; }
                 q38_rms0(pl, pl, l->idx_kn, ID, c->eps); q38_rope_pos(m, pl, ID, c->rotary_dim, b * R, theta);
@@ -2657,6 +2658,11 @@ static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, G
  * prefix store keeps and puts back their codes (q38cc_kv_codes), a CPU step or a park decodes the rows it reads. An 8 GB
  * card's 88k-token prompt wrote 2.75 GiB of host rows nothing read, taken from the host pool's experts (2239 of them the
  * host's from then on, decode 39 tok/s against 66 before it) */
+static int q38cc_ik_pooled_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_IK_POOLED"); on = !(e && *e == '0'); }
+    return on;
+}
 static int q38cc_hkv_lazy(const Q38CChain *ch, const Model *m) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_HOST_KV_CODES"); on = !(e && *e == '0'); }
@@ -2795,6 +2801,10 @@ static void q38cc_kv_down(Q38CChain *ch, Model *m, int i, int n, int pb) {
     }
     if (!vfy && i < c->layers && q38cc_hkv_lazy(ch, m)) {
         for (int s = 0; s < n; s++) memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
+        /* the index keys as the card keeps them (Model.IKP): the blocks these rows complete pooled, the float rows
+         * before the block still filling given back (Q38_IK_POOLED=0: every row kept) */
+        if (!m->ikp_on && q38cc_ik_pooled_on()) m->ikp_on = 1;
+        q38_ik_cut(m, i, pb); q38_ik_advance(m, i, pb + n); q38_ik_release(m, i, pb + n);
         if (ch->hkv_hi[i] <= ch->hkv_lo[i]) { ch->hkv_lo[i] = pb; ch->hkv_hi[i] = pb + n; }
         else { if (pb < ch->hkv_lo[i]) ch->hkv_lo[i] = pb; if (pb + n > ch->hkv_hi[i]) ch->hkv_hi[i] = pb + n; }
         ch->hkv_skip += (unsigned long long)n;
@@ -8964,6 +8974,12 @@ static void q38cc_report(Model *m) {
     if (ch->hkv_skip)
         fprintf(stderr, "[chain] qwen38: Q38_HOST_KV_CODES: %llu rows' K and V left to the host's pages' codes (not in the host's RAM), %llu "
                         "decoded back where the host read them\n", ch->hkv_skip, ch->hkv_fill);
+    if (m->ikp_on) {
+        long nb = 0, rel = 0;
+        for (int i = 0; i < m->c.layers; i++) if (q38_ikp(m, i)) { nb += m->ikp_n[i]; rel += m->ik_rel[i]; }
+        fprintf(stderr, "[chain] qwen38: Q38_IK_POOLED: %ld blocks' index keys pooled on the host, %.0f MiB of their float rows given "
+                        "back to the system\n", nb, (double)rel * m->c.idx_dim * sizeof(float) / 1048576.0);
+    }
     if (ch->kh_kept)
         fprintf(stderr, "[chain] qwen38: Q38_KH_KEEP: %llu rows' codes left in the host's pages by the mirrors' growths, not coded again "
                         "(Q38_KH_KEEP=0: every row again)\n", ch->kh_kept);
