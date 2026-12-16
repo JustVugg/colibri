@@ -127,7 +127,7 @@ typedef struct {
     CcBuf *ms_bounce, *ms_tab, *ms_img, *ms_y; int *ms_cnt, *ms_cand; uint8_t *ms_mark; void **ms_slot;
     int ms_want, ms_n, ms_bad;
     unsigned long long ms_layers, ms_experts, ms_slots, ms_left; double ms_bytes, ms_copy_ms;
-    int ms_seg, *lmh_ids; size_t lmh_cap; CcBuf *lmh_idd, *lm_bkd;   /* lm_bkd: a layer's routes of a segment for the books after it */
+    int ms_seg, *lmh_ids; size_t lmh_cap; CcBuf *lmh_idd, *lm_bkd, *lm_bkd2;   /* lm_bkd: a layer's routes of a segment for the books after it; lm_bkd2 the other bank (books late) */
     unsigned long long lm_async_chunks, lm_async_layers;   /* lmh_idd: the segment's routes on their way down, a chunk's at its rows */   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
     unsigned long long lmh_layers, lmh_prompts; double lmh_route_ms, lmh_stage_ms, lmh_chunk_ms;
     /* Q38_LM_HYBRID_POOL: the segment's pooled experts of a hybrid layer in the staging after its misses (lmh_pn of
@@ -7397,8 +7397,9 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
         ch->lm_up_ms += (now_s() - t_up) * 1e3;
         (void)q38cc_hns_seg(ch, m, gn);
         /* a layer's books after the next layer's first pass is on its way (q38cc_lm_books_late_on): bk_i's chunks from..to */
-        int bk_i = -1, bk_from = 0, bk_to = 0;
-        #define Q38CC_BOOKS_LATE() do { if (bk_i >= 0) { q38cc_lm_books_after(ch, m, bk_i, g0, bk_from, bk_to, rows); ch->lm_async_layers++; bk_i = -1; } } while (0)
+        int bk_i = -1, bk_from = 0, bk_to = 0; CcBuf *bk_buf = NULL;   /* bk_buf: the bank of lm_bkd with bk_i's routes */
+        #define Q38CC_BOOKS_LATE() do { if (bk_i >= 0) { CcBuf *bk_now = ch->lm_bkd; ch->lm_bkd = bk_buf; \
+            q38cc_lm_books_after(ch, m, bk_i, g0, bk_from, bk_to, rows); ch->lm_bkd = bk_now; ch->lm_async_layers++; bk_i = -1; } } while (0)
         for (int i = 0; i < L; i++) {
             /* a served prompt's STOP or CANCEL between two layers (prompt_break.h): 2, the caller
              * declines the step and q38_serve_prefill puts back the state it copied */
@@ -7458,14 +7459,16 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (!q38cc_pa_miss_poll(ch, m)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
-            if (pipe) {
+            /* books late: the last chunk's wait (and its K/V rows down) and the layer before's books once this layer's
+             * expert pass is on its way too, the card running it meanwhile (lm_bkd in two banks by then) */
+            const int late_dr = pipe && q38cc_lm_books_late_on() && !(hyb && (ch->dm_part[i] || q38cc_lmh_pooled(ch, m, i)));
+            if (pipe && !late_dr) {
                 const double t0 = now_s();
                 Q38CC_LM_DRAIN();
                 ch->wait_ms += (now_s() - t0) * 1e3;
                 Q38CC_BOOKS_LATE();   /* the layer before's experts ran before this pass's last chunk; lm_bkd still theirs */
-                ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0;
             }
-            #undef Q38CC_LM_DRAIN
+            if (pipe) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; }
             ch->lm_attn_ms += (now_s() - ta) * 1e3;
             const double tm = now_s();
             const int hyb_i = hyb && (ch->dm_part[i] || q38cc_lmh_pooled(ch, m, i));   /* Q38_LM_HYBRID: its routes first, its misses (and its pooled experts) staged once */
@@ -7482,6 +7485,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             /* the last layer too where its chunks' streams have the segment's buffer (q38cc_l1_seg_ok) */
             const int l1 = i == L - 1;
             if (l1) q38cc_l1_join(ch);   /* the segment before's copy out of hyps */
+            if (bk_i >= 0) { CcBuf *t = ch->lm_bkd; ch->lm_bkd = ch->lm_bkd2; ch->lm_bkd2 = t; }   /* bk_i's routes stay in their bank */
             const int async_ok = q38cc_lm_async_on() && !host_i && !q38cc_lm_prof() && !q38cc_df(m) &&
                                  (!l1 || !want_streams || lazy || q38cc_l1_seg_ok(ch, (size_t)gn * W * 4)) &&
                                  cc_reserve(&ch->lm_bkd, (size_t)gn * K * sizeof(int), CC_DOWN);
@@ -7566,8 +7570,15 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 Q38CC_BK(4);
                 if (prof) ch->lm_prof_ms[10] += (now_s() - tp) * 1e3;
             }
+            if (late_dr) {   /* the expert pass on its way: the first pass's last chunk, then the layer before's books */
+                const double t0 = now_s();
+                Q38CC_LM_DRAIN();
+                ch->wait_ms += (now_s() - t0) * 1e3;
+                Q38CC_BOOKS_LATE();
+            }
+            #undef Q38CC_LM_DRAIN
             if (n_def && pipe && !hyb_i && i < L - 1 && q38cc_lm_books_late_on()) {   /* no wait: the next layer's first pass goes first */
-                bk_i = i; bk_from = def_from; bk_to = g0 + gn;
+                bk_i = i; bk_from = def_from; bk_to = g0 + gn; bk_buf = ch->lm_bkd;
                 ch->dn_where = Q38CC_DEV; ch->host_zero = 0;   /* as the books leave them */
                 ch->lm_books_late++;
             } else if (n_def) {   /* the layer's one wait, then the books of its chunks */
