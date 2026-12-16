@@ -7123,12 +7123,36 @@ static size_t v41_cu_dense_bytes(const Model *m) {
     return b;
 }
 #endif
-/* what a prompt's chain allocates on the tier's device: the CUDA chain's at most (a GGUF on the
- * CUDA tier, one conversation, COLI_CUDA_CHAIN not 0); the tier leaves it */
+/* what a prompt's chain allocates on the tier's device: the CUDA chain's at most where it can run
+ * (v41u_wanted: a GGUF on the CUDA tier, its dense matrices on the device, COLI_CUDA_CHAIN not 0);
+ * the tier leaves it. None where cu_dense.h kept the dense part on the CPU: the chain never runs
+ * then, and its plan (8.47 GiB at 262144 positions of V4.1-Flash) was a hole in a 16 GB card the
+ * routed experts could have had. Called after cud_open (v41's CUDA start), so g_cud.on is known.
+ * Nor where the plan and the dense part leave the tier less than 1 GiB of the device's free memory
+ * (less its reserve, COLI_VK_TIER_RESERVE_GB, as the tier counts it): the tier found no room and left
+ * every routed expert on the CPU, which also dropped the dense part (V4.1-Flash IQ2_M on a 16 GB card
+ * with COLI_CUDA_DENSE_GB=8 at --ctx 262144: 1.9 tok/s, against 6.5 with the chain off). The chain is
+ * declined then (the CPU reads a prompt's layers); a smaller --ctx keeps it */
 static size_t v41_tier_chain_bytes(Model *m) {
 #ifdef COLI_CUDA
-    const char *e = getenv("COLI_CUDA_CHAIN");
-    if (xt_cuda() && m->gguf && !(e && *e == '0')) return v41u_plan_bytes(m, m->c.max_positions);
+    if (xt_cuda() && v41u_wanted(m)) {
+        const size_t plan = v41u_plan_bytes(m, m->c.max_positions);
+        const double GiB = 1073741824.0;
+        size_t free_b = 0, total = 0;
+        if (coli_cuda_mem_info(g_cud.dev, &free_b, &total)) {
+            const char *r = getenv("COLI_VK_TIER_RESERVE_GB");
+            const double room = (double)free_b - (r && *r ? atof(r) : 1.0) * GiB - (double)g_v41_cud - (double)plan;
+            if (room < GiB) {
+                fprintf(stderr, "[CUDA] deepseek_v41 chain: its plan for %d positions (%.2f GiB) and the dense part (%.2f GiB) "
+                                "would leave the routed experts %.2f GiB of the device: the CPU reads a prompt's layers "
+                                "(a smaller --ctx keeps the chain)\n",
+                        m->c.max_positions, plan / GiB, g_v41_cud / GiB, room / GiB);
+                g_v41u_off = 1;
+                return 0;
+            }
+        }
+        return plan;
+    }
 #endif
 #ifdef COLI_VULKAN
     if (!xt_cuda()) return v41c_places_plan_bytes(m);   /* KV_SLOTS > 1: the dense chain's places past its own */
