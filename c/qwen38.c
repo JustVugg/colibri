@@ -2243,17 +2243,19 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
  * it may write; COLI_PARK=0 never parks. */
 #define Q38_PARK_MIN 1024
 #define Q38_PARK_GEN 4096    /* the request's tokens whose rows are kept apart: past them it is not a short one */
-static struct { int on, len, kv_len, rows, nl; int *fed; Q38PinState *st; Q38Kv **K, **V; float **IK;
-                Q38PrefixCache snap; } g_q38_park;   /* snap: the conversation's prompt-end snapshot, kept too */
+static struct { int on, len, kv_len, rows, nl, codes; int *fed; Q38PinState *st; Q38Kv **K, **V; float **IK;
+                unsigned char **C; Q38PrefixCache snap; } g_q38_park;   /* C: a layer's pages' codes where the host's K and V are them */   /* snap: the conversation's prompt-end snapshot, kept too */
 
 static void q38_park_free_rows(void){
     for(int i=0;i<g_q38_park.nl;i++){
         if(g_q38_park.K)free(g_q38_park.K[i]);
         if(g_q38_park.V)free(g_q38_park.V[i]);
         if(g_q38_park.IK)free(g_q38_park.IK[i]);
+        if(g_q38_park.C)free(g_q38_park.C[i]);
     }
-    free(g_q38_park.K);free(g_q38_park.V);free(g_q38_park.IK);free(g_q38_park.fed);
-    g_q38_park.K=g_q38_park.V=NULL;g_q38_park.IK=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
+    free(g_q38_park.K);free(g_q38_park.V);free(g_q38_park.IK);free(g_q38_park.C);free(g_q38_park.fed);
+    g_q38_park.K=g_q38_park.V=NULL;g_q38_park.IK=NULL;g_q38_park.C=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
+    g_q38_park.codes=0;
 }
 /* rows [0, n) of an attention layer's K, V (head by head) and index keys, between the cache and a copy */
 static void q38_park_rows(Model *m,int i,int n,int out){
@@ -2268,6 +2270,24 @@ static void q38_park_rows(Model *m,int i,int n,int out){
     if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID*sizeof(float));
     else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID*sizeof(float));
 }
+#ifdef COLI_CUDA
+/* rows [0, n) of main layer i's pages' codes and scales (q38cc_kv_codes), head by head, between the pages and a copy
+ * (C NULL: the bytes a copy takes). The conversation parked as the pages hold it: nothing decoded to float16 */
+static size_t q38_park_codes(Model *m,int i,int n,unsigned char *C,int out){
+    void *kc,*ks,*vc,*vs;size_t kr,vr;int hc;
+    if(!q38cc_kv_codes(m,i,&kc,&kr,&ks,&vc,&vr,&vs,&hc)||n>hc)return 0;
+    const int KVH=m->c.kv_heads;
+    unsigned char *src[4]={(unsigned char*)kc,(unsigned char*)ks,(unsigned char*)vc,(unsigned char*)vs};
+    const size_t row[4]={kr,16,vr,16};
+    size_t at=0;
+    for(int p=0;p<4;p++)for(int h=0;h<KVH;h++){
+        unsigned char *pg=src[p]+((size_t)h*hc)*row[p];const size_t b=(size_t)n*row[p];
+        if(C){if(out)memcpy(C+at,pg,b);else memcpy(pg,C+at,b);}
+        at+=b;
+    }
+    return at;
+}
+#endif
 static void q38_park(Model *m,int np,int max_tok){
     const char *e=getenv("COLI_PARK"),*mn=getenv("COLI_PARK_MIN");
     const int H=m->kvp.len,gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
@@ -2275,15 +2295,31 @@ static void q38_park(Model *m,int np,int max_tok){
        g_pending_image.present||np+gen+Q38_SPEC_ROWS>=H)return;
     const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
+    int codes=0;
 #ifdef COLI_CUDA
-    q38cc_host_kv(m);   /* rows the host left to the chain's pages */
+    /* the host's K and V are the chain's pages' codes to n: those parked, as the prefix store keeps them (decoding an
+     * 88k-token conversation's to float16 for a 12k-token request: 880k rows, 1 GiB of the expert pool's loan) */
+    {int a0=0;while(a0<c->layers&&!c->is_attn[a0])a0++;
+     codes=a0<c->layers&&q38cc_ps_ready(m,n)&&q38_park_codes(m,a0,n,NULL,0)>0;}
+    if(!codes)q38cc_host_kv(m);   /* rows the host left to the chain's pages */
 #endif
-    g_q38_park.nl=L;
+    g_q38_park.nl=L;g_q38_park.codes=codes;
     g_q38_park.K=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));g_q38_park.V=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));
     g_q38_park.IK=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.fed=(int*)malloc((size_t)H*sizeof(int));
-    int ok=g_q38_park.K&&g_q38_park.V&&g_q38_park.IK&&g_q38_park.fed;
+    g_q38_park.C=(unsigned char**)calloc((size_t)L,sizeof(unsigned char*));
+    int ok=g_q38_park.K&&g_q38_park.V&&g_q38_park.IK&&g_q38_park.C&&g_q38_park.fed;
     for(int i=0;ok&&i<L;i++){
         if(!m->K[i])continue;
+#ifdef COLI_CUDA
+        const size_t cb=codes?q38_park_codes(m,i,n,NULL,0):0;
+        if(cb){
+            g_q38_park.IK[i]=(float*)malloc((size_t)n*ID*sizeof(float));
+            g_q38_park.C[i]=(unsigned char*)malloc(cb);
+            ok=g_q38_park.IK[i]&&g_q38_park.C[i];
+            if(ok){q38_park_codes(m,i,n,g_q38_park.C[i],1);memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID*sizeof(float));}
+            continue;
+        }
+#endif
         g_q38_park.K[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
         g_q38_park.V[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
         g_q38_park.IK[i]=(float*)malloc((size_t)n*ID*sizeof(float));
@@ -2306,12 +2342,22 @@ static void q38_unpark(Model *m){
     if(!g_q38_park.on)return;
     q38_prefix_cache_dispose(&g_q38_prefix);   /* the request's snapshot; the conversation's comes back below */
     g_q38_prefix=g_q38_park.snap;memset(&g_q38_park.snap,0,sizeof g_q38_park.snap);
-    if(m->kv_len+Q38_SPEC_ROWS>g_q38_park.rows||m->kv_cap<g_q38_park.len){
+    int lost=0;   /* the pages no longer the host's (the chain gave up): the parked codes have nowhere to go */
+#ifdef COLI_CUDA
+    for(int i=0;g_q38_park.codes&&i<g_q38_park.nl;i++)if(g_q38_park.C[i]&&!q38_park_codes(m,i,g_q38_park.rows,NULL,0))lost=1;
+#endif
+    if(lost||m->kv_len+Q38_SPEC_ROWS>g_q38_park.rows||m->kv_cap<g_q38_park.len){
         if(getenv("COLI_PREFIX_LOG"))
             fprintf(stderr,"[PREFIX] the request wrote past the rows kept apart: the conversation will be read again\n");
         q38_prefix_cache_invalidate();q38_park_free_rows();return;
     }
-    for(int i=0;i<g_q38_park.nl;i++)if(m->K[i]&&g_q38_park.K[i])q38_park_rows(m,i,g_q38_park.rows,0);
+    for(int i=0;i<g_q38_park.nl;i++){
+        if(m->K[i]&&g_q38_park.K[i])q38_park_rows(m,i,g_q38_park.rows,0);
+#ifdef COLI_CUDA
+        if(g_q38_park.C[i]){q38_park_codes(m,i,g_q38_park.rows,g_q38_park.C[i],0);
+                            memcpy(m->IK[i],g_q38_park.IK[i],(size_t)g_q38_park.rows*m->c.idx_dim*sizeof(float));}
+#endif
+    }
     q38_pin_state_copy(m,&g_q38_park.st,0);
     memcpy(m->kvp.fed,g_q38_park.fed,(size_t)g_q38_park.len*sizeof(int));
     m->kvp.len=g_q38_park.len;m->kvp.tainted=0;m->kv_len=g_q38_park.kv_len;
@@ -2322,8 +2368,10 @@ static void q38_unpark(Model *m){
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,0);
     q38cc_mtp_host(m,0);
+    if(g_q38_park.codes)q38cc_ps_restored(m,g_q38_park.len);   /* the pages' codes put back: the host's to len, the card's pools anew */
 #endif
-    if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] the %d-token conversation is back\n",g_q38_park.len);
+    if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] the %d-token conversation is back%s\n",g_q38_park.len,
+                                         g_q38_park.codes?" (its K and V as the pages' codes)":"");
     q38_park_free_rows();
 }
 /* the next request decides a parked conversation's fate (#2703, qwen36.c's q36_park_decide): a
@@ -2371,21 +2419,31 @@ static int q38_ps_on(const Model *m){
         const char *e=getenv("COLI_KV_PREFIX");
         g_q38_ps_init=1;
         coli_ps_init_env(&g_q38_ps,e&&*e=='0',compat_mem_available_gb()*1024.0);
-#ifdef COLI_CUDA
-        g_q38cc_ps_store=g_q38_ps.on;   /* its blocks copy the host's K and V: the chain writes them (q38cc_hkv_lazy) */
-#endif
     }
     return g_q38_ps.on&&!(m->vis_map&&m->vis_rows_n>0);
 }
 /* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
 static size_t q38_ps_plan(const Model *m){ q38_ps_on(m); return g_q38_ps.on?g_q38_ps.budget:0; }
-/* every attention layer's K and V rows (head by head) and index keys, the MTP head's with them */
+/* every attention layer's K and V rows (head by head) and index keys, the MTP head's with them: at most this many parts */
+#define Q38_PS_PARTS(m) ((size_t)5*q38_layer_rows(m)+1)
 static int q38_ps_parts(const Model *m,ColiPsPart *parts){
     /* K's and V's rows in the caches' elements (halves or floats: the store's layout says which, q38_kv16) */
     const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*q38_kv_es(),ID=(size_t)c->idx_dim*sizeof(float);
     int n=0;
     for(int i=0;i<q38_layer_rows(m);i++){
         if(!m->K[i]||!m->V[i]||!m->IK[i])continue;
+#ifdef COLI_CUDA
+        /* the CUDA chain's pages hold the host's K and V as codes (q38cc_kv_codes): theirs, codes and scales */
+        void *kc,*ks,*vc,*vs;size_t kr,vr;int hc;
+        if(q38cc_kv_codes((Model *)m,i,&kc,&kr,&ks,&vc,&vr,&vs,&hc)){
+            parts[n++]=(ColiPsPart){kc,kr,hc,c->kv_heads,(size_t)hc*kr,1};
+            parts[n++]=(ColiPsPart){ks,16,hc,c->kv_heads,(size_t)hc*16,1};
+            parts[n++]=(ColiPsPart){vc,vr,hc,c->kv_heads,(size_t)hc*vr,1};
+            parts[n++]=(ColiPsPart){vs,16,hc,c->kv_heads,(size_t)hc*16,1};
+            parts[n++]=(ColiPsPart){m->IK[i],ID,m->kv_cap,1,0,1};
+            continue;
+        }
+#endif
         parts[n++]=(ColiPsPart){m->K[i],D,m->kv_cap,c->kv_heads,(size_t)m->kv_cap*D,1};
         parts[n++]=(ColiPsPart){m->V[i],D,m->kv_cap,c->kv_heads,(size_t)m->kv_cap*D,1};
         parts[n++]=(ColiPsPart){m->IK[i],ID,m->kv_cap,1,0,1};
@@ -2410,9 +2468,9 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
         return 0;
     }
 #ifdef COLI_CUDA
-    q38cc_host_kv(m);   /* rows the host left to the chain's pages, before the store copies them */
+    if(!q38cc_ps_ready(m,P)){q38_pin_state_free(given);return 0;}   /* the pages' codes the store copies, all there to P */
 #endif
-    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
     if(!parts){q38_pin_state_free(given);return 0;}
     const int np=q38_ps_parts(m,parts);
     Q38PinState *st=given;
@@ -2474,7 +2532,7 @@ static Q38PinState *q38_pin_from_prefix(Model *m){
  * after other conversations had the slot takes its rows and state from there and reads only the answer's opening. The
  * live snapshot is one, the next prompt's; a store checkpoint was only ever a turn's end of 1024 tokens or more and the
  * messages' starts of whole blocks, so a short prompt asked again read every token again (Qwen4-35B-A3B on an RTX PRO
- * 4000: a 40-token prompt after a 10.6K one, 0.11 s to its first token; Strata's cache 0.07). COLI_PS_ANSWER=0: not kept */
+ * 4000: a 40-token prompt after a 10.6K one, 0.11 s to its first token; another engine's cache 0.07). COLI_PS_ANSWER=0: not kept */
 static void q38_ps_save_answer(Model *m){
     static int on=-1;
     if(on<0){const char *e=getenv("COLI_PS_ANSWER");on=!(e&&*e=='0');}
@@ -2482,9 +2540,9 @@ static void q38_ps_save_answer(Model *m){
        g_q38_prefix.len>=m->kv_len||!kv_prefix_holds(&m->kvp,g_q38_prefix.ids,g_q38_prefix.len))return;
     const int P=g_q38_prefix.len;
 #ifdef COLI_CUDA
-    q38cc_host_kv(m);   /* rows the host left to the chain's pages, before the store copies them */
+    if(!q38cc_ps_ready(m,P))return;   /* the pages' codes the store copies, all there to P */
 #endif
-    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
     if(!parts)return;
     const int nparts=q38_ps_parts(m,parts);
     int have=0;
@@ -2503,7 +2561,7 @@ static void q38_ps_save_answer(Model *m){
  * held; 0 when nothing. */
 static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     if(!q38_ps_on(m)||np<2)return 0;
-    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
     if(!parts)return 0;
     const int nparts=q38_ps_parts(m,parts);
     if(!coli_ps_layout(&g_q38_ps,parts,nparts)){free(parts);return 0;}
@@ -2535,6 +2593,7 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,keep);
     q38cc_mtp_host(m,keep);
+    q38cc_ps_restored(m,P);   /* the pages' codes the store put back: the host's to P, the card's pools anew */
 #endif
     if(getenv("COLI_PREFIX_LOG")){
         fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint, %d rows in place; the slot held %d)\n",
@@ -2630,7 +2689,7 @@ static int q38_psd_on(Model *m){
             fprintf(stderr,"[PREFIX] disk: %s is a link, not the engine's directory: checkpoints stay in memory\n",g_q38_psd_dir);
             g_q38_psd_dir[0]='-';
         }
-        ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+        ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
         const int np=parts?q38_ps_parts(m,parts):0;
         size_t g[3]={0,0,0};
         if(!np||!coli_ps_layout(&g_q38_ps,parts,np)||!q38_prefix_geometry(m,&g[0],&g[1],&g[2]))g_q38_psd_dir[0]='-';
@@ -2790,7 +2849,7 @@ static void q38_psd_join(void){ if(g_q38_psd_busy){pthread_join(g_q38_psd_th,NUL
  * the MTP head's, for the positions it does not hold yet (`held` on), are zeros in the file and not
  * what its arrays last had there. A whole block always has them (q38_ps_save). 0: out of memory. */
 static int q38_psd_head_tail(const Model *m,char *rows,int t0,int n,int held){
-    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
     if(!parts)return 0;
     const int np=q38_ps_parts(m,parts),L=m->c.layers,has=held<=t0?0:held-t0>=n?n:held-t0;
     for(int p=0;p<np;p++){
@@ -2918,7 +2977,7 @@ static int q38_psd_find(Model *m,const int *ids,int np,int floor,char *out,size_
  * written: the slot emptied, the caller reads the whole prompt. */
 static int q38_psd_restore(Model *m,const char *path,const int *ids,int P,int np,int held){
     size_t rec=0,conv=0,ple=0;
-    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    ColiPsPart *parts=(ColiPsPart*)malloc(Q38_PS_PARTS(m)*sizeof *parts);
     const int nparts=parts?q38_ps_parts(m,parts):0;
     const size_t bb=g_q38_ps.blk_bytes,pos=bb/g_q38_ps.B;
     char *buf=parts?(char*)malloc(bb):NULL;
@@ -2971,6 +3030,7 @@ static int q38_psd_restore(Model *m,const char *path,const int *ids,int P,int np
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,0);
     q38cc_mtp_host(m,0);
+    if(ok)q38cc_ps_restored(m,P);
 #endif
     rc=ok?P:-1;
 out:

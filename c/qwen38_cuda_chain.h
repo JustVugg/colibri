@@ -1964,7 +1964,7 @@ static void q38cc_host_wrote(Model *m, int zero) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ok) return;
     ch->dn_where = Q38CC_HOST; ch->host_zero = zero; ch->snap_valid = 0;
-    q38cc_hkv_cut(ch, m, 0);   /* the host wrote its rows (a prefix's, a park's): theirs, not the pages' */
+    if (zero) q38cc_hkv_cut(ch, m, 0);   /* a reset: no rows left (a state's restore keeps the K and V as they are) */
 }
 static void q38cc_cpu_step(Model *m, int pos_base) {
     Q38CChain *ch = q38cc_of(m);
@@ -2653,15 +2653,27 @@ static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, G
 /* Layer i's new K/V and index-key rows (an attention layer's) into the host's caches once
  * their frame is done */
 /* the host's float16 K and V left to the pages' codes (Q38_HOST_KV_CODES=0: written as before): with the mirrors in
- * pages, where their growth keeps the codes (Q38_KH_KEEP), one conversation, no prefix store (its blocks copy the
- * host's rows). An 8 GB card's 88k-token prompt wrote 2.75 GiB of host rows nothing read, taken from the host pool's
- * experts (2239 of them the host's from then on, decode 39 tok/s against 66 before it) */
-static int g_q38cc_ps_store;   /* qwen38.c's q38_ps_on: the prefix store on */
+ * pages, where their growth keeps the codes (Q38_KH_KEEP), one conversation. The pages are the host's K and V then: the
+ * prefix store keeps and puts back their codes (q38cc_kv_codes), a CPU step or a park decodes the rows it reads. An 8 GB
+ * card's 88k-token prompt wrote 2.75 GiB of host rows nothing read, taken from the host pool's experts (2239 of them the
+ * host's from then on, decode 39 tok/s against 66 before it) */
 static int q38cc_hkv_lazy(const Q38CChain *ch, const Model *m) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_HOST_KV_CODES"); on = !(e && *e == '0'); }
-    return on && ch->kpg && !ch->conv && q38cc_kh_keep_on() && m->c.head_dim == 256 && g_q38_mux_slots <= 1 && !g_q38cc_ps_store &&
+    return on && ch->ok && !ch->failed && ch->kpg && !ch->conv && q38cc_kh_keep_on() && m->c.head_dim == 256 && g_q38_mux_slots <= 1 &&
            ch->kvq && ch->kvq != 16 && q38cc_kvq_vbits() != 16;
+}
+/* q38_state_later less the host's float16 K and V of the main layers where they are left to the pages' codes (whose
+ * page-locked bytes the chain took at its start): what the pool's plan keeps free for a conversation */
+static double q38cc_later(const Q38CChain *ch, Model *m) {
+    const double later = (double)q38_state_later(m);
+    if (!q38cc_hkv_lazy(ch, m)) return later;
+    const Cfg *c = &m->c;
+    int ctx = m->max_t > 0 ? m->max_t : qwen38_max_ctx();
+    if (ctx > c->max_positions) ctx = c->max_positions;
+    double kv = 0;
+    for (int i = 0; i < c->layers; i++) if (c->is_attn[i]) kv += (double)ctx * 2.0 * c->kv_heads * c->head_dim * q38_kv_es();
+    return later > kv ? later - kv : 0.0;
 }
 /* row r of a kvq cache's codes (cc_kvq_at's values, cuda_chain.cu) at x, rotated back (the orthonormal transform is its
  * own inverse: cc_wht256's butterflies and 1/16) */
@@ -2715,6 +2727,44 @@ static void q38cc_host_kv_upto(Model *m, int upto) {
     }
 }
 static void q38cc_host_kv(Model *m) { q38cc_host_kv_upto(m, INT_MAX); }
+/* The prefix store's rows of main layer i where the host's K and V are the pages' codes: K's and V's codes and their
+ * scales, row t of head h at base + (h * cap + t) * row (cc_kvq_at's layout), as the store copies a cache's rows. 0: the
+ * host's float16 rows are the store's. */
+static int q38cc_kv_codes(Model *m, int i, void **kc, size_t *kcr, void **ks, void **vc, size_t *vcr, void **vs, int *cap) {
+    Q38CChain *ch = q38cc_of(m);
+    const Cfg *c = &m->c;
+    if (!ch || i < 0 || i >= c->layers || !q38cc_attn_at(c, i) || !q38cc_hkv_lazy(ch, m) || !ch->hkc[i] || !ch->hvc[i]) return 0;
+    const int hc = ch->kpg_cap, kb = ch->kvq, vb = q38cc_kvq_vbits();
+    unsigned char *hk = (unsigned char *)cc_ptr(ch->hkc[i]), *hv = (unsigned char *)cc_ptr(ch->hvc[i]);
+    *kc = hk; *kcr = kb == 8 ? 256 : 128; *ks = hk + cc_kvq_scales_at(c->kv_heads, hc, 256, kb);
+    *vc = hv; *vcr = vb == 8 ? 256 : 128; *vs = hv + cc_kvq_scales_at(c->kv_heads, hc, 256, vb);
+    *cap = hc;
+    if (!cc_lost()) cc_finish();   /* the frames that write or read the pages, before the store does */
+    return 1;
+}
+/* before the store copies rows [0, P): the codes the frames wrote landed, and every layer's are there that far (a CPU
+ * step's rows are the host's float16 until a forward codes them: such a checkpoint is not kept). 1: the store may copy. */
+static int q38cc_ps_ready(Model *m, int P) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->ok || !q38cc_hkv_lazy(ch, m)) { q38cc_host_kv(m); return 1; }
+    if (!cc_lost()) cc_finish();
+    for (int i = 0; i < m->c.layers; i++)
+        if (q38cc_attn_at(&m->c, i) && (ch->kv_valid[i] > ch->kh_keep[i] ? ch->kv_valid[i] : ch->kh_keep[i]) < P) return 0;
+    return 1;
+}
+/* after the store put back rows [keep, P) into the pages (and the rollback to keep): the codes are the host's to P,
+ * the card's pools of pages start anew (their slots held another conversation's), the host's float16 rows decoded
+ * only where it reads them */
+static void q38cc_ps_restored(Model *m, int P) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->ok || !q38cc_hkv_lazy(ch, m)) return;
+    for (int i = 0; i < m->c.layers; i++) {
+        if (!q38cc_attn_at(&m->c, i)) continue;
+        ch->kh_keep[i] = P; ch->kpg_dirty[i] = 1;
+        ch->hkv_lo[i] = 0; if (ch->hkv_hi[i] < P) ch->hkv_hi[i] = P;
+    }
+    ch->kq_layer = ch->kc_layer = -1;
+}
 /* rows from len on no longer the conversation's (a rollback): their codes need no decoding */
 static void q38cc_hkv_cut(Q38CChain *ch, const Model *m, int len) {
     if (!ch->hkv_lo) return;
@@ -3904,7 +3954,7 @@ static void q38cc_pool_init(Model *m) {
                 if (k < 0) nl++; else if (full0 != (size_t)-1 && (size_t)k * 256u >= full0) nt++;
                 if (k >= 0 && first0 != (size_t)-1 && (size_t)k * 256u >= first0) nt1++;
             }
-            const double GiB = 1073741824.0, sb = (double)q38cc_gguf_stride(m), later0 = (double)q38_state_later(m);
+            const double GiB = 1073741824.0, sb = (double)q38cc_gguf_stride(m), later0 = q38cc_later(ch, m);
             const double have = compat_mem_available_gb() * 1e9 - 4.0 * GiB - later0;
             double every = 0;   /* a pool of every expert (below) has their copies as it is, the card's set first in its order */
             for (int i = 0; i < L; i++) every += (double)E * (double)Q38CC_LST(i);
@@ -3962,7 +4012,7 @@ static void q38cc_pool_init(Model *m) {
     const double avail_b = compat_mem_available_gb() * 1e9;
     /* on a card that shares the memory the prefix store's budget too: it fills from the first prompts on, out of what
      * the system keeps (a 10.6k prompt took 3.4 GB of it on a GB10); a card of its own leaves it the host's 4 GiB */
-    const double later = (double)q38_state_later(m) + (coli_cuda_device_integrated(ch->dev) ? (double)q38_ps_plan(m) : 0.0);
+    const double later = q38cc_later(ch, m) + (coli_cuda_device_integrated(ch->dev) ? (double)q38_ps_plan(m) : 0.0);
     /* 4 GiB of the RAM stay free; 2 where 4 would leave no pool at all (a card of its own). The chain takes the experts' arena (its K/V
      * mirrors' growth, its promotions) only beside a pool, and a prompt's missed experts come from the disk without
      * one: 12 GB of free RAM beside 7.4 GiB of VRAM had none, and a prompt past the mirrors' first capacity found
