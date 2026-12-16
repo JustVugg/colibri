@@ -7418,7 +7418,10 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
         if (fast) {   /* the scores in shared memory up to 8192 blocks (32 KiB) */
             const int cap = mb <= 8192 ? (mb > 0 ? mb : 1) : 0;
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
-            if (!(cap == 0 && cc_qsa_sel_cluster(c->stream, (const float *)fp(sc), (int *)sel->d, *p, mb)))
+            /* a cluster a row only for a step's few rows: a prompt chunk's rows fill the card a block each (an 88k-token
+             * prompt's 2048-row chunks spent 2.0 s in the clusters; its first token 26.93 -> 26.07 s on an RTX PRO 4000
+             * Blackwell with the blocks) */
+            if (!(cap == 0 && p->S <= CC_ATTN_DEC_ROWS && cc_qsa_sel_cluster(c->stream, (const float *)fp(sc), (int *)sel->d, *p, mb)))
 #endif
             coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, (size_t)cap * 4, c->stream, (const float *)fp(sc), (int *)sel->d, *p, cap);
         }
