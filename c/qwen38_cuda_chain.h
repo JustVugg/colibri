@@ -1084,7 +1084,15 @@ static int q38cc_kpg_decide(Q38CChain *ch, Model *m) {
     /* the context's positions: the host's K/V is sized at the first request, after the chain starts */
     const int cap = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();
     if (!ch->kvq || g_q38_mux_slots > 1 || (e && *e == '0') || !cc_kvqp_ready() || cap < 1) return 0;
-    const int force = e && *e && *e != '0', pg = 16;
+    /* pages of one indexer block (idx_ratio positions), as the reference engine's KV streaming: a step's selection is
+     * blocks of idx_ratio positions scattered over the context, and pages of 16 brought twelve positions the step did not
+     * read with each four it did. Qwen4-35B-A3B on an 8 GB card after an 87875-token prompt, a layer a decode step from
+     * the host's: 81 pages of 16 (1300 positions) -> 94 of 4 (376). A pool of 32768 positions (theirs) took 99 MiB more
+     * from the experts and decoded slower; COLI_CUDA_KV_PAGE sets the page's positions */
+    const char *pe = getenv("COLI_CUDA_KV_PAGE");
+    int pg = pe && *pe ? atoi(pe) : c->idx_ratio;
+    if (pg < 1 || pg > 64) pg = 16;
+    const int force = e && *e && *e != '0';
     int res = r && *r ? atoi(r) : 16384;
     if (res < 2048) res = 2048;
     res = (res + pg - 1) / pg * pg;
@@ -1113,9 +1121,9 @@ static int q38cc_kpg_decide(Q38CChain *ch, Model *m) {
         ch->kpg_dirty[i] = 1;
     }
     fprintf(stderr, "[chain] qwen38: the K/V mirrors in pages: the whole context's (%d positions, %.2f GiB) in host memory, "
-                    "the card a pool of %d positions a layer (%.0f MiB in all) for what the steps read "
-                    "(COLI_CUDA_KV_RESIDENT sets it, COLI_CUDA_KV_PAGES=0 keeps them whole on the card)\n",
-            cap, host / GiB, res, (double)n_attn * (q38cc_kv_mirror_bytes(ch->kvq, 1, c, (size_t)res, 0) +
+                    "the card a pool of %d positions a layer in pages of %d (%.0f MiB in all) for what the steps read "
+                    "(COLI_CUDA_KV_RESIDENT sets it, COLI_CUDA_KV_PAGE the page, COLI_CUDA_KV_PAGES=0 keeps them whole on the card)\n",
+            cap, host / GiB, res, pg, (double)n_attn * (q38cc_kv_mirror_bytes(ch->kvq, 1, c, (size_t)res, 0) +
                                                           q38cc_kv_mirror_bytes(ch->kvq, 1, c, (size_t)res, 1)) / 1048576.0);
     return 1;
 }

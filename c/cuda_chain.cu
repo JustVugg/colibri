@@ -4214,6 +4214,53 @@ __global__ static void __launch_bounds__(128) cc_qsa_score_d(const float *__rest
         sc[s * 2 * p.nbmax + b] = score / sqrtf((float)ID);
     }
 }
+/* cc_qsa_score_d for the rows of a decode step or a verify together (up to CC_QSA_ROWS_MAX, rows x heads up to
+ * CC_QSA_RH_MAX), as the reference engine's decode scorer: a block stages 32 blocks of keys once and scores them for every
+ * row, the (row, head) pairs over its warps, each (row, block, head) dot and
+ * each block's sum in cc_qsa_score_d's order, so the same scores bit for bit. cc_qsa_score_d read a long context's keys
+ * once a row: Qwen4-35B-A3B at 88k positions, 11 MB a layer a row; RTX PRO 4000 Blackwell, two rows 41 -> 36 us, three
+ * 60 -> 46. Past 8192 blocks (32k positions in blocks of 4): below, the rows' grid was as fast or faster */
+#define CC_QSA_ROWS_MAX 8
+#define CC_QSA_RH_MAX 32   /* rows x heads */
+__global__ static void __launch_bounds__(128) cc_qsa_score_dm(const float *__restrict__ src, const float *__restrict__ pk,
+                                                              float *__restrict__ sc, CcQsa p) {
+    COLI_PDL_WAIT();
+    extern __shared__ float qsd[];   /* 32 blocks' keys (ID + 1 a row), then every row's IQ queries (ID each) */
+    __shared__ float rh[CC_QSA_RH_MAX][32];
+    const int b0 = blockIdx.x * 32, tid = threadIdx.x;
+    const int vis_last = p.pos_base + p.S, blocks_last = vis_last / p.R;
+    if (b0 >= blocks_last) return;
+    const int ID = p.ID, kr = ID + 1;
+    float *ks = qsd, *qv = qsd + 32 * kr;
+    for (int e = tid; e < 32 * ID; e += 128) {
+        const int r = e / ID, d = e - r * ID, b = b0 + r;
+        ks[r * kr + d] = b < blocks_last ? pk[p.pk_off + (size_t)b * ID + d] : 0.f;
+    }
+    for (int s = 0; s < p.S; s++) {
+        const int qb = p.q_off + s * p.q_row;
+        for (int e = tid; e < p.IQ * ID; e += 128) qv[s * p.IQ * ID + e] = src[qb + e];
+    }
+    __syncthreads();
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int x = warp; x < p.S * p.IQ; x += 4) {   /* the (row, head) pairs over the warps */
+        const int s = x / p.IQ, h = x - s * p.IQ;
+        const int blocks = (p.pos_base + s + 1) / p.R, take = min(blocks, p.budget / p.R);
+        if (take >= blocks || b0 >= blocks) continue;
+        const float *q = qv + s * p.IQ * ID;
+        float a = 0.f;
+        for (int d = 0; d < ID; d++) a += q[h * ID + d] * ks[lane * kr + d];
+        rh[x][lane] = a;
+    }
+    __syncthreads();
+    for (int s = warp; s < p.S; s += 4) {
+        const int blocks = (p.pos_base + s + 1) / p.R, take = min(blocks, p.budget / p.R);
+        const int b = b0 + lane;
+        if (take >= blocks || b >= blocks) continue;
+        float score = 0.f;
+        for (int h = 0; h < p.IQ; h++) { const float a = rh[s * p.IQ + h][lane]; if (a > 0.f) score += a; }
+        sc[s * 2 * p.nbmax + b] = score / sqrtf((float)ID);
+    }
+}
 /* x's exclusive prefix over a block of 256 threads (warp shuffles, then the warps' totals), *tot their sum */
 __device__ static int cc_scan256(int x, int *wbuf, int *tot) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -7210,6 +7257,12 @@ static int cc_ew_norm(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const C
     }
     return launched(c, "ew_norm");
 }
+/* COLI_CUDA_QSA_ROWS (on): a decode step's or a verify's rows scored together, the keys read once (cc_qsa_score_dm) */
+static int cc_qsa_rows_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_QSA_ROWS"); on = !(e && *e == '0'); }
+    return on;
+}
 static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *sel, const CcQsa *p) {
     CcCtx *c = live();
     if (!c || !src || !pk || !p || p->ID < 1 || p->ID > 256 || p->R < 1) return 0;
@@ -7244,6 +7297,10 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
         else if (st && p->S >= 32 && mb > 0 && (size_t)((mb + CC_QST - 1) / CC_QST * CC_QST) * p->ID * 4 <= pk->bytes - (size_t)p->pk_off * 4)
             coli_launch(cc_qsa_score_t, dim3((unsigned)((mb + CC_QST - 1) / CC_QST), (unsigned)((p->S + CC_QST - 1) / CC_QST)), 256, 0, c->stream,
                         fp(src), fp(pk), fpw(sc), *p);
+        else if (fast && p->IQ <= CC_QSA_IQ_MAX && p->S > 1 && p->S <= CC_QSA_ROWS_MAX && p->S * p->IQ <= CC_QSA_RH_MAX && mb > 8192 && cc_qsa_rows_on() &&
+                 sd + (size_t)(p->S - 1) * p->IQ * p->ID * 4 <= 48 * 1024)
+            coli_launch(cc_qsa_score_dm, dim3((unsigned)(((mb > 0 ? mb : 1) + 31) / 32)), 128, sd + (size_t)(p->S - 1) * p->IQ * p->ID * 4,
+                        c->stream, fp(src), fp(pk), fpw(sc), *p);
         else if (fast && p->IQ <= CC_QSA_IQ_MAX && sd <= 48 * 1024)
             coli_launch(cc_qsa_score_d, dim3((unsigned)(((mb > 0 ? mb : 1) + 31) / 32), (unsigned)p->S), 128, sd, c->stream, fp(src), fp(pk), fpw(sc), *p);
         else
@@ -8362,15 +8419,15 @@ __global__ static void __launch_bounds__(1024) cc_kvp_resolve_k(int *__restrict_
     __syncthreads();
     if (threadIdx.x == 0) { ctl[0] = ep; ctl[1] = s_last >= 0 ? (hand + s_last + 1) % g.slots : hand; ctl[2] = taken; ctl[3] += taken; }
 }
-/* mode 5's copy: a block a fill (those past the resolve's count return), its page's rows of every head, K's codes and
+/* mode 5's copy: a block a fill, the blocks over the resolve's count of them, its page's rows of every head, K's codes and
  * scales, then V's, from the host's cache into the slot's */
 __global__ static void __launch_bounds__(256) cc_kvp_fill_k(const int *__restrict__ pt, unsigned char *__restrict__ ka,
         unsigned char *__restrict__ va, const unsigned char *__restrict__ hk, const unsigned char *__restrict__ hv, CcKvq p, CcKvPg g) {
     COLI_PDL_WAIT();
     const int *ctl = pt + g.pages + 2 * g.slots, *fpage = ctl + 4, *fslot = fpage + g.slots;
-    const int k = blockIdx.x;
-    if (k >= ctl[2]) return;
-    const int b = fpage[k], sl = fslot[k], pcap = g.slots * g.pg;
+    const int pcap = g.slots * g.pg;
+    for (int k = blockIdx.x; k < ctl[2]; k += gridDim.x) {   /* the blocks over the fills: pages of a few positions, many of them */
+    const int b = fpage[k], sl = fslot[k];
     for (int z = 0; z < 2; z++) {
         const int bits = z ? p.vbits : p.kbits, rb = 32 * bits;   /* a row's code bytes */
         const unsigned char *src = z ? hv : hk;
@@ -8385,6 +8442,7 @@ __global__ static void __launch_bounds__(256) cc_kvp_fill_k(const int *__restric
             unsigned *sd = reinterpret_cast<unsigned *>(dst + dsc + dr * 16);
             for (int i = threadIdx.x; i < g.pg * 4; i += blockDim.x) sd[i] = ss[i];
         }
+    }
     }
 }
 /* mode 6: no page in the pool */
@@ -8442,7 +8500,7 @@ static int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *h
         if (!sel || p->lmax < 1 || p->sel_row < 2 || sel->bytes < sb) return 0;
         coli_launch(cc_kvp_resolve_k, dim3(1u), 1024, 0, c->stream, (int *)fpw(pt), (const int *)fp(sel), *p, *g);
         if (!launched(c, "kvqp resolve")) return 0;
-        coli_launch(cc_kvp_fill_k, dim3((unsigned)g->slots), 256, 0, c->stream, (const int *)fp(pt), dk, dv,
+        coli_launch(cc_kvp_fill_k, dim3((unsigned)(g->slots < 1024 ? g->slots : 1024)), 256, 0, c->stream, (const int *)fp(pt), dk, dv,
                     (const unsigned char *)hkp, (const unsigned char *)hvp, *p, *g);
         return launched(c, "kvqp fill");
     }
