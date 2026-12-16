@@ -2461,7 +2461,10 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
         int qd = -1;
         ok = cc_kvq(ch->q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &qr);
         at.has_gate = 0;
-        if (ok && n <= 8) {
+        if (ok && n <= 8 && !ch->kpg && (qd = cc_attn_q(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->sel, &at, ch->kvq, q38cc_kvq_vbits())) >= 0) {
+            ok = qd;   /* a step's selected rows read as codes (cc_attn_q's decode form): no float16 copies of them */
+            ch->kq_direct++;
+        } else if (ok && n <= 8) {
             const int lmax = q38cc_selrow(c) - 1;
             const CcKvq g = {1, D, KVH, ch->cap, n, QH, pb, 0, q38cc_selrow(c), lmax, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
             ok = q38cc_kvq_at(ch, m, i, NULL, NULL, ch->kq_rk, ch->kq_rv, ch->sel, ch->kq_sel, g);   /* q38cc_kvq_bufs' */
@@ -8996,7 +8999,7 @@ static void q38cc_report(Model *m) {
                         "a chunk on average)\n", ch->kq_gathers, ch->kq_ranges,
                 ch->kq_ranges ? (double)ch->kq_range_pos / (double)ch->kq_ranges : 0.0);
     if (ch->kq_direct)
-        fprintf(stderr, "[chain] qwen38: %llu prompt chunks' attention read the K/V codes as they are, the rows' own selections "
+        fprintf(stderr, "[chain] qwen38: %llu prompt chunks' and steps' attention read the K/V codes as they are, the rows' own selections "
                         "(%llu positions' codes up from the host's pages; COLI_CUDA_ATTN_SG=0: float16 copies)\n", ch->kq_direct, ch->kq_code_pos);
     if (ch->kpg && ch->kp_resolves) {   /* the pages brought into the pools (each table's fourth control int) since they were laid out */
         unsigned long long fills = 0;

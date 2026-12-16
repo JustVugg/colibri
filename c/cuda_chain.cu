@@ -6444,10 +6444,26 @@ __device__ __forceinline__ void cc_cp_wait_all(void) {
     asm volatile("cp.async.wait_all;\n" ::: "memory");
 #endif
 }
-template <int G, typename KT = float, bool STG = false>
+/* a 4-bit (or 8-bit) cache's codes read as they are by cc_attn_decg_k (QK): K's and V's codes, their bits, the rows'
+ * capacity; each value decoded as cc_kvq_at decodes it and rounded to float16 as cc_kvq_gather_k's copies are, so the
+ * same values the copies would give */
+struct CcDgQ { const unsigned char *k, *v; int kb, vb, cap; };
+__device__ static inline size_t cc_kvq_sc(int KVH, int cap, int bits);   /* below */
+__device__ static inline float cc_kvq_at(const unsigned char *c, const __half *sc, size_t r, int e, int bits);
+template <int Z = 0>
+__device__ __forceinline__ float4 cc_dgq4(const unsigned char *a, int bits, int KVH, int cap, size_t r, int e) {
+    const __half *sc = reinterpret_cast<const __half *>(a + cc_kvq_sc(KVH, cap, bits));
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) v[i] = __half2float(__float2half_rn(cc_kvq_at(a, sc, r, e + i, bits)));
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+/* QK: the rows from qd's codes (rows kvh * qd.cap + the list's positions, a list's length at most sel_row - 1, as
+ * cc_kvq_gather_k gathers them), not from kc and vc */
+template <int G, typename KT = float, bool STG = false, bool QK = false>
 __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ xs, CcAttn p, int nb, int win, int ring, int hc, int tpp,
-        const int *__restrict__ sel = nullptr) {
+        const int *__restrict__ sel, CcDgQ qd) {
     COLI_PDL_WAIT();
     extern __shared__ float4 cc_decg_sm[];
     __shared__ float red[G * 8];
@@ -6459,6 +6475,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     int n = p.pos_base + s + 1, lb = 0;
     bool list = false;
     if (sel && p.sel_row > 0) { lb = p.sel_off + s * p.sel_row; int c = sel[lb]; if (c >= 0) { n = c; list = true; } }
+    if (QK && n > p.sel_row - 1) n = p.sel_row - 1;   /* cc_kvq_gather_k's lmax */
     int first = !list && win > 0 && n > win ? n - win : 0;
     int L = cc_attn_dec_len(n - first, hc), t0 = first + b * L, cnt = min(L, n - t0);
     size_t xo0 = ((size_t)(s * p.H + kvh * G) * nb + b) * stride, xg = (size_t)nb * stride;   /* head kvh * G + g at xo0 + g * xg */
@@ -6478,7 +6495,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
         pt[j] = ring ? t % ring : t;
     }
     __syncthreads();
-    int kbase = kvh * p.cap;
+    int kbase = kvh * (QK ? qd.cap : p.cap);
     const bool stg = STG && cnt <= CC_DECG_STG;   /* block-uniform */
     KT *vsm = reinterpret_cast<KT *>(cc_decg_sm + G * NV + G * 64);
     if (stg) {   /* the block's V rows, 16 bytes a copy, in flight while the scores run */
@@ -6502,7 +6519,11 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
             const KT *kb = kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
             float4 kk[2];
 #pragma unroll
-            for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4(kb, 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f); }
+            for (int i = 0; i < 2; i++) {
+                int c = lane + 32 * i;
+                if constexpr (QK) kk[i] = c < NV ? cc_dgq4(qd.k, qd.kb, p.KVH, qd.cap, (size_t)(kbase + pt[j]), 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f);
+                else kk[i] = c < NV ? cc_kv4(kb, 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
             float a[G];
 #pragma unroll
             for (int g = 0; g < G; g++) a[g] = 0.f;
@@ -6538,7 +6559,9 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
                 const KT *kb = kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
 #pragma unroll 4
                 for (int c = part; c < NV; c += tpp) {
-                    float4 kk = cc_kv4(kb, 4 * c);
+                    float4 kk;
+                    if constexpr (QK) kk = cc_dgq4(qd.k, qd.kb, p.KVH, qd.cap, (size_t)(kbase + pt[j]), 4 * c);
+                    else kk = cc_kv4(kb, 4 * c);
 #pragma unroll
                     for (int g = 0; g < G; g++) {
                         float4 x = qv[g * NV + c];
@@ -6590,7 +6613,10 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     for (; j + 3 * NG < cnt; j += 4 * NG) {
         float4 v[4];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { v[u] = stg ? cc_kv4(vsm + (size_t)(j + u * NG) * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j + u * NG]) * hd + 4 * c); }
+        for (int u = 0; u < 4; u++) {
+            if constexpr (QK) v[u] = cc_dgq4(qd.v, qd.vb, p.KVH, qd.cap, (size_t)(kbase + pt[j + u * NG]), 4 * c);
+            else v[u] = stg ? cc_kv4(vsm + (size_t)(j + u * NG) * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j + u * NG]) * hd + 4 * c);
+        }
 #pragma unroll
         for (int u = 0; u < 4; u++)
 #pragma unroll
@@ -6600,7 +6626,9 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
             }
     }
     for (; j < cnt; j += NG) {
-        float4 v = stg ? cc_kv4(vsm + (size_t)j * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + 4 * c);
+        float4 v;
+        if constexpr (QK) v = cc_dgq4(qd.v, qd.vb, p.KVH, qd.cap, (size_t)(kbase + pt[j]), 4 * c);
+        else v = stg ? cc_kv4(vsm + (size_t)j * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + 4 * c);
 #pragma unroll
         for (int g = 0; g < G; g++) {
             float w = sc[g * 256 + j];
@@ -6660,19 +6688,32 @@ static int cc_decg_stage(const CcAttn &p, int hc, const int *sel, size_t sm, siz
 }
 template <typename KT>
 static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const KT *vc, float *xs, const CcAttn &p, int nb,
-                           int win, int ring, int hc, const int *sel = nullptr, int max_L = 256) {
+                           int win, int ring, int hc, const int *sel = nullptr, int max_L = 256, const CcDgQ *dq = nullptr) {
+    const CcDgQ qd = dq ? *dq : CcDgQ{nullptr, nullptr, 0, 0, 0};
     dim3 g((unsigned)p.KVH, (unsigned)nb, (unsigned)p.S);
     size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
     if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (dq) {   /* the codes as they are: no staged copies */
+        dim3 gq = g;
+        switch (G) {
+        case 2: coli_launch(cc_attn_decg_k<2, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        case 4: coli_launch(cc_attn_decg_k<4, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        case 6: coli_launch(cc_attn_decg_k<6, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        case 8: coli_launch(cc_attn_decg_k<8, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        case 12: coli_launch(cc_attn_decg_k<12, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        default: coli_launch(cc_attn_decg_k<16, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+        }
+        return;
+    }
     if (win == 0 && ring == 0 && c->major >= 8 && cc_decg_stage<KT>(p, hc, sel, sm, &sms)) {
         /* the opt-in to sms bytes, once a size: a device that refuses it keeps the rows in place */
 #define CC_DGS(G_) do { static size_t set_b; static int bad; \
             if (!bad && set_b < sms) { \
                 if (cudaFuncSetAttribute(cc_attn_decg_k<G_, KT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sms) == cudaSuccess) set_b = sms; \
                 else { (void)cudaGetLastError(); bad = 1; } } \
-            if (!bad) { coli_launch(cc_attn_decg_k<G_, KT, true>, g, 256, sms, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); return; } } while (0)
+            if (!bad) { coli_launch(cc_attn_decg_k<G_, KT, true>, g, 256, sms, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); return; } } while (0)
         switch (G) {
         case 2: CC_DGS(2); break;
         case 4: CC_DGS(4); break;
@@ -6685,20 +6726,23 @@ static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const 
     }
 #endif
     switch (G) {
-    case 2: coli_launch(cc_attn_decg_k<2, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
-    case 4: coli_launch(cc_attn_decg_k<4, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
-    case 6: coli_launch(cc_attn_decg_k<6, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
-    case 8: coli_launch(cc_attn_decg_k<8, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
-    case 12: coli_launch(cc_attn_decg_k<12, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
-    default: coli_launch(cc_attn_decg_k<16, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
+    case 2: coli_launch(cc_attn_decg_k<2, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+    case 4: coli_launch(cc_attn_decg_k<4, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+    case 6: coli_launch(cc_attn_decg_k<6, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+    case 8: coli_launch(cc_attn_decg_k<8, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+    case 12: coli_launch(cc_attn_decg_k<12, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
+    default: coli_launch(cc_attn_decg_k<16, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
     }
 }
 template <typename KT>
-static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
+/* dq: a decode step's rows over a 4-bit cache's codes as they are (kc and vc those codes, cc_attn_decg_k's QK form), -1
+ * where that form is not the one these rows would take (the caller's float16 copies then) */
+static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p, const CcDgQ *dq = nullptr) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !q || !kc || !vc || !o || !p || p->S < 1 || p->H < 1 || p->KVH < 1 || p->H % p->KVH || p->hd < 1 || p->hd > 256) return 0;
     if (p->has_gate && !gate) return 0;
     if (p->sel_row > 0 && !sel) return 0;
+    if (dq && (p->S > CC_ATTN_DEC_ROWS || p->sel_row < 2 || c->device_profile)) return -1;
     /* a prompt chunk's plain causal attention on the tensor cores (cc_attn_fk), from
      * COLI_CUDA_CHAIN_FLASH rows (16; 0 = never): sm_70 and later, head dim 64, 128 or 256,
      * the query heads of a kv head dividing 16, no selection list */
@@ -6740,6 +6784,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         if (rc) return rc > 0;
     }
 #endif
+    if (dq && fl > 0 && p->S >= fl) return -1;
     const int max_dec_rows = long_turn && !ordered_long ? 64 : CC_ATTN_DEC_ROWS;
     const bool dec_long = dec && long_turn && !ordered_long && p->S <= max_dec_rows;
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
@@ -6782,6 +6827,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         /* each row as a decode step of it alone: its own blocks of positions (cc_attn_dec_len),
          * and the rows whose positions are fewer than CC_ATTN_DEC_MIN through cc_attn_k */
         int k = CC_ATTN_DEC_MIN - (p->pos_base + 1);
+        if (dq && k > 0) return -1;
         if (k > 0) {
             CcAttn a = *p; a.S = k;
             coli_launch(cc_attn_k<KT>, dim3((unsigned)p->H, (unsigned)k), 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, a, 0, nullptr, 0, 0);
@@ -6793,6 +6839,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         /* a KV head's query heads a block where cc_attn_decg_k takes them (offsets of whole float4s):
          * its rule counts four blocks a KV head */
         int gq = p->k_off % 4 == 0 && p->v_off % 4 == 0 ? cc_decg_heads(G, p->hd) : 0, hc = gq ? 4 * p->KVH : p->H, nb = 1, max_L = 32;
+        if (dq && !gq) return -1;
         for (int r = 0; r < p->S; r++) {
             int n = p->pos_base + r + 1, L = cc_attn_dec_len(n, hc), m = (n + L - 1) / L;
             if (L > max_L) max_L = L;
@@ -6820,7 +6867,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
             else { c->adec = nullptr; (void)cudaGetLastError(); }
         }
         if (c->adec) {
-            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, max_L);
+            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, max_L, dq);
             else coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)nb, (unsigned)p->S), 256, 0, c->stream,
                 fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), c->adec, *p, 0, nb, 0, nullptr, 0, 0, 0, lists ? sp : nullptr);
             coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream,
@@ -6828,6 +6875,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
             return launched(c, "attn (positions in blocks)");
         }
     }
+    if (dq) return -1;
     /* a prompt chunk's rows with a selection list on the tensor cores (cc_attn_f2 with sel, head dim
      * 256), from COLI_CUDA_CHAIN_FLASH rows: the lists' positions ascending, as cc_qsa writes them.
      * cc_attn_gk took 15.9 ms of a 2048-row chunk of Qwen3.8's on an RTX PRO 4000 (CUDA cores, f32).
@@ -8577,6 +8625,15 @@ static int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const
     static int sg = -1;
     if (sg < 0) { const char *e = getenv("COLI_CUDA_ATTN_SG"); sg = !(e && *e == '0'); }
     const int G = p->KVH > 0 ? p->H / p->KVH : 0;
+    if (p->S <= CC_ATTN_DEC_ROWS) {   /* a decode step's rows: cc_attn_decg_k reading the codes (COLI_CUDA_ATTN_DEC_CODES=0: -1) */
+        static int dc = -1;
+        if (dc < 0) { const char *e = getenv("COLI_CUDA_ATTN_DEC_CODES"); dc = !(e && *e == '0'); }
+        if (!dc || p->hd != 256 || p->has_gate || p->k_off || p->v_off || (kbits != 4 && kbits != 8 && kbits != 16) ||
+            (vbits != 4 && vbits != 8 && vbits != 16) || ka->bytes < cc_kvq_bytes(p->KVH, p->cap, 256, kbits) ||
+            va->bytes < cc_kvq_bytes(p->KVH, p->cap, 256, vbits)) return -1;
+        const CcDgQ dq = {reinterpret_cast<const unsigned char *>(fp(ka)), reinterpret_cast<const unsigned char *>(fp(va)), kbits, vbits, p->cap};
+        return cc_attn_t<__half>(q, ka, va, o, nullptr, sel, p, &dq);
+    }
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     if (!sg || c->major < 8 || p->S < 1 || p->hd != 256 || p->has_gate || p->sel_row <= 0 || G < 1 || G > 16 || p->H % p->KVH ||
         p->q_seg % 4 || p->q_off % 4 || p->q_row % 4 || p->k_off || p->v_off ||
