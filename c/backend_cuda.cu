@@ -5274,6 +5274,13 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     }
     /* the thread's NX of a step's 4 BM input chunks: rows (t >> 2) + 64 q, chunk t & 3 */
     const int xr = t >> 2, xc = t & 3;
+    if constexpr (MIX) {   /* the epilogue's hn lines (a row's four streams at n0, 128 bytes each) asked into L2 now, under the products */
+        for (int i = t; i < 4 * M; i += 256) {
+            const int r = i >> 2;
+            const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(A.hn + row * (size_t)(4 * O) + (size_t)(i & 3) * O + n0));
+        }
+    }
     const __half *Xp[NX]; unsigned xd[NX]; bool xl[NX];
     #pragma unroll
     for (int q = 0; q < NX; q++) {
