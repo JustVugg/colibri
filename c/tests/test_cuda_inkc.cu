@@ -357,6 +357,35 @@ static void test_post(int local) {
     for (int j = 0; j < 6; j++) { T->free(b1[j]); T->free(b2[j]); }
 }
 
+/* ink2_sconv_add: one row's convolution, division and add in one launch against sconv's modes 0 and 2 and ew's add: the
+ * same bits, the rings too */
+static void test_sconv_add(int C, int CK, int add) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_sconv_add) + sizeof T->ink2_sconv_add && T->ink2_sconv_add)) return;
+    const int nh = CK - 1, xo = 8, wo = 4, ro = 2, ao = 16, yo = 0;
+    const float fc = sqrtf((float)(CK + 1));
+    std::vector<float> x = fvec((size_t)xo + C, 1.f), w = fvec((size_t)wo + (size_t)C * CK, 0.5f), ring = fvec((size_t)ro + (size_t)C * nh, 1.f),
+                       a = fvec((size_t)ao + C, 1.f), y = fvec((size_t)C, 1.f);
+    CcBuf *X1 = upf(x), *W = upf(w), *R1 = upf(ring), *A = upf(a), *Y1 = upf(y), *X2 = upf(x), *R2 = upf(ring), *Y2 = upf(y);
+    CcSconvAdd sp = {C, CK, xo, wo, ro, ao, yo, add, fc};
+    int ok = T->begin() && T->ink2_sconv_add(X1, W, R1, add ? A : nullptr, Y1, &sp) == 1 && T->submit(1);
+    CcSconv p1 = {0, 1, C, CK, xo, C, wo, ro, 0, 1.f}, p2 = {2, 0, 0, 0, xo, 0, 0, 0, C, fc};
+    CcEw ew = {CC_EW_ADD, C, C, 1, 0, 1, yo, ao, xo, 0, 0, 1.f};
+    CcRegion rg = {(size_t)yo, (size_t)xo, (size_t)C};
+    ok = ok && T->begin() && T->sconv(X2, W, R2, &p1) && T->sconv(X2, nullptr, nullptr, &p2) &&
+         (add ? T->ew(Y2, A, X2, nullptr, nullptr, &ew) : T->copy_regions(Y2, X2, &rg, 1)) && T->submit(1);
+    std::vector<float> y1 = down(Y1, 0, C), y2 = down(Y2, 0, C), r1 = down(R1, 0, ring.size()), r2 = down(R2, 0, ring.size()),
+                       x1 = down(X1, 0, x.size());
+    size_t dy = 0, dr = 0, dx = 0;
+    for (int i = 0; i < C; i++) dy += memcmp(&y1[i], &y2[i], 4) != 0;
+    for (size_t i = 0; i < r1.size(); i++) dr += memcmp(&r1[i], &r2[i], 4) != 0;
+    for (size_t i = 0; i < x.size(); i++) dx += memcmp(&x1[i], &x[i], 4) != 0;
+    const int good = ok && !dy && !dr && !dx;
+    printf("  %s ink2 sconv add C %d CK %d add %d: %zu outputs, %zu ring floats differ, x changed %zu\n", good ? "ok  " : "FAIL", C, CK, add, dy, dr, dx);
+    if (!good) fails++;
+    CcBuf *bs[8] = {X1, W, R1, A, Y1, X2, R2, Y2};
+    for (CcBuf *b : bs) T->free(b);
+}
+
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
     int xo = 4, row = per_row * n + 3, wo = 6, nseg = rows * per_row;
     std::vector<float> x = fvec((size_t)xo + (size_t)rows * row, 3.f), w = fvec((size_t)wo + (size_t)per_row * n, 2.f), ref = x;
@@ -595,6 +624,7 @@ int main(void) {
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
     test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
     test_post(1); test_post(0);
+    test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

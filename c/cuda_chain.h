@@ -369,6 +369,10 @@ typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; 
  * row's dynamic taps in dyn from dk and dv, (acc + cur) / fc) and its ring (ring_k, ring_v), then K L2-clipped and V
  * RMS-normalised without weight. hd 128 */
 typedef struct { int H, KV, hd, dr, vs, K, local, qw_off, rw_off, cw_k, cw_v, ring_k, ring_v, dk, dv; float qk_clip, rel_clip, fc, eps; } CcInk2Post;
+/* ink2_sconv_add: one row's short convolution of x (C channels from x_off; taps at w_off, c CK + k; its ring at
+ * ring_off) divided by fc, written to y at y_off plus, with add, a's row at a_off (x itself is left as it was): the
+ * reference engine's sconv4_seq with add_to_out, sconv's mode 0 and mode 2 and ew's add in one launch, the same bits */
+typedef struct { int C, CK, x_off, w_off, ring_off, a_off, y_off, add; float fc; } CcSconvAdd;
 typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
 /* DFlash2's two-tap dynamic depthwise convolution (cuda_dflash.cuh): y[r][c] = k0 x[r][c] + k1 x[r-1][c] over
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
@@ -783,6 +787,8 @@ typedef struct ColiCudaChainOps {
     /* ink2_post: CcInk2Post's ops on q, r, kvs (dyn: a global layer's dynamic taps; prm: the weights; rings: the
      * convolutions' states), one launch. 1 done, 0 failed, -1 not taken */
     int  (*ink2_post)(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p);
+    /* ink2_sconv_add: CcSconvAdd's op (a may be NULL without add). 1 done, 0 failed */
+    int  (*ink2_sconv_add)(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1138,6 +1144,11 @@ static inline int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof o->ink2_mix_n && o->ink2_mix_n
            ? o->ink2_mix_n(x, blk, prm, y, nq, qs, cat, cat_z0, cat_half, cat_eps, p) : -1;
+}
+static inline int cc_ink2_sconv_add(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_sconv_add) + sizeof o->ink2_sconv_add && o->ink2_sconv_add
+           ? o->ink2_sconv_add(x, w, ring, a, y, p) : -1;
 }
 static inline int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
     const ColiCudaChainOps *o = cc_ops();

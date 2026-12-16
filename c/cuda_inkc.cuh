@@ -45,6 +45,38 @@ __global__ static void ccg_sconv_k(float *x, const float *w, float *ring, CcScon
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 
+/* ink2_sconv_add's kernel: ccg_sconv_k's mode 0 for one row, then its mode 2's division and ew's add, a thread a channel */
+__global__ static void ccg_sconv_add_k(const float *x, const float *w, float *ring, const float *a, float *y, CcSconvAdd p) {
+    COLI_PDL_WAIT();
+    const long c = (long)blockIdx.x * 256 + threadIdx.x;
+    if (c >= p.C) return;
+    const int nh = p.CK - 1;
+    float hist[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[p.ring_off + c * nh + k] : 0.f;
+    const float *wc = w + p.w_off + c * p.CK;
+    const float cur = x[p.x_off + c];
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+    acc += wc[p.CK - 1] * cur;
+    const float v = (acc + cur) / p.fc;
+    y[p.y_off + c] = p.add ? a[p.a_off + c] + v : v;
+#pragma unroll
+    for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
+}
+static int cc_ink2_sconv_add(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p) {
+    CcCtx *c = live();
+    if (!c || !p || !x || !w || !ring || !y || (p->add && !a) || p->CK < 1 || p->CK > 9 || p->C < 1) return 0;
+    coli_launch(ccg_sconv_add_k, dim3((unsigned)((p->C + 255) / 256)), 256, 0, c->stream, fp(x), fp(w), fpw(ring),
+                p->add ? fp(a) : nullptr, fpw(y), *p);
+    return launched(c, "ink2 sconv add");
+}
+
 /* tile b0 (128 positions from b0) of a (head, row)'s attention into its running max m, sum l and
  * weighted V (acc0: dims tid, acc1: tid + 128): chain_relattn.comp's online softmax step */
 /* the ring's K and V as floats: float32, or float16 (relattn_kv16) */

@@ -768,8 +768,21 @@ static void ink2cc_kv_down(Ink2CuChain *ch, Model *m, int v, int n, int pb, cons
 }
 /* the MoE output of layer i, state layer v (routed: the host's sum, or the frame's) joining the stream:
  * x = res + sconv(mo) */
+/* a lone decode row's convolution of x (bank: 2 the attention's output, 3 the MoE's) divided and written to y, plus a
+ * with add: one launch (ink2_sconv_add, the reference engine's sconv with add_to_out); -1 not taken.
+ * COLI_INK2_SCONV_ADD=0: the ops one at a time */
+static int ink2cc_sconv_add(Ink2CuChain *ch, CcBuf *x, int bank, CcBuf *a, CcBuf *y, int n, int D, int i, int v, const Cfg *c) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_SCONV_ADD"); on = !(e && *e == '0'); }
+    if (!on || n != 1 || ch->mx_rows) return -1;
+    CcSconvAdd p = {D, c->conv_k, 0, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], 0, 0, a != NULL,
+                    (float)sqrt((double)(c->conv_k + 1))};
+    return cc_ink2_sconv_add(x, ch->prm, ch->rings, a, y, &p);
+}
 static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;
+    const int r = ink2cc_sconv_add(ch, routed, 3, ch->res, ch->x, n, D, i, v, c);
+    if (r >= 0) return r;
     CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     return cc_copy(ch->mo, 0, routed, 0, (size_t)n * D) && ink2cc_sconv(ch, ch->mo, 0, n, D, 3, i, v, c) &&
            cc_ew(ch->x, ch->res, ch->mo, NULL, NULL, &add);
@@ -1072,9 +1085,13 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
     Layer *l = &m->L[i];
     const int msg = lp && pass > 0;
     const size_t reg = (size_t)2 * (ch->dm_rows > 0 ? ch->dm_rows : CC_MOE_FRAME_ROWS) * ch->kvo_max;
-    int ok = (dl ? ink2cc_attn_post(ch, m, i, n, ch->kvl, (size_t)v * reg, reg / 2)
-                 : ink2cc_attn_post(ch, m, i, n, ch->kvd, 0, (size_t)ch->rows * ch->kvo_max)) &&
-             ink2cc_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
+    int ok = dl ? ink2cc_attn_post(ch, m, i, n, ch->kvl, (size_t)v * reg, reg / 2)
+                : ink2cc_attn_post(ch, m, i, n, ch->kvd, 0, (size_t)ch->rows * ch->kvo_max);
+    /* the output's convolution with the stream's add in one launch where it is taken (a block's first layer: res is the
+     * output alone) */
+    const int fa = ok ? ink2cc_sconv_add(ch, ch->a, 2, i % blkn == 0 ? NULL : ch->x, i % blkn == 0 ? ch->a : ch->res, n, D, i, v, c) : 0;
+    if (fa == 0) ok = 0;
+    if (fa < 0) ok = ok && ink2cc_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
     int b_after = B;
     if (ok && i % blkn == 0) {
         CcRegion *rg = malloc(sizeof *rg * (size_t)n);
@@ -1083,7 +1100,7 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         ok = cc_copy_regions(ch->blk, ch->x, rg, n) && cc_copy(ch->res, 0, ch->a, 0, (size_t)n * D);
         free(rg);
         b_after = B + 1;
-    } else if (ok) {
+    } else if (ok && fa < 0) {
         CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         ok = cc_ew(ch->res, ch->x, ch->a, NULL, NULL, &add);
     }
