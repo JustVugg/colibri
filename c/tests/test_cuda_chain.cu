@@ -1419,7 +1419,7 @@ int main(void) {
      * end, value heads in runs and tiled, A itself, two super-blocks of 2048 */
     for (int it = 0; it < 3; it++) {
         const int KD = 128, S = it == 0 ? 77 : it == 1 ? 300 : 2100, flags = it == 0 ? 0 : it == 1 ? 5 : 6;
-        const int VH = 8, KH = 4, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;
+        const int VH = 8, KH = it == 1 ? 2 : 4, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;   /* 4 and 2 value heads a key head */
         std::vector<float> cv = rnd((size_t)S * CD, 71 + it), ab = rnd((size_t)S * 2 * VH, 74 + it), z = rnd((size_t)S * vd, 77 + it),
                            st = rnd((size_t)VH * KD * VD, 80 + it, 0.1f);
         std::vector<float> prm(2 * VH + VD); unsigned s = 83 + it;
@@ -1430,7 +1430,7 @@ int main(void) {
         ref_dnrec(KD, cv.data(), ab.data(), z.data(), rst.data(), prm.data(), ry.data(), NULL, &p);
         CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf(y.size() * 4, CC_DEV);
         char what[96];
-        snprintf(what, sizeof what, "KD 128: %d rows in chunks of 32, flags %d, the state carried", S, flags);
+        snprintf(what, sizeof what, "KD 128: %d rows in chunks of 32, flags %d, %d value heads a key head, the state carried", S, flags, VH / KH);
         const bool ok = T->begin() && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p) && T->submit(1);
         const double dy = ok ? maxdiff(down(yb, y.size()).data(), ry.data(), y.size()) : 1e9, ds = ok ? maxdiff(down(sb, st.size()).data(), rst.data(), st.size()) : 1e9;
         if (dy >= 1e-4 || ds >= 1e-4 || getenv("COLI_TEST_DNTC_DIFF")) printf("  outputs %.3g, state %.3g apart\n", dy, ds);
