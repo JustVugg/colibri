@@ -310,6 +310,71 @@ static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O) {
 static int ink2cc_f32(ColiCudaTensor **t, const float *w, int I, int O) {
     return w && coli_cuda_tensor_upload(t, w, NULL, 0, I, O, g_ink_cuda_dev);
 }
+/* e4m3fn (sign, 4 exponent bits biased 7, 3 mantissa bits; 448 the largest; 0x7F NaN): code b's value, and the code
+ * nearest v (ties to the even code) */
+static float ink2cc_e4m3_val(int b) {
+    const int e = (b >> 3) & 15, mt = b & 7;
+    const float v = e ? ldexpf(1.f + mt / 8.f, e - 7) : ldexpf(mt / 8.f, -6);
+    return b & 0x80 ? -v : v;
+}
+static unsigned char ink2cc_e4m3(float v) {
+    static float tv[0x7F];
+    static int ready;
+    if (!ready) { for (int k = 0; k < 0x7F; k++) tv[k] = ink2cc_e4m3_val(k); ready = 1; }
+    const unsigned char sg = v < 0 ? 0x80 : 0;
+    const float a = fabsf(v);
+    if (!(a == a)) return 0x7F;
+    if (a >= 448.f) return sg | 0x7E;
+    int lo = 0, hi = 0x7E;
+    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (tv[mid] <= a) lo = mid; else hi = mid; }
+    const float dl = a - tv[lo], dh = tv[hi] - a;
+    return sg | (unsigned char)(dl < dh ? lo : dh < dl ? hi : (lo & 1) ? hi : lo);
+}
+/* a loop gate's matrices in fp8 as the reference engine keeps its controllers': e4m3 of w / sc, sc = max(amax / 448,
+ * 1e-12) over the down matrix, and one over the forget and gain matrices together; held as fmt 8 tensors whose block
+ * scales are all sc. COLI_INK2_CTRL_FP8=0: f32 */
+static int ink2cc_lg_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_CTRL_FP8"); on = !(e && *e == '0'); }
+    return on;
+}
+static float ink2cc_lg_scale(const float *a, size_t na, const float *b, size_t nb) {
+    float amax = 0.f;
+    for (size_t k = 0; k < na; k++) amax = fmaxf(amax, fabsf(a[k]));
+    for (size_t k = 0; b && k < nb; k++) amax = fmaxf(amax, fabsf(b[k]));
+    return fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+}
+static int ink2cc_lg8(ColiCudaTensor **t, const float *w, int I, int O, float sc) {
+    const int bi = (I + 127) / 128, bo = (O + 127) / 128;
+    unsigned char *q = malloc((size_t)I * O);
+    float *scs = malloc(sizeof *scs * (size_t)bi * bo);
+    int ok = q && scs;
+    const float inv = 1.0f / sc;
+    for (size_t k = 0; ok && k < (size_t)bi * bo; k++) scs[k] = sc;
+    for (size_t k = 0; ok && k < (size_t)I * O; k++) q[k] = ink2cc_e4m3(w[k] * inv);
+    ok = ok && coli_cuda_tensor_upload(t, q, scs, 8, I, O, g_ink_cuda_dev);
+    free(q); free(scs);
+    return ok;
+}
+/* gate g's three matrices: fp8 (or f32 where the device has no fmt 8, or switched off) */
+static int ink2cc_lg(ColiCudaTensor **t, const float *wd, const float *wf, const float *wg, int D, int R) {
+    if (!wd || !wf || !wg) return 0;
+    static int lut = -1;   /* fmt 8 tensors want the e4m3 table on the device (deepseek_v4_cuchain.h does the same) */
+    if (lut < 0 && ink2cc_lg_on()) {
+        float tb[256];
+        for (int k = 0; k < 256; k++) tb[k] = (k & 0x7F) == 0x7F ? NAN : ink2cc_e4m3_val(k);
+        lut = coli_cuda_fp8_set_lut(tb);
+        /* a prompt chunk's rows of the gates on the f16 tiles, as the reference engine's prompt runs its fp8 controllers
+         * on the tensor cores (deepseek_v4_cuchain.h sets it too) */
+        if (lut == 1) setenv("COLI_CUDA_F8_TILES", "1", 0);
+    }
+    if (ink2cc_lg_on() && lut == 1) {
+        const float sd = ink2cc_lg_scale(wd, (size_t)2 * D * R, NULL, 0), sgf = ink2cc_lg_scale(wf, (size_t)D * R, wg, (size_t)D * R);
+        if (ink2cc_lg8(&t[0], wd, 2 * D, R, sd) && ink2cc_lg8(&t[1], wf, R, D, sgf) && ink2cc_lg8(&t[2], wg, R, D, sgf)) return 1;
+        for (int j = 0; j < 3; j++) if (t[j]) { coli_cuda_tensor_free(t[j]); t[j] = NULL; }
+    }
+    return ink2cc_f32(&t[0], wd, 2 * D, R) && ink2cc_f32(&t[1], wf, R, D) && ink2cc_f32(&t[2], wg, R, D);
+}
 
 /* The model's parameters on the device, its tensors resolved; NULL = the chain cannot run. */
 static Ink2CuChain *ink2cc_setup(Model *m) {
@@ -339,8 +404,7 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
         else if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e)
             for (int g = 0; g < 4 && !what; g++) {
                 ColiCudaTensor **t = &ch->t_lg[((size_t)i * 4 + g) * 3];
-                if (!ink2cc_f32(&t[0], x2->lg_down[g], 2 * D, c->loop_r) || !ink2cc_f32(&t[1], x2->lg_fgt[g], c->loop_r, D) ||
-                    !ink2cc_f32(&t[2], x2->lg_gain[g], c->loop_r, D))
+                if (!ink2cc_lg(t, x2->lg_down[g], x2->lg_fgt[g], x2->lg_gain[g], D, c->loop_r))
                     what = "a loop gate";
             }
     }
@@ -798,6 +862,15 @@ static int ink2cc_sconv_add(Ink2CuChain *ch, CcBuf *x, int bank, CcBuf *a, CcBuf
                     (float)sqrt((double)(c->conv_k + 1))};
     return cc_ink2_sconv_add(x, ch->prm, ch->rings, a, y, &p);
 }
+/* layer i's (state layer v's) routed experts in the frame as cc_moe takes them, parts 3 */
+static void ink2cc_moe_of(Ink2CuChain *ch, Model *m, int i, int v, int n, CcMoe *mp) {
+    Cfg *c = &m->c; const int K = c->topk, E = c->n_experts, D = c->hidden, ko = v * ch->dm_rows * K;
+    memset(mp, 0, sizeof *mp);
+    mp->S = n; mp->K = K; mp->D = D; mp->I = c->moe_inter; mp->fmt = ch->dm_fmt[i]; mp->gs = ch->dm_gs[i]; mp->act = 1; mp->parts = 3;
+    mp->t_off = i * E; mp->x_row = D; mp->i_off = ko; mp->i_row = K; mp->w_off = ko; mp->w_row = K; mp->y_row = D; mp->h_off = -1;
+    mp->E = E; mp->fmt_d = ch->dm_fmtd[i];
+    mp->esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp->act_a = c->gate_cap; mp->act_b = c->up_cap;
+}
 static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;
     const int r = ink2cc_sconv_add(ch, routed, 3, ch->res, ch->x, n, D, i, v, c);
@@ -1167,11 +1240,8 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
     if (dl) {
         const int ko = v * ch->dm_rows * K;
         CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
-        CcMoe mp = {0};
-        mp.S = n; mp.K = K; mp.D = D; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i]; mp.act = 1; mp.parts = 3;
-        mp.t_off = i * E; mp.x_row = D; mp.i_off = ko; mp.i_row = K; mp.w_off = ko; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
-        mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
-        mp.esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp.act_a = c->gate_cap; mp.act_b = c->up_cap;
+        CcMoe mp;
+        ink2cc_moe_of(ch, m, i, v, n, &mp);
         return ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
                cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     }

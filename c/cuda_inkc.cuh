@@ -1292,17 +1292,72 @@ static int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int
  * then its forget and gain rows, 16 lanes an output, a lane four of the 64 ranks, and out = (1 - tanh(forget)) cur +
  * tanh(gain) msg. Our gates ran two norms, three matrix products and the blend apiece. */
 #define CC_CTRL_ROWS 8
-typedef struct { const float *wd[4], *wf[4], *wg[4]; const float *cur[4], *msg[4]; float *out[4]; } CcCtrl;
+/* F8: the matrices in fp8 as the reference engine's controllers (fmt 8 tensors, e4m3 bytes b*, their scale s*[0]: one a
+ * matrix, forget's and gain's the same) */
+typedef struct { const float *wd[4], *wf[4], *wg[4]; const float *cur[4], *msg[4]; float *out[4];
+                 const unsigned char *bd[4], *bf[4], *bg[4]; const float *sd[4], *sf[4], *sg[4]; } CcCtrl;
+__device__ __forceinline__ float ccg_e4m3(unsigned b) {
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    const float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+    return (b & 0x80u) ? -v : v;
+}
+__device__ __forceinline__ float4 ccg_e4m3x4(unsigned w, float s) {
+    return make_float4(ccg_e4m3(w & 255u) * s, ccg_e4m3((w >> 8) & 255u) * s, ccg_e4m3((w >> 16) & 255u) * s, ccg_e4m3(w >> 24) * s);
+}
+template <bool F8>
 __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_down_k(CcCtrl k, const float *__restrict__ cat, int z0,
                                                                    float *__restrict__ gate, int M, int D, int R) {
     COLI_PDL_WAIT();
     const int r = (int)blockIdx.x, c = (int)blockIdx.y, tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int D2 = 2 * D, D2_16 = D2 / 16;
-    const float4 *wr = reinterpret_cast<const float4 *>(k.wd[c] + (long)r * D2);
+    const float4 *wr = F8 ? nullptr : reinterpret_cast<const float4 *>(k.wd[c] + (long)r * D2);
+    const uint4 *br = F8 ? reinterpret_cast<const uint4 *>(k.bd[c] + (long)r * D2) : nullptr;
+    const float *srow = F8 ? k.sd[c] : nullptr;
     const float *ct = cat + (long)(z0 + c) * M * D2;
     float acc[CC_CTRL_ROWS][4];
 #pragma unroll
     for (int m = 0; m < CC_CTRL_ROWS; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+    if (F8) {   /* the reference engine's k_ink_ctrl_3x_down_fp8: half2 sums in two accumulators, the scale at the end */
+        __half2 a0[CC_CTRL_ROWS], a1[CC_CTRL_ROWS];
+#pragma unroll
+        for (int m = 0; m < CC_CTRL_ROWS; m++) { a0[m] = __float2half2_rn(0.f); a1[m] = __float2half2_rn(0.f); }
+        for (int i = tid; i < D2_16; i += 256) {
+            const uint4 b = br[i];
+            __half2 w[8];
+            const unsigned ws[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                w[2 * j] = __floats2half2_rn(ccg_e4m3(ws[j] & 255u), ccg_e4m3((ws[j] >> 8) & 255u));
+                w[2 * j + 1] = __floats2half2_rn(ccg_e4m3((ws[j] >> 16) & 255u), ccg_e4m3(ws[j] >> 24));
+            }
+#pragma unroll
+            for (int m = 0; m < CC_CTRL_ROWS; m++) {
+                if (m < M) {
+                    const float4 *xp = reinterpret_cast<const float4 *>(ct + (long)m * D2 + i * 16);
+                    const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                    a0[m] = __hfma2(w[0], __floats2half2_rn(x0.x, x0.y), a0[m]); a1[m] = __hfma2(w[1], __floats2half2_rn(x0.z, x0.w), a1[m]);
+                    a0[m] = __hfma2(w[2], __floats2half2_rn(x1.x, x1.y), a0[m]); a1[m] = __hfma2(w[3], __floats2half2_rn(x1.z, x1.w), a1[m]);
+                    a0[m] = __hfma2(w[4], __floats2half2_rn(x2.x, x2.y), a0[m]); a1[m] = __hfma2(w[5], __floats2half2_rn(x2.z, x2.w), a1[m]);
+                    a0[m] = __hfma2(w[6], __floats2half2_rn(x3.x, x3.y), a0[m]); a1[m] = __hfma2(w[7], __floats2half2_rn(x3.z, x3.w), a1[m]);
+                }
+            }
+        }
+        __shared__ float s_w8[CC_CTRL_ROWS][8];
+#pragma unroll
+        for (int m = 0; m < CC_CTRL_ROWS; m++) {
+            if (m < M) {
+                const float2 f0 = __half22float2(a0[m]), f1 = __half22float2(a1[m]);
+                const float sm = cc_wsum((f0.x + f0.y) + (f1.x + f1.y));
+                if (lane == 0) s_w8[m][warp] = sm;
+            }
+        }
+        __syncthreads();
+        if (tid < M) {
+            const float sm = s_w8[tid][0] + s_w8[tid][1] + s_w8[tid][2] + s_w8[tid][3] + s_w8[tid][4] + s_w8[tid][5] + s_w8[tid][6] + s_w8[tid][7];
+            gate[((long)c * M + tid) * R + r] = sm * srow[0];
+        }
+        return;
+    }
     for (int i = tid; i < D2_16; i += 256) {
         const float4 w0 = wr[4 * i], w1 = wr[4 * i + 1], w2 = wr[4 * i + 2], w3 = wr[4 * i + 3];
 #pragma unroll
@@ -1335,6 +1390,7 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_down_k(CcCtrl k, con
         gate[((long)c * M + tid) * R + r] = sm;
     }
 }
+template <bool F8>
 __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_apply_k(CcCtrl k, const float *__restrict__ gate, int M, int D) {
     COLI_PDL_WAIT();
     const int c = (int)blockIdx.y, tid = (int)threadIdx.x;
@@ -1344,8 +1400,17 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_apply_k(CcCtrl k, co
     __syncthreads();
     const int sub = tid >> 4, lg = tid & 15, d = (int)blockIdx.x * 16 + sub;
     if (d >= D) return;
-    const float4 g4 = reinterpret_cast<const float4 *>(k.wg[c] + (long)d * 64)[lg];
-    const float4 f4 = reinterpret_cast<const float4 *>(k.wf[c] + (long)d * 64)[lg];
+    /* F8: the reference engine's k_ink_ctrl_3x_apply_fp8, the dots of the bytes' values and the scale inside tanh */
+    float4 g4, f4;
+    float wsc = 1.f;
+    if (F8) {
+        g4 = ccg_e4m3x4(reinterpret_cast<const unsigned *>(k.bg[c] + (long)d * 64)[lg], 1.f);
+        f4 = ccg_e4m3x4(reinterpret_cast<const unsigned *>(k.bf[c] + (long)d * 64)[lg], 1.f);
+        wsc = k.sg[c][0];
+    } else {
+        g4 = reinterpret_cast<const float4 *>(k.wg[c] + (long)d * 64)[lg];
+        f4 = reinterpret_cast<const float4 *>(k.wf[c] + (long)d * 64)[lg];
+    }
     for (int m = 0; m < M; m++) {
         const float4 gv = reinterpret_cast<const float4 *>(s_gate[m])[lg];
         float ag = g4.x * gv.x + g4.y * gv.y + g4.z * gv.z + g4.w * gv.w;
@@ -1354,7 +1419,8 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_apply_k(CcCtrl k, co
         for (int o = 8; o >= 1; o >>= 1) { ag += cc_shfl_xor(ag, o); af += cc_shfl_xor(af, o); }
         if (lg == 0) {
             const long idx = (long)m * D + d;
-            k.out[c][idx] = (1.f - tanhf(af)) * k.cur[c][idx] + tanhf(ag) * k.msg[c][idx];
+            k.out[c][idx] = F8 ? (1.f - tanhf(af * wsc)) * k.cur[c][idx] + tanhf(ag * wsc) * k.msg[c][idx]
+                               : (1.f - tanhf(af)) * k.cur[c][idx] + tanhf(ag) * k.msg[c][idx];
         }
     }
 }
@@ -1431,23 +1497,34 @@ static int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcB
     CcCtx *c = live();
     if (!c || !t || !cat || !gate || !cur || !msg || !out || G < 1 || G > 4 || z0 < 0 || S < 1) return 0;
     if (S > CC_CTRL_ROWS || D % 16) return -1;
-    CcCtrl k;
-    int R = 0;
+    CcCtrl k = {};
+    int R = 0, f8 = -1;
     for (int g = 0; g < G; g++) {
         int f[3], I[3], O[3];
         const void *w[3];
+        const float *sc[3];
         for (int j = 0; j < 3; j++)
-            if (!t[3 * g + j] || !coli_cuda_tensor_shape(t[3 * g + j], &f[j], &I[j], &O[j]) || f[j] != 0 ||
-                !coli_cuda_tensor_dev(t[3 * g + j], &w[j], nullptr, nullptr) || !w[j]) return -1;
+            if (!t[3 * g + j] || !coli_cuda_tensor_shape(t[3 * g + j], &f[j], &I[j], &O[j]) || (f[j] != 0 && f[j] != 8) ||
+                !coli_cuda_tensor_dev(t[3 * g + j], &w[j], &sc[j], nullptr) || !w[j] || (f[j] == 8 && !sc[j])) return -1;
         if (I[0] != 2 * D || O[0] != 64 || I[1] != 64 || O[1] != D || I[2] != 64 || O[2] != D) return -1;
+        if (f[1] != f[0] || f[2] != f[0] || (f8 >= 0 && f8 != (f[0] == 8))) return -1;
+        f8 = f[0] == 8;
         R = O[0];
         if (!cur[g] || !msg[g] || !out[g]) return 0;
-        k.wd[g] = (const float *)w[0]; k.wf[g] = (const float *)w[1]; k.wg[g] = (const float *)w[2];
+        if (f8) {
+            k.bd[g] = (const unsigned char *)w[0]; k.bf[g] = (const unsigned char *)w[1]; k.bg[g] = (const unsigned char *)w[2];
+            k.sd[g] = sc[0]; k.sf[g] = sc[1]; k.sg[g] = sc[2];
+        } else { k.wd[g] = (const float *)w[0]; k.wf[g] = (const float *)w[1]; k.wg[g] = (const float *)w[2]; }
         k.cur[g] = fp(cur[g]); k.msg[g] = fp(msg[g]); k.out[g] = fpw(out[g]);
     }
     if ((size_t)(z0 + G) * S * 2 * D * 4 > cat->bytes || (size_t)G * S * R * 4 > gate->bytes) return 0;
-    coli_launch(ccg_ink2_ctrl_down_k, dim3((unsigned)R, (unsigned)G), 256, 0, c->stream, k, fp(cat), z0, fpw(gate), S, D, R);
-    coli_launch(ccg_ink2_ctrl_apply_k, dim3((unsigned)(D / 16), (unsigned)G), 256, 0, c->stream, k, fp(gate), S, D);
+    if (f8) {
+        coli_launch(ccg_ink2_ctrl_down_k<true>, dim3((unsigned)R, (unsigned)G), 256, 0, c->stream, k, fp(cat), z0, fpw(gate), S, D, R);
+        coli_launch(ccg_ink2_ctrl_apply_k<true>, dim3((unsigned)(D / 16), (unsigned)G), 256, 0, c->stream, k, fp(gate), S, D);
+    } else {
+        coli_launch(ccg_ink2_ctrl_down_k<false>, dim3((unsigned)R, (unsigned)G), 256, 0, c->stream, k, fp(cat), z0, fpw(gate), S, D, R);
+        coli_launch(ccg_ink2_ctrl_apply_k<false>, dim3((unsigned)(D / 16), (unsigned)G), 256, 0, c->stream, k, fp(gate), S, D);
+    }
     return launched(c, "ink2 loop gates");
 }
 static int cc_ink2_clip(CcBuf *x, CcBuf *prm, const CcInk2Clip *p) {

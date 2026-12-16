@@ -302,7 +302,43 @@ static void test_mix(int S, int D, int nb, int al = 0) {   /* al: offsets in fou
 
 /* ink2_ctrl: G loop gates of S rows at once against the double reference (down, forget and gain, the blend), out in
  * place of cur as the chain runs them */
-static void test_ctrl(int S, int D, int G, int z0) {
+/* e4m3fn's value of code b and the nearest code (ties to the even one); a matrix as fmt 8 (a scale a 128 x 128 block,
+ * amax / 448) uploaded, w replaced by what the bytes hold */
+static float e4m3_val(int b) {
+    const int e = (b >> 3) & 15, mt = b & 7;
+    const float v = e ? ldexpf(1.f + mt / 8.f, e - 7) : ldexpf(mt / 8.f, -6);
+    return b & 0x80 ? -v : v;
+}
+static unsigned char e4m3_enc(float v) {
+    const unsigned char sg = v < 0 ? 0x80 : 0;
+    const float a = fabsf(v);
+    if (a >= 448.f) return sg | 0x7E;
+    int lo = 0, hi = 0x7E;
+    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (e4m3_val(mid) <= a) lo = mid; else hi = mid; }
+    const float dl = a - e4m3_val(lo), dh = e4m3_val(hi) - a;
+    return sg | (unsigned char)(dl < dh ? lo : dh < dl ? hi : (lo & 1) ? hi : lo);
+}
+static float f8_scale(const std::vector<float> &a, const std::vector<float> *b) {
+    float amax = 0.f;
+    for (float v : a) amax = fmaxf(amax, fabsf(v));
+    if (b) for (float v : *b) amax = fmaxf(amax, fabsf(v));
+    return fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+}
+static int upload_f8(ColiCudaTensor **t, std::vector<float> &w, int I, int O, float sv) {
+    static int lut = -1;
+    if (lut < 0) {
+        float tb[256];
+        for (int k = 0; k < 256; k++) tb[k] = (k & 0x7F) == 0x7F ? NAN : e4m3_val(k);
+        lut = coli_cuda_fp8_set_lut(tb);
+    }
+    if (lut != 1) return 0;
+    const int bi = (I + 127) / 128, bo = (O + 127) / 128;
+    std::vector<unsigned char> q((size_t)I * O);
+    std::vector<float> sc((size_t)bi * bo, sv);
+    for (size_t k = 0; k < q.size(); k++) { q[k] = e4m3_enc(w[k] * (1.0f / sv)); w[k] = e4m3_val(q[k]) * sv; }
+    return coli_cuda_tensor_upload(t, q.data(), sc.data(), 8, I, O, 0);
+}
+static void test_ctrl(int S, int D, int G, int z0, int f8 = 0) {
     if (!(T->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof T->ink2_ctrl && T->ink2_ctrl)) return;
     const int R = 64, D2 = 2 * D;
     std::vector<float> cat = fvec((size_t)(z0 + G) * S * D2, 1.f);
@@ -313,9 +349,13 @@ static void test_ctrl(int S, int D, int G, int z0) {
     for (int g = 0; g < G; g++) {
         wd[g] = fvec((size_t)R * D2, 0.05f); wf[g] = fvec((size_t)D * R, 0.3f); wg[g] = fvec((size_t)D * R, 0.3f);
         cur[g] = fvec((size_t)S * D, 2.f); msg[g] = fvec((size_t)S * D, 2.f);
-        ok = ok && coli_cuda_tensor_upload(&t[3 * g], wd[g].data(), nullptr, 0, D2, R, 0) &&
-             coli_cuda_tensor_upload(&t[3 * g + 1], wf[g].data(), nullptr, 0, R, D, 0) &&
-             coli_cuda_tensor_upload(&t[3 * g + 2], wg[g].data(), nullptr, 0, R, D, 0);
+        if (f8) {
+            const float sd = f8_scale(wd[g], nullptr), sgf = f8_scale(wf[g], &wg[g]);
+            ok = ok && upload_f8(&t[3 * g], wd[g], D2, R, sd) && upload_f8(&t[3 * g + 1], wf[g], R, D, sgf) && upload_f8(&t[3 * g + 2], wg[g], R, D, sgf);
+        }
+        else ok = ok && coli_cuda_tensor_upload(&t[3 * g], wd[g].data(), nullptr, 0, D2, R, 0) &&
+                  coli_cuda_tensor_upload(&t[3 * g + 1], wf[g].data(), nullptr, 0, R, D, 0) &&
+                  coli_cuda_tensor_upload(&t[3 * g + 2], wg[g].data(), nullptr, 0, R, D, 0);
         bcur[g] = upf(cur[g]); bmsg[g] = upf(msg[g]);
     }
     CcBuf *bcat = upf(cat), *bgate = T->buf((size_t)G * S * R * 4, CC_DEV);
@@ -335,8 +375,8 @@ static void test_ctrl(int S, int D, int G, int z0) {
             }
         }
     }
-    char what[96]; snprintf(what, sizeof what, "ink2 loop gates S %d D %d G %d slot %d", S, D, G, z0);
-    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, 2e-5, what);
+    char what[96]; snprintf(what, sizeof what, "ink2 loop gates S %d D %d G %d slot %d%s", S, D, G, z0, f8 ? ", fp8" : "");
+    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, f8 ? 5e-3 : 2e-5, what);   /* fp8: half2 sums as the reference engine */
     for (int g = 0; g < G; g++) { T->free(bcur[g]); T->free(bmsg[g]); for (int j = 0; j < 3; j++) if (t[3 * g + j]) coli_cuda_tensor_free(t[3 * g + j]); }
     T->free(bcat); T->free(bgate);
 }
@@ -716,6 +756,7 @@ int main(void) {
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
     test_mix(1, 2304, 4, 1); test_mix(3, 4608, 8, 1); test_mix(2, 300, 15, 1);
     test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
+    test_ctrl(1, 2304, 3, 0, 1); test_ctrl(1, 2304, 1, 3, 1); test_ctrl(8, 2304, 3, 0, 1); test_ctrl(3, 512, 1, 3, 1);
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_multi_x(2304); test_multi_x(1024);
