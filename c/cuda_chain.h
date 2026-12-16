@@ -363,6 +363,12 @@ typedef struct { int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } CcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } CcInk2Clip;
 typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; } CcInk2Dconv;
+/* ink2_post: a decode step's one row after Inkling-2's attention projections in one launch (the reference engine's
+ * k_ink_post_qkv_fused): q's and r's heads scaled by their weights and L2-clipped, K and V (kvs from 0 and vs) through
+ * their short convolution (local: static taps cw at c CK + k, (acc + cur) / fc; global: static taps at lag C + c plus the
+ * row's dynamic taps in dyn from dk and dv, (acc + cur) / fc) and its ring (ring_k, ring_v), then K L2-clipped and V
+ * RMS-normalised without weight. hd 128 */
+typedef struct { int H, KV, hd, dr, vs, K, local, qw_off, rw_off, cw_k, cw_v, ring_k, ring_v, dk, dv; float qk_clip, rel_clip, fc, eps; } CcInk2Post;
 typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
 /* DFlash2's two-tap dynamic depthwise convolution (cuda_dflash.cuh): y[r][c] = k0 x[r][c] + k1 x[r-1][c] over
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
@@ -774,6 +780,9 @@ typedef struct ColiCudaChainOps {
                        float cat_eps, const CcInk2Mix *p);
     int  (*ink2_ctrl)(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
                       CcBuf *const *out, int S, int D);
+    /* ink2_post: CcInk2Post's ops on q, r, kvs (dyn: a global layer's dynamic taps; prm: the weights; rings: the
+     * convolutions' states), one launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_post)(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1129,6 +1138,11 @@ static inline int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof o->ink2_mix_n && o->ink2_mix_n
            ? o->ink2_mix_n(x, blk, prm, y, nq, qs, cat, cat_z0, cat_half, cat_eps, p) : -1;
+}
+static inline int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_post) + sizeof o->ink2_post && o->ink2_post
+           ? o->ink2_post(q, r, kvs, dyn, prm, rings, p) : -1;
 }
 static inline int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
                                CcBuf *const *out, int S, int D) {

@@ -650,6 +650,20 @@ static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int
                    cc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n)
                  : cc_matmul_n(aw, 5, ch->nq, 0, ay, ayo, n);
     ok = ok && cc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)2 * R, n);
+    /* a lone decode step's row: the convolutions, the clips and V's norm in one launch, as the reference engine's
+     * k_ink_post_qkv_fused (a global layer's dynamic taps of K and V first, side by side in dyn).
+     * COLI_INK2_POST=0: an op at a time */
+    static int post_on = -1;
+    if (post_on < 0) { const char *e = getenv("COLI_INK2_POST"); post_on = !(e && *e == '0'); }
+    if (ok && post_on && n == 1 && !ch->mx_rows && hd == 128 && R >= 2) {
+        const int K = c->conv_k;
+        CcInk2Post pp = {H, KV, hd, dr, (int)vs, K, local, (int)ch->o_qc[i], (int)ch->o_rc[i], (int)ch->o_cw[0][i], (int)ch->o_cw[1][i],
+                         (int)ch->o_csd[v], (int)ch->o_csd[(size_t)ch->NS + v], 0, KV * K, c->qk_clip, c->rel_clip,
+                         (float)sqrt((double)(local ? K + 1 : 2 * K + 1)), c->eps};
+        if (!local) ok = cc_matmul(ch->t_wp[0][i], ch->nk, 0, ch->dyn, 0, n) && cc_matmul(ch->t_wp[1][i], ch->nv, 0, ch->dyn, (size_t)KV * K, n);
+        const int r = ok ? cc_ink2_post(ch->q, ch->r, ch->kvs, ch->dyn, ch->prm, ch->rings, &pp) : 0;
+        if (r >= 0) return r;
+    }
     if (local) ok = ok && ink2cc_sconv(ch, ch->kvs, 0, n, kvo, 0, i, v, c) && ink2cc_sconv(ch, ch->kvs, vs, n, kvo, 1, i, v, c);
     else ok = ok && ink2cc_dconv(ch, m, i, v, 0, ch->nk, n) && ink2cc_dconv(ch, m, i, v, 1, ch->nv, n);
     CcInk2Clip qc = {n * H, hd, H, 0, H * hd, 1, (int)ch->o_qc[i], c->qk_clip};

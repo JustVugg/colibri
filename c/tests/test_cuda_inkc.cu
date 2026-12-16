@@ -311,6 +311,52 @@ static void test_ctrl(int S, int D, int G, int z0) {
     T->free(bcat); T->free(bgate);
 }
 
+/* ink2_post: a decode row's convolutions, clips and V norm in one launch against the ops one at a time (sconv and its
+ * division, or ink2_dconv; ink2_clip of q, r and K; norm of V): the rings the same bits, the rest within the reductions'
+ * order */
+static void test_post(int local) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_post) + sizeof T->ink2_post && T->ink2_post)) return;
+    const int H = 24, KV = 8, hd = 128, dr = 16, K = 4, C = KV * hd, nh = K - 1, vs = C + 8;
+    const int qw = 4, rw = qw + H * hd, cwk = rw + H * dr, cwv = cwk + C * K, np = cwv + C * K;
+    const int rk = 2, rv = rk + C * nh, nr = rv + C * nh;
+    std::vector<float> q = fvec((size_t)H * hd, 2.f), r = fvec((size_t)H * dr, 2.f), kv = fvec((size_t)vs + C, 1.f),
+                       prm = fvec((size_t)np, 0.5f), ring = fvec((size_t)nr, 1.f), dyn = fvec((size_t)2 * KV * K, 0.3f);
+    for (int i = qw; i < cwk; i++) prm[i] = 0.5f + fabsf(prm[i]);
+    const float qk = 3.f, rel = 2.f, eps = 1e-6f, fc = sqrtf((float)(local ? K + 1 : 2 * K + 1));
+    CcBuf *b1[6] = {upf(q), upf(r), upf(kv), upf(dyn), upf(prm), upf(ring)}, *b2[6] = {upf(q), upf(r), upf(kv), upf(dyn), upf(prm), upf(ring)};
+    CcInk2Post pp = {H, KV, hd, dr, vs, K, local, qw, rw, cwk, cwv, rk, rv, 0, KV * K, qk, rel, fc, eps};
+    int ok = T->begin() && T->ink2_post(b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], &pp) == 1 && T->submit(1);
+    ok = ok && T->begin();
+    for (int bank = 0; bank < 2 && ok; bank++) {
+        const int xo = bank ? vs : 0, wo = bank ? cwv : cwk, ro = bank ? rv : rk;
+        if (local) {
+            CcSconv p1 = {0, 1, C, K, xo, C, wo, ro, 0, 1.f}, p2 = {2, 0, 0, 0, xo, 0, 0, 0, C, fc};
+            ok = T->sconv(b2[2], b2[4], b2[5], &p1) && T->sconv(b2[2], nullptr, nullptr, &p2);
+        } else {
+            CcInk2Dconv p1 = {1, C, K, hd, xo, C, bank ? KV * K : 0, KV * K, wo, ro, fc};
+            ok = T->ink2_dconv(b2[2], b2[3], b2[4], b2[5], &p1);
+        }
+    }
+    CcInk2Clip qc = {H, hd, H, 0, H * hd, 1, qw, qk}, rc = {H, dr, H, 0, H * dr, 1, rw, rel}, kc = {KV, hd, KV, 0, C, 0, 0, qk};
+    CcNorm vn = {KV, hd, KV, vs, C, hd, vs, C, hd, 0, 0, 2, eps, 1.f};
+    ok = ok && T->ink2_clip(b2[0], b2[4], &qc) && T->ink2_clip(b2[1], b2[4], &rc) && T->ink2_clip(b2[2], nullptr, &kc) &&
+         T->norm(b2[2], b2[4], b2[2], &vn) && T->submit(1);
+    const size_t ns[6] = {q.size(), r.size(), kv.size(), 0, 0, ring.size()};
+    const char *nm[6] = {"q", "r", "K and V", "", "", "rings"};
+    for (int j = 0; j < 6; j++) {
+        if (!ns[j]) continue;
+        std::vector<float> a = down(b1[j], 0, ns[j]), b = down(b2[j], 0, ns[j]);
+        char what[96]; snprintf(what, sizeof what, "ink2 post %s, %s", local ? "local" : "global", nm[j]);
+        if (j == 5) {
+            size_t diff = 0;
+            for (size_t i = 0; i < a.size(); i++) diff += memcmp(&a[i], &b[i], 4) != 0;
+            printf("  %s %s: %zu floats differ\n", ok && !diff ? "ok  " : "FAIL", what, diff);
+            if (!ok || diff) fails++;
+        } else check(ok ? rel_to_max(a.data(), b.data(), a.size()) : 1e30, 1e-6, what);
+    }
+    for (int j = 0; j < 6; j++) { T->free(b1[j]); T->free(b2[j]); }
+}
+
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
     int xo = 4, row = per_row * n + 3, wo = 6, nseg = rows * per_row;
     std::vector<float> x = fvec((size_t)xo + (size_t)rows * row, 3.f), w = fvec((size_t)wo + (size_t)per_row * n, 2.f), ref = x;
@@ -548,6 +594,7 @@ int main(void) {
     printf("ink2 mix, clip, dconv\n");
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
     test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
+    test_post(1); test_post(0);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

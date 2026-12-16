@@ -1145,6 +1145,72 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_apply_k(CcCtrl k, co
         }
     }
 }
+/* ink2_post's kernel: a block of 128 (a lane a dim) a head: q's H, K's KV, V's KV, r's H (the reference engine's 64
+ * blocks of k_ink_post_qkv_fused for 24 + 8 + 8 + 24 heads) */
+__device__ __forceinline__ float ccg_bsum128(float v, float *sh) {
+    v = cc_wsum(v);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    return (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+__global__ static void __launch_bounds__(128) ccg_ink2_post_k(float *q, float *r, float *kvs, const float *dyn, const float *prm,
+                                                               float *rings, CcInk2Post p) {
+    COLI_PDL_WAIT();
+    __shared__ float sh[4];
+    const int blk = (int)blockIdx.x, tid = (int)threadIdx.x;
+    if (blk < p.H) {
+        float *qp = q + (long)blk * p.hd;
+        const float val = qp[tid] * prm[p.qw_off + blk * p.hd + tid];
+        const float ss = ccg_bsum128(val * val, sh);
+        qp[tid] = val * fminf(1.f, p.qk_clip / (sqrtf(ss) + 1e-6f));
+    } else if (blk < p.H + 2 * p.KV) {
+        const int isv = blk >= p.H + p.KV, kh = blk - p.H - (isv ? p.KV : 0), C = p.KV * p.hd, c = kh * p.hd + tid, nh = p.K - 1;
+        float *x = kvs + (isv ? p.vs : 0) + c;
+        float *ring = rings + (isv ? p.ring_v : p.ring_k) + (long)c * nh;
+        float hist[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[k] : 0.f;
+        const float cur = *x;
+        float val;
+        if (p.local) {
+            const float *wc = prm + (isv ? p.cw_v : p.cw_k) + (long)c * p.K;
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+            acc += wc[p.K - 1] * cur;
+            val = (acc + cur) / p.fc;
+        } else {
+            const float *st = prm + (isv ? p.cw_v : p.cw_k), *dw = dyn + (isv ? p.dv : p.dk) + kh * p.K;
+            float acc = cur * (st[c] + dw[0]);
+#pragma unroll
+            for (int lag = 1; lag < 9; lag++) if (lag < p.K) acc += hist[nh - lag] * (st[(long)lag * C + c] + dw[lag]);
+            val = (acc + cur) / p.fc;
+        }
+#pragma unroll
+        for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k < nh) ring[k] = hist[k];
+        const float ss = ccg_bsum128(val * val, sh);
+        *x = isv ? val * rsqrtf(ss / (float)p.hd + p.eps) : val * fminf(1.f, p.qk_clip / (sqrtf(ss) + 1e-6f));
+    } else {
+        const int h = blk - p.H - 2 * p.KV;
+        float *rp = r + (long)h * p.dr;
+        const float val = tid < p.dr ? rp[tid] * prm[p.rw_off + h * p.dr + tid] : 0.f;
+        const float ss = ccg_bsum128(val * val, sh);
+        if (tid < p.dr) rp[tid] = val * fminf(1.f, p.rel_clip / (sqrtf(ss) + 1e-6f));
+    }
+}
+static int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
+    CcCtx *c = live();
+    if (!c || !p || !q || !r || !kvs || !prm || !rings || (!p->local && !dyn)) return 0;
+    if (p->hd != 128 || p->dr < 1 || p->dr > 128 || p->K < 1 || p->K > 9 || p->H < 1 || p->KV < 1) return -1;
+    coli_launch(ccg_ink2_post_k, dim3((unsigned)(2 * p->H + 2 * p->KV)), 128, 0, c->stream, fpw(q), fpw(r), fpw(kvs),
+                p->local ? nullptr : fp(dyn), fp(prm), fpw(rings), *p);
+    return launched(c, "ink2 post");
+}
 /* t: G gates' [down (2 D -> R), forget (R -> D), gain (R -> D)] f32 matrices; gate: G S R floats of scratch.
  * 1 done, 0 failed, -1 not taken (more than CC_CTRL_ROWS rows, a rank other than 64, D not a multiple of 16) */
 static int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,

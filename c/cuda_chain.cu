@@ -9253,5 +9253,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_matmul_h,
     cc_ink2_mix_n,
     cc_ink2_ctrl,
+    cc_ink2_post,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
