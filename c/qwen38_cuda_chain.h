@@ -3388,7 +3388,17 @@ static int q38cc_pick_once_on(void) {
     if (on < 0) { const char *e = getenv("Q38_LM_PICK_ONCE"); on = !(e && *e == '0'); }
     return on;
 }
+/* A prompt's routes (more rows than a decode step's, Q38CC_DM_ROWS) promote nothing, as the reference engine's prompt
+ * borrows its cache's slots and gives them back, its cache adapting to decode steps alone: a prompt's experts are not
+ * the answer's. Qwen4-35B-A3B IQ3_XXS on an 8 GB card, decode tok/s: answers 75.8/67.3 -> 77.7/70.0, an 88k prompt
+ * 52.5/63.5 -> 54.3/65.0, 12k 56.1/65.4 -> 56.5/65.6. Q38_PROMPT_PROMOTE=1: the prompt's routes promote too, as before. */
+static int q38cc_prompt_promote_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_PROMPT_PROMOTE"); on = e && *e == '1'; }
+    return on;
+}
 static void q38cc_promote_books(Q38CChain *ch, Model *m, int n) {
+    if (n > Q38CC_DM_ROWS && !q38cc_prompt_promote_on()) return;
     for (int i = 0; i < m->c.layers; i++) if (ch->dm_ran[i]) q38cc_heat_layer(ch, m, i, n);
     q38cc_heat_tick(ch, m, n);
     q38cc_promote_pick(ch, m, n);
@@ -7540,7 +7550,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     if (!cc_finish()) return -1;
     const double t_pick = now_s();
     ch->lm_fin_ms += (t_pick - t_post) * 1e3;
-    if (ch->own && ch->promo_rate > 0 && nlast > 0) {   /* the picks chunk by chunk ran after each chunk */
+    if (ch->own && ch->promo_rate > 0 && nlast > 0 && q38cc_prompt_promote_on()) {   /* the picks chunk by chunk ran after each chunk */
         memset(ch->dm_ran, 1, (size_t)L);
         /* each expert once a call (Q38_LM_PICK_ONCE): the same routes each call, an expert as many times as its rows route
          * to it, each a draw of 64 slots (an 88k-token prompt on an 8 GB card: 1.7 s of the host's after its last layer) */
