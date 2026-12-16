@@ -685,6 +685,7 @@ int main(void) {
     test_loopgate(1, 2048, 0); test_loopgate(3, 300, 1);
     printf("ink2 mix, clip, dconv\n");
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
+    test_mix(1, 2304, 4, 1); test_mix(3, 4608, 8, 1); test_mix(2, 300, 15, 1);
     test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
     test_post(1); test_post(0);
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);

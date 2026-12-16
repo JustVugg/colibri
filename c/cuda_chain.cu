@@ -9120,6 +9120,11 @@ static int cc_relattn_split(void) {
     return on;
 }
 /* COLI_CUDA_RELATTN_GQA=0: a decode step's split on ccg_relattn_k's (head, row, tile) blocks. Read at each call (the tests). */
+/* COLI_INK2_MIX4 (cuda_inkc.cuh's cc_ink2_mix4_go): the residual mixes in the reference engine's form, read at each call */
+static int cc_ink2_mix4_on(void) {
+    const char *e = getenv("COLI_INK2_MIX4");
+    return !(e && *e == '0');
+}
 static int cc_relattn_gqa_on(void) {
     const char *e = getenv("COLI_CUDA_RELATTN_GQA");
     return !(e && *e == '0');

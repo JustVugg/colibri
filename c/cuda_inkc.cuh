@@ -265,6 +265,102 @@ __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const fl
     for (int d = tid; d < p.D; d += 256) cb[d] = yb[d] * inv;
 }
 
+/* ccg_ink2_mix_k in the reference engine's form (k_ink_attn_res_mix): a block a row with all nq queries, the states read
+ * as float4, each state's sum of squares and its dots with the queries in one pass and one barrier, the softmax in one
+ * thread, then each query's output (its norm beside it or in place, as there). Each query's sums in the same order
+ * whatever nq: the bits of its own launch. D, the offsets, the rows and qs in fours; nb + 1 states up to 16 */
+__global__ static void __launch_bounds__(256) ccg_ink2_mix4_k(const float *x, const float *blk, const float *prm, CcMixY ys,
+                                                              CcInk2Mix p, int nq) {
+    COLI_PDL_WAIT();
+    const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
+    if (s >= p.S) return;
+    __shared__ float s_wred[16][5][8], s_prob[4][16], s_rr[16], sh[8];
+    const float *xb = x + p.x_off + (long)s * p.x_row, *bb = blk ? blk + p.b_off + (long)s * p.b_row : xb;
+    const int D4 = p.D >> 2, ns = p.nb + 1;
+    for (int e = 0; e < ns; e++) {
+        const float4 *sp = reinterpret_cast<const float4 *>(e < p.nb ? bb + (long)e * p.D : xb);
+        float ss = 0.f, dt[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int i = tid; i < D4; i += 256) {
+            const float4 v = sp[i];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+            for (int q = 0; q < 4; q++) if (q < nq) {
+                const float4 w = reinterpret_cast<const float4 *>(prm + p.w_off + (long)q * ys.qs)[i];
+                dt[q] += v.x * w.x + v.y * w.y + v.z * w.z + v.w * w.w;
+            }
+        }
+        ss = cc_wsum(ss);
+        if (ln == 0) s_wred[e][0][wp] = ss;
+#pragma unroll
+        for (int q = 0; q < 4; q++) if (q < nq) { const float d = cc_wsum(dt[q]); if (ln == 0) s_wred[e][1 + q][wp] = d; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sc[4][16];
+        for (int e = 0; e < ns; e++) {
+            float a = 0.f;
+            for (int g = 0; g < 8; g++) a += s_wred[e][0][g];
+            const float r = 1.f / sqrtf(a / (float)p.D + p.eps);
+            s_rr[e] = r;
+            for (int q = 0; q < nq; q++) {
+                float b = 0.f;
+                for (int g = 0; g < 8; g++) b += s_wred[e][1 + q][g];
+                sc[q][e] = (b * r) * p.scale;
+            }
+        }
+        for (int q = 0; q < nq; q++) {
+            float m = sc[q][0];
+            for (int e = 1; e < ns; e++) if (sc[q][e] > m) m = sc[q][e];
+            float sum = 0.f;
+            for (int e = 0; e < ns; e++) { sc[q][e] = expf(sc[q][e] - m); sum += sc[q][e]; }
+            for (int e = 0; e < ns; e++) s_prob[q][e] = sc[q][e] / sum;
+        }
+    }
+    __syncthreads();
+    for (int q = 0; q < nq; q++) {
+        float4 *yb = reinterpret_cast<float4 *>(ys.y[q] + p.y_off + (long)s * p.y_row);
+        float ss = 0.f;
+        for (int i = tid; i < D4; i += 256) {
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int e = 0; e < ns; e++) {
+                const float4 v = reinterpret_cast<const float4 *>(e < p.nb ? bb + (long)e * p.D : xb)[i];
+                const float w = s_prob[q][e], r = s_rr[e];
+                a.x += w * (v.x * r); a.y += w * (v.y * r); a.z += w * (v.z * r); a.w += w * (v.w * r);
+            }
+            yb[i] = a;
+            ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        }
+        if (!ys.cat && !ys.nw) continue;
+        ss = cc_wsum(ss);
+        __syncthreads();
+        if (ln == 0) sh[wp] = ss;
+        __syncthreads();
+        float tot = 0.f;
+        for (int g = 0; g < 8; g++) tot += sh[g];
+        if (ys.nw) {
+            const float inv = rsqrtf(tot / (float)p.D + ys.nw_eps);
+            const float4 *w4 = reinterpret_cast<const float4 *>(prm + ys.nw_off[q]);
+            for (int i = tid; i < D4; i += 256) {
+                const float4 v = yb[i], w = w4[i];
+                yb[i] = make_float4(v.x * inv * w.x, v.y * inv * w.y, v.z * inv * w.z, v.w * inv * w.w);
+            }
+        } else {
+            const float inv = rsqrtf(tot / (float)p.D + ys.cat_eps);
+            float4 *cb = reinterpret_cast<float4 *>(ys.cat + ((long)(ys.cat_z0 + q) * p.S + s) * 2 * p.D + (long)ys.cat_half * p.D);
+            for (int i = tid; i < D4; i += 256) { const float4 v = yb[i]; cb[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv); }
+        }
+    }
+}
+/* the mix's launch in the reference engine's form where it applies (COLI_INK2_MIX4=0: a block a query, scalar) */
+static int cc_ink2_mix4_go(CcCtx *c, CcBuf *x, CcBuf *blk, CcBuf *prm, const CcMixY &ys, const CcInk2Mix *p, int nq) {
+    if (!cc_ink2_mix4_on() || p->nb > 15 || (p->D | p->x_off | p->x_row | p->b_off | p->b_row | p->w_off | p->y_off | p->y_row | ys.qs) % 4) return 0;
+    for (int q = 0; q < nq; q++) if ((ys.nw && ys.nw_off[q] % 4) || ((uintptr_t)ys.y[q] & 15)) return 0;
+    if (ys.cat && (((uintptr_t)ys.cat & 15) || p->D % 4)) return 0;
+    dim3 g; cg_grid(p->S, &g);
+    coli_launch(ccg_ink2_mix4_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p, nq);
+    return 1;
+}
+
 /* one block of 256 per segment */
 __global__ static void ccg_ink2_clip_k(float *x, const float *w, CcInk2Clip p) {
     COLI_PDL_WAIT();
@@ -1109,6 +1205,7 @@ static int cc_ink2_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2M
     if (p->S == 0) return 1;
     dim3 g; cg_grid(p->S, &g);
     CcMixY ys = {{fpw(y), nullptr, nullptr, nullptr}, nullptr, 0, 0, 0, 0.f, 0, {0, 0, 0, 0}, 0.f};
+    if (cc_ink2_mix4_go(c, x, blk, prm, ys, p, 1)) return launched(c, "ink2 mix");
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
     return launched(c, "ink2 mix");
 }
@@ -1125,6 +1222,7 @@ static int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int 
         ys.y[j] = fpw(y[j]);
     }
     if (p->S == 0) return 1;
+    if (cc_ink2_mix4_go(c, x, blk, prm, ys, p, nq)) return launched(c, "ink2 mix n");
     dim3 g; cg_grid(p->S, &g);
     if (g.y > 1) return -1;   /* the row count past one grid row: the query's place is z */
     g.z = (unsigned)nq;
@@ -1143,6 +1241,7 @@ static int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int
         ys.y[j] = fpw(y[j]); ys.nw_off[j] = nw_off[j];
     }
     if (p->S == 0) return 1;
+    if (cc_ink2_mix4_go(c, x, blk, prm, ys, p, nq)) return launched(c, "ink2 mix nw");
     dim3 g; cg_grid(p->S, &g);
     if (g.y > 1) return -1;
     g.z = (unsigned)nq;
