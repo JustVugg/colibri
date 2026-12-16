@@ -4295,6 +4295,196 @@ __global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restri
     for (int t = t0 + tid; t < visible; t += 256) sel[lb + 1 + n0 + t - t0] = t;
     if (tid == 0) sel[lb] = n0 + visible - t0;
 }
+/* cc_qsa_sel_k's selection split over a cluster of CC_QCL_N blocks of 1024 threads (sm_90 and later), as the reference
+ * engine's decode top-k: each block a run of the row's blocks' keys in its shared memory, the four radix passes' histograms
+ * pushed to every block of the cluster through distributed shared memory, then the blocks' counts above and at the
+ * threshold. cc_qsa_sel_k's one block of 256 read a long context's scores from global memory five times: Qwen4-35B-A3B
+ * at 88k positions, two rows a step, 134 us a layer on an RTX PRO 4000 Blackwell. The same list, bit for bit */
+#define CC_QCL_N 8
+#define CC_QCL_T 1024
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define CC_QCL_ON 1
+__device__ __forceinline__ static void cc_cl_arrive_relaxed() { asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ static void cc_cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ static void cc_cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ static unsigned cc_cl_rank() { unsigned r; asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r)); return r; }
+template <typename T> __device__ __forceinline__ static T *cc_cl_map(T *q, unsigned rank) {
+    unsigned long long o;
+    asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(o) : "l"((unsigned long long)q), "r"(rank));
+    return reinterpret_cast<T *>(o);
+}
+/* the exclusive prefix of a 64-bit value over CC_QCL_T threads, *tot the block's sum */
+__device__ __forceinline__ static unsigned long long cc_cl_scan64(unsigned long long v, unsigned long long *sw, unsigned long long *tot) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    unsigned long long x = v;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const unsigned long long y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) sw[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const unsigned long long w = sw[lane];
+        unsigned long long z = w;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const unsigned long long y = __shfl_up_sync(0xffffffffu, z, o); if (lane >= o) z += y; }
+        sw[lane] = z - w;
+        if (lane == 31) sw[32] = z;
+    }
+    __syncthreads();
+    *tot = sw[32];
+    return sw[warp] + x - v;
+}
+#else
+#define CC_QCL_ON 0
+#endif
+/* grid (CC_QCL_N, rows), cluster (CC_QCL_N, 1, 1), CC_QCL_T threads, dynamic shared memory: per keys */
+__global__ static void __launch_bounds__(CC_QCL_T) cc_qsa_sel_cl(const float *__restrict__ scg, int *__restrict__ sel, CcQsa p, int per) {
+#if CC_QCL_ON
+    extern __shared__ unsigned qkeys[];
+    __shared__ __align__(16) int hin[2][CC_QCL_N][256];   /* the cluster's histograms, slot: the pushing block */
+    __shared__ __align__(16) int hloc[2][256];
+    __shared__ unsigned long long cnt[CC_QCL_N];          /* per block: its keys above the threshold (low 32 bits) and at it */
+    __shared__ unsigned long long sw[33];
+    __shared__ unsigned s_pre;
+    __shared__ int s_rem;
+    const int s = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int visible = p.pos_base + s + 1, blocks = visible / p.R, take = min(blocks, p.budget / p.R);
+    const int lb = p.sel_out + s * p.sel_row;
+    const unsigned rank = cc_cl_rank();
+    if (take >= blocks) {   /* the whole cluster alike */
+        if (rank == 0 && t == 0) sel[lb] = -1;
+        return;
+    }
+    cc_cl_arrive_relaxed();   /* phase 0: this block runs */
+    const int lo = min((int)rank * per, blocks), hi = min(lo + per, blocks), n = hi - lo;
+    const float *sc = scg + (size_t)s * 2 * p.nbmax + lo;
+    for (int i = t; i < n; i += CC_QCL_T) qkeys[i] = cc_qsa_key(sc[i]);
+    for (int i = t; i < 2 * 256; i += CC_QCL_T) (&hloc[0][0])[i] = 0;
+    __syncthreads();
+    unsigned pre = 0u;
+    int rem = take;
+    for (int pass = 0; pass < 4; pass++) {
+        const int sh = 24 - 8 * pass;
+        const unsigned msk = pass == 0 ? 0u : (0xffffffffu << (sh + 8));
+        int *hl = hloc[pass & 1];
+        for (int i0 = 0; i0 < n; i0 += CC_QCL_T) {   /* warp-aggregated: the scores share their top bits */
+            const int i = i0 + t;
+            int bin = -1;
+            if (i < n) { const unsigned k = qkeys[i]; if ((k & msk) == pre) bin = (int)((k >> sh) & 255u); }
+            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same));
+        }
+        __syncthreads();
+        if (pass == 0) cc_cl_wait();   /* phase 0 done: every block's shared memory is there */
+        for (int i = t; i < CC_QCL_N * 64; i += CC_QCL_T) {
+            const int dst = i >> 6, c4 = i & 63;
+            *cc_cl_map(reinterpret_cast<int4 *>(&hin[pass & 1][rank][0]) + c4, (unsigned)dst) = reinterpret_cast<const int4 *>(hl)[c4];
+        }
+        for (int i = t; i < 256; i += CC_QCL_T) hloc[(pass + 1) & 1][i] = 0;
+        cc_cl_arrive();
+        cc_cl_wait();
+        if (warp == 0) {   /* lane L the digits 255 - 8L down to 248 - 8L: the one holding the rem-th key from the top */
+            int tot[8], part = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const int d = 255 - 8 * lane - k;
+                int v = 0;
+                #pragma unroll
+                for (int r = 0; r < CC_QCL_N; r++) v += hin[pass & 1][r][d];
+                tot[k] = v; part += v;
+            }
+            int incl = part;
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
+            const int excl = incl - part;
+            const unsigned hit = __ballot_sync(0xffffffffu, excl < rem && incl >= rem);
+            const int who = hit ? __ffs(hit) - 1 : 31;
+            if (lane == who) {
+                int acc = excl, k = 0;
+                for (; k < 7; k++) { if (acc + tot[k] >= rem) break; acc += tot[k]; }
+                s_pre = pre | ((unsigned)(255 - 8 * lane - k) << sh);
+                s_rem = rem - acc;
+            }
+        }
+        __syncthreads();
+        pre = s_pre; rem = s_rem;
+    }
+    /* rem: the keys at the threshold taken, the lowest blocks first; each thread a run of the block's keys, of odd length */
+    int seg = (n + CC_QCL_T - 1) / CC_QCL_T;
+    if (seg > 0 && (seg & 1) == 0) seg++;
+    const int s0 = min(t * seg, n), s1 = min(s0 + seg, n);
+    unsigned gt = 0, eq = 0;
+    for (int i = s0; i < s1; i++) { const unsigned k = qkeys[i]; gt += k > pre; eq += k == pre; }
+    unsigned long long ctot;
+    const unsigned long long before = cc_cl_scan64((unsigned long long)gt | ((unsigned long long)eq << 32), sw, &ctot);
+    if (t < CC_QCL_N) *cc_cl_map(&cnt[rank], (unsigned)t) = ctot;
+    cc_cl_arrive();
+    cc_cl_wait();
+    long long gt_off = 0, eq_off = 0;
+    for (unsigned r = 0; r < rank; r++) { gt_off += (long long)(cnt[r] & 0xffffffffu); eq_off += (long long)(cnt[r] >> 32); }
+    long long eqc = eq_off + (long long)(before >> 32);
+    long long o = gt_off + (long long)(before & 0xffffffffu) + (eqc < rem ? eqc : rem);
+    for (int i = s0; i < s1; i++) {
+        const unsigned k = qkeys[i];
+        int tk = k > pre;
+        if (k == pre) { tk = eqc < rem; eqc++; }
+        if (tk) {
+            const int b = lo + i;
+            for (int r = 0; r < p.R; r++) sel[lb + 1 + (int)o * p.R + r] = b * p.R + r;
+            o++;
+        }
+    }
+    if (rank == 0) {
+        const int n0 = take * p.R, t0 = blocks * p.R;
+        for (int q = t0 + t; q < visible; q += CC_QCL_T) sel[lb + 1 + n0 + q - t0] = q;
+        if (t == 0) sel[lb] = n0 + visible - t0;
+    }
+#else
+    (void)scg; (void)sel; (void)p; (void)per;
+#endif
+}
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+/* the cluster kernel on this device for a row of mb blocks: 1 launched; 0 not (no sm_90 code or device, COLI_CUDA_QSA_CLUSTER=0,
+ * or no room for a cluster of such blocks), cc_qsa_sel_k then */
+static int cc_qsa_sel_cluster(cudaStream_t st, const float *sc, int *sel, const CcQsa &p, int mb) {
+    static int env = -1;
+    static signed char ok[16];
+    static size_t opt[16];
+    if (env < 0) { const char *e = getenv("COLI_CUDA_QSA_CLUSTER"); env = !(e && *e == '0'); }
+    int dev = 0;
+    if (!env || p.S > 65535 || mb < 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void)cudaGetLastError(); return 0; }
+    if (!ok[dev]) {
+        int major = 0;
+        cudaFuncAttributes fa;
+        ok[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9 &&
+                  cudaFuncGetAttributes(&fa, cc_qsa_sel_cl) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 ? 1 : -1;
+        (void)cudaGetLastError();
+    }
+    if (ok[dev] < 0) return 0;
+    const int per = (mb + CC_QCL_N - 1) / CC_QCL_N;
+    const size_t smem = (size_t)per * 4;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = CC_QCL_N; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.blockDim = dim3(CC_QCL_T, 1, 1);
+    cfg.dynamicSmemBytes = smem;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    if (smem > opt[dev]) {   /* a larger row: opt in, and a cluster of such blocks resident */
+        int clusters = 0;
+        cfg.gridDim = dim3(CC_QCL_N, 1, 1);
+        if (cudaFuncSetAttribute(cc_qsa_sel_cl, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess ||
+            cudaOccupancyMaxActiveClusters(&clusters, cc_qsa_sel_cl, &cfg) != cudaSuccess || clusters < 1) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        opt[dev] = smem;
+    }
+    cfg.gridDim = dim3(CC_QCL_N, (unsigned)p.S, 1);
+    cfg.stream = st;
+    if (cudaLaunchKernelEx(&cfg, cc_qsa_sel_cl, sc, sel, p, per) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    return 1;
+}
+#endif
 /* chain_ple.comp: mode 0 one block of 256 per (row, stream); mode 1 one thread per channel */
 __device__ static void cc_ple_reduce2(float *r1, float *r2, int tid) {
     __syncthreads();
@@ -7060,6 +7250,9 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
             coli_launch(cc_qsa_score_k, dim3((unsigned)(((mb > 0 ? mb : 1) + 127) / 128), (unsigned)p->S), 128, 0, c->stream, fp(src), fp(pk), fpw(sc), *p);
         if (fast) {   /* the scores in shared memory up to 8192 blocks (32 KiB) */
             const int cap = mb <= 8192 ? (mb > 0 ? mb : 1) : 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+            if (!(cap == 0 && cc_qsa_sel_cluster(c->stream, (const float *)fp(sc), (int *)sel->d, *p, mb)))
+#endif
             coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, (size_t)cap * 4, c->stream, (const float *)fp(sc), (int *)sel->d, *p, cap);
         }
         else coli_launch(cc_qsa_k, (unsigned)p->S, 128, 0, c->stream, fp(src), nullptr, fpw(pk), nullptr, fpw(sc), (int *)sel->d, *p);
