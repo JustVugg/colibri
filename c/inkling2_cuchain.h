@@ -763,6 +763,29 @@ static int ink2cc_mix_of(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_
 static int ink2cc_mix(Ink2CuChain *ch, CcBuf *part, int nb, size_t qo, CcBuf *y, int n, int D) {
     return ink2cc_mix_of(ch, ch->blk, part, nb, qo, y, n, D);
 }
+/* nq mixes of the same states, query j's at qo + j qs into y[j]: one launch (ink2_mix_n), or one a query */
+static int ink2cc_mix_n(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_t qo, size_t qs, CcBuf *const *y, int nq, int n, int D) {
+    CcInk2Mix p = {n, D, nb, 0, D, 0, ch->maxb * D, (int)qo, 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+    const int r = cc_ink2_mix_n(part, blk, ch->prm, y, nq, (int)qs, NULL, 0, 0, 0.f, &p);
+    if (r >= 0) return r;
+    for (int j = 0; j < nq; j++) if (!ink2cc_mix_of(ch, blk, part, nb, qo + (size_t)j * qs, y[j], n, D)) return 0;
+    return 1;
+}
+/* A decode step's loop gates as the reference engine's controllers: the mixes write their outputs' norms into the gates'
+ * concatenated rows (hn2: slot g of gate g, [slot][n][2 D], the message's half 1, the state's half 0), and G gates run in
+ * two launches (cc_ink2_ctrl, lz their ranks). COLI_INK2_CTRL=0: a gate at a time, as before (ink2cc_loop_gate). */
+static int ink2cc_ctrl_on(Ink2CuChain *ch, Model *m, int n) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_CTRL"); on = !(e && *e == '0'); }
+    return on && n >= 1 && n <= 8 && 4 * n <= ch->rows && m->c.loop_r == 64 && m->c.hidden % 16 == 0 &&
+           ch->hn2 && ch->lz && cc_ink_ready();
+}
+static int ink2cc_mix_cat(Ink2CuChain *ch, Model *m, CcBuf *blk, CcBuf *part, int nb, size_t qo, size_t qs, CcBuf *const *y, int nq,
+                          int z0, int half, int n) {
+    int D = m->c.hidden;
+    CcInk2Mix p = {n, D, nb, 0, D, 0, ch->maxb * D, (int)qo, 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+    return cc_ink2_mix_n(part, blk, ch->prm, y, nq, (int)qs, ch->hn2, z0, half, m->c.eps, &p);
+}
 /* a loop pass's gate g (0 q, 1 k, 2 v, 3 mlp) of layer i: y = (1 - tanh(F z)) h + tanh(G z) msg,
  * z = W [unorm(h); unorm(msg)] (ink2_loop_gate); y may be h */
 static int ink2cc_loop_gate(Ink2CuChain *ch, Model *m, int i, int g, CcBuf *h, CcBuf *y, int n) {
@@ -994,14 +1017,23 @@ static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
             }
         }
     }
-    if (ok && msg)
-        for (int g = 0; g < 4 && ok; g++)
-            ok = ink2cc_mix_of(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + ((size_t)(i - ls) * 4 + g) * D, ch->msg[g], n, D);
     CcBuf *iq = ch->x, *ik = ch->x, *iv = ch->x;
+    const int ctrl = ok && msg && ink2cc_ctrl_on(ch, m, n);
+    if (ctrl) {   /* the reference engine's controllers: the messages with their norms (the MLP gate's slot 3 too) */
+        if (ink2cc_mix_cat(ch, m, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, 0, 1, n) != 1) return 0;
+        if (x2->aq) {
+            CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv}, *mg[3] = {ch->msg[0], ch->msg[1], ch->msg[2]};
+            if (ink2cc_mix_cat(ch, m, ch->blk, ch->x, B, ch->o_aq[i], local ? 0 : D, hy, 3, 0, 0, n) != 1 ||
+                cc_ink2_ctrl(&ch->t_lg[(size_t)i * 4 * 3], 3, ch->hn2, 0, ch->lz, hy, mg, hy, n, D) != 1) return 0;
+            ok = ink2cc_norm(ch->hq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps) &&
+                 ink2cc_norm(ch->hk, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
+                 ink2cc_norm(ch->hv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
+            return ok && ink2cc_attn_pre(ch, m, i, v, 1, n);
+        }
+    } else if (ok && msg) ok = ink2cc_mix_n(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + (size_t)(i - ls) * 4 * D, D, ch->msg, 4, n, D);
     if (ok && x2->aq) {
-        ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i], ch->hq, n, D);
-        if (ok && !local) ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + D, ch->hk, n, D) &&
-                               ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + 2 * (size_t)D, ch->hv, n, D);
+        CcBuf *hy[3] = {ch->hq, ch->hk, ch->hv};
+        ok = ink2cc_mix_n(ch, ch->blk, ch->x, B, ch->o_aq[i], D, hy, local ? 1 : 3, n, D);
         iq = ch->hq; ik = local ? ch->hq : ch->hk; iv = local ? ch->hq : ch->hv;
     }
     if (ok && msg) {
@@ -1035,8 +1067,15 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         ok = cc_ew(ch->res, ch->x, ch->a, NULL, NULL, &add);
     }
-    ok = ok && ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
-         (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
+    if (ok && msg && ink2cc_ctrl_on(ch, m, n)) {   /* the MLP's gate as the reference engine's controller: its message's
+                                                  * half of slot 3 the step's message mix wrote */
+        CcBuf *hy[1] = {ch->hq}, *mg[1] = {ch->msg[3]};
+        int r = ink2cc_mix_cat(ch, m, ch->blk, ch->res, b_after, ch->o_mq[i], D, hy, 1, 3, 0, n);
+        if (r == 1) r = cc_ink2_ctrl(&ch->t_lg[((size_t)i * 4 + 3) * 3], 1, ch->hn2, 3, ch->lz, hy, mg, hy, n, D);
+        if (r != 1) return 0;   /* the messages' halves are there only on this path (ink2cc_seg0's) */
+    } else ok = ok && ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
+         (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n));
+    ok = ok &&
          ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
          cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
     if (dl) {

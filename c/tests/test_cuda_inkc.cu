@@ -228,7 +228,87 @@ static void test_mix(int S, int D, int nb) {
     std::vector<float> y = down(by, yo, ref.size());
     char what[96]; snprintf(what, sizeof what, "ink2 mix S %d D %d nb %d", S, D, nb);
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-5, what);
+    /* ink2_mix_n: three and four queries in one launch, each the bits of its own ink2_mix */
+    if (T->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof T->ink2_mix_n && T->ink2_mix_n) {
+        for (int nq = 3; nq <= 4; nq++) {
+            std::vector<float> qn = fvec((size_t)wo + (size_t)nq * D, 1.f);
+            CcBuf *bwn = upf(qn), *ys[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int j = 0; j < nq; j++) ys[j] = T->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV);
+            CcBuf *bc = T->buf((size_t)(1 + nq) * S * 2 * D * 4, CC_DEV);
+            int okn = bc && T->begin() && T->ink2_mix_n(bx, bb, bwn, ys, nq, D, bc, 1, nq & 1, 1e-5f, &p) == 1 && T->submit(1);
+            /* the norms beside the outputs: slot 1 + j's half nq & 1 holds output j over its RMS */
+            double cerr = 0, cmax = 0;
+            for (int j = 0; j < nq && okn; j++) {
+                std::vector<float> yn = down(ys[j], yo, ref.size()), cn = down(bc, 0, (size_t)(1 + nq) * S * 2 * D);
+                for (int s2 = 0; s2 < S; s2++) {
+                    double ss = 0;
+                    for (int d = 0; d < D; d++) ss += (double)yn[(size_t)s2 * D + d] * yn[(size_t)s2 * D + d];
+                    const double inv = 1.0 / sqrt(ss / D + 1e-5);
+                    for (int d = 0; d < D; d++) {
+                        const double r = yn[(size_t)s2 * D + d] * inv, g = cn[((size_t)(1 + j) * S + s2) * 2 * D + (size_t)(nq & 1) * D + d];
+                        cerr = fmax(cerr, fabs(r - g)); cmax = fmax(cmax, fabs(r));
+                    }
+                }
+            }
+            char wc[200]; snprintf(wc, sizeof wc, "%s, %d queries' norms beside them", what, nq);
+            check(okn ? cerr / (cmax > 0 ? cmax : 1) : 1e30, 2e-6, wc);
+            T->free(bc);
+            size_t diff = 0;
+            for (int j = 0; j < nq && okn; j++) {
+                std::vector<float> yn = down(ys[j], yo, ref.size());
+                CcInk2Mix pj = p; pj.w_off = wo + j * D;
+                okn = T->begin() && T->ink2_mix(bx, bb, bwn, by, &pj) && T->submit(1);
+                std::vector<float> y1 = down(by, yo, ref.size());
+                for (size_t i = 0; i < y1.size(); i++) diff += memcmp(&y1[i], &yn[i], 4) != 0;
+            }
+            printf("  %s %s, %d queries in one launch: %zu floats differ from each alone\n", okn && !diff ? "ok  " : "FAIL", what, nq, diff);
+            if (!okn || diff) fails++;
+            for (int j = 0; j < nq; j++) T->free(ys[j]);
+            T->free(bwn);
+        }
+    }
     T->free(bx); T->free(bb); T->free(bw); T->free(by);
+}
+
+/* ink2_ctrl: G loop gates of S rows at once against the double reference (down, forget and gain, the blend), out in
+ * place of cur as the chain runs them */
+static void test_ctrl(int S, int D, int G, int z0) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof T->ink2_ctrl && T->ink2_ctrl)) return;
+    const int R = 64, D2 = 2 * D;
+    std::vector<float> cat = fvec((size_t)(z0 + G) * S * D2, 1.f);
+    std::vector<std::vector<float>> wd(G), wf(G), wg(G), cur(G), msg(G);
+    ColiCudaTensor *t[12] = {};
+    CcBuf *bcur[4] = {}, *bmsg[4] = {};
+    int ok = 1;
+    for (int g = 0; g < G; g++) {
+        wd[g] = fvec((size_t)R * D2, 0.05f); wf[g] = fvec((size_t)D * R, 0.3f); wg[g] = fvec((size_t)D * R, 0.3f);
+        cur[g] = fvec((size_t)S * D, 2.f); msg[g] = fvec((size_t)S * D, 2.f);
+        ok = ok && coli_cuda_tensor_upload(&t[3 * g], wd[g].data(), nullptr, 0, D2, R, 0) &&
+             coli_cuda_tensor_upload(&t[3 * g + 1], wf[g].data(), nullptr, 0, R, D, 0) &&
+             coli_cuda_tensor_upload(&t[3 * g + 2], wg[g].data(), nullptr, 0, R, D, 0);
+        bcur[g] = upf(cur[g]); bmsg[g] = upf(msg[g]);
+    }
+    CcBuf *bcat = upf(cat), *bgate = T->buf((size_t)G * S * R * 4, CC_DEV);
+    ok = ok && T->begin() && T->ink2_ctrl(t, G, bcat, z0, bgate, bcur, bmsg, bcur, S, D) == 1 && T->submit(1);
+    double err = 0, mx = 0;
+    for (int g = 0; g < G && ok; g++) {
+        std::vector<float> y = down(bcur[g], 0, (size_t)S * D);
+        for (int s = 0; s < S; s++) {
+            double z[64];
+            const float *cr = &cat[((size_t)(z0 + g) * S + s) * D2];
+            for (int r = 0; r < R; r++) { double a = 0; for (int i = 0; i < D2; i++) a += (double)wd[g][(size_t)r * D2 + i] * cr[i]; z[r] = a; }
+            for (int d = 0; d < D; d++) {
+                double f = 0, gg = 0;
+                for (int r = 0; r < R; r++) { f += wf[g][(size_t)d * R + r] * z[r]; gg += wg[g][(size_t)d * R + r] * z[r]; }
+                const double ref = (1 - tanh(f)) * cur[g][(size_t)s * D + d] + tanh(gg) * msg[g][(size_t)s * D + d];
+                err = fmax(err, fabs(ref - y[(size_t)s * D + d])); mx = fmax(mx, fabs(ref));
+            }
+        }
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 loop gates S %d D %d G %d slot %d", S, D, G, z0);
+    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, 2e-5, what);
+    for (int g = 0; g < G; g++) { T->free(bcur[g]); T->free(bmsg[g]); for (int j = 0; j < 3; j++) if (t[3 * g + j]) coli_cuda_tensor_free(t[3 * g + j]); }
+    T->free(bcat); T->free(bgate);
 }
 
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
@@ -411,7 +491,8 @@ static void test_loopgate(int rows, int D, int inplace) {
 
 int main(void) {
     T = coli_cuda_chain_ops();
-    if (!T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
+    int dev = 0;   /* the backend too: the loop gates' tests upload f32 matrices (coli_cuda_tensor_upload) */
+    if (!coli_cuda_init(&dev, 1) || !T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
     if (T->size < offsetof(ColiCudaChainOps, ink2_dconv) + sizeof T->ink2_dconv || !T->sconv || !T->relattn) {
         printf("cuda-inkc-check: the module has no Inkling ops\n"); return 1;
     }
@@ -466,6 +547,7 @@ int main(void) {
     test_loopgate(1, 2048, 0); test_loopgate(3, 300, 1);
     printf("ink2 mix, clip, dconv\n");
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
+    test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

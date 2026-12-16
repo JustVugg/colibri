@@ -764,6 +764,16 @@ typedef struct ColiCudaChainOps {
     int  (*apply_norm_r)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
                          CcBuf *r, size_t r_off, CcBuf *xh, size_t xh_off);
     int  (*matmul_h)(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n);
+    /* ink2_mix_n: nq (up to 4) of Inkling-2's residual mixes of the same states in one launch, query j's weights at
+     * p->w_off + j qs into y[j] (from p->y_off), each the bits of its own ink2_mix; cat (or NULL): each output's RMS norm
+     * (no weight, cat_eps) into half cat_half (0, 1) of slot cat_z0 + j of the loop gates' rows ([slot][S][2 D]).
+     * ink2_ctrl: G (up to 4) loop gates of a decode step at once, t their [down, forget, gain] f32 matrices (rank 64) in
+     * a row, gate c's input cat's slot z0 + c, out[c] = (1 - tanh(forget)) cur[c] + tanh(gain) msg[c] (gate: G S 64
+     * floats of scratch). 1 done, 0 failed, -1 not taken */
+    int  (*ink2_mix_n)(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, CcBuf *cat, int cat_z0, int cat_half,
+                       float cat_eps, const CcInk2Mix *p);
+    int  (*ink2_ctrl)(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
+                      CcBuf *const *out, int S, int D);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1113,6 +1123,18 @@ static inline int cc_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kv
 }
 static inline int cc_ink2_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2Mix *p) {
     return cc_ink_ready() ? cc_ops()->ink2_mix(x, blk, prm, y, p) : 0;
+}
+static inline int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, CcBuf *cat, int cat_z0,
+                                int cat_half, float cat_eps, const CcInk2Mix *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof o->ink2_mix_n && o->ink2_mix_n
+           ? o->ink2_mix_n(x, blk, prm, y, nq, qs, cat, cat_z0, cat_half, cat_eps, p) : -1;
+}
+static inline int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
+                               CcBuf *const *out, int S, int D) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof o->ink2_ctrl && o->ink2_ctrl
+           ? o->ink2_ctrl(t, G, cat, z0, gate, cur, msg, out, S, D) : -1;
 }
 static inline int cc_ink2_clip(CcBuf *x, CcBuf *prm, const CcInk2Clip *p) { return cc_ink_ready() ? cc_ops()->ink2_clip(x, prm, p) : 0; }
 static inline int cc_ink2_dconv(CcBuf *x, CcBuf *dyn, CcBuf *prm, CcBuf *ring, const CcInk2Dconv *p) {
