@@ -1542,6 +1542,18 @@ __device__ __forceinline__ float ccg_e4m3(unsigned b) {
     const float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
     return (b & 0x80u) ? -v : v;
 }
+/* two e4m3 bytes (the low one x) to half2: sm_89's cvt.rn.f16x2.e4m3x2, as the reference engine's fp8x2_to_h2; elsewhere
+ * the bytes one at a time (every e4m3 value is a float16's: the same halves) */
+__device__ __forceinline__ __half2 ccg_e4m3x2_h2(unsigned p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    unsigned r;
+    const unsigned short s = (unsigned short)p;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(s));
+    return *reinterpret_cast<const __half2 *>(&r);
+#else
+    return __floats2half2_rn(ccg_e4m3(p & 255u), ccg_e4m3((p >> 8) & 255u));
+#endif
+}
 __device__ __forceinline__ float4 ccg_e4m3x4(unsigned w, float s) {
     return make_float4(ccg_e4m3(w & 255u) * s, ccg_e4m3((w >> 8) & 255u) * s, ccg_e4m3((w >> 16) & 255u) * s, ccg_e4m3(w >> 24) * s);
 }
@@ -1567,10 +1579,7 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_down_k(CcCtrl k, con
             __half2 w[8];
             const unsigned ws[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                w[2 * j] = __floats2half2_rn(ccg_e4m3(ws[j] & 255u), ccg_e4m3((ws[j] >> 8) & 255u));
-                w[2 * j + 1] = __floats2half2_rn(ccg_e4m3((ws[j] >> 16) & 255u), ccg_e4m3(ws[j] >> 24));
-            }
+            for (int j = 0; j < 4; j++) { w[2 * j] = ccg_e4m3x2_h2(ws[j] & 0xFFFFu); w[2 * j + 1] = ccg_e4m3x2_h2(ws[j] >> 16); }
 #pragma unroll
             for (int m = 0; m < CC_CTRL_ROWS; m++) {
                 if (m < M) {
@@ -1644,9 +1653,13 @@ __global__ static void __launch_bounds__(256) ccg_ink2_ctrl_apply_k(CcCtrl k, co
     /* F8: the reference engine's k_ink_ctrl_3x_apply_fp8, the dots of the bytes' values and the scale inside tanh */
     float4 g4, f4;
     float wsc = 1.f;
-    if (F8) {
-        g4 = ccg_e4m3x4(reinterpret_cast<const unsigned *>(k.bg[c] + (long)d * 64)[lg], 1.f);
-        f4 = ccg_e4m3x4(reinterpret_cast<const unsigned *>(k.bf[c] + (long)d * 64)[lg], 1.f);
+    if (F8) {   /* the reference engine's: the bytes to half2, then to floats */
+        const unsigned wg = reinterpret_cast<const unsigned *>(k.bg[c] + (long)d * 64)[lg];
+        const unsigned wf = reinterpret_cast<const unsigned *>(k.bf[c] + (long)d * 64)[lg];
+        const float2 g0 = __half22float2(ccg_e4m3x2_h2(wg & 0xFFFFu)), g1 = __half22float2(ccg_e4m3x2_h2(wg >> 16));
+        const float2 f0 = __half22float2(ccg_e4m3x2_h2(wf & 0xFFFFu)), f1 = __half22float2(ccg_e4m3x2_h2(wf >> 16));
+        g4 = make_float4(g0.x, g0.y, g1.x, g1.y);
+        f4 = make_float4(f0.x, f0.y, f1.x, f1.y);
         wsc = k.sg[c][0];
     } else {
         g4 = reinterpret_cast<const float4 *>(k.wg[c] + (long)d * 64)[lg];
