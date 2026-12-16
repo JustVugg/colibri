@@ -7301,8 +7301,8 @@ __global__ static void hcm_half_rows_k(const float *__restrict__ x, int x_row, u
 #endif
 }
 /* ---- A prompt chunk's i-quant experts on the int8 tensor cores (hcm_moe's i8 path). An activation block of 32 values is
- * x = d_x a, a = round(x / d_x) in -127..127, stored in natural order (per 64 values: 64 codes, then {d_0, d_1} and 8
- * unused bytes, NAT_AB = 80); a weight sub-block of 32 values is w = d_w q, q the codebook's int8 entry with its signs
+ * x = d_x a, a = round(x / d_x) in -127..127, stored in natural order (per 64 values: 64 codes, then {d_0, d_1} and
+ * {d_0 sum a, d_1 sum a} for a minimum's term (Q4_K's), NAT_AB = 80); a weight sub-block of 32 values is w = d_w q, q the codebook's int8 entry with its signs
  * (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S, ggml's grids). sum w x = d_w d_x sum q a, |sum q a| < 2^22: the mma
  * starts from C = the bits of 1.5 * 2^23, so as_float(D) - 1.5 * 2^23 is the int32 dot as a float. A block of 512
  * threads: 16 warps of 64 weight rows x 16 routed rows, WW of them along the weight rows; a tile is TR = 256 / WW rows
@@ -7318,11 +7318,27 @@ __global__ static void hcm_half_rows_k(const float *__restrict__ x, int x_row, u
 #define NAT_AST 4
 #define NAT_MAGIC 0x4B400000
 #define NAT_MAGICF 12582912.0f
-__host__ __device__ constexpr int nat_bs(int t) { return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : 110; }
-__host__ __device__ constexpr bool nat_per16(int t) { return t == 17 || t == 22; }
-__host__ __device__ constexpr int nat_grid_bytes(int t) { return t == 16 ? 2048 : t == 17 ? 4096 : t == 22 ? 8192 : t == 18 ? 1024 : 2048; }
-__host__ __device__ constexpr int nat_grid_off(int t) { return t == 16 ? BDT_IQ2XXS : t == 17 ? BDT_IQ2XS : t == 22 ? BDT_IQ2S : t == 18 ? BDT_IQ3XXS : BDT_IQ3S; }
-static inline bool nat_type(int t) { return t == 16 || t == 17 || t == 22 || t == 18 || t == 21; }
+__host__ __device__ constexpr int nat_bs(int t) { return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 12 ? 144 : t == 29 ? 56 : 110; }
+__host__ __device__ constexpr bool nat_per16(int t) { return t == 17 || t == 22 || t == 29; }
+__host__ __device__ constexpr bool nat_min(int t) { return t == 12; }   /* a minimum per sub-block: the activations' sums */
+__host__ __device__ constexpr int nat_rw(int t) { return t == 12 ? 10 : 5; }   /* raw words a sub-block */
+__host__ __device__ constexpr int nat_grid_bytes(int t) {
+    return t == 16 ? 2048 : t == 17 ? 4096 : t == 22 ? 8192 : t == 18 ? 1024 : t == 29 ? 16384 : t == 12 ? 0 : 2048;
+}
+__host__ __device__ constexpr int nat_grid_off(int t) {
+    return t == 16 ? BDT_IQ2XXS : t == 17 ? BDT_IQ2XS : t == 22 ? BDT_IQ2S : t == 18 ? BDT_IQ3XXS : t == 29 ? BDT_IQ1S : BDT_IQ3S;
+}
+static inline bool nat_type(int t) { return t == 16 || t == 17 || t == 22 || t == 18 || t == 21 || t == 12 || t == 29; }
+static inline bool nat_on(void) {   /* COLI_CUDA_MOE_IQ8=0: the f16 tiles */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_IQ8"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+/* types only the int8 tiles take (IQ1_M): hcm_moe takes the call for them, and gives it back where nat_moe does not */
+static inline bool nat_only(const CcMoe *p, const bd_u32 *btab) {
+    const int fd = p->fmt_d ? p->fmt_d : p->fmt;
+    return nat_on() && btab && nat_type(p->fmt - 100) && nat_type(fd - 100) && p->D % 256 == 0 && p->I % 256 == 0 && !p->act && p->esc_off <= 0;
+}
 static constexpr size_t nat_smem(int t, int ww) {
     return (size_t)2 * (64 * ww) * NAT_WLD + (size_t)2 * (64 * ww) * 16 + (size_t)NAT_AST * (256 / ww) * NAT_AB + (size_t)2 * (256 / ww) * 4 +
            (size_t)nat_grid_bytes(t);
@@ -7345,7 +7361,11 @@ __global__ static void nat_quant_k(const float *__restrict__ x, int x_off, int x
     const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
     out[lane] = (uint8_t)(int8_t)c0;
     out[32 + lane] = (uint8_t)(int8_t)c1;
-    if (lane == 0) *(float4 *)(out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, isfinite(a1) ? a1 / 127.0f : 0.0f, 0.f, 0.f);
+    int s0 = c0, s1 = c1;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o); }
+    const float d0 = isfinite(a0) ? a0 / 127.0f : 0.0f, d1 = isfinite(a1) ? a1 / 127.0f : 0.0f;
+    if (lane == 0) *(float4 *)(out + 64) = make_float4(d0, d1, d0 * (float)s0, d1 * (float)s1);
 }
 #if HCM_BODY
 __device__ __forceinline__ void nat_cp16(void *dst, const void *src) {
@@ -7380,8 +7400,24 @@ __device__ __forceinline__ void nat_signed8(uint32_t gx, uint32_t gy, uint32_t s
     qy = __vsub4(gy ^ m1, m1);
 }
 /* the raw words of sub-block ib (0..7) of the 256-value block at bp */
-template <int T> __device__ __forceinline__ void nat_load(const uint8_t *bp, int ib, uint32_t (&w)[5]) {
-    if constexpr (T == 16) {
+template <int T, int N> __device__ __forceinline__ void nat_load(const uint8_t *bp, int ib, uint32_t (&w)[N]) {
+    static_assert(N >= nat_rw(T), "raw words");
+    if constexpr (T == 12) {   /* Q4_K: the sub-block pair's 32 qs bytes (the nibble chosen in convert), d | dmin, the scale bytes, ib */
+        const uint8_t *q = bp + 16 + 32 * (ib >> 1);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = nat_ld32(q + 4 * k);
+        w[8] = nat_ld32(bp);
+        const uint8_t *sc = bp + 4;
+        w[9] = ib < 4 ? (uint32_t)sc[ib] | ((uint32_t)sc[ib + 4] << 8) : (uint32_t)sc[ib + 4] | ((uint32_t)sc[ib - 4] << 8) | ((uint32_t)sc[ib] << 16);
+        w[9] |= (uint32_t)ib << 24;
+    } else if constexpr (T == 29) {   /* IQ1_M: 4 qs bytes, 2 qh bytes, d (the scales' high nibbles) | the sub-block's 6 scale bits */
+        w[0] = nat_ld32(bp + 4 * ib);
+        w[1] = nat_ld16(bp + 32 + 2 * ib);
+        const uint32_t sc0 = nat_ld16(bp + 48), sc1 = nat_ld16(bp + 50), sc2 = nat_ld16(bp + 52), sc3 = nat_ld16(bp + 54);
+        const uint32_t d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const uint32_t tmp6 = (nat_ld16(bp + 48 + 2 * (ib >> 1)) >> (6 * (ib & 1))) & 0x3Fu;
+        w[2] = d16 | (tmp6 << 16);
+    } else if constexpr (T == 16) {
         w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp);
     } else if constexpr (T == 17) {
         w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16);
@@ -7396,8 +7432,32 @@ template <int T> __device__ __forceinline__ void nat_load(const uint8_t *bp, int
     }
 }
 /* the sub-block as 32 int8 (q[0..7], natural order) and its scales (s0: values 0-15, s1: 16-31) */
-template <int T> __device__ __forceinline__ void nat_convert(const uint32_t (&w)[5], const uint8_t *grid, uint32_t (&q)[8], float &s0, float &s1) {
-    if constexpr (T == 16) {
+/* Q4_K: s0 = d sc, s1 = -dmin m (the minimum's factor, times the activations' sums); IQ1_M: q = 8 (grid +- 1/8), s = d / 8 (2 sc + 1) */
+template <int T, int N> __device__ __forceinline__ void nat_convert(const uint32_t (&w)[N], const uint8_t *grid, uint32_t (&q)[8], float &s0, float &s1) {
+    if constexpr (T == 12) {
+        const int ib = (int)(w[9] >> 24), sh = 4 * (ib & 1);
+        uint32_t sc, mn;
+        if (ib < 4) { sc = w[9] & 63; mn = (w[9] >> 8) & 63; }
+        else { sc = (w[9] & 0xF) | (((w[9] >> 8) & 0xC0) >> 2); mn = ((w[9] >> 4) & 0xF) | (((w[9] >> 16) & 0xC0) >> 2); }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = (w[k] >> sh) & 0x0F0F0F0Fu;
+        s0 = nat_half(w[8]) * (float)sc;
+        s1 = -(nat_half(w[8] >> 16) * (float)mn);
+    } else if constexpr (T == 29) {
+        const uint2 *g = (const uint2 *)grid;   /* 2048 rows of 8 signed bytes (-1, 0, 1) */
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qh = (w[1] >> (4 * l)) & 0xFu;
+            const uint2 e = g[((w[0] >> (8 * l)) & 0xFFu) | ((qh & 7u) << 8)];
+            const uint32_t x8 = (e.x << 3) & 0xF8F8F8F8u, y8 = (e.y << 3) & 0xF8F8F8F8u;
+            q[2 * l] = (qh & 8u) ? __vsub4(x8, 0x01010101u) : __vadd4(x8, 0x01010101u);
+            q[2 * l + 1] = (qh & 8u) ? __vsub4(y8, 0x01010101u) : __vadd4(y8, 0x01010101u);
+        }
+        const float d = nat_half(w[2] & 0xFFFFu) * 0.125f;
+        const uint32_t t6 = (w[2] >> 16) & 0x3Fu;
+        s0 = d * (float)(2 * (t6 & 7u) + 1);
+        s1 = d * (float)(2 * ((t6 >> 3) & 7u) + 1);
+    } else if constexpr (T == 16) {
         const uint2 *g = (const uint2 *)grid;
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -7504,7 +7564,8 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
             if (r < nrows) nat_cp16(st + r * AB + q * 16, act + (size_t)srow[r] * ACT_LD + s * AB + q * 16);
         }
     };
-    auto put = [&](const uint32_t (&raw)[5], int buf) {
+    constexpr int RW = nat_rw(WT);
+    auto put = [&](const uint32_t (&raw)[RW], int buf) {
         if (!dec) return;
         uint32_t q[8];
         float s0, s1;
@@ -7519,7 +7580,7 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
         if (s < NS) load_act(s);
         asm volatile("cp.async.commit_group;\n" ::);
     }
-    uint32_t raw[5] = {};
+    uint32_t raw[RW] = {};
     if (dec) nat_load<WT>(unit(0), sub(0), raw);
     put(raw, 0);
     if (dec && NS > 1) nat_load<WT>(unit(1), sub(1), raw);
@@ -7541,11 +7602,16 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
             const uint8_t *W = wt + (s & 1) * WT_BYTES;
             const float *S = ws + (s & 1) * WS_FLOATS;
             const uint8_t *sa = stages + (s % AST) * ACT_STAGE;
-            float2 dx[2][2];   /* [n8 tile][column 2 tig + cc] */
+            float2 dx[2][2], sx[2][2];   /* [n8 tile][column 2 tig + cc]: the scales, and (a minimum's) the scaled sums */
             #pragma unroll
             for (int n = 0; n < 2; ++n)
                 #pragma unroll
-                for (int cc = 0; cc < 2; ++cc) dx[n][cc] = *(const float2 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                for (int cc = 0; cc < 2; ++cc) {
+                    if constexpr (nat_min(WT)) {
+                        const float4 v = *(const float4 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                        dx[n][cc] = make_float2(v.x, v.y); sx[n][cc] = make_float2(v.z, v.w);
+                    } else dx[n][cc] = *(const float2 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                }
             #pragma unroll
             for (int h = 0; h < 2; ++h) {   /* the stage's two 32-value halves */
                 uint32_t bq[4];
@@ -7575,6 +7641,7 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
                             for (int q = 0; q < 4; ++q) {
                                 const float pp = (q < 2 ? swa.x : swb.x) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
                                 acc[i][n][q] = fmaf(pp, nat_dotf(d[q]), acc[i][n][q]);
+                                if constexpr (nat_min(WT)) acc[i][n][q] = fmaf(q < 2 ? swa.y : swb.y, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
                             }
                         }
                     }
@@ -7609,12 +7676,17 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
                 for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                 const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
                 const int r = nb0 + 8 * n + 2 * tig + c;
+                int cd[4], cs = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { cd[i] = __float2int_rn(h[i] * inv); cs += cd[i]; }
+                #pragma unroll
+                for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);   /* the 32 features' codes */
                 if (r < nrows) {
                     uint8_t *o = hq + (size_t)prow[r] * HB + (blk >> 1) * AB;
                     const int hh = blk & 1;
                     #pragma unroll
-                    for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t)(int8_t)__float2int_rn(h[i] * inv);
-                    if (g == 0) *(float *)(o + 64 + 4 * hh) = am / 127.0f;
+                    for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t)(int8_t)cd[i];
+                    if (g == 0) { *(float *)(o + 64 + 4 * hh) = am / 127.0f; *(float *)(o + 72 + 4 * hh) = am / 127.0f * (float)cs; }
                 }
             }
         }
@@ -7644,7 +7716,12 @@ static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) 
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_HCM"); on = !(e && *e == '0'); }
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
-    if (!on || !ctx || ctx->compute_major < 8 || !tg || !td || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!on || !ctx || ctx->compute_major < 8 || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!tg || !td) {   /* the int8 tiles' alone (IQ1_M) */
+        if (!nat_only(p, btab)) return 0;
+        const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
+        return rbg && rbd && rbg % 4 == 0 && rbd % 4 == 0;
+    }
     if (tg == 1 || tg == 30 || td == 1 || td == 30) return 0;   /* 16-bit experts: hcg's tiles (HCM_MOE's types below) */
     if ((tg == 22 || td == 22 || tg == 21 || td == 21 || tg == 16 || td == 16 || tg == 17 || td == 17 || tg == 18 || td == 18) && !btab)
         return 0;   /* IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS and IQ3_XXS read their grids (and ksigns) from the decoders' table */
@@ -7708,10 +7785,8 @@ static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
     (void)tab; (void)x; (void)hid; (void)m; (void)p; (void)st; (void)btab; (void)tg; (void)td; (void)xa; (void)cols; (void)w; (void)y; return 0;
 #else
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_IQ8"); on = !(e && *e == '0'); }
     const int WW = m.TR == 128 ? 2 : 4, WR = 64 * WW;
-    if (!on || !btab || !nat_type(tg) || !nat_type(td) || p->act || p->esc_off > 0 || p->D % 256 || p->I % 256 || (2 * p->I) % WR ||
+    if (!nat_on() || !btab || !nat_type(tg) || !nat_type(td) || p->act || p->esc_off > 0 || p->D % 256 || p->I % 256 || (2 * p->I) % WR ||
         p->I % (WR / 2) || p->D % WR || (cols > 0 && cols % WR) || p->x_row % 4 || p->x_off % 4 || (m.TR != 64 && m.TR != 128)) return 0;
     {
         static int dev_ok[32];   /* 0 not asked, 1 yes, 2 no: the opt-in shared memory the largest instance needs */
@@ -7721,7 +7796,7 @@ static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
             int smem = 0, major = 0;
             const bool ok = cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            major >= 8 && (size_t)smem >= nat_smem(22, 4) && (size_t)smem >= nat_smem(22, 2);
+                            major >= 8 && (size_t)smem >= nat_smem(29, 4) && (size_t)smem >= nat_smem(29, 2);
             if (!ok) (void)cudaGetLastError();
             dev_ok[dev] = ok ? 1 : 2;
         }
@@ -7737,9 +7812,11 @@ static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
     #define NAT_T(T, GU_, GX_, ACT_, LDY_, W0_, Q_) do { if (WW == 2) { switch (T) { \
         case 16: NAT_GO(16, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
         case 22: NAT_GO(22, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
         default: NAT_GO(21, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; } } else { switch (T) { \
         case 16: NAT_GO(16, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
         case 22: NAT_GO(22, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
         default: NAT_GO(21, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; } } } while (0)
     NAT_T(tg, true, 2 * p->I / WR, xa, 0, 0, *p);
     for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
@@ -7763,6 +7840,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
     const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
     const size_t A = (size_t)p->S * p->K, nx = (size_t)p->S * p->D, nh = A * p->I, need = (nx + nh) * sizeof(__half) + 256;
+    const int ng = tg ? tg : p->fmt - 100, nd = td ? td : fd - 100;   /* the int8 tiles' types (IQ1_M theirs alone) */
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
@@ -7782,10 +7860,15 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     }
     __half *xh = (__half *)scr, *hh = xh + (nx + 63) / 64 * 64;
     long long n4 = (long long)(nx / 4);
-    if (nat_moe(tab, x, hid, m, p, st, btab, tg, td, (uint8_t *)scr, cols, w, y)) {   /* the i-quants on the int8 tensor cores */
+    if (nat_moe(tab, x, hid, m, p, st, btab, ng, nd, (uint8_t *)scr, cols, w, y)) {   /* the i-quants on the int8 tensor cores */
         cudaError_t le = cudaGetLastError();
         if (scr_tmp) (void)cudaFreeAsync(scr, st);
         return cuda_ok(le, "int8 moe block rows launch");
+    }
+    if (!tg || !td) {   /* a type the f16 tiles do not decode: nothing launched, the caller's tiles (or smaller calls) */
+        if (scr_tmp) (void)cudaFreeAsync(scr, st);
+        t_hcm_nomem = 1;
+        return 0;
     }
     const int prof = hcm_prof_on() && p->S >= 512;
     double tp = prof ? hcm_prof_now(st) : 0;

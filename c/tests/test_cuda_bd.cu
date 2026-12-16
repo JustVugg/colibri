@@ -387,7 +387,7 @@ static void check_moe(int tg, int td, int S, int K, int E, int D, int I) {
     /* a prompt chunk's i-quants on the int8 tensor cores (hcm_moe's i8 path): x and the hidden rows quantized as the
      * CPU's integer form does it, so against that form */
     const char *i8e = getenv("COLI_CUDA_MOE_IQ8");
-    auto i8t = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; };
+    auto i8t = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 12 || t == 29; };
     const int intref = S <= 8 || (!(i8e && *i8e == '0') && i8t(tg) && i8t(td) && D % 256 == 0 && I % 256 == 0 && rg % 4 == 0 && rd % 4 == 0);
     if (ok) {
         int8_t *xq = (int8_t *)malloc(16384); float *dxs = (float *)malloc(4096); int32_t *xss = (int32_t *)malloc(4096);
@@ -901,6 +901,12 @@ int main(void) {
     {
         const int ip[][2] = {{21, 21}, {22, 21}, {16, 21}, {17, 18}, {18, 22}, {21, 16}, {22, 17}};
         for (auto &q : ip) for (int S : {40, 300}) check_moe(q[0], q[1], S, 8, 16, 2048, 512);
+        /* Q4_K's minimum (the activations' sums) and IQ1_M's per-16 scales, the generator's state put back after them (the
+         * checks below keep their draws) */
+        const auto rng0 = g_rng;
+        const int iq[][2] = {{29, 16}, {12, 12}, {29, 12}, {12, 29}};
+        for (auto &q : iq) for (int S : {40, 300}) check_moe(q[0], q[1], S, 8, 16, 2048, 512);
+        g_rng = rng0;
     }
     /* Inkling-2-Mini's experts in the frame: UD-Q4_K_XL's NVFP4 with their global scales, its UD-IQ2_XXS layers, Q8_0 */
     for (int S : {1, 3, 40}) { check_moe_ink2(40, 40, S, 8, 16, 2048, 768, 1); check_moe_ink2(16, 16, S, 8, 16, 2048, 768, 0); check_moe_ink2(8, 8, S, 8, 16, 1024, 512, 1); }
