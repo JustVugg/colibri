@@ -4288,6 +4288,13 @@ GQ_SB_FN __m256i gq_ug_iq3_xxs(const uint8_t *b, int ib, __m256i *sg) {
     *sg = _mm256_setr_epi64x(GQ_F8_KS(a & 127), GQ_F8_KS((a >> 7) & 127), GQ_F8_KS((a >> 14) & 127), GQ_F8_KS((a >> 21) & 127));
     return _mm256_i32gather_epi32((const int *)GGML_IQ3XXS_GRID, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)q)), 4);
 }
+GQ_SB_FN __m256i gq_ug_iq3_xxs_ld(const uint8_t *b, int ib, __m256i *sg) {   /* from loads (gq_gather_here) */
+    const uint8_t *q = b + 2 + 8 * ib; const uint32_t a = gq_rd32(b + 66 + 4 * ib);
+    *sg = _mm256_setr_epi64x(GQ_F8_KS(a & 127), GQ_F8_KS((a >> 7) & 127), GQ_F8_KS((a >> 14) & 127), GQ_F8_KS((a >> 21) & 127));
+    const uint32_t *G = (const uint32_t *)(const void *)GGML_IQ3XXS_GRID; uint64_t u; memcpy(&u, q, 8);
+    return _mm256_setr_epi32((int)G[u & 255], (int)G[u >> 8 & 255], (int)G[u >> 16 & 255], (int)G[u >> 24 & 255],
+                             (int)G[u >> 32 & 255], (int)G[u >> 40 & 255], (int)G[u >> 48 & 255], (int)G[u >> 56 & 255]);
+}
 GQ_SB_FN __m256i gq_ug_iq3_s(const uint8_t *b, int ib, __m256i *sg) {
     const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74;
     *sg = gq_f8_pm(gq_rd32(sgn + 4 * ib));
@@ -4394,6 +4401,7 @@ GQ_SB_FN void NAME(GQ_F8_ARGS) { \
     GQ_F8_STORE \
 }
 GQ_F8R(gq_f8_iq3_xxs, 98, gq_ug_iq3_xxs, gq_sv_iq3_xxs, 0)
+GQ_F8R(gq_f8_iq3_xxs_ld, 98, gq_ug_iq3_xxs_ld, gq_sv_iq3_xxs, 0)
 GQ_F8R(gq_f8_iq3_s, 110, gq_ug_iq3_s, gq_sv_iq3_s, 0)
 GQ_F8R(gq_f8_iq3_s_ld, 110, gq_ug_iq3_s_ld, gq_sv_iq3_s, 0)
 GQ_F8R(gq_f8_iq2_xxs, 66, gq_ug_iq2_xxs, gq_sv_iq2_xxs, 0)
@@ -4434,7 +4442,7 @@ static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *ro
             case GQ_IQ2_XXS: GQ_F8_N(gq_f8_iq2_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ2_XS: GQ_F8_N(gq_f8_iq2_xs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ2_S: if (ga) GQ_F8_N(gq_f8_iq2_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); else GQ_F8_N(gq_f8_iq2_s_ld(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
-            case GQ_IQ3_XXS: GQ_F8_N(gq_f8_iq3_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_IQ3_XXS: if (ga) GQ_F8_N(gq_f8_iq3_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); else GQ_F8_N(gq_f8_iq3_xxs_ld(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_S: if (ga) GQ_F8_N(gq_f8_iq3_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); else GQ_F8_N(gq_f8_iq3_s_ld(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ1_S: GQ_F8_N(gq_f8_iq1_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q4_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 0)); break;
