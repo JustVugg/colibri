@@ -144,6 +144,9 @@ typedef struct {
     /* the exact arena's end lent to a long prompt (q38cc_lend): its slots (r, their class, the expert each held or -1),
      * the books as they were, the group's buffers there (mg_hid, mg_cap rows) */
     struct Q38CCLent { int r, cls, k; } *lent; int nlent, mg_cap;
+    /* mg_wide: the loan's mg_x, mg_inj, mg_ids and mg_w hold the segment's rows (its hybrid layers' mixed rows,
+     * injections and routes from q38cc_lmh_routes, read again by the groups: Q38_LM_ROUTE_ONCE) */
+    int mg_wide; unsigned long long mg_wide_layers;
     char *lend_base; size_t lend_bytes, lend_ar_bytes, lend_bump;
     CcBuf *mg_hid;
     unsigned long long lends, lend_out, lend_pool, lend_file, lend_rows, lend_down, lend_groups; double lend_ms, lend_back_ms; int lend_said[8];
@@ -1393,7 +1396,7 @@ static size_t q38cc_mirror_give(Q38CChain *ch, Model *m) {
     if (ch->lz_h && ch->hyper_all && !cc_lost() && cc_read(ch->hyper_all, 0, (float *)ch->lz_h, (size_t)ch->lz_n * m->c.hc_width * 4)) ch->lazy_back++;
     cc_finish();
     for (size_t k = 0; k < sizeof b / sizeof *b; k++) { if (*b[k]) { n += cc_bytes(*b[k]); cc_free(*b[k]); *b[k] = NULL; } }
-    ch->mg_cap = 0; ch->lz_h = NULL;
+    ch->mg_cap = 0; ch->mg_wide = 0; ch->lz_h = NULL;
     n += cc_moe_scratch_trim();
     return n;
 }
@@ -3155,6 +3158,14 @@ static size_t q38cc_lend_group_bytes(const Cfg *c, int G) {
     for (int q = 0; q < 7; q++) n += (sz[q] + 255) / 256 * 256;
     return n;
 }
+/* Q38_LM_ROUTE_ONCE (on): a lent segment with hybrid layers keeps their mixed rows, injections and routes for all of its
+ * rows (mg_wide), so their groups read them where q38cc_lmh_routes left them: those rows' mixer read went twice, once
+ * for the routes and again in their group (an 88k-token prompt on an 8 GB card: 2.1 s of its 35.9) */
+static int q38cc_route_once_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_ROUTE_ONCE"); on = !(e && *e == '0'); }
+    return on;
+}
 static int q38cc_lend_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LEND"); on = !(e && *e == '0'); }
@@ -3321,7 +3332,7 @@ static void q38cc_lend_back(Q38CChain *ch, Model *m) {
     ch->lz_h = NULL;
     if (alive) cc_finish();
     cc_free(ch->hyper_all); cc_free(ch->mg_x); cc_free(ch->mg_y); cc_free(ch->mg_inj); cc_free(ch->mg_ids); cc_free(ch->mg_w); cc_free(ch->mg_hid);
-    ch->hyper_all = ch->mg_x = ch->mg_y = ch->mg_inj = ch->mg_ids = ch->mg_w = ch->mg_hid = NULL; ch->mg_cap = 0;
+    ch->hyper_all = ch->mg_x = ch->mg_y = ch->mg_inj = ch->mg_ids = ch->mg_w = ch->mg_hid = NULL; ch->mg_cap = 0; ch->mg_wide = 0;
     if (alive) (void)cc_moe_scratch_lend(NULL, 0);   /* the backend's scratch its own again (q38cc_forward_lm's loan) */
     char *base = ch->lend_base; const size_t bytes = ch->lend_bytes, limit = ch->ar_bytes;
     ch->ar_bytes = ch->lend_ar_bytes;
@@ -6416,18 +6427,19 @@ static int q38cc_moe_group(Q38CChain *ch, Model *m, Layer *l, int i, int c0, int
     Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, E = c->experts, K = c->topk;
     const int prof = q38cc_lm_prof();
     double tp = prof ? (cc_finish(), now_s()) : 0;
+    const int b = ch->mg_wide ? c0 - g0 : 0;   /* the group's first row in mg_x, mg_inj, mg_ids and mg_w (the segment's: mg_wide) */
     for (int r = routed ? G : 0; r < G; r += rows) {   /* routed: q38cc_lmh_routes left the rows and the routes there */
         const int n = G - r < rows ? G - r : rows;
-        CcRoute rp = {n, E, K, 0, 0, E, 0, 0, r * K, K, r * K, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
+        CcRoute rp = {n, E, K, 0, 0, E, 0, 0, (b + r) * K, K, (b + r) * K, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
         if (!q38cc_frame_begin(ch)) return 0;
         ch->hyp = ch->hyper_all; ch->hoff = c0 + r - g0;
         int ok = q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
-                 cc_copy(ch->mg_x, (size_t)r * H, ch->mixed, 0, (size_t)n * H) && cc_copy(ch->mg_inj, (size_t)r * C, ch->inj_m, 0, (size_t)n * C) &&
+                 cc_copy(ch->mg_x, (size_t)(b + r) * H, ch->mixed, 0, (size_t)n * H) && cc_copy(ch->mg_inj, (size_t)(b + r) * C, ch->inj_m, 0, (size_t)n * C) &&
                  cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->mg_ids, ch->mg_w, &rp);
         if (!ok || !cc_submit(0)) return 0;
     }
     if (prof) { cc_finish(); const double tn = now_s(); ch->lm_prof_ms[5] += (tn - tp) * 1e3; tp = tn; }
-    CcMoe mp = {G, K, H, c->inter, ch->dm_fmt, ch->dm_gs, 0, 3, i * E, 0, H, 0, K, 0, K, 0, H, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
+    CcMoe mp = {G, K, H, c->inter, ch->dm_fmt, ch->dm_gs, 0, 3, i * E, b * H, H, b * K, K, b * K, K, 0, H, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
     if (ch->dm_fmt >= 100) qt_chain_layer_format(i, &mp.fmt, &mp.fmt_d);
     q38cc_moe_planar(ch, &mp, i);
     const int stg = ch->lm_tab == ch->dm_tabb && ch->dm_frn && ch->dm_frn[i] > 0;
@@ -6441,7 +6453,7 @@ static int q38cc_moe_group(Q38CChain *ch, Model *m, Layer *l, int i, int c0, int
         ch->mg_declined++;
         r = 1;
         for (int o = 0; o < G && r; o += rows) {
-            CcMoe q = mp; q.S = G - o < rows ? G - o : rows; q.x_off = q.y_off = o * H; q.i_off = q.w_off = o * K;
+            CcMoe q = mp; q.S = G - o < rows ? G - o : rows; q.x_off = (b + o) * H; q.y_off = o * H; q.i_off = q.w_off = (b + o) * K;
             r = cc_moe(ch->lm_tab, ch->mg_x, ch->mg_ids, ch->mg_w, ch->dm_hid, ch->mg_y, NULL, &q);
         }
     }
@@ -6452,13 +6464,14 @@ static int q38cc_moe_group(Q38CChain *ch, Model *m, Layer *l, int i, int c0, int
 }
 /* a group's chunk at row o of the group, n rows: its mixed rows and injection back, the shared expert,
  * its routes where the books read them (dm_idsd, dm_wd at layer i) and its experts' sums into dm_y */
-static int q38cc_moe_group_take(Q38CChain *ch, Model *m, Layer *l, int i, int o, int n) {
+/* xo: the chunk's first row in mg_x, mg_inj, mg_ids and mg_w (the segment's where mg_wide), o in mg_y (the group's) */
+static int q38cc_moe_group_take(Q38CChain *ch, Model *m, Layer *l, int i, int xo, int o, int n) {
     Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, K = c->topk;
     const size_t io = (size_t)i * ch->rows * K;
     ch->dm_steps++; ch->mg_chunks++;
-    return cc_copy(ch->mixed, 0, ch->mg_x, (size_t)o * H, (size_t)n * H) && cc_copy(ch->inj_m, 0, ch->mg_inj, (size_t)o * C, (size_t)n * C) &&
+    return cc_copy(ch->mixed, 0, ch->mg_x, (size_t)xo * H, (size_t)n * H) && cc_copy(ch->inj_m, 0, ch->mg_inj, (size_t)xo * C, (size_t)n * C) &&
            q38cc_shared(ch, m, l, i, n) && cc_copy(ch->dm_y, 0, ch->mg_y, (size_t)o * H, (size_t)n * H) &&
-           cc_copy(ch->dm_idsd, io, ch->mg_ids, (size_t)o * K, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->mg_w, (size_t)o * K, (size_t)n * K);
+           cc_copy(ch->dm_idsd, io, ch->mg_ids, (size_t)xo * K, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->mg_w, (size_t)xo * K, (size_t)n * K);
 }
 /* 1 done, 0 declined before any layer ran, -1 lost */
 /* DFlash2's drafter (dflash_cuda.h) while it takes this forward's rows: the mean of the four streams
@@ -6680,7 +6693,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             const size_t cover = q38cc_lend_cover(ch, m);
             if (cover < budget) budget = cover;
         }
-        int rs = (S + rows - 1) / rows * rows, G = 0; size_t need = 0, o[8];
+        int rs = (S + rows - 1) / rows * rows, G = 0, wide = 0; size_t need = 0, o[8];
         /* the last: the backend's float16 copies of a group's rows and hidden rows (hcm_moe's scratch), which the card's
          * free memory missed by a few MiB on an 8 GB card with a 4-bit cache (cc_moe_scratch_lend) */
         if (rs > Q38CC_LEND_SEG / rows * rows) rs = Q38CC_LEND_SEG / rows * rows;
@@ -6696,6 +6709,15 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (need <= budget || G <= 2 * rows) break;
             }
             if (need <= budget) break;
+        }
+        if (hyb && q38cc_route_once_on() && rs > floor_rows && need <= budget && G < rs) {
+            /* the segment's mixed rows, injections and routes (mg_wide) where the budget has room for them too */
+            const size_t sz[8] = {(size_t)rs * W * F, (size_t)rs * H * F, (size_t)G * H * F, (size_t)rs * c->hc_count * F, (size_t)rs * K * F,
+                                  (size_t)rs * K * F, cc_moe_hid_floats(G, K, 256, c->inter, E) * F,
+                                  ((size_t)G * H + (size_t)G * K * c->inter) * 2 + 256};
+            size_t nw = 0, ow[8];
+            for (int q = 0; q < 8; q++) { ow[q] = nw; nw += (sz[q] + 255) / 256 * 256; }
+            if (nw <= budget) { wide = 1; need = nw; memcpy(o, ow, sizeof o); }
         }
         /* No longer segment fits (a 6 GiB card's arena, 0.63 GiB once the mirrors grew, against 0.41 GiB of streams):
          * the loan of a group's scratch alone, the segments and their streams as the card has them. Its layers'
@@ -6737,7 +6759,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             ch->hyper_all = cc_buf_view(base + o[0], o[1] - o[0]); ch->mg_x = cc_buf_view(base + o[1], o[2] - o[1]);
             ch->mg_y = cc_buf_view(base + o[2], o[3] - o[2]); ch->mg_inj = cc_buf_view(base + o[3], o[4] - o[3]);
             ch->mg_ids = cc_buf_view(base + o[4], o[5] - o[4]); ch->mg_w = cc_buf_view(base + o[5], o[6] - o[5]);
-            ch->mg_hid = cc_buf_view(base + o[6], o[7] - o[6]); ch->mg_cap = G;
+            ch->mg_hid = cc_buf_view(base + o[6], o[7] - o[6]); ch->mg_cap = G; ch->mg_wide = wide;
             (void)cc_moe_scratch_lend(base + o[7], need - o[7]);
             if (!ch->hyper_all || !ch->mg_x || !ch->mg_y || !ch->mg_inj || !ch->mg_ids || !ch->mg_w || !ch->mg_hid) return cc_lost() ? -1 : 0;
             if (!q38cc_dm_begin(ch, m, rows)) return cc_lost() ? -1 : 0;   /* the tables without the residents that went */
@@ -6899,7 +6921,8 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             const double tm = now_s();
             const int hyb_i = hyb && (ch->dm_part[i] || q38cc_lmh_pooled(ch, m, i));   /* Q38_LM_HYBRID: its routes first, its misses (and its pooled experts) staged once */
             /* in the loan a segment that is one group routes once: the hybrid layer's routes are the group's */
-            const int pre_i = hyb_i && ch->mg_hid && gn > rows && q38cc_moe_group_rows(ch, m, g0, g0 + gn, rows) == gn;
+            const int pre_i = hyb_i && ch->mg_hid && gn > rows && (ch->mg_wide || q38cc_moe_group_rows(ch, m, g0, g0 + gn, rows) == gn);
+            if (pre_i && ch->mg_wide) ch->mg_wide_layers++;
             if (hyb_i && !q38cc_lmh_routes(ch, m, l, i, g0, gn, rows, pre_i)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
             const int full_i = hyb_i && ch->lmh_full;   /* Q38_LM_HYBRID_CARD: every expert of these rows on the card */
             if (full_i && !q38cc_lmh_table(ch, m, i, 1)) { q38cc_lmh_end(ch); free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
@@ -6915,14 +6938,14 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 if (c0 >= ge) {   /* the next chunks' routed experts in one call (q38cc_moe_group_rows), or this chunk's alone */
                     const int G = host_i ? 0 : q38cc_moe_group_rows(ch, m, c0, g0 + gn, rows);
                     gs = c0; ge = G > 0 ? c0 + G : c0;
-                    if (G > 0 && !q38cc_moe_group(ch, m, l, i, c0, g0, G, rows, c0 == g0, c0 + G >= g0 + gn, pre_i && full_i && G == gn)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                    if (G > 0 && !q38cc_moe_group(ch, m, l, i, c0, g0, G, rows, c0 == g0, c0 + G >= g0 + gn, pre_i && full_i && (G == gn || ch->mg_wide))) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 }
                 if (!q38cc_frame_begin(ch)) { free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;
                 int ok = 1;
                 const int prof = q38cc_lm_prof();
                 double tp = prof ? (cc_finish(), now_s()) : 0;
-                if (c0 < ge) ok = ok && q38cc_moe_group_take(ch, m, l, i, c0 - gs, n);
+                if (c0 < ge) ok = ok && q38cc_moe_group_take(ch, m, l, i, ch->mg_wide ? c0 - g0 : c0 - gs, c0 - gs, n);
                 else if (host_i) ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) && q38cc_lmh_chunk(ch, m, l, i, n);
                 else ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
                           q38cc_dm_layer_lm(ch, m, l, i, n, c0 == g0, c0 + n >= g0 + gn);
@@ -8336,6 +8359,9 @@ static void q38cc_report(Model *m) {
                 ch->lm_prof_ms[1], ch->lm_prof_ms[2], ch->lm_prof_ms[3], ch->lm_prof_ms[4], ch->lm_prof_ms[5], ch->lm_prof_ms[6],
                 ch->lm_prof_rows[1], ch->lm_prof_rows[0], ch->lm_prof_ms[7], ch->lm_prof_ms[8], ch->lm_prof_ms[9], ch->lm_prof_ms[10],
                 ch->lm_bk_ms[0], ch->lm_bk_ms[1], ch->lm_bk_ms[2], ch->lm_bk_ms[3], ch->lm_bk_ms[4]);
+    if (ch->mg_wide_layers)
+        fprintf(stderr, "[chain] qwen38: Q38_LM_ROUTE_ONCE: %llu hybrid layer steps read their segment's mixer rows once, for the routes and "
+                        "the groups (Q38_LM_ROUTE_ONCE=0: again in each group)\n", ch->mg_wide_layers);
     if (ch->lend_groups)
         fprintf(stderr, "[chain] qwen38: %llu prompts borrowed the expert arena's end for a group's scratch alone, their segments "
                         "as the card holds them\n", ch->lend_groups);
