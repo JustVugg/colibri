@@ -1164,6 +1164,16 @@ int main(void) {
         snprintf(what, sizeof what, "41 rows with selection lists at 8 query heads a kv head, the union packed%s, against the reference (|d| %.1e)",
                  over ? " (a block past its room walks the aligned keys)" : "", d);
         ck(ok && d < 4e-3, what);
+        if (ok && T->kvh()) {   /* a float16 cache of the same values (cc_attn_f2_pkp, the tiles pipelined): the float32 cache's bits */
+            std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+            kv16_pack(kh.data(), kc.data(), (int64_t)kc.size()); kv16_pack(vh.data(), vc.data(), (int64_t)vc.size());
+            std::vector<float> o32 = down(ob, ref.size());
+            CcBuf *khb = T->buf(kh.size() * 2, CC_DEV), *vhb = T->buf(vh.size() * 2, CC_DEV), *o16 = T->buf(ref.size() * 4, CC_DEV);
+            const int ok16 = khb && vhb && o16 && T->begin() && T->write(khb, 0, kh.data(), kh.size() * 2) && T->write(vhb, 0, vh.data(), vh.size() * 2) &&
+                             T->attn_h(qb, khb, vhb, o16, qb, sb, &p) && T->submit(1);
+            ck(ok16 && !memcmp(o32.data(), down(o16, ref.size()).data(), ref.size() * 4), "  and from a float16 cache of the same values, the float32 cache's bits");
+            T->free(khb); T->free(vhb); T->free(o16);
+        }
         T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
     }
     {   /* a decode's or a verify's rows over many positions: in blocks of positions (cc_attn_dec_k) */
