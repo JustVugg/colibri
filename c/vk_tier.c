@@ -915,7 +915,10 @@ static void new_forward(void) {
         for (size_t i = 0; i < n; i++) T.s[i].heat = tier_decay_value(T.s[i].heat);
         T.decay_at = T.tick + VKT_DECAY_TOKENS;
     }
-    refresh_candidates();
+    /* every expert resident without a host pool (T.full's promotions are the other reader): nothing to make room
+     * for, the list is never read; the scan of every slot cost a decode step tens of microseconds on the host */
+    if (!T.full && (size_t)T.resident >= (size_t)T.c.layers * T.c.experts) memset(T.ncand, 0, sizeof T.ncand);
+    else refresh_candidates();
 }
 
 /* The bytes of an expert the CPU just computed pass by: promote it when there is
