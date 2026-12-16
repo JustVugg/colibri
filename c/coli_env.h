@@ -279,6 +279,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_KV_STORE", CE_BOOL, CE_QWEN, 0, NULL}, /* A qwen38 attention step's new K, V and index-key rows stored in one launch; 0: six. */
     {"COLI_CUDA_KV_VBITS", CE_INT, CE_QWEN38, 0, NULL}, /* their values' bits, as the keys'. */
     {"COLI_CUDA_L2_GRAN", CE_INT, CE_QWEN, 0, NULL}, /* L2 fetch granularity in bytes. Default 128. Zero leaves the device limit alone. */
+    {"COLI_CUDA_LM_PLE_BANKS", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_MOE_BATCH",              CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_CUDA_MOE_BATCH_MIN",          CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_CUDA_MOE_BM", CE_INT, CE_QWEN, 0, NULL}, /* Routed-expert tensor-core tile or kernel mode. Default 0 selects automatically. */

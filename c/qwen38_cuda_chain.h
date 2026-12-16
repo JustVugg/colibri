@@ -184,7 +184,7 @@ typedef struct {
     unsigned long long hc_apn, hc_segn;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
-    CcBuf *cs2, *pcs2, *kvd2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs and kvd (q38cc_lm_pipe) */
+    CcBuf *cs2, *pcs2, *kvd2, *emb2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs, kvd and emb (q38cc_lm_pipe) */
     CcBuf *outdev, *gpick;   /* a greedy caller's logits on the card and their picks down (q38cc_greedy_ok) */
     unsigned long long greedy_rows;
     CcBuf *gseg, *nseg;               /* a deep verify's PLE rows past its first copy (q38cc_ple) */
@@ -7354,6 +7354,14 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                      cc_reserve(&ch->cs2, cc_bytes(cs0), CC_UP) && cc_reserve(&ch->pcs2, cc_bytes(pcs0), CC_UP) &&
                      cc_reserve(&ch->kvd2, cc_bytes(kvd0), CC_DOWN);
     if (pipe) ch->lm_pipe++;
+    /* the PLE layer's rows in two banks of emb by the chunk's parity too, as the reference engine's prompt reads the next
+     * chunk's PLE rows while the card runs this one: the host computes a chunk's rows and writes them while the chunk
+     * before runs, where it waited for that chunk first (an RTX PRO 4000 sat 2.5 ms idle at each 2048-row chunk of an
+     * 88k-token prompt). COLI_CUDA_LM_PLE_BANKS=0: one bank, the wait */
+    CcBuf *const emb0 = ch->emb;
+    static int ple_banks = -1;
+    if (ple_banks < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_BANKS"); ple_banks = !(e && *e == '0'); }
+    const int pe2 = pipe && ple_banks && emb0 && cc_reserve(&ch->emb2, cc_bytes(emb0), CC_UP);
     ch->lm_pre_ms += (now_s() - t_pre) * 1e3;
     for (int g0 = 0; g0 < S; g0 += SEG) {   /* a segment: its rows' streams up, the first staged layer's copy */
         int gn = S - g0 < SEG ? S - g0 : SEG;
@@ -7399,15 +7407,16 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             int pend = -1, pend_n = 0, pend_pb = 0;   /* the chunk in flight: its bank, its rows, its first position */
             #define Q38CC_LM_DRAIN() do { if (pend >= 0) { \
                 CcBuf *kv_now = ch->kvd; \
-                if (!cc_mark(pend, 1)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); } \
+                if (!cc_mark(pend, 1)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); } \
                 ch->kvd = pend ? ch->kvd2 : kvd0; q38cc_kv_down(ch, m, i, pend_n, pend_pb); ch->kvd = kv_now; pend = -1; } } while (0)
             for (int c0 = g0, k = 0; c0 < g0 + gn; c0 += rows, k++) {
                 int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows, pb = pos_base + c0;
                 if (pipe) {
-                    if (i == c->ple_layer) Q38CC_LM_DRAIN();
+                    if (i == c->ple_layer && !pe2) Q38CC_LM_DRAIN();
                     ch->cs = k & 1 ? ch->cs2 : cs0; ch->pcs = k & 1 ? ch->pcs2 : pcs0; ch->kvd = k & 1 ? ch->kvd2 : kvd0;
+                    if (pe2) ch->emb = k & 1 ? ch->emb2 : emb0;
                 }
-                if (!q38cc_frame_begin(ch)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                if (!q38cc_frame_begin(ch)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (half) memcpy(cc_ptr(ch->cs), cs_all + (size_t)c0 * half * 2, (size_t)n * half * 2 * sizeof(float));
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;   /* the chunk's streams where they wait, in place */
                 int ok = 1;
@@ -7428,17 +7437,17 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 ok = ok && cc_submit(!pipe) && (!pipe || cc_mark(k & 1, 0));
                 if (ok && pipe) Q38CC_LM_DRAIN();   /* the chunk before this one: ran by now, or waited for here */
                 m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
-                if (!ok) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                if (!ok) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (pipe) { pend = k & 1; pend_n = n; pend_pb = pb; }
                 else q38cc_kv_down(ch, m, i, n, pb);
-                if (!q38cc_pa_miss_poll(ch, m)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                if (!q38cc_pa_miss_poll(ch, m)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
             if (pipe) {
                 const double t0 = now_s();
                 Q38CC_LM_DRAIN();
                 ch->wait_ms += (now_s() - t0) * 1e3;
-                ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0;
+                ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0;
             }
             #undef Q38CC_LM_DRAIN
             ch->lm_attn_ms += (now_s() - ta) * 1e3;
