@@ -95,6 +95,7 @@ struct CcCtx {
      * buffer's last reader's */
     cudaStream_t cs; cudaEvent_t ev_fetched[2], ev_free[2]; int cs_ok;
     cudaEvent_t ev_down, ev_down_done;
+    cudaStream_t ds; int ds_ok;   /* copy_down's stream: a readback beside the next kernels, not behind the staging's copies */
     unsigned long long down_seq, down_joined;
     int pend_norm; CcBuf *pend_nx, *pend_nw; CcNorm pend_np;
     /* host_up: the copies' marks, a ring of CC_UP_MARKS events on the copy stream */
@@ -5143,6 +5144,11 @@ static void cc_shutdown(void) {
                 }
                 cudaStreamDestroy(c->cs);
             }
+            if (c->ds_ok) {
+                if (!c->lost) cudaStreamSynchronize(c->ds);
+                cudaStreamDestroy(c->ds);
+                if (!c->cs_ok && c->ev_down) { cudaEventDestroy(c->ev_down); cudaEventDestroy(c->ev_down_done); }
+            }
             if (c->up_made) { for (int i = 0; i < CC_UP_MARKS; i++) cudaEventDestroy(c->up_ev[i]); cudaEventDestroy(c->up_after); }
             c->up_made = 0; c->up_seq = 0;
             if (c->adec) cudaFree(c->adec);
@@ -5160,7 +5166,7 @@ static void cc_shutdown(void) {
         (void)cudaGetLastError();
         c->ev_down = c->ev_down_done = nullptr;
         c->down_seq = c->down_joined = 0;
-        c->up = 0; c->ev_ok = 0; c->cs_ok = 0;
+        c->up = 0; c->ev_ok = 0; c->cs_ok = 0; c->ds_ok = 0;
     }
     g_ncc = 0; g_cur = -1;
 }
@@ -5431,6 +5437,29 @@ static int cc_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
         return launched(c, "copy (kernel)");
     }
     return cc_ok(c, cudaMemcpyAsync(dst->d + doff, src->d + soff, n * 4, cudaMemcpyDefault, c->stream), "copy");
+}
+/* copy_down: n floats of a device buffer into a mapped one on a stream of its own (ds), beside the frame's next kernels:
+ * the next ordered call (a submit, a signal, a mark) and a kernel's read of dst (fp) join it, as cc_copy's async
+ * readbacks. For a source the frame does not write again (a prompt chunk's K and V rows: 312 copies of 4 MiB on the
+ * frames' stream, 0.6 ms each, an 88k-token prompt of Qwen4). 1 done, 0 failed, -1 not taken (nothing done) */
+static int cc_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !dst || !src || dst->kind != CC_DOWN || src->kind != CC_DEV) return -1;
+    if (!n) return 1;
+    if ((doff + n) * 4 > dst->bytes || (soff + n) * 4 > src->bytes) return 0;
+    if (!c->ds_ok) {
+        if (cudaStreamCreateWithFlags(&c->ds, cudaStreamNonBlocking) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
+        c->ds_ok = 1;
+    }
+    if (!cc_readback_events(c)) return 0;
+    cc_down_access(dst);
+    g_st.ops++; g_st.bytes_down += n * 4;
+    if (!cc_ok(c, cudaEventRecord(c->ev_down, c->stream), "copy down event") ||
+        !cc_ok(c, cudaStreamWaitEvent(c->ds, c->ev_down, 0), "copy down wait") ||
+        !cc_ok(c, cudaMemcpyAsync(dst->d + doff, src->d + soff, n * 4, cudaMemcpyDefault, c->ds), "copy down") ||
+        !cc_ok(c, cudaEventRecord(c->ev_down_done, c->ds), "copy down completion")) return 0;
+    src->down_seq = dst->down_seq = ++c->down_seq;
+    return 1;
 }
 static int cc_zero(CcBuf *dst, size_t off, size_t n) {
     CcCtx *c = live();
@@ -8530,5 +8559,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_norm_r,
     cc_matmul_pub,
     cc_matmul_hcmix_r,
+    cc_copy_down,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

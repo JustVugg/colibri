@@ -1018,6 +1018,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_ILV16", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_KH_KEEP", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_KV", CE_STR, CE_QWEN38, 0, NULL},
+    {"Q38_KVD_ASYNC", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_KV_HINT", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_LM_HYBRID", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_LM_HYBRID_CARD", CE_BOOL, CE_QWEN38, 0, NULL},

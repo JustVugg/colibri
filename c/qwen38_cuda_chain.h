@@ -2174,6 +2174,15 @@ static int q38cc_kc_attn(Q38CChain *ch, Model *m, int i, int n, int pb, const Cc
     if (r > 0) { ch->kc_layer = i; ch->kc_upto = pb + n; ch->kq_direct++; ch->kq_code_pos += (unsigned long long)cnt; }
     return r;
 }
+static int q38cc_kvd_async_on(void) {   /* Q38_KVD_ASYNC=0: K and V down on the frames' stream, the index keys after them */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_KVD_ASYNC"); on = !(e && *e == '0'); }
+    return on;
+}
+static int q38cc_kv_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t n) {
+    const int r = q38cc_kvd_async_on() ? cc_copy_down(dst, doff, src, 0, n) : -1;
+    return r < 0 ? cc_copy(dst, doff, src, 0, n) : r;
+}
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
@@ -2278,9 +2287,12 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
              (ch->kvq ? q38cc_kvq_at(ch, m, i, ch->k, ch->v, NULL, NULL, NULL, NULL, kput)
               : ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
                         : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
-             cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
-             cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo) && cc_side_join() &&
-             cc_copy_regions(ch->kvd, ch->ip, ri, n);
+             /* a prompt chunk's: the index keys into kvd first, then K and V down on the readbacks' stream (cc_copy_down)
+              * beside the next kernels; on the frames' stream they held it 0.6 ms each (an 88k-token prompt: 312 of them) */
+             (!q38cc_kvd_async_on() || (cc_side_join() && cc_copy_regions(ch->kvd, ch->ip, ri, n))) &&
+             q38cc_kv_copy_down(ch->kvd, ko, ch->k, (size_t)n * kvo) &&
+             q38cc_kv_copy_down(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, (size_t)n * kvo) &&
+             (q38cc_kvd_async_on() || (cc_side_join() && cc_copy_regions(ch->kvd, ch->ip, ri, n)));
     }
     free(rg); free(ri);
     if (!ok) return 0;

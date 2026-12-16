@@ -754,6 +754,9 @@ typedef struct ColiCudaChainOps {
     int  (*matmul_pub)(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n);
     int  (*matmul_hcmix_r)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
                            int add1, CcBuf *y, int n, int H, int C, float fc);
+    /* copy_down: a device buffer's floats into a mapped one on a stream of the readbacks' own, beside the next kernels (the
+     * next submit, signal or mark joins it); for a source the frame does not write again. 1 done, 0 failed, -1 not taken */
+    int  (*copy_down)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -830,6 +833,10 @@ static inline int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, matmul_hcmix_r) + sizeof o->matmul_hcmix_r && o->matmul_hcmix_r
            ? o->matmul_hcmix_r(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc) : -1;
+}
+static inline int cc_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, copy_down) + sizeof o->copy_down && o->copy_down ? o->copy_down(dst, doff, src, soff, n) : -1;
 }
 static inline int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();
