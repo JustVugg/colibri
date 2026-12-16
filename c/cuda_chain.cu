@@ -431,6 +431,60 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_k(const float *x, con
         for (int i = tid; i < p.D; i += 256) y[yb + i] = cc_f16_round(y[yb + i]);
     }
 }
+/* cc_norm_rope_k with a warp a segment of D <= 256, eight a block (COLI_CUDA_NORM_ROPE_WARP, on): lane l holds the
+ * block's threads l + 32 m (m < 8), each its one value's square, the tree's levels 128, 64 and 32 inside the lane and
+ * 16 to 1 by shuffles in the same order, then the same products, the rope's pairs and the rounding: the same bits, without
+ * a block of 256 threads and its eight barriers a head. Qwen4's decode step, its heads of 256: 8.9 us a launch on an RTX
+ * PRO 4000 Blackwell (the reference engine's norm and rope 3.6 us) */
+template <bool F16>
+__global__ static void __launch_bounds__(256) cc_norm_rope_w(const float *x, const float *__restrict__ w, float *y, CcNorm p,
+                                                            const float *__restrict__ cs, CcRope rp) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, g = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    float xv[8], wv8[8], part[8];
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        const int i = lane + 32 * m;
+        xv[m] = i < p.D ? x[xb + i] : 0.f;
+        wv8[m] = wt && i < p.D ? w[wb + i] : 0.f;
+        float acc = 0.f;
+        if (i < p.D) { float v = pre ? xv[m] * wv8[m] : xv[m]; acc += v * v; }
+        part[m] = acc;
+    }
+    #pragma unroll
+    for (int m = 0; m < 4; m++) part[m] += part[m + 4];
+    #pragma unroll
+    for (int m = 0; m < 2; m++) part[m] += part[m + 2];
+    part[0] += part[1];
+    float t = part[0];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) { const float u = __shfl_down_sync(0xffffffffu, t, off); if (lane < off) t += u; }
+    const float sum = __shfl_sync(0xffffffffu, t, 0);
+    float r = (p.flags & 4) ? 1.f / sqrtf(sum + p.eps) : 1.f / sqrtf(sum / (float)p.D + p.eps);
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        const int i = lane + 32 * m;
+        if (i >= p.D) continue;
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[m] : wv8[m]);
+        y[yb + i] = xv[m] * (pre ? wv8[m] : wv) * r * p.post;
+    }
+    __syncwarp();   /* the segment written: its pairs read back as cc_rope_k reads them */
+    const int rrow = g / rp.per_row, hh = g - rrow * rp.per_row, base = rp.x_off + rrow * rp.x_row + hh * rp.x_seg;
+    for (int jj = lane; jj < rp.half_; jj += 32) {
+        const int cb = rp.cs_off + rrow * rp.cs_row + 2 * jj;
+        cc_rope_pair(y[base + jj], y[base + jj + rp.half_], cs[cb], cs[cb + 1], &y[base + jj], &y[base + jj + rp.half_]);
+    }
+    if (F16) {
+        __syncwarp();
+        for (int i = lane; i < p.D; i += 32) y[yb + i] = cc_f16_round(y[yb + i]);
+    }
+}
 /* cc_norm_k for D <= 2048 with a warp a segment, eight segments a block: lane l holds cc_norm_k's threads
  * t = l + 32 m (m < 8), each partial summed over the same elements t + 256 k in the same order, then the same tree
  * (its levels 128, 64 and 32 inside a lane, 16 to 1 by shfl_down, each add red[t] + red[t + off]): the same r, the
@@ -5903,6 +5957,14 @@ static int cc_norm_rope(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs
         pr->x_seg != p->y_seg || pr->half_ < 0 || 2 * pr->half_ > p->D) return -1;
     if ((size_t)(p->y_off + (size_t)(p->nseg / p->per_row - 1) * p->y_row + (size_t)(p->per_row - 1) * p->y_seg + p->D) * 4 > y->bytes)
         return -1;
+    static int wp = -1;   /* COLI_CUDA_NORM_ROPE_WARP=0: a block a segment */
+    if (wp < 0) { const char *e = getenv("COLI_CUDA_NORM_ROPE_WARP"); wp = !(e && *e == '0'); }
+    if (wp && p->D <= 256) {
+        const unsigned nb = (unsigned)((p->nseg + 7) / 8);
+        if (f16) coli_launch(cc_norm_rope_w<true>, dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
+        else coli_launch(cc_norm_rope_w<false>, dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
+        return launched(c, "norm and rope");
+    }
     if (f16) coli_launch(cc_norm_rope_k<true>, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
     else coli_launch(cc_norm_rope_k<false>, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
     return launched(c, "norm and rope");
