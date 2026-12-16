@@ -641,9 +641,15 @@ static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int
     int local = c->local[i], R = ch->rows;
     size_t vs = ch->vs_off;
     CcBuf *xk = sep ? ch->nk : ch->nq, *xv = sep ? ch->nv : ch->nq;
-    int ok = cc_matmul(ch->t_q[i], ch->nq, 0, ch->q, 0, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
-             cc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n) && cc_matmul(ch->t_r[i], ch->nq, 0, ch->r, 0, n) &&
-             cc_matmul(ch->t_ag[i], ch->nq, 0, ch->gt, 0, n) && cc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)2 * R, n);
+    /* the projections of the same rows in one launch (cc_matmul_n: each the bits of its own matmul), as the reference
+     * engine's q, r, gate, k and v in one (k_ink_gemv_multi): k and v with them when they read the same rows */
+    ColiCudaTensor *aw[5] = {ch->t_q[i], ch->t_r[i], ch->t_ag[i], ch->t_k[i], ch->t_v[i]};
+    CcBuf *ay[5] = {ch->q, ch->r, ch->gt, ch->kvs, ch->kvs};
+    const size_t ayo[5] = {0, 0, 0, 0, vs};
+    int ok = sep ? cc_matmul_n(aw, 3, ch->nq, 0, ay, ayo, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
+                   cc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n)
+                 : cc_matmul_n(aw, 5, ch->nq, 0, ay, ayo, n);
+    ok = ok && cc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)2 * R, n);
     if (local) ok = ok && ink2cc_sconv(ch, ch->kvs, 0, n, kvo, 0, i, v, c) && ink2cc_sconv(ch, ch->kvs, vs, n, kvo, 1, i, v, c);
     else ok = ok && ink2cc_dconv(ch, m, i, v, 0, ch->nk, n) && ink2cc_dconv(ch, m, i, v, 1, ch->nv, n);
     CcInk2Clip qc = {n * H, hd, H, 0, H * hd, 1, (int)ch->o_qc[i], c->qk_clip};
