@@ -324,6 +324,7 @@ typedef struct {
      * the last frame that was looked at) */
     int promo_hits, pr_wi, pr_wn; unsigned pr_wroute[Q38CC_PROMO_WIN], pr_wmiss[Q38CC_PROMO_WIN];
     unsigned long long routes, pr_routes0, pr_reads0, pr_braked;
+    unsigned long long dec_routes, dec_off, dec_r0, dec_o0;   /* decode steps' routes (up to Q38CC_DM_ROWS rows) and those off the card; at the last stats line */
     /* KV_SLOTS > 1 (qwen38.c's serve_mux): a place a conversation, its K/V, index and pooled keys, DeltaNet
      * state and PLE ring on the card (q38cc_conv_*); conv_cur the place the chain's arrays are now; a
      * multiplexed step's rows and their places (q38cc_mux_step) */
@@ -6658,8 +6659,10 @@ static void q38cc_dm_books(Q38CChain *ch, Model *m, int n, int pb) {
         for (int j = 0; j < n * K; j++) if (ids[j] >= 0) {
             q38_ehit_mark(m, i, ids[j]);
             ch->routes++;
-            if (ch->dm_res[(size_t)i * c->experts + ids[j]] >= 2) ch->pool_reads++;
-            else if (!ch->dm_res[(size_t)i * c->experts + ids[j]]) ch->host_misses++;
+            const int rs = ch->dm_res[(size_t)i * c->experts + ids[j]];
+            if (rs >= 2) ch->pool_reads++;
+            else if (!rs) ch->host_misses++;
+            if (n <= Q38CC_DM_ROWS) { ch->dec_routes++; ch->dec_off += rs >= 2 || !rs; }
         }
     }
     if (ch->own && ch->promo_rate > 0) q38cc_promote_books(ch, m, n);
@@ -9041,5 +9044,10 @@ static void q38cc_report(Model *m) {
                         "%llu frames braked, %.1f %% of the routes on the card\n",
                 ch->promos, ch->promo_victims, ch->npend, ch->pr_braked,
                 ch->routes ? 100.0 * (double)(ch->routes - ch->pool_reads) / (double)ch->routes : 0.0);
+    if (ch->dec_routes > ch->dec_r0) {
+        const double r = (double)(ch->dec_routes - ch->dec_r0), o = (double)(ch->dec_off - ch->dec_o0);
+        fprintf(stderr, "[chain] qwen38: decode steps' routes since the last line: %.1f %% on the card (%.0f of %.0f)\n", 100.0 * (r - o) / r, r - o, r);
+        ch->dec_r0 = ch->dec_routes; ch->dec_o0 = ch->dec_off;
+    }
     if (ch->greedy_rows) fprintf(stderr, "[chain] qwen38: %llu greedy rows picked on the card, no logits down (COLI_CUDA_CHAIN_GREEDY_CARD=0: the logits)\n", ch->greedy_rows);
 }
