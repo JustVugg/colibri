@@ -1842,6 +1842,73 @@ static float gq_dot_q6k_q8k(int n, const uint8_t *x, const gq_q8k *y) {
 static inline float gq_dot_q8k(int t, int n, const uint8_t *x, const gq_q8k *y) {
     return t == GQ_Q4_K ? gq_dot_q4k_q8k(n, x, y) : t == GQ_Q5_K ? gq_dot_q5k_q8k(n, x, y) : gq_dot_q6k_q8k(n, x, y);
 }
+/* an IQ1_S row of n (blocks of 50 bytes: d, 32 index bytes, 8 words of high index bits, scale and delta sign) against a
+ * Q8_K activation, as the reference engine's CPU lane (iq1s_rows_avx2, ggml-cpu's AVX2 dot): a block's int32 lanes summed
+ * over its 256 values, the delta through the activation's sums of 16, one float step a block. gq_rows_f8's form keeps a
+ * scale a 32 (eight float steps a block). DeepSeek V4.1's IQ1_S expert (2304 x 5120) on an i5-13500, one token, the
+ * matrices cycled through RAM: one core 2.05 -> 3.34 GB/s, 14 threads 17.7 -> 27.9 */
+static inline long long gq_ld64g(const int8_t *p) { long long v; memcpy(&v, p, 8); return v; }
+static inline float gq_dot_iq1s_q8k(int n, const uint8_t *x, const gq_q8k *y) {
+#define GQ_G1(k) gq_ld64g(GGML_IQ1S_GRID + 8 * (k))
+    __m256 accf = _mm256_setzero_ps(); float acc1 = 0.f;
+    for (int i = 0; i < n / 256; i++, x += 50) {
+        const uint8_t *qs = x + 2, *qhb = x + 34;
+        __m256i sumi = _mm256_setzero_si256(); int sumi1 = 0;
+        for (int ib = 0; ib < 8; ib += 2, qs += 8) {
+            const unsigned h1 = gq_rd16(qhb + 2 * ib), h2 = gq_rd16(qhb + 2 * ib + 2);
+            const __m256i g1 = _mm256_set_epi64x(GQ_G1(qs[3] | ((h1 >> 1) & 0x700)), GQ_G1(qs[2] | ((h1 << 2) & 0x700)),
+                                                 GQ_G1(qs[1] | ((h1 << 5) & 0x700)), GQ_G1(qs[0] | ((h1 << 8) & 0x700)));
+            const __m256i g2 = _mm256_set_epi64x(GQ_G1(qs[7] | ((h2 >> 1) & 0x700)), GQ_G1(qs[6] | ((h2 << 2) & 0x700)),
+                                                 GQ_G1(qs[5] | ((h2 << 5) & 0x700)), GQ_G1(qs[4] | ((h2 << 8) & 0x700)));
+            const int ls1 = 2 * ((h1 >> 12) & 7) + 1, ls2 = 2 * ((h2 >> 12) & 7) + 1;
+            const int sl1 = (h1 & 0x8000 ? -1 : 1) * ls1, sl2 = (h2 & 0x8000 ? -1 : 1) * ls2;
+            const int8_t *q8 = y[i].qs + 32 * ib;
+            const __m256i d1 = _mm256_maddubs_epi16(_mm256_sign_epi8(g1, g1), _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)q8), g1));
+            const __m256i d2 = _mm256_maddubs_epi16(_mm256_sign_epi8(g2, g2), _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(q8 + 32)), g2));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(_mm256_madd_epi16(d1, _mm256_set1_epi16((short)ls1)),
+                                                           _mm256_madd_epi16(d2, _mm256_set1_epi16((short)ls2))));
+            sumi1 += (y[i].bsums[2 * ib] + y[i].bsums[2 * ib + 1]) * sl1 + (y[i].bsums[2 * ib + 2] + y[i].bsums[2 * ib + 3]) * sl2;
+        }
+        const float d = y[i].d * gq_f16(gq_rd16(x));
+        accf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accf);
+        acc1 += d * (float)sumi1;
+    }
+#undef GQ_G1
+    return gq_hsum8(accf) + 0.125f * acc1;
+}
+/* an IQ2_XXS row of n (blocks of 66 bytes: d, then per 32 values four grid bytes and a word of four 7-bit sign indices
+ * and a 4-bit scale) against a Q8_K activation, as ggml-cpu's AVX2 dot: the signs moved onto the activation, a block's
+ * int32 lanes summed over its 256 values, one float step a block */
+static inline float gq_dot_iq2xxs_q8k(int n, const uint8_t *x, const gq_q8k *y) {
+#define GQ_G2(k) gq_ld64g((const int8_t *)GGML_IQ2XXS_GRID + 8 * (k))
+#define GQ_S2(k) gq_ld64g(GGML_KSIGNS_PM1 + 8 * (k))
+    __m256 accf = _mm256_setzero_ps();
+    for (int i = 0; i < n / 256; i++, x += 66) {
+        const uint8_t *q2 = x + 2; const int8_t *q8 = y[i].qs;
+        __m256i sumi = _mm256_setzero_si256();
+        for (int ib = 0; ib < 8; ib += 2, q2 += 16, q8 += 64) {
+            const uint32_t a0 = gq_rd32(q2), a1 = gq_rd32(q2 + 4), b0 = gq_rd32(q2 + 8), b1 = gq_rd32(q2 + 12);
+            const __m256i g1 = _mm256_set_epi64x(GQ_G2(a0 >> 24), GQ_G2((a0 >> 16) & 0xFF), GQ_G2((a0 >> 8) & 0xFF), GQ_G2(a0 & 0xFF));
+            const __m256i g2 = _mm256_set_epi64x(GQ_G2(b0 >> 24), GQ_G2((b0 >> 16) & 0xFF), GQ_G2((b0 >> 8) & 0xFF), GQ_G2(b0 & 0xFF));
+            const __m256i s1 = _mm256_set_epi64x(GQ_S2((a1 >> 21) & 127), GQ_S2((a1 >> 14) & 127), GQ_S2((a1 >> 7) & 127), GQ_S2(a1 & 127));
+            const __m256i s2 = _mm256_set_epi64x(GQ_S2((b1 >> 21) & 127), GQ_S2((b1 >> 14) & 127), GQ_S2((b1 >> 7) & 127), GQ_S2(b1 & 127));
+            const __m256i d1 = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)q8), s1));
+            const __m256i d2 = _mm256_maddubs_epi16(g2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(q8 + 32)), s2));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(_mm256_madd_epi16(d1, _mm256_set1_epi16((short)(2 * (a1 >> 28) + 1))),
+                                                           _mm256_madd_epi16(d2, _mm256_set1_epi16((short)(2 * (b1 >> 28) + 1)))));
+        }
+        accf = _mm256_fmadd_ps(_mm256_set1_ps(y[i].d * gq_f16(gq_rd16(x))), _mm256_cvtepi32_ps(sumi), accf);
+    }
+#undef GQ_G2
+#undef GQ_S2
+    return 0.125f * gq_hsum8(accf);
+}
+/* the low-bit types with a Q8_K row dot here (gq_dot_iq_q8k) */
+static inline int gq_iq_q8k_type(int t) { return t == GQ_IQ1_S || t == GQ_IQ2_XXS; }
+static inline float gq_dot_iq_q8k(int t, int n, const uint8_t *x, const gq_q8k *y) {
+    return t == GQ_IQ1_S ? gq_dot_iq1s_q8k(n, x, y) : gq_dot_iq2xxs_q8k(n, x, y);
+}
+#define GQ_IQ1S_Q8K 1
 #else
 static inline float gq_dot_q8k(int t, int n, const uint8_t *x, const gq_q8k *y) { (void)t; (void)n; (void)x; (void)y; return 0.f; }
 #endif

@@ -2749,6 +2749,15 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
 }
 /* a0 > 0 (a split step, every pair one row): the hidden dimension from a0 on only, gate's and up's rows and
  * down's columns; the device computed the rest */
+/* COLI_VK_HOST_Q8K (on): an IQ1_S or IQ2_XXS matrix of the pairs against a Q8_K form of its activation (gq_dot_iq_q8k: the
+ * reference engine's CPU lane's form, a block's integer sums over its 256 values), not gq_rows_f8's per 32. DeepSeek V4.1
+ * Flash's ISTA IQ1_M files (IQ1_S experts on 17 of 40 layers) on an RTX PRO 4000 and an i5-13500, 200-token answers,
+ * runs alternated: 380 -> 368 us a host pool pair, 18.4 / 17.9 / 16.1 -> 18.7-19.0 / 18.1-18.8 / 16.6 tok/s */
+static int host_q8k_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_HOST_Q8K"); on = !(e && *e == '0'); }
+    return on;
+}
 static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                         float limit, int nt, float *gu, float *hh, float *dn, const float *pw, int a0) {
     if (np < 1) return 1;
@@ -2764,6 +2773,7 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
     gq_act ax = {0}, *ag = calloc((size_t)np, sizeof(gq_act)), *ah = calloc((size_t)np, sizeof(gq_act));
     HyAct *pg = calloc((size_t)np, sizeof(HyAct)), *ph = calloc((size_t)np, sizeof(HyAct));   /* the pair kernels' form of ag, ah */
     float *xb = NULL, *dq = NULL;
+    gq_q8k *xk = NULL, *hk = NULL;   /* the Q8_K forms of the activations: x's rows (gate, up), hh's (down) (host_q8k_on) */
     if (!xa || !ord || !gs || !gx || !key || !xo || !ho || !ag || !ah || !pg || !ph) { err = 2; goto out; }
     for (int p = 0; p < np; p++) key[p] = (HyKey){hx[p]->g, p};
     qsort(key, (size_t)np, sizeof(HyKey), hy_key_cmp);
@@ -2796,6 +2806,15 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
         if (err) goto out;
     }
     float *dy = dq ? dq : dn;
+#ifdef GQ_IQ1S_Q8K
+    if (!f8 && !a0 && host_q8k_on() && D % 256 == 0 && I % 256 == 0) {
+        int wg = 0, wd = 0;
+        for (int p = 0; p < np; p++) { wg |= gq_iq_q8k_type(hx[p]->tg); wd |= gq_iq_q8k_type(hx[p]->td); }
+        if (wg && (xk = malloc((size_t)nx * (D / 256) * sizeof(gq_q8k))))
+            for (int r = 0; r < nx; r++) gq_q8k_set(xb + (size_t)r * D, D, xk + (size_t)r * (D / 256));
+        if (wd) hk = malloc((size_t)np * (I / 256) * sizeof(gq_q8k));
+    }
+#endif
     /* gate and up of every group, the activation, then down: one parallel region, the
      * rows handed out in chunks (the cores of a hybrid CPU do not run at one speed) */
     hy_sched();
@@ -2818,6 +2837,16 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
             const int o0 = a0 ? (k_ < chf ? a0 + 8 * k_ : I + a0 + 8 * (k_ - chf)) : k_ * 8;
             const int o1 = o0 + 8 < 2 * I ? o0 + 8 : 2 * I, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
+#ifdef GQ_IQ1S_Q8K
+            if (xk && gq_iq_q8k_type(h->tg)) {
+                for (int o = o0; o < o1; o++) {
+                    const int oo = o < I ? o : o - I;
+                    const uint8_t *row = (o < I ? h->g : h->u) + (size_t)oo * h->rgu;
+                    for (int q = q0; q < gs[g + 1]; q++) gu[(size_t)q * 2 * I + o] = gq_dot_iq_q8k(h->tg, D, row, xk + (size_t)xa[ord[q]] * (D / 256));
+                }
+                continue;
+            }
+#endif
             const int whole = o1 - o0 == 8 && (o1 <= I || o0 >= I);
             if (whole && h->tg >= 0 && gq_f8_ok(h->tg, D)) {
                 const int oo = o0 < I ? o0 : o0 - I;
@@ -2861,6 +2890,12 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
                 }
             }
         }
+#ifdef GQ_IQ1S_Q8K
+        if (hk) {   /* hk is the team's: every thread takes it */
+            #pragma omp for schedule(static)
+            for (int q = 0; q < np; q++) gq_q8k_set(hh + (size_t)q * I, I, hk + (size_t)q * (I / 256));
+        }
+#endif
         if (!f8) {   /* f8 is the team's, so every thread takes the same branch */
             #pragma omp for schedule(static)
             for (int g = 0; g < ng; g++)
@@ -2875,6 +2910,13 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
             if (!tmp) continue;
             const int g = (int)(c / cd), o0 = (int)(c % cd) * 8, o1 = o0 + 8 < D ? o0 + 8 : D, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
+#ifdef GQ_IQ1S_Q8K
+            if (hk && gq_iq_q8k_type(h->td)) {
+                for (int o = o0; o < o1; o++)
+                    for (int q = q0; q < gs[g + 1]; q++) dy[(size_t)q * D + o] = gq_dot_iq_q8k(h->td, I, h->d + (size_t)o * h->rd, hk + (size_t)q * (I / 256));
+                continue;
+            }
+#endif
             if (o1 - o0 == 8 && h->td >= 0 && gq_f8_ok(h->td, I - a0)) {
                 gq_rows_f8(dy + (size_t)q0 * D + o0, D, &ah[g], h->d + (size_t)o0 * h->rd + (a0 ? gq_row_bytes(h->td, a0) : 0),
                            (int64_t)h->rd, h->td, I - a0, 8);
@@ -2900,6 +2942,7 @@ out:
     gq_act_free(&ax);
     for (int g = 0; ag && ah && g < np; g++) { gq_act_free(&ag[g]); gq_act_free(&ah[g]); }
     for (int g = 0; pg && ph && g < np; g++) { hy_act_free(&pg[g]); hy_act_free(&ph[g]); }
+    free(xk); free(hk);
     free(xa); free(ord); free(gs); free(gx); free(key); free(xo); free(ho); free(ag); free(ah); free(pg); free(ph); free(xb); free(dq);
     return !err;
 }
