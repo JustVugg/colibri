@@ -2215,11 +2215,11 @@ static std::mutex g_bdtab_mx;
 static const bd_u32 *bd_table(DeviceContext *ctx) {
     std::lock_guard<std::mutex> lk(g_bdtab_mx);
     if (ctx->bdtab) return ctx->bdtab;
-    std::vector<uint32_t> t(BDT_WORDS);
-    bdtab_fill(t.data(), NULL);
+    std::vector<uint32_t> t(BDT_CU_WORDS);
+    bd_cu_tab_fill(t.data());
     bd_u32 *d = NULL;
-    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_WORDS * 4), "block table allocation")) return NULL;
-    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
+    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_CU_WORDS * 4), "block table allocation")) return NULL;
+    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
     ctx->bdtab = d;
     return d;
 }

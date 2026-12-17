@@ -25,6 +25,21 @@
 #include <cuda_fp16.h>   /* HIP: hip_fp16.h, through backend_gpu_compat.h */
 #endif
 #include "blockdec_host.h"
+/* The CUDA and HIP decoders' table: blockdec_host.h's (the shaders' too), then IQ1_S's grid packed as the reference
+ * engine packs it, a word an entry (2048): byte j holds weight j + 1 in its low nibble and weight j + 4 + 1 in its high
+ * one, so a group of eight weights is one load instead of two (bdi_step's IQ1_S and IQ1_M; the +1 goes into the sum of
+ * x, the same integers). bd_cu_tab_fill fills the BDT_CU_WORDS words every device copy uploads. */
+#define BDT_IQ1S4 BDT_WORDS
+#define BDT_CU_WORDS (BDT_WORDS + 2048)
+static inline void bd_cu_tab_fill(uint32_t *t) {
+    bdtab_fill(t, NULL);
+    for (int i = 0; i < 2048; i++) {
+        uint32_t w = 0;
+        for (int j = 0; j < 4; j++)
+            w |= (uint32_t)((GGML_IQ1S_GRID[8 * i + j] + 1) | ((GGML_IQ1S_GRID[8 * i + j + 4] + 1) << 4)) << (8 * j);
+        t[BDT_IQ1S4 + i] = w;
+    }
+}
 
 typedef unsigned int bd_u32;
 
@@ -403,7 +418,8 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
             bd_u32 idx;
             if (T == 19) { idx = ((qs >> (8u * l)) & 255u) | (((qh >> (3u * l)) & 7u) << 8); sg[l] = (qh & 0x8000u) != 0u ? -1 : 1; }
             else { bd_u32 h = (qh >> (4u * l)) & 15u; idx = ((qs >> (8u * l)) & 255u) | ((h & 7u) << 8); sg[l] = (h & 8u) != 0u ? -1 : 1; }
-            w[2 * l] = (int)__ldg(tb.tab + BDT_IQ1S + 2u * idx); w[2 * l + 1] = (int)__ldg(tb.tab + BDT_IQ1S + 2u * idx + 1u);
+            const bd_u32 g4 = __ldg(tb.tab + BDT_IQ1S4 + idx);   /* the weights + 1, two nibbles a byte */
+            w[2 * l] = (int)(g4 & 0x0F0F0F0Fu); w[2 * l + 1] = (int)((g4 >> 4) & 0x0F0F0F0Fu);
         }
         #pragma unroll
         for (int r = 0; r < NR; r++) if (r < nrow) {
@@ -413,7 +429,7 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
             for (int l = 0; l < 4; l++) {
                 int g = bd_dp4a(w[2 * l + 1], xw[2 * l + 1], bd_dp4a(w[2 * l], xw[2 * l], 0));
                 int xs8 = bd_dp4a(0x01010101, xw[2 * l + 1], bd_dp4a(0x01010101, xw[2 * l], 0));   /* the 8 codes' sum */
-                int v = 8 * g + sg[l] * xs8;
+                int v = 8 * g + (sg[l] - 8) * xs8;   /* 8 (g - xs8) + sg xs8: the grid's own dot, the codes held + 1 */
                 if (l < 2) a0 += v; else a1 += v;
             }
             acc[r] = bdi_upd_2(acc[r], X.dx[r * X.nb + q], sw0, sw1, a0, a1);

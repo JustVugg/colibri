@@ -898,10 +898,10 @@ int main(void) {
     int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
     g_smem = optin > 48 * 1024 ? (size_t)optin : 48 * 1024;
-    uint32_t *tab = (uint32_t *)malloc((size_t)BDT_WORDS * 4);
-    bdtab_fill(tab, NULL);
-    cudaMalloc(&g_tab, (size_t)BDT_WORDS * 4);
-    cudaMemcpy(g_tab, tab, (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice);
+    uint32_t *tab = (uint32_t *)malloc((size_t)BDT_CU_WORDS * 4);
+    bd_cu_tab_fill(tab);
+    cudaMalloc(&g_tab, (size_t)BDT_CU_WORDS * 4);
+    cudaMemcpy(g_tab, tab, (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice);
     free(tab);
     const int types[] = {8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 2, 3, 6, 7, 34, 35, 39, 40, 41, 1, 30};
     const int shapes[][2] = {{2048, 300}, {4096, 70}, {768, 1000}, {12288, 40}, {2816, 33}};
