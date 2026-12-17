@@ -6176,7 +6176,7 @@ static void q38_prefill_expert_rows(Model *m,Slot *expert,const float *xc,int K,
  * came first and the GPU waited for all of them (a 2062-token prompt on an M2 Max: a quarter of its 11 s
  * in those reads). The experts already cached go first (as one group when the chunk's experts fit in the
  * cache). The same slots, the same products: only the reads overlap. Q38_METAL_PIPE_GROUP: the experts
- * a group (32); the cache must hold two groups. */
+ * a group (32, half the cache when it holds fewer than two groups). */
 static int q38_metal_pipe_on(void) {
     static int v=-1;
     if(v<0){const char *e=getenv("Q38_METAL_PIPE");v=!(e&&e[0]=='0');}
@@ -6188,8 +6188,10 @@ static int q38_metal_moe_pipelined(Model *m,int layer,const int *experts,int n,c
     static int G=0;
     if(!G){const char *e=getenv("Q38_METAL_PIPE_GROUP");G=e&&atoi(e)>0?atoi(e):32;}
     LCache *cache=&m->cache[layer];
-    /* the group the GPU reads stays cached while the next is read when the cache holds both (LRU) */
-    if(n<2||cache->cap<2*G)return 0;
+    /* the group the GPU reads stays cached while the next is read when the cache holds both (LRU):
+     * a cache under two groups takes groups of half its size */
+    const int g=cache->cap<2*G?cache->cap/2:G;
+    if(n<2||g<1)return 0;
     const int fit=n<=cache->cap;   /* then the cached experts go as one group */
     int *order=(int*)malloc(sizeof(int)*(size_t)n);
     Slot **sl=(Slot**)malloc(sizeof(Slot*)*(size_t)n);
@@ -6208,7 +6210,7 @@ static int q38_metal_moe_pipelined(Model *m,int layer,const int *experts,int n,c
     const int os[3]={I,I,H},is[3]={H,H,I};
     int ok=1,pending=0,prev=0,prev_end=0;
     for(int pos=0;pos<n&&ok;){
-        const int end=fit&&pos==0&&nh>0?nh:(pos+G<n?pos+G:n),cnt=end-pos;
+        const int end=fit&&pos==0&&nh>0?nh:(pos+g<n?pos+g:n),cnt=end-pos;
         if(cnt>=2){if(!q38_expert_get_batch(m,layer,order+pos,cnt,sl+pos))ok=0;}
         else sl[pos]=q38_expert_get(m,layer,order[pos]);
         /* the group the GPU is reading must still hold its experts (it does while the chunk's experts

@@ -130,7 +130,8 @@ model needed): the products at 1 to 8 rows in every type, the hyper-connection r
 shared and routed experts and their sum, DeltaNet with its snapshots (bit-exact) and the attention.
 With Metal on, prompt chunks are 2048 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
 `Q38_PREFILL_WORKSPACE_MIB=1536`) instead of 32, so each expert meets its rows together;
-a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`), each group's
+a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`; half the cache
+when it holds fewer than two groups), each group's
 cache misses read from disk while the GPU computes the group before (`Q38_METAL_PIPE=0`: every
 read first, then one GPU run). Qwen4-35B-A3B IQ4_XS on an M2 Max 32 GB, a 2062-token prompt at
 a cap of 169: 11.0 s to the first token before, 9.8 s with the overlap, 9.0 s with 2048-row
