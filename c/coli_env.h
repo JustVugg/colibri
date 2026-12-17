@@ -405,6 +405,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_INK2_PF_ATTN", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_INK2_POST", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_INK2_SCONV_ADD", CE_BOOL, CE_INKLING, 0, NULL},
+    {"COLI_INK2_TC_ATTN", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_INK2_TOPK", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_IQ_GATHER", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_K3_CKPT",                     CE_STR   , CE_KIMI                                         , 0             , NULL},

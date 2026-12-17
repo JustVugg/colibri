@@ -202,7 +202,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         CcRelAttn p8 = p; p8.k_off = p8.v_off = 0;
         const int was = T->relattn_kv8(1);
         const char *modes[3] = {"1", "0", NULL};
-        setenv("COLI_INK2_PF_ATTN", "0", 1);
+        setenv("COLI_INK2_PF_ATTN", "0", 1); setenv("COLI_INK2_TC_ATTN", "0", 1);
         std::vector<float> outs[3];
         for (int k = 0; k < 3; k++) {
             if (modes[k]) setenv("COLI_CUDA_RELATTN_TILE", modes[k], 1); else unsetenv("COLI_CUDA_RELATTN_TILE");
@@ -212,7 +212,15 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             check(ok8 ? rel_to_max(outs[k].data(), ref8.data(), ref8.size()) : 1e30, 2e-5, w8);
         }
         unsetenv("COLI_CUDA_RELATTN_TILE");
-        unsetenv("COLI_INK2_PF_ATTN");
+        unsetenv("COLI_INK2_PF_ATTN"); unsetenv("COLI_INK2_TC_ATTN");
+        if (S == 1 && window == 0 && H == 3 * KVH && nc >= 2) {   /* a decode step's global layer on the tensor cores: against the split (COLI_INK2_TC_ATTN=0) */
+            setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
+            int okt = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            std::vector<float> ytc = down(bo, 0, ref.size());
+            unsetenv("COLI_CUDA_RELATTN_TILE");
+            char wtc[220]; snprintf(wtc, sizeof wtc, "%s, fp8 rings, decode on the tensor cores", what);
+            check(okt ? rel_to_max(ytc.data(), ref8.data(), ref8.size()) : 1e30, 2e-2, wtc);
+        }
         if (S >= 128) {   /* the prefill on the tensor cores (on by default): within fp16's rounding of the reference */
             int okp = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
             std::vector<float> ypf = down(bo, 0, ref.size());

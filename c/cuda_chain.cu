@@ -9152,6 +9152,12 @@ static int cc_ink2_pf_attn(void) {
     const char *e = getenv("COLI_INK2_PF_ATTN");
     return !(e && *e == '0');
 }
+/* COLI_INK2_TC_ATTN (on): a decode step's global layer over fp8 rings on the tensor cores (cuda_inkc.cuh's
+ * ccg_relattn_tc_k). Read at each call (the tests) */
+static int cc_ink2_tc_attn(void) {
+    const char *e = getenv("COLI_INK2_TC_ATTN");
+    return !(e && *e == '0');
+}
 static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relattn_kv16) */
 static int g_cc_rel8;        /* Inkling's rings in fp8 (cuda_inkc.cuh, relattn_kv8) */
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */

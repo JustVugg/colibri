@@ -1044,12 +1044,275 @@ static int cc_relattn_gqa_nsp(const CcRelAttn *p, int nc, size_t part_bytes) {
     const int want = p->window > 0 ? 16 : 32;
     return (size_t)p->S * p->H * want * (p->hd + 2) * sizeof(float) <= part_bytes ? want : nc;
 }
+/* ---- a prompt chunk's attention on the fp16 tensor cores over the fp8 rings: the reference engine's prefill
+ * FlashAttention-2 (k_ink_flash_gqa_pf_sm120) ---- a block a query head and 64 rows (4 warps of 16), K/V tiles of BN
+ * positions (64 a global layer's, 32 a window's) into XOR-swizzled fp16 shared rows, S = Q K^T and P V on m16n8k16
+ * with fp16 sums; the next K tile's fp8 bytes read into registers while the scores are taken, decoded as theirs (e4m3
+ * to float, times the row's scale, rounded to fp16). Ours: the ring rows head-major (144 bytes), this chunk's own K/V
+ * from kvs (float32), tau on the row's score (scale q.k + the relative term), the relative projection transposed to
+ * fp16 pairs (relT, ccg_pf_relT_k). BN 64 keeps the output sum across the tiles in float32, as theirs */
+__global__ static void ccg_pf_relT_k(const float *relp, __half2 *relT, int ext) {   /* relp [16][ext] -> relT [ext][8] */
+    const int d = (int)(blockIdx.x * 256 + threadIdx.x);
+    if (d >= ext) return;
+#pragma unroll
+    for (int j = 0; j < 8; j++) relT[(size_t)d * 8 + j] = __floats2half2_rn(relp[(size_t)(2 * j) * ext + d], relp[(size_t)(2 * j + 1) * ext + d]);
+}
+__device__ __forceinline__ __half2 ccg_e4m3x2_h2(unsigned p);   /* below, with the loop gates */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#define CCG_PF_BODY 1
+__device__ __forceinline__ void ccg_pf_mma16(uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ccg_pf_ldm(uint32_t (&r)[4], const void *p) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ccg_pf_ldmt(uint32_t (&r)[4], const void *p) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ uint32_t ccg_pf_pack(float a, float b) {
+    const __half2 v = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t *>(&v);
+}
+__device__ __forceinline__ float ccg_pf_rel(const __half2 (&rv)[8], const __half2 *__restrict__ rT, int dist, int ext) {
+    if (dist >= ext) return 0.0f;
+    const uint4 p0 = __ldg(reinterpret_cast<const uint4 *>(rT + (size_t)dist * 8));
+    const uint4 p1 = __ldg(reinterpret_cast<const uint4 *>(rT + (size_t)dist * 8 + 4));
+    __half2 a0 = __hmul2(rv[0], *reinterpret_cast<const __half2 *>(&p0.x));
+    __half2 a1 = __hmul2(rv[1], *reinterpret_cast<const __half2 *>(&p0.y));
+    a0 = __hfma2(rv[2], *reinterpret_cast<const __half2 *>(&p0.z), a0);
+    a1 = __hfma2(rv[3], *reinterpret_cast<const __half2 *>(&p0.w), a1);
+    a0 = __hfma2(rv[4], *reinterpret_cast<const __half2 *>(&p1.x), a0);
+    a1 = __hfma2(rv[5], *reinterpret_cast<const __half2 *>(&p1.y), a1);
+    a0 = __hfma2(rv[6], *reinterpret_cast<const __half2 *>(&p1.z), a0);
+    a1 = __hfma2(rv[7], *reinterpret_cast<const __half2 *>(&p1.w), a1);
+    const float2 f = __half22float2(__hadd2(a0, a1));
+    return f.x + f.y;
+}
+#else
+#define CCG_PF_BODY 0
+#endif
+/* ---- a decode step's global layer on the fp16 tensor cores over the fp8 rings: the reference engine's split-K
+ * decode attention (k_ink_attn_tc, kv_fmt 1, two tile buffers, two tiles in flight) ---- a block a (KV head, slice of
+ * the positions): 32-position tiles of the ring's codes into fp16 shared rows (the scales apart: K's on the score,
+ * V's folded into the probabilities x 2^15 that feed P V), warp 0's slab of 16 rows the KV head's query heads (the rest
+ * of the warps load and convert). Ours: the slices our join takes (part, nc of them; a slice's length as theirs: a
+ * multiple of 32, at least 128), the step's own row from kvs, tau on the score, the bias of a tile within ext from r and
+ * relp (bias_s), the sink in the join */
+#define CCG_TC_TILE 32
+#define CCG_TC_LD 136
+#define CCG_TC_PS 32768.0f
+template <int G>
+__global__ static void __launch_bounds__(128, 2) ccg_relattn_tc_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
+        const unsigned char *__restrict__ vc, const float *__restrict__ kvs, const float *__restrict__ r, const float *__restrict__ relp,
+        const float *__restrict__ tau, CcRelAttn p, float *__restrict__ part, const int *__restrict__ pb_ptr) {
+#if CCG_PF_BODY
+    COLI_PDL_WAIT();
+    __shared__ alignas(16) __half sk[2][CCG_TC_TILE][CCG_TC_LD];
+    __shared__ alignas(16) __half sv[2][CCG_TC_TILE][CCG_TC_LD];
+    __shared__ float sks[2][CCG_TC_TILE], svs[2][CCG_TC_TILE], sb[2][G][CCG_TC_TILE], rs[G][16];
+    const int kvh = (int)blockIdx.x, sp = (int)blockIdx.y, nsp = (int)gridDim.y;
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3;
+    if (pb_ptr) p.pos_base = *pb_ptr;
+    const int qpos = p.pos_base, nk = qpos + 1;
+    int per = (nk + nsp - 1) / nsp;
+    per = (per + CCG_TC_TILE - 1) / CCG_TC_TILE * CCG_TC_TILE;
+    if (per < 128) per = 128;
+    const int lo = sp * per, hi = min(nk, lo + per);
+    const int qrA = lane >> 2;
+    const bool vA = warp == 0 && qrA < G;
+    const int hA = kvh * G + (vA ? qrA : 0);
+    float *pp = part + ((long)hA * nsp + sp) * (128 + 2);
+    if (lo >= hi) {
+        if (vA && c == 0) { pp[0] = -3.0e38f; pp[1] = 0.f; }
+        return;
+    }
+    for (int j = tid; j < G * 16; j += 128) rs[j / 16][j % 16] = r[p.r_off + (kvh * G + j / 16) * 16 + (j % 16)];
+    uint32_t qf[8][4] = {};
+    if (vA) {
+        const float *qa = q + p.q_off + hA * 128;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            const float2 f0 = *reinterpret_cast<const float2 *>(qa + d * 16 + 2 * c), f1 = *reinterpret_cast<const float2 *>(qa + d * 16 + 8 + 2 * c);
+            qf[d][0] = ccg_pf_pack(f0.x, f0.y); qf[d][2] = ccg_pf_pack(f1.x, f1.y);
+        }
+    }
+    const float ts = tau[p.tau_off], ksc0 = p.scale;
+    float mrA = -INFINITY, lrA = 0.f, acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+    const long kr0 = (long)(p.k_off >> 7) + (long)kvh * p.cap, vr0 = (long)(p.v_off >> 7) + (long)kvh * p.cap;
+    const int piece = tid & 7;
+    struct Raw { uint4 k[2], v[2]; float ks[2], vs[2]; };
+    auto load_tile = [&](Raw &t, int tile) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int key = tile + (tid >> 3) + 16 * i;
+            t.k[i] = t.v[i] = make_uint4(0u, 0u, 0u, 0u); t.ks[i] = t.vs[i] = 0.f;
+            if (key < hi && key < p.pos_base) {
+                const unsigned char *rk = kc + (kr0 + key % p.cap) * CC_KV8_ROW, *rv = vc + (vr0 + key % p.cap) * CC_KV8_ROW;
+                t.k[i] = __ldcs(reinterpret_cast<const uint4 *>(rk) + piece);
+                t.v[i] = __ldcs(reinterpret_cast<const uint4 *>(rv) + piece);
+                t.ks[i] = __ldg(reinterpret_cast<const float *>(rk + 128));
+                t.vs[i] = __ldg(reinterpret_cast<const float *>(rv + 128));
+            }
+        }
+    };
+    auto store_tile = [&](const Raw &t, int b, int tile) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int j = (tid >> 3) + 16 * i, key = tile + j;
+            uint32_t ko[8], vo[8];
+            float ks = t.ks[i], vs = t.vs[i];
+            if (key < hi && key >= p.pos_base) {   /* the step's own row: its floats to fp16, scales 1 */
+                const float4 *k4 = reinterpret_cast<const float4 *>(kvs + p.ks_off + (long)(key - p.pos_base) * p.kv_row + kvh * 128 + piece * 16);
+                const float4 *v4 = reinterpret_cast<const float4 *>(kvs + p.vs_off + (long)(key - p.pos_base) * p.kv_row + kvh * 128 + piece * 16);
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const float4 a = k4[w], bb = v4[w];
+                    ko[2 * w] = ccg_pf_pack(a.x, a.y); ko[2 * w + 1] = ccg_pf_pack(a.z, a.w);
+                    vo[2 * w] = ccg_pf_pack(bb.x, bb.y); vo[2 * w + 1] = ccg_pf_pack(bb.z, bb.w);
+                }
+                ks = vs = 1.f;
+            } else {
+                const uint32_t kw[4] = {t.k[i].x, t.k[i].y, t.k[i].z, t.k[i].w}, vw[4] = {t.v[i].x, t.v[i].y, t.v[i].z, t.v[i].w};
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    __half2 h;
+                    h = ccg_e4m3x2_h2(kw[w] & 0xFFFFu); ko[2 * w] = *reinterpret_cast<uint32_t *>(&h);
+                    h = ccg_e4m3x2_h2(kw[w] >> 16); ko[2 * w + 1] = *reinterpret_cast<uint32_t *>(&h);
+                    h = ccg_e4m3x2_h2(vw[w] & 0xFFFFu); vo[2 * w] = *reinterpret_cast<uint32_t *>(&h);
+                    h = ccg_e4m3x2_h2(vw[w] >> 16); vo[2 * w + 1] = *reinterpret_cast<uint32_t *>(&h);
+                }
+            }
+            *reinterpret_cast<uint4 *>(&sk[b][j][piece * 16]) = make_uint4(ko[0], ko[1], ko[2], ko[3]);
+            *reinterpret_cast<uint4 *>(&sk[b][j][piece * 16 + 8]) = make_uint4(ko[4], ko[5], ko[6], ko[7]);
+            *reinterpret_cast<uint4 *>(&sv[b][j][piece * 16]) = make_uint4(vo[0], vo[1], vo[2], vo[3]);
+            *reinterpret_cast<uint4 *>(&sv[b][j][piece * 16 + 8]) = make_uint4(vo[4], vo[5], vo[6], vo[7]);
+            if (piece == 0) { sks[b][j] = ks; svs[b][j] = vs; }
+        }
+        /* the tile's bias where a position is within ext of the row (the rest 0) */
+        if (qpos - tile < p.ext + CCG_TC_TILE)
+            for (int j = tid; j < G * CCG_TC_TILE; j += 128) {
+                const int g = j / CCG_TC_TILE, kk = j - g * CCG_TC_TILE, dist = qpos - (tile + kk);
+                float bs = 0.f;
+                if (dist >= 0 && dist < p.ext) {
+#pragma unroll
+                    for (int cc = 0; cc < 16; cc++) bs += rs[g][cc] * relp[p.relp_off + cc * p.ext + dist];
+                }
+                sb[b][g][kk] = bs;
+            }
+    };
+    int buf = 0;
+    __syncthreads();   /* rs */
+    auto step = [&](Raw &raw, int tile) {
+        store_tile(raw, buf, tile);
+        load_tile(raw, tile + 2 * CCG_TC_TILE);
+        __syncthreads();
+        if (warp == 0) {
+            float sc[4][4];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.f;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+#pragma unroll
+                for (int np = 0; np < 2; ++np) {
+                    uint32_t b[4];
+                    ccg_pf_ldm(b, &sk[buf][8 * (2 * np + (lane >> 4)) + (lane & 7)][d * 16 + ((lane >> 3) & 1) * 8]);
+                    float *s0 = sc[2 * np], *s1 = sc[2 * np + 1];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(s0[0]), "+f"(s0[1]), "+f"(s0[2]), "+f"(s0[3]) : "r"(qf[d][0]), "r"(qf[d][1]), "r"(qf[d][2]), "r"(qf[d][3]), "r"(b[0]), "r"(b[1]));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(s1[0]), "+f"(s1[1]), "+f"(s1[2]), "+f"(s1[3]) : "r"(qf[d][0]), "r"(qf[d][1]), "r"(qf[d][2]), "r"(qf[d][3]), "r"(b[2]), "r"(b[3]));
+                }
+            }
+            const bool near = qpos - tile < p.ext + CCG_TC_TILE;
+            float sA[4][2];
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int j = 8 * n + 2 * c + e, key = tile + j;
+                    float a = sc[n][e] * (sks[buf][j] * ksc0);
+                    if (near && vA) a += sb[buf][qrA][j];
+                    sA[n][e] = vA && key < hi ? ts * a : -INFINITY;
+                }
+            float mxA = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) mxA = fmaxf(mxA, fmaxf(sA[n][0], sA[n][1]));
+            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1)); mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
+            const float mnA = fmaxf(mrA, mxA), corA = mnA == -INFINITY ? 1.0f : __expf(mrA - mnA);
+            mrA = mnA;
+            float pA[4][2], suA = 0.f;
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) { pA[n][e] = sA[n][e] == -INFINITY ? 0.f : __expf(sA[n][e] - mnA); suA += pA[n][e]; }
+            lrA = lrA * corA + suA;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) { acc[n][0] *= corA; acc[n][1] *= corA; }
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const float v0 = svs[buf][16 * kk + 2 * c] * CCG_TC_PS, v1 = svs[buf][16 * kk + 2 * c + 1] * CCG_TC_PS;
+                const float v2 = svs[buf][16 * kk + 8 + 2 * c] * CCG_TC_PS, v3 = svs[buf][16 * kk + 8 + 2 * c + 1] * CCG_TC_PS;
+                const uint32_t a0 = ccg_pf_pack(fminf(pA[2 * kk][0] * v0, 65504.f), fminf(pA[2 * kk][1] * v1, 65504.f));
+                const uint32_t a2 = ccg_pf_pack(fminf(pA[2 * kk + 1][0] * v2, 65504.f), fminf(pA[2 * kk + 1][1] * v3, 65504.f));
+#pragma unroll
+                for (int np = 0; np < 8; ++np) {
+                    uint32_t b[4];
+                    ccg_pf_ldmt(b, &sv[buf][16 * kk + (lane & 15)][np * 16 + (lane >> 4) * 8]);
+                    float *c0 = acc[2 * np], *c1 = acc[2 * np + 1];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3]) : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b[0]), "r"(b[1]));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3]) : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b[2]), "r"(b[3]));
+                }
+            }
+        }
+        buf ^= 1;
+    };
+    Raw r0t, r1t;
+    load_tile(r0t, lo);
+    load_tile(r1t, lo + CCG_TC_TILE);
+    for (int tile = lo; tile < hi; tile += 2 * CCG_TC_TILE) {
+        step(r0t, tile);
+        if (tile + CCG_TC_TILE < hi) step(r1t, tile + CCG_TC_TILE);
+    }
+    if (warp == 0) {
+        lrA += __shfl_xor_sync(0xffffffffu, lrA, 1); lrA += __shfl_xor_sync(0xffffffffu, lrA, 2);
+        if (vA) {
+            if (c == 0) { pp[0] = mrA; pp[1] = lrA; }
+#pragma unroll
+            for (int n = 0; n < 16; ++n) *reinterpret_cast<float2 *>(pp + 2 + 8 * n + 2 * c) = make_float2(acc[n][0] / CCG_TC_PS, acc[n][1] / CCG_TC_PS);
+        }
+    }
+#else
+    (void)q; (void)kc; (void)vc; (void)kvs; (void)r; (void)relp; (void)tau; (void)p; (void)part; (void)pb_ptr;
+#endif
+}
+/* COLI_INK2_TC_ATTN (on): a decode step's global layer (one row, 3 query heads a KV head, fp8 rings) on ccg_relattn_tc_k */
+static int cc_relattn_tc(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau, const CcRelAttn *p,
+                         int nc, float *part, const int *pb) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)c; (void)q; (void)kc; (void)vc; (void)kvs; (void)r; (void)relp; (void)tau; (void)p; (void)nc; (void)part; (void)pb;
+    return 0;
+#else
+    if (!cc_ink2_tc_attn() || !g_cc_rel8 || c->major < 8 || p->S != 1 || p->window > 0 || p->hd != 128 || p->d_rel != 16 || p->H != 3 * p->KVH ||
+        nc < 2 || (p->k_off | p->v_off) & 127 || (p->q_off | p->ks_off | p->vs_off | p->kv_row) & 3 || !kc || !vc) return 0;
+    coli_launch(ccg_relattn_tc_k<3>, dim3((unsigned)p->KVH, (unsigned)nc), 128, 0, c->stream, fp(q), (const unsigned char *)fp(kc),
+                (const unsigned char *)fp(vc), fp(kvs), fp(r), fp(relp), fp(tau), *p, part, pb);
+    return 1;
+#endif
+}
 /* the split on ccg_relattn_gqa_k when it applies (heads of 128, up to 4 query heads a KV head, float4 offsets) */
 static int cc_relattn_gqa(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                           const CcRelAttn *p, int nc, float *part, const int *pb, const unsigned long long *kt,
                           const unsigned long long *vt, int whole1) {
     const int G = p->H / p->KVH;
     if (!cc_relattn_gqa_ok(p)) return 0;
+    if (!kt && cc_relattn_tc(c, q, kc, vc, kvs, r, relp, tau, p, nc, part, pb)) return 1;
     const dim3 gg((unsigned)p->KVH, (unsigned)nc, (unsigned)p->S);
     const float *kf = kt ? nullptr : fp(kc), *vf = kt ? nullptr : fp(vc);
 #define CC_RGQA(G_) do { \
@@ -1135,56 +1398,6 @@ static int cc_relattn_tile(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, C
     }
     return 1;
 }
-/* ---- a prompt chunk's attention on the fp16 tensor cores over the fp8 rings: the reference engine's prefill
- * FlashAttention-2 (k_ink_flash_gqa_pf_sm120) ---- a block a query head and 64 rows (4 warps of 16), K/V tiles of BN
- * positions (64 a global layer's, 32 a window's) into XOR-swizzled fp16 shared rows, S = Q K^T and P V on m16n8k16
- * with fp16 sums; the next K tile's fp8 bytes read into registers while the scores are taken, decoded as theirs (e4m3
- * to float, times the row's scale, rounded to fp16). Ours: the ring rows head-major (144 bytes), this chunk's own K/V
- * from kvs (float32), tau on the row's score (scale q.k + the relative term), the relative projection transposed to
- * fp16 pairs (relT, ccg_pf_relT_k). BN 64 keeps the output sum across the tiles in float32, as theirs */
-__global__ static void ccg_pf_relT_k(const float *relp, __half2 *relT, int ext) {   /* relp [16][ext] -> relT [ext][8] */
-    const int d = (int)(blockIdx.x * 256 + threadIdx.x);
-    if (d >= ext) return;
-#pragma unroll
-    for (int j = 0; j < 8; j++) relT[(size_t)d * 8 + j] = __floats2half2_rn(relp[(size_t)(2 * j) * ext + d], relp[(size_t)(2 * j + 1) * ext + d]);
-}
-__device__ __forceinline__ __half2 ccg_e4m3x2_h2(unsigned p);   /* below, with the loop gates */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
-#define CCG_PF_BODY 1
-__device__ __forceinline__ void ccg_pf_mma16(uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
-                 : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ void ccg_pf_ldm(uint32_t (&r)[4], const void *p) {
-    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
-}
-__device__ __forceinline__ void ccg_pf_ldmt(uint32_t (&r)[4], const void *p) {
-    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
-}
-__device__ __forceinline__ uint32_t ccg_pf_pack(float a, float b) {
-    const __half2 v = __floats2half2_rn(a, b);
-    return *reinterpret_cast<const uint32_t *>(&v);
-}
-__device__ __forceinline__ float ccg_pf_rel(const __half2 (&rv)[8], const __half2 *__restrict__ rT, int dist, int ext) {
-    if (dist >= ext) return 0.0f;
-    const uint4 p0 = __ldg(reinterpret_cast<const uint4 *>(rT + (size_t)dist * 8));
-    const uint4 p1 = __ldg(reinterpret_cast<const uint4 *>(rT + (size_t)dist * 8 + 4));
-    __half2 a0 = __hmul2(rv[0], *reinterpret_cast<const __half2 *>(&p0.x));
-    __half2 a1 = __hmul2(rv[1], *reinterpret_cast<const __half2 *>(&p0.y));
-    a0 = __hfma2(rv[2], *reinterpret_cast<const __half2 *>(&p0.z), a0);
-    a1 = __hfma2(rv[3], *reinterpret_cast<const __half2 *>(&p0.w), a1);
-    a0 = __hfma2(rv[4], *reinterpret_cast<const __half2 *>(&p1.x), a0);
-    a1 = __hfma2(rv[5], *reinterpret_cast<const __half2 *>(&p1.y), a1);
-    a0 = __hfma2(rv[6], *reinterpret_cast<const __half2 *>(&p1.z), a0);
-    a1 = __hfma2(rv[7], *reinterpret_cast<const __half2 *>(&p1.w), a1);
-    const float2 f = __half22float2(__hadd2(a0, a1));
-    return f.x + f.y;
-}
-#else
-#define CCG_PF_BODY 0
-#endif
 template <int BN>
 __global__ static void __launch_bounds__(128) ccg_relattn_pf_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
         const unsigned char *__restrict__ vc, float *__restrict__ o, const float *__restrict__ kvs, const float *__restrict__ r,
