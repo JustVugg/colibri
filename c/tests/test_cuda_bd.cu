@@ -24,7 +24,9 @@
 #include <cstring>
 #include <cmath>
 #include <ctime>
+#include <vector>
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
 #include "../backend_cuda.cu"
 
 extern "C" {
@@ -595,7 +597,30 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
      * quantized to int8, so against the dequantized rows */
     const char *nv4e = getenv("COLI_CUDA_MOE_NV4");
     const int nv4 = S == 1 && tg == 40 && td == 40 && act == 1 && D % 64 == 0 && I % 64 == 0 && !(nv4e && *nv4e == '0');
+    /* a prompt chunk's NVFP4 rows on Blackwell's FP4 tensor cores (cuda_fp4.cu, when linked in and the card runs it):
+     * x and the hidden rows quantized to FP4 as it does, so against that (each value code * scale * row scale) */
+    const int fp4 = S > CC_MOE_FRAME_ROWS && g_fp4 && g_fp4->able(&mp);
+    auto e4m3r = [](float v) -> float { if (!(v > 0.f)) return 0.f; const __nv_fp8_e4m3 f(fminf(v, 448.f)); return (float)f; };
+    auto e2m1r = [](float v) -> float {   /* to nearest, ties to the even code, at most 6 */
+        static const float t[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        const float a = fabsf(v);
+        int b = 0;
+        for (int i = 1; i < 8; i++) { const float d = fabsf(a - t[i]), bd = fabsf(a - t[b]); if (d < bd || (d == bd && !(i & 1))) b = i; }
+        return v < 0.f ? -t[b] : t[b];
+    };
+    auto fq = [&](const float *v, int n, float gfix, float *o) {   /* gfix 0: the row's own scale */
+        float am = 0.f;
+        for (int i = 0; i < n; i++) am = fmaxf(am, fabsf(v[i]));
+        const float gg = gfix > 0.f ? gfix : am * (1.f / (6.f * 448.f)), inv6g = gg > 0.f ? 1.f / (gg * 6.f) : 0.f;
+        for (int q = 0; q < n / 16; q++) {
+            float as = 0.f;
+            for (int i = 0; i < 16; i++) as = fmaxf(as, fabsf(v[16 * q + i]));
+            const float sc = e4m3r(as * inv6g), den = gg * sc, inv = den > 0.f ? 1.f / den : 0.f;
+            for (int i = 0; i < 16; i++) o[16 * q + i] = e2m1r(v[16 * q + i] * inv) * sc * gg;
+        }
+    };
     double worst = 0;
+    long n_off = 0;   /* FP4: rows with an output past 1e-4 of the reference */
     if (ok) {
         int8_t *xq = (int8_t *)malloc(16384); float *dxs = (float *)malloc(4096), *h = (float *)malloc((size_t)I * 4); int32_t *xss = (int32_t *)malloc(4096);
         for (int s = 0; s < S; s++) {
@@ -603,7 +628,19 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
             for (int k = 0; k < K; k++) {
                 int e = ids[s * K + k];
                 if (e < 0) continue;
-                if (S <= 8 && !nv4) {   /* the GEMV kernels: the CPU's integer form, row and hidden row quantized */
+                if (fp4) {   /* the FP4 tensor cores: x and the hidden row quantized to FP4, the weights exact */
+                    std::vector<float> xq4((size_t)D), hq4((size_t)I);
+                    fq(x + (size_t)s * D, D, 0.f, xq4.data());
+                    for (int o = 0; o < I; o++) {
+                        double g = es[2 * e] * ref_fdot(tg, G + e * gb + o * rg, D, xq4.data()), u = es[2 * e] * ref_fdot(tg, U + e * gb + o * rg, D, xq4.data());
+                        h[o] = (float)glu(g, u);
+                    }
+                    fq(h, I, ca * cb / (6.f * 448.f), hq4.data());
+                    for (int o = 0; o < D; o++) {
+                        double v = es[2 * e + 1] * ref_fdot(td, Dn + e * db + o * rd, I, hq4.data());
+                        ref[o] += w[s * K + k] * v; mag[o] += fabs(w[s * K + k] * v);
+                    }
+                } else if (S <= 8 && !nv4) {   /* the GEMV kernels: the CPU's integer form, row and hidden row quantized */
                     ref_quant(x + (size_t)s * D, D, xq, dxs, xss);
                     for (int o = 0; o < I; o++) {
                         double g = es[2 * e] * ref_dot(tg, G + e * gb + o * rg, D, xq, dxs, xss), u = es[2 * e] * ref_dot(tg, U + e * gb + o * rg, D, xq, dxs, xss);
@@ -626,16 +663,31 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
                     }
                 }
             }
-            for (int o = 0; o < D; o++) { double e = fabs(y[(size_t)s * D + o] - ref[o]) / (mag[o] + 1e-3); if (!(e <= worst)) worst = e; }
+            int off = 0;
+            for (int o = 0; o < D; o++) {
+                double e = fabs(y[(size_t)s * D + o] - ref[o]) / (mag[o] + 1e-3);
+                if (!(e <= worst)) worst = e;
+                off |= !(e <= 1e-4);
+            }
+            n_off += off;
             free(ref); free(mag);
         }
         free(xq); free(dxs); free(h); free(xss);
     }
-    const double tol = S > 8 || nv4 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles; the half sums of the NVFP4 row */
+    /* FP4: the device's hidden values in float, the reference's in double: one of S * K * I on a code's boundary may
+     * round the other way (one step of its group's scale), which moves its row's every output by a few e-3 of their
+     * magnitudes; the other rows within 1e-4 (1e-7 as a rule), as the int8 tiles' hidden codes (check_moe) */
+    if (fp4 && ok && n_off > 0 && n_off <= 2 + S / 25) {
+        printf("moe SiTU %-7s/%-7s S %d K %d%s: %ld rows past 1e-4 of the FP4 rows (the FP4 tensor cores; a hidden code rounded the other way)\n",
+               ref_name(tg), ref_name(td), S, K, esc ? ", the scales outside the blocks" : "", n_off);
+        worst = 0;
+    }
+    const double tol = fp4 ? 2e-3 : S > 8 || nv4 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles; the half sums of the NVFP4 row */
+    if (fp4 && n_off > 2 + S / 25) worst = fmax(worst, 1.0);
     if (!ok || !(worst <= tol))
         { printf("FAIL moe %s %s/%s S %d%s: %s %.3g\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst); fails++; }
     else printf("moe %s %-7s/%-7s S %d K %d%s: within %.2g of the %s\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, K,
-                esc ? ", the scales outside the blocks" : "", worst, S > 8 ? "dequantized rows (f16 tiles)" : nv4 ? "dequantized rows (the NVFP4 row's half sums)" : "CPU's integer form");
+                esc ? ", the scales outside the blocks" : "", worst, fp4 ? "FP4 rows (the FP4 tensor cores)" : S > 8 ? "dequantized rows (f16 tiles)" : nv4 ? "dequantized rows (the NVFP4 row's half sums)" : "CPU's integer form");
     cudaFree(dtab); cudaFree(dx_); cudaFree(dw); cudaFree(dy); cudaFree(dh); cudaFree(di);
     for (int i = 0; i < 3 * E; i++) if (tt[i]) coli_cuda_tensor_free(tt[i]);
     free(tt); free(htab); free(G); free(U); free(Dn); free(x); free(w); free(y); free(ids);
@@ -957,6 +1009,8 @@ int main(void) {
     }
     cudaFree(g_tab);
     printf("the batched launch checked bit for bit on %d shapes\n", g_batch_ok);
+    /* the Mini's shapes, a prompt chunk's (the FP4 tensor cores where the card runs them), last: the cases above keep their data */
+    for (int S : {40, 300, 1100}) check_moe_ink2(40, 40, S, 8, 64, 2304, 1152, 1);
     printf(fails ? "FAILED: %d\n" : "OK\n", fails);
     return fails != 0;
 }

@@ -350,6 +350,18 @@ CUDA_GENCODE = -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code
 else
 CUDA_GENCODE = -arch=$(CUDA_ARCH)
 endif
+# Blackwell's FP4 prompt experts (cuda_fp4.cu): the block-scaled MMA needs the arch-specific targets, so that
+# file alone is built for sm_120a (RTX 50, RTX PRO Blackwell) and sm_121a (GB10) where the build's cards
+# include them, and to nothing elsewhere (the backend's f16 tiles then take a prompt chunk's experts).
+FP4_COMMA := ,
+ifeq ($(CUDA_ARCH),native)
+CUDA_CC_NATIVE := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+CUDA_FP4_GENCODE := $(if $(filter 12.0,$(CUDA_CC_NATIVE)),-gencode arch=compute_120a$(FP4_COMMA)code=sm_120a,$(if $(filter 12.1,$(CUDA_CC_NATIVE)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a))
+else ifeq ($(CUDA_ARCH),portable)
+CUDA_FP4_GENCODE := -gencode arch=compute_120a,code=sm_120a $(if $(filter arch=compute_121%,$(CUDA_GENCODE)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a)
+else
+CUDA_FP4_GENCODE := $(if $(filter sm_120 sm_120a,$(CUDA_ARCH)),-gencode arch=compute_120a$(FP4_COMMA)code=sm_120a,$(if $(filter sm_121 sm_121a,$(CUDA_ARCH)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a))
+endif
 # NVCC_STD is a variable so an optional backend can raise the standard without
 # rewriting the whole flag line: DEEPGEMM=1 needs C++20, and replacing
 # NVCCFLAGS wholesale to get it would also discard $(CUDA_GENCODE) and any
@@ -647,7 +659,7 @@ $(error choose CUDA=1 or HIP=1, not both)
 endif
 CFLAGS   += -DCOLI_CUDA
 LDFLAGS  += -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -lcublasLt -lcublas -lstdc++
-CUDA_OBJ  = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o
+CUDA_OBJ  = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o cuda_fp4.o
 # inkling's bf16 dense matrices (backend_cuda_ink.o), and the expert tier Inkling-2's
 # experts run on (cu_tier.o over the backend)
 INK_CUDA_OBJ = backend_cuda_ink.o $(CUDA_OBJ)
@@ -1202,6 +1214,12 @@ backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_uma.h cuda_route
 cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_route.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_inkc.cuh cuda_dflash.cuh cuda_hy4c.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cuda_chain.cu -o $@
+
+# Blackwell's FP4 prompt experts (cuda_fp4.h): CUDA_FP4_GENCODE's targets in place of the build's, or the
+# build's (kernels of nothing, the table refusing every call) where it has none.
+cuda_fp4.o: cuda_fp4.cu cuda_fp4.h cuda_chain.h .build-config
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(if $(strip $(CUDA_FP4_GENCODE)),$(filter-out $(CUDA_GENCODE),$(GPUFLAGS)) $(CUDA_FP4_GENCODE) -DCOLI_FP4_SM120A,$(GPUFLAGS)) -c cuda_fp4.cu -o $@
 
 # The routed-expert tier on a CUDA device: vk_tier.c's logic (cu_tier.c compiles it again,
 # cu_tier.h) over the device side in cu_xb.cu (cu_tier_ops.h).

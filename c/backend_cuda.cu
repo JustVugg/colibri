@@ -1,7 +1,9 @@
 #include "backend_cuda.h"
 #include "qwen36_cuda_profile.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
+#include "cuda_chain.h"
+#include "cuda_fp4.h"
+  /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "fp8_format.h"   /* FP8_BLOCK: the shared fmt=8 scale-block edge (see that header) */
 
 #include "backend_gpu_compat.h"
@@ -7273,6 +7275,10 @@ __global__ static void moe_sum_k(const CcExpert *__restrict__ tab, const int *__
  * GEMMs' tiles (64 rows of one expert each), each slot's place. The integers sit in hid
  * after the floats: cnt[E] base[E + 1] cur[E] ntile[1] te[T] tr[T] order[A] posof[A]. */
 struct MoeSort { int *cnt, *base, *cur, *ntile, *te, *tr, *order, *posof; int T, TR; };   /* TR: a tile's rows, 64 or 128 (hcm_moe's) */
+/* Blackwell's FP4 prompt experts (cuda_fp4.cu, its own translation unit built for sm_120a / sm_121a): its table
+ * when it is linked in, else none */
+static const ColiCudaFp4 *g_fp4;
+extern "C" void coli_cuda_fp4_register(const ColiCudaFp4 *t) { g_fp4 = t && t->size >= (int)sizeof(ColiCudaFp4) ? t : nullptr; }
 static MoeSort moe_sort_of(float *hid, const CcMoe *p) {
     size_t A = (size_t)(p->lay_S > 0 ? p->lay_S : p->S) * p->K;
     int *q = reinterpret_cast<int *>(hid + A * (size_t)(p->I + p->D));
@@ -8095,11 +8101,17 @@ static int moe_rows_bd_launch(DeviceContext *ctx, const CcExpert *tab, const flo
      * products go to empty rows (a 545-token prompt 5% slower with them) */
     static int t128 = -2;
     if (t128 == -2) { const char *e = getenv("COLI_CUDA_MOE_TILE128"); t128 = e && *e ? atoi(e) : -1; }
-    m.TR = t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab) ? 128 : 64;
+    /* NVFP4 experts with SiTU-GLU on Blackwell's FP4 tensor cores (cuda_fp4.cu): tiles of 128 rows */
+    const int fp4 = cols == 0 && !w && g_fp4 && g_fp4->able(p);
+    m.TR = fp4 || (t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab)) ? 128 : 64;
     if (!cuda_ok(cudaMemsetAsync(m.cnt, 0, (size_t)p->E * sizeof(int), st), "chain moe sort")) return 0;
     coli_launch(moe_sort_count_k, ga, 256, 0, st, tab, ids, m, *p);
     coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p);
     coli_launch(moe_sort_place_k, ga, 256, 0, st, tab, ids, m, *p);
+    if (fp4) {
+        const CcFp4Sort fs = {m.cnt, m.base, m.ntile, m.te, m.tr, m.order, m.T};
+        if (g_fp4->moe_rows(tab, x, hid, fs, p, st)) return cuda_ok(cudaGetLastError(), "chain moe fp4 rows launch");
+    }
     if (hcm_moe(ctx, tab, x, hid, m, p, st, btab, cols, w, y)) return 1;
     if (cols > 0) return 0;   /* the slices are hcm_moe's alone (coli_cuda_moe_cols_async asked hcm_moe_able first) */
     if (m.TR != 64) { m.TR = 64; coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p); }   /* hcg's tiles are of 64 rows */
