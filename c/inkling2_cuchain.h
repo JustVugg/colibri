@@ -890,6 +890,7 @@ static int ink2cc_dconv(Ink2CuChain *ch, Model *m, int i, int v, int bank, CcBuf
 /* attention pre-relattn (independent of pb): projections, conv, clip, v-norm */
 static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int n) {
     Cfg *c = &m->c;
+    if (!cc_side_join()) return 0;   /* kvs written again: the last layer's K and V down first (ink2cc_attn_post) */
     int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel;
     int local = c->local[i], R = ch->rows;
     size_t vs = ch->vs_off;
@@ -1027,15 +1028,25 @@ static int ink2cc_wo(Ink2CuChain *ch, int i, int n) {
     }
     return cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
 }
+/* COLI_INK2_KVD_ASYNC (on): a prompt chunk's K and V rows down to kvl on a side branch (cc_side_begin), beside the
+ * layer's next kernels, as Qwen3.8's chain sends its K and V down (Q38_KVD_ASYNC); kvs's next writer
+ * (ink2cc_attn_pre) joins it. 0: on the frames' stream (Inkling-2 Mini, a 2048-row chunk: 8 MiB each, 0.6 ms, the
+ * card idle) */
+static int ink2cc_kvd_async_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_KVD_ASYNC"); on = !(e && *e == '0'); }
+    return on;
+}
 static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvdst, size_t ko, size_t vstride) {
     Cfg *c = &m->c;
     int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
     size_t vs = ch->vs_off;
     CcEw gate = {CC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate) &&
-           cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) &&
-           cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo) &&
-           ink2cc_wo(ch, i, n);
+    if (!cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate)) return 0;
+    const int side = kvdst == ch->kvl && n > CC_MOE_FRAME_ROWS && ink2cc_kvd_async_on() && cc_side_begin();
+    int ok = cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
+    if (side) ok = cc_side_end() && ok;
+    return ok && ink2cc_wo(ch, i, n);
 }
 /* state layer v's new K/V rows (kv: K, then V vstride floats on) into the host's cache, as
  * ink2_attention writes them */
