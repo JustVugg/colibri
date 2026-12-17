@@ -9220,7 +9220,15 @@ static void *cc_graph_end(int *broke) {
 static int cc_graph_launch(void *g) {
     CcCtx *c = live();
     if (!c || !g || c->capturing) return 0;
-    return cc_ok(c, cudaGraphLaunch((cudaGraphExec_t)g, c->stream), "graph launch");
+    if (!cc_ok(c, cudaGraphLaunch((cudaGraphExec_t)g, c->stream), "graph launch")) return 0;
+    /* a frame's graph may hold a signal the host spins on (cc_signal's, the routes'): under a driver that batches
+     * launches (cc_flush_on) it waits in the driver until a call flushes it, as an eager signal does */
+    if (cc_flush_on(c->device)) {
+        const cudaError_t q = cudaStreamQuery(c->stream);
+        if (q == cudaErrorNotReady) (void)cudaGetLastError();
+        else if (!cc_ok(c, q, "graph flush")) return 0;
+    }
+    return 1;
 }
 static void cc_graph_free(void *g) {
     if (!g) return;

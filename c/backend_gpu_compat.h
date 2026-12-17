@@ -165,7 +165,23 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
 #define cudaEventElapsedTime     hipEventElapsedTime
 #define cudaMallocHost           hipHostMalloc
 #define cudaFreeHost             hipHostFree
-#define cudaHostAlloc            hipHostMalloc        /* cuda_chain.cu: mapped host buffers */
+/* cuda_chain.cu: mapped host buffers: the chain's doorbells (a kernel spins on a word the host writes, the host on one
+ * a kernel writes) and the rows the two hand each other every step. On Windows every mapped allocation is made
+ * coherent, as the reference engine's host_alloc does there: the card reads the host's rows of each step, not a copy of
+ * them its caches kept from the step before. (The doorbells alone worked either way on an RX 6700 XT; what held them
+ * there was the driver's batching, cc_flush_on.) COLI_HIP_MAPPED_COHERENT=0: the flags as asked */
+static inline hipError_t coli_hip_host_alloc(void **p, size_t bytes, unsigned int flags) {
+#if defined(_WIN32)
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_HIP_MAPPED_COHERENT"); on = !(e && *e == '0'); }
+    if (on && (flags & hipHostMallocMapped)) flags |= hipHostMallocCoherent;
+#endif
+    return hipHostMalloc(p, bytes, flags);
+}
+template <typename T> static inline hipError_t coli_hip_host_alloc(T **p, size_t bytes, unsigned int flags) {
+    return coli_hip_host_alloc(reinterpret_cast<void **>(p), bytes, flags);
+}
+#define cudaHostAlloc            coli_hip_host_alloc
 #define cudaHostAllocMapped      hipHostMallocMapped
 #define cudaHostAllocPortable    hipHostMallocPortable   /* cu_xb.cu: the tier's host pool and scratch */
 #define cudaHostAllocWriteCombined hipHostMallocWriteCombined
