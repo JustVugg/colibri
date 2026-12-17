@@ -6747,41 +6747,41 @@ static const CcLtPlan *cc_h16_plan(int M, int N, int K, size_t wsb) {
     return p;
 }
 #endif
-/* h16w: the int8 tensor t (fmt 1, a scale a row) as O x I halves into wh; also loads cuBLASLt (outside a frame).
+/* h16w: the int8 tensor t (fmt 1, a scale a row) as O x I halves into wh from half off on (the matrices of one product
+ * one after another: q, k and v; gate and up); also loads cuBLASLt (outside a frame).
  * 1 done, 0 failed, -1 not taken (no cuBLASLt, another format, wh too small: nothing launched) */
-static int cc_h16w(ColiCudaTensor *t, CcBuf *wh) {
+static int cc_h16w(ColiCudaTensor *t, CcBuf *wh, size_t off) {
 #ifdef CC_LT
     CcCtx *c = live();
     if (!c || c->capturing) return c ? -1 : 0;
     int f, I, O;
     const void *w; const float *sc;
-    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || f != 1 || I % 8 || O % 8 || (size_t)I * O * 2 > wh->bytes ||
-        !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || !sc || !cc_lt_load())
+    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || f != 1 || I % 8 || O % 8 || off % 8 ||
+        (off + (size_t)I * O) * 2 > wh->bytes || !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || !sc || !cc_lt_load())
         return -1;
     const size_t n = (size_t)I * O;
     coli_launch(cc_h16w_k, dim3(grid1(n, 256) < 4096u ? grid1(n, 256) : 4096u), 256, 0, c->stream, (const int8_t *)w, sc,
-                reinterpret_cast<__half *>(fpw(wh)), n, I);
+                reinterpret_cast<__half *>(fpw(wh)) + off, n, I);
     return launched(c, "h16w");
 #else
-    (void)t; (void)wh;
+    (void)t; (void)wh; (void)off;
     return -1;
 #endif
 }
-/* h16mm: y (+yo, S rows of O) = x (+xo, S rows of I) W^T, W the halves h16w made of t in wh; xh: the rows as halves (S x I),
- * converted first unless convert is 0 (the call before converted these rows); ws: cuBLASLt's workspace.
+/* h16gemm: y (+yo, S rows of O) = rows W^T, W the O x I halves in wh, the rows x (+xo, S rows of I) rounded to halves
+ * into xh first, or (x NULL) the halves xh holds already (qi_resln's, qi_swiglu's); ws: cuBLASLt's workspace.
  * 1 done, 0 failed, -1 not taken (nothing launched) */
-static int cc_h16mm(ColiCudaTensor *t, CcBuf *wh, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, int convert, CcBuf *ws) {
+static int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws) {
 #ifdef CC_LT
     CcCtx *c = live();
     if (!c) return 0;
-    int f, I, O;
-    if (g_lt.state <= 0 || !t || !wh || !x || !y || !xh || !ws || S < 1 || !coli_cuda_tensor_shape(t, &f, &I, &O) || I % 8 || O % 8 ||
-        (size_t)I * O * 2 > wh->bytes || (xo + (size_t)S * I) * 4 > x->bytes || (yo + (size_t)S * O) * 4 > y->bytes ||
-        (size_t)S * I * 2 > xh->bytes || ((xo | yo) & 3))
+    if (g_lt.state <= 0 || !wh || !y || !xh || !ws || S < 1 || I < 8 || O < 8 || I % 8 || O % 8 || (size_t)I * O * 2 > wh->bytes ||
+        (x && (xo + (size_t)S * I) * 4 > x->bytes) || (yo + (size_t)S * O) * 4 > y->bytes || (size_t)S * I * 2 > xh->bytes ||
+        ((xo | yo) & 3))
         return -1;
     const CcLtPlan *pl = cc_h16_plan(S, O, I, ws->bytes);
     if (!pl) return -1;
-    if (convert) {
+    if (x) {
         const size_t n2 = (size_t)S * I / 2;
         coli_launch(cc_f2h_k, dim3(grid1(n2, 256) < 4096u ? grid1(n2, 256) : 4096u), 256, 0, c->stream, fp(x) + xo,
                     reinterpret_cast<__half2 *>(fpw(xh)), n2);
@@ -6791,11 +6791,72 @@ static int cc_h16mm(ColiCudaTensor *t, CcBuf *wh, CcBuf *x, size_t xo, int S, Cc
     if (g_lt.matmul(g_lt.lt, pl->md, &one, fp(wh), pl->la, fp(xh), pl->lb, &zero, yp, pl->lc, yp, pl->lc, &pl->algo,
                     fpw(ws), ws->bytes, c->stream) != CUBLAS_STATUS_SUCCESS)
         return 0;
-    return launched(c, "h16mm");
+    return launched(c, "h16gemm");
 #else
-    (void)t; (void)wh; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)convert; (void)ws;
+    (void)wh; (void)O; (void)I; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)ws;
     return -1;
 #endif
+}
+/* qi_resln: a row a block, as ew's CC_EW_GATE_ADD then enc_norm's LayerNorm (mode 0) did it, the same floats, in one
+ * launch: (h given) x += prm[g_off + c] * h, written back; then LayerNorm(x) * prm[s_off + c] rounded to halves into
+ * xh (what h16gemm's conversion made of enc_norm's floats): the reference engine's res_ln_mod_f16. D <= 4096 */
+__global__ static void __launch_bounds__(256) cc_qi_resln_k(float *__restrict__ x, const float *__restrict__ h,
+                                                            const float *__restrict__ prm, __half *__restrict__ xh, int D,
+                                                            int g_off, int s_off, float eps) {
+    COLI_PDL_WAIT();
+    __shared__ double red[256];
+    const int tid = threadIdx.x;
+    const size_t rb = (size_t)blockIdx.x * D;
+    float t[16];
+    double s = 0.0;
+    for (int k = 0; k < 16; k++) {
+        const int i = tid + 256 * k;
+        t[k] = 0.0f;
+        if (i < D) {
+            float v = x[rb + i];
+            if (h) { v = v + prm[g_off + i] * h[rb + i]; x[rb + i] = v; }
+            t[k] = v;
+            s += v;
+        }
+    }
+    const double mean = cc_enc_sum256(s, red, tid) / D;
+    double q = 0.0;
+    for (int k = 0; k < 16; k++) { const int i = tid + 256 * k; if (i < D) { const double c = (double)t[k] - mean; q += c * c; } }
+    const double var = cc_enc_sum256(q, red, tid) / D;
+    const float rstd = (float)(1.0 / sqrt(var + (double)eps));
+    for (int k = 0; k < 16; k++) {
+        const int i = tid + 256 * k;
+        if (i < D) xh[rb + i] = __float2half_rn((float)((double)t[k] - mean) * rstd * prm[s_off + i]);
+    }
+}
+/* qi_swiglu: gu's rows [gate M | up M] (one h16gemm of the two matrices) to silu(gate) * up as ew's CC_EW_SWIGLU, rounded
+ * to halves into xh for the next h16gemm: the reference engine's swiglu_f16 */
+__global__ static void __launch_bounds__(256) cc_qi_swiglu_k(const float *__restrict__ gu, __half *__restrict__ xh, size_t n, int M) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) {
+        const size_t r = i / (size_t)M, c = i - r * (size_t)M;
+        const float g = gu[r * 2 * (size_t)M + c];
+        xh[i] = __float2half_rn((g / (1.f + expf(-g))) * gu[r * 2 * (size_t)M + M + c]);
+    }
+}
+static int cc_qi_resln(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!x || !prm || !xh || S < 1 || D < 1 || D > 4096 || (size_t)S * D * 4 > x->bytes || (h && (size_t)S * D * 4 > h->bytes) ||
+        (size_t)S * D * 2 > xh->bytes || g_off < 0 || s_off < 0 || (size_t)(s_off + D) * 4 > prm->bytes || (h && (size_t)(g_off + D) * 4 > prm->bytes))
+        return -1;
+    coli_launch(cc_qi_resln_k, dim3((unsigned)S), 256, 0, c->stream, fpw(x), h ? fp(h) : (const float *)nullptr, fp(prm),
+                reinterpret_cast<__half *>(fpw(xh)), D, g_off, s_off, eps);
+    return launched(c, "qi_resln");
+}
+static int cc_qi_swiglu(CcBuf *gu, CcBuf *xh, int S, int M) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    const size_t n = (size_t)S * M;
+    if (!gu || !xh || S < 1 || M < 1 || n * 2 * 4 > gu->bytes || n * 2 > xh->bytes) return -1;
+    coli_launch(cc_qi_swiglu_k, dim3(grid1(n, 256) < 8192u ? grid1(n, 256) : 8192u), 256, 0, c->stream, fp(gu),
+                reinterpret_cast<__half *>(fpw(xh)), n, M);
+    return launched(c, "qi_swiglu");
 }
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
@@ -6868,6 +6929,8 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_router_route,
     cc_moe_xq,
     cc_h16w,
-    cc_h16mm,
+    cc_h16gemm,
+    cc_qi_resln,
+    cc_qi_swiglu,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
