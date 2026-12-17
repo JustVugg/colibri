@@ -27,6 +27,12 @@
 #ifndef _WIN32
 #include <unistd.h>   /* access: WSL2's /dev/dxg (cc_flush_on) */
 #endif
+#if !defined(_WIN32) && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include <cublasLt.h>   /* its types alone: ink2_f8mm loads the library at run time (cuda_inkc.cuh) */
+#include <cuda_fp8.h>
+#include <dlfcn.h>
+#define CC_LT 1
+#endif
 
 /* Two of backend_cuda.cu's, for this file alone (the same DLL / object set, never the
  * host's: not in backend_cuda.h, not in the loader): a resident tensor's format and
@@ -9291,5 +9297,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_softcap,
     cc_ink2_topk,
     cc_ink2_f8mv,
+    cc_ink2_f8mm,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

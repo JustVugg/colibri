@@ -1441,6 +1441,166 @@ static int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const 
     coli_launch(ccg_ink2_f8mv_k, dim3((unsigned)((mp.cumN[n] + 7) / 8)), 256, 0, c->stream, mp, K);
     return launched(c, "ink2 f8mv");
 }
+/* ink2_f8mm: a prompt chunk's rows through fp8 matrices of one scale each, as the reference engine's prefill
+ * (gemm_fp8_tn): the rows quantized to e4m3 with one scale over all of them (k_fp8_absmax_f32, then
+ * k_fp8_quant_f32_padded: amax / 448, the rows padded to 32 with zeros), then cuBLASLt's FP8 GEMM (W transposed,
+ * fast accumulation, f32 out, the matrix's and the rows' scales by pointer), the library loaded at run time as theirs
+ * (dlopen: no link dependency). A projection whose input is the one before's reuses its codes */
+#ifdef CC_LT
+__global__ static void __launch_bounds__(256) ccg_f8_absmax_k(const float *__restrict__ src, size_t n, float *__restrict__ amax) {
+    COLI_PDL_WAIT();
+    float mx = 0.f;
+    const size_t n4 = n >> 2;
+    const float4 *s4 = reinterpret_cast<const float4 *>(src);
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n4; i += (size_t)gridDim.x * 256) {
+        const float4 v = s4[i];
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float g = fmaxf(fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3])), fmaxf(fmaxf(sm[4], sm[5]), fmaxf(sm[6], sm[7])));
+        atomicMax(reinterpret_cast<unsigned *>(amax), __float_as_uint(g));
+    }
+}
+__global__ static void __launch_bounds__(256) ccg_f8_quant_k(const float *__restrict__ src, size_t nv, size_t np, float *__restrict__ amax,
+                                                             float *__restrict__ xsc, unsigned char *__restrict__ dst) {
+    COLI_PDL_WAIT();
+    const float sc = fmaxf(*amax * (1.0f / 448.0f), 1e-12f), inv = 1.0f / sc;
+    const size_t np4 = np >> 2, nv4 = nv >> 2;
+    const float4 *s4 = reinterpret_cast<const float4 *>(src);
+    unsigned *d4 = reinterpret_cast<unsigned *>(dst);
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < np4; i += (size_t)gridDim.x * 256) {
+        if (i < nv4) {
+            const float4 v = s4[i];
+            const unsigned lo = (unsigned short)__nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
+            const unsigned hi = (unsigned short)__nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+            d4[i] = lo | (hi << 16);
+        } else d4[i] = 0u;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) *xsc = sc;   /* the GEMM's scale of the rows */
+}
+struct CcLtPlan { int M, N, K, ok; cublasLtMatmulDesc_t md; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; };
+static struct {
+    int state;   /* 0 not tried, 1 ready, -1 none */
+    cublasLtHandle_t lt;
+    decltype(&cublasLtCreate) create;
+    decltype(&cublasLtMatmulDescCreate) md_create;
+    decltype(&cublasLtMatmulDescSetAttribute) md_set;
+    decltype(&cublasLtMatrixLayoutCreate) ml_create;
+    decltype(&cublasLtMatmulPreferenceCreate) pr_create;
+    decltype(&cublasLtMatmulPreferenceSetAttribute) pr_set;
+    decltype(&cublasLtMatmulPreferenceDestroy) pr_destroy;
+    decltype(&cublasLtMatmulAlgoGetHeuristic) heur;
+    decltype(&cublasLtMatmul) matmul;
+    CcLtPlan plan[128];
+    int np;
+} g_lt;
+static int cc_lt_load(void) {
+    if (g_lt.state) return g_lt.state > 0;
+    g_lt.state = -1;
+    void *so = dlopen("libcublasLt.so.13", RTLD_NOW | RTLD_LOCAL);
+    if (!so) so = dlopen("libcublasLt.so.12", RTLD_NOW | RTLD_LOCAL);
+    if (!so) so = dlopen("libcublasLt.so", RTLD_NOW | RTLD_LOCAL);
+    if (!so) return 0;
+#define CC_LT_SYM(f, n) if (!(*(void **)&g_lt.f = dlsym(so, n))) return 0
+    CC_LT_SYM(create, "cublasLtCreate"); CC_LT_SYM(md_create, "cublasLtMatmulDescCreate");
+    CC_LT_SYM(md_set, "cublasLtMatmulDescSetAttribute"); CC_LT_SYM(ml_create, "cublasLtMatrixLayoutCreate");
+    CC_LT_SYM(pr_create, "cublasLtMatmulPreferenceCreate"); CC_LT_SYM(pr_set, "cublasLtMatmulPreferenceSetAttribute");
+    CC_LT_SYM(pr_destroy, "cublasLtMatmulPreferenceDestroy"); CC_LT_SYM(heur, "cublasLtMatmulAlgoGetHeuristic");
+    CC_LT_SYM(matmul, "cublasLtMatmul");
+#undef CC_LT_SYM
+    if (g_lt.create(&g_lt.lt) != CUBLAS_STATUS_SUCCESS) return 0;
+    g_lt.state = 1;
+    return 1;
+}
+/* the plan of W [N x K] (transposed) times M rows of K codes into f32 [M x N]: one a shape, as theirs (get_plan) */
+static const CcLtPlan *cc_lt_plan(int M, int N, int K, const float *dummy_a, const float *dummy_b, size_t wsb) {
+    for (int i = 0; i < g_lt.np; i++)
+        if (g_lt.plan[i].M == M && g_lt.plan[i].N == N && g_lt.plan[i].K == K) return g_lt.plan[i].ok ? &g_lt.plan[i] : nullptr;
+    if (g_lt.np == 128) return nullptr;
+    CcLtPlan *p = &g_lt.plan[g_lt.np++];
+    *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
+    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    const int8_t fast = 1;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t res = {};
+    int found = 0;
+    if (g_lt.md_create(&p->md, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof opT) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof opN) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof fast) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_a, sizeof dummy_a) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_b, sizeof dummy_b) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->la, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)N, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lb, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)M, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lc, CUDA_R_32F, (uint64_t)N, (uint64_t)M, N) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.pr_create(&pref) != CUBLAS_STATUS_SUCCESS)
+        return nullptr;
+    const int hs = g_lt.pr_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb) == CUBLAS_STATUS_SUCCESS &&
+                   g_lt.heur(g_lt.lt, p->md, p->la, p->lb, p->lc, p->lc, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+    g_lt.pr_destroy(pref);
+    if (!hs) return nullptr;
+    p->algo = res.algo;
+    p->ok = 1;
+    return p;
+}
+#endif
+/* n 0: load the library and nothing else (before any frame: its handle is not made inside a capture). scr: 256 bytes
+ * then the rows' codes (32-padded rows x K); ws: cuBLASLt's workspace. -1: not taken (nothing launched) */
+static int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y,
+                        const size_t *yo, CcBuf *scr, CcBuf *ws) {
+#ifdef CC_LT
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!cc_lt_load()) return -1;
+    if (n == 0) return 1;
+    if (n < 0 || n > 5 || S < 1 || !scr || !ws) return -1;
+    const int Mp = S <= 32 ? 32 : (S + 31) & ~31;
+    const void *W[5];
+    const float *wsc[5];
+    const CcLtPlan *pl[5];
+    float *amax = fpw(scr), *xsc = amax + 1;
+    unsigned char *xq = reinterpret_cast<unsigned char *>(fpw(scr)) + 256;
+    for (int i = 0; i < n; i++) {
+        int f, I, O;
+        if (!t[i] || !coli_cuda_tensor_shape(t[i], &f, &I, &O) || f != 8 || !coli_cuda_tensor_dev(t[i], &W[i], &wsc[i], nullptr) || !wsc[i] ||
+            I % 16 || O % 16 || !x[i] || !y[i] || (xo[i] + (size_t)S * I) * 4 > x[i]->bytes || (yo[i] + (size_t)Mp * O) * 4 > y[i]->bytes ||
+            ((uintptr_t)(fp(x[i]) + xo[i]) & 15) || 256 + (size_t)Mp * I > scr->bytes ||
+            !(pl[i] = cc_lt_plan(Mp, O, I, wsc[i], xsc, ws->bytes)))
+            return -1;
+    }
+    const float one = 1.f, zero = 0.f;
+    const float *last = nullptr;
+    for (int i = 0; i < n; i++) {
+        int f, I, O;
+        coli_cuda_tensor_shape(t[i], &f, &I, &O);
+        const float *xs = fp(x[i]) + xo[i];
+        if (xs != last) {   /* the rows' codes and their scale (theirs: reuse_x for the projections of one input) */
+            const size_t nv = (size_t)S * I, np = (size_t)Mp * I;
+            const unsigned g1 = (unsigned)(nv / 4 + 255) / 256 < 512 ? (unsigned)((nv / 4 + 255) / 256) : 512u;
+            const unsigned g2 = (unsigned)(np / 4 + 255) / 256 < 512 ? (unsigned)((np / 4 + 255) / 256) : 512u;
+            if (cudaMemsetAsync(amax, 0, 4, c->stream) != cudaSuccess) return 0;
+            coli_launch(ccg_f8_absmax_k, dim3(g1 ? g1 : 1), 256, 0, c->stream, xs, nv, amax);
+            coli_launch(ccg_f8_quant_k, dim3(g2 ? g2 : 1), 256, 0, c->stream, xs, nv, np, amax, xsc, xq);
+            last = xs;
+        }
+        const void *pa = wsc[i], *pb = xsc;
+        float *yp = fpw(y[i]) + yo[i];
+        if (g_lt.md_set(pl[i]->md, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pa, sizeof pa) != CUBLAS_STATUS_SUCCESS ||
+            g_lt.md_set(pl[i]->md, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pb, sizeof pb) != CUBLAS_STATUS_SUCCESS ||
+            g_lt.matmul(g_lt.lt, pl[i]->md, &one, W[i], pl[i]->la, xq, pl[i]->lb, &zero, yp, pl[i]->lc, yp, pl[i]->lc, &pl[i]->algo,
+                        fpw(ws), ws->bytes, c->stream) != CUBLAS_STATUS_SUCCESS)
+            return 0;
+    }
+    return launched(c, "ink2 f8mm");
+#else
+    (void)t; (void)n; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)scr; (void)ws;
+    return -1;
+#endif
+}
 /* ink2_topk: the exact top CC_TOPK_K of n floats (a row of logits) as the reference engine's head gives its sampler its
  * candidates (k_ink_hs_threshold, k_ink_hs_cand, k_ink_hs_sort): the floats' order as unsigned keys, a histogram of the
  * top 12 bits and of the next 12 in the bin the K-th falls in, the floats at or past that threshold gathered, then sorted

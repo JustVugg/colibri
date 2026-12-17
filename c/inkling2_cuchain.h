@@ -66,7 +66,8 @@ typedef struct {
     int cs_where, host_zero;
     CcBuf *x, *res, *blk, *hq, *hk, *hv, *nq, *nk, *nv, *q, *kvs, *r, *gt, *ctx, *a, *mo, *dyn, *ts, *lg, *fin;
     CcBuf *h2d, *lgd, *kvd, *csd, *outd, *xd, *routed;
-    CcBuf *lgv_d, *tk_scr, *tk_out, *f8xh;   /* f8xh: ink2_f8mv's inputs as halves */   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
+    CcBuf *lgv_d, *tk_scr, *tk_out, *f8xh;   /* f8xh: ink2_f8mv's inputs as halves */
+    CcBuf *lt_scr, *lt_ws;                   /* ink2_f8mm's rows as codes and cuBLASLt's workspace */   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
     int tk_zeroed, cand_now;          /* tk_scr's counts zeroed; this forward hands its sampler the top 128 */
     CcBuf *xpre, *xprev, *pblk, *msg[4], *hn2, *lz, *lf, *lgv;   /* the loop's passes */
     /* the routed experts in the frame: the table ([L][E] CcExpert, then the scales' pairs at
@@ -254,7 +255,7 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     for (int v = 0; v < ch->NS; v++) { cc_free(ch->kc[v]); cc_free(ch->vc[v]); ch->kc[v] = ch->vc[v] = NULL; }
     ch->t_lm = NULL;
-    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh};
+    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh, &ch->lt_scr, &ch->lt_ws};
     ch->tk_zeroed = 0;
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
     ch->dm_read = 0; ch->dm_state = -1;
@@ -409,6 +410,12 @@ static float ink2cc_h2f(uint16_t h) {
  * from a GGUF's Q8_0 blocks each value q * (d / sc), as theirs q * (a row's scale / sc). Kept beside the file's form
  * (W.cut8): a decode row reads the fp8 one, a prompt chunk the file's blocks on the int8 tiles (the fp8 one's f16 tiles
  * measured slower there). NULL: another form, a device without the e4m3 table or COLI_INK2_ATTN_FP8=0 */
+/* a prompt chunk's rows through the fp8 copies by cuBLASLt (ink2_f8mm): COLI_INK2_ATTN_FP8_MM=0 the file's blocks */
+static int ink2cc_f8mm_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_ATTN_FP8_MM"); on = !(e && *e == '0'); }
+    return on;
+}
 static int ink2cc_af8_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_INK2_ATTN_FP8"); on = !(e && *e == '0'); }
@@ -497,6 +504,7 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
         ColiCudaTensor **t8 = &ch->t8[(size_t)i * 6];
         t8[0] = ink2cc_af8(&l->q, D, H * hd); t8[1] = ink2cc_af8(&l->r, D, H * dr); t8[2] = ink2cc_af8(&l->ag, D, H * hd);
         t8[3] = ink2cc_af8(&l->k, D, kvo); t8[4] = ink2cc_af8(&l->v, D, kvo); t8[5] = ink2cc_af8(&l->o, H * hd, D);
+        if (t8[0] && i == 0 && ink2cc_f8mm_on()) cc_ink2_f8mm(NULL, 0, NULL, NULL, 0, NULL, NULL, NULL, NULL);   /* cuBLASLt, outside any frame */
         if (!(ch->t_q[i] = ink2cc_mat(&l->q, D, H * hd)) || !(ch->t_k[i] = ink2cc_mat(&l->k, D, kvo)) ||
             !(ch->t_v[i] = ink2cc_mat(&l->v, D, kvo)) || !(ch->t_r[i] = ink2cc_mat(&l->r, D, H * dr)) ||
             !(ch->t_o[i] = ink2cc_mat(&l->o, H * hd, D)) || !(ch->t_ag[i] = ink2cc_mat(&l->ag, D, H * hd)))
@@ -621,6 +629,8 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
            cc_reserve(&ch->outd, (size_t)c->unpad_vocab * 4, CC_DOWN) && cc_reserve(&ch->routed, r * D * 4, CC_UP) &&
            cc_reserve(&ch->lgv_d, (size_t)c->unpad_vocab * 4, CC_DEV) &&
            cc_reserve(&ch->f8xh, (size_t)3 * (ch->qo_max > D ? ch->qo_max : D) * 2, CC_DEV) &&
+           (r <= 8 || (cc_reserve(&ch->lt_scr, 256 + (r + 31) / 32 * 32 * (size_t)(ch->qo_max > D ? ch->qo_max : D), CC_DEV) &&
+                       cc_reserve(&ch->lt_ws, (size_t)32 << 20, CC_DEV))) &&
            cc_reserve(&ch->tk_scr, (size_t)(8192 + 4) * 4 + (size_t)4096 * 8, CC_DEV) &&
            cc_reserve(&ch->tk_out, (size_t)(2 + 2 * 128) * 4, CC_DOWN) &&
            cc_reserve(&ch->pb_dev, sizeof(int), CC_DEV) &&
@@ -838,7 +848,10 @@ static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int
     CcBuf *ax[5] = {ch->nq, ch->nq, ch->nq, xk, xv};
     const size_t axo[5] = {0, 0, 0, 0, 0};
     /* a lone row through the fp8 matrices (ink2cc_af8): the five in one launch of the reference engine's kernel */
-    const int f8 = n == 1 && !ch->mx_rows ? cc_ink2_f8mv(&ch->t8[(size_t)i * 6], 5, ax, axo, ay, ayo, ch->f8xh) : -1;
+    /* a prompt chunk's rows past 8 through them by cuBLASLt's FP8 GEMM (ink2_f8mm), as the reference engine's prefill */
+    const int f8 = n == 1 && !ch->mx_rows ? cc_ink2_f8mv(&ch->t8[(size_t)i * 6], 5, ax, axo, ay, ayo, ch->f8xh)
+                 : n > 8 && !ch->mx_rows && ink2cc_f8mm_on() ? cc_ink2_f8mm(&ch->t8[(size_t)i * 6], 5, ax, axo, n, ay, ayo, ch->lt_scr, ch->lt_ws)
+                                                             : -1;
     int ok = f8 >= 0 ? f8
            : sep && n == 1 && !ch->mx_rows ? cc_matmul_nx(aw, 5, ax, axo, ay, ayo)
            : sep ? cc_matmul_n(aw, 3, ch->nq, 0, ay, ayo, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
@@ -946,6 +959,12 @@ static int ink2cc_wo(Ink2CuChain *ch, int i, int n) {
         CcBuf *x[1] = {ch->ctx}, *y[1] = {ch->a};
         const size_t z[1] = {0};
         const int r = cc_ink2_f8mv(t, 1, x, z, y, z, ch->f8xh);
+        if (r >= 0) return r;
+    } else if (n > 8 && !ch->mx_rows && ink2cc_f8mm_on()) {
+        ColiCudaTensor *t[1] = {ch->t8[(size_t)i * 6 + 5]};
+        CcBuf *x[1] = {ch->ctx}, *y[1] = {ch->a};
+        const size_t z[1] = {0};
+        const int r = cc_ink2_f8mm(t, 1, x, z, n, y, z, ch->lt_scr, ch->lt_ws);
         if (r >= 0) return r;
     }
     return cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
@@ -1243,7 +1262,7 @@ static unsigned long long ink2g_fp(Ink2CuChain *ch) {
                     ch->q, ch->kvs, ch->r, ch->gt, ch->ctx, ch->a, ch->mo, ch->dyn, ch->ts, ch->lg, ch->fin, ch->outd, ch->pb_dev, ch->rel_part,
                     ch->h2d, ch->lgd, ch->kvd, ch->routed, ch->xpre, ch->xprev, ch->pblk,
                     ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], ch->hn2, ch->lz, ch->lf, ch->lgv,
-                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl, ch->lgv_d, ch->tk_scr, ch->tk_out, ch->f8xh};
+                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl, ch->lgv_d, ch->tk_scr, ch->tk_out, ch->f8xh, ch->lt_scr, ch->lt_ws};
     unsigned long long h = 0xcbf29ce484222325ULL;
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->rows);
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->vs_off);

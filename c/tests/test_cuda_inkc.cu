@@ -376,6 +376,48 @@ static void test_f8mv(int K, int np, const int *N) {
     if (!good) fails++;
     for (int i = 0; i < np; i++) { if (t[i]) coli_cuda_tensor_free(t[i]); if (!i || X[i] != X[0]) T->free(X[i]); T->free(Y[i]); }
 }
+/* ink2_f8mm against the products of the fp8 matrices' values and the rows as their e4m3 codes (one scale, amax / 448),
+ * in doubles; np projections of one input, rows not a multiple of 32 */
+static void test_f8mm(int S, int K, int np, const int *N) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_f8mm) + sizeof T->ink2_f8mm && T->ink2_f8mm)) return;
+    if (T->ink2_f8mm(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr) != 1) { printf("  skip ink2 f8mm: no cuBLASLt\n"); return; }
+    const int Mp = (S + 31) / 32 * 32;
+    ColiCudaTensor *t[5] = {};
+    std::vector<float> w[5];
+    CcBuf *Y[5] = {}, *X[5] = {};
+    size_t xo[5] = {}, yo[5] = {};
+    std::vector<float> x = fvec((size_t)S * K, 3.f);
+    CcBuf *XB = upf(x), *scr = T->buf(256 + (size_t)Mp * K, CC_DEV), *ws = T->buf((size_t)32 << 20, CC_DEV);
+    int ok = XB && scr && ws;
+    for (int i = 0; i < np && ok; i++) {
+        w[i] = fvec((size_t)K * N[i], 0.05f);
+        ok = upload_f8(&t[i], w[i], K, N[i], f8_scale(w[i], nullptr));
+        X[i] = XB;
+        Y[i] = T->buf((size_t)Mp * N[i] * 4, CC_DEV);
+    }
+    const int r = ok ? (T->begin() ? T->ink2_f8mm(t, np, X, xo, S, Y, yo, scr, ws) : 0) : 0;
+    ok = ok && r == 1 && T->submit(1);
+    const float sx = f8_scale(x, nullptr);
+    std::vector<float> xq(x.size());
+    for (size_t k = 0; k < x.size(); k++) xq[k] = e4m3_val(e4m3_enc(x[k] * (1.0f / sx))) * sx;
+    double worst = 0;
+    for (int i = 0; i < np && ok; i++) {
+        std::vector<float> y = down(Y[i], 0, (size_t)S * N[i]);
+        double mx = 0, err = 0;
+        for (int s = 0; s < S; s++)
+            for (int o = 0; o < N[i]; o++) {
+                double a = 0;
+                for (int k = 0; k < K; k++) a += (double)w[i][(size_t)o * K + k] * xq[(size_t)s * K + k];
+                mx = fmax(mx, fabs(a)); err = fmax(err, fabs(a - y[(size_t)s * N[i] + o]));
+            }
+        worst = fmax(worst, err / fmax(mx, 1e-30));
+    }
+    const int good = ok && worst < 2e-3;
+    printf("  %s ink2 f8mm S %d K %d, %d projections: %.2e\n", good ? "ok  " : "FAIL", S, K, np, worst);
+    if (!good) fails++;
+    for (int i = 0; i < np; i++) { if (t[i]) coli_cuda_tensor_free(t[i]); T->free(Y[i]); }
+    T->free(XB); T->free(scr); T->free(ws);
+}
 static void test_ctrl(int S, int D, int G, int z0, int f8 = 0) {
     if (!(T->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof T->ink2_ctrl && T->ink2_ctrl)) return;
     const int R = 64, D2 = 2 * D;
@@ -925,7 +967,8 @@ int main(void) {
     test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
     test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32); test_moe_join(2304, 8, 64, 1);
     test_softcap(200000, 30.f); test_softcap(1000, 15.f);
-    { const int a[5] = {3072, 384, 3072, 512, 512}, b[1] = {2304}, c[2] = {200, 72}; test_f8mv(2304, 5, a); test_f8mv(3072, 1, b); test_f8mv(4096, 2, c); }
+    { const int a[5] = {3072, 384, 3072, 512, 512}, b[1] = {2304}, c[2] = {200, 72}; test_f8mv(2304, 5, a); test_f8mv(3072, 1, b); test_f8mv(4096, 2, c);
+      const int d[3] = {3072, 384, 512}, e[1] = {2304}; test_f8mm(100, 2304, 3, d); test_f8mm(1024, 3072, 1, e); test_f8mm(9, 2304, 1, e); }
     test_topk(200058, 0, 0); test_topk(200058, 4000, 0); test_topk(50, 0, 0); test_topk(10000, 1, 1);
     test_mix_pre(1, 2304, 5, 9, 1); test_mix_pre(1, 2304, 0, 3, 0); test_mix_pre(4, 512, 15, 15, 1);
     test_multi_x(2304); test_multi_x(1024);
