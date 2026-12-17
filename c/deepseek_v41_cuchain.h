@@ -472,7 +472,19 @@ static int v41u_attention(V41U *ch, Model *m, int i, const V41UFwd *f) {
         ok = ok && cc_ds_topk(ch->isc, f->list, &tp);
     }
     if (!ok) return 0;
-    CcDsAttn a = {nr, nh, hd, ch->W + (r > 0 ? ch->K : 0), f->lo, LR, ch->Wd, 0, 0, 0, qrow, 0, qrow, (int)ch->o_sink[i], 0,
+    /* the list's rows that can hold an entry: the window's W, then of the K picks the first width = (pb + nr) / r at most
+     * (the compressed rows there are; ccd_topk_k puts its picks first and -1 after them). A -1 weighs exactly 0 in every
+     * sum (its score -inf, its row skipped), so the rows past them are left out with the same bits - at a short context
+     * most of the K (V41_ATTN_ALL=1: all W + K, as before) */
+    int sel = r > 0 ? ch->K : 0;
+    static int all = -1;
+    if (all < 0) { const char *e = getenv("V41_ATTN_ALL"); all = e && *e == '1'; }
+    if (r > 0 && !all) {
+        const int ro = c->compress_ratio[c->index_owner[i]];   /* the picks are rows of the owner's cache: the wider */
+        const int wi = (pb + nr) / r, wo = ro > 0 ? (pb + nr) / ro : ch->K, width = wi > wo ? wi : wo;
+        if (width < sel) sel = width;
+    }
+    CcDsAttn a = {nr, nh, hd, ch->W + sel, f->lo, LR, ch->Wd, 0, 0, 0, qrow, 0, qrow, (int)ch->o_sink[i], 0,
                   1.0f / sqrtf((float)hd)};
     return cc_ds_attn(ch->q, ch->win[i], r > 0 ? ch->ckv[c->index_owner[i]] : NULL, f->list, ch->prm, ch->heads, &a) &&
            v41u_rope(ch, m, ch->heads, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 1) &&
