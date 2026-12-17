@@ -121,6 +121,8 @@ typedef hipPointerAttribute_t cudaPointerAttributes;   /* cu_xb.cu: is a source 
 #define cudaFuncSetAttribute(func, attr, value) \
     hipFuncSetAttribute((const void *)(func), (hipFuncAttribute)(attr), (int)(value))
 #define cudaGetDevice            hipGetDevice
+#define cudaSetDeviceFlags       hipSetDeviceFlags    /* backend_cuda_ink.cu: spin-sync */
+#define cudaDeviceScheduleSpin   hipDeviceScheduleSpin
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaMemcpyAsync          hipMemcpyAsync
 #define cudaMemcpyToSymbol       hipMemcpyToSymbol   /* fmt=6 E8 codebook upload */
