@@ -1276,11 +1276,21 @@ static void ink2cc_kv_down_mx(Ink2CuChain *ch, Model *m, int v, int n, const flo
         }
     }
 }
+/* the frame's layers' K/V rows from kvl to the host's cache, the layers on OpenMP's threads (each its own state
+ * layer's rows: a 1024-row chunk of Inkling-2-Mini moves about 200 MB here, 55 ms on one thread, the card idle) */
+static void ink2cc_dmoe_kv(Ink2CuChain *ch, Model *m, const int *dq, int ndq, int n, int pb) {
+    const size_t reg = (size_t)2 * ch->dm_rows * ch->kvo_max;
+#pragma omp parallel for schedule(dynamic, 1) if (ndq > 1 && (size_t)n * (size_t)ndq >= 256)
+    for (int k = 0; k < ndq; k++) {
+        const int v = dq[2 * k + 1];
+        if (ch->mx_rows) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+        else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+    }
+}
+/* the frame's layer i (state layer v): its books (the hits, the history, the tier's heat), after ink2cc_dmoe_kv */
 static void ink2cc_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int n, int pb) {
     const int K = m->c.topk;
-    const size_t reg = (size_t)2 * ch->dm_rows * ch->kvo_max;
-    if (ch->mx_rows) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
-    else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+    (void)pb;
     const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)v * ch->dm_rows * K;
     m->ereq += (uint64_t)n * K; m->euse += (uint64_t)n * K;
     for (int j = 0; j < n * K; j++) {
@@ -2031,6 +2041,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
                 ok = ok && cc_finish();
                 m->t_attn += now_s() - t0;
                 if (!ok) break;
+                ink2cc_dmoe_kv(ch, m, dq, ndq, n, pb);
                 for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
                 ndq = 0;
                 if (mx) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
@@ -2065,6 +2076,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         ok = ok && cc_submit(1);
         m->t_attn += now_s() - t0;
         if (!ok) goto lost;
+        ink2cc_dmoe_kv(ch, m, dq, ndq, n, pb);
         for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
         ndq = 0;
         /* Lazy sync: keep convolution rings on device until host actually reads m->cs (ink2cc_sync_cs). */
