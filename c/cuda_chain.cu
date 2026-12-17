@@ -24,6 +24,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <thread>
 #ifndef _WIN32
 #include <unistd.h>   /* access: WSL2's /dev/dxg (cc_flush_on) */
 #endif
@@ -162,8 +163,59 @@ CcCtx *live(CcCtx *c, CcOrdering order) {
     return c;
 }
 CcCtx *live(CcOrdering order = CC_ORDERED) { return live(cur(), order); }
+/* COLI_CC_TRACE=1, a debugging aid: after each call on a context (cc_ok, launched) the frames' stream writes the call's
+ * number into a mapped word, and a watchdog thread names the call the stream stopped behind when it has not moved for
+ * 5 s with calls after it, then queries every stream of the context (a driver that batches launches sends them) and says
+ * whether that moved it. Off: one getenv */
+static volatile unsigned *g_tr_w, *g_tr_wd;
+static std::atomic<unsigned> g_tr_seq{0};
+static const char *g_tr_name[1u << 16];
+static CcCtx *g_tr_c;
+__global__ static void cc_trace_k(volatile unsigned *w, unsigned s) { __threadfence_system(); *w = s; __threadfence_system(); }
+static void cc_trace_dog() {
+    unsigned last = ~0u; int still = 0, told = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const unsigned d = *g_tr_w, h = g_tr_seq.load();
+        if (d != last || h == d) { last = d; still = 0; told = 0; continue; }
+        if (++still < 10 || told) continue;
+        told = 1;
+        std::fprintf(stderr, "[trace] the stream stopped after call %u (%s); %u calls after it:", d, g_tr_name[d & 0xffff] ? g_tr_name[d & 0xffff] : "?", h - d);
+        for (unsigned k = d + 1; k <= h && k <= d + 6; k++) std::fprintf(stderr, " [%u %s]", k, g_tr_name[k & 0xffff] ? g_tr_name[k & 0xffff] : "?");
+        std::fprintf(stderr, "\n");
+        CcCtx *c = g_tr_c;
+        if (c) {
+            (void)cudaSetDevice(c->device);
+            (void)cudaStreamQuery(c->stream);
+            if (c->cs_ok) (void)cudaStreamQuery(c->cs);
+            if (c->ds_ok) (void)cudaStreamQuery(c->ds);
+            if (c->side_made) (void)cudaStreamQuery(c->side_st);
+            (void)cudaGetLastError();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        std::fprintf(stderr, "[trace] after querying the streams: call %u\n", *g_tr_w);
+    }
+}
+static void cc_trace(CcCtx *c, const char *what) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CC_TRACE"); on = e && *e == '1'; }
+    if (!on || !c || c->capturing || !c->up) return;
+    if (!g_tr_w) {
+        unsigned *h = nullptr;
+        if (cudaHostAlloc((void **)&h, 4096, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { (void)cudaGetLastError(); on = 0; return; }
+        std::memset(h, 0, 4096);
+        void *d = nullptr;
+        (void)cudaHostGetDevicePointer(&d, h, 0);
+        g_tr_wd = (volatile unsigned *)d; g_tr_w = h; g_tr_c = c;
+        std::thread(cc_trace_dog).detach();
+    }
+    const unsigned s = g_tr_seq.fetch_add(1) + 1;
+    g_tr_name[s & 0xffff] = what;
+    cc_trace_k<<<1, 1, 0, c->stream>>>(g_tr_wd, s);
+    (void)cudaGetLastError();
+}
 int cc_ok(CcCtx *c, cudaError_t e, const char *what) {
-    if (e == cudaSuccess) return 1;
+    if (e == cudaSuccess) { cc_trace(c, what); return 1; }
     if (c && c->capturing) {   /* graph_end reports it; the caller runs the ops again without a graph */
         std::fprintf(stderr, "[CUDA] chain: %s: %s -- during a graph capture\n", what, cudaGetErrorString(e));
         (void)cudaGetLastError();

@@ -5212,7 +5212,8 @@ static int q38cc_dm_wait(Q38CChain *ch, int i, unsigned v) {
     double t0 = now_s();
     for (unsigned long spin = 0; *dw < v; spin++)
         if ((spin & 0xFFFFu) == 0 && (cc_lost() || now_s() - t0 > 60.0)) {
-            fprintf(stderr, "[chain] qwen38: the device did not reach layer %d's routes in 60 s\n", i);
+            fprintf(stderr, "[chain] qwen38: the device did not reach layer %d's routes in 60 s (its word %u, %u awaited; the host's "
+                            "word %u)\n", i, *dw, v, ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0]);
             return 0;
         }
     ch->dm_spin_ms += (now_s() - t0) * 1e3;
@@ -5772,7 +5773,8 @@ static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     for (unsigned long spin = 0; *dw < v; spin++) {
         q38cc_relax();
         if ((spin & 0xFFFFu) == 0 && (cc_lost() || __atomic_load_n(&g_q38cc_hs_abort, __ATOMIC_ACQUIRE) || now_s() - t0 > 60.0)) {
-            fprintf(stderr, "[chain] qwen38: the device did not reach layer %d's routes in 60 s\n", i);
+            fprintf(stderr, "[chain] qwen38: the device did not reach layer %d's routes in 60 s (its word %u, %u awaited; the host's "
+                            "word %u)\n", i, *dw, v, ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0]);
             return 0;
         }
     }
@@ -8465,6 +8467,7 @@ static void q38cc_mux_report(Model *m) {
             g_q38_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
             ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
 }
+static int q38cc_lost_at;   /* the source line of the step's last failed op (the lost message names it) */
 static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlogits, float *hyper_h,
                          int want_streams, float *mixed_h, float *logit) {
     Q38CChain *ch = q38cc_of(m);
@@ -8514,7 +8517,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     int pd = -1; double pd_t0 = 0;   /* a decode step's path for its pooled experts (q38cc_pd_begin) and its start */
     const int greedy = !mixed_h && q38cc_greedy_ok(m, S, nlogits);   /* the rows' argmax only (q38_forward sized logit for it) */
     if (greedy && (!cc_reserve(&ch->outdev, (size_t)nlogits * V * 4, CC_DEV) || !cc_reserve(&ch->gpick, (size_t)nlogits * 8, CC_DOWN))) {
-        if (cc_lost()) goto lost;
+        if (cc_lost()) { q38cc_lost_at = __LINE__; goto lost; }
         fprintf(stderr, "[chain] qwen38: device memory for a greedy step's logits refused; this step on the CPU\n");
         return 0;
     }
@@ -8536,7 +8539,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         m->snap_rows <= 0) {
         int r = q38cc_forward_lm(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
         ch->hyp = NULL; ch->hoff = 0;   /* the streams' ops back on hyper, however it ended */
-        if (r < 0) goto lost;
+        if (r < 0) { q38cc_lost_at = __LINE__; goto lost; }
         if (r == 2) { q38cc_dm_end(ch); return 0; }   /* stopped: not taken */
         if (r > 0) { q38cc_dm_end(ch); ch->snap_valid = 0; ch->forwards++; return 1; }
     }
@@ -8561,7 +8564,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
          * layer with some on the host keeps the host's step there) */
         int dm = E > 0 && ch->dm_on;
         if (dm && !q38cc_dm_begin(ch, m, n)) {
-            if (cc_lost()) goto lost;
+            if (cc_lost()) { q38cc_lost_at = __LINE__; goto lost; }
             fprintf(stderr, "[chain] qwen38: the routed experts' buffers or table refused; the host's step from here on\n");
             q38cc_dm_end(ch); ch->dm_on = dm = 0;
             q38cc_dm_caps_back(ch, m);
@@ -8571,12 +8574,12 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         int lanes = !mx && dm && q38cc_lanes_on() && n >= q38cc_lanes_min() && ns == 0 && q38cc_pc_step(ch, n) && q38cc_dm_tab(ch, n) == ch->dm_tabd;
         for (int i = 0; i < L && lanes; i++) lanes = !ch->dm_part[i];
         if (lanes && !q38cc_lane_ready(ch, m, n)) {
-            if (cc_lost()) goto lost;
+            if (cc_lost()) { q38cc_lost_at = __LINE__; goto lost; }
             lanes = 0;
         }
         if (lanes) {
             if (!q38cc_frame_begin(ch) || !q38cc_push_state(ch, m, pb) ||
-                !q38cc_chunk_lanes(ch, m, ids, c0, n, pb, S, nlogits, hyper_h, want_streams, mixed_h)) goto lost;
+                !q38cc_chunk_lanes(ch, m, ids, c0, n, pb, S, nlogits, hyper_h, want_streams, mixed_h)) { q38cc_lost_at = __LINE__; goto lost; }
             if (want_streams) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);
             if (mixed_h) memcpy(mixed_h + (size_t)c0 * H, cc_ptr(ch->find), (size_t)n * H * 4);
             for (int i = 0; i < L; i++) if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
@@ -8594,8 +8597,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ch->hg_t = 0;
         }
         if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, hyper_h + (size_t)c0 * W, n, W, g_q38cc_hyper_one) ||
-            !(mx ? q38cc_mux_push(ch, m, c0, n) : q38cc_push_state(ch, m, pb))) goto lost;
-        if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) goto lost;   /* the first staged layer's copy */
+            !(mx ? q38cc_mux_push(ch, m, c0, n) : q38cc_push_state(ch, m, pb))) { q38cc_lost_at = __LINE__; goto lost; }
+        if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) { q38cc_lost_at = __LINE__; goto lost; }   /* the first staged layer's copy */
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
         const int hs = dm && q38cc_hs_on(ch, n);   /* a decode step's host shares on their own thread (q38cc_hs_post) */
@@ -8681,7 +8684,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (ch->la) q38la_idle(ch->la);
         if (sv) { ok = q38cc_srv_close(sv, ok, ch->dm_seq) && ok; q38cc_srv_books(ch); sv = NULL; }
         m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
-        if (!ok || (dm && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) goto lost;
+        if (!ok || (dm && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) { q38cc_lost_at = __LINE__; goto lost; }
         if (dm) q38cc_dm_books(ch, m, n, pb);
         if (want_streams) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);
         if (mixed_h) memcpy(mixed_h + (size_t)c0 * H, cc_ptr(ch->find), (size_t)n * H * 4);
@@ -8708,8 +8711,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     if (S <= Q38CC_DM_ROWS && pd != 1 && !ch->pd_now) q38cc_pb_window(ch);   /* the CPU's rate, the bus's share */
     return 1;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
-    fprintf(stderr, "[chain] qwen38: a step of %d rows at position %d failed (%s); the CPU runs from here on\n", S, pos_base,
-            cc_lost() ? "the device lost to the chain" : "the device alive");
+    fprintf(stderr, "[chain] qwen38: a step of %d rows at position %d failed (%s, at line %d); the CPU runs from here on\n", S, pos_base,
+            cc_lost() ? "the device lost to the chain" : "the device alive", q38cc_lost_at);
     q38cc_pd_end(ch, S, pd, 0);
     if (sv) { q38cc_srv_close(sv, 0, ch->dm_seq); q38cc_srv_books(ch); }
     q38cc_hs_lost(ch);   /* the host-share thread's jobs given up, the device let go */
