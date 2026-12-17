@@ -986,6 +986,9 @@ typedef struct {
     int slot, slots, height, width;   /* slot range in the VLM token sequence */
 } DitReference;
 static unsigned g_qi_gen;   /* every prefix and step layout a number of its own (the device chain's uploads) */
+#ifdef COLI_CUDA
+static int qcc_prefix_run(Dit *d, const float *x, int L, const float *mod, const float *cs, const float *sn, Prefix *p);   /* qwenimage_cuchain.h */
+#endif
 
 static void prefix_free(Prefix *p, int layers){
     if (p->K) for (int l = 0; l < layers; l++) { free(p->K[l]); free(p->V[l]); }
@@ -1090,6 +1093,14 @@ static void dit_prefix(Dit *d, const float *emb, int L, const DitReference *ref,
     dit_rope_table(d, pos, L, cs, sn);
     p->L = L; p->target_position = L + offset; p->gen = ++g_qi_gen;
     p->K = calloc(d->layers, sizeof(float *)); p->V = calloc(d->layers, sizeof(float *));
+#ifdef COLI_CUDA
+    /* a text prompt's pass on the card where the chain runs (qwenimage_cuchain.h), else the CPU's below */
+    if (!ref) {
+        free(p->K); free(p->V); p->K = p->V = NULL;
+        if (qcc_prefix_run(d, x, L, mod, cs, sn, p)) { free(x); free(mod); free(outs); free(pos); free(cs); free(sn); return; }
+        p->K = calloc(d->layers, sizeof(float *)); p->V = calloc(d->layers, sizeof(float *));
+    }
+#endif
     DitScratch w; scratch_alloc(&w, d, L);
     for (int l = 0; l < d->layers; l++) {
         p->K[l] = fmalloc((size_t)L * D); p->V[l] = fmalloc((size_t)L * D);
@@ -1488,7 +1499,9 @@ static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_
         free(ids); return -1;
     }
     te_load(&e->te, e->model);
+    double tp0 = now_s();
     float *h = te_forward(&e->te, ids, n);
+    double tp1 = now_s();
     free(ids);
     if (!e->te_resident) te_unload(&e->te);
     int L = n - drop;
@@ -1496,7 +1509,9 @@ static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_
     memcpy(emb, h + (int64_t)drop * e->te.hidden, (size_t)L * e->te.hidden * 4);
     free(h);
     dit_load(&e->dit, e->model);
+    double tp2 = now_s();
     dit_prefix(&e->dit, emb, L, NULL, &e->prefix, NULL);
+    if (g_prof) fprintf(stderr, "[qwenimage] prompt %d tokens: text encoder %.2f s, the transformer's prefix %.2f s\n", n, tp1 - tp0, now_s() - tp2);
     if (emb_out) *emb_out = emb; else free(emb);
     e->last_prompt = strdup(prompt);
     *L_out = L;
