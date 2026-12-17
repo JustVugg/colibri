@@ -642,6 +642,7 @@ These backend settings are for kernel testing and tuning. A profile default foll
 | `COLI_CUDA_MOE_DN_I8` | inherits `COLI_CUDA_MOE_I8` | Select the INT8 mode for routed-expert down projections. |
 | `COLI_CUDA_MOE_FUSED` | off | A value of 1 enables experimental atomic down-projection sums. Their floating-point accumulation order can change. |
 | `COLI_CUDA_MOE_I8` | on when eligible | Allow INT8 gate and up projections for routed experts. A chain test without a benchmark defaults to off. |
+| `COLI_CUDA_MOE_NV4` | on | CUDA: a decode step's single row of NVFP4 experts (a GGUF's blocks) with SiTU-GLU (Inkling-2) on the reference engine's M=1 expert kernels (`k_ink_moe_gu_m1_l1`, `k_ink_moe_dn_m1_l1`): 16 rows a block of 256, 16 lanes a row, the input in half2 in shared memory, the weights decoded to half2 16 at a time and dotted in half2, float sums. `0`: the integer block kernels (`moe_bd_*`). |
 | `COLI_CUDA_MOE_STRIP` | 0 (off) | Set the down-projection strip width in columns to a multiple of 256 smaller than the output width. |
 | `COLI_CUDA_NORM256_FAST` | 1 | Select the 256-wide normalization kernel mode for eligible attention heads. |
 | `COLI_CUDA_NORM_PLAIN` | profile | A value of 1 selects ordinary normalization. |

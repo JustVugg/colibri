@@ -8621,6 +8621,129 @@ static int moe_bd_ok(const CcMoe *p) {
     return tg >= 0 && tg < 43 && td >= 0 && td < 43 && bd_fmt_ok(p->fmt) && bd_fmt_ok(td + 100) && bdi_moe_has(tg) && bdi_moe_has(td) &&
            p->D % BD_BLK[tg] == 0 && p->I % BD_BLK[td] == 0 && p->K <= CC_ROUTE_KMAX && !p->planar;
 }
+/* ---- a decode step's NVFP4 experts (a GGUF's blocks of 64: four UE4M3 scales, then four groups of 8 bytes, byte j
+ * of group g weights 16 g + j (low nibble) and 16 g + 8 + j (high)) as the reference engine's k_ink_moe_gu_m1_l1 and
+ * k_ink_moe_dn_m1_l1: 16 features (gate and up) or 16 row pairs (down) a block of 256, 16 lanes a row, x (hid) in
+ * half2 in shared memory (in the blocks' nibble order, so a byte's two weights are a half2), the weights decoded to
+ * half2 16 at a time, a half2 dot of 16 then float sums, a lane's units 32 weights (a row of 2304: 4.5 rounds of
+ * 16 lanes, theirs); gate and up through moe_glu, the down's rows as moe_bd_dn_k's ---- */
+/* a word of a group's bytes (byte k: weight j = k low nibble, 8 + k high) to four half2 of (w_j, w_8+j): the e2m1
+ * magnitudes' half high bytes from a table of 8 by __byte_perm (two lookups the 8 weights), the signs moved to the
+ * halves' sign bits; exact (each e2m1 value a half) */
+__device__ __forceinline__ void nv4_dec8(unsigned a, __half2 *w) {
+    const unsigned T0 = 0x3E3C3800u, T1 = 0x46444240u;   /* 0, 0.5, 1, 1.5 | 2, 3, 4, 6: their halves' high bytes */
+    const unsigned M0 = __byte_perm(T0, T1, a & 0x7777u), M1 = __byte_perm(T0, T1, (a >> 16) & 0x7777u), a4 = a << 4;
+    unsigned h[4];
+    h[0] = __byte_perm(M0, 0u, 0x1404u) | (__byte_perm(a4, a, 0x4000u) & 0x80008000u);
+    h[1] = __byte_perm(M0, 0u, 0x3424u) | (__byte_perm(a4, a, 0x5010u) & 0x80008000u);
+    h[2] = __byte_perm(M1, 0u, 0x1404u) | (__byte_perm(a4, a, 0x6020u) & 0x80008000u);
+    h[3] = __byte_perm(M1, 0u, 0x3424u) | (__byte_perm(a4, a, 0x7030u) & 0x80008000u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) w[i] = *reinterpret_cast<const __half2 *>(&h[i]);
+}
+__device__ __forceinline__ float nv4_dot16(const __half2 (&w)[8], const __half2 *xh) {
+    const uint4 v0 = *reinterpret_cast<const uint4 *>(xh), v1 = *reinterpret_cast<const uint4 *>(xh + 4);
+    const __half2 *x0 = reinterpret_cast<const __half2 *>(&v0), *x1 = reinterpret_cast<const __half2 *>(&v1);
+    __half2 a0 = __hmul2(w[0], x0[0]), a1 = __hmul2(w[1], x0[1]);
+    a0 = __hfma2(w[2], x0[2], a0); a1 = __hfma2(w[3], x0[3], a1);
+    a0 = __hfma2(w[4], x1[0], a0); a1 = __hfma2(w[5], x1[1], a1);
+    a0 = __hfma2(w[6], x1[2], a0); a1 = __hfma2(w[7], x1[3], a1);
+    const float2 f = __half22float2(__hadd2(a0, a1));
+    return f.x + f.y;
+}
+__device__ __forceinline__ float nv4_sc(unsigned b) {   /* the group's scale: UE4M3 (gq_ue4m3_half times the doubled table's 2) */
+    b &= 255u;
+    if (b == 0u || b == 0x7Fu) return 0.f;
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    return e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+}
+/* half u of a row's blocks of 64 (32 weights: two groups of 16, their scales): its dot with xh, x's 16 half2 of
+ * it in the groups' order (nv4_x) */
+__device__ __forceinline__ float nv4_unit(const unsigned char *row, int u, const __half2 *xh) {
+    const unsigned *q = reinterpret_cast<const unsigned *>(row + (size_t)(u >> 1) * 36);
+    const int j = u & 1;
+    const unsigned s = __ldg(q) >> (16 * j), a0 = __ldg(q + 1 + 4 * j), a1 = __ldg(q + 2 + 4 * j), a2 = __ldg(q + 3 + 4 * j), a3 = __ldg(q + 4 + 4 * j);
+    __half2 w[8];
+    nv4_dec8(a0, w); nv4_dec8(a1, w + 4);
+    const float d0 = nv4_dot16(w, xh);
+    nv4_dec8(a2, w); nv4_dec8(a3, w + 4);
+    return fmaf(nv4_dot16(w, xh + 8), nv4_sc(s >> 8), d0 * nv4_sc(s));
+}
+/* x's n floats to half2 in a block's shared memory in the groups' order: half2 8 g + j = (x 16 g + j, x 16 g + 8 + j) */
+__device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
+    for (int i = threadIdx.x; i < n / 2; i += blockDim.x) {
+        const int g = i >> 3, j = i & 7;
+        xs[i] = __floats2half2_rn(x[16 * g + j], x[16 * g + 8 + j]);
+    }
+}
+__global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
+        const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    __shared__ alignas(16) __half2 xs[MOE_DIM_MAX / 2];
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, feat = (int)blockIdx.x * 16 + sub;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;   /* a host expert the staging holds (moe_bd_gu_k's) */
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    nv4_x(x + p.x_off, p.D, xs);
+    __syncthreads();
+    if (feat >= p.I) return;
+    const int nu = p.D / 32;
+    const size_t rb = (size_t)(p.D / 64) * 36;
+    const unsigned char *rg = (const unsigned char *)ex.g + (size_t)feat * rb, *ru = (const unsigned char *)ex.u + (size_t)feat * rb;
+    float ag = 0.f, au = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { ag += nv4_unit(rg, u, xs + u * 16); au += nv4_unit(ru, u, xs + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { ag += __shfl_xor_sync(0xFFFFFFFFu, ag, o); au += __shfl_xor_sync(0xFFFFFFFFu, au, o); }
+    const float kg = moe_esc(tab, p, e).x;
+    if (lg == 0) hid[(size_t)k * p.I + feat] = moe_glu(p, ag * kg, au * kg);
+}
+__global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    __shared__ alignas(16) __half2 hs[MOE_DIM_MAX / 2];
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, r0 = ((int)blockIdx.x * 16 + sub) * 2;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    const float *h = hid + (size_t)k * p.I;
+    nv4_x(h, p.I, hs);
+    __syncthreads();
+    if (r0 >= p.D) return;
+    const int nu = p.I / 32;
+    const size_t rb = (size_t)(p.I / 64) * 36;
+    const unsigned char *d0 = (const unsigned char *)ex.d + (size_t)r0 * rb, *d1 = d0 + rb;
+    const bool two = r0 + 1 < p.D;
+    float y0 = 0.f, y1 = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { y0 += nv4_unit(d0, u, hs + u * 16); if (two) y1 += nv4_unit(d1, u, hs + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, o); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, o); }
+    if (lg == 0) {
+        float *out = hid + (size_t)p.S * p.K * p.I + (size_t)k * p.D;
+        out[r0] = y0;
+        if (two) out[r0 + 1] = y1;
+    }
+}
+/* COLI_CUDA_MOE_NV4 (on): a decode step's single row of NVFP4 experts on moe_nv4_gu_k / moe_nv4_dn_k, with SiTU-GLU
+ * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range) */
+static int moe_nv4_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
+                          const char *stg, size_t sslot) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_NV4"); on = !(e && *e == '0'); }
+    const int td = p->fmt_d ? p->fmt_d : p->fmt;
+    if (!on || p->fmt != 140 || td != 140 || p->S != 1 || p->act != 1 || p->planar || p->D % 64 || p->I % 64 || p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX ||
+        ((uintptr_t)(x + p->x_off) & 7)) return 0;
+    coli_launch(moe_nv4_gu_k, dim3((unsigned)((p->I + 15) / 16), (unsigned)p->K), 256, 0, st, tab, x, ids, hid, *p, stg, sslot);
+    coli_launch(moe_nv4_dn_k, dim3((unsigned)((p->D + 31) / 32), (unsigned)p->K), 256, 0, st, tab, ids, hid, *p, stg, sslot);
+    return cuda_ok(cudaGetLastError(), "chain moe nvfp4 launch");
+}
 static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
                          const uint4 *gxq = nullptr) {
     const bd_u32 *btab = bd_table(ctx);
@@ -8636,6 +8759,7 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         if (sn < 1) sn = 1;
         coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
+    if (moe_nv4_launch(tab, x, ids, hid, p, st, stg, sslot)) return 1;
     switch (tg) {
 #define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st, gxq); break;
         BD_MOE_TYPES(BD_GU_CASE)

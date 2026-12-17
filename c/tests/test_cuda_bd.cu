@@ -591,6 +591,10 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
     mp.act_a = act == 2 ? cl : ca; mp.act_b = act == 2 ? 0.f : cb;
     ok = ok && coli_cuda_moe_async(0, (const CcExpert *)dtab, dx_, di, dw, dh, dy, NULL, &mp, NULL) && cudaDeviceSynchronize() == cudaSuccess;
     cudaMemcpy(y, dy, (size_t)S * D * 4, cudaMemcpyDeviceToHost);
+    /* a decode step's single row of NVFP4 experts (COLI_CUDA_MOE_NV4, on): x and the hidden row in half, nothing
+     * quantized to int8, so against the dequantized rows */
+    const char *nv4e = getenv("COLI_CUDA_MOE_NV4");
+    const int nv4 = S == 1 && tg == 40 && td == 40 && act == 1 && D % 64 == 0 && I % 64 == 0 && !(nv4e && *nv4e == '0');
     double worst = 0;
     if (ok) {
         int8_t *xq = (int8_t *)malloc(16384); float *dxs = (float *)malloc(4096), *h = (float *)malloc((size_t)I * 4); int32_t *xss = (int32_t *)malloc(4096);
@@ -599,7 +603,7 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
             for (int k = 0; k < K; k++) {
                 int e = ids[s * K + k];
                 if (e < 0) continue;
-                if (S <= 8) {   /* the GEMV kernels: the CPU's integer form, row and hidden row quantized */
+                if (S <= 8 && !nv4) {   /* the GEMV kernels: the CPU's integer form, row and hidden row quantized */
                     ref_quant(x + (size_t)s * D, D, xq, dxs, xss);
                     for (int o = 0; o < I; o++) {
                         double g = es[2 * e] * ref_dot(tg, G + e * gb + o * rg, D, xq, dxs, xss), u = es[2 * e] * ref_dot(tg, U + e * gb + o * rg, D, xq, dxs, xss);
@@ -627,11 +631,11 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
         }
         free(xq); free(dxs); free(h); free(xss);
     }
-    const double tol = S > 8 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles */
+    const double tol = S > 8 || nv4 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles; the half sums of the NVFP4 row */
     if (!ok || !(worst <= tol))
         { printf("FAIL moe %s %s/%s S %d%s: %s %.3g\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst); fails++; }
     else printf("moe %s %-7s/%-7s S %d K %d%s: within %.2g of the %s\n", act == 2 ? "clamped" : "SiTU", ref_name(tg), ref_name(td), S, K,
-                esc ? ", the scales outside the blocks" : "", worst, S > 8 ? "dequantized rows (f16 tiles)" : "CPU's integer form");
+                esc ? ", the scales outside the blocks" : "", worst, S > 8 ? "dequantized rows (f16 tiles)" : nv4 ? "dequantized rows (the NVFP4 row's half sums)" : "CPU's integer form");
     cudaFree(dtab); cudaFree(dx_); cudaFree(dw); cudaFree(dy); cudaFree(dh); cudaFree(di);
     for (int i = 0; i < 3 * E; i++) if (tt[i]) coli_cuda_tensor_free(tt[i]);
     free(tt); free(htab); free(G); free(U); free(Dn); free(x); free(w); free(y); free(ids);
@@ -909,6 +913,8 @@ int main(void) {
         g_rng = rng0;
     }
     /* Inkling-2-Mini's experts in the frame: UD-Q4_K_XL's NVFP4 with their global scales, its UD-IQ2_XXS layers, Q8_0 */
+    check_moe_ink2(40, 40, 1, 8, 16, 2304, 1152, 1);   /* the Mini's shapes, the NVFP4 row's kernels */
+    check_moe_ink2(40, 40, 1, 8, 16, 2304, 1152, 0);
     for (int S : {1, 3, 40}) { check_moe_ink2(40, 40, S, 8, 16, 2048, 768, 1); check_moe_ink2(16, 16, S, 8, 16, 2048, 768, 0); check_moe_ink2(8, 8, S, 8, 16, 1024, 512, 1); }
     check_moe_ink2(19, 42, 40, 8, 16, 2048, 768, 0);   /* the Mini's UD-IQ2_XXS: IQ1_S gate and up, Q2_0 down (hcg's and hcm's tiles) */
     check_moe_ink2(12, 14, 300, 8, 16, 2048, 768, 1);  /* Q4_K and Q6_K at 128-row tiles (32 rows an expert and more) */
