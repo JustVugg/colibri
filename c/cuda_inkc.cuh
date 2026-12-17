@@ -83,16 +83,22 @@ __global__ static void __launch_bounds__(256) ccg_ink2_moe_join_k(const CcExpert
         int e[8];
         bool on[8];
         float wk[8], hk[8];
+        /* the slots' rows, ids and weights first, all at once (none waits for another), then the table's entries:
+         * two loads deep, not three (a decode step's join waited on ids, then the table, then the rows) */
         #pragma unroll
-        for (int j = 0; j < 8; j++) e[j] = k0 + j < p.K ? ids[p.i_off + k0 + j] : -1;
+        for (int j = 0; j < 8; j++) {
+            const bool in = k0 + j < p.K;
+            e[j] = in ? ids[p.i_off + k0 + j] : -1;
+            hk[j] = in ? hid[dn + (size_t)(k0 + j) * p.D + d] : 0.f;
+            wk[j] = in ? w[p.w_off + k0 + j] : 0.f;
+        }
         #pragma unroll
         for (int j = 0; j < 8; j++) on[j] = e[j] >= 0 && tab[p.t_off + e[j]].g;
         #pragma unroll
         for (int j = 0; j < 8; j++) {
-            wk[j] = on[j] ? w[p.w_off + k0 + j] : 0.f;
+            if (!on[j]) wk[j] = 0.f;
             if (p.esc_off > 0 && on[j])   /* down's scale outside its matrix (the backend's moe_esc) */
                 wk[j] *= reinterpret_cast<const float2 *>(reinterpret_cast<const char *>(tab) + p.esc_off)[p.t_off + e[j]].y;
-            hk[j] = on[j] ? hid[dn + (size_t)(k0 + j) * p.D + d] : 0.f;
         }
         #pragma unroll
         for (int j = 0; j < 8; j++) if (on[j]) v += wk[j] * hk[j];
