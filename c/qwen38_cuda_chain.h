@@ -2953,7 +2953,12 @@ static int q38cc_pool_entry(Q38CChain *ch, Model *m, int i, int k, CcExpert *x) 
  * brake 81.5, the prompt 3% slower). */
 #define Q38CC_PROMOTE 128
 #define Q38CC_PROMO_HITS 97
-#define Q38CC_DECAY 1024
+/* The heat halves every 128 rows: it was 1024, and the card kept the last answer's experts through the next one's
+ * first few hundred tokens (the reference engine's adaptive tier forgets as fast: its usage counts times 0.92 every
+ * two windows). Qwen4-35B-A3B IQ3_XXS on an 8 GB card, decode tok/s 1024 -> 128: answers 65.1/54.0 -> 69.2/65.1 (the
+ * second, another topic, 59.8 -> 67.0 % of its routes on the card), after an 88k prompt 56.3 -> 62.3; Qwen3.8-Flash-Next
+ * on the whole card 47.7/42.9 -> 48.2/45.7; a 16 GB card and UD-Q4_K_XL (97-98 % on the card) as they were */
+#define Q38CC_DECAY 128
 static int q38cc_promote_rate(void) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE"); return e && *e ? atoi(e) : Q38CC_PROMOTE; }
 static int q38cc_promote_hits(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_HITS"); int h = e && *e ? atoi(e) : Q38CC_PROMO_HITS;
@@ -3338,8 +3343,14 @@ static void q38cc_heat_ids(Q38CChain *ch, Model *m, int i, int n, const int *ids
 static void q38cc_heat_layer(Q38CChain *ch, Model *m, int i, int n) {
     q38cc_heat_ids(ch, m, i, n, (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * ch->rows * m->c.topk);
 }
+/* COLI_CUDA_CHAIN_HEAT_DECAY: the rows after which the promotions' heat halves (Q38CC_DECAY) */
+static uint32_t q38cc_heat_decay(void) {
+    static long v = -1;
+    if (v < 0) { const char *e = getenv("COLI_CUDA_CHAIN_HEAT_DECAY"); v = e && atol(e) > 0 ? atol(e) : Q38CC_DECAY; }
+    return (uint32_t)v;
+}
 static void q38cc_heat_tick(Q38CChain *ch, Model *m, int n) {
-    if ((ch->heat_tick += (uint32_t)n) >= Q38CC_DECAY) {
+    if ((ch->heat_tick += (uint32_t)n) >= q38cc_heat_decay()) {
         ch->heat_tick = 0;
         for (size_t j = 0; j < (size_t)m->c.layers * m->c.experts; j++) ch->heat[j] >>= 1;
     }
