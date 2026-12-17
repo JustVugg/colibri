@@ -2,6 +2,13 @@
 
 ## `coli serve`
 
+`coli chat` starts a private engine by default. Reuse an existing server only
+with `coli chat --attach` (localhost:8000) or `coli chat --attach URL`, choosing
+a server you trust before sending prompts or API credentials. A loopback address
+does not identify the process listening there. `--no-attach` remains accepted
+for compatibility. Private gateways use an OS-assigned port and report readiness
+through a file in a launcher-owned temporary directory, not by probing port 8000.
+
 `coli serve` keeps one model process loaded and exposes a text-only
 OpenAI-compatible HTTP API. The gateway uses only the Python standard library;
 inference still runs in the same dependency-free C engine.

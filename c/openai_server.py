@@ -12335,10 +12335,11 @@ def chat_location(host_header, port):
 
 def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
           cap=None, max_tokens=1024, engine=None, env=None, cors_origins=None,
-          max_queue=8, queue_timeout=300, kv_slots=1, allowed_hosts=(), family=None, chat_port=None):
+          max_queue=8, queue_timeout=300, kv_slots=1, allowed_hosts=(), family=None, chat_port=None,
+          ready_file=None):
     if not 0 <= max_tokens:
         raise ValueError("max_tokens cannot be negative (0: the context the engine holds)")
-    if not 1 <= port <= 65535:
+    if not (1 <= port <= 65535 or port == 0 and ready_file):
         raise ValueError("port must be between 1 and 65535")
     if max_queue < 0:
         raise ValueError("max_queue cannot be negative")
@@ -12367,6 +12368,7 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
     # milliseconds rather than loading hundreds of GB and leaking a child.
     server = APIServer((host, port), None, model_id, api_key, max_tokens, origins,
                        max_queue, queue_timeout, kv_slots, allowed_hosts=allowed_hosts)
+    port = server.server_address[1]
     runtime = None
     stopping = threading.Event()
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -12449,6 +12451,12 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
         if hasattr(signal, "SIGBREAK"):
             signal.signal(signal.SIGBREAK,
                           lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+        if ready_file:
+            # The launcher owns the containing directory. Publish only after
+            # binding our socket and loading the engine, never by probing a port.
+            fd = os.open(ready_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"port": port}, f)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -12472,6 +12480,7 @@ def main():
                         help="chat-template family; auto reads model_type from the model's config.json")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--ready-file", help=argparse.SUPPRESS)
     parser.add_argument("--model-id", default=os.environ.get("COLI_MODEL_ID"))
     parser.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"))
     parser.add_argument("--cors-origin", action="append", default=None,
@@ -12510,7 +12519,7 @@ def main():
     serve(args.model, args.host, args.port, args.model_id, args.api_key,
           args.cap,args.max_tokens,args.engine,cors_origins=args.cors_origin,
           max_queue=args.max_queue,queue_timeout=args.queue_timeout,kv_slots=args.kv_slots,
-          allowed_hosts=args.allowed_host,family=family)
+          allowed_hosts=args.allowed_host,family=family,ready_file=args.ready_file)
 
 
 if __name__ == "__main__":
