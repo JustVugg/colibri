@@ -1167,8 +1167,8 @@ __global__ static void __launch_bounds__(128, 2) ccg_relattn_tc_k(const float *_
         const float *__restrict__ tau, CcRelAttn p, float *__restrict__ part, const int *__restrict__ pb_ptr) {
 #if CCG_PF_BODY
     COLI_PDL_WAIT();
-    __shared__ alignas(16) __half sk[2][CCG_TC_TILE][CCG_TC_LD];
-    __shared__ alignas(16) __half sv[2][CCG_TC_TILE][CCG_TC_LD];
+    __shared__ __align__(16) __half sk[2][CCG_TC_TILE][CCG_TC_LD];
+    __shared__ __align__(16) __half sv[2][CCG_TC_TILE][CCG_TC_LD];
     __shared__ float sks[2][CCG_TC_TILE], svs[2][CCG_TC_TILE], sb[2][G][CCG_TC_TILE], rs[G][16];
     const int kvh = (int)blockIdx.x, sp = (int)blockIdx.y, nsp = (int)gridDim.y;
     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3;
@@ -1470,9 +1470,9 @@ __global__ static void __launch_bounds__(128) ccg_relattn_pf_k(const float *__re
     const bool vq0 = qr0 < M, vq1 = qr1 < M;
     const int p0 = p.pos_base, qp0 = p0 + qr0, qp1 = p0 + qr1;
     const int win = p.window;
-    __shared__ alignas(16) uint16_t s_q[BM][D];
-    __shared__ alignas(16) uint16_t s_k[BN][D];
-    __shared__ alignas(16) uint16_t s_v[BN][D];
+    __shared__ __align__(16) uint16_t s_q[BM][D];
+    __shared__ __align__(16) uint16_t s_k[BN][D];
+    __shared__ __align__(16) uint16_t s_v[BN][D];
     auto swiz = [](int rr, int c8) -> int { return (c8 ^ (rr & 7)) * 8; };
     for (int rr = 0; rr < 16; ++rr) {   /* Q's 64 rows to fp16, each warp its 16 */
         const int sr = warp * 16 + rr, qr = q_base + sr, c8 = lane >> 1, sub4 = lane & 1;

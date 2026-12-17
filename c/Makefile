@@ -726,11 +726,15 @@ GPUCC_NAME = hipcc (set ROCM_HOME or HIPCC)
 # it for a plain link the way nvcc adds cudart (#1499: `make hip-test` failed
 # with undefined hipStreamSynchronize and the suite never ran on ROCm).
 GPU_TEST_LIBS = -L$(ROCM_HOME)/lib -lamdhip64
+endif
 # rocWMMA needs matrix cores (MFMA gfx908+ / WMMA gfx11xx); on these archs its
 # headers static_assert (ROCm/TheRock#1944). Compile the WMMA paths out and
 # let backend_gpu_compat.h fall back via COLI_GPU_HAS_WMMA=0. The flag must
 # reach both hipcc passes, hence a compile define, not an arch macro. If a
-# HIP_ARCH=native build dies inside rocwmma, set the arch explicitly.
+# HIP_ARCH=native build dies inside rocwmma, set the arch explicitly. Linux's
+# HIP=1 and Windows' coli_hip.dll (hip-dll) alike: an RDNA2 card on Windows
+# (gfx1031, an RX 6700 XT) has no rocWMMA in its SDK either.
+ifneq ($(HIP)$(HIP_DLL),00)
 NO_WMMA_ARCHS = gfx803 gfx900 gfx902 gfx904 gfx906 gfx90c \
                 gfx1010 gfx1011 gfx1012 gfx1013 \
                 gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1103

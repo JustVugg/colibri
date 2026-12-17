@@ -8693,7 +8693,7 @@ __device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
 __global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
         const int *__restrict__ ids, __half *__restrict__ hh, CcMoe p, const char *__restrict__ stg, size_t sslot) {
     COLI_PDL_WAIT();
-    __shared__ alignas(16) __half2 xh[MOE_DIM_MAX / 2];
+    __shared__ __align__(16) __half2 xh[MOE_DIM_MAX / 2];
     const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, feat = (int)blockIdx.x * 16 + sub;
     const int e = ids[p.i_off + k];
     if (e < 0) return;
@@ -10862,7 +10862,7 @@ __global__ static void __launch_bounds__(NTHR) f32_gemm_k(float *__restrict__ y,
     constexpr int TX_DIM = NTHR == 64 ? 8 : 16, TY_DIM = NTHR / TX_DIM;
     constexpr int RT = BM / TY_DIM, CT = BN / TX_DIM, R_STEP = NTHR / 16;
     constexpr int STAGES = (BM + BN <= 64) ? 2 : 1;
-    __shared__ alignas(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
+    __shared__ __align__(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
     int tx = threadIdx.x & (TX_DIM - 1), ty = threadIdx.x / TX_DIM, r0 = (int)blockIdx.y * BM, o0 = (int)blockIdx.x * BN;
     int ld_r = threadIdx.x >> 4, ld_k = (threadIdx.x & 15) * 4;
     bool align4 = ((I & 3) == 0) && (((uintptr_t)x & 15) == 0) && (((uintptr_t)w & 15) == 0);

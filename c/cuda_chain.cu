@@ -7814,9 +7814,12 @@ static int cc_flush_on(int dev) {
     const char *e = getenv("COLI_CUDA_FLUSH");
     if (e && *e) on = atoi(e) != 0;
     else {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
         int tcc = 0;
         on = cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev) != cudaSuccess || !tcc;
+#elif defined(_WIN32)
+        (void)dev;
+        on = 1;   /* HIP on Windows has no TCC mode: WDDM's batching, as CUDA's default driver there */
 #else
         (void)dev;
         on = access("/dev/dxg", F_OK) == 0;
