@@ -7540,12 +7540,24 @@ static inline void gq_rows_u(float *y, int u, const gq_act *a, const uint8_t *W,
 static int moe_gq_unit(const GqExp *gx, int D, int I) {
     return gguf_expert_ilv(gx) ? 16 : I % 8 == 0 && D % 8 == 0 && gq_f8_ok(gx->hg, D) && gq_f8_ok(gx->hu, D) && gq_f8_ok(gx->hd, I) ? 8 : 1;
 }
+/* GQ_Q8K (on): a decode step's Q4_K / Q5_K / Q6_K experts against a Q8_K activation (gq_dot_q8k), the reference engine's
+ * CPU dots: a 256-block's scales in integers and one float multiply (an E-core of an i5-13500, Qwen3.6's 2048 x 512 experts:
+ * 0.249 ms an expert against 0.339). The activation's codes take one scale a 256, not a 32: the logits move by rounding.
+ * 0: gq_act's codes and gq_rows_f8 */
+static int gq_q8k_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("GQ_Q8K"); on = !(e && *e == '0'); }
+    return on;
+}
 static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter;
     const GqExp *gx = &m->gqx[layer];
     if (m->cache[layer].cap < K || K > 64 || !gq_int_ok(gx->hg, D) || !gq_int_ok(gx->hu, D) || !gq_int_ok(gx->hd, I)) return -1;
-    const int u = moe_gq_unit(gx, D, I);
+    const int u0 = moe_gq_unit(gx, D, I);
+    const int q8k = u0 != 16 && gq_q8k_on() && gq_q8k_type(gx->hg) && gq_q8k_type(gx->hu) && gq_q8k_type(gx->hd) && D % 256 == 0 && I % 256 == 0;
+    const int u = q8k ? 8 : u0;
     if (u == 16 && (I % 16 || D % 16)) return -1;
+    if (q8k && (I % 8 || D % 8)) return -1;
     ColiExpertStore store = q36_gq_expert_store(m);
     ColiExpertView ev[64]; int ids[64]; float w[64]; int n = 0;
     for (int k = 0; k < K; k++) if (idx[k] >= 0) { ids[n] = idx[k]; w[n] = val[k]; n++; }
@@ -7559,7 +7571,14 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         GU_s = falloc((int64_t)cap); H_s = falloc((int64_t)cap); Y_s = falloc((int64_t)cap);
     }
     float *GU = GU_s, *H = H_s, *Y = Y_s;
-    if (gq_act_set(pax, x, 1, D)) return -1;
+    static gq_q8k *q8_s; static int q8cap;
+    if (q8k && D / 256 + 64 * (I / 256) > q8cap) {
+        free(q8_s); q8cap = D / 256 + 64 * (I / 256);
+        if (!(q8_s = malloc((size_t)q8cap * sizeof *q8_s))) { q8cap = 0; return -1; }
+    }
+    gq_q8k *xq = q8_s, *hq = q8k ? q8_s + D / 256 : NULL;
+    if (q8k) gq_q8k_set(x, D, xq);
+    else if (gq_act_set(pax, x, 1, D)) return -1;
     const int64_t rbg = gq_row_bytes(gx->hg, D), rbu = gq_row_bytes(gx->hu, D), rbd = gq_row_bytes(gx->hd, I);
     const int gI = I / u, gD = D / u;
     /* the token's misses read concurrently (expert_fetch loads outside its lock, as the PILOT worker
@@ -7571,6 +7590,11 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     for (int r = 0; r < n * 2 * gI; r++) {
         int k = r / (2 * gI), rr = (r % (2 * gI)) * u;
         const uint8_t *wg = ev[k].gate.data, *wu = ev[k].up.data;
+        if (q8k) {
+            float *y = GU + (int64_t)k * 2 * I + rr;
+            if (rr < I) for (int j = 0; j < u; j++) y[j] = gq_dot_q8k(gx->hg, D, wg + (int64_t)(rr + j) * rbg, xq);
+            else        for (int j = 0; j < u; j++) y[j] = gq_dot_q8k(gx->hu, D, wu + (int64_t)(rr - I + j) * rbu, xq);
+        } else
         if (rr < I) gq_rows_u(GU + (int64_t)k * 2 * I + rr, u, pax, wg + (int64_t)rr * rbg, gx->hg, D);
         else        gq_rows_u(GU + (int64_t)k * 2 * I + rr, u, pax, wu + (int64_t)(rr - I) * rbu, gx->hu, D);
     }
@@ -7580,10 +7604,16 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         if (gx->su) for (int i = 0; i < I; i++) u[i] *= gx->su[ids[k]];
         for (int i = 0; i < I; i++) { float gv = g[i]; h[i] = (gv / (1.f + expf(-gv))) * u[i]; }
     }
-    if (gq_act_set(pah, H, n, I)) { for (int k = 0; k < n; k++) coli_expert_release(&store, &ev[k]); return -1; }   /* row k of ah is expert k's hidden */
+    if (q8k) for (int k = 0; k < n; k++) gq_q8k_set(H + (int64_t)k * I, I, hq + (int64_t)k * (I / 256));
+    else if (gq_act_set(pah, H, n, I)) { for (int k = 0; k < n; k++) coli_expert_release(&store, &ev[k]); return -1; }   /* row k of ah is expert k's hidden */
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < n * gD; r++) {
         int k = r / gD, o = (r % gD) * u;
+        if (q8k) {
+            const uint8_t *wd = (const uint8_t *)ev[k].down.data + (int64_t)o * rbd;
+            for (int j = 0; j < u; j++) Y[(int64_t)k * D + o + j] = gq_dot_q8k(gx->hd, I, wd + (int64_t)j * rbd, hq + (int64_t)k * (I / 256));
+            continue;
+        }
         gq_act one = *pah; one.S = 1; one.q = pah->q + (int64_t)k * I; one.d = pah->d + (int64_t)k * (I / 32); one.s = pah->s + (int64_t)k * (I / 16);
         one.l4 = pah->l4 ? pah->l4 + (int64_t)k * (I / 4) : NULL;
         gq_rows_u(Y + (int64_t)k * D + o, u, &one, (const uint8_t *)ev[k].down.data + (int64_t)o * rbd, gx->hd, I);
@@ -7592,7 +7622,8 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     /* accumulate in expert-id order, as moe_gq_run's row path below does (it walks the experts
      * e = 0..E-1): the same sums in the same order, so a decode step's logits are those of the
      * row path bit for bit (measured: 64 tokens of Qwen3.6 UD-Q4_K_M, GQ_NODECODE=0 against 1,
-     * identical dumps). The planar-int4 and int8 paths (expert_ffn.h's xf_moe_run, moe_ex) and
+     * identical dumps; with GQ_Q8K's dots, the K-quant products are no longer the row path's,
+     * GQ_Q8K=0 keeps that). The planar-int4 and int8 paths (expert_ffn.h's xf_moe_run, moe_ex) and
      * the device chains sum a token's experts in RANK order instead; a GGUF container and an
      * int4 container therefore round the MoE sum differently, each consistently. */
     int ord[64]; for (int k = 0; k < n; k++) ord[k] = k;
