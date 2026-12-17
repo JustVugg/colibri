@@ -1662,3 +1662,9 @@ kernel void q38m_qsa_select(device const float *score [[buffer(0)]],
     }
     for (uint i = tail + t; i < visible; i += nt) o[take * p.r + (i - tail)] = int(i);
 }
+
+kernel void colibri_keepalive(device float4 *result [[buffer(0)]], constant uint &iterations [[buffer(1)]], uint lane [[thread_position_in_grid]]) {
+    float4 value = float4(0.1f + float(lane)*0.001f, 0.2f, 0.3f, 0.4f);
+    for (uint i=0; i<iterations; i++) value = fma(value,float4(0.999999f),float4(0.000001f));
+    result[lane] = value;
+}

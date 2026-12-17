@@ -185,6 +185,12 @@ the step's single command buffer, 18 GB made resident at once took 20 s.
 triangular solve each) instead of the token scan: the same values to float rounding, but slower
 there (15 against 8 ms for 1024 rows), the scan's 32 heads already filling the GPU.
 
+`Q38_METAL_POLL_US=<us>` (off by default) has the CPU poll for the end of the command buffers it
+waits on instead of sleeping in `waitUntilCompleted`, which can return well after a short command
+buffer is done: each command buffer signals a shared event as its last command, and a wait checks
+the event every `Q38_METAL_POLL_STEP_US` microseconds (25) for up to `<us>`, then falls back to
+`waitUntilCompleted`. It costs some CPU time while it polls.
+
 The Metal kernels decode the i-quants of 256-weight blocks too (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
 IQ3_S, with the CPU decoder's arithmetic; their grids are compiled into the kernels from `ggml_grids.h`),
 so an IQ3_XXS build's experts and matrices run on the GPU rather than on the CPU. On an M2 Max (32 GB), a
@@ -1406,3 +1412,18 @@ every run that links it, so a text-only run sets `Q38_VISION=0` or
 `Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
 checkpoint, and a copy of the checkpoint without it plus the same tower written
 as an mmproj.
+
+## Calibrating Metal keep-alive on Apple Silicon
+
+Qwen4 can use a second Metal queue to keep the GPU active during decode. This uses the technique described by [Michele Piperno](https://github.com/JustVugg/colibri/issues/2426#issuecomment-7677124278). The normal engine default is off. `Q38_METAL_KEEPALIVE_MS` accepts an idle window of 1–1000 milliseconds. After that window the worker sleeps until the next decode submission.
+
+Build `qwen38` with `make -C c qwen38 METAL=1`. For energy measurements supply the optional macmon executable (its JSON pipe reports CPU and GPU watts). From the repository root:
+
+```sh
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority energy
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority speed --run prompt.txt
+```
+
+Use the cache cap appropriate to your model and memory budget. The first call runs 18 fresh greedy 160-token decodes in six rounds, one for each ordering of standard Metal, polled wait and 200 ms keep-alive. It checks matching output hashes before saving the measurements. The balanced priority selects [Michele Piperno’s polled wait](https://github.com/JustVugg/colibri/discussions/208#discussioncomment-20477427) (3000 µs window, 25 µs step, keep-alive off). Use `--priority balanced` to run it. The speed policy maximizes median decode tok/s. The energy policy minimizes median CPU-plus-GPU joules per output token and uses standard Metal if power coverage is insufficient. Supply `--meter /path/to/macmon` for a non-default installation.
+
+Profiles live in `~/Library/Caches/colibri/qwen4-metal`. The key includes the Mac identity, OS version, engine and GGUF file metadata, model configuration, thread and engine tuning settings, cache cap and meter. Selecting a different priority reuses the saved trials. Use `--refresh` to replace the measurements or `--cache` to select a different local cache directory.
