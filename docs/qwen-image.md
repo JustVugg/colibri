@@ -498,6 +498,9 @@ row's scale), a product's rows go to halves once for the matrices that share the
 cuBLASLt's f16 GEMM with f32 sums runs them (Linux CUDA builds; the library loaded at run time). The norms
 and SwiGLU write the next product's halves themselves. `COLI_IMG_H16=0` keeps the chain's tiles.
 
+The prompt's pass through the blocks (its keys and values for every step) runs on the card too, a causal
+attention over its rows: `COLI_IMG_PREFIX_DEV=0` gives it back to the CPU.
+
 Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
 encoder, 8 steps, one `qwenimage` run (load included):
 

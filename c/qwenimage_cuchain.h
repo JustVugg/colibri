@@ -33,6 +33,7 @@ typedef struct {
     CcBuf **wh;                  /* per block, its seven matrices as halves (cc_h16w), or NULL: the chain's own tiles */
     CcBuf *xh, *ws;              /* a product's rows as halves, cuBLASLt's workspace */
     int xh_ok;                   /* xh holds the rows of the product before (h16mm took it) */
+    CcBuf *px, *ph, *pa, *pg, *pu, *pqkv, *pcs, *prng, *pmod;   /* the prompt's pass (qcc_prefix_run), its L rows */
     unsigned long long steps, full_attn;
     double ms;
 } QiCuChain;
@@ -240,6 +241,98 @@ static int qcc_prefix(Dit *d, const Prefix *p) {
     free(kp);
     if (!ok) { qcc_off(cc_lost() ? "the device was lost" : "the device refused the prompt's keys and values"); return 0; }
     g_qcc.prefix_gen = p->gen;
+    return 1;
+}
+
+/* The prompt's pass through the blocks on the card (dit_prefix's, a text prompt's: no reference image), as the reference
+ * engine keeps it there: x the L rows after txt_in, mod the modulation at t = 0, cs and sn the rows' rotations. Each block
+ * as qcc_forward's with the prompt's rows alone and causal attention (row r over rows 0..r), its keys (rotated, in the
+ * step's order) and values left in pk and pv for the steps, and copied back into p->K and p->V (keys in the CPU's order)
+ * for a CPU step after. 1 done (p filled), 0 not (the CPU's pass runs). Inkling-2-Mini-like round trips, a product a
+ * call with its rows going up and down, are what it saves: 1.6-1.7 s of a 512x512 picture's 2.9 s encoding on a GB10. */
+static int qcc_prefix_run(Dit *d, const float *x, int L, const float *mod, const float *cs, const float *sn, Prefix *p) {
+    const char *e = getenv("COLI_IMG_PREFIX_DEV");
+    if ((e && *e == '0') || !g_qcc.on || g_qcc.failed || cc_lost() || L < 1) return 0;
+    const int D = d->dim, H = d->heads, hd = d->hd, M = d->mlp, Lr = d->layers, half = hd / 2;
+    if (hd > 128 || D > 4096 || hd % 2) return 0;
+    const size_t n = (size_t)L, Df = D;
+    int ok = cc_reserve(&g_qcc.px, n * Df * 4, CC_DEV) && cc_reserve(&g_qcc.ph, n * Df * 4, CC_DEV) &&
+             cc_reserve(&g_qcc.pa, n * Df * 4, CC_DEV) && cc_reserve(&g_qcc.pg, n * M * 4, CC_DEV) &&
+             cc_reserve(&g_qcc.pu, n * M * 4, CC_DEV) && cc_reserve(&g_qcc.pqkv, 3 * n * Df * 4, CC_DEV) &&
+             cc_reserve(&g_qcc.pcs, n * hd * 4, CC_UP) && cc_reserve(&g_qcc.prng, n * 2 * 4, CC_UP) &&
+             cc_reserve(&g_qcc.pmod, 5 * Df * 4, CC_UP);
+    for (int l = 0; ok && l < Lr; l++)
+        ok = cc_reserve(&g_qcc.pk[l], n * Df * 4, CC_DEV) && cc_reserve(&g_qcc.pv[l], n * Df * 4, CC_DEV);
+    if (!ok) return 0;
+    float *mv = cc_ptr(g_qcc.pmod), *pc = cc_ptr(g_qcc.pcs);
+    int32_t *rg = cc_ptr(g_qcc.prng);
+    for (int i = 0; i < D; i++) {
+        mv[i] = 1.f + mod[i]; mv[D + i] = tanhf(mod[D + i]);
+        mv[2 * D + i] = 1.f + mod[2 * D + i]; mv[3 * D + i] = tanhf(mod[3 * D + i]); mv[4 * D + i] = 1.f;
+    }
+    for (int r = 0; r < L; r++) {
+        for (int j = 0; j < half; j++) { pc[(size_t)r * hd + 2 * j] = cs[(size_t)r * half + j]; pc[(size_t)r * hd + 2 * j + 1] = sn[(size_t)r * half + j]; }
+        rg[2 * r] = 0; rg[2 * r + 1] = r;
+    }
+    const size_t KO = n * Df, VO = 2 * n * Df;
+    CcEncNorm n1 = {0, L, D, 0, D, 0, 0, 0, D, 0, -1, 0, d->eps}, n2 = n1;
+    n2.w_off = 2 * D;
+    CcEw g1 = {CC_EW_GATE_ADD, L * D, D, 1, 0, 0, 0, 0, 0, 0, D, 1.f}, g2 = g1;
+    g2.e_off = 3 * D;
+    CcEw sw = {CC_EW_SWIGLU, L * M, M, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    CcMlaRow rq = {L * H, H, hd, hd, 1, 0, D, hd, 0, D, hd, 0, hd, 0, 0, 0, 0.f}, rk = rq;
+    rk.x_off = rk.y_off = (int)KO;
+    CcEncAttn at = {5, L, H, hd, 0, (int)KO, (int)VO, D, 0, D, 0, 0, 0, 0, 0, 1.f / sqrtf((float)hd), 0};
+    ok = cc_begin() && cc_write(g_qcc.px, 0, x, n * Df * 4);
+    for (int l = 0; ok && l < Lr; l++) {
+        DitBlock *B = &d->B[l];
+        CcNorm nq = {L * H, hd, H, 0, D, hd, 0, D, hd, l * 2 * hd, 0, 0, d->eps, 1.f}, nk = nq;
+        nk.x_off = nk.y_off = (int)KO; nk.w_off = l * 2 * hd + hd;
+        ok = cc_enc_norm(g_qcc.px, NULL, g_qcc.pmod, g_qcc.ph, &n1) &&
+             cc_matmul(qcc_tensor(&B->q), g_qcc.ph, 0, g_qcc.pqkv, 0, L) &&
+             cc_matmul(qcc_tensor(&B->k), g_qcc.ph, 0, g_qcc.pqkv, KO, L) &&
+             cc_matmul(qcc_tensor(&B->v), g_qcc.ph, 0, g_qcc.pqkv, VO, L) &&
+             cc_norm(g_qcc.pqkv, g_qcc.prm, g_qcc.pqkv, &nq) && cc_norm(g_qcc.pqkv, g_qcc.prm, g_qcc.pqkv, &nk) &&
+             cc_mla_rope(g_qcc.pqkv, g_qcc.pcs, g_qcc.pqkv, &rq) && cc_mla_rope(g_qcc.pqkv, g_qcc.pcs, g_qcc.pqkv, &rk) &&
+             cc_copy(g_qcc.pk[l], 0, g_qcc.pqkv, KO, n * Df) && cc_copy(g_qcc.pv[l], 0, g_qcc.pqkv, VO, n * Df);
+        if (!ok || l + 1 == Lr) break;   /* the last block's output is never read: only its keys and values are */
+        ok = cc_enc_attn(g_qcc.pqkv, NULL, NULL, g_qcc.pa, g_qcc.prng, NULL, NULL, &at) &&
+             cc_matmul(qcc_tensor(&B->o), g_qcc.pa, 0, g_qcc.ph, 0, L) &&
+             cc_ew(g_qcc.px, g_qcc.px, g_qcc.ph, NULL, g_qcc.pmod, &g1) &&
+             cc_enc_norm(g_qcc.px, NULL, g_qcc.pmod, g_qcc.ph, &n2) &&
+             cc_matmul(qcc_tensor(&B->gate), g_qcc.ph, 0, g_qcc.pg, 0, L) &&
+             cc_matmul(qcc_tensor(&B->proj), g_qcc.ph, 0, g_qcc.pu, 0, L) &&
+             cc_ew(g_qcc.pg, g_qcc.pg, g_qcc.pu, NULL, NULL, &sw) &&
+             cc_matmul(qcc_tensor(&B->out), g_qcc.pg, 0, g_qcc.ph, 0, L) &&
+             cc_ew(g_qcc.px, g_qcc.px, g_qcc.ph, NULL, g_qcc.pmod, &g2);
+    }
+    ok = ok && cc_submit(1);
+    if (!ok) {
+        if (!cc_lost()) cc_finish();
+        return 0;
+    }
+    /* the keys and values back for the CPU: its keys' heads in interleaved pairs (the device's are in halves) */
+    float *kh = malloc(n * Df * 4);
+    p->K = calloc(Lr, sizeof(float *)); p->V = calloc(Lr, sizeof(float *));
+    ok = kh && p->K && p->V;
+    for (int l = 0; ok && l < Lr; l++) {
+        p->K[l] = fmalloc(n * Df); p->V[l] = fmalloc(n * Df);
+        ok = cc_read(g_qcc.pk[l], 0, kh, n * Df * 4) && cc_read(g_qcc.pv[l], 0, p->V[l], n * Df * 4);
+        for (int r = 0; ok && r < L; r++)
+            for (int h = 0; h < H; h++) {
+                const float *src = kh + (size_t)r * D + (size_t)h * hd;
+                float *dst = p->K[l] + (size_t)r * D + (size_t)h * hd;
+                for (int j = 0; j < half; j++) { dst[2 * j] = src[j]; dst[2 * j + 1] = src[j + half]; }
+            }
+    }
+    free(kh);
+    if (!ok) {
+        if (p->K) for (int l = 0; l < Lr; l++) { free(p->K[l]); free(p->V[l]); }
+        free(p->K); free(p->V); p->K = p->V = NULL;
+        return 0;
+    }
+    p->L = L;
+    g_qcc.prefix_gen = p->gen;   /* pk and pv hold this prefix already: qcc_prefix does not send it up again */
     return 1;
 }
 
