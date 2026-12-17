@@ -182,7 +182,7 @@ make iobench.exe              # disk benchmark, useful before committing to the 
 
 Warnings about `#pragma comment` and unused variables are normal (MSVC-isms gcc ignores). The engine banner should print `idot: avx-vnni` on VNNI-capable CPUs — if it says avx2, you built without `ARCH=native`.
 
-### ⚠️ Smart App Control will block your fresh binary
+### Smart App Control may block an unsigned binary
 
 On Windows 11 machines with **Smart App Control** enforced (`VerifiedAndReputablePolicyState = 1`), running your self-compiled `colibri.exe` fails with:
 
@@ -190,17 +190,27 @@ On Windows 11 machines with **Smart App Control** enforced (`VerifiedAndReputabl
 Program 'colibri.exe' failed to run: An Application Control policy has blocked this file
 ```
 
-This is not Defender and not Mark-of-the-Web — SAC blocks *all* unsigned, unknown binaries, which includes anything you compile yourself. **Fix:** Windows Security → App & browser control → Smart App Control settings → **Off**, then **reboot** (the policy only reloads on restart). Note SAC is one-way: re-enabling later requires resetting Windows. If the settings page is missing, the registry equivalent is setting `HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState` to `0` (admin PowerShell), then rebooting. Check your current state before touching anything:
+Smart App Control is a machine-wide execution protection, separate from Defender
+and Mark-of-the-Web. It can block unsigned or unrecognized engines and build tools.
+**Do not disable it or change its policy registry values just to run Colibri.**
+Check the current state without changing it:
 
 ```powershell
 (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy").VerifiedAndReputablePolicyState
 # 0 = off, 1 = enforced, 2 = evaluation
 ```
 
+If a binary is blocked, verify where it came from and consult your administrator
+for an organization-approved signing and execution workflow. An isolated Linux
+VM or an approved WSL environment is another way to build and run the Linux engine
+without weakening the Windows host's policy. Prebuilt archives are not guaranteed
+to satisfy your signing policy; downloading one is not an approval to bypass it.
+
 SAC can also block the compiler itself: right after `pacman` installs gcc, its own
-`collect2.exe` is unknown to SAC until the cloud verdict arrives (two hours, in #1900),
-and gcc only says `cannot execute 'collect2.exe': CreateProcess: No such file or
-directory`. The fix is the same (SAC off and a reboot), or waiting for the verdict.
+`collect2.exe` may not yet have a reputation verdict (two hours, in #1900), and gcc
+only says `cannot execute 'collect2.exe': CreateProcess: No such file or directory`.
+Wait for the verdict or use your administrator's approved toolchain; keep the
+machine-wide protection enabled.
 
 ## 3. Build the CUDA DLL (GPU tier)
 
@@ -257,8 +267,8 @@ Size `CUDA_EXPERT_GB` so dense (~10 GB) + experts + working set stays under your
 | Symptom | Cause | Fix |
 |---|---|---|
 | `'printf' is not recognized` / `The system cannot find the path specified` during `make colibri.exe` | scoop MinGW has no `sh.exe`; make fell back to cmd.exe (#478) | §0 — use MSYS2/w64devkit, or `set PATH=%PATH%;C:\msys64\usr\bin` |
-| `An Application Control policy has blocked this file` | Smart App Control | §2 — turn SAC off + **reboot** |
-| `cannot execute 'collect2.exe': CreateProcess: No such file or directory` | Smart App Control blocked the freshly installed compiler (#1900) | §2: SAC off and a reboot, or wait for SAC's verdict |
+| `An Application Control policy has blocked this file` | Smart App Control | §2 — keep SAC enabled; use an approved signing/execution workflow or an isolated Linux environment |
+| `cannot execute 'collect2.exe': CreateProcess: No such file or directory` | Smart App Control blocked the freshly installed compiler (#1900) | §2 — wait for SAC's verdict or use an approved toolchain; do not disable the policy |
 | `storage size of 'r' isn't known` / `implicit declaration of function 'getrusage'`, or `make` stops with "builds for x86_64-pc-msys" (or cygwin) | the gcc that ran is MSYS2's own (the plain `gcc` package, or the "MSYS2 MSYS" shell): it targets the MSYS runtime, not Windows, and does not define `_WIN32` (#1979) | open "MSYS2 UCRT64", `pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp`, check that `gcc -dumpmachine` says `x86_64-w64-mingw32` |
 | `cannot find -lgomp` / "have you installed the static version of the gomp library?" at the link | MSYS2's gcc 16 no longer pulls libgomp (#1900): `-fopenmp -static` needs `libgomp.a`, which now ships in its own package (#2612). `gcc -print-file-name=libgomp.a` printing just `libgomp.a` confirms it | `pacman -S --needed mingw-w64-ucrt-x86_64-libgomp` (`make`, `setup.sh` and `coli setup` all point at it) |
 | `make qwen38` (or glm53, inkling, kimi_k3, olmoe, deepseek_v41) ends in `undefined reference to ...` | older tree: no bare target for that engine, make compiled the `.c` alone (#1945) | update, or name the binary: `make qwen38.exe ...` |

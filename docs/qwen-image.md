@@ -226,10 +226,11 @@ Commands (TAB completes them, and the sizes after `/size`):
 The first size, steps and seed can also be given as flags:
 `coli chat --model ... --size 1024x576 --steps 12 --seed 42`.
 
-If a `coli serve` with this model is already running on `127.0.0.1:8000`,
-`coli chat` attaches to it instead of loading a second engine (the model stays
-loaded after you quit). `--attach URL` picks another server, `--no-attach`
-forces a private engine.
+`coli chat` starts a private engine by default. To reuse a `coli serve` you trust,
+use `coli chat --attach` for `127.0.0.1:8000`, or `--attach URL` to explicitly
+choose another server (the model stays loaded after you quit). A listener on
+localhost alone does not establish who owns it. `--no-attach` remains accepted
+for compatibility with scripts that already request a private engine.
 
 ## One image from the command line
 

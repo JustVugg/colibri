@@ -1680,6 +1680,79 @@ class ProtocolTest(unittest.TestCase):
         finally:
             listener.close()
 
+    def test_private_server_reports_its_own_bound_port_only_after_loading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready.json"
+            bound = []
+            real_server = APIServer
+            engine = unittest.mock.Mock()
+            engine.process.poll.return_value = None
+            engine.context_limit = 4096
+            engine.max_tokens = 16
+            family = family_by_id("glm")
+
+            def make_server(*args, **kwargs):
+                server = real_server(*args, **kwargs)
+                bound.append(server)
+                return server
+
+            def load_engine(*args, **kwargs):
+                self.assertFalse(ready.exists())
+                self.assertGreater(bound[0].server_port, 0)
+                return engine
+
+            def run_server(server):
+                self.assertEqual(json.loads(ready.read_text(encoding="utf-8")),
+                                 {"port": server.server_port})
+                self.assertIs(server.engine, engine)
+
+            with patch("openai_server.ARCH", openai_server.ARCH), \
+                 patch("openai_server.CHAT_FLAVOR", openai_server.CHAT_FLAVOR), \
+                 patch("openai_server.APIServer", side_effect=make_server), \
+                 patch.object(APIServer, "serve_forever", run_server), \
+                 patch("openai_server.Engine", side_effect=load_engine), \
+                 patch("openai_server.detect_chat_flavor", return_value=None), \
+                 patch("openai_server.engine_concurrency", return_value=1), \
+                 patch("openai_server.keep_engine"), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                serve("model", port=0, model_id="test", engine="unused",
+                      family=family, ready_file=str(ready))
+            engine.close.assert_called_once()
+            self.assertEqual(bound[0].socket.fileno(), -1)
+
+    def test_private_readiness_file_does_not_overwrite_existing_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready.json"
+            ready.write_text("existing", encoding="utf-8")
+            engine = unittest.mock.Mock()
+            engine.context_limit = 4096
+            with patch("openai_server.ARCH", openai_server.ARCH), \
+                 patch("openai_server.CHAT_FLAVOR", openai_server.CHAT_FLAVOR), \
+                 patch("openai_server.Engine", return_value=engine), \
+                 patch("openai_server.detect_chat_flavor", return_value=None), \
+                 patch("openai_server.engine_concurrency", return_value=1), \
+                 patch("openai_server.keep_engine"), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(FileExistsError):
+                    serve("model", port=0, model_id="test", engine="unused",
+                          family=family_by_id("glm"), ready_file=str(ready))
+            self.assertEqual(ready.read_text(encoding="utf-8"), "existing")
+            engine.close.assert_called_once()
+
+    def test_failed_engine_never_publishes_private_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready.json"
+            error = openai_server.EngineLoadError("nomem", "test load failure")
+            with patch("openai_server.ARCH", openai_server.ARCH), \
+                 patch("openai_server.CHAT_FLAVOR", openai_server.CHAT_FLAVOR), \
+                 patch("openai_server.Engine", side_effect=error), \
+                 patch("openai_server.detect_chat_flavor", return_value=None), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    serve("model", port=0, model_id="test", engine="unused",
+                          family=family_by_id("glm"), ready_file=str(ready))
+            self.assertFalse(ready.exists())
+
 
 class ChatRedirectTest(unittest.TestCase):
     """The API's own address, where the dashboard was before the chat UI, sends a browser on to
