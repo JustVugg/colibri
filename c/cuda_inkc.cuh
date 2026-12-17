@@ -1136,6 +1136,7 @@ static int cc_relattn_gqa_nsp(const CcRelAttn *p, int nc, size_t part_bytes) {
  * from kvs (float32), tau on the row's score (scale q.k + the relative term), the relative projection transposed to
  * fp16 pairs (relT, ccg_pf_relT_k). BN 64 keeps the output sum across the tiles in float32, as theirs */
 __global__ static void ccg_pf_relT_k(const float *relp, __half2 *relT, int ext) {   /* relp [16][ext] -> relT [ext][8] */
+    COLI_PDL_WAIT();
     const int d = (int)(blockIdx.x * 256 + threadIdx.x);
     if (d >= ext) return;
 #pragma unroll
@@ -1192,8 +1193,8 @@ template <int G>
 __global__ static void __launch_bounds__(128, 2) ccg_relattn_tc_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
         const unsigned char *__restrict__ vc, const float *__restrict__ kvs, const float *__restrict__ r, const float *__restrict__ relp,
         const float *__restrict__ tau, CcRelAttn p, float *__restrict__ part, const int *__restrict__ pb_ptr) {
-#if CCG_PF_BODY
     COLI_PDL_WAIT();
+#if CCG_PF_BODY
     __shared__ __align__(16) __half sk[2][CCG_TC_TILE][CCG_TC_LD];
     __shared__ __align__(16) __half sv[2][CCG_TC_TILE][CCG_TC_LD];
     __shared__ float sks[2][CCG_TC_TILE], svs[2][CCG_TC_TILE], sb[2][G][CCG_TC_TILE], rs[G][16];
@@ -1486,8 +1487,8 @@ template <int BN>
 __global__ static void __launch_bounds__(128) ccg_relattn_pf_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
         const unsigned char *__restrict__ vc, float *__restrict__ o, const float *__restrict__ kvs, const float *__restrict__ r,
         const __half2 *__restrict__ relT, const float *__restrict__ tau, CcRelAttn p) {
-#if CCG_PF_BODY
     COLI_PDL_WAIT();
+#if CCG_PF_BODY
     constexpr int BM = 64, D = 128, NK8 = BN / 8, NK16 = BN / 16, NP8 = BN / 16;
     constexpr bool ACC32 = BN == 64;
     const int h = (int)blockIdx.x, q_base = (int)blockIdx.y * BM, M = p.S;
