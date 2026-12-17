@@ -360,6 +360,9 @@ typedef struct { int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
                  int q_off, q_row, o_off, o_row, k_off, v_off, ks_off, vs_off, kv_row;
                  int r_off, r_row, relp_off, tau_off; float scale;
                  int has_sink, sink_off; } CcRelAttn;
+/* ink2_attn_ep's epilogue: gate (rows as the output's) and oh (halves) for the join, kd (floats, K at kd_k, V at kd_v)
+ * for the rings' writer; a NULL one is not taken */
+typedef struct { CcBuf *gate, *oh, *kd; size_t kd_k, kd_v; } CcInk2Ep;
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } CcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } CcInk2Clip;
 typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; } CcInk2Dconv;
@@ -830,6 +833,12 @@ typedef struct ColiCudaChainOps {
     int  (*relattn_kv8)(int on);
     /* ink2_kv8_put: rows s0..S-1 of kvs (row s at s * KV * hd, V vs_off on) into fp8 rings at slots (pb + s) % cap */
     int  (*ink2_kv8_put)(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off);
+    /* ink2_attn_ep: a lone decode row's attention epilogue for the next relattn_pb and ink2_kv_put, as the reference
+     * engine's k_ink_flash_gqa_merge_h2: e given, the split's join multiplies its output by sigmoid(gate) (ew's
+     * CC_EW_SIGMUL, the same bits) and writes it also as halves to oh (the next ink2_f8mv on that output then reads them
+     * without converting), and the fp8 rings' writer copies K and V rows (row s at s * kvo) to kd at kd_k and kd_v as
+     * well. e NULL: returns what the calls since took (1 the gate and the halves, 2 the K/V copy) and clears it */
+    int  (*ink2_attn_ep)(const CcInk2Ep *e);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1236,6 +1245,11 @@ static inline int cc_relattn_kv8(int on) { return cc_relattn_kv8_ready() ? cc_op
 static inline int cc_ink2_kv8_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off) {
     return cc_relattn_kv8_ready() ? cc_ops()->ink2_kv8_put(kc, vc, kvs, pb, s0, S, KV, hd, cap, vs_off) : 0;
 }
+static inline int cc_ink2_attn_ep_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_attn_ep) + sizeof o->ink2_attn_ep && o->ink2_attn_ep;
+}
+static inline int cc_ink2_attn_ep(const CcInk2Ep *e) { return cc_ink2_attn_ep_ready() ? cc_ops()->ink2_attn_ep(e) : 0; }
 static inline int cc_ink2_f8mv_ok(void) {
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_f8mv) + sizeof o->ink2_f8mv && o->ink2_f8mv;

@@ -296,6 +296,33 @@ __global__ static void ccg_relattn_join_k(const float *part, const float *tau, f
     COLI_PDL_WAIT();
     ccg_relattn_join_row(part, tau, o, p, nc, (int)blockIdx.x, (int)blockIdx.y, (int)threadIdx.x);
 }
+/* ink2_attn_ep's join (a lone row, heads of 128, the output at o_off 0): the join's value, then ew's CC_EW_SIGMUL with the
+ * gate (a * cc_sig(b)) and the halves ink2_f8mv's ccg_f2h2_k would write (__floats2half2_rn of a channel pair), as the
+ * reference engine's k_ink_flash_gqa_merge_h2: the same bits as the join, the ew and the conversion one after another */
+__global__ static void ccg_relattn_join_ep_k(const float *part, const float *tau, float *o, CcRelAttn p, int nc, const float *g,
+                                             __half2 *oh) {
+    COLI_PDL_WAIT();
+    const int h = (int)blockIdx.x, tid = (int)threadIdx.x;
+    if (tid >= 128) return;   /* whole warps: hd is 128 */
+    ccg_relattn_join_row(part, tau, o, p, nc, h, 0, tid);
+    const int j = h * 128 + tid;
+    const float v = o[j] * cc_sig(g[j]);
+    o[j] = v;
+    const float w = __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    if (!(tid & 1)) oh[j >> 1] = __floats2half2_rn(v, w);
+}
+/* ink2_attn_ep's state: the epilogue the next relattn_pb and ink2_kv_put take, what they took, and the output whose halves
+ * the join wrote (h_src, at h_dst: the next ink2_f8mv on it skips its conversion) */
+static CcInk2Ep g_ink2_ep;
+static int g_ink2_ep_on, g_ink2_ep_done;
+static const float *g_ink2_h_src;
+static const void *g_ink2_h_dst;
+static int cc_ink2_attn_ep(const CcInk2Ep *e) {
+    if (e) { g_ink2_ep = *e; g_ink2_ep_on = 1; g_ink2_ep_done = 0; return 1; }
+    const int d = g_ink2_ep_done;
+    g_ink2_ep_on = 0; g_ink2_ep_done = 0; g_ink2_ep = CcInk2Ep{};
+    return d;
+}
 
 /* one block of 256 per row: every vector's sums in one pass, the warps' joined in order */
 /* the outputs of up to four queries (ink2_mix_n): query z's at y[z], its weights qs floats on from the one before; cat:
@@ -1698,6 +1725,7 @@ static int cc_relattn_pf(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
 #endif
 }
 static int cc_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau, const CcRelAttn *p) {
+    g_ink2_h_src = nullptr;
     CcCtx *c = live();
     if (!c || !p || p->hd > 256 || p->hd < 1 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
     if (p->S <= 0) return 1;
@@ -1747,15 +1775,19 @@ __global__ static void ccg_ink2_kv_put_k(KT *kc, KT *vc, const float *kvs, const
 }
 /* the fp8 rings' writer: a block of 128 a (KV head, row s0 + y), K and V of row s at slot (pb + s) % cap (pb from pb_ptr
  * when given), from kvs (row s at s * kvo, V vs_off on), as the reference engine's k_ink_kv_write */
+/* kd (ink2_attn_ep): the K and V rows also as floats to kd at kd_k and kd_v (row s at s * kvo), the copy
+ * ink2cc_attn_post makes for the host's cache */
 __global__ static void __launch_bounds__(128) ccg_kv8_put_k(unsigned char *kc, unsigned char *vc, const float *kvs, const int *pb_ptr,
-                                                            int pbh, int s0, int cap, int vs_off, int kvo) {
+                                                            int pbh, int s0, int cap, int vs_off, int kvo, float *kd, long kd_k, long kd_v) {
     COLI_PDL_WAIT();
     __shared__ float sk[4], sv[4];
     const int h = (int)blockIdx.x, s = s0 + (int)blockIdx.y, d = (int)threadIdx.x;
     const int pb = pb_ptr ? *pb_ptr : pbh;
     const long row = (long)h * cap + (long)((pb + s) % cap), src = (long)s * kvo + h * 128 + d;
-    ccg_kv8_row(kc + row * CC_KV8_ROW, kvs[src], d, sk);
-    ccg_kv8_row(vc + row * CC_KV8_ROW, kvs[(long)vs_off + src], d, sv);
+    const float kv = kvs[src], vv = kvs[(long)vs_off + src];
+    ccg_kv8_row(kc + row * CC_KV8_ROW, kv, d, sk);
+    ccg_kv8_row(vc + row * CC_KV8_ROW, vv, d, sv);
+    if (kd) { kd[kd_k + src] = kv; kd[kd_v + src] = vv; }
 }
 __global__ static void __launch_bounds__(128) ccg_kv8_put_rows_k(const unsigned long long *ktab, const unsigned long long *vtab,
                                                                  const float *kvs, const int *pos, int cap, int vs_off, int kvo) {
@@ -1773,7 +1805,7 @@ static int cc_ink2_kv8_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int
         (size_t)KV * cap * CC_KV8_ROW > kc->bytes || (size_t)KV * cap * CC_KV8_ROW > vc->bytes) return 0;
     if (S <= s0) return 1;
     coli_launch(ccg_kv8_put_k, dim3((unsigned)KV, (unsigned)(S - s0)), 128, 0, c->stream, (unsigned char *)fpw(kc), (unsigned char *)fpw(vc),
-                fp(kvs), (const int *)nullptr, pb, s0, cap, vs_off, KV * hd);
+                fp(kvs), (const int *)nullptr, pb, s0, cap, vs_off, KV * hd, (float *)nullptr, 0L, 0L);
     return launched(c, "ink2 kv8 put");
 }
 /* relattn_kv8: the rings in fp8 for the calls after (relattn, relattn_pb, relattn_rows, ink2_kv_put, ink2_kv_put_rows);
@@ -1785,6 +1817,7 @@ static int cc_relattn_kv8_set(int on) {
 }
 static int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                          CcBuf *pb_buf, CcBuf *part_buf, int nc, const CcRelAttn *p) {
+    g_ink2_h_src = nullptr;
     CcCtx *c = live();
     if (!c || !p || !pb_buf || p->hd > 256 || p->hd < 1 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
     if (p->S <= 0) return 1;
@@ -1793,7 +1826,15 @@ static int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, C
         if (!cc_relattn_split_tiles(c, q, kc, vc, kvs, r, relp, tau, p, nc, fpw(part_buf), (const int *)fp(pb_buf)))
             CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, fpw(part_buf),
                          (const int *)fp(pb_buf));
-        coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(part_buf), fp(tau), fpw(o), *p, nc);
+        const CcInk2Ep &e = g_ink2_ep;
+        if (g_ink2_ep_on && p->S == 1 && p->hd == 128 && p->o_off == 0 && e.gate && e.oh && e.gate->bytes >= (size_t)p->H * 128 * 4 &&
+            e.oh->bytes >= (size_t)p->H * 128 * 2 && o->bytes >= (size_t)p->H * 128 * 4) {
+            coli_launch(ccg_relattn_join_ep_k, dim3((unsigned)p->H, 1u), 256, 0, c->stream, fp(part_buf), fp(tau), fpw(o), *p, nc, fp(e.gate),
+                        reinterpret_cast<__half2 *>(fpw(e.oh)));
+            g_ink2_ep_done |= 1;
+            g_ink2_h_src = fp(o); g_ink2_h_dst = fp(e.oh);
+        } else
+            coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(part_buf), fp(tau), fpw(o), *p, nc);
         return launched(c, "relattn pb split");
     }
     CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, (float *)nullptr, (const int *)fp(pb_buf));
@@ -1805,8 +1846,13 @@ static int cc_ink2_kv_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb_buf, int S
     if (S <= 0) return 1;
     if (g_cc_rel8) {
         if (hd != 128) return 0;
+        const CcInk2Ep &e = g_ink2_ep;
+        const size_t kvn = (size_t)S * KV * hd;
+        const int cp = g_ink2_ep_on && e.kd && (e.kd_k + kvn) * 4 <= e.kd->bytes && (e.kd_v + kvn) * 4 <= e.kd->bytes;
         coli_launch(ccg_kv8_put_k, dim3((unsigned)KV, (unsigned)S), 128, 0, c->stream, (unsigned char *)fpw(kc), (unsigned char *)fpw(vc), fp(kvs),
-                    (const int *)fp(pb_buf), 0, 0, cap, vs_off, KV * hd);
+                    (const int *)fp(pb_buf), 0, 0, cap, vs_off, KV * hd, cp ? fpw(e.kd) : (float *)nullptr, cp ? (long)e.kd_k : 0L,
+                    cp ? (long)e.kd_v : 0L);
+        if (cp) g_ink2_ep_done |= 2;
         return launched(c, "ink2 kv8 put");
     }
     const long total = (long)S * KV * hd;
@@ -2081,6 +2127,9 @@ __global__ static void __launch_bounds__(256) ccg_ink2_f8mv_k(CcF8Mv mp, int K) 
 static int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo,
                         CcBuf *xh) {
     CcCtx *c = live();
+    const float *hsrc = g_ink2_h_src;   /* the halves the join wrote count for this call alone */
+    const void *hdst = g_ink2_h_dst;
+    g_ink2_h_src = nullptr;
     if (!c || !t || n < 1 || n > 5 || !xh) return 0;
     CcF8Mv mp = {};
     CcF2H cv = {};
@@ -2111,7 +2160,9 @@ static int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const 
         mp.X[i] = cv.y[j];
     }
     mp.count = n;
-    coli_launch(ccg_f2h2_k, dim3((unsigned)((K / 2 + 255) / 256), (unsigned)nx), 256, 0, c->stream, cv, K / 2);
+    /* the attention's output whose halves its join wrote (ink2_attn_ep): already in xh */
+    const int ready = nx == 1 && hsrc && cv.x[0] == hsrc && (const void *)cv.y[0] == hdst;
+    if (!ready) coli_launch(ccg_f2h2_k, dim3((unsigned)((K / 2 + 255) / 256), (unsigned)nx), 256, 0, c->stream, cv, K / 2);
     coli_launch(ccg_ink2_f8mv_k, dim3((unsigned)((mp.cumN[n] + 7) / 8)), 256, 0, c->stream, mp, K);
     return launched(c, "ink2 f8mv");
 }

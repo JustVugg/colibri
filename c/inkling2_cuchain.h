@@ -105,6 +105,9 @@ typedef struct {
     unsigned long long mx_g_capture, mx_g_launch, mx_g_eager;   /* the multiplexed steps' whole-forward graphs */
     /* a prompt chunk's K/V rows to the host's cache on a thread of their own while the next chunk runs (ink2cc_kvw) */
     pthread_t kvw_t; int kvw_on, kvw_n, kvw_pb, kvw_ndq, kvw_done; int *kvw_dq; Model *kvw_m;
+    /* what the layer's attention epilogue took (ink2cc_attn_dyn_pb's cc_ink2_attn_ep): 1 the gate and the halves, 2 the
+     * K/V copy; ink2cc_attn_post skips them */
+    int ep_done;
 } Ink2CuChain;
 #define INK2CC_MXR 16   /* a multiplexed step's rows at most (KV_SLOTS <= 16): the tables' stride */
 typedef struct Ink2ccConv {
@@ -1011,9 +1014,22 @@ static int ink2cc_attn_dyn_pb(Ink2CuChain *ch, Model *m, int i, int v, int n, in
     CcRelAttn a = {n, H, KV, hd, 0, cap, local ? c->window : 0, L_EXT(c, i), dr,
                     0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
                     (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
-    return cc_relattn_pb(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts,
-                         ch->pb_dev, nc >= 2 ? ch->rel_part : NULL, nc, &a) &&
-           cc_ink2_kv_put(ch->kc[v], ch->vc[v], ch->kvs, ch->pb_dev, n, KV, hd, cap, (int)vs);
+    /* a lone row: the join with the gate and the halves the output projection reads, and the rings' writer with the
+     * K/V copy to the host's staging (ink2cc_attn_post's, the device layers' place: dl), as the reference engine's
+     * k_ink_flash_gqa_merge_h2 and k_ink_kv_write. COLI_INK2_ATTN_EP=0: each its own launch */
+    static int ep_on = -1;
+    if (ep_on < 0) { const char *e = getenv("COLI_INK2_ATTN_EP"); ep_on = !(e && *e == '0'); }
+    const size_t reg = (size_t)2 * (ch->dm_rows > 0 ? ch->dm_rows : CC_MOE_FRAME_ROWS) * ch->kvo_max;
+    const int ep = ep_on && n == 1 && ch->f8xh && cc_ink2_attn_ep_ready();
+    if (ep) {
+        const CcInk2Ep e = {ch->gt, ch->f8xh, ch->kvl, (size_t)v * reg, (size_t)v * reg + reg / 2};
+        cc_ink2_attn_ep(&e);
+    }
+    const int ok = cc_relattn_pb(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts,
+                                 ch->pb_dev, nc >= 2 ? ch->rel_part : NULL, nc, &a) &&
+                   cc_ink2_kv_put(ch->kc[v], ch->vc[v], ch->kvs, ch->pb_dev, n, KV, hd, cap, (int)vs);
+    ch->ep_done = ep ? cc_ink2_attn_ep(NULL) : 0;
+    return ok;
 }
 /* attention post-relattn (independent of pb): gate, K/V host-staging copy, o_proj */
 /* the attention's output projection: a lone row through its fp8 matrix (ink2cc_af8) by the reference engine's kernel */
@@ -1046,11 +1062,16 @@ static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvds
     Cfg *c = &m->c;
     int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
     size_t vs = ch->vs_off;
+    /* the epilogue's (ink2cc_attn_dyn_pb): the gate in the join, the K/V copy in the rings' writer, on the device
+     * layers' place (kvl at the layer's region) alone */
+    const int ep = ch->ep_done;
+    ch->ep_done = 0;
     CcEw gate = {CC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    if (!cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate)) return 0;
+    if (!(ep & 1) && !cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate)) return 0;
     const int side = kvdst == ch->kvl && n > CC_MOE_FRAME_ROWS && ink2cc_kvd_async_on() && cc_side_begin();
     int ok;
-    if (!side && n <= CC_MOE_FRAME_ROWS) {   /* a decode step's K and V rows: one launch for both (a grid of two regions) */
+    if ((ep & 2) && kvdst == ch->kvl) ok = 1;
+    else if (!side && n <= CC_MOE_FRAME_ROWS) {   /* a decode step's K and V rows: one launch for both (a grid of two regions) */
         const CcRegion kv[2] = {{ko, 0, (size_t)n * kvo}, {ko + vstride, vs, (size_t)n * kvo}};
         ok = cc_copy_regions(kvdst, ch->kvs, kv, 2);
     } else ok = cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
