@@ -8676,10 +8676,12 @@ __device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
         xs[i] = __floats2half2_rn(x[16 * g + j], x[16 * g + 8 + j]);
     }
 }
+/* gate and up of slot blockIdx.y: x in half2 in shared memory (nv4_x), the hidden row out in half in the groups'
+ * order (hh: slot k's I halves at k * I), which the down kernel reads where it is (L1) */
 __global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
-        const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+        const int *__restrict__ ids, __half *__restrict__ hh, CcMoe p, const char *__restrict__ stg, size_t sslot) {
     COLI_PDL_WAIT();
-    __shared__ alignas(16) __half2 xs[MOE_DIM_MAX / 2];
+    __shared__ alignas(16) __half2 xh[MOE_DIM_MAX / 2];
     const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, feat = (int)blockIdx.x * 16 + sub;
     const int e = ids[p.i_off + k];
     if (e < 0) return;
@@ -8687,7 +8689,7 @@ __global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__res
     if (!ex.g) return;
     const int pc = stg ? ((const int *)stg)[k] : -1;   /* a host expert the staging holds (moe_bd_gu_k's) */
     if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
-    nv4_x(x + p.x_off, p.D, xs);
+    nv4_x(x + p.x_off, p.D, xh);
     __syncthreads();
     if (feat >= p.I) return;
     const int nu = p.D / 32;
@@ -8695,34 +8697,31 @@ __global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__res
     const unsigned char *rg = (const unsigned char *)ex.g + (size_t)feat * rb, *ru = (const unsigned char *)ex.u + (size_t)feat * rb;
     float ag = 0.f, au = 0.f;
 #pragma unroll 2
-    for (int u = lg; u < nu; u += 16) { ag += nv4_unit(rg, u, xs + u * 16); au += nv4_unit(ru, u, xs + u * 16); }
+    for (int u = lg; u < nu; u += 16) { ag += nv4_unit(rg, u, xh + u * 16); au += nv4_unit(ru, u, xh + u * 16); }
 #pragma unroll
     for (int o = 8; o >= 1; o >>= 1) { ag += __shfl_xor_sync(0xFFFFFFFFu, ag, o); au += __shfl_xor_sync(0xFFFFFFFFu, au, o); }
     const float kg = moe_esc(tab, p, e).x;
-    if (lg == 0) hid[(size_t)k * p.I + feat] = moe_glu(p, ag * kg, au * kg);
+    const int j = feat & 15;   /* feature 16 g + j: half 2 (8 g + j % 8) + j / 8 */
+    if (lg == 0) hh[(size_t)k * p.I + 2 * ((feat & ~15) / 2 + (j & 7)) + (j >> 3)] = __float2half_rn(moe_glu(p, ag * kg, au * kg));
 }
 __global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
-        float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+        const __half2 *__restrict__ hh, float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
     COLI_PDL_WAIT();
-    __shared__ alignas(16) __half2 hs[MOE_DIM_MAX / 2];
     const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, r0 = ((int)blockIdx.x * 16 + sub) * 2;
     const int e = ids[p.i_off + k];
-    if (e < 0) return;
+    if (e < 0 || r0 >= p.D) return;
     CcExpert ex = tab[p.t_off + e];
     if (!ex.g) return;
     const int pc = stg ? ((const int *)stg)[k] : -1;
     if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
-    const float *h = hid + (size_t)k * p.I;
-    nv4_x(h, p.I, hs);
-    __syncthreads();
-    if (r0 >= p.D) return;
+    const __half2 *h = hh + (size_t)k * (p.I / 2);
     const int nu = p.I / 32;
     const size_t rb = (size_t)(p.I / 64) * 36;
     const unsigned char *d0 = (const unsigned char *)ex.d + (size_t)r0 * rb, *d1 = d0 + rb;
     const bool two = r0 + 1 < p.D;
     float y0 = 0.f, y1 = 0.f;
 #pragma unroll 2
-    for (int u = lg; u < nu; u += 16) { y0 += nv4_unit(d0, u, hs + u * 16); if (two) y1 += nv4_unit(d1, u, hs + u * 16); }
+    for (int u = lg; u < nu; u += 16) { y0 += nv4_unit(d0, u, h + u * 16); if (two) y1 += nv4_unit(d1, u, h + u * 16); }
 #pragma unroll
     for (int o = 8; o >= 1; o >>= 1) { y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, o); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, o); }
     if (lg == 0) {
@@ -8732,16 +8731,18 @@ __global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__res
     }
 }
 /* COLI_CUDA_MOE_NV4 (on): a decode step's single row of NVFP4 experts on moe_nv4_gu_k / moe_nv4_dn_k, with SiTU-GLU
- * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range) */
+ * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range); hid's gate and up part holds the
+ * hidden rows in half (K * I / 2 floats) */
 static int moe_nv4_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
                           const char *stg, size_t sslot) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_NV4"); on = !(e && *e == '0'); }
     const int td = p->fmt_d ? p->fmt_d : p->fmt;
-    if (!on || p->fmt != 140 || td != 140 || p->S != 1 || p->act != 1 || p->planar || p->D % 64 || p->I % 64 || p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX ||
-        ((uintptr_t)(x + p->x_off) & 7)) return 0;
-    coli_launch(moe_nv4_gu_k, dim3((unsigned)((p->I + 15) / 16), (unsigned)p->K), 256, 0, st, tab, x, ids, hid, *p, stg, sslot);
-    coli_launch(moe_nv4_dn_k, dim3((unsigned)((p->D + 31) / 32), (unsigned)p->K), 256, 0, st, tab, ids, hid, *p, stg, sslot);
+    if (!on || p->fmt != 140 || td != 140 || p->S != 1 || p->act != 1 || p->planar || p->D % 64 || p->I % 64 ||
+        p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX) return 0;
+    __half *hh = reinterpret_cast<__half *>(hid);
+    coli_launch(moe_nv4_gu_k, dim3((unsigned)(p->I / 16), (unsigned)p->K), 256, 0, st, tab, x, ids, hh, *p, stg, sslot);
+    coli_launch(moe_nv4_dn_k, dim3((unsigned)((p->D + 31) / 32), (unsigned)p->K), 256, 0, st, tab, ids, (const __half2 *)hh, hid, *p, stg, sslot);
     return cuda_ok(cudaGetLastError(), "chain moe nvfp4 launch");
 }
 static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
