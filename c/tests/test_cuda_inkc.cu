@@ -73,12 +73,37 @@ static void test_sconv(int C, int CK, int S1, int S2) {
 
 /* every case on the tiles (ccg_relattn_tile_k, H / KVH <= 4) and off them: where the rest is a block a
  * (head, row) over every tile (not the decode's split), the two the same bits */
+/* the fp8 rings' row (relattn_kv8) from the CPU: the e4m3 code nearest each val / sc by search over the codes, ties to the
+ * even code (the device writer's rounding), sc = amax / 448 (1 for zeros) at byte 128 */
+static float kv8_dec(unsigned b) {
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    float v = e ? ldexpf(1.f + m / 8.f, (int)e - 7) : m * 0.001953125f;
+    return (b & 0x80u) ? -v : v;
+}
+static void kv8_pack_ref(unsigned char *row, const float *x) {
+    float am = 0.f;
+    for (int d = 0; d < 128; d++) am = fmaxf(am, fabsf(x[d]));
+    const float sc = am > 0.f ? am * (1.0f / 448.0f) : 1.0f;
+    for (int d = 0; d < 128; d++) {
+        const float v = fminf(fmaxf(x[d] / sc, -448.f), 448.f), a = fabsf(v);
+        unsigned best = 0; float be = 1e30f;
+        for (unsigned c = 0; c < 127; c++) {
+            const float e = fabsf(kv8_dec(c) - a);
+            if (e < be || (e == be && !(c & 1))) { be = e; best = c; }
+        }
+        row[d] = (unsigned char)(best | (v < 0 && best ? 0x80u : 0u));
+    }
+    memcpy(row + 128, &sc, 4);
+    memset(row + 132, 0, 12);
+}
+static float kv8_get(const unsigned char *row, int d) { float sc; memcpy(&sc, row + 128, 4); return kv8_dec(row[d]) * sc; }
 static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink, int H, int KVH) {
     int kvd = KVH * hd, Tn = pos_base + S, koff = 32, roff = 16, poff = 24, toff = 8, soff = toff + S + 3;
     std::vector<float> q = fvec((size_t)S * H * hd, 1.f), kt = fvec((size_t)Tn * kvd, 1.f), vt = fvec((size_t)Tn * kvd, 1.f);
     std::vector<float> r = fvec((size_t)S * H * dr, 0.5f), relp = fvec((size_t)dr * ext, 0.5f), snk = fvec((size_t)S * H, 3.f), tau(S);
     for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 1000) / 2000.f;
     float scale = 1.f / sqrtf((float)hd);
+    auto mkref = [&](const std::vector<float> &kt, const std::vector<float> &vt) {
     std::vector<float> ref((size_t)S * H * hd);
     for (int s = 0; s < S; s++) for (int h = 0; h < H; h++) {
         int kvh = h / (H / KVH), qpos = pos_base + s, t0 = window > 0 && qpos - window + 1 > 0 ? qpos - window + 1 : 0, n = qpos - t0 + 1;
@@ -98,6 +123,9 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             ref[((size_t)s * H + h) * hd + d] = (float)a;
         }
     }
+    return ref;
+    };
+    std::vector<float> ref = mkref(kt, vt);
     size_t nr = (size_t)koff + (size_t)KVH * cap * hd;
     std::vector<float> kr(nr), vr(nr);
     for (int t = 0; t < pos_base; t++) for (int h = 0; h < KVH; h++) {
@@ -156,6 +184,62 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             if (diff) fails++;
         }
         T->free(bkh); T->free(bvh);
+    }
+    /* the rings in fp8 (relattn_kv8): against the reference over the rings' own values (the codes times the scales: the
+     * same floats), every path; and the writer's rows byte for byte the CPU's */
+    if (hd == 128 && T->size >= offsetof(ColiCudaChainOps, ink2_kv8_put) + sizeof T->ink2_kv8_put && T->relattn_kv8 && T->ink2_kv8_put) {
+        const size_t rb8 = (size_t)KVH * cap * 144;
+        std::vector<unsigned char> k8(rb8, 0), v8(rb8, 0);
+        std::vector<float> kq = kt, vq = vt;
+        for (int t = 0; t < pos_base; t++) for (int h = 0; h < KVH; h++) {
+            unsigned char *rk = &k8[((size_t)h * cap + t % cap) * 144], *rv = &v8[((size_t)h * cap + t % cap) * 144];
+            kv8_pack_ref(rk, &kt[(size_t)t * kvd + h * hd]); kv8_pack_ref(rv, &vt[(size_t)t * kvd + h * hd]);
+            for (int d = 0; d < 128; d++) { kq[(size_t)t * kvd + h * hd + d] = kv8_get(rk, d); vq[(size_t)t * kvd + h * hd + d] = kv8_get(rv, d); }
+        }
+        std::vector<float> ref8 = mkref(kq, vq);
+        CcBuf *bk8 = T->buf(rb8, CC_DEV), *bv8 = T->buf(rb8, CC_DEV);
+        int ok8 = bk8 && bv8 && T->begin() && T->write(bk8, 0, k8.data(), rb8) && T->write(bv8, 0, v8.data(), rb8) && T->submit(1);
+        CcRelAttn p8 = p; p8.k_off = p8.v_off = 0;
+        const int was = T->relattn_kv8(1);
+        const char *modes[3] = {"1", "0", NULL};
+        setenv("COLI_INK2_PF_ATTN", "0", 1);
+        std::vector<float> outs[3];
+        for (int k = 0; k < 3; k++) {
+            if (modes[k]) setenv("COLI_CUDA_RELATTN_TILE", modes[k], 1); else unsetenv("COLI_CUDA_RELATTN_TILE");
+            ok8 = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            outs[k] = down(bo, 0, ref.size());
+            char w8[220]; snprintf(w8, sizeof w8, "%s, fp8 rings (tiles %s)", what, modes[k] ? modes[k] : "default");
+            check(ok8 ? rel_to_max(outs[k].data(), ref8.data(), ref8.size()) : 1e30, 2e-5, w8);
+        }
+        unsetenv("COLI_CUDA_RELATTN_TILE");
+        unsetenv("COLI_INK2_PF_ATTN");
+        if (S >= 128) {   /* the prefill on the tensor cores (on by default): within fp16's rounding of the reference */
+            int okp = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            std::vector<float> ypf = down(bo, 0, ref.size());
+            char wpf[220]; snprintf(wpf, sizeof wpf, "%s, fp8 rings, prefill on the tensor cores", what);
+            check(okp ? rel_to_max(ypf.data(), ref8.data(), ref8.size()) : 1e30, 2e-2, wpf);
+        }
+        char w8r[220]; snprintf(w8r, sizeof w8r, "%s, fp8 rings against the float32 reference", what);
+        check(ok8 ? rel_to_max(outs[2].data(), ref.data(), ref.size()) : 1e30, 8e-2, w8r);
+        /* the writer: this step's S rows at pos_base.. into empty rings */
+        std::vector<float> kvsn((size_t)2 * S * kvd);
+        memcpy(&kvsn[0], &kt[(size_t)pos_base * kvd], (size_t)S * kvd * 4); memcpy(&kvsn[(size_t)S * kvd], &vt[(size_t)pos_base * kvd], (size_t)S * kvd * 4);
+        CcBuf *bkn = upf(kvsn), *bz = T->buf(rb8, CC_DEV), *bz2 = T->buf(rb8, CC_DEV);
+        std::vector<unsigned char> zero(rb8, 0);
+        int okp = bkn && bz && bz2 && T->begin() && T->write(bz, 0, zero.data(), rb8) && T->write(bz2, 0, zero.data(), rb8) &&
+                  T->ink2_kv8_put(bz, bz2, bkn, pos_base, 0, S, KVH, hd, cap, S * kvd) && T->submit(1);
+        std::vector<unsigned char> gk(rb8), gv(rb8), ek(rb8, 0), ev(rb8, 0);
+        okp = okp && T->read(bz, 0, gk.data(), rb8) && T->read(bz2, 0, gv.data(), rb8);
+        for (int s = (S > cap ? S - cap : 0); s < S; s++) for (int h = 0; h < KVH; h++) {
+            const size_t ro = ((size_t)h * cap + (size_t)(pos_base + s) % cap) * 144;
+            kv8_pack_ref(&ek[ro], &kvsn[(size_t)s * kvd + h * hd]); kv8_pack_ref(&ev[ro], &kvsn[(size_t)S * kvd + (size_t)s * kvd + h * hd]);
+        }
+        size_t bd = 0;
+        for (size_t i = 0; i < rb8; i++) bd += (gk[i] != ek[i]) + (gv[i] != ev[i]);
+        printf("  %s %s: fp8 rings' writer against the CPU's rows: %zu of %zu bytes differ\n", okp && !bd ? "ok  " : "FAIL", what, bd, 2 * rb8);
+        if (!okp || bd) fails++;
+        T->relattn_kv8(was);
+        T->free(bk8); T->free(bv8); T->free(bkn); T->free(bz); T->free(bz2);
     }
     if (H / KVH <= 4 && S <= 8 && nc >= 2 && hd == 128) {   /* the split decode on blocks of four warps a (KV head, part, row) */
         setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
@@ -939,6 +1023,9 @@ int main(void) {
     test_relattn_h(17, 40, 0, 64, 256, 64, 32, 1, 3, 1);
     test_relattn_h(9, 600, 0, 700, 128, 16, 512, 1, 24, 8);
     test_relattn_h(1, 1500, 0, 1501, 128, 16, 1024, 1, 24, 8);   /* the split decode on the KV heads */
+    test_relattn_h(300, 700, 0, 1100, 128, 16, 1024, 1, 24, 8);   /* a prompt chunk on the tensor cores: global, rings and chunk */
+    test_relattn_h(200, 1300, 512, 512, 128, 16, 1024, 1, 24, 8); /* ... a window's layer */
+    test_relattn_h(130, 0, 0, 256, 128, 16, 1024, 0, 6, 2);      /* ... the chunk alone, no sink */
     test_relattn_h(4, 2000, 1024, 1024, 128, 16, 1024, 1, 24, 8);
     test_relattn_h(8, 700, 0, 708, 64, 8, 64, 0, 8, 2);
     /* the rows ops: each row of its own conversation (KV_SLOTS places), with and without the split, a sliding window,

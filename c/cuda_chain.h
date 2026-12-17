@@ -824,6 +824,12 @@ typedef struct ColiCudaChainOps {
      * ws: the library's workspace. 1 done, 0 failed, -1 not taken (no cuBLASLt, other tensors: nothing launched) */
     int  (*ink2_f8mm)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y, const size_t *yo,
                       CcBuf *scr, CcBuf *ws);
+    /* relattn_kv8: Inkling's rings in fp8 for the calls after (relattn, relattn_pb, relattn_rows, ink2_kv_put,
+     * ink2_kv_put_rows; heads of 128): a (KV head, position) row 144 bytes, its 128 e4m3 codes of val / sc and the float
+     * sc = amax / 448 at byte 128, the reference engine's default K/V. Returns the setting before (on < 0: asks) */
+    int  (*relattn_kv8)(int on);
+    /* ink2_kv8_put: rows s0..S-1 of kvs (row s at s * KV * hd, V vs_off on) into fp8 rings at slots (pb + s) % cap */
+    int  (*ink2_kv8_put)(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1221,6 +1227,14 @@ static inline int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x,
     const ColiCudaChainOps *o = cc_ops();
     return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_f8mm) + sizeof o->ink2_f8mm && o->ink2_f8mm
                ? o->ink2_f8mm(t, n, x, xo, S, y, yo, scr, ws) : -1;
+}
+static inline int cc_relattn_kv8_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_kv8_put) + sizeof o->ink2_kv8_put && o->relattn_kv8 && o->ink2_kv8_put;
+}
+static inline int cc_relattn_kv8(int on) { return cc_relattn_kv8_ready() ? cc_ops()->relattn_kv8(on) : 0; }
+static inline int cc_ink2_kv8_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off) {
+    return cc_relattn_kv8_ready() ? cc_ops()->ink2_kv8_put(kc, vc, kvs, pb, s0, S, KV, hd, cap, vs_off) : 0;
 }
 static inline int cc_ink2_f8mv_ok(void) {
     const ColiCudaChainOps *o = cc_ops();

@@ -9146,7 +9146,14 @@ static int cc_relattn_tile_dec(void) {   /* off: on an RTX PRO 4000 the decode r
     const char *e = getenv("COLI_CUDA_RELATTN_TILE_DEC");
     return e && *e == '1';
 }
+/* COLI_INK2_PF_ATTN (on): a prompt chunk's attention over fp8 rings on the tensor cores (cuda_inkc.cuh's
+ * ccg_relattn_pf_k). Read at each call (the tests) */
+static int cc_ink2_pf_attn(void) {
+    const char *e = getenv("COLI_INK2_PF_ATTN");
+    return !(e && *e == '0');
+}
 static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relattn_kv16) */
+static int g_cc_rel8;        /* Inkling's rings in fp8 (cuda_inkc.cuh, relattn_kv8) */
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */
 #include "cuda_dflash.cuh"  /* DFlash2's drafter's convolution */
 #include "cuda_hadamard.cuh"  /* prism.hadamard's activation rotation */
@@ -9298,5 +9305,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_topk,
     cc_ink2_f8mv,
     cc_ink2_f8mm,
+    cc_relattn_kv8_set,
+    cc_ink2_kv8_put,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

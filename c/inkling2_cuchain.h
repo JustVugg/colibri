@@ -93,6 +93,7 @@ typedef struct {
     CcBuf *pb_dev, *rel_part;
     unsigned long long g_tick, g_capture, g_launch, g_eager, g_full_capture, g_full_launch;
     int kvh, kvh_set;                          /* the K/V mirrors in float16 (ink2cc_kvh_want), decided at the first */
+    int kv8;                                   /* ... or in fp8 (ink2cc_kv8_want, relattn_kv8), decided with kvh */
     /* KV_SLOTS > 1 (inkling.c's serve_mux): a place a conversation, its K/V and convolution states on the card
      * (ink2cc_conv_*); conv_cur the place the chain's arrays are now; a multiplexed step's rows and places */
     struct Ink2ccConv *conv; int nconv, conv_cur, conv_full;
@@ -152,7 +153,21 @@ static int ink2cc_kvh_want(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_KV16"); on = !(e && *e == '0'); }
     return on;
 }
-static size_t ink2cc_kves_plan(void) { return ink2cc_kvh_want() && (!cc_ops() || cc_relattn_kv16_ready()) ? 2 : 4; }
+/* COLI_INK2_KV_FP8 (on): the K/V rings in fp8, the reference engine's default K/V cache (relattn_kv8: a row of 128 codes
+ * and its scale, 144 bytes), where every head is of 128 */
+static int ink2cc_kv8_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_KV_FP8"); on = !(e && *e == '0'); }
+    return on;
+}
+static size_t ink2cc_kves_plan(void) {
+    if (ink2cc_kv8_want() && (!cc_ops() || cc_relattn_kv8_ready())) return 2;   /* 144 / 128 bytes: within the float16's */
+    return ink2cc_kvh_want() && (!cc_ops() || cc_relattn_kv16_ready()) ? 2 : 4;
+}
+/* a ring's bytes: KV heads x cap positions of hd values in the chain's form */
+static size_t ink2cc_ring_bytes(int kv8, int kvh, int KV, int cap, int hd) {
+    return kv8 ? (size_t)KV * cap * 144 : (size_t)KV * cap * hd * (kvh ? 2 : sizeof(float));
+}
 /* COLI_CUDA_CHAIN_MOE_ROWS (on): a prompt chunk's routed experts in the frame too, where the backend has CC_INK2_MOE_ROWS */
 static int ink2cc_dm_rows_want(void) {
     static int on = -1;
@@ -655,17 +670,22 @@ static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
     if (!ch->kvh_set) {   /* float16 mirrors where the module takes them (every head dim even) */
         int even = 1;
         for (int i = 0; i < ch->NS; i++) even &= L_HD(c, i) % 2 == 0;
-        ch->kvh = ink2cc_kvh_want() && even && cc_relattn_kv16_ready();
+        int h128 = 1;
+        for (int i = 0; i < ch->NS; i++) h128 &= L_HD(c, i) == 128;
+        ch->kv8 = ink2cc_kv8_want() && h128 && cc_relattn_kv8_ready();
+        ch->kvh = !ch->kv8 && ink2cc_kvh_want() && even && cc_relattn_kv16_ready();
         ch->kvh_set = 1;
+        if (ch->kv8) fprintf(stderr, "[CUDA] inkling2 chain: K/V cache fp8 (COLI_INK2_KV_FP8=0: %s)\n", ink2cc_kvh_want() ? "float16" : "float32");
     }
     cc_relattn_kv16(ch->kvh);
+    cc_relattn_kv8(ch->kv8);
     for (int i = 0; i < ch->NS; i++) {
         cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
         ch->cap[i] = cap;
         ch->dlo[i] = 0; ch->dhi[i] = cap < m->max_t ? m->max_t : m->kv_len;   /* a ring: every row; else the positions held */
-        ch->kc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV);
-        ch->vc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV);
+        ch->kc[i] = cc_buf(ink2cc_ring_bytes(ch->kv8, ch->kvh, KV, cap, hd), CC_DEV);
+        ch->vc[i] = cc_buf(ink2cc_ring_bytes(ch->kv8, ch->kvh, KV, cap, hd), CC_DEV);
         if (!ch->kc[i] || !ch->vc[i]) { ch->max_t = 0; ch->hostK = NULL; return 0; }
     }
     ch->max_t = m->max_t; ch->hostK = m->K;
@@ -682,6 +702,16 @@ static int ink2cc_scratch(Ink2CuChain *ch, Model *m, int rows) {
     return 1;
 }
 
+/* a ring row of 128 values in fp8 as ccg_kv8_row writes it: amax, sc = amax / 448 (1 for zeros), the codes of val / sc
+ * clamped to 448, the float sc at byte 128 */
+static void ink2cc_kv8_pack(uint8_t *row, const float *x) {
+    float am = 0.f;
+    for (int d = 0; d < 128; d++) am = fmaxf(am, fabsf(x[d]));
+    const float sc = am > 0.f ? am * (1.0f / 448.0f) : 1.0f;
+    for (int d = 0; d < 128; d++) row[d] = ink2cc_e4m3_fast(fminf(fmaxf(x[d] / sc, -448.0f), 448.0f));
+    memcpy(row + 128, &sc, 4);
+    memset(row + 132, 0, 12);
+}
 /* ---- state between the host and the device (inkling_chain.h's, for Inkling-2) ---- */
 static void ink2cc_host_wrote(Model *m, int zero) {
     Ink2CuChain *ch = ink2cc_of(m);
@@ -728,7 +758,17 @@ static int ink2cc_push_state(Ink2CuChain *ch, Model *m) {
             int row = t % cap, run = ch->dhi[i] - t < cap - row ? ch->dhi[i] - t : cap - row;
             for (int h = 0; h < KV && ok; h++) {
                 size_t off = ((size_t)h * cap + row) * hd;
-                if (ch->kvh) {   /* the host's rows rounded to halves, at half the offset (off even: hd is) */
+                if (ch->kv8) {   /* the host's rows as the device's writer makes them (ccg_kv8_row): codes and scale a row */
+                    uint8_t *hk = malloc((size_t)run * 144 * 2), *hv = hk ? hk + (size_t)run * 144 : NULL;
+                    ok = hk != NULL;
+                    for (int r = 0; ok && r < run; r++) {
+                        ink2cc_kv8_pack(hk + (size_t)r * 144, m->K[i] + off + (size_t)r * hd);
+                        ink2cc_kv8_pack(hv + (size_t)r * 144, m->V[i] + off + (size_t)r * hd);
+                    }
+                    ok = ok && cc_write(ch->kc[i], ((size_t)h * cap + row) * 36, hk, (size_t)run * 144) &&
+                         cc_write(ch->vc[i], ((size_t)h * cap + row) * 36, hv, (size_t)run * 144);
+                    free(hk);
+                } else if (ch->kvh) {   /* the host's rows rounded to halves, at half the offset (off even: hd is) */
                     uint16_t *hk = malloc((size_t)run * hd * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)run * hd : NULL;
                     ok = hk != NULL;
                     if (ok) {
@@ -913,8 +953,9 @@ static int ink2cc_attn_dyn(Ink2CuChain *ch, Model *m, int i, int v, int n, int p
                 rg[h] = (CcRegion){dst, src, (size_t)hd};
                 rg[64 + h] = (CcRegion){dst, vs + src, (size_t)hd};
             }
-            ok = ok && (ch->kvh ? cc_copy_regions_h(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions_h(w->vc[v], ch->kvs, rg + 64, KV)
-                                : cc_copy_regions(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions(w->vc[v], ch->kvs, rg + 64, KV));
+            ok = ok && (ch->kv8 ? cc_ink2_kv8_put(w->kc[v], w->vc[v], ch->kvs, pos - s, s, s + 1, KV, hd, wc, (int)vs)
+                        : ch->kvh ? cc_copy_regions_h(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions_h(w->vc[v], ch->kvs, rg + 64, KV)
+                                  : cc_copy_regions(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions(w->vc[v], ch->kvs, rg + 64, KV));
         }
         return ok;
     }
@@ -924,6 +965,7 @@ static int ink2cc_attn_dyn(Ink2CuChain *ch, Model *m, int i, int v, int n, int p
     int ok = cc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
     if (!ok) return 0;
     int s0 = n > cap ? n - cap : 0, nr = (n - s0) * KV;
+    if (ch->kv8) return cc_ink2_kv8_put(ch->kc[v], ch->vc[v], ch->kvs, pb, s0, n, KV, hd, cap, (int)vs);
     CcRegion *rk = malloc(sizeof *rk * (size_t)nr * 2), *rv = rk ? rk + nr : NULL;
     if (!rk) return 0;
     for (int s = s0; s < n; s++) for (int h = 0; h < KV; h++) {
@@ -1288,6 +1330,7 @@ static unsigned long long ink2g_fp_mx(Ink2CuChain *ch) {
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->dm_state);
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->max_t);
     h = ink2g_mix(h, (const void *)(uintptr_t)ch->kvh);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->kv8);
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) h = ink2g_buf(h, all[k]);
     return h;
 }
@@ -1560,7 +1603,7 @@ static int ink2cc_places_on(Model *m) {
 }
 static size_t ink2cc_conv_bytes(const Ink2CuChain *ch, Model *m) {
     Cfg *c = &m->c; size_t b = ch->csd_n * sizeof(float);
-    for (int i = 0; i < ch->NS; i++) b += 2 * (size_t)L_KV(c, i) * kv_ring_rows(c, i, m->max_t) * L_HD(c, i) * (ch->kvh ? 2 : sizeof(float));
+    for (int i = 0; i < ch->NS; i++) b += 2 * ink2cc_ring_bytes(ch->kv8, ch->kvh, L_KV(c, i), kv_ring_rows(c, i, m->max_t), L_HD(c, i));
     return b;
 }
 static void ink2cc_conv_free(Ink2CuChain *ch, Ink2ccConv *v) {
@@ -1599,8 +1642,8 @@ static int ink2cc_conv_new(Ink2CuChain *ch, Model *m) {
     for (int i = 0; i < NS && ok; i++) {
         const int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
         v.cap[i] = cap;
-        ok = (v.kc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV)) &&
-             (v.vc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV));
+        ok = (v.kc[i] = cc_buf(ink2cc_ring_bytes(ch->kv8, ch->kvh, KV, cap, hd), CC_DEV)) &&
+             (v.vc[i] = cc_buf(ink2cc_ring_bytes(ch->kv8, ch->kvh, KV, cap, hd), CC_DEV));
     }
     if (ok) { ch->conv[ch->nconv] = v; return ch->nconv++; }
     ink2cc_conv_free(ch, &v);
@@ -1748,7 +1791,17 @@ static int ink2cc_mux_push(Ink2CuChain *ch, Model *m, int n) {
                 const int row = t % cap, run = v->dhi[i] - t < cap - row ? v->dhi[i] - t : cap - row;
                 for (int h = 0; h < KV && ok; h++) {
                     const size_t off = ((size_t)h * cap + row) * hd;
-                    if (ch->kvh) {
+                    if (ch->kv8) {   /* as ink2cc_push_state's: the device writer's rows */
+                        uint8_t *hk = malloc((size_t)run * 144 * 2), *hv = hk ? hk + (size_t)run * 144 : NULL;
+                        ok = hk != NULL;
+                        for (int r = 0; ok && r < run; r++) {
+                            ink2cc_kv8_pack(hk + (size_t)r * 144, q->K[i] + off + (size_t)r * hd);
+                            ink2cc_kv8_pack(hv + (size_t)r * 144, q->V[i] + off + (size_t)r * hd);
+                        }
+                        ok = ok && cc_write(v->kc[i], ((size_t)h * cap + row) * 36, hk, (size_t)run * 144) &&
+                             cc_write(v->vc[i], ((size_t)h * cap + row) * 36, hv, (size_t)run * 144);
+                        free(hk);
+                    } else if (ch->kvh) {
                         uint16_t *hk = malloc((size_t)run * hd * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)run * hd : NULL;
                         ok = hk != NULL;
                         if (ok) {
