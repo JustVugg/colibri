@@ -492,6 +492,12 @@ prefix through the blocks and the timestep's modulation use the transformer's ma
 transformer stays on the card or the CPU runs it: a card without room for every block and a 1024x1024
 step's buffers says so at the start (the Q4_K_M GGUF's is 4.1 GB, the int8 checkpoint's 7.1).
 
+On the int8 checkpoint, where the card has the blocks' matrices as halves beside them with room to spare, the
+products run as the reference engine's: each int8 matrix becomes halves on the card once (code times its
+row's scale), a product's rows go to halves once for the matrices that share them (q, k, v; gate, up) and
+cuBLASLt's f16 GEMM with f32 sums runs them (Linux CUDA builds; the library loaded at run time). The norms
+and SwiGLU write the next product's halves themselves. `COLI_IMG_H16=0` keeps the chain's tiles.
+
 Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
 encoder, 8 steps, one `qwenimage` run (load included):
 

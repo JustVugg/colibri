@@ -30,6 +30,9 @@ typedef struct {
     CcBuf *qkv;                  /* q [N][D], then k and v [L+N][D] each: the prompt's rows first */
     CcBuf *lat, *pred, *predd;   /* the latents (up), the prediction and its read-back, [N][in_ch] */
     CcBuf **pk, **pv;            /* per block, the prompt's keys (permuted) and values, [L][D] */
+    CcBuf **wh;                  /* per block, its seven matrices as halves (cc_h16w), or NULL: the chain's own tiles */
+    CcBuf *xh, *ws;              /* a product's rows as halves, cuBLASLt's workspace */
+    int xh_ok;                   /* xh holds the rows of the product before (h16mm took it) */
     unsigned long long steps, full_attn;
     double ms;
 } QiCuChain;
@@ -88,6 +91,62 @@ static int qcc_linear(float *y, const float *x, int M, const Lin *l) {
 static void qcc_block_mats(DitBlock *B, Lin **m) {
     m[0] = &B->q; m[1] = &B->k; m[2] = &B->v; m[3] = &B->o; m[4] = &B->gate; m[5] = &B->proj; m[6] = &B->out;
 }
+/* The blocks' matrices as halves for cuBLASLt's f16 GEMM (the reference engine's dit_gemm: Qwen-Image-2.1's 4096-row
+ * products on a GB10 25 -> 89 TFLOP/s), where the card holds them beside the int8 ones with 2 GiB to spare and the module
+ * has the GEMM; COLI_IMG_H16=0 keeps the chain's own tiles. */
+static void qcc_h16_plan(Dit *d) {
+    const char *e = getenv("COLI_IMG_H16");
+    if (e && *e == '0') return;
+    size_t need = 0, big = 0, fr = 0, tot = 0;
+    for (int l = 0; l < d->layers; l++) {
+        Lin *m[7]; qcc_block_mats(&d->B[l], m);
+        for (int k = 0; k < 7; k++) {
+            if (qcc_fmt(m[k]) != 1) return;
+            const size_t b = (size_t)m[k]->m.N * m[k]->m.K * 2;
+            need += b;
+            if ((size_t)m[k]->m.K > big) big = (size_t)m[k]->m.K;
+        }
+    }
+    const size_t xhb = (size_t)4096 * big * 2, wsb = (size_t)32 << 20;
+    if (!coli_cuda_mem_info(g_qcc.dev, &fr, &tot) || fr < need + xhb + wsb + ((size_t)2 << 30)) {
+        fprintf(stderr, "[CUDA] qwenimage: the matrices as halves (%.2f GB) do not fit beside the rest (%.2f GB free); the chain's own tiles\n",
+                need / 1e9, fr / 1e9);
+        return;
+    }
+    const int nm = 7 * d->layers;
+    CcBuf **wh = calloc((size_t)nm, sizeof *wh);
+    CcBuf *xh = cc_buf(xhb, CC_DEV), *ws = cc_buf(wsb, CC_DEV);
+    int ok = wh && xh && ws;
+    double t0 = now_s();
+    for (int l = 0; ok && l < d->layers; l++) {
+        Lin *m[7]; qcc_block_mats(&d->B[l], m);
+        for (int k = 0; ok && k < 7; k++) {
+            wh[7 * l + k] = cc_buf((size_t)m[k]->m.N * m[k]->m.K * 2, CC_DEV);
+            ok = wh[7 * l + k] && cc_begin() && cc_h16w(qcc_tensor(m[k]), wh[7 * l + k]) == 1 && cc_submit(1);
+        }
+    }
+    if (!ok) {
+        if (wh) for (int i = 0; i < nm; i++) if (wh[i]) cc_free(wh[i]);
+        free(wh);
+        if (xh) cc_free(xh);
+        if (ws) cc_free(ws);
+        fprintf(stderr, "[CUDA] qwenimage: no f16 GEMM (cuBLASLt) on this card or build; the chain's own tiles\n");
+        return;
+    }
+    g_qcc.wh = wh; g_qcc.xh = xh; g_qcc.ws = ws;
+    fprintf(stderr, "[CUDA] qwenimage: the blocks' matrices as halves for cuBLASLt's f16 GEMM (%.2f GB in %.1f s)\n", need / 1e9, now_s() - t0);
+}
+/* block l's matrix k (qcc_block_mats' order) times S rows of x into y: the f16 GEMM where planned, else the chain's matmul.
+ * convert 0: x's rows are the ones the call before converted (q, k and v of one input; gate and proj) */
+static int qcc_mm(int l, int k, Lin *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S, int convert) {
+    if (g_qcc.wh) {
+        const int r = cc_h16mm(qcc_tensor(w), g_qcc.wh[7 * l + k], x, xo, S, y, yo, g_qcc.xh, convert || !g_qcc.xh_ok, g_qcc.ws);
+        g_qcc.xh_ok = r == 1;
+        if (r >= 0) return r;
+    }
+    g_qcc.xh_ok = 0;
+    return cc_matmul(qcc_tensor(w), x, xo, y, yo, S);
+}
 
 /* Unless COLI_CUDA=0 or COLI_CUDA_CHAIN=0: the device, whether every block and a 1024x1024 step's buffers fit
  * beside what the card has, then the weights up. Once, after the transformer loads. */
@@ -143,6 +202,7 @@ static void qcc_plan(Dit *d) {
     g_qcc.mod = cc_buf(5 * (size_t)d->dim * sizeof(float), CC_UP);
     if (!ok || !g_qcc.pk || !g_qcc.pv || !g_qcc.mod) { qcc_off("the device refused the parameters' buffer"); return; }
     g_qcc.ok = g_qcc.on = 1;
+    qcc_h16_plan(d);
     fprintf(stderr, "[CUDA] qwenimage chain: %d blocks on device %d (%.2f GB in %.1f s), %s attention\n", Lr, dev, w / 1e9,
             now_s() - t0, cc_attn_full_ready() ? "full tensor-core" : "the encoders'");
 }
@@ -236,20 +296,20 @@ static int qcc_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, fl
         CcNorm nq = {N * H, hd, H, 0, D, hd, 0, D, hd, l * 2 * hd, 0, 0, d->eps, 1.f}, nk = nq;
         nk.x_off = nk.y_off = (int)(KO + (size_t)L * D); nk.w_off = l * 2 * hd + hd;
         ok = cc_enc_norm(g_qcc.x, NULL, g_qcc.mod, g_qcc.h, &n1) &&
-             cc_matmul(qcc_tensor(&B->q), g_qcc.h, 0, g_qcc.qkv, 0, N) &&
-             cc_matmul(qcc_tensor(&B->k), g_qcc.h, 0, g_qcc.qkv, KO + (size_t)L * D, N) &&
-             cc_matmul(qcc_tensor(&B->v), g_qcc.h, 0, g_qcc.qkv, VO + (size_t)L * D, N) &&
+             qcc_mm(l, 0, &B->q, g_qcc.h, 0, g_qcc.qkv, 0, N, 1) &&
+             qcc_mm(l, 1, &B->k, g_qcc.h, 0, g_qcc.qkv, KO + (size_t)L * D, N, 0) &&
+             qcc_mm(l, 2, &B->v, g_qcc.h, 0, g_qcc.qkv, VO + (size_t)L * D, N, 0) &&
              cc_norm(g_qcc.qkv, g_qcc.prm, g_qcc.qkv, &nq) && cc_norm(g_qcc.qkv, g_qcc.prm, g_qcc.qkv, &nk) &&
              cc_mla_rope(g_qcc.qkv, g_qcc.cs, g_qcc.qkv, &rq) && cc_mla_rope(g_qcc.qkv, g_qcc.cs, g_qcc.qkv, &rk) &&
              cc_copy(g_qcc.qkv, KO, g_qcc.pk[l], 0, (size_t)L * D) && cc_copy(g_qcc.qkv, VO, g_qcc.pv[l], 0, (size_t)L * D) &&
              qcc_attn(N, L, H, hd, KO, VO, D) &&
-             cc_matmul(qcc_tensor(&B->o), g_qcc.a, 0, g_qcc.h, 0, N) &&
+             qcc_mm(l, 3, &B->o, g_qcc.a, 0, g_qcc.h, 0, N, 1) &&
              cc_ew(g_qcc.x, g_qcc.x, g_qcc.h, NULL, g_qcc.mod, &g1) &&
              cc_enc_norm(g_qcc.x, NULL, g_qcc.mod, g_qcc.h, &n2) &&
-             cc_matmul(qcc_tensor(&B->gate), g_qcc.h, 0, g_qcc.g, 0, N) &&
-             cc_matmul(qcc_tensor(&B->proj), g_qcc.h, 0, g_qcc.u, 0, N) &&
+             qcc_mm(l, 4, &B->gate, g_qcc.h, 0, g_qcc.g, 0, N, 1) &&
+             qcc_mm(l, 5, &B->proj, g_qcc.h, 0, g_qcc.u, 0, N, 0) &&
              cc_ew(g_qcc.g, g_qcc.g, g_qcc.u, NULL, NULL, &sw) &&
-             cc_matmul(qcc_tensor(&B->out), g_qcc.g, 0, g_qcc.h, 0, N) &&
+             qcc_mm(l, 6, &B->out, g_qcc.g, 0, g_qcc.h, 0, N, 1) &&
              cc_ew(g_qcc.x, g_qcc.x, g_qcc.h, NULL, g_qcc.mod, &g2);
     }
     ok = ok && cc_enc_norm(g_qcc.x, NULL, g_qcc.mod, g_qcc.h, &no) &&

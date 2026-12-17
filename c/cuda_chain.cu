@@ -27,6 +27,7 @@
 #ifndef _WIN32
 #include <unistd.h>   /* access: WSL2's /dev/dxg (cc_flush_on) */
 #endif
+#include "cuda_lt.cuh"   /* cuBLASLt at run time (CC_LT): the f16 GEMM of h16w / h16mm */
 
 /* Two of backend_cuda.cu's, for this file alone (the same DLL / object set, never the
  * host's: not in backend_cuda.h, not in the loader): a resident tensor's format and
@@ -6701,6 +6702,102 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
+/* ---- an image transformer's big products by cuBLASLt's f16 GEMM, as the reference engine's dit_gemm: the matrix held
+ * as halves on the card (made once from the tensor's int8 rows, each weight code x its row's scale rounded to f16), the
+ * input rows rounded to halves (the f16 the chain's own tiles give them), f32 sums. Qwen-Image-2.1's 4096-row products on
+ * a GB10: 25 -> 89 TFLOP/s. */
+#ifdef CC_LT
+__global__ static void __launch_bounds__(256) cc_h16w_k(const int8_t *__restrict__ w, const float *__restrict__ sc,
+                                                        __half *__restrict__ o, size_t n, int K) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+        o[i] = __float2half_rn((float)w[i] * sc[i / (size_t)K]);
+}
+__global__ static void __launch_bounds__(256) cc_f2h_k(const float *__restrict__ x, __half2 *__restrict__ o, size_t n2) {
+    COLI_PDL_WAIT();
+    const float2 *x2 = reinterpret_cast<const float2 *>(x);
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n2; i += (size_t)gridDim.x * 256) o[i] = __float22half2_rn(x2[i]);
+}
+static CcLtPlan g_h16p[64];
+static int g_h16n;
+static const CcLtPlan *cc_h16_plan(int M, int N, int K, size_t wsb) {
+    for (int i = 0; i < g_h16n; i++)
+        if (g_h16p[i].M == M && g_h16p[i].N == N && g_h16p[i].K == K) return g_h16p[i].ok ? &g_h16p[i] : nullptr;
+    if (g_h16n == 64) return nullptr;
+    CcLtPlan *p = &g_h16p[g_h16n++];
+    *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
+    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t res = {};
+    int found = 0;
+    if (g_lt.md_create(&p->md, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof opT) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof opN) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->la, CUDA_R_16F, (uint64_t)K, (uint64_t)N, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lb, CUDA_R_16F, (uint64_t)K, (uint64_t)M, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lc, CUDA_R_32F, (uint64_t)N, (uint64_t)M, N) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.pr_create(&pref) != CUBLAS_STATUS_SUCCESS)
+        return nullptr;
+    const int hs = g_lt.pr_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb) == CUBLAS_STATUS_SUCCESS &&
+                   g_lt.heur(g_lt.lt, p->md, p->la, p->lb, p->lc, p->lc, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+    g_lt.pr_destroy(pref);
+    if (!hs) return nullptr;
+    p->algo = res.algo;
+    p->ok = 1;
+    return p;
+}
+#endif
+/* h16w: the int8 tensor t (fmt 1, a scale a row) as O x I halves into wh; also loads cuBLASLt (outside a frame).
+ * 1 done, 0 failed, -1 not taken (no cuBLASLt, another format, wh too small: nothing launched) */
+static int cc_h16w(ColiCudaTensor *t, CcBuf *wh) {
+#ifdef CC_LT
+    CcCtx *c = live();
+    if (!c || c->capturing) return c ? -1 : 0;
+    int f, I, O;
+    const void *w; const float *sc;
+    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || f != 1 || I % 8 || O % 8 || (size_t)I * O * 2 > wh->bytes ||
+        !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || !sc || !cc_lt_load())
+        return -1;
+    const size_t n = (size_t)I * O;
+    coli_launch(cc_h16w_k, dim3(grid1(n, 256) < 4096u ? grid1(n, 256) : 4096u), 256, 0, c->stream, (const int8_t *)w, sc,
+                reinterpret_cast<__half *>(fpw(wh)), n, I);
+    return launched(c, "h16w");
+#else
+    (void)t; (void)wh;
+    return -1;
+#endif
+}
+/* h16mm: y (+yo, S rows of O) = x (+xo, S rows of I) W^T, W the halves h16w made of t in wh; xh: the rows as halves (S x I),
+ * converted first unless convert is 0 (the call before converted these rows); ws: cuBLASLt's workspace.
+ * 1 done, 0 failed, -1 not taken (nothing launched) */
+static int cc_h16mm(ColiCudaTensor *t, CcBuf *wh, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, int convert, CcBuf *ws) {
+#ifdef CC_LT
+    CcCtx *c = live();
+    if (!c) return 0;
+    int f, I, O;
+    if (g_lt.state <= 0 || !t || !wh || !x || !y || !xh || !ws || S < 1 || !coli_cuda_tensor_shape(t, &f, &I, &O) || I % 8 || O % 8 ||
+        (size_t)I * O * 2 > wh->bytes || (xo + (size_t)S * I) * 4 > x->bytes || (yo + (size_t)S * O) * 4 > y->bytes ||
+        (size_t)S * I * 2 > xh->bytes || ((xo | yo) & 3))
+        return -1;
+    const CcLtPlan *pl = cc_h16_plan(S, O, I, ws->bytes);
+    if (!pl) return -1;
+    if (convert) {
+        const size_t n2 = (size_t)S * I / 2;
+        coli_launch(cc_f2h_k, dim3(grid1(n2, 256) < 4096u ? grid1(n2, 256) : 4096u), 256, 0, c->stream, fp(x) + xo,
+                    reinterpret_cast<__half2 *>(fpw(xh)), n2);
+    }
+    const float one = 1.f, zero = 0.f;
+    float *yp = fpw(y) + yo;
+    if (g_lt.matmul(g_lt.lt, pl->md, &one, fp(wh), pl->la, fp(xh), pl->lb, &zero, yp, pl->lc, yp, pl->lc, &pl->algo,
+                    fpw(ws), ws->bytes, c->stream) != CUBLAS_STATUS_SUCCESS)
+        return 0;
+    return launched(c, "h16mm");
+#else
+    (void)t; (void)wh; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)convert; (void)ws;
+    return -1;
+#endif
+}
+
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
@@ -6770,5 +6867,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_kv_store,
     cc_router_route,
     cc_moe_xq,
+    cc_h16w,
+    cc_h16mm,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
