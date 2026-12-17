@@ -9158,6 +9158,12 @@ static int cc_ink2_tc_attn(void) {
     const char *e = getenv("COLI_INK2_TC_ATTN");
     return !(e && *e == '0');
 }
+/* COLI_INK2_SCONV_PAR (on): a prompt chunk's short convolution on (channels, 16-row tiles) (cuda_inkc.cuh's
+ * ccg_sconv_par_k). Read at each call (the tests) */
+static int cc_ink2_sconv_par(void) {
+    const char *e = getenv("COLI_INK2_SCONV_PAR");
+    return !(e && *e == '0');
+}
 static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relattn_kv16) */
 static int g_cc_rel8;        /* Inkling's rings in fp8 (cuda_inkc.cuh, relattn_kv8) */
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */

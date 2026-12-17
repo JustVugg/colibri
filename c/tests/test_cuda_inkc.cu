@@ -69,6 +69,23 @@ static void test_sconv(int C, int CK, int S1, int S2) {
     char what[96]; snprintf(what, sizeof what, "sconv %d channels, %d taps, rows %d + %d", C, CK, S1, S2);
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-6, what);
     T->free(bx); T->free(bw); T->free(br);
+    if (S1 > 16 || S2 > 16) {   /* a chunk's rows on (channels, 16-row tiles) and a thread a channel: the same bits, rows and ring */
+        std::vector<float> ys[2], rs[2];
+        for (int k = 0; k < 2; k++) {
+            if (k) setenv("COLI_INK2_SCONV_PAR", "0", 1);
+            CcBuf *cx = upf(x), *cw = upf(w), *cr = upf(ring);
+            int okk = T->begin() && T->sconv(cx, cw, cr, &p1) && T->submit(1) && T->begin() && T->sconv(cx, cw, cr, &p2) && T->submit(1);
+            ys[k] = down(cx, xo, (size_t)S * C); if (P > 0) rs[k] = down(cr, ro, (size_t)C * P);
+            if (!okk) ys[k].assign(ys[k].size(), NAN);
+            T->free(cx); T->free(cw); T->free(cr);
+        }
+        unsetenv("COLI_INK2_SCONV_PAR");
+        size_t diff = 0;
+        for (size_t i = 0; i < ys[0].size(); i++) diff += memcmp(&ys[0][i], &ys[1][i], 4) != 0;
+        for (size_t i = 0; i < rs[0].size(); i++) diff += memcmp(&rs[0][i], &rs[1][i], 4) != 0;
+        printf("  %s %s: 16-row tiles and a thread a channel: %zu floats differ\n", diff ? "FAIL" : "ok  ", what, diff);
+        if (diff) fails++;
+    }
 }
 
 /* every case on the tiles (ccg_relattn_tile_k, H / KVH <= 4) and off them: where the rest is a block a
@@ -1002,7 +1019,7 @@ int main(void) {
         printf("cuda-inkc-check: the module has no Inkling ops\n"); return 1;
     }
     printf("sconv\n");
-    test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
+    test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(3000, 4, 300, 41); test_sconv(70, 9, 17, 20); test_sconv(50, 1, 33, 2); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
     printf("relattn\n");
     test_relattn(1, 0, 0, 64, 16, 4, 32, 0);
     test_relattn(5, 200, 0, 300, 32, 16, 64, 0);

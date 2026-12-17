@@ -574,11 +574,62 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 
+/* a prompt chunk's convolution on (channels, 16-row tiles) as the reference engine's k_ink_sconv4_seq_par: the rows
+ * read from a copy (xs, [S][C]), the ring only read, then ccg_sconv_hist_k's new history: ccg_sconv_k's arithmetic in
+ * its order, the same bits */
+__global__ static void ccg_sconv_cp_k(const float *x, float *xs, CcSconv p) {
+    COLI_PDL_WAIT();
+    const int c = (int)(blockIdx.x * 256 + threadIdx.x), s = (int)blockIdx.y;
+    if (c < p.C) xs[(long)s * p.C + c] = x[p.x_off + (long)s * p.x_row + c];
+}
+__global__ static void ccg_sconv_par_k(float *x, const float *xs, const float *w, const float *ring, CcSconv p) {
+    COLI_PDL_WAIT();
+    const int c = (int)(blockIdx.x * 256 + threadIdx.x), m0 = (int)blockIdx.y * 16;
+    if (c >= p.C || m0 >= p.S) return;
+    const int nh = p.CK - 1, m_end = min(p.S, m0 + 16);
+    float hist[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int idx = m0 - nh + k;
+        hist[k] = k < nh ? (idx >= 0 ? xs[(long)idx * p.C + c] : ring[p.ring_off + (long)c * nh + (nh + idx)]) : 0.f;
+    }
+    const float *wc = w + p.w_off + (long)c * p.CK;
+    const float wl = wc[p.CK - 1];
+    for (int s = m0; s < m_end; s++) {
+        const float cur = xs[(long)s * p.C + c];
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+        acc += wl * cur;
+        x[p.x_off + (long)s * p.x_row + c] = acc + cur;
+#pragma unroll
+        for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+    }
+}
+__global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p) {   /* S >= nh */
+    COLI_PDL_WAIT();
+    const int c = (int)(blockIdx.x * 256 + threadIdx.x), nh = p.CK - 1;
+    if (c >= p.C) return;
+    for (int k = 0; k < nh; k++) ring[p.ring_off + (long)c * nh + k] = xs[(long)(p.S - nh + k) * p.C + c];
+}
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     CcCtx *c = live();
     if (!c || !p || !x || (p->mode == 0 && (p->CK < 1 || p->CK > 9 || !w || !ring))) return 0;
     const long n = p->mode == 0 ? p->C : p->n;
     if (n <= 0) return 1;
+    float *xs = nullptr;
+    if (p->mode == 0 && p->S > 16 && p->S >= p->CK - 1 && cc_ink2_sconv_par() &&
+        cudaMallocAsync((void **)&xs, (size_t)p->S * p->C * sizeof(float), c->stream) == cudaSuccess) {
+        const unsigned gc = (unsigned)((p->C + 255) / 256);
+        coli_launch(ccg_sconv_cp_k, dim3(gc, (unsigned)p->S), 256, 0, c->stream, fp(x), xs, *p);
+        coli_launch(ccg_sconv_par_k, dim3(gc, (unsigned)((p->S + 15) / 16)), 256, 0, c->stream, fpw(x), (const float *)xs, fp(w), fp(ring), *p);
+        if (p->CK > 1) coli_launch(ccg_sconv_hist_k, dim3(gc), 256, 0, c->stream, (const float *)xs, fpw(ring), *p);
+        (void)cudaFreeAsync(xs, c->stream);
+        return launched(c, "sconv rows");
+    }
+    (void)cudaGetLastError();
     dim3 g; cg_grid((n + 63) / 64, &g);
     coli_launch(ccg_sconv_k, g, 64, 0, c->stream, fpw(x), p->mode == 0 ? fp(w) : fp(x), p->mode == 0 ? fpw(ring) : fpw(x), *p);
     return launched(c, "sconv");
