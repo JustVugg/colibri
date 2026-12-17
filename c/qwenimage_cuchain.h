@@ -400,16 +400,16 @@ static int qcc_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, fl
         for (int l = 0; ok && l < d->layers; l++) {
             CcBuf **w = g_qcc.wh + 4 * l;
             nq.w_off = l * 2 * hd; nk.w_off = l * 2 * hd + hd;
-            ok = cc_h16gemm(w[0], 3 * D, D, NULL, 0, N, g_qcc.qkv3, QO, g_qcc.xh, g_qcc.ws) == 1 &&
+            ok = cc_h16gemm(w[0], 3 * D, D, NULL, 0, N, g_qcc.qkv3, QO, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  cc_copy_regions(g_qcc.qkv3, g_qcc.pk[l], g_qcc.rk, L) && cc_copy_regions(g_qcc.qkv3, g_qcc.pv[l], g_qcc.rv, L) &&
                  cc_norm(g_qcc.qkv3, g_qcc.prm, g_qcc.qkv3, &nq) && cc_norm(g_qcc.qkv3, g_qcc.prm, g_qcc.qkv3, &nk) &&
                  cc_mla_rope(g_qcc.qkv3, g_qcc.cs, g_qcc.qkv3, &rq) && cc_mla_rope(g_qcc.qkv3, g_qcc.cs, g_qcc.qkv3, &rk) &&
                  cc_attn_full(g_qcc.qkv3, g_qcc.a, &f) &&
-                 cc_h16gemm(w[1], D, D, g_qcc.a, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws) == 1 &&
+                 cc_h16gemm(w[1], D, D, g_qcc.a, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  cc_qi_resln(g_qcc.x, g_qcc.h, g_qcc.mod, D, 2 * D, g_qcc.xh, N, D, d->eps) == 1 &&
-                 cc_h16gemm(w[2], 2 * M, D, NULL, 0, N, g_qcc.gu, 0, g_qcc.xh, g_qcc.ws) == 1 &&
+                 cc_h16gemm(w[2], 2 * M, D, NULL, 0, N, g_qcc.gu, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  cc_qi_swiglu(g_qcc.gu, g_qcc.xh, N, M) == 1 &&
-                 cc_h16gemm(w[3], D, M, NULL, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws) == 1 &&
+                 cc_h16gemm(w[3], D, M, NULL, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  (l + 1 < d->layers ? cc_qi_resln(g_qcc.x, g_qcc.h, g_qcc.mod, 3 * D, 0, g_qcc.xh, N, D, d->eps) == 1
                                     : cc_ew(g_qcc.x, g_qcc.x, g_qcc.h, NULL, g_qcc.mod, &g2));
             g_qcc.full_attn += ok;

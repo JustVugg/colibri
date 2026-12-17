@@ -6153,7 +6153,7 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
     COLI_PDL_WAIT();
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.n) return;
-    if (p.mode == 0) {
+    if (p.mode == 0 || p.mode == 2) {
         const int C3 = 3 * p.C, C9 = 9 * p.C;
         const int px = (int)(i / C9), rem = (int)(i - (long long)px * C9);
         const int kx = rem / C3, r2 = rem - kx * C3, ky = r2 / p.C, c = r2 - ky * p.C;
@@ -6161,7 +6161,8 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
         const int sy = row + ky - 1, sx = col + kx - 1;
         float v = 0.f;
         if (sy >= 0 && sy < p.Ho && sx >= 0 && sx < p.Wo) v = x[p.x_off + ((size_t)(sy >> p.up) * p.W + (sx >> p.up)) * p.C + c];
-        o[p.o_off + i] = v;
+        if (p.mode == 2) reinterpret_cast<__half *>(o)[p.o_off + i] = __float2half_rn(v * 0.0078125f);   /* x 2^-7: f16's range */
+        else o[p.o_off + i] = v;
     } else {
         const int px = (int)(i / p.Co), oc = (int)(i - (long long)px * p.Co);
         const int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
@@ -6171,7 +6172,7 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
 }
 static int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) {
     CcCtx *c = live();
-    if (!c || !x || !o || !p || p->n < 1 || p->C < 1 || p->Wo < 1 || (p->mode != 0 && p->mode != 1) || (p->mode == 1 && (!tab || p->Co < 1)))
+    if (!c || !x || !o || !p || p->n < 1 || p->C < 1 || p->Wo < 1 || p->mode < 0 || p->mode > 2 || (p->mode == 1 && (!tab || p->Co < 1)))
         return 0;
     coli_launch(cc_vae_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fp(x), fpw(o), tab ? (const int *)tab->d : nullptr, *p);
     return launched(c, "vae taps");
@@ -6713,17 +6714,21 @@ __global__ static void __launch_bounds__(256) cc_h16w_k(const int8_t *__restrict
     for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
         o[i] = __float2half_rn((float)w[i] * sc[i / (size_t)K]);
 }
+__global__ static void __launch_bounds__(256) cc_h16wf_k(const float *__restrict__ w, __half *__restrict__ o, size_t n) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) o[i] = __float2half_rn(w[i]);
+}
 __global__ static void __launch_bounds__(256) cc_f2h_k(const float *__restrict__ x, __half2 *__restrict__ o, size_t n2) {
     COLI_PDL_WAIT();
     const float2 *x2 = reinterpret_cast<const float2 *>(x);
     for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n2; i += (size_t)gridDim.x * 256) o[i] = __float22half2_rn(x2[i]);
 }
-static CcLtPlan g_h16p[64];
+static CcLtPlan g_h16p[128];
 static int g_h16n;
 static const CcLtPlan *cc_h16_plan(int M, int N, int K, size_t wsb) {
     for (int i = 0; i < g_h16n; i++)
         if (g_h16p[i].M == M && g_h16p[i].N == N && g_h16p[i].K == K) return g_h16p[i].ok ? &g_h16p[i] : nullptr;
-    if (g_h16n == 64) return nullptr;
+    if (g_h16n == 128) return nullptr;
     CcLtPlan *p = &g_h16p[g_h16n++];
     *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
     const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
@@ -6756,12 +6761,13 @@ static int cc_h16w(ColiCudaTensor *t, CcBuf *wh, size_t off) {
     if (!c || c->capturing) return c ? -1 : 0;
     int f, I, O;
     const void *w; const float *sc;
-    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || f != 1 || I % 8 || O % 8 || off % 8 ||
-        (off + (size_t)I * O) * 2 > wh->bytes || !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || !sc || !cc_lt_load())
+    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || (f != 1 && f != 0) || I % 8 || O % 8 || off % 8 ||
+        (off + (size_t)I * O) * 2 > wh->bytes || !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || (f == 1 && !sc) || !cc_lt_load())
         return -1;
     const size_t n = (size_t)I * O;
-    coli_launch(cc_h16w_k, dim3(grid1(n, 256) < 4096u ? grid1(n, 256) : 4096u), 256, 0, c->stream, (const int8_t *)w, sc,
-                reinterpret_cast<__half *>(fpw(wh)) + off, n, I);
+    const dim3 g(grid1(n, 256) < 4096u ? grid1(n, 256) : 4096u);
+    if (f == 1) coli_launch(cc_h16w_k, g, 256, 0, c->stream, (const int8_t *)w, sc, reinterpret_cast<__half *>(fpw(wh)) + off, n, I);
+    else coli_launch(cc_h16wf_k, g, 256, 0, c->stream, (const float *)w, reinterpret_cast<__half *>(fpw(wh)) + off, n);
     return launched(c, "h16w");
 #else
     (void)t; (void)wh; (void)off;
@@ -6771,7 +6777,7 @@ static int cc_h16w(ColiCudaTensor *t, CcBuf *wh, size_t off) {
 /* h16gemm: y (+yo, S rows of O) = rows W^T, W the O x I halves in wh, the rows x (+xo, S rows of I) rounded to halves
  * into xh first, or (x NULL) the halves xh holds already (qi_resln's, qi_swiglu's); ws: cuBLASLt's workspace.
  * 1 done, 0 failed, -1 not taken (nothing launched) */
-static int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws) {
+static int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha) {
 #ifdef CC_LT
     CcCtx *c = live();
     if (!c) return 0;
@@ -6786,14 +6792,14 @@ static int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf
         coli_launch(cc_f2h_k, dim3(grid1(n2, 256) < 4096u ? grid1(n2, 256) : 4096u), 256, 0, c->stream, fp(x) + xo,
                     reinterpret_cast<__half2 *>(fpw(xh)), n2);
     }
-    const float one = 1.f, zero = 0.f;
+    const float zero = 0.f;
     float *yp = fpw(y) + yo;
-    if (g_lt.matmul(g_lt.lt, pl->md, &one, fp(wh), pl->la, fp(xh), pl->lb, &zero, yp, pl->lc, yp, pl->lc, &pl->algo,
+    if (g_lt.matmul(g_lt.lt, pl->md, &alpha, fp(wh), pl->la, fp(xh), pl->lb, &zero, yp, pl->lc, yp, pl->lc, &pl->algo,
                     fpw(ws), ws->bytes, c->stream) != CUBLAS_STATUS_SUCCESS)
         return 0;
     return launched(c, "h16gemm");
 #else
-    (void)wh; (void)O; (void)I; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)ws;
+    (void)wh; (void)O; (void)I; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)ws; (void)alpha;
     return -1;
 #endif
 }
