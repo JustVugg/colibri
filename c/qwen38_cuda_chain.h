@@ -7352,8 +7352,9 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     }
     float *cs_all = half ? malloc((size_t)S * half * 2 * sizeof(float)) : NULL;   /* every row's angles, once */
     if (half && !cs_all) return 0;
-    if (half) {
+    if (half) {   /* each row's on the team: one core took 25 ms of a 16384-row segment with the card idle (an 88K-token prompt) */
         const float *den = q38cc_rope_den(c, half);
+        #pragma omp parallel for schedule(static) if (S >= 512)
         for (int r = 0; r < S; r++) for (int j = 0; j < half; j++) {
             float ang = q38_rope_at(m, pos_base + r, j) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
             cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
