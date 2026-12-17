@@ -1049,7 +1049,11 @@ static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvds
     CcEw gate = {CC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     if (!cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate)) return 0;
     const int side = kvdst == ch->kvl && n > CC_MOE_FRAME_ROWS && ink2cc_kvd_async_on() && cc_side_begin();
-    int ok = cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
+    int ok;
+    if (!side && n <= CC_MOE_FRAME_ROWS) {   /* a decode step's K and V rows: one launch for both (a grid of two regions) */
+        const CcRegion kv[2] = {{ko, 0, (size_t)n * kvo}, {ko + vstride, vs, (size_t)n * kvo}};
+        ok = cc_copy_regions(kvdst, ch->kvs, kv, 2);
+    } else ok = cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
     if (side) ok = cc_side_end() && ok;
     return ok && ink2cc_wo(ch, i, n);
 }
