@@ -305,7 +305,6 @@ typedef struct {
     /* the swaps (q38cc_swap_init): pool_cap places with the spare ones, each place's bytes, the places and the
      * card's slots nobody holds */
     int promo_swap, pool_cap, sw_nfree, sw_nslot; size_t *pl_sz; int *sw_free, *sw_slot, *sw_scls;
-    int tail_on; size_t tail_off;   /* the arena's end the K/V mirrors grow into, whose residents keep their pool copy (q38cc_pool_init) */
     /* the conversation's RAM on loan to the pool (q38cc_loan_check): ln_nb blocks from ln_b0, given back from the
      * last while the free RAM is under ln_floor; ln_tokb the K/V bytes a position takes on the host */
     int ln_b0, ln_nb, ln_tick, ln_out, ln_back, ln_full; double ln_floor, ln_tokb;
@@ -1433,7 +1432,6 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
         ch->ar_bytes = limit;
         if (ch->ar_bump > limit) ch->ar_bump = limit;
         ch->stage_dirty = 1;
-        ch->tail_on = 0;   /* the mirrors grow into the tail: its residents are no freer victims than the others from here */
         if (!q38cc_promote_settle(ch, m)) return NULL;   /* the tables without them, before the next frame */
         fprintf(stderr, "[chain] qwen38: the K/V mirrors take the expert arena's last %.2f GiB (%d experts back to the pool)\n",
                 bytes / 1073741824.0, out);
@@ -2983,9 +2981,6 @@ static int q38cc_braked(Q38CChain *ch) {
 }
 /* slot r's byte offset in the arena, and layer i's up and down offsets in a slot */
 static size_t q38cc_slot_off(const Q38CChain *ch, int r) { return ch->ar_soff ? ch->ar_soff[r] : (size_t)r * ch->ar_slot; }
-/* a slot where the K/V mirrors grow (q38cc_pool_init's tail): its resident keeps a copy in the pool, so a promotion puts it
- * out as the pool's without copying it down, and a newcomer there keeps its place in the pool too */
-static int q38cc_in_tail(const Q38CChain *ch, int r) { return ch->tail_on && ch->ar_soff && ch->ar_soff[r] >= ch->tail_off; }
 static size_t q38cc_slot_u(const Q38CChain *ch, int i) { return ch->ar_soff ? ch->ar_lou[i] : ch->ar_off_u; }
 static size_t q38cc_slot_d(const Q38CChain *ch, int i) { return ch->ar_soff ? ch->ar_lod[i] : ch->ar_off_d; }
 static void q38cc_vram_entry(Q38CChain *ch, int slot, int i, CcExpert *x) {
@@ -3271,7 +3266,7 @@ static int q38cc_promote_settle(Q38CChain *ch, Model *m) {
             ch->promo_victims++;
             continue;
         }
-        if (ch->promo_swap && ch->pool_of[q->k] >= 0 && (!q38cc_in_tail(ch, q->slot) || q->place == -3)) { ch->sw_free[ch->sw_nfree++] = ch->pool_of[q->k]; ch->pool_of[q->k] = -1; }   /* its place spare */
+        if (ch->promo_swap && ch->pool_of[q->k] >= 0) { ch->sw_free[ch->sw_nfree++] = ch->pool_of[q->k]; ch->pool_of[q->k] = -1; }   /* its place spare */
         ch->vslot[q->k] = q->slot; ch->busy[q->slot] = 0; ch->dm_res[q->k] = 1;
         if (q->ring >= 0) ch->pr_fly[q->k] = 0;
         q38cc_vram_entry(ch, q->slot, q->k / E, &ch->dm_host[q->k]);
@@ -3463,14 +3458,14 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
             if (seen) { if (seen[k] == stamp) continue; seen[k] = stamp; }   /* its draws already made this call */
             /* a free slot, else the coldest of 64 drawn (none on its way); the exact arena's of the
              * layer's size class, and a slot carved from its room before any resident goes */
-            int s = -1, v = -1, sws = 0;   /* sws: the slot a swap freed (its resident took a spare place) */
+            int s = -1, v = -1;
             const int cls = ch->ar_soff ? ch->ar_lcls[i] : 0, nr = ch->ar_soff ? ch->ar_cn[cls] : ch->ar_n;
             for (int j = ch->sw_nslot - 1; j >= 0 && s < 0; j--) {   /* a slot a swap freed, of this class */
                 const int r = ch->sw_slot[j], rc = ch->sw_scls[j];
                 const int stale = ch->owner[r] >= 0 || ch->busy[r];
                 if (!stale && rc != cls) continue;
                 ch->sw_slot[j] = ch->sw_slot[--ch->sw_nslot]; ch->sw_scls[j] = ch->sw_scls[ch->sw_nslot];
-                if (!stale) { s = r; sws = 1; }
+                if (!stale) s = r;
             }
             for (int t = 0; t < 64 && nr > 0 && s < 0; t++) {
                 ch->rng = ch->rng * 1664525u + 1013904223u;
@@ -3479,7 +3474,7 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
                 if (ch->busy[r]) continue;
                 if (ch->owner[r] < 0) { s = r; v = -1; break; }
                 int o = ch->owner[r];
-                if (ch->promo_swap && ch->pool_of[o] >= 0 && !q38cc_in_tail(ch, r)) continue;   /* the pool's too: the mirrors' and a loan's to take (q38cc_swap_init) */
+                if (ch->promo_swap && ch->pool_of[o] >= 0) continue;   /* the pool's too: the mirrors' and a loan's to take (q38cc_swap_init) */
                 if (ch->ln_full && ch->pool_of[o] < 0) continue;       /* its copy went with the pool's loan (q38cc_loan_check): it stays */
                 if (v < 0 || ch->heat[o] < ch->heat[v] || (ch->heat[o] == ch->heat[v] && Q38CC_HIST(o) < Q38CC_HIST(v))) { v = o; s = r; }
             }
@@ -3489,7 +3484,7 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
             }
             if (s < 0) continue;
             if (v >= 0 && !(ch->heat[k] > ch->heat[v] || (ch->heat[k] == ch->heat[v] && Q38CC_HIST(k) > Q38CC_HIST(v)))) continue;
-            if (v >= 0 && ch->promo_swap && ch->pool_of[v] < 0) {   /* the resident down to a spare place first; its slot the next frame's */
+            if (v >= 0 && ch->promo_swap) {   /* the resident down to a spare place first; its slot the next frame's */
                 int64_t vg, vd; int pj = -1;
                 const size_t need = q38cc_lstride(ch, v / E);
                 if (!Q38CC_SWAP_GAIN(ch->heat[k], ch->heat[v]) || nx == Q38CC_UP_BATCH || !q38cc_pool_types(m, v / E, &vg, &vd)) continue;
@@ -3539,7 +3534,7 @@ static void q38cc_promote_pick(Q38CChain *ch, Model *m, int n) {
             ud[nu] = dst + q38cc_slot_d(ch, i); us[nu] = src + 2 * Q38CC_PAD(gb); ub[nu++] = (size_t)db;
             ch->owner[s] = k; ch->busy[s] = 1;
             if (ring >= 0) ch->pr_fly[k] = 1; else ch->dm_res[k] = 3;   /* a file's expert stays the host's until it lands */
-            ch->pend[ch->npend++] = (struct Q38CCPend){k, s, 0, ring, sws ? -3 : -1};   /* -3: its place spare at its landing, a tail slot's too */
+            ch->pend[ch->npend++] = (struct Q38CCPend){k, s, 0, ring, -1};
             ch->promos++; done++;
             if (nu == 3 * Q38CC_UP_BATCH) {
                 if (!q38cc_up_flush_m(ch, m, ud, us, ub, &nu, b0)) goto swaps;
@@ -3995,7 +3990,7 @@ static void q38cc_pool_init(Model *m) {
      * there leave the card for good (q38cc_arena_carve). Those count with the ones the card leaves, so the pool has
      * their copy and the device goes on reading them: without one they were the host's from the RAM cache or the
      * file (7.4 GiB free on the card, 19 GB of RAM: decode 78 tok/s before a 12564-token prompt, 37 after it). */
-    size_t tail0 = (size_t)-1; int tail_n = 0, tail_free = 0;
+    size_t tail0 = (size_t)-1; int tail_n = 0;
     {   void *ab = NULL; size_t as = 0, au = 0, ad = 0; int an = 0; QtChainArena xa;
         const int st0 = g_q38cc_kv_start_fit, low0 = g_q38cc_kv_fit_low, st = low0 > 0 ? low0 : st0;   /* the start in effect */
         if (st > 0 && st < 65536 && !qt_chain_arena(&ab, &as, &au, &ad, &an) && qt_chain_arena_exact(&xa)) {
@@ -4039,17 +4034,11 @@ static void q38cc_pool_init(Model *m) {
              * readings fell either side of the line the pool held neither every expert nor these (an 8 GB card, 19 GB
              * of RAM: 844 experts the host's after an 88k prompt, every layer hybrid, the answer 54 tok/s against 61) */
             const double tm = 1.0 * GiB;
-            /* within 2.5 GiB of every expert (where these copies once went missing): the tail's residents are free
-             * victims of the swaps, their copies in the pool, until the mirrors grow there (q38cc_in_tail). Qwen4-35B-A3B
-             * IQ3_XXS on an 8 GB card, 20 GB of RAM, decode tok/s: an answer 70-78 -> 82-83, after an 88k prompt
-             * 40-42 -> 57-58; with 1 GB less RAM (the copies were made before) as it was, 68-70 and 61 */
-            tail_free = have + 2.5 * GiB >= every;
             if (have >= every + tm || have + capl >= every + tm) tail0 = (size_t)-1;
             else if (have >= (double)(nl + nt) * sb || have + capl >= (double)(nl + nt) * sb + sparel) tail0 = full0;
             else if (have >= (double)nl * sb / 2 || have + capl >= (double)(nl + nt1) * sb + sparel) tail0 = first0;
         }
     }
-    if (tail0 != (size_t)-1 && tail_free) { ch->tail_on = 1; ch->tail_off = tail0; }
     #define Q38CC_TAIL(i, e) (tail0 != (size_t)-1 && qt_chain_slot(i, e) >= 0 && (size_t)qt_chain_slot(i, e) * 256u >= tail0)
     for (int i = 0; i < L; i++) for (int e = 0; e < E; e++) {
         ColiCudaTensor *g, *u, *d;
