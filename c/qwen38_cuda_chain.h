@@ -1511,7 +1511,7 @@ static size_t q38cc_kq_room(const Q38CChain *ch, const Cfg *c, int cap) {
     if (on < 0) { const char *e = getenv("Q38_KQ_CODES"); on = !(e && *e == '0'); }
     const size_t gb = (size_t)c->kv_heads * 8 * (size_t)(q38cc_selrow(c) - 1) * c->head_dim * 2;
     size_t rb = (size_t)c->kv_heads * (size_t)cap * c->head_dim * 2;
-    if (on && ch->kpg && c->head_dim == 256 && cc_attn_q_ready()) {
+    if (on && ch->kpg && c->head_dim == 256 && cc_attn_q_rows()) {   /* else the float16 copies (HIP, a card before sm_80) */
         const size_t a = cc_kvq_bytes(c->kv_heads, cap, 256, ch->kvq), b = cc_kvq_bytes(c->kv_heads, cap, 256, q38cc_kvq_vbits());
         rb = a > b ? a : b;
     }

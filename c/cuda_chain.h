@@ -839,6 +839,9 @@ typedef struct ColiCudaChainOps {
      * without converting), and the fp8 rings' writer copies K and V rows (row s at s * kvo) to kd at kd_k and kd_v as
      * well. e NULL: returns what the calls since took (1 the gate and the halves, 2 the K/V copy) and clears it */
     int  (*ink2_attn_ep)(const CcInk2Ep *e);
+    /* attn_q_rows: 1 where attn_q takes a prompt chunk's rows over the codes, 0 where only a decode step's (HIP's, a card
+     * before sm_80): the float16 room a prompt's attention needs then */
+    int  (*attn_q_rows)(void);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1352,6 +1355,12 @@ static inline int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, C
 static inline int cc_attn_q_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return cc_kvq_ready() && t->size >= offsetof(ColiCudaChainOps, attn_q) + sizeof t->attn_q && t->attn_q;
+}
+/* whether cc_attn_q takes a prompt chunk's rows here; a module from before the op answers as it was taken to (1) */
+static inline int cc_attn_q_rows(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!cc_attn_q_ready()) return 0;
+    return t->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof t->attn_q_rows && t->attn_q_rows ? t->attn_q_rows() : 1;
 }
 static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
     return cc_attn_q_ready() ? cc_ops()->attn_q(q, ka, va, o, sel, p, kbits, vbits) : -1;

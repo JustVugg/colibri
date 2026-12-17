@@ -8777,6 +8777,17 @@ static int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *h
     default: return 0;
     }
 }
+/* attn_q_rows: 1 where attn_q takes a prompt chunk's rows (more than CC_ATTN_DEC_ROWS: cc_attn_sg, from sm_80, not on
+ * HIP; COLI_CUDA_ATTN_SG=0 never), 0 where it takes a decode step's alone: a caller sizes its float16 room by it */
+static int cc_attn_q_rows(void) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    const CcCtx *c = g_cur >= 0 ? &g_cc[g_cur] : nullptr;
+    const char *e = getenv("COLI_CUDA_ATTN_SG");
+    return c && c->up && c->major >= 8 && !(e && *e == '0');
+#else
+    return 0;
+#endif
+}
 /* attn_q: a prompt chunk's rows with selection lists over a kvq cache's codes as they are (cc_attn_sg's KB, VB): 1
  * launched, 0 failed, -1 not taken here (the caller's float16 copies then). COLI_CUDA_ATTN_SG=0 never takes it */
 static int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
@@ -9323,5 +9334,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_relattn_kv8_set,
     cc_ink2_kv8_put,
     cc_ink2_attn_ep,
+    cc_attn_q_rows,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
