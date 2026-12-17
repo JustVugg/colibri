@@ -5098,12 +5098,24 @@ static void q38_tier_warm(Model *m,int hist) {
      * tensors, and in the history's order the reads jump across the file, each one on its own
      * on a disk whose pages are not cached. The set is the plan's; the tier takes its arena's
      * slots, which are all alike, in this order. */
+    /* With a history, in Q38_WARM_ROUNDS rounds (8) of every layer: a GGUF's exact arena carves its slots in this
+     * order and the qwen38 chain's K/V mirrors take its end as a conversation grows (q38cc_arena_carve), which in
+     * layer order were the last layers' slots (an 8 GB card after an 88k prompt: 0 to 7 of their experts left in
+     * the last five). Round r reads each layer's experts of the r-th eighth of its share in the history's order,
+     * by layer and expert: the arena's end holds every layer's coldest. Qwen4-35B-A3B IQ3_XXS, decode tok/s,
+     * alternated: 8 GB card, 20 GB of RAM, an answer 84.9 -> 86.2 and after an 88k prompt 50.5 -> 50.1 (means of
+     * seven and eight runs, its pages read from the disk); 19 GB an answer 69 -> 76; 16 GB card 129-131 -> 126-132;
+     * UD-Q4_K_XL 104 -> 107. Without a history the
+     * order is the experts' index, as before (Flash-Next: rounds by index cost 2 tok/s). */
     uint8_t *in=(uint8_t*)calloc((size_t)all,1);
-    if(in){
-        for(int i=0;i<n;i++)in[pl[i]*E+pe[i]]=1;
-        for(int g=0,k=0;g<all;g++)if(in[g]){pl[k]=g/E;pe[k]=g%E;k++;}
-        free(in);
+    int *cnt=(int*)calloc((size_t)L,sizeof(int)),*rk=(int*)calloc((size_t)L,sizeof(int));
+    const char *wr=getenv("Q38_WARM_ROUNDS"); const int R=!hist?1:wr&&*wr?atoi(wr):8;
+    if(in&&cnt&&rk){
+        for(int i=0;i<n;i++)cnt[pl[i]]++;
+        for(int i=0;i<n;i++){const int l=pl[i];in[l*E+pe[i]]=(uint8_t)(1+(R>1&&cnt[l]?(rk[l]++)*R/cnt[l]:0));}
+        for(int r=1,k=0;r<=(R>1?R:1);r++)for(int g=0;g<all;g++)if(in[g]==r){pl[k]=g/E;pe[k]=g%E;k++;}
     }
+    free(in);free(cnt);free(rk);
     double t0=now_s();
     #pragma omp parallel
     {
