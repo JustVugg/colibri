@@ -1848,6 +1848,12 @@ static inline float gq_dot_q8k(int t, int n, const uint8_t *x, const gq_q8k *y) 
  * scale a 32 (eight float steps a block). DeepSeek V4.1's IQ1_S expert (2304 x 5120) on an i5-13500, one token, the
  * matrices cycled through RAM: one core 2.05 -> 3.34 GB/s, 14 threads 17.7 -> 27.9 */
 static inline long long gq_ld64g(const int8_t *p) { long long v; memcpy(&v, p, 8); return v; }
+/* pdep where it is one cycle's work: BMI2, not on Zen 1 / Zen 2 (microcoded there, hundreds of cycles) */
+#if defined(__BMI2__) && !defined(__znver1__) && !defined(__znver2__)
+#define GQ_PDEP_FAST 1
+#else
+#define GQ_PDEP_FAST 0
+#endif
 static inline float gq_dot_iq1s_q8k(int n, const uint8_t *x, const gq_q8k *y) {
 #define GQ_G1(k) gq_ld64g(GGML_IQ1S_GRID + 8 * (k))
     __m256 accf = _mm256_setzero_ps(); float acc1 = 0.f;
@@ -1856,10 +1862,18 @@ static inline float gq_dot_iq1s_q8k(int n, const uint8_t *x, const gq_q8k *y) {
         __m256i sumi = _mm256_setzero_si256(); int sumi1 = 0;
         for (int ib = 0; ib < 8; ib += 2, qs += 8) {
             const unsigned h1 = gq_rd16(qhb + 2 * ib), h2 = gq_rd16(qhb + 2 * ib + 2);
+#if GQ_PDEP_FAST
+            /* the four 11-bit indices of a sub-block in one pdep each (the low bytes and the 3-bit highs into 16-bit lanes) */
+            const uint64_t p1 = _pdep_u64(gq_rd32(qs), 0x00ff00ff00ff00ffULL) | _pdep_u64(h1, 0x0700070007000700ULL);
+            const uint64_t p2 = _pdep_u64(gq_rd32(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(h2, 0x0700070007000700ULL);
+            const __m256i g1 = _mm256_set_epi64x(GQ_G1(p1 >> 48), GQ_G1((p1 >> 32) & 0xffff), GQ_G1((p1 >> 16) & 0xffff), GQ_G1(p1 & 0xffff));
+            const __m256i g2 = _mm256_set_epi64x(GQ_G1(p2 >> 48), GQ_G1((p2 >> 32) & 0xffff), GQ_G1((p2 >> 16) & 0xffff), GQ_G1(p2 & 0xffff));
+#else
             const __m256i g1 = _mm256_set_epi64x(GQ_G1(qs[3] | ((h1 >> 1) & 0x700)), GQ_G1(qs[2] | ((h1 << 2) & 0x700)),
                                                  GQ_G1(qs[1] | ((h1 << 5) & 0x700)), GQ_G1(qs[0] | ((h1 << 8) & 0x700)));
             const __m256i g2 = _mm256_set_epi64x(GQ_G1(qs[7] | ((h2 >> 1) & 0x700)), GQ_G1(qs[6] | ((h2 << 2) & 0x700)),
                                                  GQ_G1(qs[5] | ((h2 << 5) & 0x700)), GQ_G1(qs[4] | ((h2 << 8) & 0x700)));
+#endif
             const int ls1 = 2 * ((h1 >> 12) & 7) + 1, ls2 = 2 * ((h2 >> 12) & 7) + 1;
             const int sl1 = (h1 & 0x8000 ? -1 : 1) * ls1, sl2 = (h2 & 0x8000 ? -1 : 1) * ls2;
             const int8_t *q8 = y[i].qs + 32 * ib;
@@ -1917,10 +1931,18 @@ static inline float gq_dot_iq1m_q8k(int n, const uint8_t *x, const gq_q8k *y) {
         const uint16_t dh = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
         __m256i sumi1 = _mm256_setzero_si256(), sumi2 = _mm256_setzero_si256();
         for (int ib = 0; ib < 8; ib += 2, qs += 8, qh += 4, q8 += 64) {
+#if GQ_PDEP_FAST
+            /* the 3-bit highs out of the nibbles (pext: the delta bits left behind), then into 16-bit lanes beside the low bytes */
+            const uint64_t p1 = _pdep_u64(gq_rd32(qs), 0x00ff00ff00ff00ffULL) | _pdep_u64(_pext_u32(gq_rd16(qh), 0x7777), 0x0700070007000700ULL);
+            const uint64_t p2 = _pdep_u64(gq_rd32(qs + 4), 0x00ff00ff00ff00ffULL) | _pdep_u64(_pext_u32(gq_rd16(qh + 2), 0x7777), 0x0700070007000700ULL);
+            const __m256i g1 = _mm256_set_epi64x(GQ_G1(p1 >> 48), GQ_G1((p1 >> 32) & 0xffff), GQ_G1((p1 >> 16) & 0xffff), GQ_G1(p1 & 0xffff));
+            const __m256i g2 = _mm256_set_epi64x(GQ_G1(p2 >> 48), GQ_G1((p2 >> 32) & 0xffff), GQ_G1((p2 >> 16) & 0xffff), GQ_G1(p2 & 0xffff));
+#else
             const __m256i g1 = _mm256_set_epi64x(GQ_G1(qs[3] | ((qh[1] << 4) & 0x700)), GQ_G1(qs[2] | ((qh[1] << 8) & 0x700)),
                                                  GQ_G1(qs[1] | ((qh[0] << 4) & 0x700)), GQ_G1(qs[0] | ((qh[0] << 8) & 0x700)));
             const __m256i g2 = _mm256_set_epi64x(GQ_G1(qs[7] | ((qh[3] << 4) & 0x700)), GQ_G1(qs[6] | ((qh[3] << 8) & 0x700)),
                                                  GQ_G1(qs[5] | ((qh[2] << 4) & 0x700)), GQ_G1(qs[4] | ((qh[2] << 8) & 0x700)));
+#endif
             const __m256i x1 = _mm256_loadu_si256((const __m256i *)q8), x2 = _mm256_loadu_si256((const __m256i *)(q8 + 32));
             const __m256i d1 = _mm256_maddubs_epi16(_mm256_sign_epi8(g1, g1), _mm256_sign_epi8(x1, g1));
             const __m256i d2 = _mm256_maddubs_epi16(_mm256_sign_epi8(g2, g2), _mm256_sign_epi8(x2, g2));
