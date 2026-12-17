@@ -6865,6 +6865,253 @@ static int cc_qi_swiglu(CcBuf *gu, CcBuf *xh, int S, int M) {
     return launched(c, "qi_swiglu");
 }
 
+/* qi_qkvpost: the reference engine's qkv_post. A warp a (token, head), hd 128: an image token's q and k rows of qkv3
+ * (+qo, rows of 3D) RMS-normed by prm's weights (w_off: q's, w_off + hd: k's), then turned by cs's pairs (cc_norm and
+ * cc_mla_rope's style 1, the same products), and its v, as halves head by head: Q [H][N][hd], K and V [H][L+N][hd] in
+ * qkvh; a prompt token's k and v from pk and pv (rows of D, already normed and turned). */
+__global__ static void __launch_bounds__(256) cc_qi_qkvpost_k(const float *__restrict__ qkv, const float *__restrict__ pk,
+                                                              const float *__restrict__ pv, const float *__restrict__ prm,
+                                                              const float *__restrict__ cs, __half *__restrict__ qkvh,
+                                                              size_t qo, int w_off, int N, int L, int H, float eps) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, wg = (int)blockIdx.x * 8 + (threadIdx.x >> 5), T = L + N, D = H * 128;
+    if (wg >= T * H) return;
+    const int t = wg / H, h = wg - t * H;
+    __half *Q = qkvh, *K = qkvh + (size_t)N * D, *V = K + (size_t)T * D;
+    const size_t kd = ((size_t)h * T + t) * 128;
+    if (t < L) {
+        const float4 a = *reinterpret_cast<const float4 *>(pk + (size_t)t * D + h * 128 + lane * 4);
+        const float4 b = *reinterpret_cast<const float4 *>(pv + (size_t)t * D + h * 128 + lane * 4);
+        __half2 *ko = reinterpret_cast<__half2 *>(K + kd + lane * 4), *vo = reinterpret_cast<__half2 *>(V + kd + lane * 4);
+        ko[0] = __floats2half2_rn(a.x, a.y); ko[1] = __floats2half2_rn(a.z, a.w);
+        vo[0] = __floats2half2_rn(b.x, b.y); vo[1] = __floats2half2_rn(b.z, b.w);
+        return;
+    }
+    const int n = t - L;
+    const float *row = qkv + qo + (size_t)n * 3 * D + h * 128;
+    const float *c = cs + (size_t)n * 128;
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {   /* q, then k */
+        const float *x = row + j * D, *w = prm + w_off + j * 128;
+        const float2 x0 = *reinterpret_cast<const float2 *>(x + 2 * lane), x1 = *reinterpret_cast<const float2 *>(x + 2 * lane + 64);
+        float v = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        const float r = 1.f / sqrtf(v / 128.f + eps);
+        __half *o = j ? K + kd : Q + ((size_t)h * N + n) * 128;
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int pr = lane + 32 * u;
+            const float2 xv = u ? x1 : x0;
+            const float a = __fmul_rn(__fmul_rn(xv.x, w[2 * pr]), r), b = __fmul_rn(__fmul_rn(xv.y, w[2 * pr + 1]), r);
+            const float cc = c[2 * pr], sn = c[2 * pr + 1];
+            o[pr] = __float2half_rn(__fsub_rn(__fmul_rn(a, cc), __fmul_rn(b, sn)));
+            o[pr + 64] = __float2half_rn(__fadd_rn(__fmul_rn(b, cc), __fmul_rn(a, sn)));
+        }
+    }
+    const float4 b = *reinterpret_cast<const float4 *>(row + 2 * D + lane * 4);
+    __half2 *vo = reinterpret_cast<__half2 *>(V + kd + lane * 4);
+    vo[0] = __floats2half2_rn(b.x, b.y); vo[1] = __floats2half2_rn(b.z, b.w);
+}
+static int cc_qi_qkvpost(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh,
+                         int N, int L, int H, float eps) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    const size_t D = (size_t)H * 128, T = (size_t)L + N;
+    if (!qkv3 || !prm || !cs || !qkvh || N < 1 || L < 0 || H < 1 || (L && (!pk || !pv)) || (qo & 3) ||
+        (qo + (size_t)N * 3 * D) * 4 > qkv3->bytes || (L && ((size_t)L * D * 4 > pk->bytes || (size_t)L * D * 4 > pv->bytes)) ||
+        (size_t)(w_off + 256) * 4 > prm->bytes || (size_t)N * 128 * 4 > cs->bytes || (N + 2 * T) * D * 2 > qkvh->bytes)
+        return -1;
+    coli_launch(cc_qi_qkvpost_k, dim3((unsigned)((T * H + 7) / 8)), 256, 0, c->stream, fp(qkv3), L ? fp(pk) : (const float *)nullptr,
+                L ? fp(pv) : (const float *)nullptr, fp(prm), fp(cs), reinterpret_cast<__half *>(fpw(qkvh)), qo, w_off, N, L, H, eps);
+    return launched(c, "qi_qkvpost");
+}
+/* qi_attn: the reference engine's attn_fast for NVIDIA (sm_80 and later), line for line: mma.sync m16n8k16 f16 -> f32
+ * flash attention, 8 warps x 16 queries a block, 64-key tiles of K and V double-buffered by cp.async, ldmatrix (.trans
+ * for V), the softmax online in f32 by exp2, P in f16; over qi_qkvpost's Q, K and V (hd 128, every key), the outputs as
+ * halves in rows of H*128: the next product's operand. */
+#define QA_NW 8
+#define QA_BQ (QA_NW * 16)
+#define QA_BKV 64
+#define QA_LD (128 + 8)
+#define QA_SMEM (4 * QA_BKV * QA_LD * 2)
+__device__ __forceinline__ void qa_mma16816(float *c, const uint32_t *a, const uint32_t *b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)c; (void)a; (void)b;
+#endif
+}
+__device__ __forceinline__ uint32_t qa_pack2(float x, float y) {
+    __half2 h = __floats2half2_rn(x, y);
+    return *reinterpret_cast<uint32_t *>(&h);
+}
+__device__ __forceinline__ void qa_ldsm_x4(uint32_t *r, const __half *p, bool trans) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    if (trans)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    (void)r; (void)p; (void)trans;
+#endif
+}
+__device__ __forceinline__ void qa_cp16(__half *dst, const __half *src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(dst);
+    const int n = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(n));
+#else
+    (void)dst; (void)src; (void)ok;
+#endif
+}
+__global__ static void __launch_bounds__(QA_NW * 32) cc_qi_attn_k(const __half *__restrict__ Q, const __half *__restrict__ K,
+                                                                 const __half *__restrict__ V, __half *__restrict__ O,
+                                                                 int H, int nq, int nkv, float scale_log2) {
+    COLI_PDL_WAIT();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    extern __shared__ __align__(16) unsigned char qa_raw[];
+    __half *qa_smem = reinterpret_cast<__half *>(qa_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r = lane >> 2, c2 = (lane & 3) * 2, lr = lane & 7, lq = lane >> 3;
+    const int head = blockIdx.y, q0 = blockIdx.x * QA_BQ + warp * 16;
+    const __half *Qh = Q + (size_t)head * nq * 128;
+    const __half *Kh = K + (size_t)head * nkv * 128;
+    const __half *Vh = V + (size_t)head * nkv * 128;
+    auto tile = [&](int st, int kv) { return qa_smem + ((st * 2 + kv) * QA_BKV) * QA_LD; };
+    auto load = [&](int st, int k0) {
+        for (int e = tid * 8; e < QA_BKV * 128; e += QA_NW * 32 * 8) {
+            const int rr = e / 128, cc = e % 128, key = k0 + rr;
+            const bool ok = key < nkv;
+            const size_t off = (size_t)(ok ? key : 0) * 128 + cc;
+            qa_cp16(tile(st, 0) + rr * QA_LD + cc, Kh + off, ok);
+            qa_cp16(tile(st, 1) + rr * QA_LD + cc, Vh + off, ok);
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+    uint32_t qa[128 / 16][4];
+    {
+        const int r0 = min(q0 + r, nq - 1), r1 = min(q0 + r + 8, nq - 1);
+        for (int kc = 0; kc < 128 / 16; ++kc) {
+            qa[kc][0] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r0 * 128 + kc * 16 + c2);
+            qa[kc][1] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r1 * 128 + kc * 16 + c2);
+            qa[kc][2] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r0 * 128 + kc * 16 + c2 + 8);
+            qa[kc][3] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r1 * 128 + kc * 16 + c2 + 8);
+        }
+    }
+    float o[128 / 8][4];
+    for (int n = 0; n < 128 / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    const int ntiles = (nkv + QA_BKV - 1) / QA_BKV;
+    load(0, 0);
+    for (int it = 0; it < ntiles; ++it) {
+        const int st = it & 1, k0 = it * QA_BKV;
+        if (it + 1 < ntiles) {
+            load(st ^ 1, k0 + QA_BKV);
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+        const __half *sK = tile(st, 0);
+        const __half *sV = tile(st, 1);
+        float s[QA_BKV / 8][4];
+        for (int t = 0; t < QA_BKV / 8; ++t) {
+            s[t][0] = s[t][1] = s[t][2] = s[t][3] = 0.f;
+            for (int kc = 0; kc < 128 / 16; kc += 2) {
+                uint32_t b[4];
+                qa_ldsm_x4(b, sK + (t * 8 + lr) * QA_LD + kc * 16 + lq * 8, false);
+                qa_mma16816(s[t], qa[kc], b);
+                qa_mma16816(s[t], qa[kc + 1], b + 2);
+            }
+        }
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+        for (int t = 0; t < QA_BKV / 8; ++t)
+            for (int j = 0; j < 2; ++j) {
+                const bool ok = k0 + t * 8 + c2 + j < nkv;
+                s[t][j] = ok ? s[t][j] * scale_log2 : -INFINITY;
+                s[t][2 + j] = ok ? s[t][2 + j] * scale_log2 : -INFINITY;
+                mx0 = fmaxf(mx0, s[t][j]);
+                mx1 = fmaxf(mx1, s[t][2 + j]);
+            }
+        for (int off = 1; off < 4; off <<= 1) {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, off));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, off));
+        }
+        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+        const float a0 = exp2f(m0 - mn0), a1 = exp2f(m1 - mn1);
+        float sum0 = 0.f, sum1 = 0.f;
+        for (int t = 0; t < QA_BKV / 8; ++t)
+            for (int j = 0; j < 2; ++j) {
+                s[t][j] = exp2f(s[t][j] - mn0);
+                s[t][2 + j] = exp2f(s[t][2 + j] - mn1);
+                sum0 += s[t][j];
+                sum1 += s[t][2 + j];
+            }
+        for (int off = 1; off < 4; off <<= 1) {
+            sum0 += __shfl_xor_sync(0xffffffff, sum0, off);
+            sum1 += __shfl_xor_sync(0xffffffff, sum1, off);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        m0 = mn0;
+        m1 = mn1;
+        for (int n = 0; n < 128 / 8; ++n) {
+            o[n][0] *= a0; o[n][1] *= a0; o[n][2] *= a1; o[n][3] *= a1;
+        }
+        for (int kc = 0; kc < QA_BKV / 16; ++kc) {
+            uint32_t pa[4];
+            pa[0] = qa_pack2(s[2 * kc][0], s[2 * kc][1]);
+            pa[1] = qa_pack2(s[2 * kc][2], s[2 * kc][3]);
+            pa[2] = qa_pack2(s[2 * kc + 1][0], s[2 * kc + 1][1]);
+            pa[3] = qa_pack2(s[2 * kc + 1][2], s[2 * kc + 1][3]);
+            for (int n = 0; n < 128 / 8; n += 2) {
+                uint32_t b[4];
+                qa_ldsm_x4(b, sV + (kc * 16 + (lq & 1) * 8 + lr) * QA_LD + n * 8 + (lq >> 1) * 8, true);
+                qa_mma16816(o[n], pa, b);
+                qa_mma16816(o[n + 1], pa, b + 2);
+            }
+        }
+        __syncthreads();
+    }
+    const int row0 = q0 + r, row1 = q0 + r + 8;
+    for (int n = 0; n < 128 / 8; ++n) {
+        if (row0 < nq) *reinterpret_cast<__half2 *>(O + (size_t)row0 * H * 128 + head * 128 + n * 8 + c2) = __floats2half2_rn(o[n][0] / l0, o[n][1] / l0);
+        if (row1 < nq) *reinterpret_cast<__half2 *>(O + (size_t)row1 * H * 128 + head * 128 + n * 8 + c2) = __floats2half2_rn(o[n][2] / l1, o[n][3] / l1);
+    }
+#else
+    (void)Q; (void)K; (void)V; (void)O; (void)H; (void)nq; (void)nkv; (void)scale_log2;
+#endif
+}
+static int cc_qi_attn(CcBuf *qkvh, CcBuf *xh, int N, int L, int H) {
+    CcCtx *c = live();
+    if (!c) return 0;
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)qkvh; (void)xh; (void)N; (void)L; (void)H;
+    return -1;
+#else
+    static int attr = 0;   /* 1 taken, -1 refused */
+    if (!attr) {
+        int major = 0;
+        attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c->device) == cudaSuccess && major >= 8 &&
+               cudaFuncSetAttribute(cc_qi_attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QA_SMEM) == cudaSuccess ? 1 : -1;
+        if (attr < 0) (void)cudaGetLastError();
+    }
+    const size_t D = (size_t)H * 128, T = (size_t)L + N;
+    if (attr < 0 || !qkvh || !xh || N < 1 || L < 0 || H < 1 || H > 65535 || (N + 2 * T) * D * 2 > qkvh->bytes || (size_t)N * D * 2 > xh->bytes)
+        return -1;
+    const __half *Q = reinterpret_cast<const __half *>(fp(qkvh)), *K = Q + (size_t)N * D, *V = K + T * D;
+    coli_launch(cc_qi_attn_k, dim3((unsigned)((N + QA_BQ - 1) / QA_BQ), (unsigned)H), QA_NW * 32, QA_SMEM, c->stream, Q, K, V,
+                reinterpret_cast<__half *>(fpw(xh)), H, N, (int)T, (float)(1.0 / sqrt(128.0) * 1.4426950408889634));
+    return launched(c, "qi_attn");
+#endif
+}
+
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
@@ -6938,5 +7185,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_h16gemm,
     cc_qi_resln,
     cc_qi_swiglu,
+    cc_qi_qkvpost,
+    cc_qi_attn,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

@@ -35,6 +35,8 @@ typedef struct {
     CcBuf *qkv3, *gu;            /* the f16 step's: [L + N][3D] (the prompt's k and v rows first), [N][2 mlp] */
     CcRegion *rk, *rv;           /* the prompt's keys and values into qkv3's first L rows (L regions each) */
     int nreg;
+    CcBuf *qkvh;                 /* qa: the attention's Q [H][N][hd], K and V [H][L+N][hd] as halves (cc_qi_qkvpost) */
+    int qa;                      /* the reference engine's attention (qi_qkvpost, qi_attn): hd 128, CUDA sm_80 and later */
     CcBuf *px, *ph, *pa, *pg, *pu, *pqkv, *pcs, *prng, *pmod;   /* the prompt's pass (qcc_prefix_run), its L rows */
     unsigned long long steps, full_attn;
     double ms;
@@ -142,6 +144,8 @@ static void qcc_h16_plan(Dit *d) {
         return;
     }
     g_qcc.wh = wh; g_qcc.ws = ws;
+    const char *qa = getenv("COLI_IMG_QA");
+    g_qcc.qa = !(qa && *qa == '0') && d->hd == 128 && cc_qi_attn_ready();
     fprintf(stderr, "[CUDA] qwenimage: the blocks' matrices as halves for cuBLASLt's f16 GEMM, q k v and gate up merged (%.2f GB in %.1f s)\n",
             need / 1e9, now_s() - t0);
 }
@@ -216,7 +220,7 @@ static int qcc_buffers(Dit *d, int N, int L) {
              cc_reserve(&g_qcc.rng, n * 2 * 4, CC_UP);
     if (ok && g_qcc.wh) {   /* the f16 step's */
         ok = cc_reserve(&g_qcc.qkv3, t * 3 * D * 4, CC_DEV) && cc_reserve(&g_qcc.gu, n * 2 * M * 4, CC_DEV) &&
-             cc_reserve(&g_qcc.xh, n * (M > D ? M : D) * 2, CC_DEV);
+             cc_reserve(&g_qcc.xh, n * (M > D ? M : D) * 2, CC_DEV) && (!g_qcc.qa || cc_reserve(&g_qcc.qkvh, (n + 2 * t) * D * 2, CC_DEV));
         if (ok && g_qcc.nreg < L) {
             free(g_qcc.rk); free(g_qcc.rv);
             g_qcc.rk = malloc((size_t)L * sizeof(CcRegion)); g_qcc.rv = malloc((size_t)L * sizeof(CcRegion));
@@ -400,12 +404,22 @@ static int qcc_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, fl
         for (int l = 0; ok && l < d->layers; l++) {
             CcBuf **w = g_qcc.wh + 4 * l;
             nq.w_off = l * 2 * hd; nk.w_off = l * 2 * hd + hd;
+            int qa = 0;
+            if (g_qcc.qa) {   /* qkv_post's halves by head, the mma attention's halves straight into o's product */
+                int r = cc_h16gemm(w[0], 3 * D, D, NULL, 0, N, g_qcc.qkv3, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 ? 1 : 0;
+                r = r ? cc_qi_qkvpost(g_qcc.qkv3, 0, g_qcc.pk[l], g_qcc.pv[l], g_qcc.prm, l * 2 * hd, g_qcc.cs, g_qcc.qkvh, N, L, H, d->eps) : 0;
+                r = r == 1 ? cc_qi_attn(g_qcc.qkvh, g_qcc.xh, N, L, H) : r;
+                if (r == -1) g_qcc.qa = 0;   /* not on this card: the step's own attention from here on */
+                else { qa = 1; ok = r == 1 && cc_h16gemm(w[1], D, D, NULL, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1; }
+            }
+            if (!qa)
             ok = cc_h16gemm(w[0], 3 * D, D, NULL, 0, N, g_qcc.qkv3, QO, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  cc_copy_regions(g_qcc.qkv3, g_qcc.pk[l], g_qcc.rk, L) && cc_copy_regions(g_qcc.qkv3, g_qcc.pv[l], g_qcc.rv, L) &&
                  cc_norm(g_qcc.qkv3, g_qcc.prm, g_qcc.qkv3, &nq) && cc_norm(g_qcc.qkv3, g_qcc.prm, g_qcc.qkv3, &nk) &&
                  cc_mla_rope(g_qcc.qkv3, g_qcc.cs, g_qcc.qkv3, &rq) && cc_mla_rope(g_qcc.qkv3, g_qcc.cs, g_qcc.qkv3, &rk) &&
                  cc_attn_full(g_qcc.qkv3, g_qcc.a, &f) &&
-                 cc_h16gemm(w[1], D, D, g_qcc.a, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
+                 cc_h16gemm(w[1], D, D, g_qcc.a, 0, N, g_qcc.h, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1;
+            ok = ok &&
                  cc_qi_resln(g_qcc.x, g_qcc.h, g_qcc.mod, D, 2 * D, g_qcc.xh, N, D, d->eps) == 1 &&
                  cc_h16gemm(w[2], 2 * M, D, NULL, 0, N, g_qcc.gu, 0, g_qcc.xh, g_qcc.ws, 1.f) == 1 &&
                  cc_qi_swiglu(g_qcc.gu, g_qcc.xh, N, M) == 1 &&

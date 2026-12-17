@@ -501,6 +501,22 @@ and SwiGLU write the next product's halves themselves. `COLI_IMG_H16=0` keeps th
 The prompt's pass through the blocks (its keys and values for every step) runs on the card too, a causal
 attention over its rows: `COLI_IMG_PREFIX_DEV=0` gives it back to the CPU.
 
+With the f16 products the attention runs as the reference engine's as well (CUDA sm_80 and later, head
+dim 128): one pass norms and turns q and k and writes them and v as halves head by head, and an `mma.sync`
+flash attention writes its outputs as halves straight into the next product; `COLI_IMG_QA=0` keeps
+`cc_attn_full`. The VAE's 3x3 convolutions take the same f16 GEMM (taps scaled by 2^-7 into halves, the
+product scaled back).
+
+On a DGX Spark (GB10) with the int8 Turbo checkpoint, serve mode, 8 steps, against the chain's tiles:
+
+| 1024x1024 | before | after |
+|---|---|---|
+| prompt | 2.9 s | 1.3 s |
+| eight steps | 22.6 s | 8.3 s |
+| VAE | 4.2 s | 3.2 s |
+
+The pictures stay 56 to 65 dB from the tiles' ones.
+
 Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
 encoder, 8 steps, one `qwenimage` run (load included):
 
