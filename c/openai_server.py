@@ -8155,6 +8155,10 @@ def cap_for_arch(arch, cap, env=None, model=None):
                              f"expert slot per layer")
         print(f"[{'v41' if arch == 'deepseek_v41' else arch}] RAM plan: {slots} expert cache "
               f"slots/layer; --cap overrides", file=sys.stderr)
+        if arch == "inkling" and env is not None:
+            # planned before the device's experts were known: the engine grows it to the
+            # RAM they leave once its tier holds them (inkling.c ink_cache_grow)
+            env["COLI_CAP_PLANNED"] = "1"
         return slots
     return family_by_id(arch).limits.implicit_cap
 

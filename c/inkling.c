@@ -226,6 +226,7 @@ typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> local slot, -1 if absent */
     int n, cap;
+    void *grow_w, *grow_s;                /* ink_cache_grow's slabs (xq), the added slots' */
 } LCache;
 
 /* One conversation's state for a multiplexed serve (KV_SLOTS>1, serve_mux below):
@@ -1524,6 +1525,27 @@ static void read_u8_slice(shards *S, const char *name, uint8_t *out, int64_t bof
  * int4 (low nibble = even column, offset +8 — convert_inkling_int4.py / glm.c) */
 
 static double mem_avail_bytes(void);
+/* A layer's expert slot, its rows' part: a GGUF layer's own (its formats as held, gq_row_bytes), every other
+ * the model's (rb13/rb2, the largest). The slabs were all of the largest: Inkling-2-Mini UD-Q4_K_XL's 4 layers of
+ * another form made its 20 others' 4.9 MiB experts take 8.4 MiB slots, 36 a layer 7.3 GB. */
+static void ink_slot_rows(const Model *m, int layer, int64_t *st13, int64_t *st2) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    if (m->gx) {
+        const int *h3 = m->gx_h + 3 * layer;
+        *st13 = I * (gq_row_bytes(h3[0], D) + gq_row_bytes(h3[1], D)); *st2 = D * gq_row_bytes(h3[2], I);
+    } else { *st13 = m->rb13*2*I; *st2 = m->rb2*D; }
+}
+/* the bytes of one slot in every sparse layer [b, e) */
+static double ink_slot_row_bytes(const Model *m, int b, int e) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    double t = 0;
+    for (int i = b; i < e; i++) if (m->c.sparse[i]) {
+        if (m->xq) { int64_t a, d; ink_slot_rows(m, i, &a, &d); t += (double)(a + d + (m->ns13+m->ns2)*4); }
+        else t += (double)(m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4);
+    }
+    return t;
+}
+static int g_ink_cap_auto;   /* the expert cache's size was not asked for (cap <= 0, or the server's RAM plan): ink_cache_grow may grow it */
 
 #ifdef COLI_VULKAN
 /* After the weights: open the device (COLI_VULKAN=1) and mark the resident
@@ -2093,9 +2115,11 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     t0 += now_s() - t_vk;   /* the device's start is not the weights' load (dense_load_s), as before */
     if (cap <= 0 && g_ink_dho) avail_auto = mem_avail_bytes();
 #endif
+    if (cap <= 0) g_ink_cap_auto = 1;
     if (cap <= 0) {   /* auto: fit the LRU in available RAM, 20% + 4 GB headroom */
         double avail = avail_auto;
-        cap = avail > 0 ? (int)((avail*0.80 - 4e9) / ((double)slotb * (nsp ? nsp : 1))) : 16;
+        const double row = ink_slot_row_bytes(m, layer_begin, layer_end);
+        cap = avail > 0 ? (int)((avail*0.80 - 4e9) / (row > 0 ? row : (double)slotb)) : 16;
         if (cap < 4) cap = 4;
         if (cap > c->n_experts) cap = c->n_experts;
         fprintf(stderr, "[cap auto] %d experts/layer (%.1f GB cache budget)\n",
@@ -2123,12 +2147,13 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
      * malloc, and (under Metal) each slab registers ONCE for zero-copy GPU
      * resolve instead of churning register/unregister on every fill. */
     if (m->xq) {
-        int64_t st13 = m->rb13*2*I, st2 = m->rb2*D;
         size_t pg = 16384;
-        size_t wlen = ((size_t)cap*(st13+st2) + pg - 1) / pg * pg;
         size_t slen = ((size_t)cap*(m->ns13+m->ns2)*4 + pg - 1) / pg * pg;
         for (int i = layer_begin; i < layer_end; i++) {
             if (!c->sparse[i]) continue;
+            int64_t st13, st2;
+            ink_slot_rows(m, i, &st13, &st2);
+            size_t wlen = ((size_t)cap*(st13+st2) + pg - 1) / pg * pg;
             void *wsl = NULL, *ssl = NULL;
             if (posix_memalign(&wsl, pg, wlen) || posix_memalign(&ssl, pg, slen)) {
                 fprintf(stderr, "OOM expert slab layer %d (%zu MB)\n", i, (wlen+slen)>>20); exit(1); }
@@ -3003,6 +3028,125 @@ static size_t ink_kv_later(const Model *m) {
     return b * (size_t)(g_ink_mux_slots > 1 ? g_ink_mux_slots : 1);
 }
 static size_t ink_ps_plan(void);   /* the prefix store's budget (prefix_store.h), planned with the RAM */
+static void ink_ps_cap(size_t b);   /* lowers it (ink_cache_grow) */
+/* The expert cache sized as the reference engine sizes its host experts once the device holds its own: every
+ * expert the device does not hold goes to RAM, up to the RAM available less a reserve for the system of a quarter of
+ * it, between 2 and 4 GiB (on Windows the available RAM is the lesser of the physical and the commit left), and less
+ * what this engine still allocates later (the K/V a serve's slots take, the prefix store). Only a size nobody asked
+ * for grows (cap <= 0, or the server's plan: COLI_CAP_PLANNED), never shrinks; COLI_INK_CAP_GROW=0 keeps it.
+ * The plan sized it before the device was known: Inkling-2-Mini UD-Q4_K_XL on an RX 6700 XT (12 GB) with 16 GB of
+ * RAM, 12.3 GB free, planned 35 experts a layer (4.3 GB) with 1644 of its 3072 experts on the device, and a prompt's
+ * first token spent 1.0-1.7 s of its 2.5-3.2 reading experts from the file; 75 a layer took 1.85-2.5 s. */
+static void ink_cache_grow(Model *m) {
+    const char *e = getenv("COLI_INK_CAP_GROW"), *pl = getenv("COLI_CAP_PLANNED");
+    if ((e && *e == '0') || !(g_ink_cap_auto || (pl && *pl == '1'))) {
+        if (getenv("INK_PROMPT_LOG")) fprintf(stderr, "%s inkling: expert cache as asked (COLI_CAP_PLANNED %s)\n", XT_TAG, pl ? pl : "unset");
+        return;
+    }
+    const Cfg *c = &m->c;
+    const int64_t D = c->hidden, I = c->moe_inter;
+    int nsp = 0, cap = 0;
+    double unfilled = 0;   /* slots allocated and not yet written: the RAM measure still counts them free */
+    for (int l = 0; l < c->n_layers; l++) if (c->sparse[l] && m->cache[l].slots) {
+        nsp++; cap = m->cache[l].cap;
+        unfilled += (double)(m->cache[l].cap - m->cache[l].n) * ink_slot_row_bytes(m, l, l + 1);
+    }
+    const double row = ink_slot_row_bytes(m, 0, c->n_layers);
+    if (!nsp || cap >= c->n_experts) return;
+    const double GiB = 1073741824.0, avail = mem_avail_bytes();
+    if (avail <= 0) return;
+    double os_res = avail / 4;
+    if (os_res > 4 * GiB) os_res = 4 * GiB;
+    if (os_res < 2 * GiB) os_res = 2 * GiB;
+    /* the prefix store keeps its least (1 GiB) and what the experts leave, below its plan (the same RAM, 40% of it) */
+    const double GiB1 = 1073741824.0, ps = (double)ink_ps_plan(), ps_min = ps > GiB1 ? GiB1 : ps;
+    const double later = (double)ink_kv_later(m) + ps_min;
+    const double room = avail - os_res - later - unfilled;
+    int add = room > 0 && row > 0 ? (int)(room / row) : 0;
+    if (cap + add > c->n_experts) add = c->n_experts - cap;
+    if (add < 1) {
+        fprintf(stderr, "%s inkling: expert cache stays at %d experts a layer: %.1f GB available less %.1f reserved, %.1f still to come "
+                        "and %.1f of its slots not yet read\n", XT_TAG, cap, avail / 1e9, os_res / 1e9, later / 1e9, unfilled / 1e9);
+        return;
+    }
+    const int nc = cap + add;
+    const size_t pg = 16384;
+    for (int l = 0; l < c->n_layers; l++) {
+        LCache *lc = &m->cache[l];
+        if (!c->sparse[l] || !lc->slots) continue;
+        int64_t st13, st2;
+        ink_slot_rows(m, l, &st13, &st2);
+        Slot *ns = realloc(lc->slots, (size_t)nc * sizeof(Slot));
+        if (!ns) { fprintf(stderr, "[inkling] expert cache: no memory to grow layer %d, it stays at %d\n", l, lc->cap); break; }
+        memset(ns + lc->cap, 0, (size_t)(nc - lc->cap) * sizeof(Slot));
+        lc->slots = ns;
+        if (m->xq) {   /* the added slots' own slab, carved as model_init_range carves the first */
+            const int k = nc - lc->cap;
+            size_t wlen = ((size_t)k*(st13+st2) + pg - 1) / pg * pg, slen = ((size_t)k*(m->ns13+m->ns2)*4 + pg - 1) / pg * pg;
+            void *wsl = NULL, *ssl = NULL;
+            if (posix_memalign(&wsl, pg, wlen) || posix_memalign(&ssl, pg, slen)) {
+                free(wsl); free(ssl);
+                fprintf(stderr, "[inkling] expert cache: no memory to grow layer %d, it stays at %d\n", l, lc->cap); break;
+            }
+            for (int j = 0; j < k; j++) {
+                Slot *sl = &lc->slots[lc->cap + j];
+                sl->p13 = (uint8_t*)wsl + (int64_t)j*(st13+st2);
+                sl->p2  = sl->p13 + st13;
+                sl->s13 = (float*)ssl + (int64_t)j*(m->ns13+m->ns2);
+                sl->s2  = sl->s13 + m->ns13;
+            }
+            lc->grow_w = wsl; lc->grow_s = ssl;
+        }
+        lc->cap = nc;
+    }
+    if (ps > ps_min) {
+        double left = room - (double)(nc - cap) * row;
+        double nb = ps_min + (left > 0 ? left : 0);
+        if (nb < ps) { ink_ps_cap((size_t)nb); fprintf(stderr, "%s inkling: prefix store up to %.0f MiB (the experts' RAM first)\n", XT_TAG, nb / 1048576.0); }
+    }
+    fprintf(stderr, "%s inkling: expert cache %d -> %d experts a layer (%.1f GB), the RAM the device's experts leave: "
+                    "%.1f GB available less %.1f reserved and %.1f still to come (COLI_INK_CAP_GROW=0: as planned)\n",
+            XT_TAG, cap, nc, (double)nc * row / 1e9, avail / 1e9, os_res / 1e9, later / 1e9);
+}
+/* The RAM cache's warm start, after the device's (COLI_INK_RAM_WARM, on; 0 off): each layer's experts the tier does not
+ * hold read into its RAM cache up to the cache's room, the most used of the history first, in parallel - the reference
+ * engine keeps every expert off the card in a host arena from its start. The cache started empty and a prompt read its
+ * cold experts from the file (Inkling-2-Mini UD-Q4_K_XL on an RX 6700 XT, 16 GB of RAM: 1.0-1.75 s of a 2-3 s first
+ * token were the file); they still pass through it as before (its LRU, its hits). */
+static void ink_ram_warm(Model *m) {
+    const char *e = getenv("COLI_INK_RAM_WARM");
+    if (e && *e == '0') return;
+    const Cfg *c = &m->c;
+    const int E = c->n_experts;
+    int *ord = malloc((size_t)E * sizeof(int));
+    Slot **fill = malloc((size_t)E * sizeof(Slot *));
+    if (!ord || !fill) { free(ord); free(fill); return; }
+    double t0 = now_s();
+    long long got = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        LCache *lc = &m->cache[l];
+        if (!lc->slots || lc->cap < 1) continue;
+        int n = 0;
+        for (int x = 0; x < E; x++) if (!XT(resident)(l, x) && !slot_find(m, l, x)) ord[n++] = x;
+        const uint32_t *u = m->eusage ? m->eusage[l] : NULL;
+        if (u)   /* the most used first: an insertion sort of up to E ids */
+            for (int i = 1; i < n; i++) {
+                const int v = ord[i]; int j = i - 1;
+                while (j >= 0 && u[ord[j]] < u[v]) { ord[j + 1] = ord[j]; j--; }
+                ord[j + 1] = v;
+            }
+        int room = lc->cap - lc->n, nf = 0;
+        if (room > n) room = n;
+        for (int i = 0; i < room; i++) {
+            Slot *sl = slot_acquire(m, l, ord[i]);
+            if (sl && sl->eid == ord[i]) fill[nf++] = sl;
+        }
+        if (nf) { ink_fill_slots(m, l, NULL, fill, nf); got += nf; }
+    }
+    free(ord); free(fill);
+    if (got) fprintf(stderr, "%s inkling: RAM cache warm, %lld experts the device does not hold read in %.1fs (COLI_INK_RAM_WARM=0: none)\n",
+                     XT_TAG, got, now_s() - t0);
+}
 /* The warm start on the tier XT names: the hottest experts of the history first (vkt_plan),
  * read from disk in parallel, each handed over and released. */
 static void ink_tier_warm(Model *m, const char *engine) {
@@ -3027,6 +3171,8 @@ static void ink_tier_warm(Model *m, const char *engine) {
         XT(warm_report)(engine, n, now_s() - t0);
     }
     free(pl); free(pe);
+    ink_cache_grow(m);
+    ink_ram_warm(m);
     /* Inkling-2: the history pinned its hottest experts in RAM (pins_load) and the warm start
      * put the same ones on the device or in its host pool. A pinned copy of an expert the tier
      * holds goes back to the LRU, the first the cache gives up (XT(ram_first)), so that RAM
@@ -4738,6 +4884,7 @@ static int ink_ps_on(void) {
 }
 /* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
 static size_t ink_ps_plan(void) { ink_ps_on(); return g_ink_ps.on ? g_ink_ps.budget : 0; }
+static void ink_ps_cap(size_t b) { if (g_ink_ps.on && b < g_ink_ps.budget) g_ink_ps.budget = b; }
 /* the global layers' K and V rows, head by head */
 static int ink_ps_parts(Model *m, ColiPsPart *parts) {
     Cfg *c = &m->c; int n = 0;
@@ -5044,6 +5191,11 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         coli_serve_write_error(stdout, q->id, "CANCELLED");
         free(ids);
         return 0;
+    }
+    if (getenv("INK_PROMPT_LOG")) {   /* the prompt's time by phase (the timers since the turn's start) */
+        fprintf(stderr, "[ink2] prompt %d rows (%d reused): %.3f s | experts from the file %.3f | routed experts %.3f | shared %.3f | attention %.3f\n",
+                np - reuse, reuse, now_s() - clk->t0, m->t_fill - clk->f0, m->t_expert - clk->e0, m->t_shared - clk->s0, m->t_attn - clk->a0);
+        fflush(stderr);
     }
     if (q->pin && logit && !media) {
         coli_pin_pool_init(&g_pins, c->unpad_vocab);
@@ -5893,6 +6045,7 @@ static void inkling_segment_model_destroy(InklingSegmentEngine *engine) {
         if (model->xq && cache->cap > 0 && cache->slots) {
             free(cache->slots[0].p13);
             free(cache->slots[0].s13);
+            free(cache->grow_w); free(cache->grow_s);
         } else if (cache->slots) {
             for (int slot = 0; slot < cache->cap; slot++) {
                 free(cache->slots[slot].q13); free(cache->slots[slot].q2);
