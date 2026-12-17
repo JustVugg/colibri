@@ -2749,10 +2749,11 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
 }
 /* a0 > 0 (a split step, every pair one row): the hidden dimension from a0 on only, gate's and up's rows and
  * down's columns; the device computed the rest */
-/* COLI_VK_HOST_Q8K (on): an IQ1_S or IQ2_XXS matrix of the pairs against a Q8_K form of its activation (gq_dot_iq_q8k: the
+/* COLI_VK_HOST_Q8K (on): an IQ1_S, IQ1_M or IQ2_XXS matrix of the pairs against a Q8_K form of its activation (gq_dot_iq_q8k: the
  * reference engine's CPU lane's form, a block's integer sums over its 256 values), not gq_rows_f8's per 32. DeepSeek V4.1
  * Flash's ISTA IQ1_M files (IQ1_S experts on 17 of 40 layers) on an RTX PRO 4000 and an i5-13500, 200-token answers,
- * runs alternated: 380 -> 368 us a host pool pair, 18.4 / 17.9 / 16.1 -> 18.7-19.0 / 18.1-18.8 / 16.6 tok/s */
+ * runs alternated: 380 -> 368 us a host pool pair, 18.4 / 17.9 / 16.1 -> 18.7-19.0 / 18.1-18.8 / 16.6 tok/s;
+ * IQ1_M too (the other layers' experts): 370 -> 358-361 us */
 static int host_q8k_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_HOST_Q8K"); on = !(e && *e == '0'); }

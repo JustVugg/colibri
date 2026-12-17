@@ -1903,10 +1903,51 @@ static inline float gq_dot_iq2xxs_q8k(int n, const uint8_t *x, const gq_q8k *y) 
 #undef GQ_S2
     return 0.125f * gq_hsum8(accf);
 }
+/* an IQ1_M row of n (blocks of 56 bytes: 32 index bytes, 16 bytes of high index bits and delta signs, four words of
+ * 3-bit scales a 16 with the block's f16 scale in their top nibbles) against a Q8_K activation, as ggml-cpu's AVX2 dot:
+ * the grid's and the deltas' int16 pairs scaled a 16 in integers, one float step a block for each */
+static inline float gq_dot_iq1m_q8k(int n, const uint8_t *x, const gq_q8k *y) {
+#define GQ_G1(k) gq_ld64g(GGML_IQ1S_GRID + 8 * (k))
+#define GQ_DL(b) ((b) ? (long long)-1 : (long long)0x0101010101010101LL)
+    const __m256i m7 = _mm256_set1_epi16(7), one = _mm256_set1_epi16(1);
+    __m256 acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps();
+    for (int i = 0; i < n / 256; i++, x += 56) {
+        const uint8_t *qs = x, *qh = x + 32, *scb = x + 48; const int8_t *q8 = y[i].qs;
+        const uint16_t sc0 = gq_rd16(scb), sc1 = gq_rd16(scb + 2), sc2 = gq_rd16(scb + 4), sc3 = gq_rd16(scb + 6);
+        const uint16_t dh = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+        __m256i sumi1 = _mm256_setzero_si256(), sumi2 = _mm256_setzero_si256();
+        for (int ib = 0; ib < 8; ib += 2, qs += 8, qh += 4, q8 += 64) {
+            const __m256i g1 = _mm256_set_epi64x(GQ_G1(qs[3] | ((qh[1] << 4) & 0x700)), GQ_G1(qs[2] | ((qh[1] << 8) & 0x700)),
+                                                 GQ_G1(qs[1] | ((qh[0] << 4) & 0x700)), GQ_G1(qs[0] | ((qh[0] << 8) & 0x700)));
+            const __m256i g2 = _mm256_set_epi64x(GQ_G1(qs[7] | ((qh[3] << 4) & 0x700)), GQ_G1(qs[6] | ((qh[3] << 8) & 0x700)),
+                                                 GQ_G1(qs[5] | ((qh[2] << 4) & 0x700)), GQ_G1(qs[4] | ((qh[2] << 8) & 0x700)));
+            const __m256i x1 = _mm256_loadu_si256((const __m256i *)q8), x2 = _mm256_loadu_si256((const __m256i *)(q8 + 32));
+            const __m256i d1 = _mm256_maddubs_epi16(_mm256_sign_epi8(g1, g1), _mm256_sign_epi8(x1, g1));
+            const __m256i d2 = _mm256_maddubs_epi16(_mm256_sign_epi8(g2, g2), _mm256_sign_epi8(x2, g2));
+            const __m256i e1 = _mm256_set_epi64x(GQ_DL(qh[1] & 0x80), GQ_DL(qh[1] & 0x08), GQ_DL(qh[0] & 0x80), GQ_DL(qh[0] & 0x08));
+            const __m256i e2 = _mm256_set_epi64x(GQ_DL(qh[3] & 0x80), GQ_DL(qh[3] & 0x08), GQ_DL(qh[2] & 0x80), GQ_DL(qh[2] & 0x08));
+            const __m256i d3 = _mm256_maddubs_epi16(_mm256_sign_epi8(e1, e1), _mm256_sign_epi8(x1, e1));
+            const __m256i d4 = _mm256_maddubs_epi16(_mm256_sign_epi8(e2, e2), _mm256_sign_epi8(x2, e2));
+            const int sw = ib == 0 ? sc0 : ib == 2 ? sc1 : ib == 4 ? sc2 : sc3;
+            __m256i s1 = _mm256_set_m128i(_mm_set1_epi16((short)(sw >> 3)), _mm_set1_epi16((short)sw));
+            __m256i s2 = _mm256_set_m128i(_mm_set1_epi16((short)(sw >> 9)), _mm_set1_epi16((short)(sw >> 6)));
+            s1 = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(s1, m7), 1), one);
+            s2 = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(s2, m7), 1), one);
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(_mm256_madd_epi16(d1, s1), _mm256_madd_epi16(d2, s2)));
+            sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(_mm256_madd_epi16(d3, s1), _mm256_madd_epi16(d4, s2)));
+        }
+        const __m256 d = _mm256_set1_ps(y[i].d * gq_f16(dh));
+        acc1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi1), acc1);
+        acc2 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi2), acc2);
+    }
+#undef GQ_G1
+#undef GQ_DL
+    return gq_hsum8(acc1) + 0.125f * gq_hsum8(acc2);
+}
 /* the low-bit types with a Q8_K row dot here (gq_dot_iq_q8k) */
-static inline int gq_iq_q8k_type(int t) { return t == GQ_IQ1_S || t == GQ_IQ2_XXS; }
+static inline int gq_iq_q8k_type(int t) { return t == GQ_IQ1_S || t == GQ_IQ2_XXS || t == GQ_IQ1_M; }
 static inline float gq_dot_iq_q8k(int t, int n, const uint8_t *x, const gq_q8k *y) {
-    return t == GQ_IQ1_S ? gq_dot_iq1s_q8k(n, x, y) : gq_dot_iq2xxs_q8k(n, x, y);
+    return t == GQ_IQ1_S ? gq_dot_iq1s_q8k(n, x, y) : t == GQ_IQ1_M ? gq_dot_iq1m_q8k(n, x, y) : gq_dot_iq2xxs_q8k(n, x, y);
 }
 #define GQ_IQ1S_Q8K 1
 #else
