@@ -657,11 +657,27 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
              cc_reserve(&ch->lz, r * (size_t)c->loop_r * 4, CC_DEV) && cc_reserve(&ch->lf, r * D * 4, CC_DEV) &&
              cc_reserve(&ch->lgv, r * D * 4, CC_DEV)));
 }
-/* Prompt rows per chunk: COLI_CUDA_CHAIN_ROWS (1 to 8192), else 1024, as OLMoE's CUDA chain. */
+/* Prompt rows per chunk: COLI_CUDA_CHAIN_ROWS (1 to 8192); unset, 1024 until the first forward picks them
+ * (ink2cc_chunk_pick), as the reference engine does once its experts are placed: 2048 where the card's free
+ * memory then holds that chunk's working memory and a margin (1460 MiB + 0.87 MiB a row past 512 + 1500 MiB)
+ * and at most 3 conversations share a step, else 1024. The plan (ink2cc_plan_bytes) counts 1024. */
+static int g_ink2cc_chunk;
 static int ink2cc_chunk_rows(void) {
+    if (g_ink2cc_chunk) return g_ink2cc_chunk;
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     int r = e && *e ? atoi(e) : 1024;
     return r < 1 ? 1 : r > 8192 ? 8192 : r;
+}
+static void ink2cc_chunk_pick(void) {
+    if (g_ink2cc_chunk) return;
+    const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
+    if (e && *e) { g_ink2cc_chunk = ink2cc_chunk_rows(); return; }
+    size_t fr = 0, tot = 0;
+    const int known = coli_cuda_mem_info(coli_cuda_device_at(0), &fr, &tot);
+    const double free_mib = known ? (double)fr / 1048576.0 : -1.0, need = 1460.0 + 0.87 * (2048 - 512) + 1500.0;
+    g_ink2cc_chunk = known && g_ink_mux_slots <= 3 && free_mib >= need ? 2048 : 1024;
+    fprintf(stderr, "[CUDA] inkling2 chain: prompt chunk %d rows (auto: %.0f MiB free, 2048 from %.0f MiB, %d slot%s; "
+                    "COLI_CUDA_CHAIN_ROWS sets it)\n", g_ink2cc_chunk, free_mib, need, g_ink_mux_slots, g_ink_mux_slots == 1 ? "" : "s");
 }
 /* the K/V mirrors at the host's layout, made again when the host's cache was */
 static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
@@ -1928,6 +1944,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
     if (!ch || ch->failed) { ink2cc_sync_cs(m); return 0; }
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
     int mirror_ok = mx || ink2cc_mirror(ch, m);
+    if (mirror_ok) ink2cc_chunk_pick();
     int CH = mirror_ok ? ink2cc_chunk_rows() : 1, rows = S < CH ? S : CH;
     if (!mirror_ok || (!mx && pos_base + S > m->max_t) || !ink2cc_scratch(ch, m, rows) ||
         (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN))) {
