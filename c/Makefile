@@ -2866,6 +2866,10 @@ tests/test_rows_f8$(EXE): tests/test_rows_f8.c
 # against their scalar reference to the bit and the row kernels; `tests/test_tile16 bench` times them.
 tests/test_tile16$(EXE): tests/test_tile16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# The host pool's IQ1_S / IQ1_M / IQ2_XXS rows against a Q8_K activation (gq_dot_iq_q8k) against the same sum in
+# double; a no-op on a build without AVX2.
+tests/test_iq_q8k$(EXE): tests/test_iq_q8k.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # The trunk's int8 rows interleaved by 16 (idot.h) against matmul_q_idot, to the bit.
 tests/test_idot_r16$(EXE): tests/test_idot_r16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
