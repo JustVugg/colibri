@@ -103,6 +103,8 @@ typedef struct {
      * addresses a row (INK2CC_MXR a layer), each row's position; the split's tiles (mx_nc) */
     CcBuf *mx_rtab, *mx_ktab, *mx_vtab, *mx_pos; int mx_nc_glob, mx_nc_loc, mx_rows_ops;
     unsigned long long mx_g_capture, mx_g_launch, mx_g_eager;   /* the multiplexed steps' whole-forward graphs */
+    /* a prompt chunk's K/V rows to the host's cache on a thread of their own while the next chunk runs (ink2cc_kvw) */
+    pthread_t kvw_t; int kvw_on, kvw_n, kvw_pb, kvw_ndq, kvw_done; int *kvw_dq; Model *kvw_m;
 } Ink2CuChain;
 #define INK2CC_MXR 16   /* a multiplexed step's rows at most (KV_SLOTS <= 16): the tables' stride */
 typedef struct Ink2ccConv {
@@ -254,8 +256,11 @@ static void ink2cc_free_graphs(Ink2CuChain *ch) {
     }
 }
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
+static void ink2cc_kvw_join(Ink2CuChain *ch);
 static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     if (cc_ready()) cc_finish();
+    ink2cc_kvw_join(ch);
+    free(ch->kvw_dq); ch->kvw_dq = NULL;
     ink2cc_free_graphs(ch);
     free(ch->gr); ch->gr = NULL;
     free(ch->gr_full); ch->gr_full = NULL;
@@ -1314,6 +1319,51 @@ static void ink2cc_dmoe_kv(Ink2CuChain *ch, Model *m, const int *dq, int ndq, in
         else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
     }
 }
+/* COLI_INK2_KV_THREAD (on): a prompt chunk's K/V rows go from kvl to the host's cache on a thread of their own
+ * while the card runs the next chunk (the last chunk's as before, ink2cc_dmoe_kv); the next chunk takes a layer's
+ * kvl region only once the thread has copied it out (ink2cc_kvw_wait). 0: between the chunks, the card idle
+ * (Inkling-2 Mini, 2048-row chunks: 42 ms a chunk, 105 the first) */
+static int ink2cc_kvw_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_KV_THREAD"); on = !(e && *e == '0'); }
+    return on;
+}
+static void *ink2cc_kvw_main(void *arg) {
+    Ink2CuChain *ch = (Ink2CuChain *)arg;
+    const size_t reg = (size_t)2 * ch->dm_rows * ch->kvo_max;
+    for (int k = 0; k < ch->kvw_ndq; k++) {
+        const int v = ch->kvw_dq[2 * k + 1];
+        ink2cc_kv_down(ch, ch->kvw_m, v, ch->kvw_n, ch->kvw_pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+        __atomic_store_n(&ch->kvw_done, k + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void ink2cc_kvw_join(Ink2CuChain *ch) {
+    if (!ch->kvw_on) return;
+    pthread_join(ch->kvw_t, NULL);
+    ch->kvw_on = 0;
+}
+/* the frame's layers' K/V rows on the thread; 0 not taken (the caller copies them) */
+static int ink2cc_kvw_start(Ink2CuChain *ch, Model *m, const int *dq, int ndq, int n, int pb) {
+    ink2cc_kvw_join(ch);
+    if (!ink2cc_kvw_want() || ch->mx_rows || ndq < 1) return 0;
+    int *d = realloc(ch->kvw_dq, (size_t)2 * ndq * sizeof(int));
+    if (!d) return 0;
+    ch->kvw_dq = d;
+    memcpy(d, dq, (size_t)2 * ndq * sizeof(int));
+    ch->kvw_m = m; ch->kvw_n = n; ch->kvw_pb = pb; ch->kvw_ndq = ndq; ch->kvw_done = 0;
+    if (pthread_create(&ch->kvw_t, NULL, ink2cc_kvw_main, ch) != 0) return 0;
+    ch->kvw_on = 1;
+    return 1;
+}
+/* before a frame writes state layer v's kvl region again: the thread past it */
+static void ink2cc_kvw_wait(Ink2CuChain *ch, int v) {
+    if (!ch->kvw_on) return;
+    int k = 0;
+    while (k < ch->kvw_ndq && ch->kvw_dq[2 * k + 1] != v) k++;
+    if (k >= ch->kvw_ndq) return;
+    while (__atomic_load_n(&ch->kvw_done, __ATOMIC_ACQUIRE) <= k) sched_yield();
+}
 /* the frame's layer i (state layer v): its books (the hits, the history, the tier's heat), after ink2cc_dmoe_kv */
 static void ink2cc_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int n, int pb) {
     const int K = m->c.topk;
@@ -1969,7 +2019,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
     int *dq = malloc((size_t)2 * c->n_state * sizeof(int)), ndq = 0;   /* this frame's in-frame steps (i, v) */
     if (!dq) { free(xfin); return 0; }
     for (int c0 = 0; c0 < S; c0 += rows) {
-        if (coli_prompt_break()) { free(xfin); free(dq); return 0; }
+        if (coli_prompt_break()) { ink2cc_kvw_join(ch); free(xfin); free(dq); return 0; }
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0, R = ch->rows;
         int dmoe = ink2cc_dmoe(ch, m, n);   /* the table read (and uploaded) before the frame begins */
         /* a decode row whose sampler takes candidates (Model.cand_req): the head's top 128 on the card (ink2cc_head) */
@@ -2054,6 +2104,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
                     if (pass == 0) preB = B;
                     else { nprev = B - preB - 1; B = preB; }
                 }
+                if (dl) ink2cc_kvw_wait(ch, v);   /* its kvl region: the last chunk's rows out first */
                 ok = ink2cc_seg(ch, m, st, 0, gr_on, g_fp, i, v, pass, n, pending, pi, pv, prev_dev, dl, B, preB, nprev, lp, ls) &&
                      ink2cc_attn_dyn(ch, m, i, v, n, pb) &&
                      ink2cc_seg(ch, m, st, 1, gr_on, g_fp, i, v, pass, n, pending, pi, pv, prev_dev, dl, B, preB, nprev, lp, ls);
@@ -2104,7 +2155,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         ok = ok && cc_submit(1);
         m->t_attn += now_s() - t0;
         if (!ok) goto lost;
-        ink2cc_dmoe_kv(ch, m, dq, ndq, n, pb);
+        if (last || n <= CC_MOE_FRAME_ROWS || !ink2cc_kvw_start(ch, m, dq, ndq, n, pb)) ink2cc_dmoe_kv(ch, m, dq, ndq, n, pb);
         for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
         ndq = 0;
         /* Lazy sync: keep convolution rings on device until host actually reads m->cs (ink2cc_sync_cs). */
@@ -2126,12 +2177,14 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
             if (!ink2cc_cap_dev(m)) ink2_head_post(c, logit, (int64_t)nl * c->unpad_vocab);
         }
     }
+    ink2cc_kvw_join(ch);
     if (want_x) { memcpy(xh, xfin, (size_t)S * D * sizeof(float)); free(xfin); }
     free(dq);
     ch->forwards++;
     return 1;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
     if (!cc_lost()) cc_finish();
+    ink2cc_kvw_join(ch);
     free(xfin); free(dq);
     if (mx) {   /* a multiplexed step: every place's conversation rebuilt on the CPU, the Model holding none */
         ch->mx_rows = NULL;
