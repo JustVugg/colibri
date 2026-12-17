@@ -68,15 +68,106 @@ __device__ __forceinline__ unsigned ccd_wscan(unsigned v, unsigned *cnt, int tid
 }
 
 /* ---- mHC ------------------------------------------------------------------------------ */
+/* the split's Sinkhorn steps (H = 4: comb's 16 elements) on one warp's registers: lane l holds element l, a row's or a
+ * column's sum taken by shuffles in the order ccd_mhc_split_k's loops took (col 0.., row 0..), the same operations on
+ * the same values: the same bits, without a store, a load and a barrier between steps (its 20 iterations were most of
+ * the split's 15 us). Every lane of the warp calls it; lanes past H H carry lane 0's work */
+template <int H>
+__device__ __forceinline__ float ccd_sink_reg(float e, int lane, int iters, float hc_eps) {
+    const unsigned all = 0xffffffffu;
+    const int r = lane / H, cl = lane % H;
+    float mxv = -3.0e38f;
+#pragma unroll
+    for (int col = 0; col < H; col++) { const float v = __shfl_sync(all, e, r * H + col); if (v > mxv) mxv = v; }
+    e = expf(e - mxv);
+    float sum = 0.f;
+#pragma unroll
+    for (int col = 0; col < H; col++) sum += __shfl_sync(all, e, r * H + col);
+    e = e / sum + hc_eps;
+    float sm = 0.f;
+#pragma unroll
+    for (int row = 0; row < H; row++) sm += __shfl_sync(all, e, row * H + cl);
+    e /= sm + hc_eps;
+    for (int it = 1; it < iters; it++) {
+        float a = 0.f;
+#pragma unroll
+        for (int col = 0; col < H; col++) a += __shfl_sync(all, e, r * H + col);
+        e /= a + hc_eps;
+        float b = 0.f;
+#pragma unroll
+        for (int row = 0; row < H; row++) b += __shfl_sync(all, e, row * H + cl);
+        e /= b + hc_eps;
+    }
+    return e;
+}
+/* the split of row s from its scaled mixes ms (shared): pre, post, then comb by Sinkhorn, into hp. Warp 0's 32 lanes
+ * call it (H = 4: comb in registers, ccd_sink_reg; H < 4: steps in shared memory ordered by __syncwarp), each step
+ * the operations ccd_mhc_split_k's block took, in its order */
+__device__ __forceinline__ void ccd_split_tail(const float *ms, const float *prm, float *hp, const CcMhc &p, int s, int tid) {
+    __shared__ float hl[32], rv[8], cv[8];
+    const int H = p.H, hb = p.hp_off + s * p.hp_row, pb = p.prm_off, cb = 2 * H, mo = 2 * H, HH = H * H;
+    if (tid < H) {
+        hl[tid] = ccd_sig(ms[tid] * prm[pb] + prm[pb + 3 + tid]) + p.hc_eps;
+        hl[H + tid] = 2.f * ccd_sig(ms[H + tid] * prm[pb + 1] + prm[pb + 3 + H + tid]);
+    }
+    if (H == 4) {
+        float e = tid < HH ? ms[mo + tid] * prm[pb + 2] + prm[pb + 3 + mo + tid] : 0.f;
+        e = ccd_sink_reg<4>(e, tid < HH ? tid : 0, p.iters, p.hc_eps);
+        if (tid < HH) hl[cb + tid] = e;
+        __syncwarp();
+        if (tid < 2 * H + HH) hp[hb + tid] = hl[tid];
+        return;
+    }
+    if (tid < HH) hl[cb + tid] = ms[mo + tid] * prm[pb + 2] + prm[pb + 3 + mo + tid];
+    __syncwarp();
+    if (tid < H) {
+        float mxv = -3.0e38f;
+        for (int col = 0; col < H; col++) { const float v = hl[cb + tid * H + col]; if (v > mxv) mxv = v; }
+        rv[tid] = mxv;
+    }
+    __syncwarp();
+    if (tid < HH) hl[cb + tid] = expf(hl[cb + tid] - rv[tid / H]);
+    __syncwarp();
+    if (tid < H) { float sum = 0.f; for (int col = 0; col < H; col++) sum += hl[cb + tid * H + col]; cv[tid] = sum; }
+    __syncwarp();
+    if (tid < HH) hl[cb + tid] = hl[cb + tid] / cv[tid / H] + p.hc_eps;
+    __syncwarp();
+    if (tid < H) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hl[cb + row * H + tid]; rv[tid] = sm; }
+    __syncwarp();
+    if (tid < HH) hl[cb + tid] /= rv[tid % H] + p.hc_eps;
+    __syncwarp();
+    for (int it = 1; it < p.iters; it++) {
+        if (tid < H) { float sm = 0.f; for (int col = 0; col < H; col++) sm += hl[cb + tid * H + col]; rv[tid] = sm; }
+        __syncwarp();
+        if (tid < HH) hl[cb + tid] /= rv[tid / H] + p.hc_eps;
+        __syncwarp();
+        if (tid < H) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hl[cb + row * H + tid]; cv[tid] = sm; }
+        __syncwarp();
+        if (tid < HH) hl[cb + tid] /= cv[tid % H] + p.hc_eps;
+        __syncwarp();
+    }
+    if (tid < 2 * H + HH) hp[hb + tid] = hl[tid];
+}
+/* a thread's share of the split's sum of squares: v * v over i, i + 256, .. (eight loads in flight, the order kept) */
+__device__ __forceinline__ float ccd_ss_part(const float *xr, int i, int n) {
+    float a = 0.f;
+    for (; i + 7 * 256 < n; i += 8 * 256) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) v[k] = xr[i + k * 256];
+#pragma unroll
+        for (int k = 0; k < 8; k++) a += v[k] * v[k];
+    }
+    for (; i < n; i += 256) { float v = xr[i]; a += v * v; }
+    return a;
+}
 __global__ void __launch_bounds__(256) ccd_mhc_split_k(const float *x, const float *mx, float *hp, const float *prm, CcMhc p) {
     COLI_PDL_WAIT();
     __shared__ float red[256];
     __shared__ float ms[96];
     const int s = blockIdx.x, tid = threadIdx.x, H = p.H, HD = H * p.D, nm = (2 + H) * H;
     const int xb = p.x_off + s * p.x_row;
-    float a = 0.f;
-    for (int i = tid; i < HD; i += 256) { float v = x[xb + i]; a += v * v; }
-    red[tid] = a;
+    red[tid] = ccd_ss_part(x + xb, tid, HD);
     __syncthreads();
     for (int off = 128; off > 0; off >>= 1) {
         if (tid < off) red[tid] += red[tid + off];
@@ -85,6 +176,10 @@ __global__ void __launch_bounds__(256) ccd_mhc_split_k(const float *x, const flo
     const float r = 1.f / sqrtf(red[0] / (float)HD + p.eps);
     for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
     __syncthreads();
+    if (2 * H + H * H <= 32) {   /* warp 0 alone (ccd_split_tail): no barrier of the block's eight warps a step */
+        if (tid < 32) ccd_split_tail(ms, prm, hp, p, s, tid);
+        return;
+    }
     /* the split and the Sinkhorn steps in shared memory (red's room: its sum was read above), a
      * thread an element, a row's or a column's sum one thread's in the order a single thread took:
      * the same operations in the same order, so the same bits, without one thread running every
@@ -125,6 +220,61 @@ __global__ void __launch_bounds__(256) ccd_mhc_split_k(const float *x, const flo
         __syncthreads();
     }
     if (tid < 2 * H + HH) hp[hb + tid] = hl[tid];
+}
+/* a decode step's mix and split in one launch (cc_mhc_mix_split): block o < (2 + H) H of row s output o of the mix of the
+ * f32 matrix fn (O x HD) as matmul's f32_gemv_k computes it (thread i's fused multiply-adds over i, i + 256, .. in order,
+ * then its tree), block O the split's sum of squares as ccd_mhc_split_k's block (ccd_ss_part, the same tree); the block
+ * that finishes last (count, set back to 0 by it) runs the split on warp 0 (ccd_split_tail). The bits of the two
+ * launches, and the mix and the sum side by side instead of one after the other */
+__global__ void __launch_bounds__(256) ccd_mhc_mix_split_k(const float *__restrict__ fn, const float *x, float *mx, float *hp,
+                                                            const float *prm, float *part, unsigned *count, CcMhc p) {
+    COLI_PDL_WAIT();
+    const int H = p.H, HD = H * p.D, nm = (2 + H) * H, s = blockIdx.y, tid = threadIdx.x, o = blockIdx.x;
+    const float *xr = x + p.x_off + (size_t)s * p.x_row;
+    __shared__ float partial[256];
+    float v;
+    if (o < nm) {   /* f32_gemv_k's */
+        const float *wr = fn + (size_t)o * HD;
+        float sum = 0.f;
+        int i = tid;
+        for (; i + 7 * 256 < HD; i += 8 * 256) {
+            float a[8], b[8];
+#pragma unroll
+            for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+#pragma unroll
+            for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+        }
+        for (; i < HD; i += 256) sum = fmaf(xr[i], wr[i], sum);
+        v = sum;
+    } else v = ccd_ss_part(xr, tid, HD);
+    partial[tid] = v;
+    __syncthreads();
+    for (int n = 128; n; n >>= 1) {
+        if (tid < n) partial[tid] += partial[tid + n];
+        __syncthreads();
+    }
+    __shared__ unsigned last;
+    if (!tid) {
+        part[s * 32 + o] = partial[0];
+        if (o < nm) mx[p.m_off + s * p.m_row + o] = partial[0];
+        __threadfence();
+        last = atomicAdd(count + s, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last || tid >= 32) return;
+    __threadfence();
+    __shared__ float ms[32];
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#define CCD_LDCG(q) (*(const volatile float *)(q))   /* HIP's __ldcg takes no float *: a read past the caches */
+#else
+#define CCD_LDCG(q) __ldcg(q)   /* through the L2: the other blocks' partial sums */
+#endif
+    const float r = 1.f / sqrtf(CCD_LDCG(part + s * 32 + nm) / (float)HD + p.eps);
+    if (tid < nm) ms[tid] = CCD_LDCG(part + s * 32 + tid) * r;
+#undef CCD_LDCG
+    if (!tid) count[s] = 0u;
+    __syncwarp();
+    ccd_split_tail(ms, prm, hp, p, s, tid);
 }
 __global__ void ccd_mhc_ew_k(int mode, const float *x, const float *mx, const float *hp, float *y, CcMhc p) {
     COLI_PDL_WAIT();
@@ -171,6 +321,28 @@ static int cc_mhc(int mode, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, CcBuf *y,
     else return 0;
     coli_launch(ccd_mhc_ew_k, grid1(n, 256), 256, 0, c->stream, mode, fp(x), fp(m), fp(hp), fpw(y), *p);
     return launched(c, "mhc");
+}
+/* mhc_mix_split: a decode step's mix (fn, f32, (2 + H) H x H D, as matmul) and split in one launch, the bits of the two
+ * (ccd_mhc_mix_split_k); -1 where it does not take them (more than 8 rows, H past 4, rows under 1024 - matmul's f32_gemv_k takes
+ * 8 rows of 1024 and more -, fn not an f32 matrix of that shape on this device): the caller runs matmul and mhc then */
+static CcBuf *g_mms_part, *g_mms_cnt;
+static int cc_mhc_mix_split(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!p || !fn || !x || !m || !hp || !prm) return -1;
+    const int H = p->H, nm = (2 + H) * H;
+    int fmt, I, O, gs = 0;
+    const void *w = nullptr; const float *sc = nullptr;
+    if (p->S < 1 || p->S > 8 || H < 1 || 2 * H + H * H > 32 || !coli_cuda_tensor_shape(fn, &fmt, &I, &O) || fmt != 0 || O != nm ||
+        I != H * p->D || I < 1024 || coli_cuda_tensor_device(fn) != c->device || !coli_cuda_tensor_dev(fn, &w, &sc, &gs) || !w) return -1;
+    const CcBuf *had = g_mms_cnt;
+    if (!cc_reserve(&g_mms_part, (size_t)8 * 32 * sizeof(float), CC_DEV) || !cc_reserve(&g_mms_cnt, 8 * sizeof(unsigned), CC_DEV))
+        return 0;
+    if (g_mms_cnt != had && !cc_ok(c, cudaMemsetAsync(fpw(g_mms_cnt), 0, 8 * sizeof(unsigned), c->stream), "mhc mix split count"))
+        return 0;
+    coli_launch(ccd_mhc_mix_split_k, dim3((unsigned)(nm + 1), (unsigned)p->S), 256, 0, c->stream, (const float *)w, fp(x), fpw(m),
+                fpw(hp), fp(prm), fpw(g_mms_part), reinterpret_cast<unsigned *>(fpw(g_mms_cnt)), *p);
+    return launched(c, "mhc mix split") ? 1 : 0;
 }
 
 /* ---- sparse attention ------------------------------------------------------------------- */

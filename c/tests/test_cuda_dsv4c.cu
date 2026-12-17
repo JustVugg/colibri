@@ -513,6 +513,27 @@ static void test_swiglu(int n, float lim) {
     T->free(ab); T->free(bb); T->free(yb);
 }
 
+/* mhc_mix_split: the mix (an f32 matrix of (2 + H) H rows of H D, the matmul) and the split in one launch, the bytes of
+ * matmul then mhc CC_MHC_SPLIT (the same arithmetic in the same order), and the mix too */
+static void test_mix_split(int H, int D, int S, int iters, int dev) {
+    if (T->size < offsetof(ColiCudaChainOps, mhc_mix_split) + sizeof T->mhc_mix_split || !T->mhc_mix_split) { ck(0, "mix split: no op"); return; }
+    const int HD = H * D, nm = (2 + H) * H, hrow = 2 * H + H * H;
+    std::vector<float> x = fvec((size_t)S * HD, 1.f), w = fvec((size_t)nm * HD, 0.05f), prm(3 + nm);
+    for (int i = 0; i < 3; i++) prm[i] = 0.5f + (rnd() % 100) / 100.f;
+    for (int i = 0; i < nm; i++) prm[3 + i] = frnd() * 0.5f;
+    ColiCudaTensor *fn = NULL;
+    if (!coli_cuda_tensor_upload(&fn, w.data(), NULL, 0, HD, nm, dev)) { ck(0, "mix split: upload"); return; }
+    CcBuf *xb = upf(x), *pb = upf(prm);
+    CcBuf *m1 = T->buf((size_t)S * nm * 4, CC_DEV), *m2 = T->buf((size_t)S * nm * 4, CC_DEV), *h1 = T->buf((size_t)S * hrow * 4, CC_DEV),
+          *h2 = T->buf((size_t)S * hrow * 4, CC_DEV);
+    CcMhc sp = {S, H, D, iters, 0, HD, 0, nm, 0, hrow, 0, D, 0, 0, 1e-5f, 1e-6f, 0.f};
+    int ok = T->begin() && T->matmul(fn, xb, 0, m1, 0, S) && T->mhc(CC_MHC_SPLIT, xb, m1, h1, pb, NULL, &sp) &&
+             T->mhc_mix_split(fn, xb, m2, h2, pb, &sp) == 1 && T->mhc_mix_split(fn, xb, m2, h2, pb, &sp) == 1 && T->submit(1);
+    auto a = down<float>(h1, (size_t)S * hrow), b = down<float>(h2, (size_t)S * hrow), ma = down<float>(m1, (size_t)S * nm), mb = down<float>(m2, (size_t)S * nm);
+    char m[160]; snprintf(m, sizeof m, "mix split H %d D %d rows %d: the same bytes as matmul and split", H, D, S);
+    ck(ok && !memcmp(a.data(), b.data(), a.size() * 4) && !memcmp(ma.data(), mb.data(), ma.size() * 4), m);
+    coli_cuda_tensor_free(fn);
+}
 int main(void) {
     int dev = 0;
     if (!coli_cuda_init(&dev, 1)) { printf("no CUDA device: skipped\n"); return 0; }
@@ -521,6 +542,7 @@ int main(void) {
     if (!T->init(0) || !T->ready()) { printf("FAIL: no chain context\n"); return 1; }
     printf("mhc\n");
     test_mhc(4, 64, 20); test_mhc(4, 5120 / 8, 20); test_mhc(2, 33, 3);
+    test_mix_split(4, 4096, 1, 20, dev); test_mix_split(4, 1024, 3, 20, dev); test_mix_split(2, 640, 8, 3, dev); test_mix_split(3, 400, 2, 20, dev);
     printf("attention\n");
     test_attn(1, 4, 64, 8, 5, 13, 0); test_attn(3, 2, 512, 128, 40, 300, 0); test_attn(2, 3, 100, 6, 9, 20, 0);
     test_attn(2, 2, 64, 8, 12, 2900, 0); test_attn(3, 4, 64, 8, 5, 13, 1);

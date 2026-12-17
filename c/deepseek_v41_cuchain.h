@@ -348,7 +348,12 @@ static int v41u_pre(V41U *ch, Model *m, ColiCudaTensor *fn, size_t hco, CcBuf *h
     Cfg *c = &m->c; const int H = c->hc_mult, D = c->dim, HD = H * D, nm = (2 + H) * H, hr = 2 * H + H * H;
     CcMhc sp = {n, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, (int)hco, 0, c->norm_eps, c->hc_eps, 0.f};
     CcMhc co = sp;
-    return cc_ops()->matmul(fn, ch->xs, 0, ch->mix, 0, n) && cc_mhc(CC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp) &&
+    /* the mix and the split in one launch where the backend takes them (the same bits; V41_MHC_FUSED=0 two) */
+    static int fused = -1;
+    if (fused < 0) { const char *e = getenv("V41_MHC_FUSED"); fused = !(e && *e == '0'); }
+    const int f = fused ? cc_mhc_mix_split(fn, ch->xs, ch->mix, hp, ch->prm, &sp) : -1;
+    if (f == 0) return 0;
+    return (f > 0 || (cc_ops()->matmul(fn, ch->xs, 0, ch->mix, 0, n) && cc_mhc(CC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp))) &&
            cc_mhc(CC_MHC_COLLAPSE, ch->xs, NULL, prev, NULL, ch->col, &co) &&
            v41u_norm(ch, ch->col, 0, D, lno, ch->nrm, 0, D, n, D, c->norm_eps);
 }

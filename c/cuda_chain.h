@@ -842,6 +842,9 @@ typedef struct ColiCudaChainOps {
     /* attn_q_rows: 1 where attn_q takes a prompt chunk's rows over the codes, 0 where only a decode step's (HIP's, a card
      * before sm_80): the float16 room a prompt's attention needs then */
     int  (*attn_q_rows)(void);
+    /* mhc_mix_split: a decode step's hyper-connection mix (fn: f32, (2 + H) H x H D, as matmul into m) and its split (as
+     * mhc CC_MHC_SPLIT into hp) in one launch, the same bits; -1 where not taken (more than 8 rows, other shapes) */
+    int  (*mhc_mix_split)(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1361,6 +1364,12 @@ static inline int cc_attn_q_rows(void) {
     const ColiCudaChainOps *t = cc_ops();
     if (!cc_attn_q_ready()) return 0;
     return t->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof t->attn_q_rows && t->attn_q_rows ? t->attn_q_rows() : 1;
+}
+/* the mix and the split in one launch: 1, 0 (the device lost), -1 not taken (an older module, other shapes) */
+static inline int cc_mhc_mix_split(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!t || t->size < offsetof(ColiCudaChainOps, mhc_mix_split) + sizeof t->mhc_mix_split || !t->mhc_mix_split) return -1;
+    return t->mhc_mix_split(fn, x, m, hp, prm, p);
 }
 static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
     return cc_attn_q_ready() ? cc_ops()->attn_q(q, ka, va, o, sel, p, kbits, vbits) : -1;
