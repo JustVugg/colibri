@@ -70,6 +70,11 @@ static unsigned g_nviews;
 #define Q38M_ETABS 128
 static id<MTLBuffer> g_etab[Q38M_ETABS];
 static int g_etab_e[Q38M_ETABS];
+/* Q38_METAL_POLL_US (0, off): a wait polls g_poll, which each command buffer signals as its last
+ * command, every Q38_METAL_POLL_STEP_US (25) for up to that many us, then sleeps in waitUntilCompleted */
+static id<MTLSharedEvent> g_poll;
+static uint64_t g_poll_n;
+static unsigned g_poll_us, g_poll_step;
 
 
 static double q38m_now(void);
@@ -248,6 +253,11 @@ static int q38m_init_locked(void) {
                 if (set) { [g_queue addResidencySet:set]; g_rs = set; }
             }
         }
+        const char *pu = getenv("Q38_METAL_POLL_US"), *ps = getenv("Q38_METAL_POLL_STEP_US");
+        g_poll_us = pu && atoi(pu) > 0 ? (unsigned)atoi(pu) : 0;
+        g_poll_step = ps && atoi(ps) > 0 ? (unsigned)atoi(ps) : 25;
+        if (g_poll_us) g_poll = [g_dev newSharedEvent];
+        if (g_poll) fprintf(stderr, "[metal] qwen38: polled waits, every %u us for up to %u us\n", g_poll_step, g_poll_us);
         /* blockdec_table.h's layout: only kvalues_iq4nl (at 214) is read by these kernels */
         static const int kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         int tab[256] = {0};
@@ -433,16 +443,31 @@ static double q38m_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-/* cb committed, the residency set brought up to date first */
-static void q38m_commit(id<MTLCommandBuffer> cb) {
+/* cb committed, the residency set brought up to date first; the value it signals g_poll with, 0 none */
+static uint64_t q38m_commit(id<MTLCommandBuffer> cb) {
     if (g_rs_dirty) {
         if (@available(macOS 15.0, *)) { [(id<MTLResidencySet>)g_rs commit]; [(id<MTLResidencySet>)g_rs requestResidency]; }
         g_rs_dirty = 0;
     }
+    uint64_t v = g_poll ? ++g_poll_n : 0;
+    if (v) [cb encodeSignalEvent:g_poll value:v];
     [cb commit];
+    return v;
 }
-/* a committed cb waited for: 1 completed */
-static int q38m_wait_done(id<MTLCommandBuffer> cb, const char *what) {
+/* 1: g_poll reached v within the window, the cb's commands done (Metal may not mark it completed yet) */
+static int q38m_poll(uint64_t v) {
+    if (!v) return 0;
+    const double end = q38m_now() + g_poll_us * 1e-6;
+    while (g_poll.signaledValue < v) {
+        const long left = (long)((end - q38m_now()) * 1e9), ns = g_poll_step * 1000L < left ? g_poll_step * 1000L : left;
+        if (left <= 0) return 0;
+        nanosleep(&(struct timespec){ns / 1000000000, ns % 1000000000}, NULL);
+    }
+    return 1;
+}
+/* a committed cb waited for (v: its q38m_commit's value): 1 completed */
+static int q38m_wait_done(id<MTLCommandBuffer> cb, uint64_t v, const char *what) {
+    if (q38m_poll(v)) return 1;
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
         g_fail++;
@@ -453,7 +478,7 @@ static int q38m_wait_done(id<MTLCommandBuffer> cb, const char *what) {
     return 1;
 }
 static int q38m_wait(id<MTLCommandBuffer> cb, const char *what) {
-    q38m_commit(cb);
+    if (q38m_poll(q38m_commit(cb))) return 1;
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
         g_fail++;
@@ -513,6 +538,7 @@ static int q38m_moe_run_each(const Q38mExpert *ex, int n, int H, int I, float *o
  * results land in out at its experts' rows when it is waited for. */
 static struct {
     id<MTLCommandBuffer> cb;
+    uint64_t poll;
     id<MTLBuffer> yb;
     int *first, *count, n, H;
     float *out;
@@ -526,7 +552,7 @@ int q38m_moe_end(void) {
     int ok = 0;
     pthread_mutex_lock(&g_lock);
     @autoreleasepool {
-        if (q38m_wait_done(g_mp.cb, "a layer's routed experts")) {
+        if (q38m_wait_done(g_mp.cb, g_mp.poll, "a layer's routed experts")) {
             const float *ys = (const float *)g_mp.yb.contents;
             for (int e = 0; e < g_mp.n; e++)
                 memcpy(g_mp.out + (size_t)g_mp.first[e] * g_mp.H, ys + (size_t)g_mp.first[e] * g_mp.H,
@@ -536,7 +562,7 @@ int q38m_moe_end(void) {
             g_moe_experts += (unsigned long long)g_mp.n;
         }
         g_gpu_s += q38m_now() - g_mp.t0;
-        g_mp.cb = nil; g_mp.yb = nil;
+        g_mp.cb = nil; g_mp.poll = 0; g_mp.yb = nil;
         free(g_mp.first); g_mp.first = g_mp.count = NULL;
     }
     pthread_mutex_unlock(&g_lock);
@@ -608,9 +634,9 @@ int q38m_moe_begin(const Q38mExpert *ex, int n, int H, int I, float *out) {
             }
         }
         if (enc) [enc endEncoding];
-        if (cb) q38m_commit(cb);   /* nothing was dispatched when bad: nothing waits on it */
+        uint64_t poll = cb ? q38m_commit(cb) : 0;   /* nothing was dispatched when bad: nothing waits on it */
         if (!bad) {
-            g_mp.cb = cb; g_mp.yb = yb; g_mp.first = fc; g_mp.count = fc + n; g_mp.n = n; g_mp.H = H;
+            g_mp.cb = cb; g_mp.poll = poll; g_mp.yb = yb; g_mp.first = fc; g_mp.count = fc + n; g_mp.n = n; g_mp.H = H;
             g_mp.out = out; g_mp.t0 = t0;
             fc = NULL;
             ok = 1;
@@ -1702,7 +1728,8 @@ int q38m_dec_flush(void) {
             [g_denc endEncoding];
             ka_touch();
             ok = q38m_wait(g_dcb, "a decode step's layers");
-            g_dec_gpu += g_dcb.GPUEndTime - g_dcb.GPUStartTime;
+            if (g_dcb.status == MTLCommandBufferStatusCompleted)   /* not always yet after a polled wait */
+                g_dec_gpu += g_dcb.GPUEndTime - g_dcb.GPUStartTime;
             g_denc = nil;
             g_dcb = nil;
             g_dec_flushes++;
