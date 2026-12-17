@@ -1,4 +1,4 @@
-"""Measure both decode clock policies on the same local Qwen4 GGUF and cache the trials."""
+"""Measure three Metal wait policies on the same local Qwen4 GGUF and cache the trials."""
 import argparse
 import contextlib
 import fcntl
@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 import plistlib
+import itertools
 import hashlib
 import json
 import math
@@ -18,6 +19,20 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+
+POLICIES = {
+    'standard': (0, 0),
+    'balanced': (0, 3000),
+    'keepalive': (200, 0),
+}
+TRIAL_ORDER = [mode for order in itertools.permutations(POLICIES) for mode in order]
+
+
+def policy_env(mode):
+    keep, poll = POLICIES[mode]
+    return dict(Q38_METAL_KEEPALIVE_MS=str(keep), Q38_METAL_POLL_US=str(poll),
+                Q38_METAL_POLL_STEP_US='25')
 
 
 @contextlib.contextmanager
@@ -53,8 +68,11 @@ def power_samples(meter):
         process.stdout.close()
 
 
-def trial(engine, model, cap, env, prompt, keep, tokens, meter):
-    env = dict(env, SNAP=str(model), TOK=str(model/'tokenizer.json'), Q38_METAL_KEEPALIVE_MS=str(keep),
+def trial(engine, model, cap, env, prompt, mode, tokens, meter):
+    # Earlier evidence scripts pass the keep-alive window directly.
+    if mode in (0, 200):
+        mode = 'keepalive' if mode else 'standard'
+    env = dict(env, SNAP=str(model), TOK=str(model/'tokenizer.json'), **policy_env(mode),
                N_NEW=str(tokens), TEMP='0', COLI_TEMP='0', SEED='1')
     for key in ('SERVE', 'NOSTREAM', 'OPENAI'):
         env.pop(key, None)
@@ -85,7 +103,8 @@ def trial(engine, model, cap, env, prompt, keep, tokens, meter):
         log = logs.read()
     if (proc.returncode or not first or last == first or b'decode on the GPU:' not in log
             or f'for {tokens} tokens)'.encode() not in log
-            or (keep and b'keep-alive 200 ms ready' not in log) or b'keep-alive failed' in log):
+            or (mode == 'balanced' and b'polled waits, every 25 us for up to 3000 us' not in log)
+            or (mode == 'keepalive' and b'keep-alive 200 ms ready' not in log) or b'keep-alive failed' in log):
         raise RuntimeError('incomplete Qwen4 Metal trial: '+log[-450:].decode(errors='replace'))
     span = last-first
     joules = covered = 0.0
@@ -96,7 +115,7 @@ def trial(engine, model, cap, env, prompt, keep, tokens, meter):
             covered += dt
     speed = (tokens-1)/span
     energy = joules/covered/speed if covered >= .9*span and joules>0 else None
-    return dict(keep=keep, tokens=tokens, tok_s=speed, joules_token=energy,
+    return dict(mode=mode, keep=POLICIES[mode][0], tokens=tokens, tok_s=speed, joules_token=energy,
                 power_coverage=covered/span, output=digest.hexdigest())
 
 
@@ -117,8 +136,8 @@ def profile_key(engine, model, cap, env, meter):
         for i in range(1, int(split[3])+1)]
     paths = [engine, model/'config.json', model/'gguf.json', model/'tokenizer.json', *shards]
     tuning = sorted((k,v) for k,v in env.items() if k.startswith(('Q38_', 'OMP_', 'COLI_'))
-                    and k != 'Q38_METAL_KEEPALIVE_MS')
-    fields = [1, device['IOPlatformUUID'], platform.mac_ver()[0], cap, tuning,
+                    and k not in policy_env('standard'))
+    fields = [2, device['IOPlatformUUID'], platform.mac_ver()[0], cap, tuning,
               [stamp(p) for p in paths], stamp(Path(meter)) if shutil.which(meter) else None]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
@@ -133,7 +152,7 @@ def calibrate(args, env, meter):
         if not args.refresh and dest.exists():
             try:
                 rows = json.loads(dest.read_text())['trials']
-                if ([r['keep'] for r in rows] == [0,200,200,0,0,200] and
+                if ([r['mode'] for r in rows] == TRIAL_ORDER and
                     len({r['output'] for r in rows}) == 1 and
                     all(math.isfinite(r['tok_s']) and r['tok_s'] > 0 and
                         (r['joules_token'] is None or math.isfinite(r['joules_token']) and r['joules_token'] > 0)
@@ -146,8 +165,8 @@ def calibrate(args, env, meter):
         with tempfile.TemporaryDirectory() as tmp:
             prompt = Path(tmp)/'prompt.txt'
             prompt.write_text('<|im_start|>user\nDescribe how rain forms and explain the water cycle in detail.<|im_end|>\n<|im_start|>assistant\n')
-            for ms in (0,200,200,0,0,200):
-                rows.append(trial(args.engine, args.model, args.cap, env, prompt, ms, 160, meter))
+            for mode in TRIAL_ORDER:
+                rows.append(trial(args.engine, args.model, args.cap, env, prompt, mode, 160, meter))
         if len({r['output'] for r in rows}) != 1:
             raise RuntimeError('Generated text differs between calibration trials')
         with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:
@@ -156,12 +175,24 @@ def calibrate(args, env, meter):
         return rows
 
 
+def select_mode(rows, priority):
+    if priority == 'balanced':
+        return 'balanced'
+    field = 'joules_token' if priority == 'energy' else 'tok_s'
+    if any(row[field] is None for row in rows):
+        return 'standard'
+    scores = {mode: statistics.median(r[field] for r in rows if r['mode'] == mode)
+              for mode in POLICIES}
+    best = min if priority == 'energy' else max
+    return best(scores, key=scores.get)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, default=Path(__file__).resolve().parents[1]/'qwen38')
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--cap', type=int, required=True)
-    parser.add_argument('--priority', choices=['energy','speed'], default='energy')
+    parser.add_argument('--priority', choices=['energy','balanced','speed'], default='energy')
     parser.add_argument('--cache', type=Path, default=Path.home()/'Library/Caches/colibri/qwen4-metal')
     parser.add_argument('--refresh', action='store_true')
     parser.add_argument('--meter', default='macmon')
@@ -173,15 +204,12 @@ def main():
     meter = shutil.which(args.meter) or args.meter
     env = dict(os.environ, COLI_METAL='1', SNAP=str(args.model), TOK=str(args.model/'tokenizer.json'))
     rows = calibrate(args, env, meter)
-    field = 'joules_token' if args.priority == 'energy' else 'tok_s'
-    ms = 0
-    if all(r[field] is not None for r in rows):
-        scores = {k:statistics.median(r[field] for r in rows if r['keep']==k) for k in (0,200)}
-        ms = (min if args.priority == 'energy' else max)(scores, key=scores.get)
-    print(json.dumps({'priority':args.priority,'Q38_METAL_KEEPALIVE_MS':ms,'trials':rows}), flush=True,
+    mode = select_mode(rows, args.priority)
+    settings = policy_env(mode)
+    print(json.dumps({'priority': args.priority, 'mode': mode, **{k: int(v) for k, v in settings.items()}, 'trials': rows}), flush=True,
           file=sys.stderr if args.run else sys.stdout)
     if args.run:
-        env['Q38_METAL_KEEPALIVE_MS'] = str(ms)
+        env.update(settings)
         os.execve(args.engine, [str(args.engine),str(args.cap),'8',str(args.run)],env)
 
 
