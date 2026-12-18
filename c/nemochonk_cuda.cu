@@ -41,7 +41,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O; double gpu_share; long long cpu_n; int q8; uint32_t *use; int8_t *xq; float *xqs; int *xqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -203,7 +203,7 @@ __global__ void k_q8(const float *x, int I, int8_t *xq, float *xs, int *xsum) {
     if (!lane) { xs[b] = sc; xsum[b] = (int)sq; }
 }
 __global__ void k_gemv_q4p(float *y, const int8_t *__restrict__ xq, const float *__restrict__ xs, const int *__restrict__ xsum,
-                           const uint8_t *__restrict__ q, const float *__restrict__ s, int O, int I, int ep, float c) {
+                           const uint8_t *__restrict__ q, const float *__restrict__ s, int O, int I, int ep, float c, float *y2) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (r >= O) return;
     const uint4 *w = reinterpret_cast<const uint4 *>(q + (size_t)r * (I / 2));
@@ -214,7 +214,11 @@ __global__ void k_gemv_q4p(float *y, const int8_t *__restrict__ xq, const float 
         acc += (float)d * __ldg(xs + u) * __ldg(sr + (u >> 1));
     }
     acc = wsum(acc);
-    if (!lane) ep_store(y, r, acc, ep, c);
+    if (!lane) { ep_store(y, r, acc, ep, c); if (y2) y2[r] = acc; }   /* y2: the host's mapped copy (the CPU's experts) */
+}
+/* the token's row into the three streams, from the host's mapped buffer */
+__global__ void k_embed(float *S, const float *e, int D) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < D; d += gridDim.x * blockDim.x) { const float v = e[d]; S[d] = v; S[D + d] = v; S[2 * D + d] = v; }
 }
 /* bf16 weights as the file has them, the sums in f32 (the router: its logits the f32 ones) */
 __global__ void k_gemv_bf16(float *y, const float *__restrict__ x, const uint16_t *__restrict__ W, int O, int I) {
@@ -384,7 +388,7 @@ __global__ void __launch_bounds__(256) k_gdp(const float *P, const float *G, flo
 }
 
 /* MQA over the cache: a block a head, one K/V head */
-__global__ void k_attn(const float *q, const float *kc, const float *vc, float *o, int T, int hd, float sc) {
+__global__ void k_attn(const float *q, float *kc, float *vc, float *o, int T, int hd, float sc, const float *kn, const float *vn) {
     extern __shared__ float sm[];
     float *qs = sm, *ps = sm + hd; __shared__ float red[32], bc[2];
     const int h = blockIdx.x, tid = threadIdx.x;
@@ -392,7 +396,7 @@ __global__ void k_attn(const float *q, const float *kc, const float *vc, float *
     __syncthreads();
     float mx = -INFINITY;
     for (int t = tid; t < T; t += blockDim.x) {
-        const float4 *kr = reinterpret_cast<const float4 *>(kc + (size_t)t * hd); float s = 0.f;
+        const float4 *kr = reinterpret_cast<const float4 *>(t == T - 1 ? kn : kc + (size_t)t * hd); float s = 0.f;
         for (int i = 0; i < hd / 4; i++) { const float4 k4 = kr[i]; s += k4.x * qs[4 * i] + k4.y * qs[4 * i + 1] + k4.z * qs[4 * i + 2] + k4.w * qs[4 * i + 3]; }
         ps[t] = s * sc; mx = fmaxf(mx, ps[t]);
     }
@@ -405,7 +409,12 @@ __global__ void k_attn(const float *q, const float *kc, const float *vc, float *
     if (tid < 32) { float m = tid < (int)(blockDim.x >> 5) ? red[tid] : 0.f; m = wsum(m); if (!tid) bc[1] = m; }
     __syncthreads();
     const float inv = 1.f / bc[1];
-    for (int c = tid; c < hd; c += blockDim.x) { float a = 0.f; for (int t = 0; t < T; t++) a += ps[t] * vc[(size_t)t * hd + c]; o[h * hd + c] = a * inv; }
+    for (int c = tid; c < hd; c += blockDim.x) {
+        float a = 0.f; for (int t = 0; t < T - 1; t++) a += ps[t] * vc[(size_t)t * hd + c];
+        a += ps[T - 1] * vn[c];
+        o[h * hd + c] = a * inv;
+        if (!h) { kc[(size_t)(T - 1) * hd + c] = kn[c]; vc[(size_t)(T - 1) * hd + c] = vn[c]; }   /* this token's row, read by the next ones */
+    }
 }
 
 /* the router: sigmoid, the bias for the choice, top k by the biased keys, weights the unbiased scores normalized */
@@ -464,6 +473,19 @@ __global__ void k_ex2(const float *H, float *O, ExP p, int L, int I) {
     acc = wsum(acc);
     if (!lane) O[(size_t)p.k[e] * L + r] = acc;
 }
+/* w2 over the picks' hidden rows quantized once (k_q8 over all of them) */
+__global__ void k_ex2p(const int8_t *__restrict__ hq, const float *__restrict__ hs, const int *__restrict__ hsum, float *O, ExP p, int L, int I) {
+    const uint32_t t[4] = {MX_T0, MX_T1, MX_T2, MX_T3};
+    const int e = blockIdx.y, lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (r >= L) return;
+    const int8_t *xq = hq + (size_t)p.k[e] * I; const float *xs = hs + (size_t)p.k[e] * (I / 32);
+    const uint4 *w = reinterpret_cast<const uint4 *>(p.w2[e] + (size_t)r * (I / 2)); const uint8_t *sc = p.s2[e] + (size_t)r * (I / 32);
+    float acc = 0.f;
+    for (int u = lane; u < I / 32; u += 32) acc += (float)dot32_mx(__ldg(w + u), xq + u * 32, t) * __ldg(xs + u) * (0.5f * __uint_as_float((unsigned)sc[u] << 23));
+    acc = wsum(acc);
+    if (!lane) O[(size_t)p.k[e] * L + r] = acc;
+    (void)hsum;
+}
 /* the picks' weighted sum and the latent RMSNorm, one block */
 struct TailW { float w[KMAX]; };
 __global__ void k_ex_tail(const float *O, TailW tw, const float *nw, float *lat2, int L, int K, float eps) {
@@ -495,11 +517,11 @@ __global__ void k_topk(const float *lg, int n, int K, int *ids, float *vals) {
 }
 
 static NcModel *g_m;
-static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE) {
+static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE, float *y2 = nullptr) {
     const int blocks = (m.O + 7) / 8; const size_t sm = (size_t)m.I * 4;
     if (m.kind == 4 && D.q8 == 2) {
         k_q8<<<(m.I / 32 + 7) / 8, 256, 0, D.st>>>(x, m.I, D.xq, D.xqs, D.xqsum);
-        k_gemv_q4p<<<blocks, 256, 0, D.st>>>(y, D.xq, D.xqs, D.xqsum, m.q, m.s, m.O, m.I, ep, g_m->clamp);
+        k_gemv_q4p<<<blocks, 256, 0, D.st>>>(y, D.xq, D.xqs, D.xqsum, m.q, m.s, m.O, m.I, ep, g_m->clamp, y2);
     } else if (m.kind == 4 && D.q8) k_gemv_q4<<<blocks, 256, (size_t)m.I + (size_t)m.I / 32 * 8, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
     else if (m.kind == 16) k_gemv_bf16<<<blocks, 256, sm, D.st>>>(y, x, (const uint16_t *)m.q, m.O, m.I);
     else if (m.kind == 4) k_gemv_i4<<<blocks, 256, sm, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
@@ -548,11 +570,14 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     D.lat = dzero(m->lat); D.lat2 = dzero(m->lat); D.H = dzero((size_t)KMAX * m->einter); D.O = dzero((size_t)KMAX * m->lat);
     D.logits = dzero(m->out.O); D.tv = dzero(KMAX); D.ti = (int *)dmalloc(KMAX * 4);
     CK(cudaHostAlloc((void **)&D.route, 2 * KMAX * 4, cudaHostAllocMapped));
-    CK(cudaHostAlloc((void **)&D.h_emb, (size_t)m->dim * 4, 0));
-    CK(cudaHostAlloc((void **)&D.h_lat, (size_t)m->lat * 4, 0)); CK(cudaHostAlloc((void **)&D.h_O, (size_t)KMAX * m->lat * 4, 0));
-    { const char *e = getenv("NC_GPU_SHARE"); D.gpu_share = e ? atof(e) : 0.55; }
+    CK(cudaHostAlloc((void **)&D.h_emb, (size_t)m->dim * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_emb, D.h_emb, 0));
+    CK(cudaHostAlloc((void **)&D.h_lat, (size_t)m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_lat, D.h_lat, 0));
+    CK(cudaHostAlloc((void **)&D.h_ti, KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_ti, D.h_ti, 0));
+    CK(cudaHostAlloc((void **)&D.h_tv, KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_tv, D.h_tv, 0)); CK(cudaHostAlloc((void **)&D.h_O, (size_t)KMAX * m->lat * 4, 0));
+    { const char *e = getenv("NC_GPU_SHARE"); D.gpu_share = e ? atof(e) : 0.55; }   /* the cold start */
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
-    D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);   /* the cold start */
+    D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);
+    D.hq = (int8_t *)dmalloc((size_t)KMAX * m->einter); D.hqs = dzero((size_t)KMAX * m->einter / 32); D.hqsum = (int *)dmalloc((size_t)KMAX * m->einter / 32 * 4);
     /* the expert slots: what the card has left, less a margin, or cache_gb */
     D.slot_bytes = (size_t)m->einter * (m->lat / 2) + (size_t)m->einter * (m->lat / 32) + (size_t)m->lat * (m->einter / 2) + (size_t)m->lat * (m->einter / 32);
     D.slot_bytes = (D.slot_bytes + 255) & ~(size_t)255;
@@ -628,7 +653,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
 extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *top_ids, float *top_vals) {
     const int Dm = m->dim;
     for (int d = 0; d < Dm; d++) { union { uint32_t u; float f; } b; b.u = (uint32_t)m->emb[(size_t)tok * Dm + d] << 16; D.h_emb[d] = b.f; }
-    for (int s = 0; s < NS; s++) CK(cudaMemcpyAsync(D.S + (size_t)s * Dm, D.h_emb, (size_t)Dm * 4, cudaMemcpyHostToDevice, D.st));
+    k_embed<<<12, 256, 0, D.st>>>(D.S, D.d_emb, Dm);
     float *route = nullptr; CK(cudaHostGetDevicePointer((void **)&route, D.route, 0));
     /* the first block's read */
     auto res = [&](int write, const float *wr, const float *rt, const float *f1, const float *n1, float *o1, const float *f2, const float *n2, float *o2) {
@@ -651,9 +676,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         } else {
             gemv(D.P, D.x, d->qkv);
             const int qd = B->wq.O, kd = B->wk.O;
-            CK(cudaMemcpyAsync(d->kc + (size_t)m->pos * kd, D.P + qd, (size_t)kd * 4, cudaMemcpyDeviceToDevice, D.st));
-            CK(cudaMemcpyAsync(d->vc + (size_t)m->pos * kd, D.P + qd + kd, (size_t)kd * 4, cudaMemcpyDeviceToDevice, D.st));
-            k_attn<<<m->nh, 256, (size_t)(m->hd + m->pos + 1) * 4, D.st>>>(D.P, d->kc, d->vc, D.Y, m->pos + 1, m->hd, 1.f / sqrtf((float)m->hd));
+            k_attn<<<m->nh, 256, (size_t)(m->hd + m->pos + 1) * 4, D.st>>>(D.P, d->kc, d->vc, D.Y, m->pos + 1, m->hd, 1.f / sqrtf((float)m->hd), D.P + qd, D.P + qd + kd);
             gemv(D.U, D.Y, d->wo);
         }
         if (!B->ffn) continue;
@@ -662,8 +685,8 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         gemv(D.G, D.sc, d->gate);
         k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale);
         gemv(D.P, D.x, d->sw1, EP_RELU2C); gemv(D.U, D.P, d->sw2);   /* the shared expert while the host waits for the picks */
-        gemv(D.lat, D.sc, d->down);
-        CK(cudaMemcpyAsync(D.h_lat, D.lat, (size_t)m->lat * 4, cudaMemcpyDeviceToHost, D.st));
+        gemv(D.lat, D.sc, d->down, EP_STORE, D.q8 == 2 ? D.d_lat : nullptr);
+        if (D.q8 != 2) CK(cudaMemcpyAsync(D.h_lat, D.lat, (size_t)m->lat * 4, cudaMemcpyDeviceToHost, D.st));
         CK(cudaStreamSynchronize(D.st));
         int ids[KMAX]; TailW tw; for (int k = 0; k < m->topk; k++) { ids[k] = ((volatile int *)D.route)[k]; tw.w[k] = ((volatile float *)D.route)[KMAX + k]; }
         ExP p; int on_cpu[KMAX], ncpu = 0;
@@ -672,7 +695,10 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         if (ng) {
             if (D.q8) {
                 k_ex1q<<<dim3((m->einter + 7) / 8, ng), 256, (size_t)m->lat + (size_t)m->lat / 32 * 8, D.st>>>(D.lat, D.H, p, m->lat, m->einter, m->clamp);
-                k_ex2q<<<dim3((m->lat + 7) / 8, ng), 256, (size_t)m->einter + (size_t)m->einter / 32 * 8, D.st>>>(D.H, D.O, p, m->lat, m->einter);
+                if (D.q8 == 2) {
+                    k_q8<<<(m->topk * m->einter / 32 + 7) / 8, 256, 0, D.st>>>(D.H, m->topk * m->einter, D.hq, D.hqs, D.hqsum);
+                    k_ex2p<<<dim3((m->lat + 7) / 8, ng), 256, 0, D.st>>>(D.hq, D.hqs, D.hqsum, D.O, p, m->lat, m->einter);
+                } else k_ex2q<<<dim3((m->lat + 7) / 8, ng), 256, (size_t)m->einter + (size_t)m->einter / 32 * 8, D.st>>>(D.H, D.O, p, m->lat, m->einter);
             } else {
                 k_ex1<<<dim3((m->einter + 7) / 8, ng), 256, (size_t)m->lat * 4, D.st>>>(D.lat, D.H, p, m->lat, m->einter, m->clamp);
                 k_ex2<<<dim3((m->lat + 7) / 8, ng), 256, (size_t)m->einter * 4, D.st>>>(D.H, D.O, p, m->lat, m->einter);
@@ -688,11 +714,10 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
     Block *L = &m->b[m->nb - 1];
     res(1, L->ffn ? L->wr_ffn : L->wr_att, L->ffn ? L->rt_ffn : L->rt_att, m->rd_out, D.norm, D.x, nullptr, nullptr, nullptr);
     gemv(D.logits, D.x, D.out);
-    k_topk<<<1, 1024, 0, D.st>>>(D.logits, D.out.O, K, D.ti, D.tv);
+    k_topk<<<1, 1024, 0, D.st>>>(D.logits, D.out.O, K, D.d_ti, D.d_tv);
     if (logits) CK(cudaMemcpyAsync(logits, D.logits, (size_t)D.out.O * 4, cudaMemcpyDeviceToHost, D.st));
-    CK(cudaMemcpyAsync(top_ids, D.ti, (size_t)K * 4, cudaMemcpyDeviceToHost, D.st));
-    CK(cudaMemcpyAsync(top_vals, D.tv, (size_t)K * 4, cudaMemcpyDeviceToHost, D.st));
     CK(cudaStreamSynchronize(D.st));
+    for (int k = 0; k < K; k++) { top_ids[k] = ((volatile int *)D.h_ti)[k]; top_vals[k] = ((volatile float *)D.h_tv)[k]; }
     m->pos++;
 }
 
