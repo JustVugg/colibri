@@ -168,6 +168,10 @@ class MeasureAnswer(unittest.TestCase):
         import time as _t
 
         class H(http.server.BaseHTTPRequestHandler):
+            # each token its own packet at once: with Nagle a small write waits for the ACK of the one before, which
+            # macOS delays (about 100 ms), and the stream came at 8 tokens a second instead of 50
+            disable_nagle_algorithm = True
+
             def log_message(self, *a):
                 pass
 
