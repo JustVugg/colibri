@@ -1044,8 +1044,13 @@ ifneq ($(EXE),)
 .PHONY: nemochonk
 nemochonk: nemochonk$(EXE)
 endif
-nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h
+nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp -c nemochonk_cuda.cu -o nemochonk_cuda.o
+# nemochonk_mma.cuh's tensor-core instructions and their shuffle versions (NC_EMU_MMA, AMD's) against a CPU product
+.PHONY: nc-mma-check
+nc-mma-check:
+	"$(NVCC)" $(NVCCFLAGS) tests/nc_mma_check.cu -o tests/nc_mma_check_tc$(EXE) && ./tests/nc_mma_check_tc$(EXE)
+	"$(NVCC)" $(NVCCFLAGS) -DNC_EMU_MMA tests/nc_mma_check.cu -o tests/nc_mma_check_emu$(EXE) && ./tests/nc_mma_check_emu$(EXE)
 nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
 	$(CC) $(CFLAGS) $(NC_CUDA_CFLAGS) nemochonk.c $(NC_CUDA_OBJ) -o nemochonk$(EXE) $(LDFLAGS)
 

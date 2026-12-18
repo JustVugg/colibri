@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <time.h>
 #include "nemochonk.h"
+#include "nemochonk_mma.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "nemochonk cuda: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 #define KMAX 16
@@ -609,10 +610,6 @@ __global__ void k_attn_merge(const float *part, const float *pmd, float *o, int 
 #define AKS (256 + 8)   /* a key row in halves, padded */
 #define AVS (AK + 8)    /* a transposed value row (a dim's 64 keys), padded */
 #define ASS (AK + 4)
-__device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 __device__ __forceinline__ uint32_t h2u(float x, float y) { __half2 h = __floats2half2_rn(x, y); return *reinterpret_cast<uint32_t *>(&h); }
 template <typename KT>
 __global__ void __launch_bounds__(256) k_attn_tc(const float *__restrict__ q, int qld, const KT *__restrict__ kc, const KT *__restrict__ vc,
@@ -822,10 +819,6 @@ __global__ void k_dsa_qprep(uint8_t *q8, float *wq, const float *q, int ldq, con
 /* a prompt's logits on the fp8 tensor cores (4 heads): a block 32 queries x 128 keys, a warp an m16 tile of 4 queries'
  * 4 heads over the 128 keys (k32 steps of e4m3, f32 sums), the heads' relu'd products weighted and summed by shuffles */
 #define DQ_S 144
-__device__ __forceinline__ void mma_e4m3(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 __global__ void __launch_bounds__(256) k_dsa_logits_mma(float *lg, int ldlg, const uint8_t *__restrict__ q8, const float *__restrict__ wq,
                                                         const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int nr) {
     __shared__ __align__(16) uint8_t As[128 * DQ_S], Ks[128 * DQ_S];
@@ -980,10 +973,6 @@ __global__ void __launch_bounds__(1024) k_dsa_select(const float *lg, int ldlg, 
         else if (k == pre && oe < K) sel[oe++] = t;
     }
     if (!tid) nsel[r] = K;
-}
-__device__ __forceinline__ void ldsm_x4_t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *p) {
-    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 #define DM_VS 136
 __global__ void __launch_bounds__(256) k_attn_dmma(const float *__restrict__ q, int qld, const __half *__restrict__ kc, const __half *__restrict__ vc,
@@ -2346,10 +2335,6 @@ __global__ void __launch_bounds__(256) k_tgemm(GemmP p) {
 /* the 4-bit products on int8 tensor cores (mma.sync m16n8k32 s8): TM rows x 128 outputs a block, 64 inputs a stage,
  * the weights' nibbles decoded once a stage into int8 in shared memory, the input rows int8 in their natural order
  * (k_q8); a 32-block's int32 sums scaled by the row's and the output's scales into f32 (the dp4a path's arithmetic) */
-__device__ __forceinline__ void mma_s8(int c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 #define TC_RS 20   /* a 64-byte row in ints, padded: the fragments' reads without bank conflicts */
 template <int TM, bool MX>
 __global__ void __launch_bounds__(256) k_tgemm_tc(GemmP p) {

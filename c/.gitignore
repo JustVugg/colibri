@@ -87,3 +87,7 @@ libcoli_xdna.so
 shaders/chain_dnconv_rows.spv
 shaders/qmatmul_bd.spv
 shaders/qmatmul_gate_up_bd.spv
+tests/nc_mma_check_tc
+tests/nc_mma_check_emu
+tests/nc_mma_check_tc.exe
+tests/nc_mma_check_emu.exe
