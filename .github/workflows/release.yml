@@ -554,7 +554,9 @@ jobs:
         with:
           cuda: '13.0.2'
           method: network
-          sub-packages: '["nvcc", "cudart"]'
+          # profiler-api: backend_cuda.cu and backend_cuda_dsv4.cu include cuda_profiler_api.h (Ledger's window),
+          # which neither the nvcc nor the cudart package brings
+          sub-packages: '["nvcc", "cudart", "profiler-api"]'
       - run: bash .github/scripts/apt-install.sh libvulkan-dev glslc
       - name: Build the engines with CUDA and Vulkan
         run: |
@@ -600,7 +602,7 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
-          sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cudart-dev-13-0 libvulkan-dev glslc
+          sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-profiler-api-13-0 libvulkan-dev glslc
           echo "CUDA_PATH=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
       - name: Build the engines with CUDA and Vulkan
         run: |
