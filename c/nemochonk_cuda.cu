@@ -1293,7 +1293,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     const int Dm = m->dim, K = m->topk;
     if (!PF.C) {
         const char *e = getenv("NC_PCHUNK"); PF.C = e ? atoi(e) : 512; if (PF.C < 32) PF.C = 32;
-        e = getenv("NC_PSUPER"); PF.route_n = e ? atoi(e) : 8192; if (PF.route_n < PF.C) PF.route_n = PF.C;
+        e = getenv("NC_PSUPER"); PF.route_n = e ? atoi(e) : 16384; if (PF.route_n < PF.C) PF.route_n = PF.C;
         e = getenv("NC_PRING"); PF.R = e ? atoi(e) : 64; if (PF.R < 1) PF.R = 1;
         e = getenv("NC_PROWS"); PF.Rcap = e ? atoi(e) : 16384; if (PF.Rcap < PF.C * K) PF.Rcap = PF.C * K;
         CK(cudaHostAlloc((void **)&PF.h_emb, (size_t)PF.C * Dm * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_emb, PF.h_emb, 0));
@@ -1313,8 +1313,13 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         for (const DMat *x : {&d->qkvg, &d->gates, &d->wo, &d->qkv, &d->w1, &d->w2, &d->gate, &d->down, &d->up, &d->sw1, &d->sw2}) { maxo = std::max(maxo, x->O); maxI = std::max(maxI, x->I); }
         if (B->mixer == 'M') { maxY = std::max(maxY, m->gH * m->gdv); maxQ = std::max(maxQ, B->wq.O + B->wk.O + B->wv.O); }
     }
-    /* borrow the pool's tail: its experts out, the hand kept off it */
-    const size_t need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
+    /* borrow the pool's tail: its experts out, the hand kept off it; the
+     * super-chunk halved until the workspace takes at most half the pool */
+    size_t need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
+    while (need > (size_t)D.nslots * D.slot_bytes / 2 && PF.N > PF.C) {
+        PF.N = std::max(PF.C, (PF.N / 2 + PF.C - 1) / PF.C * PF.C); PF.Rcap = std::max(PF.Rcap / 2, std::max(PF.N, PF.C * K));
+        need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
+    }
     PF.wslots = (int)((need + D.slot_bytes - 1) / D.slot_bytes);
     if (PF.wslots > D.nslots - m->topk) { fprintf(stderr, "nemochonk cuda: no room for the prefill's %.0f MB, a token at a time\n", need / 1e6); return; }
     D.nact = D.nslots - PF.wslots;
