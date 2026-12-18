@@ -79,8 +79,9 @@ DIR/model.gguf holds the weights in float32 under the keys and names of the rele
 (research dump gguf_header_mxfp4.txt, scaled down) and llama.cpp's loader (nemochonk.cpp);
 the tokenizer is "gpt2"/"tekken-num3" with 128 tokens (0-2 control, the rest one GPT-2 byte
 character each) and no merges. --emit-ref writes {prompt_ids, full_ids, tf_pred} in the
-format of c/oracle.h: full_ids is the greedy continuation (one forward over the whole prefix
-per step), tf_pred the argmax of one forward over full_ids at every position but the last.
+format c/oracle.h expects: full_ids is the greedy continuation (one forward over the whole
+prefix per step), tf_pred the argmax of one forward over full_ids at every position (as long
+as full_ids).
 --min-gap draws seeds from --seed on until every greedy step's top-1 logit beats the top-2 by
 that much (as the other tiny fixtures do) and exits with a message naming the gap if none of
 200 seeds does. Only the logit gap is enforced; the indexer's and router's smallest margins
@@ -617,7 +618,7 @@ def main():
     print(f"tiny NemoChonk -> {out / 'model.gguf'}")
     if args.emit_ref:
         trace = {}
-        tf_pred = forward(c, w, full, trace).argmax(-1).tolist()[:-1]
+        tf_pred = forward(c, w, full, trace).argmax(-1).tolist()
         Path(args.emit_ref).parent.mkdir(parents=True, exist_ok=True)
         Path(args.emit_ref).write_text(json.dumps({"prompt_ids": prompt, "full_ids": full, "tf_pred": tf_pred,
                                                    "mode": "full", "model": "nemochonk_tiny"}, indent=2))

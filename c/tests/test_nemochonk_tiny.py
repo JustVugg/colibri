@@ -139,14 +139,16 @@ class NemochonkTinyFixture(unittest.TestCase):
         prompt, full, tf = ref["prompt_ids"], ref["full_ids"], ref["tf_pred"]
         self.assertEqual(len(full), len(prompt) + self.max_new)
         self.assertEqual(full[:len(prompt)], prompt)
-        self.assertEqual(len(tf), len(full) - 1)
+        self.assertEqual(len(tf), len(full))
         c = nc.tiny_config()
         w = nc.random_weights(c, 20261218)
         ids = list(prompt)
         for _ in range(self.max_new):
             ids.append(int(nc.forward(c, w, ids)[-1].argmax()))
         self.assertEqual(full, ids)
-        self.assertEqual(tf, nc.forward(c, w, full)[:-1].argmax(-1).tolist())
+        self.assertEqual(tf, nc.forward(c, w, full).argmax(-1).tolist())
+        for i in range(len(prompt) - 1, len(full) - 1):
+            self.assertEqual(tf[i], full[i + 1])
 
     def test_min_gap_enforced(self):
         r = subprocess.run([sys.executable, str(TOOL), "--out", str(self.out / "x"), "--emit-ref",
