@@ -2136,6 +2136,14 @@ jobs:
           # rotation): the engine's rows within 1e-4 of the numpy reference's; the same tower in
           # the release's names through tools/ml4_mmproj.py gives that file tensor for tensor
           make mistral-vision-check
+      - name: nemochonk tiny reference (tools/make_nemochonk_tiny.py)
+        # The float32 Torch reference for Mistral 5 Nano (GGUF arch nemochonk) and its tiny GGUF
+        # fixture: the tests generate their own fixtures, pin the GGUF layout and the ref.json
+        # format, and check the reference's invariants. No engine yet; the cross-check against
+        # llama.cpp is not run here. Pure Python loops, a few minutes.
+        run: |
+          cd c
+          python3 -m unittest tests.test_nemochonk_tiny -v
       - name: Oracle allowance and failure regressions
         run: |
           cd c

@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **tools:** `make_nemochonk_tiny.py`, the reference and tiny fixture for Mistral 5 Nano (nemochonk)
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
   held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4

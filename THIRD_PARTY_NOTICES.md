@@ -94,3 +94,15 @@ not copy Swiftlet or huggingface_hub source code.
 emitted by Swiftlet's `scripts/verify_container.py`. They are new Python
 implementations with stricter path, transport, credential, resume, and digest
 validation; no Swiftlet source code is copied.
+
+## Mistral 5 Nano reference (`c/tools/make_nemochonk_tiny.py`)
+
+Parts of the float32 Torch reference in `c/tools/make_nemochonk_tiny.py` (the
+gated DeltaProduct recurrence, the lightning indexer, the wide residual
+streams, the latent MoE) are adapted from vLLM's Mistral 5 implementation in
+Mistral's vLLM fork, `mistral/Mistral5-NemoChonk-Preview`
+(`vllm/models/mistral/mistral_large5`). vLLM is licensed under the Apache
+License 2.0 (Copyright contributors to the vLLM project); this repository's
+`LICENSE` contains the applicable Apache 2.0 text. The file carries the same
+attribution in its header. The GGUF writer and the checks against llama.cpp
+are new Python code.
