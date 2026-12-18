@@ -1031,15 +1031,21 @@ endif
 colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) -o colibri$(EXE) $(LDFLAGS)
 
-# NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c): on the CPU, and
-# with a CUDA card (nemochonk-cuda) the prompt and the decode there. The container from
-# tools/convert_nemochonk_int4.py
-.PHONY: nemochonk nemochonk-cuda
-nemochonk: nemochonk.c nemochonk.h
-	$(CC) $(CFLAGS) nemochonk.c -o nemochonk$(EXE) $(LDFLAGS)
-nemochonk-cuda: nemochonk.c nemochonk.h nemochonk_cuda.cu
+# NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c, the container from
+# tools/convert_nemochonk_int4.py). CUDA=1 links its own kernels (nemochonk_cuda.cu): the
+# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too).
+NC_CUDA_OBJ =
+NC_CUDA_CFLAGS =
+ifeq ($(CUDA),1)
+NC_CUDA_OBJ = nemochonk_cuda.o
+NC_CUDA_CFLAGS = -DNC_CUDA
+endif
+.PHONY: nemochonk
+nemochonk: nemochonk$(EXE)
+nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp -c nemochonk_cuda.cu -o nemochonk_cuda.o
-	$(CC) $(CFLAGS) -DNC_CUDA nemochonk.c nemochonk_cuda.o -o nemochonk_cu$(EXE) $(LDFLAGS) -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -lstdc++
+nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) $(NC_CUDA_CFLAGS) nemochonk.c $(NC_CUDA_OBJ) -o nemochonk$(EXE) $(LDFLAGS)
 
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config
@@ -4177,7 +4183,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -4197,6 +4203,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 755 hy4_flash$(EXE) $(DESTDIR)$(LIBEXECDIR)/hy4_flash$(EXE)
 	$(INSTALL) -m 755 ergo$(EXE) $(DESTDIR)$(LIBEXECDIR)/ergo$(EXE)
 	$(INSTALL) -m 755 mimo$(EXE) $(DESTDIR)$(LIBEXECDIR)/mimo$(EXE)
+	$(INSTALL) -m 755 nemochonk$(EXE) $(DESTDIR)$(LIBEXECDIR)/nemochonk$(EXE)
 	$(INSTALL) -m 755 colibri-tui$(EXE) $(DESTDIR)$(LIBEXECDIR)/colibri-tui$(EXE)
 	@if [ -f deepseek_v4$(EXE) ]; then \
 	  $(INSTALL) -m 755 deepseek_v4$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v4$(EXE); \

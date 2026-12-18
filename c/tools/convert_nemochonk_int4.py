@@ -222,8 +222,40 @@ def convert(indir, outdir, shard_gb):
         print(f"[{si + 1}/{total}] {fname} {off / 2**30:.2f} GiB", flush=True)
     json.dump({"weight_map": wmap}, open(out / "model.safetensors.index.json", "w"))
     shutil.copy(Path(indir) / "params.json", out / "params.json")
+    write_config(out)
     tekken_to_tokenizer_json(Path(indir) / "tekken.json", out / "tokenizer.json")
     print("done:", out)
+
+
+def engine_config(params):
+    """The config.json coli reads to know the family (model_type) and plan the machine; the
+    engine reads params.json. The release has none: Mistral's own format, as Mistral Large 4's
+    (convert_fp8_to_int4.py ml4_engine_config writes its config.json the same way)."""
+    moe, dsa, gdp = params["moe"], params["dsa"], params["gdp"]
+    pattern = params["hybrid_layer_pattern"]
+    mixers = [c for c in pattern if c in "M*"]
+    return {
+        "architectures": ["NemoChonkForCausalLM"], "model_type": "nemochonk",
+        "hidden_size": int(params["dim"]), "num_hidden_layers": len(mixers),
+        "num_attention_layers": mixers.count("*"), "num_moe_layers": pattern.count("E"),
+        "num_attention_heads": int(params["n_heads"]), "num_key_value_heads": int(params["n_kv_heads"]),
+        "head_dim": int(params["head_dim"]), "vocab_size": int(params["vocab_size"]),
+        "max_position_embeddings": int(params.get("max_position_embeddings", 1048576)),
+        "n_routed_experts": int(moe["num_experts"]), "num_experts_per_tok": int(moe["num_experts_per_tok"]),
+        "moe_intermediate_size": int(moe["expert_hidden_dim"]), "moe_latent_size": int(moe["expert_latent_dim"]),
+        "index_head_dim": int(dsa["head_dim"]), "index_topk": int(dsa["topk"]),
+        "linear_num_heads": int(gdp["n_v_heads"]), "linear_key_head_dim": int(gdp["qk_head_dim"]),
+        "linear_value_head_dim": int(gdp["v_head_dim"]),
+        "num_nextn_predict_layers": int((params.get("mtp") or {}).get("n_layers", 0)),
+    }
+
+
+def write_config(out):
+    out = Path(out)
+    cfg = engine_config(json.load(open(out / "params.json")))
+    with open(out / "config.json", "w") as f:
+        json.dump(cfg, f, indent=1)
+    return cfg
 
 
 BYTE2STR = None
@@ -287,9 +319,13 @@ def main():
     ap.add_argument("--outdir")
     ap.add_argument("--shard-gb", type=float, default=5.0)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--config-only", metavar="DIR", help="write config.json into a container converted before it had one")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if a.config_only:
+        print(json.dumps(write_config(a.config_only)))
+        return 0
     if not a.indir or not a.outdir:
         ap.error("--indir and --outdir")
     convert(a.indir, a.outdir, a.shard_gb)

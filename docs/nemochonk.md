@@ -1,0 +1,89 @@
+# NemoChonk-Nano (Mistral 5 Nano)
+
+Mistral's NemoChonk-Nano-95B-A7B-Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B
+parameters, about 7B active a token) runs on `nemochonk`, an engine of its own. It reads a
+container made once from the release by `tools/convert_nemochonk_int4.py` (60 GB -> 51 GB).
+
+## The model
+
+40 mixer blocks over a residual of 3072, a vocabulary of 262,144, contexts to 1,048,576 tokens.
+
+- **Mixers.** 32 Gated DeltaProduct blocks (24 heads, keys of 128, values of 64, three
+  Householder steps a token, a conv of 4 on q, k and v) and 8 attention blocks (16 query heads
+  over one KV head of 256, no position embedding). The attention is sparse past 2048 keys: a
+  DSA indexer (4 heads of 128 on fp8) picks the 2048 keys each query reads.
+- **MLPs.** 28 MoE layers route each token to 10 of 512 experts. An expert works in a latent of
+  768 (a norm, then up to 4096 with `squared_relu`, clamped by tanh, then down), and a shortcut
+  expert reads the block's input, not its mixer's output. The other layers are dense MLPs.
+- **Residual.** Three residual streams; each block reads them through learned logits and writes
+  back with a retention.
+- **Heads.** An output head of 262,144 x 3072, and an MTP block for drafts (one layer, its own
+  512 experts).
+
+## The container
+
+| tensors | as stored | the engine |
+|---|---|---|
+| routed experts | MXFP4 as released (codes and e8m0 scales) | as they are |
+| dense matrices | int4, groups of 64 (from the release's e4m3 blocks) | int8 inputs on tensor cores |
+| output head | int8 by rows | screened by a 4-bit copy, the best rows exact |
+| embedding, norms, router, small tensors | as released (BF16) | f32 |
+
+```
+python3 tools/convert_nemochonk_int4.py --indir <the release> --outdir <container>
+```
+
+The converter copies `params.json`, turns `tekken.json` into `tokenizer.json`, and writes the
+`config.json` that `coli` reads to recognise the family (`--config-only <container>` adds it to
+a container made before it did).
+
+## Running it
+
+```
+make -C c nemochonk CUDA=1      # Linux with an NVIDIA card; without CUDA=1 the CPU build
+coli serve --model <container>  # or coli chat / coli web
+```
+
+The gateway renders the conversation as the release's chat template, byte for byte
+(`render_chat_nemochonk`, checked by `tests/test_nemochonk_chat.py`): the reasoning effort in its
+`[MODEL_SETTINGS]` block (`reasoning_effort` low, high or max; high by default), the reasoning
+in `[THINK]` as `reasoning_content`, tool calls as `[TOOL_CALLS]name[ARGS]{json}`. Text only for
+now.
+
+The engine keeps the conversation's state between requests. A request that goes on from what
+the engine read goes on from there; one that re-sends the last prompt with more turns goes on
+from a checkpoint kept at that prompt's end. Anything else starts from zero.
+
+## On the card
+
+`CUDA=1` puts the dense part (3.8 GB) and as many experts as fit on the card. At start the
+experts of the usage history are loaded (the warm start). A step's missing experts are copied
+over the bus or computed on the CPU, the share set from the link measured at start
+(`NC_GPU_SHARE`). The picks of a MoE block are made before its mixer, so its missing experts
+load during it.
+
+When every expert fits on the card, a table on the card says where each one is. The step then
+runs without waiting on the host, captured as CUDA graphs between attention blocks.
+
+The prompt runs in chunks of 512 tokens. Its experts are streamed through a ring of slots, and
+the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tensor cores, so
+the CUDA build needs compute 8.9 or newer (RTX 40, RTX 50 and RTX PRO Blackwell, GB10).
+
+Measured, greedy:
+
+| machine | decode | prompt |
+|---|---|---|
+| RTX PRO 4000 Blackwell 24 GB, 62 GB RAM (42% of the experts on the card) | 61-70 tok/s in chat, about 60 after 16k tokens | 4k tokens in 3.1 s, 32k in 19 s |
+| GB10 (DGX Spark), every expert resident | 54-56 tok/s in chat, 52 after 64k tokens | 1,048,574 tokens in 1349 s |
+| i5-13500, CPU only | 8-9 tok/s | |
+
+## Not yet
+
+- No Vulkan, HIP (AMD) or Metal path, and no CUDA build for Windows: there the engine runs on
+  the CPU (`coli` says so).
+- No vision: the release's vision encoder (30 layers, patches of 14) is not loaded yet, and a
+  picture gets a 400.
+- The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
+  the machines measured, so it is off.
+
+The engine's variables are in [ENVIRONMENT.md](ENVIRONMENT.md#nemochonk-engine-nemochonk).

@@ -47,6 +47,7 @@ FILES = [
     "hy4_flash", "hy4_flash.exe",
     "ergo", "ergo.exe",
     "mimo", "mimo.exe",
+    "nemochonk", "nemochonk.exe",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",
