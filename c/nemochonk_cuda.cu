@@ -15,6 +15,8 @@
  * Sums in f32 as the CPU path; the bits differ by summation order. */
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,12 +28,14 @@
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "nemochonk cuda: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 #define KMAX 16
+#define DSA_QB 128   /* the prompt's DSA rows a group */
 
 struct DMat { int kind, O, I; const uint8_t *q; const float *s; const float *f; };
 struct DBlock {
     DMat qkvg, gates, wo, qkv, w1, w2, gate, down, up, sw1, sw2;
     float *att_norm, *ffn_norm, *sc_norm, *qconv, *kconv, *vconv, *A, *dtb, *onorm, *bias, *renorm;
     float *hq, *hk, *hv, *st, *kc, *vc;
+    DMat iq, ik, iw; float *iqn_w, *iqn_b, *ikn_w, *ikn_b, *iks; uint8_t *ik8;   /* the DSA indexer (ik8 null: none) */
     int *slot_of;          /* host: expert -> slot, -1 none */
 };
 static struct {
@@ -42,7 +46,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd; int *isel, *insel; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -532,9 +536,10 @@ __global__ void __launch_bounds__(256) k_attn_part(const float *__restrict__ q, 
 }
 /* the merge with the slices' weights once a head (in shared memory) and 8 slices' loads in flight a thread: a block a
  * head and 64 columns */
-__global__ void __launch_bounds__(64) k_attn_merge2(const float *__restrict__ part, const float *__restrict__ pmd, float *o, int H, int nsplit) {
+__global__ void __launch_bounds__(64) k_attn_merge2(const float *__restrict__ part, const float *__restrict__ pmd, float *o, int H, int nsplit, int ldo = 0) {
     __shared__ float fs[1024], red[2];
     const int h = blockIdx.x, t = threadIdx.x, c = blockIdx.y * 64 + t;
+    part += (size_t)blockIdx.z * nsplit * H * 256; pmd += (size_t)blockIdx.z * nsplit * H * 2; o += (size_t)blockIdx.z * ldo;
     float M = -INFINITY;
     for (int s = t; s < nsplit; s += 64) M = fmaxf(M, pmd[(s * H + h) * 2]);
     M = wmax(M); if ((t & 31) == 0) fs[1000 + (t >> 5)] = M;
@@ -692,14 +697,160 @@ __global__ void __launch_bounds__(256) k_attn_tc(const float *__restrict__ q, in
  * the keys 16 at a time (S = Q K^T from the cache's rows straight into the fragments, the online softmax in registers,
  * O += P V with V through ldmatrix.trans), each warp of the pair 128 of the 256 dims; a slice's unnormalized sum and
  * (max, den) to the partials k_attn_merge2 folds. No block barrier */
+/* ---- the sparse attention's lightning indexer (DSA): the reference's numbers (LayerNorm with a bias, the key rounded
+ * to bf16, e4m3 under a power-of-two scale rounded up from amax / 448), a query's logits over the causal keys
+ * ks[t] * sum_h w'_h relu(q8_h . k8[t]), its topk keys by a radix selection, ties in order ---- */
+__device__ __forceinline__ float ue8m0f(float amax) { uint32_t u = __float_as_uint(amax / 448.f); u = (u + 0x007FFFFFu) & 0x7F800000u; return __uint_as_float(u); }
+__device__ __forceinline__ float e4m3f(float v) { __nv_fp8_e4m3 q(v); return float(q); }   /* round to nearest even, saturating */
+__device__ __forceinline__ float bsum(float v, float *red) {   /* a block's sum (blockDim a multiple of 32, <= 1024) */
+    v = wsum(v); const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __syncthreads(); if (!l) red[w] = v; __syncthreads();
+    float t = l < nw ? red[l] : 0.f; return wsum(t);
+}
+__device__ __forceinline__ float bmax(float v, float *red) {
+    v = wmax(v); const int w = threadIdx.x >> 5, l = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __syncthreads(); if (!l) red[w] = v; __syncthreads();
+    float t = l < nw ? red[l] : 0.f; return wmax(t);
+}
+__global__ void k_lnorm(float *y, const float *x, const float *w, const float *b, int n, float eps) {
+    __shared__ float red[32];
+    x += (size_t)blockIdx.x * n; y += (size_t)blockIdx.x * n;
+    float s = 0.f; for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i];
+    const float mean = bsum(s, red) / n;
+    float v = 0.f; for (int i = threadIdx.x; i < n; i += blockDim.x) { const float d = x[i] - mean; v += d * d; }
+    const float r = rsqrtf(bsum(v, red) / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (x[i] - mean) * r * w[i] + b[i];
+}
+/* the indexer's head weights of the rows (weights_proj, a few rows of f32): a warp a head */
+__global__ void k_dsa_w(float *w, const float *x, const float *W, int I, int IH) {
+    const int r = blockIdx.x, lane = threadIdx.x & 31, h = threadIdx.x >> 5;
+    if (h >= IH) return;
+    const float4 *xr = reinterpret_cast<const float4 *>(x + (size_t)r * I), *wr = reinterpret_cast<const float4 *>(W + (size_t)h * I);
+    float a = 0.f;
+    for (int i = lane; i < I / 4; i += 32) { const float4 u = __ldg(xr + i), v = __ldg(wr + i); a += u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w; }
+    a = wsum(a);
+    if (!lane) w[(size_t)r * IH + h] = a;
+}
+/* the rows' index keys into the fp8 cache at pos0 + row: blockDim == hd (128) */
+__global__ void k_dsa_kput(uint8_t *k8, float *ks, const float *k, int ldk, const float *w, const float *b, int pos0) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, c = threadIdx.x, hd = blockDim.x;
+    const float x = k[(size_t)r * ldk + c];
+    const float mean = bsum(x, red) / hd, d = x - mean, var = bsum(d * d, red) / hd;
+    const float nv = __bfloat162float(__float2bfloat16_rn(d * rsqrtf(var + 1e-6f) * w[c] + b[c]));
+    const float s = ue8m0f(bmax(fabsf(nv), red));
+    __nv_fp8_e4m3 q(s > 0.f ? nv / s : 0.f);
+    k8[(size_t)(pos0 + r) * hd + c] = q.__x;
+    if (!c) ks[pos0 + r] = s;
+}
+/* a row's logits over its causal keys [0, T0 + row): its 4 heads' 128-wide queries quantized here (warp h head h) */
+__global__ void __launch_bounds__(256) k_dsa_logits(float *lg, int ldlg, const float *q, int ldq, const float *wv, int ldw,
+                                                    const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int IH) {
+    __shared__ __align__(16) float qs8[8][128]; __shared__ float wq[8];
+    const int r = blockIdx.y, T = T0 + r, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    q += (size_t)r * ldq; wv += (size_t)r * ldw; lg += (size_t)r * ldlg;
+    if (w < IH) {
+        float v[4], a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) { v[i] = q[w * 128 + lane + 32 * i]; a = fmaxf(a, fabsf(v[i])); }
+        a = wmax(a); const float s = ue8m0f(a);
+#pragma unroll
+        for (int i = 0; i < 4; i++) qs8[w][lane + 32 * i] = s > 0.f ? e4m3f(v[i] / s) : 0.f;
+        if (!lane) wq[w] = wv[w] * s * rsqrtf(128.f) * rsqrtf((float)IH);
+    }
+    __syncthreads();
+    const int t = blockIdx.x * 256 + tid;
+    if (t >= T) { if (t < ldlg) lg[t] = -INFINITY; return; }
+    const uint4 *kr = reinterpret_cast<const uint4 *>(k8 + (size_t)t * 128);
+    float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int u = 0; u < 8; u++) {
+        const uint4 v = __ldg(kr + u); const uint32_t ww[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int bb = 0; bb < 4; bb++) {
+                __nv_fp8_e4m3 e; e.__x = (uint8_t)(ww[j] >> (8 * bb)); const float kf = float(e); const int c = u * 16 + j * 4 + bb;
+#pragma unroll
+                for (int h = 0; h < 8; h++) if (h < IH) d[h] += qs8[h][c] * kf;
+            }
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < 8; h++) if (h < IH) s += wq[h] * fmaxf(d[h], 0.f);
+    lg[t] = s * ks[t];
+}
+/* a row's topk keys (ascending order of position among those above the kth value, then its ties in order); a row
+ * with at most topk keys keeps them all. blockDim 1024 */
+__device__ __forceinline__ uint32_t fkey(float f) { const uint32_t u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+__global__ void __launch_bounds__(1024) k_dsa_select(const float *lg, int ldlg, int T0, int K, int *sel, int ldsel, int *nsel) {
+    __shared__ int hist[256]; __shared__ uint32_t s_pre, s_rem; __shared__ int wg[32], we[32];
+    const int r = blockIdx.x, T = T0 + r, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    lg += (size_t)r * ldlg; sel += (size_t)r * ldsel;
+    if (T <= K) { for (int t = tid; t < T; t += 1024) sel[t] = t; if (!tid) nsel[r] = T; return; }
+    uint32_t pre = 0, msk = 0, rem = K;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int t = tid; t < T; t += 1024) { const uint32_t k = fkey(lg[t]); if ((k & msk) == pre) atomicAdd(&hist[(k >> sh) & 255], 1); }
+        __syncthreads();
+        if (w == 0) {   /* the bins from the top, 8 a lane: where the count from above reaches rem */
+            int c[8], tot = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++) { c[i] = hist[255 - lane * 8 - i]; tot += c[i]; }
+            int ex = tot;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, ex, o); if (lane >= o) ex += v; }
+            ex -= tot;   /* the count above this lane's bins */
+            int a = ex;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                if (a < (int)rem && a + c[i] >= (int)rem) { s_rem = rem - a; s_pre = pre | ((uint32_t)(255 - lane * 8 - i) << sh); }
+                a += c[i];
+            }
+        }
+        __syncthreads();
+        pre = s_pre; rem = s_rem; msk |= 255u << sh;
+    }
+    /* compaction in order: a thread a run of keys, one prefix sum of (above, tie) counts */
+    const int seg = (T + 1023) / 1024, b0 = min(T, tid * seg), b1 = min(T, b0 + seg);
+    int ng = 0, ne = 0;
+    for (int t = b0; t < b1; t++) { const uint32_t k = fkey(lg[t]); ng += k > pre; ne += k == pre; }
+    int pg = ng, pe = ne;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int a = __shfl_up_sync(0xffffffffu, pg, o), b = __shfl_up_sync(0xffffffffu, pe, o); if (lane >= o) { pg += a; pe += b; } }
+    if (lane == 31) { wg[w] = pg; we[w] = pe; }
+    __syncthreads();
+    if (w == 0) {
+        int a = wg[lane], b = we[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int x = __shfl_up_sync(0xffffffffu, a, o), y = __shfl_up_sync(0xffffffffu, b, o); if (lane >= o) { a += x; b += y; } }
+        wg[lane] = a - wg[lane]; we[lane] = b - we[lane];
+    }
+    __syncthreads();
+    int og = wg[w] + pg - ng, oe = (K - (int)rem) + we[w] + pe - ne;
+    for (int t = b0; t < b1; t++) {
+        const uint32_t k = fkey(lg[t]);
+        if (k > pre) sel[og++] = t;
+        else if (k == pre && oe < K) sel[oe++] = t;
+    }
+    if (!tid) nsel[r] = K;
+}
 __device__ __forceinline__ void ldsm_x4_t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *p) {
     const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 #define DM_VS 136
-__global__ void __launch_bounds__(256) k_attn_dmma(const float *__restrict__ q, const __half *__restrict__ kc, const __half *__restrict__ vc,
-                                                   int T, int per, float scl, float *__restrict__ part, float *__restrict__ pmd) {
+__global__ void __launch_bounds__(256) k_attn_dmma(const float *__restrict__ q, int qld, const __half *__restrict__ kc, const __half *__restrict__ vc,
+                                                   int T, int per, float scl, float *__restrict__ part, float *__restrict__ pmd,
+                                                   const int *__restrict__ sel, int ldsel, const int *__restrict__ nk) {
     __shared__ __align__(16) __half Vs[8][16 * DM_VS];
+    /* blockIdx.y a query (its row of q, its partials); sel: its keys' rows (the DSA's), nk their count */
+    const int y = blockIdx.y, ns = gridDim.x * 4;
+    q += (size_t)y * qld; part += (size_t)y * ns * 16 * 256; pmd += (size_t)y * ns * 16 * 2;
+    if (sel) sel += (size_t)y * ldsel;
+    if (nk) T = nk[y];
+    if (per <= 0) per = ((T + ns - 1) / ns + 15) / 16 * 16;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t4 = lane & 3, dh = w & 1;
     const int sp = blockIdx.x * 4 + (w >> 1), begin = sp * per, end = min(T, begin + per);
     __half *vs = Vs[w];
@@ -723,7 +874,7 @@ __global__ void __launch_bounds__(256) k_attn_dmma(const float *__restrict__ q, 
         for (int i = 0; i < 8; i++) {
             const int idx = lane + 32 * i, r = idx >> 4, c16 = idx & 15;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (j0 + r < end) v = __ldg(reinterpret_cast<const uint4 *>(vc + (size_t)(j0 + r) * 256 + dh * 128 + c16 * 8));
+            if (j0 + r < end) v = __ldg(reinterpret_cast<const uint4 *>(vc + (size_t)(sel ? sel[j0 + r] : j0 + r) * 256 + dh * 128 + c16 * 8));
             *reinterpret_cast<uint4 *>(vs + r * DM_VS + c16 * 8) = v;
         }
         float s[2][4];
@@ -731,7 +882,8 @@ __global__ void __launch_bounds__(256) k_attn_dmma(const float *__restrict__ q, 
         for (int nt = 0; nt < 2; nt++) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
             const int key = j0 + nt * 8 + g;
-            const uint32_t *kr = reinterpret_cast<const uint32_t *>(kc + (size_t)min(key, T - 1) * 256);
+            const int kj = min(key, T - 1);
+            const uint32_t *kr = reinterpret_cast<const uint32_t *>(kc + (size_t)(sel ? sel[kj] : kj) * 256);
             uint32_t kb[16][2];
 #pragma unroll
             for (int ks = 0; ks < 16; ks++) { kb[ks][0] = __ldg(kr + ks * 8 + t4); kb[ks][1] = __ldg(kr + ks * 8 + 4 + t4); }
@@ -928,6 +1080,17 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
         } else {
             const Mat *a[3] = {&B->wq, &B->wk, &B->wv}; d->qkv = dcat(a, 3); d->wo = dmat(&B->wo);
             d->kc = dzero((size_t)m->ctx * B->wk.O / (D.kv16 ? 2 : 1)); d->vc = dzero((size_t)m->ctx * B->wv.O / (D.kv16 ? 2 : 1));
+            if (B->ik8) {   /* the DSA indexer: its weights, the fp8 key cache, the shared scratch once */
+                d->iq = dmat(&B->iq); d->ik = dmat(&B->ik); d->iw = dmat(&B->iw);
+                d->iqn_w = dupf(B->iqn_w, m->dim); d->iqn_b = dupf(B->iqn_b, m->dim); d->ikn_w = dupf(B->ikn_w, 128); d->ikn_b = dupf(B->ikn_b, 128);
+                d->ik8 = (uint8_t *)dmalloc((size_t)m->ctx * 128); CK(cudaMemset(d->ik8, 0, (size_t)m->ctx * 128)); d->iks = dzero(m->ctx);
+                if (!D.ixn) {
+                    D.dsa_k = m->dsa_topk; D.dsa_nh = m->dsa_nh;
+                    D.ixn = dzero((size_t)DSA_QB * m->dim); D.iqv = dzero((size_t)DSA_QB * B->iq.O); D.ikv = dzero((size_t)DSA_QB * 128); D.iwv = dzero((size_t)DSA_QB * m->dsa_nh);
+                    D.ilg = dzero((size_t)DSA_QB * m->ctx); D.isel = (int *)dzero((size_t)DSA_QB * m->dsa_topk); D.insel = (int *)dzero(DSA_QB);
+                    D.dpart = dzero((size_t)DSA_QB * 16 * 16 * 256); D.dpmd = dzero((size_t)DSA_QB * 16 * 16 * 2);
+                }
+            }
         }
         if (!B->ffn) continue;
         d->ffn_norm = dupf(B->ffn_norm, m->dim);
@@ -1146,9 +1309,20 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
                 const int T = m->pos + 1, ns = std::max(1, std::min(D.max_split, (T + D.attn_rows - 1) / D.attn_rows));
                 if (D.kv16) {
                     k_kvput<<<1, 256, 0, D.st>>>((__half *)d->kc, (__half *)d->vc, D.P + qd, D.P + qd + kd, m->pos, kd);
+                    const int *dsel = nullptr; int Ts = T;
+                    if (d->ik8) {   /* the DSA: this token's index key to the cache; past topk keys, the query's topk of them */
+                        k_lnorm<<<1, 1024, 0, D.st>>>(D.ixn, D.x, d->iqn_w, d->iqn_b, m->dim, 1e-6f);
+                        gemv(D.iqv, D.ixn, d->iq); gemv(D.ikv, D.x, d->ik); k_dsa_w<<<1, 32 * D.dsa_nh, 0, D.st>>>(D.iwv, D.x, d->iw.f, m->dim, D.dsa_nh);
+                        k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
+                        if (T > D.dsa_k && D.dmma) {
+                            k_dsa_logits<<<dim3((T + 255) / 256, 1), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv, d->iq.O, D.iwv, D.dsa_nh, d->ik8, d->iks, T, D.dsa_nh);
+                            k_dsa_select<<<1, 1024, 0, D.st>>>(D.ilg, m->ctx, T, D.dsa_k, D.isel, D.dsa_k, D.insel);
+                            dsel = D.isel; Ts = D.dsa_k;
+                        }
+                    }
                     if (D.dmma) {   /* four slices a block, of whole 16-key steps */
-                        const int nb = std::max(1, std::min(D.max_split / 4, (T + 4 * D.attn_rows - 1) / (4 * D.attn_rows))), per = ((T + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
-                        k_attn_dmma<<<nb, 256, 0, D.st>>>(D.P, (const __half *)d->kc, (const __half *)d->vc, T, per, 1.f / sqrtf((float)m->hd), D.apart, D.apmd);
+                        const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * D.attn_rows - 1) / (4 * D.attn_rows))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
+                        k_attn_dmma<<<nb, 256, 0, D.st>>>(D.P, 0, (const __half *)d->kc, (const __half *)d->vc, Ts, per, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, dsel, 0, nullptr);
                         k_attn_merge2<<<dim3(m->nh, 4), 64, 0, D.st>>>(D.apart, D.apmd, D.Y, m->nh, 4 * nb);
                         goto attn_done;
                     }
@@ -1917,7 +2091,23 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     const int qd = B->wq.O, kd = B->wk.O;
                     if (D.kv16) {
                         k_kvput_b<<<nt, 256, 0, D.st>>>((__half *)d->kc, (__half *)d->vc, PF.P, d->qkv.O, qd, kd, pos);
-                        k_attn_tc<<<(nt + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, pos + 1, nt, scl, PF.Y);
+                        /* the rows with at most topk keys attend to all of them; past them (the DSA) a row its topk, groups of DSA_QB */
+                        const int rs = d->ik8 && D.dmma ? std::max(0, std::min(nt, D.dsa_k - pos)) : nt;
+                        if (rs > 0) k_attn_tc<<<(rs + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, pos + 1, rs, scl, PF.Y);
+                        if (d->ik8) for (int r0 = 0; r0 < nt; r0 += DSA_QB) {
+                            const int nr = std::min(DSA_QB, nt - r0);
+                            const float *xr = PF.x + (size_t)r0 * Dm;
+                            k_lnorm<<<nr, 1024, 0, D.st>>>(D.ixn, xr, d->iqn_w, d->iqn_b, Dm, 1e-6f);
+                            gemm_b(D.iqv, D.ixn, d->iq, nr); gemm_b(D.ikv, xr, d->ik, nr); k_dsa_w<<<nr, 32 * D.dsa_nh, 0, D.st>>>(D.iwv, xr, d->iw.f, Dm, D.dsa_nh);
+                            k_dsa_kput<<<nr, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, pos + r0);
+                            const int a = std::max(r0, rs), nsr = r0 + nr - a;
+                            if (nsr <= 0) continue;
+                            const int so = a - r0, T0 = pos + a + 1;
+                            k_dsa_logits<<<dim3((T0 + nsr - 1 + 255) / 256, nsr), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * D.dsa_nh, D.dsa_nh, d->ik8, d->iks, T0, D.dsa_nh);
+                            k_dsa_select<<<nsr, 1024, 0, D.st>>>(D.ilg, m->ctx, T0, D.dsa_k, D.isel, D.dsa_k, D.insel);
+                            k_attn_dmma<<<dim3(4, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
+                            k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 16, m->nh * 256);
+                        }
                     } else {
                     k_kvput_b<<<nt, 256, 0, D.st>>>(d->kc, d->vc, PF.P, d->qkv.O, qd, kd, pos);
                     if (D.attn_tc && m->nh == 16) k_attn_tc<<<(nt + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const float *)d->kc, (const float *)d->vc, pos + 1, nt, scl, PF.Y);

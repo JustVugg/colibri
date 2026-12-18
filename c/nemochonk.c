@@ -8,7 +8,7 @@
  * The weights are the snapshot's files mapped (the page cache holds them): int4g64 matrices through
  * matmul_i4_grouped, the output head int8 by rows through matmul_q, the experts MXFP4 through matmul_mxfp4,
  * the small tensors (router, gates, norms, conv taps) widened to f32 at load. The GDP state and every sum
- * in f32. Context up to 2048 tokens: the sparse attention's indexer (top 2048) keeps every row there. */
+ * in f32. The sparse attention's lightning indexer picks a query's 2048 keys once the context holds more. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,6 +81,9 @@ static void load(const char *dir) {
     if (!P) { fprintf(stderr, "nemochonk: %s malformed\n", p); exit(1); }
     M.dim = jint(P, "dim"); M.nh = jint(P, "n_heads"); M.hd = jint(P, "head_dim"); M.vocab = jint(P, "vocab_size");
     M.eps = (float)jnum(P, "norm_eps"); M.clamp = (float)jnum(P, "squared_relu_tanh_clamp_scale");
+    { jval *ds = json_get(P, "dsa");   /* the sparse attention: NC_DSA_TOPK sets the keys a query keeps (a test at small contexts), 0 full attention */
+      if (ds && ds->t == J_OBJ && json_get(ds, "topk")) { M.dsa_topk = jint(ds, "topk"); M.dsa_nh = jint(ds, "n_heads"); M.dsa_hd = jint(ds, "head_dim"); }
+      const char *e = getenv("NC_DSA_TOPK"); if (e) M.dsa_topk = atoi(e); }
     jval *moe = json_get(P, "moe"), *g = json_get(P, "gdp");
     M.topk = jint(moe, "num_experts_per_tok"); M.nexp = jint(moe, "num_experts"); M.rscale = (float)jnum(moe, "routed_scale");
     M.gH = jint(g, "n_qk_heads"); M.gdk = jint(g, "qk_head_dim"); M.gdv = jint(g, "v_head_dim"); M.gnh = jint(g, "num_householder");
@@ -122,6 +125,14 @@ static void load(const char *dir) {
             B->wv = mat("layers.%d.attention.wv.weight", i); B->wo = mat("layers.%d.attention.wo.weight", i);
             M.hdim = B->wk.O;
             B->kc = xz((size_t)M.ctx * B->wk.O * 4); B->vc = xz((size_t)M.ctx * B->wv.O * 4);
+            char inm[128]; snprintf(inm, sizeof inm, "layers.%d.attention.indexer.wk.weight", i);
+            if (M.dsa_topk && st_has(&g_S, inm)) {
+                B->iq = mat("layers.%d.attention.indexer.wq_b.weight", i); B->ik = mat("layers.%d.attention.indexer.wk.weight", i);
+                B->iw = mat("layers.%d.attention.indexer.weights_proj.weight", i);
+                B->iqn_w = vecf("layers.%d.attention.indexer.q_input_norm.weight", i); B->iqn_b = vecf("layers.%d.attention.indexer.q_input_norm.bias", i);
+                B->ikn_w = vecf("layers.%d.attention.indexer.k_norm.weight", i); B->ikn_b = vecf("layers.%d.attention.indexer.k_norm.bias", i);
+                B->ik8 = xz((size_t)M.ctx * M.dsa_hd * 4); B->iks = xz((size_t)M.ctx * 4);
+            }
         }
         if (!B->ffn) continue;
         logit3("layers.%d.ffn_connection.reader.read_logit", fi, B->rd_ffn, 0);
@@ -218,20 +229,90 @@ static void gdp(Block *B, const float *x, float *out) {
     free(q); free(k); free(v); free(gt); free(y);
 }
 
+/* the indexer's numbers as the reference's kernels make them: LayerNorm with a bias, e4m3 (round to nearest even,
+ * saturating at 448) under a power-of-two scale rounded up from amax / 448 (ue8m0), bf16 rounding */
+static void layernorm(float *y, const float *x, const float *w, const float *b, int n, float eps) {
+    double m = 0, v = 0; for (int i = 0; i < n; i++) m += x[i]; m /= n;
+    for (int i = 0; i < n; i++) { const double d = x[i] - m; v += d * d; } v /= n;
+    const float r = 1.f / sqrtf((float)v + eps);
+    for (int i = 0; i < n; i++) y[i] = (float)(x[i] - m) * r * w[i] + b[i];
+}
+static float e4m3(float v) {
+    if (v != v) return v;
+    const float a = fminf(fabsf(v), 448.f);
+    if (a == 0.f) return 0.f;
+    int e; frexpf(a, &e); e -= 1;   /* a in [2^e, 2^(e+1)) */
+    const float step = e < -6 ? ldexpf(1.f, -9) : ldexpf(1.f, e - 3);
+    const float r = fminf(rintf(a / step) * step, 448.f);
+    return v < 0 ? -r : r;
+}
+static float ue8m0(float amax) {
+    union { float f; uint32_t u; } s = {amax / 448.f};
+    s.u = (s.u + 0x007FFFFFu) & 0x7F800000u;
+    return s.f;
+}
+static float bf16r(float v) { union { float f; uint32_t u; } a = {v}; a.u = (a.u + 0x7FFFu + ((a.u >> 16) & 1u)) & 0xFFFF0000u; return a.f; }
+/* the indexer for this token: its key to the fp8 cache, and when the context holds more than topk keys the topk
+ * the query keeps in sel (count returned); -1 every key */
+static int dsa_select(Block *B, const float *x, int T, int *sel) {
+    const int D = M.dim, IH = M.dsa_nh, IHD = M.dsa_hd;
+    float *xn = xm((size_t)D * 4), *q = xm((size_t)IH * IHD * 4), k[512], w[64];
+    layernorm(xn, x, B->iqn_w, B->iqn_b, D, 1e-6f);
+    mm(q, xn, &B->iq); mm(k, x, &B->ik); mm(w, x, &B->iw);
+    layernorm(k, k, B->ikn_w, B->ikn_b, IHD, 1e-6f);
+    float am = 0; for (int c = 0; c < IHD; c++) { k[c] = bf16r(k[c]); am = fmaxf(am, fabsf(k[c])); }
+    const float ks = ue8m0(am); float *k8 = B->ik8 + (size_t)M.pos * IHD;
+    for (int c = 0; c < IHD; c++) k8[c] = ks > 0 ? e4m3(k[c] / ks) : 0.f;
+    B->iks[M.pos] = ks;
+    int n = -1;
+    if (T > M.dsa_topk) {
+        float wq[64];
+        for (int h = 0; h < IH; h++) {
+            float *qh = q + (size_t)h * IHD, a = 0; for (int c = 0; c < IHD; c++) a = fmaxf(a, fabsf(qh[c]));
+            const float qs = ue8m0(a); for (int c = 0; c < IHD; c++) qh[c] = qs > 0 ? e4m3(qh[c] / qs) : 0.f;
+            wq[h] = w[h] * qs / sqrtf((float)IHD) / sqrtf((float)IH);
+        }
+        float *lg = xm((size_t)T * 4), *cp = xm((size_t)T * 4);
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < T; t++) {
+            const float *kt = B->ik8 + (size_t)t * IHD; float s = 0;
+            for (int h = 0; h < IH; h++) { float d = 0; for (int c = 0; c < IHD; c++) d += q[(size_t)h * IHD + c] * kt[c]; s += wq[h] * fmaxf(d, 0.f); }
+            lg[t] = s * B->iks[t];
+        }
+        /* the topk largest: the threshold by selection, then the keys above it and ties in order */
+        memcpy(cp, lg, (size_t)T * 4);
+        int lo = 0, hi = T - 1; const int kth = M.dsa_topk - 1;   /* descending order's kth */
+        while (lo < hi) {
+            const float piv = cp[(lo + hi) / 2]; int i = lo, j = hi;
+            while (i <= j) { while (cp[i] > piv) i++; while (cp[j] < piv) j--; if (i <= j) { float t2 = cp[i]; cp[i] = cp[j]; cp[j] = t2; i++; j--; } }
+            if (kth <= j) hi = j; else if (kth >= i) lo = i; else break;
+        }
+        const float thr = cp[kth];
+        n = 0; for (int t = 0; t < T && n < M.dsa_topk; t++) if (lg[t] > thr) sel[n++] = t;
+        for (int t = 0; t < T && n < M.dsa_topk; t++) if (lg[t] == thr) sel[n++] = t;
+        free(lg); free(cp);
+    }
+    free(xn); free(q);
+    return n;
+}
+
 static void attn(Block *B, const float *x, float *out) {
-    const int H = M.nh, hd = M.hd, kd = B->wk.O, T = M.pos + 1;
+    const int H = M.nh, hd = M.hd, kd = B->wk.O, T0 = M.pos + 1;
     float *q = xm((size_t)B->wq.O * 4), *o = xm((size_t)H * hd * 4);
     mm(q, x, &B->wq); mm(B->kc + (size_t)M.pos * kd, x, &B->wk); mm(B->vc + (size_t)M.pos * kd, x, &B->wv);
+    int *sel = NULL, T = T0;
+    if (B->ik8) { sel = (int *)xm((size_t)T0 * 4); const int n = dsa_select(B, x, T0, sel); if (n >= 0) T = n; else { free(sel); sel = NULL; } }
     const float sc = 1.f / sqrtf((float)hd);
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < H; h++) {
         float *p = xm((size_t)T * 4), mx = -INFINITY; const float *qh = q + (size_t)h * hd;
-        for (int t = 0; t < T; t++) { const float *kt = B->kc + (size_t)t * kd; float s = 0; for (int c = 0; c < hd; c++) s += qh[c] * kt[c]; p[t] = s * sc; if (p[t] > mx) mx = p[t]; }
-        float sum = 0; for (int t = 0; t < T; t++) { p[t] = expf(p[t] - mx); sum += p[t]; }
+        for (int i = 0; i < T; i++) { const int t = sel ? sel[i] : i; const float *kt = B->kc + (size_t)t * kd; float s = 0; for (int c = 0; c < hd; c++) s += qh[c] * kt[c]; p[i] = s * sc; if (p[i] > mx) mx = p[i]; }
+        float sum = 0; for (int i = 0; i < T; i++) { p[i] = expf(p[i] - mx); sum += p[i]; }
         float *oh = o + (size_t)h * hd; for (int c = 0; c < hd; c++) oh[c] = 0;
-        for (int t = 0; t < T; t++) { const float *vt = B->vc + (size_t)t * kd; float w = p[t] / sum; for (int c = 0; c < hd; c++) oh[c] += w * vt[c]; }
+        for (int i = 0; i < T; i++) { const int t = sel ? sel[i] : i; const float *vt = B->vc + (size_t)t * kd; float w = p[i] / sum; for (int c = 0; c < hd; c++) oh[c] += w * vt[c]; }
         free(p);
     }
+    free(sel);
     mm(out, o, &B->wo);
     free(q); free(o);
 }

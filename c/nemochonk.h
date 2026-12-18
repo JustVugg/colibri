@@ -19,6 +19,10 @@ typedef struct {
     float *st;            /* state [H][dv][dk] */
     /* attention */
     float *kc, *vc;       /* [ctx][256] */
+    /* the sparse attention's lightning indexer (DSA): its query, key and head weights, the keys' fp8 cache */
+    Mat iq, ik, iw;
+    float *iqn_w, *iqn_b, *ikn_w, *ikn_b;
+    float *ik8, *iks;     /* [ctx][128] the keys' e4m3 values, [ctx] their power-of-two scales */
     /* FFN */
     Mat w1, w2;           /* dense */
     Mat gate, down, up, sw1, sw2;
@@ -35,6 +39,7 @@ typedef struct {
     Mat out;
     float *norm, rd_out[NS];
     int pos, ctx;         /* the position, the context the K/V caches hold */
+    int dsa_topk, dsa_nh, dsa_hd;   /* the indexer's keys kept a query (2048), its heads and their width; 0 no indexer */
 } NcModel;
 
 #ifdef __cplusplus
