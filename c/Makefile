@@ -1033,8 +1033,9 @@ colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ
 
 # NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c, the container from
 # tools/convert_nemochonk_int4.py). CUDA=1 links its own kernels (nemochonk_cuda.cu): the
-# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). NC_GPU_DLL=1
-# builds an engine that loads them at start instead, from libnemochonk_gpu.so (make
+# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). HIP=1 (Linux)
+# builds the same kernels with hipcc (nemochonk_mma.cuh's shuffles where there are no tensor cores).
+# NC_GPU_DLL=1 builds an engine that loads them at start instead, from libnemochonk_gpu.so (make
 # libnemochonk_gpu.so): the loader a Windows engine needs for a library built by another compiler.
 NC_CUDA_OBJ =
 NC_CUDA_CFLAGS =
@@ -1043,6 +1044,12 @@ NC_GPUCC = "$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp
 ifeq ($(CUDA),1)
 NC_CUDA_OBJ = nemochonk_cuda.o
 NC_CUDA_CFLAGS = -DNC_CUDA
+endif
+ifeq ($(HIP),1)
+NC_CUDA_OBJ = nemochonk_cuda.o
+NC_CUDA_CFLAGS = -DNC_CUDA
+# (no -fopenmp: hipcc's is LLVM's runtime and the engine links gcc's; the experts' staging on one thread)
+NC_GPUCC = "$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas
 endif
 ifeq ($(NC_GPU_DLL),1)
 NC_CUDA_OBJ =
@@ -1053,7 +1060,7 @@ ifneq ($(EXE),)
 .PHONY: nemochonk
 nemochonk: nemochonk$(EXE)
 endif
-nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
+nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h
 	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
 libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@

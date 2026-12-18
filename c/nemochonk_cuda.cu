@@ -13,10 +13,45 @@
  *   - the experts held in a cache of slots on the card, least recently used out; a missing one copied from the host's
  *     mapping through a pinned staging buffer.
  * Sums in f32 as the CPU path; the bits differ by summation order. */
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+/* AMD (HIP): the CUDA runtime's names through backend_gpu_compat.h, ours below; the tensor-core instructions by
+ * shuffles (nemochonk_mma.cuh). No WMMA: the products are ours. Needs ROCm 6.3 (OCP e4m3 in <hip/hip_fp8.h>). */
+#ifndef COLI_HIP_NO_WMMA
+#define COLI_HIP_NO_WMMA 1
+#endif
+#include "backend_gpu_compat.h"
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp8.h>
+typedef __hip_fp8_e4m3 __nv_fp8_e4m3;
+#define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+#define __float2bfloat16_rn __float2bfloat16   /* HIP's rounds to nearest even, as CUDA's _rn */
+/* CUDA's __dp4a and __byte_perm as the AMD instructions: the int8 dot of RDNA2 (sdot4) and of RDNA3/4 (sudot4,
+ * both signed), and v_perm, whose selector takes a byte where CUDA's takes a nibble ({y:x} byte i: x's bytes 0-3,
+ * y's 4-7, the same in both) */
+__device__ __forceinline__ int nc_dp4a(int a, int b, int c) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+      defined(__gfx1036__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    for (int i = 0; i < 32; i += 8) c += (int)(int8_t)(a >> i) * (int)(int8_t)(b >> i);
+    return c;
+#endif
+}
+__device__ __forceinline__ unsigned nc_byte_perm(unsigned x, unsigned y, unsigned s) {
+    const unsigned sel = (s & 7) | ((s >> 4) & 7) << 8 | ((s >> 8) & 7) << 16 | ((s >> 12) & 7) << 24;
+    return __builtin_amdgcn_perm(y, x, sel);
+}
+#define __dp4a(a, b, c) nc_dp4a((int)(a), (int)(b), (int)(c))
+#define __byte_perm(x, y, s) nc_byte_perm((unsigned)(x), (unsigned)(y), (unsigned)(s))
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

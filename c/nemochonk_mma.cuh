@@ -3,17 +3,22 @@
  * tests/nc_mma_check.cu checks both against a CPU product. */
 #pragma once
 #include <stdint.h>
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#else
 #include <cuda_fp16.h>
+#endif
 /* ---- the tensor-core instructions without tensor cores (AMD's RDNA2 has none; NC_EMU_MMA=1 builds them on a
  * CUDA card too, to check them against the real ones). A warp's fragments are where the PTX ISA puts them:
  * lane = 4 g + t; an m16n8 tile's C rows g and g + 8, columns 2t and 2t + 1; A's rows g and g + 8, B's column g.
  * Each lane gathers the A row pieces and the B column pieces it needs from the lanes holding them, by shuffles,
  * and sums in f32 (int32 for s8): the same products, the f32 sums in another order ---- */
-#if defined(__HIP_PLATFORM_AMD__) && !defined(NC_EMU_MMA)
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && !defined(NC_EMU_MMA)
 #define NC_EMU_MMA 1
 #endif
 #ifdef NC_EMU_MMA
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #define NC_SHFL(v, l) __shfl((v), (l), 32)
 #else
 #define NC_SHFL(v, l) __shfl_sync(0xffffffffu, (v), (l))
@@ -32,8 +37,11 @@ __device__ __forceinline__ float nc_dot_e4m3(uint32_t a, uint32_t b) {
     return r;
 }
 __device__ __forceinline__ int nc_dot_s8(uint32_t a, uint32_t b, int c) {
-#ifdef __HIP_PLATFORM_AMD__
-    return __builtin_amdgcn_sdot4((int)a, (int)b, c, false);
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && defined(__dp4a)
+    return __dp4a(a, b, c);   /* nemochonk_cuda.cu's: the AMD dot instruction */
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    for (int i = 0; i < 32; i += 8) c += (int)(int8_t)(a >> i) * (int)(int8_t)(b >> i);
+    return c;
 #else
     return __dp4a((int)a, (int)b, c);
 #endif

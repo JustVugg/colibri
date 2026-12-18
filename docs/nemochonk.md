@@ -86,9 +86,16 @@ Measured, greedy:
 | GB10 (DGX Spark), every expert resident | 54-56 tok/s in chat, 52 after 64k tokens | 1,048,574 tokens in 1349 s |
 | i5-13500, CPU only | 8-9 tok/s | |
 
+## AMD (HIP)
+
+`make -C c nemochonk HIP=1 HIP_ARCH=gfx1031` builds the same kernels with hipcc. The tensor-core
+instructions of the CUDA path are done by warp shuffles there (`nemochonk_mma.cuh`, checked against
+the real instructions and the CPU by `make -C c nc-mma-check` on an NVIDIA card); the int8 dots are
+the RDNA dot instructions. It compiles for RDNA2; it has not yet run on an AMD card.
+
 ## Not yet
 
-- No Vulkan, HIP (AMD) or Metal path, and no CUDA build for Windows: there the engine runs on
+- No Vulkan or Metal path, and no GPU build for Windows: there the engine runs on
   the CPU (`coli` says so).
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
