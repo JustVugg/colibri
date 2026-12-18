@@ -28,11 +28,13 @@
 #ifndef _WIN32
 #include <unistd.h>   /* access: WSL2's /dev/dxg (cc_flush_on) */
 #endif
-#if !defined(_WIN32) && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(_WIN32) && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && defined(__has_include)
+#if __has_include(<cublasLt.h>)   /* a toolkit without cuBLAS's headers (the compiler alone): no CC_LT */
 #include <cublasLt.h>   /* its types alone: ink2_f8mm loads the library at run time (cuda_inkc.cuh) */
 #include <cuda_fp8.h>
 #include <dlfcn.h>
 #define CC_LT 1
+#endif
 #endif
 
 /* Two of backend_cuda.cu's, for this file alone (the same DLL / object set, never the
