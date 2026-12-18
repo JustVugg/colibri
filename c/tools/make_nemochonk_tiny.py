@@ -61,6 +61,8 @@ Where vLLM (the release's reference) and llama.cpp differ, this follows llama.cp
 - routing weights: vLLM always renormalises the chosen scores; llama.cpp only with
   expert_weights_norm (true in the release), dividing by max(sum, 2^-14); we follow llama.cpp.
 - activation: vLLM rounds the tanh clamp to bf16 before the square; we stay in float32.
+- GDP head sizes 128/64 because llama.cpp rejects other values (load_arch_hparams checks
+  ssm_d_state == 128 and ssm_d_inner == 64 * n_group); the release has the same sizes.
 - indexer and attention keys are float32 here; vLLM quantises the indexer to FP8 and
   llama.cpp keeps an F16 mask. Top-k ties (keys that score relu 0 on every head) resolve to
   the lower position here; random_weights biases the indexer so they are rare, and forward's
@@ -83,8 +85,10 @@ def tiny_config():
     (e.g. index_topk for a dense-attention run); the layer list follows "pattern"."""
     return {
         "vocab": 128, "dim": 64, "n_stream": 3,
-        # gated DeltaProduct: heads, key (state) dim, value dim, Householder updates, conv width
-        "gdp_heads": 4, "gdp_qk": 16, "gdp_v": 8, "num_householder": 3, "conv_kernel": 4,
+        # gated DeltaProduct: heads, key (state) dim, value dim, Householder updates, conv width.
+        # GDP head sizes 128/64 because llama.cpp rejects other values (ssm.state_size must be
+        # 128, ssm.inner_size 64 * heads); conv 4, 3 streams and 3 updates are fixed there too
+        "gdp_heads": 4, "gdp_qk": 128, "gdp_v": 64, "num_householder": 3, "conv_kernel": 4,
         "ssm_decay_min": None,   # the release has no lower bound on g
         # sparse MQA with the lightning indexer
         "heads": 4, "head_dim": 32, "kv_heads": 1,
