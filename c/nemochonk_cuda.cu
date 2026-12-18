@@ -846,7 +846,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
  * slot. Returns the picks the card runs in p (p.k their ranks), on_cpu the CPU's */
 static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t st);
 static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, int *ncpu, int *nhit = nullptr, int *dmiss = nullptr, int *dslot = nullptr, int *dnm = nullptr) {
-    DBlock *d = &D.b[bi]; Block *B = &m->b[bi];
+    DBlock *d = &D.b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int miss[KMAX], nm = 0, slot[KMAX];
     D.clock++;

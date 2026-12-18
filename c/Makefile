@@ -1031,6 +1031,16 @@ endif
 colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) -o colibri$(EXE) $(LDFLAGS)
 
+# NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c): on the CPU, and
+# with a CUDA card (nemochonk-cuda) the prompt and the decode there. The container from
+# tools/convert_nemochonk_int4.py
+.PHONY: nemochonk nemochonk-cuda
+nemochonk: nemochonk.c nemochonk.h
+	$(CC) $(CFLAGS) nemochonk.c -o nemochonk$(EXE) $(LDFLAGS)
+nemochonk-cuda: nemochonk.c nemochonk.h nemochonk_cuda.cu
+	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp -c nemochonk_cuda.cu -o nemochonk_cuda.o
+	$(CC) $(CFLAGS) -DNC_CUDA nemochonk.c nemochonk_cuda.o -o nemochonk_cu$(EXE) $(LDFLAGS) -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -lstdc++
+
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@

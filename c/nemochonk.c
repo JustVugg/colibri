@@ -390,6 +390,7 @@ int main(int argc, char **argv) {
     if (cuda && nc_cuda_init(&M, cache_gb)) return 1;
     if (cuda && !getenv("NC_NO_WARM")) nc_cuda_warm(&M, usage);
 #else
+    (void)cache_gb;
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
