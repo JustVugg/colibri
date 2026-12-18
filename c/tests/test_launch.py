@@ -311,7 +311,7 @@ class MonitorPage(unittest.TestCase):
         import monitor
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        listener.listen(8)   # two probes wait unaccepted: with a backlog of 1 Windows and macOS refuse the second
         port = listener.getsockname()[1]
         url = f"http://127.0.0.1:{port}/"
         asked = []
