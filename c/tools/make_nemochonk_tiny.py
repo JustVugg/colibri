@@ -75,8 +75,8 @@ The command line writes the GGUF llama.cpp loads and the greedy reference:
     make_nemochonk_tiny.py --out DIR [--emit-ref FILE] [--seed 20261218] [--max-new 16]
         [--prompt-ids 1,7,...] [--min-gap 0.1] [--override JSON]
 
-DIR/model.gguf holds the weights in float32 under the keys and names of the release's header
-(research dump gguf_header_mxfp4.txt, scaled down) and llama.cpp's loader (nemochonk.cpp);
+DIR/model.gguf holds the weights in float32 under the keys and names of the release's
+MXFP4 GGUF (scaled down) and llama.cpp's loader (nemochonk.cpp);
 the tokenizer is "gpt2"/"tekken-num3" with 128 tokens (0-2 control, the rest one GPT-2 byte
 character each) and no merges. --emit-ref writes {prompt_ids, full_ids, tf_pred} in the
 format c/oracle.h expects: full_ids is the greedy continuation (one forward over the whole
@@ -92,7 +92,6 @@ and not comparable to a logit gap.
 import argparse
 import json
 import math
-import struct
 import sys
 from pathlib import Path
 
@@ -582,9 +581,10 @@ def generate(c, w, prompt, n):
     (full ids, smallest top-1 minus top-2 logit over the steps)."""
     ids, gap = list(prompt), math.inf
     for _ in range(n):
-        top = forward(c, w, ids)[-1].topk(2).values
+        logits = forward(c, w, ids)[-1]
+        top = logits.topk(2).values
         gap = min(gap, float(top[0] - top[1]))
-        ids.append(int(forward(c, w, ids)[-1].argmax()))
+        ids.append(int(logits.argmax()))
     return ids, gap
 
 

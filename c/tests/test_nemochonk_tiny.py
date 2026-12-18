@@ -10,6 +10,13 @@
   - one GDP update with a single Householder step, no decay and beta 1 is the delta rule
     S <- S - beta * (S k - v) k^T, checked on a hand-computed 2x2 state.
 
+The fixture tests run the command line into a temporary directory and check:
+  - the GGUF header and tensor table against the layout of the release (keys, names, shapes);
+  - the data order: a tensor's bytes are its torch tensor in C order (ggml dims reversed);
+  - the ref.json roundtrip: the format c/oracle.h reads, plus the effective seed and override
+    that rebuild the weights;
+  - --min-gap exits with a message naming the gap when no seed reaches it.
+
 Skipped when torch is missing.
   python3 -m unittest -v tests.test_nemochonk_tiny"""
 import json
@@ -108,7 +115,9 @@ class NemochonkTinyFixture(unittest.TestCase):
 
     def test_gguf_header_matches_layout(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
-        _, _, meta, tensors = gguf_import.open_model(str(self.out / "model.gguf"), header_only=True)
+        _, readers, meta, tensors = gguf_import.open_model(str(self.out / "model.gguf"), header_only=True)
+        for rd in readers:
+            self.addCleanup(rd.close)
         c = nc.tiny_config()
         blocks = nc.layer_blocks(c)
         self.assertEqual(meta["general.architecture"], "nemochonk")
@@ -185,6 +194,8 @@ class NemochonkTinyFixture(unittest.TestCase):
         c = nc.tiny_config()
         w = nc.random_weights(c, ref["seed"])
         _, readers, _, tensors = gguf_import.open_model(str(self.out / "model.gguf"))
+        for rd in readers:
+            self.addCleanup(rd.close)
         blocks = nc.layer_blocks(c)
         gdp = next(i for i, (m, _) in enumerate(blocks) if m == "gdp")
         moe = next(i for i, (_, f) in enumerate(blocks) if f == "moe")

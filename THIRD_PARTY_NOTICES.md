@@ -104,5 +104,5 @@ Mistral's vLLM fork, `mistral/Mistral5-NemoChonk-Preview`
 (`vllm/models/mistral/mistral_large5`). vLLM is licensed under the Apache
 License 2.0 (Copyright contributors to the vLLM project); this repository's
 `LICENSE` contains the applicable Apache 2.0 text. The file carries the same
-attribution in its header. The GGUF writer and the checks against llama.cpp
+attribution in its header. The GGUF writer and the tests
 are new Python code.

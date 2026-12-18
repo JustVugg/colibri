@@ -2140,7 +2140,7 @@ jobs:
         # The float32 Torch reference for Mistral 5 Nano (GGUF arch nemochonk) and its tiny GGUF
         # fixture: the tests generate their own fixtures, pin the GGUF layout and the ref.json
         # format, and check the reference's invariants. No engine yet; the cross-check against
-        # llama.cpp is not run here. Pure Python loops, a few minutes.
+        # llama.cpp is not run here. Pure Python loops, about 25 s.
         run: |
           cd c
           python3 -m unittest tests.test_nemochonk_tiny -v
