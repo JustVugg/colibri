@@ -15,7 +15,11 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_fp16.h>
+#else
 #include <cuda_fp16.h>
+#endif
 #include "../backend_cuda.h"
 #include "../cuda_chain.h"
 #include "../kv16.h"
