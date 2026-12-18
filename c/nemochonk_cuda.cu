@@ -2061,6 +2061,9 @@ __global__ void k_ex_tail_b(const float *O, const float *route, const float *nw,
     for (int d = threadIdx.x; d < L; d += blockDim.x) l2[d] *= red[0] * nw[d];
 }
 
+__global__ void k_copy16(uint4 *d, const uint4 *__restrict__ s, size_t n) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) d[i] = s[i];
+}
 /* the prefill's workspace, carved from the slot pool's tail. Layer-major in super-chunks: a
  * layer runs over the whole super-chunk (N rows) before the next, the mixers in sub-chunks of C rows in order (their
  * state goes row to row), the experts over all N at once: an expert's weights read, and uploaded when missing, once
@@ -2071,7 +2074,7 @@ static struct {
     int8_t *xq, *hq, *lq; float *xs, *hs, *ls; int *xsum, *hsum, *lsum;
     uint8_t *ring;
     float *h_emb, *d_emb, *h_route, *d_route; int route_n;
-    int *h_plan, *d_plan; size_t plan_bytes;
+    int *h_plan, *d_plan, *m_plan; size_t plan_bytes; int Rmax;
     uint8_t *stage; cudaEvent_t staged;
     cudaStream_t cp; cudaEvent_t up[2], used[2]; int bank;   /* two rings (the ring and the ring ahead) */
     long long hits, ring_n, rows;
@@ -2126,13 +2129,14 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     if (!PF.C) {
         const char *e = getenv("NC_PCHUNK"); PF.C = e ? atoi(e) : 512; if (PF.C < 32) PF.C = 32;
         e = getenv("NC_PSUPER"); PF.route_n = e ? atoi(e) : 16384; if (PF.route_n < PF.C) PF.route_n = PF.C;
-        e = getenv("NC_PRING"); PF.R = e ? atoi(e) : 64; if (PF.R < 1) PF.R = 1;
+        e = getenv("NC_PRING"); PF.Rmax = PF.R = e ? atoi(e) : 64; if (PF.R < 1) PF.Rmax = PF.R = 1;
         e = getenv("NC_PROWS"); PF.Rcap = e ? atoi(e) : 16384; if (PF.Rcap < PF.C * K) PF.Rcap = PF.C * K;
         CK(cudaHostAlloc((void **)&PF.h_emb, (size_t)PF.C * Dm * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_emb, PF.h_emb, 0));
         CK(cudaHostAlloc((void **)&PF.h_route, (size_t)PF.route_n * 2 * KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_route, PF.h_route, 0));
         const size_t NE = (size_t)PF.route_n * K;
         PF.plan_bytes = 8 * NE + 16 * (NE + m->nexp) + 32 * (size_t)m->nexp + 256;
-        CK(cudaHostAlloc((void **)&PF.h_plan, PF.plan_bytes, 0)); PF.d_plan = (int *)dmalloc(PF.plan_bytes);
+        CK(cudaHostAlloc((void **)&PF.h_plan, PF.plan_bytes, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.m_plan, PF.h_plan, 0));
+        PF.d_plan = (int *)dmalloc(PF.plan_bytes);
         CK(cudaHostAlloc((void **)&PF.stage, (size_t)2 * PF.R * D.slot_bytes, 0)); CK(cudaEventCreateWithFlags(&PF.staged, cudaEventDisableTiming));
         CK(cudaStreamCreateWithFlags(&PF.cp, cudaStreamNonBlocking));
         for (int i = 0; i < 2; i++) { CK(cudaEventCreateWithFlags(&PF.up[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&PF.used[i], cudaEventDisableTiming)); }
@@ -2147,6 +2151,10 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             CK(cudaEventCreateWithFlags(&PF.gath, cudaEventDisableTiming));
         }
     }
+    /* a short prompt's ring half as wide: under 64 picks an expert a layer the staged-ahead fills carry experts its
+     * rows never pick and the borrowed slots cost residents (1075 tokens 2.22 -> 1.96 s, 2170 2.52 -> 2.39; from
+     * 4267 the whole ring is faster) */
+    PF.R = getenv("NC_PRING") || (size_t)std::min(n, PF.route_n) * K >= (size_t)64 * m->nexp ? PF.Rmax : std::max(1, PF.Rmax / 2);
     PF.N = std::min(PF.route_n, ((n + PF.C - 1) / PF.C) * PF.C);
     if (PF.Rcap < PF.N) PF.Rcap = PF.N;   /* an expert's rows fit a batch */
     int maxo = 0, maxI = 0, maxY = m->nh * m->hd, maxQ = 1;
@@ -2353,7 +2361,11 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             it_beg[ng] = ni; row_beg[ng] = nr;
             int *d_tok = PF.d_plan, *d_ent = d_tok + ent; int4 *d_items = (int4 *)(PF.d_plan + 2 * (size_t)((ent + 3) & ~3)); const uint8_t **d_gp = (const uint8_t **)(d_items + it_cap);
             PF.t_plan += pf_now() - tplan;
-            CK(cudaMemcpyAsync(PF.d_plan, PF.h_plan, (size_t)((uint8_t *)(gp + 4 * m->nexp) - (uint8_t *)PF.h_plan), cudaMemcpyHostToDevice, D.st));
+            {   /* the plan read by the card from the mapped buffer: a DMA copy would queue behind the ring's uploads (one
+                 * engine, in order) and the products wait for the experts ahead of it (17 ms a layer at 4k) */
+                const size_t pb = (size_t)((uint8_t *)(gp + 4 * m->nexp) - (uint8_t *)PF.h_plan), n16 = (pb + 15) / 16;
+                k_copy16<<<(unsigned)std::min<size_t>(256, (n16 + 255) / 256), 256, 0, D.st>>>((uint4 *)PF.d_plan, (const uint4 *)PF.m_plan, n16);
+            }
             for (size_t b = 0; b + 1 < bstart.size(); b++) {
                 const int g0 = bstart[b], g1 = bstart[b + 1], f = fill_of[g0];
                 if (f >= 0 && (g0 == nres || fill_of[g0 - 1] != f)) {   /* a fill's first batch: the fill on the card */
