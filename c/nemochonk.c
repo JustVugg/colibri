@@ -451,22 +451,93 @@ static void forward(int tok, float *logits) {
     }
     rd(S, M.rd_out, x); rms(x, M.norm, D);
     if (g_hf) memcpy(g_hf, x, (size_t)D * 4);
-    mm(logits, x, &M.out);
+    if (logits) mm(logits, x, &M.out);   /* none: the caller's screen reads g_hf */
     M.pos++;
     free(S); free(x); free(sc); free(U);
 }
 
 /* a token through the model: the CPU's forward with the logits' top k here, or the card's */
+#define forward_head forward
+/* the vocabulary's screen on the CPU (as the card's): a 4-bit copy of the
+ * int8 head read whole (450 MB against 805), a slice of 1024 names its best T, those rows again through matmul_q (the
+ * same bits), their top K the token's. NC_SCREEN=0 the whole product; NC_SCREEN_CHECK=1 both, compared */
+static uint8_t *g_scr_q; static float *g_scr_s; static int g_scr = -1; static long long g_scr_n, g_scr_bad;
+static int screen_on(void) {
+    if (g_scr >= 0) return g_scr;
+    const char *e = getenv("NC_SCREEN");
+    g_scr = (!e || atoi(e)) && M.out.kind == 8 && M.out.O >= 65536 && M.out.I % 64 == 0;
+    if (!g_scr) return 0;
+    const int O = M.out.O, I = M.out.I, G = I / 64;
+    g_scr_q = (uint8_t *)xm((size_t)O * I / 2); g_scr_s = (float *)xm((size_t)O * G * 4);
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < O; r++)
+        for (int g = 0; g < G; g++) {
+            const int8_t *src = (const int8_t *)M.out.q + (size_t)r * I + g * 64; int am = 0;
+            for (int i = 0; i < 64; i++) { const int a = src[i] < 0 ? -src[i] : src[i]; if (a > am) am = a; }
+            const float sc = am ? am / 7.f : 1.f;
+            uint8_t *dst = g_scr_q + (size_t)r * (I / 2) + g * 32;
+            for (int j = 0; j < 32; j++) {
+                int lo = (int)rintf(src[2 * j] / sc), hi = (int)rintf(src[2 * j + 1] / sc);
+                lo = lo < -8 ? -8 : lo > 7 ? 7 : lo; hi = hi < -8 ? -8 : hi > 7 ? 7 : hi;
+                dst[j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+            }
+            g_scr_s[(size_t)r * G + g] = M.out.s[r] * sc;
+        }
+    return 1;
+}
+static void topk_full(const float *lg, int K, int *best, float *bv) {
+    for (int k = 0; k < K; k++) { int b = -1; for (int v = 0; v < M.out.O; v++) { int seen = 0; for (int j = 0; j < k; j++) seen |= best[j] == v; if (!seen && (b < 0 || lg[v] > lg[b])) b = v; } best[k] = b; bv[k] = lg[b]; }
+}
+static void topk_screen(const float *x, float *slog, int K, int *best, float *bv) {
+    const int O = M.out.O, I = M.out.I, T = K + 7 < 16 ? K + 7 : 16, nb = (O + 1023) / 1024;
+    matmul_i4_grouped(slog, x, g_scr_q, g_scr_s, 1, I, O, 64);
+    int *ci = (int *)xm((size_t)nb * T * 4); float *cv = (float *)xm((size_t)nb * T * 4);
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < nb; b++) {   /* a slice's best T: the value, then the lower id */
+        const int i0 = b * 1024, i1 = i0 + 1024 < O ? i0 + 1024 : O;
+        for (int k = 0; k < T; k++) {
+            int c = -1;
+            for (int i = i0; i < i1; i++) { int seen = 0; for (int j = 0; j < k; j++) seen |= ci[b * T + j] == i; if (!seen && (c < 0 || slog[i] > slog[c])) c = i; }
+            ci[b * T + k] = c;
+            if (c >= 0) matmul_q(&cv[b * T + k], x, (const int8_t *)M.out.q + (size_t)c * I, &M.out.s[c], 1, I, 1);
+        }
+    }
+    for (int k = 0; k < K; k++) {   /* the candidates' top K, the order k_topk's */
+        int p = -1;
+        for (int q = 0; q < nb * T; q++) {
+            if (ci[q] < 0) continue;
+            int seen = 0; for (int j = 0; j < k; j++) seen |= best[j] == ci[q];
+            if (!seen && (p < 0 || cv[q] > cv[p] || (cv[q] == cv[p] && ci[q] < ci[p]))) p = q;
+        }
+        best[k] = ci[p]; bv[k] = cv[p];
+    }
+    free(ci); free(cv);
+}
 static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
 #ifdef NC_CUDA
     if (cuda) { nc_cuda_forward(&M, tok, NULL, K, best, bv); return; }
 #endif
     (void)cuda;
+    if (K <= 16 && screen_on()) {
+        static int chk = -1; if (chk < 0) { const char *e = getenv("NC_SCREEN_CHECK"); chk = e && atoi(e); }
+        static float *hx; if (!hx) hx = (float *)xm((size_t)M.dim * 4);
+        float *keep = g_hf; g_hf = hx;
+        forward_head(tok, NULL);
+        g_hf = keep; if (g_hf) memcpy(g_hf, hx, (size_t)M.dim * 4);
+        topk_screen(hx, lg, K, best, bv);
+        if (chk) {
+            int b2[16]; float v2[16]; mm(lg, hx, &M.out); topk_full(lg, K, b2, v2);
+            int same = 1; for (int k = 0; k < K; k++) same &= b2[k] == best[k] && memcmp(&v2[k], &bv[k], 4) == 0;
+            g_scr_n++; g_scr_bad += !same;
+        }
+        return;
+    }
     forward(tok, lg);
     for (int k = 0; k < K; k++) { int b = -1; for (int v = 0; v < M.out.O; v++) { int seen = 0; for (int j = 0; j < k; j++) seen |= best[j] == v; if (!seen && (b < 0 || lg[v] > lg[b])) b = v; } best[k] = b; bv[k] = lg[b]; }
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
 
 /* --chat FILE: the turns of a conversation (the user's, separated by lines "@@@") one after another on one state, the
  * template [INST] the turn [/INST]; a turn's new tokens only through the prompt path (the conversation's K/V and GDP
@@ -606,6 +677,7 @@ int main(int argc, char **argv) {
     char *txt = xm(1 << 20); int l = tok_decode(&T, ids + from, n - from, txt, (1 << 20) - 1); txt[l < 0 ? 0 : l] = 0;
     printf("testo: %s\n", txt);
     fprintf(stderr, "nemochonk: prompt %d tok in %.2f s, %d steps %.2f tok/s\n", n - gen - 1, tp1 - tp0, gen, gen ? gen / (t2 - tp1) : 0.);
+    if (g_scr_n) fprintf(stderr, "nemochonk: screen check: %lld tokens, %lld with other picks than the whole product\n", g_scr_n, g_scr_bad);
 #ifdef NC_CUDA
     if (cuda) { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); if (!getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage); }
 #endif
