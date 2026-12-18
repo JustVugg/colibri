@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -783,6 +783,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_SGEMM"); D.sgemm = !e || atoi(e); }
     { const char *e = getenv("NC_GDP_ROWS"); D.gdp2 = e ? atoi(e) : 16; }
     { const char *e = getenv("NC_STAGE_PIPE"); D.stage_pipe = !e || atoi(e); }
+    { const char *e = getenv("NC_HIT_FIRST"); D.hit_first = !e || atoi(e); }
+    CK(cudaStreamCreateWithFlags(&D.cp, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&D.cp_ev, cudaEventDisableTiming));
     { const char *e = getenv("NC_PF_AHEAD"); D.pf_ahead = e ? atoi(e) : 4; }   /* staged ahead from a layer's picks of 4 an expert; 0 off */
     CK(cudaFuncSetAttribute((const void *)k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96; }
@@ -816,7 +818,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
 /* the picks' slots: a hit stays; of the misses the card's share (NC_GPU_SHARE, 0.55 to start)
  * take a slot by CLOCK and are copied from the host's mapping, the rest (the lowest ranked) the CPU computes without a
  * slot. Returns the picks the card runs in p (p.k their ranks), on_cpu the CPU's */
-static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, int *ncpu) {
+static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t st);
+static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, int *ncpu, int *nhit = nullptr, int *dmiss = nullptr, int *dslot = nullptr, int *dnm = nullptr) {
     DBlock *d = &D.b[bi]; Block *B = &m->b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int miss[KMAX], nm = 0, slot[KMAX];
@@ -848,6 +851,34 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         d->slot_of[ids[k]] = best; slot[k] = best;
     }
     D.misses += nm;
+    if (nhit) {   /* the staging the caller's, after it launched the hits: the hits first in p */
+        int ng = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int k = 0; k < m->topk; k++) {
+                if (slot[k] < 0) continue;
+                bool was_miss = false; for (int i = 0; i < nm; i++) was_miss |= miss[i] == k;
+                if (was_miss != (pass == 1)) continue;
+                const uint8_t *b = D.slots + (size_t)slot[k] * D.slot_bytes;
+                p.w1[ng] = b; p.s1[ng] = b + s1o; p.w2[ng] = b + w2o; p.s2[ng] = b + s2o; p.k[ng] = k; ng++;
+            }
+        *nhit = ng - nm; *dnm = nm;
+        for (int i = 0; i < nm; i++) dmiss[i] = miss[i];
+        for (int k = 0; k < m->topk; k++) dslot[k] = slot[k];
+        return ng;
+    }
+    stage_misses(m, bi, ids, miss, slot, nm, D.st);
+    int ng = 0;
+    for (int k = 0; k < m->topk; k++) {
+        if (slot[k] < 0) continue;
+        const uint8_t *b = D.slots + (size_t)slot[k] * D.slot_bytes;
+        p.w1[ng] = b; p.s1[ng] = b + s1o; p.w2[ng] = b + w2o; p.s2[ng] = b + s2o; p.k[ng] = k; ng++;
+    }
+    return ng;
+}
+/* a step's misses staged from the host's mapping and uploaded into their slots on st */
+static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t cst) {
+    Block *B = &m->b[bi];
+    const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     if (nm && D.stage_pipe) {   /* a miss at a time, its pieces over every thread, its upload while the next is staged */
         const size_t CH = (size_t)256 << 10;
         for (int i = 0; i < nm; i++) {
@@ -860,7 +891,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
                 const size_t o = (size_t)j * CH, len = std::min(CH, off[q + 1] - off[q] - o);
                 memcpy(st + off[q] + o, src[q] + o, len);
             }
-            CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, st, D.slot_bytes, cudaMemcpyHostToDevice, D.st));
+            CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, st, D.slot_bytes, cudaMemcpyHostToDevice, cst));
         }
     } else if (nm) {
         #pragma omp parallel for schedule(dynamic, 1)
@@ -868,15 +899,8 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
             const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
             memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
         }
-        for (int i = 0; i < nm; i++) CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, D.slot_bytes, cudaMemcpyHostToDevice, D.st));
+        for (int i = 0; i < nm; i++) CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, D.slot_bytes, cudaMemcpyHostToDevice, cst));
     }
-    int ng = 0;
-    for (int k = 0; k < m->topk; k++) {
-        if (slot[k] < 0) continue;
-        const uint8_t *b = D.slots + (size_t)slot[k] * D.slot_bytes;
-        p.w1[ng] = b; p.s1[ng] = b + s1o; p.w2[ng] = b + w2o; p.s2[ng] = b + s2o; p.k[ng] = k; ng++;
-    }
-    return ng;
 }
 
 extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *top_ids, float *top_vals) {
@@ -926,8 +950,24 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         int ids[KMAX]; TailW tw; for (int k = 0; k < m->topk; k++) { ids[k] = ((volatile int *)D.route)[k]; tw.w[k] = ((volatile float *)D.route)[KMAX + k]; }
         ExP p; int on_cpu[KMAX], ncpu = 0;
         for (int k = 0; k < m->topk; k++) D.use[(size_t)bi * m->nexp + ids[k]]++;
-        const int ng = experts_in(m, bi, ids, p, on_cpu, &ncpu);
-        if (ng) {
+        int nhit = 0, dmiss[KMAX], dslot[KMAX], dnm = 0;
+        const bool hf = D.hit_first && D.q8 == 2;
+        const int ng = hf ? experts_in(m, bi, ids, p, on_cpu, &ncpu, &nhit, dmiss, dslot, &dnm) : experts_in(m, bi, ids, p, on_cpu, &ncpu);
+        if (hf && ng) {   /* the hits run while the misses are staged and uploaded on the copy stream, then the misses */
+            auto run = [&](int g0, int g1) {
+                if (g1 <= g0) return;
+                ExP q = p; for (int g = g0; g < g1; g++) { q.w1[g - g0] = p.w1[g]; q.s1[g - g0] = p.s1[g]; q.w2[g - g0] = p.w2[g]; q.s2[g - g0] = p.s2[g]; q.k[g - g0] = p.k[g]; }
+                k_ex1q<<<dim3((m->einter + 7) / 8, g1 - g0), 256, (size_t)m->lat + (size_t)m->lat / 32 * 8, D.st>>>(D.lat, D.H, q, m->lat, m->einter, m->clamp);
+                k_q8<<<(m->topk * m->einter / 32 + 7) / 8, 256, 0, D.st>>>(D.H, m->topk * m->einter, D.hq, D.hqs, D.hqsum);
+                k_ex2p<<<dim3((m->lat + 7) / 8, g1 - g0), 256, 0, D.st>>>(D.hq, D.hqs, D.hqsum, D.O, q, m->lat, m->einter);
+            };
+            run(0, nhit);
+            if (dnm) {
+                stage_misses(m, bi, ids, dmiss, dslot, dnm, D.cp);
+                CK(cudaEventRecord(D.cp_ev, D.cp)); CK(cudaStreamWaitEvent(D.st, D.cp_ev, 0));
+                run(nhit, ng);
+            }
+        } else if (ng) {
             if (D.q8) {
                 k_ex1q<<<dim3((m->einter + 7) / 8, ng), 256, (size_t)m->lat + (size_t)m->lat / 32 * 8, D.st>>>(D.lat, D.H, p, m->lat, m->einter, m->clamp);
                 if (D.q8 == 2) {
