@@ -2444,13 +2444,16 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
 /* the routing history (as .coli_usage): a count a block and expert,
  * summed over runs. The warm start fills the slots with the most chosen experts, the most chosen first */
 extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
+    /* the slots hold every expert (a GB10's 48 GB: 25 tok/s cold, 40 once the hits had filled them): all of them now,
+     * the history or not; else the history's most used */
     const size_t n = (size_t)m->nb * m->nexp;
-    if (fread(D.use, 4, n, f) != n) { memset(D.use, 0, n * 4); fclose(f); return; }
-    fclose(f);
+    int nmoe = 0; for (int i = 0; i < m->nb; i++) nmoe += m->b[i].ffn == 'E';
+    const bool every = D.nslots >= nmoe * m->nexp;
+    FILE *f = fopen(path, "rb");
+    if (!f && !every) return;
+    if (f) { if (fread(D.use, 4, n, f) != n) memset(D.use, 0, n * 4); fclose(f); }
     std::vector<std::pair<uint32_t, int>> all;
-    for (size_t i = 0; i < n; i++) if (D.use[i] && m->b[i / m->nexp].ffn == 'E') all.push_back({D.use[i], (int)i});
+    for (size_t i = 0; i < n; i++) if ((every || D.use[i]) && m->b[i / m->nexp].ffn == 'E') all.push_back({D.use[i], (int)i});
     std::sort(all.begin(), all.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
     if ((int)all.size() > D.nslots) all.resize(D.nslots);
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
@@ -2471,7 +2474,7 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
         CK(cudaStreamSynchronize(D.st));
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    fprintf(stderr, "nemochonk cuda: warm start, %zu experts from the history in %.1f s\n", all.size(), (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9);
+    fprintf(stderr, "nemochonk cuda: warm start, %zu experts %s in %.1f s\n", all.size(), every ? "(every one)" : "from the history", (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9);
 }
 extern "C" void nc_cuda_save_usage(NcModel *m, const char *path) {
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
