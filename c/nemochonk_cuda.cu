@@ -1536,8 +1536,10 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
               if (ne == 5) {
                   cudaEventRecord(ev[0], D.st);
                   for (int b2 = 0; b2 < 4; b2++) { cudaMemcpyAsync(dv, h, nb, cudaMemcpyHostToDevice, D.st); cudaEventRecord(ev[b2 + 1], D.st); }
-                  if (cudaEventSynchronize(ev[4]) == cudaSuccess)
-                      for (int b2 = 0; b2 < 4; b2++) { float ms = 0.f; if (cudaEventElapsedTime(&ms, ev[b2], ev[b2 + 1]) == cudaSuccess && ms > 0.01f) bw = std::max(bw, nb / (ms * 1e-3) / 1e9); }
+                  /* the four copies' whole time: one event pair's alone can be off (HIP on Windows: 1233 GB/s) */
+                  float ms = 0.f;
+                  if (cudaEventSynchronize(ev[4]) == cudaSuccess && cudaEventElapsedTime(&ms, ev[0], ev[4]) == cudaSuccess && ms > 0.04f)
+                      bw = 4.0 * nb / (ms * 1e-3) / 1e9;
               }
               for (int i = 0; i < ne; i++) cudaEventDestroy(ev[i]);
           }
