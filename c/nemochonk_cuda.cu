@@ -721,6 +721,40 @@ __global__ void k_lnorm(float *y, const float *x, const float *w, const float *b
     const float r = rsqrtf(bsum(v, red) / n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (x[i] - mean) * r * w[i] + b[i];
 }
+/* a token's indexer projections in one launch: the input LayerNorm'd (with a bias) for wq_b's rows, as it is for wk's
+ * and weights_proj's; f32 activations against the int4g64 rows (a lane 8 weights a step), a warp a row */
+__device__ __forceinline__ float i4row(const float *xs, const uint8_t *q, const float *sc, int I) {
+    const uint32_t *w = reinterpret_cast<const uint32_t *>(q); const float4 *x4 = reinterpret_cast<const float4 *>(xs);
+    const int lane = threadIdx.x & 31; float acc = 0.f;
+    for (int j = lane; j < I / 8; j += 32) {
+        const uint32_t v = __ldg(w + j); const float4 a = x4[2 * j], b = x4[2 * j + 1];
+        const float p = a.x * (float)((int)(v & 15u) - 8) + a.y * (float)((int)((v >> 4) & 15u) - 8) + a.z * (float)((int)((v >> 8) & 15u) - 8) + a.w * (float)((int)((v >> 12) & 15u) - 8)
+                      + b.x * (float)((int)((v >> 16) & 15u) - 8) + b.y * (float)((int)((v >> 20) & 15u) - 8) + b.z * (float)((int)((v >> 24) & 15u) - 8) + b.w * (float)((int)(v >> 28) - 8);
+        acc += p * __ldg(sc + (j >> 3));
+    }
+    return wsum(acc);
+}
+__global__ void __launch_bounds__(256) k_dsa_proj(float *qo, float *ko, float *wo, const float *__restrict__ x, const float *lnw, const float *lnb,
+                                                  const uint8_t *qq, const float *qs, int Oq, const uint8_t *kq, const float *ks, int Ok,
+                                                  const float *__restrict__ W, int IH, int I) {
+    extern __shared__ __align__(16) float dsm[];
+    __shared__ float red[32];
+    float *xs = dsm, *xn = dsm + I;
+    float s = 0.f; for (int i = threadIdx.x; i < I; i += blockDim.x) { const float v = x[i]; xs[i] = v; s += v; }
+    const float mean = bsum(s, red) / I;
+    float v2 = 0.f; for (int i = threadIdx.x; i < I; i += blockDim.x) { const float d = xs[i] - mean; v2 += d * d; }
+    const float rs = rsqrtf(bsum(v2, red) / I + 1e-6f);
+    for (int i = threadIdx.x; i < I; i += blockDim.x) xn[i] = (xs[i] - mean) * rs * lnw[i] + lnb[i];
+    __syncthreads();
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r < Oq) { const float a = i4row(xn, qq + (size_t)r * (I / 2), qs + (size_t)r * (I / 64), I); if (!lane) qo[r] = a; }
+    else if (r < Oq + Ok) { const int k = r - Oq; const float a = i4row(xs, kq + (size_t)k * (I / 2), ks + (size_t)k * (I / 64), I); if (!lane) ko[k] = a; }
+    else if (r < Oq + Ok + IH) {
+        const int h = r - Oq - Ok; const float4 *x4 = reinterpret_cast<const float4 *>(xs), *w4 = reinterpret_cast<const float4 *>(W + (size_t)h * I);
+        float a = 0.f; for (int i = lane; i < I / 4; i += 32) { const float4 u = x4[i], v = __ldg(w4 + i); a += u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w; }
+        a = wsum(a); if (!lane) wo[h] = a;
+    }
+}
 /* the indexer's head weights of the rows (weights_proj, a few rows of f32): a warp a head */
 __global__ void k_dsa_w(float *w, const float *x, const float *W, int I, int IH) {
     const int r = blockIdx.x, lane = threadIdx.x & 31, h = threadIdx.x >> 5;
@@ -745,10 +779,22 @@ __global__ void k_dsa_kput(uint8_t *k8, float *ks, const float *k, int ldk, cons
 }
 /* a row's logits over its causal keys [0, T0 + row): its 4 heads' 128-wide queries quantized here (warp h head h) */
 __global__ void __launch_bounds__(256) k_dsa_logits(float *lg, int ldlg, const float *q, int ldq, const float *wv, int ldw,
-                                                    const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int IH) {
-    __shared__ __align__(16) float qs8[8][128]; __shared__ float wq[8];
+                                                    const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int IH,
+                                                    const float *kraw = nullptr, const float *knw = nullptr, const float *knb = nullptr, uint8_t *k8w = nullptr, float *ksw = nullptr) {
+    __shared__ __align__(16) float qs8[8][128]; __shared__ float wq[8], kcur[128], kcs, red[32];
     const int r = blockIdx.y, T = T0 + r, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     q += (size_t)r * ldq; wv += (size_t)r * ldw; lg += (size_t)r * ldlg;
+    if (kraw) {   /* a token's decode: its own key (position T - 1) normed and quantized here, block 0 caches it */
+        const float x = tid < 128 ? kraw[tid] : 0.f;
+        const float mean = bsum(x, red) / 128.f, d = tid < 128 ? x - mean : 0.f, var = bsum(d * d, red) / 128.f;
+        const float nv = tid < 128 ? __bfloat162float(__float2bfloat16_rn(d * rsqrtf(var + 1e-6f) * knw[tid] + knb[tid])) : 0.f;
+        const float sc = ue8m0f(bmax(fabsf(nv), red));
+        if (tid < 128) {
+            __nv_fp8_e4m3 e(sc > 0.f ? nv / sc : 0.f); kcur[tid] = float(e);
+            if (blockIdx.x == 0) k8w[(size_t)(T - 1) * 128 + tid] = e.__x;
+        }
+        if (!tid) { kcs = sc; if (blockIdx.x == 0) ksw[T - 1] = sc; }
+    }
     if (w < IH) {
         float v[4], a = 0.f;
 #pragma unroll
@@ -761,6 +807,11 @@ __global__ void __launch_bounds__(256) k_dsa_logits(float *lg, int ldlg, const f
     __syncthreads();
     const int t = blockIdx.x * 256 + tid;
     if (t >= T) { if (t < ldlg) lg[t] = -INFINITY; return; }
+    if (kraw && t == T - 1) {
+        float s = 0.f;
+        for (int h = 0; h < IH; h++) { float d = 0.f; for (int c = 0; c < 128; c++) d += qs8[h][c] * kcur[c]; s += wq[h] * fmaxf(d, 0.f); }
+        lg[t] = s * kcs; return;
+    }
     const uint4 *kr = reinterpret_cast<const uint4 *>(k8 + (size_t)t * 128);
     float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -1311,14 +1362,14 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
                     k_kvput<<<1, 256, 0, D.st>>>((__half *)d->kc, (__half *)d->vc, D.P + qd, D.P + qd + kd, m->pos, kd);
                     const int *dsel = nullptr; int Ts = T;
                     if (d->ik8) {   /* the DSA: this token's index key to the cache; past topk keys, the query's topk of them */
-                        k_lnorm<<<1, 1024, 0, D.st>>>(D.ixn, D.x, d->iqn_w, d->iqn_b, m->dim, 1e-6f);
-                        gemv(D.iqv, D.ixn, d->iq); gemv(D.ikv, D.x, d->ik); k_dsa_w<<<1, 32 * D.dsa_nh, 0, D.st>>>(D.iwv, D.x, d->iw.f, m->dim, D.dsa_nh);
-                        k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
-                        if (T > D.dsa_k && D.dmma) {
-                            k_dsa_logits<<<dim3((T + 255) / 256, 1), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv, d->iq.O, D.iwv, D.dsa_nh, d->ik8, d->iks, T, D.dsa_nh);
+                        k_dsa_proj<<<(d->iq.O + 128 + D.dsa_nh + 7) / 8, 256, (size_t)2 * m->dim * 4, D.st>>>(D.iqv, D.ikv, D.iwv, D.x, d->iqn_w, d->iqn_b,
+                            d->iq.q, d->iq.s, d->iq.O, d->ik.q, d->ik.s, 128, d->iw.f, D.dsa_nh, m->dim);
+                        if (T > D.dsa_k && D.dmma) {   /* the logits write this token's key as well */
+                            k_dsa_logits<<<dim3((T + 255) / 256, 1), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv, d->iq.O, D.iwv, D.dsa_nh, d->ik8, d->iks, T, D.dsa_nh,
+                                                                                    D.ikv, d->ikn_w, d->ikn_b, d->ik8, d->iks);
                             k_dsa_select<<<1, 1024, 0, D.st>>>(D.ilg, m->ctx, T, D.dsa_k, D.isel, D.dsa_k, D.insel);
                             dsel = D.isel; Ts = D.dsa_k;
-                        }
+                        } else k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
                     }
                     if (D.dmma) {   /* four slices a block, of whole 16-key steps */
                         const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * D.attn_rows - 1) / (4 * D.attn_rows))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
