@@ -96,7 +96,7 @@ static void load(const char *dir) {
         g_base[f] = mmap(NULL, (size_t)g_S.sizes[f], PROT_READ, MAP_SHARED, g_S.fds[f], 0);
         if (g_base[f] == MAP_FAILED) { perror("nemochonk: mmap"); exit(1); }
     }
-    M.b = xz(sizeof(Block) * strlen(pat));
+    M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
         char c = pat[i];
         if (c == 'M' || c == '*') { M.b[M.nb].mixer = c; M.b[M.nb].idx = i; M.nb++; continue; }
@@ -374,7 +374,8 @@ void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *o
  * mtp_norm: the draft's hidden state, which the shared head reads and the next draft step takes as h (one block for
  * every step, mtp.depth of them). Its K/V at the position of the pair (h_t, token t + 1) ---- */
 static float *g_hf;            /* forward's last hidden state after the norm, when set */
-static Block g_mtp; static Mat g_mtp_lin; static float *g_mtp_ne, *g_mtp_nh, *g_mtp_n; static int g_mtp_on;
+#define g_mtp (M.b[M.nb])
+static Mat g_mtp_lin; static float *g_mtp_ne, *g_mtp_nh, *g_mtp_n; static int g_mtp_on;
 static void mtp_load(void) {
     Block *B = &g_mtp;
     if (!st_has(&g_S, "mtp_linear.weight")) return;
@@ -407,6 +408,7 @@ static void mtp_load(void) {
     g_mtp_lin = mat("mtp_linear.weight%.0d", 0);
     g_mtp_ne = vec("mtp_norm_e.weight"); g_mtp_nh = vec("mtp_norm_h.weight"); g_mtp_n = vec("mtp_norm.weight");
     g_mtp_on = 1;
+    M.mtp = 1; M.mtp_lin = g_mtp_lin; M.mtp_ne = g_mtp_ne; M.mtp_nh = g_mtp_nh; M.mtp_n = g_mtp_n;
 }
 /* one draft step at position pos: h (D, in: the previous hidden state; out: the draft's), tok the input token; the
  * logits' argmax returned */
@@ -537,6 +539,7 @@ static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static double g_t_mtp, g_t_ver;   /* (measurement: the MTP rounds' head and verify time) */
 
 /* prompt lookup (suffix drafts): the longest suffix of ids[0..n) of at least
  * lmin tokens (up to 16) that occurred before proposes what followed its last earlier occurrence; up to max drafts */
@@ -629,6 +632,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
 #ifdef NC_CUDA
     char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
+    const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
+    if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
     if (cuda && nc_cuda_init(&M, cache_gb)) return 1;
     if (cuda && !getenv("NC_NO_WARM")) nc_cuda_warm(&M, usage);
 #else
@@ -665,11 +670,40 @@ int main(int argc, char **argv) {
     double tm = 0;
 #define MTP_DRAFT(t, next) do { if (dr) { const double a_ = now(); memcpy(hd, g_hf, (size_t)M.dim * 4); int tk_ = (next); \
         for (int d_ = 0; d_ < mtp_depth; d_++) { tk_ = mtp_step(hd, tk_, (t) + d_, lgd); dr[(size_t)(t) * 8 + d_] = tk_; } tm += now() - a_; } } while (0)
-    for (int i = i0; i < n; i++) { step(cuda, ids[i], lg, K, best, bv); MTP_DRAFT(i, i + 1 < n ? ids[i + 1] : best[0]); }
+    const int mtp_from = getenv("NC_MTP_TAIL") ? n - atoi(getenv("NC_MTP_TAIL")) : 0;   /* (measurement: the head's K/V only for the prompt's last tokens) */
+    for (int i = i0; i < n; i++) { step(cuda, ids[i], lg, K, best, bv); if (i >= mtp_from) MTP_DRAFT(i, i + 1 < n ? ids[i + 1] : best[0]); }
     const int np = n;
     double tp1 = now(); int gen = 0;
 #ifdef NC_CUDA
     const int lw = getenv("NC_LOOKUP") ? atoi(getenv("NC_LOOKUP")) : 0;   /* the verify window (2..4): prompt-lookup drafts; 0 off */
+    if (cuda && M.mtp && !dr) {   /* greedy with the MTP head's drafts (depth 1): a round verifies the pending token and the draft */
+        long rounds = 0, kept = 0;
+        int s = 0, P = n - 1;   /* the prompt's last token was stepped: its state is the head's input with the first answer token */
+        int dft = nc_cuda_mtp(&M, &best[0], 1, P);
+        while (s < ngen && n < M.ctx) {
+            ids[n++] = best[0]; s++; P = n - 1;
+            if (s >= ngen || n >= M.ctx) break;
+            if (s + 1 >= ngen || n + 1 >= M.ctx) { step(cuda, best[0], lg, 1, best, bv); gen++; continue; }
+            int tk[2] = {best[0], dft}, o[2]; float ov[2];
+            double t0 = now();
+            nc_cuda_forward_t(&M, tk, 2, 1, o, ov, 1);
+            g_t_ver += now() - t0; t0 = now();
+            rounds++;
+            if (o[0] == dft) {   /* both kept: the head over the two positions, the second's draft the next */
+                nc_cuda_keep(&M, 2); kept++; gen += 2;
+                ids[n++] = dft; s++;
+                int mt[2] = {dft, o[1]}; dft = nc_cuda_mtp(&M, mt, 2, P);
+                best[0] = o[1];
+            } else {
+                nc_cuda_keep(&M, 1); gen += 1;
+                dft = nc_cuda_mtp(&M, &o[0], 1, P);
+                best[0] = o[0];
+            }
+            g_t_mtp += now() - t0;
+        }
+        fprintf(stderr, "nemochonk mtp: %ld rounds, %ld drafts kept (%.1f%%); head %.3f s, verify %.3f s\n", rounds, kept, rounds ? 100.0 * kept / rounds : 0., g_t_mtp, g_t_ver);
+        goto gen_done;
+    }
     if (cuda && lw > 1 && !dr) {   /* greedy with drafts: a round feeds the pending token and its drafts in one verify step */
         const int lmin = getenv("NC_LOOKUP_MIN") ? atoi(getenv("NC_LOOKUP_MIN")) : 3;
         long rounds = 0, drafted = 0, kept = 0;

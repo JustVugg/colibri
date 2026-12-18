@@ -40,6 +40,8 @@ typedef struct {
     float *norm, rd_out[NS];
     int pos, ctx;         /* the position, the context the K/V caches hold */
     int dsa_topk, dsa_nh, dsa_hd;   /* the indexer's keys kept a query (2048), its heads and their width; 0 no indexer */
+    int mtp;              /* the MTP head loaded: its block b[nb], its input projection and norms */
+    Mat mtp_lin; float *mtp_ne, *mtp_nh, *mtp_n;
 } NcModel;
 
 #ifdef __cplusplus
@@ -51,7 +53,8 @@ int  nc_cuda_init(NcModel *m, double cache_gb);
 void nc_cuda_forward(NcModel *m, int tok, float *logits, int k, int *top_ids, float *top_vals);
 void nc_cuda_stats(char *out, int n);
 void nc_cuda_forward_t(NcModel *m, const int *toks, int t, int k, int *top_ids, float *top_vals, int save);   /* t tokens (<= 4) in one verify step, top k a token */
-void nc_cuda_keep(NcModel *m, int n);   /* after a verify step with save: its first n tokens kept, the GDP state theirs */
+void nc_cuda_keep(NcModel *m, int n);
+int  nc_cuda_mtp(NcModel *m, const int *toks, int t, int pos0);   /* the MTP head over t positions from pos0 (the last step's states, the tokens after them): the last one's draft */   /* after a verify step with save: its first n tokens kept, the GDP state theirs */
 void nc_cuda_prefill(NcModel *m, const int *toks, int n);   /* the prompt's rows in chunks, from m->pos */
 void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
