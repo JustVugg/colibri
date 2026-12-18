@@ -23,6 +23,8 @@
 #include "st.h"
 #include "quant.h"
 #include "tok.h"
+#include "serve_codec.h"
+#include "serve_poll.h"
 
 #include "nemochonk.h"
 
@@ -603,10 +605,155 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
     return 0;
 }
 
+/* ---- SERVE=1: the gateway's protocol (serve_codec.h). A SUBMIT carries the prompt rendered (openai_server.py's
+ * render_chat_nemochonk), tokenized here with its special tokens. The state carries over: a prompt that extends
+ * what the engine has read goes on from there, one that extends the last prompt (the history re-sent with the
+ * reply's reasoning dropped) from the checkpoint kept at its end, any other from zero. Greedy at temperature 0;
+ * else the 16 best (exact, through the head's screen) sampled at the temperature, cut at top_p ---- */
+static void state_cpu(int op) {   /* as nc_cuda_state, for the CPU's blocks */
+    static float **keep = NULL;
+    if (op == 1 && !keep) keep = xz(sizeof(float *) * (size_t)M.nb * 4);
+    for (int i = 0; i < M.nb; i++) {
+        Block *B = &M.b[i];
+        if (B->mixer != 'M') continue;
+        float *a[4] = {B->st, B->hq, B->hk, B->hv};
+        const size_t n[4] = {(size_t)M.gH * M.gdv * M.gdk, (size_t)B->wq.O * 3, (size_t)B->wk.O * 3, (size_t)B->wv.O * 3};
+        for (int j = 0; j < 4; j++) {
+            if (op == 0) memset(a[j], 0, n[j] * 4);
+            else if (op == 1) { float **k = &keep[(size_t)i * 4 + j]; if (!*k) *k = xm(n[j] * 4); memcpy(*k, a[j], n[j] * 4); }
+            else if (keep) memcpy(a[j], keep[(size_t)i * 4 + j], n[j] * 4);
+        }
+    }
+}
+static void state_op(int cuda, int op) {
+#ifdef NC_CUDA
+    if (cuda) { nc_cuda_state(&M, op); return; }
+#endif
+    (void)cuda; state_cpu(op);
+}
+static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+static double rand01(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (double)(g_rng >> 11) / 9007199254740992.0; }
+static int pick(const int *best, const float *bv, int K, float temp, float top_p) {
+    if (!(temp > 1e-6f) || K < 2) return best[0];
+    double p[16], sum = 0;
+    for (int k = 0; k < K; k++) { p[k] = exp((double)(bv[k] - bv[0]) / temp); sum += p[k]; }
+    int n = K; double acc = 0;
+    if (top_p > 0.f && top_p < 1.f) for (int k = 0; k < K; k++) { acc += p[k] / sum; if (acc >= top_p) { n = k + 1; break; } }
+    double tot = 0; for (int k = 0; k < n; k++) tot += p[k];
+    double r = rand01() * tot;
+    for (int k = 0; k < n; k++) { r -= p[k]; if (r <= 0) return best[k]; }
+    return best[n - 1];
+}
+static double rss_gb(void) {
+    FILE *f = fopen("/proc/self/statm", "r"); long a = 0, r = 0;
+    if (f) { if (fscanf(f, "%ld %ld", &a, &r) != 2) r = 0; fclose(f); }
+    return (double)r * 4096.0 / 1e9;
+}
+static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
+    if (!coli_serve_stdin_ready()) return 0;
+    ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
+    int r = 0;
+    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
+        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
+        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
+        coli_serve_command_dispose(&ctl);
+    }
+    return r;
+}
+static int run_serve(Tok *T, int cuda) {
+    coli_serve_stdio_init();
+    if (!coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0")) return 1;
+    ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);
+    prof.max_header_bytes = 4096; prof.max_payload_bytes = 64ULL << 20; prof.require_exact_lf = 1; prof.require_finite_sampling = 1;
+    int *ids = xm((size_t)(M.ctx + 16) * 4), *fed = xm((size_t)(M.ctx + 16) * 4), *ck = xm((size_t)(M.ctx + 16) * 4);
+    int nfed = 0, nck = -1;   /* what the state has read; the prompt the checkpoint ends (-1 none) */
+    float *lg = xm((size_t)M.out.O * 4);
+    char out[512];
+    for (;;) {
+        ColiServeCommand cmd; memset(&cmd, 0, sizeof cmd);
+        ColiServeReadResult rr = coli_serve_read_command(stdin, &prof, &cmd);
+        if (rr == COLI_SERVE_READ_EOF) break;
+        if (rr == COLI_SERVE_READ_IGNORED) continue;
+        if (rr != COLI_SERVE_READ_OK) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind == COLI_SERVE_COMMAND_STOP) { coli_serve_command_dispose(&cmd); break; }
+        if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) { coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
+        const int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
+        if (n < 1) { coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
+        if (n >= M.ctx) {
+            char msg[128]; snprintf(msg, sizeof msg, "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d", n, cmd.max_tokens, M.ctx);
+            coli_serve_write_error(stdout, cmd.id, msg); coli_serve_command_dispose(&cmd); continue;
+        }
+        if (cmd.has_seed) g_rng = cmd.seed * 0x9E3779B97F4A7C15ull + 1;
+        int budget = cmd.max_tokens; if (budget > M.ctx - n) budget = M.ctx - n; if (budget < 0) budget = 0;
+        /* where the state starts: at least the prompt's last token is read again, for its logits */
+        int from = 0;
+        if (nfed > 0 && nfed < n && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
+        else if (nck > 0 && nck < n && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
+        else state_op(cuda, 0);
+        M.pos = from;
+        coli_serve_write_accept(stdout, cmd.id, n);
+        int best[16], K = cmd.temperature > 1e-6f ? 16 : 1; float bv[16];
+        const double t0 = now();
+        int cancelled = 0, i = from;
+#ifdef NC_CUDA
+        { const char *e = getenv("NC_PREFILL"); if (cuda && n - 1 - from > 8 && (!e || atoi(e))) {   /* the prompt but its last token in chunks, a CANCEL between */
+            const int CH = 8192;
+            for (; i < n - 1 && !cancelled; i += (n - 1 - i < CH ? n - 1 - i : CH)) {
+                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+                nc_cuda_prefill(&M, ids + i, n - 1 - i < CH ? n - 1 - i : CH);
+            }
+        } }
+#endif
+        for (; i < n && !cancelled; i++) {
+            if (!((i - from) & 255) && (cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            step(cuda, ids[i], lg, K, best, bv);
+        }
+        nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
+        if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
+        else { nck = -1; state_op(cuda, 0); M.pos = 0; }
+        const double t1 = now();
+        int gen = 0, eos = 0;
+        for (int s = 0; s < budget && !cancelled; s++) {
+            if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            const int tk = pick(best, bv, K, cmd.temperature, cmd.top_p);
+            if (tk == 2) { eos = 1; break; }   /* </s> */
+            const int nb = tok_decode(T, &tk, 1, out, (int)sizeof out);
+            if (nb > 0) coli_serve_write_data(stdout, cmd.id, out, (size_t)nb);
+            gen++;
+            if (s + 1 < budget && M.pos < M.ctx) { step(cuda, tk, lg, K, best, bv); fed[nfed++] = tk; }
+        }
+        if (cancelled) { nfed = 0; nck = -1; state_op(cuda, 0); M.pos = 0; }
+        const double el = now() - t1;
+        ColiServeDone done; memset(&done, 0, sizeof done);
+        done.completion_tokens = gen; done.tokens_per_second = gen > 0 && el > 0 ? gen / el : 0.0;
+        done.cache_hit_percent = 100.0; done.rss_gb = rss_gb(); done.prompt_tokens = n;
+        done.length_limited = !eos && !cancelled && gen >= budget && budget > 0;
+        coli_serve_write_done(stdout, cmd.id, &done);
+        fprintf(stderr, "nemochonk serve: %d prompt tokens (%d read again from %d) in %.2f s, %d answer tokens %.2f tok/s\n",
+                n, n - from, from, t1 - t0, gen, done.tokens_per_second);
+        coli_serve_command_dispose(&cmd);
+        if (cancelled == 2) break;
+    }
+    free(ids); free(fed); free(ck); free(lg);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL, *chat = NULL; int ngen = 16, top = 5, cuda = 0, mtp_depth = 0; double cache_gb = 0;
     M.ctx = 8192;
-    for (int i = 1; i < argc; i++) {
+    /* SERVE=1 (the gateway): the model SNAP, the context CTX, the card unless COLI_CUDA=0 (argv[1] is the cap) */
+    const int serve = getenv("SERVE") && atoi(getenv("SERVE"));
+    if (serve) {
+        dir = getenv("SNAP");
+        if (getenv("CTX") && atoi(getenv("CTX")) > 0) M.ctx = atoi(getenv("CTX"));
+#ifdef NC_CUDA
+        cuda = !(getenv("COLI_CUDA") && !strcmp(getenv("COLI_CUDA"), "0"));
+#endif
+        if (getenv("NC_CACHE_GB")) cache_gb = atof(getenv("NC_CACHE_GB"));
+    }
+    for (int i = 1; i < argc && !serve; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "--prompt-file") && i + 1 < argc) pfile = argv[++i];
@@ -625,7 +772,7 @@ int main(int argc, char **argv) {
         char *b = xm((size_t)l + 1); if (fread(b, 1, (size_t)l, f) != (size_t)l) l = 0; b[l] = 0; fclose(f); prompt = b;
     }
     if (M.ctx < 64) M.ctx = 64;
-    if (!dir || (!prompt && !idarg && !chat)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
+    if (!dir || (!serve && !prompt && !idarg && !chat)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
     double t0 = now();
     load(dir);
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
@@ -634,7 +781,10 @@ int main(int argc, char **argv) {
     char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
-    if (cuda && nc_cuda_init(&M, cache_gb)) return 1;
+    if (cuda && nc_cuda_init(&M, cache_gb)) {
+        if (!serve) return 1;
+        fprintf(stderr, "nemochonk: no CUDA card, the CPU\n"); cuda = 0;   /* the gateway's engine still serves */
+    }
     if (cuda && !getenv("NC_NO_WARM")) nc_cuda_warm(&M, usage);
 #else
     (void)cache_gb;
@@ -647,6 +797,13 @@ int main(int argc, char **argv) {
         if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; }
         if (mtp_depth > 8) mtp_depth = 8;
         g_hf = xm((size_t)M.dim * 4);
+    }
+    if (serve) {
+        const int rc = run_serve(&T, cuda);
+#ifdef NC_CUDA
+        if (cuda && !getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage);
+#endif
+        return rc;
     }
     if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;

@@ -2205,6 +2205,26 @@ extern "C" int nc_cuda_mtp(NcModel *m, const int *toks, int T, int pos0) {
 
 /* after a verify step: keep its first n tokens (1..T); the GDP states back to the n-th's, the position after it (the
  * K/V past it are written over by the next tokens) */
+/* the recurrent state (the GDP layers' states and conv histories; the K/V caches are by position): op 0 to zero
+ * (a new conversation), 1 kept aside (a checkpoint: the server's turn that may be re-sent), 2 back from it */
+extern "C" void nc_cuda_state(NcModel *m, int op) {
+    static float **keep = nullptr;
+    CK(cudaStreamSynchronize(D.st));
+    if (op == 1 && !keep) keep = (float **)calloc((size_t)m->nb * 4, sizeof(float *));
+    for (int i = 0; i < m->nb; i++) {
+        Block *B = &m->b[i]; DBlock *d = &D.b[i];
+        if (B->mixer != 'M') continue;
+        float *a[4] = {d->st, d->hq, d->hk, d->hv};
+        const size_t n[4] = {(size_t)m->gH * m->gdv * m->gdk, (size_t)B->wq.O * 3, (size_t)B->wk.O * 3, (size_t)B->wv.O * 3};
+        for (int j = 0; j < 4; j++) {
+            if (op == 0) CK(cudaMemset(a[j], 0, n[j] * 4));
+            else if (op == 1) { float *&k = keep[(size_t)i * 4 + j]; if (!k) k = (float *)dmalloc(n[j] * 4); CK(cudaMemcpy(k, a[j], n[j] * 4, cudaMemcpyDeviceToDevice)); }
+            else if (keep) CK(cudaMemcpy(a[j], keep[(size_t)i * 4 + j], n[j] * 4, cudaMemcpyDeviceToDevice));
+        }
+    }
+    g_vw_n = 0;
+}
+
 extern "C" void nc_cuda_keep(NcModel *m, int n) {
     if (g_vw_pos0 < 0 || n < 1 || n > g_vw_n) return;
     if (n < g_vw_n)
