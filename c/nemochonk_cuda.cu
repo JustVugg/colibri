@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -781,6 +781,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_ATTN_TC"); D.attn_tc = !e || atoi(e); }
     { const char *e = getenv("NC_GEMM_TC"); D.gemm_tc = !e || atoi(e); }
     { const char *e = getenv("NC_SGEMM"); D.sgemm = !e || atoi(e); }
+    { const char *e = getenv("NC_GDP_ROWS"); D.gdp2 = e ? atoi(e) : 16; }
     CK(cudaFuncSetAttribute((const void *)k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96; }
     if (m->hd != 256 || m->nh > AT_H) D.split_attn = 0;
@@ -1268,6 +1269,93 @@ __global__ void __launch_bounds__(256) k_gdp_seq(const float *Q, const float *P,
 #pragma unroll
     for (int c = 0; c < 32; c++) Sr[c] = st[c];
 }
+/* the GDP scan's work that needs no order, for every row of the chunk at once: a head's q and k RMS-normalized in
+ * place (q with 1/sqrt(dk) more), the decay's factor and the three betas' sigmoids in place in the gates */
+__global__ void __launch_bounds__(128) k_gdp_prep(float *Q, float *G, int ldg, GdpP p) {
+    const int t = blockIdx.x, h = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, dk = 128, nh = 3, C = p.Cq + p.Ck + p.Cv;
+    float *v = Q + (size_t)t * C + (w ? p.Cq + ((size_t)h * nh + w - 1) * dk : (size_t)h * dk);
+    float x[4], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) { x[i] = v[lane + 32 * i]; ss += x[i] * x[i]; }
+    ss = wsum(ss);
+    const float r = (w ? 1.f : rsqrtf((float)dk)) / sqrtf(ss + 1e-6f);
+#pragma unroll
+    for (int i = 0; i < 4; i++) v[lane + 32 * i] = x[i] * r;
+    float *Gr = G + (size_t)t * ldg;
+    if (w == 0 && lane == 0) { const float dec = Gr[h] + p.dtb[h], sp = dec > 20.f ? dec : log1pf(expf(dec)); Gr[h] = expf(-expf(p.A[h]) * sp); }
+    if (w == 0 && lane >= 1 && lane <= 3) Gr[p.H + h * nh + lane - 1] = sigm(Gr[p.H + h * nh + lane - 1]);
+}
+/* the scan itself: a block a head's GR rows of the state (they are independent of each other), a row's 128 columns
+ * over 16 threads; the next row's q, k and v loaded while this one is worked, one barrier a row; y = (S q) silu(z),
+ * normalized after (k_gdp_out) */
+template <int GR>
+__global__ void __launch_bounds__(GR * 16) k_gdp_seq2(const float *Q, const float *P, int ldp, const float *G, int ldg, float *Y, GdpP p, int nt) {
+    constexpr int NT = GR * 16, NL = 128 + 3 * 128 + 3 * GR + 4;
+    const int h = blockIdx.x, a0 = blockIdx.y * GR, tid = threadIdx.x, a = tid >> 4, part = tid & 15, dk = 128, dv = 64, nh = 3, C = p.Cq + p.Ck + p.Cv;
+    __shared__ float buf[2][NL];   /* q, k0..k2, v0..v2 (the block's rows), the decay, the betas */
+    float *Sr = p.st + ((size_t)h * dv + a0 + a) * dk + part * 8;
+    float st[8];
+#pragma unroll
+    for (int c = 0; c < 8; c++) st[c] = Sr[c];
+    auto src = [&](int t, int i) -> float {
+        const float *qr = Q + (size_t)t * C;
+        if (i < 128) return qr[h * dk + i];
+        if (i < 512) return qr[p.Cq + h * nh * dk + i - 128];
+        if (i < 512 + 3 * GR) { const int j = i - 512; return qr[p.Cq + p.Ck + h * nh * dv + (j / GR) * dv + a0 + j % GR]; }
+        const int j = i - 512 - 3 * GR; return G[(size_t)t * ldg + (j ? p.H + h * nh + j - 1 : h)];
+    };
+    constexpr int PER = (NL + NT - 1) / NT;
+    float pre[PER];
+#pragma unroll
+    for (int u = 0; u < PER; u++) { const int i = tid + u * NT; if (i < NL) buf[0][i] = src(0, i); }
+    __syncthreads();
+    for (int t = 0; t < nt; t++) {
+        const float *cb = buf[t & 1];
+        if (t + 1 < nt) {
+#pragma unroll
+            for (int u = 0; u < PER; u++) { const int i = tid + u * NT; if (i < NL) pre[u] = src(t + 1, i); }
+        }
+        const float z = P[(size_t)t * ldp + C + h * dv + a0 + a];
+        const float al = cb[512 + 3 * GR];
+#pragma unroll
+        for (int c = 0; c < 8; c++) st[c] *= al;
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const float *kj = cb + 128 + j * 128 + part * 8; float u = 0.f;
+#pragma unroll
+            for (int c = 0; c < 8; c++) u += st[c] * kj[c];
+            u += __shfl_xor_sync(0xffffffffu, u, 1); u += __shfl_xor_sync(0xffffffffu, u, 2);
+            u += __shfl_xor_sync(0xffffffffu, u, 4); u += __shfl_xor_sync(0xffffffffu, u, 8);
+            const float d = cb[512 + 3 * GR + 1 + j] * (cb[512 + j * GR + a] - u);
+#pragma unroll
+            for (int c = 0; c < 8; c++) st[c] += d * kj[c];
+        }
+        float o = 0.f; const float *qp = cb + part * 8;
+#pragma unroll
+        for (int c = 0; c < 8; c++) o += st[c] * qp[c];
+        o += __shfl_xor_sync(0xffffffffu, o, 1); o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o += __shfl_xor_sync(0xffffffffu, o, 4); o += __shfl_xor_sync(0xffffffffu, o, 8);
+        if (!part) Y[(size_t)t * p.H * dv + h * dv + a0 + a] = o * siluf(z);
+        if (t + 1 < nt) {
+            float *nb = buf[(t + 1) & 1];
+#pragma unroll
+            for (int u = 0; u < PER; u++) { const int i = tid + u * NT; if (i < NL) nb[i] = pre[u]; }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int c = 0; c < 8; c++) Sr[c] = st[c];
+}
+/* the scan's rows RMS-normalized a head at a time, with the output norm's weights; a block a row of the chunk */
+__global__ void __launch_bounds__(256) k_gdp_out(float *Y, GdpP p) {
+    const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, dv = 64;
+    for (int h = w; h < p.H; h += 8) {
+        float *y = Y + ((size_t)t * p.H + h) * dv;
+        const float a = y[lane], b = y[lane + 32];
+        const float r = rsqrtf(wsum(a * a + b * b) / dv + p.eps);
+        y[lane] = a * r * p.on[h * dv + lane]; y[lane + 32] = b * r * p.on[h * dv + lane + 32];
+    }
+}
 /* the chunk's K/V rows into the caches */
 __global__ void k_kvput_b(float *kc, float *vc, const float *P, int ldp, int qd, int kd, int pos0) {
     const float *r = P + (size_t)blockIdx.x * ldp;
@@ -1400,7 +1488,13 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps};
                     const int Cc = B->wq.O + B->wk.O + B->wv.O;
                     k_gdp_conv_b<<<(Cc + 255) / 256, 256, 0, D.st>>>(PF.P, d->qkvg.O, PF.Q, g, nt);
-                    k_gdp_seq<<<m->gH, 256, 0, D.st>>>(PF.Q, PF.P, d->qkvg.O, PF.G, d->gates.O, PF.Y, g, nt);
+                    if (D.gdp2 && m->gdk == 128 && m->gdv == 64 && m->gnh == 3) {
+                        k_gdp_prep<<<dim3(nt, m->gH), 128, 0, D.st>>>(PF.Q, PF.G, d->gates.O, g);
+                        if (D.gdp2 == 8) k_gdp_seq2<8><<<dim3(m->gH, 8), 128, 0, D.st>>>(PF.Q, PF.P, d->qkvg.O, PF.G, d->gates.O, PF.Y, g, nt);
+                        else if (D.gdp2 == 32) k_gdp_seq2<32><<<dim3(m->gH, 2), 512, 0, D.st>>>(PF.Q, PF.P, d->qkvg.O, PF.G, d->gates.O, PF.Y, g, nt);
+                        else k_gdp_seq2<16><<<dim3(m->gH, 4), 256, 0, D.st>>>(PF.Q, PF.P, d->qkvg.O, PF.G, d->gates.O, PF.Y, g, nt);
+                        k_gdp_out<<<nt, 256, 0, D.st>>>(PF.Y, g);
+                    } else k_gdp_seq<<<m->gH, 256, 0, D.st>>>(PF.Q, PF.P, d->qkvg.O, PF.G, d->gates.O, PF.Y, g, nt);
                     gemm_b(U, PF.Y, d->wo, nt);
                 } else {
                     gemm_b(PF.P, PF.x, d->qkv, nt);
