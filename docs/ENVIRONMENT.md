@@ -1143,6 +1143,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_LOOKUP_MIN` | 3 | Prompt lookup: the shortest suffix that proposes a draft. |
 | `NC_LOOKUP_FAKE` | off | Measurement: a verify step every token. |
 | `NC_INST` | off | `--prompt`: the prompt inside `<s>[INST] ... [/INST]`. |
+| `NC_GPU_LIB` | beside the program | Builds that load the GPU path at start (Windows `HIP_DLL=1`, `NC_GPU_DLL=1`): the library's path, instead of `nemochonk_hip.dll` (Windows) or `libnemochonk_gpu.so` beside the engine. Not found: the CPU. |
 | `NC_VISION` | 1 | Serve: the vision tower (the container's `mmproj.gguf`) loaded at the first picture, the engine saying `vision=1`. 0: text only. |
 | `NC_VISION_DUMP` | unset | A path: each picture's rows from the tower written there, raw f32, for a check against a reference. |
 | `NC_VISION_GPU` | 1 | CUDA build: the vision tower's products on the card, a matrix up for them and the buffers freed after the picture (the CPU when the card has no room). 0: the CPU. |

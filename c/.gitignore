@@ -91,3 +91,5 @@ tests/nc_mma_check_tc
 tests/nc_mma_check_emu
 tests/nc_mma_check_tc.exe
 tests/nc_mma_check_emu.exe
+libnemochonk_gpu.so
+nemochonk_hip.dll

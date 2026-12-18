@@ -26,6 +26,11 @@
 #include <time.h>
 #include "nemochonk.h"
 #include "nemochonk_mma.cuh"
+#ifdef NC_GPU_LIB   /* built as the library the engine loads (nemochonk.h's NcGpu): the CPU experts are the host's */
+static NcHost g_host;
+#define nc_cpu_expert(...) g_host.expert(__VA_ARGS__)
+#define nc_cpu_expert_rows(...) g_host.expert_rows(__VA_ARGS__)
+#endif
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "nemochonk cuda: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 #define KMAX 16
@@ -3316,3 +3321,20 @@ extern "C" void nc_cuda_stats(char *out, int n) {
     snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld of them on the CPU%s", D.hits, D.misses, D.hits + D.misses ? 100.0 * D.hits / (D.hits + D.misses) : 0.0, D.cpu_n, D.skipped ? ", some skipped (NC_TAIL_SKIP)" : "");
     if (D.scr_n) fprintf(stderr, "nemochonk cuda: screen check: %lld tokens, %lld with other picks than the whole product\n", D.scr_n, D.scr_bad);
 }
+
+#ifdef NC_GPU_LIB
+#ifdef _WIN32
+#define NC_EXPORT __declspec(dllexport)
+#else
+#define NC_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" NC_EXPORT int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
+    if (abi != NC_GPU_ABI || !host || !host->expert || !host->expert_rows || !gpu) return 0;
+    g_host = *host;
+    gpu->init = nc_cuda_init; gpu->forward = nc_cuda_forward; gpu->stats = nc_cuda_stats; gpu->forward_t = nc_cuda_forward_t;
+    gpu->keep = nc_cuda_keep; gpu->mtp = nc_cuda_mtp; gpu->state = nc_cuda_state; gpu->prefill = nc_cuda_prefill;
+    gpu->warm = nc_cuda_warm; gpu->save_usage = nc_cuda_save_usage;
+    gpu->vis_mm = nc_cuda_vis_mm; gpu->vis_attn = nc_cuda_vis_attn; gpu->vis_free = nc_cuda_vis_free;
+    return 1;
+}
+#endif

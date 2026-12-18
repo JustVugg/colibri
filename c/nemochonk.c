@@ -28,6 +28,64 @@
 
 #include "nemochonk.h"
 #include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
+#ifdef NC_GPU_DLL
+/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): nemochonk_hip.dll beside the program on Windows,
+ * libnemochonk_gpu.so on Linux; NC_GPU_LIB names another. Not there: the CPU */
+#ifdef _WIN32
+#include <windows.h>
+#define NC_GPU_LIBNAME "nemochonk_hip.dll"
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#define NC_GPU_LIBNAME "libnemochonk_gpu.so"
+#endif
+static NcGpu g_gpu;
+static int nc_gpu_load(void) {
+    char path[4096] = "";
+    const char *env = getenv("NC_GPU_LIB");
+    if (env && *env) snprintf(path, sizeof path, "%s", env);
+    else {   /* beside the program */
+#ifdef _WIN32
+        DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+        if (n == 0 || n >= sizeof path) path[0] = 0;
+#else
+        ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+        path[n > 0 ? n : 0] = 0;
+#endif
+        char *cut = strrchr(path, '/'), *cut2 = strrchr(path, '\\');
+        if (!cut || (cut2 && cut2 > cut)) cut = cut2;
+        if (cut) cut[1] = 0; else path[0] = 0;
+        strncat(path, NC_GPU_LIBNAME, sizeof path - strlen(path) - 1);
+    }
+#ifdef _WIN32
+    HMODULE h = LoadLibraryA(path);
+    nc_gpu_open_fn open = h ? (nc_gpu_open_fn)(void (*)(void))GetProcAddress(h, "nc_gpu_open") : NULL;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    nc_gpu_open_fn open = h ? (nc_gpu_open_fn)dlsym(h, "nc_gpu_open") : NULL;
+#endif
+    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows};
+    if (!open || !open(NC_GPU_ABI, &host, &g_gpu)) {
+        fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
+        return 0;
+    }
+    fprintf(stderr, "nemochonk: the GPU path from %s\n", path);
+    return 1;
+}
+#define nc_cuda_init(...) g_gpu.init(__VA_ARGS__)
+#define nc_cuda_forward(...) g_gpu.forward(__VA_ARGS__)
+#define nc_cuda_stats(...) g_gpu.stats(__VA_ARGS__)
+#define nc_cuda_forward_t(...) g_gpu.forward_t(__VA_ARGS__)
+#define nc_cuda_keep(...) g_gpu.keep(__VA_ARGS__)
+#define nc_cuda_mtp(...) g_gpu.mtp(__VA_ARGS__)
+#define nc_cuda_state(...) g_gpu.state(__VA_ARGS__)
+#define nc_cuda_prefill(...) g_gpu.prefill(__VA_ARGS__)
+#define nc_cuda_warm(...) g_gpu.warm(__VA_ARGS__)
+#define nc_cuda_save_usage(...) g_gpu.save_usage(__VA_ARGS__)
+#define nc_cuda_vis_mm(...) g_gpu.vis_mm(__VA_ARGS__)
+#define nc_cuda_vis_attn g_gpu.vis_attn
+#define nc_cuda_vis_free(...) g_gpu.vis_free(__VA_ARGS__)
+#endif
 
 static NcModel M;
 static shards g_S;
@@ -884,6 +942,12 @@ int main(int argc, char **argv) {
     char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
+#ifdef NC_GPU_DLL
+    if (cuda && !nc_gpu_load()) {
+        if (!serve) return 1;
+        cuda = 0;   /* the gateway's engine still serves, on the CPU */
+    }
+#endif
     if (cuda && nc_cuda_init(&M, cache_gb)) {
         if (!serve) return 1;
         fprintf(stderr, "nemochonk: no CUDA card, the CPU\n"); cuda = 0;   /* the gateway's engine still serves */

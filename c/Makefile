@@ -1006,7 +1006,7 @@ glm: colibri$(EXE)
 # rewrite it ONLY when they change (evaluated here at parse time, so the file's
 # timestamp moves exactly when the config moves). The binary and CUDA/loader objects depend
 # on it, so they relink on a config change and stay put otherwise. (#306)
-BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)
+BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)|NC_GPU_DLL=$(NC_GPU_DLL)
 BUILD_CONFIG_OLD := $(shell cat .build-config 2>/dev/null)
 ifneq "$(BUILD_CONFIG)" "$(BUILD_CONFIG_OLD)"
 # $(file ...) writes via make's own primitive (GNU Make >= 4.0, 2013), NOT by
@@ -1033,26 +1033,37 @@ colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ
 
 # NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c, the container from
 # tools/convert_nemochonk_int4.py). CUDA=1 links its own kernels (nemochonk_cuda.cu): the
-# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too).
+# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). NC_GPU_DLL=1
+# builds an engine that loads them at start instead, from libnemochonk_gpu.so (make
+# libnemochonk_gpu.so): the loader a Windows engine needs for a library built by another compiler.
 NC_CUDA_OBJ =
 NC_CUDA_CFLAGS =
+NC_GPU_LIBS =
+NC_GPUCC = "$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp
 ifeq ($(CUDA),1)
 NC_CUDA_OBJ = nemochonk_cuda.o
 NC_CUDA_CFLAGS = -DNC_CUDA
+endif
+ifeq ($(NC_GPU_DLL),1)
+NC_CUDA_OBJ =
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+NC_GPU_LIBS = -ldl
 endif
 ifneq ($(EXE),)
 .PHONY: nemochonk
 nemochonk: nemochonk$(EXE)
 endif
 nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
-	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp -c nemochonk_cuda.cu -o nemochonk_cuda.o
+	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
+libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
+	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@
 # nemochonk_mma.cuh's tensor-core instructions and their shuffle versions (NC_EMU_MMA, AMD's) against a CPU product
 .PHONY: nc-mma-check
 nc-mma-check:
 	"$(NVCC)" $(NVCCFLAGS) tests/nc_mma_check.cu -o tests/nc_mma_check_tc$(EXE) && ./tests/nc_mma_check_tc$(EXE)
 	"$(NVCC)" $(NVCCFLAGS) -DNC_EMU_MMA tests/nc_mma_check.cu -o tests/nc_mma_check_emu$(EXE) && ./tests/nc_mma_check_emu$(EXE)
 nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
-	$(CC) $(CFLAGS) $(NC_CUDA_CFLAGS) nemochonk.c $(NC_CUDA_OBJ) -o nemochonk$(EXE) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(NC_CUDA_CFLAGS) nemochonk.c $(NC_CUDA_OBJ) -o nemochonk$(EXE) $(LDFLAGS) $(NC_GPU_LIBS)
 
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config

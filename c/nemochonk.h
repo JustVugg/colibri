@@ -80,6 +80,32 @@ void nc_cuda_vis_free(void);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
+
+/* The GPU path as a library the engine loads at run time (Windows: nemochonk_hip.dll, built by hipcc, which a MinGW
+ * engine cannot link; Linux: libnemochonk_gpu.so, to check the same loader with CUDA). Its one export, nc_gpu_open,
+ * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
+ * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
+#define NC_GPU_ABI 1
+typedef struct {
+    void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
+    void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
+} NcHost;
+typedef struct {
+    int  (*init)(NcModel *m, double cache_gb);
+    void (*forward)(NcModel *m, int tok, float *logits, int k, int *top_ids, float *top_vals);
+    void (*stats)(char *out, int n);
+    void (*forward_t)(NcModel *m, const int *toks, int t, int k, int *top_ids, float *top_vals, int save);
+    void (*keep)(NcModel *m, int n);
+    int  (*mtp)(NcModel *m, const int *toks, int t, int pos0);
+    void (*state)(NcModel *m, int op);
+    void (*prefill)(NcModel *m, const int *toks, int n);
+    void (*warm)(NcModel *m, const char *usage_path);
+    void (*save_usage)(NcModel *m, const char *usage_path);
+    int  (*vis_mm)(const void *w, int bf16, int O, int I, const float *x, int S, float *y);
+    int  (*vis_attn)(const float *q, const float *k, const float *v, float *att, int N, int H, int hd, float scale);
+    void (*vis_free)(void);
+} NcGpu;
+typedef int (*nc_gpu_open_fn)(int abi, const NcHost *host, NcGpu *gpu);
 #ifdef __cplusplus
 }
 #endif
