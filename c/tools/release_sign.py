@@ -265,7 +265,7 @@ def release(tag, key_path, repo=DEFAULT_REPO, publish=False, yes=False, run=gh, 
     sc.check_signature(raw, sig, keys=trusted)
     with tempfile.TemporaryDirectory() as work:
         path = os.path.join(work, INDEX_NAME + ".sig")
-        with open(path, "w", encoding="ascii") as f:
+        with open(path, "w", encoding="ascii", newline="\n") as f:   # the same bytes from Windows: no CR before the newline
             f.write(sig)
         run(["release", "upload", tag, path, "--clobber", "--repo", repo])
     # what GitHub serves now: the same index, and a signature over it
@@ -320,7 +320,7 @@ def main(argv=None):
             seed = open_key(a.key)
             with open(a.file, "rb") as f:
                 data = f.read()
-            with open(a.file + ".sig", "w", encoding="ascii") as f:
+            with open(a.file + ".sig", "w", encoding="ascii", newline="\n") as f:
                 f.write(sign_bytes(seed, data))
             print(f"{a.file}.sig")
         else:
