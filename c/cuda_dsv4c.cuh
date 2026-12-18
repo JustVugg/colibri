@@ -599,6 +599,121 @@ __global__ void __launch_bounds__(256) ccd_pa1_out_k(const float *win, const flo
         out[p.o_off + s * p.o_row + h * hd + d0 + ib] = (p.flags & 1) ? ccd_bf16r(o) : o;
     }
 }
+/* a decode step's rows at hd 512, split over the list (the reference engine's split-KV decode attention, attn_part
+ * and attn_merge, on colibri's f32 rows): a block (8 heads, a chunk of 32 listed rows, a row of the step) stages its
+ * rows in shared memory once for its heads (a warp a row, a lane 16 values, every load before the dots), the heads'
+ * scores, a softmax a head over the chunk, the partial output (a thread 2 values of every head) with the chunk's max
+ * and sum; then a block a (head, row) merges the chunks and the sink. The sums run in another order than the three
+ * kernels above (the same values to a few 1e-7). A -1 in the list weighs 0 (its score -inf, its row not read). */
+#define CCD_PS_G 8
+#define CCD_PS_R 32
+__global__ void __launch_bounds__(256) ccd_ps_part_k(const float *__restrict__ q, const float *__restrict__ win,
+                                                     const float *__restrict__ cmp, const int *__restrict__ list,
+                                                     float *__restrict__ part, float *__restrict__ ml, int nsplit, CcDsAttn p) {
+    COLI_PDL_WAIT();
+    extern __shared__ __align__(16) float ps_rows[];   /* [CCD_PS_R][512] */
+    __shared__ float sc[CCD_PS_G][CCD_PS_R];
+    __shared__ float mloc[CCD_PS_G], lloc[CCD_PS_G];
+    __shared__ int ok[CCD_PS_R];
+    const int hg = blockIdx.x, chunk = blockIdx.y, s = blockIdx.z, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int j0 = chunk * CCD_PS_R, n = p.cnt;
+    if (j0 >= n) return;
+    const int nr = n - j0 < CCD_PS_R ? n - j0 : CCD_PS_R, lb = p.l_off + s * p.l_row;
+    float4 qv[CCD_PS_G][4];
+#pragma unroll
+    for (int g = 0; g < CCD_PS_G; g++) {
+        const float4 *qp = (const float4 *)(q + p.q_off + s * p.q_row + (hg * CCD_PS_G + g) * 512 + lane * 16);
+#pragma unroll
+        for (int x = 0; x < 4; x++) qv[g][x] = qp[x];
+    }
+    constexpr int RPW = CCD_PS_R / 8;
+    float4 ra[RPW][4];
+    const float *src[RPW];
+#pragma unroll
+    for (int i = 0; i < RPW; i++) {
+        const int jj = wp + 8 * i;
+        src[i] = nullptr;
+        if (jj < nr) {
+            const int e = list[lb + j0 + jj];
+            src[i] = e < 0 ? nullptr : e < p.nwin ? win + p.w_off + (size_t)e * 512 : cmp + p.c_off + (size_t)(e - p.nwin) * 512;
+            if (lane == 0) ok[jj] = e >= 0;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RPW; i++)
+        if (src[i]) {
+#pragma unroll
+            for (int x = 0; x < 4; x++) ra[i][x] = *(const float4 *)(src[i] + lane * 16 + 4 * x);
+        }
+#pragma unroll
+    for (int i = 0; i < RPW; i++) {
+        const int jj = wp + 8 * i;
+        if (jj >= nr) continue;
+        float4 *dst = (float4 *)(ps_rows + jj * 512 + lane * 16);
+        const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int x = 0; x < 4; x++) dst[x] = src[i] ? ra[i][x] : z;
+#pragma unroll
+        for (int g = 0; g < CCD_PS_G; g++) {
+            float d = 0.f;
+#pragma unroll
+            for (int x = 0; x < 4; x++) d += qv[g][x].x * ra[i][x].x + qv[g][x].y * ra[i][x].y + qv[g][x].z * ra[i][x].z + qv[g][x].w * ra[i][x].w;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o, 32);
+            if (lane == 0) sc[g][jj] = src[i] ? d * p.scale : CC_DS_NEG_INF;
+        }
+    }
+    __syncthreads();
+    for (int g = wp; g < CCD_PS_G; g += 8) {
+        float m = CC_DS_NEG_INF;
+        for (int j = lane; j < nr; j += 32) m = fmaxf(m, sc[g][j]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o, 32));
+        if (m == CC_DS_NEG_INF) m = -1.0e30f;   /* a chunk of -1 only: its weights 0 */
+        float l = 0.f;
+        for (int j = lane; j < nr; j += 32) { const float w = expf(sc[g][j] - m); sc[g][j] = w; l += w; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o, 32);
+        if (lane == 0) { mloc[g] = m; lloc[g] = l; }
+    }
+    __syncthreads();
+    float o0[CCD_PS_G], o1[CCD_PS_G];
+#pragma unroll
+    for (int g = 0; g < CCD_PS_G; g++) o0[g] = o1[g] = 0.f;
+    const int c = tid * 2;
+    for (int j = 0; j < nr; j++) {
+        if (!ok[j]) continue;
+        const float2 v = *(const float2 *)(ps_rows + j * 512 + c);
+#pragma unroll
+        for (int g = 0; g < CCD_PS_G; g++) { const float w = sc[g][j]; o0[g] += w * v.x; o1[g] += w * v.y; }
+    }
+#pragma unroll
+    for (int g = 0; g < CCD_PS_G; g++) {
+        const size_t bi = ((size_t)s * p.H + hg * CCD_PS_G + g) * nsplit + chunk;
+        *(float2 *)(part + bi * 512 + c) = make_float2(o0[g], o1[g]);
+        if (tid == 0) { ml[bi * 2] = mloc[g]; ml[bi * 2 + 1] = lloc[g]; }
+    }
+}
+__global__ void __launch_bounds__(256) ccd_ps_merge_k(const float *__restrict__ part, const float *__restrict__ ml,
+                                                      const float *__restrict__ prm, float *__restrict__ out, int nsplit, CcDsAttn p) {
+    COLI_PDL_WAIT();
+    const int h = blockIdx.x, s = blockIdx.y, ns = (p.cnt + CCD_PS_R - 1) / CCD_PS_R;
+    const size_t base = ((size_t)s * p.H + h) * nsplit;
+    const float sink = prm[p.sink_off + h];
+    float M = sink;
+    for (int k = 0; k < ns; k++) M = fmaxf(M, ml[(base + k) * 2]);
+    float den = expf(sink - M);
+    for (int k = 0; k < ns; k++) den += ml[(base + k) * 2 + 1] * expf(ml[(base + k) * 2] - M);
+    const int c = threadIdx.x * 2;
+    float a0 = 0.f, a1 = 0.f;
+    for (int k = 0; k < ns; k++) {
+        const float w = expf(ml[(base + k) * 2] - M);
+        const float2 v = *(const float2 *)(part + (base + k) * 512 + c);
+        a0 += w * v.x; a1 += w * v.y;
+    }
+    float *ov = out + p.o_off + s * p.o_row + h * 512;
+    ov[c] = a0 / den; ov[c + 1] = a1 / den;
+}
 #define CC_DS_PA_MIN 8
 #define CC_DS_PA_MB 64
 static CcBuf *g_ccd_scr, *g_ccd_den;
@@ -620,6 +735,34 @@ static int cc_ds_attn(CcBuf *q, CcBuf *win, CcBuf *cmp, CcBuf *list, CcBuf *prm,
         if (R > p->S) R = p->S;
         if (!cc_reserve(&g_ccd_scr, (size_t)R * per, CC_DEV) || !cc_reserve(&g_ccd_den, (size_t)R * p->H * sizeof(float), CC_DEV))
             return 0;
+        /* a few rows at hd 512 (decode): split over the list (ccd_ps_part_k; COLI_CUDA_DSV4_PS=0: the three kernels
+         * below; their bf16 weights, flags 1, too). Off on HIP until measured there (COLI_CUDA_DSV4_PS=1). */
+        const char *g = getenv("COLI_CUDA_DSV4_PS");   /* read each call, as e and f (the tests) */
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+        const int ps = g && *g == '1';
+#else
+        const int ps = !(g && *g == '0');
+#endif
+        const int ns = (p->cnt + CCD_PS_R - 1) / CCD_PS_R;
+        const size_t pbytes = (size_t)p->S * p->H * ns * 512 * sizeof(float), smem = (size_t)CCD_PS_R * 512 * sizeof(float);
+        /* the shared memory past 48 KiB, asked once a device (a card that has not 64 KiB more for a block: the three kernels) */
+        static unsigned asked = 0u, can = 0u;
+        const unsigned bit = c->device >= 0 && c->device < 32 ? 1u << c->device : 0u;
+        if (ps && bit && !(asked & bit)) {
+            asked |= bit;
+            if (cudaFuncSetAttribute(ccd_ps_part_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess) can |= bit;
+            else (void)cudaGetLastError();
+        }
+        if (ps && (can & bit) && p->S < CC_DS_PA_MIN && small == 1 && !(p->flags & 1) && p->hd == 512 && p->H % CCD_PS_G == 0 &&
+            pbytes <= ((size_t)CC_DS_PA_MB << 20) && !(p->w_off % 4) && !(p->c_off % 4) && !(p->q_off % 4) && !(p->q_row % 4)) {
+            if (!cc_reserve(&g_ccd_scr, pbytes, CC_DEV) || !cc_reserve(&g_ccd_den, (size_t)p->S * p->H * ns * 2 * sizeof(float), CC_DEV))
+                return 0;
+            coli_launch(ccd_ps_part_k, dim3((unsigned)(p->H / CCD_PS_G), (unsigned)ns, (unsigned)p->S), 256, smem, c->stream, fp(q), fp(win),
+                        cm, ls, fpw(g_ccd_scr), fpw(g_ccd_den), ns, *p);
+            coli_launch(ccd_ps_merge_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(g_ccd_scr), fp(g_ccd_den), fp(prm),
+                        fpw(out), ns, *p);
+            return launched(c, "ds attn (split)");
+        }
         /* a few rows: 16 heads a block and the score tiles over blocks, for enough blocks */
         const int na = p->S >= CC_DS_PA_MIN ? 4 : 1;
         const unsigned hgs = (unsigned)((p->H + 16 * na - 1) / (16 * na));
