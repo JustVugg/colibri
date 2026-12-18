@@ -1058,16 +1058,22 @@ __global__ void __launch_bounds__(256) ccd_topk_k(const float *scs, int *list, C
     const int keep = topk < valid ? topk : valid;
     for (int k = keep + tid; k < topk; k += 256) list[lb + k] = -1;
     if (keep == 0) return;
+    /* every valid column kept (a context of fewer compressed rows than the top-k: the reference engine's topk_kernel
+     * copies them, k >= n): no key to search, the columns in order - the same list */
+    const int all = keep == valid;
     unsigned K = 0u;
-    for (int bit = 31; bit >= 0; bit--) {
-        const unsigned cand = K | (1u << (unsigned)bit);
-        unsigned cn = 0u;
-        for (int j = tid; j < width; j += 256) { const float v = scs[sb + j]; if (v > CC_DS_NEG_INF && ccd_okey(v) >= cand) cn++; }
-        if (ccd_wsum(cn, cnt, tid) >= (unsigned)keep) K = cand;
+    int need = 0;
+    if (!all) {
+        for (int bit = 31; bit >= 0; bit--) {
+            const unsigned cand = K | (1u << (unsigned)bit);
+            unsigned cn = 0u;
+            for (int j = tid; j < width; j += 256) { const float v = scs[sb + j]; if (v > CC_DS_NEG_INF && ccd_okey(v) >= cand) cn++; }
+            if (ccd_wsum(cn, cnt, tid) >= (unsigned)keep) K = cand;
+        }
+        unsigned ab = 0u;
+        for (int j = tid; j < width; j += 256) { const float v = scs[sb + j]; if (v > CC_DS_NEG_INF && ccd_okey(v) > K) ab++; }
+        need = keep - (int)ccd_wsum(ab, cnt, tid);
     }
-    unsigned ab = 0u;
-    for (int j = tid; j < width; j += 256) { const float v = scs[sb + j]; if (v > CC_DS_NEG_INF && ccd_okey(v) > K) ab++; }
-    const int above = (int)ccd_wsum(ab, cnt, tid), need = keep - above;
     unsigned seen_eq = 0u, placed = 0u;
     for (int j0 = 0; j0 < width; j0 += 256) {
         const int j = j0 + tid;
@@ -1076,7 +1082,7 @@ __global__ void __launch_bounds__(256) ccd_topk_k(const float *scs, int *list, C
         const unsigned key = ok ? ccd_okey(v) : 0u;
         const unsigned eq = ok && key == K ? 1u : 0u;
         const unsigned eq_before = ccd_wscan(eq, cnt, tid) + seen_eq;
-        const int sel = ok && (key > K || (eq == 1u && eq_before < (unsigned)need));
+        const int sel = ok && (all || key > K || (eq == 1u && eq_before < (unsigned)need));
         const unsigned sv = sel ? 1u : 0u;
         const unsigned at = ccd_wscan(sv, cnt, tid) + placed;
         if (sel) {
