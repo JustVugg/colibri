@@ -27,6 +27,7 @@
 #include "coli_env.h"
 
 #include "nemochonk.h"
+#include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
 
 static NcModel M;
 static shards g_S;
@@ -442,7 +443,8 @@ static int mtp_step(float *h, int tok, int pos, float *lg) {
 static void forward(int tok, float *logits) {
     const int D = M.dim;
     float *S = xm((size_t)NS * D * 4), *x = xm((size_t)D * 4), *sc = xm((size_t)D * 4), *U = xm((size_t)D * 4);
-    for (int d = 0; d < D; d++) { float e = bf16_to_f32(M.emb[(size_t)tok * D + d]); for (int s = 0; s < NS; s++) S[s * D + d] = e; }
+    nc_embed_row(&M, tok, M.pos, x);
+    for (int d = 0; d < D; d++) for (int s = 0; s < NS; s++) S[s * D + d] = x[d];
     for (int bi = 0; bi < M.nb; bi++) {
         Block *B = &M.b[bi];
         rd(S, B->rd_att, x); rms(x, B->att_norm, D);
@@ -659,13 +661,75 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
     }
     return r;
 }
+/* ---- pictures: the IMAGE frame's patches (openai_server.py's expand_nemochonk_images) through the vision tower,
+ * its rows read in place of the prompt's [IMG] tokens. The tower is loaded at the first
+ * picture, on the CPU, nothing of it beside the model on the card; a picture's rows are kept by its pixels, so the
+ * next turn of a conversation (which sends its pictures again) costs the tower nothing; and the state goes on past
+ * a picture only when the prompt holds the same picture at the same place ---- */
+#define NC_IMG 10
+static const char *g_dir;
+static MistralVision g_ncv; static int g_ncv_tried;
+static struct { float *pix; uint64_t bytes, digest; int gh, gw; } g_img;        /* the IMAGE frame waiting for its SUBMIT */
+static struct { float *rows; uint64_t digest; int gh, gw, n; } g_rows;          /* the last picture's rows */
+static uint64_t nc_digest(const void *p, size_t n, int gh, int gw) {           /* FNV-1a over the patches and the grid */
+    uint64_t h = 1469598103934665603ull ^ ((uint64_t)gh << 32 | (uint32_t)gw);
+    const unsigned char *b = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+static int nc_has_tower(void) {
+    if (getenv("NC_VISION") && !atoi(getenv("NC_VISION"))) return 0;
+    char p[1200]; snprintf(p, sizeof p, "%s/mmproj.gguf", g_dir);
+    FILE *f = fopen(p, "rb"); if (!f) return 0;
+    fclose(f); return 1;
+}
+/* the rows of the waiting picture placed at the prompt's [IMG] tokens: M.vis_map over ids[0, n). *first: the first
+ * [IMG]; *digest the picture's. NULL, or why not (the gateway's error) */
+static const char *nc_place_picture(const int *ids, int n, int *map, int *first, uint64_t *digest) {
+    if (!g_ncv_tried) {
+        g_ncv_tried = 1;
+        char p[1200]; snprintf(p, sizeof p, "%s/mmproj.gguf", g_dir);
+        const double t0 = now();
+        if (mistral_vision_load(&g_ncv, p, M.dim, M.eps) == 0)
+            fprintf(stderr, "nemochonk: the vision tower, %d layers of %d, loaded in %.1f s\n", g_ncv.depth, g_ncv.hidden, now() - t0);
+    }
+    if (!g_ncv.ready) return "this engine's vision tower did not load (mmproj.gguf)";
+    const int mg = g_ncv.merge, pd = g_ncv.in_ch * g_ncv.patch * g_ncv.patch;
+    if (g_img.gh % mg || g_img.gw % mg || g_img.bytes != (uint64_t)g_img.gh * g_img.gw * pd * sizeof(float))
+        return "IMAGE_BYTES the picture's bytes do not match its grid";
+    const int rows = (g_img.gh / mg) * (g_img.gw / mg);
+    int slots = 0; *first = -1;
+    for (int i = 0; i < n; i++) if (ids[i] == NC_IMG) { if (*first < 0) *first = i; map[i] = slots++; } else map[i] = -1;
+    if (slots != rows) {
+        fprintf(stderr, "nemochonk: the prompt has %d [IMG] tokens, the picture %d rows\n", slots, rows);
+        return "BAD_IMAGE the prompt's [IMG] tokens do not match the picture";
+    }
+    *digest = g_img.digest;
+    if (g_rows.rows && g_rows.digest == g_img.digest && g_rows.gh == g_img.gh && g_rows.gw == g_img.gw) return NULL;
+    free(g_rows.rows); memset(&g_rows, 0, sizeof g_rows);
+    g_rows.rows = malloc((size_t)rows * M.dim * sizeof(float));
+    if (!g_rows.rows) return "BAD_IMAGE no memory for the picture's rows";
+    const double t0 = now();
+    if (mistral_vision_forward(&g_ncv, g_img.pix, g_img.gh, g_img.gw, g_rows.rows) != rows) {
+        free(g_rows.rows); g_rows.rows = NULL; return "BAD_IMAGE the vision tower failed";
+    }
+    fprintf(stderr, "nemochonk: a picture of %d x %d patches, %d rows, the tower %.2f s\n", g_img.gh, g_img.gw, rows, now() - t0);
+    const char *dump = getenv("NC_VISION_DUMP");   /* the rows, raw f32, for a check against a reference */
+    if (dump && *dump) { FILE *f = fopen(dump, "wb"); if (f) { fwrite(g_rows.rows, sizeof(float), (size_t)rows * M.dim, f); fclose(f); } }
+    g_rows.digest = g_img.digest; g_rows.gh = g_img.gh; g_rows.gw = g_img.gw; g_rows.n = rows;
+    return NULL;
+}
+
 static int run_serve(Tok *T, int cuda) {
     coli_serve_stdio_init();
-    if (!coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0")) return 1;
+    const int vision = nc_has_tower();
+    if (!coli_serve_write_ready_caps(stdout, rss_gb(), vision ? "vision=1" : "vision=0")) return 1;
     ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);
     prof.max_header_bytes = 4096; prof.max_payload_bytes = 64ULL << 20; prof.require_exact_lf = 1; prof.require_finite_sampling = 1;
     int *ids = xm((size_t)(M.ctx + 16) * 4), *fed = xm((size_t)(M.ctx + 16) * 4), *ck = xm((size_t)(M.ctx + 16) * 4);
     int nfed = 0, nck = -1;   /* what the state has read; the prompt the checkpoint ends (-1 none) */
+    int *vmap = xm((size_t)(M.ctx + 16) * 4);
+    int pic_at = -1; uint64_t pic_dg = 0;   /* the picture the state has read: its first [IMG], its digest (-1 none) */
     float *lg = xm((size_t)M.out.O * 4);
     char out[512];
     for (;;) {
@@ -676,7 +740,18 @@ static int run_serve(Tok *T, int cuda) {
         if (rr != COLI_SERVE_READ_OK) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
         if (cmd.kind == COLI_SERVE_COMMAND_STOP) { coli_serve_command_dispose(&cmd); break; }
         if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
-        if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) { coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {   /* the picture waits for its SUBMIT */
+            if (!vision) coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported");
+            else {
+                if (g_img.pix) fprintf(stderr, "nemochonk: a second picture before its SUBMIT; the first dropped\n");
+                free(g_img.pix);
+                g_img.bytes = cmd.payload_bytes; g_img.gh = cmd.grid_h; g_img.gw = cmd.grid_w;
+                g_img.pix = (float *)coli_serve_command_take_payload(&cmd);
+                g_img.digest = g_img.pix ? nc_digest(g_img.pix, (size_t)g_img.bytes, g_img.gh, g_img.gw) : 0;
+            }
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
         if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
         const int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
         if (n < 1) { coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
@@ -686,11 +761,22 @@ static int run_serve(Tok *T, int cuda) {
         }
         if (cmd.has_seed) g_rng = cmd.seed * 0x9E3779B97F4A7C15ull + 1;
         int budget = cmd.max_tokens; if (budget > M.ctx - n) budget = M.ctx - n; if (budget < 0) budget = 0;
-        /* where the state starts: at least the prompt's last token is read again, for its logits */
+        int at = -1; uint64_t dg = 0;   /* this prompt's picture */
+        if (g_img.pix) {
+            const char *why = nc_place_picture(ids, n, vmap, &at, &dg);
+            free(g_img.pix); g_img.pix = NULL;
+            if (why) { coli_serve_write_error(stdout, cmd.id, why); coli_serve_command_dispose(&cmd); continue; }
+        }
+        /* where the state starts: at least the prompt's last token is read again, for its logits. Past a picture
+         * only when the state read the same one at the same place: else the same [IMG] ids stand for other rows */
+        int lim = n;
+        if (at != pic_at || dg != pic_dg) { if (at >= 0) lim = at; if (pic_at >= 0 && pic_at < lim) lim = pic_at; }
         int from = 0;
-        if (nfed > 0 && nfed < n && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
-        else if (nck > 0 && nck < n && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
+        if (nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
+        else if (nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
         else state_op(cuda, 0);
+        pic_at = at; pic_dg = dg;
+        if (at >= 0) { M.vis_rows = g_rows.rows; M.vis_map = vmap; M.vis_len = n; }
         M.pos = from;
         coli_serve_write_accept(stdout, cmd.id, n);
         int best[16], K = cmd.temperature > 1e-6f ? 16 : 1; float bv[16];
@@ -709,6 +795,7 @@ static int run_serve(Tok *T, int cuda) {
             if (!((i - from) & 255) && (cancelled = serve_poll_cancel(&prof, cmd.id))) break;
             step(cuda, ids[i], lg, K, best, bv);
         }
+        M.vis_rows = NULL; M.vis_map = NULL; M.vis_len = 0;   /* the answer's tokens are text */
         nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
         if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
         else { nck = -1; state_op(cuda, 0); M.pos = 0; }
@@ -735,7 +822,7 @@ static int run_serve(Tok *T, int cuda) {
         coli_serve_command_dispose(&cmd);
         if (cancelled == 2) break;
     }
-    free(ids); free(fed); free(ck); free(lg);
+    free(ids); free(fed); free(ck); free(lg); free(vmap);
     return 0;
 }
 
@@ -774,7 +861,7 @@ int main(int argc, char **argv) {
     if (M.ctx < 64) M.ctx = 64;
     if (!dir || (!serve && !prompt && !idarg && !chat)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
     double t0 = now();
-    load(dir);
+    load(dir); g_dir = dir;
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
 #ifdef NC_CUDA

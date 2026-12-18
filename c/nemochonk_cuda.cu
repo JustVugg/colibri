@@ -1762,7 +1762,7 @@ static void forward_res(NcModel *m, int K) {
 
 extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *top_ids, float *top_vals) {
     const int Dm = m->dim;
-    for (int d = 0; d < Dm; d++) { union { uint32_t u; float f; } b; b.u = (uint32_t)m->emb[(size_t)tok * Dm + d] << 16; D.h_emb[d] = b.f; }
+    nc_embed_row(m, tok, m->pos, D.h_emb);
     if (D.res && !logits && !D.scr_check && K <= KMAX) {
         forward_res(m, K);
         CK(cudaStreamSynchronize(D.st));
@@ -2072,7 +2072,7 @@ extern "C" void nc_cuda_forward_t(NcModel *m, const int *toks, int T, int K, int
     float *xv[TMAX], *scv[TMAX], *Uv[TMAX], *Pv[TMAX], *Gv[TMAX], *Yv[TMAX], *latv[TMAX], *lat2v[TMAX], *dlatv[TMAX];
     for (int t = 0; t < T; t++) { TokB &b = TB[t]; xv[t] = b.x; scv[t] = b.sc; Uv[t] = b.U; Pv[t] = b.P; Gv[t] = b.G; Yv[t] = b.Y; latv[t] = b.lat; lat2v[t] = b.lat2; dlatv[t] = b.d_lat; }
     for (int t = 0; t < T; t++) {
-        for (int dd = 0; dd < Dm; dd++) { union { uint32_t u; float f; } bb; bb.u = (uint32_t)m->emb[(size_t)toks[t] * Dm + dd] << 16; TB[t].h_emb[dd] = bb.f; }
+        nc_embed_row(m, toks[t], pos0 + t, TB[t].h_emb);
         k_embed<<<12, 256, 0, D.st>>>(TB[t].S, TB[t].d_emb, Dm);
     }
     auto res = [&](int t, int write, const float *wr, const float *rt, const float *f1, const float *n1, float *o1, const float *f2, const float *n2, float *o2) {
@@ -2907,7 +2907,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         for (int c0 = 0; c0 < ns; c0 += PF.C) {   /* the rows into the streams, a sub-chunk through the mapped buffer */
             const int nt = std::min(PF.C, ns - c0);
             CK(cudaStreamSynchronize(D.st));
-            for (int t = 0; t < nt; t++) for (int d = 0; d < Dm; d++) { union { uint32_t u; float f; } b; b.u = (uint32_t)m->emb[(size_t)toks[s0 + c0 + t] * Dm + d] << 16; PF.h_emb[(size_t)t * Dm + d] = b.f; }
+            for (int t = 0; t < nt; t++) nc_embed_row(m, toks[s0 + c0 + t], pos0 + c0 + t, PF.h_emb + (size_t)t * Dm);
             k_embed_b<<<nt, 256, 0, D.st>>>(PF.S + (size_t)c0 * NS * Dm, PF.d_emb, Dm);
         }
         for (int bi = 0; bi < m->nb; bi++) {

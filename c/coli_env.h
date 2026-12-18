@@ -956,6 +956,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"NC_SPLIT_ATTN", CE_BOOL, CE_NEMOCHONK, 0, NULL},
     {"NC_STAGE_PIPE", CE_BOOL, CE_NEMOCHONK, 0, NULL},
     {"NC_TAIL_SKIP", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_VISION", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_VISION_DUMP", CE_STR, CE_NEMOCHONK, 0, NULL},
     {"NGEN",                             CE_INT   , CE_COLIBRI | CE_DSV4 | CE_HY4                   , CE_LAUNCHER             , NULL},
     {"NOGPU",                            CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"NOPACK",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},
@@ -1310,7 +1312,7 @@ static const char *coli_env_suggest(const char *name) {
 /* Set by `coli serve` on the engine it starts and read back by coli, or read only by the
  * gateway (`openai_server.py`), never by an engine: not an unknown variable. */
 static int coli_env_launcher_only(const char *n) {
-    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE");
+    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE") || !strcmp(n, "NC_MAX_IMAGE_TOKENS");
 }
 
 static int coli_env_is_ours(const char *n) {

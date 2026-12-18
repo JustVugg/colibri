@@ -1,6 +1,7 @@
 /* nemochonk.h: the model as nemochonk.c loads it, shared with the CUDA path (nemochonk_cuda.cu). */
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #define NS 3          /* the wide residual's streams */
 
 typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it) */
@@ -42,7 +43,20 @@ typedef struct {
     int dsa_topk, dsa_nh, dsa_hd;   /* the indexer's keys kept a query (2048), its heads and their width; 0 no indexer */
     int mtp;              /* the MTP head loaded: its block b[nb], its input projection and norms */
     Mat mtp_lin; float *mtp_ne, *mtp_nh, *mtp_n;
+    /* a picture's rows (the vision tower's, dim wide) at the prompt's [IMG] positions: vis_map[pos] the row,
+     * -1 the token's own embedding; NULL none */
+    const float *vis_rows; const int *vis_map; int vis_len;
 } NcModel;
+/* the input row of token tok at position pos: the picture's row there, else the token's bf16 embedding */
+static inline void nc_embed_row(const NcModel *m, int tok, int pos, float *out) {
+    const int D = m->dim;
+    if (m->vis_map && pos >= 0 && pos < m->vis_len && m->vis_map[pos] >= 0) {
+        memcpy(out, m->vis_rows + (size_t)m->vis_map[pos] * D, (size_t)D * sizeof(float));
+        return;
+    }
+    const uint16_t *e = m->emb + (size_t)tok * D;
+    for (int d = 0; d < D; d++) { union { uint32_t u; float f; } b; b.u = (uint32_t)e[d] << 16; out[d] = b.f; }
+}
 
 #ifdef __cplusplus
 extern "C" {
