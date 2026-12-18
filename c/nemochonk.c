@@ -58,6 +58,14 @@ static int nc_gpu_load(void) {
         strncat(path, NC_GPU_LIBNAME, sizeof path - strlen(path) - 1);
     }
 #ifdef _WIN32
+    {   /* the HIP runtime from COLI_HIP_RUNTIME_DIR first, by its exact path (backend_loader.c's contract): the library
+         * then binds that one, not whichever amdhip64_7.dll PATH finds */
+        const char *rd = getenv("COLI_HIP_RUNTIME_DIR");
+        if (rd && *rd) {
+            char rp[4096]; snprintf(rp, sizeof rp, "%s\\amdhip64_7.dll", rd);
+            if (!LoadLibraryExA(rp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)) fprintf(stderr, "nemochonk: no HIP runtime at %s\n", rp);
+        }
+    }
     HMODULE h = LoadLibraryA(path);
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)(void (*)(void))GetProcAddress(h, "nc_gpu_open") : NULL;
 #else
