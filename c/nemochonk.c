@@ -16,7 +16,6 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
-#include <sys/mman.h>
 #include <omp.h>
 #include "compat.h"
 #include "json.h"
@@ -25,6 +24,7 @@
 #include "tok.h"
 #include "serve_codec.h"
 #include "serve_poll.h"
+#include "coli_env.h"
 
 #include "nemochonk.h"
 
@@ -94,9 +94,10 @@ static void load(const char *dir) {
 
     st_init(&g_S, dir);
     g_base = xz(sizeof(uint8_t *) * (size_t)g_S.nfd);
-    for (int f = 0; f < g_S.nfd; f++) {
-        g_base[f] = mmap(NULL, (size_t)g_S.sizes[f], PROT_READ, MAP_SHARED, g_S.fds[f], 0);
-        if (g_base[f] == MAP_FAILED) { perror("nemochonk: mmap"); exit(1); }
+    for (int f = 0; f < g_S.nfd; f++) {   /* read only, the files whole (compat.h: a view on Windows) */
+        compat_ro_map mp; const void *d;
+        if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
+        g_base[f] = (uint8_t *)d;
     }
     M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
@@ -540,8 +541,10 @@ static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
     for (int k = 0; k < K; k++) { int b = -1; for (int v = 0; v < M.out.O; v++) { int seen = 0; for (int j = 0; j < k; j++) seen |= best[j] == v; if (!seen && (b < 0 || lg[v] > lg[b])) b = v; } best[k] = b; bv[k] = lg[b]; }
 }
 
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static double now(void) { return compat_now_s(); }
+#ifdef NC_CUDA
 static double g_t_mtp, g_t_ver;   /* (measurement: the MTP rounds' head and verify time) */
+#endif
 
 /* prompt lookup (suffix drafts): the longest suffix of ids[0..n) of at least
  * lmin tokens (up to 16) that occurred before proposes what followed its last earlier occurrence; up to max drafts */
@@ -644,11 +647,7 @@ static int pick(const int *best, const float *bv, int K, float temp, float top_p
     for (int k = 0; k < n; k++) { r -= p[k]; if (r <= 0) return best[k]; }
     return best[n - 1];
 }
-static double rss_gb(void) {
-    FILE *f = fopen("/proc/self/statm", "r"); long a = 0, r = 0;
-    if (f) { if (fscanf(f, "%ld %ld", &a, &r) != 2) r = 0; fclose(f); }
-    return (double)r * 4096.0 / 1e9;
-}
+static double rss_gb(void) { return compat_rss_gb(); }
 static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
     if (!coli_serve_stdin_ready()) return 0;
     ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
@@ -743,6 +742,7 @@ static int run_serve(Tok *T, int cuda) {
 int main(int argc, char **argv) {
     const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL, *chat = NULL; int ngen = 16, top = 5, cuda = 0, mtp_depth = 0; double cache_gb = 0;
     M.ctx = 8192;
+    coli_env_check(CE_NEMOCHONK, "nemochonk");
     /* SERVE=1 (the gateway): the model SNAP, the context CTX, the card unless COLI_CUDA=0 (argv[1] is the cap) */
     const int serve = getenv("SERVE") && atoi(getenv("SERVE"));
     if (serve) {

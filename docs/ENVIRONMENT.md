@@ -1091,6 +1091,59 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_HEAT_HALF` | 32 | Ergo with `ERGO_EVICT=heat`: the lookups of a layer over which a slot's heat halves. |
 | `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
 
+## NemoChonk engine (`nemochonk`)
+
+[NemoChonk-Nano](nemochonk.md) (Mistral 5 Nano, 95B-A7B), from the container of `tools/convert_nemochonk_int4.py`. `SERVE`, `SNAP`, `CTX` and `COLI_CUDA` as every engine reads them; the rest are its own.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NC_CACHE_GB` | the card's free memory | Card memory, in GB, for the expert slots (`--cache-gb`); the rest of the experts are read from RAM or the SSD as they are picked. |
+| `NC_GPU_SHARE` | measured | The share of a step's missing experts computed on the card (the rest on the CPU while it waits). Unset: from the host-to-card link measured at start (0.29-0.35 on PCIe gen4 x8). |
+| `NC_FREE_ALL` | 1 | Every missing expert to the card while a slot is still free (before the pool fills); 0: NC_GPU_SHARE from the first step. |
+| `NC_HIT_FIRST` | 1 | Decode: the experts already on the card run first, the missing ones while they arrive. 0: in the routing's order. |
+| `NC_EARLY` | 1 | Decode: a MoE block's picks are made before its mixer (the shortcut expert reads the block's input), so the missing experts load during the mixer. 0: after it. |
+| `NC_PF_AHEAD` | 4 | Decode: experts staged ahead from the next layer's likely picks; 0 off. |
+| `NC_STAGE_PIPE` | 1 | Decode: a missing expert's pieces copied by every host thread, its upload while the next is staged. 0: one at a time. |
+| `NC_PAIR` | 1 | Verify steps of two tokens: an expert both tokens picked is read once. 0: once a token. |
+| `NC_TAIL_SKIP` | 0 | Decode: picks from this rank on with a small weight are skipped (the route's tail). 0: every pick runs, the exact output. |
+| `NC_RESIDENT` | 1 | When every expert fits on the card: a table on the card says where each one is, and the step runs without waiting on the host. 0: the host's path. |
+| `NC_GRAPH` | 1 | With every expert resident: the step between two attention layers as CUDA graphs. 0: kernel by kernel. |
+| `NC_Q8` | 2 | The 4-bit products' input: 2 quantized to int8 once a product, 1 in every block, 0 the products in float. |
+| `NC_GEMM_TC` | 1 | Prompt: the 4-bit products on int8 tensor cores. 0: the plain kernel. |
+| `NC_GEMM_DB` | 1 | Prompt: the tensor-core products double-buffered. 0: one stage. |
+| `NC_MX_TM` | 64 | Prompt: rows a block of the MXFP4 expert products (64 or 32). |
+| `NC_SGEMM` | 1 | Prompt: the BF16 matrices as a tiled product. 0: row by row. |
+| `NC_GDP_ROWS` | 16 | Prompt: rows a block of the Gated DeltaProduct scan. |
+| `NC_KV16` | 1 | The attention's K/V cache in f16 on the card (the split decode and the tensor-core prompt read it). 0: f32. |
+| `NC_SPLIT_ATTN` | 1 | Decode: the attention over the keys split across blocks and merged. 0: one block a head (and the K/V in f32). |
+| `NC_ATTN_TC` | 1 | Prompt: the attention on f16 tensor cores (mma.sync). 0: the plain kernel (and the K/V in f32). |
+| `NC_ATTN_DMMA` | 1 | Decode: the split attention's scores on f16 tensor cores. 0: the plain kernel. |
+| `NC_ATTN_KS4` | 1 | Decode: the split attention reads four keys a step. 0: one. |
+| `NC_ATTN_ROWS` | 64 | Prompt: query rows a block of the attention (16 or more). |
+| `NC_ATTN_SPLITS` | 8 | Decode: the attention's splits per multiprocessor (at most 1000 in all). |
+| `NC_DSA_TOPK` | the model's (2048) | The keys a query keeps in the sparse attention (DSA). 0: full attention. A test knob at small contexts. |
+| `NC_DSA_MMA` | 1 | Prompt: the DSA indexer's logits on fp8 tensor cores (sm_89 and newer). 0: in float. |
+| `NC_DSA_DROWS` | 16 | Decode: the DSA's gathered keys a block. |
+| `NC_DSA_PSPLIT` | 1 | Prompt: blocks a query in the DSA's sparse attention. |
+| `NC_ROUTER_F32` | off | Set: the router's matrix in f32 on the card instead of BF16 as released. |
+| `NC_PREFILL` | 1 | The prompt on the card in chunks (its experts streamed through a ring). 0: token by token, as the decode. |
+| `NC_PCHUNK` | 512 | Prompt: tokens a chunk. |
+| `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
+| `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
+| `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
+| `NC_PF_CPU_ROWS` | 12 | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). |
+| `NC_PF_LOG` | off | Set: the prompt's streaming counters and waits on stderr. |
+| `NC_NO_WARM` | off | Set: no warm start (the experts of the usage history are not loaded on the card at start). |
+| `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written at exit. |
+| `NC_SCREEN` | 1 | The output head screened with a 4-bit copy, the best rows then computed exactly. 0: the int8 head on every row. |
+| `NC_SCREEN_CHECK` | off | Tests: the screen's picks checked against the full head. |
+| `NC_MTP` | 0 | Drafts a round from the MTP head on the card (1); the text is the same. 0: off (it was not faster on the machines measured). |
+| `NC_MTP_TAIL` | the whole prompt | Measurement: the MTP head reads only the prompt's last N tokens. |
+| `NC_LOOKUP` | 0 | Prompt-lookup drafts: the verify window (2-4). 0: off. |
+| `NC_LOOKUP_MIN` | 3 | Prompt lookup: the shortest suffix that proposes a draft. |
+| `NC_LOOKUP_FAKE` | off | Measurement: a verify step every token. |
+| `NC_INST` | off | `--prompt`: the prompt inside `<s>[INST] ... [/INST]`. |
+
 ## OLMoE engine (`olmoe`)
 
 Read **only** by `c/olmoe.c`. This is the sister engine used for streaming-cache research, so most of these are experiment knobs.

@@ -77,6 +77,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 #define CE_GLINER   0x1000
 #define CE_HY4      0x2000
 #define CE_ERGO     0x4000
+#define CE_NEMOCHONK 0x8000
 /* CE_ALL is retained for declarations shared by the original four engines.
  * New rows use explicit engine masks derived from their actual call sites. */
 #define CE_ALL      (CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE)
@@ -135,7 +136,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CORPUS_MINACC",               CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CPU_CHECK", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_CPU_MISSING", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
-    {"COLI_CUDA", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_OLMOE | CE_DSV4 | CE_GLM53 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_QWENIMAGE | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
+    {"COLI_CUDA", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_OLMOE | CE_DSV4 | CE_GLM53 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_QWENIMAGE | CE_HY4 | CE_ERGO | CE_NEMOCHONK, CE_LAUNCHER, NULL},
     {"COLI_CUDA_ADDNORM", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_APPLY_NORM", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ASYNC", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
@@ -335,7 +336,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_DSV4_DLL",                    CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_E8_WARP", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_EMBED_MMAP", CE_STR, CE_QWEN, 0, NULL},
-    {"COLI_ENGINE_SUPERVISED", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO, 0, NULL},
+    {"COLI_ENGINE_SUPERVISED", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO, CE_LAUNCHER, NULL},   /* the gateway sets it for every engine it keeps (keep_engine) */
     {"COLI_ENV_DUMP", CE_BOOL, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_ENV_STRICT", CE_BOOL, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_EVENT_LOG", CE_PATH, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
@@ -395,7 +396,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_NO_OMP_TUNE", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_NUMA",                        CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_OMP_PROBE", CE_INT, CE_COLIBRI | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
-    {"COLI_OMP_TEAM_AUTO", CE_STR, CE_COLIBRI | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
+    {"COLI_OMP_TEAM_AUTO", CE_STR, CE_COLIBRI | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, CE_LAUNCHER, NULL},   /* coli sets it for whichever engine it starts */
     {"COLI_OMP_TUNED", CE_STR, CE_COLIBRI | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLI_PARK", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_ERGO, 0, NULL},
     {"COLI_PARK_MIN", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_GLM53 | CE_ERGO, 0, NULL},
@@ -622,7 +623,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COUPLE",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COUPLE_D",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COUPLE_K",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
-    {"CTX", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO, 0, NULL},
+    {"CTX", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO | CE_NEMOCHONK, 0, NULL},
     {"CTX_MAX",                          CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"CUDA_DENSE",                       CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"CUDA_EXPERT_GB",                   CE_FLOAT , CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_DSV4, CE_LAUNCHER      , NULL},
@@ -799,7 +800,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GRAMMAR",                          CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GRAMMAR_DRAFT",                    CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"HEAT_FILE",                        CE_STR   , CE_QWEN | CE_QWEN38, 0             , NULL},
-    {"HOME", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},   /* the system's: where the Vulkan pipeline cache goes (vk_pcache.h) */
+    {"HOME", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, CE_LAUNCHER, NULL},   /* the system's (set for every process, so no warning where it is not read): where the Vulkan pipeline cache goes (vk_pcache.h) */
     {"HOT",                              CE_INT   , CE_OLMOE | CE_QWEN                              , 0             , NULL},
     {"HY4_CC_GRAPH",                     CE_BOOL  , CE_HY4                                          , 0             , NULL},
     {"HY4_MMPROJ", CE_STR, CE_HY4, 0, NULL},
@@ -909,13 +910,59 @@ static const ColiEnvVar coli_env_table[] = {
     {"MTP_PRENORM",                      CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"MTP_PSTEP", CE_INT, CE_COLIBRI, 0, NULL},
     {"MTP_SWAP",                         CE_STR   , CE_COLIBRI                                      , 0             , NULL},
+    {"NC_ATTN_DMMA", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_ATTN_KS4", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_ATTN_ROWS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_ATTN_SPLITS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_ATTN_TC", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_CACHE_GB", CE_FLOAT, CE_NEMOCHONK, 0, NULL},
+    {"NC_DSA_DROWS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_DSA_MMA", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_DSA_PSPLIT", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_DSA_TOPK", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_EARLY", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_FREE_ALL", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_GDP_ROWS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_GEMM_DB", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_GEMM_TC", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_GPU_SHARE", CE_FLOAT, CE_NEMOCHONK, 0, NULL},
+    {"NC_GRAPH", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_HIT_FIRST", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_INST", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_KV16", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_LOOKUP", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_LOOKUP_FAKE", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_LOOKUP_MIN", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_MTP", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_MTP_TAIL", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_MX_TM", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_NO_USAGE_SAVE", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_NO_WARM", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_PAIR", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_PCHUNK", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_PF_AHEAD", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_PF_CPU_ROWS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_PF_LOG", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_PREFILL", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_PRING", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_PROWS", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_PSUPER", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_Q8", CE_INT, CE_NEMOCHONK, 0, NULL},
+    {"NC_RESIDENT", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_ROUTER_F32", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_SCREEN", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_SCREEN_CHECK", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_SGEMM", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_SPLIT_ATTN", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_STAGE_PIPE", CE_BOOL, CE_NEMOCHONK, 0, NULL},
+    {"NC_TAIL_SKIP", CE_INT, CE_NEMOCHONK, 0, NULL},
     {"NGEN",                             CE_INT   , CE_COLIBRI | CE_DSV4 | CE_HY4                   , CE_LAUNCHER             , NULL},
     {"NOGPU",                            CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"NOPACK",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"NOSTREAM",                         CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
     {"NUCLEUS",                          CE_FLOAT , CE_COLIBRI | CE_OLMOE                           , 0             , NULL},
     {"N_NEW",                            CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
-    {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_HY4 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
+    {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_HY4 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_NEMOCHONK, 0, NULL},
     {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
     {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
     {"OPENAI",                           CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
@@ -1096,10 +1143,10 @@ static const ColiEnvVar coli_env_table[] = {
     {"SCORE",                            CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"SCORE_PREFIX",                     CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"SEED", CE_INT, CE_COLIBRI | CE_DSV41 | CE_INKLING | CE_MIMO | CE_QWEN | CE_QWEN38 | CE_ERGO, 0, NULL},
-    {"SERVE", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
+    {"SERVE", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4 | CE_ERGO | CE_NEMOCHONK, CE_LAUNCHER, NULL},
     {"SERVE_BATCH",                      CE_INT   , CE_COLIBRI | CE_GLM53 | CE_OLMOE, CE_LAUNCHER             , NULL},
     {"SMOOTH",                           CE_FLOAT , CE_OLMOE | CE_QWEN                              , 0             , NULL},
-    {"SNAP", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
+    {"SNAP", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4 | CE_ERGO | CE_NEMOCHONK, CE_LAUNCHER, NULL},
     {"SNAP_MIRROR",                      CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53, 0             , NULL},
     {"SPEC",                             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"SPEC_PIN",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -1269,7 +1316,7 @@ static int coli_env_launcher_only(const char *n) {
 static int coli_env_is_ours(const char *n) {
     static const char *const prefixes[] = {
         "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "GLM53_",
-        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_"
+        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_", "NC_"
     };
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
         if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return 1;
@@ -1322,7 +1369,8 @@ static int coli_env_check(unsigned short self, const char *name) {
                 {CE_OLMOE, "olmoe"}, {CE_DSV4, "deepseek-v4"}, {CE_QWEN, "qwen36"},
                 {CE_GLM53, "glm53"}, {CE_QWEN38, "qwen38"}, {CE_DSV41, "deepseek-v41"},
                 {CE_QWENIMAGE, "qwenimage"}, {CE_MIMO, "mimo"}, {CE_LAYA, "laya"},
-                {CE_GLINER, "gliner_decide"}};
+                {CE_GLINER, "gliner_decide"}, {CE_HY4, "hy4_flash"}, {CE_ERGO, "ergo"},
+                {CE_NEMOCHONK, "nemochonk"}};
             fprintf(stderr, "[env] %s is not read by %s (it belongs to", key, name);
             for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); i++)
                 if (v->engines & owners[i].bit) fprintf(stderr, " %s", owners[i].name);
