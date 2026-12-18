@@ -949,7 +949,7 @@ int main(int argc, char **argv) {
     }
 #endif
     if (cuda && nc_cuda_init(&M, cache_gb)) {
-        if (!serve) return 1;
+        if (!serve) { fprintf(stderr, "nemochonk: --cuda, but no card\n"); return 1; }
         fprintf(stderr, "nemochonk: no CUDA card, the CPU\n"); cuda = 0;   /* the gateway's engine still serves */
     }
     if (cuda && !getenv("NC_NO_WARM")) nc_cuda_warm(&M, usage);

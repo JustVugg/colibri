@@ -1422,6 +1422,10 @@ static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE, flo
 
 extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     g_m = m;
+    {   /* no card (or no driver): an error back, not an exit, so that the gateway's engine serves on the CPU */
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { (void)cudaGetLastError(); return 1; }
+    }
     CK(cudaStreamCreateWithFlags(&D.st, cudaStreamNonBlocking));
     for (auto f : {(const void *)k_gemv_i4, (const void *)k_gemv_i8, (const void *)k_gemv_f32, (const void *)k_ex2, (const void *)k_gemv_bf16})
         CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
