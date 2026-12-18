@@ -429,25 +429,30 @@ __device__ __forceinline__ void ccg_ink2_mix4_row(const float *x, const float *b
         for (int q = 0; q < 4; q++) if (q < nq) { const float d = cc_wsum(dt[q]); if (ln == 0) s_wred[e][1 + q][wp] = d; }
     }
     __syncthreads();
-    if (tid == 0) {
-        float sc[4][16];
-        for (int e = 0; e < ns; e++) {
+    if (wp == 0) {   /* the first warp, a lane a state (ns <= 16): each state's norm, scores and probability side by side,
+                      * the exponentials' sum taken in the states' order on every lane: the same values as one thread's */
+        const int e = ln;
+        float sc[4] = {0.f, 0.f, 0.f, 0.f};
+        if (e < ns) {
             float a = 0.f;
             for (int g = 0; g < 8; g++) a += s_wred[e][0][g];
             const float r = 1.f / sqrtf(a / (float)p.D + p.eps);
             s_rr[e] = r;
-            for (int q = 0; q < nq; q++) {
+#pragma unroll
+            for (int q = 0; q < 4; q++) if (q < nq) {
                 float b = 0.f;
                 for (int g = 0; g < 8; g++) b += s_wred[e][1 + q][g];
-                sc[q][e] = (b * r) * p.scale;
+                sc[q] = (b * r) * p.scale;
             }
         }
-        for (int q = 0; q < nq; q++) {
-            float m = sc[q][0];
-            for (int e = 1; e < ns; e++) if (sc[q][e] > m) m = sc[q][e];
+#pragma unroll
+        for (int q = 0; q < 4; q++) if (q < nq) {
+            float m = __shfl_sync(0xffffffffu, sc[q], 0, 32);
+            for (int k = 1; k < ns; k++) { const float o = __shfl_sync(0xffffffffu, sc[q], k, 32); if (o > m) m = o; }
+            const float x = e < ns ? expf(sc[q] - m) : 0.f;
             float sum = 0.f;
-            for (int e = 0; e < ns; e++) { sc[q][e] = expf(sc[q][e] - m); sum += sc[q][e]; }
-            for (int e = 0; e < ns; e++) s_prob[q][e] = sc[q][e] / sum;
+            for (int k = 0; k < ns; k++) sum += __shfl_sync(0xffffffffu, x, k, 32);
+            if (e < ns) s_prob[q][e] = x / sum;
         }
     }
     __syncthreads();
