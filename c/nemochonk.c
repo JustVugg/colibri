@@ -368,6 +368,72 @@ void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *o
     free(h);
 }
 
+/* ---- the multi-token-prediction head (vLLM's NemotronShortcutMTP): the target's last hidden state after its norm, h,
+ * and the next token's embedding e: x = mtp_linear [mtp_norm_e(e); mtp_norm_h(h)], one shortcut-MoE attention block
+ * on a plain residual (the routed experts read the block's input, the shared ones the state after attention), then
+ * mtp_norm: the draft's hidden state, which the shared head reads and the next draft step takes as h (one block for
+ * every step, mtp.depth of them). Its K/V at the position of the pair (h_t, token t + 1) ---- */
+static float *g_hf;            /* forward's last hidden state after the norm, when set */
+static Block g_mtp; static Mat g_mtp_lin; static float *g_mtp_ne, *g_mtp_nh, *g_mtp_n; static int g_mtp_on;
+static void mtp_load(void) {
+    Block *B = &g_mtp;
+    if (!st_has(&g_S, "mtp_linear.weight")) return;
+    B->mixer = '*'; B->ffn = 'E';
+    B->att_norm = vecf("mtp_layers.%d.attention_norm.weight", 0);
+    B->wq = mat("mtp_layers.%d.attention.wq.weight", 0); B->wk = mat("mtp_layers.%d.attention.wk.weight", 0);
+    B->wv = mat("mtp_layers.%d.attention.wv.weight", 0); B->wo = mat("mtp_layers.%d.attention.wo.weight", 0);
+    B->kc = xz((size_t)M.ctx * B->wk.O * 4); B->vc = xz((size_t)M.ctx * B->wv.O * 4);
+    if (M.dsa_topk && st_has(&g_S, "mtp_layers.0.attention.indexer.wk.weight")) {
+        B->iq = mat("mtp_layers.%d.attention.indexer.wq_b.weight", 0); B->ik = mat("mtp_layers.%d.attention.indexer.wk.weight", 0);
+        B->iw = mat("mtp_layers.%d.attention.indexer.weights_proj.weight", 0);
+        B->iqn_w = vecf("mtp_layers.%d.attention.indexer.q_input_norm.weight", 0); B->iqn_b = vecf("mtp_layers.%d.attention.indexer.q_input_norm.bias", 0);
+        B->ikn_w = vecf("mtp_layers.%d.attention.indexer.k_norm.weight", 0); B->ikn_b = vecf("mtp_layers.%d.attention.indexer.k_norm.bias", 0);
+        B->ik8 = xz((size_t)M.ctx * M.dsa_hd * 4); B->iks = xz((size_t)M.ctx * 4);
+    }
+    B->ffn_norm = vecf("mtp_layers.%d.ffn_norm.weight", 0);
+    B->sc_norm = vecf("mtp_layers.%d.shortcut_moe_pre_norm.weight", 0);
+    B->gate = mat("mtp_layers.%d.gate.weight", 0); B->bias = vecf("mtp_layers.%d.router_biases", 0);
+    B->down = mat("mtp_layers.%d.routed_expert_down_proj.weight", 0); B->up = mat("mtp_layers.%d.routed_expert_up_proj.weight", 0);
+    B->renorm = vecf("mtp_layers.%d.routed_expert_norm.weight", 0);
+    B->sw1 = mat("mtp_layers.%d.shared_experts.w1.weight", 0); B->sw2 = mat("mtp_layers.%d.shared_experts.w2.weight", 0);
+    B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
+    for (int e = 0; e < M.nexp; e++) {
+        char nm[160];
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, NULL);
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight_scale", e); B->ex[e].s1 = tp(nm, NULL);
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w2.weight", e); B->ex[e].w2 = tp(nm, NULL);
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w2.weight_scale", e); B->ex[e].s2 = tp(nm, NULL);
+    }
+    g_mtp_lin = mat("mtp_linear.weight%.0d", 0);
+    g_mtp_ne = vec("mtp_norm_e.weight"); g_mtp_nh = vec("mtp_norm_h.weight"); g_mtp_n = vec("mtp_norm.weight");
+    g_mtp_on = 1;
+}
+/* one draft step at position pos: h (D, in: the previous hidden state; out: the draft's), tok the input token; the
+ * logits' argmax returned */
+static int mtp_step(float *h, int tok, int pos, float *lg) {
+    const int D = M.dim, save = M.pos;
+    float *cat = xm((size_t)2 * D * 4), *x = xm((size_t)D * 4), *sc = xm((size_t)D * 4), *U = xm((size_t)D * 4), *y = xm((size_t)D * 4);
+    for (int d = 0; d < D; d++) cat[d] = bf16_to_f32(M.emb[(size_t)tok * D + d]);
+    rms(cat, g_mtp_ne, D);
+    memcpy(cat + D, h, (size_t)D * 4); rms(cat + D, g_mtp_nh, D);
+    mm(y, cat, &g_mtp_lin);
+    M.pos = pos;
+    memcpy(x, y, (size_t)D * 4); rms(x, g_mtp.att_norm, D);
+    memcpy(sc, y, (size_t)D * 4); rms(sc, g_mtp.sc_norm, D);
+    attn(&g_mtp, x, U);
+    for (int d = 0; d < D; d++) y[d] += U[d];
+    memcpy(x, y, (size_t)D * 4); rms(x, g_mtp.ffn_norm, D);
+    moe(&g_mtp, x, sc, U);
+    for (int d = 0; d < D; d++) y[d] += U[d];
+    rms(y, g_mtp_n, D);
+    memcpy(h, y, (size_t)D * 4);
+    M.pos = save;
+    mm(lg, h, &M.out);
+    int b = 0; for (int v = 1; v < M.out.O; v++) if (lg[v] > lg[b]) b = v;
+    free(cat); free(x); free(sc); free(U); free(y);
+    return b;
+}
+
 static void forward(int tok, float *logits) {
     const int D = M.dim;
     float *S = xm((size_t)NS * D * 4), *x = xm((size_t)D * 4), *sc = xm((size_t)D * 4), *U = xm((size_t)D * 4);
@@ -384,6 +450,7 @@ static void forward(int tok, float *logits) {
         wr(S, U, B->wr_ffn, B->rt_ffn);
     }
     rd(S, M.rd_out, x); rms(x, M.norm, D);
+    if (g_hf) memcpy(g_hf, x, (size_t)D * 4);
     mm(logits, x, &M.out);
     M.pos++;
     free(S); free(x); free(sc); free(U);
@@ -449,7 +516,7 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
 }
 
 int main(int argc, char **argv) {
-    const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL, *chat = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
+    const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL, *chat = NULL; int ngen = 16, top = 5, cuda = 0, mtp_depth = 0; double cache_gb = 0;
     M.ctx = 8192;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) dir = argv[++i];
@@ -462,6 +529,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) top = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cuda")) cuda = 1;
         else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) cache_gb = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--mtp-check") && i + 1 < argc) mtp_depth = atoi(argv[++i]);
     }
     if (pfile) {
         FILE *f = fopen(pfile, "rb"); if (!f) { fprintf(stderr, "nemochonk: cannot read %s\n", pfile); return 2; }
@@ -483,10 +551,22 @@ int main(int argc, char **argv) {
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
+    if (mtp_depth > 0) {   /* --mtp-check D: the head's D drafts at every position against the tokens that follow (CPU) */
+        if (cuda) { fprintf(stderr, "nemochonk: --mtp-check runs on the CPU only\n"); return 2; }
+        mtp_load();
+        if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; }
+        if (mtp_depth > 8) mtp_depth = 8;
+        g_hf = xm((size_t)M.dim * 4);
+    }
     if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
     if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
-    else { ids[n++] = 1; n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, M.ctx - n); }
+    else {   /* NC_INST=1: the prompt in the chat template, <s>[INST] the prompt [/INST] */
+        const int inst = getenv("NC_INST") && atoi(getenv("NC_INST"));
+        ids[n++] = 1; if (inst) ids[n++] = 3;
+        n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, M.ctx - n - 1);
+        if (inst) ids[n++] = 4;
+    }
     if (n < 64) { printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n"); }
     float *lg = xm((size_t)M.out.O * 4);
     double tp0 = now();
@@ -495,16 +575,33 @@ int main(int argc, char **argv) {
 #ifdef NC_CUDA
     { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
 #endif
-    for (int i = i0; i < n; i++) step(cuda, ids[i], lg, K, best, bv);
+    int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
+    float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;
+    double tm = 0;
+#define MTP_DRAFT(t, next) do { if (dr) { const double a_ = now(); memcpy(hd, g_hf, (size_t)M.dim * 4); int tk_ = (next); \
+        for (int d_ = 0; d_ < mtp_depth; d_++) { tk_ = mtp_step(hd, tk_, (t) + d_, lgd); dr[(size_t)(t) * 8 + d_] = tk_; } tm += now() - a_; } } while (0)
+    for (int i = i0; i < n; i++) { step(cuda, ids[i], lg, K, best, bv); MTP_DRAFT(i, i + 1 < n ? ids[i + 1] : best[0]); }
+    const int np = n;
     double tp1 = now(); int gen = 0;
     for (int s = 0; s < ngen && n < M.ctx; s++) {
         printf("[%d] top:", s);
         for (int k = 0; k < K; k++) { char buf[64]; int l = tok_decode(&T, &best[k], 1, buf, sizeof buf - 1); buf[l < 0 ? 0 : l] = 0; printf(" (%d %s %.3f)", best[k], buf, bv[k]); }
         printf("\n"); fflush(stdout);
         ids[n++] = best[0];
-        if (s + 1 < ngen) { step(cuda, best[0], lg, K, best, bv); gen++; }
+        if (s + 1 < ngen) { step(cuda, best[0], lg, K, best, bv); gen++; MTP_DRAFT(n - 1, best[0]); }
     }
     double t2 = now();
+    if (dr) {   /* from the prompt's last position: drafts d of position t against token t + 2 + d; the run of hits */
+        long cnt = 0, hit[8] = {0}, runs = 0;
+        for (int t = np - 1; t + 2 < n; t++) {
+            cnt++; int run = 0;
+            for (int d = 0; d < mtp_depth && t + 2 + d < n; d++) { if (dr[(size_t)t * 8 + d] != ids[t + 2 + d]) break; hit[d]++; run++; }
+            runs += run;
+        }
+        fprintf(stderr, "nemochonk mtp: %ld positions, the first d drafts all right:", cnt);
+        for (int d = 0; d < mtp_depth; d++) fprintf(stderr, " %d %.1f%%", d + 1, cnt ? 100.0 * hit[d] / cnt : 0.);
+        fprintf(stderr, "; tokens a verify step %.2f; drafts %.2f s\n", cnt ? 1.0 + (double)runs / cnt : 0., tm);
+    }
     const int from = n - gen - 1 > 64 ? n - gen - 1 : 1;   /* a long prompt: the answer only */
     char *txt = xm(1 << 20); int l = tok_decode(&T, ids + from, n - from, txt, (1 << 20) - 1); txt[l < 0 ? 0 : l] = 0;
     printf("testo: %s\n", txt);
