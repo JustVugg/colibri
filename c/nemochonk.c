@@ -538,6 +538,20 @@ static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
+/* prompt lookup (suffix drafts): the longest suffix of ids[0..n) of at least
+ * lmin tokens (up to 16) that occurred before proposes what followed its last earlier occurrence; up to max drafts */
+static int lookup_drafts(const int *ids, int n, int lmin, int max, int *out) {
+    for (int L = n - 1 < 16 ? n - 1 : 16; L >= lmin; L--) {
+        const int *suf = ids + n - L;
+        for (int p = n - L - 1; p >= 0; p--) {   /* ids[p .. p+L) == the suffix, followed by at least one token */
+            if (ids[p + L - 1] != suf[L - 1] || ids[p] != suf[0]) continue;
+            if (memcmp(ids + p, suf, (size_t)L * 4)) continue;
+            int k = 0; while (k < max && p + L + k < n) { out[k] = ids[p + L + k]; k++; }
+            if (k) return k;
+        }
+    }
+    return 0;
+}
 
 /* --chat FILE: the turns of a conversation (the user's, separated by lines "@@@") one after another on one state, the
  * template [INST] the turn [/INST]; a turn's new tokens only through the prompt path (the conversation's K/V and GDP
@@ -654,6 +668,33 @@ int main(int argc, char **argv) {
     for (int i = i0; i < n; i++) { step(cuda, ids[i], lg, K, best, bv); MTP_DRAFT(i, i + 1 < n ? ids[i + 1] : best[0]); }
     const int np = n;
     double tp1 = now(); int gen = 0;
+#ifdef NC_CUDA
+    const int lw = getenv("NC_LOOKUP") ? atoi(getenv("NC_LOOKUP")) : 0;   /* the verify window (2..4): prompt-lookup drafts; 0 off */
+    if (cuda && lw > 1 && !dr) {   /* greedy with drafts: a round feeds the pending token and its drafts in one verify step */
+        const int lmin = getenv("NC_LOOKUP_MIN") ? atoi(getenv("NC_LOOKUP_MIN")) : 3;
+        long rounds = 0, drafted = 0, kept = 0;
+        int s = 0;
+        while (s < ngen && n < M.ctx) {
+            ids[n++] = best[0]; s++;
+            if (s >= ngen || n >= M.ctx) break;
+            int dft[4], nd = lookup_drafts(ids, n, lmin, lw - 1, dft);
+            if (nd > ngen - s - 1) nd = ngen - s - 1;
+            if (n + nd >= M.ctx) nd = M.ctx - n - 1;
+            const int fake = getenv("NC_LOOKUP_FAKE") && atoi(getenv("NC_LOOKUP_FAKE"));   /* (measurement: a verify step every token) */
+            if (nd <= 0 && fake) { nd = lw - 1; if (nd > ngen - s - 1) nd = ngen - s - 1; for (int q = 0; q < nd; q++) dft[q] = best[0]; }
+            if (nd <= 0) { step(cuda, best[0], lg, 1, best, bv); gen++; continue; }
+            int tk[4], o[4]; float ov[4]; tk[0] = best[0]; for (int j = 0; j < nd; j++) tk[j + 1] = dft[j];
+            nc_cuda_forward_t(&M, tk, nd + 1, 1, o, ov, 1);
+            int j = 0; while (j < nd && o[j] == dft[j]) j++;
+            nc_cuda_keep(&M, j + 1);
+            rounds++; drafted += nd; kept += j; gen += j + 1;
+            for (int q = 0; q < j; q++) { ids[n++] = dft[q]; s++; }
+            best[0] = o[j]; bv[0] = ov[j];
+        }
+        fprintf(stderr, "nemochonk lookup: %ld rounds, %ld drafts, %ld kept (%.1f%%)\n", rounds, drafted, kept, drafted ? 100.0 * kept / drafted : 0.);
+        goto gen_done;
+    }
+#endif
     for (int s = 0; s < ngen && n < M.ctx; s++) {
         printf("[%d] top:", s);
         for (int k = 0; k < K; k++) { char buf[64]; int l = tok_decode(&T, &best[k], 1, buf, sizeof buf - 1); buf[l < 0 ? 0 : l] = 0; printf(" (%d %s %.3f)", best[k], buf, bv[k]); }
@@ -661,6 +702,9 @@ int main(int argc, char **argv) {
         ids[n++] = best[0];
         if (s + 1 < ngen) { step(cuda, best[0], lg, K, best, bv); gen++; MTP_DRAFT(n - 1, best[0]); }
     }
+#ifdef NC_CUDA
+    gen_done:;
+#endif
     double t2 = now();
     if (dr) {   /* from the prompt's last position: drafts d of position t against token t + 2 + d; the run of hits */
         long cnt = 0, hit[8] = {0}, runs = 0;
