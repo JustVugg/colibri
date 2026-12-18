@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -790,7 +790,33 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96; }
     if (m->hd != 256 || m->nh > AT_H) D.split_attn = 0;
     D.apart = dzero((size_t)D.max_split * m->nh * 256); D.apmd = dzero((size_t)D.max_split * m->nh * 2);
-    { const char *e = getenv("NC_GPU_SHARE"); D.gpu_share = e ? atof(e) : 0.55; }   /* the cold start */
+    /* the card's share of a step's misses: 0.55 measured on x16 links (~26-28 GB/s), in proportion below 20 GB/s:
+     * the link timed as four 256 MiB bursts from pinned memory, the fastest kept (a
+     * disturbance only slows a copy). While the pool has free slots every miss goes to the card: one fills a slot
+     * and puts nothing out (the slots a long prompt borrowed come back empty) */
+    { const char *e = getenv("NC_GPU_SHARE");
+      if (e) D.gpu_share = atof(e);
+      else {
+          double bw = -1.0; void *h = nullptr, *dv = nullptr; const size_t nb = (size_t)256 << 20;
+          if (cudaMallocHost(&h, nb) == cudaSuccess && cudaMalloc(&dv, nb) == cudaSuccess) {
+              memset(h, 0, nb);
+              cudaMemcpyAsync(dv, h, nb, cudaMemcpyHostToDevice, D.st);
+              cudaEvent_t ev[5]; int ne = 0; while (ne < 5 && cudaEventCreate(&ev[ne]) == cudaSuccess) ne++;
+              if (ne == 5) {
+                  cudaEventRecord(ev[0], D.st);
+                  for (int b2 = 0; b2 < 4; b2++) { cudaMemcpyAsync(dv, h, nb, cudaMemcpyHostToDevice, D.st); cudaEventRecord(ev[b2 + 1], D.st); }
+                  if (cudaEventSynchronize(ev[4]) == cudaSuccess)
+                      for (int b2 = 0; b2 < 4; b2++) { float ms = 0.f; if (cudaEventElapsedTime(&ms, ev[b2], ev[b2 + 1]) == cudaSuccess && ms > 0.01f) bw = std::max(bw, nb / (ms * 1e-3) / 1e9); }
+              }
+              for (int i = 0; i < ne; i++) cudaEventDestroy(ev[i]);
+          }
+          if (dv) cudaFree(dv);
+          if (h) cudaFreeHost(h);
+          cudaGetLastError();
+          D.gpu_share = bw > 0 ? 0.55 * std::min(1.0, bw / 20.0) : 0.55;
+          fprintf(stderr, "nemochonk cuda: link %.1f GB/s, the card's share of the misses %.2f, all of them while a slot is free (NC_GPU_SHARE sets it)\n", bw, D.gpu_share);
+      } }
+    { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
     D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);
     D.hq = (int8_t *)dmalloc((size_t)KMAX * m->einter); D.hqs = dzero((size_t)KMAX * m->einter / 32); D.hqsum = (int *)dmalloc((size_t)KMAX * m->einter / 32 * 4);
@@ -830,7 +856,8 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         else miss[nm++] = k;
         slot[k] = s;
     }
-    const int ngpu_miss = nm ? (int)ceil(nm * D.gpu_share - 1e-9) : 0;
+    const double share = D.free_all && D.next_free < D.nact ? 1.0 : D.gpu_share;
+    const int ngpu_miss = nm ? (int)ceil(nm * share - 1e-9) : 0;
     *ncpu = 0;
     for (int i = ngpu_miss; i < nm; i++) on_cpu[(*ncpu)++] = miss[i];
     D.misses += nm - ngpu_miss; D.cpu_n += nm - ngpu_miss;
