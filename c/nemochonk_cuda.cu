@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -780,6 +780,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_SPLIT_ATTN"); D.split_attn = !e || atoi(e); }
     { const char *e = getenv("NC_ATTN_TC"); D.attn_tc = !e || atoi(e); }
     { const char *e = getenv("NC_GEMM_TC"); D.gemm_tc = !e || atoi(e); }
+    { const char *e = getenv("NC_SGEMM"); D.sgemm = !e || atoi(e); }
     CK(cudaFuncSetAttribute((const void *)k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96; }
     if (m->hd != 256 || m->nh > AT_H) D.split_attn = 0;
@@ -1143,6 +1144,47 @@ __global__ void __launch_bounds__(256) k_tgemm_tc(GemmP p) {
         }
 }
 
+/* the prompt's f32 products of f32 or bf16 weights (the router's logits, the GDP gates): a tiled GEMM, 64 rows x 64
+ * outputs a block, 16 inputs a stage, a thread 4 x 4; the sums in f32 as the decode's gemv */
+template <bool BF>
+__global__ void __launch_bounds__(256) k_sgemm(float *__restrict__ y, const float *__restrict__ x, const void *__restrict__ Wv, int nrows, int O, int I) {
+    __shared__ float xs[16][68], ws[16][68];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4, r0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < I; k0 += 16) {
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int i = tid + u * 256, rr = i >> 4, kk = i & 15;
+            xs[kk][rr] = r0 + rr < nrows ? x[(size_t)(r0 + rr) * I + k0 + kk] : 0.f;
+            float wv = 0.f;
+            if (o0 + rr < O) {
+                if (BF) wv = __uint_as_float((unsigned)((const uint16_t *)Wv)[(size_t)(o0 + rr) * I + k0 + kk] << 16);
+                else wv = ((const float *)Wv)[(size_t)(o0 + rr) * I + k0 + kk];
+            }
+            ws[kk][rr] = wv;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; kk++) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { a[i] = xs[kk][ty + 16 * i]; b[i] = ws[kk][tx + 16 * i]; }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int r = r0 + ty + 16 * i;
+        if (r >= nrows) continue;
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int o = o0 + tx + 16 * j; if (o < O) y[(size_t)r * O + o] = acc[i][j]; }
+    }
+}
+
 /* the chunk's token rows into the three streams */
 __global__ void k_embed_b(float *S, const float *e, int D) {
     const float *er = e + (size_t)blockIdx.x * D; float *Sr = S + (size_t)blockIdx.x * NS * D;
@@ -1283,7 +1325,9 @@ static void gemm_b(float *y, const float *x, const DMat &m, int nt, int ep = EP_
         GemmP p = {}; p.xq = PF.xq; p.xs = PF.xs; p.xsum = PF.xsum; p.y = y; p.I = m.I; p.O = m.O; p.nrows = nt; p.ep = ep; p.c = g_m->clamp; p.w = m.q; p.s = m.s;
         if (D.gemm_tc) k_tgemm_tc<64, false><<<dim3((m.O + 127) / 128, (nt + 63) / 64), 256, 0, D.st>>>(p);
         else k_tgemm<32, false><<<dim3((m.O + 63) / 64, (nt + 31) / 32), 256, 0, D.st>>>(p);
-    } else if (m.kind == 16) k_gemv_bf16<<<dim3((m.O + 7) / 8, nt), 256, (size_t)m.I * 4, D.st>>>(y, x, (const uint16_t *)m.q, m.O, m.I);
+    } else if (m.kind == 16 && D.sgemm && m.I % 16 == 0) k_sgemm<true><<<dim3((m.O + 63) / 64, (nt + 63) / 64), 256, 0, D.st>>>(y, x, m.q, nt, m.O, m.I);
+    else if (m.kind == 32 && D.sgemm && m.I % 16 == 0) k_sgemm<false><<<dim3((m.O + 63) / 64, (nt + 63) / 64), 256, 0, D.st>>>(y, x, m.f, nt, m.O, m.I);
+    else if (m.kind == 16) k_gemv_bf16<<<dim3((m.O + 7) / 8, nt), 256, (size_t)m.I * 4, D.st>>>(y, x, (const uint16_t *)m.q, m.O, m.I);
     else if (m.kind == 32) k_gemv_f32<<<dim3((m.O + 7) / 8, nt), 256, (size_t)m.I * 4, D.st>>>(y, x, m.f, m.O, m.I);
     else { fprintf(stderr, "nemochonk cuda: no batched product for kind %d\n", m.kind); exit(1); }
 }
