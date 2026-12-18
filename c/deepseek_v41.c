@@ -4672,12 +4672,14 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
     /* every projection below runs over all n patches at once (mvb_rows: one device
      * GEMM, mvb's own bits on the CPU) */
     mvb_rows(x, vd, &v->proj_w, patches, patch_in, n);
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += v->proj_b.w[j];
     /* 2D RoPE tables: one angle per (patch, frequency), row and column interleaved
      * exactly as vision.py stacks them */
     float *cosine = xmalloc((size_t)n * half * sizeof(float), "vision cos");
     float *sine = xmalloc((size_t)n * half * sizeof(float), "vision sin");
+    #pragma omp parallel for schedule(static)
     for (int p = 0; p < n; p++) {
         int row = p / n_w, col = p % n_w;
         for (int f = 0; f < half; f++) {
@@ -4697,12 +4699,17 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
     float *attended = xmalloc((size_t)n * vd * sizeof(float), "vision attended");
     float *hidden_all = xmalloc((size_t)n * 2 * c->vision_inter * sizeof(float), "vision mlp");
     float *projected_all = xmalloc((size_t)n * vd * sizeof(float), "vision projected");
-    float *scores = xmalloc((size_t)n * sizeof(float), "vision scores");
+    /* Every loop over the patches below runs on all OpenMP threads: each pass writes
+     * only its own patch (or its own patch and head), so the bits are the serial ones.
+     * Before, only mvb_rows was parallel, and the attention (n * n per head and layer)
+     * ran on one core: minutes for a large image. */
     for (int layer = 0; layer < c->vision_layers; layer++) {
         VisionBlock *b = &v->block[layer];
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm1.w, vd, 1e-6f);
         mvb_rows(qkv_all, 3 * vd, &b->qkv_w, normed, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *qkv = qkv_all + (size_t)i * 3 * vd;
             for (int j = 0; j < 3 * vd; j++) qkv[j] += b->qkv_b.w[j];
@@ -4722,35 +4729,46 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
             }
         }
         float scale = 1.0f / sqrtf((float)hd);
-        for (int i = 0; i < n; i++)
-            for (int h = 0; h < heads; h++) {
-                const float *qi = q + (size_t)i * vd + (size_t)h * hd;
-                float best = -INFINITY;
-                for (int j = 0; j < n; j++) {
-                    const float *kj = k + (size_t)j * vd + (size_t)h * hd;
-                    float dot = 0.0f;
-                    for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
-                    scores[j] = dot * scale;
-                    if (scores[j] > best) best = scores[j];
+        #pragma omp parallel
+        {
+            /* one row of scores per thread: the (patch, head) pairs are independent */
+            float *scores = xmalloc((size_t)n * sizeof(float), "vision scores");
+            /* dynamic: P and E cores finish their pairs at different speeds */
+            #pragma omp for collapse(2) schedule(dynamic, 8)
+            for (int i = 0; i < n; i++)
+                for (int h = 0; h < heads; h++) {
+                    const float *qi = q + (size_t)i * vd + (size_t)h * hd;
+                    float best = -INFINITY;
+                    for (int j = 0; j < n; j++) {
+                        const float *kj = k + (size_t)j * vd + (size_t)h * hd;
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
+                        scores[j] = dot * scale;
+                        if (scores[j] > best) best = scores[j];
+                    }
+                    float total = 0.0f;
+                    for (int j = 0; j < n; j++) { scores[j] = expf(scores[j] - best); total += scores[j]; }
+                    float *dst = attended + (size_t)i * vd + (size_t)h * hd;
+                    for (int d = 0; d < hd; d++) dst[d] = 0.0f;
+                    for (int j = 0; j < n; j++) {
+                        const float *vj = val + (size_t)j * vd + (size_t)h * hd;
+                        float weight = scores[j] / total;
+                        for (int d = 0; d < hd; d++) dst[d] += weight * vj[d];
+                    }
                 }
-                float total = 0.0f;
-                for (int j = 0; j < n; j++) { scores[j] = expf(scores[j] - best); total += scores[j]; }
-                float *dst = attended + (size_t)i * vd + (size_t)h * hd;
-                for (int d = 0; d < hd; d++) dst[d] = 0.0f;
-                for (int j = 0; j < n; j++) {
-                    const float *vj = val + (size_t)j * vd + (size_t)h * hd;
-                    float weight = scores[j] / total;
-                    for (int d = 0; d < hd; d++) dst[d] += weight * vj[d];
-                }
-            }
+            free(scores);
+        }
         mvb_rows(projected_all, vd, &b->o_w, attended, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             const float *projected = projected_all + (size_t)i * vd;
             for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += projected[j] + b->o_b.w[j];
         }
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm2.w, vd, 1e-6f);
         mvb_rows(hidden_all, 2 * c->vision_inter, &b->w1, normed, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *hidden = hidden_all + (size_t)i * 2 * c->vision_inter;
             for (int j = 0; j < c->vision_inter; j++) {
@@ -4759,9 +4777,11 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
             }
         }
         mvb_rows(projected_all, vd, &b->w2, hidden_all, 2 * c->vision_inter, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += projected_all[(size_t)i * vd + j];
     }
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, v->norm.w, vd, 1e-6f);
 
@@ -4793,7 +4813,7 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
     }
     mvb_rows(out, c->dim, &v->align_w2, projected, c->dim, nblocks);
     for (size_t j = 0; j < (size_t)nblocks * c->dim; j++) out[j] += v->align_b2.w[j % c->dim];
-    free(projected); free(blocks); free(scores); free(hidden_all); free(projected_all); free(attended);
+    free(projected); free(blocks); free(hidden_all); free(projected_all); free(attended);
     free(normed); free(val); free(k); free(q); free(qkv_all); free(sine); free(cosine); free(x);
 }
 
