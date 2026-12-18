@@ -2808,12 +2808,13 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
     }
     float *dy = dq ? dq : dn;
 #ifdef GQ_IQ1S_Q8K
-    if (!f8 && !a0 && host_q8k_on() && !gq_exact_mode() && D % 256 == 0 && I % 256 == 0) {   /* GQ_EXACT=1: the float reference */
+    /* a split step's too (COLI_VK_HYBRID_SPLIT, a0 a multiple of 256): gate and up read all of x, down the columns from a0 */
+    if (!f8 && host_q8k_on() && !gq_exact_mode() && D % 256 == 0 && I % 256 == 0) {   /* GQ_EXACT=1: the float reference */
         int wg = 0, wd = 0;
         for (int p = 0; p < np; p++) { wg |= gq_iq_q8k_type(hx[p]->tg); wd |= gq_iq_q8k_type(hx[p]->td); }
         if (wg && (xk = malloc((size_t)nx * (D / 256) * sizeof(gq_q8k))))
             for (int r = 0; r < nx; r++) gq_q8k_set(xb + (size_t)r * D, D, xk + (size_t)r * (D / 256));
-        if (wd) hk = malloc((size_t)np * (I / 256) * sizeof(gq_q8k));
+        if (wd) hk = malloc((size_t)np * ((I - a0) / 256) * sizeof(gq_q8k));
     }
 #endif
     /* gate and up of every group, the activation, then down: one parallel region, the
@@ -2894,7 +2895,7 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
 #ifdef GQ_IQ1S_Q8K
         if (hk) {   /* hk is the team's: every thread takes it */
             #pragma omp for schedule(static)
-            for (int q = 0; q < np; q++) gq_q8k_set(hh + (size_t)q * I, I, hk + (size_t)q * (I / 256));
+            for (int q = 0; q < np; q++) gq_q8k_set(hh + (size_t)q * I + a0, I - a0, hk + (size_t)q * ((I - a0) / 256));
         }
 #endif
         if (!f8) {   /* f8 is the team's, so every thread takes the same branch */
@@ -2913,8 +2914,9 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
             const VktHostExpert *h = hx[ord[q0]];
 #ifdef GQ_IQ1S_Q8K
             if (hk && gq_iq_q8k_type(h->td)) {
+                const size_t ab = a0 ? (size_t)gq_row_bytes(h->td, a0) : 0, nk = (size_t)(I - a0) / 256;
                 for (int o = o0; o < o1; o++)
-                    for (int q = q0; q < gs[g + 1]; q++) dy[(size_t)q * D + o] = gq_dot_iq_q8k(h->td, I, h->d + (size_t)o * h->rd, hk + (size_t)q * (I / 256));
+                    for (int q = q0; q < gs[g + 1]; q++) dy[(size_t)q * D + o] = gq_dot_iq_q8k(h->td, I - a0, h->d + (size_t)o * h->rd + ab, hk + (size_t)q * nk);
                 continue;
             }
 #endif
