@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -694,7 +694,7 @@ struct TailW { float w[KMAX]; };
 __global__ void k_ex_tail(const float *O, TailW tw, const float *nw, float *lat2, int L, int K, float eps) {
     __shared__ float red[32];
     float ss = 0.f;
-    for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) a += tw.w[k] * O[(size_t)k * L + d]; lat2[d] = a; ss += a * a; }
+    for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) if (tw.w[k] != 0.f) a += tw.w[k] * O[(size_t)k * L + d]; lat2[d] = a; ss += a * a; }
     ss = wsum(ss); if (!(threadIdx.x & 31)) red[threadIdx.x >> 5] = ss; __syncthreads();
     if (threadIdx.x < 32) { float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.f; t = wsum(t); if (!threadIdx.x) red[0] = rsqrtf(t / L + eps); }
     __syncthreads();
@@ -816,6 +816,9 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
           D.gpu_share = bw > 0 ? 0.55 * std::min(1.0, bw / 20.0) : 0.55;
           fprintf(stderr, "nemochonk cuda: link %.1f GB/s, the card's share of the misses %.2f, all of them while a slot is free (NC_GPU_SHARE sets it)\n", bw, D.gpu_share);
       } }
+    /* NC_TAIL_SKIP=R (off by default): a missed expert routed at rank R
+     * or lower (the top 10's smallest weights) is neither copied nor computed, its share zero without renormalizing */
+    { const char *e = getenv("NC_TAIL_SKIP"); D.tail_skip = e ? atoi(e) : 0; if (D.tail_skip < 0 || D.tail_skip >= KMAX) D.tail_skip = 0; }
     { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
     D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);
@@ -845,7 +848,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
  * take a slot by CLOCK and are copied from the host's mapping, the rest (the lowest ranked) the CPU computes without a
  * slot. Returns the picks the card runs in p (p.k their ranks), on_cpu the CPU's */
 static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t st);
-static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, int *ncpu, int *nhit = nullptr, int *dmiss = nullptr, int *dslot = nullptr, int *dnm = nullptr) {
+static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, int *ncpu, float *wz, int *nhit = nullptr, int *dmiss = nullptr, int *dslot = nullptr, int *dnm = nullptr) {
     DBlock *d = &D.b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int miss[KMAX], nm = 0, slot[KMAX];
@@ -853,6 +856,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
     for (int k = 0; k < m->topk; k++) {
         int s = d->slot_of[ids[k]];
         if (s >= 0) { D.slot_used[s] = 1; D.hits++; }
+        else if (D.tail_skip > 0 && k >= D.tail_skip && wz) { wz[k] = 0.f; D.skipped++; }   /* the route tail skip */
         else miss[nm++] = k;
         slot[k] = s;
     }
@@ -979,7 +983,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         for (int k = 0; k < m->topk; k++) D.use[(size_t)bi * m->nexp + ids[k]]++;
         int nhit = 0, dmiss[KMAX], dslot[KMAX], dnm = 0;
         const bool hf = D.hit_first && D.q8 == 2;
-        const int ng = hf ? experts_in(m, bi, ids, p, on_cpu, &ncpu, &nhit, dmiss, dslot, &dnm) : experts_in(m, bi, ids, p, on_cpu, &ncpu);
+        const int ng = hf ? experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w, &nhit, dmiss, dslot, &dnm) : experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w);
         if (hf && ng) {   /* the hits run while the misses are staged and uploaded on the copy stream, then the misses */
             auto run = [&](int g0, int g1) {
                 if (g1 <= g0) return;
@@ -1766,5 +1770,5 @@ extern "C" void nc_cuda_save_usage(NcModel *m, const char *path) {
 }
 
 extern "C" void nc_cuda_stats(char *out, int n) {
-    snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld of them on the CPU", D.hits, D.misses, D.hits + D.misses ? 100.0 * D.hits / (D.hits + D.misses) : 0.0, D.cpu_n);
+    snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld of them on the CPU%s", D.hits, D.misses, D.hits + D.misses ? 100.0 * D.hits / (D.hits + D.misses) : 0.0, D.cpu_n, D.skipped ? ", some skipped (NC_TAIL_SKIP)" : "");
 }
