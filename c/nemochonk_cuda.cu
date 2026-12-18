@@ -68,6 +68,13 @@ static NcHost g_host;
 #define nc_cpu_expert_rows(...) g_host.expert_rows(__VA_ARGS__)
 #endif
 
+/* a kernel's dynamic shared memory past the default 48 KB (CUDA's opt-in). HIP has no such opt-in: the dynamic share is
+ * allowed up to the card's 64 KB a block already, and asking for 64 KB besides a kernel's static share is refused */
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#define NC_SMEM_ATTR(f, n) ((void)(f), (void)(n))
+#else
+#define NC_SMEM_ATTR(f, n) CK(cudaFuncSetAttribute((f), cudaFuncAttributeMaxDynamicSharedMemorySize, (n)))
+#endif
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "nemochonk cuda: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 #define KMAX 16
 #define DSA_QB 128   /* the prompt's DSA rows a group */
@@ -1429,8 +1436,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     }
     CK(cudaStreamCreateWithFlags(&D.st, cudaStreamNonBlocking));
     for (auto f : {(const void *)k_gemv_i4, (const void *)k_gemv_i8, (const void *)k_gemv_f32, (const void *)k_ex2, (const void *)k_gemv_bf16})
-        CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
-    CK(cudaFuncSetAttribute((const void *)k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024));
+        NC_SMEM_ATTR(f, 64 * 1024);
+    NC_SMEM_ATTR((const void *)k_attn, 64 * 1024);
     { const char *e = getenv("NC_KV16"), *sa = getenv("NC_SPLIT_ATTN"), *at = getenv("NC_ATTN_TC");   /* the f16 K/V cache: the split decode and the tensor-core prompt read it */
       D.kv16 = (!e || atoi(e)) && (!sa || atoi(sa)) && (!at || atoi(at)) && m->hd == 256 && m->nh == 16; }
     D.b = (DBlock *)calloc(m->nb + 1, sizeof(DBlock));   /* (+1: the MTP head's block, m->b[nb]) */
@@ -1507,8 +1514,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     CK(cudaEventCreateWithFlags(&D.rt_ev, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&D.moe_ev, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&D.cp, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&D.cp_ev, cudaEventDisableTiming));
     { const char *e = getenv("NC_PF_AHEAD"); D.pf_ahead = e ? atoi(e) : 4; }   /* staged ahead from a layer's picks of 4 an expert; 0 off */
-    CK(cudaFuncSetAttribute((const void *)k_attn_tc<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
-    CK(cudaFuncSetAttribute((const void *)k_attn_tc<__half>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
+    NC_SMEM_ATTR((const void *)k_attn_tc<float>, (int)ATC_SMEM);
+    NC_SMEM_ATTR((const void *)k_attn_tc<__half>, (int)ATC_SMEM);
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96;
       const char *e = getenv("NC_ATTN_SPLITS"); D.max_split = (e && atoi(e) > 0 ? atoi(e) : 8) * std::max(sms, 1); if (D.max_split > 1000) D.max_split = 1000;
       e = getenv("NC_ATTN_ROWS"); D.attn_rows = e && atoi(e) >= 16 ? atoi(e) : 64; }
