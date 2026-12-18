@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -820,6 +820,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
      * or lower (the top 10's smallest weights) is neither copied nor computed, its share zero without renormalizing */
     { const char *e = getenv("NC_TAIL_SKIP"); D.tail_skip = e ? atoi(e) : 0; if (D.tail_skip < 0 || D.tail_skip >= KMAX) D.tail_skip = 0; }
     /* an expert's rows 64 an item where a layer's picks come to 64 an expert on average, else 32 (NC_MX_TM=32 always) */
+    { const char *e = getenv("NC_GEMM_DB"); D.gemm_db = !e || atoi(e); }
     { const char *e = getenv("NC_MX_TM"); D.mtm = (!e || atoi(e) == 64) && D.gemm_tc ? 64 : 32; }
     { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
@@ -1234,6 +1235,115 @@ __global__ void __launch_bounds__(256) k_tgemm_tc(GemmP p) {
         }
 }
 
+/* k_tgemm_tc with two stages in shared memory: the next stage's weights, rows and scales read into registers while
+ * this stage's products run, decoded and stored into the other buffer after them, one barrier a stage */
+template <int TM, bool MX>
+__global__ void __launch_bounds__(256) k_tgemm_tc2(GemmP p) {
+    constexpr int WR = TM / 32, WC = 8 / WR, NT = 128 / WC / 8;
+    constexpr int XL = (TM * 4 + 255) / 256, SL = (TM * 2 + 255) / 256;
+    __shared__ __align__(16) int xsm[2][TM][TC_RS];
+    __shared__ __align__(16) int wsm[2][128][TC_RS];
+    __shared__ float wsc[2][128][2], xss[2][TM][2]; __shared__ int xsu[2][TM][2];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t4 = lane & 3, o0 = blockIdx.x * 128;
+    const int wr = w / WC, wc = w % WC;
+    int r0, nr; const uint8_t *W; const uint8_t *Sb = nullptr; const float *Sf = nullptr;
+    if (MX) { const int4 it = p.items[blockIdx.y]; r0 = it.y; nr = it.z; W = p.gw[it.x]; Sb = p.gs[it.x]; }
+    else { r0 = blockIdx.y * TM; nr = min(TM, p.nrows - r0); W = p.w; Sf = p.s; }
+    const uint32_t t[4] = {MX_T0, MX_T1, MX_T2, MX_T3};
+    const int I = p.I, nk = I / 64;
+    const int ol = tid >> 1, hw = tid & 1, ow = o0 + ol;
+    /* a thread's share of a stage, in registers */
+    uint4 rv; float rsv; int4 rx[XL]; float rxs[SL]; int rxu[SL];
+    auto fetch = [&](int kk) {
+        rv = ow < p.O ? __ldg(reinterpret_cast<const uint4 *>(W + (size_t)ow * (I / 2) + kk * 32 + hw * 16)) : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        rsv = 0.f;
+        if (ow < p.O) rsv = MX ? 0.5f * __uint_as_float((unsigned)Sb[(size_t)ow * (I / 32) + 2 * kk + hw] << 23) : __ldg(Sf + (size_t)ow * (I / 64) + kk);
+#pragma unroll
+        for (int u = 0; u < XL; u++) {
+            const int i = tid + u * 256, rr = i >> 2, part = i & 3;
+            rx[u] = make_int4(0, 0, 0, 0);
+            if (i < TM * 4 && rr < nr) { const int src = p.xrow ? p.xrow[r0 + rr] : r0 + rr - p.rbase; rx[u] = __ldg(reinterpret_cast<const int4 *>(p.xq + (size_t)src * I + kk * 64 + part * 16)); }
+        }
+#pragma unroll
+        for (int u = 0; u < SL; u++) {
+            const int i = tid + u * 256, rr = i >> 1, h = i & 1;
+            rxs[u] = 0.f; rxu[u] = 0;
+            if (i < TM * 2 && rr < nr) { const int src = p.xrow ? p.xrow[r0 + rr] : r0 + rr - p.rbase; rxs[u] = p.xs[(size_t)src * (I / 32) + 2 * kk + h]; rxu[u] = p.xsum[(size_t)src * (I / 32) + 2 * kk + h]; }
+        }
+    };
+    auto store = [&](int bf) {
+        const uint32_t ww[4] = {rv.x, rv.y, rv.z, rv.w};
+        int q[8];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int lo, hi;
+            if (MX) { lo = lut4(ww[k] & 0x0F0F0F0Fu, t); hi = lut4((ww[k] >> 4) & 0x0F0F0F0Fu, t); }
+            else { lo = (int)(ww[k] & 0x0F0F0F0Fu); hi = (int)((ww[k] >> 4) & 0x0F0F0F0Fu); }
+            q[2 * k] = (int)__byte_perm(lo, hi, 0x5140); q[2 * k + 1] = (int)__byte_perm(lo, hi, 0x7362);
+        }
+        *reinterpret_cast<int4 *>(&wsm[bf][ol][hw * 8]) = make_int4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<int4 *>(&wsm[bf][ol][hw * 8 + 4]) = make_int4(q[4], q[5], q[6], q[7]);
+        wsc[bf][ol][hw] = rsv;
+#pragma unroll
+        for (int u = 0; u < XL; u++) { const int i = tid + u * 256; if (i < TM * 4) *reinterpret_cast<int4 *>(&xsm[bf][i >> 2][(i & 3) * 4]) = rx[u]; }
+#pragma unroll
+        for (int u = 0; u < SL; u++) { const int i = tid + u * 256; if (i < TM * 2) { xss[bf][i >> 1][i & 1] = rxs[u]; xsu[bf][i >> 1][i & 1] = MX ? 0 : 8 * rxu[u]; } }
+    };
+    float acc[2][NT][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < NT; j++) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+    fetch(0); store(0); __syncthreads();
+    for (int kk = 0; kk < nk; kk++) {
+        const int cb = kk & 1;
+        if (kk + 1 < nk) fetch(kk + 1);
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+            uint32_t a[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+                const int r = wr * 32 + mt * 16 + g;
+                a[mt][0] = xsm[cb][r][b * 8 + t4]; a[mt][1] = xsm[cb][r + 8][b * 8 + t4];
+                a[mt][2] = xsm[cb][r][b * 8 + 4 + t4]; a[mt][3] = xsm[cb][r + 8][b * 8 + 4 + t4];
+            }
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const int n = wc * (NT * 8) + nt * 8 + g;
+                const uint32_t b0 = wsm[cb][n][b * 8 + t4], b1 = wsm[cb][n][b * 8 + 4 + t4];
+                const int c0 = wc * (NT * 8) + nt * 8 + 2 * t4;
+                const float s0 = wsc[cb][c0][b], s1 = wsc[cb][c0 + 1][b];
+#pragma unroll
+                for (int mt = 0; mt < 2; mt++) {
+                    int c[4] = {0, 0, 0, 0};
+                    mma_s8(c, a[mt], b0, b1);
+                    const int r = wr * 32 + mt * 16 + g;
+                    const float x0 = xss[cb][r][b], x1 = xss[cb][r + 8][b]; const int u0 = xsu[cb][r][b], u1 = xsu[cb][r + 8][b];
+                    acc[mt][nt][0] += (float)(c[0] - u0) * x0 * s0; acc[mt][nt][1] += (float)(c[1] - u0) * x0 * s1;
+                    acc[mt][nt][2] += (float)(c[2] - u1) * x1 * s0; acc[mt][nt][3] += (float)(c[3] - u1) * x1 * s1;
+                }
+            }
+        }
+        if (kk + 1 < nk) store(cb ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            const int rr = wr * 32 + mt * 16 + g + 8 * hh;
+            if (rr >= nr) continue;
+            const int orow = p.yrow ? p.yrow[r0 + rr] : r0 + rr - p.rbase;
+            float *yr = p.y + (size_t)orow * p.O;
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const int o = o0 + wc * (NT * 8) + nt * 8 + 2 * t4;
+                if (o < p.O) ep_store(yr, o, acc[mt][nt][2 * hh], p.ep, p.c);
+                if (o + 1 < p.O) ep_store(yr, o + 1, acc[mt][nt][2 * hh + 1], p.ep, p.c);
+            }
+        }
+}
+
 /* the prompt's f32 products of f32 or bf16 weights (the router's logits, the GDP gates): a tiled GEMM, 64 rows x 64
  * outputs a block, 16 inputs a stage, a thread 4 x 4; the sums in f32 as the decode's gemv */
 template <bool BF>
@@ -1500,7 +1610,8 @@ static void gemm_b(float *y, const float *x, const DMat &m, int nt, int ep = EP_
         if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(x, n32 * 32, PF.xq, PF.xs, PF.xsum);
         else k_q8p<<<(n32 + 7) / 8, 256, 0, D.st>>>(x, n32, PF.xq, PF.xs, PF.xsum);
         GemmP p = {}; p.xq = PF.xq; p.xs = PF.xs; p.xsum = PF.xsum; p.y = y; p.I = m.I; p.O = m.O; p.nrows = nt; p.ep = ep; p.c = g_m->clamp; p.w = m.q; p.s = m.s;
-        if (D.gemm_tc) k_tgemm_tc<64, false><<<dim3((m.O + 127) / 128, (nt + 63) / 64), 256, 0, D.st>>>(p);
+        if (D.gemm_tc && D.gemm_db) k_tgemm_tc2<64, false><<<dim3((m.O + 127) / 128, (nt + 63) / 64), 256, 0, D.st>>>(p);
+        else if (D.gemm_tc) k_tgemm_tc<64, false><<<dim3((m.O + 127) / 128, (nt + 63) / 64), 256, 0, D.st>>>(p);
         else k_tgemm<32, false><<<dim3((m.O + 63) / 64, (nt + 31) / 32), 256, 0, D.st>>>(p);
     } else if (m.kind == 16 && D.sgemm && m.I % 16 == 0) k_sgemm<true><<<dim3((m.O + 63) / 64, (nt + 63) / 64), 256, 0, D.st>>>(y, x, m.q, nt, m.O, m.I);
     else if (m.kind == 32 && D.sgemm && m.I % 16 == 0) k_sgemm<false><<<dim3((m.O + 63) / 64, (nt + 63) / 64), 256, 0, D.st>>>(y, x, m.f, nt, m.O, m.I);
@@ -1709,7 +1820,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 if (i1 <= i0) continue;
                 GemmP p = {}; p.items = d_items + i0; p.I = m->lat; p.O = m->einter; p.ep = EP_RELU2C; p.c = m->clamp; p.rbase = ra;
                 p.xq = PF.lq; p.xs = PF.ls; p.xsum = PF.lsum; p.xrow = d_tok; p.y = PF.H; p.gw = d_gp; p.gs = d_gp + m->nexp;
-                if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
+                if (D.gemm_tc && D.gemm_db && mtm == 64) k_tgemm_tc2<64, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
+                else if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
                 else if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
                 else k_tgemm<32, true><<<dim3((m->einter + 63) / 64, i1 - i0), 256, 0, D.st>>>(p);
                 const int n32 = (rb - ra) * m->einter / 32;
@@ -1717,7 +1829,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 else k_q8p<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32, PF.hq, PF.hs, PF.hsum);
                 GemmP q = {}; q.items = d_items + i0; q.I = m->einter; q.O = m->lat; q.ep = EP_STORE; q.rbase = ra;
                 q.xq = PF.hq; q.xs = PF.hs; q.xsum = PF.hsum; q.y = PF.O; q.yrow = d_ent; q.gw = d_gp + 2 * m->nexp; q.gs = d_gp + 3 * m->nexp;
-                if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
+                if (D.gemm_tc && D.gemm_db && mtm == 64) k_tgemm_tc2<64, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
+                else if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
                 else if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
                 if (f >= 0) CK(cudaEventRecord(PF.used[fbank(f)], D.st));
