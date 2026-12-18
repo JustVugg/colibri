@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -819,6 +819,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     /* NC_TAIL_SKIP=R (off by default): a missed expert routed at rank R
      * or lower (the top 10's smallest weights) is neither copied nor computed, its share zero without renormalizing */
     { const char *e = getenv("NC_TAIL_SKIP"); D.tail_skip = e ? atoi(e) : 0; if (D.tail_skip < 0 || D.tail_skip >= KMAX) D.tail_skip = 0; }
+    /* an expert's rows 64 an item where a layer's picks come to 64 an expert on average, else 32 (NC_MX_TM=32 always) */
+    { const char *e = getenv("NC_MX_TM"); D.mtm = (!e || atoi(e) == 64) && D.gemm_tc ? 64 : 32; }
     { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
     D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);
@@ -1664,6 +1666,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 }
                 bstart.push_back(ng); }
             const size_t it_cap = (size_t)ent + m->nexp;
+            const int mtm = D.mtm == 64 && (size_t)ent >= (size_t)64 * m->nexp ? 64 : 32;
             int *row_tok = PF.h_plan, *row_ent = row_tok + ent; int4 *items = (int4 *)(PF.h_plan + 2 * (size_t)((ent + 3) & ~3)); const uint8_t **gp = (const uint8_t **)(items + it_cap);
             std::vector<int> it_beg(ng + 1), row_beg(ng + 1);
             int nr = 0, ni = 0;
@@ -1674,7 +1677,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     gp[g] = base; gp[m->nexp + g] = base + s1o; gp[2 * m->nexp + g] = base + w2o; gp[3 * m->nexp + g] = base + s2o;
                     it_beg[g] = ni; row_beg[g] = nr;
                     const int cnt = (int)by[e].size();
-                    for (int r = 0; r < cnt; r += 32) items[ni++] = make_int4(g, nr + r, std::min(32, cnt - r), 0);
+                    for (int r = 0; r < cnt; r += mtm) items[ni++] = make_int4(g, nr + r, std::min(mtm, cnt - r), 0);
                     for (int r : by[e]) { row_tok[nr] = r / K; row_ent[nr] = r; nr++; }
                 }
             }
@@ -1706,14 +1709,16 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 if (i1 <= i0) continue;
                 GemmP p = {}; p.items = d_items + i0; p.I = m->lat; p.O = m->einter; p.ep = EP_RELU2C; p.c = m->clamp; p.rbase = ra;
                 p.xq = PF.lq; p.xs = PF.ls; p.xsum = PF.lsum; p.xrow = d_tok; p.y = PF.H; p.gw = d_gp; p.gs = d_gp + m->nexp;
-                if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
+                if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
+                else if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
                 else k_tgemm<32, true><<<dim3((m->einter + 63) / 64, i1 - i0), 256, 0, D.st>>>(p);
                 const int n32 = (rb - ra) * m->einter / 32;
                 if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32 * 32, PF.hq, PF.hs, PF.hsum);
                 else k_q8p<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32, PF.hq, PF.hs, PF.hsum);
                 GemmP q = {}; q.items = d_items + i0; q.I = m->einter; q.O = m->lat; q.ep = EP_STORE; q.rbase = ra;
                 q.xq = PF.hq; q.xs = PF.hs; q.xsum = PF.hsum; q.y = PF.O; q.yrow = d_ent; q.gw = d_gp + 2 * m->nexp; q.gs = d_gp + 3 * m->nexp;
-                if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
+                if (D.gemm_tc && mtm == 64) k_tgemm_tc<64, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
+                else if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
                 if (f >= 0) CK(cudaEventRecord(PF.used[fbank(f)], D.st));
             }
