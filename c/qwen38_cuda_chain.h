@@ -55,7 +55,7 @@
  * (q38cc_lane_use swaps them in); the host's arrays of rows too. */
 #define Q38CC_LANE_BUFS(X) X(hyper) X(hn) X(low) X(mix) X(mixed) X(inj_a) X(inj_m) X(blk) X(q) X(k) X(v) X(ip) X(ctx) \
     X(qsc) X(sel) X(qkv) X(z) X(ab) X(cv) X(dny) X(lg) X(gs) X(us) X(hs) X(ds) X(sgd) X(keys) X(val) X(gated) X(normv) \
-    X(mixd) X(lgd) X(kvd) X(routed) X(emb) X(embd) X(cs) X(pcs) X(gseg) X(nseg) X(dm_ids) X(dm_w) X(dm_idsd) X(dm_wd) \
+    X(mixd) X(lgd) X(kvd) X(routed) X(emb) X(embd) X(cs) X(csd) X(pcs) X(gseg) X(nseg) X(dm_ids) X(dm_w) X(dm_idsd) X(dm_wd) \
     X(dm_hid) X(dm_y) X(dm_hy) X(dm_dfl) X(dm_hfl) X(hyper_up)
 typedef struct {
 #define Q38CC_LB(f) CcBuf *f;
@@ -184,6 +184,7 @@ typedef struct {
     unsigned long long hc_apn, hc_segn;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
+    CcBuf *csd, *csd_of; int csd_n;   /* a decode step's or a verify's cs on the card: the copy of csd_of's first csd_n rows (q38cc_cs) */
     CcBuf *cs2, *pcs2, *kvd2, *emb2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs, kvd and emb (q38cc_lm_pipe) */
     CcBuf *outdev, *gpick;   /* a greedy caller's logits on the card and their picks down (q38cc_greedy_ok) */
     unsigned long long greedy_rows;
@@ -1319,6 +1320,7 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
              cc_reserve(&ch->outd, 2 * (size_t)c->vocab * F, CC_DOWN) && cc_reserve(&ch->routed, r * H * F, CC_UP) &&
              cc_reserve(&ch->emb, r * Ep * F, CC_UP) && cc_reserve(&ch->embd, r * Ep * F, CC_DEV) &&
              cc_reserve(&ch->cs, r * (c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_UP) &&
+             cc_reserve(&ch->csd, 8 * (size_t)(c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_DEV) &&
              cc_reserve(&ch->pcs, (size_t)nbmax * (c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_UP);
     /* a verify's PLE segments (q38cc_ple) here, not in the frame: growing a buffer there waits
      * for the stream, which a hybrid layer before it holds until the host serves it */
@@ -2338,6 +2340,16 @@ static int q38cc_kv_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t n) {
     const int r = q38cc_kvd_async_on() ? cc_copy_down(dst, doff, src, 0, n) : -1;
     return r < 0 ? cc_copy(dst, doff, src, 0, n) : r;
 }
+/* the angles cc_norm_rope reads: cs is mapped host memory, and every head's segment of every attention layer read its row
+ * over PCIe; up to 8 rows are copied to the card once, by the first layer that needs them after cs was filled (csd_n = 0) */
+static CcBuf *q38cc_cs(Q38CChain *ch, int n, int half) {
+    if (n > 8 || half < 1) return ch->cs;
+    if (ch->csd_of != ch->cs || ch->csd_n < n) {
+        if (!cc_copy(ch->csd, 0, ch->cs, 0, (size_t)n * half * 2)) return NULL;
+        ch->csd_of = ch->cs; ch->csd_n = n;
+    }
+    return ch->csd;
+}
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
@@ -2379,6 +2391,8 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     int sr = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)nbmax));
     if (sr > n) sr = n;
     if (sr < 1) { free(rg); free(ri); return 0; }
+    CcBuf *cs = q38cc_cs(ch, n, half);   /* before the branch below: both halves read it */
+    if (!cs) { free(rg); free(ri); return 0; }
     const int side = n <= 8 && q38cc_side_on() && cc_side_begin();   /* a decode step's or a verify's rows: a prompt's GEMMs fill the card */
     /* each norm and its rope in one launch (cc_norm_rope, the same bits): a decode step's or a verify's rows, and a prompt
      * chunk's where the heads are 256 values or fewer (its warp a head; a block a head for the prompt's thousands of them
@@ -2386,8 +2400,8 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     const int nrope = half && (n <= 8 || (D <= 256 && ID <= 256));
     int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     if (ok) {
-        const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, ch->cs, &ri_, 0) : -1;
-        ok = nr != 0 && (nr > 0 || (cc_norm(ch->ip, ch->prm, ch->ip, &in) && (!half || cc_rope(ch->ip, ch->cs, &ri_))));
+        const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, cs, &ri_, 0) : -1;
+        ok = nr != 0 && (nr > 0 || (cc_norm(ch->ip, ch->prm, ch->ip, &in) && (!half || cc_rope(ch->ip, cs, &ri_))));
     }
     ok = ok && cc_copy_regions(ch->ik[i], ch->ip, ri, n);
     if (ok && nb > b0 && ch->kvq) {   /* the ring's rows: a call a pass of the ring, each with its blocks' angles in pcs */
@@ -2416,13 +2430,13 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     const int kv16 = q38_kv16();
     int krope = -1, qrope = -1;   /* k's norm, rope (and float16 rounding) in one launch, q's norm and rope in another */
     if (ok && nrope) {
-        krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, ch->cs, &rk, kv16);
-        if (krope > 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+        krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, cs, &rk, kv16);
+        if (krope > 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, cs, &rq, 0);
         if (krope == 0 || qrope == 0) ok = 0;
         if (krope > 0) ch->norm_ropes += qrope > 0 ? 2 : 1;
     }
     ok = ok && (krope > 0 || cc_norm(ch->k, ch->prm, ch->k, &kn)) && (qrope > 0 || cc_norm(ch->q, ch->prm, ch->q, &qn)) &&
-         (!half || ((krope > 0 || cc_rope(ch->k, ch->cs, &rk)) && (qrope > 0 || cc_rope(ch->q, ch->cs, &rq))));
+         (!half || ((krope > 0 || cc_rope(ch->k, cs, &rk)) && (qrope > 0 || cc_rope(ch->q, cs, &rq))));
     CcEw r16 = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
     if (ok && kv16 && krope <= 0) ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r16);   /* k's rounding where its rope's launch did not */
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
@@ -7464,6 +7478,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                     if (pe2) ch->emb = k & 1 ? ch->emb2 : emb0;
                 }
                 if (!q38cc_frame_begin(ch)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                ch->csd_n = 0;
                 if (half) memcpy(cc_ptr(ch->cs), cs_all + (size_t)c0 * half * 2, (size_t)n * half * 2 * sizeof(float));
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;   /* the chunk's streams where they wait, in place */
                 int ok = 1;
@@ -7836,7 +7851,7 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
         q38cc_lane_use(ch, k);
         if (half) {
             const float *den = q38cc_rope_den(c, half);
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             for (int s = 0; s < nl[k]; s++) for (int j = 0; j < half; j++) {
                 float ang = q38_rope_at(m, pl[k] + s, j) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
@@ -8560,7 +8575,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (ns) snapped = c0 + ns;
         if (half) {
             const float *den = q38cc_rope_den(c, half);
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
                 /* a picture's rows by their 3D positions (q38_rope_at); a multiplexed step's rows never hold one */
                 float ang = (mx ? (float)mx[c0 + s].pos : q38_rope_at(m, pb + s, j)) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
@@ -8828,7 +8843,7 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
         #pragma omp parallel for schedule(static) if(n >= 64)
         for (int s = 0; s < n; s++) q38_embed_row(m, next[base + s], pb + s + 1, fin_h + (size_t)s * H);
         if (half) {
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             #pragma omp parallel for schedule(static) if(n >= 64)
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
                 float ang = (float)(pb + s) / powf(c->mtp_theta, (float)(2 * j) / c->rotary_dim);
