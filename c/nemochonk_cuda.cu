@@ -46,7 +46,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd; int *isel, *insel; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd, *iwq; int *isel, *insel; uint8_t *iq8; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -778,6 +778,72 @@ __global__ void k_dsa_kput(uint8_t *k8, float *ks, const float *k, int ldk, cons
     if (!c) ks[pos0 + r] = s;
 }
 /* a row's logits over its causal keys [0, T0 + row): its 4 heads' 128-wide queries quantized here (warp h head h) */
+/* a prompt's indexer queries as the fp8 products take them: a head's e4m3 bytes under its power-of-two scale, the
+ * head's weight with that scale folded in (as the logits kernel's) */
+__global__ void k_dsa_qprep(uint8_t *q8, float *wq, const float *q, int ldq, const float *wv, int ldw, int IH) {
+    const int r = blockIdx.x, lane = threadIdx.x & 31, h = threadIdx.x >> 5;
+    if (h >= IH) return;
+    q += (size_t)r * ldq; float v[4], a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) { v[i] = q[h * 128 + lane + 32 * i]; a = fmaxf(a, fabsf(v[i])); }
+    a = wmax(a); const float sc = ue8m0f(a);
+#pragma unroll
+    for (int i = 0; i < 4; i++) { __nv_fp8_e4m3 e(sc > 0.f ? v[i] / sc : 0.f); q8[(size_t)r * IH * 128 + h * 128 + lane + 32 * i] = e.__x; }
+    if (!lane) wq[r * IH + h] = wv[(size_t)r * ldw + h] * sc * rsqrtf(128.f) * rsqrtf((float)IH);
+}
+/* a prompt's logits on the fp8 tensor cores (4 heads): a block 32 queries x 128 keys, a warp an m16 tile of 4 queries'
+ * 4 heads over the 128 keys (k32 steps of e4m3, f32 sums), the heads' relu'd products weighted and summed by shuffles */
+#define DQ_S 144
+__device__ __forceinline__ void mma_e4m3(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__global__ void __launch_bounds__(256) k_dsa_logits_mma(float *lg, int ldlg, const uint8_t *__restrict__ q8, const float *__restrict__ wq,
+                                                        const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int nr) {
+    __shared__ __align__(16) uint8_t As[128 * DQ_S], Ks[128 * DQ_S];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t4 = lane & 3;
+    const int q0 = blockIdx.y * 32, k0 = blockIdx.x * 128, nq = min(32, nr - q0);
+    if (k0 >= T0 + q0 + nq - 1) return;   /* past every query's keys */
+    for (int i = tid; i < 128 * 8; i += 256) {
+        const int r = i >> 3, c = i & 7;
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4 *>(As + r * DQ_S + c * 16) = r < nq * 4 ? __ldg(reinterpret_cast<const uint4 *>(q8 + (size_t)(q0 * 4 + r) * 128) + c) : z;
+        *reinterpret_cast<uint4 *>(Ks + r * DQ_S + c * 16) = k0 + r < T0 + nr ? __ldg(reinterpret_cast<const uint4 *>(k8 + (size_t)(k0 + r) * 128) + c) : z;
+    }
+    __syncthreads();
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+    const uint8_t *ar = As + (w * 16 + g) * DQ_S + t4 * 4;
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+        uint32_t a[4];
+        a[0] = *reinterpret_cast<const uint32_t *>(ar + kk * 32); a[1] = *reinterpret_cast<const uint32_t *>(ar + 8 * DQ_S + kk * 32);
+        a[2] = *reinterpret_cast<const uint32_t *>(ar + kk * 32 + 16); a[3] = *reinterpret_cast<const uint32_t *>(ar + 8 * DQ_S + kk * 32 + 16);
+#pragma unroll
+        for (int n = 0; n < 16; n++) {
+            const uint8_t *br = Ks + (n * 8 + g) * DQ_S + kk * 32 + t4 * 4;
+            mma_e4m3(acc[n], a, *reinterpret_cast<const uint32_t *>(br), *reinterpret_cast<const uint32_t *>(br + 16));
+        }
+    }
+    /* rows g, g + 8: query w * 4 + (g >> 2) (+ 2), head g & 3 */
+    const int qa = q0 + w * 4 + (g >> 2), qb = qa + 2, h = g & 3;
+    const float wa = qa < nr ? wq[qa * 4 + h] : 0.f, wb = qb < nr ? wq[qb * 4 + h] : 0.f;
+#pragma unroll
+    for (int n = 0; n < 16; n++) {
+        float v0 = wa * fmaxf(acc[n][0], 0.f), v1 = wa * fmaxf(acc[n][1], 0.f), v2 = wb * fmaxf(acc[n][2], 0.f), v3 = wb * fmaxf(acc[n][3], 0.f);
+#pragma unroll
+        for (int o = 4; o <= 8; o <<= 1) {
+            v0 += __shfl_xor_sync(0xffffffffu, v0, o); v1 += __shfl_xor_sync(0xffffffffu, v1, o);
+            v2 += __shfl_xor_sync(0xffffffffu, v2, o); v3 += __shfl_xor_sync(0xffffffffu, v3, o);
+        }
+        if (h == 0) {
+            const int t = k0 + n * 8 + t4 * 2;
+            if (qa < nr) { float *o = lg + (size_t)qa * ldlg; const int T = T0 + qa; if (t < T) o[t] = v0 * __ldg(ks + t); if (t + 1 < T) o[t + 1] = v1 * __ldg(ks + t + 1); }
+            if (qb < nr) { float *o = lg + (size_t)qb * ldlg; const int T = T0 + qb; if (t < T) o[t] = v2 * __ldg(ks + t); if (t + 1 < T) o[t + 1] = v3 * __ldg(ks + t + 1); }
+        }
+    }
+}
 __global__ void __launch_bounds__(256) k_dsa_logits(float *lg, int ldlg, const float *q, int ldq, const float *wv, int ldw,
                                                     const uint8_t *__restrict__ k8, const float *__restrict__ ks, int T0, int IH,
                                                     const float *kraw = nullptr, const float *knw = nullptr, const float *knb = nullptr, uint8_t *k8w = nullptr, float *ksw = nullptr) {
@@ -1139,6 +1205,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
                     D.dsa_k = m->dsa_topk; D.dsa_nh = m->dsa_nh;
                     D.ixn = dzero((size_t)DSA_QB * m->dim); D.iqv = dzero((size_t)DSA_QB * B->iq.O); D.ikv = dzero((size_t)DSA_QB * 128); D.iwv = dzero((size_t)DSA_QB * m->dsa_nh);
                     D.ilg = dzero((size_t)DSA_QB * m->ctx); D.isel = (int *)dzero((size_t)DSA_QB * m->dsa_topk); D.insel = (int *)dzero(DSA_QB);
+                    D.iq8 = (uint8_t *)dmalloc((size_t)DSA_QB * m->dsa_nh * 128); D.iwq = dzero((size_t)DSA_QB * m->dsa_nh);
                     D.dpart = dzero((size_t)DSA_QB * 16 * 16 * 256); D.dpmd = dzero((size_t)DSA_QB * 16 * 16 * 2);
                 }
             }
@@ -2154,10 +2221,16 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                             const int a = std::max(r0, rs), nsr = r0 + nr - a;
                             if (nsr <= 0) continue;
                             const int so = a - r0, T0 = pos + a + 1;
+                            static const int lmma = !getenv("NC_DSA_MMA") || atoi(getenv("NC_DSA_MMA"));
+                            if (lmma && D.dsa_nh == 4) {
+                                k_dsa_qprep<<<nsr, 128, 0, D.st>>>(D.iq8, D.iwq, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * 4, 4, 4);
+                                k_dsa_logits_mma<<<dim3((T0 + nsr - 1 + 127) / 128, (nsr + 31) / 32), 256, 0, D.st>>>(D.ilg, m->ctx, D.iq8, D.iwq, d->ik8, d->iks, T0, nsr);
+                            } else
                             k_dsa_logits<<<dim3((T0 + nsr - 1 + 255) / 256, nsr), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * D.dsa_nh, D.dsa_nh, d->ik8, d->iks, T0, D.dsa_nh);
                             k_dsa_select<<<nsr, 1024, 0, D.st>>>(D.ilg, m->ctx, T0, D.dsa_k, D.isel, D.dsa_k, D.insel);
-                            k_attn_dmma<<<dim3(4, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
-                            k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 16, m->nh * 256);
+                            static const int pnb = getenv("NC_DSA_PSPLIT") ? atoi(getenv("NC_DSA_PSPLIT")) : 1;   /* blocks a query: its partials few */
+                            k_attn_dmma<<<dim3(pnb, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
+                            k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 4 * pnb, m->nh * 256);
                         }
                     } else {
                     k_kvput_b<<<nt, 256, 0, D.st>>>(d->kc, d->vc, PF.P, d->qkv.O, qd, kd, pos);
