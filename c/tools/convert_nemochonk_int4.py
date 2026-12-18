@@ -12,11 +12,13 @@ consolidated safetensors into a Colibri int4g64 snapshot readable by nemochonk.c
     parameters, read / write / retention logits, router biases, tok_embeddings: the file's bytes (BF16 or
     F32). The engine widens them to f32 and computes there (an f32 copy holds the same values at twice
     the size).
-  - The vision encoder and its adapter: left out.
+  - The vision encoder and its adapter: mmproj.gguf beside the snapshot (tools/ml4_mmproj.py's writer: the
+    same Pixtral tower as Mistral Large 4's, its adapter's GELU the tanh one), with preprocessor_config.json.
   - tekken.json -> tokenizer.json (a rank BPE: no merges, the ids after the special tokens), read by tok.h.
 
 Usage:
   python3 tools/convert_nemochonk_int4.py --indir HF_DIR --outdir OUT_DIR [--shard-gb 5]
+  python3 tools/convert_nemochonk_int4.py --indir HF_DIR --outdir OUT_DIR --vision-only   (a snapshot made before)
   python3 tools/convert_nemochonk_int4.py --selftest
 """
 import argparse
@@ -227,7 +229,50 @@ def convert(indir, outdir, shard_gb):
     shutil.copy(Path(indir) / "params.json", out / "params.json")
     write_config(out)
     tekken_to_tokenizer_json(Path(indir) / "tekken.json", out / "tokenizer.json")
+    write_vision(indir, out)
     print("done:", out)
+
+
+def vision_config(params):
+    """(config, processor, extra rows) for ml4_mmproj.write from params.json's vision_encoder, None without
+    one. The release's processor is mistral_common's: CLIP's mean and std, the longest side 1540."""
+    vc = params.get("vision_encoder")
+    if not vc:
+        return None
+    if vc.get("adapter_bias") or vc.get("mm_projector_id", "patch_merge") != "patch_merge" or \
+            not vc.get("add_pre_mm_projector_layer_norm", True):
+        sys.exit(f"convert_nemochonk_int4: a vision encoder this converter does not know: {vc}")
+    side = int(vc.get("max_image_size", vc.get("image_size", 1540)))
+    config = {"vision_config": {"num_hidden_layers": int(vc["num_hidden_layers"]), "hidden_size": int(vc["hidden_size"]),
+                                "intermediate_size": int(vc["intermediate_size"]),
+                                "num_attention_heads": int(vc["num_attention_heads"]),
+                                "patch_size": int(vc["patch_size"]), "image_size": side,
+                                "layer_norm_eps": float(params.get("norm_eps", 1e-5)),
+                                "rope_theta": float(vc.get("rope_theta", 10000.0)), "hidden_act": "silu"},
+              "spatial_merge_size": int(vc.get("spatial_merge_size", 2))}
+    processor = {"image_processor": {"size": {"longest_edge": side}}}
+    extra = [("clip.projector.gelu_tanh", 7, bool(vc.get("projector_gelu_tanh_approximate", False)))]
+    return config, processor, extra
+
+
+def write_vision(indir, out):
+    """The release's tower as out/mmproj.gguf (BF16 matrices, the norms, patch kernel and merger F32) and
+    out/preprocessor_config.json; nothing without a vision_encoder in params.json."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ml4_mmproj
+    got = vision_config(json.load(open(Path(indir) / "params.json")))
+    if got is None:
+        print("no vision encoder in params.json: no mmproj written")
+        return False
+    config, processor, extra = got
+    tensors = {}
+    for f in sorted(Path(indir).glob("consolidated*.safetensors")):
+        tensors.update(ml4_mmproj.st_tower(f))
+    n, size = ml4_mmproj.write(Path(out) / "mmproj.gguf", tensors, config, processor,
+                               name="NemoChonk vision tower", extra=extra)
+    ml4_mmproj.preprocessor(out, config, processor)
+    print(f"vision tower: mmproj.gguf, {n} tensors, {size / 1e9:.2f} GB", flush=True)
+    return True
 
 
 def engine_config(params):
@@ -323,6 +368,7 @@ def main():
     ap.add_argument("--shard-gb", type=float, default=5.0)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--config-only", metavar="DIR", help="write config.json into a container converted before it had one")
+    ap.add_argument("--vision-only", action="store_true", help="write only mmproj.gguf, the vision tower, into --outdir")
     a = ap.parse_args()
     if a.config_only:
         print(json.dumps(write_config(a.config_only)))
@@ -333,6 +379,8 @@ def main():
         return selftest()
     if not a.indir or not a.outdir:
         ap.error("--indir and --outdir")
+    if a.vision_only:
+        return 0 if write_vision(a.indir, a.outdir) else 1
     convert(a.indir, a.outdir, a.shard_gb)
 
 
