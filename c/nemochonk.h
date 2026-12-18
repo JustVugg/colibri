@@ -1,0 +1,55 @@
+/* nemochonk.h: the model as nemochonk.c loads it, shared with the CUDA path (nemochonk_cuda.cu). */
+#pragma once
+#include <stdint.h>
+#define NS 3          /* the wide residual's streams */
+#define NC_MAXCTX 2048
+
+typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it) */
+typedef struct { const uint8_t *w1, *s1, *w2, *s2; } Expert;
+
+typedef struct {
+    char mixer;           /* 'M' GDP, '*' attention */
+    int idx, fidx;        /* the mixer's layer index; its FFN's (the dense FFN's own, a MoE's the mixer's) */
+    char ffn;             /* 0, '-' dense, 'E' MoE */
+    float rd_att[NS], rd_ffn[NS], rd_sc[NS], wr_att[NS], rt_att[NS], wr_ffn[NS], rt_ffn[NS];
+    float *att_norm, *ffn_norm, *sc_norm;
+    /* GDP */
+    Mat wq, wk, wv, wog, wdec, wbeta, wo;
+    float *qconv, *kconv, *vconv, *A, *dtb, *onorm;
+    float *hq, *hk, *hv;  /* conv history [C][3], oldest first */
+    float *st;            /* state [H][dv][dk] */
+    /* attention */
+    float *kc, *vc;       /* [ctx][256] */
+    /* FFN */
+    Mat w1, w2;           /* dense */
+    Mat gate, down, up, sw1, sw2;
+    float *bias, *renorm;
+    Expert *ex;
+} Block;
+
+typedef struct {
+    int dim, nh, hd, hdim, vocab, nb;
+    float eps, maxf, clamp, rscale; int topk, nexp, lat, einter;
+    int gH, gdk, gdv, gnh;
+    Block *b;
+    const uint16_t *emb;
+    Mat out;
+    float *norm, rd_out[NS];
+    int pos;
+} NcModel;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* the CUDA path (nemochonk_cuda.cu): the weights to the device once, then a token at a time; logits to the host
+ * (all of them when logits != NULL), the top k ids and values always */
+int  nc_cuda_init(NcModel *m, double cache_gb);
+void nc_cuda_forward(NcModel *m, int tok, float *logits, int k, int *top_ids, float *top_vals);
+void nc_cuda_stats(char *out, int n);
+void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
+void nc_cuda_save_usage(NcModel *m, const char *usage_path);
+/* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
+void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
+#ifdef __cplusplus
+}
+#endif

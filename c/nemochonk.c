@@ -1,0 +1,363 @@
+/* nemochonk.c: Mistral's NemoChonk (Mistral 5 Nano: GDP mixers, sparse MQA, a three-stream wide residual,
+ * 512 MXFP4 experts behind a latent projection) on the CPU, from the int4g64 snapshot of
+ * tools/convert_nemochonk_int4.py. Reference: the formulas of Mistral's vLLM model (mistral_large5/nvidia),
+ * the same ones a step at a time.
+ *
+ *   ./nemochonk --model DIR --prompt "text" [-n 16] [--top 5] [--ids 1,2,3]
+ *
+ * The weights are the snapshot's files mapped (the page cache holds them): int4g64 matrices through
+ * matmul_i4_grouped, the output head int8 by rows through matmul_q, the experts MXFP4 through matmul_mxfp4,
+ * the small tensors (router, gates, norms, conv taps) widened to f32 at load. The GDP state and every sum
+ * in f32. Context up to 2048 tokens: the sparse attention's indexer (top 2048) keeps every row there. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <omp.h>
+#include "compat.h"
+#include "json.h"
+#include "st.h"
+#include "quant.h"
+#include "tok.h"
+
+#include "nemochonk.h"
+
+static NcModel M;
+static shards g_S;
+static uint8_t **g_base;   /* the shard files mapped, by st_fidx */
+
+static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
+static void *xz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
+
+static const void *tp(const char *name, st_tensor **out) {
+    st_tensor *t = st_find(&g_S, name);
+    if (!t) { fprintf(stderr, "nemochonk: missing tensor %s\n", name); exit(1); }
+    if (out) *out = t;
+    return g_base[st_fidx(&g_S, t->fd)] + t->off;
+}
+static float *vec(const char *name) {   /* a small tensor widened to f32 */
+    st_tensor *t; const void *p = tp(name, &t);
+    float *f = xm((size_t)t->numel * 4);
+    for (int64_t i = 0; i < t->numel; i++)
+        f[i] = t->dtype == 0 ? bf16_to_f32(((const uint16_t *)p)[i]) : t->dtype == 2 ? ((const float *)p)[i] : f16_to_f32(((const uint16_t *)p)[i]);
+    return f;
+}
+static float *vecf(const char *fmt, int i) { char n[256]; snprintf(n, sizeof n, fmt, i); return vec(n); }
+static void logit3(const char *fmt, int i, float *o, int kind) {   /* kind 0 sigmoid, 1 2*sigmoid, 2 retention */
+    float *v = vecf(fmt, i);
+    for (int s = 0; s < NS; s++) {
+        float sg = 1.f / (1.f + expf(-v[s]));
+        o[s] = kind == 0 ? sg : kind == 1 ? 2.f * sg : 1.f - M.maxf * (1.f / (1.f + expf(v[s])));
+    }
+    free(v);
+}
+static Mat mat(const char *fmt, int i) {
+    char n[256], qn[264]; snprintf(n, sizeof n, fmt, i); snprintf(qn, sizeof qn, "%s.qs", n);
+    Mat m = {0}; st_tensor *t; const void *p = tp(n, &t);
+    if (st_has(&g_S, qn)) {
+        m.q = p; m.s = tp(qn, NULL); m.O = (int)t->shape[0];
+        if (t->dtype == 3 && !strstr(n, "output.")) { m.kind = 4; m.I = (int)t->shape[1] * 2; }
+        else { m.kind = 8; m.I = (int)t->shape[1]; }
+    } else { m.kind = 32; m.O = (int)t->shape[0]; m.I = (int)t->shape[1]; m.f = vec(n); if (t->dtype == 0) m.bf = p; }
+    return m;
+}
+static void mm(float *y, const float *x, const Mat *m) {
+    if (m->kind == 4) matmul_i4_grouped(y, x, m->q, m->s, 1, m->I, m->O, 64);
+    else if (m->kind == 8) matmul_q(y, x, (const int8_t *)m->q, m->s, 1, m->I, m->O);
+    else matmul(y, x, m->f, 1, m->I, m->O);
+}
+
+static int jint(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return (int)v->num; }
+static double jnum(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return v->num; }
+
+static void load(const char *dir) {
+    char p[1024]; snprintf(p, sizeof p, "%s/params.json", dir);
+    long n; char *txt = tk_read_file(p, &n);
+    jval *P = json_parse_checked(txt);
+    if (!P) { fprintf(stderr, "nemochonk: %s malformed\n", p); exit(1); }
+    M.dim = jint(P, "dim"); M.nh = jint(P, "n_heads"); M.hd = jint(P, "head_dim"); M.vocab = jint(P, "vocab_size");
+    M.eps = (float)jnum(P, "norm_eps"); M.clamp = (float)jnum(P, "squared_relu_tanh_clamp_scale");
+    jval *moe = json_get(P, "moe"), *g = json_get(P, "gdp");
+    M.topk = jint(moe, "num_experts_per_tok"); M.nexp = jint(moe, "num_experts"); M.rscale = (float)jnum(moe, "routed_scale");
+    M.gH = jint(g, "n_qk_heads"); M.gdk = jint(g, "qk_head_dim"); M.gdv = jint(g, "v_head_dim"); M.gnh = jint(g, "num_householder");
+    M.maxf = (float)jnum(json_get(json_get(json_get(P, "residual"), "wide_residual"), "retention"), "max_forget");
+    const char *pat = json_get(P, "hybrid_layer_pattern")->str;
+
+    st_init(&g_S, dir);
+    g_base = xz(sizeof(uint8_t *) * (size_t)g_S.nfd);
+    for (int f = 0; f < g_S.nfd; f++) {
+        g_base[f] = mmap(NULL, (size_t)g_S.sizes[f], PROT_READ, MAP_SHARED, g_S.fds[f], 0);
+        if (g_base[f] == MAP_FAILED) { perror("nemochonk: mmap"); exit(1); }
+    }
+    M.b = xz(sizeof(Block) * strlen(pat));
+    for (int i = 0; pat[i]; i++) {
+        char c = pat[i];
+        if (c == 'M' || c == '*') { M.b[M.nb].mixer = c; M.b[M.nb].idx = i; M.nb++; continue; }
+        Block *B = &M.b[M.nb - 1]; char nm[128]; snprintf(nm, sizeof nm, "layers.%d.ffn_norm.weight", i);
+        B->ffn = c; B->fidx = st_has(&g_S, nm) ? i : B->idx;
+    }
+    for (int bi = 0; bi < M.nb; bi++) {
+        Block *B = &M.b[bi]; int i = B->idx, fi = B->fidx;
+        logit3("layers.%d.attention_connection.reader.read_logit", i, B->rd_att, 0);
+        logit3("layers.%d.attention_connection.writer.write_logit", i, B->wr_att, 1);
+        logit3("layers.%d.attention_connection.writer.discount.retention_logit", i, B->rt_att, 2);
+        B->att_norm = vecf("layers.%d.attention_norm.weight", i);
+        if (B->mixer == 'M') {
+            B->wq = mat("layers.%d.attention.wq.weight", i); B->wk = mat("layers.%d.attention.wk.weight", i);
+            B->wv = mat("layers.%d.attention.wv.weight", i); B->wog = mat("layers.%d.attention.wo_gate.weight", i);
+            B->wdec = mat("layers.%d.attention.w_decay.weight", i); B->wbeta = mat("layers.%d.attention.w_beta.weight", i);
+            B->wo = mat("layers.%d.attention.wo.weight", i);
+            B->qconv = vecf("layers.%d.attention.q_conv1d.weight", i); B->kconv = vecf("layers.%d.attention.k_conv1d.weight", i);
+            B->vconv = vecf("layers.%d.attention.v_conv1d.weight", i);
+            B->A = vecf("layers.%d.attention.decay.A_log", i); B->dtb = vecf("layers.%d.attention.decay.dt_bias", i);
+            B->onorm = vecf("layers.%d.attention.o_norm.weight", i);
+            B->hq = xz((size_t)B->wq.O * 3 * 4); B->hk = xz((size_t)B->wk.O * 3 * 4); B->hv = xz((size_t)B->wv.O * 3 * 4);
+            B->st = xz((size_t)M.gH * M.gdv * M.gdk * 4);
+        } else {
+            B->wq = mat("layers.%d.attention.wq.weight", i); B->wk = mat("layers.%d.attention.wk.weight", i);
+            B->wv = mat("layers.%d.attention.wv.weight", i); B->wo = mat("layers.%d.attention.wo.weight", i);
+            M.hdim = B->wk.O;
+            B->kc = xz((size_t)NC_MAXCTX * B->wk.O * 4); B->vc = xz((size_t)NC_MAXCTX * B->wv.O * 4);
+        }
+        if (!B->ffn) continue;
+        logit3("layers.%d.ffn_connection.reader.read_logit", fi, B->rd_ffn, 0);
+        logit3("layers.%d.ffn_connection.writer.write_logit", fi, B->wr_ffn, 1);
+        logit3("layers.%d.ffn_connection.writer.discount.retention_logit", fi, B->rt_ffn, 2);
+        B->ffn_norm = vecf("layers.%d.ffn_norm.weight", fi);
+        if (B->ffn == '-') { B->w1 = mat("layers.%d.ffn.ffn.w1.weight", fi); B->w2 = mat("layers.%d.ffn.ffn.w2.weight", fi); continue; }
+        logit3("layers.%d.shortcut_moe_reader.read_logit", fi, B->rd_sc, 0);
+        B->sc_norm = vecf("layers.%d.shortcut_moe_pre_norm.weight", fi);
+        B->gate = mat("layers.%d.gate.weight", fi); B->bias = vecf("layers.%d.router_biases", fi);
+        B->down = mat("layers.%d.routed_expert_down_proj.weight", fi); B->up = mat("layers.%d.routed_expert_up_proj.weight", fi);
+        B->renorm = vecf("layers.%d.routed_expert_norm.weight", fi);
+        B->sw1 = mat("layers.%d.shared_experts.w1.weight", fi); B->sw2 = mat("layers.%d.shared_experts.w2.weight", fi);
+        B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
+        for (int e = 0; e < M.nexp; e++) {
+            char nm[160];
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight", fi, e); B->ex[e].w1 = tp(nm, NULL);
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight_scale", fi, e); B->ex[e].s1 = tp(nm, NULL);
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w2.weight", fi, e); B->ex[e].w2 = tp(nm, NULL);
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w2.weight_scale", fi, e); B->ex[e].s2 = tp(nm, NULL);
+        }
+        M.lat = B->down.O;
+    }
+    for (int bi = 0; bi < M.nb; bi++) if (M.b[bi].ffn == 'E') {
+        char nm[128]; st_tensor *t; snprintf(nm, sizeof nm, "layers.%d.experts.0.w1.weight", M.b[bi].fidx);
+        tp(nm, &t); M.einter = (int)t->shape[0]; break;
+    }
+    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t); }
+    M.out = mat("output.weight%.0d", 0);
+    M.norm = vec("norm.weight");
+    logit3("wide_residual_readout.read_logit%.0d", 0, M.rd_out, 0);
+    free(txt);
+}
+
+/* ---- the operations, one token ---- */
+static void rd(const float *S, const float *f, float *o) {
+    for (int d = 0; d < M.dim; d++) { float a = 0; for (int s = 0; s < NS; s++) a += f[s] * S[s * M.dim + d]; o[d] = a; }
+}
+static void rms(float *x, const float *w, int n) {
+    double ss = 0; for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    float r = 1.f / sqrtf((float)(ss / n) + M.eps);
+    for (int i = 0; i < n; i++) x[i] = x[i] * r * (w ? w[i] : 1.f);
+}
+static void wr(float *S, const float *U, const float *w, const float *r) {
+    for (int s = 0; s < NS; s++) for (int d = 0; d < M.dim; d++) S[s * M.dim + d] = S[s * M.dim + d] * r[s] + U[d] * w[s];
+}
+static inline float relu2c(float x) { float t = M.clamp * tanhf(x / M.clamp); return t > 0 ? t * t : 0.f; }
+static inline float siluf(float x) { return x / (1.f + expf(-x)); }
+static inline float softplusf(float x) { return x > 20.f ? x : log1pf(expf(x)); }
+static void conv(float *x, float *h, const float *w, int C) {   /* causal width 4, tap 3 the current token, then SiLU */
+    for (int c = 0; c < C; c++) {
+        const float *wc = w + (size_t)c * 4; float *hc = h + (size_t)c * 3;
+        float y = wc[0] * hc[0] + wc[1] * hc[1] + wc[2] * hc[2] + wc[3] * x[c];
+        hc[0] = hc[1]; hc[1] = hc[2]; hc[2] = x[c];
+        x[c] = siluf(y);
+    }
+}
+static void l2n(float *x, int n, float sc) {
+    double ss = 0; for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    float r = sc / sqrtf((float)ss + 1e-6f);
+    for (int i = 0; i < n; i++) x[i] *= r;
+}
+
+static void gdp(Block *B, const float *x, float *out) {
+    const int H = M.gH, dk = M.gdk, dv = M.gdv, nh = M.gnh;
+    float *q = xm((size_t)B->wq.O * 4), *k = xm((size_t)B->wk.O * 4), *v = xm((size_t)B->wv.O * 4);
+    float *gt = xm((size_t)B->wog.O * 4), dec[64], beta[256];
+    mm(q, x, &B->wq); mm(k, x, &B->wk); mm(v, x, &B->wv); mm(gt, x, &B->wog); mm(dec, x, &B->wdec); mm(beta, x, &B->wbeta);
+    conv(q, B->hq, B->qconv, B->wq.O); conv(k, B->hk, B->kconv, B->wk.O); conv(v, B->hv, B->vconv, B->wv.O);
+    float *y = xm((size_t)H * dv * 4);
+    #pragma omp parallel for schedule(static)
+    for (int h = 0; h < H; h++) {
+        float *qh = q + (size_t)h * dk; l2n(qh, dk, 1.f / sqrtf((float)dk));
+        float al = expf(-expf(B->A[h]) * softplusf(dec[h] + B->dtb[h]));
+        float *Sh = B->st + (size_t)h * dv * dk;
+        for (int i = 0; i < dv * dk; i++) Sh[i] *= al;
+        for (int j = 0; j < nh; j++) {
+            float *kh = k + ((size_t)h * nh + j) * dk; l2n(kh, dk, 1.f);
+            const float *vh = v + ((size_t)h * nh + j) * dv;
+            float bt = 1.f / (1.f + expf(-beta[h * nh + j]));
+            for (int a = 0; a < dv; a++) {
+                float *row = Sh + (size_t)a * dk; float u = 0;
+                for (int c = 0; c < dk; c++) u += row[c] * kh[c];
+                float d = bt * (vh[a] - u);
+                for (int c = 0; c < dk; c++) row[c] += d * kh[c];
+            }
+        }
+        float *yh = y + (size_t)h * dv;
+        for (int a = 0; a < dv; a++) { const float *row = Sh + (size_t)a * dk; float s = 0; for (int c = 0; c < dk; c++) s += row[c] * qh[c]; yh[a] = s; }
+        for (int a = 0; a < dv; a++) yh[a] *= siluf(gt[h * dv + a]);
+        rms(yh, B->onorm + (size_t)h * dv, dv);
+    }
+    mm(out, y, &B->wo);
+    free(q); free(k); free(v); free(gt); free(y);
+}
+
+static void attn(Block *B, const float *x, float *out) {
+    const int H = M.nh, hd = M.hd, kd = B->wk.O, T = M.pos + 1;
+    float *q = xm((size_t)B->wq.O * 4), *o = xm((size_t)H * hd * 4);
+    mm(q, x, &B->wq); mm(B->kc + (size_t)M.pos * kd, x, &B->wk); mm(B->vc + (size_t)M.pos * kd, x, &B->wv);
+    const float sc = 1.f / sqrtf((float)hd);
+    #pragma omp parallel for schedule(static)
+    for (int h = 0; h < H; h++) {
+        float *p = xm((size_t)T * 4), mx = -INFINITY; const float *qh = q + (size_t)h * hd;
+        for (int t = 0; t < T; t++) { const float *kt = B->kc + (size_t)t * kd; float s = 0; for (int c = 0; c < hd; c++) s += qh[c] * kt[c]; p[t] = s * sc; if (p[t] > mx) mx = p[t]; }
+        float sum = 0; for (int t = 0; t < T; t++) { p[t] = expf(p[t] - mx); sum += p[t]; }
+        float *oh = o + (size_t)h * hd; for (int c = 0; c < hd; c++) oh[c] = 0;
+        for (int t = 0; t < T; t++) { const float *vt = B->vc + (size_t)t * kd; float w = p[t] / sum; for (int c = 0; c < hd; c++) oh[c] += w * vt[c]; }
+        free(p);
+    }
+    mm(out, o, &B->wo);
+    free(q); free(o);
+}
+
+static void dense(Block *B, const float *x, float *out) {
+    float *h = xm((size_t)B->w1.O * 4);
+    mm(h, x, &B->w1); for (int i = 0; i < B->w1.O; i++) h[i] = relu2c(h[i]);
+    mm(out, h, &B->w2); free(h);
+}
+
+static int g_routes[64];
+static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
+    const int E = M.nexp, K = M.topk, L = M.lat, I = M.einter;
+    float lg[1024], key[1024]; int ids[64]; float w[64], sum = 0;
+    mm(lg, sc, &B->gate);
+    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg[e])); key[e] = lg[e] + B->bias[e]; }
+    for (int k = 0; k < K; k++) {
+        int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
+        ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
+    }
+    for (int k = 0; k < K; k++) { w[k] = w[k] / sum * M.rscale; g_routes[k] = ids[k]; }
+    float *lat = xm((size_t)L * 4), *acc = xz((size_t)L * 4), *h = xm((size_t)I * 4), *o = xm((size_t)L * 4);
+    mm(lat, sc, &B->down);
+    for (int k = 0; k < K; k++) {
+        const Expert *X = &B->ex[ids[k]];
+        matmul_mxfp4(h, lat, X->w1, X->s1, 1, L, I);
+        for (int i = 0; i < I; i++) h[i] = relu2c(h[i]);
+        matmul_mxfp4(o, h, X->w2, X->s2, 1, I, L);
+        for (int i = 0; i < L; i++) acc[i] += w[k] * o[i];
+    }
+    rms(acc, B->renorm, L);
+    mm(out, acc, &B->up);
+    float *sh = xm((size_t)B->sw1.O * 4), *so = xm((size_t)M.dim * 4);
+    mm(sh, ffn_in, &B->sw1); for (int i = 0; i < B->sw1.O; i++) sh[i] = relu2c(sh[i]);
+    mm(so, sh, &B->sw2);
+    for (int d = 0; d < M.dim; d++) out[d] += so[d];
+    free(lat); free(acc); free(h); free(o); free(sh); free(so);
+}
+
+void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out) {
+    float *h = xm((size_t)m->einter * 4);
+    matmul_mxfp4(h, lat, x->w1, x->s1, 1, m->lat, m->einter);
+    for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
+    matmul_mxfp4(out, h, x->w2, x->s2, 1, m->einter, m->lat);
+    free(h);
+}
+
+static void forward(int tok, float *logits) {
+    const int D = M.dim;
+    float *S = xm((size_t)NS * D * 4), *x = xm((size_t)D * 4), *sc = xm((size_t)D * 4), *U = xm((size_t)D * 4);
+    for (int d = 0; d < D; d++) { float e = bf16_to_f32(M.emb[(size_t)tok * D + d]); for (int s = 0; s < NS; s++) S[s * D + d] = e; }
+    for (int bi = 0; bi < M.nb; bi++) {
+        Block *B = &M.b[bi];
+        rd(S, B->rd_att, x); rms(x, B->att_norm, D);
+        if (B->ffn == 'E') { rd(S, B->rd_sc, sc); rms(sc, B->sc_norm, D); }
+        if (B->mixer == 'M') gdp(B, x, U); else attn(B, x, U);
+        wr(S, U, B->wr_att, B->rt_att);
+        if (!B->ffn) continue;
+        rd(S, B->rd_ffn, x); rms(x, B->ffn_norm, D);
+        if (B->ffn == '-') dense(B, x, U); else moe(B, x, sc, U);
+        wr(S, U, B->wr_ffn, B->rt_ffn);
+    }
+    rd(S, M.rd_out, x); rms(x, M.norm, D);
+    mm(logits, x, &M.out);
+    M.pos++;
+    free(S); free(x); free(sc); free(U);
+}
+
+/* a token through the model: the CPU's forward with the logits' top k here, or the card's */
+static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
+#ifdef NC_CUDA
+    if (cuda) { nc_cuda_forward(&M, tok, NULL, K, best, bv); return; }
+#endif
+    (void)cuda;
+    forward(tok, lg);
+    for (int k = 0; k < K; k++) { int b = -1; for (int v = 0; v < M.out.O; v++) { int seen = 0; for (int j = 0; j < k; j++) seen |= best[j] == v; if (!seen && (b < 0 || lg[v] > lg[b])) b = v; } best[k] = b; bv[k] = lg[b]; }
+}
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+int main(int argc, char **argv) {
+    const char *dir = NULL, *prompt = NULL, *idarg = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--model") && i + 1 < argc) dir = argv[++i];
+        else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--ids") && i + 1 < argc) idarg = argv[++i];
+        else if (!strcmp(argv[i], "-n") && i + 1 < argc) ngen = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--top") && i + 1 < argc) top = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cuda")) cuda = 1;
+        else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) cache_gb = atof(argv[++i]);
+    }
+    if (!dir || (!prompt && !idarg)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
+    double t0 = now();
+    load(dir);
+    Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
+    fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
+#ifdef NC_CUDA
+    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
+    if (cuda && nc_cuda_init(&M, cache_gb)) return 1;
+    if (cuda && !getenv("NC_NO_WARM")) nc_cuda_warm(&M, usage);
+#else
+    if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
+#endif
+    if (top > 16) top = 16;
+    int ids[NC_MAXCTX], n = 0;
+    if (idarg) { for (const char *p = idarg; *p && n < NC_MAXCTX;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
+    else { ids[n++] = 1; n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, NC_MAXCTX - n); }
+    printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n");
+    float *lg = xm((size_t)M.out.O * 4);
+    double tp0 = now();
+    int best[16]; float bv[16]; const int K = top;
+    for (int i = 0; i < n; i++) step(cuda, ids[i], lg, K, best, bv);
+    double tp1 = now(); int gen = 0;
+    for (int s = 0; s < ngen && n < NC_MAXCTX; s++) {
+        printf("[%d] top:", s);
+        for (int k = 0; k < K; k++) { char buf[64]; int l = tok_decode(&T, &best[k], 1, buf, sizeof buf - 1); buf[l < 0 ? 0 : l] = 0; printf(" (%d %s %.3f)", best[k], buf, bv[k]); }
+        printf("\n"); fflush(stdout);
+        ids[n++] = best[0];
+        if (s + 1 < ngen) { step(cuda, best[0], lg, K, best, bv); gen++; }
+    }
+    double t2 = now();
+    char *txt = xm(1 << 16); int l = tok_decode(&T, ids + 1, n - 1, txt, (1 << 16) - 1); txt[l < 0 ? 0 : l] = 0;
+    printf("testo: %s\n", txt);
+    fprintf(stderr, "nemochonk: prompt %d tok in %.2f s, %d steps %.2f tok/s\n", n - gen - 1, tp1 - tp0, gen, gen ? gen / (t2 - tp1) : 0.);
+#ifdef NC_CUDA
+    if (cuda) { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); if (!getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage); }
+#endif
+    return 0;
+}
