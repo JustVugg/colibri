@@ -312,14 +312,62 @@ static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
+/* --chat FILE: the turns of a conversation (the user's, separated by lines "@@@") one after another on one state, the
+ * template [INST] the turn [/INST]; a turn's new tokens only through the prompt path (the conversation's K/V and GDP
+ * state kept), the answer greedy up to </s> or -n tokens; a turn's prompt and answer times */
+static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
+    FILE *f = fopen(path, "rb"); if (!f) { fprintf(stderr, "nemochonk: cannot read %s\n", path); return 2; }
+    fseek(f, 0, SEEK_END); long l = ftell(f); fseek(f, 0, SEEK_SET);
+    char *all = xm((size_t)l + 1); if (fread(all, 1, (size_t)l, f) != (size_t)l) l = 0; all[l] = 0; fclose(f);
+    int *ids = (int *)xm((size_t)M.ctx * 4), n = 0, last = -1, turn = 0;
+    float *lg = xm((size_t)M.out.O * 4); int best[16]; float bv[16];
+    char *txt = xm(1 << 20);
+    for (char *p = all; p && *p && n < M.ctx - 8; turn++) {
+        char *e = strstr(p, "\n@@@"); if (e) *e = 0;
+        int k = 0, *nw = ids + n;
+        if (!n) nw[k++] = 1;                 /* <s> */
+        else nw[k++] = 2;                    /* the last answer's </s> */
+        nw[k++] = 3;                         /* [INST] */
+        k += tok_encode(T, p, (int)strlen(p), nw + k, M.ctx - n - k - 2);
+        nw[k++] = 4;                         /* [/INST] */
+        const double t0 = now();
+        int i0 = 0;
+#ifdef NC_CUDA
+        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { nc_cuda_prefill(&M, nw, k - 1); i0 = k - 1; } }
+#endif
+        for (int i = i0; i < k; i++) step(cuda, nw[i], lg, 1, best, bv);
+        n += k;
+        const double t1 = now(); int gen = 0, a0 = n;
+        while (gen < ngen && n < M.ctx) {
+            const int tk = best[0]; ids[n++] = tk; gen++;
+            if (tk == 2) { n--; break; }     /* </s>: the next turn's first token */
+            step(cuda, tk, lg, 1, best, bv);
+        }
+        const double t2 = now();
+        int ln = tok_decode(T, ids + a0, n - a0, txt, (1 << 20) - 1); txt[ln < 0 ? 0 : ln] = 0;
+        printf("[turn %d] %s\n", turn + 1, txt); fflush(stdout);
+        fprintf(stderr, "nemochonk chat: turn %d: %d new prompt tokens in %.2f s (%.0f tok/s), %d answer tokens %.2f tok/s, context %d\n",
+                turn + 1, k, t1 - t0, k / (t1 - t0), gen, gen > 1 ? (gen - 1) / (t2 - t1) : 0., n);
+        last = n;
+        p = e ? e + 4 : NULL;
+        if (p && *p == '\n') p++;
+    }
+    (void)last;
+#ifdef NC_CUDA
+    if (cuda) { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); }
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
+    const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL, *chat = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
     M.ctx = 8192;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "--prompt-file") && i + 1 < argc) pfile = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) M.ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--chat") && i + 1 < argc) chat = argv[++i];
         else if (!strcmp(argv[i], "--ids") && i + 1 < argc) idarg = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) ngen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) top = atoi(argv[++i]);
@@ -332,7 +380,7 @@ int main(int argc, char **argv) {
         char *b = xm((size_t)l + 1); if (fread(b, 1, (size_t)l, f) != (size_t)l) l = 0; b[l] = 0; fclose(f); prompt = b;
     }
     if (M.ctx < 64) M.ctx = 64;
-    if (!dir || (!prompt && !idarg)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
+    if (!dir || (!prompt && !idarg && !chat)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
     double t0 = now();
     load(dir);
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
@@ -345,6 +393,7 @@ int main(int argc, char **argv) {
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
+    if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
     if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
     else { ids[n++] = 1; n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, M.ctx - n); }
