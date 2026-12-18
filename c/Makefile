@@ -1035,8 +1035,9 @@ colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ
 # tools/convert_nemochonk_int4.py). CUDA=1 links its own kernels (nemochonk_cuda.cu): the
 # prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). HIP=1 (Linux)
 # builds the same kernels with hipcc (nemochonk_mma.cuh's shuffles where there are no tensor cores).
-# NC_GPU_DLL=1 builds an engine that loads them at start instead, from libnemochonk_gpu.so (make
-# libnemochonk_gpu.so): the loader a Windows engine needs for a library built by another compiler.
+# Windows with HIP_DLL=1: the engine loads them from nemochonk_hip.dll (make nemochonk-hip-dll), as
+# it cannot link hipcc's objects; NC_GPU_DLL=1 builds the same loader on Linux, over
+# libnemochonk_gpu.so (make libnemochonk_gpu.so), to check it with CUDA.
 NC_CUDA_OBJ =
 NC_CUDA_CFLAGS =
 NC_GPU_LIBS =
@@ -1051,6 +1052,9 @@ NC_CUDA_CFLAGS = -DNC_CUDA
 # (no -fopenmp: hipcc's is LLVM's runtime and the engine links gcc's; the experts' staging on one thread)
 NC_GPUCC = "$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas
 endif
+ifeq ($(HIP_DLL),1)
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+endif
 ifeq ($(NC_GPU_DLL),1)
 NC_CUDA_OBJ =
 NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
@@ -1064,6 +1068,18 @@ nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_co
 	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
 libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@
+# Windows, AMD: the kernels as nemochonk_hip.dll beside nemochonk.exe (built with HIP_DLL=1), the
+# SDK as for hip-dll. No OpenMP there: the experts' staging on one thread.
+#   make nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031
+.PHONY: nemochonk-hip-dll
+nemochonk-hip-dll: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h
+	@test -x "$(HIPCC)" || command -v "$(HIPCC)" >/dev/null 2>&1 || { echo "hipcc not found at \"$(HIPCC)\": set HIP_SDK_ROOT=<path>, HIP_BIN_DIR=<path> or HIPCC=<path>" >&2; exit 1; }
+	"$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas -shared -DNC_GPU_LIB \
+		--hip-path="$(HIP_SDK_ROOT)" \
+		-I"$(HIP_INCLUDE_DIR)" \
+		--rocm-device-lib-path="$(HIP_DEVICE_LIB_PATH)" \
+		-L"$(HIP_LIB_DIR)" -lamdhip64 \
+		nemochonk_cuda.cu -o nemochonk_hip.dll
 # nemochonk_mma.cuh's tensor-core instructions and their shuffle versions (NC_EMU_MMA, AMD's) against a CPU product
 .PHONY: nc-mma-check
 nc-mma-check:

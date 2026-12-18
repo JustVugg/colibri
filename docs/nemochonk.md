@@ -91,12 +91,20 @@ Measured, greedy:
 `make -C c nemochonk HIP=1 HIP_ARCH=gfx1031` builds the same kernels with hipcc. The tensor-core
 instructions of the CUDA path are done by warp shuffles there (`nemochonk_mma.cuh`, checked against
 the real instructions and the CPU by `make -C c nc-mma-check` on an NVIDIA card); the int8 dots are
-the RDNA dot instructions. It compiles for RDNA2; it has not yet run on an AMD card.
+the RDNA dot instructions. On Windows the engine (MSYS2) loads them from `nemochonk_hip.dll`,
+built by the HIP SDK's hipcc:
+
+```
+make -C c nemochonk HIP_DLL=1
+make -C c nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031   (a shell with vcvars64)
+```
+
+`COLI_HIP_RUNTIME_DIR` names the folder of the `amdhip64_7.dll` it binds. On an RX 6700 XT
+(16 GB of RAM, so the experts come from the SSD) the first tokens are the CPU's.
 
 ## Not yet
 
-- No Vulkan or Metal path, and no GPU build for Windows: there the engine runs on
-  the CPU (`coli` says so).
+- No Vulkan or Metal path, and no CUDA build for Windows.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 
