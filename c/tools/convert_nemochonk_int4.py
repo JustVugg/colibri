@@ -91,7 +91,7 @@ def dequant_int4_grouped(q4, s, gs=GS):
 class Src:
     def __init__(self, indir):
         self.dir = Path(indir)
-        idx = json.load(open(self.dir / "consolidated.safetensors.index.json"))["weight_map"]
+        idx = json.load(open(self.dir / "consolidated.safetensors.index.json", encoding="utf-8"))["weight_map"]
         self.meta = {}
         for f in sorted(set(idx.values())):
             with open(self.dir / f, "rb") as fh:
@@ -225,7 +225,7 @@ def convert(indir, outdir, shard_gb):
                 f.write(b)
         os.replace(tmp, out / fname)
         print(f"[{si + 1}/{total}] {fname} {off / 2**30:.2f} GiB", flush=True)
-    json.dump({"weight_map": wmap}, open(out / "model.safetensors.index.json", "w"))
+    json.dump({"weight_map": wmap}, open(out / "model.safetensors.index.json", "w", encoding="utf-8"))
     shutil.copy(Path(indir) / "params.json", out / "params.json")
     write_config(out)
     tekken_to_tokenizer_json(Path(indir) / "tekken.json", out / "tokenizer.json")
@@ -260,7 +260,7 @@ def write_vision(indir, out):
     out/preprocessor_config.json; nothing without a vision_encoder in params.json."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ml4_mmproj
-    got = vision_config(json.load(open(Path(indir) / "params.json")))
+    got = vision_config(json.load(open(Path(indir) / "params.json", encoding="utf-8")))
     if got is None:
         print("no vision encoder in params.json: no mmproj written")
         return False
@@ -300,8 +300,8 @@ def engine_config(params):
 
 def write_config(out):
     out = Path(out)
-    cfg = engine_config(json.load(open(out / "params.json")))
-    with open(out / "config.json", "w") as f:
+    cfg = engine_config(json.load(open(out / "params.json", encoding="utf-8")))
+    with open(out / "config.json", "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     return cfg
 
@@ -325,7 +325,7 @@ def byte_level(b):
 
 
 def tekken_to_tokenizer_json(src, dst):
-    tk = json.load(open(src))
+    tk = json.load(open(src, encoding="utf-8"))
     cfg = tk["config"]
     nsp = cfg["default_num_special_tokens"]
     nv = cfg["default_vocab_size"] - nsp
