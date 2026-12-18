@@ -2387,6 +2387,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 k_copy16<<<(unsigned)std::min<size_t>(256, (n16 + 255) / 256), 256, 0, D.st>>>((uint4 *)PF.d_plan, (const uint4 *)PF.m_plan, n16);
             }
             for (size_t b = 0; b + 1 < bstart.size(); b++) {
+                if (bstart[b + 1] <= bstart[b]) continue;   /* no group on the card (every pick the CPU's): bstart {0, 0} */
                 const int g0 = bstart[b], g1 = bstart[b + 1], f = fill_of[g0];
                 if (f >= 0 && (g0 == nres || fill_of[g0 - 1] != f)) {   /* a fill's first batch: the fill on the card */
                     const int bk = fbank(f);
