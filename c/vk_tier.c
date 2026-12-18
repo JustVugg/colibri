@@ -2808,7 +2808,7 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
     }
     float *dy = dq ? dq : dn;
 #ifdef GQ_IQ1S_Q8K
-    if (!f8 && !a0 && host_q8k_on() && D % 256 == 0 && I % 256 == 0) {
+    if (!f8 && !a0 && host_q8k_on() && !gq_exact_mode() && D % 256 == 0 && I % 256 == 0) {   /* GQ_EXACT=1: the float reference */
         int wg = 0, wd = 0;
         for (int p = 0; p < np; p++) { wg |= gq_iq_q8k_type(hx[p]->tg); wd |= gq_iq_q8k_type(hx[p]->td); }
         if (wg && (xk = malloc((size_t)nx * (D / 256) * sizeof(gq_q8k))))
