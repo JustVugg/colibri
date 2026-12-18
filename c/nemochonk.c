@@ -121,7 +121,7 @@ static void load(const char *dir) {
             B->wq = mat("layers.%d.attention.wq.weight", i); B->wk = mat("layers.%d.attention.wk.weight", i);
             B->wv = mat("layers.%d.attention.wv.weight", i); B->wo = mat("layers.%d.attention.wo.weight", i);
             M.hdim = B->wk.O;
-            B->kc = xz((size_t)NC_MAXCTX * B->wk.O * 4); B->vc = xz((size_t)NC_MAXCTX * B->wv.O * 4);
+            B->kc = xz((size_t)M.ctx * B->wk.O * 4); B->vc = xz((size_t)M.ctx * B->wv.O * 4);
         }
         if (!B->ffn) continue;
         logit3("layers.%d.ffn_connection.reader.read_logit", fi, B->rd_ffn, 0);
@@ -313,16 +313,25 @@ static void step(int cuda, int tok, float *lg, int K, int *best, float *bv) {
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
 int main(int argc, char **argv) {
-    const char *dir = NULL, *prompt = NULL, *idarg = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
+    const char *dir = NULL, *prompt = NULL, *idarg = NULL, *pfile = NULL; int ngen = 16, top = 5, cuda = 0; double cache_gb = 0;
+    M.ctx = 8192;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--prompt-file") && i + 1 < argc) pfile = argv[++i];
+        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) M.ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ids") && i + 1 < argc) idarg = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) ngen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) top = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cuda")) cuda = 1;
         else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) cache_gb = atof(argv[++i]);
     }
+    if (pfile) {
+        FILE *f = fopen(pfile, "rb"); if (!f) { fprintf(stderr, "nemochonk: cannot read %s\n", pfile); return 2; }
+        fseek(f, 0, SEEK_END); long l = ftell(f); fseek(f, 0, SEEK_SET);
+        char *b = xm((size_t)l + 1); if (fread(b, 1, (size_t)l, f) != (size_t)l) l = 0; b[l] = 0; fclose(f); prompt = b;
+    }
+    if (M.ctx < 64) M.ctx = 64;
     if (!dir || (!prompt && !idarg)) { fprintf(stderr, "usage: nemochonk --model DIR (--prompt TEXT | --ids 1,2,3) [-n N] [--top K]\n"); return 2; }
     double t0 = now();
     load(dir);
@@ -336,16 +345,20 @@ int main(int argc, char **argv) {
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
-    int ids[NC_MAXCTX], n = 0;
-    if (idarg) { for (const char *p = idarg; *p && n < NC_MAXCTX;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
-    else { ids[n++] = 1; n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, NC_MAXCTX - n); }
-    printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n");
+    int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
+    if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
+    else { ids[n++] = 1; n += tok_encode(&T, prompt, (int)strlen(prompt), ids + n, M.ctx - n); }
+    if (n < 64) { printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n"); }
     float *lg = xm((size_t)M.out.O * 4);
     double tp0 = now();
     int best[16]; float bv[16]; const int K = top;
-    for (int i = 0; i < n; i++) step(cuda, ids[i], lg, K, best, bv);
+    int i0 = 0;
+#ifdef NC_CUDA
+    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
+#endif
+    for (int i = i0; i < n; i++) step(cuda, ids[i], lg, K, best, bv);
     double tp1 = now(); int gen = 0;
-    for (int s = 0; s < ngen && n < NC_MAXCTX; s++) {
+    for (int s = 0; s < ngen && n < M.ctx; s++) {
         printf("[%d] top:", s);
         for (int k = 0; k < K; k++) { char buf[64]; int l = tok_decode(&T, &best[k], 1, buf, sizeof buf - 1); buf[l < 0 ? 0 : l] = 0; printf(" (%d %s %.3f)", best[k], buf, bv[k]); }
         printf("\n"); fflush(stdout);
@@ -353,7 +366,8 @@ int main(int argc, char **argv) {
         if (s + 1 < ngen) { step(cuda, best[0], lg, K, best, bv); gen++; }
     }
     double t2 = now();
-    char *txt = xm(1 << 16); int l = tok_decode(&T, ids + 1, n - 1, txt, (1 << 16) - 1); txt[l < 0 ? 0 : l] = 0;
+    const int from = n - gen - 1 > 64 ? n - gen - 1 : 1;   /* a long prompt: the answer only */
+    char *txt = xm(1 << 20); int l = tok_decode(&T, ids + from, n - from, txt, (1 << 20) - 1); txt[l < 0 ? 0 : l] = 0;
     printf("testo: %s\n", txt);
     fprintf(stderr, "nemochonk: prompt %d tok in %.2f s, %d steps %.2f tok/s\n", n - gen - 1, tp1 - tp0, gen, gen ? gen / (t2 - tp1) : 0.);
 #ifdef NC_CUDA

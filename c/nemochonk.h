@@ -2,7 +2,6 @@
 #pragma once
 #include <stdint.h>
 #define NS 3          /* the wide residual's streams */
-#define NC_MAXCTX 2048
 
 typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it) */
 typedef struct { const uint8_t *w1, *s1, *w2, *s2; } Expert;
@@ -35,7 +34,7 @@ typedef struct {
     const uint16_t *emb;
     Mat out;
     float *norm, rd_out[NS];
-    int pos;
+    int pos, ctx;         /* the position, the context the K/V caches hold */
 } NcModel;
 
 #ifdef __cplusplus
@@ -46,6 +45,7 @@ extern "C" {
 int  nc_cuda_init(NcModel *m, double cache_gb);
 void nc_cuda_forward(NcModel *m, int tok, float *logits, int k, int *top_ids, float *top_vals);
 void nc_cuda_stats(char *out, int n);
+void nc_cuda_prefill(NcModel *m, const int *toks, int n);   /* the prompt's rows in chunks, from m->pos */
 void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
