@@ -2498,14 +2498,14 @@ static int pool_import(VkWPool *P, VkBlk *bk, uint64_t cap, const VkMemoryAlloca
 #ifdef VK_EXT_external_memory_host
     if (!P->host || P->dev || !pool_import_on()) return 0;
     static size_t al;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
     if (!al) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
         vkGetPhysicalDeviceProperties2(G.phys, &p2);
         al = hp.minImportedHostPointerAlignment ? (size_t)hp.minImportedHostPointerAlignment : 4096;
-        gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     }
+    /* resolved per call, not cached with `al`: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     if (!gp || cap % al) return 0;
     void *host = pool_host_alloc(al, (size_t)cap);
     if (!host) return 0;
@@ -2857,8 +2857,8 @@ int coli_vk_host_buffer(const void *ptr, size_t bytes, void **buf_out, void **me
     uintptr_t p = (uintptr_t)ptr, base = p / al * al, end = (p + bytes + al - 1) / al * al;
     size_t sz = end - base;
     if (sz > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    /* resolved per call: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)base, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
@@ -2904,8 +2904,8 @@ int coli_vk_tensor_import(ColiVkTensor **tensor, const void *weights, size_t all
     if (rb != (size_t)rowwords(fmt, I) * 4) return 0;          /* rows the shaders would read padded */
     size_t wbytes = rb * (size_t)O, sz = (wbytes + al - 1) / al * al;
     if ((uintptr_t)weights % al || sz > alloc_bytes || wbytes > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    /* resolved per call: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, weights, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
