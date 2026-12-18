@@ -291,7 +291,13 @@ class Install(unittest.TestCase):
         folder = sc.install(entry, base, self.home, "9.9.9", out=lambda *_: None)
         self.assertTrue(os.path.isfile(os.path.join(folder, "qwen38")))
         self.assertTrue(os.path.isfile(os.path.join(folder, "shaders", "qmatmul.spv")))
-        self.assertEqual(sc.current_engine_dir(self.home), folder)
+        # the package is linux-x86_64's: current_engine_dir looks for this system's, so the test names that system
+        orig = sc.platform_name
+        sc.platform_name = lambda *a, **k: "linux-x86_64"
+        try:
+            self.assertEqual(sc.current_engine_dir(self.home), folder)
+        finally:
+            sc.platform_name = orig
         # a damaged file is found, and the next install fetches the package again
         with open(os.path.join(folder, "qwen38"), "ab") as f:
             f.write(b"x")
