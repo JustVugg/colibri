@@ -1587,7 +1587,18 @@ static struct {
     cudaStream_t cp; cudaEvent_t up[2], used[2]; int bank;   /* two rings (the ring and the ring ahead) */
     long long hits, ring_n, rows;
     double t_sync, t_plan, t_wait, t_copy; long long ahead;
+    float *h_cin, *d_cin, *h_cout, *d_cout; int *h_cidx, *d_cidx; int cpu_rows; long long cpu_ex; double t_cpu;   /* few-row misses on the CPU */
+    cudaEvent_t gath;
 } PF;
+/* a prompt's rows of the latent gathered for the CPU's experts (into mapped host memory), and their outputs put back */
+__global__ void k_rows_gather(float *out, const float *lat, const int *tok, int L) {
+    const float *r = lat + (size_t)tok[blockIdx.x] * L; float *o = out + (size_t)blockIdx.x * L;
+    for (int d = threadIdx.x; d < L; d += blockDim.x) o[d] = r[d];
+}
+__global__ void k_rows_scatter(float *O, const float *in, const int *ent, int L) {
+    const float *r = in + (size_t)blockIdx.x * L; float *o = O + (size_t)ent[blockIdx.x] * L;
+    for (int d = threadIdx.x; d < L; d += blockDim.x) o[d] = r[d];
+}
 static double pf_now() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static size_t pf_carve(uint8_t *base, size_t *off, size_t n) { size_t o = (*off + 255) & ~(size_t)255; *off = o + n; return base ? (size_t)(base + o) : 0; }
 static size_t pf_layout(NcModel *m, uint8_t *base, int maxo, int maxI, int maxY, int maxQ) {
@@ -1636,6 +1647,16 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         CK(cudaHostAlloc((void **)&PF.stage, (size_t)2 * PF.R * D.slot_bytes, 0)); CK(cudaEventCreateWithFlags(&PF.staged, cudaEventDisableTiming));
         CK(cudaStreamCreateWithFlags(&PF.cp, cudaStreamNonBlocking));
         for (int i = 0; i < 2; i++) { CK(cudaEventCreateWithFlags(&PF.up[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&PF.used[i], cudaEventDisableTiming)); }
+        /* NC_PF_CPU_ROWS (12): a missing expert of at most that many rows computed by the CPU while the ring's uploads run (it
+         * reads the 3.4 MB the staging would), not staged and uploaded; 0 off */
+        e = getenv("NC_PF_CPU_ROWS"); PF.cpu_rows = e ? atoi(e) : 12; if (PF.cpu_rows < 0) PF.cpu_rows = 0; if (PF.cpu_rows > 16) PF.cpu_rows = 16;
+        if (PF.cpu_rows) {
+            const size_t cr = (size_t)m->nexp * PF.cpu_rows;
+            CK(cudaHostAlloc((void **)&PF.h_cin, cr * m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_cin, PF.h_cin, 0));
+            CK(cudaHostAlloc((void **)&PF.h_cout, cr * m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_cout, PF.h_cout, 0));
+            CK(cudaHostAlloc((void **)&PF.h_cidx, 2 * cr * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_cidx, PF.h_cidx, 0));
+            CK(cudaEventCreateWithFlags(&PF.gath, cudaEventDisableTiming));
+        }
     }
     PF.N = std::min(PF.route_n, ((n + PF.C - 1) / PF.C) * PF.C);
     if (PF.Rcap < PF.N) PF.Rcap = PF.N;   /* an expert's rows fit a batch */
@@ -1757,12 +1778,33 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             }
             /* the groups: the resident experts first, then the missing ones a fill of the ring at a time (fills 0 and 1
              * the ones staged ahead, both banks; 2 on the ones left, R a fill, the banks in turn) */
+            /* the CPU's few-row misses: their rows' latent to the host now, their products while the ring's uploads run */
+            std::vector<int> ce, cbeg; int ncr = 0;
+            if (PF.cpu_rows) {
+                for (int e = 0; e < m->nexp; e++)
+                    if (!by[e].empty() && (int)by[e].size() <= PF.cpu_rows && d->slot_of[e] < 0 && pre_at[e] < 0) {
+                        ce.push_back(e); cbeg.push_back(ncr);
+                        for (int r : by[e]) { PF.h_cidx[ncr] = r / K; PF.h_cidx[(size_t)m->nexp * PF.cpu_rows + ncr] = r; ncr++; }
+                    }
+                cbeg.push_back(ncr);
+                if (ncr) { k_rows_gather<<<ncr, 256, 0, D.st>>>(PF.d_cin, PF.lat, PF.d_cidx, m->lat); CK(cudaEventRecord(PF.gath, D.st)); }
+                PF.cpu_ex += ce.size();
+            }
+            std::vector<char> on_cpu((size_t)m->nexp, 0); for (int e : ce) on_cpu[e] = 1;
+            size_t ci = 0; bool gathered = false;
+            auto cpu_one = [&]() {
+                if (!gathered) { CK(cudaEventSynchronize(PF.gath)); gathered = true; }
+                const double a = pf_now();
+                const int e = ce[ci], b0 = cbeg[ci], nrw = cbeg[ci + 1] - b0;
+                nc_cpu_expert_rows(m, &B->ex[e], PF.h_cin + (size_t)b0 * m->lat, nrw, PF.h_cout + (size_t)b0 * m->lat);
+                ci++; PF.t_cpu += pf_now() - a;
+            };
             std::vector<int> ge, fill_of, pos_of;
             int nres = 0;
             for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] >= 0) { ge.push_back(e); fill_of.push_back(-1); pos_of.push_back(-1); D.slot_used[d->slot_of[e]] = 1; nres++; }
             for (int f = 0; f < 2; f++) for (size_t i = 0; i < pre_e[f].size(); i++) if (!by[pre_e[f][i]].empty()) { ge.push_back(pre_e[f][i]); fill_of.push_back(f); pos_of.push_back((int)i); }
             int nrest = 0;
-            for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
+            for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0 && !on_cpu[e]) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
             const int nfill = 2 + (nrest + PF.R - 1) / PF.R;
             auto fbank = [&](int f) { return bankA ^ (f & 1); };
             PF.bank = bankA ^ (nfill & 1);
@@ -1802,6 +1844,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     const int bk = fbank(f);
                     if (f >= 2) {   /* staged while the card runs the batch before */
                         int ge1 = g0; while (ge1 < ng && fill_of[ge1] == f) ge1++;
+                        while (ci < ce.size() && cudaEventQuery(PF.up[bk]) == cudaErrorNotReady) cpu_one();   /* the wait's time to the CPU's experts */
+                        cudaGetLastError();
                         { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }   /* the stage's last upload done */
                         const double a = pf_now();
                         #pragma omp parallel for schedule(dynamic, 1)
@@ -1835,6 +1879,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
                 if (f >= 0) CK(cudaEventRecord(PF.used[fbank(f)], D.st));
             }
+            while (ci < ce.size()) cpu_one();
+            if (ncr) k_rows_scatter<<<ncr, 256, 0, D.st>>>(PF.O, PF.d_cout, PF.d_cidx + (size_t)m->nexp * PF.cpu_rows, m->lat);
             k_ex_tail_b<<<ns, 768, 0, D.st>>>(PF.O, PF.d_route, d->renorm, PF.lat2, m->lat, K, m->eps);
             gemm_b(PF.U, PF.lat2, d->up, ns, EP_ADD);
         }
@@ -1842,8 +1888,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     }
     CK(cudaStreamSynchronize(D.st));
     D.nact = D.nslots;   /* the borrowed slots back, empty: the hand takes them in its turn */
-    if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed, %lld groups resident, %lld through the ring (%lld staged ahead); host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
-                                     PF.wslots, PF.hits, PF.ring_n, PF.ahead, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
+    if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed, %lld groups resident, %lld through the ring (%lld staged ahead, %lld few-row ones on the CPU in %.2f s); host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
+                                     PF.wslots, PF.hits, PF.ring_n, PF.ahead, PF.cpu_ex, PF.t_cpu, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
 }
 
 /* the routing history (as .coli_usage): a count a block and expert,

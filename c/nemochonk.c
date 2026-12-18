@@ -271,6 +271,14 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
     free(lat); free(acc); free(h); free(o); free(sh); free(so);
 }
 
+/* an expert over S rows of the latent (a prompt's few-row missing experts, nc_cuda_prefill) */
+void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out) {
+    float *h = xm((size_t)S * m->einter * 4);
+    matmul_mxfp4(h, lat, x->w1, x->s1, S, m->lat, m->einter);
+    for (size_t i = 0; i < (size_t)S * m->einter; i++) h[i] = relu2c(h[i]);
+    matmul_mxfp4(out, h, x->w2, x->s2, S, m->einter, m->lat);
+    free(h);
+}
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out) {
     float *h = xm((size_t)m->einter * 4);
     matmul_mxfp4(h, lat, x->w1, x->s1, 1, m->lat, m->einter);

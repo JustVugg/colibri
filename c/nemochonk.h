@@ -50,6 +50,7 @@ void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots fille
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
+void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
 #ifdef __cplusplus
 }
 #endif
