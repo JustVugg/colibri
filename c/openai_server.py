@@ -8151,8 +8151,15 @@ def cap_for_arch(arch, cap, env=None, model=None):
                 print(f"[{arch}] RAM plan: {max(slots, 0)} expert cache slots/layer, below one "
                       f"token's route; starting at {floor} (--cap or --ram sets more)", file=sys.stderr)
                 return floor
-            raise ValueError(f"{family_by_id(arch).display_name} RAM budget cannot hold one "
-                             f"expert slot per layer")
+            # V4.1 and MiMo the same way: a plan with no room for one slot a layer starts at one
+            # (the other experts from the disk) instead of refusing. The plan counts no card
+            # (gpu_indices=[]): with a device tier the experts it holds need no RAM at all, and on
+            # a 16 GB Windows box with a 12 GB card the same model refused or started depending
+            # on what the other programs held at the moment
+            print(f"[{'v41' if arch == 'deepseek_v41' else arch}] RAM plan: no room for one expert "
+                  f"cache slot/layer; starting at {floor}, the rest from the disk (--cap or --ram "
+                  f"sets more)", file=sys.stderr)
+            return floor
         print(f"[{'v41' if arch == 'deepseek_v41' else arch}] RAM plan: {slots} expert cache "
               f"slots/layer; --cap overrides", file=sys.stderr)
         if arch == "inkling" and env is not None:
