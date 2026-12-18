@@ -126,12 +126,77 @@ class NemochonkTinyFixture(unittest.TestCase):
         self.assertEqual(meta["tokenizer.ggml.pre"], "tekken-num3")
         self.assertEqual(len(meta["tokenizer.ggml.tokens"]), c["vocab"])
         self.assertEqual([int(x) for x in meta["tokenizer.ggml.token_type"][:3]], [3, 3, 3])
-        # the tensors: exactly the layout's names, with the torch shapes reversed
-        w = nc.random_weights(c, 0)
-        self.assertEqual(set(tensors), set(w))
-        for name, t in w.items():
-            self.assertEqual(list(tensors[name]["dims"]), list(reversed(t.shape)), name)
-            self.assertEqual(tensors[name]["ggml_type"], 0, name)
+        self.assertEqual(self.expected_dims(c, blocks), {n: list(t["dims"]) for n, t in tensors.items()})
+        for t in tensors.values():
+            self.assertEqual(t["ggml_type"], 0, t["name"])
+
+    @staticmethod
+    def expected_dims(c, blocks):
+        """ggml dims (row length first) of every tensor, from the formulas of llama.cpp's
+        load_arch_tensors (nemochonk.cpp), independent of random_weights."""
+        D, V, S = c["dim"], c["vocab"], c["n_stream"]
+        h, d, v, r, k = c["gdp_heads"], c["gdp_qk"] * c["gdp_heads"], c["gdp_v"] * c["gdp_heads"], \
+            c["num_householder"], c["conv_kernel"]
+        ih, id_ = c["index_heads"], c["index_head_dim"]
+        E, L = c["experts"], c["latent"]
+        out = {"token_embd.weight": [D, V], "output.weight": [D, V], "output_norm.weight": [D],
+               "hc_head_read.weight": [S]}
+        for i, (mixer, ffn) in enumerate(blocks):
+            p = f"blk.{i}."
+            out.update({p + "attn_norm.weight": [D], p + "hc_attn_read.weight": [S],
+                        p + "hc_attn_write.weight": [S], p + "hc_attn_mix.weight": [S, S]})
+            if mixer == "gdp":
+                out.update({p + "attn_q.weight": [D, d], p + "attn_k.weight": [D, d * r],
+                            p + "attn_v.weight": [D, v * r], p + "attn_output.weight": [v, D],
+                            p + "attn_gate.weight": [D, v], p + "ssm_conv1d.weight": [k, d + r * (d + v)],
+                            p + "ssm_alpha.weight": [D, h], p + "ssm_beta.weight": [D, h * r],
+                            p + "ssm_a.weight": [h], p + "ssm_dt.bias": [h], p + "ssm_norm.weight": [v]})
+            else:
+                hd, H = c["head_dim"], c["heads"]
+                out.update({p + "attn_q.weight": [D, hd * H], p + "attn_k.weight": [D, hd * c["kv_heads"]],
+                            p + "attn_v.weight": [D, hd * c["kv_heads"]], p + "attn_output.weight": [hd * H, D],
+                            p + "indexer.q_norm.weight": [D], p + "indexer.q_norm.bias": [D],
+                            p + "indexer.k_norm.weight": [id_], p + "indexer.k_norm.bias": [id_],
+                            p + "indexer.attn_q_b.weight": [D, id_ * ih], p + "indexer.attn_k.weight": [D, id_],
+                            p + "indexer.proj.weight": [D, ih]})
+            if ffn == "none":
+                continue
+            out.update({p + "ffn_norm.weight": [D], p + "hc_ffn_read.weight": [S],
+                        p + "hc_ffn_write.weight": [S], p + "hc_ffn_mix.weight": [S, S]})
+            if ffn == "dense":
+                Fd = c["dense_hidden"]
+                out.update({p + "ffn_up.weight": [D, Fd], p + "ffn_down.weight": [Fd, D]})
+            else:
+                f = c["expert_hidden"]
+                out.update({p + "hc_moe_read.weight": [S], p + "ffn_pre_exp_norm.weight": [D],
+                            p + "ffn_gate_inp.weight": [D, E], p + "exp_probs_b.bias": [E],
+                            p + "ffn_latent_down.weight": [D, L], p + "ffn_latent_up.weight": [L, D],
+                            p + "ffn_routed_norm.weight": [L], p + "ffn_up_exps.weight": [L, f, E],
+                            p + "ffn_down_exps.weight": [f, L, E], p + "ffn_up_shexp.weight": [D, f],
+                            p + "ffn_down_shexp.weight": [f, D]})
+        return out
+
+    def test_gguf_data_order(self):
+        """The bytes of a tensor are its torch tensor in C order (ggml dims reversed): a row of
+        the ggml tensor is the last torch axis."""
+        import numpy as np
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        ref = json.loads(self.ref.read_text())
+        c = nc.tiny_config()
+        w = nc.random_weights(c, ref["seed"])
+        _, readers, _, tensors = gguf_import.open_model(str(self.out / "model.gguf"))
+        blocks = nc.layer_blocks(c)
+        gdp = next(i for i, (m, _) in enumerate(blocks) if m == "gdp")
+        moe = next(i for i, (_, f) in enumerate(blocks) if f == "moe")
+        attn = next(i for i, (m, _) in enumerate(blocks) if m == "attn")
+        names = [f"blk.{gdp}.ssm_conv1d.weight", f"blk.{moe}.ffn_up_exps.weight",
+                 f"blk.{attn}.attn_q.weight", f"blk.{gdp}.attn_k.weight", "output.weight"]
+        for name in names:
+            raw = readers[tensors[name]["part"]].read_tensor(tensors[name])
+            got = np.frombuffer(raw, np.float32).reshape(w[name].shape)
+            np.testing.assert_array_equal(got, w[name].numpy(), name)
+        # non-square, so a transposed write could not pass
+        self.assertNotEqual(w[names[2]].shape[0], w[names[2]].shape[1])
 
     def test_ref_json_roundtrip(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
@@ -141,7 +206,10 @@ class NemochonkTinyFixture(unittest.TestCase):
         self.assertEqual(full[:len(prompt)], prompt)
         self.assertEqual(len(tf), len(full))
         c = nc.tiny_config()
-        w = nc.random_weights(c, 20261218)
+        self.assertGreaterEqual(ref["seed"], 20261218)
+        self.assertEqual(ref["override"], {})
+        c.update(ref["override"])
+        w = nc.random_weights(c, ref["seed"])
         ids = list(prompt)
         for _ in range(self.max_new):
             ids.append(int(nc.forward(c, w, ids)[-1].argmax()))

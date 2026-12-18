@@ -81,7 +81,8 @@ the tokenizer is "gpt2"/"tekken-num3" with 128 tokens (0-2 control, the rest one
 character each) and no merges. --emit-ref writes {prompt_ids, full_ids, tf_pred} in the
 format c/oracle.h expects: full_ids is the greedy continuation (one forward over the whole
 prefix per step), tf_pred the argmax of one forward over full_ids at every position (as long
-as full_ids).
+as full_ids). The effective seed (after --min-gap redraws) and the --override dict are
+recorded too (extra keys; c/oracle.h ignores them) so random_weights can be rebuilt.
 --min-gap draws seeds from --seed on until every greedy step's top-1 logit beats the top-2 by
 that much (as the other tiny fixtures do) and exits with a message naming the gap if none of
 200 seeds does. Only the logit gap is enforced; the indexer's and router's smallest margins
@@ -621,7 +622,8 @@ def main():
         tf_pred = forward(c, w, full, trace).argmax(-1).tolist()
         Path(args.emit_ref).parent.mkdir(parents=True, exist_ok=True)
         Path(args.emit_ref).write_text(json.dumps({"prompt_ids": prompt, "full_ids": full, "tf_pred": tf_pred,
-                                                   "mode": "full", "model": "nemochonk_tiny"}, indent=2))
+                                                   "mode": "full", "model": "nemochonk_tiny",
+                                                   "seed": seed, "override": json.loads(args.override or "{}")}, indent=2))
         margins = ", ".join(f"{k} {min(v):.3g}" for k, v in sorted(trace.items()))
         print(f"ref.json -> {args.emit_ref} (seed {seed}, smallest logit gap {gap:.3f}; {margins})\n"
               f"  prompt_ids={prompt}\n  full_ids ={full}")
