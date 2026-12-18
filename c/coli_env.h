@@ -958,6 +958,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"NC_TAIL_SKIP", CE_INT, CE_NEMOCHONK, 0, NULL},
     {"NC_VISION", CE_BOOL, CE_NEMOCHONK, 0, NULL},
     {"NC_VISION_DUMP", CE_STR, CE_NEMOCHONK, 0, NULL},
+    {"NC_VISION_GPU", CE_BOOL, CE_NEMOCHONK, 0, NULL},
     {"NGEN",                             CE_INT   , CE_COLIBRI | CE_DSV4 | CE_HY4                   , CE_LAUNCHER             , NULL},
     {"NOGPU",                            CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"NOPACK",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},

@@ -73,6 +73,10 @@ void nc_cuda_state(NcModel *m, int op);   /* the recurrent state: 0 zeroed, 1 ke
 void nc_cuda_prefill(NcModel *m, const int *toks, int n);   /* the prompt's rows in chunks, from m->pos */
 void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
+/* the vision tower's y[S, O] = x[S, I] w^T on the card (w bf16 or f32 rows): 1 done, 0 left to the CPU; then freed */
+int  nc_cuda_vis_mm(const void *w, int bf16, int O, int I, const float *x, int S, float *y);
+int  nc_cuda_vis_attn(const float *q, const float *k, const float *v, float *att, int N, int H, int hd, float scale);
+void nc_cuda_vis_free(void);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out);

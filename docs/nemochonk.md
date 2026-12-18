@@ -53,9 +53,11 @@ in `[THINK]` as `reasoning_content`, tool calls as `[TOOL_CALLS]name[ARGS]{json}
 Pictures (one a request, `image_url` parts) are prepared as the release's processor does
 (`tools/nemochonk_image.py`: the longest side to 1540 pixels at most, each side to a multiple of
 28, OpenCV's INTER_AREA resize), at most `NC_MAX_IMAGE_TOKENS` merged tokens (256). The engine
-loads the tower at the first picture and runs it on the CPU (a picture of 960 patches: 10.5 s on
-the i5-13500); its rows are kept by the picture's pixels, so the next turn of the conversation
-does not run it again and goes on from the state.
+loads the tower at the first picture. With `CUDA=1` its products and its attention run on the
+card, each matrix uploaded for its products and every buffer freed after the picture, so nothing
+of it stays beside the model (a picture of 960 patches: 1.6 s on the RTX PRO 4000, 1.1 s on the
+GB10, against 10.5 s on the i5-13500's CPU). Its rows are kept by the picture's pixels, so the
+next turn of the conversation does not run it again and goes on from the state.
 
 The engine keeps the conversation's state between requests. A request that goes on from what
 the engine read goes on from there; one that re-sends the last prompt with more turns goes on
@@ -88,7 +90,6 @@ Measured, greedy:
 
 - No Vulkan, HIP (AMD) or Metal path, and no CUDA build for Windows: there the engine runs on
   the CPU (`coli` says so).
-- The vision tower runs on the CPU only.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 

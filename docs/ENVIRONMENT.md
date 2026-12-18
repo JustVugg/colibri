@@ -1145,6 +1145,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_INST` | off | `--prompt`: the prompt inside `<s>[INST] ... [/INST]`. |
 | `NC_VISION` | 1 | Serve: the vision tower (the container's `mmproj.gguf`) loaded at the first picture, the engine saying `vision=1`. 0: text only. |
 | `NC_VISION_DUMP` | unset | A path: each picture's rows from the tower written there, raw f32, for a check against a reference. |
+| `NC_VISION_GPU` | 1 | CUDA build: the vision tower's products on the card, a matrix up for them and the buffers freed after the picture (the CPU when the card has no room). 0: the CPU. |
 | `NC_MAX_IMAGE_TOKENS` | 256 | Gateway: ceiling on the merged tokens one picture costs (the tower runs on the CPU, quadratic in the patches). The picture is shrunk, never cropped; the release reads up to 1540 pixels a side (3025). |
 
 ## OLMoE engine (`olmoe`)

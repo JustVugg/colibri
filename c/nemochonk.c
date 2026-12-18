@@ -668,6 +668,7 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
  * a picture only when the prompt holds the same picture at the same place ---- */
 #define NC_IMG 10
 static const char *g_dir;
+static int g_cuda;   /* SERVE on the card */
 static MistralVision g_ncv; static int g_ncv_tried;
 static struct { float *pix; uint64_t bytes, digest; int gh, gw; } g_img;        /* the IMAGE frame waiting for its SUBMIT */
 static struct { float *rows; uint64_t digest; int gh, gw, n; } g_rows;          /* the last picture's rows */
@@ -677,6 +678,12 @@ static uint64_t nc_digest(const void *p, size_t n, int gh, int gw) {           /
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
 }
+#ifdef NC_CUDA
+static int nc_vis_mm(MvMat *w, float *y, const float *x, int S) {
+    if (w->type != GQ_BF16 && w->type != GQ_F32) return 0;
+    return nc_cuda_vis_mm(w->data, w->type == GQ_BF16, w->O, w->I, x, S, y);
+}
+#endif
 static int nc_has_tower(void) {
     if (getenv("NC_VISION") && !atoi(getenv("NC_VISION"))) return 0;
     char p[1200]; snprintf(p, sizeof p, "%s/mmproj.gguf", g_dir);
@@ -710,10 +717,18 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
     g_rows.rows = malloc((size_t)rows * M.dim * sizeof(float));
     if (!g_rows.rows) return "BAD_IMAGE no memory for the picture's rows";
     const double t0 = now();
-    if (mistral_vision_forward(&g_ncv, g_img.pix, g_img.gh, g_img.gw, g_rows.rows) != rows) {
-        free(g_rows.rows); g_rows.rows = NULL; return "BAD_IMAGE the vision tower failed";
-    }
-    fprintf(stderr, "nemochonk: a picture of %d x %d patches, %d rows, the tower %.2f s\n", g_img.gh, g_img.gw, rows, now() - t0);
+#ifdef NC_CUDA
+    /* the tower's products on the card unless NC_VISION_GPU=0 */
+    mv_device_mm = g_cuda && !(getenv("NC_VISION_GPU") && !atoi(getenv("NC_VISION_GPU"))) ? nc_vis_mm : NULL;
+    mv_device_attn = mv_device_mm ? nc_cuda_vis_attn : NULL;
+#endif
+    const int got = mistral_vision_forward(&g_ncv, g_img.pix, g_img.gh, g_img.gw, g_rows.rows);
+#ifdef NC_CUDA
+    if (mv_device_mm) nc_cuda_vis_free();
+#endif
+    if (got != rows) { free(g_rows.rows); g_rows.rows = NULL; return "BAD_IMAGE the vision tower failed"; }
+    fprintf(stderr, "nemochonk: a picture of %d x %d patches, %d rows, the tower %.2f s%s\n", g_img.gh, g_img.gw, rows,
+            now() - t0, mv_device_mm ? " (its products on the card)" : "");
     const char *dump = getenv("NC_VISION_DUMP");   /* the rows, raw f32, for a check against a reference */
     if (dump && *dump) { FILE *f = fopen(dump, "wb"); if (f) { fwrite(g_rows.rows, sizeof(float), (size_t)rows * M.dim, f); fclose(f); } }
     g_rows.digest = g_img.digest; g_rows.gh = g_img.gh; g_rows.gw = g_img.gw; g_rows.n = rows;
@@ -722,6 +737,7 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
 
 static int run_serve(Tok *T, int cuda) {
     coli_serve_stdio_init();
+    g_cuda = cuda;
     const int vision = nc_has_tower();
     if (!coli_serve_write_ready_caps(stdout, rss_gb(), vision ? "vision=1" : "vision=0")) return 1;
     ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);

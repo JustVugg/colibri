@@ -62,6 +62,11 @@ static inline float mv_hsum(const mv_v8 *v) { float a = 0.f; for (int i = 0; i <
 /* y[S, O] = x[S, I] . w^T, both rows contiguous: 1 done on the device, 0 left to the CPU */
 typedef int (*mv_device_mm_fn)(MvMat *w, float *y, const float *x, int S);
 static mv_device_mm_fn mv_device_mm;
+/* att[N, D] = softmax(scale q k^T) v, head by head (q, k, v [N, D], heads of hd): 1 done on the device, 0 left to
+ * the CPU */
+typedef int (*mv_device_attn_fn)(const float *q, const float *k, const float *v, float *att, int N, int H, int hd,
+                                 float scale);
+static mv_device_attn_fn mv_device_attn;
 
 /* y[s, o] = x[s, :] . w[o, :]: each thread turns 32 rows of w to f32 once and runs every row
  * of x against them, 4 rows x 4 outputs a step in 16 vector sums */
@@ -166,6 +171,7 @@ static int mistral_vision_forward(MistralVision *v, const float *patches, int gh
                     kh[a] = k1 * c[j] - k2 * s[j]; kh[b] = k2 * c[j] + k1 * s[j];
                 }
             }
+        if (!(mv_device_attn && mv_device_attn(q, k, vv, att, N, H, hd, scale)))
         #pragma omp parallel
         {
             float *sc = (float *)malloc((size_t)N * sizeof(float));

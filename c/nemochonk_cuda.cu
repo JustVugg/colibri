@@ -3221,6 +3221,103 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
         if (D.res) fprintf(stderr, "nemochonk cuda: every expert resident, the steps run without host waits (NC_RESIDENT=0: with)\n");
     }
 }
+/* the vision tower's products on the card (mistral_vision.h's device hook):
+ * nothing kept beside the model, a matrix up for its products and the buffers freed after the picture. A picture's
+ * buffers grow to its largest product; an allocation the card has no room for leaves the product to the CPU */
+static struct { void *w; float *x, *y, *q, *k, *v, *o, *s, *qh, *kp, *vt, *oh; size_t nw, nx, ny, nq, nk, nv, no, ns, nqh, nkp, nvt, noh; } VB;
+static int vb_grow(void **p, size_t *have, size_t need) {
+    if (*have >= need) return 1;
+    if (*p) cudaFree(*p);
+    *p = NULL; *have = 0;
+    if (cudaMalloc(p, need) != cudaSuccess) { cudaGetLastError(); *p = NULL; return 0; }
+    *have = need; return 1;
+}
+extern "C" int nc_cuda_vis_mm(const void *w, int bf16, int O, int I, const float *x, int S, float *y) {
+    if (I % 16) return 0;
+    const size_t bw = (size_t)O * I * (bf16 ? 2 : 4), bx = (size_t)S * I * 4, by = (size_t)S * O * 4;
+    if (!vb_grow(&VB.w, &VB.nw, bw) || !vb_grow((void **)&VB.x, &VB.nx, bx) || !vb_grow((void **)&VB.y, &VB.ny, by)) return 0;
+    CK(cudaMemcpyAsync(VB.w, w, bw, cudaMemcpyHostToDevice, D.st));
+    CK(cudaMemcpyAsync(VB.x, x, bx, cudaMemcpyHostToDevice, D.st));
+    const dim3 g((O + 63) / 64, (S + 63) / 64);
+    if (bf16) k_sgemm<true><<<g, 256, 0, D.st>>>(VB.y, VB.x, VB.w, S, O, I);
+    else k_sgemm<false><<<g, 256, 0, D.st>>>(VB.y, VB.x, VB.w, S, O, I);
+    CK(cudaMemcpyAsync(y, VB.y, by, cudaMemcpyDeviceToHost, D.st));
+    CK(cudaStreamSynchronize(D.st));
+    return 1;
+}
+/* a head's columns of x [N, D] as rows [N, hd] (t = 0) or as a transposed [hd, ld] (t = 1); rows past N zero */
+__global__ void k_vis_head(float *out, const float *x, int N, int D, int hd, int h, int ld, int t) {
+    const int i = blockIdx.x, d = threadIdx.x;
+    if (d >= hd) return;
+    const float val = i < N ? x[(size_t)i * D + h * hd + d] : 0.f;
+    if (t) out[(size_t)d * ld + i] = val; else out[(size_t)i * hd + d] = val;
+}
+/* a row of scores: scale, softmax over its N keys, the padding to ld zero */
+__global__ void k_vis_softmax(float *s, int N, int ld, float scale) {
+    float *r = s + (size_t)blockIdx.x * ld;
+    __shared__ float red[32];
+    float mx = -INFINITY;
+    for (int j = threadIdx.x; j < N; j += blockDim.x) mx = fmaxf(mx, r[j] * scale);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float m = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : -INFINITY;
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (threadIdx.x == 0) red[0] = m;
+    }
+    __syncthreads();
+    mx = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < N; j += blockDim.x) { const float e = __expf(r[j] * scale - mx); r[j] = e; sum += e; }
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float t = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
+        for (int o = 16; o; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (threadIdx.x == 0) red[0] = t;
+    }
+    __syncthreads();
+    const float inv = 1.f / red[0];
+    for (int j = threadIdx.x; j < ld; j += blockDim.x) r[j] = j < N ? r[j] * inv : 0.f;
+}
+/* a head's [N, hd] output into its columns of att [N, D] */
+__global__ void k_vis_put(float *att, const float *oh, int D, int hd, int h) {
+    const int i = blockIdx.x, d = threadIdx.x;
+    if (d < hd) att[(size_t)i * D + h * hd + d] = oh[(size_t)i * hd + d];
+}
+extern "C" int nc_cuda_vis_attn(const float *q, const float *k, const float *v, float *att, int N, int H, int hd, float scale) {
+    if (hd % 16 || hd > 1024) return 0;
+    const int Dm = H * hd, ld = (N + 15) / 16 * 16;
+    const size_t bn = (size_t)N * Dm * 4;
+    if (!vb_grow((void **)&VB.q, &VB.nq, bn) || !vb_grow((void **)&VB.k, &VB.nk, bn) || !vb_grow((void **)&VB.v, &VB.nv, bn) ||
+        !vb_grow((void **)&VB.o, &VB.no, bn) || !vb_grow((void **)&VB.s, &VB.ns, (size_t)N * ld * 4) ||
+        !vb_grow((void **)&VB.qh, &VB.nqh, (size_t)N * hd * 4) || !vb_grow((void **)&VB.kp, &VB.nkp, (size_t)ld * hd * 4) ||
+        !vb_grow((void **)&VB.vt, &VB.nvt, (size_t)hd * ld * 4) || !vb_grow((void **)&VB.oh, &VB.noh, (size_t)N * hd * 4)) return 0;
+    CK(cudaMemcpyAsync(VB.q, q, bn, cudaMemcpyHostToDevice, D.st));
+    CK(cudaMemcpyAsync(VB.k, k, bn, cudaMemcpyHostToDevice, D.st));
+    CK(cudaMemcpyAsync(VB.v, v, bn, cudaMemcpyHostToDevice, D.st));
+    for (int h = 0; h < H; h++) {
+        k_vis_head<<<N, hd, 0, D.st>>>(VB.qh, VB.q, N, Dm, hd, h, 0, 0);
+        k_vis_head<<<ld, hd, 0, D.st>>>(VB.kp, VB.k, N, Dm, hd, h, 0, 0);
+        k_vis_head<<<ld, hd, 0, D.st>>>(VB.vt, VB.v, N, Dm, hd, h, ld, 1);
+        k_sgemm<false><<<dim3((ld + 63) / 64, (N + 63) / 64), 256, 0, D.st>>>(VB.s, VB.qh, VB.kp, N, ld, hd);   /* S [N, ld] */
+        k_vis_softmax<<<N, 256, 0, D.st>>>(VB.s, N, ld, scale);
+        k_sgemm<false><<<dim3((hd + 63) / 64, (N + 63) / 64), 256, 0, D.st>>>(VB.oh, VB.s, VB.vt, N, hd, ld);   /* O [N, hd] */
+        k_vis_put<<<N, hd, 0, D.st>>>(VB.o, VB.oh, Dm, hd, h);
+    }
+    CK(cudaMemcpyAsync(att, VB.o, bn, cudaMemcpyDeviceToHost, D.st));
+    CK(cudaStreamSynchronize(D.st));
+    return 1;
+}
+extern "C" void nc_cuda_vis_free(void) {
+    void *p[] = {VB.w, VB.x, VB.y, VB.q, VB.k, VB.v, VB.o, VB.s, VB.qh, VB.kp, VB.vt, VB.oh};
+    for (unsigned i = 0; i < sizeof p / sizeof p[0]; i++) if (p[i]) cudaFree(p[i]);
+    memset(&VB, 0, sizeof VB);
+}
+
 extern "C" void nc_cuda_save_usage(NcModel *m, const char *path) {
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
