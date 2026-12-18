@@ -3651,8 +3651,8 @@ template <int KD, bool SN>
 __global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__restrict__ cv, const float *__restrict__ ab,
         const float *__restrict__ z, float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y,
         float *__restrict__ snap, CcDnRec p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     COLI_PDL_WAIT();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int P = 8, C = 4, KQ = KD / P;
     __shared__ __align__(16) float qs[KD];
     __shared__ __align__(16) float ks[KD];
