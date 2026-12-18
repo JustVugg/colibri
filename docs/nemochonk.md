@@ -35,7 +35,8 @@ python3 tools/convert_nemochonk_int4.py --indir <the release> --outdir <containe
 
 The converter copies `params.json`, turns `tekken.json` into `tokenizer.json`, and writes the
 `config.json` that `coli` reads to recognise the family (`--config-only <container>` adds it to
-a container made before it did).
+a container made before it did). The vision tower goes into `mmproj.gguf` (3.4 GB, BF16), with
+`preprocessor_config.json`; `--vision-only` writes just those into a container made before.
 
 ## Running it
 
@@ -47,8 +48,14 @@ coli serve --model <container>  # or coli chat / coli web
 The gateway renders the conversation as the release's chat template, byte for byte
 (`render_chat_nemochonk`, checked by `tests/test_nemochonk_chat.py`): the reasoning effort in its
 `[MODEL_SETTINGS]` block (`reasoning_effort` low, high or max; high by default), the reasoning
-in `[THINK]` as `reasoning_content`, tool calls as `[TOOL_CALLS]name[ARGS]{json}`. Text only for
-now.
+in `[THINK]` as `reasoning_content`, tool calls as `[TOOL_CALLS]name[ARGS]{json}`.
+
+Pictures (one a request, `image_url` parts) are prepared as the release's processor does
+(`tools/nemochonk_image.py`: the longest side to 1540 pixels at most, each side to a multiple of
+28, OpenCV's INTER_AREA resize), at most `NC_MAX_IMAGE_TOKENS` merged tokens (256). The engine
+loads the tower at the first picture and runs it on the CPU (a picture of 960 patches: 10.5 s on
+the i5-13500); its rows are kept by the picture's pixels, so the next turn of the conversation
+does not run it again and goes on from the state.
 
 The engine keeps the conversation's state between requests. A request that goes on from what
 the engine read goes on from there; one that re-sends the last prompt with more turns goes on
@@ -81,8 +88,7 @@ Measured, greedy:
 
 - No Vulkan, HIP (AMD) or Metal path, and no CUDA build for Windows: there the engine runs on
   the CPU (`coli` says so).
-- No vision: the release's vision encoder (30 layers, patches of 14) is not loaded yet, and a
-  picture gets a 400.
+- The vision tower runs on the CPU only.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 

@@ -161,5 +161,87 @@ class NemoChonkChatTest(unittest.TestCase):
             openai_server.render_chat_nemochonk([{"role": "user", "content": "x"}], True, "huge")
 
 
+sys.path.insert(0, str(HERE.parent / "tools"))
+import nemochonk_image  # noqa: E402
+
+try:
+    import numpy
+    from PIL import Image
+except ImportError:                                   # pragma: no cover
+    numpy = Image = None
+try:
+    import cv2
+except ImportError:                                   # pragma: no cover
+    cv2 = None
+
+
+class NemoChonkPictureTest(unittest.TestCase):
+    """The pictures: the release's sizes (round half to even, then multiples of 28), its INTER_AREA
+    resize, the [IMG] rows where the picture was and the picture before the text of its turn."""
+
+    def setUp(self):
+        self.saved = (openai_server.ARCH, openai_server.CHAT_FLAVOR)
+        openai_server.ARCH, openai_server.CHAT_FLAVOR = "nemochonk", None
+
+    def tearDown(self):
+        openai_server.ARCH, openai_server.CHAT_FLAVOR = self.saved
+
+    def test_sizes_round_the_short_side(self):
+        # 530 / 1.05 = 504.76: rounded 505 (19 tokens of 28), where a floor (504) would give 18
+        self.assertEqual(nemochonk_image.canvas(1617, 530), (1540, 532, 55, 19))
+        self.assertEqual(nemochonk_image.canvas(30, 30), (56, 56, 2, 2))
+        h, w, gh, gw = nemochonk_image.canvas(1540, 1540, max_tokens=256)
+        self.assertLessEqual(gh * gw, 256)
+        self.assertEqual((h, w), (gh * 28, gw * 28))
+
+    def test_the_picture_goes_first(self):
+        rows = nemochonk_image.placeholder(2, 3)
+        self.assertEqual(rows, "[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]")
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "what is it?"},
+                                             {"type": "nc_image", "text": rows}]}]
+        got = openai_server.render_chat_nemochonk(msgs, True, None)
+        self.assertTrue(got.endswith("[INST]" + rows + "what is it?[/INST]"), got)
+
+    @unittest.skipUnless(numpy is not None, "numpy")
+    def test_area_weights(self):
+        for src, dst in ((10, 5), (7, 3), (100, 28), (28, 56), (5, 12), (9, 9)):
+            with self.subTest(src=src, dst=dst):
+                w = nemochonk_image.area_weights(src, dst, numpy)
+                self.assertTrue(numpy.allclose(w.sum(1), 1.0))
+        w = nemochonk_image.area_weights(6, 3, numpy)   # a whole factor: the pairs' average
+        self.assertTrue(numpy.allclose(w, numpy.kron(numpy.eye(3), [[0.5, 0.5]])))
+
+    @unittest.skipUnless(numpy is not None and cv2 is not None, "numpy and OpenCV")
+    def test_area_is_opencv(self):
+        rng = numpy.random.default_rng(3)
+        img = rng.uniform(0, 255, (37, 53, 3)).astype(numpy.float32)
+        for h, w in ((28, 28), (56, 84), (20, 31), (74, 106)):
+            with self.subTest(h=h, w=w):
+                want = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+                got = numpy.einsum("ah,hwc,bw->abc", nemochonk_image.area_weights(37, h, numpy), img,
+                                   nemochonk_image.area_weights(53, w, numpy))
+                self.assertLess(float(numpy.abs(got - want).max()), 1e-3)
+
+    @unittest.skipUnless(numpy is not None and Image is not None, "numpy and Pillow")
+    def test_a_picture_expands(self):
+        import base64
+        import io
+        buf = io.BytesIO()
+        Image.new("RGBA", (100, 60), (255, 0, 0, 128)).save(buf, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "colour?"},
+                                             {"type": "image_url", "image_url": {"url": url}}]}]
+        out, images = openai_server.expand_nemochonk_images(msgs, None, 256)
+        self.assertEqual(len(images), 1)
+        patches, rows, cols = images[0]
+        self.assertEqual((rows, cols), (6, 8))   # 112 x 84 pixels: 4 x 3 merged tokens
+        self.assertEqual(patches.shape, (48, 588))
+        block = out[0]["content"][1]
+        self.assertEqual(block, {"type": "nc_image", "text": nemochonk_image.placeholder(3, 4)})
+        # half-transparent red on white: (255, 127.5, 127.5) before the mean and std
+        red = (1.0 - 0.48145466) / 0.26862954
+        self.assertAlmostEqual(float(patches[0, 0]), red, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

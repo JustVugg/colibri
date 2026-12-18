@@ -1954,8 +1954,8 @@ FAMILIES = (
         config_section="root",
         limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 10, "CTX"),
         # tools ([TOOL_CALLS]name[ARGS]{json}) and thinking ([THINK]..[/THINK], effort low/high/max), as
-        # Mistral Large 4's; text only until the vision tower is ported
-        capabilities=FamilyCapabilities(True, False, False, True),
+        # Mistral Large 4's; pictures through the Pixtral tower when the container carries mmproj.gguf
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # driven through the gateway (SERVE), as mimo
         has_cli_adapter=False,

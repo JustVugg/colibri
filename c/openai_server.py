@@ -4753,6 +4753,51 @@ def expand_ml4_images(messages, model_dir, max_tokens=None):
     return rewritten, images
 
 
+NC_MAX_IMAGE_TOKENS = 256   # merged tokens a picture at most (NC_MAX_IMAGE_TOKENS): the tower runs on the CPU
+
+
+def expand_nemochonk_images(messages, model_dir, max_tokens=None):
+    """NemoChonk: each picture becomes its [IMG] rows (tools/mistral_image.py's placeholder, a row closed by
+    [IMG_BREAK], the last by [IMG_END]) as an nc_image block render_chat_nemochonk writes where the picture
+    was, and its patches (tools/nemochonk_image.py: the release's sizes and INTER_AREA resize). Returns
+    (messages, images); images are (patches, patch rows, patch columns), as the engine's IMAGE frame takes them."""
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+    try:
+        from nemochonk_image import MERGE, placeholder, preprocess
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); pip install pillow numpy",
+                       "messages")
+    images, rewritten = [], []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
+                                                    for p in content):
+            rewritten.append(message)
+            continue
+        parts = []
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("image_url", "input_image"):
+                try:
+                    patches, grid_h, grid_w = preprocess(_image_bytes_from_url(_image_part_url(part, kind)),
+                                                         model_dir, max_tokens)
+                except ImportError as problem:
+                    raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                                        "pip install pillow numpy", "messages")
+                images.append((patches, grid_h * MERGE, grid_w * MERGE))
+                parts.append({"type": "nc_image", "text": placeholder(grid_h, grid_w)})
+            else:
+                parts.append(part)
+        rewritten.append({**message, "content": parts})
+    return rewritten, images
+
+
+def nemochonk_has_vision(model_dir):
+    """Whether a NemoChonk container carries its vision tower: the mmproj.gguf its converter writes."""
+    return bool(model_dir) and (Path(model_dir) / "mmproj.gguf").is_file()
+
+
 def ml4_has_vision(model_dir):
     """Whether a Mistral-Large-4 folder has its vision tower: a GGUF folder's linked mmproj
     (gguf.json), or the mmproj.gguf a container converted from the FP8 release carries."""
@@ -5461,7 +5506,7 @@ def _nc_content(content, where, kinds, thinking, images):
                         valid = False
                     else:
                         texts.append(block)
-            elif kind in ("image", "image_url") and img is None:
+            elif kind in ("image", "image_url", "nc_image") and img is None:
                 img = block
             else:
                 valid = False
@@ -12112,6 +12157,11 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("INK2_MAX_IMAGE_TOKENS")
             messages, images = expand_inkling2_images(messages, model_dir,
                                                       int(ceiling) if ceiling else INK2_MAX_IMAGE_TOKENS)
+        elif ARCH == "nemochonk" and nemochonk_has_vision(model_dir):
+            # NemoChonk: Pixtral's patches (14, merge 2), mistral_common's sizes and INTER_AREA resize
+            ceiling = os.environ.get("NC_MAX_IMAGE_TOKENS")
+            messages, images = expand_nemochonk_images(messages, model_dir,
+                                                       int(ceiling) if ceiling else NC_MAX_IMAGE_TOKENS)
         elif CHAT_FLAVOR == "mistral_large4" and ml4_has_vision(model_dir):
             # Mistral-Large-4: Pixtral's patches (14, merge 2), [IMG] rows closed by [IMG_BREAK] / [IMG_END]
             ceiling = os.environ.get("ML4_MAX_IMAGE_TOKENS")
