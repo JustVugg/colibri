@@ -1255,8 +1255,11 @@ static struct {
     float *h_emb, *d_emb, *h_route, *d_route; int route_n;
     int *h_plan, *d_plan; size_t plan_bytes;
     uint8_t *stage; cudaEvent_t staged;
+    cudaStream_t cp; cudaEvent_t up[2], used[2]; int bank;   /* two rings (the ring and the ring ahead) */
     long long hits, ring_n, rows;
+    double t_sync, t_plan, t_wait, t_copy;
 } PF;
+static double pf_now() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static size_t pf_carve(uint8_t *base, size_t *off, size_t n) { size_t o = (*off + 255) & ~(size_t)255; *off = o + n; return base ? (size_t)(base + o) : 0; }
 static size_t pf_layout(NcModel *m, uint8_t *base, int maxo, int maxI, int maxY, int maxQ) {
     const size_t C = PF.C, N = PF.N, NE = N * m->topk, Dm = m->dim, R = PF.Rcap; size_t off = 0;
@@ -1268,7 +1271,7 @@ static size_t pf_layout(NcModel *m, uint8_t *base, int maxo, int maxI, int maxY,
     CV(apart, float, C * m->nh * 256); CV(apmd, float, C * m->nh * 2);
     CV(xq, int8_t, std::max(C * maxI, N * Dm)); CV(xs, float, std::max(C * maxI, N * Dm) / 32); CV(xsum, int, std::max(C * maxI, N * Dm) / 32);
     CV(H, float, R * m->einter); CV(hq, int8_t, R * m->einter); CV(hs, float, R * m->einter / 32); CV(hsum, int, R * m->einter / 32);
-    CV(ring, uint8_t, (size_t)PF.R * D.slot_bytes);
+    CV(ring, uint8_t, (size_t)2 * PF.R * D.slot_bytes);
 #undef CV
     return off + 256;
 }
@@ -1298,7 +1301,9 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         const size_t NE = (size_t)PF.route_n * K;
         PF.plan_bytes = 8 * NE + 16 * (NE + m->nexp) + 32 * (size_t)m->nexp + 256;
         CK(cudaHostAlloc((void **)&PF.h_plan, PF.plan_bytes, 0)); PF.d_plan = (int *)dmalloc(PF.plan_bytes);
-        CK(cudaHostAlloc((void **)&PF.stage, (size_t)PF.R * D.slot_bytes, 0)); CK(cudaEventCreateWithFlags(&PF.staged, cudaEventDisableTiming));
+        CK(cudaHostAlloc((void **)&PF.stage, (size_t)2 * PF.R * D.slot_bytes, 0)); CK(cudaEventCreateWithFlags(&PF.staged, cudaEventDisableTiming));
+        CK(cudaStreamCreateWithFlags(&PF.cp, cudaStreamNonBlocking));
+        for (int i = 0; i < 2; i++) { CK(cudaEventCreateWithFlags(&PF.up[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&PF.used[i], cudaEventDisableTiming)); }
     }
     PF.N = std::min(PF.route_n, ((n + PF.C - 1) / PF.C) * PF.C);
     if (PF.Rcap < PF.N) PF.Rcap = PF.N;   /* an expert's rows fit a batch */
@@ -1372,7 +1377,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             { const int n32 = ns * m->lat / 32;
               if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.lat, n32 * 32, PF.lq, PF.ls, PF.lsum);
               else k_q8p<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.lat, n32, PF.lq, PF.ls, PF.lsum); }
-            CK(cudaStreamSynchronize(D.st));
+            { const double a = pf_now(); CK(cudaStreamSynchronize(D.st)); PF.t_sync += pf_now() - a; }
+            const double tplan = pf_now();
             const int ent = ns * K;
             std::vector<std::vector<int>> by((size_t)m->nexp);
             for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) {
@@ -1395,32 +1401,40 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 bstart.push_back(ng); }
             const size_t it_cap = (size_t)ent + m->nexp;
             int *row_tok = PF.h_plan, *row_ent = row_tok + ent; int4 *items = (int4 *)(PF.h_plan + 2 * (size_t)((ent + 3) & ~3)); const uint8_t **gp = (const uint8_t **)(items + it_cap);
-            std::vector<int> it_beg(ng + 1), row_beg(ng + 1);
+            std::vector<int> it_beg(ng + 1), row_beg(ng + 1), bank(bstart.size());
             int nr = 0, ni = 0;
-            for (size_t b = 0; b + 1 < bstart.size(); b++)
+            for (size_t b = 0; b + 1 < bstart.size(); b++) {
+                if (bstart[b] >= nres) { bank[b] = PF.bank; PF.bank ^= 1; }
                 for (int g = bstart[b]; g < bstart[b + 1]; g++) {
                     const int e = ge[g];
-                    const uint8_t *base = g < nres ? D.slots + (size_t)d->slot_of[e] * D.slot_bytes : PF.ring + (size_t)(g - bstart[b]) * D.slot_bytes;
+                    const uint8_t *base = g < nres ? D.slots + (size_t)d->slot_of[e] * D.slot_bytes : PF.ring + ((size_t)bank[b] * PF.R + (g - bstart[b])) * D.slot_bytes;
                     gp[g] = base; gp[m->nexp + g] = base + s1o; gp[2 * m->nexp + g] = base + w2o; gp[3 * m->nexp + g] = base + s2o;
                     it_beg[g] = ni; row_beg[g] = nr;
                     const int cnt = (int)by[e].size();
                     for (int r = 0; r < cnt; r += 32) items[ni++] = make_int4(g, nr + r, std::min(32, cnt - r), 0);
                     for (int r : by[e]) { row_tok[nr] = r / K; row_ent[nr] = r; nr++; }
                 }
+            }
             it_beg[ng] = ni; row_beg[ng] = nr;
             int *d_tok = PF.d_plan, *d_ent = d_tok + ent; int4 *d_items = (int4 *)(PF.d_plan + 2 * (size_t)((ent + 3) & ~3)); const uint8_t **d_gp = (const uint8_t **)(d_items + it_cap);
+            PF.t_plan += pf_now() - tplan;
             CK(cudaMemcpyAsync(PF.d_plan, PF.h_plan, (size_t)((uint8_t *)(gp + 4 * m->nexp) - (uint8_t *)PF.h_plan), cudaMemcpyHostToDevice, D.st));
             for (size_t b = 0; b + 1 < bstart.size(); b++) {
                 const int g0 = bstart[b], g1 = bstart[b + 1];
                 if (g0 >= nres) {   /* the missing ones: staged while the card runs the batch before */
-                    CK(cudaEventSynchronize(PF.staged));
+                    const int bk = bank[b];
+                    { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }   /* the stage's last upload done */
+                    const double a = pf_now();
                     #pragma omp parallel for schedule(dynamic, 1)
                     for (int g = g0; g < g1; g++) {
-                        const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + (size_t)(g - g0) * D.slot_bytes;
+                        const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + (g - g0)) * D.slot_bytes;
                         memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
                     }
-                    CK(cudaMemcpyAsync(PF.ring, PF.stage, (size_t)(g1 - g0) * D.slot_bytes, cudaMemcpyHostToDevice, D.st));
-                    CK(cudaEventRecord(PF.staged, D.st));
+                    PF.t_copy += pf_now() - a;
+                    CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));   /* the products that read this ring before */
+                    CK(cudaMemcpyAsync(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, (size_t)(g1 - g0) * D.slot_bytes, cudaMemcpyHostToDevice, PF.cp));
+                    CK(cudaEventRecord(PF.up[bk], PF.cp));
+                    CK(cudaStreamWaitEvent(D.st, PF.up[bk], 0));
                 }
                 const int i0 = it_beg[g0], i1 = it_beg[g1], ra = row_beg[g0], rb = row_beg[g1];
                 if (i1 <= i0) continue;
@@ -1435,6 +1449,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 q.xq = PF.hq; q.xs = PF.hs; q.xsum = PF.hsum; q.y = PF.O; q.yrow = d_ent; q.gw = d_gp + 2 * m->nexp; q.gs = d_gp + 3 * m->nexp;
                 if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
+                if (g0 >= nres) CK(cudaEventRecord(PF.used[bank[b]], D.st));
             }
             k_ex_tail_b<<<ns, 768, 0, D.st>>>(PF.O, PF.d_route, d->renorm, PF.lat2, m->lat, K, m->eps);
             gemm_b(PF.U, PF.lat2, d->up, ns, EP_ADD);
@@ -1443,6 +1458,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     }
     CK(cudaStreamSynchronize(D.st));
     D.nact = D.nslots;   /* the borrowed slots back, empty: the hand takes them in its turn */
+    if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed, %lld groups resident, %lld through the ring; host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
+                                     PF.wslots, PF.hits, PF.ring_n, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
 }
 
 /* the routing history (as .coli_usage): a count a block and expert,
