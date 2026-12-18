@@ -178,6 +178,18 @@ def convert(indir, outdir, shard_gb):
     for si, sh in enumerate(shards):
         fname = f"model-{si + 1:05d}-of-{total:05d}.safetensors"
         header = {"__metadata__": {"format": "colibri-nemochonk-int4g64"}}
+        # the groups (a weight and its .qs, or one tensor) whose sizes are all multiples of 16 first, after a data
+        # start the header's padding puts at 16: every one of them, the experts' matrices and scales among them,
+        # at an offset a multiple of 16 (a card that reads the mapping in place loads them 16 bytes at a time);
+        # the others after, no holes between tensors
+        groups = []
+        for it in sh:
+            if it[0].endswith(".qs") and groups:
+                groups[-1].append(it)
+            else:
+                groups.append([it])
+        groups.sort(key=lambda g: any(nbytes(t[1], t[2]) % 16 for t in g))   # stable: the plan's order otherwise
+        sh = [t for g in groups for t in g]
         off = 0
         for name, dt, shp, _ in sh:
             n = nbytes(dt, shp)
@@ -185,7 +197,7 @@ def convert(indir, outdir, shard_gb):
             off += n
             wmap[name] = fname
         hb = json.dumps(header, separators=(",", ":")).encode()
-        hb += b" " * ((-len(hb)) % 8)
+        hb += b" " * ((-(8 + len(hb))) % 16)   # the data from a multiple of 16
         tmp = out / (fname + ".part")
         with open(tmp, "wb") as f:
             f.write(struct.pack("<Q", len(hb)))
