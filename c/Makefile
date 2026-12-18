@@ -1040,8 +1040,10 @@ ifeq ($(CUDA),1)
 NC_CUDA_OBJ = nemochonk_cuda.o
 NC_CUDA_CFLAGS = -DNC_CUDA
 endif
+ifneq ($(EXE),)
 .PHONY: nemochonk
 nemochonk: nemochonk$(EXE)
+endif
 nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp -c nemochonk_cuda.cu -o nemochonk_cuda.o
 nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
