@@ -2259,12 +2259,13 @@ extern "C" void nc_cuda_state(NcModel *m, int op) {
         if (B->mixer != 'M') continue;
         float *a[4] = {d->st, d->hq, d->hk, d->hv};
         const size_t n[4] = {(size_t)m->gH * m->gdv * m->gdk, (size_t)B->wq.O * 3, (size_t)B->wk.O * 3, (size_t)B->wv.O * 3};
-        for (int j = 0; j < 4; j++) {
-            if (op == 0) CK(cudaMemset(a[j], 0, n[j] * 4));
-            else if (op == 1) { float *&k = keep[(size_t)i * 4 + j]; if (!k) k = (float *)dmalloc(n[j] * 4); CK(cudaMemcpy(k, a[j], n[j] * 4, cudaMemcpyDeviceToDevice)); }
-            else if (keep) CK(cudaMemcpy(a[j], keep[(size_t)i * 4 + j], n[j] * 4, cudaMemcpyDeviceToDevice));
+        for (int j = 0; j < 4; j++) {   /* on the engine's stream: the null stream's work is not ordered with a non-blocking stream's */
+            if (op == 0) CK(cudaMemsetAsync(a[j], 0, n[j] * 4, D.st));
+            else if (op == 1) { float *&k = keep[(size_t)i * 4 + j]; if (!k) k = (float *)dmalloc(n[j] * 4); CK(cudaMemcpyAsync(k, a[j], n[j] * 4, cudaMemcpyDeviceToDevice, D.st)); }
+            else if (keep) CK(cudaMemcpyAsync(a[j], keep[(size_t)i * 4 + j], n[j] * 4, cudaMemcpyDeviceToDevice, D.st));
         }
     }
+    CK(cudaStreamSynchronize(D.st));
     g_vw_n = 0;
 }
 
