@@ -456,6 +456,7 @@ See [docs/vulkan.md](vulkan.md). On multi-core boxes also set `COLI_NO_OMP_TUNE=
 | Variable | Default | Effect |
 |---|---|---|
 | `COLI_CUDA` | off | Enable the CUDA backend. Requires a CUDA build. An explicit `COLI_CUDA=0` disables it **and suppresses the Windows bare-run auto-enable** (before this, Windows "CPU" runs with `COLI_CUDA=0` silently got a VRAM expert tier). The CLI flag `--gpu none` is the canonical hard off-switch on every platform. qwenimage in a CUDA build: on unless `0` (the transformer and the VAE on the card, `qwenimage_cuchain.h`, docs/qwen-image.md "CUDA"). |
+| `COLI_HIP_RUNTIME_DIR` | unset | Windows HIP builds (`HIP_DLL=1`): the absolute folder of the `amdhip64_7.dll` the engine binds, by its exact path (docs/windows.md). NemoChonk loads it from there before `nemochonk_hip.dll`. |
 | `COLI_GPU` / `COLI_GPUS` | unset | Device selection (`auto`, `none`, or a list like `0,1`). Requires `COLI_CUDA=1`. |
 | `CUDA_DENSE` | `0` | Place dense (non-expert) matmuls on the GPU. Off by default the engine reports `routed experts only (resident dense on CPU)`: on a host where the CPU is the limiter this leaves the dense path of every layer on the CPU while the VRAM tier serves experts only. Measured x2.8 on a 4x A6000 / 24-core host (1.53 -> 4.26 tok/s). |
 | `CUDA_EXPERT_GB` | `0` | VRAM budget (GB) for caching experts on the GPU. Also accepts `auto`. |
