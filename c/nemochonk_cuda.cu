@@ -59,6 +59,7 @@ __device__ __forceinline__ unsigned nc_byte_perm(unsigned x, unsigned y, unsigne
 #include <vector>
 #include <algorithm>
 #include <time.h>
+#include <chrono>
 #include "nemochonk.h"
 #include "nemochonk_mma.cuh"
 #ifdef NC_GPU_LIB   /* built as the library the engine loads (nemochonk.h's NcGpu): the CPU experts are the host's */
@@ -2843,7 +2844,7 @@ __global__ void k_rows_scatter(float *O, const float *in, const int *ent, int L)
     const float *r = in + (size_t)blockIdx.x * L; float *o = O + (size_t)ent[blockIdx.x] * L;
     for (int d = threadIdx.x; d < L; d += blockDim.x) o[d] = r[d];
 }
-static double pf_now() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static double pf_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }   /* (clock_gettime: not in MSVC's headers, hipcc's on Windows) */
 static size_t pf_carve(uint8_t *base, size_t *off, size_t n) { size_t o = (*off + 255) & ~(size_t)255; *off = o + n; return base ? (size_t)(base + o) : 0; }
 static size_t pf_layout(NcModel *m, uint8_t *base, int maxo, int maxI, int maxY, int maxQ) {
     const size_t C = PF.C, N = PF.N, NE = N * m->topk, Dm = m->dim, R = PF.Rcap; size_t off = 0;
@@ -3224,7 +3225,7 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
     std::sort(all.begin(), all.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
     if ((int)all.size() > D.nslots) all.resize(D.nslots);
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
-    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    const double t0 = pf_now();
     for (size_t b0 = 0; b0 < all.size(); b0 += KMAX) {
         const int nb = (int)std::min((size_t)KMAX, all.size() - b0);
         #pragma omp parallel for schedule(dynamic, 1)
@@ -3240,8 +3241,7 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
         }
         CK(cudaStreamSynchronize(D.st));
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    fprintf(stderr, "nemochonk cuda: warm start, %zu experts %s in %.1f s\n", all.size(), every ? "(every one)" : "from the history", (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9);
+    fprintf(stderr, "nemochonk cuda: warm start, %zu experts %s in %.1f s\n", all.size(), every ? "(every one)" : "from the history", pf_now() - t0);
     const char *re = getenv("NC_RESIDENT");
     if (every && (int)all.size() == nmoe * m->nexp && D.q8 == 2 && D.hit_first && D.early && D.tail_skip <= 0 && (!re || atoi(re))) {
         D.res_want = 1; res_on(m);
