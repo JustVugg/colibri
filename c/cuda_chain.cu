@@ -8758,6 +8758,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     float *sc = (float *)(cc_decg_sm + G * NV);    /* G * 256 */
     int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, kvh = blockIdx.x, b = blockIdx.y, s = blockIdx.z;
     int n = p.pos_base + s + 1, lb = 0;
+    if (tpp < 0) tpp = cc_attn_dec_len(n, hc) <= 64 ? 4 : 2;   /* the row's own, whatever rows share the launch */
     bool list = false;
     if (sel && p.sel_row > 0) { lb = p.sel_off + s * p.sel_row; int c = sel[lb]; if (c >= 0) { n = c; list = true; } }
     if (QK && n > p.sel_row - 1) n = p.sel_row - 1;   /* cc_kvq_gather_k's lmax */
@@ -8973,12 +8974,14 @@ static int cc_decg_stage(const CcAttn &p, int hc, const int *sel, size_t sm, siz
 }
 template <typename KT>
 static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const KT *vc, float *xs, const CcAttn &p, int nb,
-                           int win, int ring, int hc, const int *sel = nullptr, int max_L = 256, const CcDgQ *dq = nullptr) {
+                           int win, int ring, int hc, const int *sel = nullptr, bool row_tpp = false, const CcDgQ *dq = nullptr) {
     const CcDgQ qd = dq ? *dq : CcDgQ{nullptr, nullptr, 0, 0, 0};
     dim3 g((unsigned)p.KVH, (unsigned)nb, (unsigned)p.S);
     size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
-    if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
+    /* -1: the kernel takes 4 or 2 from each row's own positions. The split sets the order of a score's sum, so one
+     * choice a launch gave a verify's earlier rows other bits than their decode steps where a later row crossed the rule */
+    if (tpp < 0 && !(row_tpp && p.hd >= 16)) tpp = 2;
     if (dq) {   /* the codes as they are: no staged copies. On AMD too: kc and vc are the codes then, which the
                  * float16 kernels below would read as halves */
         dim3 gq = g;
@@ -9139,11 +9142,10 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         }
         /* a KV head's query heads a block where cc_attn_decg_k takes them (offsets of whole float4s):
          * its rule counts four blocks a KV head */
-        int gq = p->k_off % 4 == 0 && p->v_off % 4 == 0 ? cc_decg_heads(G, p->hd) : 0, hc = gq ? 4 * p->KVH : p->H, nb = 1, max_L = 32;
+        int gq = p->k_off % 4 == 0 && p->v_off % 4 == 0 ? cc_decg_heads(G, p->hd) : 0, hc = gq ? 4 * p->KVH : p->H, nb = 1;
         if (dq && !gq) return -1;
         for (int r = 0; r < p->S; r++) {
             int n = p->pos_base + r + 1, L = cc_attn_dec_len(n, hc), m = (n + L - 1) / L;
-            if (L > max_L) max_L = L;
             if (p->sel_row > 0) {   /* a list's length is the device's: the most blocks any length up to the row's can take
                                      * (a row without a list, -1, its causal positions: m above) */
                 int nl = n < p->sel_row - 1 ? n : p->sel_row - 1, F = 1024 / hc > 1 ? 1024 / hc : 1, a = (nl + 63) / 64;
@@ -9152,7 +9154,6 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
                 if (F32 > 0) { int a32 = (nl + 31) / 32; int m32 = a32 < F32 ? a32 : F32; if (m32 > ml) ml = m32; }
                 if ((nl + 255) / 256 > ml) ml = (nl + 255) / 256;
                 if (ml > m) m = ml;
-                if (nl > 0 && cc_attn_dec_len(nl, hc) > max_L) max_L = cc_attn_dec_len(nl, hc);
             }
             if (m > nb) nb = m;
         }
@@ -9168,7 +9169,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
             else { c->adec = nullptr; (void)cudaGetLastError(); }
         }
         if (c->adec) {
-            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, max_L, dq);
+            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, true, dq);
             else coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)nb, (unsigned)p->S), 256, 0, c->stream,
                 fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), c->adec, *p, 0, nb, 0, nullptr, 0, 0, 0, lists ? sp : nullptr);
             coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream,
