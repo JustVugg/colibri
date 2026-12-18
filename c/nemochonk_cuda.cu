@@ -42,7 +42,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -782,6 +782,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_GEMM_TC"); D.gemm_tc = !e || atoi(e); }
     { const char *e = getenv("NC_SGEMM"); D.sgemm = !e || atoi(e); }
     { const char *e = getenv("NC_GDP_ROWS"); D.gdp2 = e ? atoi(e) : 16; }
+    { const char *e = getenv("NC_STAGE_PIPE"); D.stage_pipe = !e || atoi(e); }
     { const char *e = getenv("NC_PF_AHEAD"); D.pf_ahead = e ? atoi(e) : 4; }   /* staged ahead from a layer's picks of 4 an expert; 0 off */
     CK(cudaFuncSetAttribute((const void *)k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ATC_SMEM));
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96; }
@@ -847,7 +848,21 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         d->slot_of[ids[k]] = best; slot[k] = best;
     }
     D.misses += nm;
-    if (nm) {
+    if (nm && D.stage_pipe) {   /* a miss at a time, its pieces over every thread, its upload while the next is staged */
+        const size_t CH = (size_t)256 << 10;
+        for (int i = 0; i < nm; i++) {
+            const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
+            const uint8_t *src[4] = {X->w1, X->s1, X->w2, X->s2}; const size_t off[5] = {0, s1o, w2o, s2o, s2o + (size_t)m->lat * (m->einter / 32)};
+            int nc[4], tot = 0; for (int q = 0; q < 4; q++) { nc[q] = (int)((off[q + 1] - off[q] + CH - 1) / CH); tot += nc[q]; }
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int c = 0; c < tot; c++) {
+                int q = 0, j = c; while (j >= nc[q]) j -= nc[q++];
+                const size_t o = (size_t)j * CH, len = std::min(CH, off[q + 1] - off[q] - o);
+                memcpy(st + off[q] + o, src[q] + o, len);
+            }
+            CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, st, D.slot_bytes, cudaMemcpyHostToDevice, D.st));
+        }
+    } else if (nm) {
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nm; i++) {
             const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
