@@ -28,12 +28,15 @@ import struct
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:   # --config-only writes JSON and needs none of it
+    np = None
 
 GS = 64
 SKIP_PREFIX = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
 F32_WEIGHTS = (".gate.weight", ".w_decay.weight", ".w_beta.weight", ".weights_proj.weight")   # whole names: wo_gate is a product
-ST_NP = {"F32": np.float32, "BF16": np.uint16, "U8": np.uint8, "I8": np.int8, "F16": np.float16}
+ST_NP = {"F32": np.float32, "BF16": np.uint16, "U8": np.uint8, "I8": np.int8, "F16": np.float16} if np else {}
 
 
 def bf16_to_f32(u16):
@@ -321,11 +324,13 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--config-only", metavar="DIR", help="write config.json into a container converted before it had one")
     a = ap.parse_args()
-    if a.selftest:
-        return selftest()
     if a.config_only:
         print(json.dumps(write_config(a.config_only)))
         return 0
+    if np is None:
+        sys.exit("convert_nemochonk_int4: numpy is needed to convert (pip install numpy)")
+    if a.selftest:
+        return selftest()
     if not a.indir or not a.outdir:
         ap.error("--indir and --outdir")
     convert(a.indir, a.outdir, a.shard_gb)
