@@ -4663,6 +4663,59 @@ static int vision_tokens(const Cfg *c, int n_h, int n_w) {
     return ((n_h + ratio - 1) / ratio) * ((n_w + ratio - 1) / ratio);
 }
 
+#if defined(__AVX2__)
+#define VISION_TILE 8   /* patches per tile: one decoded weight vector feeds eight accumulators */
+/* mvb_rows of the vision tower on the CPU, with the bits of mvb_cpu row by row: each
+ * output is the same chain of fused multiply-adds over i, then hsum256. mvb_rows runs
+ * mvb_cpu once per patch and so reads and decodes the whole matrix once per patch; here
+ * a tile of 8 patches shares each decoded weight vector, and a thread keeps its band of
+ * weight rows (about 256 KiB) in the caches for the patches it takes. Only for an input
+ * width that is a multiple of 8: mvb_cpu has no scalar tail then. The last tile repeats
+ * its last patch to fill the eight lanes and stores only its own rows. */
+static void vision_rows_cpu(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
+    const int I = w->I, O = w->O;
+    int band = 131072 / I;
+    if (band < 8) band = 8;
+    if (band > 256) band = 256;
+    const int nbands = (O + band - 1) / band, ntiles = (rows + VISION_TILE - 1) / VISION_TILE;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int bn = 0; bn < nbands; bn++)
+        for (int t = 0; t < ntiles; t++) {
+            const int r0 = t * VISION_TILE, nr = rows - r0 < VISION_TILE ? rows - r0 : VISION_TILE;
+            const int o0 = bn * band, o1 = o0 + band < O ? o0 + band : O;
+            const float *xr[VISION_TILE];
+            for (int r = 0; r < VISION_TILE; r++) xr[r] = x + (size_t)(r0 + (r < nr ? r : nr - 1)) * xstride;
+            for (int o = o0; o < o1; o++) {
+                const uint16_t *row = w->w + (size_t)o * I;
+                __m256 acc[VISION_TILE];
+                for (int r = 0; r < VISION_TILE; r++) acc[r] = _mm256_setzero_ps();
+                for (int i = 0; i < I; i += 8) {
+                    __m256 weight = bf16_decode8(row + i);
+                    for (int r = 0; r < VISION_TILE; r++)
+                        acc[r] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(xr[r] + i), acc[r]);
+                }
+                for (int r = 0; r < nr; r++) y[(size_t)(r0 + r) * ystride + o] = hsum256(acc[r]);
+            }
+        }
+}
+#endif
+
+/* mvb_rows for the vision tower: the device first, as in mvb_rows, then on the CPU the
+ * tiled kernel above where it applies, else mvb_rows itself. */
+static void vision_rows(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
+#if defined(__AVX2__)
+    if (!w->gx && w->I % 8 == 0) {
+#ifdef COLI_VULKAN
+        if (vk_mul(11, w->w, NULL, w->O, w->I, y, ystride, x, xstride, rows)) return;
+        v41_dho_host(w->w);
+#endif
+        vision_rows_cpu(y, ystride, w, x, xstride, rows);
+        return;
+    }
+#endif
+    mvb_rows(y, ystride, w, x, xstride, rows);
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 #define VA_B 64   /* keys per block, the head size of the fast path */
 /* The vision attention with AVX2: the bits of the plain loop in vision_forward. GCC
@@ -4751,9 +4804,9 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
     int vd = c->vision_dim, heads = c->vision_heads, hd = vd / heads, half = hd / 2;
     int n = n_h * n_w, patch_in = 3 * c->vision_patch * c->vision_patch;
     float *x = xmalloc((size_t)n * vd * sizeof(float), "vision stream");
-    /* every projection below runs over all n patches at once (mvb_rows: one device
-     * GEMM, mvb's own bits on the CPU) */
-    mvb_rows(x, vd, &v->proj_w, patches, patch_in, n);
+    /* every projection below runs over all n patches at once (vision_rows: one device
+     * GEMM, mvb's own bits on the CPU, 8 patches per tile) */
+    vision_rows(x, vd, &v->proj_w, patches, patch_in, n);
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += v->proj_b.w[j];
@@ -4790,7 +4843,7 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm1.w, vd, 1e-6f);
-        mvb_rows(qkv_all, 3 * vd, &b->qkv_w, normed, vd, n);
+        vision_rows(qkv_all, 3 * vd, &b->qkv_w, normed, vd, n);
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *qkv = qkv_all + (size_t)i * 3 * vd;
@@ -4843,7 +4896,7 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
                 }
             free(scores);
         }
-        mvb_rows(projected_all, vd, &b->o_w, attended, vd, n);
+        vision_rows(projected_all, vd, &b->o_w, attended, vd, n);
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             const float *projected = projected_all + (size_t)i * vd;
@@ -4852,7 +4905,7 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm2.w, vd, 1e-6f);
-        mvb_rows(hidden_all, 2 * c->vision_inter, &b->w1, normed, vd, n);
+        vision_rows(hidden_all, 2 * c->vision_inter, &b->w1, normed, vd, n);
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *hidden = hidden_all + (size_t)i * 2 * c->vision_inter;
@@ -4861,7 +4914,7 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
                 hidden[j] = (gate / (1.0f + expf(-gate))) * up;
             }
         }
-        mvb_rows(projected_all, vd, &b->w2, hidden_all, 2 * c->vision_inter, n);
+        vision_rows(projected_all, vd, &b->w2, hidden_all, 2 * c->vision_inter, n);
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += projected_all[(size_t)i * vd + j];
@@ -4890,13 +4943,13 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
                         block[((size_t)ch * ratio + kh) * ratio + kw] = value;
                     }
         }
-    mvb_rows(projected, c->dim, &v->align_w1, blocks, block_dim, nblocks);
+    vision_rows(projected, c->dim, &v->align_w1, blocks, block_dim, nblocks);
     for (size_t j = 0; j < (size_t)nblocks * c->dim; j++) {
         float value = projected[j] + v->align_b1.w[j % c->dim];
         /* exact GELU, matching torch's default (erf, not the tanh approximation) */
         projected[j] = 0.5f * value * (1.0f + erff(value / sqrtf(2.0f)));
     }
-    mvb_rows(out, c->dim, &v->align_w2, projected, c->dim, nblocks);
+    vision_rows(out, c->dim, &v->align_w2, projected, c->dim, nblocks);
     for (size_t j = 0; j < (size_t)nblocks * c->dim; j++) out[j] += v->align_b2.w[j % c->dim];
     free(projected); free(blocks); free(hidden_all); free(projected_all); free(attended);
     free(normed); free(val); free(k); free(q); free(qkv_all); free(sine); free(cosine); free(x);
