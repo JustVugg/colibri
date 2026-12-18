@@ -1439,7 +1439,9 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
                         } else k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
                     }
                     if (D.dmma) {   /* four slices a block, of whole 16-key steps */
-                        const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * D.attn_rows - 1) / (4 * D.attn_rows))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
+                        static const int drows = getenv("NC_DSA_DROWS") ? atoi(getenv("NC_DSA_DROWS")) : 16;   /* the DSA's gathered keys: short slices, many blocks */
+                        const int ar = dsel ? drows : D.attn_rows;
+                        const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * ar - 1) / (4 * ar))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
                         k_attn_dmma<<<nb, 256, 0, D.st>>>(D.P, 0, (const __half *)d->kc, (const __half *)d->vc, Ts, per, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, dsel, 0, nullptr);
                         k_attn_merge2<<<dim3(m->nh, 4), 64, 0, D.st>>>(D.apart, D.apmd, D.Y, m->nh, 4 * nb);
                         goto attn_done;
