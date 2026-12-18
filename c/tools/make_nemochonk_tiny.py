@@ -69,15 +69,39 @@ Where vLLM (the release's reference) and llama.cpp differ, this follows llama.cp
   trace reports the indexer's and router's margins so a seed or prompt can avoid near-ties.
 
     from make_nemochonk_tiny import tiny_config, random_weights, forward, Decoder
+
+The command line writes the GGUF llama.cpp loads and the greedy reference:
+
+    make_nemochonk_tiny.py --out DIR [--emit-ref FILE] [--seed 20261218] [--max-new 16]
+        [--prompt-ids 1,7,...] [--min-gap 0.1] [--override JSON]
+
+DIR/model.gguf holds the weights in float32 under the keys and names of the release's header
+(research dump gguf_header_mxfp4.txt, scaled down) and llama.cpp's loader (nemochonk.cpp);
+the tokenizer is "gpt2"/"tekken-num3" with 128 tokens (0-2 control, the rest one GPT-2 byte
+character each) and no merges. --emit-ref writes {prompt_ids, full_ids, tf_pred} in the
+format of c/oracle.h: full_ids is the greedy continuation (one forward over the whole prefix
+per step), tf_pred the argmax of one forward over full_ids at every position but the last.
+--min-gap draws seeds from --seed on until every greedy step's top-1 logit beats the top-2 by
+that much (as the other tiny fixtures do) and exits with a message naming the gap if none of
+200 seeds does. Only the logit gap is enforced; the indexer's and router's smallest margins
+(forward's trace) are printed next to it for a human to judge, since they are in score units
+and not comparable to a logit gap.
 """
+import argparse
+import json
 import math
+import struct
 import sys
+from pathlib import Path
 
 try:
     import torch
     import torch.nn.functional as F
 except ImportError as exc:   # pragma: no cover
     sys.exit(f"Missing deps: {exc}. Run: pip install torch")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from make_flint_tiny import _gguf_bytes  # noqa: E402
 
 
 def tiny_config():
@@ -491,3 +515,116 @@ class Decoder:
                     run = lambda x, i=i: self._attn(i, x, trace)   # noqa: E731
                 streams = _block(self.c, self.w, i, mixer, ffn, streams, run, trace)
             return _logits(self.c, self.w, streams)[0]
+
+
+# ---------------------------------------------------------------- GGUF and reference
+
+def _byte_chars():
+    """GPT-2's byte -> printable unicode character table, as the gpt2 tokenizer type spells
+    byte-level tokens."""
+    keep = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    chars, extra = {b: chr(b) for b in keep}, 0
+    for b in range(256):
+        if b not in chars:
+            chars[b] = chr(256 + extra)
+            extra += 1
+    return chars
+
+
+def write_gguf(path, c, w):
+    """The weights as the release's GGUF has them: arch "nemochonk", its keys (per-block arrays
+    for the FFN widths and the attention/GDP split) and tensor names, F32 throughout, dims
+    reversed from torch's. No MTP block (nextn_predict_layers 0)."""
+    U32, I32, F32, BOOL, STR, ARR = 4, 5, 6, 7, 8, 9
+    blocks = layer_blocks(c)
+    p = "nemochonk."
+    kv = [("general.architecture", STR, "nemochonk"), ("general.name", STR, "nemochonk tiny")]
+    for k, v in (("block_count", len(blocks)), ("context_length", 4096), ("embedding_length", c["dim"]),
+                 ("attention.head_count", c["heads"]), ("attention.key_length", c["head_dim"]),
+                 ("attention.value_length", c["head_dim"]), ("nextn_predict_layers", 0),
+                 ("expert_count", c["experts"]), ("expert_used_count", c["experts_used"]),
+                 ("expert_shared_count", 1), ("expert_gating_func", 2), ("moe_latent_size", c["latent"]),
+                 ("attention.indexer.head_count", c["index_heads"]),
+                 ("attention.indexer.key_length", c["index_head_dim"]),
+                 ("attention.indexer.top_k", c["index_topk"]),
+                 ("ssm.conv_kernel", c["conv_kernel"]), ("ssm.group_count", c["gdp_heads"]),
+                 ("ssm.state_size", c["gdp_qk"]), ("ssm.time_step_rank", c["gdp_heads"]),
+                 ("ssm.inner_size", c["gdp_v"] * c["gdp_heads"]),
+                 ("hyper_connection.count", c["n_stream"]), ("vocab_size", c["vocab"])):
+        kv.append((p + k, U32, int(v)))
+    for k, vals in (("feed_forward_length", [c["dense_hidden"] if f == "dense" else 0 for _, f in blocks]),
+                    ("attention.head_count_kv", [0 if m == "gdp" else c["kv_heads"] for m, _ in blocks]),
+                    ("expert_feed_forward_length", [c["expert_hidden"] if f == "moe" else 0 for _, f in blocks])):
+        kv.append((p + k, ARR, (U32, vals)))
+    kv += [(p + "rope.freq_base", F32, 10000.0),
+           (p + "attention.layer_norm_rms_epsilon", F32, c["rms_eps"]),
+           (p + "attention.layer_norm_epsilon", F32, c["ln_eps"]),
+           (p + "expert_weights_scale", F32, c["routed_scale"]),
+           (p + "expert_weights_norm", BOOL, bool(c["expert_weights_norm"])),
+           (p + "router_bias_space", STR, c["router_bias_space"])]
+    chars = _byte_chars()
+    tokens = ["<unk>", "<s>", "</s>"] + [chars[b] for b in range(c["vocab"] - 3)]
+    kv += [("tokenizer.ggml.model", STR, "gpt2"), ("tokenizer.ggml.pre", STR, "tekken-num3"),
+           ("tokenizer.ggml.tokens", ARR, (STR, tokens)),
+           ("tokenizer.ggml.token_type", ARR, (I32, [3] * 3 + [1] * (c["vocab"] - 3))),
+           ("tokenizer.ggml.merges", ARR, (STR, [])),
+           ("tokenizer.ggml.bos_token_id", U32, 1), ("tokenizer.ggml.eos_token_id", U32, 2),
+           ("tokenizer.ggml.unknown_token_id", U32, 0), ("tokenizer.ggml.padding_token_id", U32, 11)]
+    tensors = [(name, 0, list(reversed(t.shape)), t.float().contiguous().numpy().tobytes())
+               for name, t in w.items()]
+    Path(path).write_bytes(_gguf_bytes(kv, tensors))
+
+
+def generate(c, w, prompt, n):
+    """Greedy: n tokens after prompt, one forward over the whole prefix per step. Returns
+    (full ids, smallest top-1 minus top-2 logit over the steps)."""
+    ids, gap = list(prompt), math.inf
+    for _ in range(n):
+        top = forward(c, w, ids)[-1].topk(2).values
+        gap = min(gap, float(top[0] - top[1]))
+        ids.append(int(forward(c, w, ids)[-1].argmax()))
+    return ids, gap
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", required=True, help="a directory: model.gguf goes here")
+    ap.add_argument("--emit-ref", default=None, help="write the greedy continuation here")
+    ap.add_argument("--seed", type=int, default=20261218)
+    ap.add_argument("--max-new", type=int, default=16)
+    ap.add_argument("--prompt-ids", default="1,7,12,30,44,5,9,61,18,22,3,40")
+    ap.add_argument("--override", default=None, help="JSON object over the tiny config's keys")
+    ap.add_argument("--min-gap", type=float, default=0.1,
+                    help="draw seeds from --seed on until every greedy step's first logit beats the "
+                         "second by this much")
+    args = ap.parse_args()
+    c = tiny_config()
+    if args.override:
+        c.update(json.loads(args.override))
+    prompt = [int(t) for t in args.prompt_ids.split(",") if t.strip()]
+    for seed in range(args.seed, args.seed + 200):
+        w = random_weights(c, seed)
+        if not args.emit_ref:
+            break
+        full, gap = generate(c, w, prompt, args.max_new)
+        if gap >= args.min_gap:
+            break
+    else:
+        sys.exit(f"no seed in {args.seed}..{args.seed + 199} gives a gap of {args.min_gap}")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    write_gguf(out / "model.gguf", c, w)
+    print(f"tiny NemoChonk -> {out / 'model.gguf'}")
+    if args.emit_ref:
+        trace = {}
+        tf_pred = forward(c, w, full, trace).argmax(-1).tolist()[:-1]
+        Path(args.emit_ref).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.emit_ref).write_text(json.dumps({"prompt_ids": prompt, "full_ids": full, "tf_pred": tf_pred,
+                                                   "mode": "full", "model": "nemochonk_tiny"}, indent=2))
+        margins = ", ".join(f"{k} {min(v):.3g}" for k, v in sorted(trace.items()))
+        print(f"ref.json -> {args.emit_ref} (seed {seed}, smallest logit gap {gap:.3f}; {margins})\n"
+              f"  prompt_ids={prompt}\n  full_ids ={full}")
+
+
+if __name__ == "__main__":
+    main()
