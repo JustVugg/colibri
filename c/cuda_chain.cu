@@ -2008,6 +2008,17 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
     return 0;
 #endif
 }
+/* a verify's copies: their device addresses as the launch's arguments. The table the caller fills is mapped host memory,
+ * so a kernel that reads it goes over PCIe; cc_snap_at reads it on the host when the kernel is launched. at[0] = 0: the
+ * kernel reads the table itself (more than CC_SNAP_AT copies, or a graph capture, whose replays must see the table as it
+ * is then) */
+#define CC_SNAP_AT 8
+struct CcSnapAt {
+    unsigned long long at[CC_SNAP_AT];
+    __device__ float *row(const float *snap, int off, int s) const {   /* row s's copy; snap + off: the table */
+        return (float *)(uintptr_t)(at[0] ? at[s & (CC_SNAP_AT - 1)] : reinterpret_cast<const unsigned long long *>(snap + off)[s]);
+    }
+};
 /* one thread per channel, the rows in order, the channel's ring in registers. SN: a verify's rows each
  * with its own copy (snap_n > 0), a kernel apart so that a decode step's has no such code (#2757) */
 template <bool SN>
@@ -2415,7 +2426,7 @@ __global__ static void __launch_bounds__(128) cc_dnrec_split_k(const float *__re
 template <int KD, bool SN>
 __global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__restrict__ cv, const float *__restrict__ ab,
         const float *__restrict__ z, float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y,
-        float *__restrict__ snap, CcDnRec p) {
+        float *__restrict__ snap, CcDnRec p, CcSnapAt sa) {
     COLI_PDL_WAIT();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int P = 8, C = 4, KQ = KD / P;
@@ -2423,15 +2434,12 @@ __global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__rest
     __shared__ __align__(16) float ks[KD];
     __shared__ float os[2][128];
     __shared__ float bsh, dsh;
-    __shared__ unsigned long long tab[64], tabx;   /* the copies' addresses: the table is host memory, one read each a block */
     const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int grp = t / P, qt = t % P, v0 = grp * C;
     const bool own = v0 < p.VD;   /* VD % 4 == 0: a group is all in or all out */
     const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
     const int sb = p.st_off + h * KD * p.VD, nb = p.snap_off + h * KD * p.VD;
     float col[C][KQ];
-    const unsigned long long *snap_tab = reinterpret_cast<const unsigned long long *>(snap + p.snap_off);
-    if (SN && t < p.snap_n && t < 64) tab[t] = snap_tab[t];   /* over PCIe: issued first, the barrier of row 0 joins it */
     /* the state next: in flight while the first row's q and k are normalised */
     #pragma unroll
     for (int i = 0; i < KQ; i++) {
@@ -2458,8 +2466,6 @@ __global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__rest
             const float sc = 1.f / sqrtf(a + 1e-6f) * (isk ? 1.f : p.qscale);
             float *dst = isk ? ks : qs;
             for (int k = lane; k < KD; k += 32) dst[k] = cv[cb + k] * sc;
-        } else if (SN && t == 65) {
-            if (s >= 64 && s < p.snap_n) tabx = snap_tab[s];   /* rows past the shared table: one read a row */
         } else if (t == 64) {
             const float alog = prm[p.prm_off + h], dtb = prm[p.prm_off + p.VH + h];
             const float bv = ab[p.b_off + s * p.b_row + h], av = ab[p.a_off + s * p.a_row + h];
@@ -2503,7 +2509,7 @@ __global__ static void __launch_bounds__(256) cc_dnrec_dec_k(const float *__rest
                 *reinterpret_cast<float4 *>(snap + nb + (P * i + qt) * p.VD + v0) = make_float4(col[0][i], col[1][i], col[2][i], col[3][i]);
         }
         if (SN && own && s < p.snap_n) {   /* a verify's row s: its own copy (the table's address s) */
-            float *dst = (float *)(uintptr_t)(s < 64 ? tab[s] : tabx) + h * KD * p.VD;
+            float *dst = sa.row(snap, p.snap_off, s) + h * KD * p.VD;
             if (((uintptr_t)dst & 15) == 0) {
                 #pragma unroll
                 for (int i = 0; i < KQ; i++)
@@ -5405,6 +5411,12 @@ static int cc_dnrec_prepared(CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *p
         cc_dnrec_prepared_k<128, 1, true><<<(unsigned)p->VH, 128, 0, c->stream>>>(a, b, zz, s, pr, yy, sn, *p);
     return launched(c, "dnrec");
 }
+static inline CcSnapAt cc_snap_at(const CcCtx *c, const CcBuf *snap, int off, int n) {
+    CcSnapAt a = {};
+    if (n > 0 && n <= CC_SNAP_AT && snap && snap->h && !c->capturing)
+        memcpy(a.at, (const float *)snap->h + off, (size_t)n * sizeof a.at[0]);
+    return a;
+}
 static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, const CcDnConv *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !in || !w || !ring || !out || !p || p->S < 1 || p->CD < 1 || p->CK < 2 || p->CK > 9) return 0;
@@ -5442,8 +5454,8 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
         (p->snap_n > 0 || p->S < CC_DNREC_ROWS || !dec_rows_on)) {
         const float *a = fp(cv), *b = fp(ab), *zz = fp(z), *pr = fp(prm);
         float *s = fpw(st), *yy = fpw(y), *sn = fpw(snap);
-#define CC_DD(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_dec_k<KD_, true>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); \
-                        else coli_launch(cc_dnrec_dec_k<KD_, false>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); } while (0)
+#define CC_DD(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_dec_k<KD_, true>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p, cc_snap_at(c, snap, p->snap_off, p->snap_n)); \
+                        else coli_launch(cc_dnrec_dec_k<KD_, false>, (unsigned)p->VH, 256, 0, c->stream, a, b, zz, s, pr, yy, sn, *p, CcSnapAt{}); } while (0)
         if (KD == 64) CC_DD(64); else CC_DD(128);
 #undef CC_DD
         return launched(c, "dnrec dec");
