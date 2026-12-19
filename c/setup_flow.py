@@ -1281,7 +1281,7 @@ def urls(host, port):
             "anthropic_base_url": base}
 
 
-def run_environment(backend, engine, family, hw):
+def run_environment(backend, engine, family, hw, host=None):
     """The environment `coli start` adds for the chosen backend."""
     env = {}
     if backend == "vulkan":
@@ -1301,6 +1301,11 @@ def run_environment(backend, engine, family, hw):
             cores = (hw.get("cpu") or {}).get("physical_cores")
             if cores:
                 env["OMP_NUM_THREADS"] = str(cores)
+    if host == "0.0.0.0":
+        # Direct API clients connecting to a LAN IP while bound to 0.0.0.0 send
+        # that IP as Host, which openai_server.py's DNS-rebinding guard rejects
+        # unless COLI_ALLOWED_HOSTS allows it.
+        env.setdefault("COLI_ALLOWED_HOSTS", "*")
     return env
 
 
@@ -1363,7 +1368,7 @@ def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status
         "engine_source": engine_info.get("source"),
         "backend": backend,
         "gpu": engine_info.get("gpu"),
-        "env": run_environment(backend, engine_info["engine"], family, hw),
+        "env": run_environment(backend, engine_info["engine"], family, hw, host=host),
         "args": launcher_args(backend, model_dir, host, port, ctx, family),
         "ctx": ctx,
         "host": host,
@@ -1844,6 +1849,44 @@ def choose_model(ui, rows, wanted=None, show_all=False):
         ui.say(f"  type a number from 1 to {len(fitting)}")
 
 
+def choose_host(ui, interfaces=None, default=DEFAULT_HOST):
+    """Prompt the user to pick a listen address when multiple IPv4 interfaces
+    exist (at least one non-loopback address alongside 127.0.0.1). Includes an
+    explicit 0.0.0.0 option for all interfaces."""
+    if not ui.interactive:
+        return default
+    if interfaces is None:
+        interfaces = setup_hw.detect_interfaces()
+    if len(interfaces) < 2:
+        return default
+    options = []
+    for iface in interfaces:
+        ip = iface["ip"]
+        if iface.get("loopback"):
+            label = "loopback (this machine only)"
+        else:
+            label = iface.get("name") or ip
+        options.append((ip, label))
+    options.append(("0.0.0.0", "all interfaces (allow network traffic)"))
+    default_index = next((i for i, (ip, _) in enumerate(options, 1) if ip == default), 1)
+    ui.say("\nNetwork interface to listen on")
+    for number, (ip, label) in enumerate(options, 1):
+        tag = "  [default]" if number == default_index else ""
+        ui.say(f"  {number:>2}) {ip:<16} {label}{tag}")
+    while True:
+        answer = ui.ask(f"Choose an interface [Enter = {default_index}]:", str(default_index))
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            chosen = options[int(answer) - 1][0]
+            if chosen == "0.0.0.0":
+                ui.say("  note: listening on all interfaces (0.0.0.0) exposes colibri to your "
+                       "network; set COLI_API_KEY if you want authentication.")
+            elif chosen != "127.0.0.1":
+                ui.say(f"  note: listening on {chosen} exposes colibri on that interface; "
+                       "set COLI_API_KEY if you want authentication.")
+            return chosen
+        ui.say(f"  type a number from 1 to {len(options)}")
+
+
 def models_root_for(entry, explicit=None):
     """Where the model goes: --dir, else ~/colibri-models; on Windows a fixed
     drive with room when the home drive has none."""
@@ -2276,7 +2319,14 @@ def cmd_setup(a, ui=None):
         ui.say(f"\nModel: {entry.name} ({entry.repo}) -> {model_dir}")
 
     check_ctx(ctx, family)
-    host = a.host or (resume or {}).get("host") or DEFAULT_HOST
+    if a.host is not None:
+        host = a.host
+    elif resume and resume.get("host"):
+        host = resume["host"]
+    elif ui.interactive:
+        host = choose_host(ui, default=DEFAULT_HOST)
+    else:
+        host = DEFAULT_HOST
     port = int(a.port or (resume or {}).get("port") or DEFAULT_PORT)
     requested = "cpu" if a.no_gpu else (a.backend or (resume or {}).get("requested_backend") or "auto")
     pending = {"status": "pending", "model": {"id": entry.id if entry else None,
