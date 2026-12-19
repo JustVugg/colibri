@@ -109,6 +109,9 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaErrorPeerAccessAlreadyEnabled  hipErrorPeerAccessAlreadyEnabled
 #define cudaProfilerStart        hipProfilerStart
 #define cudaProfilerStop         hipProfilerStop
+#define cudaPointerAttributes    hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost       hipMemoryTypeHost
 #define cudaMalloc               hipMalloc
 #define cudaMallocManaged        hipMallocManaged
 #define cudaFree                 hipFree

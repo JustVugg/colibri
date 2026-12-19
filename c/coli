@@ -133,10 +133,22 @@ _EXE = ".exe" if sys.platform == "win32" else ""
 _LIBEXEC = os.path.join(os.path.dirname(HERE), "libexec", "colibri")
 _here_colibri = os.path.join(HERE, "colibri" + _EXE)
 _here_glm = os.path.join(HERE, "glm" + _EXE)
+# A terminal bundle's engines are a package of their own (setup_components.py): COLI_ENGINE_DIR is its folder,
+# the Python tools stay beside this script.
+_ENGINE_DIR = os.environ.get("COLI_ENGINE_DIR") or ""
+if not _ENGINE_DIR and os.environ.get("COLIBRI_TERMINAL") == "1":
+    try:   # a bare `colibri serve` or `chat`: the engine package `colibri launch` installed
+        import setup_components
+        _ENGINE_DIR = setup_components.current_engine_dir() or ""
+    except Exception:
+        _ENGINE_DIR = ""
 
 if os.environ.get("COLI_ENGINE"):
     GLM = os.environ["COLI_ENGINE"]
     TOOLS = os.path.join(os.path.dirname(GLM), "tools")
+elif _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, "colibri" + _EXE)):
+    GLM = os.path.join(_ENGINE_DIR, "colibri" + _EXE)
+    TOOLS = os.path.join(HERE, "tools")
 elif os.path.exists(_here_colibri):
     GLM = _here_colibri
     TOOLS = os.path.join(HERE, "tools")
@@ -479,6 +491,16 @@ def engine_for(model):
     if family.id == "glm":
         return GLM
     name = family.engine_artifact
+    if _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, name + _EXE)):
+        return os.path.join(_ENGINE_DIR, name + _EXE)
+    if os.environ.get("COLIBRI_TERMINAL") == "1":   # a CUDA package carries one engine: the model's is in another
+        try:
+            import setup_components
+            found = setup_components.find_engine(name)
+        except Exception:
+            found = None
+        if found:
+            return found
     local = os.path.join(HERE, name + _EXE)
     return local if os.path.exists(local) else os.path.join(_LIBEXEC, name + _EXE)
 
@@ -825,11 +847,14 @@ def env_for_engine(a, arch, plan=None):
             cuda_on = plan_cuda_enabled(a, arch, env)
             env=environment_for_plan(plan,env,cuda_enabled=cuda_on)
         except (OSError,ValueError,json.JSONDecodeError) as error:
-            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}")
+            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}{plan_context_hint(a,env,vulkan,plan)}")
         # Outside the try on purpose: this only prints, and a display helper
         # that stumbled inside it would be reported as "invalid resource plan"
         # and take the launch down with it.
-        if not cuda_on: report_unapplied_vram_tier(plan, gpu_off_by_request)
+        if not cuda_on:
+            try: vk_build = vulkan_binary(engine_for_gpu_check(a))
+            except Exception: vk_build = False   # it only chooses the words
+            report_unapplied_vram_tier(plan, gpu_off_by_request, vk_build, env_flag_on(env, "COLI_VULKAN"))
         if plan_must_not_choose_omp:
             # environment_for_plan supplies the physical-core default used by
             # the other engines. V4 deliberately computes logical CPUs minus
@@ -924,9 +949,14 @@ def cuda_binary(engine=None):
         try:
             linked=subprocess.run(["ldd",engine],capture_output=True,text=True,timeout=3)
             # Detect both CUDA (libcudart) and HIP (libamdhip64) builds.
-            return any(("libcudart" in line or "libamdhip64" in line) and "not found" not in line
-                       for line in linked.stdout.splitlines())
+            if any(("libcudart" in line or "libamdhip64" in line) and "not found" not in line
+                   for line in linked.stdout.splitlines()):
+                return True
         except (OSError,subprocess.SubprocessError): return False
+        # the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package): it opens the driver by name
+        try:
+            with open(engine,"rb") as f: return b"libcuda.so.1" in f.read()
+        except OSError: return False
     if sys.platform == "win32":
         # Windows CUDA_DLL/HIP_DLL hosts never link the GPU runtime directly:
         # the engine LoadLibrary's its backend (backend_loader.c). The host
@@ -1058,12 +1088,18 @@ def plan_cuda_enabled(a, arch, env):
     return cuda_binary(engine_for_gpu_check(a))
 
 
-def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
+def report_unapplied_vram_tier(plan, gpu_off_by_request=False, vulkan_build=False, vulkan_on=False):
     """Say so when a real VRAM tier from the plan is not going into the launch.
 
     After plan_cuda_enabled() there are only two ways to get here, and the user
     can act on exactly one of them, so the notice says which: the GPU was turned
     off by request, or the engine binary has no GPU backend to turn on.
+
+    A Vulkan build is neither: the plan's tier is CUDA's, and the Vulkan engine
+    sizes its own on the device it opens (vk_tier.c, its [VK] tier line says how
+    much). With COLI_VULKAN on there is nothing to say; without it, the one thing
+    to do is to turn it on. #3436's Radeon 780M was told to rebuild with CUDA=1
+    while its Vulkan engine ran on the device.
 
     Being told matters because `coli plan` and `coli doctor` print the VRAM tier
     as part of the plan and --auto-tier is documented as applying that plan. In
@@ -1083,15 +1119,56 @@ def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
         return
     if not devices or budget <= 0:
         return
+    if vulkan_build and vulkan_on and not gpu_off_by_request:
+        return
     where = ", ".join(f"{d['index']}:{d.get('name') or 'GPU'}" for d in devices)
     why = ("--gpu none turns the GPU off, so the tier is not applied. Drop it "
            "to use the plan as printed."
            if gpu_off_by_request else
+           "the engine is a Vulkan build and COLI_VULKAN is not on. --gpu auto (or "
+           "COLI_VULKAN=1) runs it on the device, whose expert tier sizes itself there."
+           if vulkan_build else
            "the engine binary has no GPU backend, so there is nothing to apply "
            "it with. Rebuild the engine with CUDA=1 to use it.")
     print(f"  {C.yel}[PLAN] the plan's VRAM tier is not being applied{C.r}\n"
           f"  {C.dim}{budget / GB:.1f} GB on {where} stays unused: {why}{C.r}",
           file=sys.stderr)
+
+
+def env_flag_on(env, name):
+    """An engine's integer switch (COLI_VULKAN, ...): on when it reads as a number other than 0."""
+    try: return int((env.get(name) or "0").strip()) != 0
+    except ValueError: return False
+
+
+def plan_context_hint(a, env, vulkan, plan):
+    """For a plan that left the expert cache no slot a layer (Qwen3.8 does not start so): the
+    largest --ctx whose plan leaves one on this machine as it is now (the refused plan's RAM,
+    disk and devices), as lines to add to the refusal; "" when the plan has its slot, or when
+    nothing can be said. #3436: Qwen4-35B-A3B at --ctx 128000 on a 29 GB box was refused with
+    no context named that would start."""
+    try:
+        from resource_plan import GB, build_plan, largest_context, plan_has_cache_slot
+        if not plan or plan_has_cache_slot(plan):
+            return ""
+        ram, ctx, devices, vram = resource_request(a, env)
+        same = dict(policy=a.policy, kv_slots=requested_kv_slots(a, env), env=vulkan_plan_env(a, vulkan),
+                    available_memory=plan["memory"]["available_bytes"],
+                    available_disk=plan["tiers"]["disk"]["available_bytes"],
+                    gpus=[{k: v for k, v in d.items() if k not in ("reserve_bytes", "usable_bytes")}
+                          for d in plan["tiers"]["vram"]["devices"]])
+        fit = largest_context(lambda c: build_plan(a.model, ram, c, [] if vulkan else devices, vram, **same), ctx)
+        r = plan["tiers"]["ram"]
+        room = (f"the {r['budget_bytes'] / GB:.1f} GB of RAM the plan has now "
+                f"({r['dense_bytes'] / GB:.1f} GB of it the dense part)")
+        if fit:
+            return (f"\n  {ctx} tokens of context take {r['sequence_state_bytes'] / GB:.1f} GB of conversation "
+                    f"state: in {room} the expert cache gets no slot.\n  --ctx {fit} is the most that starts "
+                    f"now; closing what else holds the RAM gives more.")
+        return (f"\n  not even 4096 tokens of context leave the expert cache a slot in {room}: "
+                f"close what else holds the RAM, or take a smaller model.")
+    except Exception:      # only words for the refusal: never a second error in its place
+        return ""
 
 
 def env_for(a):
@@ -1245,7 +1322,7 @@ def env_for(a):
         # CUDA_* sizing vars).
         # COLI_VULKAN=1 is a backend choice too (coli setup's, on a card the CUDA
         # DLL does not run on): CUDA does not stack on it unasked.
-        if (sys.platform == "win32" and a.gpu is None and not a.vram
+        if ((sys.platform == "win32" or os.environ.get("COLIBRI_TERMINAL") == "1") and a.gpu is None and not a.vram
                 and e.get("COLI_CUDA") != "0"
                 and str(e.get("COLI_VULKAN","")).strip() in ("","0")):
             if cuda_binary():
@@ -3979,6 +4056,17 @@ def _stop_environ(pid):
     pairs=[t for t in out.split() if "=" in t and t.split("=",1)[0].replace("_","").isalnum()]
     return b"\0".join(t.encode("utf-8","replace") for t in pairs)+b"\0"
 
+def cmd_stop_all(a):
+    """`colibri stop`: the server, and the tunnel `colibri launch` opened for it."""
+    rc=cmd_stop(a)
+    try:
+        import launch
+        if launch.stop_tunnel(): print("  stopped the Cloudflare tunnel")
+    except Exception:
+        pass
+    return rc
+
+
 def cmd_stop(a):
     """Shut down a running `coli serve` AND its engine — one command, no pkill.
     The engine re-execs itself for OMP tuning, so its process is named `exe`,
@@ -4610,6 +4698,9 @@ def main():
     pset.add_argument("--via-windows",choices=("auto","yes","no"),default="auto",
                       help="WSL only: download through Windows' curl.exe (auto: when it measures faster)")
     pset.add_argument("--no-verify",action="store_true",help="skip the checksum of downloaded files")
+    pset.add_argument("--no-measure",action="store_true",
+                      help="from a terminal bundle: take the first backend instead of timing the candidates "
+                           "(an integrated GPU against the CPU, Vulkan against CUDA on Windows)")
     pset.add_argument("--json",action="store_true",
                       help="machine-readable result; implies --yes and a background start")
     pstart=sub.add_parser("start",help="start what `coli setup` configured")
@@ -4664,11 +4755,30 @@ def main():
     pc.add_argument("--group-size",type=int,default=None,
         help="int4 scale group size: 64 (default, group-scaled quality) or 0 (legacy per-row)")
     pc.add_argument("--no-mtp",action="store_true",help="skip the MTP head (no speculative drafts)")
+    try:
+        import launch, connect, commands
+    except ModuleNotFoundError as error:
+        # the slim container image (docker/Dockerfile.slim) carries what serving needs: no launch, connect or update
+        if error.name not in ("launch", "connect", "commands"):
+            raise
+        launch = connect = commands = None
+    if launch and len(sys.argv) > 2 and sys.argv[1] == "plan" and not sys.argv[2].startswith("-"):
+        sys.exit(launch.plan_main(sys.argv[2:]))   # `colibri plan qwen4`: what launch would do
+    if launch:
+        launch.add_parser(sub)
+        connect.add_parser(sub)
+        commands.add_parsers(sub)
     a=ap.parse_args()
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
+    if a.cmd in ("launch","key","presets"):
+        sys.exit(launch.run(a))
+    if a.cmd=="connect":
+        sys.exit(connect.run(a))
+    if a.cmd in ("update","components","models","downloads","monitor","complete","verify-index"):
+        sys.exit(commands.run(a, ap))
     if a.cmd in ("setup","start","status","logs"):
         import setup_flow
         flow={"setup":setup_flow.cmd_setup,"start":setup_flow.cmd_start,

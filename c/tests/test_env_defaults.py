@@ -219,6 +219,47 @@ class SiblingPlanRefusalTest(unittest.TestCase):
         serve.assert_not_called()
         self.assertFalse(pidfile.exists())
 
+    def test_the_refusal_names_the_context_that_starts(self):
+        # #3436: --ctx 128000 left Qwen4's expert cache no slot. A plan stands in whose state takes
+        # 50 KB a token of what the RAM gives the cache; the refusal names the largest --ctx (in
+        # 1024s) that leaves one slot, planned on the refused plan's memory, disk and devices.
+        import resource_plan
+        GB = resource_plan.GB
+        seen = []
+
+        def plan_at(model, ram, ctx, devices, vram, **kw):
+            seen.append((ctx, kw.get("available_memory"), kw.get("available_disk"), kw.get("gpus")))
+            room = 6 * GB - ctx * 50_000
+            return {"model": {"family_id": "qwen38"}, "memory": {"available_bytes": 11 * GB},
+                    "tiers": {"disk": {"available_bytes": 200 * GB},
+                              "vram": {"devices": [{"index": 0, "name": "igpu", "free_bytes": 2 * GB,
+                                                    "reserve_bytes": GB, "usable_bytes": GB}]},
+                              "ram": {"budget_bytes": 9 * GB, "dense_bytes": int(2.8 * GB),
+                                      "sequence_state_bytes": ctx * 50_000,
+                                      "cache_slots_per_layer": max(0, room // (100 << 20))}}}
+
+        environment = mock.patch("resource_plan.environment_for_plan", side_effect=ValueError(
+            "Qwen3.8 RAM budget cannot hold one expert slot per loaded layer"))
+        with mock.patch.object(coli, "need_model"), \
+             mock.patch.object(coli, "engine_for", return_value="/engines/qwen38"), \
+             mock.patch.object(coli, "resource_request", return_value=(0, 128000, None, 0)), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=8), \
+             mock.patch.object(coli, "banner"), mock.patch("resource_plan.build_plan", side_effect=plan_at), \
+             environment, mock.patch.object(coli.subprocess, "Popen") as popen:
+            with self.assertRaises(SystemExit) as stopped:
+                coli.cmd_chat(self.refusal_args(ctx=128000))
+        message = str(stopped.exception)
+        popen.assert_not_called()
+        # one slot (100 MiB) a layer while the state leaves it
+        fit = max(c for c in range(4096, 128000, 1024) if 6 * GB - c * 50_000 >= 100 << 20)
+        self.assertIn(f"--ctx {fit} is the most that starts now", message)
+        self.assertIn("128000 tokens of context take 6.4 GB of conversation state: in the 9.0 GB of RAM "
+                      "the plan has now (2.8 GB of it the dense part) the expert cache gets no slot.", message)
+        self.assertEqual(seen[0][0], 128000)
+        self.assertTrue(all(s[1:3] == (11 * GB, 200 * GB) for s in seen[1:]))
+        self.assertTrue(all(s[3] == [{"index": 0, "name": "igpu", "free_bytes": 2 * GB}] for s in seen[1:]))
+        self.assertLess(len(seen), 12)   # a bisection, not a walk
+
 
 class CudaAutoEnableTest(unittest.TestCase):
     """Windows bare `coli chat` (no --gpu/--vram/--auto-tier) used to ALWAYS run

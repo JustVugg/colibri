@@ -131,18 +131,36 @@ class ChatContextTest(unittest.TestCase):
         self.model = self.tmp.name
 
     def test_the_step_follows_the_memory(self):
-        # 40 KiB a token: 16384 is 0.67 GB, 32768 1.34 GB, 65536 2.68 GB (up to a quarter of
-        # the memory, what agents need), 131072 5.37 GB and 262144 10.7 GB (a tenth)
+        # where CUDA runs the model, the planner's float32 state (#2900): 40 KiB a token,
+        # 16384 is 0.67 GB, 32768 1.34 GB, 65536 2.68 GB (up to a quarter of the memory, what
+        # agents need), 131072 5.37 GB and 262144 10.7 GB (a tenth)
         for available, expected in ((2 * GB, None), (4 * GB, 16384), (8 * GB, 32768),
                                     (16 * GB, 65536), (32 * GB, 65536), (64 * GB, 131072),
                                     (512 * GB, 262144)):
             with self.subTest(gb=available / GB):
-                context, _why = chat_context(self.model, {}, available=available)
+                context, _why = chat_context(self.model, {"COLI_CUDA": "1"}, available=available)
                 self.assertEqual(context, expected)
 
+    def test_elsewhere_the_state_as_the_engine_holds_it(self):
+        # K and V as float16 (kv16.h), 20 KiB a token: 65536 from 5.37 GB, 131072 from 26.8 (#3436);
+        # Q36_KV=f32 keeps the float32 steps
+        for available, expected in ((1 * GB, None), (2 * GB, 16384), (4 * GB, 32768),
+                                    (8 * GB, 65536), (16 * GB, 65536), (32 * GB, 131072),
+                                    (64 * GB, 262144)):
+            with self.subTest(gb=available / GB):
+                context, why = chat_context(self.model, {}, available=available)
+                self.assertEqual(context, expected)
+                if context:
+                    state = context * 20 * 1024 / GB
+                    self.assertIn(f"({state:.1f} GB of conversation state", why)
+        self.assertEqual(chat_context(self.model, {"Q36_KV": "f32"}, available=8 * GB)[0], 32768)
+        self.assertEqual(chat_context(self.model, {"COLI_CUDA": "0"}, available=8 * GB)[0], 65536)
+
     def test_every_kv_slot_holds_its_own(self):
-        context, _ = chat_context(self.model, {}, kv_slots=4, available=32 * GB)
+        context, _ = chat_context(self.model, {"COLI_CUDA": "1"}, kv_slots=4, available=32 * GB)
         self.assertEqual(context, 32768)
+        context, _ = chat_context(self.model, {}, kv_slots=4, available=32 * GB)
+        self.assertEqual(context, 65536)
 
     def test_ram_gb_is_the_budget_and_a_set_context_stays(self):
         self.assertEqual(chat_context(self.model, {"RAM_GB": "16"}, available=512 * GB)[0], 65536)
