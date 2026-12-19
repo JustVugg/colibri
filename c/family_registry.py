@@ -389,6 +389,8 @@ _QWEN38_PREFILL_WORKSPACE_BYTES = 64 << 20
 # serve reads a prompt in segments of this many rows at most (q38_serve_prefill:
 # coli_prompt_segment_rows, 8192 with a dense chain, 2048 without), so a forward's
 # row buffers hold one segment, not the context. COLI_PROMPT_SEGMENT sets both.
+# (The CUDA chain reads a prompt past 8192 rows in segments of 16384 where 3 GB of RAM
+# are free when it arrives: that forward's rows are priced there, at run time.)
 _QWEN38_PROMPT_SEGMENT_ROWS = 8192
 
 

@@ -43,7 +43,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
+#ifndef COLI_PS_AUTO_FREE_MB
+#define COLI_PS_AUTO_FREE_MB 2560
+#endif
 #ifndef COLI_PS_RAM_FLOOR_MB
 #define COLI_PS_RAM_FLOOR_MB 1536
 #endif
@@ -454,8 +458,17 @@ static inline void coli_ps_init_env(ColiPrefixStore *s, int off, double avail_mb
     const char *e = getenv("COLI_PREFIX_STORE"), *mb = getenv("COLI_PREFIX_STORE_MB"), *bk = getenv("COLI_PREFIX_STORE_BLOCK");
     size_t budget = 0;
     if (!(e && *e == '0') && !off) {
-        double want = avail_mb > 0 ? avail_mb / 4 : 1024.0;
-        if (want > 4096.0) want = 4096.0;
+        /* from the RAM free once the model is loaded: 40% of what is left above COLI_PS_AUTO_FREE_MB (2560), at most 8192 MiB,
+         * in steps of 256, none under 1024. A quarter of what was free (4096 at most) filled an 8 GB card's host, 3.9 GB
+         * free beside its expert pool, with an 88k-token prompt's checkpoints: the pool gave its loan back (686 experts the
+         * host's), a 12564-token prompt 4.1 -> 7.0 s */
+        double want = 0;
+        if (avail_mb > 0) {
+            want = (avail_mb - COLI_PS_AUTO_FREE_MB) * 2 / 5;
+            if (want > 8192.0) want = 8192.0;
+            want -= fmod(want, 256.0);
+            if (want < 1024.0) want = 0;
+        } else want = 1024.0;
         budget = mb && *mb ? (size_t)atoll(mb) << 20 : (size_t)want << 20;
     }
     int B = bk && atoi(bk) >= 16 ? atoi(bk) : 256;
