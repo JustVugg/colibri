@@ -13,6 +13,7 @@ C_DIR = os.path.join(os.path.dirname(HERE), "c")
 if C_DIR not in sys.path:
     sys.path.insert(0, C_DIR)
 
+import openai_server  # noqa: E402
 import setup_flow  # noqa: E402
 import setup_hw  # noqa: E402
 
@@ -262,6 +263,31 @@ class TestChooseHost(unittest.TestCase):
                 {"name": "Eth", "ip": "192.168.10.20", "loopback": False},
             ],
         )
+
+
+class TestOriginAllowed(unittest.TestCase):
+    def _handler(self, origin, host="127.0.0.1:8000", cors_origins=(), allowed_hosts=()):
+        h = object.__new__(openai_server.APIHandler)
+        h.headers = {"Origin": origin, "Host": host}
+        h.server = SimpleNamespace(cors_origins=cors_origins, allowed_hosts=allowed_hosts)
+        return h
+
+    def test_rejects_unknown_origin_by_default(self):
+        h = self._handler("https://proxy.example.com")
+        self.assertFalse(h._origin_allowed("https://proxy.example.com"))
+
+    def test_allows_origin_matching_host(self):
+        h = self._handler("https://proxy.example.com", host="proxy.example.com")
+        self.assertTrue(h._origin_allowed("https://proxy.example.com"))
+
+    def test_allows_origin_in_allowed_hosts(self):
+        h = self._handler("https://proxy.example.com", allowed_hosts=("proxy.example.com",))
+        self.assertTrue(h._origin_allowed("https://proxy.example.com"))
+        self.assertFalse(h._origin_allowed("https://other.example.com"))
+
+    def test_allows_any_origin_when_allowed_hosts_wildcard(self):
+        h = self._handler("https://proxy.example.com", allowed_hosts=("*",))
+        self.assertTrue(h._origin_allowed("https://proxy.example.com"))
 
 
 if __name__ == "__main__":
