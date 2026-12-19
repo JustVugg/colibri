@@ -53,7 +53,14 @@ an OpenMP team meets at a barrier after every matmul, so its slowest thread sets
 pace. That is Apple Silicon's P-cores (`hw.perflevel0`), and on x86 the cores of the
 highest `EfficiencyClass` on Windows or the `cpu_core` PMU's on Linux (Intel's P-cores;
 an i5-13500, 6 P + 8 E cores, decoded Qwen3.8 IQ2_XS on the CPU at 9.40 tok/s on its 6
-P-cores against 9.00 on all 14). The GLM, Kimi K3, and OLMoE engines also apply that
+P-cores against 9.00 on all 14). On Linux the efficiency cores are also the LP E-cores of
+Meteor Lake and Arrow Lake-H (`cpu_lowpower`, in neither of the other two lists), and where
+there are no such lists a core under 90% of the largest `cpu_capacity` (ARM's big.LITTLE) or,
+without that, of the largest `cpuinfo_max_freq` (AMD's Zen 5c cores): 90%, so a favoured core
+a few percent faster does not split a CPU of one kind. A team larger than the P-cores was
+measured on the i5-13500, Qwen3.6 Q4_K_M on the CPU, 300 tokens a run: 6 threads 12.6-13.4
+and 13.4-13.9 tok/s, 8 threads 12.6 and 13.1, 10 (the P-cores and half the E-cores) 12.6 and
+13.1 twice, 14 threads 12.9 and 13.5. The GLM, Kimi K3, and OLMoE engines also apply that
 cap when launched directly; explicit `OMP_NUM_THREADS` and the
 `COLI_NO_OMP_TUNE` kill switch always take precedence.
 
@@ -64,8 +71,11 @@ cap when launched directly; explicit `OMP_NUM_THREADS` and the
 > right before the re-exec, so explicit `OMP_*` pinning works as documented.
 > `COLI_OMP_TUNED=1` remains the escape hatch that skips the re-exec entirely.
 
-The re-exec binds the team with `OMP_PROC_BIND=close` and `OMP_PLACES=cores`, one place
-per core. Without the places libgomp makes one per hardware thread, and on a CPU that
+The re-exec binds the team with `OMP_PROC_BIND=close` and `OMP_PLACES` one place per core,
+the performance cores first (`coli_omp_places`; `cores` on a CPU of one kind), so a team of
+their count runs on them where the system numbers the efficiency cores first (an ARM board,
+an AMD part with Zen 5c cores). `coli` gives DeepSeek V4 the same places
+(`resource_plan.omp_places`). Without the places libgomp makes one per hardware thread, and on a CPU that
 numbers a core's SMT siblings side by side (Intel's hybrid CPUs on Linux: CPUs 0 and 1 are
 P-core 0) the team of six P-core threads sat on CPUs 0-5, three cores. On an i5-13500 that
 cost Mistral-Large-4 UD-IQ1_S a quarter of its decode (0.59-0.61 tok/s against 0.76-0.80
