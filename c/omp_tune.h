@@ -503,6 +503,28 @@ static inline int coli_omp_team_from(int phys, int perf, int logical, int quota,
     return team < logical ? team : logical;
 }
 
+/* Windows 11 runs a process it judges in the background under EcoQoS: its threads on the
+ * efficiency cores at low clocks. The engine opts out (ProcessPowerThrottling, the execution
+ * speed bit cleared), so a server's engine behind a minimized window keeps the clocks of one in
+ * front. No affinity is set: Windows' own placement of the team measured faster than a thread
+ * per core, the performance cores first (SetThreadSelectedCpuSets), on a 2 P + 8 E laptop, a
+ * 64 MB int8 matrix-vector step: 4 threads 2.38 ms against 2.88, 6 threads 2.20-2.22 against
+ * 2.40-2.48. A team elsewhere is placed by OMP_PLACES (coli_omp_places). */
+#if defined(_WIN32)
+typedef BOOL(WINAPI *ColiSetProcessInformation)(HANDLE, int, LPVOID, DWORD);
+#endif
+static inline void coli_omp_high_qos(void)
+{
+#if defined(_WIN32)
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    ColiSetProcessInformation spi = k32 ? (ColiSetProcessInformation)(void *)GetProcAddress(k32, "SetProcessInformation") : NULL;
+    if (spi) {   /* ProcessPowerThrottling (4): Version 1, ControlMask EXECUTION_SPEED (1), StateMask 0: off */
+        struct { ULONG version, control, state; } pt = {1, 1, 0};
+        spi(GetCurrentProcess(), 4, &pt, (DWORD)sizeof pt);
+    }
+#endif
+}
+
 /* Dimensiona la squadra OpenMP sui core fisici. Rispetta OMP_NUM_THREADS se
  * l'utente l'ha impostata, e non fa nulla se il conteggio non e' affidabile.
  * `engine` finisce solo nella riga di log. The launcher sets OMP_NUM_THREADS too, as its
@@ -515,6 +537,7 @@ static inline void coli_omp_tune_threads(const char *engine)
     if (off) return;                       /* stesso kill-switch degli altri motori */
     if (getenv("OMP_NUM_THREADS")) {
         if (getenv("COLI_OMP_TEAM_AUTO")) coli_omp_probe_team(engine, omp_get_max_threads());
+        coli_omp_high_qos();
         return;                            /* l'utente comanda */
     }
 
@@ -528,6 +551,7 @@ static inline void coli_omp_tune_threads(const char *engine)
 
     if (team >= logical) {                 /* niente da evitare: silenzio */
         coli_omp_probe_team(engine, logical);
+        coli_omp_high_qos();
         return;
     }
 
@@ -553,6 +577,7 @@ static inline void coli_omp_tune_threads(const char *engine)
                         "set OMP_NUM_THREADS=<n> to override\n",
                 engine, phys, logical);
     coli_omp_probe_team(engine, team);
+    coli_omp_high_qos();
 #else
     (void)engine;
 #endif
