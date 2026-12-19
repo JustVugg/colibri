@@ -292,7 +292,8 @@ endif
 V4_CUT_OBJS ?=
 ifneq ($(strip $(V4_CUT_OBJS)),)
 CFLAGS += -DCOLI_CUDA
-LDFLAGS += -lcublas
+# CUDA_STATIC=1: no cuBLAS (the tier calls none; a release's package needs only the driver)
+LDFLAGS += $(if $(filter 1,$(CUDA_STATIC)),,-lcublas)
 endif
 VK ?= 0
 GLSLC ?= glslc
