@@ -166,6 +166,7 @@ class MeasureAnswer(unittest.TestCase):
         import http.server
         import threading
         import time as _t
+        sent = self.sent = []   # when each token left: a macOS runner stretches the sleeps (8 tokens a second, not 50)
 
         class H(http.server.BaseHTTPRequestHandler):
             # each token its own packet at once: with Nagle a small write waits for the ACK of the one before, which
@@ -185,6 +186,7 @@ class MeasureAnswer(unittest.TestCase):
                         chunk = {"choices": [{"delta": {"content": f"t{i} "}}]}
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
+                        sent.append(_t.perf_counter())
                         _t.sleep(delay)
                     self.wfile.write(b"data: [DONE]\n\n")
                 except (BrokenPipeError, ConnectionResetError):
@@ -195,10 +197,14 @@ class MeasureAnswer(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_address[1]}"
 
+    def sent_rate(self, n):
+        """the rate the server wrote its first n tokens at"""
+        return (n - 1) / (self.sent[n - 1] - self.sent[0])
+
     def test_rate(self):
         import setup_flow as sf
         rate = sf._measure_answer(self.serve(20, 0.02), "m", "q", budget=30)
-        self.assertGreater(rate, 25)
+        self.assertAlmostEqual(rate, self.sent_rate(20), delta=0.3 * self.sent_rate(20))
         self.assertLess(rate, 55)
 
     def test_cut_at_the_budget(self):
@@ -207,7 +213,9 @@ class MeasureAnswer(unittest.TestCase):
         started = _t.perf_counter()
         rate = sf._measure_answer(self.serve(400, 0.02), "m", "q", budget=0.5)
         self.assertLess(_t.perf_counter() - started, 3)
-        self.assertGreater(rate, 25)
+        self.assertLess(len(self.sent), 400)   # cut: the answer left before its end
+        self.assertIsNotNone(rate)
+        self.assertGreater(rate, 0.5 * self.sent_rate(len(self.sent)))
 
 
 class Install(unittest.TestCase):
