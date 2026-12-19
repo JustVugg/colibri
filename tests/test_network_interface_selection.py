@@ -201,41 +201,41 @@ class TestChooseHost(unittest.TestCase):
     def test_bind_auth_respects_existing_env(self):
         ui = FakeUI()
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={"COLI_API_KEY": "secret"}),
-            ("100.90.85.68", {}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={"COLI_API_KEY": "secret"}),
+            ("198.51.100.10", {}),
         )
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={"COLI_ALLOW_INSECURE_BIND": "1"}),
-            ("100.90.85.68", {}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={"COLI_ALLOW_INSECURE_BIND": "1"}),
+            ("198.51.100.10", {}),
         )
         self.assertEqual(ui.messages, [])
 
     def test_bind_auth_sets_api_key(self):
         ui = FakeUI(answers=["my-secret-key"])
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
-            ("100.90.85.68", {"COLI_API_KEY": "my-secret-key"}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={}),
+            ("198.51.100.10", {"COLI_API_KEY": "my-secret-key"}),
         )
 
     def test_bind_auth_confirm_insecure_bind(self):
         ui = FakeUI(answers=["", "y"])
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
-            ("100.90.85.68", {"COLI_ALLOW_INSECURE_BIND": "1"}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={}),
+            ("198.51.100.10", {"COLI_ALLOW_INSECURE_BIND": "1"}),
         )
 
     def test_bind_auth_decline_falls_back_to_loopback(self):
         ui = FakeUI(answers=["", "n"])
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={}),
             ("127.0.0.1", {}),
         )
 
     def test_bind_auth_non_interactive_does_not_bypass(self):
         ui = FakeUI(interactive=False)
         self.assertEqual(
-            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
-            ("100.90.85.68", {}),
+            setup_flow.choose_bind_auth(ui, "198.51.100.10", env={}),
+            ("198.51.100.10", {}),
         )
 
     def test_invalid_then_valid(self):
