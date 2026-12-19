@@ -1,6 +1,7 @@
 """ui/agents.py with the UI on Windows itself (coli ui from a Windows prompt, the desktop
 window): WSL's agents found and opened through wsl.exe, a folder checked as Windows has it.
 wsl.exe and the window are stand-ins; the distribution's share is a temporary directory."""
+import json
 import os
 import shutil
 import subprocess
@@ -25,13 +26,14 @@ class WindowsHost(unittest.TestCase):
         self.folder = os.path.join(self.tmp, "Desktop")
         os.makedirs(self.folder)
         self.calls, self.started, self.reach = [], [], "ok"
+        self.found = FOUND
         agents._cache.update(t=0.0, v=None)
         agents._last_launch[0] = 0.0
 
         def run(cmd, timeout=20):
             self.calls.append(cmd)
             if cmd[:4] == ["wsl.exe", "-e", "bash", "-lic"]:
-                return FOUND % self.share
+                return self.found % self.share
             if "wslpath" in cmd:
                 return "/mnt/c/Users/u/Desktop\n"
             if "-c" in cmd and "/dev/tcp/" in cmd[-1]:
@@ -79,6 +81,34 @@ class WindowsHost(unittest.TestCase):
         ok, msg = agents.launch("claude", "q38", "C:\\Users\\u\\NonEsiste", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
         self.assertFalse(ok)
         self.assertIn("non esiste", msg)
+
+    def test_pi_reports_a_bad_models_file_and_can_retry_after_a_correction(self):
+        self.found = FOUND.replace("pi=not-a-path", "pi=/home/u/bin/pi")
+        path = Path(self.share, "home", "u", ".pi", "agent", "models.json")
+        path.parent.mkdir(parents=True)
+        backend = "http://127.0.0.1:8000"
+        provider = {"baseUrl": backend + "/v1"}
+
+        def launch():
+            return agents.launch("pi", "q38", "C:\\Users\\u\\Desktop", "", backend, "http://127.0.0.1:18790")
+
+        for bad in ('{"providers": {},}', '[]', '{"providers": null}',
+                    json.dumps({"providers": {"colibri": {**provider, "models": None}}})):
+            with self.subTest(bad=bad):
+                path.write_text(bad, encoding="utf-8")
+                ok, msg = launch()
+                self.assertFalse(ok)
+                self.assertIn("models.json", msg)
+                self.assertEqual(path.read_text(encoding="utf-8"), bad)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                self.assertEqual(self.started, [])
+
+        path.write_text(json.dumps({"providers": {"local": provider}}), encoding="utf-8")
+        ok, msg = launch()
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(self.started), 1)
+        models = json.loads(path.read_text(encoding="utf-8"))["providers"]["local"]["models"]
+        self.assertEqual([m["id"] for m in models], ["q38"])
 
 
 def _bash_major():
