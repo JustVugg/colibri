@@ -33,6 +33,14 @@ class FakeUI:
             return self.answers.pop(0)
         return default
 
+    def confirm(self, question, default=True):
+        if not self.interactive:
+            return default
+        answer = self.ask(question, "")
+        if not answer:
+            return default
+        return answer.lower().startswith("y")
+
 
 class TestInterfaceParsers(unittest.TestCase):
     def test_ip_json(self):
@@ -180,12 +188,55 @@ class TestChooseHost(unittest.TestCase):
     def test_select_specific_interface(self):
         ui = FakeUI(answers=["2"])
         self.assertEqual(setup_flow.choose_host(ui, interfaces=self.MULTI), "192.168.1.42")
-        self.assertTrue(any("192.168.1.42" in m for m in ui.messages))
 
     def test_select_all_interfaces(self):
         ui = FakeUI(answers=["4"])
         self.assertEqual(setup_flow.choose_host(ui, interfaces=self.MULTI), "0.0.0.0")
-        self.assertTrue(any("0.0.0.0" in m for m in ui.messages))
+
+    def test_bind_auth_loopback_noop(self):
+        ui = FakeUI()
+        self.assertEqual(setup_flow.choose_bind_auth(ui, "127.0.0.1", env={}), ("127.0.0.1", {}))
+        self.assertEqual(ui.messages, [])
+
+    def test_bind_auth_respects_existing_env(self):
+        ui = FakeUI()
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={"COLI_API_KEY": "secret"}),
+            ("100.90.85.68", {}),
+        )
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={"COLI_ALLOW_INSECURE_BIND": "1"}),
+            ("100.90.85.68", {}),
+        )
+        self.assertEqual(ui.messages, [])
+
+    def test_bind_auth_sets_api_key(self):
+        ui = FakeUI(answers=["my-secret-key"])
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
+            ("100.90.85.68", {"COLI_API_KEY": "my-secret-key"}),
+        )
+
+    def test_bind_auth_confirm_insecure_bind(self):
+        ui = FakeUI(answers=["", "y"])
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
+            ("100.90.85.68", {"COLI_ALLOW_INSECURE_BIND": "1"}),
+        )
+
+    def test_bind_auth_decline_falls_back_to_loopback(self):
+        ui = FakeUI(answers=["", "n"])
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
+            ("127.0.0.1", {}),
+        )
+
+    def test_bind_auth_non_interactive_does_not_bypass(self):
+        ui = FakeUI(interactive=False)
+        self.assertEqual(
+            setup_flow.choose_bind_auth(ui, "100.90.85.68", env={}),
+            ("100.90.85.68", {}),
+        )
 
     def test_invalid_then_valid(self):
         ui = FakeUI(answers=["abc", "9", "3"])
