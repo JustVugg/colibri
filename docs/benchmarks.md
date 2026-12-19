@@ -296,4 +296,31 @@ pip install tokenizers datasets
 ./coli bench                                   # hellaswag, arc_challenge, mmlu — 40 questions each
 ./coli bench hellaswag --limit 200             # one task, more questions
 ./coli bench mmlu arc_challenge --ram 100      # pick tasks, set a RAM budget
+./coli bench smoke --gpu 0                     # three trivial questions, offline: the plumbing
 ```
+
+What `coli bench` reads depends on the model's family (`c/family_registry.py`):
+
+| Family | How it is scored |
+| --- | --- |
+| GLM-5.2/5.3, Mistral-Large-4 (`glm`) | the engine's own SCORE mode (`tools/eval_glm.py`), as before; needs `tokenizers` |
+| Every text family whose engine reads out every prompt position (`logprobs_echo`: `qwen36`, `mimo`, `ergo`) | a private gateway, the one `coli run` starts, with the engine's environment (`--gpu`, `--ram`, `--auto-tier` as `coli serve` has them) and one KV slot; `tools/eval_glm.py --server` reads each option's log-likelihood from `/v1/completions` with `echo` and one greedy token. No `tokenizers` needed |
+| The other text families (`qwen38`, `inkling`, `kimi`, `deepseek_v4`, `deepseek_v41`, `glm53`, `hy4_flash`, `olmoe`) | refused by name: their engines do not echo every prompt position yet |
+| Image (`qwen_image`) and decision (`laya`, `gliner_decide`) models | refused in one line: there is no answer's likelihood to read, and nothing else is measured yet |
+
+The gateway path costs a full read of each option's prompt (the context is read
+again for every option) plus one decode step. `--gpu none` against `--gpu N` on the
+same model is the correctness check the section above asks for. Without `datasets`,
+`tools/fetch_benchmarks.py` reads the same rows through the Hub's dataset viewer
+(standard library only); `smoke` needs no download.
+
+**Measured** on Qwen3.6-35B-A3B (the int4 container), on one Arc Pro B60
+(`--gpu 2`, a SYCL build) and on the CPU (`--gpu none`, the same binary): 20
+hellaswag questions (80 prompts, 7,437 prompt tokens, 2,625 of them the options')
+scored 75.0% acc and 80.0% acc_norm on both. Both picked the same option on all 20
+questions, and their option log-likelihoods were 0.036 nats per token apart on
+average, with no sign either way. The card took 98 s and the CPU 69 s. The card's
+chain accounts for 32 s of that. The prompt read-out runs one position at a time
+through the lm_head, and that is the first place to look for the rest. `smoke`
+checks the plumbing, not quality: this model gets 2 of 3 on both, because in raw
+text it rates `2 + 2 = 5` likelier than `4` (-0.71 against -1.63 on the card).

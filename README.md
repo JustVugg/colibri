@@ -443,6 +443,13 @@ Unpack it over the main archive and the setup picks CUDA.
 
 All of it: [docs/cuda.md](docs/cuda.md).
 
+### Intel GPUs (SYCL)
+
+An Intel card on Linux (Arc Pro B-series, Arc B-series, Data Center GPU Max) runs the same engines through a SYCL backend built with oneAPI's compiler:
+`coli setup --backend sycl` installs what is missing after asking, builds the engine and checks the card with Level Zero tests. Qwen3.6-35B-A3B is qualified on the Arc Pro B60,
+one to four cards, and two cards beat one for a single user. What is measured, what is not ported and the switches: [docs/sycl.md](docs/sycl.md),
+[docs/qwen36-sycl-tier.md](docs/qwen36-sycl-tier.md); the install flow: [docs/quickstart.md](docs/quickstart.md#intel-gpus-the-sycl-backend).
+
 ### Apple Silicon
 
 A Metal backend does the expert math on the unified-memory GPU for several
@@ -823,6 +830,7 @@ well-controlled failure is worth more here than an unexplained fast number.
 | The terminal UI (`coli tui`) | [tui.md](docs/tui.md) |
 | Vulkan: the expert tier, the dense chain, cards without Resizable BAR | [vulkan.md](docs/vulkan.md) |
 | CUDA, and Qwen3.6's CUDA tier | [cuda.md](docs/cuda.md), [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
+| Intel GPUs (SYCL), and Qwen3.6's tier on them | [sycl.md](docs/sycl.md), [qwen36-sycl-tier.md](docs/qwen36-sycl-tier.md) |
 | Apple Silicon, Windows | [metal.md](docs/metal.md), [windows.md](docs/windows.md) |
 | Tuning, the learning cache, prefetch | [tuning.md](docs/tuning.md) |
 | Speculative decoding: the MTP heads, prompt lookup, the gate | [speculative.md](docs/speculative.md) |
