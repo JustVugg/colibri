@@ -1632,6 +1632,10 @@ function md(text,artifacts){let out='',i=0;const re=/```([\w+-]*)[^\n]*\n([\s\S]
 function mdSegs(text){const out=[];let i=0,m;const re=/```([\w+-]*)[^\n]*\n([\s\S]*?)(```|$)/g;
   while((m=re.exec(text))){if(m.index>i)out.push({t:'md',v:text.slice(i,m.index)});out.push({t:'code',lang:(m[1]||'').toLowerCase(),v:m[2]});i=re.lastIndex;if(!m[3])break}
   if(i<text.length)out.push({t:'md',v:text.slice(i)});return out}
+/* True while the reader holds a selection inside el: an innerHTML swap on el would drop it,
+ * so a block being selected pauses its live re-render until the selection moves away. */
+function selIn(el){const s=document.getSelection();if(!s||s.isCollapsed||!s.rangeCount)return false;
+  for(let i=0;i<s.rangeCount;i++){const r=s.getRangeAt(i);if(el.contains(r.startContainer)||el.contains(r.endContainer))return true}return false}
 /* While the answer streams only what changed is touched: the text before a code block is
    final, and the code block being written grows inside one text node, so its <pre> keeps
    the reader's scroll (and follows the new lines only while it is at the bottom). */
@@ -1649,7 +1653,7 @@ function liveMd(el){const segs=[],caret=document.createElement('span');caret.cla
       if(p.t==='code'){const pre=g.pre,follow=pre.scrollHeight-pre.scrollTop-pre.clientHeight<24;
         if(p.v.startsWith(g.v))g.tn.appendData(p.v.slice(g.v.length));else g.tn.data=p.v;
         if(follow)pre.scrollTop=pre.scrollHeight}
-      else g.el.innerHTML=mdBlock(p.v);
+      else{if(selIn(g.el))continue;g.el.innerHTML=mdBlock(p.v)}
       g.v=p.v}
     segs.splice(parts.length).forEach(x=>x.el.remove());
     if(text){if(caret.parentNode!==el)el.appendChild(caret)}else caret.remove()}}
@@ -1709,7 +1713,7 @@ function liveView(node,a){
   det.open=a.thinkOpen!==undefined?a.thinkOpen:ST.thinkOpenLive;
   return {update(){
     comp.innerHTML=a.compaction?`<div class="notice"><svg class="ic ic--sm"><use href="#i-layers"/></svg><span>I primi <b>${a.compaction.summarized_messages} messaggi</b> non entravano più nel contesto del modello: sono stati riassunti e la conversazione continua dal riassunto.</span></div>`:'';
-    if(a.reasoning){det.hidden=false;const follow=body.scrollHeight-body.scrollTop-body.clientHeight<28;body.innerHTML=mdBlock(a.reasoning);if(follow)body.scrollTop=body.scrollHeight;
+    if(a.reasoning){det.hidden=false;const follow=body.scrollHeight-body.scrollTop-body.clientHeight<28;if(!selIn(body)){body.innerHTML=mdBlock(a.reasoning);if(follow)body.scrollTop=body.scrollHeight;}
       det.querySelector('.tlabel').textContent=a.content?'Ragionamento':'Sta ragionando';det.querySelector('.tcount').textContent=`${nf(a.reasoning.length)} caratteri`}
     const sh=stepsHTML(a);if(sh!==stepsWas){stepsEl.innerHTML=sh;stepsWas=sh}
     status.hidden=!!(a.content||a.reasoning||(a.steps&&a.steps.length));if(!status.hidden)status.innerHTML=`<span class="dots"><i></i><i></i><i></i></span>${phase==='queued'?'In coda':'Legge il prompt'}`;
