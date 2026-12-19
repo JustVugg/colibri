@@ -31,8 +31,9 @@ GB = 1_000_000_000
 
 #: A forward's share of a card's peak bandwidth, by backend (CALIBRATION: Inkling-2-Mini's two
 #: quantizations on CUDA part at 310 GB/s of the RTX PRO 4000 SFF's 432; Vulkan's chain reads
-#: Qwen3.6 at ~0.6 of it)
-GPU_EFF = {"cuda": 0.72, "vulkan": 0.62}
+#: Qwen3.6 at ~0.6 of it; the SYCL backend decodes Qwen3.6 int4 at 81.5-82.0 tok/s on one Arc Pro
+#: B60 (c/sycl/README.md), about half of its 456 GB/s with CUDA's fixed cost a layer)
+GPU_EFF = {"cuda": 0.72, "vulkan": 0.62, "sycl": 0.5}
 #: The CPU's share of the RAM's measured bandwidth in a decode (Qwen3.6 int4 on ds: 19.8 tok/s
 #: from 2.5 GB a token at 61.8 GB/s)
 CPU_EFF = 0.8
@@ -61,11 +62,11 @@ IGPU_RATIO = {"qwen36": 9.94 / 6.01, "qwen38": 3.81 / 3.49}
 #: forward gives with the head its downloads carry. Layers are the ones a token runs (a loop's
 #: passes counted). Fitted to CALIBRATION; a family without measurements takes DEFAULT_FAMILY.
 FAMILY = {
-    "qwen36": {"gpu_ms": {"cuda": 0.035, "vulkan": 0.02}, "cpu_ms": 0.0},
+    "qwen36": {"gpu_ms": {"cuda": 0.035, "vulkan": 0.02, "sycl": 0.035}, "cpu_ms": 0.0},
     "qwen38": {"gpu_ms": {"cuda": 0.05, "vulkan": 0.15}, "cpu_ms": 0.1, "tpf": 1.45},
     "inkling2": {"gpu_ms": {"cuda": 0.35, "vulkan": 0.33}, "cpu_ms": 1.0},   # Inkling-2's loop and mixes
 }
-DEFAULT_FAMILY = {"gpu_ms": {"cuda": 0.08, "vulkan": 0.12}, "cpu_ms": 0.3}
+DEFAULT_FAMILY = {"gpu_ms": {"cuda": 0.08, "vulkan": 0.12, "sycl": 0.08}, "cpu_ms": 0.3}
 #: The families whose engines quantize a checkpoint's 16-bit dense matrices to int8 as they load
 #: them: they hold and read half those bytes (ui/models.py's DENSE_I8_AT_LOAD).
 DENSE_I8_AT_LOAD = {"qwen36"}
@@ -119,7 +120,8 @@ CARD_GBS = (
     (r"6650 xt", 280), (r"6600 xt", 256), (r"6600", 224), (r"w7900", 864), (r"mi300", 5300),
     (r"mi250", 3200),
     (r"arc.*a770", 560), (r"arc.*a750|arc.*a580", 512), (r"arc.*a380", 186), (r"arc.*b580", 456),
-    (r"arc.*b570", 380),
+    (r"arc.*b570", 380), (r"arc.*pro.*b70", 608), (r"arc.*pro.*b60", 456), (r"arc.*pro.*b50", 224),
+    (r"max 1550", 3277), (r"max 1100", 1229),
 )
 
 
@@ -346,6 +348,15 @@ def machine_from_hw(hw, ram_gbs=None, disk=None, cuda_devices=None, cpu_gbs=None
                       "gbs": card_gbs(name, vk.get("device_local_bytes")), "source": "name"})
     elif vk and vk.get("type") == "integrated":
         integrated = re.sub(r"^Microsoft Direct3D12 \((.+)\)$", r"\1", vk.get("name") or "")
+    # The Intel cards as the SYCL backend sees them (setup_hw's PCI list): its estimate reads these
+    # alone, the other backends' never (a Vulkan driver lists the same card above for Vulkan's)
+    for g in (hw.get("gpu") or {}).get("intel") or []:
+        if g.get("integrated") or not g.get("total_bytes"):
+            continue
+        name = g.get("name") or ""
+        cards.append({"name": name if name.lower().startswith("intel") else f"Intel {name}", "vendor": "Intel",
+                      "kind": "discrete", "vram": g["total_bytes"], "gbs": card_gbs(name, g["total_bytes"]),
+                      "source": "name", "backend": "sycl"})
     return {"ram": mem.get("total") or 0, "ram_avail": mem.get("available") or 0,
             "ram_gbs": ram_gbs, "cpu_gbs": cpu_gbs, "cards": cards, "integrated": integrated,
             "disk": disk, "disk_gbs": DISK_GBS.get(disk, DISK_GBS[None]),
@@ -390,7 +401,7 @@ def cpu_slowdown(machine):
 
 
 def estimate(entry, machine, backend):
-    """How `entry` runs on `machine` with `backend` (cuda, vulkan or cpu): {"tier", "tok_s",
+    """How `entry` runs on `machine` with `backend` (cuda, vulkan, sycl or cpu): {"tier", "tok_s",
     "where"} (gpu, hybrid, ram or ssd; decode tokens a second), or {"tier": None, "why"} when it
     does not fit anywhere here."""
     g = geometry(entry)
@@ -404,8 +415,9 @@ def estimate(entry, machine, backend):
     cpu_bw = ram_gbs * CPU_EFF / slow
     cpu_fixed = g["layers"] * fam["cpu_ms"] / 1000 * slow
     total = g["resident"] + g["experts"]
-    cards = [c for c in machine.get("cards") or [] if c.get("vram")]
-    if backend in ("cuda", "vulkan") and cards:
+    cards = [c for c in machine.get("cards") or [] if c.get("vram")
+             and (c.get("backend") == "sycl") == (backend == "sycl")]
+    if backend in ("cuda", "vulkan", "sycl") and cards:
         vram = sum(c["vram"] for c in cards) - VRAM_KEEP * len(cards)
         gbs = min(c.get("gbs") or card_gbs(c.get("name"), c["vram"]) or 300.0 for c in cards) * GB
         bw = gbs * GPU_EFF[backend]
@@ -475,7 +487,10 @@ def describe(machine):
     parts = ["RAM %.0f GB%s" % (machine["ram"] / GB, " at %.0f GB/s" % machine["ram_gbs"] if machine.get("ram_gbs") else "")]
     if cpu_slowdown(machine) > 1:
         parts.append("a CPU that computes %.1fx slower than its RAM reads" % cpu_slowdown(machine))
+    vulkan_intel = any(c.get("vendor") == "Intel" and c.get("backend") != "sycl" for c in machine.get("cards") or [])
     for c in machine.get("cards") or []:
+        if c.get("backend") == "sycl" and vulkan_intel:
+            continue        # the same card, named once
         parts.append("%s %.0f GB%s" % (c["name"], c["vram"] / GB, " at %.0f GB/s" % c["gbs"] if c.get("gbs") else ""))
     if machine.get("integrated"):
         parts.append("integrated GPU %s" % machine["integrated"])

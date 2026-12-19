@@ -111,6 +111,115 @@ class CudaBinaryEngineTest(unittest.TestCase):
             self.assertEqual(env["COLI_CUDA"], "0")
             self.assertEqual(env["K3_CUDA"], "0")
 
+    def sycl_args(self, d, **kw):
+        model = Path(d)
+        (model / "config.json").write_text(json.dumps({"model_type": "kimi_linear"}), encoding="utf-8")
+        base = dict(model=str(model), gpu="0,1", vram=None, ram=0, ctx=None, ngen=None, temp=None, cap=None,
+                    auto_tier=False)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_a_sycl_engine_gets_the_sycl_names(self):
+        """On a SYCL build the launcher sets COLI_SYCL=1 (and SYCL_*, COLI_SYCL_*), never COLI_CUDA*; the cards stay
+        COLI_GPUS. A CUDA build keeps COLI_CUDA*."""
+        with tempfile.TemporaryDirectory() as d:
+            a = self.sycl_args(d, vram=12)
+            with mock.patch.dict(os.environ, {"COLI_CUDA_CHAIN": "0"}, clear=True), \
+                 mock.patch.object(self.m, "cuda_binary", return_value=True), \
+                 mock.patch.object(self.m, "sycl_binary", return_value=True):
+                env = self.m.env_for_engine(a, "kimi")
+            self.assertEqual(env["COLI_SYCL"], "1")
+            self.assertEqual(env["SYCL_EXPERT_GB"], "12")
+            self.assertEqual(env["SYCL_DENSE"], "1")
+            self.assertEqual(env["COLI_SYCL_CHAIN"], "0")
+            self.assertEqual(env["COLI_GPUS"], "0,1")
+            self.assertEqual([k for k in env if k.startswith(("COLI_CUDA", "CUDA_")) and k != "CUDA_DEVICE_ORDER"], [])
+            with mock.patch.dict(os.environ, {"COLI_CUDA_CHAIN": "0"}, clear=True), \
+                 mock.patch.object(self.m, "cuda_binary", return_value=True), \
+                 mock.patch.object(self.m, "sycl_binary", return_value=False):
+                env = self.m.env_for_engine(a, "kimi")
+            self.assertEqual(env["COLI_CUDA"], "1")
+            self.assertEqual(env["CUDA_EXPERT_GB"], "12")
+            self.assertEqual(env["COLI_CUDA_CHAIN"], "0")
+            self.assertFalse([k for k in env if k.startswith(("COLI_SYCL", "SYCL_"))])
+
+    def test_a_users_sycl_names_are_read_by_the_launcher(self):
+        """COLI_SYCL=0 in the user's environment is the card off, as COLI_CUDA=0 is; COLI_SYCL_* is read as COLI_CUDA_*."""
+        with tempfile.TemporaryDirectory() as d:
+            a = self.sycl_args(d, gpu=None)
+            with mock.patch.dict(os.environ, {"COLI_SYCL": "0", "COLI_SYCL_CHAIN": "0"}, clear=True), \
+                 mock.patch.object(self.m, "sycl_binary", return_value=True):
+                env = self.m.env_for_engine(a, "kimi")
+                self.assertEqual(env["COLI_SYCL"], "0")
+                self.assertEqual(env["COLI_SYCL_CHAIN"], "0")
+                self.assertEqual(env["K3_CUDA"], "0")
+                self.assertNotIn("COLI_CUDA", env)
+                self.assertEqual(self.m.cuda_env(os.environ, "COLI_CUDA"), "0")
+
+    def test_the_plans_auto_tune_names_follow_the_build(self):
+        import resource_plan
+        sycl = {"tiers": {"vram": {"devices": [{"index": 0, "name": "Arc", "total_bytes": 24 << 30,
+                                                "free_bytes": 24 << 30, "backend": "sycl"}]}},
+                "tune": {"COLI_CUDA_PIPE": {"value": "1", "reason": "single GPU"}}}
+        cuda = {"tiers": {"vram": {"devices": [{"index": 0, "name": "RTX", "total_bytes": 24 << 30,
+                                                "free_bytes": 24 << 30}]}}, "tune": sycl["tune"]}
+        self.assertTrue(resource_plan.plan_is_sycl(sycl))
+        self.assertFalse(resource_plan.plan_is_sycl(cuda))
+        self.assertEqual(resource_plan.sycl_env_name("COLI_CUDA_PIPE"), "COLI_SYCL_PIPE")
+        self.assertEqual(resource_plan.sycl_env_name("COLI_CUDA_PROFILE"), "COLI_SYCL_TIMING")    # COLI_SYCL_PROFILE is the device profile
+        self.assertEqual(resource_plan.cuda_env_name("COLI_SYCL_TIMING"), "COLI_CUDA_PROFILE")
+        self.assertEqual(resource_plan.cuda_env_name("COLI_SYCL_PROFILE"), "COLI_SYCL_PROFILE")
+        self.assertEqual(resource_plan.env_to_sycl({"COLI_CUDA_PROFILE": "1"}), {"COLI_SYCL_TIMING": "1"})
+        self.assertEqual(resource_plan.env_from_sycl({"COLI_SYCL_TIMING": "1"}), {"COLI_CUDA_PROFILE": "1"})
+        self.assertEqual(resource_plan.sycl_env_name("COLI_GPUS"), "COLI_GPUS")
+        self.assertEqual(resource_plan.cuda_env_name("COLI_SYCL_XMX"), "COLI_SYCL_XMX")           # its own row
+        self.assertEqual(resource_plan.env_from_sycl({"COLI_SYCL": "1", "COLI_CUDA": "0"}), {"COLI_CUDA": "0"})   # COLI_CUDA wins
+
+    def ldd(self, line):
+        out = "\tlinux-vdso.so.1 (0x00007ffd)\n\t" + line + "\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6\n"
+        real = self.m.subprocess.run
+        def run(cmd, *args, **kwargs):   # only ldd is faked: the CPU probes stay real
+            if cmd and cmd[0] == "ldd":
+                return types.SimpleNamespace(stdout=out, returncode=0)
+            return real(cmd, *args, **kwargs)
+        return mock.patch.object(self.m.subprocess, "run", side_effect=run)
+
+    def test_a_sycl_build_reads_as_a_gpu_build_once_its_runtime_resolves(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "qwen36"
+            engine.write_bytes(b"\x7fELF")
+            with mock.patch.object(self.m.sys, "platform", "linux"):
+                with self.ldd("libsycl.so.9 => /opt/intel/oneapi/compiler/lib/libsycl.so.9 (0x7f00)"):
+                    self.assertTrue(self.m.cuda_binary(str(engine)))
+                    self.assertIsNone(self.m.gpu_runtime_unresolved(str(engine)))
+                with self.ldd("libsycl.so.9 => not found"):
+                    self.assertFalse(self.m.cuda_binary(str(engine)))
+                    self.assertEqual(self.m.gpu_runtime_unresolved(str(engine)), "libsycl.so.9")
+                with self.ldd("libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6"):
+                    self.assertIsNone(self.m.gpu_runtime_unresolved(str(engine)))
+
+    def test_gpu_on_a_sycl_build_without_the_oneapi_environment_says_so(self):
+        """Without setvars.sh the loader finds no libsycl: --gpu said the engine had
+        no CUDA or Vulkan backend, on an Intel GPU build."""
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "qwen36"
+            engine.write_bytes(b"\x7fELF")
+            a = types.SimpleNamespace(
+                model=d, gpu="2", vram=None, ram=0, ctx=None,
+                ngen=None, temp=None, cap=None, auto_tier=False)
+            with mock.patch.object(self.m.sys, "platform", "linux"), \
+                 mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(self.m, "engine_for_gpu_check", return_value=str(engine)), \
+                 mock.patch.object(self.m, "vulkan_gpu", return_value=False), \
+                 self.ldd("libsycl.so.9 => not found"):
+                with self.assertRaisesRegex(SystemExit, r"libsycl\.so\.9.*setvars\.sh"):
+                    self.m.env_for_engine(a, "qwen36")
+                with self.ldd("libcudart.so.12 => not found"), \
+                     self.assertRaises(SystemExit) as refused:
+                    self.m.env_for_engine(a, "qwen36")
+                self.assertIn("libcudart.so.12", str(refused.exception))
+                self.assertNotIn("setvars", str(refused.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
