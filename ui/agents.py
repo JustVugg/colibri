@@ -166,7 +166,11 @@ def _pi_provider(models_json, base_v1, model, ctx, key):
             cfg = json.load(f)
     except FileNotFoundError:
         cfg = {}
+    if not isinstance(cfg, dict):
+        raise ValueError("il documento deve essere un oggetto JSON")
     provs = cfg.setdefault("providers", {})
+    if not isinstance(provs, dict):
+        raise ValueError("providers deve essere un oggetto JSON")
     name = next((n for n, p in provs.items() if isinstance(p, dict) and str(p.get("baseUrl", "")).rstrip("/") == base_v1), None)
     changed = False
     if name is None:
@@ -177,6 +181,8 @@ def _pi_provider(models_json, base_v1, model, ctx, key):
         provs[name] = {"baseUrl": base_v1, "api": "openai-completions", "apiKey": key or "colibri", "models": []}
         changed = True
     ms = provs[name].setdefault("models", [])
+    if not isinstance(ms, list):
+        raise ValueError("models deve essere una lista")
     if not any(isinstance(m, dict) and m.get("id") == model for m in ms):
         ms.append({"id": model, "name": model + " (colibri)", "reasoning": True, "input": ["text"],
                    "contextWindow": ctx, "maxTokens": max(1024, min(32768, ctx // 2))})
@@ -301,7 +307,12 @@ def launch(agent, model, folder, key, backend, ui):
         return False, "non trovo la cartella home"
     if agent == "pi":
         mj = os.path.join(home_h, ".pi", "agent", "models.json")
-        prov = _pi_provider(mj, backend.rstrip("/") + "/v1", model, ctx, key)
+        try:
+            prov = _pi_provider(mj, backend.rstrip("/") + "/v1", model, ctx, key)
+        except ValueError as e:
+            return False, "il file models.json di Pi non è valido: %s" % e
+        except OSError:
+            return False, "non riesco a leggere o aggiornare il file models.json di Pi"
         argv = ["--provider", prov, "--model", model]
     elif agent in ("openclaw", "hermes"):
         base_v1 = backend.rstrip("/") + "/v1"
