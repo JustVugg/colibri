@@ -3455,7 +3455,8 @@ class PerformanceCoreCountTest(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)   # an i5-13500: P-cores 0-11 (SMT pairs), E-cores 12-19
-            self._sysfs(root, "0-11", "12-19", {c: f"{c - c % 2}-{c - c % 2 + 1}" for c in range(12)})
+            self._sysfs(root, "0-11", "12-19", {**{c: f"{c - c % 2}-{c - c % 2 + 1}" for c in range(12)},
+                                                **{c: str(c) for c in range(12, 20)}})
             self.assertEqual(_linux_performance_cores(root), 6)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)   # one kind of core: no cpu_atom PMU

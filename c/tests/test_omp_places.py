@@ -22,9 +22,9 @@ class OmpPlacesTest(unittest.TestCase):
             for m in re.finditer(r'setenv\("OMP_PROC_BIND"\s*,\s*"close"\s*,\s*0\)', text):
                 seen += 1
                 block = text[m.start():m.start() + 1200]
-                self.assertRegex(block, r'setenv\("OMP_PLACES"\s*,\s*"cores"\s*,\s*0\)',
+                self.assertRegex(block, r'setenv\("OMP_PLACES"\s*,\s*coli_omp_places\(places, sizeof places\)\s*,\s*0\)',
                                  "%s: OMP_PROC_BIND=close without OMP_PLACES=cores" % src.name)
-        self.assertGreaterEqual(seen, 3)   # colibri.c, inkling.c and omp_tune.h's hot team
+        self.assertGreaterEqual(seen, 4)   # colibri.c, inkling.c, deepseek_v41.c and omp_tune.h's hot team
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and (C / "olmoe").exists(), "a Linux build of olmoe")

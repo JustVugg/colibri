@@ -8247,7 +8247,8 @@ def tune_child_env(env, arch):
         env.setdefault("OMP_DYNAMIC", "FALSE")
         if sys.platform != "win32":
             env.setdefault("OMP_PROC_BIND", "close")
-            env.setdefault("OMP_PLACES", "cores")
+            from resource_plan import omp_places   # the performance cores first
+            env.setdefault("OMP_PLACES", omp_places())
     # All speculative paths stay opt-in: partial acceptance requires expensive
     # recurrent-attention replay on this engine.
     env.setdefault("V4_DRAFT", "0")
