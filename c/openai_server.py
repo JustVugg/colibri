@@ -6495,7 +6495,7 @@ def resolve_generation_prompt(messages, body):
     return False
 
 
-CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking", "reasoning_effort")
+CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking", "reasoning_effort", "thinking_budget")
 
 
 def lift_chat_template_kwargs(body):
@@ -6782,6 +6782,118 @@ def _split_thinking(text, enable_thinking, track_spans, add_generation_prompt=Tr
     split.feed(text)
     split.finish()
     return "".join(thinking), "".join(answer), (split.thinking_spans, split.text_spans)
+
+
+# Reasoning families with no entry in think_close(): the engine frames their channels
+# itself (Inkling's parts, Kimi K3's </think>), or the model opens a message per channel
+# (Muse Spark, Flint), so there is no one string that ends the block.
+NO_THINK_BUDGET = ("inkling", "kimi", "muse", "flint")
+
+
+def think_close():
+    """What the served checkpoint's template writes where a turn's reasoning ends and its
+    answer starts, as the engine reads it, or None where the gateway cannot end the block."""
+    flavor = chat_flavor()
+    if not template_thinks() or ARCH in NO_THINK_BUDGET or flavor in NO_THINK_BUDGET:
+        return None
+    if ARCH == "hy4_flash":
+        return HY4_THINK_CLOSE
+    if ARCH == "ergo":
+        return ERGO_THINK_CLOSE
+    if flavor == "mistral_large4":
+        return ML4_THINK_CLOSE
+    if flavor == "qwen38" or (ARCH == "qwen36" and flavor not in ("qwen4", "lfm3")):
+        return "\n" + THINK_CLOSE + "\n\n"
+    return THINK_CLOSE
+
+
+class ThinkingBudget:
+    """One request's limit on reasoning tokens (`thinking_budget`).
+
+    Engine.generate() feeds it the engine's text, frame by frame, before any splitter. While
+    the block is open every frame with text counts as one token (a character split over
+    several tokens counts once). When `limit` is reached generate() sends STOP, keeps what
+    the engine had already written, and continues the turn from a prompt that holds the
+    reasoning and the template's own end of it. No engine knows about budgets: it sees a
+    stopped request and one that extends it."""
+
+    def __init__(self, limit, close, thinking=True, opener=None):
+        self.limit = limit
+        self.close = close
+        self.marker = close.strip()
+        self.opener = opener              # the model opens the block itself (Mistral-Large-4)
+        self.thinking = thinking
+        self.closed = False
+        self.cut = False                  # the STOP went out for this budget
+        self.tokens = 0
+        self.pieces = []
+        self.tail = ""                    # the end of the text, where a marker may have begun
+
+    def feed(self, text):
+        self.pieces.append(text)
+        if self.closed:
+            return
+        self.tail += text
+        if not self.thinking:
+            if self.opener is None or self.opener not in self.tail:
+                self.tail = self.tail[-len(self.opener or " "):]
+                return
+            self.thinking = True
+            self.tail = self.tail.split(self.opener, 1)[1]
+        if self.marker in self.tail:
+            self.thinking, self.closed = False, True
+            return
+        self.tokens += 1
+        self.tail = self.tail[-len(self.marker):]
+
+    def spent(self):
+        return self.thinking and self.tokens >= self.limit
+
+    def ending(self):
+        """What the text still needs before the answer: nothing when the model ended its
+        reasoning in the tokens that were on their way when the STOP went out, the rest of
+        the marker when the STOP fell inside one written in several tokens. (An answer that
+        also finished in those tokens looks the same as a stopped one. The engine is asked
+        again where it ended, and ends there again.)"""
+        if self.closed:
+            return ""
+        for size in range(len(self.marker) - 1, 1, -1):   # one character is not a marker's start
+            if self.tail.endswith(self.marker[:size]):
+                return self.close.lstrip()[size:]
+        return self.close
+
+
+def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt=True, logprobs=0):
+    """A request's ThinkingBudget, or None. `value` is what the client sent (None: nothing,
+    and COLI_THINK_BUDGET applies). `strict` refuses a budget the served model cannot keep;
+    without it, as for a server-wide default or Anthropic's `budget_tokens`, which that API
+    makes every thinking request carry, the request runs without one."""
+    if value is None:
+        strict = False
+        value = default_thinking_budget()
+        if not value:
+            return None
+    elif isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise APIError(400, f"`{param}` must be a positive integer.", param, "invalid_value")
+    close = think_close()
+    if close is None or logprobs:
+        if strict:
+            why = ("together with `logprobs`" if close is not None else "by the served model")
+            raise APIError(400, f"`{param}` is not supported {why}.", param, "unsupported_parameter")
+        return None
+    opener = ML4_THINK_OPEN if chat_flavor() == "mistral_large4" else None
+    thinking = bool(starts_in_reasoning(enable_thinking, add_generation_prompt))
+    if not thinking and opener is None:
+        return None                       # the prompt closed the block: nothing to limit
+    return ThinkingBudget(value, close, thinking, opener)
+
+
+def default_thinking_budget():
+    """COLI_THINK_BUDGET: the reasoning tokens of a chat request that names no budget, 0 = no limit."""
+    try:
+        return max(0, int(os.environ.get("COLI_THINK_BUDGET") or 0))
+    except ValueError:
+        return 0
 
 
 def _anthropic_image_part(block, where):
@@ -7957,6 +8069,16 @@ def _engine_extension_args(engine_k, seed=None):
     if args:
         args.update(_engine_gbytes_args())
     return args
+
+
+def _joined_stats(first, second):
+    """The stats of a turn generated in two requests (ThinkingBudget): the client's prompt,
+    every token generated, and the rate over both decodes."""
+    tokens = first["completion_tokens"] + second["completion_tokens"]
+    seconds = sum(part["completion_tokens"] / part["tokens_per_second"] for part in (first, second)
+                  if part.get("tokens_per_second"))
+    return dict(second, prompt_tokens=first["prompt_tokens"], completion_tokens=tokens,
+                tokens_per_second=tokens / seconds if seconds else 0.0)
 
 
 def _engine_gbytes_args():
@@ -9264,7 +9386,7 @@ class Engine:
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
-                 gbytes_before_ext=False, seed=None):
+                 gbytes_before_ext=False, seed=None, think_budget=None):
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         # GLM's ids=1 intake consumes decimal token IDs directly, without a
@@ -9286,6 +9408,8 @@ class Engine:
             raise APIError(400, "Grammar and audio cannot be combined.", "response_format")
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         tool_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        sink = on_text
+        late = []                         # text after a ThinkingBudget's STOP
         if chat_flavor() == "mistral_large4":   # [THINK] as <think> before every splitter
             ml4_feed = ml4_think_filter(on_text)
             on_text = lambda text, _feed=ml4_feed: _feed(text)
@@ -9293,6 +9417,8 @@ class Engine:
         def decode(data):
             text = decoder.decode(data)
             if text:
+                if think_budget is not None:
+                    think_budget.feed(text)
                 on_text(text)
 
         def decode_tool(data):
@@ -9474,10 +9600,17 @@ class Engine:
                 data, record = value if isinstance(value, tuple) else (value, None)
                 if record is not None:
                     generated_logprobs.append((data, record))
-                if not cancel_sent and not stop_sent:
+                if think_budget is not None and think_budget.cut and not cancel_sent:
+                    # Written before the engine read the STOP: in its state, so in the prompt
+                    # that continues the turn. A recurrent state cannot be rewound past it.
+                    late.append(decoder.decode(data))
+                elif not cancel_sent and not stop_sent:
                     decode(data)
                     if stopped and stopped():
                         stop_sent = True
+                        self._write_frame(request_id, f"STOP {request_id}\n".encode(), "STOP")
+                    elif think_budget is not None and think_budget.spent():
+                        think_budget.cut = stop_sent = True
                         self._write_frame(request_id, f"STOP {request_id}\n".encode(), "STOP")
                     elif cancelled and cancelled():
                         # Same admission-holding rule as the idle branch above:
@@ -9510,8 +9643,33 @@ class Engine:
                     # mattered, the output is not deliverable.
                     raise _cancelled()
                 tail = decoder.decode(b"", final=True)
+                if think_budget is not None and think_budget.cut:
+                    # a character the STOP cut short: the engine, or the decoder, ends it as U+FFFD
+                    tail = "".join(late + [tail]).rstrip("\ufffd")
                 if tail:
+                    if think_budget is not None:
+                        think_budget.feed(tail)
                     on_text(tail)
+                if think_budget is not None and think_budget.cut and not (stopped and stopped()):
+                    ending = think_budget.ending()
+                    # a token is at least a byte, so the answer and the ending stay in max_tokens
+                    left = max_tokens - value["completion_tokens"] - len(ending.encode("utf-8"))
+                    if left > 0 and not value["length_limited"]:
+                        if cancelled and cancelled():
+                            raise ClientCancelled()
+                        sys.stderr.write(f"[api] {request_id}: {value['completion_tokens']} tokens, "
+                                         f"a reasoning budget of {think_budget.limit}; the answer starts\n")
+                        if ending:
+                            on_text(ending)
+                        if chat_flavor() == "mistral_large4":
+                            ml4_feed("", True)
+                        answer = self.generate(
+                            prompt + "".join(think_budget.pieces) + ending, left, temperature, top_p,
+                            sink, cache_slot, cancelled=cancelled, grammar=grammar, stopped=stopped,
+                            audio=audio, on_tool=on_tool, image=image,
+                            gbytes_before_ext=gbytes_before_ext, seed=seed)
+                        return _joined_stats(value, answer)
+                    value = dict(value, length_limited=True)   # no room for an answer
                 if chat_flavor() == "mistral_large4":
                     ml4_feed("", True)   # what waited as a possible marker's start
                 tool_tail = tool_decoder.decode(b"", final=True)
@@ -11212,6 +11370,9 @@ class APIHandler(BaseHTTPRequestHandler):
             # bool("false") is True: a string, number or object would have turned the usage frame on
             raise APIError(400, "`stream_options.include_usage` must be a boolean.", "stream_options.include_usage")
         include_usage = bool(include_usage)
+        if chat:
+            # checked here, before any work; generation() builds the request's own
+            thinking_budget(body.get("thinking_budget"), "thinking_budget", True, True, logprobs=engine_k)
         return (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
                 stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage)
 
@@ -11234,6 +11395,10 @@ class APIHandler(BaseHTTPRequestHandler):
         n = body.get("n", 1)
         if n is None:
             n = 1
+        budget = (thinking_budget(body.get("thinking_budget"), "thinking_budget", True, enable_thinking,
+                                  add_generation_prompt, engine_k) if chat else None)
+        extension = dict(_engine_extension_args(engine_k, seed),
+                         **({"think_budget": budget} if budget else {}))
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
@@ -11312,7 +11477,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
                         **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                        **_engine_extension_args(engine_k, seed))
+                        **extension)
                     if channels:
                         channels.finish()
                     stop_filter.finish()
@@ -11569,7 +11734,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         **({"on_tool": sideband.feed} if sideband.enabled else {}),
                         on_accept=start_stream, **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
-                        **_engine_extension_args(engine_k, seed))
+                        **extension)
                     if channels:
                         channels.finish()
                     stop_filter.finish()
@@ -11610,7 +11775,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
                         on_accept=start_stream, **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
-                        **_engine_extension_args(engine_k, seed))
+                        **extension)
                     if channels:
                         channels.finish()
                     stop_filter.finish()
@@ -12015,8 +12180,12 @@ class APIHandler(BaseHTTPRequestHandler):
                 enable_thinking = True
         if ARCH == "olmoe" or chat_flavor() == "qwen3_coder":
             enable_thinking = False   # #984: OLMoE has no thinking mode (see the OpenAI path)
+        budget = thinking.get("budget_tokens") if kind == "enabled" else None
+        # refused here as malformed, before the request is admitted or counted
+        thinking_budget(budget, "thinking.budget_tokens", False, enable_thinking)
         # Reuse the OpenAI path's own validation by handing it an equivalent body.
         translated = {"messages": messages, "max_tokens": body.get("max_tokens"),
+                      "thinking_budget": budget,
                       "temperature": body.get("temperature"), "top_p": body.get("top_p"),
                       "stream": body.get("stream", False), "cache_slot": body.get("cache_slot")}
         if tools:
@@ -12045,6 +12214,9 @@ class APIHandler(BaseHTTPRequestHandler):
         # a role marker still ends the turn (as end_turn, not stop_sequence).
         stop_sequences, ignore_leading_stop = stop_policy(body, True)
         stop_sequences = tuple(stop_sequences) + tuple(client_stops)
+        budget = thinking_budget(body.get("thinking_budget"), "thinking.budget_tokens", False,
+                                 enable_thinking, add_generation_prompt)
+        extension = {"think_budget": budget} if budget else {}
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
                 (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or
@@ -12124,7 +12296,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
-                    **({"image": image} if image is not None else {}))
+                    **({"image": image} if image is not None else {}), **extension)
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -12262,7 +12434,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                 lambda: not connected[0], grammar=grammar, stopped=generation_stopped,
                 **({"on_tool": sideband.feed} if sideband.enabled else {}),
-                **({"image": image} if image is not None else {}))
+                **({"image": image} if image is not None else {}), **extension)
             if channels:
                 channels.finish()
             stop_filter.finish()

@@ -34,7 +34,7 @@ class FakeEngine:
 
     def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None,
-                 on_tool=None, image=None):
+                 on_tool=None, image=None, think_budget=None):
         self.prompts.append(prompt)
         self.images.append(image)
         self.emitted = 0
