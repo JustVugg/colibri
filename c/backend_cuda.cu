@@ -4315,6 +4315,11 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
 #define HCG_LDH (HCG_BK + 8)   /* halves a staged row: 144 bytes, the warps' rows on other banks */
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 #define HCG_BODY 1
+#elif (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && COLI_GPU_HAS_WMMA
+/* AMD with matrix cores (RDNA3/3.5/4 WMMA, CDNA MFMA): the same tiles through rocWMMA's 16 x 16 x 16 f16 fragments, as
+ * the prompt's GEMMs of other engines there. Without them a prompt's GGUF experts ran on the decode's GEMV kernels: 172 s
+ * of a 10649-token prompt's 255 on a Radeon 8060S (gfx1151) */
+#define HCG_BODY 1
 #else
 #define HCG_BODY 0
 #endif
@@ -5850,8 +5855,13 @@ extern "C" void coli_cuda_host_unregister(void *p) {
 }
 /* the f16 GEMMs (sm_70 and later; not under HIP); COLI_CUDA_TC_F16=0 keeps TF32 where it runs */
 static int hcg_ok(const DeviceContext *ctx) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !COLI_GPU_HAS_WMMA
     (void)ctx; return 0;
+#elif defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    /* the tiles through rocWMMA (HCG_BODY); COLI_CUDA_TC_F16=0 the GEMV kernels as before */
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("COLI_CUDA_TC_F16"); off = e && *e == '0'; }
+    return ctx && !off;
 #else
     static int off = -1;
     if (off < 0) { const char *e = getenv("COLI_CUDA_TC_F16"); const char *g = getenv("COLI_CUDA_TC_GEMM"); off = (e && *e == '0') || (g && *g == '0'); }

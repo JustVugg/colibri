@@ -787,7 +787,8 @@ __device__ __forceinline__ bd_u32 bd_byte_of(const bd_u32 *b, int j) { return (b
  * where bd_dec16 and the f16 rounding after it took six (Qwen3.6 UD-Q4_K_M, a 1K-token
  * prompt on an RTX PRO 4000: the experts' gate and up 133 ms, 24 with no decode at all). The
  * same codes; the scale and the min rounded to f16 before the product, not after it. */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if (!defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)) || (defined(COLI_GPU_HAS_WMMA) && COLI_GPU_HAS_WMMA)
+/* HIP too where the f16 tiles run there (backend_cuda.cu's HCG_BODY: a GPU with WMMA) */
 __device__ __forceinline__ bd_u32 bd_h2u(__half2 h) { return *reinterpret_cast<bd_u32 *>(&h); }
 __device__ __forceinline__ __half2 bd_u2h(bd_u32 u) { return *reinterpret_cast<__half2 *>(&u); }
 __device__ __forceinline__ void bd_codes_h(bd_u32 c4, __half2 off, __half2 s, __half2 m, bd_u32 *o) {
