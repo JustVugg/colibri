@@ -1037,7 +1037,18 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
 
 /* lanes a row: about six 32-weight steps each (an RTX PRO 4000, Q4_K 10240 x 2560 against
  * four and eight lanes: 53 -> 46 us for one row, chain_gemv_bd's measure) */
-__host__ __device__ inline int bd_lpr(int I) { int steps = I / 32, l = 1; while (l < 32 && l * 6 < steps) l *= 2; return l; }
+__host__ __device__ inline int bd_lpr(int I) {
+    int steps = I / 32, l = 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    /* an AMD GPU: a row of up to 32 steps over as many lanes as it has steps. Radeon 8060S (gfx1151), one row:
+     * Qwen3.8's hyper-connection up (Q8_0 10240 x 320, ten steps) 2 lanes a row 75 GB/s, 16 lanes 180; Q8_0
+     * 10240 x 640 78 -> 206, its shared expert's down (Q8_0 2560 x 640) 104 -> 134; ten experts in one launch
+     * Q8_0 2560 x 640 82 -> 217, IQ4_NL 2560 x 640 140 -> 167 (alone 88 -> 73) */
+    if (steps <= 32) { while (l < 32 && l < steps) l *= 2; return l; }
+#endif
+    while (l < 32 && l * 6 < steps) l *= 2;
+    return l;
+}
 /* the integer form's shared bytes for type T and nr rows of I inputs */
 __host__ __device__ inline size_t bd_gemv_i8_smem(int T, int I, int nr) { return (size_t)bd_tab_words(T) * 4 + bd_x_bytes(I, nr); }
 
