@@ -44,6 +44,7 @@ typedef struct {
 
 typedef struct {
     int on, failed, dev;
+    int selector_confidence;   /* use adjusted scores for the verification gate */
     int next_layer_mix;   /* capture policy belongs to the target engine */
     int D, L, H, KV, hd, I, bs, mask, gs, G, rank, topk, nt, tl[DF_MAX_T], V, causal, select;
     float eps, theta;
@@ -401,6 +402,35 @@ static int df_ready(const DfDrafter *d, int pos) { return d->on && pos >= 1 && d
 
 static inline float df_bf16(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
 
+/* Candidate ids follow the K logits in the device result. Keep the same
+ * predecessor and winner in both modes. Only the gate sees the temperature. */
+static int df_select_one(const DfDrafter *d, const float *v, const float *gt, int prev, float *prob) {
+    const int K = d->topk, rk = d->rank;
+    const uint16_t *a = d->A + (size_t)prev * rk;
+    float ag[DF_MAX_RANK], scores[DF_MAX_K];
+    for (int j = 0; j < rk; j++) ag[j] = df_bf16(a[j]) * gt[j];
+    int best = 0;
+    float bs = -INFINITY, z = 0.f;
+    for (int c = 0; c < K; c++) {
+        int id; memcpy(&id, v + K + c, 4);
+        if (id < 0 || id >= d->V) { scores[c] = -INFINITY; continue; }
+        const uint16_t *b = d->B + (size_t)id * rk;
+        float s = v[c];
+        for (int j = 0; j < rk; j++) s += ag[j] * df_bf16(b[j]);
+        scores[c] = s;
+        if (s > bs) { bs = s; best = c; }
+    }
+    if (d->selector_confidence) {
+        for (int c = 0; c < K; c++) z += expf((scores[c] - bs) * 0.5f);
+        *prob = z > 0.f ? 1.f / z : 0.f;
+    } else {
+        for (int c = 0; c < K; c++) z += expf(v[c] - v[0]);
+        *prob = z > 0.f ? expf(v[best] - v[0]) / z : 0.f;
+    }
+    int id; memcpy(&id, v + K + best, 4);
+    return id;
+}
+
 /* The block after tok (about to be fed at pos, its embedding emb): up to kmax drafts into out, their
  * probabilities among the position's candidates into prob. One frame, waited for. 0: none. */
 static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, int *out, float *prob) {
@@ -459,23 +489,8 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
         int prev = tok;
         for (int t = 0; t < k; t++) {
             const float *v = tp + (size_t)t * 2 * K, *gt = hg + (size_t)t * d->rank;
-            const uint16_t *a = d->A + (size_t)prev * d->rank;
-            float ag[DF_MAX_RANK];
-            const int rk = d->rank;
-            for (int j = 0; j < rk; j++) ag[j] = df_bf16(a[j]) * gt[j];
-            int best = 0; float bs = -INFINITY, z = 0.f;
-            for (int c = 0; c < K; c++) {
-                int id; memcpy(&id, v + K + c, 4);
-                if (id < 0 || id >= V) continue;
-                const uint16_t *b = d->B + (size_t)id * d->rank;
-                float s = v[c];
-                for (int j = 0; j < rk; j++) s += ag[j] * df_bf16(b[j]);
-                if (s > bs) { bs = s; best = c; }
-            }
-            for (int c = 0; c < K; c++) z += expf(v[c] - v[0]);
-            int id; memcpy(&id, v + K + best, 4);
-            out[t] = id; prob[t] = z > 0.f ? expf(v[best] - v[0]) / z : 0.f;
-            prev = id;
+            out[t] = df_select_one(d, v, gt, prev, &prob[t]);
+            prev = out[t];
         }
     } else {
         const char *pk = (const char *)cc_ptr(d->pick);
