@@ -2762,11 +2762,23 @@ static int cc_attn_sel_pack(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, 
     return 0;
 #endif
 }
+
+/* a verify's copies: their device addresses as the launch's arguments. The table the caller fills is mapped host memory,
+ * so a kernel that reads it goes over PCIe; cc_snap_at reads it on the host when the kernel is launched. at[0] = 0: the
+ * kernel reads the table itself (more than CC_SNAP_AT copies, or a graph capture, whose replays must see the table as it
+ * is then) */
+#define CC_SNAP_AT 8
+struct CcSnapAt {
+    unsigned long long at[CC_SNAP_AT];
+    __device__ float *row(const float *snap, int off, int s) const {   /* row s's copy; snap + off: the table */
+        return (float *)(uintptr_t)(at[0] ? at[s & (CC_SNAP_AT - 1)] : reinterpret_cast<const unsigned long long *>(snap + off)[s]);
+    }
+};
 /* one thread per channel, the rows in order, the channel's ring in registers. SN: a verify's rows each
  * with its own copy (snap_n > 0), a kernel apart so that a decode step's has no such code (#2757) */
 template <bool SN>
 __global__ static void cc_dnconv_k(const float *__restrict__ xin, const float *__restrict__ w, float *__restrict__ ring,
-                                   float *__restrict__ o, float *__restrict__ snap, CcDnConv p) {
+                                   float *__restrict__ o, float *__restrict__ snap, CcDnConv p, CcSnapAt sa) {
     COLI_PDL_WAIT();
     long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= p.CD) return;
@@ -2793,7 +2805,7 @@ __global__ static void cc_dnconv_k(const float *__restrict__ xin, const float *_
         if (s == p.snap_row)
             for (int k = 0; k < 8; k++) if (k < nh) snap[p.snap_off + c * nh + k] = hist[k];
         if (SN && s < p.snap_n) {   /* a verify's row s: its own copy (the table's address s) */
-            float *dst = (float *)(uintptr_t)reinterpret_cast<const unsigned long long *>(snap + p.snap_off)[s];
+            float *dst = sa.row(snap, p.snap_off, s);
             for (int k = 0; k < 8; k++) if (k < nh) dst[c * nh + k] = hist[k];
         }
     }
@@ -2896,7 +2908,7 @@ __device__ static float cc_softplus(float x) {
 template <int KD, bool SN>
 __global__ static void __launch_bounds__(128) cc_dnrec_k(const float *__restrict__ cv, const float *__restrict__ ab,
         const float *__restrict__ z, float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y,
-        float *__restrict__ snap, CcDnRec p) {
+        float *__restrict__ snap, CcDnRec p, CcSnapAt sa) {
     COLI_PDL_WAIT();
     __shared__ float qn[KD];
     __shared__ float kn[KD];
@@ -2961,7 +2973,7 @@ __global__ static void __launch_bounds__(128) cc_dnrec_k(const float *__restrict
                 for (int k = 0; k < KD; k++) snap[nb + k * p.VD + v] = col[k];
             }
             if (SN && s < p.snap_n) {   /* a verify's row s: its own copy (the table's address s) */
-                float *dst = (float *)(uintptr_t)reinterpret_cast<const unsigned long long *>(snap + p.snap_off)[s] + h * KD * p.VD;
+                float *dst = sa.row(snap, p.snap_off, s) + h * KD * p.VD;
                 #pragma unroll
                 for (int k = 0; k < KD; k++) dst[k * p.VD + v] = col[k];
             }
@@ -7606,6 +7618,12 @@ static int cc_dnrec_prepared(CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *p
         cc_dnrec_prepared_k<128, 1, true><<<(unsigned)p->VH, 128, 0, c->stream>>>(a, b, zz, s, pr, yy, sn, *p);
     return launched(c, "dnrec");
 }
+static inline CcSnapAt cc_snap_at(const CcCtx *c, const CcBuf *snap, int off, int n) {
+    CcSnapAt a = {};
+    if (n > 0 && n <= CC_SNAP_AT && snap && snap->h && !c->capturing)
+        memcpy(a.at, (const float *)snap->h + off, (size_t)n * sizeof a.at[0]);
+    return a;
+}
 static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, const CcDnConv *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !in || !w || !ring || !out || !p || p->S < 1 || p->CD < 1 || p->CK < 2 || p->CK > 9) return 0;
@@ -7625,8 +7643,8 @@ static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, 
         coli_launch(cc_dnconv_ring_k, grid1((size_t)p->CD, 128), 128, 0, c->stream, fp(in), fpw(ring), fpw(snap), *p);
         return launched(c, "dnconv");
     }
-    if (p->snap_n > 0) coli_launch(cc_dnconv_k<true>, grid1((size_t)p->CD, 64), 64, 0, c->stream, fp(in), fp(w), fpw(ring), fpw(out), fpw(snap), *p);
-    else coli_launch(cc_dnconv_k<false>, grid1((size_t)p->CD, 64), 64, 0, c->stream, fp(in), fp(w), fpw(ring), fpw(out), fpw(snap), *p);
+    if (p->snap_n > 0) coli_launch(cc_dnconv_k<true>, grid1((size_t)p->CD, 64), 64, 0, c->stream, fp(in), fp(w), fpw(ring), fpw(out), fpw(snap), *p, cc_snap_at(c, snap, p->snap_off, p->snap_n));
+    else coli_launch(cc_dnconv_k<false>, grid1((size_t)p->CD, 64), 64, 0, c->stream, fp(in), fp(w), fpw(ring), fpw(out), fpw(snap), *p, CcSnapAt{});
     return launched(c, "dnconv");
 }
 static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, CcBuf *snap, const CcDnRec *p) {
@@ -7727,8 +7745,8 @@ rows:
         }
     }
 one:
-#define CC_DR(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_k<KD_, true>, (unsigned)p->VH, 128, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); \
-                        else coli_launch(cc_dnrec_k<KD_, false>, (unsigned)p->VH, 128, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); } while (0)
+#define CC_DR(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_k<KD_, true>, (unsigned)p->VH, 128, 0, c->stream, a, b, zz, s, pr, yy, sn, *p, cc_snap_at(c, snap, p->snap_off, p->snap_n)); \
+                        else coli_launch(cc_dnrec_k<KD_, false>, (unsigned)p->VH, 128, 0, c->stream, a, b, zz, s, pr, yy, sn, *p, CcSnapAt{}); } while (0)
     switch (KD) {
     case 4:   CC_DR(4); break;
     case 8:   CC_DR(8); break;
