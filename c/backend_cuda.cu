@@ -8629,7 +8629,14 @@ static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, con
     if (sm > smem_max) return 0;
     static unsigned raised;
     bd_smem_raise((const void *)moe_bd_dn_k<TD>, sm, smem_max, &raised);
-    int lpr = bd_lpr(p->I), rpp = 8 * (32 / lpr), tiles = (p->D + rpp - 1) / rpp;   /* a down tile: one pass of the block */
+    int lpr = bd_lpr(p->I), rpp = 8 * (32 / lpr);   /* a down tile: one pass of the block (an AMD GPU: passes) */
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    /* an AMD GPU: a tile of at least 64 rows, the block's passes over them (each row's sum as before), so a block's
+     * quantized hid and its tables serve more rows. Radeon 8060S (gfx1151), Qwen3.8's routed downs (IQ4_NL 2560 x 640,
+     * 10 experts a row, from memory): one row 115 -> 174 GB/s, three 124 -> 197 */
+    if (rpp < 64) rpp = 64;
+#endif
+    int tiles = (p->D + rpp - 1) / rpp;
     uint64_t nb = (uint64_t)p->S * p->K * tiles;
     unsigned gx = nb < 65535 ? (unsigned)nb : 65535u, gy = (unsigned)((nb + gx - 1) / gx);
     int rw = (int)((size_t)p->I / BD_BLK[TD] * BD_BYTES[TD] + 3) / 4;
