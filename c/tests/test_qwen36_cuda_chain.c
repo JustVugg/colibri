@@ -832,7 +832,7 @@ static void host_growth_requests(Weights *w, const Model *shared, int grow_cache
         }
         ServeReq req = {0}; strcpy(req.id, "cache-growth"); req.payload = "A"; req.plen = 1; req.max_tok = needs[k] - 1;
         Q36ReqClock clk = {0}; int *tokens = NULL, count = 0; float *logits = NULL;
-        ok = q36_serve_start(&m, &req, &tokens, &count, &logits, &clk) && count == 1 && logits &&
+        ok = q36_serve_start(&m, &req, &tokens, &count, &logits, &clk, NULL) && count == 1 && logits &&
              m.kv_cap == expected[grow_cache][k] && m.max_t == m.kv_cap;
         for (int j = 0; ok && j < V; j++) ok = isfinite(logits[j]);
         free(tokens); free(logits);

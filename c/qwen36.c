@@ -4801,7 +4801,7 @@ static int qwen_graph_eligible(Model *m) {
     else if (!g_gguf && getenv("COLI_KEEP_F32")) why = "COLI_KEEP_F32 keeps the f32 dense weights";
     else if (qpack && *qpack) why = "a qpack container (QWEN36_QPACK)";
     else if (q36_waligned()) why = "COLI_VULKAN=1 runs the Vulkan dense chain";
-    else if (g_q36_mux_slots > 1) {
+    else if (g_q36_mux_slots > 1 && (g_q36_mux_slots > 6 || !getenv("COLIBRI_QWEN_BATCH") || strcmp(getenv("COLIBRI_QWEN_BATCH"),"1"))) {
         snprintf(text, sizeof text, "KV_SLOTS=%d (the graph keeps one conversation's state on the GPU)", g_q36_mux_slots);
         why = text;
     } else if (g_cache_route) why = "CACHE_ROUTE=1 (cache-aware routing is the CPU engine's)";
@@ -5345,7 +5345,7 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
             m->global_cache_budget = (size_t)(ram / 16);
         }
         qwen_expert_file_open(m, snap);
-        qwen36_graph_mtp_load(m);
+        if (g_q36_mux_slots == 1) qwen36_graph_mtp_load(m);
         qwen_in_place_open(m);
         if (!qwen_global_cache_init(m) || !qg_create(m)) exit(1);
         qwen_prefetch_open(m);
@@ -9188,6 +9188,29 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
  * D): the rows' outputs after the final norm, the MTP head's. */
 static float *q36_step_rows(Model *m, const Q36Row *rows, const int *ids, int S, const int *snap, float *hid) {
     Cfg *c = &m->c; int D = c->hidden;
+#ifdef QWEN36_METAL_GRAPH
+    if (m->graph) {
+        Qwen36Graph *g=m->graph;
+        if (snap || hid || S<1 || S>g_q36_mux_slots) abort();
+        for (int i=0;i<S;i++) {
+            if (rows[i].pos<0 || rows[i].pos>=g->cap || ids[i]<0 || ids[i]>=c->vocab) abort();
+            for(int j=0;j<i;j++) if(rows[i].seq==rows[j].seq) abort();
+        }
+        float *logits=falloc((int64_t)S*c->vocab);
+        g->batch=rows;
+        int ok=qg_forward(m,ids,S,rows[0].pos,logits,NULL);
+        g->batch=NULL;
+        if (!ok) { fprintf(stderr,"Metal batch failed (%d rows)\n",S); exit(1); }
+        g->histogram[S]++;
+        for (int i=0;i<S;i++) {
+            Q36Seq *q=rows[i].seq;
+            kv_prefix_record(&q->kvp,ids+i,rows[i].pos,1);
+            q->kv_len=rows[i].pos+1;
+        }
+        m->token_count+=S; m->freq_token_count+=S;
+        return logits;
+    }
+#endif
     if (g_pilot && m->token_count > 0) {
         pthread_mutex_lock(&g_pilot_mx);
         memset(m->is_queued, 0, (size_t)c->n_layers * c->n_experts);
@@ -11286,7 +11309,7 @@ static int q36cc_reuses_live_prefix(Model *m, const int *ids, int np) {
  * 1 with the prompt's ids and the logits after it; 0 when the request ended here,
  * its ERROR written. serve_one and serve_mux start every request here. */
 static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, float **lo_out,
-                           Q36ReqClock *clk){
+                           Q36ReqClock *clk, int *prefill_at){
     int *ids=NULL, np=0;
 #ifdef COLI_VULKAN
     q36c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
@@ -11429,7 +11452,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
      * kv_prefix_reuse finds nothing. The forward keeps a copy of the DeltaNet
      * state there; the KV rows before it stay where they are. */
     int snap_cut = np - 1, snap_armed = 0;
-    if (m->graph && !kv_prefix_off()) {   /* COLI_KV_PREFIX=0: no reuse at all, as on the CPU engine */
+    if (m->graph && g_q36_mux_slots==1 && !kv_prefix_off()) {   /* COLI_KV_PREFIX=0: no reuse at all, as on the CPU engine */
         Qwen36Graph *g = m->graph; int turn = serve_turn_id();
         for (int i = np - 1; i > 0; i--) if (ids[i] == turn) { snap_cut = i; break; }
         int snap_ok = g->snap_len > 0 && g->snap_len <= snap_cut &&
@@ -11470,7 +11493,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         }
     }
 #ifdef QWEN36_METAL_GRAPH
-    if (m->graph && !kv_prefix_off()) snap_armed = snap_cut > reuse && qg_snapshot_arm(m, snap_cut);
+    if (m->graph && g_q36_mux_slots==1 && !kv_prefix_off()) snap_armed = snap_cut > reuse && qg_snapshot_arm(m, snap_cut);
 #endif
     /* Per-REQUEST state, not per-process: without this the server keeps the
      * first request's prefill flag and expert-collection set forever, so
@@ -11503,6 +11526,11 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if (!prefill_control && pes_logit) {   /* the prompt is the snapshot: nothing to read */
         lo = falloc(m->c.vocab);
         memcpy(lo, pes_logit, (size_t)m->c.vocab * sizeof(float));
+#ifdef QWEN36_METAL_GRAPH
+    } else if (!prefill_control && prefill_at && m->graph && interruptible &&
+               !q->pin && np > reuse) {
+        *prefill_at = reuse;
+#endif
     } else if (!prefill_control) {
         /* read in pieces where the prompt's messages start, the state there kept for later requests */
         int marks[2], nm = q->logprobs == 0 ? q36_ps_marks(m, ids, np, reuse, marks) : 0, at = reuse;
@@ -11569,7 +11597,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
 
 static void serve_one_turn(Model *m, ServeReq *q){
     int *ids=NULL, np=0; float *lo=NULL; Q36ReqClock clk;
-    if(!q36_serve_start(m,q,&ids,&np,&lo,&clk)) return;
+    if(!q36_serve_start(m,q,&ids,&np,&lo,&clk,NULL)) return;
     int gen=0, limited=1, forwards=1;   /* il prefill e' il primo forward */
     const double s_disk=clk.s_disk, s_attn=clk.s_attn, s_moe=clk.s_moe, s_head=clk.s_head;
     int eos_ids[Q36_MAX_EOS + 4]; int n_eos=serve_eos_ids(eos_ids,Q36_MAX_EOS + 4);
@@ -12007,6 +12035,8 @@ typedef struct {
     int active, cancel, stop, limited, forwards;
     int waiting; unsigned long long wseq;   /* read, waiting for a place on the device (q36_mux_room), in arrival order */
     int *ids, np, gen;
+    int prefill_at;   /* next absolute prompt position, or -1 when ready to sample */
+    int prefill_blocks, interleaved_blocks;
     float *lo;                  /* the logits the next pick reads */
     Q36ReqClock clk;
     unsigned char sbuf[16]; int sbn;
@@ -12033,6 +12063,9 @@ static void q36_mux_bind(Model *m, int slot){
     if (g_q36_mux_cur >= 0) q36_seq_swap(m, &g_q36_mux_seq[g_q36_mux_cur]);   /* the held one back */
     if (slot >= 0) q36_seq_swap(m, &g_q36_mux_seq[slot]);
     g_q36_mux_cur = slot;
+#ifdef QWEN36_METAL_GRAPH
+    if (m->graph) m->graph->L=m->graph->banks[slot<0 ? 0:slot];
+#endif
 #ifdef COLI_VULKAN
     if (g_vk_chain) q36c_mux_enter(m, slot);
 #endif
@@ -12046,6 +12079,31 @@ static int q36_mux_alloc(Model *m){
     int n = g_q36_mux_slots;
     m->max_t = qwen36_max_ctx(); ensure_kv(m);
     g_q36_mux_seq = calloc((size_t)n, sizeof *g_q36_mux_seq);
+#ifdef QWEN36_METAL_GRAPH
+    if (m->graph && g_q36_mux_seq) {
+        Qwen36Graph *g=m->graph;
+        g->banks[0]=g->L;
+        g->last_rows=q36_tensor_new((size_t)n*m->c.hidden*sizeof(float));
+        g->head_rows=q36_tensor_new((size_t)n*m->c.vocab*sizeof(float));
+        if (!g->last_rows || !g->head_rows) return 0;
+        for(int j=1;j<n;j++){
+            if(!kv_prefix_alloc(&g_q36_mux_seq[j].kvp,m->max_t)) return 0;
+            g->banks[j]=calloc(m->c.n_layers,sizeof(QgLayer));
+            if(!g->banks[j]) return 0;
+            for(int i=0;i<m->c.n_layers;i++){
+                QgLayer *b=g->banks[j]+i,*a=g->L+i;
+                *b=*a;
+                b->kc=b->vc=b->state=b->ring=NULL;
+#define SLOT_TENSOR(f) if(a->f && !(b->f=q36_tensor_new(q36_tensor_bytes(a->f)))) return 0
+                SLOT_TENSOR(kc); SLOT_TENSOR(vc); SLOT_TENSOR(state); SLOT_TENSOR(ring);
+#undef SLOT_TENSOR
+            }
+        }
+        g_q36_mux_cur=0;
+        fprintf(stderr,"[continuous-metal] graphs=1 slots=%d context=%d\n",n,g->cap);
+        return 1;
+    }
+#endif
     if (!g_q36_mux_seq || !m->K) return 0;
     for (int i = 1; i < n; i++) if (!q36_seq_alloc(m, &g_q36_mux_seq[i])) return 0;
     g_q36_mux_cur = 0;
@@ -12168,10 +12226,14 @@ static int q36_mux_room(Model *m, int slot) {
     return 1;
 }
 /* a read request's prompt and first token (serve_mux's, when it has a place) */
+static int q36_prefill_chunk;
+
 static void q36_mux_admit(Model *m, Q36MuxReq *t, int mux_drafts) {
     t->waiting = 0;
     q36_mux_bind(m, t->q.slot);
-    int ok = q36_serve_start(m, &t->q, &t->ids, &t->np, &t->lo, &t->clk);
+    t->prefill_at = -1;
+    int ok = q36_serve_start(m, &t->q, &t->ids, &t->np, &t->lo, &t->clk,
+                             q36_prefill_chunk ? &t->prefill_at : NULL);
     /* the image's rows are the prompt's: no decode row reads them; its rope
      * positions stay with the conversation until the turn ends */
     free(m->vis_rows); free(m->vis_map); m->vis_rows = NULL; m->vis_map = NULL;
@@ -12233,6 +12295,16 @@ static void serve_mux(Model *m){
 #ifdef COLI_CUDA
     if (g_cuda_chain) q36cc_mux_init(m);
 #endif
+    int decode_credit = 0;
+#ifdef QWEN36_METAL_GRAPH
+    if (m->graph) {
+        const char *value = getenv("COLIBRI_PREFILL_CHUNK");
+        char *end = NULL;
+        long size = value ? strtol(value, &end, 10) : 0;
+        if (end && !*end && size > 0 && size <= INT_MAX) q36_prefill_chunk = (int)size;
+        if (q36_prefill_chunk) fprintf(stderr, "[continuous-metal] prefill chunk=%d tokens\n", q36_prefill_chunk);
+    }
+#endif
     for (;;) {
         q36_mux_admit_waiting(m, rq, n, mux_drafts);
         int active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
@@ -12274,8 +12346,36 @@ static void serve_mux(Model *m){
         }
         active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
         if (!active) { if (input_eof && !g_q36_nheld) break; continue; }
-        int S = 0, ended = 0, N = 0, greedy = 0;
+        /* Complete the oldest prompt first. Between its chunks, give conversations
+         * already producing output a bounded run of decode steps. */
+        int oldest = -1, ready = 0;
         for (int i = 0; i < n; i++) if (rq[i].active) {
+            if (rq[i].prefill_at < 0) ready++;
+            else if (rq[i].cancel || rq[i].stop) {
+                rq[i].limited = 0;
+                q36_mux_finish(m, &rq[i]);
+            } else if (oldest < 0 || rq[i].wseq < rq[oldest].wseq) oldest = i;
+        }
+        if (oldest >= 0 && (!ready || !decode_credit)) {
+            Q36MuxReq *r = &rq[oldest];
+            int at = r->prefill_at, count = r->np - at;
+            if (count > q36_prefill_chunk) count = q36_prefill_chunk;
+            q36_mux_bind(m, r->q.slot);
+            float *logits = step_ex_control(m, r->ids + at, count, at, 1, NULL);
+            r->prefill_at += count;
+            r->prefill_blocks++;
+            if (ready) r->interleaved_blocks++;
+            if (r->prefill_at == r->np) {
+                fprintf(stderr, "[continuous-metal] slot=%d prefill=%d blocks=%d with_decode=%d\n",
+                        r->q.slot, r->np, r->prefill_blocks, r->interleaved_blocks);
+                r->prefill_at = -1;
+                r->lo = logits;
+                r->clk.t0 = now_s();
+            } else free(logits);
+            decode_credit = 4;
+        } else if (decode_credit) decode_credit--;
+        int S = 0, ended = 0, N = 0, greedy = 0;
+        for (int i = 0; i < n; i++) if (rq[i].active && rq[i].prefill_at < 0) {
             Q36MuxReq *r = &rq[i];
             int tk = -1, alive = 1;
             /* the drafts the last step accepted first, each picked from its own row's logits */
@@ -12303,7 +12403,7 @@ static void serve_mux(Model *m){
          * next prompt (q36_mtp_ready); the head's rows cost 3 % at 8 conversations */
         const int head_on = mux_drafts && kd > 0;
         int snapc = 0, any_snap = 0;
-        for (int i = 0; i < n; i++) if (rq[i].active) {
+        for (int i = 0; i < n; i++) if (rq[i].active && rq[i].prefill_at < 0) {
             Q36MuxReq *r = &rq[i];
             int k = 0;
 #ifdef COLI_CUDA
@@ -12355,6 +12455,12 @@ static void serve_mux(Model *m){
             free(lo);
         }
         if (ended) {
+#ifdef QWEN36_METAL_GRAPH
+            if (m->graph) {
+                unsigned long long *h=m->graph->histogram;
+                fprintf(stderr,"[continuous-metal] steps by width 1..6: %llu %llu %llu %llu %llu %llu\n",h[1],h[2],h[3],h[4],h[5],h[6]);
+            }
+#endif
 #ifdef COLI_CUDA
             q36cc_report(m);
 #endif
@@ -12390,7 +12496,11 @@ static void serve_loop(Model *m){
      * modalita' serve prima della prima richiesta (docs/serve_protocol.md) */
     /* Clef answers DECIDE too, and still chats: decide=1 without chat=0. Its
      * records come in the raw form (decide_record=raw, decide_serve.h). */
-    printf("CAPS vision=%d%s\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"");
+    int slot_metal = 0;
+#ifdef QWEN36_METAL_GRAPH
+    slot_metal = m->metal_graph;
+#endif
+    printf("CAPS vision=%d metal=%d%s\n",m->vis_ready?1:0,slot_metal,g_clef?" decide=1 decide_record=raw":"");
     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());
     fflush(stdout);
     emap_emit(m);          /* dopo READY e STAT: il boot reader legge STAT dopo il sentinel */
