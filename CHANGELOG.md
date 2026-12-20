@@ -7,6 +7,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
+  (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
+  residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
+  MXFP4 as released, the dense part int4. `coli serve`, `coli chat` and `coli web` drive it through the gateway.
+  The gateway renders the release's chat template byte for byte, with reasoning effort low, high or max,
+  reasoning and tool calls; the engine keeps the conversation's state between turns. With `CUDA=1` (compute 8.9
+  and newer):
+  - the dense part and the experts that fit on the card, the rest over the bus or on the CPU;
+  - the prompt in chunks on tensor cores;
+  - with every expert on the card, the step as CUDA graphs with no host waits.
+
+  Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
+  tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
   held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4

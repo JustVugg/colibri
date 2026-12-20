@@ -470,6 +470,7 @@ See [docs/vulkan.md](vulkan.md). On multi-core boxes also set `COLI_NO_OMP_TUNE=
 | Variable | Default | Effect |
 |---|---|---|
 | `COLI_CUDA` | off | Enable the CUDA backend. Requires a CUDA build. An explicit `COLI_CUDA=0` disables it **and suppresses the Windows bare-run auto-enable** (before this, Windows "CPU" runs with `COLI_CUDA=0` silently got a VRAM expert tier). The CLI flag `--gpu none` is the canonical hard off-switch on every platform. qwenimage in a CUDA build: on unless `0` (the transformer and the VAE on the card, `qwenimage_cuchain.h`, docs/qwen-image.md "CUDA"). |
+| `COLI_HIP_RUNTIME_DIR` | unset | Windows HIP builds (`HIP_DLL=1`): the absolute folder of the `amdhip64_7.dll` the engine binds, by its exact path (docs/windows.md). NemoChonk loads it from there before `nemochonk_hip.dll`. |
 | `COLI_GPU` / `COLI_GPUS` | unset | Device selection (`auto`, `none`, or a list like `0,1`). Requires `COLI_CUDA=1`. |
 | `CUDA_DENSE` | `0` | Place dense (non-expert) matmuls on the GPU. Off by default the engine reports `routed experts only (resident dense on CPU)`: on a host where the CPU is the limiter this leaves the dense path of every layer on the CPU while the VRAM tier serves experts only. Measured x2.8 on a 4x A6000 / 24-core host (1.53 -> 4.26 tok/s). |
 | `CUDA_EXPERT_GB` | `0` | VRAM budget (GB) for caching experts on the GPU. Also accepts `auto`. |
@@ -1195,6 +1196,71 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_EVICT` | `lru` | Ergo: which RAM slot gives way to a missing expert: the least recently used, or `heat`: the coldest (each use adds 1, halving every `ERGO_HEAT_HALF` lookups of the layer), so an expert a conversation keeps returning to outlives one it met once. |
 | `ERGO_HEAT_HALF` | 32 | Ergo with `ERGO_EVICT=heat`: the lookups of a layer over which a slot's heat halves. |
 | `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
+
+## NemoChonk engine (`nemochonk`)
+
+[NemoChonk-Nano](nemochonk.md) (Mistral 5 Nano, 95B-A7B), from the container of `tools/convert_nemochonk_int4.py`. `SERVE`, `SNAP`, `CTX` and `COLI_CUDA` as every engine reads them; the rest are its own.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NC_CACHE_GB` | the card's free memory | Card memory, in GB, for the expert slots (`--cache-gb`); the rest of the experts are read from RAM or the SSD as they are picked. |
+| `NC_GPU_SHARE` | measured | The share of a step's missing experts computed on the card (the rest on the CPU while it waits). Unset: from the host-to-card link measured at start (0.29-0.35 on PCIe gen4 x8). |
+| `NC_FREE_ALL` | 1 | Every missing expert to the card while a slot is still free (before the pool fills); 0: NC_GPU_SHARE from the first step. |
+| `NC_HIT_FIRST` | 1 | Decode: the experts already on the card run first, the missing ones while they arrive. 0: in the routing's order. |
+| `NC_EARLY` | 1 | Decode: a MoE block's picks are made before its mixer (the shortcut expert reads the block's input), so the missing experts load during the mixer. 0: after it. |
+| `NC_PF_AHEAD` | 4 | Decode: experts staged ahead from the next layer's likely picks; 0 off. |
+| `NC_STAGE_PIPE` | 1 | Decode: a missing expert's pieces copied by every host thread, its upload while the next is staged. 0: one at a time. |
+| `NC_PAIR` | 1 | Verify steps of two tokens: an expert both tokens picked is read once. 0: once a token. |
+| `NC_TAIL_SKIP` | 0 | Decode: picks from this rank on with a small weight are skipped (the route's tail). 0: every pick runs, the exact output. |
+| `NC_RESIDENT` | 1 | When every expert fits on the card: a table on the card says where each one is, and the step runs without waiting on the host. 0: the host's path. |
+| `NC_GRAPH` | 1 | With every expert resident: the step between two attention layers as CUDA graphs. 0: kernel by kernel. |
+| `NC_Q8` | 2 | The 4-bit products' input: 2 quantized to int8 once a product, 1 in every block, 0 the products in float. |
+| `NC_GEMM_TC` | 1 | Prompt: the 4-bit products on int8 tensor cores. 0: the plain kernel. |
+| `NC_GEMM_DB` | 1 | Prompt: the tensor-core products double-buffered. 0: one stage. |
+| `NC_MX_TM` | 64 | Prompt: rows a block of the MXFP4 expert products (64 or 32). |
+| `NC_SGEMM` | 1 | Prompt: the BF16 matrices as a tiled product. 0: row by row. |
+| `NC_GDP_ROWS` | 16 | Prompt: rows a block of the Gated DeltaProduct scan. |
+| `NC_KV16` | 1 | The attention's K/V cache in f16 on the card (the split decode and the tensor-core prompt read it). 0: f32. |
+| `NC_SPLIT_ATTN` | 1 | Decode: the attention over the keys split across blocks and merged. 0: one block a head (and the K/V in f32). |
+| `NC_ATTN_TC` | 1 | Prompt: the attention on f16 tensor cores (mma.sync). 0: the plain kernel (and the K/V in f32). |
+| `NC_ATTN_DMMA` | 1 | Decode: the split attention's scores on f16 tensor cores. 0: the plain kernel. |
+| `NC_ATTN_KS4` | 1 | Decode: the split attention reads four keys a step. 0: one. |
+| `NC_ATTN_ROWS` | 64 | Prompt: query rows a block of the attention (16 or more). |
+| `NC_ATTN_SPLITS` | 8 | Decode: the attention's splits per multiprocessor (at most 1000 in all). |
+| `NC_DSA_TOPK` | the model's (2048) | The keys a query keeps in the sparse attention (DSA). 0: full attention. A test knob at small contexts. |
+| `NC_DSA_MMA` | 1 | Prompt: the DSA indexer's logits on fp8 tensor cores (sm_89 and newer). 0: in float. |
+| `NC_DSA_DROWS` | 16 | Decode: the DSA's gathered keys a block. |
+| `NC_DSA_PSPLIT` | 1 | Prompt: blocks a query in the DSA's sparse attention. |
+| `NC_ROUTER_F32` | off | Set: the router's matrix in f32 on the card instead of BF16 as released. |
+| `NC_PREFILL` | 1 | The prompt on the card in chunks (its experts streamed through a ring). 0: token by token, as the decode. |
+| `NC_PCHUNK` | 512 | Prompt: tokens a chunk. |
+| `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
+| `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
+| `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
+| `NC_PF_CPU_ROWS` | 12 | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). |
+| `NCM_EXVIEW` | 1 | macOS (libnemochonk_metal.dylib): the routed experts read by the GPU where the file's mapping holds them, the page cache their cache. 0: slots of the library's own cache, filled by the CPU. |
+| `NCM_CACHE_GB` | the GPU's working set less the weights and 2 GB | macOS, with `NCM_EXVIEW=0`: GB of expert slots (at most the GPU's largest buffer). |
+| `NCM_CHUNK` | 2048 | macOS: the prompt's rows a chunk on the GPU (each weight and expert read once a chunk); 0: a token at a time. |
+| `NCM_WIDE` | 1 | macOS: the int8 and 4-bit products of rows that are multiples of 512 / 1024 wide four rows a simdgroup. 0: a row a simdgroup. |
+| `NCM_PROF` | off | macOS: every dispatch its own command buffer, the GPU's time by kernel printed with the stats (slow, a profile). |
+| `NCM_DUMP` | off | macOS: a file the residual streams are written to after each block of one token (a check against the CPU). |
+| `NCM_DUMP_POS` | 0 | macOS: the position `NCM_DUMP` writes. |
+| `NC_PF_LOG` | off | Set: the prompt's streaming counters and waits on stderr. |
+| `NC_NO_WARM` | off | Set: no warm start (the experts of the usage history are not loaded on the card at start). |
+| `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written at exit. |
+| `NC_SCREEN` | 1 | The output head screened with a 4-bit copy, the best rows then computed exactly. 0: the int8 head on every row. |
+| `NC_SCREEN_CHECK` | off | Tests: the screen's picks checked against the full head. |
+| `NC_MTP` | 0 | Drafts a round from the MTP head on the card (1); the text is the same. 0: off (it was not faster on the machines measured). |
+| `NC_MTP_TAIL` | the whole prompt | Measurement: the MTP head reads only the prompt's last N tokens. |
+| `NC_LOOKUP` | 0 | Prompt-lookup drafts: the verify window (2-4). 0: off. |
+| `NC_LOOKUP_MIN` | 3 | Prompt lookup: the shortest suffix that proposes a draft. |
+| `NC_LOOKUP_FAKE` | off | Measurement: a verify step every token. |
+| `NC_INST` | off | `--prompt`: the prompt inside `<s>[INST] ... [/INST]`. |
+| `NC_GPU_LIB` | beside the program | Builds that load the GPU path at start (Windows `HIP_DLL=1`, `NC_GPU_DLL=1`): the library's path, instead of `nemochonk_hip.dll` (Windows) or `libnemochonk_gpu.so` beside the engine. Not found: the CPU. |
+| `NC_VISION` | 1 | Serve: the vision tower (the container's `mmproj.gguf`) loaded at the first picture, the engine saying `vision=1`. 0: text only. |
+| `NC_VISION_DUMP` | unset | A path: each picture's rows from the tower written there, raw f32, for a check against a reference. |
+| `NC_VISION_GPU` | 1 | CUDA build: the vision tower's products on the card, a matrix up for them and the buffers freed after the picture (the CPU when the card has no room). 0: the CPU. |
+| `NC_MAX_IMAGE_TOKENS` | 256 | Gateway: ceiling on the merged tokens one picture costs (the tower runs on the CPU, quadratic in the patches). The picture is shrunk, never cropped; the release reads up to 1540 pixels a side (3025). |
 
 ## OLMoE engine (`olmoe`)
 

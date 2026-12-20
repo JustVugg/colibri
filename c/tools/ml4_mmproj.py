@@ -151,9 +151,10 @@ def _kv_bytes(kv):
     return b"".join(s(k) + struct.pack("<I", vt) + val(vt, v) for k, vt, v in kv), s
 
 
-def write(out, tensors, config, processor=None):
+def write(out, tensors, config, processor=None, name="Mistral-Large-4 vision tower", extra=()):
     """the mmproj from {release name: (dtype, shape, bytes)}, the release's config.json (its
-    vision_config) and processor_config.json; refuses a tower with a tensor missing"""
+    vision_config) and processor_config.json; refuses a tower with a tensor missing. extra: more
+    (key, GGUF value type, value) rows, another release's (NemoChonk's GELU, tanh)"""
     vc = config.get("vision_config") or {}
     depth = int(vc["num_hidden_layers"])
     want = list(GLOBAL_NAMES) + [f"vision_encoder.transformer.layers.{l}.{k}" for l in range(depth) for k in LAYER_NAMES]
@@ -164,7 +165,7 @@ def write(out, tensors, config, processor=None):
     rope = vc.get("rope_parameters") or {}
     proj = int(tensors["vision_language_adapter.w_out.weight"][1][0])
     kv = [("general.architecture", 8, "clip"), ("general.type", 8, "mmproj"),
-          ("general.name", 8, "Mistral-Large-4 vision tower"), ("clip.has_vision_encoder", 7, True),
+          ("general.name", 8, name), ("clip.has_vision_encoder", 7, True),
           ("clip.projector_type", 8, "pixtral"), ("clip.vision.projection_dim", 4, proj),
           ("clip.vision.image_size", 4, int(ip.get("size", {}).get("longest_edge", vc.get("image_size", 1540)))),
           ("clip.vision.patch_size", 4, int(vc.get("patch_size", 14))),
@@ -176,7 +177,7 @@ def write(out, tensors, config, processor=None):
           ("clip.vision.attention.layer_norm_epsilon", 6, float(vc.get("layer_norm_eps", 1e-5))),
           ("clip.rope.freq_base", 6, float(rope.get("rope_theta", vc.get("rope_theta", 10000.0)))),
           ("clip.use_silu", 7, str(vc.get("hidden_act", "silu")) == "silu"),
-          ("clip.vision.spatial_merge_size", 4, int(config.get("spatial_merge_size", 2)))]
+          ("clip.vision.spatial_merge_size", 4, int(config.get("spatial_merge_size", 2)))] + list(extra)
     rows = []
     for src in want:
         dt, shape, data = tensors[src]

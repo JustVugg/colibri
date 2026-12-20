@@ -69,6 +69,10 @@ def rope_tables(gh, gw, hd, theta):
     return out
 
 
+def gelu_tanh(x):
+    return 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * x ** 3)))
+
+
 def gelu(x):
     from math import erf
     return 0.5 * x * (1.0 + np.vectorize(erf)(x / np.sqrt(2.0)).astype(np.float32))
@@ -113,7 +117,8 @@ def main():
     blocks = grid.reshape(D, gh // m, m, gw // m, m).transpose(1, 3, 0, 2, 4)   # [bh, bw, D, m, m]
     blocks = blocks.reshape((gh // m) * (gw // m), D * m * m)           # unfold's (channel, ki, kj)
     y = blocks @ tensor(r, "mm.patch_merger.weight").T
-    y = gelu(y @ tensor(r, "mm.1.weight").T)
+    y = y @ tensor(r, "mm.1.weight").T
+    y = gelu_tanh(y) if md.get("clip.projector.gelu_tanh") else gelu(y)   # NemoChonk's adapter: the tanh one
     y = y @ tensor(r, "mm.2.weight").T
     y.astype(np.float32).tofile(a.out)
     print(f"{y.shape[0]} rows of {y.shape[1]}: rms {float(np.sqrt((y ** 2).mean())):.4f}")

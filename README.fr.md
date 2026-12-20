@@ -261,6 +261,7 @@ vitesse : un SSD NVMe rapide aide le plus)
 | **DeepSeek V4.1 Flash** (552B) : vision et outils, sans conversion mais avec une préparation unique | 510 GB | environ 18 GB plus le cache d'experts (pic de 24.8 GB avec 8 par couche) | Vulkan | 0.21-0.24 tok/s (serveur CPU à 16 threads détenant 68% des experts) |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
 
 <a id="from-a-gguf"></a>
 
