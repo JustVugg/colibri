@@ -5149,6 +5149,7 @@ static void q38_tier_warm(Model *m,int hist) {
 }
 #ifdef COLI_CUDA
 static size_t q38cc_reserve_bytes(Model *m);   /* qwen38_cuda_chain.h */
+static void q38cc_rows_plan_reset(void);   /* qwen38_cuda_chain.h */
 static int q38cc_kv_start_of(int cap);
 static size_t q38cc_stage_mb_env(void); static size_t q38cc_prompt_stage_bytes(Model *m); static size_t q38cc_gguf_stride(Model *m);
 static int q38cc_env_on(void);
@@ -5164,6 +5165,7 @@ static size_t q38cc_reserve_fit(size_t room);
 static size_t q38cc_reserve_planned(size_t room);   /* qwen38_cuda_chain.h */
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
+    q38cc_rows_plan_reset();   /* this load's plan sets the prompts' rows (q38cc_rows_for_card) */
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
     /* a card that shares the host's memory (a GB10): the plan's CUDA_EXPERT_GB is the experts and the trunk out of the
