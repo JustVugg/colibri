@@ -7193,12 +7193,21 @@ static int q38cc_lm_books_late_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_LM_BOOKS_LATE"); on = !(e && *e == '0'); }
     return on;
 }
+/* The expert history (.coli_usage) from the decode's rows only: the warm start's set is a chat's, and an 88k
+ * prompt's rows (88k a layer, against a few hundred an answer) made it the prompts'. On an 8 GB card: the routes
+ * on the card at an answer's start 54 % -> 78 %, the second answer 68.8 -> 75.6 tok/s, the third 76.7 -> 85.5,
+ * after an 88k prompt 54.0 -> 58.6, the prompt the same. Q38_HIST_PROMPT=1: a prompt's rows counted too */
+static int q38_hist_prompt(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HIST_PROMPT"); on = e && *e == '1'; }
+    return on;
+}
 static void q38cc_lm_books_after(Q38CChain *ch, Model *m, int i, int g0, int from, int to, int rows) {
     Cfg *c = &m->c; const int E = c->experts, K = c->topk;
     for (int c0 = from; c0 < to; c0 += rows) {
         const int n = to - c0 < rows ? to - c0 : rows;
         const int *idv = (const int *)cc_ptr(ch->lm_bkd) + (size_t)(c0 - g0) * K;
-        for (int s = 0; s < n; s++) rt_count(i, idv + s * K, K);
+        if (q38_hist_prompt()) for (int s = 0; s < n; s++) rt_count(i, idv + s * K, K);
         if (!ch->own) { if (n > 1) qt_chain_count_rows(i, idv, n, K); else qt_chain_count(i, idv, K); }
         for (int j = 0; j < n * K; j++) if (idv[j] >= 0) {
             q38_ehit_mark(m, i, idv[j]);
@@ -7572,7 +7581,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 double tb = prof ? now_s() : 0;
                 #define Q38CC_BK(k) do { if (prof) { const double tn = now_s(); ch->lm_bk_ms[k] += (tn - tb) * 1e3; tb = tn; } } while (0)
                 Q38CC_BK(0);
-                for (int s = 0; s < n; s++) rt_count(i, idv + s * K, K);
+                if (q38_hist_prompt()) for (int s = 0; s < n; s++) rt_count(i, idv + s * K, K);
                 Q38CC_BK(1);
                 if (!ch->own) { if (n > 1) qt_chain_count_rows(i, idv, n, K); else qt_chain_count(i, idv, K); }   /* as q38cc_dm_books */
                 Q38CC_BK(2);
