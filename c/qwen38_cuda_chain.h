@@ -4749,11 +4749,21 @@ static int q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v);
  * the host's share handed over right after the signal, before any later call of this recording,
  * to the pool's server (*posted 1) or to the host-share thread (hs, *posted 2); 0: the caller
  * serves *v */
-/* COLI_CUDA_CHAIN_SIDE (on): a decode step's or a verify's shared expert on a branch of its own (cc_side_begin),
- * beside the router, the routes' copies and the routed experts; q38cc_moe_apply waits for it. The same kernels. */
+/* COLI_CUDA_CHAIN_SIDE (on; off for HIP on Windows): a decode step's or a verify's shared expert on a branch of its own
+ * (cc_side_begin), beside the router, the routes' copies and the routed experts; q38cc_moe_apply waits for it. The same
+ * kernels. HIP on Windows: on the chain's stream, the branch's join cost more than the overlap gave. Radeon 8060S
+ * (gfx1151), Qwen3.8 Flash Next UD-IQ3_XXS, two pairs in turn: a one-row forward 44.9 / 45.2 -> 40.0 / 40.3 ms, chat
+ * decode 24.4-27.5 -> 27.3-30.0 tok/s */
 static int q38cc_side_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_SIDE"); on = !(e && *e == '0'); }
+    if (on < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_SIDE");
+#ifdef COLI_HIP_DLL   /* the host of coli_hip.dll (Windows) */
+        on = e && *e ? *e != '0' : 0;
+#else
+        on = !(e && *e == '0');
+#endif
+    }
     return on;
 }
 /* the router of l on mixed into lg, the routes into ids and w and, with ids2, into ids2 and w2 at the same offsets, with flag
