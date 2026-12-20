@@ -1609,8 +1609,11 @@ function inline(s){return s.replace(/`([^`]+)`/g,(m,c)=>`<code class="inl">${c}<
 function mdBlock(text){const mt=mathCut(text),lines=esc(mt.s).split('\n');let out='',list=null,para=[],table=[];
   const flushP=()=>{if(para.length){out+=`<p>${inline(para.join('<br>'))}</p>`;para=[]}};
   const flushL=()=>{if(list){out+=`</${list}>`;list=null}};
-  const flushT=()=>{if(table.length){const rows=table.filter(r=>!/^\s*\|?\s*:?-{2,}/.test(r)).map(r=>r.replace(/^\s*\||\|\s*$/g,'').split('|').map(c=>inline(c.trim())));
-    out+=`<div class="tablewrap"><table class="table mdtable"><thead><tr>${rows[0].map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;table=[]}};
+  const flushT=()=>{if(table.length){
+    const cells=r=>r.replace(/^\s*\||\|\s*$/g,'').split('|');
+    const rows=table.filter(r=>!cells(r).every(c=>/^\s*:?-+:?\s*$/.test(c))).map(r=>cells(r).map(c=>inline(c.trim())));
+    if(rows.length)out+=`<div class="tablewrap"><table class="table mdtable"><thead><tr>${rows[0].map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    table=[]}};
   for(const ln of lines){let m;
     if(/^\s*\|.*\|\s*$/.test(ln)){flushP();flushL();table.push(ln);continue}else flushT();
     if(/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(ln)){flushP();flushL();out+='<hr>';continue}
