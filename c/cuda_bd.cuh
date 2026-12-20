@@ -64,6 +64,14 @@ __device__ __forceinline__ float bd_sbyte(bd_u32 w, int k) { return (float)(int)
 __device__ __forceinline__ int bd_dp4a(int a, int b, int c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     return __dp4a(a, b, c);
+#elif (defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_sudot4)
+    /* RDNA3, 3.5 and 4: v_dot4_i32_iu8, both operands signed (CUDA's __dp4a); the four products and three adds of the
+     * loop below were the prompt's routed experts on a Radeon 8060S (gfx1151) */
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+       defined(__gfx1036__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)) && \
+      __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false);   /* RDNA2, CDNA: v_dot4_i32_i8 */
 #else
     return c + (int)(signed char)a * (int)(signed char)b + (int)(signed char)(a >> 8) * (int)(signed char)(b >> 8) +
            (int)(signed char)(a >> 16) * (int)(signed char)(b >> 16) + (int)(signed char)(a >> 24) * (int)(signed char)(b >> 24);
