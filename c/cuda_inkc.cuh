@@ -2213,46 +2213,14 @@ __global__ static void __launch_bounds__(256) ccg_f8_quant_k(const float *__rest
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) *xsc = sc;   /* the GEMM's scale of the rows */
 }
-struct CcLtPlan { int M, N, K, ok; cublasLtMatmulDesc_t md; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; };
-static struct {
-    int state;   /* 0 not tried, 1 ready, -1 none */
-    cublasLtHandle_t lt;
-    decltype(&cublasLtCreate) create;
-    decltype(&cublasLtMatmulDescCreate) md_create;
-    decltype(&cublasLtMatmulDescSetAttribute) md_set;
-    decltype(&cublasLtMatrixLayoutCreate) ml_create;
-    decltype(&cublasLtMatmulPreferenceCreate) pr_create;
-    decltype(&cublasLtMatmulPreferenceSetAttribute) pr_set;
-    decltype(&cublasLtMatmulPreferenceDestroy) pr_destroy;
-    decltype(&cublasLtMatmulAlgoGetHeuristic) heur;
-    decltype(&cublasLtMatmul) matmul;
-    CcLtPlan plan[128];
-    int np;
-} g_lt;
-static int cc_lt_load(void) {
-    if (g_lt.state) return g_lt.state > 0;
-    g_lt.state = -1;
-    void *so = dlopen("libcublasLt.so.13", RTLD_NOW | RTLD_LOCAL);
-    if (!so) so = dlopen("libcublasLt.so.12", RTLD_NOW | RTLD_LOCAL);
-    if (!so) so = dlopen("libcublasLt.so", RTLD_NOW | RTLD_LOCAL);
-    if (!so) return 0;
-#define CC_LT_SYM(f, n) if (!(*(void **)&g_lt.f = dlsym(so, n))) return 0
-    CC_LT_SYM(create, "cublasLtCreate"); CC_LT_SYM(md_create, "cublasLtMatmulDescCreate");
-    CC_LT_SYM(md_set, "cublasLtMatmulDescSetAttribute"); CC_LT_SYM(ml_create, "cublasLtMatrixLayoutCreate");
-    CC_LT_SYM(pr_create, "cublasLtMatmulPreferenceCreate"); CC_LT_SYM(pr_set, "cublasLtMatmulPreferenceSetAttribute");
-    CC_LT_SYM(pr_destroy, "cublasLtMatmulPreferenceDestroy"); CC_LT_SYM(heur, "cublasLtMatmulAlgoGetHeuristic");
-    CC_LT_SYM(matmul, "cublasLtMatmul");
-#undef CC_LT_SYM
-    if (g_lt.create(&g_lt.lt) != CUBLAS_STATUS_SUCCESS) return 0;
-    g_lt.state = 1;
-    return 1;
-}
+static CcLtPlan g_f8p[128];   /* ink2_f8mm's plans (cc_lt_plan); cuBLASLt itself is cuda_lt.cuh's g_lt */
+static int g_f8n;
 /* the plan of W [N x K] (transposed) times M rows of K codes into f32 [M x N]: one a shape, as theirs (get_plan) */
 static const CcLtPlan *cc_lt_plan(int M, int N, int K, const float *dummy_a, const float *dummy_b, size_t wsb) {
-    for (int i = 0; i < g_lt.np; i++)
-        if (g_lt.plan[i].M == M && g_lt.plan[i].N == N && g_lt.plan[i].K == K) return g_lt.plan[i].ok ? &g_lt.plan[i] : nullptr;
-    if (g_lt.np == 128) return nullptr;
-    CcLtPlan *p = &g_lt.plan[g_lt.np++];
+    for (int i = 0; i < g_f8n; i++)
+        if (g_f8p[i].M == M && g_f8p[i].N == N && g_f8p[i].K == K) return g_f8p[i].ok ? &g_f8p[i] : nullptr;
+    if (g_f8n == 128) return nullptr;
+    CcLtPlan *p = &g_f8p[g_f8n++];
     *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
     const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
     const int8_t fast = 1;
