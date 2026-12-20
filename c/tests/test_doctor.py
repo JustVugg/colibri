@@ -100,6 +100,14 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(checks["model.shards"]["details"]["shards"], 1)
         self.assertEqual(exit_code(report), 0)
 
+    def test_glm_rejects_compat_only_tokenizer(self):
+        compat = self.model / "tokenizer-compat"
+        compat.mkdir()
+        (self.model / "tokenizer.json").rename(compat / "tokenizer.json")
+        checks = self.checks_by_id(self.report())
+        self.assertEqual(checks["model.family"]["details"]["family_id"], "glm")
+        self.assertEqual(checks["model.tokenizer"]["status"], "fail")
+
     def test_missing_model_collects_failures_instead_of_stopping_early(self):
         report = self.report(model=self.root / "missing")
         checks = self.checks_by_id(report)
