@@ -138,6 +138,19 @@ def check_oracle_bites(binary, fixture, reference, experts):
         shutil.rmtree(corrupt.parent)
 
 
+def check_context_too_small(binary, fixture, reference):
+    """#3477: a K3_MAXT under the prompt's length is refused before the KV cache is sized,
+    not written past (an ASan heap-buffer-overflow in mla_forward's prefill)."""
+    prompt = max((case["prompt_ids"] for case in reference["cases"].values()), key=len)
+    result = subprocess.run(
+        [binary, str(fixture), "--ids", " ".join(map(str, prompt)), "--ngen", "1"],
+        env=dict(os.environ, **reference["engine_env"], K3_MAXT=str(len(prompt) - 1)),
+        capture_output=True, text=True, timeout=600)
+    if result.returncode != 2 or "K3_MAXT" not in result.stderr:
+        raise AssertionError(f"K3_MAXT below the prompt: exit {result.returncode}\n{result.stderr[-2000:]}")
+    print("context smaller than the prompt: refused")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", required=True)
@@ -162,6 +175,7 @@ def main():
                           config["vocab_size"])
     check_oracle_bites(args.binary, fixture, reference,
                        config["num_experts"])
+    check_context_too_small(args.binary, fixture, reference)
     print("kimi-k3-tiny-check: all checks passed")
     return 0
 

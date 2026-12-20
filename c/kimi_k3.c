@@ -4927,6 +4927,10 @@ int main(int argc, char **argv){
              k3_usage(argv[0]); return 1; }
     fprintf(stderr,"[K3] prompt: %d tokens | ngen %d | temp %.2f\n",np,ngen,temp);
     int max_t=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):np+ngen;
+    if(max_t<np || max_t<1){   /* the prefill writes np rows of the MLA cache: past max_t, past the buffers (#3477) */
+        fprintf(stderr,"[K3] K3_MAXT=%d is smaller than the prompt (%d tokens): raise it or leave it unset\n",max_t,np);
+        return 2;
+    }
     kv_alloc(&m,max_t);
     if(getenv("K3_LOGITS")){
         g_lfp=fopen(getenv("K3_LOGITS"),"wb");
