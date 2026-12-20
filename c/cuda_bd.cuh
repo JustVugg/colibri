@@ -46,8 +46,17 @@ typedef unsigned int bd_u32;
 __device__ __forceinline__ bd_u32 bd_w(const bd_u32 *__restrict__ W, bd_u32 i) { return __ldg(W + i); }
 __device__ __forceinline__ uint4 bd_w4(const bd_u32 *__restrict__ W, bd_u32 i) { return __ldg(reinterpret_cast<const uint4 *>(W) + i); }
 /* four bytes from an even byte offset: one word when aligned, two otherwise; the second word
- * only when the four bytes run into it, so a read never leaves the row */
+ * only when the four bytes run into it, so a read never leaves the row. An AMD GPU: one load of the four
+ * bytes where they are (the hardware reads them unaligned), the same bytes; a block of 34, 82, 98 or 210
+ * bytes starts every other time on half a word. Radeon 8060S (gfx1151), from memory: IQ2_S experts' gate
+ * and up 113-127 -> 133 GB/s (three rows 132-140 -> 165), IQ4_NL downs 170 -> 188, Q6_K 6144 x 2560
+ * 172 -> 208; Qwen3.8 Flash Next UD-IQ3_XXS a one-row forward 40.7 -> 36.2 / 36.6 ms, chat decode
+ * 27.9-29.4 -> 30.9-33.3 tok/s, a 10.6k prompt 27.3 -> 25.0 s. COLI_BD_LDU_WORDS at build time: the words */
 __device__ __forceinline__ bd_u32 bd_ldu(const bd_u32 *__restrict__ W, bd_u32 b) {
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && !defined(COLI_BD_LDU_WORDS)
+    typedef bd_u32 bd_u32_a2 __attribute__((aligned(2)));
+    return *reinterpret_cast<const bd_u32_a2 *>(reinterpret_cast<const char *>(W) + b);
+#endif
     bd_u32 a = b >> 2;
     return (b & 2u) == 0u ? bd_w(W, a) : (bd_w(W, a) >> 16) | (bd_w(W, a + 1u) << 16);
 }
