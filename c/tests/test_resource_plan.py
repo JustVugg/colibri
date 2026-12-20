@@ -2780,10 +2780,13 @@ class Qwen38PartialChainTest(unittest.TestCase):
         # the engine drops the list when its counts file is the expert history, in any spelling
         for same in ({"COLI_VOCAB_USAGE": "u", "COLI_USAGE": "./u"},
                      {"COLI_USAGE": "/model/.coli_vocab"},
-                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage"}):
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage.decode"},
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage", "Q38_HIST_PROMPT": "1"}):
             with self.subTest(env=same):
                 self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", same, "/model"), head["resident"])
         self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_USAGE": "/model/.coli_vocab"}, "/other"), 0)
+        # the decode's history is .coli_usage.decode: the old .coli_usage is another file
+        self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_VOCAB_USAGE": "/model/.coli_usage"}, "/model"), 0)
 
     def test_qwen38_device_only_credits_the_layers_on_the_device(self):
         from resource_plan import vk_chain_fit, _vk_released_tensor_bytes

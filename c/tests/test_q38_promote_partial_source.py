@@ -19,7 +19,7 @@ class PartialPromotions(unittest.TestCase):
     def test_a_pool_with_every_left_expert_keeps_the_cards_set(self):
         full = SRC.index("if (ch->pool_n == all && full) q38cc_promote_init(ch, m);")
         tail = SRC[full:full + 4000]
-        keep = re.search(r"else if \([^\n]*ch->pool_n >= left\)\n\s*fprintf\(stderr, \"\[chain\] qwen38: the host pool holds every expert the card leaves", tail)
+        keep = re.search(r"else if \([^\n]*ch->pool_n >= left\)(?: \{)?\n\s*fprintf\(stderr, \"\[chain\] qwen38: the host pool holds every expert the card leaves", tail)
         self.assertIsNotNone(keep, "no branch keeps the card's set where the pool holds every expert it leaves")
         partial = tail.index("ch->promo_partial = 1")
         self.assertLess(keep.start(), partial, "the partial pool's promotions come before the branch that keeps the card's set")
