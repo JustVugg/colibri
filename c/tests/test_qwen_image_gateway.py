@@ -305,6 +305,20 @@ class ImagesEndpointTest(unittest.TestCase):
         status, _h, _raw = self.gw.generate(prompt="fine", size="256x256", steps=2)
         self.assertEqual(status, 200)
 
+    def test_prompt_the_engine_refuses_is_a_400(self):
+        # #3480: under MAX_PROMPT_BYTES but past the engine's token limit: the client's error,
+        # streaming too (the engine refuses it before its first frame)
+        status, _h, raw = self.gw.generate(prompt="__stub_long__", size="256x256")
+        status, error = self.error(status, raw)
+        self.assertEqual((status, error["param"]), (400, "prompt"))
+        self.assertIn("prompt too long", error["message"])
+        status, _h, raw = self.gw.request("/v1/images/generations",
+                                          {"model": MODEL_ID, "prompt": "__stub_long__", "stream": True})
+        status, error = self.error(status, raw)
+        self.assertEqual((status, error["param"]), (400, "prompt"))
+        status, _h, _raw = self.gw.generate(prompt="fine", size="256x256", steps=2)
+        self.assertEqual(status, 200)
+
     def test_stray_engine_output_does_not_break_the_protocol(self):
         status, _h, raw = self.gw.generate(prompt="__stub_garbage__ a boat", size="256x256",
                                            steps=2)
@@ -431,6 +445,25 @@ class EditsEndpointTest(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         self.assertNotEqual(json.loads(raw)["data"][0]["b64_json"], image)
         self.assertIsNone(self.gw.engine._reference_dir)
+
+    def test_an_image_pillow_cannot_decode_is_a_client_error(self):
+        # #3479: the zTXt one is a PNG Pillow refuses with ValueError, not OSError (it was a 500);
+        # the broken one (OSError) stays a 400 beside it
+        import struct
+        import zlib
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+        idat = chunk(b"IDAT", zlib.compress(b"\0" * (1 + 32 * 3) * 32))
+        bomb = chunk(b"zTXt", b"k\0\0" + zlib.compress(b"x" * (64 << 20)))   # past Pillow's text limit
+        pngs = {"ztxt": b"\x89PNG\r\n\x1a\n" + ihdr + bomb + idat + chunk(b"IEND", b""),
+                "broken": b"\x89PNG\r\n\x1a\n" + ihdr + b"\0" * 40}
+        for name, png in pngs.items():
+            with self.subTest(name):
+                status, _h, raw = self.edit(base64.b64encode(png).decode("ascii"))
+                self.assertEqual(status, 400, raw)
+                self.assertEqual(json.loads(raw)["error"]["param"], "image")
 
     def test_valid_base64_but_invalid_image_is_a_client_error(self):
         status, _h, raw = self.edit("YWJjZA==")

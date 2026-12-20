@@ -10973,6 +10973,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                          cancelled=self.client_disconnected, reference=reference)
             except image_engine.ImageCancelled:
                 raise ClientCancelled() from None
+            except image_engine.ImagePromptError as error:
+                raise APIError(400, str(error), error.param, "invalid_value") from None
             except image_engine.ImageEngineError as error:
                 raise APIError(500, f"The image engine failed: {error}", None, "engine_error",
                                "server_error") from None
@@ -11088,6 +11090,13 @@ class APIHandler(BaseHTTPRequestHandler):
                                       "param": None, "code": "cancelled"}})
             write(b"data: [DONE]\n\n")
             raise ClientCancelled() from None       # counted as cancelled, not completed
+        except image_engine.ImagePromptError as error:
+            if not state["started"]:
+                raise APIError(400, str(error), error.param, "invalid_value") from None
+            event("error", {"error": {"message": str(error), "type": "invalid_request_error",
+                                      "param": error.param, "code": "invalid_value"}})
+            write(b"data: [DONE]\n\n")
+            return
         except image_engine.ImageEngineError as error:
             if not state["started"]:
                 raise APIError(500, f"The image engine failed: {error}", None, "engine_error",

@@ -72,6 +72,14 @@ class ImageEngineError(RuntimeError):
     """The engine refused or failed a request, or is not running."""
 
 
+class ImagePromptError(ImageEngineError):
+    """The engine refused the request's prompt (too many tokens, none): the client's to fix (#3480)."""
+
+    def __init__(self, message, param="prompt"):
+        super().__init__(message)
+        self.param = param
+
+
 class ImageCancelled(Exception):
     """The request was cancelled and the engine confirmed it."""
 
@@ -179,7 +187,14 @@ def prepare_edit_reference(data):
                 raise ImageRequestError("The reference aspect ratio is outside the supported range.", "image")
             filters = getattr(image_decoder, "Resampling", image_decoder)
             rgba = image.convert("RGBA").resize((width, height), filters.LANCZOS).tobytes()
-    except (OSError, image_decoder.DecompressionBombError) as error:
+    except ImageRequestError:
+        raise
+    except MemoryError:
+        raise
+    except Exception as error:   # noqa: BLE001
+        # Pillow does not refuse every undecodable upload with OSError: a zTXt chunk past its
+        # text limit is a ValueError ("Decompressed data too large"), and #3479 reports
+        # SyntaxError ("broken PNG file") too. Whatever the type, the upload's fault: 400
         raise ImageRequestError("`image` must contain a readable PNG, JPEG, or WebP image.", "image") from error
     return width, height, rgba
 
@@ -477,6 +492,8 @@ class ImageEngine:
                             # A cancel is an outcome, not a failure, whoever asked
                             # for it: shown and reported as such.
                             raise ImageCancelled()
+                        if isinstance(body.get("param"), str) and body["param"]:
+                            raise ImagePromptError(message, body["param"])
                         raise ImageEngineError(message)
                     if cancelled is not None and cancelled():
                         cancel()

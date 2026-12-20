@@ -1474,6 +1474,18 @@ static void engine_edit_prefix(Engine *e, const QiReference *ref, const QiImageP
  * one token each, took 6.4 GB on the tiny model); the pipeline's own prompts
  * are a few dozen tokens. */
 
+/* A prompt engine_prefix would refuse, refused before the request's first PROGRESS frame: the gateway
+ * then answers 400, not a 200 stream that ends in an error (#3480). 0: the prompt is fine. */
+static int engine_prompt_check(Engine *e, const char *prompt, char *msg, size_t msgn){
+    int n, drop;
+    int *ids = te_encode_prompt(&e->te, prompt, &n, &drop);
+    int bad = n <= drop || n > QI_MAX_PROMPT_TOKENS;
+    if (n <= drop) snprintf(msg, msgn, "empty prompt");
+    else if (bad) snprintf(msg, msgn, "prompt too long: %d tokens, the limit is %d", n, QI_MAX_PROMPT_TOKENS);
+    free(ids);
+    return bad;
+}
+
 static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_out, char *msg, size_t msgn){
     if (e->last_prompt && !strcmp(e->last_prompt, prompt) && e->prefix.K && !emb_out) {
         *L_out = e->prefix.L; return 1;
@@ -1701,10 +1713,14 @@ static void json_escape_out(const char *s){
         else putchar(c);
     }
 }
-static void send_error(const char *id, const char *m){
-    printf("ERROR {\"id\":\""); json_escape_out(id); printf("\",\"message\":\""); json_escape_out(m); printf("\"}\n");
+/* param: the request field at fault (a client error, #3480), NULL for the engine's own failure */
+static void send_error_param(const char *id, const char *m, const char *param){
+    printf("ERROR {\"id\":\""); json_escape_out(id); printf("\",\"message\":\""); json_escape_out(m);
+    if (param) { printf("\",\"param\":\""); json_escape_out(param); }
+    printf("\"}\n");
     fflush(stdout);
 }
+static void send_error(const char *id, const char *m){ send_error_param(id, m, NULL); }
 
 static int engine_edit_supported(Engine *e){
 #ifdef QI_HAVE_VAE
@@ -1796,6 +1812,7 @@ static int serve_loop(Engine *e, int dw, int dh, int dsteps){
         else if (!prompt || !*prompt) send_error(id, "empty prompt");
         else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
         else if (serve_reference(j, edit_supported, &ref, msg, sizeof msg)) send_error(id, msg);
+        else if (!ref.pixels && engine_prompt_check(e, prompt, msg, sizeof msg)) send_error_param(id, msg, "prompt");
         else {
             g_cancel_pending = 0;
             uint8_t *rgba = xmalloc((size_t)w * h * 4);
