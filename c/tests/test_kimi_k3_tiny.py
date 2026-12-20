@@ -73,6 +73,60 @@ def check_determinism(binary, fixture, reference):
     print("ok determinism: two identical runs, identical tokens")
 
 
+def check_thread_bit_identity(binary, fixture, reference, vocab):
+    """One thread and four must agree to the bit: the attention loops are
+    parallel over heads and every head writes only its own rows (per-head
+    score and context buffers), so the thread count may change scheduling
+    but never a result. Greedy tokens are compared for every case; the
+    longest case's teacher-forced K3_LOGITS dumps are compared byte for
+    byte, so a future refactor that lets heads share state fails here by
+    name instead of as a flaky gate."""
+    for name, case in reference["cases"].items():
+        runs = [run_engine(binary, fixture, case["prompt_ids"],
+                           case["max_new_tokens"], reference["engine_env"],
+                           extra_env={"OMP_NUM_THREADS": threads})
+                for threads in ("1", "4")]
+        if runs[0] != runs[1]:
+            raise AssertionError(
+                f"case '{name}': greedy tokens differ between "
+                f"OMP_NUM_THREADS=1 and =4: {runs[0]} vs {runs[1]}")
+    name, case = max(reference["cases"].items(),
+                     key=lambda item: len(item[1]["greedy_full_ids"]))
+    dumps = []
+    for threads in ("1", "4"):
+        with tempfile.NamedTemporaryFile(suffix=".f32", delete=False) as tmp:
+            logits_path = tmp.name
+        try:
+            run_engine(binary, fixture, case["greedy_full_ids"], 0,
+                       reference["engine_env"],
+                       extra_env={"OMP_NUM_THREADS": threads,
+                                  "K3_LOGITS": logits_path})
+            with open(logits_path, "rb") as fh:
+                dumps.append(fh.read())
+        finally:
+            os.unlink(logits_path)
+    expected = len(case["greedy_full_ids"]) * vocab * 4
+    if len(dumps[0]) != expected:
+        raise AssertionError(
+            f"case '{name}': K3_LOGITS dumped {len(dumps[0])} bytes, "
+            f"expected {expected}")
+    if dumps[0] != dumps[1]:
+        one = array.array("f")
+        one.frombytes(dumps[0])
+        four = array.array("f")
+        four.frombytes(dumps[1])
+        first_bad = next(i for i, (a, b) in enumerate(zip(one, four))
+                         if a != b)
+        raise AssertionError(
+            f"case '{name}': logits differ between OMP_NUM_THREADS=1 and =4 "
+            f"at position {first_bad // vocab}, vocab index "
+            f"{first_bad % vocab}: {one[first_bad]!r} vs {four[first_bad]!r}")
+    print(f"ok thread bit-identity: 1 and 4 threads byte-identical over "
+          f"{len(case['greedy_full_ids'])} positions ('{name}'); greedy "
+          f"tokens equal in {len(reference['cases'])}/"
+          f"{len(reference['cases'])} cases")
+
+
 def check_teacher_forcing(binary, fixture, reference, vocab):
     for name, case in reference["cases"].items():
         full = case["greedy_full_ids"]
@@ -158,6 +212,8 @@ def main():
 
     check_greedy(args.binary, fixture, reference)
     check_determinism(args.binary, fixture, reference)
+    check_thread_bit_identity(args.binary, fixture, reference,
+                              config["vocab_size"])
     check_teacher_forcing(args.binary, fixture, reference,
                           config["vocab_size"])
     check_oracle_bites(args.binary, fixture, reference,
