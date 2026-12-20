@@ -403,6 +403,58 @@ kernel void nc_dsa_logit(device const float *q [[buffer(0)]], device const float
   if (lane == 0) lg[t] = s * ks[t];
 }
 
+// the indexer's top K of T logits on the GPU, as nemochonk.c's dsa_select (and the CPU's dsa_pick) picks them: the
+// K-th largest by a radix select over the floats' ordered bits (8 bits a pass), then the larger ones in order, then
+// the equal ones in order up to K; one threadgroup of 1024
+static uint nc_okey(float f) { const uint u = as_type<uint>(f == 0.f ? 0.f : f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+kernel void nc_dsa_top(device const float *lg [[buffer(0)]], device int *sel [[buffer(1)]], constant uint2 &TK [[buffer(2)]],
+                       uint t [[thread_position_in_threadgroup]], uint n [[threads_per_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint hist[256];
+  threadgroup uint sh[2], ws[32], base;
+  const uint T = TK.x, K = TK.y, nsg = (n + 31) / 32;
+  uint prefix = 0, mask = 0, want = K;
+  for (uint pass = 0; pass < 4; pass++) {
+    const uint shift = 24 - 8 * pass;
+    for (uint b = t; b < 256; b += n) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < T; i += n) {
+      const uint key = nc_okey(lg[i]);
+      if ((key & mask) == prefix) atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+      uint c = 0, b = 255;
+      for (; b > 0; b--) { const uint h = atomic_load_explicit(&hist[b], memory_order_relaxed); if (c + h >= want) break; c += h; }
+      sh[0] = prefix | (b << shift); sh[1] = want - c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    prefix = sh[0]; want = sh[1]; mask |= 255u << shift;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const uint thr = prefix;
+  if (t == 0) base = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint pass = 0; pass < 2; pass++) {
+    for (uint i0 = 0; i0 < T; i0 += n) {
+      if (base >= K) break;
+      const uint i = i0 + t;
+      uint f = 0;
+      if (i < T) { const uint key = nc_okey(lg[i]); f = pass == 0 ? key > thr : key == thr; }
+      const uint x = simd_prefix_exclusive_sum(f), tot = simd_sum(f);
+      if (lane == 0) ws[sg] = tot;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0) { const uint v = lane < nsg ? ws[lane] : 0u; const uint ex = simd_prefix_exclusive_sum(v); if (lane < nsg) ws[lane] = ex; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint pos = base + ws[sg] + x;
+      if (f && pos < K) sel[pos] = (int)i;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (t == n - 1) base = pos + f;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
 // ---- the routed experts, MXFP4 (low nibble the even column; e2m1; a ue8m0 exponent per 32 columns), from the slots:
 // a slot [w1 I x L/2][s1 I x L/32][w2 L x I/2][s2 L x I/32] ----
 constant float NC_MX4[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};

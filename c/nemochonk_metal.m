@@ -8,7 +8,7 @@
  * slots of a cache of our own the CPU fills from the mapping (a clock picks the victim), as the CUDA path's.
  * A token: the blocks' kernels in order (metal/nemochonk.metal), the command buffer handed in at each MoE router,
  * whose logits the CPU reads to pick the experts, the latent and the shared expert running meanwhile; the indexer's
- * top keys picked by the CPU from the GPU's logits. The prompt in chunks (p_chunk). Not here (the engine's CPU or
+ * top keys picked on the GPU (the prompt's on the CPU, a wait a layer and chunk). The prompt in chunks (p_chunk). Not here (the engine's CPU or
  * nothing): the MTP head, the verify steps, the vision tower.
  *
  * NCM_PROF=1: every dispatch its own command buffer, the GPU's time by kernel at the end (slow, a profile only). */
@@ -50,7 +50,7 @@ static id<MTLDevice> g_dev;
 static id<MTLCommandQueue> g_q;
 static id g_rs;   /* id<MTLResidencySet>: the weights' views, the slots, the state */
 static id<MTLComputePipelineState> P_mv, P_mvw, P_mvm, P_wrrd, P_rdrms, P_rms, P_gdpc, P_score, P_soft, P_aout, P_ln,
-    P_dkey, P_dq, P_dlog, P_ex1, P_ex2, P_ex1v, P_ex2v,
+    P_dkey, P_dq, P_dlog, P_dtop, P_ex1, P_ex2, P_ex1v, P_ex2v,
     P_mm, P_prd, P_pwr, P_prms, P_pgdp, P_pscore, P_psoft, P_paout, P_pln, P_pdkey, P_pdq, P_pdlog, P_pex1, P_pex2, P_pcomb;
 static size_t g_page;
 static float g_clamp;
@@ -300,9 +300,13 @@ static void attn(const NcModel *m, const Block *B, GB *G) {
             [e setBuffer:G->iks offset:0 atIndex:3]; [e setBuffer:bdlg offset:0 atIndex:4]; [e setBytes:&a length:sizeof a atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake(((size_t)T0 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             PCUT("dlog");
-            cb_wait(enc_commit());
-            T = dsa_pick(m, (const float *)bdlg.contents, T0, (int *)bsel.contents);
-            enc_begin();
+            /* the picks on the GPU, the CPU's dsa_pick's (no wait; T0 > top: the top's count) */
+            [e setComputePipelineState:P_dtop];
+            [e setBuffer:bdlg offset:0 atIndex:0]; [e setBuffer:bsel offset:0 atIndex:1];
+            const uint32_t TK[2] = {(uint32_t)T0, (uint32_t)m->dsa_topk}; [e setBytes:TK length:sizeof TK atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            PCUT("dtop");
+            T = m->dsa_topk;
             use_sel = 1;
         }
     }
@@ -517,7 +521,7 @@ static int ncm_init(NcModel *m, double cache_gb) {
         P_rdrms = pipe_of(lib, "nc_rdrms"); P_rms = pipe_of(lib, "nc_rms");
         P_gdpc = pipe_of(lib, "nc_gdpc");
         P_score = pipe_of(lib, "nc_att_score"); P_soft = pipe_of(lib, "nc_att_soft"); P_aout = pipe_of(lib, "nc_att_out");
-        P_ln = pipe_of(lib, "nc_ln"); P_dkey = pipe_of(lib, "nc_dsa_key"); P_dq = pipe_of(lib, "nc_dsa_q"); P_dlog = pipe_of(lib, "nc_dsa_logit");
+        P_ln = pipe_of(lib, "nc_ln"); P_dkey = pipe_of(lib, "nc_dsa_key"); P_dq = pipe_of(lib, "nc_dsa_q"); P_dlog = pipe_of(lib, "nc_dsa_logit"); P_dtop = pipe_of(lib, "nc_dsa_top");
         P_ex1 = pipe_of(lib, "nc_ex1"); P_ex2 = pipe_of(lib, "nc_ex2");
         P_ex1v = pipe_of(lib, "nc_ex1v"); P_ex2v = pipe_of(lib, "nc_ex2v");
         P_mm = pipe_of(lib, "nc_mm"); P_prd = pipe_of(lib, "nc_pf_rdrms"); P_pwr = pipe_of(lib, "nc_pf_wrrd"); P_prms = pipe_of(lib, "nc_pf_rms");
@@ -526,7 +530,7 @@ static int ncm_init(NcModel *m, double cache_gb) {
         P_pex1 = pipe_of(lib, "nc_pf_ex1"); P_pex2 = pipe_of(lib, "nc_pf_ex2"); P_pcomb = pipe_of(lib, "nc_pf_comb");
         g_clamp = m->clamp;
         if (g_bad) return 1;
-        if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_wrrd.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
+        if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_wrrd.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_dtop.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
             fprintf(stderr, "nemochonk metal: threadgroups of 1024 not possible\n"); return 1;
         }
         g_q = [g_dev newCommandQueue];
