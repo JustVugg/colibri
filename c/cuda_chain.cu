@@ -2523,6 +2523,108 @@ __global__ static void __launch_bounds__(128) cc_dnrec_k(const float *__restrict
         for (int k = 0; k < KD; k++) st[sb + k * p.VD + v] = col[k];
     }
 }
+/* cc_dnrec_k over VD / 32 blocks a head (cc_dnrec_vs_k: a warp, 32 of the head's columns), the gated norm a kernel
+ * after it (cc_dnrec_vnorm_k): a decode step's heads on 32 / VD as many blocks, each column's state the same registers
+ * and the same sums. The q and k norms' sums: cc_dnrec_k's tree over its 128 threads (red[v] += red[v + off]), lane l
+ * holding values l, 32 + l, 64 + l, 96 + l: offsets 64 and 32 within the lane, then 16 .. 1 by the butterfly, whose
+ * lane 0 adds what the tree's thread 0 adds; the output norm's sums by cc_dnrec_k's own tree, over o in y */
+__device__ __forceinline__ float cc_dn_tree128(float t0, float t1, float t2, float t3) {
+    t0 += t2; t1 += t3;   /* offset 64: threads 0..63 */
+    t0 += t1;             /* offset 32 */
+    for (int off = 16; off > 0; off >>= 1) t0 += cc_shfl_xor(t0, off);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    return __shfl(t0, 0, 32);
+#else
+    return __shfl_sync(0xffffffffu, t0, 0);
+#endif
+}
+template <int KD, bool SN>
+__global__ static void __launch_bounds__(32) cc_dnrec_vs_k(const float *__restrict__ cv, const float *__restrict__ ab,
+        float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
+    COLI_PDL_WAIT();
+    static_assert(KD <= 128, "a thread of cc_dnrec_k one of q's and k's values");
+    __shared__ float qn[KD];
+    __shared__ float kn[KD];
+    const int h = blockIdx.x, lane = threadIdx.x, v = (int)blockIdx.y * 32 + lane;
+    const bool own = v < p.VD;
+    const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
+    float col[KD];
+    const int sb = p.st_off + h * KD * p.VD, nb = p.snap_off + h * KD * p.VD;
+    #pragma unroll
+    for (int k = 0; k < KD; k++) col[k] = own ? st[sb + k * p.VD + v] : 0.f;
+    const float alog = prm[p.prm_off + h], dtb = prm[p.prm_off + p.VH + h];
+    for (int s = 0; s < p.S; s++) {
+        const int cb = p.cv_off + s * p.cv_row;
+        float qt[4], kt[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = j * 32 + lane;
+            const float qv = k < KD ? cv[cb + kh * KD + k] : 0.f, kv = k < KD ? cv[cb + p.Ktot + kh * KD + k] : 0.f;
+            if (k < KD) { qn[k] = qv; kn[k] = kv; }
+            qt[j] = 0.f + qv * qv; kt[j] = 0.f + kv * kv;   /* cc_dnrec_k's qa += qv * qv from 0 */
+            if (k >= KD) { qt[j] = 0.f; kt[j] = 0.f; }
+        }
+        const float qs2 = cc_dn_tree128(qt[0], qt[1], qt[2], qt[3]), ks2 = cc_dn_tree128(kt[0], kt[1], kt[2], kt[3]);
+        const float qsc = 1.f / sqrtf(qs2 + 1e-6f) * p.qscale;
+        const float ksc = 1.f / sqrtf(ks2 + 1e-6f);
+        __syncthreads();
+        for (int k = lane; k < KD; k += 32) { qn[k] *= qsc; kn[k] *= ksc; }
+        __syncthreads();
+        const float bv = ab[p.b_off + s * p.b_row + h], av = ab[p.a_off + s * p.a_row + h];
+        const float beta = 1.f / (1.f + expf(-bv));
+        const float decay = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
+        float o = 0.f;
+        if (own) {
+            const float vin = cv[cb + 2 * p.Ktot + h * p.VD + v];
+            float kvs = 0.f;
+            #pragma unroll
+            for (int k = 0; k < KD; k++) { col[k] *= decay; kvs += kn[k] * col[k]; }
+            const float delta = (vin - kvs) * beta;
+            #pragma unroll
+            for (int k = 0; k < KD; k++) col[k] += kn[k] * delta;
+            #pragma unroll
+            for (int k = 0; k < KD; k++) o += qn[k] * col[k];
+            y[p.y_off + s * p.y_row + h * p.VD + v] = o;   /* the norm's input: cc_dnrec_vnorm_k */
+            if (s == p.snap_row) {
+                #pragma unroll
+                for (int k = 0; k < KD; k++) snap[nb + k * p.VD + v] = col[k];
+            }
+            if (SN && s < p.snap_n) {
+                float *dst = (float *)(uintptr_t)reinterpret_cast<const unsigned long long *>(snap + p.snap_off)[s] + h * KD * p.VD;
+                #pragma unroll
+                for (int k = 0; k < KD; k++) dst[k * p.VD + v] = col[k];
+            }
+        }
+        __syncthreads();
+    }
+    if (own) {
+        #pragma unroll
+        for (int k = 0; k < KD; k++) st[sb + k * p.VD + v] = col[k];
+    }
+}
+/* cc_dnrec_k's gated norm of row s (blockIdx.y), head h (blockIdx.x), o in y: its tree, its expressions */
+__global__ static void __launch_bounds__(128) cc_dnrec_vnorm_k(const float *__restrict__ z, const float *__restrict__ prm,
+                                                               float *__restrict__ y, CcDnRec p) {
+    COLI_PDL_WAIT();
+    __shared__ float red[128];
+    const int h = blockIdx.x, s = blockIdx.y, v = threadIdx.x;
+    const bool own = v < p.VD;
+    const int yi = p.y_off + s * p.y_row + h * p.VD + v;
+    const float o = own ? y[yi] : 0.f;
+    red[v] = o * o;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (v < off) red[v] += red[v + off];
+        __syncthreads();
+    }
+    const float r = 1.f / sqrtf(red[0] / (float)p.VD + p.eps);
+    if (own) {
+        const float nw = prm[p.prm_off + 2 * p.VH + v];
+        const float zv = z[p.z_off + s * p.z_row + h * p.VD + v];
+        const float g = (p.flags & 1) ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv));
+        y[yi] = o * r * nw * g;
+    }
+}
 #define CC_DNREC_ROWS 8   /* rows from which cc_dnrec takes cc_dnrec_rows_k (COLI_CUDA_DNREC_ROWS=0 never) */
 /* A prompt chunk's rows (cc_dnrec from CC_DNREC_ROWS rows): cc_dnrec_k's arithmetic, R
  * rows at a time. cc_dnrec_k takes about eighteen barriers a row (the tree sums of the q, k
@@ -7182,6 +7284,29 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     if ((p->snap_row >= 0 || p->snap_n > 0) && !snap) return 0;
     if (p->snap_n > 0 && (p->snap_row >= 0 || p->snap_n > p->S || p->snap_off % 2 || ((size_t)p->snap_off + 2 * (size_t)p->snap_n) * 4 > snap->bytes)) return 0;
     if (p->snap_n > 0 && c->down_seq != c->down_joined && !cc_join_down(c)) return 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    /* COLI_CUDA_DNREC_VSPLIT (on under HIP): a decode step's or a verify's rows over VD / 32 blocks a head
+     * (cc_dnrec_vs_k, then cc_dnrec_vnorm_k), cc_dnrec_k's bits. Radeon 8060S (gfx1151), Qwen3.8 Flash Next: a verify of
+     * three rows 1.44-1.46 -> 1.32-1.36 of a one-row forward */
+    static int vsplit = -1;
+    if (vsplit < 0) { const char *e = getenv("COLI_CUDA_DNREC_VSPLIT"); vsplit = !(e && *e == '0'); }
+    if (vsplit && p->S < CC_DNREC_ROWS && KD >= 4 && KD <= 128 && y != z && y != cv) {
+        const float *a = fp(cv), *b = fp(ab), *zz = fp(z), *pr = fp(prm);
+        float *s = fpw(st), *yy = fpw(y), *sn = (p->snap_row >= 0 || p->snap_n > 0) ? fpw(snap) : nullptr;
+        const dim3 gv((unsigned)p->VH, (unsigned)((p->VD + 31) / 32));
+#define CC_DV(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_vs_k<KD_, true>, gv, 32, 0, c->stream, a, b, s, pr, yy, sn, *p); \
+                        else coli_launch(cc_dnrec_vs_k<KD_, false>, gv, 32, 0, c->stream, a, b, s, pr, yy, sn, *p); } while (0)
+        switch (KD) {
+        case 4: CC_DV(4); break;   case 8: CC_DV(8); break;   case 16: CC_DV(16); break;
+        case 32: CC_DV(32); break; case 64: CC_DV(64); break; case 128: CC_DV(128); break;
+        default: return 0;
+        }
+#undef CC_DV
+        if (!launched(c, "dnrec vsplit")) return 0;
+        coli_launch(cc_dnrec_vnorm_k, dim3((unsigned)p->VH, (unsigned)p->S), 128, 0, c->stream, zz, pr, yy, *p);
+        return launched(c, "dnrec vnorm");
+    }
+#endif
     const bool prepare_recurrence = cc_uses_feature(c, Q36_DNREC) && p->snap_n == 0 && KD == 128 && p->VD == 128;
     if (prepare_recurrence && p->S < CC_DNREC_ROWS)
         return cc_dnrec_prepared(cv, ab, z, st, prm, y, snap, p);
