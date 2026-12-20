@@ -130,6 +130,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A streamed request waiting behind another conversation no longer times out with nothing received.** The
+  gateway runs one request at a time a slot; one that waited in the queue got no byte, not even its status line,
+  until the engine took it, and an agent's or a proxy's timeout to the first byte ended it while a long prompt ran
+  ahead of it (minutes on a DGX Spark or a Radeon 8060S). After 5 s of waiting (`COLI_QUEUE_HEARTBEAT_S`) its `200`
+  and stream headers go out, then an SSE comment every 10 s; a queue timeout after them is a stream error chunk.
+  Qwen4 on an RTX PRO 4000, a request 1 s behind a 30k-token prompt: first byte at 6 s instead of 16.5 s.
+
 - **Vulkan without Resizable BAR: the expert tier no longer stops when the window is full (#3330).** On a card
   whose host-visible device memory is a window of a few hundred MiB, another process (a browser, the compositor)
   can take all of it; the expert batch's first scratch was refused and the tier stopped for good, every expert on

@@ -6710,6 +6710,102 @@ class WriteFailureHTTPTest(unittest.TestCase):
         self.assertNotIn(b"data: [DONE]", raw)
 
 
+class QueueHeartbeatTest(unittest.TestCase):
+    """A streamed request waiting in the queue opens its stream after QUEUE_HEARTBEAT_S and beats an SSE comment
+    until its admission (_QueueHeartbeat): an agent's timeout to the first byte no longer ends it behind another
+    conversation's long prompt."""
+
+    def _server(self, queue_timeout=300):
+        server = APIServer(("127.0.0.1", 0), FakeEngine(), "test-model", "secret", 16, queue_timeout=queue_timeout)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _open(self, server, path, body):
+        payload = json.dumps(body).encode()
+        sock = socket.create_connection(("127.0.0.1", server.server_port), 5)
+        sock.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        sock.settimeout(5)
+        self.addCleanup(sock.close)
+        return sock
+
+    def _read_until(self, sock, marker, got=b""):
+        while marker not in got:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+    def _read_all(self, sock, got=b""):
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return got
+            got += chunk
+
+    def test_a_queued_stream_opens_and_beats_then_streams_once_admitted(self):
+        for path, body, first in (("/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                            "messages": [{"role": "user", "content": "hi"}]}, b"data: [DONE]"),
+                                  ("/v1/messages", {"model": "test-model", "stream": True, "max_tokens": 8,
+                                                    "messages": [{"role": "user", "content": "hi"}]}, b"message_stop")):
+            with self.subTest(path=path), patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), \
+                    patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+                server = self._server()
+                server.scheduler.pause()   # the engine busy with another conversation
+                sock = self._open(server, path, body)
+                got = self._read_until(sock, b": waiting in the queue\n\n")
+                got = self._read_until(sock, b": waiting in the queue\n\n", got.replace(b": waiting in the queue\n\n", b"", 1))
+                self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+                self.assertIn(b"text/event-stream", got)
+                server.scheduler.resume()
+                got = self._read_all(sock, got)
+                self.assertEqual(got.count(b"HTTP/1.1"), 1)   # one status line: the early one
+                self.assertIn(first, got)
+                self.assertIn(b"llo", got)
+
+    def test_a_stream_admitted_at_once_sends_no_beat(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05):
+            server = self._server()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertNotIn(b"waiting in the queue", got)
+            self.assertIn(b"x-colibri-queue-wait-ms", got)   # the headers of an admitted stream, as before
+            self.assertIn(b"data: [DONE]", got)
+
+    def test_a_queue_timeout_after_the_early_headers_is_a_stream_error(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server(queue_timeout=0.4)
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertEqual(got.count(b"HTTP/1.1"), 1)
+            self.assertIn(b'"code": "queue_timeout"', got)
+            self.assertNotIn(b"data: [DONE]", got)
+
+    def test_a_request_not_streamed_waits_as_before(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server()
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model",
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            sock.settimeout(0.4)
+            with self.assertRaises(socket.timeout):
+                sock.recv(4096)
+            server.scheduler.resume()
+            sock.settimeout(5)
+            got = self._read_until(sock, b"llo")
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertIn(b"application/json", got)
+
+
 class PendingMapCleanupTest(unittest.TestCase):
     """The pending-map entry is dropped on every failed engine write --
     SUBMIT, IMAGE, CANCEL or STOP -- including one forced by a checked

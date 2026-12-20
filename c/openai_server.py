@@ -9617,6 +9617,77 @@ def _positive_env(name, default):
     return value if value > 0 else default
 
 
+def _heartbeat_env(name, default):
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+# COLI_QUEUE_HEARTBEAT_S: a streamed request's seconds in the queue before its stream opens (0: at its admission)
+QUEUE_HEARTBEAT_S = _heartbeat_env("COLI_QUEUE_HEARTBEAT_S", 5.0)
+QUEUE_HEARTBEAT_EVERY_S = 10.0
+
+
+class _QueueHeartbeat:
+    """A streamed request waits in the scheduler's queue with nothing on the wire, not even its status line, and an
+    agent's or a proxy's timeout to its first byte ends it there: behind another conversation's long prompt on a
+    slow card that is minutes (a request 1 s behind an 18k-token prompt got its first byte at 6.5 s on an RTX PRO
+    4000, minutes on a DGX Spark or a Radeon 8060S). After `delay` seconds of waiting the 200 and the stream's
+    headers go out, then an SSE comment every 10 s, until the admission (stop()): the stream opens on those
+    headers (handler._early_stream), and an error after them is a stream's error event (handler._fail). The
+    handler's own thread is blocked in the queue meanwhile, so the two never write at once; stop() returns once
+    this thread is done. delay 0: nothing, as before."""
+
+    def __init__(self, handler, request_id, delay):
+        self.handler, self.request_id, self.delay = handler, request_id, delay
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.thread = None
+
+    def __enter__(self):
+        if self.delay > 0:
+            self.thread = threading.Thread(target=self._pump, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+    def stop(self):
+        with self.lock:
+            self.done.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=5)
+
+    def _beat(self):
+        self.handler.wfile.write(b": waiting in the queue\n\n")
+        self.handler.wfile.flush()
+
+    def _pump(self):
+        if self.done.wait(self.delay):
+            return
+        with self.lock:
+            if self.done.is_set():
+                return
+            try:
+                self.handler._send_stream_headers(self.request_id)
+                self.handler._early_stream = True
+                self._beat()
+            except OSError:
+                return   # the client left: the queue's cancelled() sees it
+        while not self.done.wait(QUEUE_HEARTBEAT_EVERY_S):
+            with self.lock:
+                if self.done.is_set():
+                    return
+                try:
+                    self._beat()
+                except OSError:
+                    return
+
+
 # a picture travels as a base64 data: URI, 4/3 of its size: a few of them pass 4 MiB
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
 
@@ -10005,6 +10076,9 @@ class APIHandler(BaseHTTPRequestHandler):
         instead of asking each early return to remember."""
         self._committed = False
         self._body_read = False
+        self._sse = False            # a stream's headers sent (_send_stream_headers)
+        self._early_stream = False   # ... while the request waited in the queue (_QueueHeartbeat)
+        self._stream_opened = False  # the OpenAI stream's first event on its way (start_stream)
         # Fresh budget per request: a keep-alive connection may serve many, and
         # each is entitled to its own read window -- but none may drip forever.
         self.rfile = _DeadlineReader(self._raw_rfile, self.connection,
@@ -11101,6 +11175,30 @@ class APIHandler(BaseHTTPRequestHandler):
         event(f"{prefix}.completed", self._image_payload(result, created))
         write(b"data: [DONE]\n\n")
 
+    def _send_stream_headers(self, request_id, extra=None):
+        """A stream's 200 and headers: SSE, close-framed, the request's id, `extra`, CORS."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        # An SSE body has neither Content-Length nor chunked framing, so end-of-message
+        # IS the close -- HTTP/1.1 requires us to say so, or the client waits for a
+        # length that never comes and then tries to reuse a socket we are about to drop.
+        # Set close_connection HERE, not after the last event: if generation raises once
+        # the 200 is out, the connection must still not be offered for reuse (#597 item 3).
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.send_header("x-request-id", request_id)
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.send_cors_headers()
+        self.end_headers()
+        self._sse = True
+
+    def _queue_heartbeat(self, request_id, stream):
+        """A context for a streamed request's wait in the scheduler's queue (_QueueHeartbeat)."""
+        return _QueueHeartbeat(self, request_id, QUEUE_HEARTBEAT_S if stream else 0)
+
     def _fail(self, error, request_id):
         """Report an error, unless the response is already on the wire. Once a streaming 200
         is committed, a second status line would be framed as SSE body -- clients saw a whole
@@ -11114,6 +11212,17 @@ class APIHandler(BaseHTTPRequestHandler):
                 data = json.dumps(self.error_body(error), ensure_ascii=False)
                 try:
                     self.wfile.write(f"event: error\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            elif getattr(self, "_early_stream", False) and not getattr(self, "_stream_opened", False):
+                # an OpenAI stream opened while its request waited in the queue (_QueueHeartbeat), which met
+                # a queue timeout or a prompt past the context before its first event: a `data:` chunk with
+                # the error object, which the OpenAI SDKs raise, where the client would otherwise see an
+                # empty stream end. Once events flowed the rule above holds: stop talking.
+                data = json.dumps(self.error_body(error), ensure_ascii=False)
+                try:
+                    self.wfile.write(f"data: {data}\n\n".encode())
                     self.wfile.flush()
                 except OSError:
                     pass
@@ -11236,8 +11345,10 @@ class APIHandler(BaseHTTPRequestHandler):
         completion_id = id_prefix + uuid.uuid4().hex
         created = int(time.time())
 
-        with self.server.scheduler.admit(self.client_disconnected, cache_slot, prefer_slot, cache_key) as admission, \
+        with self._queue_heartbeat(request_id, stream) as heartbeat, \
+                self.server.scheduler.admit(self.client_disconnected, cache_slot, prefer_slot, cache_key) as admission, \
                 contextlib.ExitStack() as stream_cleanup:
+            heartbeat.stop()
             queue_wait, cache_slot = admission
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
             if compaction:
@@ -11431,21 +11542,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     return
                 fits(_accept_info)
                 stream_started[0] = True
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Accel-Buffering", "no")
-                # An SSE body has neither Content-Length nor chunked framing, so end-of-message
-                # IS the close -- HTTP/1.1 requires us to say so, or the client waits for a
-                # length that never comes and then tries to reuse a socket we are about to drop.
-                # Set close_connection HERE, not after the last event: if generation raises once
-                # the 200 is out, the connection must still not be offered for reuse (#597 item 3).
-                self.send_header("Connection", "close")
-                self.close_connection = True
-                self.send_header("x-request-id", request_id)
-                for name, value in queue_headers.items(): self.send_header(name, value)
-                self.send_cors_headers()
-                self.end_headers()
+                if not self._early_stream:   # else they went out while the request waited (_QueueHeartbeat)
+                    self._send_stream_headers(request_id, queue_headers)
+                self._stream_opened = True
                 connected = True
                 last_write[0] = time.time()
                 if chat:
@@ -12037,8 +12136,10 @@ class APIHandler(BaseHTTPRequestHandler):
             reason = "tool_calls" if calls else ("length" if stats["length_limited"] else "stop")
             return content, self.ANTHROPIC_STOP[reason], None
 
-        with self.server.scheduler.admit(self.client_disconnected, cache_slot, prefer_slot, cache_key) as admission, \
+        with self._queue_heartbeat(request_id, stream) as heartbeat, \
+                self.server.scheduler.admit(self.client_disconnected, cache_slot, prefer_slot, cache_key) as admission, \
                 contextlib.ExitStack() as stream_cleanup:
+            heartbeat.stop()
             queue_wait, cache_slot = admission
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
             if not stream:
@@ -12071,17 +12172,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     request_id, queue_headers)
                 return
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Connection", "close")   # see the OpenAI path: SSE is close-framed
-            self.close_connection = True
-            self.send_header("x-request-id", request_id)
-            for name, value in queue_headers.items():
-                self.send_header(name, value)
-            self.send_cors_headers()
-            self.end_headers()
+            if not self._early_stream:   # else they went out while the request waited (_QueueHeartbeat)
+                self._send_stream_headers(request_id, queue_headers)
             connected = [True]
             write_lock = threading.Lock()
             last_write = [time.time()]
