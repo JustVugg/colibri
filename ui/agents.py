@@ -16,7 +16,7 @@ before it calls launch(). launch() takes an agent from the list below, a model t
 server lists, a folder that exists and an API key of plain characters; nothing from the
 request reaches a command line unchecked, and the scripts it writes go to directories of
 this user's own."""
-import json, os, re, shutil, subprocess, threading, time, urllib.request
+import json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request
 
 AGENTS = [
     {"id": "pi", "name": "Pi"},
@@ -144,11 +144,17 @@ def detect(force=False):
         return _cache["v"]
 
 
-def _models(backend):
+def _models(backend, key=""):
+    """{model id: context} the gateway serves; None when it refuses the key (401/403, #3475)"""
+    req = urllib.request.Request(backend.rstrip("/") + "/v1/models",
+                                 headers={"Authorization": "Bearer " + key} if key else {})
     try:
-        with urllib.request.urlopen(backend.rstrip("/") + "/v1/models", timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             data = json.load(r).get("data") or []
-    except (OSError, ValueError):
+    except urllib.error.HTTPError as e:
+        e.close()
+        return None if e.code in (401, 403) else {}
+    except (OSError, ValueError, AttributeError):
         return {}
     out = {}
     for d in data:
@@ -269,7 +275,10 @@ def launch(agent, model, folder, key, backend, ui):
         return False, "nome del modello non valido"
     if not isinstance(key, str) or not KEY_RE.match(key):
         return False, "chiave API non valida (solo lettere, cifre, punto, trattino e trattino basso)"
-    models = _models(backend)
+    models = _models(backend, key)
+    if models is None:
+        return False, ("il server colibri rifiuta la chiave API: inserisci quella del server (--api-key / COLI_API_KEY)"
+                       if key else "il server colibri chiede una chiave API (--api-key / COLI_API_KEY): inseriscila")
     if model not in models:
         return False, "il server colibri non ha il modello %s" % model
     ctx = models[model]
