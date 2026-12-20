@@ -3417,23 +3417,99 @@ def performance_core_count():
     return None
 
 
-def _linux_performance_cores(sysfs):
-    """performance_core_count's Linux half: a hybrid Intel CPU registers two core PMUs,
-    cpu_core (P) and cpu_atom (E); the P-cores counted once per SMT sibling list."""
+def _linux_cores(sysfs):
+    """A Linux CPU's cores, each (first CPU, its SMT sibling list, performance core?), and
+    whether there are both kinds, as omp_tune.h's coli_linux_cores reads them. The kind from,
+    in order: Intel's hybrid PMU lists (cpu_core the P-cores; cpu_atom, and cpu_lowpower for the
+    LP E-cores of Meteor Lake and Arrow Lake-H, which are in neither of the others); else each
+    core's cpu_capacity (ARM's big.LITTLE); else its cpuinfo_max_freq (AMD's Zen 5c cores, whose
+    capacity reads the same): under 90% of the largest is an efficiency core, so a favoured core
+    a few percent faster does not split a CPU of one kind. None where /sys cannot be read."""
+    cpu_dir = sysfs / "devices/system/cpu"
+    cores, seen = [], set()
     try:
-        p = _cpulist((sysfs / "devices/cpu_core/cpus").read_text(encoding="ascii"))
-        e = _cpulist((sysfs / "devices/cpu_atom/cpus").read_text(encoding="ascii"))
+        cpus = sorted(int(d.name[3:]) for d in cpu_dir.iterdir() if re.fullmatch(r"cpu\d+", d.name))
     except OSError:
         return None
-    if not p or not e:
-        return None
-    cores = set()
-    for cpu in p:
+    for cpu in cpus:
         try:
-            cores.add((sysfs / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip())
+            sib = (cpu_dir / f"cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip()
+        except OSError:
+            continue   # offline
+        if sib and sib not in seen:
+            seen.add(sib)
+            cores.append([cpu, sib, True])
+    if not cores:
+        return None
+
+    def read(path):
+        try:
+            return path.read_text(encoding="ascii")
         except OSError:
             return None
-    return len(cores) or None
+    p = read(sysfs / "devices/cpu_core/cpus")
+    e = read(sysfs / "devices/cpu_atom/cpus")
+    lp = read(sysfs / "devices/cpu_lowpower/cpus")
+    known = False
+    if p is not None and (e is not None or lp is not None):
+        pc, other = _cpulist(p), _cpulist(e or "") | _cpulist(lp or "")
+        for c in cores:
+            c[2] = c[0] in pc and c[0] not in other
+        known = True
+    for what in ("cpu_capacity", "cpufreq/cpuinfo_max_freq"):
+        if known:
+            break
+        caps = []
+        for c in cores:
+            v = read(cpu_dir / f"cpu{c[0]}/{what}")
+            try:
+                caps.append(int(v))
+            except (TypeError, ValueError):
+                caps = None
+                break
+        if not caps or min(caps) <= 0 or min(caps) * 10 >= max(caps) * 9:
+            continue
+        for c, cap in zip(cores, caps):
+            c[2] = cap * 10 >= max(caps) * 9
+        known = True
+    perf = sum(c[2] for c in cores)
+    hybrid = known and 0 < perf < len(cores)
+    if not hybrid:
+        for c in cores:
+            c[2] = True
+    return [tuple(c) for c in cores], hybrid
+
+
+def _linux_performance_cores(sysfs):
+    """performance_core_count's Linux half: the performance cores of _linux_cores, None on a
+    CPU of one kind."""
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return None
+    return sum(1 for c in got[0] if c[2]) or None
+
+
+def omp_places(sysfs=None):
+    """OMP_PLACES for a team that must start on the performance cores, as omp_tune.h's
+    coli_omp_places writes it: every core a place, the performance ones first, so
+    OMP_PROC_BIND=close puts a team of their count on them (Intel numbers its P-cores first
+    anyway; an ARM board or an AMD part with Zen 5c cores may not). "cores" on a CPU of one
+    kind, or off Linux."""
+    if sysfs is None:
+        if not sys.platform.startswith("linux"):
+            return "cores"
+        sysfs = Path("/sys")
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return "cores"
+    order = [c for c in got[0] if c[2]] + [c for c in got[0] if not c[2]]
+    places = []
+    for c in order:
+        cpus = sorted(_cpulist(c[1]))
+        if not cpus:
+            return "cores"
+        places.append("{" + ",".join(map(str, cpus)) + "}")
+    return ",".join(places)
 
 
 def _windows_performance_cores(raw):
