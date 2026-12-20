@@ -680,7 +680,10 @@ experts too, quantized at the start from the head's Q8_0 file to Q2_0 (0.66 GiB 
 on the card from the lm_head's rows there. Where they reach the card the head drafts by default,
 three drafts a verify cut by their probabilities over a list of 64,000 tokens (32,000 for Qwen4's
 248,320-token vocabulary, where the list's rows cost more of a faster step); where they do not
-it stays off unless `Q38_MTP=1` asks for it. Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000, served,
+it stays off unless `Q38_MTP=1` asks for it. With fewer than half of the main experts on the
+card the head drafts once a verify instead (it used to stay off): the second row costs a
+quarter of a step and seven drafts in ten stand, the deeper ones one in seven (Qwen4-35B-A3B
+IQ3_XXS on 7.4 GiB of free VRAM, 131072 positions: 52-61 tok/s without the drafts, 64-67 with one). Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000, served,
 512-token answers: 53.3-54.0 tok/s without the head, 71.7-72.3 with it.
 
 ### Measured

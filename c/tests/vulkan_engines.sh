@@ -2433,7 +2433,7 @@ family_qwen_spec() {
       Q38_MTP_FORCE=$f SNAP=qwen38_tiny_mtp -- 2 8 qwen38_tiny_mtp/ref.json
     # the head's layer, its mixer and the drafts' logits on the device (q38c_mtp_rows), the
     # CPU arm's from its own: the same tokens
-    grep -q "MTP head rows and [1-9][0-9]* drafts' logits here" vk.log ||
+    grep -qE "MTP head rows( \([^)]*\))? and [1-9][0-9]* drafts' logits here" vk.log ||
       { cat vk.log; fail "spec chain qwen38 MTP depth 3 $f: the head's rows and drafts not on the device"; }
     # Q38_MTP_CHAIN=0: the head's layer on the CPU, the drafts' logits still from the chain's
     # lm_head (q38c_draft_logits)

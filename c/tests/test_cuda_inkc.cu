@@ -14,6 +14,12 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <algorithm>
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_fp16.h>
+#else
+#include <cuda_fp16.h>
+#endif
 #include "../backend_cuda.h"
 #include "../cuda_chain.h"
 #include "../kv16.h"
@@ -67,16 +73,58 @@ static void test_sconv(int C, int CK, int S1, int S2) {
     char what[96]; snprintf(what, sizeof what, "sconv %d channels, %d taps, rows %d + %d", C, CK, S1, S2);
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-6, what);
     T->free(bx); T->free(bw); T->free(br);
+    if (S1 > 16 || S2 > 16) {   /* a chunk's rows on (channels, 16-row tiles) and a thread a channel: the same bits, rows and ring */
+        std::vector<float> ys[2], rs[2];
+        for (int k = 0; k < 2; k++) {
+            if (k) setenv("COLI_INK2_SCONV_PAR", "0", 1);
+            CcBuf *cx = upf(x), *cw = upf(w), *cr = upf(ring);
+            int okk = T->begin() && T->sconv(cx, cw, cr, &p1) && T->submit(1) && T->begin() && T->sconv(cx, cw, cr, &p2) && T->submit(1);
+            ys[k] = down(cx, xo, (size_t)S * C); if (P > 0) rs[k] = down(cr, ro, (size_t)C * P);
+            if (!okk) ys[k].assign(ys[k].size(), NAN);
+            T->free(cx); T->free(cw); T->free(cr);
+        }
+        unsetenv("COLI_INK2_SCONV_PAR");
+        size_t diff = 0;
+        for (size_t i = 0; i < ys[0].size(); i++) diff += memcmp(&ys[0][i], &ys[1][i], 4) != 0;
+        for (size_t i = 0; i < rs[0].size(); i++) diff += memcmp(&rs[0][i], &rs[1][i], 4) != 0;
+        printf("  %s %s: 16-row tiles and a thread a channel: %zu floats differ\n", diff ? "FAIL" : "ok  ", what, diff);
+        if (diff) fails++;
+    }
 }
 
 /* every case on the tiles (ccg_relattn_tile_k, H / KVH <= 4) and off them: where the rest is a block a
  * (head, row) over every tile (not the decode's split), the two the same bits */
+/* the fp8 rings' row (relattn_kv8) from the CPU: the e4m3 code nearest each val / sc by search over the codes, ties to the
+ * even code (the device writer's rounding), sc = amax / 448 (1 for zeros) at byte 128 */
+static float kv8_dec(unsigned b) {
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    float v = e ? ldexpf(1.f + m / 8.f, (int)e - 7) : m * 0.001953125f;
+    return (b & 0x80u) ? -v : v;
+}
+static void kv8_pack_ref(unsigned char *row, const float *x) {
+    float am = 0.f;
+    for (int d = 0; d < 128; d++) am = fmaxf(am, fabsf(x[d]));
+    const float sc = am > 0.f ? am * (1.0f / 448.0f) : 1.0f;
+    for (int d = 0; d < 128; d++) {
+        const float v = fminf(fmaxf(x[d] / sc, -448.f), 448.f), a = fabsf(v);
+        unsigned best = 0; float be = 1e30f;
+        for (unsigned c = 0; c < 127; c++) {
+            const float e = fabsf(kv8_dec(c) - a);
+            if (e < be || (e == be && !(c & 1))) { be = e; best = c; }
+        }
+        row[d] = (unsigned char)(best | (v < 0 && best ? 0x80u : 0u));
+    }
+    memcpy(row + 128, &sc, 4);
+    memset(row + 132, 0, 12);
+}
+static float kv8_get(const unsigned char *row, int d) { float sc; memcpy(&sc, row + 128, 4); return kv8_dec(row[d]) * sc; }
 static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink, int H, int KVH) {
     int kvd = KVH * hd, Tn = pos_base + S, koff = 32, roff = 16, poff = 24, toff = 8, soff = toff + S + 3;
     std::vector<float> q = fvec((size_t)S * H * hd, 1.f), kt = fvec((size_t)Tn * kvd, 1.f), vt = fvec((size_t)Tn * kvd, 1.f);
     std::vector<float> r = fvec((size_t)S * H * dr, 0.5f), relp = fvec((size_t)dr * ext, 0.5f), snk = fvec((size_t)S * H, 3.f), tau(S);
     for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 1000) / 2000.f;
     float scale = 1.f / sqrtf((float)hd);
+    auto mkref = [&](const std::vector<float> &kt, const std::vector<float> &vt) {
     std::vector<float> ref((size_t)S * H * hd);
     for (int s = 0; s < S; s++) for (int h = 0; h < H; h++) {
         int kvh = h / (H / KVH), qpos = pos_base + s, t0 = window > 0 && qpos - window + 1 > 0 ? qpos - window + 1 : 0, n = qpos - t0 + 1;
@@ -96,6 +144,9 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             ref[((size_t)s * H + h) * hd + d] = (float)a;
         }
     }
+    return ref;
+    };
+    std::vector<float> ref = mkref(kt, vt);
     size_t nr = (size_t)koff + (size_t)KVH * cap * hd;
     std::vector<float> kr(nr), vr(nr);
     for (int t = 0; t < pos_base; t++) for (int h = 0; h < KVH; h++) {
@@ -155,6 +206,92 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         }
         T->free(bkh); T->free(bvh);
     }
+    /* the rings in fp8 (relattn_kv8): against the reference over the rings' own values (the codes times the scales: the
+     * same floats), every path; and the writer's rows byte for byte the CPU's */
+    if (hd == 128 && T->size >= offsetof(ColiCudaChainOps, ink2_kv8_put) + sizeof T->ink2_kv8_put && T->relattn_kv8 && T->ink2_kv8_put) {
+        const size_t rb8 = (size_t)KVH * cap * 144;
+        std::vector<unsigned char> k8(rb8, 0), v8(rb8, 0);
+        std::vector<float> kq = kt, vq = vt;
+        for (int t = 0; t < pos_base; t++) for (int h = 0; h < KVH; h++) {
+            unsigned char *rk = &k8[((size_t)h * cap + t % cap) * 144], *rv = &v8[((size_t)h * cap + t % cap) * 144];
+            kv8_pack_ref(rk, &kt[(size_t)t * kvd + h * hd]); kv8_pack_ref(rv, &vt[(size_t)t * kvd + h * hd]);
+            for (int d = 0; d < 128; d++) { kq[(size_t)t * kvd + h * hd + d] = kv8_get(rk, d); vq[(size_t)t * kvd + h * hd + d] = kv8_get(rv, d); }
+        }
+        std::vector<float> ref8 = mkref(kq, vq);
+        CcBuf *bk8 = T->buf(rb8, CC_DEV), *bv8 = T->buf(rb8, CC_DEV);
+        int ok8 = bk8 && bv8 && T->begin() && T->write(bk8, 0, k8.data(), rb8) && T->write(bv8, 0, v8.data(), rb8) && T->submit(1);
+        CcRelAttn p8 = p; p8.k_off = p8.v_off = 0;
+        const int was = T->relattn_kv8(1);
+        const char *modes[3] = {"1", "0", NULL};
+        setenv("COLI_INK2_PF_ATTN", "0", 1); setenv("COLI_INK2_TC_ATTN", "0", 1);
+        std::vector<float> outs[3];
+        for (int k = 0; k < 3; k++) {
+            if (modes[k]) setenv("COLI_CUDA_RELATTN_TILE", modes[k], 1); else unsetenv("COLI_CUDA_RELATTN_TILE");
+            ok8 = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            outs[k] = down(bo, 0, ref.size());
+            char w8[220]; snprintf(w8, sizeof w8, "%s, fp8 rings (tiles %s)", what, modes[k] ? modes[k] : "default");
+            check(ok8 ? rel_to_max(outs[k].data(), ref8.data(), ref8.size()) : 1e30, 2e-5, w8);
+        }
+        unsetenv("COLI_CUDA_RELATTN_TILE");
+        unsetenv("COLI_INK2_PF_ATTN"); unsetenv("COLI_INK2_TC_ATTN");
+        if (S == 1 && window == 0 && H == 3 * KVH && nc >= 2) {   /* a decode step's global layer on the tensor cores: against the split (COLI_INK2_TC_ATTN=0) */
+            setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
+            int okt = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            std::vector<float> ytc = down(bo, 0, ref.size());
+            unsetenv("COLI_CUDA_RELATTN_TILE");
+            char wtc[220]; snprintf(wtc, sizeof wtc, "%s, fp8 rings, decode on the tensor cores", what);
+            check(okt ? rel_to_max(ytc.data(), ref8.data(), ref8.size()) : 1e30, 2e-2, wtc);
+        }
+        if (S >= 128) {   /* the prefill on the tensor cores (on by default): within fp16's rounding of the reference */
+            int okp = ok8 && T->begin() && T->relattn(bq, bk8, bv8, bo, bs, brr, bp, bt, &p8) && T->submit(1);
+            std::vector<float> ypf = down(bo, 0, ref.size());
+            char wpf[220]; snprintf(wpf, sizeof wpf, "%s, fp8 rings, prefill on the tensor cores", what);
+            check(okp ? rel_to_max(ypf.data(), ref8.data(), ref8.size()) : 1e30, 2e-2, wpf);
+        }
+        char w8r[220]; snprintf(w8r, sizeof w8r, "%s, fp8 rings against the float32 reference", what);
+        check(ok8 ? rel_to_max(outs[2].data(), ref.data(), ref.size()) : 1e30, 8e-2, w8r);
+        /* the writer: this step's S rows at pos_base.. into empty rings */
+        std::vector<float> kvsn((size_t)2 * S * kvd);
+        memcpy(&kvsn[0], &kt[(size_t)pos_base * kvd], (size_t)S * kvd * 4); memcpy(&kvsn[(size_t)S * kvd], &vt[(size_t)pos_base * kvd], (size_t)S * kvd * 4);
+        CcBuf *bkn = upf(kvsn), *bz = T->buf(rb8, CC_DEV), *bz2 = T->buf(rb8, CC_DEV);
+        std::vector<unsigned char> zero(rb8, 0);
+        int okp = bkn && bz && bz2 && T->begin() && T->write(bz, 0, zero.data(), rb8) && T->write(bz2, 0, zero.data(), rb8) &&
+                  T->ink2_kv8_put(bz, bz2, bkn, pos_base, 0, S, KVH, hd, cap, S * kvd) && T->submit(1);
+        std::vector<unsigned char> gk(rb8), gv(rb8), ek(rb8, 0), ev(rb8, 0);
+        okp = okp && T->read(bz, 0, gk.data(), rb8) && T->read(bz2, 0, gv.data(), rb8);
+        for (int s = (S > cap ? S - cap : 0); s < S; s++) for (int h = 0; h < KVH; h++) {
+            const size_t ro = ((size_t)h * cap + (size_t)(pos_base + s) % cap) * 144;
+            kv8_pack_ref(&ek[ro], &kvsn[(size_t)s * kvd + h * hd]); kv8_pack_ref(&ev[ro], &kvsn[(size_t)S * kvd + (size_t)s * kvd + h * hd]);
+        }
+        size_t bd = 0;
+        for (size_t i = 0; i < rb8; i++) bd += (gk[i] != ek[i]) + (gv[i] != ev[i]);
+        printf("  %s %s: fp8 rings' writer against the CPU's rows: %zu of %zu bytes differ\n", okp && !bd ? "ok  " : "FAIL", what, bd, 2 * rb8);
+        if (!okp || bd) fails++;
+        T->relattn_kv8(was);
+        T->free(bk8); T->free(bv8); T->free(bkn); T->free(bz); T->free(bz2);
+    }
+    if (H / KVH <= 4 && S <= 8 && nc >= 2 && hd == 128) {   /* the split decode on blocks of four warps a (KV head, part, row) */
+        setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
+        int okg = T->begin() && T->relattn(bq, bk, bv, bo, bs, brr, bp, bt, &p) && T->submit(1);
+        std::vector<float> yg = down(bo, 0, ref.size());
+        char wg[200]; snprintf(wg, sizeof wg, "%s, split a KV head's query heads at once", what);
+        check(okg ? rel_to_max(yg.data(), ref.data(), ref.size()) : 1e30, 2e-5, wg);
+        if (T->size >= offsetof(ColiCudaChainOps, relattn_kv16) + sizeof T->relattn_kv16 && T->relattn_kv16) {
+            std::vector<uint16_t> kh(nr), vh(nr);
+            kv16_pack(kh.data(), kr.data(), (int64_t)nr); kv16_pack(vh.data(), vr.data(), (int64_t)nr);
+            CcBuf *bkh = T->buf((nr + 1) / 2 * 4, CC_DEV), *bvh = T->buf((nr + 1) / 2 * 4, CC_DEV);
+            const int was = T->relattn_kv16(1);
+            int okh = bkh && bvh && T->begin() && T->write(bkh, 0, kh.data(), nr * 2) && T->write(bvh, 0, vh.data(), nr * 2) &&
+                      T->relattn(bq, bkh, bvh, bo, bs, brr, bp, bt, &p) && T->submit(1);
+            std::vector<float> yh = down(bo, 0, ref.size());
+            T->relattn_kv16(was);
+            char wh[220]; snprintf(wh, sizeof wh, "%s, split a KV head's query heads at once, float16 rings", what);
+            check(okh ? rel_to_max(yh.data(), ref.data(), ref.size()) : 1e30, 4e-3, wh);
+            T->free(bkh); T->free(bvh);
+        }
+        unsetenv("COLI_CUDA_RELATTN_TILE");
+    }
+    setenv("COLI_CUDA_RELATTN_GQA", "0", 1);   /* the rest: the split as it was */
     if (H / KVH <= 4 && S <= 8 && nc >= 2) {   /* the split decode: on the KV heads and a block a (head, row, tile) */
         setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
         setenv("COLI_CUDA_RELATTN_TILE_DEC", "1", 1);   /* opt-in: the test turns it on */
@@ -171,6 +308,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         printf("  %s %s: split on the KV heads and a block a (head, row, tile): %zu of %zu floats differ\n", diff ? "FAIL" : "ok  ", what, diff, ys.size());
         if (diff) fails++;
     }
+    unsetenv("COLI_CUDA_RELATTN_GQA");
     CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bo};
     for (CcBuf *b : all) T->free(b);
 }
@@ -179,8 +317,8 @@ static void test_relattn(int S, int pos_base, int window, int cap, int hd, int d
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
 }
 
-static void test_mix(int S, int D, int nb) {
-    int bro = (nb + 2) * D, xo = 5, bo = 7, wo = 3, yo = 2;
+static void test_mix(int S, int D, int nb, int al = 0) {   /* al: offsets in fours (the float4 form) */
+    int bro = (nb + 2) * D, xo = al ? 4 : 5, bo = al ? 8 : 7, wo = al ? 4 : 3, yo = al ? 4 : 2;
     float eps = 1e-6f, scale = 1.f / sqrtf((float)D);
     std::vector<float> x = fvec((size_t)xo + (size_t)S * D, 2.f), blk = fvec((size_t)bo + (size_t)S * bro, 2.f), q = fvec((size_t)wo + D, 1.f);
     std::vector<float> ref((size_t)S * D);
@@ -203,9 +341,499 @@ static void test_mix(int S, int D, int nb) {
     CcInk2Mix p = {S, D, nb, xo, D, bo, bro, wo, yo, D, eps, scale};
     int ok = T->begin() && T->ink2_mix(bx, bb, bw, by, &p) && T->submit(1);
     std::vector<float> y = down(by, yo, ref.size());
-    char what[96]; snprintf(what, sizeof what, "ink2 mix S %d D %d nb %d", S, D, nb);
+    char what[96]; snprintf(what, sizeof what, "ink2 mix S %d D %d nb %d%s", S, D, nb, al ? ", float4" : "");
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-5, what);
+    /* ink2_mix_n: three and four queries in one launch, each the bits of its own ink2_mix */
+    if (T->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof T->ink2_mix_n && T->ink2_mix_n) {
+        for (int nq = 3; nq <= 4; nq++) {
+            std::vector<float> qn = fvec((size_t)wo + (size_t)nq * D, 1.f);
+            CcBuf *bwn = upf(qn), *ys[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int j = 0; j < nq; j++) ys[j] = T->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV);
+            CcBuf *bc = T->buf((size_t)(1 + nq) * S * 2 * D * 4, CC_DEV);
+            int okn = bc && T->begin() && T->ink2_mix_n(bx, bb, bwn, ys, nq, D, bc, 1, nq & 1, 1e-5f, &p) == 1 && T->submit(1);
+            /* the norms beside the outputs: slot 1 + j's half nq & 1 holds output j over its RMS */
+            double cerr = 0, cmax = 0;
+            for (int j = 0; j < nq && okn; j++) {
+                std::vector<float> yn = down(ys[j], yo, ref.size()), cn = down(bc, 0, (size_t)(1 + nq) * S * 2 * D);
+                for (int s2 = 0; s2 < S; s2++) {
+                    double ss = 0;
+                    for (int d = 0; d < D; d++) ss += (double)yn[(size_t)s2 * D + d] * yn[(size_t)s2 * D + d];
+                    const double inv = 1.0 / sqrt(ss / D + 1e-5);
+                    for (int d = 0; d < D; d++) {
+                        const double r = yn[(size_t)s2 * D + d] * inv, g = cn[((size_t)(1 + j) * S + s2) * 2 * D + (size_t)(nq & 1) * D + d];
+                        cerr = fmax(cerr, fabs(r - g)); cmax = fmax(cmax, fabs(r));
+                    }
+                }
+            }
+            char wc[200]; snprintf(wc, sizeof wc, "%s, %d queries' norms beside them", what, nq);
+            check(okn ? cerr / (cmax > 0 ? cmax : 1) : 1e30, 2e-6, wc);
+            T->free(bc);
+            size_t diff = 0;
+            for (int j = 0; j < nq && okn; j++) {
+                std::vector<float> yn = down(ys[j], yo, ref.size());
+                CcInk2Mix pj = p; pj.w_off = wo + j * D;
+                okn = T->begin() && T->ink2_mix(bx, bb, bwn, by, &pj) && T->submit(1);
+                std::vector<float> y1 = down(by, yo, ref.size());
+                for (size_t i = 0; i < y1.size(); i++) diff += memcmp(&y1[i], &yn[i], 4) != 0;
+            }
+            printf("  %s %s, %d queries in one launch: %zu floats differ from each alone\n", okn && !diff ? "ok  " : "FAIL", what, nq, diff);
+            if (!okn || diff) fails++;
+            /* ink2_mix_nw: the same mixes, each RMS-normalised with its weight in place, against the mix's own output
+             * normalised in double */
+            if (T->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof T->ink2_mix_nw && T->ink2_mix_nw) {
+                std::vector<float> nwv = fvec((size_t)nq * D + 8, 1.f);
+                CcBuf *bnw = upf(nwv), *zs[4] = {nullptr, nullptr, nullptr, nullptr};
+                int off[4];
+                for (int j = 0; j < nq; j++) { zs[j] = T->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV); off[j] = 4 + j * D; }
+                /* the norm weights in their own buffer: the mix's queries are read from prm too, so they go there */
+                std::vector<float> both(qn); both.resize((size_t)wo + (size_t)nq * D + (size_t)nq * D + 8);
+                for (int j = 0; j < nq; j++) { off[j] = wo + nq * D + j * D; for (int d = 0; d < D; d++) both[(size_t)off[j] + d] = nwv[(size_t)4 + j * D + d]; }
+                CcBuf *bboth = upf(both);
+                int okw = T->begin() && T->ink2_mix_nw(bx, bb, bboth, zs, nq, D, off, 1e-5f, &p) == 1 && T->submit(1);
+                double werr = 0, wmax = 0;
+                for (int j = 0; j < nq && okw; j++) {
+                    std::vector<float> yn = down(ys[j], yo, ref.size()), zn = down(zs[j], yo, ref.size());
+                    for (int s2 = 0; s2 < S; s2++) {
+                        double ss = 0;
+                        for (int d = 0; d < D; d++) ss += (double)yn[(size_t)s2 * D + d] * yn[(size_t)s2 * D + d];
+                        const double inv = 1.0 / sqrt(ss / D + 1e-5);
+                        for (int d = 0; d < D; d++) {
+                            const double r = yn[(size_t)s2 * D + d] * inv * both[(size_t)off[j] + d], g = zn[(size_t)s2 * D + d];
+                            werr = fmax(werr, fabs(r - g)); wmax = fmax(wmax, fabs(r));
+                        }
+                    }
+                }
+                char ww[200]; snprintf(ww, sizeof ww, "%s, %d queries with their norm weights", what, nq);
+                check(okw ? werr / (wmax > 0 ? wmax : 1) : 1e30, 2e-6, ww);
+                for (int j = 0; j < nq; j++) T->free(zs[j]);
+                T->free(bnw); T->free(bboth);
+            }
+            for (int j = 0; j < nq; j++) T->free(ys[j]);
+            T->free(bwn);
+        }
+    }
     T->free(bx); T->free(bb); T->free(bw); T->free(by);
+}
+
+/* ink2_ctrl: G loop gates of S rows at once against the double reference (down, forget and gain, the blend), out in
+ * place of cur as the chain runs them */
+/* e4m3fn's value of code b and the nearest code (ties to the even one); a matrix as fmt 8 (a scale a 128 x 128 block,
+ * amax / 448) uploaded, w replaced by what the bytes hold */
+static float e4m3_val(int b) {
+    const int e = (b >> 3) & 15, mt = b & 7;
+    const float v = e ? ldexpf(1.f + mt / 8.f, e - 7) : ldexpf(mt / 8.f, -6);
+    return b & 0x80 ? -v : v;
+}
+static unsigned char e4m3_enc(float v) {
+    const unsigned char sg = v < 0 ? 0x80 : 0;
+    const float a = fabsf(v);
+    if (a >= 448.f) return sg | 0x7E;
+    int lo = 0, hi = 0x7E;
+    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (e4m3_val(mid) <= a) lo = mid; else hi = mid; }
+    const float dl = a - e4m3_val(lo), dh = e4m3_val(hi) - a;
+    return sg | (unsigned char)(dl < dh ? lo : dh < dl ? hi : (lo & 1) ? hi : lo);
+}
+static float f8_scale(const std::vector<float> &a, const std::vector<float> *b) {
+    float amax = 0.f;
+    for (float v : a) amax = fmaxf(amax, fabsf(v));
+    if (b) for (float v : *b) amax = fmaxf(amax, fabsf(v));
+    return fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+}
+static int upload_f8(ColiCudaTensor **t, std::vector<float> &w, int I, int O, float sv) {
+    static int lut = -1;
+    if (lut < 0) {
+        float tb[256];
+        for (int k = 0; k < 256; k++) tb[k] = (k & 0x7F) == 0x7F ? NAN : e4m3_val(k);
+        lut = coli_cuda_fp8_set_lut(tb);
+    }
+    if (lut != 1) return 0;
+    const int bi = (I + 127) / 128, bo = (O + 127) / 128;
+    std::vector<unsigned char> q((size_t)I * O);
+    std::vector<float> sc((size_t)bi * bo, sv);
+    for (size_t k = 0; k < q.size(); k++) { q[k] = e4m3_enc(w[k] * (1.0f / sv)); w[k] = e4m3_val(q[k]) * sv; }
+    return coli_cuda_tensor_upload(t, q.data(), sc.data(), 8, I, O, 0);
+}
+/* ink2_f8mv against the products of the fp8 matrices' values and the inputs as halves, in doubles (its sums are halves:
+ * a tolerance); np projections of widths N[], the last two of their own inputs, output offsets */
+static void test_f8mv(int K, int np, const int *N) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_f8mv) + sizeof T->ink2_f8mv && T->ink2_f8mv)) return;
+    ColiCudaTensor *t[5] = {};
+    std::vector<float> w[5], x[5];
+    CcBuf *X[5] = {}, *Y[5] = {};
+    size_t xo[5] = {}, yo[5] = {};
+    int ok = 1;
+    for (int i = 0; i < np && ok; i++) {
+        w[i] = fvec((size_t)K * N[i], 0.05f + 0.02f * i);
+        ok = upload_f8(&t[i], w[i], K, N[i], f8_scale(w[i], nullptr));
+        x[i] = i >= np - 2 && np > 2 ? fvec((size_t)K, 2.f) : (i ? x[0] : fvec((size_t)K, 2.f));
+        X[i] = i && (np <= 2 || i < np - 2) ? X[0] : upf(x[i]);   /* q, r and gate one input, as the chain's */
+        yo[i] = (size_t)i * 4;
+        Y[i] = T->buf((yo[i] + (size_t)N[i]) * 4, CC_DEV);
+    }
+    CcBuf *xh = T->buf((size_t)3 * K * 2, CC_DEV);
+    ok = ok && xh && T->begin() && T->ink2_f8mv(t, np, X, xo, Y, yo, xh) == 1 && T->submit(1);
+    T->free(xh);
+    double worst = 0;
+    for (int i = 0; i < np && ok; i++) {
+        std::vector<float> y = down(Y[i], yo[i], (size_t)N[i]);
+        double mx = 0, err = 0;
+        for (int r = 0; r < N[i]; r++) {
+            double s = 0;
+            for (int k = 0; k < K; k++) s += (double)w[i][(size_t)r * K + k] * (double)__half2float(__float2half_rn(x[i][k]));
+            mx = fmax(mx, fabs(s)); err = fmax(err, fabs(s - y[r]));
+        }
+        worst = fmax(worst, err / fmax(mx, 1e-30));
+    }
+    const int good = ok && worst < 5e-3;
+    printf("  %s ink2 f8mv K %d, %d projections: %.2e\n", good ? "ok  " : "FAIL", K, np, worst);
+    if (!good) fails++;
+    for (int i = 0; i < np; i++) { if (t[i]) coli_cuda_tensor_free(t[i]); if (!i || X[i] != X[0]) T->free(X[i]); T->free(Y[i]); }
+}
+/* ink2_f8mm against the products of the fp8 matrices' values and the rows as their e4m3 codes (one scale, amax / 448),
+ * in doubles; np projections of one input, rows not a multiple of 32 */
+static void test_f8mm(int S, int K, int np, const int *N) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_f8mm) + sizeof T->ink2_f8mm && T->ink2_f8mm)) return;
+    if (T->ink2_f8mm(nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr) != 1) { printf("  skip ink2 f8mm: no cuBLASLt\n"); return; }
+    const int Mp = (S + 31) / 32 * 32;
+    ColiCudaTensor *t[5] = {};
+    std::vector<float> w[5];
+    CcBuf *Y[5] = {}, *X[5] = {};
+    size_t xo[5] = {}, yo[5] = {};
+    std::vector<float> x = fvec((size_t)S * K, 3.f);
+    CcBuf *XB = upf(x), *scr = T->buf(256 + (size_t)Mp * K, CC_DEV), *ws = T->buf((size_t)32 << 20, CC_DEV);
+    int ok = XB && scr && ws;
+    for (int i = 0; i < np && ok; i++) {
+        w[i] = fvec((size_t)K * N[i], 0.05f);
+        ok = upload_f8(&t[i], w[i], K, N[i], f8_scale(w[i], nullptr));
+        X[i] = XB;
+        Y[i] = T->buf((size_t)Mp * N[i] * 4, CC_DEV);
+    }
+    const int r = ok ? (T->begin() ? T->ink2_f8mm(t, np, X, xo, S, Y, yo, scr, ws) : 0) : 0;
+    ok = ok && r == 1 && T->submit(1);
+    const float sx = f8_scale(x, nullptr);
+    std::vector<float> xq(x.size());
+    for (size_t k = 0; k < x.size(); k++) xq[k] = e4m3_val(e4m3_enc(x[k] * (1.0f / sx))) * sx;
+    double worst = 0;
+    for (int i = 0; i < np && ok; i++) {
+        std::vector<float> y = down(Y[i], 0, (size_t)S * N[i]);
+        double mx = 0, err = 0;
+        for (int s = 0; s < S; s++)
+            for (int o = 0; o < N[i]; o++) {
+                double a = 0;
+                for (int k = 0; k < K; k++) a += (double)w[i][(size_t)o * K + k] * xq[(size_t)s * K + k];
+                mx = fmax(mx, fabs(a)); err = fmax(err, fabs(a - y[(size_t)s * N[i] + o]));
+            }
+        worst = fmax(worst, err / fmax(mx, 1e-30));
+    }
+    const int good = ok && worst < 2e-3;
+    printf("  %s ink2 f8mm S %d K %d, %d projections: %.2e\n", good ? "ok  " : "FAIL", S, K, np, worst);
+    if (!good) fails++;
+    for (int i = 0; i < np; i++) { if (t[i]) coli_cuda_tensor_free(t[i]); T->free(Y[i]); }
+    T->free(XB); T->free(scr); T->free(ws);
+}
+static void test_ctrl(int S, int D, int G, int z0, int f8 = 0) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof T->ink2_ctrl && T->ink2_ctrl)) return;
+    const int R = 64, D2 = 2 * D;
+    std::vector<float> cat = fvec((size_t)(z0 + G) * S * D2, 1.f);
+    std::vector<std::vector<float>> wd(G), wf(G), wg(G), cur(G), msg(G);
+    ColiCudaTensor *t[12] = {};
+    CcBuf *bcur[4] = {}, *bmsg[4] = {};
+    int ok = 1;
+    for (int g = 0; g < G; g++) {
+        wd[g] = fvec((size_t)R * D2, 0.05f); wf[g] = fvec((size_t)D * R, 0.3f); wg[g] = fvec((size_t)D * R, 0.3f);
+        cur[g] = fvec((size_t)S * D, 2.f); msg[g] = fvec((size_t)S * D, 2.f);
+        if (f8) {
+            const float sd = f8_scale(wd[g], nullptr), sgf = f8_scale(wf[g], &wg[g]);
+            ok = ok && upload_f8(&t[3 * g], wd[g], D2, R, sd) && upload_f8(&t[3 * g + 1], wf[g], R, D, sgf) && upload_f8(&t[3 * g + 2], wg[g], R, D, sgf);
+        }
+        else ok = ok && coli_cuda_tensor_upload(&t[3 * g], wd[g].data(), nullptr, 0, D2, R, 0) &&
+                  coli_cuda_tensor_upload(&t[3 * g + 1], wf[g].data(), nullptr, 0, R, D, 0) &&
+                  coli_cuda_tensor_upload(&t[3 * g + 2], wg[g].data(), nullptr, 0, R, D, 0);
+        bcur[g] = upf(cur[g]); bmsg[g] = upf(msg[g]);
+    }
+    CcBuf *bcat = upf(cat), *bgate = T->buf((size_t)G * S * R * 4, CC_DEV);
+    ok = ok && T->begin() && T->ink2_ctrl(t, G, bcat, z0, bgate, bcur, bmsg, bcur, S, D) == 1 && T->submit(1);
+    double err = 0, mx = 0;
+    for (int g = 0; g < G && ok; g++) {
+        std::vector<float> y = down(bcur[g], 0, (size_t)S * D);
+        for (int s = 0; s < S; s++) {
+            double z[64];
+            const float *cr = &cat[((size_t)(z0 + g) * S + s) * D2];
+            for (int r = 0; r < R; r++) { double a = 0; for (int i = 0; i < D2; i++) a += (double)wd[g][(size_t)r * D2 + i] * cr[i]; z[r] = a; }
+            for (int d = 0; d < D; d++) {
+                double f = 0, gg = 0;
+                for (int r = 0; r < R; r++) { f += wf[g][(size_t)d * R + r] * z[r]; gg += wg[g][(size_t)d * R + r] * z[r]; }
+                const double ref = (1 - tanh(f)) * cur[g][(size_t)s * D + d] + tanh(gg) * msg[g][(size_t)s * D + d];
+                err = fmax(err, fabs(ref - y[(size_t)s * D + d])); mx = fmax(mx, fabs(ref));
+            }
+        }
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 loop gates S %d D %d G %d slot %d%s", S, D, G, z0, f8 ? ", fp8" : "");
+    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, f8 ? 5e-3 : 2e-5, what);   /* fp8: half2 sums as the reference engine */
+    for (int g = 0; g < G; g++) { T->free(bcur[g]); T->free(bmsg[g]); for (int j = 0; j < 3; j++) if (t[3 * g + j]) coli_cuda_tensor_free(t[3 * g + j]); }
+    T->free(bcat); T->free(bgate);
+}
+
+/* ink2_post: a decode row's convolutions, clips and V norm in one launch against the ops one at a time (sconv and its
+ * division, or ink2_dconv; ink2_clip of q, r and K; norm of V): the rings the same bits, the rest within the reductions'
+ * order */
+static void test_post(int local) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_post) + sizeof T->ink2_post && T->ink2_post)) return;
+    const int H = 24, KV = 8, hd = 128, dr = 16, K = 4, C = KV * hd, nh = K - 1, vs = C + 8;
+    const int qw = 4, rw = qw + H * hd, cwk = rw + H * dr, cwv = cwk + C * K, np = cwv + C * K;
+    const int rk = 2, rv = rk + C * nh, nr = rv + C * nh;
+    std::vector<float> q = fvec((size_t)H * hd, 2.f), r = fvec((size_t)H * dr, 2.f), kv = fvec((size_t)vs + C, 1.f),
+                       prm = fvec((size_t)np, 0.5f), ring = fvec((size_t)nr, 1.f), dyn = fvec((size_t)2 * KV * K, 0.3f);
+    for (int i = qw; i < cwk; i++) prm[i] = 0.5f + fabsf(prm[i]);
+    const float qk = 3.f, rel = 2.f, eps = 1e-6f, fc = sqrtf((float)(local ? K + 1 : 2 * K + 1));
+    CcBuf *b1[6] = {upf(q), upf(r), upf(kv), upf(dyn), upf(prm), upf(ring)}, *b2[6] = {upf(q), upf(r), upf(kv), upf(dyn), upf(prm), upf(ring)};
+    CcInk2Post pp = {H, KV, hd, dr, vs, K, local, qw, rw, cwk, cwv, rk, rv, 0, KV * K, qk, rel, fc, eps};
+    int ok = T->begin() && T->ink2_post(b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], &pp) == 1 && T->submit(1);
+    ok = ok && T->begin();
+    for (int bank = 0; bank < 2 && ok; bank++) {
+        const int xo = bank ? vs : 0, wo = bank ? cwv : cwk, ro = bank ? rv : rk;
+        if (local) {
+            CcSconv p1 = {0, 1, C, K, xo, C, wo, ro, 0, 1.f}, p2 = {2, 0, 0, 0, xo, 0, 0, 0, C, fc};
+            ok = T->sconv(b2[2], b2[4], b2[5], &p1) && T->sconv(b2[2], nullptr, nullptr, &p2);
+        } else {
+            CcInk2Dconv p1 = {1, C, K, hd, xo, C, bank ? KV * K : 0, KV * K, wo, ro, fc};
+            ok = T->ink2_dconv(b2[2], b2[3], b2[4], b2[5], &p1);
+        }
+    }
+    CcInk2Clip qc = {H, hd, H, 0, H * hd, 1, qw, qk}, rc = {H, dr, H, 0, H * dr, 1, rw, rel}, kc = {KV, hd, KV, 0, C, 0, 0, qk};
+    CcNorm vn = {KV, hd, KV, vs, C, hd, vs, C, hd, 0, 0, 2, eps, 1.f};
+    ok = ok && T->ink2_clip(b2[0], b2[4], &qc) && T->ink2_clip(b2[1], b2[4], &rc) && T->ink2_clip(b2[2], nullptr, &kc) &&
+         T->norm(b2[2], b2[4], b2[2], &vn) && T->submit(1);
+    const size_t ns[6] = {q.size(), r.size(), kv.size(), 0, 0, ring.size()};
+    const char *nm[6] = {"q", "r", "K and V", "", "", "rings"};
+    for (int j = 0; j < 6; j++) {
+        if (!ns[j]) continue;
+        std::vector<float> a = down(b1[j], 0, ns[j]), b = down(b2[j], 0, ns[j]);
+        char what[96]; snprintf(what, sizeof what, "ink2 post %s, %s", local ? "local" : "global", nm[j]);
+        if (j == 5) {
+            size_t diff = 0;
+            for (size_t i = 0; i < a.size(); i++) diff += memcmp(&a[i], &b[i], 4) != 0;
+            printf("  %s %s: %zu floats differ\n", ok && !diff ? "ok  " : "FAIL", what, diff);
+            if (!ok || diff) fails++;
+        } else check(ok ? rel_to_max(a.data(), b.data(), a.size()) : 1e30, 1e-6, what);
+    }
+    for (int j = 0; j < 6; j++) { T->free(b1[j]); T->free(b2[j]); }
+}
+
+/* ink2_sconv_add: one row's convolution, division and add in one launch against sconv's modes 0 and 2 and ew's add: the
+ * same bits, the rings too */
+static void test_sconv_add(int C, int CK, int add) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_sconv_add) + sizeof T->ink2_sconv_add && T->ink2_sconv_add)) return;
+    const int nh = CK - 1, xo = 8, wo = 4, ro = 2, ao = 16, yo = 0;
+    const float fc = sqrtf((float)(CK + 1));
+    std::vector<float> x = fvec((size_t)xo + C, 1.f), w = fvec((size_t)wo + (size_t)C * CK, 0.5f), ring = fvec((size_t)ro + (size_t)C * nh, 1.f),
+                       a = fvec((size_t)ao + C, 1.f), y = fvec((size_t)C, 1.f);
+    CcBuf *X1 = upf(x), *W = upf(w), *R1 = upf(ring), *A = upf(a), *Y1 = upf(y), *X2 = upf(x), *R2 = upf(ring), *Y2 = upf(y);
+    CcSconvAdd sp = {C, CK, xo, wo, ro, ao, yo, add, fc};
+    int ok = T->begin() && T->ink2_sconv_add(X1, W, R1, add ? A : nullptr, Y1, &sp) == 1 && T->submit(1);
+    CcSconv p1 = {0, 1, C, CK, xo, C, wo, ro, 0, 1.f}, p2 = {2, 0, 0, 0, xo, 0, 0, 0, C, fc};
+    CcEw ew = {CC_EW_ADD, C, C, 1, 0, 1, yo, ao, xo, 0, 0, 1.f};
+    CcRegion rg = {(size_t)yo, (size_t)xo, (size_t)C};
+    ok = ok && T->begin() && T->sconv(X2, W, R2, &p1) && T->sconv(X2, nullptr, nullptr, &p2) &&
+         (add ? T->ew(Y2, A, X2, nullptr, nullptr, &ew) : T->copy_regions(Y2, X2, &rg, 1)) && T->submit(1);
+    std::vector<float> y1 = down(Y1, 0, C), y2 = down(Y2, 0, C), r1 = down(R1, 0, ring.size()), r2 = down(R2, 0, ring.size()),
+                       x1 = down(X1, 0, x.size());
+    size_t dy = 0, dr = 0, dx = 0;
+    for (int i = 0; i < C; i++) dy += memcmp(&y1[i], &y2[i], 4) != 0;
+    for (size_t i = 0; i < r1.size(); i++) dr += memcmp(&r1[i], &r2[i], 4) != 0;
+    for (size_t i = 0; i < x.size(); i++) dx += memcmp(&x1[i], &x[i], 4) != 0;
+    const int good = ok && !dy && !dr && !dx;
+    printf("  %s ink2 sconv add C %d CK %d add %d: %zu outputs, %zu ring floats differ, x changed %zu\n", good ? "ok  " : "FAIL", C, CK, add, dy, dr, dx);
+    if (!good) fails++;
+    CcBuf *bs[8] = {X1, W, R1, A, Y1, X2, R2, Y2};
+    for (CcBuf *b : bs) T->free(b);
+}
+
+/* ink2_topk against a sort on the host: the larger first, of two equal the lower index; ties (values rounded to a few
+ * levels), fewer values than 128, more equal ones than its room (over), three calls on one scratch */
+static void test_topk(long n, int levels, int expect_over) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_topk) + sizeof T->ink2_topk && T->ink2_topk)) return;
+    CcBuf *scr = T->buf((size_t)(8192 + 4) * 4 + (size_t)4096 * 8, CC_DEV), *out = T->buf((size_t)(2 + 256) * 4, CC_DEV);
+    int ok = scr && out && T->begin() && T->zero(scr, 0, 8192 + 4) && T->submit(1);
+    for (int call = 0; call < 3 && ok; call++) {
+        std::vector<float> x = fvec((size_t)n, 20.f);
+        if (levels > 0) for (auto &v : x) v = floorf(v * levels / 20.f);
+        if (call == 1 && n > 10) x[n / 2] = -INFINITY;
+        CcBuf *X = upf(x);
+        ok = T->begin() && T->ink2_topk(X, n, scr, out) == 1 && T->submit(1);
+        std::vector<float> o = down(out, 0, 2 + 256);
+        int no, over; memcpy(&no, &o[0], 4); memcpy(&over, &o[1], 4);
+        std::vector<long> idx((size_t)n);
+        for (long i = 0; i < n; i++) idx[(size_t)i] = i;
+        std::stable_sort(idx.begin(), idx.end(), [&](long a, long b) { return x[(size_t)a] > x[(size_t)b]; });
+        const int want = n < 128 ? (int)n : 128;
+        size_t bad = 0;
+        if (expect_over) bad = over != 1;
+        else {
+            bad += over != 0 || no != want;
+            for (int k = 0; k < want && !bad; k++) {
+                int id; float v; memcpy(&v, &o[2 + 2 * k], 4); memcpy(&id, &o[3 + 2 * k], 4);
+                bad += id != (int)idx[(size_t)k] || memcmp(&v, &x[(size_t)idx[(size_t)k]], 4) != 0;
+            }
+        }
+        printf("  %s ink2 topk n %ld levels %d call %d: %d out, over %d\n", ok && !bad ? "ok  " : "FAIL", n, levels, call, no, over);
+        if (!ok || bad) fails++;
+        T->free(X);
+    }
+    T->free(scr); T->free(out);
+}
+
+/* ink2_softcap against the host's tanhf(x / cap) * cap (ink2_head_post) */
+static void test_softcap(long n, float cap) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_softcap) + sizeof T->ink2_softcap && T->ink2_softcap)) return;
+    std::vector<float> x = fvec((size_t)n + 3, 40.f);
+    CcBuf *X = upf(x);
+    int ok = T->begin() && T->ink2_softcap(X, 3, n, cap) == 1 && T->submit(1);
+    std::vector<float> y = down(X, 0, (size_t)n + 3);
+    double err = 0;
+    for (long i = 0; i < n + 3 && ok; i++) {
+        const float r = i < 3 ? x[i] : tanhf(x[i] / cap) * cap;
+        err = fmax(err, fabs((double)r - y[i]));
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 softcap n %ld cap %g", n, cap);
+    check(ok ? err / cap : 1e30, 1e-6, what);
+    T->free(X);
+}
+
+/* ink2_mix_pre against two ink2_mix_n with their norms beside them: the same bits (a: 4 queries, half 1; b: 3, half 0;
+ * qsb 0 a sliding layer's one query for the three) */
+static void test_mix_pre(int S, int D, int nba, int nbb, int qsb0) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_mix_pre) + sizeof T->ink2_mix_pre && T->ink2_mix_pre)) return;
+    const int maxb = 16, qsb = qsb0 ? D : 0;
+    std::vector<float> xa = fvec((size_t)S * D, 2.f), xb = fvec((size_t)S * D, 2.f), ba = fvec((size_t)S * maxb * D, 2.f),
+                       bb = fvec((size_t)S * maxb * D, 2.f), prm = fvec((size_t)8 * D, 1.f);
+    CcBuf *XA = upf(xa), *XB = upf(xb), *BA = upf(ba), *BB = upf(bb), *P = upf(prm);
+    CcBuf *y1[7], *y2[7], *C1 = T->buf((size_t)4 * S * 2 * D * 4, CC_DEV), *C2 = T->buf((size_t)4 * S * 2 * D * 4, CC_DEV);
+    for (int j = 0; j < 7; j++) { y1[j] = T->buf((size_t)S * D * 4, CC_DEV); y2[j] = T->buf((size_t)S * D * 4, CC_DEV); }
+    const float sc = 1.f / sqrtf((float)D);
+    CcInk2Mix pa = {S, D, nba, 0, D, 0, maxb * D, 0, 0, D, 1e-6f, sc}, pb = {S, D, nbb, 0, D, 0, maxb * D, 4 * D, 0, D, 1e-6f, sc};
+    int ok = C1 && C2 && T->begin() && T->ink2_mix_pre(XA, BA, y1, 4, D, &pa, XB, BB, y1 + 4, 3, qsb, &pb, P, C1, 1e-5f) == 1 && T->submit(1);
+    ok = ok && T->begin() && T->ink2_mix_n(XA, BA, P, y2, 4, D, C2, 0, 1, 1e-5f, &pa) == 1 &&
+         T->ink2_mix_n(XB, BB, P, y2 + 4, 3, qsb, C2, 0, 0, 1e-5f, &pb) == 1 && T->submit(1);
+    size_t dy = 0, dc = 0;
+    for (int j = 0; j < 7 && ok; j++) {
+        std::vector<float> a = down(y1[j], 0, (size_t)S * D), b = down(y2[j], 0, (size_t)S * D);
+        for (size_t k = 0; k < a.size(); k++) dy += memcmp(&a[k], &b[k], 4) != 0;
+    }
+    if (ok) {
+        std::vector<float> a = down(C1, 0, (size_t)4 * S * 2 * D), b = down(C2, 0, (size_t)4 * S * 2 * D);
+        for (int z = 0; z < 4; z++) for (int s = 0; s < S; s++) for (int h = 0; h < 2; h++) {
+            if (z == 3 && h == 0) continue;   /* slot 3's state half is not the mixes' */
+            for (int d = 0; d < D; d++) { const size_t k = (((size_t)z * S + s) * 2 + h) * D + d; dc += memcmp(&a[k], &b[k], 4) != 0; }
+        }
+    }
+    const int good = ok && !dy && !dc;
+    printf("  %s ink2 mix pre S %d D %d nb %d %d%s: %zu outputs, %zu norms differ\n", good ? "ok  " : "FAIL", S, D, nba, nbb,
+           qsb0 ? "" : ", one query", dy, dc);
+    if (!good) fails++;
+    for (int j = 0; j < 7; j++) { T->free(y1[j]); T->free(y2[j]); }
+    CcBuf *bs[7] = {XA, XB, BA, BB, P, C1, C2};
+    for (CcBuf *b : bs) T->free(b);
+}
+
+/* ink2_moe_join against cc_moe's parts 2 then ink2_sconv_add: the same bits (a slot off the device, one -1) */
+static void test_moe_join(int D, int K, int E, int esc = 0) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_moe_join) + sizeof T->ink2_moe_join && T->ink2_moe_join)) return;
+    const int I = 64, CK = 4, nh = CK - 1, t_off = E, io = 3 * K;
+    /* esc: each expert's pair of scales after the entries (cc_moe's esc_off), down's the second */
+    const size_t eo = (size_t)2 * E * sizeof(CcExpert), tb = eo + (esc ? (size_t)2 * E * 8 : 0);
+    std::vector<unsigned char> tab(tb);
+    for (int e = 0; e < 2 * E; e++) {
+        CcExpert x; memset(&x, 0, sizeof x); x.g = (e % 7 == 3) ? nullptr : (const void *)(uintptr_t)64;
+        memcpy(tab.data() + (size_t)e * sizeof x, &x, sizeof x);
+        if (esc) { const float pr[2] = {1.f, 0.5f + 0.01f * e}; memcpy(tab.data() + eo + (size_t)e * 8, pr, 8); }
+    }
+    std::vector<int> ids((size_t)io + K);
+    for (int k = 0; k < K; k++) ids[io + k] = k == 2 ? -1 : (k * 5 + 1) % E;
+    std::vector<float> w = fvec((size_t)io + K, 1.f), hid = fvec((size_t)K * I + (size_t)K * D, 1.f), cw = fvec((size_t)4 + (size_t)D * CK, 0.5f),
+                       ring = fvec((size_t)2 + (size_t)D * nh, 1.f), a = fvec((size_t)D, 1.f), y = fvec((size_t)D, 1.f);
+    CcBuf *bt = T->buf(tab.size(), CC_DEV), *bi = T->buf(ids.size() * 4, CC_DEV);
+    int ok = bt && bi && T->begin() && T->write(bt, 0, tab.data(), tab.size()) && T->write(bi, 0, ids.data(), ids.size() * 4) && T->submit(1);
+    CcBuf *bw = upf(w), *bh = upf(hid), *bc = upf(cw), *R1 = upf(ring), *R2 = upf(ring), *A = upf(a), *Y1 = upf(y), *Y2 = upf(y),
+          *my = T->buf((size_t)D * 4, CC_DEV);
+    CcMoe mp;
+    memset(&mp, 0, sizeof mp);
+    mp.S = 1; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 1; mp.parts = 2; mp.t_off = t_off; mp.x_row = D; mp.i_off = io; mp.i_row = K;
+    mp.w_off = io; mp.w_row = K; mp.y_row = D; mp.h_off = -1; mp.E = E;
+    if (esc) { mp.esc_off = (int)eo; mp.act = 1; mp.act_a = mp.act_b = 1.f; }
+    CcSconvAdd q = {D, CK, 0, 4, 2, 0, 0, 1, sqrtf((float)(CK + 1))};
+    ok = ok && T->begin() && T->ink2_moe_join(bt, bi, bw, bh, bc, R1, A, Y1, &mp, &q) == 1 && T->submit(1);
+    ok = ok && T->begin() && T->moe(bt, nullptr, bi, bw, bh, my, nullptr, &mp) && T->ink2_sconv_add(my, bc, R2, A, Y2, &q) == 1 && T->submit(1);
+    std::vector<float> y1 = down(Y1, 0, D), y2 = down(Y2, 0, D), r1 = down(R1, 0, ring.size()), r2 = down(R2, 0, ring.size());
+    size_t dy = 0, dr = 0;
+    for (int i = 0; i < D; i++) dy += memcmp(&y1[i], &y2[i], 4) != 0;
+    for (size_t i = 0; i < r1.size(); i++) dr += memcmp(&r1[i], &r2[i], 4) != 0;
+    const int good = ok && !dy && !dr;
+    printf("  %s ink2 moe join D %d K %d%s: %zu outputs, %zu ring floats differ\n", good ? "ok  " : "FAIL", D, K, esc ? ", scales" : "", dy, dr);
+    if (!good) fails++;
+    CcBuf *bs[11] = {bt, bi, bw, bh, bc, R1, R2, A, Y1, Y2, my};
+    for (CcBuf *b : bs) T->free(b);
+}
+
+/* matmul_multi_x: one row's Q8_0 matmuls, each of its own x, in one launch against each alone: the same bits */
+static void test_multi_x(int I) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, matmul_multi_x) + sizeof T->matmul_multi_x && T->matmul_multi_x)) return;
+    const int n = 5, Os[5] = {3072, 384, 3072, 1024, 1024}, rb = I / 32 * 34;
+    static const uint16_t scl[3] = {0x2400, 0x2800, 0x2C00};
+    ColiCudaTensor *t[5] = {}; CcBuf *x[5], *y1[5], *y2[5];
+    size_t xo[5], yo[5];
+    int ok = 1;
+    for (int k = 0; k < n; k++) {
+        std::vector<uint8_t> w8((size_t)Os[k] * rb);
+        for (int o = 0; o < Os[k]; o++) for (int b = 0; b < I / 32; b++) {
+            uint8_t *blk = w8.data() + (size_t)o * rb + (size_t)b * 34;
+            memcpy(blk, &scl[(o + b + k) % 3], 2);
+            for (int j = 0; j < 32; j++) blk[2 + j] = (uint8_t)(int8_t)(rnd() % 241 - 120);
+        }
+        ok = ok && coli_cuda_tensor_upload(&t[k], w8.data(), NULL, 108, I, Os[k], 0);
+        x[k] = k < 3 ? (k == 0 ? upf(fvec((size_t)I + 8, 2.f)) : x[0]) : upf(fvec((size_t)I + 8, 2.f));
+        xo[k] = k < 3 ? 0 : 4 * (k - 2);
+        y1[k] = T->buf((size_t)Os[k] * 4 + 64, CC_DEV); y2[k] = T->buf((size_t)Os[k] * 4 + 64, CC_DEV); yo[k] = 4;
+    }
+    ok = ok && T->begin() && T->matmul_multi_x(t, n, x, xo, y1, yo) == 1 && T->submit(1);
+    for (int k = 0; k < n && ok; k++) ok = T->begin() && T->matmul(t[k], x[k], xo[k], y2[k], yo[k], 1) && T->submit(1);
+    size_t d = 0;
+    for (int k = 0; k < n && ok; k++) {
+        std::vector<float> a = down(y1[k], 4, Os[k]), b = down(y2[k], 4, Os[k]);
+        for (int o = 0; o < Os[k]; o++) d += memcmp(&a[o], &b[o], 4) != 0;
+    }
+    printf("  %s matmul_multi_x Q8_0 I %d, 5 matrices, 3 inputs: %zu outputs differ from each alone\n", ok && !d ? "ok  " : "FAIL", I, d);
+    if (!ok || d) fails++;
+    for (int k = 0; k < n; k++) { if (k == 0 || k >= 3) T->free(x[k]); T->free(y1[k]); T->free(y2[k]); coli_cuda_tensor_free(t[k]); }
+}
+
+/* ink2_norm_n: nn RMS norms in one launch against double */
+static void test_norm_n(int nn, int S, int D) {
+    if (!(T->size >= offsetof(ColiCudaChainOps, ink2_norm_n) + sizeof T->ink2_norm_n && T->ink2_norm_n)) return;
+    const float eps = 1e-6f;
+    std::vector<float> w = fvec((size_t)4 + 3 * D, 1.f);
+    CcBuf *bw = upf(w), *bx[3] = {}, *by[3] = {};
+    std::vector<std::vector<float>> xs(nn);
+    int off[3];
+    for (int k = 0; k < nn; k++) { xs[k] = fvec((size_t)S * D, 3.f); bx[k] = upf(xs[k]); by[k] = T->buf((size_t)S * D * 4, CC_DEV); off[k] = 4 + k * D; }
+    int ok = T->begin() && T->ink2_norm_n(bx, by, bw, off, nn, S, D, eps) == 1 && T->submit(1);
+    double err = 0, mx = 0;
+    for (int k = 0; k < nn && ok; k++) {
+        std::vector<float> y = down(by[k], 0, (size_t)S * D);
+        for (int s2 = 0; s2 < S; s2++) {
+            double ss = 0;
+            for (int d = 0; d < D; d++) ss += (double)xs[k][(size_t)s2 * D + d] * xs[k][(size_t)s2 * D + d];
+            const double inv = 1.0 / sqrt(ss / D + eps);
+            for (int d = 0; d < D; d++) {
+                const double r = xs[k][(size_t)s2 * D + d] * inv * w[(size_t)off[k] + d];
+                err = fmax(err, fabs(r - y[(size_t)s2 * D + d])); mx = fmax(mx, fabs(r));
+            }
+        }
+    }
+    char what[96]; snprintf(what, sizeof what, "ink2 norm n %d norms of %d rows of %d", nn, S, D);
+    check(ok ? err / (mx > 0 ? mx : 1) : 1e30, 2e-6, what);
+    for (int k = 0; k < nn; k++) { T->free(bx[k]); T->free(by[k]); }
+    T->free(bw);
 }
 
 static void test_clip(int rows, int per_row, int n, int has_w, float thr) {
@@ -326,7 +954,8 @@ static void test_rows_attn(int R, int H, int KVH, int hd, int dr, int ext, int w
     int top = 0; for (int s = 0; s < R; s++) if (pos[s] > top) top = pos[s];
     const int nmax = window > 0 ? window : top + 1, need = (nmax + 127) / 128;
     int nc = 1; if (split && need > 1) { nc = 4; while (nc < need) nc <<= 1; }
-    CcBuf *part = nc >= 2 ? T->buf((size_t)R * H * nc * (hd + 2) * 4, CC_DEV) : NULL;
+    /* the partials' room for the split-K's 32 parts too (ccg_relattn_gqa_k's, as the chain reserves it) */
+    CcBuf *part = nc >= 2 ? T->buf((size_t)R * H * (nc > 32 ? nc : 32) * (hd + 2) * 4, CC_DEV) : NULL;
     CcBuf *kt = addr_tab(kb), *vt = addr_tab(vb), *bpos = T->buf((size_t)R * 4, CC_UP);
     memcpy(T->ptr(bpos), pos.data(), (size_t)R * 4);
     if (kv16) T->relattn_kv16(1);
@@ -388,12 +1017,13 @@ static void test_loopgate(int rows, int D, int inplace) {
 
 int main(void) {
     T = coli_cuda_chain_ops();
-    if (!T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
+    int dev = 0;   /* the backend too: the loop gates' tests upload f32 matrices (coli_cuda_tensor_upload) */
+    if (!coli_cuda_init(&dev, 1) || !T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
     if (T->size < offsetof(ColiCudaChainOps, ink2_dconv) + sizeof T->ink2_dconv || !T->sconv || !T->relattn) {
         printf("cuda-inkc-check: the module has no Inkling ops\n"); return 1;
     }
     printf("sconv\n");
-    test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
+    test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(3000, 4, 300, 41); test_sconv(70, 9, 17, 20); test_sconv(50, 1, 33, 2); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
     printf("relattn\n");
     test_relattn(1, 0, 0, 64, 16, 4, 32, 0);
     test_relattn(5, 200, 0, 300, 32, 16, 64, 0);
@@ -409,12 +1039,22 @@ int main(void) {
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);
     test_relattn_h(70, 1100, 1024, 1024, 128, 16, 1024, 1, 6, 2);
     test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);
+    /* Inkling-2-Mini's decode: 24 heads on 8 KV heads of 128, d_rel 16, ext 1024, the sink; a global layer at 650 and
+     * 13500 positions, a sliding one over its window of 512 on a wrapped ring, and two and eight rows */
+    test_relattn_h(1, 650, 0, 651, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(1, 13500, 0, 13501, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(1, 3000, 512, 512, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(2, 900, 0, 902, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(8, 2047, 512, 512, 128, 16, 1024, 0, 24, 8);
     test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);
     test_relattn_h(30, 300, 0, 400, 32, 8, 100, 0, 8, 4);
     test_relattn_h(19, 140, 100, 100, 64, 16, 100, 1, 8, 2);
     test_relattn_h(17, 40, 0, 64, 256, 64, 32, 1, 3, 1);
     test_relattn_h(9, 600, 0, 700, 128, 16, 512, 1, 24, 8);
     test_relattn_h(1, 1500, 0, 1501, 128, 16, 1024, 1, 24, 8);   /* the split decode on the KV heads */
+    test_relattn_h(300, 700, 0, 1100, 128, 16, 1024, 1, 24, 8);   /* a prompt chunk on the tensor cores: global, rings and chunk */
+    test_relattn_h(200, 1300, 512, 512, 128, 16, 1024, 1, 24, 8); /* ... a window's layer */
+    test_relattn_h(130, 0, 0, 256, 128, 16, 1024, 0, 6, 2);      /* ... the chunk alone, no sink */
     test_relattn_h(4, 2000, 1024, 1024, 128, 16, 1024, 1, 24, 8);
     test_relattn_h(8, 700, 0, 708, 64, 8, 64, 0, 8, 2);
     /* the rows ops: each row of its own conversation (KV_SLOTS places), with and without the split, a sliding window,
@@ -436,6 +1076,19 @@ int main(void) {
     test_loopgate(1, 2048, 0); test_loopgate(3, 300, 1);
     printf("ink2 mix, clip, dconv\n");
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
+    test_mix(1, 2304, 4, 1); test_mix(3, 4608, 8, 1); test_mix(2, 300, 15, 1);
+    test_ctrl(1, 2304, 3, 0); test_ctrl(1, 2304, 1, 3); test_ctrl(8, 2304, 3, 0); test_ctrl(3, 512, 1, 3);
+    test_ctrl(1, 2304, 3, 0, 1); test_ctrl(1, 2304, 1, 3, 1); test_ctrl(8, 2304, 3, 0, 1); test_ctrl(3, 512, 1, 3, 1);
+    test_post(1); test_post(0);
+    test_sconv_add(2304, 4, 1); test_sconv_add(2304, 4, 0); test_sconv_add(1000, 3, 1);
+    test_moe_join(2304, 8, 64); test_moe_join(1024, 10, 32); test_moe_join(2304, 8, 64, 1);
+    test_softcap(200000, 30.f); test_softcap(1000, 15.f);
+    { const int a[5] = {3072, 384, 3072, 512, 512}, b[1] = {2304}, c[2] = {200, 72}; test_f8mv(2304, 5, a); test_f8mv(3072, 1, b); test_f8mv(4096, 2, c);
+      const int d[3] = {3072, 384, 512}, e[1] = {2304}; test_f8mm(100, 2304, 3, d); test_f8mm(1024, 3072, 1, e); test_f8mm(9, 2304, 1, e); }
+    test_topk(200058, 0, 0); test_topk(200058, 4000, 0); test_topk(50, 0, 0); test_topk(10000, 1, 1);
+    test_mix_pre(1, 2304, 5, 9, 1); test_mix_pre(1, 2304, 0, 3, 0); test_mix_pre(4, 512, 15, 15, 1);
+    test_multi_x(2304); test_multi_x(1024);
+    test_norm_n(3, 1, 2304); test_norm_n(1, 1, 2304); test_norm_n(3, 5, 512);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

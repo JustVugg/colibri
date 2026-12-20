@@ -1675,7 +1675,9 @@ static void host_pairs_case(double tol) {
         printf("  %-16s %d pairs of %d experts: grouped %s one by one, worst relative error %.2e against the float reference\n",
                nm[c], NP, NE, diff ? "DIFFERS from" : "the same bits as", worst);
         CHECK(!diff, "host pairs %s: the grouped pairs are not the bits of each on its own", nm[c]);
-        CHECK(worst < (ty[c][0] == -12 && tol > 1e-5 ? 1e-5 : tol), "host pairs %s: relative error %.3g", nm[c], worst);
+        /* FP8: the float form only; IQ2_XXS: the Q8_K dot (COLI_VK_HOST_Q8K, on), the integer form's error whichever form */
+        const double tc = ty[c][0] == -12 && tol > 1e-5 ? 1e-5 : ty[c][0] == GQ_IQ2_XXS && tol < 5e-2 ? 5e-2 : tol;
+        CHECK(worst < tc, "host pairs %s: relative error %.3g", nm[c], worst);
         free(x); free(gs); free(hs); free(all); free(one); free(hr);
         for (int e = 0; e < NE; e++) { mat_free(&xe[e].g); mat_free(&xe[e].u); mat_free(&xe[e].d); }
     }

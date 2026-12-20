@@ -141,10 +141,10 @@ static int cu_open(void) {
     if (cudaStreamCreateWithFlags(&C.xs, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&C.cs, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreate(&C.e0) != cudaSuccess || cudaEventCreate(&C.e1) != cudaSuccess) return 0;
-    std::vector<bd_u32> t(BDT_WORDS);
-    bdtab_fill(t.data(), NULL);
-    if (cudaMalloc(&C.tab, (size_t)BDT_WORDS * 4) != cudaSuccess ||
-        cudaMemcpy(C.tab, t.data(), (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+    std::vector<bd_u32> t(BDT_CU_WORDS);
+    bd_cu_tab_fill(t.data());
+    if (cudaMalloc(&C.tab, (size_t)BDT_CU_WORDS * 4) != cudaSuccess ||
+        cudaMemcpy(C.tab, t.data(), (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
     for (int k = 0; k < CU_POOLS; k++) { vka_pool_init(&C.pool[k].p, CU_BLOCK, 0); C.pool[k].host = k == 5; }
     C.pool[1].on = C.pool[4].on = 1;
     C.pool[5].on = C.mapped;
@@ -196,13 +196,13 @@ static int cu_dev2_open_env(void) {
     C2.dev = dev; C2.integrated = pr.integrated; C2.total = pr.totalGlobalMem;
     snprintf(C2.name, sizeof C2.name, "%.200s%s", pr.name, dev == C.dev ? " (the same card)" : "");
     C2.smem_max = pr.sharedMemPerBlockOptin > 48 * 1024 ? (size_t)pr.sharedMemPerBlockOptin : 48 * 1024;
-    std::vector<bd_u32> t(BDT_WORDS);
-    bdtab_fill(t.data(), NULL);
+    std::vector<bd_u32> t(BDT_CU_WORDS);
+    bd_cu_tab_fill(t.data());
     const int ok = cudaStreamCreateWithFlags(&C2.xs, cudaStreamNonBlocking) == cudaSuccess &&
                    cudaStreamCreateWithFlags(&C2.cs, cudaStreamNonBlocking) == cudaSuccess &&
                    cudaEventCreate(&C2.e0) == cudaSuccess && cudaEventCreate(&C2.e1) == cudaSuccess &&
-                   cudaMalloc(&C2.tab, (size_t)BDT_WORDS * 4) == cudaSuccess &&
-                   cudaMemcpy(C2.tab, t.data(), (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                   cudaMalloc(&C2.tab, (size_t)BDT_CU_WORDS * 4) == cudaSuccess &&
+                   cudaMemcpy(C2.tab, t.data(), (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice) == cudaSuccess;
     cu_set();
     if (!ok) { cudaGetLastError(); return 0; }
     const char *f = getenv("COLI_VK_DEV2_FAULT");
