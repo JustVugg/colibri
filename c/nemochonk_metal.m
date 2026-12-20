@@ -8,7 +8,7 @@
  * slots of a cache of our own the CPU fills from the mapping (a clock picks the victim), as the CUDA path's.
  * A token: the blocks' kernels in order (metal/nemochonk.metal), the command buffer handed in at each MoE router,
  * whose logits the CPU reads to pick the experts, the latent and the shared expert running meanwhile; the indexer's
- * top keys picked by the CPU from the GPU's logits. The prompt a token at a time. Not here (the engine's CPU or
+ * top keys picked by the CPU from the GPU's logits. The prompt in chunks (p_chunk). Not here (the engine's CPU or
  * nothing): the MTP head, the verify steps, the vision tower.
  *
  * NCM_PROF=1: every dispatch its own command buffer, the GPU's time by kernel at the end (slow, a profile only). */
@@ -40,12 +40,18 @@ typedef struct { uint32_t T, H, hd, kd, sel; float sc; } NcAtt;
 typedef struct { uint32_t T, IH, IHD; } NcDsa;
 typedef struct { uint32_t L, I, K; float clamp; uint64_t stride; uint32_t slot[16]; float wt[16]; } NcEx;
 typedef struct { uint32_t L, I, K; float clamp; uint64_t off[16]; float wt[16]; } NcExV;
+typedef struct { uint32_t I, O, kind, S, act, add, ldy; float clamp; } NcMm;
+typedef struct { uint32_t dv, nh, S, qw, kw, vw, gw, dw, bw; float eps; } NcGdpB;
+typedef struct { uint32_t pos0, Tm, H, hd, kd, sel, topk; float sc; } NcAttB;
+typedef struct { uint32_t pos0, Tm, IH, IHD; } NcDsaB;
+typedef struct { uint32_t L, I, ne; float clamp; uint32_t start[13]; uint64_t off[12]; } NcExB;
 
 static id<MTLDevice> g_dev;
 static id<MTLCommandQueue> g_q;
 static id g_rs;   /* id<MTLResidencySet>: the weights' views, the slots, the state */
 static id<MTLComputePipelineState> P_mv, P_mvw, P_mvm, P_wrrd, P_rdrms, P_rms, P_gdpc, P_score, P_soft, P_aout, P_ln,
-    P_dkey, P_dq, P_dlog, P_ex1, P_ex2, P_ex1v, P_ex2v;
+    P_dkey, P_dq, P_dlog, P_ex1, P_ex2, P_ex1v, P_ex2v,
+    P_mm, P_prd, P_pwr, P_prms, P_pgdp, P_pscore, P_psoft, P_paout, P_pln, P_pdkey, P_pdq, P_pdlog, P_pex1, P_pex2, P_pcomb;
 static size_t g_page;
 static float g_clamp;
 static NcHost g_host;
@@ -79,6 +85,11 @@ static double g_wait_s, g_load_s, g_gpu_s;
 static long long g_ncb;
 static int g_exview;   /* the experts read from the mapping (the page cache their cache); NCM_EXVIEW=0 the slots */
 static void **g_exv; static size_t *g_exo; static long long g_excopy;
+/* the prompt's chunks (p_chunk): g_C rows a chunk, their buffers */
+static int g_C;
+static id<MTLBuffer> cS, cx, csc, cU, cq, ck, cv, cgt, cdec, cbeta, cy, cao, cp, cxn, cdq, cdk, cdw, cdwq, cdlg, csel, ccnt,
+    cglog, clat, csh, ch, cout, cpr, cpi, cwt, cacc;
+static int g_Tm;   /* cp's keys a row */
 
 static double ncm_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
@@ -328,6 +339,39 @@ static int slot_victim(const int *keep, int nk) {
         return s;
     }
 }
+/* the router's top K of its logits (sigmoid, the bias picks, the sigmoid weighs): ids, weights, their sum */
+static void route(const NcModel *m, const Block *B, const float *lg0, int *ids, float *w, float *sum) {
+    const int E = m->nexp, K = m->topk;
+    float lg[1024], key[1024]; *sum = 0;
+    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg0[e])); key[e] = lg[e] + B->bias[e]; }
+    for (int k = 0; k < K; k++) {
+        int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
+        ids[k] = bi; w[k] = lg[bi]; *sum += w[k]; key[bi] = -INFINITY;
+    }
+}
+/* expert e's view (made the first time it is picked, kept) and the offset of its w1 in it */
+static id<MTLBuffer> exview(const NcModel *m, const Block *B, const GB *G, int e, uint64_t *off) {
+    const size_t ix = (size_t)G->moe * m->nexp + e;
+    if (!g_exv[ix]) {
+        g_misses++;
+        const Expert *X = &B->ex[e];
+        const uint8_t *p = X->w1; uintptr_t base = (uintptr_t)p & ~(uintptr_t)(g_page - 1);
+        id<MTLBuffer> b;
+        if (X->s1 == X->w1 + g_w1b && X->w2 == X->s1 + g_s1b && X->s2 == X->w2 + g_w2b) {   /* a slot's layout */
+            size_t len = (((uintptr_t)p + g_stride + g_page - 1) & ~(uintptr_t)(g_page - 1)) - base;
+            b = [g_dev newBufferWithBytesNoCopy:(void *)base length:len options:MTLResourceStorageModeShared deallocator:nil];
+            g_exo[ix] = (uintptr_t)p - base;
+        } else {   /* its tensors apart (two files): a copy in that layout, once */
+            b = [g_dev newBufferWithLength:g_stride options:MTLResourceStorageModeShared];
+            if (b) slot_copy((uint8_t *)b.contents, X);
+            g_exo[ix] = 0; g_excopy++;
+        }
+        if (!b) { fprintf(stderr, "nemochonk metal: no view of an expert\n"); exit(1); }
+        g_exv[ix] = (__bridge_retained void *)b;
+    } else g_hits++;
+    *off = g_exo[ix];
+    return (__bridge id<MTLBuffer>)g_exv[ix];
+}
 static void moe(const NcModel *m, const Block *B, GB *G) {
     const int E = m->nexp, K = m->topk, L = m->lat, I = m->einter;
     const Seg g[3] = {{&G->gate, bsc, bglog, 0, 0}, {&G->down, bsc, blat, 0, 0}, {&G->sw1, bx, bsh, 0, 1}};
@@ -338,37 +382,14 @@ static void moe(const NcModel *m, const Block *B, GB *G) {
     mv(&G->sw2, bsh, 0, bU, 0, 0);
     enc_commit();
     cb_wait(c1);
-    const float *lg0 = (const float *)bglog.contents;
-    float lg[1024], key[1024], w[64], sum = 0; int ids[64];
-    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg0[e])); key[e] = lg[e] + B->bias[e]; }
-    for (int k = 0; k < K; k++) {
-        int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
-        ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
-    }
+    float w[64], sum; int ids[64];
+    route(m, B, (const float *)bglog.contents, ids, w, &sum);
     if (g_exview) {   /* the experts where the mapping holds them: a view an expert, made once, kept */
         NcExV v = {(uint32_t)L, (uint32_t)I, (uint32_t)K, m->clamp, {0}, {0}};
         id<MTLBuffer> eb[16];
         for (int k = 0; k < K; k++) {
             v.wt[k] = w[k] / sum * m->rscale;
-            const size_t ix = (size_t)G->moe * E + ids[k];
-            if (!g_exv[ix]) {
-                g_misses++;
-                const Expert *X = &B->ex[ids[k]];
-                const uint8_t *p = X->w1; uintptr_t base = (uintptr_t)p & ~(uintptr_t)(g_page - 1);
-                id<MTLBuffer> b;
-                if (X->s1 == X->w1 + g_w1b && X->w2 == X->s1 + g_s1b && X->s2 == X->w2 + g_w2b) {   /* a slot's layout */
-                    size_t len = (((uintptr_t)p + g_stride + g_page - 1) & ~(uintptr_t)(g_page - 1)) - base;
-                    b = [g_dev newBufferWithBytesNoCopy:(void *)base length:len options:MTLResourceStorageModeShared deallocator:nil];
-                    g_exo[ix] = (uintptr_t)p - base;
-                } else {   /* its tensors apart (two files): a copy in that layout, once */
-                    b = [g_dev newBufferWithLength:g_stride options:MTLResourceStorageModeShared];
-                    if (b) slot_copy((uint8_t *)b.contents, X);
-                    g_exo[ix] = 0; g_excopy++;
-                }
-                if (!b) { fprintf(stderr, "nemochonk metal: no view of an expert\n"); exit(1); }
-                g_exv[ix] = (__bridge_retained void *)b;
-            } else g_hits++;
-            eb[k] = (__bridge id<MTLBuffer>)g_exv[ix]; v.off[k] = g_exo[ix];
+            eb[k] = exview(m, B, G, ids[k], &v.off[k]);
         }
         enc_begin();
         id<MTLComputeCommandEncoder> e = g_en;
@@ -498,6 +519,10 @@ static int ncm_init(NcModel *m, double cache_gb) {
         P_ln = pipe_of(lib, "nc_ln"); P_dkey = pipe_of(lib, "nc_dsa_key"); P_dq = pipe_of(lib, "nc_dsa_q"); P_dlog = pipe_of(lib, "nc_dsa_logit");
         P_ex1 = pipe_of(lib, "nc_ex1"); P_ex2 = pipe_of(lib, "nc_ex2");
         P_ex1v = pipe_of(lib, "nc_ex1v"); P_ex2v = pipe_of(lib, "nc_ex2v");
+        P_mm = pipe_of(lib, "nc_mm"); P_prd = pipe_of(lib, "nc_pf_rdrms"); P_pwr = pipe_of(lib, "nc_pf_wrrd"); P_prms = pipe_of(lib, "nc_pf_rms");
+        P_pgdp = pipe_of(lib, "nc_pf_gdp"); P_pscore = pipe_of(lib, "nc_pf_score"); P_psoft = pipe_of(lib, "nc_pf_soft"); P_paout = pipe_of(lib, "nc_pf_aout");
+        P_pln = pipe_of(lib, "nc_pf_ln"); P_pdkey = pipe_of(lib, "nc_pf_dkey"); P_pdq = pipe_of(lib, "nc_pf_dq"); P_pdlog = pipe_of(lib, "nc_pf_dlog");
+        P_pex1 = pipe_of(lib, "nc_pf_ex1"); P_pex2 = pipe_of(lib, "nc_pf_ex2"); P_pcomb = pipe_of(lib, "nc_pf_comb");
         g_clamp = m->clamp;
         if (g_bad) return 1;
         if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_wrrd.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
@@ -558,6 +583,26 @@ static int ncm_init(NcModel *m, double cache_gb) {
         bglog = buf((size_t)m->nexp * 4); blat = buf((size_t)m->lat * 4); bh = buf((size_t)m->topk * m->einter * 4);
         bacc = buf((size_t)m->lat * 4); bsh = buf(sh_max * 4); blog = buf((size_t)m->out.O * 4);
         g_lgtmp = malloc((size_t)ctx * 4);
+        /* the prompt's chunks: NCM_CHUNK rows (2048; 0 a token at a time). Large: a chunk reads each expert it picks
+         * once, and a prompt's chunk picks most of them (2656 rows on a 24 GB Mac: 60 s in one chunk, 86 s in 1024s,
+         * 172 s in 256s, 506 s a token at a time) */
+        g_C = getenv("NCM_CHUNK") ? atoi(getenv("NCM_CHUNK")) : 2048;
+        if (g_C > ctx) g_C = ctx;
+        if (g_C > 0) {
+            const size_t C = (size_t)g_C;
+            int all_dsa = 1; for (int bi = 0; bi < m->nb; bi++) if (m->b[bi].mixer != 'M' && !m->b[bi].ik8) all_dsa = 0;
+            g_Tm = all_dsa && m->dsa_topk > 0 && m->dsa_topk < ctx ? m->dsa_topk : ctx;
+            cS = buf(C * NS * D * 4); cx = buf(C * D * 4); csc = buf(C * D * 4); cU = buf(C * D * 4);
+            cq = buf(C * qkv_max * 4); ck = buf(C * qkv_max * 4); cv = buf(C * qkv_max * 4); cgt = buf(C * qkv_max * 4);
+            cdec = buf(C * 256 * 4); cbeta = buf(C * 1024 * 4); cy = buf(C * m->gH * m->gdv * 4);
+            cao = buf(C * m->nh * m->hd * 4); cp = buf(C * m->nh * (size_t)g_Tm * 4);
+            cxn = buf(C * D * 4); cdq = buf(C * (m->dsa_nh + 1) * (m->dsa_hd + 1) * 4); cdk = buf(C * (m->dsa_hd + 1) * 4);
+            cdw = buf(C * 64 * 4); cdwq = buf(C * 64 * 4); cdlg = buf(C * (size_t)ctx * 4); csel = buf(C * (size_t)(m->dsa_topk + 1) * 4); ccnt = buf(C * 4);
+            cglog = buf(C * m->nexp * 4); clat = buf(C * m->lat * 4); csh = buf(C * sh_max * 4);
+            ch = buf(C * m->topk * m->einter * 4); cout = buf(C * m->topk * m->lat * 4);
+            cpr = buf(C * m->topk * 8); cpi = buf(C * m->topk * 4); cwt = buf(C * m->topk * 4); cacc = buf(C * m->lat * 4);
+            if (!cS || !ch || !cp || !cdlg) { fprintf(stderr, "nemochonk metal: no room for the prompt's chunks\n"); return 1; }
+        }
         g_prof = getenv("NCM_PROF") && atoi(getenv("NCM_PROF"));
         if (getenv("NCM_DUMP")) g_dump = fopen(getenv("NCM_DUMP"), "wb");
         /* the slots: --cache-gb, else what the GPU's working set leaves (the views, the state) less 2 GB, in one buffer */
@@ -622,8 +667,234 @@ static void ncm_state(NcModel *m, int op) {
         }
     }
 }
+/* ---- the prompt in chunks of up to g_C rows: a layer for all of them before the next, each weight read once a
+ * chunk (the routed experts once a chunk each, their rows grouped by expert); the GDP recurrence and the caches
+ * filled in the rows' order, the indexer's picks a row each on the CPU ---- */
+static void mm(const GW *w, id<MTLBuffer> x, id<MTLBuffer> y, size_t yo, int ldy, int S, int act, int add) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_mm];
+    [e setBuffer:w->qb offset:w->qo atIndex:0];
+    [e setBuffer:w->sb ? w->sb : w->qb offset:w->sb ? w->so : 0 atIndex:1];
+    [e setBuffer:x offset:0 atIndex:2]; [e setBuffer:y offset:yo atIndex:3];
+    NcMm a = {(uint32_t)w->I, (uint32_t)w->O, (uint32_t)w->kind, (uint32_t)S, (uint32_t)act, (uint32_t)add, (uint32_t)(ldy ? ldy : w->O), g_clamp};
+    [e setBytes:&a length:sizeof a atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)w->O + 7) / 8, ((size_t)S + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    PCUT("pmm");
+}
+static void p_wrrd(const NcModel *m, int S, const float w[NS], const float r[NS], int nread, const float *f1, id<MTLBuffer> n1,
+                   id<MTLBuffer> o1, const float *f2, id<MTLBuffer> n2, id<MTLBuffer> o2) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_pwr];
+    static const float z[NS] = {0};
+    if (!f1) f1 = z;
+    if (!f2) f2 = z;
+    NcWrrd a = {(uint32_t)m->dim, (uint32_t)nread, m->eps, w[0], w[1], w[2], r[0], r[1], r[2], f1[0], f1[1], f1[2], f2[0], f2[1], f2[2]};
+    [e setBuffer:cS offset:0 atIndex:0]; [e setBuffer:cU offset:0 atIndex:1];
+    [e setBuffer:o1 ? o1 : cx offset:0 atIndex:2]; [e setBuffer:n1 ? n1 : g_norm offset:0 atIndex:3];
+    [e setBuffer:o2 ? o2 : csc offset:0 atIndex:4]; [e setBuffer:n2 ? n2 : g_norm offset:0 atIndex:5];
+    [e setBytes:&a length:sizeof a atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    PCUT("pwrrd");
+}
+static void p_rdrms(const NcModel *m, int S, const float f[NS], id<MTLBuffer> w, id<MTLBuffer> out) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_prd];
+    [e setBuffer:cS offset:0 atIndex:0]; [e setBuffer:w offset:0 atIndex:1]; [e setBuffer:out offset:0 atIndex:2];
+    NcRd a = {(uint32_t)m->dim, m->eps, f[0], f[1], f[2]};
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    PCUT("prdrms");
+}
+static void p_gdp(const NcModel *m, const Block *B, GB *G, int S) {
+    mm(&G->wq, cx, cq, 0, 0, S, 0, 0); mm(&G->wk, cx, ck, 0, 0, S, 0, 0); mm(&G->wv, cx, cv, 0, 0, S, 0, 0);
+    mm(&G->wog, cx, cgt, 0, 0, S, 0, 0); mm(&G->wdec, cx, cdec, 0, 0, S, 0, 0); mm(&G->wbeta, cx, cbeta, 0, 0, S, 0, 0);
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_pgdp];
+    id<MTLBuffer> bs[18] = {cq, ck, cv, cgt, cdec, cbeta, G->A, G->dtb, G->onorm, G->st, cy, nil,
+                            G->hq, G->hk, G->hv, G->qconv, G->kconv, G->vconv};
+    for (int i = 0; i < 18; i++) if (i != 11) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
+    NcGdpB a = {(uint32_t)m->gdv, (uint32_t)m->gnh, (uint32_t)S, (uint32_t)B->wq.O, (uint32_t)B->wk.O, (uint32_t)B->wv.O,
+                (uint32_t)B->wog.O, (uint32_t)B->wdec.O, (uint32_t)B->wbeta.O, m->eps};
+    [e setBytes:&a length:sizeof a atIndex:11];
+    [e dispatchThreadgroups:MTLSizeMake((size_t)m->gH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    PCUT("pgdp");
+    mm(&G->wo, cy, cU, 0, 0, S, 0, 0);
+}
+static void p_attn(const NcModel *m, const Block *B, GB *G, int S) {
+    const int kd = B->wk.O, pos0 = m->pos, H = m->nh, topk = m->dsa_topk;
+    id<MTLComputeCommandEncoder> e = g_en;
+    mm(&G->wq, cx, cq, 0, 0, S, 0, 0);
+    mm(&G->wk, cx, G->kc, (size_t)pos0 * kd * 4, kd, S, 0, 0);
+    mm(&G->wv, cx, G->vc, (size_t)pos0 * kd * 4, kd, S, 0, 0);
+    int sel = 0, Tmax = pos0 + S;
+    if (G->ik8) {
+        const int IH = m->dsa_nh, IHD = m->dsa_hd;
+        e = g_en;
+        [e setComputePipelineState:P_pln];
+        [e setBuffer:cx offset:0 atIndex:0]; [e setBuffer:G->iqn_w offset:0 atIndex:1]; [e setBuffer:G->iqn_b offset:0 atIndex:2]; [e setBuffer:cxn offset:0 atIndex:3];
+        uint32_t D = (uint32_t)m->dim; [e setBytes:&D length:4 atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        PCUT("pln");
+        mm(&G->iq, cxn, cdq, 0, 0, S, 0, 0); mm(&G->ik, cx, cdk, 0, 0, S, 0, 0); mm(&G->iw, cx, cdw, 0, 0, S, 0, 0);
+        e = g_en;
+        [e setComputePipelineState:P_pdkey];
+        [e setBuffer:cdk offset:0 atIndex:0]; [e setBuffer:G->ikn_w offset:0 atIndex:1]; [e setBuffer:G->ikn_b offset:0 atIndex:2];
+        [e setBuffer:G->ik8 offset:0 atIndex:3]; [e setBuffer:G->iks offset:0 atIndex:4];
+        uint32_t p0 = (uint32_t)pos0; [e setBytes:&p0 length:4 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake((size_t)IHD, 1, 1)];
+        PCUT("pdkey");
+        if (pos0 + S > topk) {   /* a row past the indexer's top: its keys picked */
+            NcDsa q = {0, (uint32_t)IH, (uint32_t)IHD};
+            [e setComputePipelineState:P_pdq];
+            [e setBuffer:cdq offset:0 atIndex:0]; [e setBuffer:cdw offset:0 atIndex:1]; [e setBuffer:cdwq offset:0 atIndex:2];
+            [e setBytes:&q length:sizeof q atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake((size_t)IH * 32, 1, 1)];
+            PCUT("pdq");
+            NcDsaB a = {(uint32_t)pos0, (uint32_t)(pos0 + S), (uint32_t)IH, (uint32_t)IHD};
+            [e setComputePipelineState:P_pdlog];
+            [e setBuffer:cdq offset:0 atIndex:0]; [e setBuffer:cdwq offset:0 atIndex:1]; [e setBuffer:G->ik8 offset:0 atIndex:2];
+            [e setBuffer:G->iks offset:0 atIndex:3]; [e setBuffer:cdlg offset:0 atIndex:4]; [e setBytes:&a length:sizeof a atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(((size_t)pos0 + S + 7) / 8, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PCUT("pdlog");
+            cb_wait(enc_commit());
+            int *sl = (int *)csel.contents, *cn = (int *)ccnt.contents;
+            const float *lg = (const float *)cdlg.contents;
+            Tmax = 0;
+            for (int s = 0; s < S; s++) {
+                const int T0 = pos0 + s + 1;
+                if (T0 > topk) cn[s] = dsa_pick(m, lg + (size_t)s * (pos0 + S), T0, sl + (size_t)s * topk);
+                else { cn[s] = T0; for (int t = 0; t < T0; t++) sl[(size_t)s * topk + t] = t; }
+                if (cn[s] > Tmax) Tmax = cn[s];
+            }
+            sel = 1;
+            enc_begin();
+        }
+    }
+    if (Tmax > g_Tm) { fprintf(stderr, "nemochonk metal: %d keys a row, room for %d\n", Tmax, g_Tm); exit(1); }
+    e = g_en;
+    NcAttB a = {(uint32_t)pos0, (uint32_t)g_Tm, (uint32_t)H, (uint32_t)m->hd, (uint32_t)kd, (uint32_t)sel, (uint32_t)topk, 1.f / sqrtf((float)m->hd)};
+    [e setComputePipelineState:P_pscore];
+    [e setBuffer:cq offset:0 atIndex:0]; [e setBuffer:G->kc offset:0 atIndex:1]; [e setBuffer:csel offset:0 atIndex:2]; [e setBuffer:cp offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof a atIndex:4]; [e setBuffer:ccnt offset:0 atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)Tmax + 7) / 8, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("pscore");
+    [e setComputePipelineState:P_psoft];
+    [e setBuffer:cp offset:0 atIndex:0]; [e setBytes:&a length:sizeof a atIndex:1]; [e setBuffer:ccnt offset:0 atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake((size_t)H, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("psoft");
+    [e setComputePipelineState:P_paout];
+    [e setBuffer:cp offset:0 atIndex:0]; [e setBuffer:G->vc offset:0 atIndex:1]; [e setBuffer:csel offset:0 atIndex:2]; [e setBuffer:cao offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof a atIndex:4]; [e setBuffer:ccnt offset:0 atIndex:5];
+    [e dispatchThreads:MTLSizeMake((size_t)H * m->hd, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("paout");
+    mm(&G->wo, cao, cU, 0, 0, S, 0, 0);
+}
+static void p_moe(const NcModel *m, const Block *B, GB *G, int S) {
+    const int E = m->nexp, K = m->topk, L = m->lat, I = m->einter;
+    mm(&G->gate, csc, cglog, 0, 0, S, 0, 0); mm(&G->down, csc, clat, 0, 0, S, 0, 0); mm(&G->sw1, cx, csh, 0, 0, S, 1, 0);
+    id<MTLCommandBuffer> c1 = enc_commit();
+    enc_begin();
+    mm(&G->sw2, csh, cU, 0, 0, S, 0, 0);
+    enc_commit();
+    cb_wait(c1);
+    /* the rows' picks, then their pairs (row, k) grouped by expert in the experts' order */
+    static int *pid; static float *pw; static int *cnt, *at;
+    if (!pid) { pid = malloc(sizeof(int) * (size_t)g_C * K); pw = malloc(sizeof(float) * (size_t)g_C * K); cnt = malloc(sizeof(int) * (size_t)E + 4); at = malloc(sizeof(int) * (size_t)E + 4); }
+    float *wt = (float *)cwt.contents;
+    for (int s = 0; s < S; s++) {
+        float sum;
+        route(m, B, (const float *)cglog.contents + (size_t)s * E, pid + (size_t)s * K, pw + (size_t)s * K, &sum);
+        for (int k = 0; k < K; k++) wt[s * K + k] = pw[s * K + k] / sum * m->rscale;
+    }
+    memset(cnt, 0, sizeof(int) * (size_t)E);
+    for (int i = 0; i < S * K; i++) cnt[pid[i]]++;
+    for (int e = 0, a = 0; e < E; e++) { at[e] = a; a += cnt[e]; }
+    uint32_t *pr = (uint32_t *)cpr.contents, *pi = (uint32_t *)cpi.contents;
+    for (int s = 0; s < S; s++) for (int k = 0; k < K; k++) {
+        const int p = at[pid[s * K + k]]++;
+        pr[2 * p] = (uint32_t)s; pr[2 * p + 1] = (uint32_t)k; pi[s * K + k] = (uint32_t)p;
+    }
+    enc_begin();
+    id<MTLComputeCommandEncoder> e = g_en;
+    NcExB x = {(uint32_t)L, (uint32_t)I, 0, m->clamp, {0}, {0}};
+    id<MTLBuffer> eb[12];
+    uint32_t p0 = 0;
+    for (int ex = 0; ex <= E; ex++) {
+        if (ex < E && !cnt[ex]) continue;
+        if (ex < E) {
+            eb[x.ne] = exview(m, B, G, ex, &x.off[x.ne]);
+            x.start[x.ne] = p0; p0 += (uint32_t)cnt[ex]; x.ne++;
+        }
+        if (x.ne == 12 || (ex == E && x.ne)) {
+            x.start[x.ne] = p0;
+            for (int j = 0; j < 12; j++) [e setBuffer:eb[j < (int)x.ne ? j : 0] offset:0 atIndex:(NSUInteger)(4 + j)];
+            [e setComputePipelineState:P_pex1];
+            [e setBuffer:clat offset:0 atIndex:1]; [e setBuffer:ch offset:0 atIndex:2]; [e setBytes:&x length:sizeof x atIndex:3];
+            [e setBuffer:cpr offset:0 atIndex:16];
+            [e dispatchThreadgroups:MTLSizeMake(((size_t)I + 7) / 8, x.ne, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PCUT("pex1");
+            [e setComputePipelineState:P_pex2];
+            [e setBuffer:ch offset:0 atIndex:1]; [e setBuffer:cout offset:0 atIndex:2]; [e setBytes:&x length:sizeof x atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(((size_t)L + 7) / 8, x.ne, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PCUT("pex2");
+            x.ne = 0;
+        }
+    }
+    [e setComputePipelineState:P_pcomb];
+    [e setBuffer:cout offset:0 atIndex:0]; [e setBuffer:cwt offset:0 atIndex:1]; [e setBuffer:cpi offset:0 atIndex:2]; [e setBuffer:cacc offset:0 atIndex:3];
+    const uint32_t LK[2] = {(uint32_t)L, (uint32_t)K}; [e setBytes:LK length:sizeof LK atIndex:4];
+    [e dispatchThreads:MTLSizeMake((size_t)L, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("pcomb");
+    [e setComputePipelineState:P_prms];
+    [e setBuffer:cacc offset:0 atIndex:0]; [e setBuffer:G->renorm offset:0 atIndex:1];
+    NcRms r = {(uint32_t)L, m->eps, 1}; [e setBytes:&r length:sizeof r atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(1, (size_t)S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("prms");
+    mm(&G->up, cacc, cU, 0, 0, S, 0, 1);
+}
+static void p_chunk(NcModel *m, const int *toks, int S) {
+    const int D = m->dim;
+    float *St = (float *)cS.contents;
+    for (int s = 0; s < S; s++) {
+        float *r = St + (size_t)s * NS * D;
+        nc_embed_row(m, toks[s], m->pos + s, r);
+        for (int j = 1; j < NS; j++) memcpy(r + (size_t)j * D, r, (size_t)D * 4);
+    }
+    enc_begin();
+    p_rdrms(m, S, m->b[0].rd_att, g_b[0].att_norm, cx);
+    if (m->b[0].ffn == 'E') p_rdrms(m, S, m->b[0].rd_sc, g_b[0].sc_norm, csc);
+    const int dp = getenv("NCM_DUMP_POS") ? atoi(getenv("NCM_DUMP_POS")) : 0;
+    for (int bi = 0; bi < m->nb; bi++) {
+        const Block *B = &m->b[bi]; GB *G = &g_b[bi];
+        int nr = 0; const float *f1 = NULL, *f2 = NULL; id<MTLBuffer> n1 = nil, n2 = nil;
+        if (bi + 1 < m->nb) {
+            const Block *N = &m->b[bi + 1];
+            nr = 1; f1 = N->rd_att; n1 = g_b[bi + 1].att_norm;
+            if (N->ffn == 'E') { nr = 2; f2 = N->rd_sc; n2 = g_b[bi + 1].sc_norm; }
+        }
+        if (B->mixer == 'M') p_gdp(m, B, G, S); else p_attn(m, B, G, S);
+        if (!B->ffn) p_wrrd(m, S, B->wr_att, B->rt_att, nr, f1, n1, cx, f2, n2, csc);
+        else {
+            p_wrrd(m, S, B->wr_att, B->rt_att, 1, B->rd_ffn, G->ffn_norm, cx, NULL, nil, nil);
+            if (B->ffn == '-') { mm(&G->w1, cx, csh, 0, 0, S, 1, 0); mm(&G->w2, csh, cU, 0, 0, S, 0, 0); }
+            else p_moe(m, B, G, S);
+            p_wrrd(m, S, B->wr_ffn, B->rt_ffn, nr, f1, n1, cx, f2, n2, csc);
+            if (g_dump && dp >= m->pos && dp < m->pos + S) {   /* (as step's: after the blocks with an FFN) */
+                cb_wait(enc_commit());
+                fwrite((const float *)cS.contents + (size_t)(dp - m->pos) * NS * D, 4, (size_t)NS * D, g_dump); fflush(g_dump);
+                enc_begin();
+            }
+        }
+    }
+    cb_wait(enc_commit());
+    m->pos += S;
+}
 static void ncm_prefill(NcModel *m, const int *toks, int n) {
-    for (int i = 0; i < n; i++) { @autoreleasepool { step(m, toks[i], NULL, 0, NULL, NULL); } }
+    if (!g_C || !g_exview) {   /* (the slots' path: a token at a time) */
+        for (int i = 0; i < n; i++) { @autoreleasepool { step(m, toks[i], NULL, 0, NULL, NULL); } }
+        return;
+    }
+    for (int i = 0; i < n; i += g_C) { @autoreleasepool { p_chunk(m, toks + i, n - i < g_C ? n - i : g_C); } }
 }
 static void ncm_warm(NcModel *m, const char *p) { (void)m; (void)p; }
 static void ncm_save_usage(NcModel *m, const char *p) { (void)m; (void)p; }

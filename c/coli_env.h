@@ -912,6 +912,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"MTP_PSTEP", CE_INT, CE_COLIBRI, 0, NULL},
     {"MTP_SWAP",                         CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"NCM_CACHE_GB", CE_FLOAT, CE_NEMOCHONK, 0, NULL},
+    {"NCM_CHUNK", CE_INT, CE_NEMOCHONK, 0, NULL},
     {"NCM_DUMP", CE_PATH, CE_NEMOCHONK, 0, NULL},
     {"NCM_DUMP_POS", CE_INT, CE_NEMOCHONK, 0, NULL},
     {"NCM_EXVIEW", CE_BOOL, CE_NEMOCHONK, 0, NULL},
