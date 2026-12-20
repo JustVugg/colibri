@@ -529,12 +529,8 @@ def xet_hub(notify=None):
         _say(notify, f"COLI_HF_XET: huggingface_hub {version} breaks downloads on some hosts (#3179); "
                      "the built-in downloader (install another version to use it)")
         return None
-    try:
-        import hf_xet  # noqa: F401
-        xet = True
-    except Exception:   # noqa: BLE001
-        xet = False
-    _say(notify, f"downloader: huggingface_hub {version}, " + ("Xet" if xet else "no hf_xet installed: its plain HTTP"))
+    # The hub selects its transport. Importing hf_xet just to announce it starts its native tracer.
+    _say(notify, f"downloader: huggingface_hub {version}")
     return hub
 
 

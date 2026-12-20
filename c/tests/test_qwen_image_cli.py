@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from qwen_image_fixture import (STUB, TENSORS, elements, expected_resident,  # noqa: E402
                                 make_fake_pipeline, stub_env, write_safetensors)
 
+from tests.cli_memory_fixture import cli_with_memory  # noqa: E402
 import image_engine  # noqa: E402
 from family_registry import (FamilyConfigError, UnknownFamilyError,  # noqa: E402
                              family_by_id, family_for_config, resolve_model)
@@ -139,8 +140,10 @@ class LauncherTest(unittest.TestCase):
 
 
 def run_coli(args, env, stdin=None, timeout=60):
-    return subprocess.run([sys.executable, str(CLI), *args], env=env, input=stdin,
-                          capture_output=True, text=True, timeout=timeout, cwd=str(C_DIR))
+    # The plan and doctor assertions exercise image tensors and schedules, not the runner's RAM.
+    cmd = cli_with_memory(*args) if args[0] in ("plan", "doctor") else [sys.executable, str(CLI), *args]
+    return subprocess.run(cmd, env=env, input=stdin, capture_output=True, text=True,
+                          timeout=timeout, cwd=str(C_DIR))
 
 
 class CommandsTest(unittest.TestCase):
