@@ -1068,6 +1068,10 @@ nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_co
 	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
 libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@
+# macOS: the decode on the Apple GPU as libnemochonk_metal.dylib beside an engine built with NC_GPU_DLL=1
+#   make nemochonk NC_GPU_DLL=1 && make libnemochonk_metal.dylib
+libnemochonk_metal.dylib: nemochonk_metal.m metal/nemochonk.metal nemochonk.h
+	clang -x objective-c -std=gnu2x -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib nemochonk_metal.m -o $@ -framework Metal -framework Foundation
 # Windows, AMD: the kernels as nemochonk_hip.dll beside nemochonk.exe (built with HIP_DLL=1), the
 # SDK as for hip-dll. No OpenMP there: the experts' staging on one thread.
 #   make nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031

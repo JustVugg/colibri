@@ -1,0 +1,618 @@
+/* nemochonk_metal.m: NemoChonk's decode on an Apple GPU, as the library a NC_GPU_DLL=1 engine loads
+ * (nemochonk.h's NcGpu): libnemochonk_metal.dylib beside the program, or NC_GPU_LIB.
+ *
+ * The weights the snapshot maps are the GPU's without a copy: a view a dense tensor (page-aligned, resident), the
+ * small f32 tensors copied once. The routed experts too are read where the mapping holds them, a view an expert
+ * made the first time it is picked (its four tensors lie in a row in the file, the layout of nc_ex1v/nc_ex2v; the
+ * few split across two files copied once), so the page cache is their only cache, as on the CPU. NCM_EXVIEW=0:
+ * slots of a cache of our own the CPU fills from the mapping (a clock picks the victim), as the CUDA path's.
+ * A token: the blocks' kernels in order (metal/nemochonk.metal), the command buffer handed in at each MoE router,
+ * whose logits the CPU reads to pick the experts, the latent and the shared expert running meanwhile; the indexer's
+ * top keys picked by the CPU from the GPU's logits. The prompt a token at a time. Not here (the engine's CPU or
+ * nothing): the MTP head, the verify steps, the vision tower.
+ *
+ * NCM_PROF=1: every dispatch its own command buffer, the GPU's time by kernel at the end (slow, a profile only). */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "nemochonk.h"
+
+static const char ncm_source[] = {
+#embed "metal/nemochonk.metal"
+    , 0
+};
+
+/* twins of metal/nemochonk.metal's argument structs */
+typedef struct { uint32_t I, O, kind, add; } NcMv;
+typedef struct { uint32_t D; float eps, f0, f1, f2; } NcRd;
+typedef struct { uint32_t n; float eps; uint32_t hasw; } NcRms;
+typedef struct { uint32_t D; float w0, w1, w2, r0, r1, r2; } NcWr;
+typedef struct { uint32_t n; float clamp; } NcAct;
+typedef struct { uint32_t dv, nh; float eps; } NcGdp;
+typedef struct { uint32_t T, H, hd, kd, sel; float sc; } NcAtt;
+typedef struct { uint32_t T, IH, IHD; } NcDsa;
+typedef struct { uint32_t L, I, K; float clamp; uint64_t stride; uint32_t slot[16]; float wt[16]; } NcEx;
+typedef struct { uint32_t L, I, K; float clamp; uint64_t off[16]; float wt[16]; } NcExV;
+
+static id<MTLDevice> g_dev;
+static id<MTLCommandQueue> g_q;
+static id g_rs;   /* id<MTLResidencySet>: the weights' views, the slots, the state */
+static id<MTLComputePipelineState> P_mv, P_mvw, P_rdrms, P_rms, P_wr, P_relu, P_conv, P_gdp, P_score, P_soft, P_aout, P_ln,
+    P_dkey, P_dq, P_dlog, P_ex1, P_ex2, P_ex1v, P_ex2v;
+static size_t g_page;
+static NcHost g_host;
+
+/* a matrix on the GPU: its bytes (a view, or a copy for f32) and its scales */
+typedef struct { id<MTLBuffer> qb, sb; size_t qo, so; int kind, O, I; } GW;
+/* a vector of f32 copied once */
+typedef struct { id<MTLBuffer> b; } GV;
+typedef struct {
+    GW wq, wk, wv, wog, wdec, wbeta, wo, iq, ik, iw, w1, w2, gate, down, up, sw1, sw2;
+    id<MTLBuffer> att_norm, ffn_norm, sc_norm, qconv, kconv, vconv, A, dtb, onorm, iqn_w, iqn_b, ikn_w, ikn_b, bias, renorm;
+    id<MTLBuffer> st, hq, hk, hv, kc, vc, ik8, iks;
+    id<MTLBuffer> keep[4];   /* nc_state's copy */
+    int moe;                 /* its index among the MoE blocks, -1 none */
+} GB;
+static GB *g_b;
+static GW g_out;
+static id<MTLBuffer> g_norm;
+/* the token's buffers */
+static id<MTLBuffer> bS, bx, bsc, bU, bq, bk, bv, bgt, bdec, bbeta, by, bao, bp, bxn, bdq, bdk, bdw, bdwq, bdlg, bsel,
+    bglog, blat, bh, bacc, bsh, blog;
+/* the expert slots */
+static id<MTLBuffer> g_slots;
+static size_t g_stride, g_w1b, g_s1b, g_w2b, g_s2b;
+static int g_nslot, g_nmoe, g_clock;
+static int *g_slot_of;      /* [nmoe][nexp] its slot, -1 none */
+static int *g_owner;        /* [slot] moe * nexp + e, -1 free */
+static uint8_t *g_ref;      /* [slot] the clock's second chance */
+static long long g_hits, g_misses, g_tok;
+static double g_wait_s, g_load_s, g_gpu_s;
+static long long g_ncb;
+static int g_exview;   /* the experts read from the mapping (the page cache their cache); NCM_EXVIEW=0 the slots */
+static void **g_exv; static size_t *g_exo; static long long g_excopy;
+
+static double ncm_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+/* the views of the mapping: one buffer per page-aligned range, kept */
+typedef struct { uintptr_t base; size_t len; void *buf; } View;
+static View *g_views; static int g_nviews, g_cviews;
+static id<MTLBuffer> view_of(const void *p, size_t bytes, size_t *off) {
+    uintptr_t a = (uintptr_t)p, base = a & ~(uintptr_t)(g_page - 1);
+    size_t len = ((a + bytes + g_page - 1) & ~(uintptr_t)(g_page - 1)) - base;
+    for (int i = 0; i < g_nviews; i++)
+        if (g_views[i].base <= base && base + len <= g_views[i].base + g_views[i].len) { *off = a - g_views[i].base; return (__bridge id<MTLBuffer>)g_views[i].buf; }
+    id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:(void *)base length:len options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) return nil;
+    if (g_nviews == g_cviews) { g_cviews = g_cviews ? 2 * g_cviews : 1024; g_views = realloc(g_views, sizeof(View) * (size_t)g_cviews); }
+    g_views[g_nviews++] = (View){base, len, (__bridge_retained void *)b};
+    if (g_rs) { if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)g_rs addAllocation:b]; }
+    *off = a - base;
+    return b;
+}
+static id<MTLBuffer> buf(size_t bytes) {
+    id<MTLBuffer> b = [g_dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared];
+    if (b) { memset(b.contents, 0, b.length); if (g_rs) { if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)g_rs addAllocation:b]; } }
+    return b;
+}
+static id<MTLBuffer> vecb(const float *p, size_t n) {
+    if (!p) return nil;
+    id<MTLBuffer> b = buf(n * 4); memcpy(b.contents, p, n * 4); return b;
+}
+static int g_bad;
+static GW mat(const Mat *m) {
+    GW w = {0}; w.kind = m->kind; w.O = m->O; w.I = m->I;
+    if (!m->O) return w;
+    if (m->I % 8) { fprintf(stderr, "nemochonk metal: a matrix %d wide, not a multiple of 8\n", m->I); g_bad = 1; return w; }
+    if (m->kind == 32) { w.qb = vecb(m->f, (size_t)m->O * m->I); return w; }
+    const size_t qbytes = m->kind == 4 ? (size_t)m->O * m->I / 2 : (size_t)m->O * m->I;
+    const size_t sn = m->kind == 4 ? (size_t)m->O * (m->I / 64) : (size_t)m->O;
+    w.qb = view_of(m->q, qbytes, &w.qo);
+    if ((uintptr_t)m->s % 4) { w.sb = vecb(m->s, sn); w.so = 0; }   /* (an f32 off its alignment: a copy) */
+    else w.sb = view_of(m->s, sn * 4, &w.so);
+    if (!w.qb || !w.sb) { fprintf(stderr, "nemochonk metal: no view of a matrix\n"); g_bad = 1; }
+    return w;
+}
+
+static id<MTLCommandBuffer> g_cb;
+static id<MTLComputeCommandEncoder> g_en;
+static void enc_begin(void) { g_cb = [g_q commandBuffer]; g_en = [g_cb computeCommandEncoder]; }
+static id<MTLCommandBuffer> enc_commit(void) {
+    [g_en endEncoding]; [g_cb commit];
+    id<MTLCommandBuffer> c = g_cb; g_cb = nil; g_en = nil; return c;
+}
+static void cb_wait(id<MTLCommandBuffer> c) {
+    const double t0 = ncm_now();
+    [c waitUntilCompleted];
+    g_wait_s += ncm_now() - t0; g_gpu_s += c.GPUEndTime - c.GPUStartTime; g_ncb++;
+    if (c.status == MTLCommandBufferStatusError) { fprintf(stderr, "nemochonk metal: the GPU failed: %s\n", c.error.localizedDescription.UTF8String); exit(1); }
+}
+
+/* NCM_PROF=1: each dispatch its own command buffer, waited for, its GPU time to its kernel's line (slow: a profile only) */
+static int g_prof = -1;
+static struct { const char *nm; double s; long long n; } g_pt[32];
+static void prof_cut(const char *nm) {
+    [g_en endEncoding]; [g_cb commit]; [g_cb waitUntilCompleted];
+    const double t = g_cb.GPUEndTime - g_cb.GPUStartTime;
+    int i = 0; while (i < 31 && g_pt[i].nm && strcmp(g_pt[i].nm, nm)) i++;
+    g_pt[i].nm = nm; g_pt[i].s += t; g_pt[i].n++;
+    enc_begin();
+}
+#define PCUT(nm) do { if (g_prof) { prof_cut(nm); e = g_en; } } while (0)
+
+static void mv(const GW *w, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, int add) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    static int wide = -1; if (wide < 0) wide = !(getenv("NCM_WIDE") && !atoi(getenv("NCM_WIDE")));
+    const int wd = wide && ((w->kind == 4 && w->I % 1024 == 0) || (w->kind == 8 && w->I % 512 == 0));
+    [e setComputePipelineState:wd ? P_mvw : P_mv];
+    [e setBuffer:w->qb offset:w->qo atIndex:0];
+    [e setBuffer:w->sb ? w->sb : w->qb offset:w->sb ? w->so : 0 atIndex:1];
+    [e setBuffer:x offset:xo atIndex:2]; [e setBuffer:y offset:yo atIndex:3];
+    NcMv a = {(uint32_t)w->I, (uint32_t)w->O, (uint32_t)w->kind, (uint32_t)add};
+    [e setBytes:&a length:sizeof a atIndex:4];
+    if (wd) [e dispatchThreadgroups:MTLSizeMake(((size_t)w->O + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    else [e dispatchThreadgroups:MTLSizeMake(((size_t)w->O + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT(w->O > 100000 ? "head" : w->kind == 4 ? "mv4" : w->kind == 8 ? "mv8" : "mv32");
+}
+static void rdrms(const NcModel *m, const float f[NS], id<MTLBuffer> w, id<MTLBuffer> out) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_rdrms];
+    [e setBuffer:bS offset:0 atIndex:0]; [e setBuffer:w offset:0 atIndex:1]; [e setBuffer:out offset:0 atIndex:2];
+    NcRd a = {(uint32_t)m->dim, m->eps, f[0], f[1], f[2]};
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    PCUT("rdrms");
+}
+static void rmsk(id<MTLBuffer> x, id<MTLBuffer> w, int n, float eps) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_rms];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:w ? w : x offset:0 atIndex:1];
+    NcRms a = {(uint32_t)n, eps, w != nil};
+    [e setBytes:&a length:sizeof a atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(n < 1024 ? 256 : 1024, 1, 1)];
+    PCUT("rms");
+}
+static void wrk(const NcModel *m, const float w[NS], const float r[NS]) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_wr];
+    [e setBuffer:bS offset:0 atIndex:0]; [e setBuffer:bU offset:0 atIndex:1];
+    NcWr a = {(uint32_t)m->dim, w[0], w[1], w[2], r[0], r[1], r[2]};
+    [e setBytes:&a length:sizeof a atIndex:2];
+    [e dispatchThreads:MTLSizeMake((size_t)m->dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("wr");
+}
+static void relu(const NcModel *m, id<MTLBuffer> x, int n) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_relu];
+    [e setBuffer:x offset:0 atIndex:0];
+    NcAct a = {(uint32_t)n, m->clamp};
+    [e setBytes:&a length:sizeof a atIndex:1];
+    [e dispatchThreads:MTLSizeMake((size_t)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("relu");
+}
+static void convk(id<MTLBuffer> x, id<MTLBuffer> h, id<MTLBuffer> w, int C) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_conv];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:h offset:0 atIndex:1]; [e setBuffer:w offset:0 atIndex:2];
+    uint32_t c = (uint32_t)C; [e setBytes:&c length:4 atIndex:3];
+    [e dispatchThreads:MTLSizeMake((size_t)C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("conv");
+}
+
+static void gdp(const NcModel *m, const Block *B, GB *G) {
+    mv(&G->wq, bx, 0, bq, 0, 0); mv(&G->wk, bx, 0, bk, 0, 0); mv(&G->wv, bx, 0, bv, 0, 0);
+    mv(&G->wog, bx, 0, bgt, 0, 0); mv(&G->wdec, bx, 0, bdec, 0, 0); mv(&G->wbeta, bx, 0, bbeta, 0, 0);
+    convk(bq, G->hq, G->qconv, B->wq.O); convk(bk, G->hk, G->kconv, B->wk.O); convk(bv, G->hv, G->vconv, B->wv.O);
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_gdp];
+    id<MTLBuffer> bs[11] = {bq, bk, bv, bgt, bdec, bbeta, G->A, G->dtb, G->onorm, G->st, by};
+    for (int i = 0; i < 11; i++) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
+    NcGdp a = {(uint32_t)m->gdv, (uint32_t)m->gnh, m->eps};
+    [e setBytes:&a length:sizeof a atIndex:11];
+    [e dispatchThreadgroups:MTLSizeMake((size_t)m->gH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    PCUT("gdp");
+    mv(&G->wo, by, 0, bU, 0, 0);
+}
+
+static float *g_lgtmp;
+static FILE *g_dump;   /* NCM_DUMP: the residual after each block of the token at NCM_DUMP_POS (0), a check against the CPU */
+/* the indexer's top keys of T on the CPU, as nemochonk.c's dsa_select picks them: the count */
+static int dsa_pick(const NcModel *m, const float *lg, int T, int *sel) {
+    memcpy(g_lgtmp, lg, (size_t)T * 4);
+    float *cp = g_lgtmp;
+    int lo = 0, hi = T - 1; const int kth = m->dsa_topk - 1;
+    while (lo < hi) {
+        const float piv = cp[(lo + hi) / 2]; int i = lo, j = hi;
+        while (i <= j) { while (cp[i] > piv) i++; while (cp[j] < piv) j--; if (i <= j) { float t2 = cp[i]; cp[i] = cp[j]; cp[j] = t2; i++; j--; } }
+        if (kth <= j) hi = j; else if (kth >= i) lo = i; else break;
+    }
+    const float thr = cp[kth];
+    int n = 0; for (int t = 0; t < T && n < m->dsa_topk; t++) if (lg[t] > thr) sel[n++] = t;
+    for (int t = 0; t < T && n < m->dsa_topk; t++) if (lg[t] == thr) sel[n++] = t;
+    return n;
+}
+static void attn(const NcModel *m, const Block *B, GB *G) {
+    const int kd = B->wk.O, T0 = m->pos + 1;
+    mv(&G->wq, bx, 0, bq, 0, 0);
+    mv(&G->wk, bx, 0, G->kc, (size_t)m->pos * kd * 4, 0);
+    mv(&G->wv, bx, 0, G->vc, (size_t)m->pos * kd * 4, 0);
+    int T = T0, use_sel = 0;
+    if (G->ik8) {
+        const int IH = m->dsa_nh, IHD = m->dsa_hd;
+        id<MTLComputeCommandEncoder> e = g_en;
+        [e setComputePipelineState:P_ln];
+        [e setBuffer:bx offset:0 atIndex:0]; [e setBuffer:G->iqn_w offset:0 atIndex:1]; [e setBuffer:G->iqn_b offset:0 atIndex:2]; [e setBuffer:bxn offset:0 atIndex:3];
+        uint32_t D = (uint32_t)m->dim; [e setBytes:&D length:4 atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        PCUT("ln");
+        mv(&G->iq, bxn, 0, bdq, 0, 0); mv(&G->ik, bx, 0, bdk, 0, 0); mv(&G->iw, bx, 0, bdw, 0, 0);
+        e = g_en;
+        [e setComputePipelineState:P_dkey];
+        [e setBuffer:bdk offset:0 atIndex:0]; [e setBuffer:G->ikn_w offset:0 atIndex:1]; [e setBuffer:G->ikn_b offset:0 atIndex:2];
+        [e setBuffer:G->ik8 offset:0 atIndex:3]; [e setBuffer:G->iks offset:0 atIndex:4];
+        uint32_t pos = (uint32_t)m->pos; [e setBytes:&pos length:4 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake((size_t)IHD, 1, 1)];
+        PCUT("dkey");
+        if (T0 > m->dsa_topk) {
+            NcDsa a = {(uint32_t)T0, (uint32_t)IH, (uint32_t)IHD};
+            [e setComputePipelineState:P_dq];
+            [e setBuffer:bdq offset:0 atIndex:0]; [e setBuffer:bdw offset:0 atIndex:1]; [e setBuffer:bdwq offset:0 atIndex:2];
+            [e setBytes:&a length:sizeof a atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake((size_t)IH * 32, 1, 1)];
+            PCUT("dq");
+            [e setComputePipelineState:P_dlog];
+            [e setBuffer:bdq offset:0 atIndex:0]; [e setBuffer:bdwq offset:0 atIndex:1]; [e setBuffer:G->ik8 offset:0 atIndex:2];
+            [e setBuffer:G->iks offset:0 atIndex:3]; [e setBuffer:bdlg offset:0 atIndex:4]; [e setBytes:&a length:sizeof a atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(((size_t)T0 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PCUT("dlog");
+            cb_wait(enc_commit());
+            T = dsa_pick(m, (const float *)bdlg.contents, T0, (int *)bsel.contents);
+            use_sel = 1;
+            enc_begin();
+        }
+    }
+    id<MTLComputeCommandEncoder> e = g_en;
+    NcAtt a = {(uint32_t)T, (uint32_t)m->nh, (uint32_t)m->hd, (uint32_t)kd, (uint32_t)use_sel, 1.f / sqrtf((float)m->hd)};
+    [e setComputePipelineState:P_score];
+    [e setBuffer:bq offset:0 atIndex:0]; [e setBuffer:G->kc offset:0 atIndex:1]; [e setBuffer:bsel offset:0 atIndex:2]; [e setBuffer:bp offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof a atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)T + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("score");
+    [e setComputePipelineState:P_soft];
+    [e setBuffer:bp offset:0 atIndex:0]; [e setBytes:&a length:sizeof a atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake((size_t)m->nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    PCUT("soft");
+    [e setComputePipelineState:P_aout];
+    [e setBuffer:bp offset:0 atIndex:0]; [e setBuffer:G->vc offset:0 atIndex:1]; [e setBuffer:bsel offset:0 atIndex:2]; [e setBuffer:bao offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof a atIndex:4];
+    [e dispatchThreads:MTLSizeMake((size_t)m->nh * m->hd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("aout");
+    mv(&G->wo, bao, 0, bU, 0, 0);
+}
+
+/* the expert's slot: a hit, or the clock's victim, loaded */
+static void slot_copy(uint8_t *d, const Expert *X) {
+    memcpy(d, X->w1, g_w1b); memcpy(d + g_w1b, X->s1, g_s1b);
+    memcpy(d + g_w1b + g_s1b, X->w2, g_w2b); memcpy(d + g_w1b + g_s1b + g_w2b, X->s2, g_s2b);
+}
+static void slot_load(const NcModel *m, int s, const Expert *X) { slot_copy((uint8_t *)g_slots.contents + (size_t)s * g_stride, X); }
+static int slot_victim(const int *keep, int nk) {
+    for (;;) {
+        const int s = g_clock; g_clock = (g_clock + 1) % g_nslot;
+        int kept = 0; for (int i = 0; i < nk; i++) kept |= keep[i] == s;
+        if (kept) continue;
+        if (g_ref[s]) { g_ref[s] = 0; continue; }
+        return s;
+    }
+}
+static void moe(const NcModel *m, const Block *B, GB *G) {
+    const int E = m->nexp, K = m->topk, L = m->lat, I = m->einter;
+    mv(&G->gate, bsc, 0, bglog, 0, 0);
+    id<MTLCommandBuffer> c1 = enc_commit();
+    /* while the CPU waits and picks: the latent and the shared expert (its output in U, the up projection adds) */
+    enc_begin();
+    mv(&G->down, bsc, 0, blat, 0, 0);
+    mv(&G->sw1, bx, 0, bsh, 0, 0); relu(m, bsh, B->sw1.O); mv(&G->sw2, bsh, 0, bU, 0, 0);
+    enc_commit();
+    cb_wait(c1);
+    const float *lg0 = (const float *)bglog.contents;
+    float lg[1024], key[1024], w[64], sum = 0; int ids[64];
+    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg0[e])); key[e] = lg[e] + B->bias[e]; }
+    for (int k = 0; k < K; k++) {
+        int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
+        ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
+    }
+    if (g_exview) {   /* the experts where the mapping holds them: a view an expert, made once, kept */
+        NcExV v = {(uint32_t)L, (uint32_t)I, (uint32_t)K, m->clamp, {0}, {0}};
+        id<MTLBuffer> eb[16];
+        for (int k = 0; k < K; k++) {
+            v.wt[k] = w[k] / sum * m->rscale;
+            const size_t ix = (size_t)G->moe * E + ids[k];
+            if (!g_exv[ix]) {
+                g_misses++;
+                const Expert *X = &B->ex[ids[k]];
+                const uint8_t *p = X->w1; uintptr_t base = (uintptr_t)p & ~(uintptr_t)(g_page - 1);
+                id<MTLBuffer> b;
+                if (X->s1 == X->w1 + g_w1b && X->w2 == X->s1 + g_s1b && X->s2 == X->w2 + g_w2b) {   /* a slot's layout */
+                    size_t len = (((uintptr_t)p + g_stride + g_page - 1) & ~(uintptr_t)(g_page - 1)) - base;
+                    b = [g_dev newBufferWithBytesNoCopy:(void *)base length:len options:MTLResourceStorageModeShared deallocator:nil];
+                    g_exo[ix] = (uintptr_t)p - base;
+                } else {   /* its tensors apart (two files): a copy in that layout, once */
+                    b = [g_dev newBufferWithLength:g_stride options:MTLResourceStorageModeShared];
+                    if (b) slot_copy((uint8_t *)b.contents, X);
+                    g_exo[ix] = 0; g_excopy++;
+                }
+                if (!b) { fprintf(stderr, "nemochonk metal: no view of an expert\n"); exit(1); }
+                g_exv[ix] = (__bridge_retained void *)b;
+            } else g_hits++;
+            eb[k] = (__bridge id<MTLBuffer>)g_exv[ix]; v.off[k] = g_exo[ix];
+        }
+        enc_begin();
+        id<MTLComputeCommandEncoder> e = g_en;
+        [e setComputePipelineState:P_ex1v];
+        [e setBuffer:blat offset:0 atIndex:1]; [e setBuffer:bh offset:0 atIndex:2]; [e setBytes:&v length:sizeof v atIndex:3];
+        for (int k = 0; k < 12; k++) [e setBuffer:eb[k < K ? k : 0] offset:0 atIndex:(NSUInteger)(4 + k)];
+        [e dispatchThreadgroups:MTLSizeMake(((size_t)I + 7) / 8, (size_t)K, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        PCUT("ex1v");
+        [e setComputePipelineState:P_ex2v];
+        [e setBuffer:bh offset:0 atIndex:1]; [e setBuffer:bacc offset:0 atIndex:2]; [e setBytes:&v length:sizeof v atIndex:3];
+        for (int k = 0; k < 12; k++) [e setBuffer:eb[k < K ? k : 0] offset:0 atIndex:(NSUInteger)(4 + k)];
+        [e dispatchThreadgroups:MTLSizeMake(((size_t)L + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        PCUT("ex2v");
+        rmsk(bacc, G->renorm, L, m->eps);
+        mv(&G->up, bacc, 0, bU, 0, 1);
+        return;
+    }
+    NcEx a = {(uint32_t)L, (uint32_t)I, (uint32_t)K, m->clamp, g_stride, {0}, {0}};
+    int miss[64], nmiss = 0, keep[64];
+    for (int k = 0; k < K; k++) {
+        a.wt[k] = w[k] / sum * m->rscale;
+        int *so = &g_slot_of[(size_t)G->moe * E + ids[k]];
+        if (*so >= 0) { g_hits++; g_ref[*so] = 1; keep[k] = *so; }
+        else { g_misses++; keep[k] = -1; miss[nmiss++] = k; }
+    }
+    for (int j = 0; j < nmiss; j++) {
+        const int k = miss[j], s = slot_victim(keep, K);
+        if (g_owner[s] >= 0) g_slot_of[g_owner[s]] = -1;
+        g_owner[s] = G->moe * E + ids[k]; g_slot_of[(size_t)G->moe * E + ids[k]] = s; g_ref[s] = 1; keep[k] = s;
+    }
+    if (nmiss) {   /* the missing experts from the mapping, in parallel (the page cache, or the disk) */
+        const double t0 = ncm_now();
+        int ls[64]; const Expert *lx[64];
+        for (int j = 0; j < nmiss; j++) { ls[j] = keep[miss[j]]; lx[j] = &B->ex[ids[miss[j]]]; }
+        int *lsp = ls; const Expert **lxp = lx;
+        dispatch_apply((size_t)nmiss, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t j) {
+            slot_load(m, lsp[j], lxp[j]);
+        });
+        g_load_s += ncm_now() - t0;
+    }
+    for (int k = 0; k < K; k++) a.slot[k] = (uint32_t)keep[k];
+    enc_begin();
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_ex1];
+    [e setBuffer:g_slots offset:0 atIndex:0]; [e setBuffer:blat offset:0 atIndex:1]; [e setBuffer:bh offset:0 atIndex:2];
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)I + 7) / 8, (size_t)K, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT(nmiss ? "ex1miss" : "ex1hit");
+    [e setComputePipelineState:P_ex2];
+    [e setBuffer:g_slots offset:0 atIndex:0]; [e setBuffer:bh offset:0 atIndex:1]; [e setBuffer:bacc offset:0 atIndex:2];
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)L + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("ex2");
+    rmsk(bacc, G->renorm, L, m->eps);
+    mv(&G->up, bacc, 0, bU, 0, 1);
+}
+
+static void topk(const float *lg, int V, int k, int *ids, float *vals) {
+    for (int j = 0; j < k; j++) {
+        int b = -1;
+        for (int v = 0; v < V; v++) {
+            if (b >= 0 && !(lg[v] > lg[b])) continue;
+            int seen = 0; for (int i = 0; i < j; i++) seen |= ids[i] == v;
+            if (!seen) b = v;
+        }
+        ids[j] = b; vals[j] = lg[b];
+    }
+}
+
+/* a token through the blocks; the head when k > 0 */
+static void step(NcModel *m, int tok, float *logits, int k, int *top_ids, float *top_vals) {
+    const int D = m->dim;
+    float *S = (float *)bS.contents;
+    nc_embed_row(m, tok, m->pos, S);
+    for (int s = 1; s < NS; s++) memcpy(S + (size_t)s * D, S, (size_t)D * 4);
+    enc_begin();
+    for (int bi = 0; bi < m->nb; bi++) {
+        const Block *B = &m->b[bi]; GB *G = &g_b[bi];
+        rdrms(m, B->rd_att, G->att_norm, bx);
+        if (B->ffn == 'E') rdrms(m, B->rd_sc, G->sc_norm, bsc);
+        if (B->mixer == 'M') gdp(m, B, G); else attn(m, B, G);
+        wrk(m, B->wr_att, B->rt_att);
+        if (!B->ffn) continue;
+        rdrms(m, B->rd_ffn, G->ffn_norm, bx);
+        if (B->ffn == '-') { mv(&G->w1, bx, 0, bsh, 0, 0); relu(m, bsh, B->w1.O); mv(&G->w2, bsh, 0, bU, 0, 0); }
+        else moe(m, B, G);
+        wrk(m, B->wr_ffn, B->rt_ffn);
+        if (g_dump && m->pos == (getenv("NCM_DUMP_POS") ? atoi(getenv("NCM_DUMP_POS")) : 0)) { cb_wait(enc_commit()); fwrite(bS.contents, 4, (size_t)NS * D, g_dump); fflush(g_dump); enc_begin(); }
+    }
+    if (k > 0 || logits) {
+        rdrms(m, m->rd_out, g_norm, bx);
+        mv(&g_out, bx, 0, blog, 0, 0);
+    }
+    cb_wait(enc_commit());
+    m->pos++; g_tok++;
+    if (logits) memcpy(logits, blog.contents, (size_t)m->out.O * 4);
+    if (k > 0) topk((const float *)blog.contents, m->out.O, k, top_ids, top_vals);
+}
+
+static id<MTLComputePipelineState> pipe_of(id<MTLLibrary> lib, const char *name) {
+    NSError *err = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+    id<MTLComputePipelineState> p = f ? [g_dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    if (!p) { fprintf(stderr, "nemochonk metal: no pipeline %s\n", name); g_bad = 1; }
+    return p;
+}
+
+static int ncm_init(NcModel *m, double cache_gb) {
+    @autoreleasepool {
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (!g_dev) { fprintf(stderr, "nemochonk metal: no Metal device\n"); return 1; }
+        if (m->hd % 8 || m->hd > 256 || m->gdk != 128 || m->gnh > 4 || m->gdv > 256 || m->topk > 16 || m->nexp > 1024 ||
+            m->lat % 8 || m->einter % 8 || (m->dsa_hd && (m->dsa_hd > 1024 || m->dsa_nh > 32))) {
+            fprintf(stderr, "nemochonk metal: shapes these kernels do not take\n"); return 1;
+        }
+        NSError *err = nil;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:ncm_source] options:[MTLCompileOptions new] error:&err];
+        if (!lib) { fprintf(stderr, "nemochonk metal: the kernels do not build: %s\n", err.localizedDescription.UTF8String); return 1; }
+        P_mv = pipe_of(lib, "nc_mv"); P_mvw = pipe_of(lib, "nc_mv_wide"); P_rdrms = pipe_of(lib, "nc_rdrms"); P_rms = pipe_of(lib, "nc_rms"); P_wr = pipe_of(lib, "nc_wr");
+        P_relu = pipe_of(lib, "nc_relu2c_k"); P_conv = pipe_of(lib, "nc_conv"); P_gdp = pipe_of(lib, "nc_gdp");
+        P_score = pipe_of(lib, "nc_att_score"); P_soft = pipe_of(lib, "nc_att_soft"); P_aout = pipe_of(lib, "nc_att_out");
+        P_ln = pipe_of(lib, "nc_ln"); P_dkey = pipe_of(lib, "nc_dsa_key"); P_dq = pipe_of(lib, "nc_dsa_q"); P_dlog = pipe_of(lib, "nc_dsa_logit");
+        P_ex1 = pipe_of(lib, "nc_ex1"); P_ex2 = pipe_of(lib, "nc_ex2");
+        P_ex1v = pipe_of(lib, "nc_ex1v"); P_ex2v = pipe_of(lib, "nc_ex2v");
+        if (g_bad) return 1;
+        if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
+            fprintf(stderr, "nemochonk metal: threadgroups of 1024 not possible\n"); return 1;
+        }
+        g_q = [g_dev newCommandQueue];
+        g_page = (size_t)getpagesize();
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+            d.initialCapacity = 4096;
+            id<MTLResidencySet> set = [g_dev newResidencySetWithDescriptor:d error:&err];
+            if (set) { [g_q addResidencySet:set]; g_rs = set; }
+        }
+        const double t0 = ncm_now();
+        const int D = m->dim, ctx = m->ctx;
+        g_b = calloc((size_t)m->nb, sizeof(GB));
+        size_t sh_max = 0, qkv_max = 0;
+        for (int bi = 0; bi < m->nb; bi++) {
+            const Block *B = &m->b[bi]; GB *G = &g_b[bi];
+            G->moe = -1;
+            G->att_norm = vecb(B->att_norm, (size_t)D);
+            if (B->mixer == 'M') {
+                G->wq = mat(&B->wq); G->wk = mat(&B->wk); G->wv = mat(&B->wv); G->wog = mat(&B->wog);
+                G->wdec = mat(&B->wdec); G->wbeta = mat(&B->wbeta); G->wo = mat(&B->wo);
+                G->qconv = vecb(B->qconv, (size_t)B->wq.O * 4); G->kconv = vecb(B->kconv, (size_t)B->wk.O * 4); G->vconv = vecb(B->vconv, (size_t)B->wv.O * 4);
+                G->A = vecb(B->A, (size_t)m->gH); G->dtb = vecb(B->dtb, (size_t)m->gH); G->onorm = vecb(B->onorm, (size_t)m->gH * m->gdv);
+                G->hq = buf((size_t)B->wq.O * 12); G->hk = buf((size_t)B->wk.O * 12); G->hv = buf((size_t)B->wv.O * 12);
+                G->st = buf((size_t)m->gH * m->gdv * m->gdk * 4);
+                qkv_max = fmax(qkv_max, fmax(B->wq.O, fmax(B->wk.O, fmax(B->wv.O, B->wog.O))));
+            } else {
+                G->wq = mat(&B->wq); G->wk = mat(&B->wk); G->wv = mat(&B->wv); G->wo = mat(&B->wo);
+                G->kc = buf((size_t)ctx * B->wk.O * 4); G->vc = buf((size_t)ctx * B->wv.O * 4);
+                qkv_max = fmax(qkv_max, B->wq.O);
+                if (B->ik8) {
+                    G->iq = mat(&B->iq); G->ik = mat(&B->ik); G->iw = mat(&B->iw);
+                    G->iqn_w = vecb(B->iqn_w, (size_t)D); G->iqn_b = vecb(B->iqn_b, (size_t)D);
+                    G->ikn_w = vecb(B->ikn_w, (size_t)m->dsa_hd); G->ikn_b = vecb(B->ikn_b, (size_t)m->dsa_hd);
+                    G->ik8 = buf((size_t)ctx * m->dsa_hd * 4); G->iks = buf((size_t)ctx * 4);
+                }
+            }
+            if (!B->ffn) continue;
+            G->ffn_norm = vecb(B->ffn_norm, (size_t)D);
+            if (B->ffn == '-') { G->w1 = mat(&B->w1); G->w2 = mat(&B->w2); sh_max = fmax(sh_max, B->w1.O); continue; }
+            G->sc_norm = vecb(B->sc_norm, (size_t)D);
+            G->gate = mat(&B->gate); G->down = mat(&B->down); G->up = mat(&B->up); G->sw1 = mat(&B->sw1); G->sw2 = mat(&B->sw2);
+            G->renorm = vecb(B->renorm, (size_t)m->lat);
+            sh_max = fmax(sh_max, B->sw1.O);
+            G->moe = g_nmoe++;
+        }
+        g_out = mat(&m->out); g_norm = vecb(m->norm, (size_t)D);
+        if (g_bad) return 1;
+        bS = buf((size_t)NS * D * 4); bx = buf((size_t)D * 4); bsc = buf((size_t)D * 4); bU = buf((size_t)D * 4);
+        bq = buf(qkv_max * 4); bk = buf(qkv_max * 4); bv = buf(qkv_max * 4); bgt = buf(qkv_max * 4);
+        bdec = buf(256 * 4); bbeta = buf(1024 * 4); by = buf((size_t)m->gH * m->gdv * 4);
+        bao = buf((size_t)m->nh * m->hd * 4); bp = buf((size_t)m->nh * ctx * 4);
+        bxn = buf((size_t)D * 4); bdq = buf((size_t)(m->dsa_nh + 1) * (m->dsa_hd + 1) * 4); bdk = buf((size_t)(m->dsa_hd + 1) * 4);
+        bdw = buf(64 * 4); bdwq = buf(64 * 4); bdlg = buf((size_t)ctx * 4); bsel = buf((size_t)ctx * 4);
+        bglog = buf((size_t)m->nexp * 4); blat = buf((size_t)m->lat * 4); bh = buf((size_t)m->topk * m->einter * 4);
+        bacc = buf((size_t)m->lat * 4); bsh = buf(sh_max * 4); blog = buf((size_t)m->out.O * 4);
+        g_lgtmp = malloc((size_t)ctx * 4);
+        g_prof = getenv("NCM_PROF") && atoi(getenv("NCM_PROF"));
+        if (getenv("NCM_DUMP")) g_dump = fopen(getenv("NCM_DUMP"), "wb");
+        /* the slots: --cache-gb, else what the GPU's working set leaves (the views, the state) less 2 GB, in one buffer */
+        const int L = m->lat, I = m->einter;
+        g_w1b = (size_t)I * L / 2; g_s1b = (size_t)I * L / 32; g_w2b = (size_t)L * I / 2; g_s2b = (size_t)L * I / 32;
+        g_stride = (g_w1b + g_s1b + g_w2b + g_s2b + 255) & ~(size_t)255;
+        size_t used = 0; for (int i = 0; i < g_nviews; i++) used += g_views[i].len;
+        used += (size_t)ctx * 4 * (size_t)(2 * 256 + 160) * 8;
+        double gb = cache_gb > 0 ? cache_gb : ((double)g_dev.recommendedMaxWorkingSetSize - (double)used) / 1e9 - 2.0;
+        const char *ev = getenv("NCM_CACHE_GB"); if (ev) gb = atof(ev);
+        g_exview = !(getenv("NCM_EXVIEW") && !atoi(getenv("NCM_EXVIEW")));
+        if (g_exview) {
+            g_stride = g_w1b + g_s1b + g_w2b + g_s2b;
+            g_exv = calloc((size_t)g_nmoe * m->nexp, sizeof(void *)); g_exo = calloc((size_t)g_nmoe * m->nexp, sizeof(size_t));
+            if (g_rs) { if (@available(macOS 15.0, *)) { [(id<MTLResidencySet>)g_rs commit]; [(id<MTLResidencySet>)g_rs requestResidency]; } }
+            fprintf(stderr, "nemochonk metal: %s, %d views (%.2f GB of weights), the experts read from the mapping, ready in %.1f s\n",
+                    g_dev.name.UTF8String, g_nviews, used / 1e9, ncm_now() - t0);
+            return 0;
+        }
+        size_t want = (size_t)(gb * 1e9);
+        if (want > g_dev.maxBufferLength) want = g_dev.maxBufferLength;
+        g_nslot = (int)(want / g_stride);
+        const int all = g_nmoe * m->nexp;
+        if (g_nslot > all) g_nslot = all;
+        if (g_nslot < 4 * m->topk) { fprintf(stderr, "nemochonk metal: room for %d experts only\n", g_nslot); return 1; }
+        g_slots = [g_dev newBufferWithLength:(size_t)g_nslot * g_stride options:MTLResourceStorageModeShared];
+        if (!g_slots) { fprintf(stderr, "nemochonk metal: no %.1f GB for the experts\n", (double)g_nslot * g_stride / 1e9); return 1; }
+        if (g_rs) { if (@available(macOS 15.0, *)) { [(id<MTLResidencySet>)g_rs addAllocation:g_slots]; [(id<MTLResidencySet>)g_rs commit]; [(id<MTLResidencySet>)g_rs requestResidency]; } }
+        g_slot_of = malloc(sizeof(int) * (size_t)all); for (int i = 0; i < all; i++) g_slot_of[i] = -1;
+        g_owner = malloc(sizeof(int) * (size_t)g_nslot); for (int i = 0; i < g_nslot; i++) g_owner[i] = -1;
+        g_ref = calloc((size_t)g_nslot, 1);
+        fprintf(stderr, "nemochonk metal: %s, %d views (%.2f GB of weights), %d expert slots of %d (%.1f GB), ready in %.1f s\n",
+                g_dev.name.UTF8String, g_nviews, used / 1e9 - (double)ctx * 4 * (2 * 256 + 160) * 8 / 1e9, g_nslot, all,
+                (double)g_nslot * g_stride / 1e9, ncm_now() - t0);
+    }
+    return 0;
+}
+
+static void ncm_forward(NcModel *m, int tok, float *logits, int k, int *ids, float *vals) {
+    @autoreleasepool { step(m, tok, logits, k, ids, vals); }
+}
+static void ncm_stats(char *out, int n) {
+    for (int i = 0; i < 32 && g_pt[i].nm; i++) fprintf(stderr, "nemochonk metal prof: %-8s %8.3f s %8lld dispatches %8.1f us each\n", g_pt[i].nm, g_pt[i].s, g_pt[i].n, 1e6 * g_pt[i].s / g_pt[i].n);
+    snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld tokens, %.2f s waiting for the GPU (%.2f s its work, %lld waits), %.2f s loading experts",
+             g_hits, g_misses, g_hits + g_misses ? 100.0 * g_hits / (g_hits + g_misses) : 0.0, g_tok, g_wait_s, g_gpu_s, g_ncb, g_load_s);
+}
+static void ncm_forward_t(NcModel *m, const int *toks, int t, int k, int *ids, float *vals, int save) {
+    (void)save;
+    for (int i = 0; i < t; i++) ncm_forward(m, toks[i], NULL, k, ids + (size_t)i * k, vals + (size_t)i * k);
+}
+static void ncm_keep(NcModel *m, int n) { (void)m; (void)n; }
+static int ncm_mtp(NcModel *m, const int *toks, int t, int pos0) { (void)m; (void)toks; (void)t; (void)pos0; return -1; }
+static void ncm_state(NcModel *m, int op) {
+    for (int bi = 0; bi < m->nb; bi++) {
+        GB *G = &g_b[bi];
+        if (m->b[bi].mixer != 'M') continue;
+        id<MTLBuffer> a[4] = {G->st, G->hq, G->hk, G->hv};
+        for (int j = 0; j < 4; j++) {
+            if (op == 0) memset(a[j].contents, 0, a[j].length);
+            else if (op == 1) { if (!G->keep[j]) G->keep[j] = [g_dev newBufferWithLength:a[j].length options:MTLResourceStorageModeShared]; memcpy(G->keep[j].contents, a[j].contents, a[j].length); }
+            else if (G->keep[j]) memcpy(a[j].contents, G->keep[j].contents, a[j].length);
+        }
+    }
+}
+static void ncm_prefill(NcModel *m, const int *toks, int n) {
+    for (int i = 0; i < n; i++) { @autoreleasepool { step(m, toks[i], NULL, 0, NULL, NULL); } }
+}
+static void ncm_warm(NcModel *m, const char *p) { (void)m; (void)p; }
+static void ncm_save_usage(NcModel *m, const char *p) { (void)m; (void)p; }
+static int ncm_vis_mm(const void *w, int bf16, int O, int I, const float *x, int S, float *y) { (void)w; (void)bf16; (void)O; (void)I; (void)x; (void)S; (void)y; return 0; }
+static int ncm_vis_attn(const float *q, const float *k, const float *v, float *att, int N, int H, int hd, float scale) { (void)q; (void)k; (void)v; (void)att; (void)N; (void)H; (void)hd; (void)scale; return 0; }
+static void ncm_vis_free(void) {}
+
+__attribute__((visibility("default"))) int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
+    if (abi != NC_GPU_ABI || !host || !gpu) return 0;
+    g_host = *host;
+    *gpu = (NcGpu){ncm_init, ncm_forward, ncm_stats, ncm_forward_t, ncm_keep, ncm_mtp, ncm_state, ncm_prefill,
+                   ncm_warm, ncm_save_usage, ncm_vis_mm, ncm_vis_attn, ncm_vis_free};
+    return 1;
+}

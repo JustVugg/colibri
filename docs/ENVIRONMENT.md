@@ -1133,6 +1133,12 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
 | `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
 | `NC_PF_CPU_ROWS` | 12 | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). |
+| `NCM_EXVIEW` | 1 | macOS (libnemochonk_metal.dylib): the routed experts read by the GPU where the file's mapping holds them, the page cache their cache. 0: slots of the library's own cache, filled by the CPU. |
+| `NCM_CACHE_GB` | the GPU's working set less the weights and 2 GB | macOS, with `NCM_EXVIEW=0`: GB of expert slots (at most the GPU's largest buffer). |
+| `NCM_WIDE` | 1 | macOS: the int8 and 4-bit products of rows that are multiples of 512 / 1024 wide four rows a simdgroup. 0: a row a simdgroup. |
+| `NCM_PROF` | off | macOS: every dispatch its own command buffer, the GPU's time by kernel printed with the stats (slow, a profile). |
+| `NCM_DUMP` | off | macOS: a file the residual streams are written to after each block of one token (a check against the CPU). |
+| `NCM_DUMP_POS` | 0 | macOS: the position `NCM_DUMP` writes. |
 | `NC_PF_LOG` | off | Set: the prompt's streaming counters and waits on stderr. |
 | `NC_NO_WARM` | off | Set: no warm start (the experts of the usage history are not loaded on the card at start). |
 | `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written at exit. |

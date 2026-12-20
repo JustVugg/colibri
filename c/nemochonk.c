@@ -34,6 +34,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #define NC_GPU_LIBNAME "nemochonk_hip.dll"
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#define NC_GPU_LIBNAME "libnemochonk_metal.dylib"   /* nemochonk_metal.m: the decode on an Apple GPU */
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -48,6 +52,9 @@ static int nc_gpu_load(void) {
 #ifdef _WIN32
         DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
         if (n == 0 || n >= sizeof path) path[0] = 0;
+#elif defined(__APPLE__)
+        uint32_t n = sizeof path;
+        if (_NSGetExecutablePath(path, &n)) path[0] = 0;
 #else
         ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
         path[n > 0 ? n : 0] = 0;
