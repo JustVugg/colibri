@@ -3776,13 +3776,34 @@ static void draw_map(int x, int y, int w, int h) {
 
 /* ---------------------------------------------------------------- the input */
 
-static char inb[4096];
+/* The input grows with what is typed or pasted: a pasted log or file goes whole (#3484). Past IN_MAX,
+ * the gateway's default body limit (COLI_MAX_BODY), the rest is dropped and a toast says so. */
+#define IN_MAX (4 << 20)
+static char inb_first[4096];
+static char *inb = inb_first;
+static size_t incap = sizeof inb_first;
 static int inlen, incur;
+
+static int in_room(int l) {   /* room for l more bytes and the terminator */
+    if ((size_t)inlen + (size_t)l < incap) return 1;
+    size_t cap = incap;
+    while (cap <= (size_t)inlen + (size_t)l) cap *= 2;
+    if (cap > IN_MAX) return 0;
+    char *nb = inb == inb_first ? malloc(cap) : realloc(inb, cap);
+    if (!nb) return 0;
+    if (inb == inb_first) memcpy(nb, inb_first, (size_t)inlen + 1);
+    inb = nb;
+    incap = cap;
+    return 1;
+}
 
 static void in_insert(uint32_t cp) {
     char t[4];
     int l = u8enc(cp, t);
-    if (inlen + l >= (int)sizeof inb) return;
+    if (!in_room(l)) {
+        toast(T("Input troppo lungo: il resto non entra", "Input too long: the rest does not fit"));
+        return;
+    }
     memmove(inb + incur + l, inb + incur, (size_t)(inlen - incur));
     memcpy(inb + incur, t, (size_t)l);
     inlen += l;
@@ -4578,7 +4599,7 @@ static int slash_key(const Key *k) {
     case K_ESC: sl.hide = 1; return 1;
     case K_TAB:
         if (n) {
-            snprintf(inb, sizeof inb, "/%s", CMDS[sl.ids[sl.sel < n ? sl.sel : 0]].slash);
+            snprintf(inb, incap, "/%s", CMDS[sl.ids[sl.sel < n ? sl.sel : 0]].slash);
             inlen = incur = (int)strlen(inb);
             sl.sel = 0;
         }
