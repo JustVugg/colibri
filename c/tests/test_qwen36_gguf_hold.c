@@ -105,6 +105,21 @@ static int differing(int S, const float *x) {
     return bad;
 }
 
+/* A step of more than one row starts the engine's own PILOT worker (moe_gq_run's lookahead,
+ * PF_AHEAD), which outlives the step and reads the file. It is idle once its ring is empty and
+ * nothing is queued: pilot_realload clears an expert's is_queued only after its read. Closing
+ * the file before that frees g_gg.fds under a read in flight (a SIGSEGV now and then). */
+static void pilot_drain(void) {
+    for (;;) {
+        pthread_mutex_lock(&g_pilot_mx);
+        int busy = __atomic_load_n(&pilot_r, __ATOMIC_ACQUIRE) != __atomic_load_n(&pilot_w, __ATOMIC_ACQUIRE);
+        for (int e = 0; e < E; e++) busy |= M.is_queued[e];
+        pthread_mutex_unlock(&g_pilot_mx);
+        if (!busy) return;
+        sleep_ms(1);
+    }
+}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
 
 /* the ExpertStore facade: what a view says, and what a lease keeps */
@@ -158,6 +173,7 @@ int main(void) {
     for (int i = 0; i < WIDE * D; i++) x[i] = sinf(0.37f * (float)i);
     check_store();
     const int one = differing(1, x), rows = differing(ROWS, x), wide = differing(WIDE, x);
+    pilot_drain();
     int busy = 0;
     for (int i = 0; i < M.cache[0].n; i++) busy += slot_busy(&M.cache[0].slots[i]);
     gguf_close(&g_gg); unlink(path);
