@@ -1701,7 +1701,11 @@ static int q38_prefix_geometry(const Model *m,size_t *rec_cells,
 static ColiPinPool g_q38_pins;
 typedef struct { float **rec, **conv, *ple; int64_t ple_hist[2]; int ple_len; int n_layers;
                  float *mtp_pend; int mtp_len, mtp_pend_n, mtp_pend_tok[Q38_SPEC_ROWS];
-                 float *ikt; int ikt_pos, ikt_len; } Q38PinState;   /* ikt: the index keys' block still filling (q38_ikt_*) */
+                 float *ikt; int ikt_pos, ikt_len;   /* ikt: the index keys' block still filling (q38_ikt_*) */
+#ifdef COLI_CUDA
+                 DfRows df;   /* DFlash2's drafter rows [0, P): a store checkpoint's only (q38_ps_save_st) */
+#endif
+               } Q38PinState;
 
 /* The MTP head's place in the sequence travels with every snapshot of the
  * recurrent state: its KV rows below mtp_len stay valid wherever the
@@ -1729,7 +1733,11 @@ static void q38_pin_state_free(void *v){
         if (st->rec)  free(st->rec[i]);
         if (st->conv) free(st->conv[i]);
     }
-    free(st->rec); free(st->conv); free(st->ple); free(st->mtp_pend); free(st->ikt); free(st);
+    free(st->rec); free(st->conv); free(st->ple); free(st->mtp_pend); free(st->ikt);
+#ifdef COLI_CUDA
+    df_rows_free(&st->df);
+#endif
+    free(st);
 }
 /* Where the host keeps the index keys pooled (Model.IKP), a state carries the float rows of the block still filling
  * at its position, as the card's ring holds them: the rows before it may be given back by then (q38_ik_release).
@@ -2573,6 +2581,10 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
         if(m->ikp_on&&(!st->ikt||st->ikt_pos+st->ikt_len!=P)){q38_pin_state_free(st);free(parts);return 0;}   /* its pooled keys' rows */
         size_t sb=sizeof *st+ple*sizeof(float)+(st->ikt?q38_ikt_floats(m)*sizeof(float):0);
         for(int i=0;i<m->c.layers;i++)if(!m->c.is_attn[i])sb+=(rec+conv)*sizeof(float);
+#ifdef COLI_CUDA
+        /* DFlash2's drafter rows ride with the checkpoint: a request that takes it drafts at once (#3442) */
+        if(g_q38_df.on&&!st->df.k&&df_rows_save(&g_q38_df,ids,P,&st->df))sb+=df_rows_bytes(&st->df);
+#endif
         avail=compat_mem_available_gb()*1024.0;
         kept=coli_ps_save(&g_q38_ps,ids,P,parts,np,st,sb,q38_pin_state_free,avail);
     }else q38_pin_state_free(st);
@@ -2680,6 +2692,10 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     m->kv_len=P;
     kv_prefix_clear(&m->kvp);
     kv_prefix_record(&m->kvp,ids,0,P);
+#ifdef COLI_CUDA
+    /* DFlash2's drafter: the checkpoint's rows, or (none kept) it stands down until a prompt from 0 */
+    const int df_took=st->df.k&&df_rows_load(&g_q38_df,&st->df,ids);
+#endif
 #ifdef COLI_VULKAN
     q38c_rollback(m,-1,keep);   /* the mirrors' watermarks to what stayed: the rows past it go up again */
     q38c_mtp_host(m,keep);      /* the MTP head's layer too, which the rollback leaves */
@@ -2692,6 +2708,9 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     if(getenv("COLI_PREFIX_LOG")){
         fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint, %d rows in place; the slot held %d)\n",
                 P,np,h.depth,g_q38_ps.B,keep,held);
+#ifdef COLI_CUDA
+        if(g_q38_df.on)fprintf(stderr,"[PREFIX] DFlash2's drafter rows %s\n",df_took?"from the checkpoint":"not in the checkpoint: it stands down");
+#endif
         fflush(stderr);
     }
     coli_ps_hit_free(&h);

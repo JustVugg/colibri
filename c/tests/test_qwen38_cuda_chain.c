@@ -270,6 +270,42 @@ static void t_df_capture(void) {
     fake_chain_table=saved;
 }
 
+/* DFlash2's drafter rows through a prefix store checkpoint (#3442): saved only while the cache holds them as the
+ * prompt's, put back at every layer and head (the cache's stride is cap, the host's n), the drafter's place
+ * with them, refused for another drafter's shape; the checkpoint's state frees them. */
+static void t_df_rows(void) {
+    const int was_up=fake_chain_up;fcc_init(0);
+    DfDrafter *d=&g_q38_df;memset(d,0,sizeof *d);
+    d->on=1;d->L=2;d->KV=2;d->hd=4;d->cap=8;
+    const int cells=d->L*d->KV*d->cap*d->hd;
+    d->kc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);d->vc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);
+    float *k=cc_ptr(d->kc),*v=cc_ptr(d->vc);
+    for(int i=0;i<cells;i++){k[i]=(float)i+0.25f;v[i]=-(float)i-0.5f;}
+    int ids[5]={7,3,9,1,4},other[5]={7,3,8,1,4};
+    d->ids_cap=8;d->ids=(int*)malloc(8*sizeof(int));memcpy(d->ids,ids,sizeof ids);d->len=5;
+    DfRows r;
+    tk(!df_rows_save(d,other,3,&r)&&!r.k,"rows another prompt's: not saved");
+    tk(!df_rows_save(d,ids,6,&r)&&!r.k,"more rows than the cache holds: not saved");
+    tk(df_rows_save(d,ids,3,&r)&&r.n==3&&df_rows_bytes(&r)==2u*3*2*2*4*sizeof(float),"rows [0, 3) saved, their bytes counted");
+    float *k0=(float*)malloc((size_t)cells*sizeof(float)),*v0=(float*)malloc((size_t)cells*sizeof(float));
+    memcpy(k0,k,(size_t)cells*sizeof(float));memcpy(v0,v,(size_t)cells*sizeof(float));
+    for(int i=0;i<cells;i++){k[i]=99.f;v[i]=-99.f;}
+    d->len=0;d->fed=4;d->ids[0]=42;
+    int ok=df_rows_load(d,&r,ids);
+    int same=1;
+    for(int lh=0;lh<d->L*d->KV;lh++)for(int t=0;t<d->cap;t++)for(int j=0;j<d->hd;j++){
+        const int at=(lh*d->cap+t)*d->hd+j;
+        if(t<3?(k[at]!=k0[at]||v[at]!=v0[at]):(k[at]!=99.f||v[at]!=-99.f))same=0;
+    }
+    tk(ok&&same,"rows [0, 3) back at every layer and head, the rest untouched");
+    tk(d->len==3&&d->fed==0&&!memcmp(d->ids,ids,3*sizeof(int))&&df_ready(d,3),"the drafter's place: 3 rows of the prompt, ready to draft at 3");
+    d->KV=1;tk(!df_rows_load(d,&r,ids),"another drafter's shape: refused");d->KV=2;
+    d->on=0;tk(!df_rows_load(d,&r,ids)&&!df_rows_save(d,ids,3,&(DfRows){0}),"drafter off: neither");d->on=1;
+    Q38PinState *st=(Q38PinState*)calloc(1,sizeof *st);st->df=r;q38_pin_state_free(st);   /* ASan: the rows go with it */
+    free(k0);free(v0);free(d->ids);fcc_free(d->kc);fcc_free(d->vc);memset(d,0,sizeof *d);
+    fake_chain_up=was_up;
+}
+
 /* Drive the real forward loops on the fake card. Use identical empty routed
  * expert tables in all modes, keeping the fixture's attention, PLE and shared
  * expert math. Compare both taps and every destination row across schedules. */
@@ -580,6 +616,7 @@ int main(void) {
     t_ple_gate();
     t_df_policy();
     t_df_capture();
+    t_df_rows();
     t_host_share();
     t_df_report();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
