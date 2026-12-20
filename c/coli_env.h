@@ -1087,6 +1087,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_LOOKAHEAD", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_LOOKAHEAD_MAX", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_MAXT",                         CE_INT   , CE_QWEN38                                       , 0             , NULL},
+    {"Q38_METAL_AHEAD", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_METAL_DEC", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_METAL_DECODE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_METAL_DEC_NS", CE_INT, CE_QWEN38, 0, NULL},

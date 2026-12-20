@@ -130,7 +130,8 @@ model needed): the products at 1 to 8 rows in every type, the hyper-connection r
 shared and routed experts and their sum, DeltaNet with its snapshots (bit-exact) and the attention.
 With Metal on, prompt chunks are 2048 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
 `Q38_PREFILL_WORKSPACE_MIB=1536`) instead of 32, so each expert meets its rows together;
-a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`), each group's
+a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`; half the cache
+when it holds fewer than two groups), each group's
 cache misses read from disk while the GPU computes the group before (`Q38_METAL_PIPE=0`: every
 read first, then one GPU run). Qwen4-35B-A3B IQ4_XS on an M2 Max 32 GB, a 2062-token prompt at
 a cap of 169: 11.0 s to the first token before, 9.8 s with the overlap, 9.0 s with 2048-row
@@ -144,6 +145,21 @@ of float sums (the CPU also rounds activations to int8, the GPU does not). The w
 reads stay resident (a residency set on the queue, macOS 15): otherwise each command buffer made
 them resident again, about 30 ms a layer's experts when memory is short. `Q38_METAL_RESIDENT=0`
 turns that off.
+
+`Q38_METAL_AHEAD=1` (0, off): once a layer's routed experts are done, four reader threads read the
+next layer's uncached experts into a buffer while the GPU computes, and the GPU reads them there in
+place as it reads the cache slots (the same bytes, the same kernels). It reads with a GGUF and
+`Q38_METAL_PIPE` on, when a prompt chunk of the layer before used at least three quarters of the
+experts (with fewer, the layer leaves too many of the reads unused and the prompt comes slower), for a
+layer whose cache holds at least two experts but not all of them, and whose experts' types the GPU
+reads; not for the layers the Vulkan tier takes nor the one after them, nor while the routed experts'
+input statistics are collected, nor for the first layer of a forward, which no layer before asks for
+(each segment of a served prompt is a forward). The buffer, one a process at the largest layer's
+size, is outside `--ram`: 562 MiB for Qwen4-35B-A3B UD-Q4_K_M, so leave it off on an 8 GB Mac; under
+the free-RAM floor plus the buffer it stays off, with one line on stderr. The experts it serves do not
+enter the cache, so after a long prompt the first tokens find it cold and come a little slower. With
+`COLI_TIMERS=1` a command-line run ends with a `[qwen38 read-ahead]` line: the experts read ahead,
+and those no route took (the last layer held is not counted).
 
 Measured on an M2 Max (32 GB, Qwen4-35B-A3B UD-Q4_K_XL, 2624-token prompt): first token 107-123 s
 on the CPU, 11 s with Metal (20 s before the hyper-connection reads went to the GPU and the

@@ -289,6 +289,7 @@ typedef struct {
     uint64_t clock, hits, miss;
     uint64_t expert_weight_reads, expert_scale_reads, expert_pair_reads;
     uint64_t expert_prefetch_ranges, expert_parallel_batches;
+    uint64_t ahead_reads, ahead_unused;   /* Q38_METAL_AHEAD: experts read ahead, and those no route took */
     uint64_t ple_rows_wanted, ple_reads;   /* PLE rows asked for, and the reads that brought them (q38_ple_rows) */
     uint64_t expert_scale_bytes;
     float **DN_rec, **DN_conv;
@@ -6252,12 +6253,151 @@ static void q38_prefill_expert_rows(Model *m,Slot *expert,const float *xc,int K,
  * weighted reduction still visits rank 0..top-k-1 for every row, preserving the
  * decode path's floating-point accumulation order. */
 #ifdef Q38_METAL
+/* Q38_METAL_AHEAD (0, off): once a layer's routed experts are done, reader threads of their own read the
+ * next layer's uncached experts into a buffer while the GPU computes, and the GPU reads the buffer in
+ * place as it reads the cache slots (the same bytes, the same kernels). The readers only pread; every
+ * wait blocks on one condition variable. */
+#define Q38_AHEAD_READERS 4
+enum { Q38_AHEAD_IDLE=0, Q38_AHEAD_ASKED=1, Q38_AHEAD_READ=2, Q38_AHEAD_USED=3 };
+static struct {
+    Slot *slots;                  /* one per expert, each matrix sized for the layer that needs the most */
+    uint8_t *state;               /* Q38_AHEAD_* per expert */
+    const gguf_tensor *t[3];
+    int layer,cur,pend;           /* the layer held (-1 none), next to claim, reads asked and not done */
+    int E,running,off,nth;        /* nth: the reader threads made */
+    pthread_t th[Q38_AHEAD_READERS];
+    pthread_mutex_t mx;
+    pthread_cond_t cv;
+    Model *m;                     /* the model that made the buffer: no other model's call uses or frees it */
+} g_q38_ahead={.mx=PTHREAD_MUTEX_INITIALIZER,.cv=PTHREAD_COND_INITIALIZER};
+static int q38_ahead_on(void) {
+    static int v=-1;
+    if(v<0)v=q38_env_bool("Q38_METAL_AHEAD",0);
+    return v;
+}
+static int q38_ahead_has(Model *m,int layer,int e) {   /* slots, m and layer change on this thread only */
+    if(!g_q38_ahead.slots||g_q38_ahead.m!=m||g_q38_ahead.layer!=layer)return 0;
+    pthread_mutex_lock(&g_q38_ahead.mx);int s=g_q38_ahead.state[e];pthread_mutex_unlock(&g_q38_ahead.mx);
+    return s;
+}
+/* the buffer's slot of a layer's expert once its reader is done; NULL when the buffer does not hold it.
+ * Counted as a cache lookup: a miss at its first use (the disk read was for it), a hit at a later chunk's */
+static Slot *q38_ahead_take(Model *m,int layer,int e) {
+    if(!g_q38_ahead.slots||g_q38_ahead.m!=m||g_q38_ahead.layer!=layer)return NULL;
+    pthread_mutex_lock(&g_q38_ahead.mx);
+    while(g_q38_ahead.state[e]==Q38_AHEAD_ASKED)pthread_cond_wait(&g_q38_ahead.cv,&g_q38_ahead.mx);
+    const int s=g_q38_ahead.state[e];   /* READ, or USED by an earlier chunk of the layer */
+    if(s>=Q38_AHEAD_READ)g_q38_ahead.state[e]=Q38_AHEAD_USED;
+    pthread_mutex_unlock(&g_q38_ahead.mx);
+    if(s<Q38_AHEAD_READ)return NULL;
+    q38_ehit_mark(m,layer,e);if(s==Q38_AHEAD_READ)m->miss++;else m->hits++;
+    return &g_q38_ahead.slots[e];
+}
+static void *q38_ahead_reader(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_q38_ahead.mx);
+    for(;;){
+        while(g_q38_ahead.pend&&g_q38_ahead.cur<g_q38_ahead.E&&g_q38_ahead.state[g_q38_ahead.cur]!=Q38_AHEAD_ASKED)g_q38_ahead.cur++;
+        if(!g_q38_ahead.pend||g_q38_ahead.cur>=g_q38_ahead.E){
+            if(!g_q38_ahead.running)break;
+            pthread_cond_wait(&g_q38_ahead.cv,&g_q38_ahead.mx);
+            continue;
+        }
+        const int e=g_q38_ahead.cur++;
+        Model *m=g_q38_ahead.m;
+        const gguf_tensor *t[3]={g_q38_ahead.t[0],g_q38_ahead.t[1],g_q38_ahead.t[2]};
+        pthread_mutex_unlock(&g_q38_ahead.mx);
+        for(int k=0;k<3;k++)q38_gg_read_expert_k(m,t,e,&g_q38_ahead.slots[e],k);
+        pthread_mutex_lock(&g_q38_ahead.mx);
+        g_q38_ahead.state[e]=Q38_AHEAD_READ;g_q38_ahead.slots[e].eid=e;__atomic_fetch_add(&m->ahead_reads,1,__ATOMIC_RELAXED);
+        g_q38_ahead.pend--;   /* at 0 every read of the request is done: the buffer may take another layer */
+        pthread_cond_broadcast(&g_q38_ahead.cv);
+    }
+    pthread_mutex_unlock(&g_q38_ahead.mx);
+    return NULL;
+}
+/* mx held: reads asked for and not started yet are dropped */
+static void q38_ahead_drop(void) {
+    for(int e=g_q38_ahead.cur;e<g_q38_ahead.E;e++)
+        if(g_q38_ahead.state[e]==Q38_AHEAD_ASKED){g_q38_ahead.state[e]=Q38_AHEAD_IDLE;g_q38_ahead.pend--;}
+}
+static void q38_ahead_stop(Model *m) {   /* the reads in flight end, those not started are dropped */
+    if(!g_q38_ahead.slots||g_q38_ahead.m!=m)return;
+    pthread_mutex_lock(&g_q38_ahead.mx);q38_ahead_drop();g_q38_ahead.running=0;pthread_cond_broadcast(&g_q38_ahead.cv);pthread_mutex_unlock(&g_q38_ahead.mx);
+    for(int i=0;i<g_q38_ahead.nth;i++)pthread_join(g_q38_ahead.th[i],NULL);
+    for(int e=0;e<g_q38_ahead.E;e++){Slot *s=&g_q38_ahead.slots[e];q38_weight_free(&s->gate);q38_weight_free(&s->up);q38_weight_free(&s->down);}
+    free(g_q38_ahead.slots);free(g_q38_ahead.state);g_q38_ahead.slots=NULL;g_q38_ahead.state=NULL;g_q38_ahead.layer=-1;
+}
+/* g_q38_ahead.mx held: the buffer and the readers. The matrices are made here, at their largest, so a
+ * reader never frees one (a free forgets its Metal views); off for the run under the free-RAM floor plus
+ * them, or without a reader thread */
+static int q38_ahead_alloc(Model *m) {
+    if(g_q38_ahead.slots)return 1;
+    if(g_q38_ahead.off)return 0;
+    const Cfg *c=&m->c;const int E=c->experts,os[3]={c->inter,c->inter,c->hidden},is[3]={c->hidden,c->hidden,c->inter};
+    int64_t mb[3]={0,0,0};
+    for(int l=m->range_begin;l<m->range_end;l++){
+        const gguf_tensor *t[3];q38_gg_expert_tensors(m,l,t);
+        for(int k=0;k<3;k++){int64_t b=gq_row_bytes(q38_gg_held_type(t[k]->type,os[k],is[k]),is[k])*os[k];if(b>mb[k])mb[k]=b;}
+    }
+    const double want=(double)E*(mb[0]+mb[1]+mb[2])/1e9,avail=compat_mem_available_gb();
+    if(avail>0&&avail<g_q38_ram_floor_gb+want){
+        g_q38_ahead.off=1;
+        fprintf(stderr,"[qwen38] read-ahead off: %.2f GB available, the buffer wants %.2f GB beside the %.1f GB floor\n",
+                avail,want,g_q38_ram_floor_gb);
+        return 0;
+    }
+    g_q38_ahead.slots=(Slot*)calloc((size_t)E,sizeof(Slot));g_q38_ahead.state=(uint8_t*)calloc((size_t)E,1);g_q38_ahead.layer=-1;
+    if(!g_q38_ahead.slots||!g_q38_ahead.state){fprintf(stderr,"OOM read-ahead buffer\n");exit(1);}
+    for(int e=0;e<E;e++){
+        Q38Weight *w[3]={&g_q38_ahead.slots[e].gate,&g_q38_ahead.slots[e].up,&g_q38_ahead.slots[e].down};
+        for(int k=0;k<3;k++){
+            if(!(w[k]->data=malloc((size_t)mb[k]))){fprintf(stderr,"OOM read-ahead buffer\n");exit(1);}
+            w[k]->kind=Q38_WEIGHT_GGML;w[k]->rows=os[k];w[k]->cols=is[k];w[k]->elements=(int64_t)os[k]*is[k];w[k]->owns_data=1;
+        }
+    }
+    g_q38_ahead.E=E;g_q38_ahead.running=1;g_q38_ahead.m=m;
+    for(g_q38_ahead.nth=0;g_q38_ahead.nth<Q38_AHEAD_READERS;g_q38_ahead.nth++)
+        if(pthread_create(&g_q38_ahead.th[g_q38_ahead.nth],NULL,q38_ahead_reader,NULL)){   /* those made wait on the lock */
+            pthread_mutex_unlock(&g_q38_ahead.mx);q38_ahead_stop(m);pthread_mutex_lock(&g_q38_ahead.mx);
+            g_q38_ahead.off=1;fprintf(stderr,"[qwen38] read-ahead off: no reader thread\n");return 0;
+        }
+    fprintf(stderr,"[qwen38] read-ahead: a layer of experts, %.0f MiB, %d readers\n",want*1e9/1048576,Q38_AHEAD_READERS);
+    return 1;
+}
+/* a layer's uncached experts asked for when a prompt chunk of the layer before used at least three
+ * quarters of the experts (with fewer, the layer leaves too many of the reads unused and the prompt
+ * comes slower), in types the GPU reads (q38_metal_moe_pipelined's check); a buffer already holding
+ * the layer keeps what it read */
+static void q38_ahead_ask(Model *m,int layer,int wide) {
+    if(!wide||!g_q38_gguf||layer<0||layer>=m->range_end)return;
+    const Cfg *c=&m->c;const int os[3]={c->inter,c->inter,c->hidden},is[3]={c->hidden,c->hidden,c->inter};
+    const gguf_tensor *t[3];int ht[3];q38_gg_expert_tensors(m,layer,t);
+    for(int k=0;k<3;k++){ht[k]=q38_gg_held_type(t[k]->type,os[k],is[k]);if(gq_r16_base(ht[k])>=0||!q38m_type_ok(ht[k],is[k]))return;}
+    pthread_mutex_lock(&g_q38_ahead.mx);
+    if((g_q38_ahead.slots&&(g_q38_ahead.m!=m||g_q38_ahead.layer==layer))||!q38_ahead_alloc(m)){pthread_mutex_unlock(&g_q38_ahead.mx);return;}
+    q38_ahead_drop();   /* the layer held is past its last chunk: nothing is left to read for it */
+    while(g_q38_ahead.pend)pthread_cond_wait(&g_q38_ahead.cv,&g_q38_ahead.mx);
+    memcpy(g_q38_ahead.t,t,sizeof t);
+    int pend=0;
+    for(int e=0;e<g_q38_ahead.E;e++){
+        if(g_q38_ahead.state[e]==Q38_AHEAD_READ)m->ahead_unused++;   /* read for a route that never came */
+        Q38Weight *w[3]={&g_q38_ahead.slots[e].gate,&g_q38_ahead.slots[e].up,&g_q38_ahead.slots[e].down};
+        for(int k=0;k<3;k++)w[k]->gq_type=ht[k];
+        g_q38_ahead.slots[e].eid=-1;
+        g_q38_ahead.state[e]=m->cache[layer].by_expert[e]<0?Q38_AHEAD_ASKED:Q38_AHEAD_IDLE;
+        pend+=g_q38_ahead.state[e]==Q38_AHEAD_ASKED;
+    }
+    g_q38_ahead.layer=layer;g_q38_ahead.cur=0;g_q38_ahead.pend=pend;
+    pthread_cond_broadcast(&g_q38_ahead.cv);
+    pthread_mutex_unlock(&g_q38_ahead.mx);
+}
 /* Q38_METAL_PIPE (on): a prompt chunk's routed experts in groups, each group's misses read into the
  * cache while the GPU computes the group before (q38m_moe_begin / q38m_moe_end), where before every read
  * came first and the GPU waited for all of them (a 2062-token prompt on an M2 Max: a quarter of its 11 s
  * in those reads). The experts already cached go first (as one group when the chunk's experts fit in the
  * cache). The same slots, the same products: only the reads overlap. Q38_METAL_PIPE_GROUP: the experts
- * a group (32); the cache must hold two groups. */
+ * a group (32, half the cache when it holds fewer than two groups). */
 static int q38_metal_pipe_on(void) {
     static int v=-1;
     if(v<0){const char *e=getenv("Q38_METAL_PIPE");v=!(e&&e[0]=='0');}
@@ -6269,28 +6409,38 @@ static int q38_metal_moe_pipelined(Model *m,int layer,const int *experts,int n,c
     static int G=0;
     if(!G){const char *e=getenv("Q38_METAL_PIPE_GROUP");G=e&&atoi(e)>0?atoi(e):32;}
     LCache *cache=&m->cache[layer];
-    /* the group the GPU reads stays cached while the next is read when the cache holds both (LRU) */
-    if(n<2||cache->cap<2*G)return 0;
+    /* the group the GPU reads stays cached while the next is read when the cache holds both (LRU):
+     * a cache under two groups takes groups of half its size */
+    const int g=cache->cap<2*G?cache->cap/2:G;
+    if(n<2||g<1)return 0;
     const int fit=n<=cache->cap;   /* then the cached experts go as one group */
     int *order=(int*)malloc(sizeof(int)*(size_t)n);
     Slot **sl=(Slot**)malloc(sizeof(Slot*)*(size_t)n);
     Q38mExpert *ex=(Q38mExpert*)calloc((size_t)n,sizeof *ex);
+    uint8_t *inb=(uint8_t*)malloc((size_t)n);   /* the uncached experts the read-ahead buffer holds */
     size_t total=0;
     for(int j=0;j<n;j++){
         size_t end=(size_t)group_offsets[experts[j]]+group_counts[experts[j]];
         if(end>total)total=end;
     }
-    float *X=order&&sl&&ex?q38m_moe_x(total,H):NULL;   /* sized once: no resize under a pending group */
-    if(!X){free(order);free(sl);free(ex);return 0;}
+    float *X=order&&sl&&ex&&inb?q38m_moe_x(total,H):NULL;   /* sized once: no resize under a pending group */
+    if(!X){free(order);free(sl);free(ex);free(inb);return 0;}
     int nh=0;
-    for(int j=0;j<n;j++)if(cache->by_expert[experts[j]]>=0)order[nh++]=experts[j];
+    for(int j=0;j<n;j++){
+        inb[j]=cache->by_expert[experts[j]]<0&&q38_ahead_has(m,layer,experts[j]);
+        if(cache->by_expert[experts[j]]>=0)order[nh++]=experts[j];
+    }
     int nm=nh;
-    for(int j=0;j<n;j++)if(cache->by_expert[experts[j]]<0)order[nm++]=experts[j];
+    for(int j=0;j<n;j++)if(inb[j])order[nm++]=experts[j];
+    const int nb=nm-nh;   /* the read-ahead buffer's, then the misses */
+    for(int j=0;j<n;j++)if(cache->by_expert[experts[j]]<0&&!inb[j])order[nm++]=experts[j];
     const int os[3]={I,I,H},is[3]={H,H,I};
     int ok=1,pending=0,prev=0,prev_end=0;
     for(int pos=0;pos<n&&ok;){
-        const int end=fit&&pos==0&&nh>0?nh:(pos+G<n?pos+G:n),cnt=end-pos;
-        if(cnt>=2){if(!q38_expert_get_batch(m,layer,order+pos,cnt,sl+pos))ok=0;}
+        const int lim=!nb?n:pos<nh?nh:pos<nh+nb?nh+nb:n;   /* a group of cached, buffer or missing experts only */
+        const int end=fit&&pos==0&&nh>0?nh:(pos+g<lim?pos+g:lim),cnt=end-pos;
+        if(pos>=nh&&pos<nh+nb){for(int j=pos;ok&&j<end;j++)if(!(sl[j]=q38_ahead_take(m,layer,order[j])))ok=0;}
+        else if(cnt>=2){if(!q38_expert_get_batch(m,layer,order+pos,cnt,sl+pos))ok=0;}
         else sl[pos]=q38_expert_get(m,layer,order[pos]);
         /* the group the GPU is reading must still hold its experts (it does while the chunk's experts
          * fit in the cache, LRU taking older slots): else its results are wrong, and the caller's path
@@ -6315,7 +6465,7 @@ static int q38_metal_moe_pipelined(Model *m,int layer,const int *experts,int n,c
         prev=pos;prev_end=end;pos=end;
     }
     if(pending&&!q38m_moe_end())ok=0;
-    free(order);free(sl);free(ex);
+    free(order);free(sl);free(ex);free(inb);
     return ok;
 }
 
@@ -6418,6 +6568,12 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
     float *expert_gate=falloc(max_assign*I);
     float *expert_up=falloc(max_assign*I);
     float *routed_out=falloc(max_assign*H);
+#ifdef Q38_METAL
+    const int ahead=q38_ahead_on()&&!vk&&!g_q38_act&&!g_q38_rowwise&&!routed_only&&layer+1<m->range_end&&
+                    m->cache[layer+1].cap<E&&   /* a cache that holds the layer fills from the prompt instead */
+                    m->cache[layer+1].cap>=2&&S>=q38m_min_rows()&&q38_metal_pipe_on()&&q38m_ready();   /* where q38_metal_moe_pipelined reads the buffer */
+    int wide=0;   /* a chunk of the layer used three quarters of the experts */
+#endif
 
     for(int base=0;base<S;) {
         int rows=S-base<rows_capacity?S-base:rows_capacity;
@@ -6646,6 +6802,10 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
             const float *shared=shared_out+(int64_t)s*H;
             if(!routed_only)for(int d=0;d<H;d++)ys[d]+=shared_gate[s]*shared[d];
         }
+#ifdef Q38_METAL
+        wide|=cpu_count*4>=E*3;
+        if(ahead&&base+rows>=S)q38_ahead_ask(m,layer+1,wide);   /* the last chunk: no GPU run reads the buffer */
+#endif
         base+=rows;
     }
     rt_trace_end();
@@ -8370,6 +8530,9 @@ static void tm_report(const Model *m) {
                 (unsigned long long)m->expert_prefetch_ranges,
                 (unsigned long long)m->expert_parallel_batches,
                 m->expert_scale_bytes/1048576.0);
+    if(q38_tm_enabled()&&m->ahead_reads)
+        fprintf(stderr,"[qwen38 read-ahead] ahead=%llu ahead-unused=%llu\n",
+                (unsigned long long)m->ahead_reads,(unsigned long long)m->ahead_unused);
     if(q38_tm_enabled()&&m->ple_rows_wanted)
         fprintf(stderr,"[qwen38 PLE I/O] rows=%llu reads=%llu\n",
                 (unsigned long long)m->ple_rows_wanted,(unsigned long long)m->ple_reads);
@@ -8391,6 +8554,9 @@ static void q38_layer_free(Layer *l) {
 
 static void q38_model_free(Model *m) {
     if(!m) return;
+#ifdef Q38_METAL
+    q38_ahead_stop(m);   /* the readers joined before anything they read into is freed */
+#endif
     q38_tstats_write();g_q38_tstats_path[0]=0;   /* Q38_TRUNK_STATS: while the sums still exist */
     kv_prefix_free(&m->kvp);
     int rows=q38_layer_rows(m);
