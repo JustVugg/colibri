@@ -90,6 +90,7 @@ static int g_C;
 static id<MTLBuffer> cS, cx, csc, cU, cq, ck, cv, cgt, cdec, cbeta, cy, cao, cp, cxn, cdq, cdk, cdw, cdwq, cdlg, csel, ccnt,
     cglog, clat, csh, ch, cout, cpr, cpi, cwt, cacc;
 static int g_Tm;   /* cp's keys a row */
+static size_t g_qkv_max, g_sh_max;
 
 static double ncm_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
@@ -301,8 +302,8 @@ static void attn(const NcModel *m, const Block *B, GB *G) {
             PCUT("dlog");
             cb_wait(enc_commit());
             T = dsa_pick(m, (const float *)bdlg.contents, T0, (int *)bsel.contents);
-            use_sel = 1;
             enc_begin();
+            use_sel = 1;
         }
     }
     id<MTLComputeCommandEncoder> e = g_en;
@@ -585,24 +586,10 @@ static int ncm_init(NcModel *m, double cache_gb) {
         g_lgtmp = malloc((size_t)ctx * 4);
         /* the prompt's chunks: NCM_CHUNK rows (2048; 0 a token at a time). Large: a chunk reads each expert it picks
          * once, and a prompt's chunk picks most of them (2656 rows on a 24 GB Mac: 60 s in one chunk, 86 s in 1024s,
-         * 172 s in 256s, 506 s a token at a time) */
+         * 172 s in 256s, 506 s a token at a time). Their buffers made for a prompt and freed after it (the page cache's) */
         g_C = getenv("NCM_CHUNK") ? atoi(getenv("NCM_CHUNK")) : 2048;
         if (g_C > ctx) g_C = ctx;
-        if (g_C > 0) {
-            const size_t C = (size_t)g_C;
-            int all_dsa = 1; for (int bi = 0; bi < m->nb; bi++) if (m->b[bi].mixer != 'M' && !m->b[bi].ik8) all_dsa = 0;
-            g_Tm = all_dsa && m->dsa_topk > 0 && m->dsa_topk < ctx ? m->dsa_topk : ctx;
-            cS = buf(C * NS * D * 4); cx = buf(C * D * 4); csc = buf(C * D * 4); cU = buf(C * D * 4);
-            cq = buf(C * qkv_max * 4); ck = buf(C * qkv_max * 4); cv = buf(C * qkv_max * 4); cgt = buf(C * qkv_max * 4);
-            cdec = buf(C * 256 * 4); cbeta = buf(C * 1024 * 4); cy = buf(C * m->gH * m->gdv * 4);
-            cao = buf(C * m->nh * m->hd * 4); cp = buf(C * m->nh * (size_t)g_Tm * 4);
-            cxn = buf(C * D * 4); cdq = buf(C * (m->dsa_nh + 1) * (m->dsa_hd + 1) * 4); cdk = buf(C * (m->dsa_hd + 1) * 4);
-            cdw = buf(C * 64 * 4); cdwq = buf(C * 64 * 4); cdlg = buf(C * (size_t)ctx * 4); csel = buf(C * (size_t)(m->dsa_topk + 1) * 4); ccnt = buf(C * 4);
-            cglog = buf(C * m->nexp * 4); clat = buf(C * m->lat * 4); csh = buf(C * sh_max * 4);
-            ch = buf(C * m->topk * m->einter * 4); cout = buf(C * m->topk * m->lat * 4);
-            cpr = buf(C * m->topk * 8); cpi = buf(C * m->topk * 4); cwt = buf(C * m->topk * 4); cacc = buf(C * m->lat * 4);
-            if (!cS || !ch || !cp || !cdlg) { fprintf(stderr, "nemochonk metal: no room for the prompt's chunks\n"); return 1; }
-        }
+        g_qkv_max = qkv_max; g_sh_max = sh_max;
         g_prof = getenv("NCM_PROF") && atoi(getenv("NCM_PROF"));
         if (getenv("NCM_DUMP")) g_dump = fopen(getenv("NCM_DUMP"), "wb");
         /* the slots: --cache-gb, else what the GPU's working set leaves (the views, the state) less 2 GB, in one buffer */
@@ -666,6 +653,32 @@ static void ncm_state(NcModel *m, int op) {
             else if (G->keep[j]) memcpy(a[j].contents, G->keep[j].contents, a[j].length);
         }
     }
+}
+static id<MTLBuffer> __strong *const g_cbufs[] = {&cS, &cx, &csc, &cU, &cq, &ck, &cv, &cgt, &cdec, &cbeta, &cy, &cao, &cp, &cxn, &cdq,
+    &cdk, &cdw, &cdwq, &cdlg, &csel, &ccnt, &cglog, &clat, &csh, &ch, &cout, &cpr, &cpi, &cwt, &cacc};
+/* the chunks' buffers for C rows (0: freed, out of the residency set) */
+static int p_bufs(const NcModel *m, int Cn) {
+    const int nb = (int)(sizeof g_cbufs / sizeof *g_cbufs);
+    for (int i = 0; i < nb; i++) {
+        if (*g_cbufs[i] && g_rs) { if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)g_rs removeAllocation:*g_cbufs[i]]; }
+        *g_cbufs[i] = nil;
+    }
+    if (!Cn) { if (g_rs) { if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)g_rs commit]; } return 0; }
+    const size_t C = (size_t)Cn, D = (size_t)m->dim, ctx = (size_t)m->ctx, qkv_max = g_qkv_max, sh_max = g_sh_max;
+    int all_dsa = 1; for (int bi = 0; bi < m->nb; bi++) if (m->b[bi].mixer != 'M' && !m->b[bi].ik8) all_dsa = 0;
+    g_Tm = all_dsa && m->dsa_topk > 0 && (size_t)m->dsa_topk < ctx ? m->dsa_topk : (int)ctx;
+    cS = buf(C * NS * D * 4); cx = buf(C * D * 4); csc = buf(C * D * 4); cU = buf(C * D * 4);
+    cq = buf(C * qkv_max * 4); ck = buf(C * qkv_max * 4); cv = buf(C * qkv_max * 4); cgt = buf(C * qkv_max * 4);
+    cdec = buf(C * 256 * 4); cbeta = buf(C * 1024 * 4); cy = buf(C * m->gH * m->gdv * 4);
+    cao = buf(C * m->nh * m->hd * 4); cp = buf(C * m->nh * (size_t)g_Tm * 4);
+    cxn = buf(C * D * 4); cdq = buf(C * (m->dsa_nh + 1) * (m->dsa_hd + 1) * 4); cdk = buf(C * (m->dsa_hd + 1) * 4);
+    cdw = buf(C * 64 * 4); cdwq = buf(C * 64 * 4); cdlg = buf(C * ctx * 4); csel = buf(C * (size_t)(m->dsa_topk + 1) * 4); ccnt = buf(C * 4);
+    cglog = buf(C * m->nexp * 4); clat = buf(C * m->lat * 4); csh = buf(C * sh_max * 4);
+    ch = buf(C * m->topk * m->einter * 4); cout = buf(C * m->topk * m->lat * 4);
+    cpr = buf(C * m->topk * 8); cpi = buf(C * m->topk * 4); cwt = buf(C * m->topk * 4); cacc = buf(C * m->lat * 4);
+    if (g_rs) { if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)g_rs commit]; }
+    for (int i = 0; i < nb; i++) if (!*g_cbufs[i]) { p_bufs(m, 0); return 1; }
+    return 0;
 }
 /* ---- the prompt in chunks of up to g_C rows: a layer for all of them before the next, each weight read once a
  * chunk (the routed experts once a chunk each, their rows grouped by expert); the GDP recurrence and the caches
@@ -894,7 +907,10 @@ static void ncm_prefill(NcModel *m, const int *toks, int n) {
         for (int i = 0; i < n; i++) { @autoreleasepool { step(m, toks[i], NULL, 0, NULL, NULL); } }
         return;
     }
-    for (int i = 0; i < n; i += g_C) { @autoreleasepool { p_chunk(m, toks + i, n - i < g_C ? n - i : g_C); } }
+    const int C = n < g_C ? n : g_C;
+    if (p_bufs(m, C)) { fprintf(stderr, "nemochonk metal: no room for a prompt's chunk of %d rows\n", C); exit(1); }
+    for (int i = 0; i < n; i += C) { @autoreleasepool { p_chunk(m, toks + i, n - i < C ? n - i : C); } }
+    p_bufs(m, 0);
 }
 static void ncm_warm(NcModel *m, const char *p) { (void)m; (void)p; }
 static void ncm_save_usage(NcModel *m, const char *p) { (void)m; (void)p; }
