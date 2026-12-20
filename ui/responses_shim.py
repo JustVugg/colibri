@@ -174,6 +174,8 @@ class Events:
         item = {"type": "reasoning", "id": r["id"], "summary": [{"type": "summary_text", "text": r["text"]}]}
         self.items.append(item)
         return self.ev("response.reasoning_summary_text.done", item_id=r["id"], output_index=r["i"], summary_index=0, text=r["text"]) + \
+            self.ev("response.reasoning_summary_part.done", item_id=r["id"], output_index=r["i"], summary_index=0,
+                    part={"type": "summary_text", "text": r["text"]}) + \
             self.ev("response.output_item.done", output_index=r["i"], item=item)
 
     def _close_msg(self):
@@ -364,9 +366,9 @@ def serve(h, backend, auth=None):
             return _err(h, 502, "colibri non risponde su %s: %s" % (backend.netloc, e))
         try:
             if resp.status != 200:
-                msg = resp.read().decode("utf-8", "replace")[:2000]
+                raw = resp.read(65536)
                 if not disconnected.is_set():
-                    return _err(h, resp.status, msg)
+                    return _err(h, resp.status, _upstream_error(raw))
                 return
             ev = Events(body.get("model") or chat.get("model") or "colibri", custom)
             streaming = body.get("stream", False)
@@ -440,8 +442,26 @@ def serve(h, backend, auth=None):
             resp.close()
 
 
+_ERROR_TYPES = {401: "authentication_error", 403: "permission_error", 404: "not_found_error", 429: "rate_limit_error"}
+
+
+def _upstream_error(raw):
+    """the gateway's error object as it sent it ({"error": {...}}: message, type, param, code), or
+    its body as the message when that is not such an object (#3481)"""
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("error"), dict) and isinstance(obj["error"].get("message"), str):
+        return obj["error"]
+    return raw.decode("utf-8", "replace")[:2000]
+
+
 def _err(h, code, msg):
-    b = json.dumps({"error": {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error"}}).encode()
+    """msg: a message, or an upstream error object passed on as it is"""
+    err = dict(msg) if isinstance(msg, dict) else {"message": msg}
+    err.setdefault("type", _ERROR_TYPES.get(code, "invalid_request_error" if code < 500 else "server_error"))
+    b = json.dumps({"error": err}).encode()
     h.send_response(code)
     h.send_header("Content-Type", "application/json")
     h.send_header("Content-Length", str(len(b)))
