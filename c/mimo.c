@@ -3223,7 +3223,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                    coli_serve_write_error(stdout, command.id, "bad submit header");
+                    free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+                }
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 /* one image waits for the SUBMIT that names it; a second replaces it */
@@ -3250,6 +3253,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
+                free(pending); pending = NULL;   /* refused with it: the image goes too (#3476) */
                 coli_serve_command_dispose(&command);
             } else {
                 MimoMuxReq *t = &rq[command.slot];
@@ -3293,9 +3297,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
+    coli_serve_stdio_init();   /* before the mux too: a buffered stdin hides a second command in the pipe (#3424) */
     if (g_mimo_mux_slots > 1) { serve_mux(m, tokenizer, dir); coli_ps_report(&g_mimo_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos[8];
     int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     /* CAPS: the gateway offers pictures only when the tower actually loaded */
@@ -3314,7 +3318,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                coli_serve_write_error(stdout, command.id, "bad submit header");
+                free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+            }
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -3628,6 +3635,10 @@ int main(int argc, char **argv) {
     int image_rows = 0;
     if (image_path) {
         if (!g_vision) { fprintf(stderr, "[mimo] --image: this container has no vision tower\n"); return 2; }
+        if (grid_h < 2 || grid_w < 2 || grid_h % 2 || grid_w % 2) {   /* vision_run merges 2x2 patches (#3487) */
+            fprintf(stderr, "[mimo] --grid %d %d: each side must be even and at least 2\n", grid_h, grid_w);
+            return 2;
+        }
         size_t want = (size_t)grid_h * grid_w * g_vision->patch_in;
         float *patches = xmalloc(want * sizeof(float), "patches");
         FILE *f = fopen(image_path, "rb");
@@ -3643,6 +3654,7 @@ int main(int argc, char **argv) {
         }
         image = vision_run(m, patches, grid_h, grid_w, &image_rows);
         free(patches);
+        if (!image) { fprintf(stderr, "[mimo] --image: the vision tower gave no rows for the %dx%d grid\n", grid_h, grid_w); return 2; }
     }
     ImageRows img = { image, image_rows };
     double tp = now_s();
