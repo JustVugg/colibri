@@ -983,10 +983,32 @@ static char *q38_state_path(const char *snap, const char *env, const char *name)
 static int64_t q38_telemetry_init(const char *snap, const Model *m) {
     rt_init("qwen38", m->c.layers, m->c.experts);
     if (!m->mtp) rt_drop_row(m->c.layers);
-    char *usage = q38_state_path(snap, "COLI_USAGE", ".coli_usage");
+    /* The history counts the decode's rows only (Q38_HIST_PROMPT=1: the prompts' too, as before), in a file of
+     * its own: the old .coli_usage, a long prompt's rows mostly, gives its ranking once, as a start worth about
+     * an answer (Q38_HIST_START selections, 100000), and the decode's rows take over in a few answers */
+    const char *given = getenv("COLI_USAGE"), *hp = getenv("Q38_HIST_PROMPT");
+    const int dec = !(hp && *hp == '1') && !(given && *given);
+    char *usage = q38_state_path(snap, "COLI_USAGE", dec ? ".coli_usage.decode" : ".coli_usage");
     snprintf(g_q38_usage, sizeof g_q38_usage, "%s", usage);
     free(usage);
     int64_t h = rt_load(g_q38_usage);
+    if (dec && h == 0) {
+        char *old = q38_format_alloc("%s/.coli_usage", snap);
+        const int64_t o = old ? rt_load(old) : 0;
+        if (o > 0) {
+            const char *st = getenv("Q38_HIST_START");
+            const double want = st && *st ? atof(st) : 100000.0, f = want > 0 && (double)o > want ? want / (double)o : 1.0;
+            int64_t t = 0;
+            for (int l = 0; l <= m->c.layers; l++) {
+                uint32_t *r = rt_counts(l);
+                if (r) for (int e = 0; e < m->c.experts; e++) if (r[e]) { r[e] = (uint32_t)ceil(r[e] * f); t += r[e]; }
+            }
+            fprintf(stderr, "[USAGE] no decode's expert history yet (%s): %s's ranking as its start, %lld selections "
+                            "weighed as %lld\n", g_q38_usage, old, (long long)o, (long long)t);
+            h = t;
+        }
+        free(old);
+    }
     if (h > 0)
         fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n",
                 (long long)h, g_q38_usage);
