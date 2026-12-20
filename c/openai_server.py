@@ -11395,10 +11395,17 @@ class APIHandler(BaseHTTPRequestHandler):
         n = body.get("n", 1)
         if n is None:
             n = 1
-        budget = (thinking_budget(body.get("thinking_budget"), "thinking_budget", True, enable_thinking,
-                                  add_generation_prompt, engine_k) if chat else None)
-        extension = dict(_engine_extension_args(engine_k, seed),
-                         **({"think_budget": budget} if budget else {}))
+        def budget_of():
+            return (thinking_budget(body.get("thinking_budget"), "thinking_budget", True, enable_thinking,
+                                    add_generation_prompt, engine_k) if chat else None)
+        # A budget counts one answer's tokens: each of the n choices gets its own. The first
+        # is made here, so a budget the model cannot keep is refused before anything runs.
+        budgets = [budget_of()]
+
+        def extension():
+            budget = budgets.pop() if budgets else budget_of()
+            return dict(_engine_extension_args(engine_k, seed),
+                        **({"think_budget": budget} if budget else {}))
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
@@ -11477,7 +11484,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
                         **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                        **extension)
+                        **extension())
                     if channels:
                         channels.finish()
                     stop_filter.finish()
@@ -11734,7 +11741,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         **({"on_tool": sideband.feed} if sideband.enabled else {}),
                         on_accept=start_stream, **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
-                        **extension)
+                        **extension())
                     if channels:
                         channels.finish()
                     stop_filter.finish()
@@ -11775,7 +11782,7 @@ class APIHandler(BaseHTTPRequestHandler):
                         self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
                         on_accept=start_stream, **({"audio": audio} if audio else {}),
                         **({"image": image} if image is not None else {}),
-                        **extension)
+                        **extension())
                     if channels:
                         channels.finish()
                     stop_filter.finish()
