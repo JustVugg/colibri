@@ -1436,84 +1436,138 @@ static const float mx4_lut[16] = {0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,
 static inline float mx4_scale(uint8_t s){
     union { uint32_t u; float f; } b; b.u = (uint32_t)s << 23; return b.f;
 }
+/* one weight row (rb packed bytes, ng scales) times one activation row: matmul_mxfp4's and
+ * matmul_mxfp4_rows' element, so the two give the same bits for a row */
+static inline float mx4_dot_row(const uint8_t *w, const uint8_t *scl, const float *xs, int I){
+    int ng=(I+31)/32; float a=0;
+#ifdef __AVX2__
+    if(I%32==0){
+        /* doubled e2m1 values are exact int8 -> one pshufb decodes a
+         * nibble vector; the 0.5f un-doubling rides the group scale */
+        const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+        const __m128i m4=_mm_set1_epi8(0x0F);
+        __m256 acc=_mm256_setzero_ps();
+        for(int g=0;g<ng;g++){
+            __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+            __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+            __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));  /* cols g*32+0..15  */
+            __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));  /* cols g*32+16..31 */
+            const float *xg=xs+g*32;
+            __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),
+                                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0)));
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),
+                               _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8))),ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),
+                               _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1)),ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),
+                               _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8))),ga);
+            acc=_mm256_fmadd_ps(ga,_mm256_set1_ps(mx4_scale(scl[g])*0.5f),acc);
+        }
+        return hsum256(acc);
+    }
+#elif defined(__ARM_NEON)
+    if(I%32==0){
+        /* the AVX2 path on four lanes: a table lookup decodes a group's doubled e2m1 values to int8 (low nibble
+         * the even column), widened to floats; the scalar loop it replaces read the table a value at a time
+         * (MiMo-V2.6-Flash's experts on a GB10: about 1 ms a row of 15 MB) */
+        static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+        const int8x16_t lut2=vld1q_s8(l2t);
+        const uint8x16_t m4=vdupq_n_u8(0x0F);
+        float32x4_t acc=vdupq_n_f32(0.f);
+        for(int g=0;g<ng;g++){
+            const uint8x16_t by=vld1q_u8(w+g*16);
+            const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));   /* cols g*32 + 0..15, 16..31 */
+            const int8x16_t n0=vqtbl1q_s8(lut2,z.val[0]), n1=vqtbl1q_s8(lut2,z.val[1]);
+            const int16x8_t h0=vmovl_s8(vget_low_s8(n0)), h1=vmovl_s8(vget_high_s8(n0));
+            const int16x8_t h2=vmovl_s8(vget_low_s8(n1)), h3=vmovl_s8(vget_high_s8(n1));
+            const float *xg=xs+g*32;
+            float32x4_t ga=vmulq_f32(vld1q_f32(xg),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+4),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+8),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+12),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+16),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h2))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+20),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h2))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+24),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h3))));
+            ga=vfmaq_f32(ga,vld1q_f32(xg+28),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h3))));
+            acc=vfmaq_f32(acc,ga,vdupq_n_f32(mx4_scale(scl[g])*0.5f));
+        }
+        return vaddvq_f32(acc);
+    }
+#endif
+    for(int g=0;g<ng;g++){
+        int base=g*32, glen=32; if(base+glen>I) glen=I-base;
+        float sc=mx4_scale(scl[g]), ga=0;
+        for(int i=base;i<base+glen;i+=2){
+            uint8_t byte=w[i>>1];
+            ga+=xs[i]*mx4_lut[byte&0xF];
+            if(i+1<base+glen) ga+=xs[i+1]*mx4_lut[byte>>4];
+        }
+        a+=ga*sc;
+    }
+    return a;
+}
+#ifdef __AVX2__
+/* mx4_dot_row (I % 32 == 0) of one weight row against n <= 4 activation rows xr[0..n): each group's
+ * nibbles are decoded once for all of them, and every output sees mx4_dot_row's own multiply, FMAs
+ * and adds in its order, so its bits. y[a*ys] gets row a's. */
+static inline void mx4_dot_n(const uint8_t *w, const uint8_t *scl, const float *const *xr, int I, int n,
+                             float *y, int64_t ys){
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc[4]={_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps()};
+    for(int g=0;g<I/32;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const __m256 w0=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0));
+        const __m256 w1=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8)));
+        const __m256 w2=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1));
+        const __m256 w3=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8)));
+        const __m256 sc=_mm256_set1_ps(mx4_scale(scl[g])*0.5f);
+        for(int a=0;a<n;a++){
+            const float *xg=xr[a]+g*32;
+            __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),w0);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),w1,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),w2,ga);
+            ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),w3,ga);
+            acc[a]=_mm256_fmadd_ps(ga,sc,acc[a]);
+        }
+    }
+    for(int a=0;a<n;a++)y[(int64_t)a*ys]=hsum256(acc[a]);
+}
+#endif
+/* weight row o against n activation rows xr[a], into y[a*ys]: mx4_dot_row's bits, a group decoded
+ * once for up to four rows where AVX2 has mx4_dot_n (a prompt's tokens, an MTP verify) */
+static inline void mx4_dot_rows(const uint8_t *w, const uint8_t *scl, const float *const *xr, int I, int n,
+                                float *y, int64_t ys){
+#ifdef __AVX2__
+    if(n>1&&I%32==0){
+        for(int a=0;a<n;a+=4)mx4_dot_n(w,scl,xr+a,I,n-a<4?n-a:4,y+(int64_t)a*ys,ys);
+        return;
+    }
+#endif
+    for(int a=0;a<n;a++)y[(int64_t)a*ys]=mx4_dot_row(w,scl,xr[a],I);
+}
 static void matmul_mxfp4(float *y, const float *x, const uint8_t *q4, const uint8_t *e8s,
                          int S, int I, int O){
     int rb=(I+1)/2, ng=(I+31)/32;
     #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
-        const uint8_t *w=q4+(int64_t)o*rb;
-        const uint8_t *scl=e8s+(int64_t)o*ng;
-        for(int s=0;s<S;s++){
-            const float *xs=x+(int64_t)s*I; float a=0;
-#ifdef __AVX2__
-            if(I%32==0){
-                /* doubled e2m1 values are exact int8 -> one pshufb decodes a
-                 * nibble vector; the 0.5f un-doubling rides the group scale */
-                const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
-                const __m128i m4=_mm_set1_epi8(0x0F);
-                __m256 acc=_mm256_setzero_ps();
-                for(int g=0;g<ng;g++){
-                    __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
-                    __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
-                    __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));  /* cols g*32+0..15  */
-                    __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));  /* cols g*32+16..31 */
-                    const float *xg=xs+g*32;
-                    __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),
-                                            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0)));
-                    ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),
-                                       _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8))),ga);
-                    ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),
-                                       _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1)),ga);
-                    ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),
-                                       _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8))),ga);
-                    acc=_mm256_fmadd_ps(ga,_mm256_set1_ps(mx4_scale(scl[g])*0.5f),acc);
-                }
-                y[(int64_t)s*O+o]=hsum256(acc);
-                continue;
-            }
-#elif defined(__ARM_NEON)
-            if(I%32==0){
-                /* the AVX2 path on four lanes: a table lookup decodes a group's doubled e2m1 values to int8 (low nibble
-                 * the even column), widened to floats; the scalar loop it replaces read the table a value at a time
-                 * (MiMo-V2.6-Flash's experts on a GB10: about 1 ms a row of 15 MB) */
-                static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
-                const int8x16_t lut2=vld1q_s8(l2t);
-                const uint8x16_t m4=vdupq_n_u8(0x0F);
-                float32x4_t acc=vdupq_n_f32(0.f);
-                for(int g=0;g<ng;g++){
-                    const uint8x16_t by=vld1q_u8(w+g*16);
-                    const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));   /* cols g*32 + 0..15, 16..31 */
-                    const int8x16_t n0=vqtbl1q_s8(lut2,z.val[0]), n1=vqtbl1q_s8(lut2,z.val[1]);
-                    const int16x8_t h0=vmovl_s8(vget_low_s8(n0)), h1=vmovl_s8(vget_high_s8(n0));
-                    const int16x8_t h2=vmovl_s8(vget_low_s8(n1)), h3=vmovl_s8(vget_high_s8(n1));
-                    const float *xg=xs+g*32;
-                    float32x4_t ga=vmulq_f32(vld1q_f32(xg),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+4),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+8),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+12),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+16),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h2))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+20),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h2))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+24),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h3))));
-                    ga=vfmaq_f32(ga,vld1q_f32(xg+28),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h3))));
-                    acc=vfmaq_f32(acc,ga,vdupq_n_f32(mx4_scale(scl[g])*0.5f));
-                }
-                y[(int64_t)s*O+o]=vaddvq_f32(acc);
-                continue;
-            }
-#endif
-            for(int g=0;g<ng;g++){
-                int base=g*32, glen=32; if(base+glen>I) glen=I-base;
-                float sc=mx4_scale(scl[g]), ga=0;
-                for(int i=base;i<base+glen;i+=2){
-                    uint8_t byte=w[i>>1];
-                    ga+=xs[i]*mx4_lut[byte&0xF];
-                    if(i+1<base+glen) ga+=xs[i+1]*mx4_lut[byte>>4];
-                }
-                a+=ga*sc;
-            }
-            y[(int64_t)s*O+o]=a;
+    for(int o=0;o<O;o++)
+        for(int s=0;s<S;s+=4){
+            const float *xr[4];
+            const int n=S-s<4?S-s:4;
+            for(int a=0;a<n;a++)xr[a]=x+(int64_t)(s+a)*I;
+            mx4_dot_rows(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,xr,I,n,y+(int64_t)s*O+o,O);
         }
-    }
+}
+/* weight rows [r0,r1) for n activation rows xr[a]: y[a*ys + o], on the calling thread (a
+ * parallel region's item); each element is matmul_mxfp4's for that row */
+static void matmul_mxfp4_rows(float *y, int ys, const uint8_t *q4, const uint8_t *e8s, int I,
+                              int r0, int r1, const float *const *xr, int n){
+    int rb=(I+1)/2, ng=(I+31)/32;
+    for(int o=r0;o<r1;o++)
+        mx4_dot_rows(q4+(int64_t)o*rb,e8s+(int64_t)o*ng,xr,I,n,y+o,ys);
 }
 
 /* IDOT variant of matmul_mxfp4: per-32-group int8 activation quantization +

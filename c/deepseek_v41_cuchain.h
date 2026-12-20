@@ -524,11 +524,11 @@ static int v41u_state_up(V41U *ch, Model *m, int start, const int *need) {
     }
     return ok;
 }
-static int v41u_state_pull(V41U *ch, Model *m, int start, int E, const size_t *pc, size_t pw) {
+static int v41u_state_pull(V41U *ch, Model *m, int start, int E, const size_t *pc, size_t pw, int n_layers) {
     const Cfg *c = &m->c;
-    const int L = c->n_layers, W = ch->W, hd = c->head_dim;
+    const int W = ch->W, hd = c->head_dim;
     int ok = 1;
-    for (int i = 0; i < L && ok; i++) {
+    for (int i = 0; i < n_layers && ok; i++) {
         const int q0 = E - W > start ? E - W : start, nq = E - q0;
         CcRegion *rg = (CcRegion *)malloc((size_t)nq * sizeof *rg);
         if (!rg) return 0;
@@ -593,7 +593,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                 if (m->pub_rows > 0) {
                     const int p = published_owner(m, i, start, t);
                     k = p >= 0 ? p : m->pub_before ? m->pub_before_layer : owner;
-                } else if (n == 1 && pub >= 0) k = pub;
+                } else if (n == 1 && !m->prefill_seg && pub >= 0) k = pub;
             }
             f.keyl[(size_t)i * n + t] = k;
             if (c->index_source[i] && (start + t + 1) / r > need[k]) need[k] = (start + t + 1) / r;
@@ -657,10 +657,14 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
         v41u_chunk_tables(ch, m, start, start + c0, nr, f.csB, cs_, wl);
         ok = cc_begin() && cc_write(ch->lw_list, (size_t)c0 * LR, wl, (size_t)nr * LR * sizeof(int)) && cc_submit(1);
     }
-    /* past the cross-layer source only the chunks of the prompt's tail (v41_prefill_tail) from tf on */
-    const int tail = m->ptail_rows > 0 && m->ptail_after < L - 1;
+    /* past the cross-layer source only the chunks of the prompt's tail (v41_prefill_tail) from tf on;
+     * ptail_after >= 0 && ptail_rows == 0 means this segment is strictly before the tail and stops at ptail_after */
+    const int tail = m->ptail_after >= 0 && m->ptail_after < L - 1;
+    const int pre_tail_only = tail && m->ptail_rows == 0;
+    const int L_end = pre_tail_only ? (m->ptail_after + 1) : L;
     int tf = 0;
-    if (tail) while (tf < n && tf + (n - tf < rows ? n - tf : rows) <= n - m->ptail_rows) tf += rows;
+    if (pre_tail_only) tf = n;
+    else if (tail) while (tf < n && tf + (n - tf < rows ? n - tf : rows) <= n - m->ptail_rows) tf += rows;
     int stopped = 0;
     for (int s0 = 0; ok && !stopped && s0 < n; s0 += per) {   /* a segment's rows through every layer */
         const int se = s0 + per < n ? s0 + per : n;
@@ -671,18 +675,18 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                  cc_write(ch->lw_hp, (size_t)(c0 - s0) * hr, hp0, (size_t)nr * hr * sizeof(float)) && cc_submit(1);
         }
         int live = 0;   /* xs, hpf and ds hold the one chunk's state (one below) */
-        for (int i = 0; ok && i < L; i++) {
+        for (int i = 0; ok && i < L_end; i++) {
             Layer *l = &m->L[i];
             const int first = tail && i > m->ptail_after && tf > s0 ? tf : s0;
             if (first >= se) continue;
-            const int one = v41u_seg_skip() && first == s0 && se - s0 <= rows, last = i + 1 == L;
+            const int one = v41u_seg_skip() && first == s0 && se - s0 <= rows, last = i + 1 == L_end;
             double ta = now_s();
             PH_START;
             /* the router's logits in the frame (V41_CUDA_GATE=0: moe_run_at's own call, on the CPU or the device) */
             ColiCudaTensor *gt = v41u_gate_on() ? v41u_tb(&l->gate_w) : NULL;
             const int late = v41u_shared_late();
             /* a decode row: the next layer's router on this layer's FFN input too (the fetch thread's look-ahead) */
-            ColiCudaTensor *gt2 = gt && la_on() && se - first == 1 && i + 1 < L ? v41u_tb(&m->L[i + 1].gate_w) : NULL;
+            ColiCudaTensor *gt2 = gt && la_on() && se - first == 1 && i + 1 < L_end ? v41u_tb(&m->L[i + 1].gate_w) : NULL;
             if (gt2 && !ch->lw_nx && !(ch->lw_nx = (float *)malloc((size_t)c->n_routed * sizeof(float)))) gt2 = NULL;
             if (se - first >= 16) xtpf_post(&g_v41_xtpf, i, se - first);   /* beside the attention (xtier_pf.h) */
             else XT(stream_prefetch)(i, se - first);
@@ -748,7 +752,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                      cc_ops()->ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41u_post(ch, m, ch->hpf, nr) &&
                      ((one && !last) || cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD));
                 PH_MARK(PH_CENQ);
-                ok = ok && cc_submit(!(v41u_sum_nowait() && se - first <= rows && i + 1 < L));
+                ok = ok && cc_submit(!(v41u_sum_nowait() && se - first <= rows && i + 1 < L_end));
                 PH_MARK(PH_CWAIT);
             }
             live = one;
@@ -760,7 +764,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             if (!all && !last) continue;
             ok = cc_begin() && cc_copy(ch->xd, 0, ch->lw_xs, (size_t)(c0 - s0) * HD, (size_t)nr * HD) &&
                  cc_copy(ch->hpd, 0, ch->lw_hp, (size_t)(c0 - s0) * hr, (size_t)nr * hr) &&
-                 (!last || v41u_state_pull(ch, m, start, E, pc, pw)) && cc_submit(1);
+                 (!last || v41u_state_pull(ch, m, start, E, pc, pw, L_end)) && cc_submit(1);
             if (!ok) break;
             const float *xd = (const float *)cc_ptr(ch->xd), *hpd = (const float *)cc_ptr(ch->hpd);
             for (int s = 0; s < nr; s++) {
@@ -780,7 +784,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     }
     {   /* every chunk is through: the host's state as the CPU would have left it */
         const float *pl = (const float *)cc_ptr(ch->pull);
-        for (int i = 0; i < L; i++) {
+        for (int i = 0; i < L_end; i++) {
             Layer *l = &m->L[i];
             const int q0 = E - W > start ? E - W : start;
             for (int t = 0; t < n; t++) {
@@ -800,13 +804,14 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             memcpy(l->cstate_score, ring + (size_t)r * hd, (size_t)r * hd * sizeof(float));
         }
         if (last_pub >= 0) { m->published_index_k = m->L[last_pub].ikey; m->published_index_layer = last_pub; }
-        ch->win_valid = E;
-        for (int i = 0; i < L; i++) if (c->kv_source[i]) ch->kv_valid[i] = E / c->compress_ratio[i];
+        if (L_end == L) ch->win_valid = E;
+        else if (ch->win_valid > start) ch->win_valid = start;
+        for (int i = 0; i < L_end; i++) if (c->kv_source[i]) ch->kv_valid[i] = E / c->compress_ratio[i];
     }
     if (all) { memcpy(h, outs, (size_t)n * HD * sizeof(float)); memcpy(pre_mix, pres, (size_t)n * H * sizeof(float)); }
     else { memcpy(h + (size_t)(n - 1) * HD, outs, (size_t)HD * sizeof(float)); memcpy(pre_mix + (size_t)(n - 1) * H, pres, (size_t)H * sizeof(float)); }
     free(f.keyl); free(need); free(pc); free(wl); free(cs_); free(er); free(outs); free(pres);
     ch->forwards++;
-    return L;
+    return L_end;
 }
 #endif

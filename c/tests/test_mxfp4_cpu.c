@@ -40,6 +40,15 @@ static void one(int S, int I, int O) {
     const double rel = scale > 0 ? worst / scale : worst;
     printf("  matmul_mxfp4     S %d I %4d O %3d: worst error %.2e of the largest output\n", S, I, O, rel);
     if (!(rel < 1e-5)) { printf("FAIL: matmul_mxfp4 S %d I %d O %d (%.3g)\n", S, I, O, rel); fails++; }
+    {   /* a batch decodes a group once for up to four rows (mx4_dot_n): every row keeps mx4_dot_row's bytes */
+        int diff = 0;
+        for (int s = 0; s < S; s++)
+            for (int o = 0; o < O; o++) {
+                const float one = mx4_dot_row(q4 + (size_t)o * rb, e8 + (size_t)o * ng, x + (size_t)s * I, I);
+                diff += memcmp(&one, &y[(size_t)s * O + o], sizeof one) != 0;
+            }
+        if (diff) { printf("FAIL: matmul_mxfp4 S %d I %d O %d: %d outputs differ from mx4_dot_row\n", S, I, O, diff); fails++; }
+    }
     if (I % 32 == 0) {   /* the int8 path: the same quantized activations as the kernel, through mxfp4_qx */
         int8_t *xq = malloc((size_t)S * I); float *xsc = malloc((size_t)S * ng * sizeof(float));
         mxfp4_qx(x, S, I, xq, xsc);
@@ -63,7 +72,7 @@ static void one(int S, int I, int O) {
 }
 
 int main(void) {
-    static const int shapes[][3] = {{1, 64, 8}, {1, 2048, 17}, {3, 512, 9}, {2, 4096, 5}, {1, 48, 6}, {2, 100, 3}};
+    static const int shapes[][3] = {{1, 64, 8}, {1, 2048, 17}, {3, 512, 9}, {2, 4096, 5}, {1, 48, 6}, {2, 100, 3}, {9, 256, 7}, {5, 96, 4}};
     for (size_t k = 0; k < sizeof shapes / sizeof *shapes; k++) one(shapes[k][0], shapes[k][1], shapes[k][2]);
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;

@@ -151,6 +151,16 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_VISION_TOWER,
         3, 8, 6, 64, UINT32_C(0x4d494d4f),
     },
+    {
+        "nemotron_h", "Nemotron-3.5 Super VL", "fixture/nemotron-h-mamba-kv-v1",
+        "Mamba-2 recurrent state + conv1d + GQA attention KV + RADIO vision",
+        "tools/make_nemotron_tiny.py",
+        COLI_SEGMENT_FIXTURE_RECURRENT |
+            COLI_SEGMENT_FIXTURE_CONVOLUTION |
+            COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_VISION_TOWER,
+        4, 8, 6, 64, UINT32_C(0x4e454d4f),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -405,6 +415,7 @@ DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
 DECLARE_OPEN_WRAPPER(hy4_flash, 9)
 DECLARE_OPEN_WRAPPER(ergo, 10)
 DECLARE_OPEN_WRAPPER(mimo, 11)
+DECLARE_OPEN_WRAPPER(nemotron_h, 12)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -434,6 +445,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(hy4_flash),
     FIXTURE_ADAPTER(ergo),
     FIXTURE_ADAPTER(mimo),
+    FIXTURE_ADAPTER(nemotron_h),
 };
 
 int coli_segment_conformance_register_fixtures(void) {
