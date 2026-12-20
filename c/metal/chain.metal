@@ -607,7 +607,6 @@ kernel void vkc_ple(device const float *keys [[buffer(0)]], device float *hyp [[
         vkc_reduce2(tid, r1, r2);
         float dot = r1[0] / sqrt(float(p.H));
         float shaped = sign(dot) * sqrt(max(fabs(dot), 1e-6f));
-        if (dot == 0.0f) shaped = sqrt(1e-6f);
         float gt = 1.0f / (1.0f + exp(-shaped));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float c3 = 0.0f;
