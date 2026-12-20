@@ -69,7 +69,7 @@ void nc_cuda_stats(char *out, int n);
 void nc_cuda_forward_t(NcModel *m, const int *toks, int t, int k, int *top_ids, float *top_vals, int save);   /* t tokens (<= 4) in one verify step, top k a token */
 void nc_cuda_keep(NcModel *m, int n);
 int  nc_cuda_mtp(NcModel *m, const int *toks, int t, int pos0);
-void nc_cuda_state(NcModel *m, int op);   /* the recurrent state: 0 zeroed, 1 kept aside, 2 back from it */   /* the MTP head over t positions from pos0 (the last step's states, the tokens after them): the last one's draft */   /* after a verify step with save: its first n tokens kept, the GDP state theirs */
+void nc_cuda_state(NcModel *m, int op);   /* the recurrent state: 0 zeroed, 1 kept aside, 2 back from it */   /* the MTP head over t positions from pos0 (the last step's states, the tokens after them): the last one's draft */   /* after a verify step with save: its first n tokens kept, the GDP state after them */
 void nc_cuda_prefill(NcModel *m, const int *toks, int n);   /* the prompt's rows in chunks, from m->pos */
 void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
