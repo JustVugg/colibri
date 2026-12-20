@@ -17172,6 +17172,7 @@ static size_t v4_tier_dense_bytes(const ColiV4Engine *engine) {
 #ifdef COLI_CUDA
 static void v4u_preload(ColiV4Engine *engine);                 /* deepseek_v4_cuchain.h */
 static void v4u_ckpt_open(const ColiV4Engine *engine);          /* deepseek_v4_cuchain.h */
+static int g_v4u_ckpt;                                          /* deepseek_v4_cuchain.h: a checkpoint's chain is on */
 static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx);   /* deepseek_v4_cuchain.h */
 static int v4u_wanted(const ColiV4Engine *engine);
 static int v4u_plan_ctx(const ColiV4Engine *engine);
@@ -17765,9 +17766,11 @@ static void v4_cu_open(const ColiV4Engine *engine) {
     }
     xt_use_cuda(1);
     if (g_v4_cu_dense) v4u_preload((ColiV4Engine *)engine);   /* the head and the chain's matrices first: the tier sizes after them */
+    /* a checkpoint's layers on the chain beside the tier, decided before the tier sizes: v4_tier_chain_bytes then
+     * leaves the chain its matrices and state, which it takes at its first forward (#3478) */
+    if (!coli_v4_index_gguf(engine->target_index)) v4u_ckpt_open(engine);
     v4_vk_tier_start(engine);   /* its budget leaves the dense matrices their room (v4_tier_dense_bytes) */
-    if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; return; }
-    if (!coli_v4_index_gguf(engine->target_index)) v4u_ckpt_open(engine);   /* a checkpoint's layers on the chain beside the tier */
+    if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; g_v4u_ckpt = 0; return; }
     if (g_v4_cu_dense) {
         coli_v4_cu_ggml = v4_cu_ggml;
 #ifdef COLI_V4_GPU_TIER

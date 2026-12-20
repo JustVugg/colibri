@@ -303,6 +303,30 @@ static int v4u_scratch(V4UChain *ch, int rows, int E, int LR);
  * matrices (cu_dense.h's budget counts them): its scratch, the window rings, the compressors' and the
  * indexer's state, the compressed rows and keys at ctx, the parameters. The CUDA tier leaves it
  * (VktConfig.chain_bytes). */
+/* the matrices v4u_setup puts on the card for every layer (attn.wo_a as o_groups slices); the hc mixes are floats */
+static const char *const g_v4u_mats[] = {"attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_b.weight",
+    "ffn.shared_experts.w1.weight", "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight", "attn.compressor.wkv.weight",
+    "attn.compressor.wgate.weight", "attn.indexer.compressor.wkv.weight", "attn.indexer.compressor.wgate.weight",
+    "attn.indexer.weights_proj.weight", "attn.indexer.wq_b.weight", "attn.wo_a.weight", "hc_attn_fn", "hc_ffn_fn"};
+/* a checkpoint's own copies of them (v4u_ckpt_mat), read from the index: FP8 with a float scale per 128x128 block,
+ * bf16 and f32 as f32. The tier counts them in the chain's room (#3478): no cu_dense.h holds a checkpoint's. */
+static size_t v4u_ckpt_bytes(const ColiV4Engine *engine) {
+    const ColiDeepSeekV4Config *c = &engine->config;
+    const size_t og = c->o_groups > 0 ? (size_t)c->o_groups : 1;
+    size_t n = 0;
+    for (int i = 0; i < c->num_hidden_layers; i++)
+        for (size_t k = 0; k < sizeof g_v4u_mats / sizeof *g_v4u_mats; k++) {
+            char name[COLI_V4_MAX_TENSOR_NAME];
+            snprintf(name, sizeof name, "layers.%d.%s", i, g_v4u_mats[k]);
+            const ColiSafetensorsTensor *t = coli_st_find(engine->target_index, name);
+            if (!t || t->rank != 2) continue;
+            const size_t g = strcmp(g_v4u_mats[k], "attn.wo_a.weight") ? 1 : og;
+            const size_t O = (size_t)t->shape[0] / g, I = (size_t)t->shape[1];
+            n += g * (t->dtype == COLI_ST_F8_E4M3 ? O * I + (O + 127) / 128 * ((I + 127) / 128) * sizeof(float)
+                                                  : O * I * sizeof(float));
+        }
+    return n;
+}
 static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx) {
     const ColiDeepSeekV4Config *c = &engine->config;
     if (!c->num_hidden_layers) return 0;
@@ -330,13 +354,30 @@ static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx) {
         if (ly->idx) b += ((size_t)(placed ? 0 : 2 * 8 * 2 * t.ID) + (size_t)(E / 4 + 1) * t.ID) * sizeof(float);
     }
     free(t.ly);
+    if (g_v4u_ckpt && !placed) b += v4u_ckpt_bytes(engine);   /* the matrices it uploads at its first forward */
     return b + ((size_t)64 << 20);   /* the GEMMs' passing scratch and the allocator's rounding */
 }
 
+/* off for good: the device memory it took goes back to the card, for the tier and the per-call path (#3478).
+ * cc_free waits for the frames that may read a buffer, and skips a lost context's. */
 static void v4u_drop(V4UChain *ch, const char *why) {
     fprintf(stderr, "[CUDA] deepseek_v4 chain: %s; the CPU runs the layers between the card's matrices\n", why);
     g_v4u_off = 1;
-    if (ch) ch->ok = 0;
+    if (!ch) return;
+    ch->ok = 0;
+    CcBuf **bufs[] = {&ch->prm, &ch->xs, &ch->xn, &ch->mix, &ch->hpa, &ch->hpf, &ch->col, &ch->nrm, &ch->nq, &ch->qa,
+        &ch->qr, &ch->qrq, &ch->q, &ch->kv, &ch->heads, &ch->grp, &ch->br, &ch->craw, &ch->cscr, &ch->icraw, &ch->icscr,
+        &ch->iq, &ch->ihw, &ch->isc, &ch->list, &ch->cs, &ch->sq, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->h2d,
+        &ch->routed, &ch->xd, &ch->taps, &ch->pull, &ch->rbias, &ch->lg, &ch->hids, &ch->dm_tab, &ch->dm_ids, &ch->dm_w,
+        &ch->dm_hid, &ch->dm_y};
+    for (size_t k = 0; k < sizeof bufs / sizeof *bufs; k++) { cc_free(*bufs[k]); *bufs[k] = NULL; }
+    for (int i = 0; ch->ly && i < ch->L; i++) {
+        V4uLayer *ly = &ch->ly[i];
+        cc_free(ly->win); cc_free(ly->ckv); cc_free(ly->ring); cc_free(ly->ikey); cc_free(ly->iring);
+        ly->win = ly->ckv = ly->ring = ly->ikey = ly->iring = NULL;
+    }
+    for (int k = 0; k < g_v4u_nown; k++) coli_cuda_tensor_free(g_v4u_own[k]);   /* its own matrices; cu_dense.h's stay */
+    g_v4u_nown = 0; g_v4u_own_bytes = 0;
 }
 static int v4u_setup(ColiV4Engine *engine) {
     if (g_v4u) return g_v4u->ok;
@@ -1127,16 +1168,14 @@ static size_t v4u_slot(int type, int O, int I) {
 }
 /* the arena for the chain's block matrices and the head (cud_arena_open): their slots, as v4u_setup takes them */
 static size_t v4u_arena_bytes(ColiV4Engine *engine, const ColiSafetensorsTensor *head) {
-    static const char *const mats[] = {"attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_b.weight",
-        "ffn.shared_experts.w1.weight", "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight", "attn.compressor.wkv.weight",
-        "attn.compressor.wgate.weight", "attn.indexer.compressor.wkv.weight", "attn.indexer.compressor.wgate.weight",
-        "attn.indexer.weights_proj.weight", "attn.indexer.wq_b.weight", "attn.wo_a.weight"};
+    const char *const *mats = g_v4u_mats;   /* the hc mixes in it are floats: no slot */
+    const size_t nmats = sizeof g_v4u_mats / sizeof *g_v4u_mats;
     const ColiDeepSeekV4Config *c = &engine->config;
     size_t n = 0;
     for (int i = 0; i < c->num_hidden_layers && i < COLI_V4_MAX_LAYERS; i++) {
         if (!engine->dense_resident.ready[i]) return 0;
         const ColiDeepSeekV4LayerWeights *w = &engine->dense_resident.layers[i];
-        for (size_t k = 0; k < sizeof mats / sizeof *mats; k++) {
+        for (size_t k = 0; k < nmats; k++) {
             char name[COLI_V4_MAX_TENSOR_NAME];
             const ColiDeepSeekV4TensorSpec *ws = NULL;
             snprintf(name, sizeof name, "layers.%d.%s", i, mats[k]);
