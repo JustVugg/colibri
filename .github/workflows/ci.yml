@@ -2047,6 +2047,11 @@ jobs:
           /tmp/tt16
           gcc -O3 -march=x86-64-v3 -fopenmp -I. tests/test_tile16.c -o /tmp/tt16v3 -lm
           /tmp/tt16v3
+          # the host pool's IQ1_S / IQ1_M / IQ2_XXS rows against a Q8_K activation: with pdep (x86-64-v3 has BMI2) and without
+          gcc -O3 -march=x86-64-v3 -I. tests/test_iq_q8k.c -o /tmp/tiq -lm
+          /tmp/tiq
+          gcc -O3 -march=x86-64-v3 -mno-bmi2 -I. tests/test_iq_q8k.c -o /tmp/tiqnb -lm
+          /tmp/tiqnb
           # Q2_K's fused row kernel against the unpack + gq_dot_i8 path: the same two ISAs
           gcc -O3 -march=native -fopenmp -I. tests/test_gq_q2_k.c -o /tmp/tq2k -lm
           /tmp/tq2k

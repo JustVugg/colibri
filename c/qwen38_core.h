@@ -53,6 +53,9 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
  * verify copied after that row: one copy slot per row but the last. */
 #define Q38_SPEC_ROWS 8
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
+/* the drafts a verify may take where the device holds its state copies for no more (the CUDA chain beside a
+ * card short of the experts, q38cc_forward); 0: Q38_SPEC_ROWS - 1 */
+static int g_q38_spec_cap;
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
 typedef struct {
@@ -295,6 +298,12 @@ typedef struct {
     uint8_t *dn_dev_fresh, *dn_host_stale; int dn_dev;
     Q38Kv **K, **V;                    /* halves or floats (Q38Kv, q38_kv16) */
     float **IK;
+    /* the index keys pooled (q38_ik_*): row b of main attention layer i is block b's key as the QSA ranking makes it
+     * (its R rows' mean, normed and roped), made once its rows are written, for blocks below ikp_n. Kept where the
+     * host's K and V are the CUDA chain's pages' codes (ikp_on): a block's R float rows are not read again once it is
+     * pooled, the rows below ik_rel given back to the system, a checkpoint holds the pooled rows and the block still
+     * filling (the device's pooled keys and ring, as the card keeps them) */
+    float **IKP; int *ikp_n, *ik_rel; int ikp_on;
     int kv_len, kv_cap, max_t;
     kv_prefix kvp; /* token identity of the live attention rows, not a snapshot */
     st_tensor *ple_parts[Q38_MAX_PLE_PARTS];
@@ -341,6 +350,7 @@ typedef struct {
     int mtp, mtp_wiring;
     int mtp_drafts;                   /* drafts per verify when Q38_MTP_DRAFTS is unset */
     int mtp_pstep;                    /* the verify's depth from the drafts' probabilities when Q38_MTP_PSTEP is unset */
+    float mtp_minp;                   /* Q38_MTP_MINP when unset (q38_mtp_card_defaults) */
     size_t mtp_expert_bytes;          /* one routed expert of the head, gate, up and down (0 when fused) */
     char mtp_prefix[32];
     float *mtp_norm_emb, *mtp_norm_hid;
@@ -4251,6 +4261,57 @@ static inline const float *q38_kv_row(const Q38Kv *b,size_t i,size_t n,float *tm
 enum { Q38D_HYPER, Q38D_MIXED, Q38D_INJ, Q38D_BLOCK, Q38D_QP, Q38D_KP, Q38D_VP, Q38D_IP, Q38D_HEADS,
        Q38D_LOGITS, Q38D_SHARED, Q38D_SGL, Q38D_EO, Q38D_PLE_E, Q38D_PLE_K, Q38D_PLE_V, Q38D_QN };
 #endif
+/* ---- the index keys pooled (Model.IKP) -------------------------------------------------------
+ * The device keeps a QSA layer's pooled keys and a ring of the rows of the block still filling, not
+ * every row's key; the host does the same where its K and V are the CUDA chain's pages' codes: the
+ * keys of an 88k-token conversation were 0.43 GiB of float rows a layer set (10 layers), each read
+ * once, to pool its block. Block b's key is made as q38_attn_core's ranking makes it, by the same
+ * code: the same bits. */
+#if defined(__linux__)
+#include <sys/mman.h>   /* q38_ik_release: madvise */
+#endif
+static int q38_ik_hold(const Model *m);   /* qwen38.c: the lowest position a snapshot holding no rows goes back to */
+#ifndef Q38_IK_KEEP
+#define Q38_IK_KEEP 64   /* rows kept past the hold: a verify's rollback and a block still filling */
+#endif
+static inline int q38_ikp(const Model *m,int i){return m->ikp_on&&m->IKP&&i>=0&&i<m->c.layers&&m->IKP[i];}
+static void q38_ik_pool_raw(const Model *m,int i,int b,float *pool){
+    const Cfg *c=&m->c;const int ID=c->idx_dim,R=c->idx_ratio;const Layer *l=&m->L[i];
+    memset(pool,0,(size_t)ID*sizeof(float));
+    for(int r=0;r<R;r++){const float *raw=m->IK[i]+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
+    q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,c->theta);
+}
+/* rows from `pos` on written again: the blocks they belong to are not pooled */
+static inline void q38_ik_cut(Model *m,int i,int pos){
+    if(q38_ikp(m,i)&&m->ikp_n[i]>pos/m->c.idx_ratio)m->ikp_n[i]=pos/m->c.idx_ratio;
+}
+/* the blocks whose rows are written below `upto` pooled */
+static void q38_ik_advance(Model *m,int i,int upto){
+    if(!q38_ikp(m,i))return;
+    const int ID=m->c.idx_dim,b0=m->ikp_n[i],b1=upto/m->c.idx_ratio;
+    if(b1<=b0)return;
+    #pragma omp parallel for schedule(static) if(b1-b0>64)
+    for(int b=b0;b<b1;b++)q38_ik_pool_raw(m,i,b,m->IKP[i]+(int64_t)b*ID);
+    m->ikp_n[i]=b1;
+}
+/* the float rows below the pooled blocks, Q38_IK_KEEP before `upto` and the hold, given back to the system (their
+ * pages read as zeros if touched again: nothing reads them) */
+static void q38_ik_release(Model *m,int i,int upto){
+#if defined(__linux__)
+    if(!q38_ikp(m,i))return;
+    const int R=m->c.idx_ratio,ID=m->c.idx_dim,hold=q38_ik_hold(m);
+    int fl=(upto<hold?upto:hold)-Q38_IK_KEEP;
+    if(fl>m->ikp_n[i]*R)fl=m->ikp_n[i]*R;
+    if(fl<=m->ik_rel[i])return;
+    const uintptr_t pg=4096,base=(uintptr_t)m->IK[i];
+    uintptr_t a=base+(uintptr_t)m->ik_rel[i]*ID*sizeof(float),e=base+(uintptr_t)fl*ID*sizeof(float);
+    a=(a+pg-1)&~(pg-1);e&=~(pg-1);
+    if(e<a+((uintptr_t)256<<10))return;   /* a quarter MiB at a time */
+    if(!madvise((void*)a,e-a,MADV_DONTNEED))m->ik_rel[i]=(int)((e-base)/(ID*sizeof(float)));
+#else
+    (void)m;(void)i;(void)upto;
+#endif
+}
 /* q38_attention from its projections (qp, kp, vp, ip: S rows each, kp and vp normed and roped in
  * place) to the heads' outputs before the o projection: the K/V/index-key rows written, QSA's
  * selection, the attention (q38_metal_decode runs the projections on the GPU around it) */
@@ -4278,6 +4339,9 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
         }
         memcpy(IKl+(int64_t)pos*ID,ip+(int64_t)s*(IQ+1)*ID+(int64_t)IQ*ID,(size_t)ID*sizeof(float));
     }
+    /* the index keys pooled (q38_ik_*): the blocks these rows complete, once; the ones before them as they are kept */
+    const int ikp=!mr&&q38_ikp(m,layer);
+    if(ikp){q38_ik_cut(m,layer,pos_base);q38_ik_advance(m,layer,pos_base+S);}
     /* Three phases, every value from the code and in the order the per-row loop had,
      * so the bits are its (the ranking and attention are independent per position):
      *   A  each context block's pooled, normed and roped key, once for all the rows,
@@ -4309,8 +4373,11 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
             const int b=shared_ik?it:it%maxblocks,s0=shared_ik?0:it/maxblocks,s1=shared_ik?S:s0+1;
             if(!shared_ik&&b>=nblk[s0])continue;
             const float *IKl=mr?mr[s0].seq->IK[layer]:m->IK[layer];
+            if(ikp&&b<m->ikp_n[layer])memcpy(pool,m->IKP[layer]+(int64_t)b*ID,(size_t)ID*sizeof(float));
+            else{
             memset(pool,0,(size_t)ID*sizeof(float));for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
             q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,theta);   /* the block's first row's position (transformers' group-start M-RoPE) */
+            }
             for(int s=s0;s<s1;s++){
                 if(b>=nblk[s])continue;
                 const float *qs=qidx+(int64_t)s*IQ*ID;
@@ -5031,12 +5098,24 @@ static void q38_tier_warm(Model *m,int hist) {
      * tensors, and in the history's order the reads jump across the file, each one on its own
      * on a disk whose pages are not cached. The set is the plan's; the tier takes its arena's
      * slots, which are all alike, in this order. */
+    /* With a history, in Q38_WARM_ROUNDS rounds (8) of every layer: a GGUF's exact arena carves its slots in this
+     * order and the qwen38 chain's K/V mirrors take its end as a conversation grows (q38cc_arena_carve), which in
+     * layer order were the last layers' slots (an 8 GB card after an 88k prompt: 0 to 7 of their experts left in
+     * the last five). Round r reads each layer's experts of the r-th eighth of its share in the history's order,
+     * by layer and expert: the arena's end holds every layer's coldest. Qwen4-35B-A3B IQ3_XXS, decode tok/s,
+     * alternated: 8 GB card, 20 GB of RAM, an answer 84.9 -> 86.2 and after an 88k prompt 50.5 -> 50.1 (means of
+     * seven and eight runs, its pages read from the disk); 19 GB an answer 69 -> 76; 16 GB card 129-131 -> 126-132;
+     * UD-Q4_K_XL 104 -> 107. Without a history the
+     * order is the experts' index, as before (Flash-Next: rounds by index cost 2 tok/s). */
     uint8_t *in=(uint8_t*)calloc((size_t)all,1);
-    if(in){
-        for(int i=0;i<n;i++)in[pl[i]*E+pe[i]]=1;
-        for(int g=0,k=0;g<all;g++)if(in[g]){pl[k]=g/E;pe[k]=g%E;k++;}
-        free(in);
+    int *cnt=(int*)calloc((size_t)L,sizeof(int)),*rk=(int*)calloc((size_t)L,sizeof(int));
+    const char *wr=getenv("Q38_WARM_ROUNDS"); const int R=!hist?1:wr&&*wr?atoi(wr):8;
+    if(in&&cnt&&rk){
+        for(int i=0;i<n;i++)cnt[pl[i]]++;
+        for(int i=0;i<n;i++){const int l=pl[i];in[l*E+pe[i]]=(uint8_t)(1+(R>1&&cnt[l]?(rk[l]++)*R/cnt[l]:0));}
+        for(int r=1,k=0;r<=(R>1?R:1);r++)for(int g=0;g<all;g++)if(in[g]==r){pl[k]=g/E;pe[k]=g%E;k++;}
     }
+    free(in);free(cnt);free(rk);
     double t0=now_s();
     #pragma omp parallel
     {
@@ -5080,6 +5159,7 @@ static void q38cc_places_plan_at_tier(Model *m);
  * (q38cc_reserve_fit, qwen38_cuda_chain.h: a chunk's rows, a layer-major segment, the MTP head, in that order) */
 static Model *g_q38cc_fit_model;
 static size_t q38cc_reserve_fit(size_t room);
+static size_t q38cc_reserve_planned(size_t room);   /* qwen38_cuda_chain.h */
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
@@ -5094,6 +5174,7 @@ static int q38_tier_offer_chain(Model *m) {
         }
     }
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
+    qt_trunk_offer_plan(q38cc_reserve_planned);   /* the mirrors' first capacity for the room the trunk leaves */
     const int ctx=m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx(), first=q38cc_kv_start_of(ctx);
     if(first<ctx)
         fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d of the context's %d positions, grown as a "
@@ -6668,12 +6749,20 @@ static void ensure_kv(Model *m) {
     if(m->K)for(int i=0;i<rows;i++){q38m_forget(m->K[i]);q38m_forget(m->V[i]);}   /* decode's views of the caches */
 #endif
     if(m->K){for(int i=0;i<rows;i++){free(m->K[i]);free(m->V[i]);free(m->IK[i]);}free(m->K);free(m->V);free(m->IK);}
+    if(m->IKP){for(int i=0;i<c->layers;i++)free(m->IKP[i]);free(m->IKP);free(m->ikp_n);free(m->ik_rel);}
+    m->IKP=NULL;m->ikp_n=m->ik_rel=NULL;
     /* +1: the MTP head's attention rows at index c.layers */
     m->K=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->V=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
     for(int i=0;i<rows;i++)if(i==c->layers||c->is_attn[i]){
         const size_t kv=(size_t)c->kv_heads*m->max_t*c->head_dim;   /* halves or floats (q38_kv16) */
         m->K[i]=q38_kv_alloc(kv);m->V[i]=q38_kv_alloc(kv);m->IK[i]=falloc((int64_t)m->max_t*c->idx_dim);
         if(!m->K[i]||!m->V[i]){fprintf(stderr,"OOM allocating the K/V cache (%zu elements a layer)\n",kv);exit(1);}
+    }
+    if(c->idx_ratio>0){   /* the pooled keys' rows: pages the RAM counts once written (ikp_on) */
+        m->IKP=(float**)calloc((size_t)c->layers,sizeof(float*));
+        m->ikp_n=(int*)calloc((size_t)c->layers,sizeof(int));m->ik_rel=(int*)calloc((size_t)c->layers,sizeof(int));
+        if(!m->IKP||!m->ikp_n||!m->ik_rel){fprintf(stderr,"OOM allocating the pooled index keys\n");exit(1);}
+        for(int i=0;i<c->layers;i++)if(c->is_attn[i])m->IKP[i]=falloc((int64_t)(m->max_t/c->idx_ratio+1)*c->idx_dim);
     }
     m->kv_cap=m->max_t;
     kv_prefix_alloc(&m->kvp,m->kv_cap); /* ensure_kv discards the old rows */
@@ -7725,6 +7814,8 @@ typedef struct {
      * hand out (its draft ids[ahead_i] must be the caller's pick) */
     int ahead_n, ahead_i, ahead_pos, ahead_src, head_ok;
     int pstep;                   /* Q38_MTP_PSTEP: the verify's depth from the drafts' own probabilities */
+    int pfirst;                  /* Q38_MTP_PFIRST: the first draft's too (none: a plain step) */
+    float minp;                  /* Q38_MTP_MINP: the drafts verified while each one's probability is at least this (0: the gate's) */
     float ahead_p[Q38_SPEC_ROWS];/* those probabilities, for the gate once the verify is judged */
     int ids[Q38_SPEC_ROWS];
     float *ahead_logit, *ahead_streams;
@@ -7938,7 +8029,8 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
             double t_first=now_s();
             for(int j=1;j<k;j++){
                 /* the drafts so far leave no next draft that could pass */
-                if(sp->pstep&&sp->depth&&!sp->force&&!spec_gate_deeper_p(&sp->gate,SPEC_SRC_MTP,j,sp->ahead_p)){k=j;break;}
+                if(sp->minp>0.f&&!sp->force){if(sp->ahead_p[j-1]<sp->minp){k=j;break;}}
+                else if(sp->pstep&&sp->depth&&!sp->force&&!spec_gate_deeper_p(&sp->gate,SPEC_SRC_MTP,j,sp->ahead_p)){k=j;break;}
                 double t0=now_s();
                 m->mtp_p=-1.0f;
                 {int seq[Q38_SPEC_ROWS];seq[0]=tok;memcpy(seq+1,d,(size_t)j*sizeof(int));q38_ple_advise(m,seq,j+1,j);}   /* the last draft's */
@@ -7953,9 +8045,19 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
              * The first stays (the head pass that made it is a plain step's too). */
             int known=1;
             for(int j=0;j<k;j++)known=known&&sp->ahead_p[j]>=0.0f;
-            if(sp->pstep&&sp->depth&&known&&!sp->force&&k>1){   /* a fixed depth: see qwen36.c */
+            if(sp->minp>0.f&&known&&!sp->force){
+                /* the reference engine's rule (its --spec-min-p): the window grows by a draft while that draft's
+                 * probability under the head is at least minp; the first's too (none: a plain step) */
+                int kp=0;
+                while(kp<k&&sp->ahead_p[kp]>=sp->minp)kp++;
+                k=kp;
+            } else if(sp->pstep&&sp->depth&&known&&!sp->force&&(k>1||sp->pfirst)){   /* a fixed depth: see qwen36.c */
                 int kp=spec_gate_pick_p(&sp->gate,SPEC_SRC_MTP,k,sp->ahead_p,NULL);
-                k=kp<1?1:kp;
+                /* none: a plain step, where the first draft's own probability leaves a verify's second row worth
+                 * less than it costs (Q38_MTP_PFIRST; the head's pass that made it is that step's too). Qwen4-35B-A3B
+                 * IQ3_XXS on an RTX PRO 4000, a 300-token answer: 217 drafts for 91 accepted, a second row
+                 * 1.24 times a step */
+                k=kp<1&&!sp->pfirst?1:kp;
             }
             t_verify+=now_s()-t_first;   /* the deeper drafts are the gate's d, not the verify's */
             if(sp->force)for(int j=1;j<=k;j++){
@@ -7966,7 +8068,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     }
     if(!k){
         sp->forwards++;
-        double t0=now_s();
+        double t0=t_verify?t_verify:now_s();   /* with the head's pass, where a draft was made and left */
         if(sp->greedy){m->greedy_out=&sp->next_tok;m->greedy_done=0;}
         float *logit=step(m,&tok,1,pos);
         m->greedy_out=NULL;
@@ -7977,6 +8079,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     /* the head reads its pending rows before the verify's: the MTP draft did, a
      * lookup verify has them take `tok` here */
     if(!t_verify)t_verify=now_s();
+    if(g_q38_spec_cap>0&&k>g_q38_spec_cap)k=g_q38_spec_cap;   /* the drafts past the device's copies go unverified */
     if(m->mtp&&src!=SPEC_SRC_MTP&&m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos)
         q38_mtp_take_pending(m,tok,NULL,NULL);
     /* the rows no draft above asked for, asked together: the head's last draft's (known only as
@@ -8191,19 +8294,19 @@ static void q38_mtp_igpu_defaults(Model *m){
 }
 
 /* The values for the MTP head beside the CUDA chain with its layer and its routed experts on the
- * card (q38cc_head_card): three drafts a verify, the verify's depth from their probabilities (the
- * gate's spec_gate_pick_p). A draft then costs 0.6 ms on the card where a verify row costs a few:
- * Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000, 512-token answers with the card's draft list
- * (DRAFT_VOCAB_CARD_TOP), 74.1-74.8 tok/s against 67.9-68.4 by the gate's depth; the 128-token
- * bench's answers 63.0-65.0 against 58.5-60.1 at two drafts. Q38_MTP_DRAFTS
- * and Q38_MTP_PSTEP override them. */
+ * card (q38cc_head_card): the reference engine's window (its --spec 3 --spec-min-p 0.5): up to two
+ * drafts a verify, each verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
+ * Qwen4-35B-A3B IQ3_XXS on an RTX PRO 4000, the whole card, decode tok/s against three drafts by the
+ * gate's depth (spec_gate_pick_p): answers 135.6/150.9 -> 136.3/152.3, a 12k prompt 125.0/126.0 ->
+ * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override
+ * them (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
 static void q38_mtp_card_defaults(Model *m){
-    const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP");
-    if(!(drafts&&*drafts))m->mtp_drafts=3;
+    const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP"),*minp=getenv("Q38_MTP_MINP");
+    m->mtp_minp=minp&&*minp?(float)atof(minp):0.5f;
+    if(!(drafts&&*drafts))m->mtp_drafts=m->mtp_minp>0.f?2:3;
     if(!(pstep&&*pstep))m->mtp_pstep=1;
-    fprintf(stderr,"[qwen38] MTP drafts per verify %s, the verify's depth by their probabilities %s (the head on the card; "
-                   "Q38_MTP_DRAFTS, Q38_MTP_PSTEP set them)\n",drafts&&*drafts?drafts:"3",
-            pstep&&*pstep?pstep:"1");
+    fprintf(stderr,"[qwen38] MTP drafts per verify %d, verified while each one's probability is at least %.2f (the head on the card; "
+                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",m->mtp_drafts,m->mtp_minp);
 }
 
 static int q38_tm_enabled(void) {
@@ -8311,7 +8414,9 @@ static void q38_model_free(Model *m) {
             free(m->snap_rec[sl] ? m->snap_rec[sl][i] : NULL); free(m->snap_conv[sl] ? m->snap_conv[sl][i] : NULL);
         }
         free(m->K ? m->K[i] : NULL); free(m->V ? m->V[i] : NULL); free(m->IK ? m->IK[i] : NULL);
+        if(i<m->c.layers)free(m->IKP ? m->IKP[i] : NULL);
     }
+    free(m->IKP); free(m->ikp_n); free(m->ik_rel); m->IKP=NULL; m->ikp_n=m->ik_rel=NULL;
     for(int sl=0;sl<Q38_SPEC_SNAPS;sl++){ free(m->snap_rec[sl]); free(m->snap_conv[sl]); free(m->snap_ple[sl]); }
     free(m->mtp_pend);
     draft_vocab_free(m->draft_vocab);

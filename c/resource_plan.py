@@ -362,6 +362,13 @@ def _q38_state_file(env, setting, default, model_dir):
     return os.path.realpath(env.get(setting) or os.path.join(model_dir, default))
 
 
+def _q38_usage_file(env, model_dir):
+    """The expert history qwen38 writes: COLI_USAGE, else <model>/.coli_usage.decode (the decode's rows), or
+    <model>/.coli_usage with Q38_HIST_PROMPT=1 (every row)."""
+    every = (env.get("Q38_HIST_PROMPT") or "")[:1] == "1"
+    return _q38_state_file(env, "COLI_USAGE", ".coli_usage" if every else ".coli_usage.decode", model_dir)
+
+
 def _q38_draft_list_on(env, model_dir):
     """Whether qwen38 may score MTP drafts from a token list (draft_vocab.h), which needs the host
     int8 rows of the lm_head. The head drafts unless Q38_MTP=0, and from a list unless Q38_MTP_VOCAB=0
@@ -370,7 +377,7 @@ def _q38_draft_list_on(env, model_dir):
     still a lower bound."""
     return ((env.get("Q38_MTP") or "").strip() != "0" and (env.get("Q38_MTP_VOCAB") or "").strip() != "0" and
             _q38_state_file(env, "COLI_VOCAB_USAGE", ".coli_vocab", model_dir) !=
-            _q38_state_file(env, "COLI_USAGE", ".coli_usage", model_dir))
+            _q38_usage_file(env, model_dir))
 
 
 def _vk_released_tensor_bytes(tensor, family, env, model_dir=""):

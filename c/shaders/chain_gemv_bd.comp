@@ -23,6 +23,7 @@
 // to int8 per 32 into shared memory (XQ uvec4s of codes a row, its scales and sums; the
 // float staging the least, XS 4), every step decoded once and dotted with the nr rows in
 // packed 4 x 8 integer products. A module of its own: not every device has the capability.
+// epi: an element-wise step of chain_ew.comp on the outputs, in this dispatch (vkc_matmul_epi).
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
@@ -45,6 +46,8 @@ layout(push_constant) uniform P {
     int fmt, S, I, O, rowWords, gs;
     int lpr;            // lanes per row, a power of two
     int nr;             // rows of x a workgroup: NR
+    int epi;            // 0, or chain_ew.comp's op applied to each output: 3 HC_LOW, 5 HC_INJ
+    float fc;           // that op's fc
 } p;
 
 shared vec4 xs[XS];
@@ -127,6 +130,9 @@ void main() {
         [[unroll]] for (int r = 0; r < NR; r++) {
             float v = g_acc[r];
             for (int off = lpr / 2; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+            // chain_ew.comp's expressions, so the step it replaces keeps its bits
+            if (p.epi == 3) { float t = v / p.fc; v = t * (1.0 / (1.0 + exp(-t))); }
+            else if (p.epi == 5) v = 2.0 * (1.0 / (1.0 + exp(-(v / p.fc))));
             if (lane == 0 && live) y[(s0 + r) * p.O + o] = v;
         }
     }
