@@ -46,6 +46,7 @@ c/iobench.exe
 c/tok_test
 c/backend_cuda.o
 c/backend_cuda_test
+c/coli-sycl-list
 c/backend_loader.o
 c/coli_cuda.dll
 c/coli_cuda.lib
@@ -86,6 +87,10 @@ c/tests/i4r16_*
 # make mistral-vision-check's binary (not test_*: test-c would run it without its arguments)
 c/tests/mistral_vision_check
 c/tests/mistral_vision_check.exe
+c/tests/export_qwen38_fp8_stages
+c/tests/export_qwen38_fp8_stages.exe
+c/tests/export_qwen38_fp8_native
+c/tests/export_qwen38_fp8_native.exe
 c/tests/fuzz_*
 !c/tests/fuzz_*.c
 !c/tests/fuzz_*.cu

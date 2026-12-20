@@ -69,3 +69,37 @@ this 24 GB card `COLI_VULKAN=0` decodes 14% faster and reads a prompt 10% faster
 still picks Vulkan for it, since CUDA keeps its dense part (6 GiB for V4 Flash) on the CPU
 where half of the card's free memory less the reserve does not hold it (a 12 GB card), and Vulkan's chain
 then still puts part of it on the card.
+
+## The same question on Intel cards (SYCL)
+
+The tables above are one machine with an NVIDIA card. The SYCL backend ([sycl.md](sycl.md)) has its own measurements, made on another
+machine with another method, so they are kept apart and are not comparable cell for cell with the CUDA and Vulkan columns.
+
+**The machine:** four Arc Pro B60 cards (Battlemage, 24 GB each; two behind PCIe 5.0 x8, two behind PCIe 4.0 x8), one Xeon Platinum 8580 (60 cores, two memory nodes), oneAPI 2026.2, Linux.
+
+**The method:**
+- One user, greedy, a 23-token prompt and 128 generated tokens (1,000 where the row says so), lookup drafts off, 18 CPU threads on the first rows (the best CPU setting is named where it is used).
+- Decode speed in tok/s, the range of the runs listed in the model's notes; the first token is given where measured. Prefill was not measured with the CUDA table's 120-word prompt.
+- The backends chosen with `COLI_SYCL=0` (CPU) and `COLI_SYCL=1` (the card; `COLI_GPUS` names it). Vulkan was not run on this machine.
+
+| model | CPU | Vulkan | SYCL |
+|---|---|---|---|
+| Qwen3.6-35B-A3B, colibri int4 group 64 (23 GB), one card | 6.1-6.5 (exact arithmetic, 18 threads); 46.9-47.9 at its best (30 threads, `Q36_PRELOAD=1`, `COLI_NUMA=1`) | not run | 76.4-76.8 (128 tokens); 84.2-86.7 (1,000 tokens, with the Battlemage profile 86.5-86.7) |
+| the same, two cards | | not run | 90.4-90.8 (1,000 tokens), against 81.5-82.3 on one card in the same rounds |
+| the same, four cards | | not run | 73.3-73.7 (the trunk on one card); 313 in all with four users, one engine a card |
+| Qwen3.8 Flash Next FP8 (173 GB) | | not run | 19.4 repeated question, 9.0-10.5 after a new 3,080-token prompt, on a Data Center GPU Max 1100 in November (not a B60) |
+| Qwen3.6, GGUF Q4_K_M | | not run | not measured |
+| DeepSeek V4 Flash, GGUF | | not run | no SYCL build |
+| OLMoE-1B-7B, GGUF Q4_K_M | | not run | no SYCL build |
+
+On the SYCL backend Qwen3.6 runs its dense chain (`c/sycl/chain_sycl.cpp`) beside its expert tier, as it does on CUDA. The 90.4-90.8 figure splits the routed experts, a prompt chunk's
+experts and the output head between two cards; two cards without the split ran at one card's speed or slower
+(76.40-77.24 tok/s through the host on 128 tokens; 68.5 on 1,000). Four cards are a use for several users, not for one: one user is one card's work.
+
+## What the Intel columns say
+
+- **Qwen3.6** decodes at 76.4 to 76.8 tok/s on one B60 on 128 tokens and 84.2 to 86.7 on 1,000; the CPU's best setting reached 46.9 to 47.9 and its baseline settings 6.1 to 6.5. The card's own limit for one user with these weights is about 150 tok/s.
+- **Qwen3.8 Flash Next** is measured on the Data Center GPU Max only (November), a hybrid with the trunk on the CPU; no B60 run.
+- **DeepSeek V4, Inkling, OLMoE, Laya, GLiNER2.5-Decide and Hy4-Flash** have no SYCL build; the table in [sycl.md](sycl.md#what-is-not-ported) lists
+  the chain ops that are empty for each engine.
+- **Vulkan on the same cards** was not measured; the Intel machine's comparison is CPU against SYCL.
