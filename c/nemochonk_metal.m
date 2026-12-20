@@ -30,11 +30,11 @@ static const char ncm_source[] = {
 };
 
 /* twins of metal/nemochonk.metal's argument structs */
-typedef struct { uint32_t I, O, kind, add; } NcMv;
+typedef struct { uint32_t I, O, kind, add, act; float clamp; } NcMv;
+typedef struct { uint32_t n, tg0[7], I[6], O[6], kind[6], act[6]; float clamp; } NcMvm;
+typedef struct { uint32_t D, nread; float eps, w0, w1, w2, r0, r1, r2, f0, f1, f2, g0, g1, g2; } NcWrrd;
 typedef struct { uint32_t D; float eps, f0, f1, f2; } NcRd;
 typedef struct { uint32_t n; float eps; uint32_t hasw; } NcRms;
-typedef struct { uint32_t D; float w0, w1, w2, r0, r1, r2; } NcWr;
-typedef struct { uint32_t n; float clamp; } NcAct;
 typedef struct { uint32_t dv, nh; float eps; } NcGdp;
 typedef struct { uint32_t T, H, hd, kd, sel; float sc; } NcAtt;
 typedef struct { uint32_t T, IH, IHD; } NcDsa;
@@ -44,9 +44,10 @@ typedef struct { uint32_t L, I, K; float clamp; uint64_t off[16]; float wt[16]; 
 static id<MTLDevice> g_dev;
 static id<MTLCommandQueue> g_q;
 static id g_rs;   /* id<MTLResidencySet>: the weights' views, the slots, the state */
-static id<MTLComputePipelineState> P_mv, P_mvw, P_rdrms, P_rms, P_wr, P_relu, P_conv, P_gdp, P_score, P_soft, P_aout, P_ln,
+static id<MTLComputePipelineState> P_mv, P_mvw, P_mvm, P_wrrd, P_rdrms, P_rms, P_gdpc, P_score, P_soft, P_aout, P_ln,
     P_dkey, P_dq, P_dlog, P_ex1, P_ex2, P_ex1v, P_ex2v;
 static size_t g_page;
+static float g_clamp;
 static NcHost g_host;
 
 /* a matrix on the GPU: its bytes (a view, or a copy for f32) and its scales */
@@ -147,7 +148,8 @@ static void prof_cut(const char *nm) {
 }
 #define PCUT(nm) do { if (g_prof) { prof_cut(nm); e = g_en; } } while (0)
 
-static void mv(const GW *w, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, int add) {
+/* y = W x; flags 1 adds to y, 2 relu2c on the result */
+static void mv(const GW *w, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, int flags) {
     id<MTLComputeCommandEncoder> e = g_en;
     static int wide = -1; if (wide < 0) wide = !(getenv("NCM_WIDE") && !atoi(getenv("NCM_WIDE")));
     const int wd = wide && ((w->kind == 4 && w->I % 1024 == 0) || (w->kind == 8 && w->I % 512 == 0));
@@ -155,7 +157,7 @@ static void mv(const GW *w, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t 
     [e setBuffer:w->qb offset:w->qo atIndex:0];
     [e setBuffer:w->sb ? w->sb : w->qb offset:w->sb ? w->so : 0 atIndex:1];
     [e setBuffer:x offset:xo atIndex:2]; [e setBuffer:y offset:yo atIndex:3];
-    NcMv a = {(uint32_t)w->I, (uint32_t)w->O, (uint32_t)w->kind, (uint32_t)add};
+    NcMv a = {(uint32_t)w->I, (uint32_t)w->O, (uint32_t)w->kind, (uint32_t)(flags & 1), (uint32_t)(flags >> 1 & 1), g_clamp};
     [e setBytes:&a length:sizeof a atIndex:4];
     if (wd) [e dispatchThreadgroups:MTLSizeMake(((size_t)w->O + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     else [e dispatchThreadgroups:MTLSizeMake(((size_t)w->O + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -179,45 +181,58 @@ static void rmsk(id<MTLBuffer> x, id<MTLBuffer> w, int n, float eps) {
     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(n < 1024 ? 256 : 1024, 1, 1)];
     PCUT("rms");
 }
-static void wrk(const NcModel *m, const float w[NS], const float r[NS]) {
+/* products of one dispatch: each its matrix, input, output (at an offset) and relu2c or not */
+typedef struct { const GW *w; id<MTLBuffer> x, y; size_t yo; int act; } Seg;
+static void mvm(const Seg *g, int n) {
     id<MTLComputeCommandEncoder> e = g_en;
-    [e setComputePipelineState:P_wr];
+    [e setComputePipelineState:P_mvm];
+    NcMvm a = {0}; a.n = (uint32_t)n; a.clamp = g_clamp;
+    uint32_t tg = 0;
+    for (int i = 0; i < 6; i++) {
+        const Seg *q = &g[i < n ? i : 0];
+        [e setBuffer:q->w->qb offset:q->w->qo atIndex:(NSUInteger)i];
+        [e setBuffer:q->w->sb ? q->w->sb : q->w->qb offset:q->w->sb ? q->w->so : 0 atIndex:(NSUInteger)(6 + i)];
+        [e setBuffer:q->y offset:q->yo atIndex:(NSUInteger)(12 + i)];
+        [e setBuffer:q->x offset:0 atIndex:(NSUInteger)(18 + i)];
+        if (i >= n) continue;
+        a.tg0[i] = tg; a.I[i] = (uint32_t)q->w->I; a.O[i] = (uint32_t)q->w->O; a.kind[i] = (uint32_t)q->w->kind; a.act[i] = (uint32_t)q->act;
+        tg += (uint32_t)(q->w->O + 7) / 8;
+    }
+    a.tg0[n] = tg;
+    [e setBytes:&a length:sizeof a atIndex:24];
+    [e dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    PCUT("mvm");
+}
+/* the wide residual's write from U, then nread (0-2) of the next reads, RMS-normed */
+static void wrrd(const NcModel *m, const float w[NS], const float r[NS], int nread, const float *f1, id<MTLBuffer> n1,
+                 id<MTLBuffer> o1, const float *f2, id<MTLBuffer> n2, id<MTLBuffer> o2) {
+    id<MTLComputeCommandEncoder> e = g_en;
+    [e setComputePipelineState:P_wrrd];
+    static const float z[NS] = {0};
+    if (!f1) f1 = z;
+    if (!f2) f2 = z;
+    NcWrrd a = {(uint32_t)m->dim, (uint32_t)nread, m->eps, w[0], w[1], w[2], r[0], r[1], r[2], f1[0], f1[1], f1[2], f2[0], f2[1], f2[2]};
     [e setBuffer:bS offset:0 atIndex:0]; [e setBuffer:bU offset:0 atIndex:1];
-    NcWr a = {(uint32_t)m->dim, w[0], w[1], w[2], r[0], r[1], r[2]};
-    [e setBytes:&a length:sizeof a atIndex:2];
-    [e dispatchThreads:MTLSizeMake((size_t)m->dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    PCUT("wr");
-}
-static void relu(const NcModel *m, id<MTLBuffer> x, int n) {
-    id<MTLComputeCommandEncoder> e = g_en;
-    [e setComputePipelineState:P_relu];
-    [e setBuffer:x offset:0 atIndex:0];
-    NcAct a = {(uint32_t)n, m->clamp};
-    [e setBytes:&a length:sizeof a atIndex:1];
-    [e dispatchThreads:MTLSizeMake((size_t)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    PCUT("relu");
-}
-static void convk(id<MTLBuffer> x, id<MTLBuffer> h, id<MTLBuffer> w, int C) {
-    id<MTLComputeCommandEncoder> e = g_en;
-    [e setComputePipelineState:P_conv];
-    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:h offset:0 atIndex:1]; [e setBuffer:w offset:0 atIndex:2];
-    uint32_t c = (uint32_t)C; [e setBytes:&c length:4 atIndex:3];
-    [e dispatchThreads:MTLSizeMake((size_t)C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    PCUT("conv");
+    [e setBuffer:o1 ? o1 : bx offset:0 atIndex:2]; [e setBuffer:n1 ? n1 : g_norm offset:0 atIndex:3];
+    [e setBuffer:o2 ? o2 : bsc offset:0 atIndex:4]; [e setBuffer:n2 ? n2 : g_norm offset:0 atIndex:5];
+    [e setBytes:&a length:sizeof a atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    PCUT("wrrd");
 }
 
 static void gdp(const NcModel *m, const Block *B, GB *G) {
-    mv(&G->wq, bx, 0, bq, 0, 0); mv(&G->wk, bx, 0, bk, 0, 0); mv(&G->wv, bx, 0, bv, 0, 0);
-    mv(&G->wog, bx, 0, bgt, 0, 0); mv(&G->wdec, bx, 0, bdec, 0, 0); mv(&G->wbeta, bx, 0, bbeta, 0, 0);
-    convk(bq, G->hq, G->qconv, B->wq.O); convk(bk, G->hk, G->kconv, B->wk.O); convk(bv, G->hv, G->vconv, B->wv.O);
+    const Seg g[6] = {{&G->wq, bx, bq, 0, 0}, {&G->wk, bx, bk, 0, 0}, {&G->wv, bx, bv, 0, 0},
+                      {&G->wog, bx, bgt, 0, 0}, {&G->wdec, bx, bdec, 0, 0}, {&G->wbeta, bx, bbeta, 0, 0}};
+    mvm(g, 6);
     id<MTLComputeCommandEncoder> e = g_en;
-    [e setComputePipelineState:P_gdp];
-    id<MTLBuffer> bs[11] = {bq, bk, bv, bgt, bdec, bbeta, G->A, G->dtb, G->onorm, G->st, by};
-    for (int i = 0; i < 11; i++) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
+    [e setComputePipelineState:P_gdpc];
+    id<MTLBuffer> bs[18] = {bq, bk, bv, bgt, bdec, bbeta, G->A, G->dtb, G->onorm, G->st, by, nil,
+                            G->hq, G->hk, G->hv, G->qconv, G->kconv, G->vconv};
+    for (int i = 0; i < 18; i++) if (i != 11) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
     NcGdp a = {(uint32_t)m->gdv, (uint32_t)m->gnh, m->eps};
     [e setBytes:&a length:sizeof a atIndex:11];
     [e dispatchThreadgroups:MTLSizeMake((size_t)m->gH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    PCUT("gdp");
+    PCUT("gdpc");
     mv(&G->wo, by, 0, bU, 0, 0);
 }
 
@@ -240,20 +255,21 @@ static int dsa_pick(const NcModel *m, const float *lg, int T, int *sel) {
 }
 static void attn(const NcModel *m, const Block *B, GB *G) {
     const int kd = B->wk.O, T0 = m->pos + 1;
-    mv(&G->wq, bx, 0, bq, 0, 0);
-    mv(&G->wk, bx, 0, G->kc, (size_t)m->pos * kd * 4, 0);
-    mv(&G->wv, bx, 0, G->vc, (size_t)m->pos * kd * 4, 0);
-    int T = T0, use_sel = 0;
-    if (G->ik8) {
-        const int IH = m->dsa_nh, IHD = m->dsa_hd;
+    if (G->ik8) {   /* the indexer's query reads the input LayerNorm-ed */
         id<MTLComputeCommandEncoder> e = g_en;
         [e setComputePipelineState:P_ln];
         [e setBuffer:bx offset:0 atIndex:0]; [e setBuffer:G->iqn_w offset:0 atIndex:1]; [e setBuffer:G->iqn_b offset:0 atIndex:2]; [e setBuffer:bxn offset:0 atIndex:3];
         uint32_t D = (uint32_t)m->dim; [e setBytes:&D length:4 atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         PCUT("ln");
-        mv(&G->iq, bxn, 0, bdq, 0, 0); mv(&G->ik, bx, 0, bdk, 0, 0); mv(&G->iw, bx, 0, bdw, 0, 0);
-        e = g_en;
+    }
+    const Seg g[6] = {{&G->wq, bx, bq, 0, 0}, {&G->wk, bx, G->kc, (size_t)m->pos * kd * 4, 0}, {&G->wv, bx, G->vc, (size_t)m->pos * kd * 4, 0},
+                      {&G->iq, bxn, bdq, 0, 0}, {&G->ik, bx, bdk, 0, 0}, {&G->iw, bx, bdw, 0, 0}};
+    mvm(g, G->ik8 ? 6 : 3);
+    int T = T0, use_sel = 0;
+    if (G->ik8) {
+        const int IH = m->dsa_nh, IHD = m->dsa_hd;
+        id<MTLComputeCommandEncoder> e = g_en;
         [e setComputePipelineState:P_dkey];
         [e setBuffer:bdk offset:0 atIndex:0]; [e setBuffer:G->ikn_w offset:0 atIndex:1]; [e setBuffer:G->ikn_b offset:0 atIndex:2];
         [e setBuffer:G->ik8 offset:0 atIndex:3]; [e setBuffer:G->iks offset:0 atIndex:4];
@@ -314,12 +330,12 @@ static int slot_victim(const int *keep, int nk) {
 }
 static void moe(const NcModel *m, const Block *B, GB *G) {
     const int E = m->nexp, K = m->topk, L = m->lat, I = m->einter;
-    mv(&G->gate, bsc, 0, bglog, 0, 0);
+    const Seg g[3] = {{&G->gate, bsc, bglog, 0, 0}, {&G->down, bsc, blat, 0, 0}, {&G->sw1, bx, bsh, 0, 1}};
+    mvm(g, 3);
     id<MTLCommandBuffer> c1 = enc_commit();
-    /* while the CPU waits and picks: the latent and the shared expert (its output in U, the up projection adds) */
+    /* while the CPU waits and picks: the shared expert's second product (its output in U, the up projection adds) */
     enc_begin();
-    mv(&G->down, bsc, 0, blat, 0, 0);
-    mv(&G->sw1, bx, 0, bsh, 0, 0); relu(m, bsh, B->sw1.O); mv(&G->sw2, bsh, 0, bU, 0, 0);
+    mv(&G->sw2, bsh, 0, bU, 0, 0);
     enc_commit();
     cb_wait(c1);
     const float *lg0 = (const float *)bglog.contents;
@@ -429,23 +445,27 @@ static void step(NcModel *m, int tok, float *logits, int k, int *top_ids, float 
     nc_embed_row(m, tok, m->pos, S);
     for (int s = 1; s < NS; s++) memcpy(S + (size_t)s * D, S, (size_t)D * 4);
     enc_begin();
+    const int head = k > 0 || logits;
+    rdrms(m, m->b[0].rd_att, g_b[0].att_norm, bx);
+    if (m->b[0].ffn == 'E') rdrms(m, m->b[0].rd_sc, g_b[0].sc_norm, bsc);
     for (int bi = 0; bi < m->nb; bi++) {
         const Block *B = &m->b[bi]; GB *G = &g_b[bi];
-        rdrms(m, B->rd_att, G->att_norm, bx);
-        if (B->ffn == 'E') rdrms(m, B->rd_sc, G->sc_norm, bsc);
+        /* the reads after this block's last write: the next block's (its attention's, a MoE's shortcut), or the head's */
+        int nr = 0; const float *f1 = NULL, *f2 = NULL; id<MTLBuffer> n1 = nil, n2 = nil;
+        if (bi + 1 < m->nb) {
+            const Block *N = &m->b[bi + 1];
+            nr = 1; f1 = N->rd_att; n1 = g_b[bi + 1].att_norm;
+            if (N->ffn == 'E') { nr = 2; f2 = N->rd_sc; n2 = g_b[bi + 1].sc_norm; }
+        } else if (head) { nr = 1; f1 = m->rd_out; n1 = g_norm; }
         if (B->mixer == 'M') gdp(m, B, G); else attn(m, B, G);
-        wrk(m, B->wr_att, B->rt_att);
-        if (!B->ffn) continue;
-        rdrms(m, B->rd_ffn, G->ffn_norm, bx);
-        if (B->ffn == '-') { mv(&G->w1, bx, 0, bsh, 0, 0); relu(m, bsh, B->w1.O); mv(&G->w2, bsh, 0, bU, 0, 0); }
+        if (!B->ffn) { wrrd(m, B->wr_att, B->rt_att, nr, f1, n1, bx, f2, n2, bsc); continue; }
+        wrrd(m, B->wr_att, B->rt_att, 1, B->rd_ffn, G->ffn_norm, bx, NULL, nil, nil);
+        if (B->ffn == '-') { mv(&G->w1, bx, 0, bsh, 0, 2); mv(&G->w2, bsh, 0, bU, 0, 0); }
         else moe(m, B, G);
-        wrk(m, B->wr_ffn, B->rt_ffn);
+        wrrd(m, B->wr_ffn, B->rt_ffn, nr, f1, n1, bx, f2, n2, bsc);
         if (g_dump && m->pos == (getenv("NCM_DUMP_POS") ? atoi(getenv("NCM_DUMP_POS")) : 0)) { cb_wait(enc_commit()); fwrite(bS.contents, 4, (size_t)NS * D, g_dump); fflush(g_dump); enc_begin(); }
     }
-    if (k > 0 || logits) {
-        rdrms(m, m->rd_out, g_norm, bx);
-        mv(&g_out, bx, 0, blog, 0, 0);
-    }
+    if (head) mv(&g_out, bx, 0, blog, 0, 0);
     cb_wait(enc_commit());
     m->pos++; g_tok++;
     if (logits) memcpy(logits, blog.contents, (size_t)m->out.O * 4);
@@ -471,14 +491,16 @@ static int ncm_init(NcModel *m, double cache_gb) {
         NSError *err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:ncm_source] options:[MTLCompileOptions new] error:&err];
         if (!lib) { fprintf(stderr, "nemochonk metal: the kernels do not build: %s\n", err.localizedDescription.UTF8String); return 1; }
-        P_mv = pipe_of(lib, "nc_mv"); P_mvw = pipe_of(lib, "nc_mv_wide"); P_rdrms = pipe_of(lib, "nc_rdrms"); P_rms = pipe_of(lib, "nc_rms"); P_wr = pipe_of(lib, "nc_wr");
-        P_relu = pipe_of(lib, "nc_relu2c_k"); P_conv = pipe_of(lib, "nc_conv"); P_gdp = pipe_of(lib, "nc_gdp");
+        P_mv = pipe_of(lib, "nc_mv"); P_mvw = pipe_of(lib, "nc_mv_wide"); P_mvm = pipe_of(lib, "nc_mvm"); P_wrrd = pipe_of(lib, "nc_wrrd");
+        P_rdrms = pipe_of(lib, "nc_rdrms"); P_rms = pipe_of(lib, "nc_rms");
+        P_gdpc = pipe_of(lib, "nc_gdpc");
         P_score = pipe_of(lib, "nc_att_score"); P_soft = pipe_of(lib, "nc_att_soft"); P_aout = pipe_of(lib, "nc_att_out");
         P_ln = pipe_of(lib, "nc_ln"); P_dkey = pipe_of(lib, "nc_dsa_key"); P_dq = pipe_of(lib, "nc_dsa_q"); P_dlog = pipe_of(lib, "nc_dsa_logit");
         P_ex1 = pipe_of(lib, "nc_ex1"); P_ex2 = pipe_of(lib, "nc_ex2");
         P_ex1v = pipe_of(lib, "nc_ex1v"); P_ex2v = pipe_of(lib, "nc_ex2v");
+        g_clamp = m->clamp;
         if (g_bad) return 1;
-        if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
+        if (P_rdrms.maxTotalThreadsPerThreadgroup < 1024 || P_wrrd.maxTotalThreadsPerThreadgroup < 1024 || P_soft.maxTotalThreadsPerThreadgroup < 1024 || P_ln.maxTotalThreadsPerThreadgroup < 1024) {
             fprintf(stderr, "nemochonk metal: threadgroups of 1024 not possible\n"); return 1;
         }
         g_q = [g_dev newCommandQueue];

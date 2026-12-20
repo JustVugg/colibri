@@ -3,19 +3,15 @@
 #include <metal_stdlib>
 using namespace metal;
 
+static float nc_relu2c(float x, float c) { const float t = c * tanh(x / c); return t > 0.f ? t * t : 0.f; }
+static float nc_silu(float x) { return x / (1.f + exp(-x)); }
+
 // a row of W . x: kind 4 int4 (low nibble the even column, value - 8) with an f32 scale per 64 columns, 8 int8 with
-// one scale a row, 32 f32. One simdgroup a row, 8 rows a threadgroup; add 1 adds to y.
-struct NcMv { uint I, O, kind, add; };
-kernel void nc_mv(device const uchar *w [[buffer(0)]], device const float *s [[buffer(1)]],
-                  device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
-                  constant NcMv &a [[buffer(4)]],
-                  uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint o = tg * 8 + sg;
-  if (o >= a.O) return;
-  const uint I = a.I;
+// one scale a row, 32 f32; a simdgroup's sum
+static float nc_mv_row(device const uchar *w, device const float *s, device const float *x, uint o, uint I, uint kind,
+                       uint lane) {
   float acc = 0.f;
-  if (a.kind == 4) {
+  if (kind == 4) {
     device const uchar *wr = w + (ulong)o * (I / 2);
     device const float *sc = s + (ulong)o * (I / 64);
     for (uint i = lane * 8; i < I; i += 256) {
@@ -25,23 +21,61 @@ kernel void nc_mv(device const uchar *w [[buffer(0)]], device const float *s [[b
       const float4 w1 = float4(float(b[2] & 15), float(b[2] >> 4), float(b[3] & 15), float(b[3] >> 4)) - 8.f;
       acc += (dot(w0, x0) + dot(w1, x1)) * sc[i / 64];
     }
-    acc = simd_sum(acc);
-  } else if (a.kind == 8) {
+    return simd_sum(acc);
+  }
+  if (kind == 8) {
     device const char *wr = (device const char *)w + (ulong)o * I;
     for (uint i = lane * 8; i < I; i += 256) {
       const packed_char4 b0 = *(device const packed_char4 *)(wr + i), b1 = *(device const packed_char4 *)(wr + i + 4);
       acc += dot(float4(b0[0], b0[1], b0[2], b0[3]), *(device const float4 *)(x + i)) +
              dot(float4(b1[0], b1[1], b1[2], b1[3]), *(device const float4 *)(x + i + 4));
     }
-    acc = simd_sum(acc) * s[o];
-  } else {
-    device const float *wr = (device const float *)w + (ulong)o * I;
-    for (uint i = lane * 8; i < I; i += 256)
-      acc += dot(*(device const float4 *)(wr + i), *(device const float4 *)(x + i)) +
-             dot(*(device const float4 *)(wr + i + 4), *(device const float4 *)(x + i + 4));
-    acc = simd_sum(acc);
+    return simd_sum(acc) * s[o];
   }
+  device const float *wr = (device const float *)w + (ulong)o * I;
+  for (uint i = lane * 8; i < I; i += 256)
+    acc += dot(*(device const float4 *)(wr + i), *(device const float4 *)(x + i)) +
+           dot(*(device const float4 *)(wr + i + 4), *(device const float4 *)(x + i + 4));
+  return simd_sum(acc);
+}
+
+// y = W . x, one simdgroup a row, 8 rows a threadgroup; add 1 adds to y, act 1 relu2c on the result
+struct NcMv { uint I, O, kind, add, act; float clamp; };
+kernel void nc_mv(device const uchar *w [[buffer(0)]], device const float *s [[buffer(1)]],
+                  device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
+                  constant NcMv &a [[buffer(4)]],
+                  uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint o = tg * 8 + sg;
+  if (o >= a.O) return;
+  float acc = nc_mv_row(w, s, x, o, a.I, a.kind, lane);
+  if (a.act) acc = nc_relu2c(acc, a.clamp);
   if (lane == 0) y[o] = a.add ? y[o] + acc : acc;
+}
+
+// up to six products in one dispatch (each its matrix, input and output): segment g owns the threadgroups from
+// tg0[g], 8 rows each, as nc_mv
+struct NcMvm { uint n; uint tg0[7]; uint I[6], O[6], kind[6], act[6]; float clamp; };
+#define NC_SEL6(g, p0, p1, p2, p3, p4, p5) ((g) == 0 ? (p0) : (g) == 1 ? (p1) : (g) == 2 ? (p2) : (g) == 3 ? (p3) : (g) == 4 ? (p4) : (p5))
+kernel void nc_mvm(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]], device const uchar *w2 [[buffer(2)]],
+                   device const uchar *w3 [[buffer(3)]], device const uchar *w4 [[buffer(4)]], device const uchar *w5 [[buffer(5)]],
+                   device const float *s0 [[buffer(6)]], device const float *s1 [[buffer(7)]], device const float *s2 [[buffer(8)]],
+                   device const float *s3 [[buffer(9)]], device const float *s4 [[buffer(10)]], device const float *s5 [[buffer(11)]],
+                   device float *y0 [[buffer(12)]], device float *y1 [[buffer(13)]], device float *y2 [[buffer(14)]],
+                   device float *y3 [[buffer(15)]], device float *y4 [[buffer(16)]], device float *y5 [[buffer(17)]],
+                   device const float *x0 [[buffer(18)]], device const float *x1 [[buffer(19)]], device const float *x2 [[buffer(20)]],
+                   device const float *x3 [[buffer(21)]], device const float *x4 [[buffer(22)]], device const float *x5 [[buffer(23)]],
+                   constant NcMvm &a [[buffer(24)]],
+                   uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint g = 0;
+  while (g + 1 < a.n && tg >= a.tg0[g + 1]) g++;
+  const uint o = (tg - a.tg0[g]) * 8 + sg;
+  if (o >= a.O[g]) return;
+  float v = nc_mv_row(NC_SEL6(g, w0, w1, w2, w3, w4, w5), NC_SEL6(g, s0, s1, s2, s3, s4, s5),
+                      NC_SEL6(g, x0, x1, x2, x3, x4, x5), o, a.I[g], a.kind[g], lane);
+  if (a.act[g]) v = nc_relu2c(v, a.clamp);
+  if (lane == 0) NC_SEL6(g, y0, y1, y2, y3, y4, y5)[o] = v;
 }
 
 // nc_mv for widths that are multiples of 512 (int8) or 1024 (int4): a lane reads 16 bytes of each of a simdgroup's
@@ -93,6 +127,7 @@ kernel void nc_mv_wide(device const uchar *w [[buffer(0)]], device const float *
     if (o >= a.O) break;
     float v = simd_sum(acc[r]);
     if (a.kind == 8) v *= s[o];
+    if (a.act) v = nc_relu2c(v, a.clamp);
     if (lane == 0) y[o] = a.add ? y[o] + v : v;
   }
 }
@@ -143,55 +178,42 @@ kernel void nc_rms(device float *x [[buffer(0)]], device const float *w [[buffer
   for (uint d = t; d < a.n; d += n) x[d] = x[d] * r * (a.hasw ? w[d] : 1.f);
 }
 
-// the wide residual's write: S[s] = S[s] r[s] + U w[s]
-struct NcWr { uint D; float w0, w1, w2, r0, r1, r2; };
-kernel void nc_wr(device float *S [[buffer(0)]], device const float *U [[buffer(1)]], constant NcWr &a [[buffer(2)]],
-                  uint d [[thread_position_in_grid]]) {
-  if (d >= a.D) return;
-  const float u = U[d];
-  S[d] = S[d] * a.r0 + u * a.w0;
-  S[a.D + d] = S[a.D + d] * a.r1 + u * a.w1;
-  S[2 * a.D + d] = S[2 * a.D + d] * a.r2 + u * a.w2;
-}
+// the GDP mixer's argument: v's width, the Householder-like updates a head, the RMSNorm's eps
+struct NcGdp { uint dv, nh; float eps; };
 
-static float nc_relu2c(float x, float c) { const float t = c * tanh(x / c); return t > 0.f ? t * t : 0.f; }
-static float nc_silu(float x) { return x / (1.f + exp(-x)); }
-
-struct NcAct { uint n; float clamp; };
-kernel void nc_relu2c_k(device float *x [[buffer(0)]], constant NcAct &a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
-  if (i < a.n) x[i] = nc_relu2c(x[i], a.clamp);
-}
-
-// the causal conv of width 4 (tap 3 the token), its history [C][3] shifted, then SiLU
-kernel void nc_conv(device float *x [[buffer(0)]], device float *h [[buffer(1)]], device const float *w [[buffer(2)]],
-                    constant uint &C [[buffer(3)]], uint c [[thread_position_in_grid]]) {
-  if (c >= C) return;
+// the GDP mixer's recurrence, a head a threadgroup of 128 (dk 128: four columns a lane): its three convolutions first
+// (their histories shifted once, by the threadgroup) into threadgroup memory, from the products' raw q, k, v; the
+// state decays, nh Householder-like rank-one updates with the normalized keys, then read by the normalized query,
+// gated, RMSNorm
+static float nc_conv1(device const float *x, device float *h, device const float *w, uint c) {
   device const float *wc = w + (ulong)c * 4;
   device float *hc = h + (ulong)c * 3;
   const float xc = x[c];
   const float y = wc[0] * hc[0] + wc[1] * hc[1] + wc[2] * hc[2] + wc[3] * xc;
   hc[0] = hc[1]; hc[1] = hc[2]; hc[2] = xc;
-  x[c] = nc_silu(y);
+  return nc_silu(y);
 }
-
-// the GDP mixer's recurrence, a head a threadgroup of 128 (dk 128: four columns a lane): the state decays, nh
-// Householder-like rank-one updates with the normalized keys, then read by the normalized query, gated, RMSNorm
-struct NcGdp { uint dv, nh; float eps; };
-kernel void nc_gdp(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-                   device const float *v [[buffer(2)]], device const float *gt [[buffer(3)]],
-                   device const float *dec [[buffer(4)]], device const float *beta [[buffer(5)]],
-                   device const float *A [[buffer(6)]], device const float *dtb [[buffer(7)]],
-                   device const float *onorm [[buffer(8)]], device float *st [[buffer(9)]],
-                   device float *y [[buffer(10)]], constant NcGdp &a [[buffer(11)]],
-                   uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                   uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void nc_gdpc(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                    device const float *v [[buffer(2)]], device const float *gt [[buffer(3)]],
+                    device const float *dec [[buffer(4)]], device const float *beta [[buffer(5)]],
+                    device const float *A [[buffer(6)]], device const float *dtb [[buffer(7)]],
+                    device const float *onorm [[buffer(8)]], device float *st [[buffer(9)]],
+                    device float *y [[buffer(10)]], constant NcGdp &a [[buffer(11)]],
+                    device float *hq [[buffer(12)]], device float *hk [[buffer(13)]], device float *hv [[buffer(14)]],
+                    device const float *cq [[buffer(15)]], device const float *ck [[buffer(16)]], device const float *cv [[buffer(17)]],
+                    uint h [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint dk = 128, dv = a.dv, nh = a.nh;
-  threadgroup float ys[256];
-  float4 qv = *(device const float4 *)(q + h * dk + lane * 4);
+  threadgroup float ys[256], qs[128], ks[512], vs[1024];
+  for (uint c = t; c < dk; c += 128) qs[c] = nc_conv1(q, hq, cq, h * dk + c);
+  for (uint c = t; c < nh * dk; c += 128) ks[c] = nc_conv1(k, hk, ck, h * nh * dk + c);
+  for (uint c = t; c < nh * dv; c += 128) vs[c] = nc_conv1(v, hv, cv, h * nh * dv + c);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float4 qv = *(threadgroup const float4 *)(qs + lane * 4);
   qv *= (1.f / sqrt((float)dk)) / sqrt(simd_sum(dot(qv, qv)) + 1e-6f);
   float4 kv[4]; float bt[4], vv[4];
   for (uint j = 0; j < nh; j++) {
-    float4 kk = *(device const float4 *)(k + (h * nh + j) * dk + lane * 4);
+    float4 kk = *(threadgroup const float4 *)(ks + j * dk + lane * 4);
     kv[j] = kk * (1.f / sqrt(simd_sum(dot(kk, kk)) + 1e-6f));
     bt[j] = 1.f / (1.f + exp(-beta[h * nh + j]));
   }
@@ -201,7 +223,7 @@ kernel void nc_gdp(device const float *q [[buffer(0)]], device const float *k [[
   for (uint r = sg; r < dv; r += 4) {
     device float4 *row = (device float4 *)(st + ((ulong)h * dv + r) * dk) + lane;
     float4 s = *row * al;
-    for (uint j = 0; j < nh; j++) vv[j] = v[(h * nh + j) * dv + r];
+    for (uint j = 0; j < nh; j++) vv[j] = vs[j * dv + r];
     for (uint j = 0; j < nh; j++) {
       const float u = simd_sum(dot(s, kv[j]));
       s += (bt[j] * (vv[j] - u)) * kv[j];
@@ -218,6 +240,34 @@ kernel void nc_gdp(device const float *q [[buffer(0)]], device const float *k [[
     const float rr = 1.f / sqrt(ss / dv + a.eps);
     for (uint r = lane; r < dv; r += 32) y[h * dv + r] = ys[r] * rr * onorm[h * dv + r];
   }
+}
+
+// the wide residual's write (S = S r + U w), then up to two of the next reads, each RMS-normed by its weights; one
+// threadgroup (a thread writes and reads the same columns)
+struct NcWrrd { uint D, nread; float eps, w0, w1, w2, r0, r1, r2, f0, f1, f2, g0, g1, g2; };
+kernel void nc_wrrd(device float *S [[buffer(0)]], device const float *U [[buffer(1)]],
+                    device float *o1 [[buffer(2)]], device const float *n1 [[buffer(3)]],
+                    device float *o2 [[buffer(4)]], device const float *n2 [[buffer(5)]], constant NcWrrd &a [[buffer(6)]],
+                    uint t [[thread_position_in_threadgroup]], uint n [[threads_per_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float part[33];
+  const uint D = a.D;
+  float ss1 = 0.f, ss2 = 0.f;
+  for (uint d = t; d < D; d += n) {
+    const float u = U[d];
+    const float s0 = S[d] * a.r0 + u * a.w0, s1 = S[D + d] * a.r1 + u * a.w1, s2 = S[2 * D + d] * a.r2 + u * a.w2;
+    S[d] = s0; S[D + d] = s1; S[2 * D + d] = s2;
+    if (a.nread > 0) { const float v = ((0.f + a.f0 * s0) + a.f1 * s1) + a.f2 * s2; o1[d] = v; ss1 += v * v; }
+    if (a.nread > 1) { const float v = ((0.f + a.g0 * s0) + a.g1 * s1) + a.g2 * s2; o2[d] = v; ss2 += v * v; }
+  }
+  if (a.nread == 0) return;
+  ss1 = nc_tg_sum(ss1, part, t, n, lane, sg);
+  const float r1 = 1.f / sqrt(ss1 / D + a.eps);
+  for (uint d = t; d < D; d += n) o1[d] = o1[d] * r1 * n1[d];
+  if (a.nread < 2) return;
+  ss2 = nc_tg_sum(ss2, part, t, n, lane, sg);
+  const float r2 = 1.f / sqrt(ss2 / D + a.eps);
+  for (uint d = t; d < D; d += n) o2[d] = o2[d] * r2 * n2[d];
 }
 
 // attention, one K/V head for H query heads of hd 256: the scores of key i (the sel's, or i itself) for every head,
