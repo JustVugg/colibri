@@ -4309,10 +4309,13 @@ int main(int argc, char **argv) {
          * to turn the head off here: Qwen4-35B-A3B IQ3_XXS on 7.4 GiB of free VRAM, 131072 positions, 52-61 tok/s
          * without the drafts and 64-67 with one. Q38_MTP=0 turns them off, Q38_MTP_DRAFTS sets the depth. */
         if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
-            m.mtp_drafts = 1;   /* by its probability too (Q38_MTP_PFIRST): a doubtful one leaves a plain step */
-            /* and judged by the gate's costs, not by Q38_MTP_MINP's 0.5: a verify's second row costs more here (the same
-             * model on 8 GB free: answers 75.8/67.3 tok/s against 74.0/66.9, 88k 52.5/63.5 against 52.1/59.2) */
-            if (!(getenv("Q38_MTP_MINP") && *getenv("Q38_MTP_MINP"))) m.mtp_minp = 0.f;
+            /* verified while its probability under the head is at least Q38_MTP_MINP (0.5), not by the gate's costs:
+             * the gate carried the costs of a conversation's first answer, measured while the cache was cold (a
+             * second row 2-3 times a step), into the next one and drafted for a quarter of its steps there. The same
+             * model on 8 GB free, five runs each alternated: the second answer 62.8 -> 70.1 tok/s (1.15 -> 1.46 tokens
+             * a forward), the third 76.3 -> 76.5, 150 tokens after an 88k prompt 56.2 -> 56.6; two drafts a verify
+             * 64.7/72.9/54.1, the first draft always 65.6/70.5/55.0 */
+            m.mtp_drafts = 1;
             fprintf(stderr, "[qwen38] speculative decoding with the MTP head: one draft a verify (<50%% main experts on card; "
                             "Q38_MTP_DRAFTS sets the depth, Q38_MTP=0 turns it off)\n");
         }
