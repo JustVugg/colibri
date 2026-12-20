@@ -197,9 +197,15 @@ __device__ __forceinline__ bd_u32 bdi_neg(bd_u32 g, bd_u32 b4) { bd_u32 m = bdi_
  * the DRAM's bandwidth, an RTX PRO 4000); the values are the table's. */
 template <bd_u32 K0, bd_u32 K1, bd_u32 K2, bd_u32 K3>
 __device__ __forceinline__ int bdi_kv4t(bd_u32 w, int sh) {
-    const bd_u32 v = (w >> sh) & 0x0F0F0F0Fu, x = v & 0x07070707u, y = x | (x >> 4);
+    const bd_u32 v = (w >> sh) & 0x0F0F0F0Fu, x = v & 0x07070707u;
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    /* v_perm_b32 takes a byte a selector: x's bytes as they are */
+    const bd_u32 lo = __builtin_amdgcn_perm(K1, K0, x), hi = __builtin_amdgcn_perm(K3, K2, x);
+#else
+    const bd_u32 y = x | (x >> 4);
     const bd_u32 sel = __byte_perm(y, 0u, 0x0020u);   /* nibble i: index i's low three bits */
     const bd_u32 lo = __byte_perm(K0, K1, sel), hi = __byte_perm(K2, K3, sel);
+#endif
     const bd_u32 m = ((v >> 3) & 0x01010101u) * 0xFFu;   /* 0xFF in each byte whose index is 8 or more */
     return (int)((lo & ~m) | (hi & m));
 }

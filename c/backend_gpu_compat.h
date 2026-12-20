@@ -206,6 +206,17 @@ template <typename T> static inline hipError_t coli_hip_host_alloc(T **p, size_t
  * refusal COMPILE; its runtime behavior on AMD silicon is not verified by
  * this repo's tests (same hardware caveat as the rest of this HIP arm). */
 #define __trap                   abort
+/* CUDA's __byte_perm (prmt) as AMD's v_perm_b32. HIP's own picks each byte by indexing a byte
+ * array of x and y, four indexed loads a call: an IQ4_NL or IQ4_XS GEMV (four of them a word of
+ * weights) ran at 26-29 GB/s on a Radeon 8060S, where IQ3_XXS's ran at 76. The selector's nibbles
+ * (bits 0-2 of each, CUDA's default mode) become v_perm's bytes: 0-3 x's bytes, 4-7 y's. */
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+__device__ __forceinline__ unsigned int coli_byte_perm(unsigned int x, unsigned int y, unsigned int s) {
+    const unsigned int sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
+    return __builtin_amdgcn_perm(y, x, sel);
+}
+#define __byte_perm              coli_byte_perm
+#endif
 #else
 #include <cuda_runtime.h>
 #include <mma.h>
