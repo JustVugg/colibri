@@ -228,9 +228,36 @@ c/tests/xdna_physical_probe "$PWD/c/xdna" "$PWD/c/libcoli_xdna.so"             #
 c/tests/xdna_physical_probe "$PWD/c/xdna" "$PWD/c/libcoli_xdna.so" 65,130,256  # M256
 ```
 
+## GLiNER2.5-Decide's encoder (Windows)
+
+With `COLI_XDNA=1` the decision engine `gliner_decide` runs its encoder's matrices of 1024 inputs on the NPU
+(`c/decide_xdna.h`): query/key/value 1024 -> 3072, the attention's output 1024 -> 1024, the FFN's up 1024 -> 4096,
+and its down 4096 -> 1024 as four products of 1024 inputs summed on the host. Attention, norms and the classifier stay
+on the CPU. It uses the helper's multi-operation exports (`coli_xdna_helper_m_*`: one artifact and one hardware
+context, an instruction stream per output width, every weight copied to the device once) and one artifact beside the
+executable:
+
+```
+<exe-dir>\coli_xdna.dll
+<exe-dir>\xdna\decide_256x1024x1024.xclbin      whole_array, bf16 -> f32, tiles 64x64x32, 8 columns, K 1024
+<exe-dir>\xdna\decide_256x1024x3072.bin         its instruction streams by output width (M 256)
+<exe-dir>\xdna\decide_256x1024x1024.bin
+<exe-dir>\xdna\decide_256x1024x4096.bin
+```
+
+built from mlir-aie's `programming_examples/basic/matrix_multiplication/whole_array` with
+`make NPU2=1 M=256 K=1024 N=<n> m=64 k=64 n=32 n_aie_cols=8 dtype_in=bf16 dtype_out=f32` (the xclbin of any of the
+three N: the cores' program depends on K and the tile alone, the stream carries M and N). One context for all of them
+because switching hardware contexts costs about 3 ms a product: the products of a 256-token pass took 339 ms with a
+context per shape and 150 ms with one (Ryzen AI Max+ 395).
+
+Same host, ten questions over a support ticket (about 290 tokens), `coli serve`, request by request: 0.36-0.37 s on
+the CPU's 16 cores, 0.42-0.44 s with the matrices on the NPU (the first request 1.1 s: the weights' copy); the same
+answers, the probabilities within 1e-3 (bf16 inputs and weights). The NPU takes the matrices off the CPU, for a
+decision model running beside a language model on the GPU.
+
 ## What this backend does not do
 
 - It is not enabled by having the hardware, the helper, or the package.
 - It does not choose between the NPU and the normal path on speed or cost.
-- No speed claim is made here.
-- It does not extend to other models or other operations.
+- It does not extend to other models or other operations than the ones above.
