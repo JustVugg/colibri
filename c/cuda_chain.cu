@@ -1506,6 +1506,182 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
     }
 #endif
 }
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+/* A prompt chunk's rows with a selection list (QSA) at head dim 256 on gfx11's matrix cores (v_wmma_f32_16x16x16_f16,
+ * wave32), the layout of a native int8-KV prompt attention: a block per (kv head, row), its G query heads (up to 16) the
+ * rows of one 16-row tile, the row's own list walked 32 positions a chunk (lane = position); wave w owns dimensions
+ * 64 w .. 64 w + 63 for q.k and p.v. A chunk: each wave's q.k partials over its dimensions into shared memory, the
+ * four summed in a fixed order, an online softmax per row (eight threads a row), then p.v over each wave's
+ * dimensions with V's slice staged transposed (a dimension's 32 positions a row). gfx11's fragments: A lane l holds
+ * row l % 16's 16 k (lanes 16-31 repeat 0-15), B lane l column l % 16's 16 k, C lane l column l % 16 of rows
+ * 2 i + l / 16. Q scaled, then f16; K, V and p f16; f32 sums: cc_attn_gk's values, the sums in another order.
+ * Grid: x = kv heads, y = rows; 128 threads. */
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#define CC_W11_BODY 1
+#else
+#define CC_W11_BODY 0
+#endif
+typedef _Float16 cc_w11_h16 __attribute__((ext_vector_type(16)));
+typedef float cc_w11_f8 __attribute__((ext_vector_type(8)));
+template<typename KT>
+__device__ __forceinline__ cc_w11_h16 cc_w11_kv16(const KT *__restrict__ a, size_t i) {
+    cc_w11_h16 h;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float4 v = cc_kv4(a, i + 4 * j);
+        h[4 * j] = (_Float16)v.x; h[4 * j + 1] = (_Float16)v.y; h[4 * j + 2] = (_Float16)v.z; h[4 * j + 3] = (_Float16)v.w;
+    }
+    return h;
+}
+template<typename KT>
+__global__ static void __launch_bounds__(128) cc_attn_w11(const float *__restrict__ q, const KT *__restrict__ kc,
+        const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
+#if CC_W11_BODY
+    constexpr int HD = 256, WCH = 32, LDV = WCH + 8;
+    __shared__ float part[4][16][WCH + 1];
+    __shared__ float sp[16][WCH + 1];
+    __shared__ __align__(32) _Float16 vt[4][64][LDV];
+    __shared__ float mrow[16], lsum[16], alpha[16];
+    __shared__ int valid[WCH];
+    const int kvh = blockIdx.x, s = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5, col = lane & 15, half = lane >> 4;
+    const int dim0 = warp * 64, kbase = kvh * p.cap;
+    int n = p.pos_base + s + 1, lb = 0;
+    bool list = false;
+    if (p.sel_row > 0) { lb = p.sel_off + s * p.sel_row; const int c = sel[lb]; if (c >= 0) { n = c; list = true; } }
+    cc_w11_h16 qa[4];
+    #pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+        if (col < G) {
+            const float *src = q + p.q_off + (size_t)s * p.q_row + (size_t)(kvh * G + col) * p.q_seg + dim0 + kk * 16;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float4 v = *reinterpret_cast<const float4 *>(src + 4 * j);
+                qa[kk][4 * j] = (_Float16)(v.x * p.scale); qa[kk][4 * j + 1] = (_Float16)(v.y * p.scale);
+                qa[kk][4 * j + 2] = (_Float16)(v.z * p.scale); qa[kk][4 * j + 3] = (_Float16)(v.w * p.scale);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; i++) qa[kk][i] = (_Float16)0.f;
+        }
+    }
+    if (t < 16) { mrow[t] = -3.0e38f; lsum[t] = 0.f; alpha[t] = 1.f; }
+    for (int e = t; e < 16 * (WCH + 1); e += 128) (&sp[0][0])[e] = 0.f;   /* rows G .. 15 stay 0 */
+    cc_w11_f8 acc[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) acc[j] = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    __syncthreads();
+    for (int c0 = 0; c0 < n; c0 += WCH) {
+        const int cell = c0 + lane, pos = cell < n ? (list ? sel[lb + 1 + cell] : cell) : -1;
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {   /* q.k over this wave's 64 dimensions, two tiles of 16 positions */
+            const int rr = __shfl(pos, nt * 16 + col, 32);
+            cc_w11_f8 sc = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int kk = 0; kk < 4; kk++) {
+                cc_w11_h16 b;
+                if (rr >= 0) b = cc_w11_kv16(kc, (size_t)p.k_off + (size_t)(kbase + rr) * HD + dim0 + kk * 16);
+                else {
+                    #pragma unroll
+                    for (int i = 0; i < 16; i++) b[i] = (_Float16)0.f;
+                }
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[kk], b, sc);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; i++) part[warp][2 * i + half][nt * 16 + col] = sc[i];
+        }
+        {   /* this wave's V slice of the lane's position, transposed */
+            const size_t vb = (size_t)p.v_off + (size_t)(kbase + (pos >= 0 ? pos : 0)) * HD + dim0;
+            #pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const float4 v = pos >= 0 ? cc_kv4(vc, vb + 4 * j) : make_float4(0.f, 0.f, 0.f, 0.f);
+                vt[warp][4 * j][lane] = (_Float16)v.x; vt[warp][4 * j + 1][lane] = (_Float16)v.y;
+                vt[warp][4 * j + 2][lane] = (_Float16)v.z; vt[warp][4 * j + 3][lane] = (_Float16)v.w;
+            }
+            if (warp == 0) valid[lane] = pos >= 0;
+        }
+        __syncthreads();
+        if (t < G * 8) {   /* the online softmax: row t / 8, four positions a thread (the eight threads of a row in one wave) */
+            const int r = t >> 3, sub = t & 7;
+            float x[4], mx = -3.0e38f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int c = sub * 4 + j;
+                x[j] = valid[c] ? ((part[0][r][c] + part[1][r][c]) + part[2][r][c]) + part[3][r][c] : -3.0e38f;
+                mx = fmaxf(mx, x[j]);
+            }
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
+            const float mo = mrow[r], mn = fmaxf(mo, mx), a = __expf(mo - mn);
+            float sum = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float pv = x[j] > -1e38f ? __expf(x[j] - mn) : 0.f;
+                sp[r][sub * 4 + j] = pv; sum += pv;
+            }
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) sum += __shfl_xor(sum, off, 32);
+            if (sub == 0) { mrow[r] = mn; lsum[r] = lsum[r] * a + sum; alpha[r] = a; }
+        }
+        __syncthreads();
+        cc_w11_h16 pa[2];
+        #pragma unroll
+        for (int kk = 0; kk < 2; kk++)
+            #pragma unroll
+            for (int i = 0; i < 16; i++) pa[kk][i] = (_Float16)sp[col][kk * 16 + i];
+        float al[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) al[i] = alpha[2 * i + half];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) acc[j][i] *= al[i];
+            #pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                const uint4 *u = reinterpret_cast<const uint4 *>(&vt[warp][j * 16 + col][kk * 16]);
+                struct { uint4 x, y; } tv{u[0], u[1]};
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[kk], __builtin_bit_cast(cc_w11_h16, tv), acc[j]);
+            }
+        }
+        __syncthreads();   /* part, sp and vt are rewritten next chunk */
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int r = 2 * i + half;
+        if (r >= G) continue;
+        const float li = lsum[r], inv = li > 0.f ? 1.f / li : 0.f;
+        const int h = kvh * G + r;
+        float *orow = o + p.o_off + (size_t)s * p.o_row + (size_t)h * HD + dim0;
+        const float *grow = gt + p.g_off + (size_t)s * p.g_row + (size_t)h * p.g_seg + dim0;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int d = j * 16 + col;
+            float v = acc[j][i] * inv;
+            if (p.has_gate) v *= 1.f / (1.f + __expf(-grow[d]));
+            orow[d] = v;
+        }
+    }
+#else
+    (void)q; (void)kc; (void)vc; (void)o; (void)gt; (void)sel; (void)p; (void)G;
+#endif
+}
+/* the device's gfx11 matrix cores (cached), COLI_CUDA_ATTN_W11=0: never */
+static int cc_w11_able(CcCtx *c) {
+    static signed char known[64];
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ATTN_W11"); on = !(e && *e == '0'); }
+    if (!on || c->device < 0 || c->device >= 64) return 0;
+    if (!known[c->device]) {
+        cudaDeviceProp pr;
+        int ok = cudaGetDeviceProperties(&pr, c->device) == cudaSuccess;
+        const char *a = ok ? pr.gcnArchName : "";
+        ok = ok && (!strncmp(a, "gfx1100", 7) || !strncmp(a, "gfx1101", 7) || !strncmp(a, "gfx1102", 7) || !strncmp(a, "gfx1103", 7) ||
+                    !strncmp(a, "gfx1150", 7) || !strncmp(a, "gfx1151", 7));
+        (void)cudaGetLastError();
+        known[c->device] = ok ? 1 : -1;
+    }
+    return known[c->device] > 0;
+}
+#endif
 /* A prompt chunk's rows with a selection list, a block per (row, kv head): the kv head's GQ query heads (up to 16)
  * one m16 tile, the row's own list walked CC_SG_CH positions at a time (their K and V rows gathered, float16), the
  * scores and p.v on the tensor cores, an online softmax over the chunks. Only the positions the row selects are read:
@@ -7203,6 +7379,12 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     }
     if (stc && fl > 0 && p->S >= fl && p->sel_row > 0 && p->hd == 256 && cc_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, 0, nullptr, 0, 0, sp))
         return launched(c, "attn (tensor cores, a selection list)");
+#else
+    if (stc && fl > 0 && p->S >= fl && p->sel_row > 0 && p->hd == 256 && G <= 16 && (p->q_off | p->q_row | p->q_seg | p->k_off | p->v_off) % 4 == 0 &&
+        cc_w11_able(c)) {
+        coli_launch(cc_attn_w11<KT>, dim3((unsigned)p->KVH, (unsigned)p->S), 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+        return launched(c, "attn (matrix cores, a selection list)");
+    }
 #endif
     /* a prompt chunk's rows with a selection list: a block per (kv head, row), cc_attn_gk, from
      * COLI_CUDA_ATTN_GROUPED rows (32; 0 = never) */
