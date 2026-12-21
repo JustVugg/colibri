@@ -8024,6 +8024,20 @@ static int nhm_iq4nl_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_IQ4NL"); on = !(e && *e == '0'); }
     return on;
 }
+/* The expert tiles' barrier: on gfx11 the wait written out for the shared memory only, with release/acquire fences on it,
+ * so the next step's input rows (global loads) stay in flight across it and the vector cache is not invalidated
+ * (__syncthreads waits for every load and drops the L0 cache at each step). Radeon 8060S, a 10.7k-token prompt
+ * of Qwen3.8 Flash Next UD-IQ3_XXS: the experts 2921/2992/2987 -> 2900/2933/2940 ms. Elsewhere __syncthreads */
+__device__ __forceinline__ void nhm_bar() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   /* gfx11 simm16: lgkmcnt(0) only */
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 /* GU: gate and up (fmt) of x's f16 rows (xh, D a row) into hh's f16 rows (I a row, the routed rows' places); else down
  * (fmt_d) of hh's rows into hid + A I's float rows (D a row) */
 template<int WF, bool GU, bool H16 = false>
@@ -8117,7 +8131,7 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
             dec(64 * (s + 1) + 32 * uj + 16, wb);
             b0 = bsrc[8 * (s + 1)]; b1 = bsrc[8 * (s + 1) + 1]; b2 = bsrc[8 * (s + 1) + 2]; b3 = bsrc[8 * (s + 1) + 3];
         }
-        __syncthreads();
+        nhm_bar();
         if (on && ncol == 4) {
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -8143,7 +8157,7 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
             }
         }
         if (next) {
-            __syncthreads();
+            nhm_bar();
             wdst[0] = make_uint4(wa[0], wa[1], wa[2], wa[3]); wdst[1] = make_uint4(wa[4], wa[5], wa[6], wa[7]);
             wdst[2] = make_uint4(wb[0], wb[1], wb[2], wb[3]); wdst[3] = make_uint4(wb[4], wb[5], wb[6], wb[7]);
             bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
