@@ -7945,11 +7945,69 @@ __device__ __forceinline__ void dec16_iq3xxs(const bd_u32 *__restrict__ Wr, int 
         h[4 * ll + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g1.y ^ sg.w) * s2);
     }
 }
+/* IQ4_NL's 16 weights at k in f16: the 16 values' table in four words (registers), each nibble's value picked by perm
+ * (bits 0-2 a byte in a pair of words, bit 3 the pair), then the int8 value with 0x64 above it is 1024 + 128 + v in f16,
+ * less 1152, times the block's f16 scale: d v rounded once, as the float decoder's product rounded to f16 */
+__device__ __forceinline__ uint32_t t16_one(uint32_t x) {
+    const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;   /* -127 .. 113 */
+    const uint32_t p = x & 0x07070707u;
+    const uint32_t a = __builtin_amdgcn_perm(t1, t0, p), b = __builtin_amdgcn_perm(t3, t2, p);
+    return __builtin_amdgcn_perm(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
+}
+__device__ __forceinline__ void dec16_iq4nl(const bd_u32 *__restrict__ Wr, int k, bd_u32 (&h)[8]) {
+    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+    const bd_u32 base = ((bd_u32)k >> 5) * 18u, sh = (bd_u32)k & 16u ? 4u : 0u;
+    const _Float16 d = (_Float16)bd_f16at(Wr, base);
+    const h2v s2 = {d, d}, off = {(_Float16)-1152.0f, (_Float16)-1152.0f};
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint32_t u = t16_one((bd_ldu(Wr, base + 2u + 4u * (bd_u32)i) >> sh) & 0x0F0F0F0Fu) ^ 0x80808080u;
+        const h2v a0 = __builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u)) + off;
+        const h2v a1 = __builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u)) + off;
+        h[2 * i] = __builtin_bit_cast(uint32_t, a0 * s2);
+        h[2 * i + 1] = __builtin_bit_cast(uint32_t, a1 * s2);
+    }
+}
+/* IQ2_S's 16 weights at k in f16: the sub-block of 32's two grid rows of 8 (g2: the 1024 rows as f16, 16 bytes each), their
+ * sign bytes a nibble at a time (s2: a nibble's four sign bits in f16 places), times the half's 4-bit scale as one f16 */
+__device__ __forceinline__ void dec16_iq2s(const bd_u32 *__restrict__ Wr, int k, const uint4 *__restrict__ g2,
+                                           const uint2 *__restrict__ s2t, bd_u32 (&h)[8]) {
+    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+    const bd_u32 b = (bd_u32)k >> 8, e = (bd_u32)k & 255u, ib = e >> 5, hf = (e >> 4) & 1u, base = b * 82u;
+    const float d = bd_f16at(Wr, base);
+    const bd_u32 qs = bd_ldu(Wr, base + 2u + 4u * ib), sg = bd_ldu(Wr, base + 34u + 4u * ib);
+    const bd_u32 qh = bd_u8at(Wr, base + 66u + ib), sc = bd_u8at(Wr, base + 74u + ib);
+    const _Float16 s = (_Float16)(d * (float)(2u * ((sc >> (4u * hf)) & 15u) + 1u) * 0.125f);
+    const h2v sv = {s, s};
+    #pragma unroll
+    for (int m = 0; m < 2; m++) {
+        const bd_u32 l = 2u * hf + (bd_u32)m;
+        const uint4 g = g2[((qs >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u)];
+        const bd_u32 sb = (sg >> (8u * l)) & 255u;
+        const uint2 sa = s2t[sb & 15u], sz = s2t[sb >> 4];
+        h[4 * m + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g.x ^ sa.x) * sv);
+        h[4 * m + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g.y ^ sa.y) * sv);
+        h[4 * m + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g.z ^ sz.x) * sv);
+        h[4 * m + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g.w ^ sz.y) * sv);
+    }
+}
 }   /* namespace nhm */
+/* COLI_CUDA_NHM_IQ2S=0: IQ2_S's weights through the float decoder (nhm::dec16) */
+static int nhm_iq2s_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_IQ2S"); on = !(e && *e == '0'); }
+    return on;
+}
 /* COLI_CUDA_NHM_H16=0: IQ3_XXS's weights through the float decoder (nhm::dec16) */
 static int nhm_h16_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_H16"); on = !(e && *e == '0'); }
+    return on;
+}
+/* COLI_CUDA_NHM_IQ4NL=0: IQ4_NL's weights through the float decoder (nhm::dec16) */
+static int nhm_iq4nl_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_IQ4NL"); on = !(e && *e == '0'); }
     return on;
 }
 /* GU: gate and up (fmt) of x's f16 rows (xh, D a row) into hh's f16 rows (I a row, the routed rows' places); else down
@@ -7962,11 +8020,15 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     __shared__ __align__(32) _Float16 wt[NWR][HLD];
     __shared__ __align__(32) _Float16 bt[TP][HLD];
     __shared__ int srow[TP];
-    __shared__ uint2 g16[H16 ? 256 : 1];
-    __shared__ uint4 s16[H16 ? 128 : 1];
+    constexpr bool X3 = H16 && WF == 218;   /* IQ3_XXS's f16 tables */
+    __shared__ uint2 g16[X3 ? 256 : 1];
+    __shared__ uint4 s16[X3 ? 128 : 1];
+    constexpr bool X2 = H16 && WF == 222;   /* IQ2_S's f16 grid and sign nibbles */
+    __shared__ uint4 g2s[X2 ? 1024 : 1];
+    __shared__ uint2 s2s[X2 ? 16 : 1];
     if ((int)blockIdx.y >= *m.ntile) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
-    if constexpr (H16) {   /* IQ3_XXS's grid rows as f16 (values 4 .. 62, exact) and ksigns' sign masks */
+    if constexpr (X3) {   /* IQ3_XXS's grid rows as f16 (values 4 .. 62, exact) and ksigns' sign masks */
         const bd_u32 gw = __ldg(btab + BDT_IQ3XXS + tid);
         typedef _Float16 h2v __attribute__((ext_vector_type(2)));
         const h2v lo = {(_Float16)(float)(gw & 255u), (_Float16)(float)((gw >> 8) & 255u)};
@@ -7979,6 +8041,20 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
             for (int q = 0; q < 4; q++) w4[q] = (((sb >> (2 * q)) & 1u) << 15) | (((sb >> (2 * q + 1)) & 1u) << 31);
             s16[tid] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
         }
+    }
+    if constexpr (X2) {   /* the grid's bytes (8, 25, 43) as f16, exact */
+        typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+        for (int i = tid; i < 1024; i += 256) {
+            const bd_u32 w0 = __ldg(btab + BDT_IQ2S + 2 * i), w1 = __ldg(btab + BDT_IQ2S + 2 * i + 1);
+            const h2v a = {(_Float16)(float)(w0 & 255u), (_Float16)(float)((w0 >> 8) & 255u)};
+            const h2v c = {(_Float16)(float)((w0 >> 16) & 255u), (_Float16)(float)(w0 >> 24)};
+            const h2v x = {(_Float16)(float)(w1 & 255u), (_Float16)(float)((w1 >> 8) & 255u)};
+            const h2v y = {(_Float16)(float)((w1 >> 16) & 255u), (_Float16)(float)(w1 >> 24)};
+            g2s[i] = make_uint4(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, c),
+                                __builtin_bit_cast(uint32_t, x), __builtin_bit_cast(uint32_t, y));
+        }
+        if (tid < 16)
+            s2s[tid] = make_uint2((tid & 1) * 0x8000u | ((tid >> 1) & 1) * 0x80000000u, ((tid >> 2) & 1) * 0x8000u | ((tid >> 3) & 1) * 0x80000000u);
     }
     const int tl = blockIdx.y, fb = blockIdx.x, e = m.te[tl], r0 = m.tr[tl];
     const int nrows = min(TP, m.cnt[e] - r0), pos0 = m.base[e] + r0;
@@ -7995,9 +8071,11 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     __syncthreads();
     const uint4 *bsrc = reinterpret_cast<const uint4 *>(act + (size_t)srow[ur] * K + 32 * uj);
     const bd_u32 *Wr16 = nullptr;
-    if constexpr (H16) Wr16 = reinterpret_cast<const bd_u32 *>(W) + (size_t)wrow * (((size_t)K / 256 * 98 + 3) / 4);
+    if constexpr (H16) Wr16 = reinterpret_cast<const bd_u32 *>(W) + (size_t)wrow * (X3 ? ((size_t)K / 256 * 98 + 3) / 4 : X2 ? ((size_t)K / 256 * 82 + 3) / 4 : ((size_t)K / 32 * 18 + 3) / 4);
     auto dec = [&](int k, bd_u32 (&h)[8]) {
-        if constexpr (H16) dec16_iq3xxs(Wr16, k, g16, s16, h);
+        if constexpr (X3) dec16_iq3xxs(Wr16, k, g16, s16, h);
+        else if constexpr (H16 && WF == 220) dec16_iq4nl(Wr16, k, h);
+        else if constexpr (X2) dec16_iq2s(Wr16, k, g2s, s2s, h);
         else dec16<WF>(W, btab, fmt, wrow, K, k, h);
     };
     bd_u32 wa[8], wb[8];
@@ -8116,8 +8194,10 @@ static int nhm_moe_able(const CcMoe *p, const float *x) {
     case 213: nhm_moe_k<213, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 214: nhm_moe_k<214, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 216: nhm_moe_k<216, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 217: nhm_moe_k<217, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 218: if (nhm_h16_on()) nhm_moe_k<218, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
-              else nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 221: nhm_moe_k<221, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 222: nhm_moe_k<222, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+              else nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: if (nhm_iq4nl_on()) nhm_moe_k<220, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
+              else nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 221: nhm_moe_k<221, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 222: if (nhm_iq2s_on()) nhm_moe_k<222, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
+              else nhm_moe_k<222, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 223: nhm_moe_k<223, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; default: nhm_moe_k<100, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     } } while (0)
 static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, const bd_u32 *btab, cudaStream_t st) {
