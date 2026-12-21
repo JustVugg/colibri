@@ -330,6 +330,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RELATTN_TILE", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_PFG_FEW_Q8", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q8_0 matrices of up to 8 outputs (a hyper-connection's inject) from a norm's f16 rows on gfx11; 0: the read from the floats again. */
+    {"COLI_CUDA_WRITE_REP_PIN", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt's first rows packed into a pinned buffer and copied in one piece (not the pageable 2D copy); 0: the 2D copy. */
     {"COLI_CUDA_PFG_F32W", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's float matrices (the router) on gfx11's f16 matrix cores as three f16 products (hi and lo halves); 0: the f32 GEMM. */
     {"COLI_CUDA_ATTN_W4", CE_BOOL, CE_QWEN38, 0, NULL}, /* gfx11's selection-list prompt attention four rows a block over the union of their lists (a key read once for four rows); 0: a block a row. */
     {"COLI_CUDA_W8A8", CE_INT, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q8_0 products on gfx11 in int8 (the rows quantized as Q8_0, int8 matrix cores): 1 a norm's f16 rows (default), 2 all, 0 none. */

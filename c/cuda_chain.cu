@@ -6670,7 +6670,44 @@ static int cc_write_rep(CcBuf *dst, size_t off, size_t pitch, const float *src, 
     if ((off + (size_t)(rows - 1) * pitch + len * (size_t)reps) * 4 > dst->bytes) return 0;
     if (c->device_profile) coli_cuda_qx_invalidate(c->device, dst->d + off, (size_t)rows * pitch);
     g_st.bytes_up += (size_t)rows * len * 4; g_st.ops++;
-    if (!cc_ok(c, cudaMemcpy2DAsync(dst->d + off, pitch * 4, src, src_pitch * 4, len * 4, (size_t)rows, cudaMemcpyHostToDevice, c->stream),
+    /* strided rows from pageable memory: packed on the host into a pinned buffer, then one contiguous copy and the device's
+     * 2D copy (HIP on Windows staged the pageable 2D copy nearly row by row: 8188 rows of 8 KiB 345 ms on a Radeon 8060S).
+     * COLI_CUDA_WRITE_REP_PIN=0: the pageable 2D copy */
+    static int pin = -1;
+    if (pin < 0) { const char *e = getenv("COLI_CUDA_WRITE_REP_PIN"); pin = !(e && *e == '0'); }
+    static float *stage[64]; static size_t stage_cap[64]; static cudaEvent_t stage_ev[64]; static float *dscr[64]; static size_t dscr_cap[64];
+    const size_t need = (size_t)rows * len * 4;
+    const int dv = c->device >= 0 && c->device < 64 ? c->device : -1;
+    bool packed = false;
+    if (pin && src_pitch != len && dv >= 0 && rows >= 2048) {   /* 1686 rows: no gain */
+        if (stage_ev[dv]) (void)cudaEventSynchronize(stage_ev[dv]);   /* the last copy out of the buffer done */
+        if (stage_cap[dv] < need) {
+            if (stage[dv]) cudaFreeHost(stage[dv]);
+            stage[dv] = nullptr; stage_cap[dv] = 0;
+            if (cudaHostAlloc((void **)&stage[dv], need, cudaHostAllocPortable) == cudaSuccess) stage_cap[dv] = need;
+            else { (void)cudaGetLastError(); stage[dv] = nullptr; }
+        }
+        if (dscr_cap[dv] < need) {
+            if (dscr[dv] && cudaStreamSynchronize(c->stream) == cudaSuccess) cudaFree(dscr[dv]);
+            dscr[dv] = nullptr; dscr_cap[dv] = 0;
+            if (cudaMalloc((void **)&dscr[dv], need) == cudaSuccess) dscr_cap[dv] = need;
+            else { (void)cudaGetLastError(); dscr[dv] = nullptr; }
+        }
+        if (!stage_ev[dv] && cudaEventCreateWithFlags(&stage_ev[dv], cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); stage_ev[dv] = nullptr; }
+        if (stage[dv] && dscr[dv] && stage_ev[dv]) {
+            float *sp = stage[dv];
+            #pragma omp parallel for schedule(static) if (rows >= 512)
+            for (int r = 0; r < rows; r++) std::memcpy(sp + (size_t)r * len, src + (size_t)r * src_pitch, len * 4);
+            if (!cc_ok(c, cudaMemcpyAsync(dscr[dv], sp, need, cudaMemcpyHostToDevice, c->stream), "write rows") ||
+                !cc_ok(c, cudaEventRecord(stage_ev[dv], c->stream), "write rows") ||
+                !cc_ok(c, cudaMemcpy2DAsync(dst->d + off, pitch * 4, dscr[dv], len * 4, len * 4, (size_t)rows, cudaMemcpyDeviceToDevice, c->stream),
+                       "write rows"))
+                return 0;
+            packed = true;
+        }
+    }
+    if (!packed &&
+        !cc_ok(c, cudaMemcpy2DAsync(dst->d + off, pitch * 4, src, src_pitch * 4, len * 4, (size_t)rows, cudaMemcpyHostToDevice, c->stream),
                "write rows"))
         return 0;
     if (reps == 1) return 1;
