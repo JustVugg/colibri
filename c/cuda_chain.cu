@@ -8341,7 +8341,7 @@ static int cc_apply_norm_rq_on(void) {
     return on;
 }
 static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p, CcBuf *r,
-                            size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy) {
+                            size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy, size_t iy_off) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !y || !a || !b || !w || !p || !pe || !r || !xt || !dw || !cc_apply_norm_rq_on() || !cc_apply_norm_r_on()) return c ? -1 : 0;
     const bool comb = pe->op == CC_EW_COMBINE_HC_APPLY;
@@ -8362,12 +8362,12 @@ static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, c
             !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw))) return -1;
     }
     if ((pe->y_off + (size_t)pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes || (xt_off & 15) ||
-        xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (size_t)rows * iO * 4 > iy->bytes) ||
+        xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (iy_off + (size_t)rows * iO) * 4 > iy->bytes) ||
         ((uintptr_t)fp(w) & 15) || ((uintptr_t)fp(y) & 15) || ((uintptr_t)fp(b) & 15) || (cb && ((uintptr_t)fp(cb) & 15))) return -1;
     if (iw) cc_down_access(iy);
     coli_launch(cc_applynorm_rq_k, dim3((unsigned)rows), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
                 comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<int8_t *>(fpw(xt)) + xt_off, iwp, iO,
-                iw ? fpw(iy) : nullptr);
+                iw ? fpw(iy) + iy_off : nullptr);
     return launched(c, "apply and norm_rq") ? 1 : 0;
 }
 static int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
