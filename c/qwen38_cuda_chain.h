@@ -2614,14 +2614,16 @@ static inline const float *q38cc_rope_den(const Cfg *c, int half) {
  * completion port and 32 reads in flight (256 in all), the rows decoded from the page as each read completes. The
  * buffered reads of 90-byte rows, a few in flight a thread, kept the drive at a low queue depth: a 10689-token prompt's
  * 170992 rows took 997 ms, 358 of them waited for by the card. 1 read, 0 not (any failure: the caller's reads).
- * COLI_CUDA_LM_PLE_DIRECT=0: the buffered reads */
+ * Off by default (COLI_CUDA_LM_PLE_DIRECT=1 turns it on): the reads skip the page cache, so a table the cache holds is read
+ * from the drive every prompt (a 10675-token prompt waited 5 s for them on a Radeon 8060S); the buffered reads
+ * (q38_ple_coalesced) take them from the cache */
 typedef struct { uint64_t page; uint32_t len; int64_t k0, k1; } Q38ccPleJob;
 typedef struct { OVERLAPPED ov; int64_t job; } Q38ccPleReq;
 #define Q38CC_PLE_NT 8
 #define Q38CC_PLE_QD 32
 static int q38cc_ple_direct(Model *m, const int64_t *rows, int64_t total, float *buf) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_DIRECT"); on = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_DIRECT"); on = e && *e == '1'; }
     const gguf_tensor *t = m->ple_gg;
     if (!on || !t || total < 1) return 0;
     const gguf_ctx *g = q38_gg_ctx_of(t);
