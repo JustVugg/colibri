@@ -27,7 +27,9 @@ static float f16_val(uint16_t u) { __half h; memcpy(&h, &u, 2); return __half2fl
 
 /* one row of I weights of ggml type t, random codes, its scales small and positive */
 static void fill_row(int t, uint8_t *r, int I) {
-    if (t == 8) {
+    if (t == 1) {   /* F16: the weights themselves */
+        for (int k = 0; k < I; k++) { uint16_t d = f16_bits(((int)(rnd() % 2001) - 1000) * 1e-4f); memcpy(r + 2 * k, &d, 2); }
+    } else if (t == 8) {
         for (int b = 0; b < I / 32; b++) {
             uint8_t *p = r + 34 * b; uint16_t d = f16_bits(1e-3f + (rnd() % 100) * 2e-5f); memcpy(p, &d, 2);
             for (int j = 0; j < 32; j++) p[2 + j] = (uint8_t)rnd();
@@ -51,6 +53,7 @@ static void fill_row(int t, uint8_t *r, int I) {
 }
 /* the weights as floats: the GGUF formulas */
 static void decode_row(int t, const uint8_t *r, int I, float *w) {
+    if (t == 1) { for (int k = 0; k < I; k++) { uint16_t d; memcpy(&d, r + 2 * k, 2); w[k] = f16_val(d); } return; }
     if (t == 8) {
         for (int b = 0; b < I / 32; b++) { uint16_t d; memcpy(&d, r + 34 * b, 2); for (int j = 0; j < 32; j++) w[32 * b + j] = f16_val(d) * (float)(int8_t)r[34 * b + 2 + j]; }
         return;
@@ -88,7 +91,7 @@ static void decode_row(int t, const uint8_t *r, int I, float *w) {
             }
     }
 }
-static int bench_row_bytes(int t, int I) { return t == 8 ? I / 32 * 34 : I / 256 * (t == 12 ? 144 : t == 13 ? 176 : 210); }
+static int bench_row_bytes(int t, int I) { return t == 1 ? I * 2 : t == 8 ? I / 32 * 34 : I / 256 * (t == 12 ? 144 : t == 13 ? 176 : 210); }
 
 int main(int argc, char **argv) {
     int S = argc > 1 ? atoi(argv[1]) : 512;
@@ -97,8 +100,9 @@ int main(int argc, char **argv) {
     DeviceContext *ctx = find_ctx(0);
     select_ctx(ctx);
     /* I, O: LFM3's MLP, conv in_proj, out_proj; then its K and V, a heads' gate and an odd width (4, 5, 6) */
-    const int shapes[][2] = {{2048, 7680}, {7680, 2048}, {2048, 6144}, {2048, 2048}, {2048, 512}, {2048, 40}, {2048, 1001}};
-    const int types[] = {12, 14, 8, 13};
+    const int shapes[][2] = {{2048, 7680}, {7680, 2048}, {2048, 6144}, {2048, 2048}, {2048, 512}, {2048, 40}, {2048, 1001},
+                               {8192, 256}, {8192, 4}, {256, 8192}};   /* Qwen4's hyper-connection read: down, inject, up */
+    const int types[] = {12, 14, 8, 13, 1};
     int fails = 0;
     if (getenv("BENCH_F32")) {   /* f32 weights (f32_gemm_launch: a router, DeltaNet's b and a rows): every output against doubles */
         const int fs[][2] = {{2048, 257}, {2048, 64}, {2048, 2048}, {4096, 40}};
@@ -183,7 +187,7 @@ int main(int argc, char **argv) {
         int bad = worst / rms > 2e-2;
         fails += bad;
         printf("%-5s I %5d O %5d S %4d: %8.1f us  %6.1f TFLOP/s   worst error %.2e of the rms%s\n",
-               t == 8 ? "Q8_0" : t == 12 ? "Q4_K" : t == 13 ? "Q5_K" : "Q6_K", I, O, S, ms * 1e3, tf, worst / rms, bad ? "  BAD" : "");
+               t == 1 ? "F16" : t == 8 ? "Q8_0" : t == 12 ? "Q4_K" : t == 13 ? "Q5_K" : "Q6_K", I, O, S, ms * 1e3, tf, worst / rms, bad ? "  BAD" : "");
         if (bad) {
             printf("      row %d output %d: %.6f, the reference %.6f\n", ws_, wo, wgot, wref);
             if (getenv("BENCH_MAP")) {   /* which rows and outputs are off: every output of rows 0, 31, 32, 63 */
@@ -245,7 +249,7 @@ int main(int argc, char **argv) {
             int bad = worst / rms > 2e-2;
             fails += bad;
             printf("glu %-5s I %5d O %5d S %4d: %8.1f us (the two GEMMs %8.1f)   worst error %.2e of the rms%s\n",
-                   t == 8 ? "Q8_0" : t == 12 ? "Q4_K" : t == 13 ? "Q5_K" : "Q6_K", I, O, S, ms * 1e3, ms2 * 1e3, worst / rms, bad ? "  BAD" : "");
+                   t == 1 ? "F16" : t == 8 ? "Q8_0" : t == 12 ? "Q4_K" : t == 13 ? "Q5_K" : "Q6_K", I, O, S, ms * 1e3, ms2 * 1e3, worst / rms, bad ? "  BAD" : "");
             coli_cuda_tensor_free(tg); coli_cuda_tensor_free(tu); cudaFree(dx); cudaFree(dy); cudaFree(dg); cudaFree(du);
         }
     printf("bench_cuda_bdgemm: %s\n", fails ? "FAILED" : "ok");

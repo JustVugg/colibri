@@ -7422,7 +7422,8 @@ int main(int argc, char **argv) {
      * measured slower here, beside the GPU's threads. */
     if (!getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") && argv && argv[0]) {
         setenv("OMP_PROC_BIND", "close", 0);
-        setenv("OMP_PLACES", "cores", 0);
+        { char places[4096];   /* a place per core, the performance cores first (coli_omp_places) */
+          setenv("OMP_PLACES", coli_omp_places(places, sizeof places), 0); }
         setenv("COLI_OMP_TUNED", "1", 1);
 #ifdef CPU_SETSIZE
         {   /* #471: a user's OMP_PROC_BIND already bound this thread to one place; the new image

@@ -69,12 +69,45 @@ typedef struct { int rows, D, x_off, t_off, y_off, wp_off, w_off, flags; float e
 #define CC_NORM_NOW  2
 #define CC_NORM_L2   4
 #define CC_NORM_PRESCALE 8   /* scale by w, then normalise (Muse Spark; cc_muse_ready) */
+#define CC_NORM_R 16         /* norm_r (cuda_chain.cu): each segment's factor at y[segment], the outputs in f16 alone */
 /* chain_rope.comp */
 typedef struct { int nseg, per_row, x_off, x_row, x_seg, half_, cs_off, cs_row; } CcRope;
 /* chain_attn.comp (k_off/v_off: where the layer's cache starts in kc/vc; the cache
  * head-major, K[(kvh*cap + t)*hd + d]; sel_row > 0: a selection list per row) */
 typedef struct { int S, H, KVH, hd, pos_base, cap, q_off, q_row, q_seg, g_off, g_row, g_seg, has_gate,
                  o_off, o_row, sel_off, sel_row; float scale; int k_off, v_off; } CcAttn;
+/* kvq: a K/V cache in 4 bits, each head's row of D (256) rotated by the orthonormal Walsh-Hadamard matrix first
+ * (the scores and the weighted sums are the same in the rotated basis: the query goes in rotated, the output comes
+ * back through it), then q4_0 blocks of 32 (a float16 scale d, the codes q in 0..15, x = (q - 8) d), or for the keys
+ * with kbits 8 q8_0 blocks (x = q d, q in -127..127). A cache of cap positions: KVH * cap rows of D * bits / 8 bytes of
+ * codes (row h * cap + t; 4 bits: byte j of a block element j low, j + 16 high), then from cc_kvq_scales_at(KVH, cap,
+ * D, bits) their KVH * cap * D / 32 float16 scales.
+ * mode 0 (put): S rows of a (K) and b (V), head h of row s at s * q_row + h * q_seg floats, into ka and va at positions
+ *   pos_base + s.
+ * mode 1 (gather): S rows' selection lists in sel (sel_off, sel_row; -1: positions 0..pos_base + s) read from ka, va
+ *   into kh, vh (float16, a cache of S * lmax positions, row s's entry j at s * lmax + j), the lists in sel2 pointing
+ *   there; lmax at least the longest list.
+ * mode 2 (range): positions pos_base .. pos_base + S - 1 of ka, va into kh, vh at the same positions, a float16 cache
+ *   of lmax positions.
+ * mode 3 (query): S rows' QH heads of a rotated in place, head h of row s at s * q_row + h * q_seg.
+ * mode 4 (output): S rows' QH heads of a (row s * o_row, head h * D) rotated back, then times sigmoid of the gate,
+ *   b's s * q_row + h * q_seg + g_off. */
+typedef struct { int mode, D, KVH, cap, S, QH, pos_base, sel_off, sel_row, lmax, q_row, q_seg, g_off, o_row, kbits, vbits; } CcKvq;
+/* kvqp: a 4-bit cache in pages (CcKvq's modes 0-2 and two more). The whole cache, cap positions, in host memory the device
+ * reads and writes (hk, hv: CC_DOWN buffers in kvq's layout); on the device a pool of `slots` pages of `pg` positions (ka,
+ * va: kvq's layout at slots * pg positions, a page's rows at slot * pg) and pt, the page table (cc_kvpg_ints ints: each
+ * page's slot, -1 none; each slot's page; each slot's last use; 4 control ints; 2 * slots of a resolve's fills).
+ * mode 0 (put): into the host's cache, and the pool's where the page is there;
+ * modes 1, 2 (gather, range): each position from the pool where its page is there, else from the host's;
+ * mode 5 (resolve): the pages S rows' lists select (sel, as mode 1's) into the pool, each in a slot no list of this call
+ *   uses, the oldest first, its rows copied from the host's; pages past the free slots stay the host's;
+ * mode 6 (reset): an empty pool (no page in it). */
+typedef struct { int pg, slots, pages; } CcKvPg;
+static inline size_t cc_kvpg_ints(const CcKvPg *g) { return (size_t)g->pages + 4 * (size_t)g->slots + 4; }
+static inline size_t cc_kvq_scales_at(int KVH, int cap, int D, int bits) { return ((size_t)KVH * cap * D * bits / 8 + 255) / 256 * 256; }
+static inline size_t cc_kvq_bytes(int KVH, int cap, int D, int bits) {
+    return cc_kvq_scales_at(KVH, cap, D, bits) + ((size_t)KVH * cap * (D / 32) * 2 + 255) / 256 * 256;
+}
 /* The same with Flint's two (vk_chain.h VkcAttnW's win and sink): a sliding window of win
  * positions (row s sees max(0, pos - win + 1)..pos; 0 = all), and with sink a logit per head
  * at snk[sink_off + h] that joins the softmax's denominator only. No selection list. */
@@ -114,7 +147,8 @@ typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_of
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
                  int src_off, w_off, pk_off, nb;
-                 int sel_out; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns) */
+                 int sel_out; int cs_off; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns);
+                                                      * cs_off (mode 0): the first block's angles at cs[cs_off] (a module with kvq) */
 /* chain_ple.comp (mode 0: the gate over S*C (row, stream) pairs; mode 1: the convolution) */
 typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row, snap_off; float eps;
                  int prm_off, conv_off, ring_off; } CcPle;
@@ -326,9 +360,22 @@ typedef struct { int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
                  int q_off, q_row, o_off, o_row, k_off, v_off, ks_off, vs_off, kv_row;
                  int r_off, r_row, relp_off, tau_off; float scale;
                  int has_sink, sink_off; } CcRelAttn;
+/* ink2_attn_ep's epilogue: gate (rows as the output's) and oh (halves) for the join, kd (floats, K at kd_k, V at kd_v)
+ * for the rings' writer; a NULL one is not taken */
+typedef struct { CcBuf *gate, *oh, *kd; size_t kd_k, kd_v; } CcInk2Ep;
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } CcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } CcInk2Clip;
 typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; } CcInk2Dconv;
+/* ink2_post: a decode step's one row after Inkling-2's attention projections in one launch (the reference engine's
+ * k_ink_post_qkv_fused): q's and r's heads scaled by their weights and L2-clipped, K and V (kvs from 0 and vs) through
+ * their short convolution (local: static taps cw at c CK + k, (acc + cur) / fc; global: static taps at lag C + c plus the
+ * row's dynamic taps in dyn from dk and dv, (acc + cur) / fc) and its ring (ring_k, ring_v), then K L2-clipped and V
+ * RMS-normalised without weight. hd 128 */
+typedef struct { int H, KV, hd, dr, vs, K, local, qw_off, rw_off, cw_k, cw_v, ring_k, ring_v, dk, dv; float qk_clip, rel_clip, fc, eps; } CcInk2Post;
+/* ink2_sconv_add: one row's short convolution of x (C channels from x_off; taps at w_off, c CK + k; its ring at
+ * ring_off) divided by fc, written to y at y_off plus, with add, a's row at a_off (x itself is left as it was): the
+ * reference engine's sconv4_seq with add_to_out, sconv's mode 0 and mode 2 and ew's add in one launch, the same bits */
+typedef struct { int C, CK, x_off, w_off, ring_off, a_off, y_off, add; float fc; } CcSconvAdd;
 typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
 /* DFlash2's two-tap dynamic depthwise convolution (cuda_dflash.cuh): y[r][c] = k0 x[r][c] + k1 x[r-1][c] over
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
@@ -696,6 +743,126 @@ typedef struct ColiCudaChainOps {
     /* moe_xq: moe with x's rows quantized already in xq (router_route's, x's rows packed from its start), the same bits; an xq
      * it cannot read (too small, another layout) left aside. 1 done, 0 a failure */
     int (*moe_xq)(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p);
+    /* moe_scratch_trim: the backend's scratch of the routed experts and the mixes back to the card, the streams' kernels
+     * done first (it grows again as a call needs); the bytes freed */
+    size_t (*moe_scratch_trim)(void);
+    /* host_down_n: host_up_n from the device into page-locked host memory (dst[i] the host's, src[i] the
+     * device's), host_up_done's tickets */
+    int  (*host_down_n)(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket);
+    /* kvq: a 4-bit K/V cache's ops (CcKvq) */
+    int  (*kvq)(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *kh, CcBuf *vh, CcBuf *sel, CcBuf *sel2, const CcKvq *p);
+    /* moe_scratch_lend: device memory (p, bytes) as the backend's routed experts' scratch on the chain's stream; p NULL ends it */
+    int  (*moe_scratch_lend)(void *p, size_t bytes);
+    /* kvqp: a 4-bit K/V cache in pages (CcKvPg) */
+    int  (*kvqp)(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh, CcBuf *sel,
+                 CcBuf *sel2, const CcKvq *p, const CcKvPg *g);
+    /* attn_q: a prompt chunk's rows with selection lists (CcAttn, cap the cache's) over a kvq cache's codes ka, va of
+     * kbits, vbits as they are; 1 launched, 0 failed, -1 not taken (the caller's float16 copies then) */
+    int  (*attn_q)(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits);
+    /* norm_r: norm_half without y's floats: each segment's factor r at y[segment] (its outputs x w r post) and y's f16 copy
+     * published for matmul_pub; matmul_pub: a prompt chunk's rows from x's published copy alone; matmul_hcmix_r: the up
+     * projection and mix from the residual R (rows R_row floats from R_off) and norm_r's factors in r, the norm's weights at
+     * w[w_off] (add1: 1 + w). Each: 1 done, 0 failed, -1 not taken (nothing launched) */
+    int  (*norm_r)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p);
+    int  (*matmul_pub)(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n);
+    int  (*matmul_hcmix_r)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                           int add1, CcBuf *y, int n, int H, int C, float fc);
+    /* copy_down: a device buffer's floats into a mapped one on a stream of the readbacks' own, beside the next kernels (the
+     * next submit, signal or mark joins it); for a source the frame does not write again. 1 done, 0 failed, -1 not taken */
+    int  (*copy_down)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n);
+    /* apply_norm_r: a prompt chunk's hyper-connection apply (pe: CC_EW_HC_APPLY or CC_EW_COMBINE_HC_APPLY) and norm_r over the
+     * rows it writes, in one pass: the factors into r from r_off, the outputs' f16 into xh (halves) from xh_off, the same
+     * bits as the apply then norm_r; matmul_h: a prompt chunk's rows from such f16 rows (xh from xh_off). 1 done, 0 failed,
+     * -1 not taken (nothing launched) */
+    int  (*apply_norm_r)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
+                         CcBuf *r, size_t r_off, CcBuf *xh, size_t xh_off);
+    int  (*matmul_h)(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n);
+    /* ink2_mix_n: nq (up to 4) of Inkling-2's residual mixes of the same states in one launch, query j's weights at
+     * p->w_off + j qs into y[j] (from p->y_off), each the bits of its own ink2_mix; cat (or NULL): each output's RMS norm
+     * (no weight, cat_eps) into half cat_half (0, 1) of slot cat_z0 + j of the loop gates' rows ([slot][S][2 D]).
+     * ink2_ctrl: G (up to 4) loop gates of a decode step at once, t their [down, forget, gain] f32 matrices (rank 64) in
+     * a row, gate c's input cat's slot z0 + c, out[c] = (1 - tanh(forget)) cur[c] + tanh(gain) msg[c] (gate: G S 64
+     * floats of scratch). 1 done, 0 failed, -1 not taken */
+    int  (*ink2_mix_n)(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, CcBuf *cat, int cat_z0, int cat_half,
+                       float cat_eps, const CcInk2Mix *p);
+    int  (*ink2_ctrl)(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
+                      CcBuf *const *out, int S, int D);
+    /* ink2_post: CcInk2Post's ops on q, r, kvs (dyn: a global layer's dynamic taps; prm: the weights; rings: the
+     * convolutions' states), one launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_post)(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p);
+    /* ink2_sconv_add: CcSconvAdd's op (a may be NULL without add). 1 done, 0 failed */
+    int  (*ink2_sconv_add)(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p);
+    /* matmul_multi_x: y[k] at yo[k] = x[k] W[k]^T for one row, n tensors (2 to 6) of one type and width, each its own x
+     * (at xo[k]), in one launch, each output the bits of its own matmul. 1 done, 0 failed, -1 not taken */
+    int  (*matmul_multi_x)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo);
+    /* ink2_mix_nw: ink2_mix_n's nq mixes (no cat), each output RMS-normalised with its weight (prm at nw_off[j], eps) in
+     * place of the mix, one launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_mix_nw)(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps, const CcInk2Mix *p);
+    /* ink2_norm_n: nn (1 to 3) RMS norms of S rows of D, y[k] = x[k] normalised with its weight (w at w_off[k]), one
+     * launch. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_norm_n)(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps);
+    /* ink2_moe_join: one row's cc_moe parts 2 (p: S 1, h_off -1, hid as its parts 1 left it) and ink2_sconv_add of that sum (q, its x_off unused) in one launch, the reference engine's
+     * k_ink_moe_reduce8_sconv_m1: the same bits as the two. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_moe_join)(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y, const CcMoe *p,
+                          const CcSconvAdd *q);
+    /* ink2_mix_pre: ink2_mix_n of a (nqa queries qsa apart, their norms to cat's slots 0.. half 1) and of b (nqb up to nqa,
+     * half 0) in one launch, a block a (row, query), the reference engine's k_ink_attn_res_3x_cat_rms: the same bits as
+     * the two. 1 done, 0 failed, -1 not taken */
+    int  (*ink2_mix_pre)(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nqa, int qsa, const CcInk2Mix *pa, CcBuf *xb, CcBuf *bb,
+                         CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat, float cat_eps);
+    /* ink2_softcap: x's n floats from off = tanh(x / cap) * cap in place (Inkling-2's logits on the card). 1 done, 0 failed */
+    int  (*ink2_softcap)(CcBuf *x, size_t off, long n, float cap);
+    /* ink2_topk: the exact top 128 of x's n floats, the larger first (of two equal the lower index), into out: int n_out,
+     * int over (1: more than 4096 at the threshold, nothing written), then n_out (float, int index) pairs, as the
+     * reference engine's head hands its sampler candidates. scr: (8196 + 2 x 4096) ints of device memory, zero at first.
+     * 1 done, 0 failed */
+    int  (*ink2_topk)(CcBuf *x, long n, CcBuf *scr, CcBuf *out);
+    /* ink2_f8mv: y[i] (+yo[i]) = x[i] (+xo[i]) W[i]^T for one row through n (1 to 5) fmt 8 tensors of one scale each and
+     * one input width, in one launch (the reference engine's k_ink_gemv_multi_fp8_m1_l1). 1 done, 0 failed, -1 not
+     * these tensors (nothing launched). xh: room for three inputs as halves (3 x I x 2 bytes, device memory) */
+    int  (*ink2_f8mv)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo, CcBuf *xh);
+    /* ink2_f8mm: y[i] (+yo[i], rows of O, written to S padded to 32) = x[i] (+xo[i], S rows of I) W[i]^T through fp8
+     * tensors of one scale each by cuBLASLt's FP8 GEMM, the rows to e4m3 with one scale over them, as the reference
+     * engine's prefill. n 0: load cuBLASLt alone (before any frame). scr: 256 + 32-padded S x I bytes of device memory;
+     * ws: the library's workspace. 1 done, 0 failed, -1 not taken (no cuBLASLt, other tensors: nothing launched) */
+    int  (*ink2_f8mm)(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y, const size_t *yo,
+                      CcBuf *scr, CcBuf *ws);
+    /* relattn_kv8: Inkling's rings in fp8 for the calls after (relattn, relattn_pb, relattn_rows, ink2_kv_put,
+     * ink2_kv_put_rows; heads of 128): a (KV head, position) row 144 bytes, its 128 e4m3 codes of val / sc and the float
+     * sc = amax / 448 at byte 128, the reference engine's default K/V. Returns the setting before (on < 0: asks) */
+    int  (*relattn_kv8)(int on);
+    /* ink2_kv8_put: rows s0..S-1 of kvs (row s at s * KV * hd, V vs_off on) into fp8 rings at slots (pb + s) % cap */
+    int  (*ink2_kv8_put)(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off);
+    /* ink2_attn_ep: a lone decode row's attention epilogue for the next relattn_pb and ink2_kv_put, as the reference
+     * engine's k_ink_flash_gqa_merge_h2: e given, the split's join multiplies its output by sigmoid(gate) (ew's
+     * CC_EW_SIGMUL, the same bits) and writes it also as halves to oh (the next ink2_f8mv on that output then reads them
+     * without converting), and the fp8 rings' writer copies K and V rows (row s at s * kvo) to kd at kd_k and kd_v as
+     * well. e NULL: returns what the calls since took (1 the gate and the halves, 2 the K/V copy) and clears it */
+    int  (*ink2_attn_ep)(const CcInk2Ep *e);
+    /* attn_q_rows: 1 where attn_q takes a prompt chunk's rows over the codes, 0 where only a decode step's (HIP's, a card
+     * before sm_80): the float16 room a prompt's attention needs then */
+    int  (*attn_q_rows)(void);
+    /* mhc_mix_split: a decode step's hyper-connection mix (fn: f32, (2 + H) H x H D, as matmul into m) and its split (as
+     * mhc CC_MHC_SPLIT into hp) in one launch, the same bits; -1 where not taken (more than 8 rows, other shapes) */
+    int  (*mhc_mix_split)(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p);
+    /* h16w: an int8 tensor (fmt 1, a scale a row) as O x I halves into wh from half off on (each code x its row's
+     * scale), loading cuBLASLt (outside a frame). h16gemm: y (+yo, S rows of O) = alpha rows W^T by cuBLASLt's f16 GEMM
+     * over the O x I halves in wh, f32 sums (the reference engine's dit_gemm): the rows x (+xo, S rows of I) rounded to halves
+     * into xh first, or (x NULL) the halves xh holds; ws: the library's workspace. qi_resln: a row at a time, x += prm[g_off
+     * + c] * h (h given, written back), then LayerNorm(x) * prm[s_off + c] as halves into xh (ew's GATE_ADD and enc_norm's
+     * mode 0, the same floats). qi_swiglu: gu's rows [gate M | up M] to silu(gate) * up as halves into xh. All: 1 done,
+     * 0 failed, -1 not taken (no cuBLASLt, HIP, another format: nothing launched) */
+    int  (*h16w)(ColiCudaTensor *t, CcBuf *wh, size_t off);
+    int  (*h16gemm)(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha);
+    int  (*qi_resln)(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps);
+    int  (*qi_swiglu)(CcBuf *gu, CcBuf *xh, int S, int M);
+    /* the image transformer's attention as the reference engine runs it (CUDA sm_80 and later, hd 128). qi_qkvpost: an image
+     * token's q and k rows of qkv3 (+qo, rows of 3D) RMS-normed by prm's weights (q's at w_off, k's at w_off + 128) and turned
+     * by cs's pairs, its v, and a prompt token's k and v from pk and pv (rows of D), as halves head by head in qkvh: Q
+     * [H][N][128], K and V [H][L+N][128]. qi_attn: every query over every key of qkvh, the outputs as halves in xh's rows of
+     * H*128. Both: 1 done, 0 failed, -1 not taken (nothing queued). */
+    int  (*qi_qkvpost)(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh, int N, int L, int H, float eps);
+    int  (*qi_attn)(CcBuf *qkvh, CcBuf *xh, int N, int L, int H);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -759,6 +926,34 @@ static inline int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, 
     return o && o->size >= offsetof(ColiCudaChainOps, moe_sum_wait) + sizeof o->moe_sum_wait && o->moe_sum_wait ?
            o->moe_sum_wait(tab, ids, w, hid, y, hy, flag, word, v, p) : -1;
 }
+static inline int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, norm_r) + sizeof o->norm_r && o->norm_r ? o->norm_r(x, w, y, p) : -1;
+}
+static inline int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_pub) + sizeof o->matmul_pub && o->matmul_pub ? o->matmul_pub(t, x, y, yo, n) : -1;
+}
+static inline int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
+                                    float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_hcmix_r) + sizeof o->matmul_hcmix_r && o->matmul_hcmix_r
+           ? o->matmul_hcmix_r(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc) : -1;
+}
+static inline int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
+                                  CcBuf *r, size_t r_off, CcBuf *xh, size_t xh_off) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_r) + sizeof o->apply_norm_r && o->apply_norm_r
+           ? o->apply_norm_r(y, a, b, cb, e, pe, w, p, r, r_off, xh, xh_off) : -1;
+}
+static inline int cc_matmul_h(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_h) + sizeof o->matmul_h && o->matmul_h ? o->matmul_h(t, xh, xh_off, y, yo, n) : -1;
+}
+static inline int cc_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, copy_down) + sizeof o->copy_down && o->copy_down ? o->copy_down(dst, doff, src, soff, n) : -1;
+}
 static inline int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, norm_half) + sizeof o->norm_half && o->norm_half ? o->norm_half(x, w, y, p) : -1;
@@ -813,6 +1008,17 @@ static inline int cc_matmul_n_ew(ColiCudaTensor *const *w, int n, CcBuf *x, size
     for (int k = 0; ew && k < n; k++) if (ew[k] && !o->ew(y[k], y[k], NULL, NULL, NULL, ew[k])) return 0;
     return 1;
 }
+/* one row's n matmuls, each of its own x, in one launch where the backend takes them, else one by one: the same bits */
+static inline int cc_matmul_nx(ColiCudaTensor *const *w, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo) {
+    const ColiCudaChainOps *o = cc_ops();
+    if (!o) return 0;
+    if (n > 1 && o->size >= offsetof(ColiCudaChainOps, matmul_multi_x) + sizeof o->matmul_multi_x && o->matmul_multi_x) {
+        const int r = o->matmul_multi_x(w, n, x, xo, y, yo);
+        if (r >= 0) return r;
+    }
+    for (int k = 0; k < n; k++) if (!o->matmul(w[k], x[k], xo[k], y[k], yo[k], 1)) return 0;
+    return 1;
+}
 /* n matmuls of the same x in one launch where the backend takes them, else one by one: the same bits either way */
 static inline int cc_matmul_n(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
     return cc_matmul_n_ew(w, n, x, xo, y, yo, S, NULL);
@@ -835,6 +1041,11 @@ static inline int cc_moe_xq(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *
     const ColiCudaChainOps *o = cc_ops();
     if (xq && o && o->size >= offsetof(ColiCudaChainOps, moe_xq) + sizeof o->moe_xq && o->moe_xq) return o->moe_xq(tab, x, xq, ids, w, hid, y, hy, p);
     return cc_moe(tab, x, ids, w, hid, y, hy, p);
+}
+static inline size_t cc_moe_scratch_trim(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, moe_scratch_trim) + sizeof o->moe_scratch_trim && o->moe_scratch_trim
+           ? o->moe_scratch_trim() : 0;
 }
 static inline int cc_signal(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->signal(flag, word, v) : 0; }
 static inline int cc_wait_host(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->wait_host(flag, word, v) : 0; }
@@ -879,6 +1090,13 @@ static inline int cc_host_up_many(void *const *dst, const void *const *src, cons
     if (t && t->size >= offsetof(ColiCudaChainOps, host_up_n) + sizeof t->host_up_n && t->host_up_n) return t->host_up_n(dst, src, bytes, n, ticket);
     for (int i = 0; i < n; i++) if (!cc_host_up(dst[i], src[i], bytes[i], ticket)) return 0;
     return 1;
+}
+static inline int cc_host_down_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_host_up_ready() && t->size >= offsetof(ColiCudaChainOps, host_down_n) + sizeof t->host_down_n && t->host_down_n;
+}
+static inline int cc_host_down_many(void *const *dst, const void *const *src, const size_t *bytes, int n, unsigned *ticket) {
+    return n > 0 && cc_host_down_ready() ? cc_ops()->host_down_n(dst, src, bytes, n, ticket) : 0;
 }
 static inline int cc_moe_cols_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
@@ -1006,6 +1224,95 @@ static inline int cc_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kv
 static inline int cc_ink2_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2Mix *p) {
     return cc_ink_ready() ? cc_ops()->ink2_mix(x, blk, prm, y, p) : 0;
 }
+static inline int cc_ink2_mix_n(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, CcBuf *cat, int cat_z0,
+                                int cat_half, float cat_eps, const CcInk2Mix *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_n) + sizeof o->ink2_mix_n && o->ink2_mix_n
+           ? o->ink2_mix_n(x, blk, prm, y, nq, qs, cat, cat_z0, cat_half, cat_eps, p) : -1;
+}
+static inline int cc_ink2_sconv_add(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *a, CcBuf *y, const CcSconvAdd *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_sconv_add) + sizeof o->ink2_sconv_add && o->ink2_sconv_add
+           ? o->ink2_sconv_add(x, w, ring, a, y, p) : -1;
+}
+static inline int cc_ink2_mix_nw(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *const *y, int nq, int qs, const int *nw_off, float eps,
+                                 const CcInk2Mix *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_nw) + sizeof o->ink2_mix_nw && o->ink2_mix_nw
+           ? o->ink2_mix_nw(x, blk, prm, y, nq, qs, nw_off, eps, p) : -1;
+}
+static inline int cc_ink2_mix_pre(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, int nqa, int qsa, const CcInk2Mix *pa, CcBuf *xb,
+                                  CcBuf *bb, CcBuf *const *yb, int nqb, int qsb, const CcInk2Mix *pb, CcBuf *prm, CcBuf *cat,
+                                  float cat_eps) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_mix_pre) + sizeof o->ink2_mix_pre && o->ink2_mix_pre
+           ? o->ink2_mix_pre(xa, ba, ya, nqa, qsa, pa, xb, bb, yb, nqb, qsb, pb, prm, cat, cat_eps) : -1;
+}
+static inline int cc_ink2_softcap_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_softcap) + sizeof o->ink2_softcap && o->ink2_softcap;
+}
+static inline int cc_ink2_softcap(CcBuf *x, size_t off, long n, float cap) {
+    return cc_ink2_softcap_ok() ? cc_ops()->ink2_softcap(x, off, n, cap) : 0;
+}
+static inline int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y,
+                               const size_t *yo, CcBuf *scr, CcBuf *ws) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_f8mm) + sizeof o->ink2_f8mm && o->ink2_f8mm
+               ? o->ink2_f8mm(t, n, x, xo, S, y, yo, scr, ws) : -1;
+}
+static inline int cc_relattn_kv8_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_kv8_put) + sizeof o->ink2_kv8_put && o->relattn_kv8 && o->ink2_kv8_put;
+}
+static inline int cc_relattn_kv8(int on) { return cc_relattn_kv8_ready() ? cc_ops()->relattn_kv8(on) : 0; }
+static inline int cc_ink2_kv8_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, int pb, int s0, int S, int KV, int hd, int cap, int vs_off) {
+    return cc_relattn_kv8_ready() ? cc_ops()->ink2_kv8_put(kc, vc, kvs, pb, s0, S, KV, hd, cap, vs_off) : 0;
+}
+static inline int cc_ink2_attn_ep_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_attn_ep) + sizeof o->ink2_attn_ep && o->ink2_attn_ep;
+}
+static inline int cc_ink2_attn_ep(const CcInk2Ep *e) { return cc_ink2_attn_ep_ready() ? cc_ops()->ink2_attn_ep(e) : 0; }
+static inline int cc_ink2_f8mv_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_f8mv) + sizeof o->ink2_f8mv && o->ink2_f8mv;
+}
+static inline int cc_ink2_f8mv(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, CcBuf *const *y, const size_t *yo,
+                               CcBuf *xh) {
+    return cc_ink2_f8mv_ok() ? cc_ops()->ink2_f8mv(t, n, x, xo, y, yo, xh) : -1;
+}
+static inline int cc_ink2_topk_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_topk) + sizeof o->ink2_topk && o->ink2_topk;
+}
+static inline int cc_ink2_topk(CcBuf *x, long n, CcBuf *scr, CcBuf *out) {
+    return cc_ink2_topk_ok() ? cc_ops()->ink2_topk(x, n, scr, out) : 0;
+}
+static inline int cc_ink2_moe_join_ok(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_moe_join) + sizeof o->ink2_moe_join && o->ink2_moe_join;
+}
+static inline int cc_ink2_moe_join(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *cw, CcBuf *ring, CcBuf *a, CcBuf *y,
+                                   const CcMoe *p, const CcSconvAdd *q) {
+    return cc_ink2_moe_join_ok() ? cc_ops()->ink2_moe_join(tab, ids, w, hid, cw, ring, a, y, p, q) : -1;
+}
+static inline int cc_ink2_norm_n(CcBuf *const *x, CcBuf *const *y, CcBuf *w, const int *w_off, int nn, int S, int D, float eps) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_norm_n) + sizeof o->ink2_norm_n && o->ink2_norm_n
+           ? o->ink2_norm_n(x, y, w, w_off, nn, S, D, eps) : -1;
+}
+static inline int cc_ink2_post(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *dyn, CcBuf *prm, CcBuf *rings, const CcInk2Post *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_post) + sizeof o->ink2_post && o->ink2_post
+           ? o->ink2_post(q, r, kvs, dyn, prm, rings, p) : -1;
+}
+static inline int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcBuf *gate, CcBuf *const *cur, CcBuf *const *msg,
+                               CcBuf *const *out, int S, int D) {
+    const ColiCudaChainOps *o = cc_ops();
+    return cc_ink_ready() && o->size >= offsetof(ColiCudaChainOps, ink2_ctrl) + sizeof o->ink2_ctrl && o->ink2_ctrl
+           ? o->ink2_ctrl(t, G, cat, z0, gate, cur, msg, out, S, D) : -1;
+}
 static inline int cc_ink2_clip(CcBuf *x, CcBuf *prm, const CcInk2Clip *p) { return cc_ink_ready() ? cc_ops()->ink2_clip(x, prm, p) : 0; }
 static inline int cc_ink2_dconv(CcBuf *x, CcBuf *dyn, CcBuf *prm, CcBuf *ring, const CcInk2Dconv *p) {
     return cc_ink_ready() ? cc_ops()->ink2_dconv(x, dyn, prm, ring, p) : 0;
@@ -1048,6 +1355,49 @@ static inline int cc_attn_wr(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *ga
 static inline int cc_kvh_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof t->copy_regions_h && t->kvh && t->kvh();
+}
+/* a 4-bit K/V cache (CcKvq): 1 when the module has its ops and the float16 attention they read through (kvh) */
+static inline int cc_kvq_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, kvq) + sizeof t->kvq && t->kvq && cc_kvh_ready();
+}
+static inline int cc_kvq(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *kh, CcBuf *vh, CcBuf *sel, CcBuf *sel2, const CcKvq *p) {
+    return cc_kvq_ready() ? cc_ops()->kvq(a, b, ka, va, kh, vh, sel, sel2, p) : 0;
+}
+/* the paged 4-bit cache (CcKvPg): 1 when the module has its op */
+static inline int cc_kvqp_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_kvq_ready() && t->size >= offsetof(ColiCudaChainOps, kvqp) + sizeof t->kvqp && t->kvqp;
+}
+static inline int cc_kvqp(CcBuf *a, CcBuf *b, CcBuf *ka, CcBuf *va, CcBuf *hk, CcBuf *hv, CcBuf *pt, CcBuf *kh, CcBuf *vh,
+                          CcBuf *sel, CcBuf *sel2, const CcKvq *p, const CcKvPg *g) {
+    return cc_kvqp_ready() ? cc_ops()->kvqp(a, b, ka, va, hk, hv, pt, kh, vh, sel, sel2, p, g) : 0;
+}
+static inline int cc_attn_q_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_kvq_ready() && t->size >= offsetof(ColiCudaChainOps, attn_q) + sizeof t->attn_q && t->attn_q;
+}
+/* whether cc_attn_q takes a prompt chunk's rows here; a module from before the op answers as it was taken to (1) */
+static inline int cc_attn_q_rows(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!cc_attn_q_ready()) return 0;
+    return t->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof t->attn_q_rows && t->attn_q_rows ? t->attn_q_rows() : 1;
+}
+/* the mix and the split in one launch: 1, 0 (the device lost), -1 not taken (an older module, other shapes) */
+static inline int cc_mhc_mix_split(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!t || t->size < offsetof(ColiCudaChainOps, mhc_mix_split) + sizeof t->mhc_mix_split || !t->mhc_mix_split) return -1;
+    return t->mhc_mix_split(fn, x, m, hp, prm, p);
+}
+static inline int cc_attn_q(CcBuf *q, CcBuf *ka, CcBuf *va, CcBuf *o, CcBuf *sel, const CcAttn *p, int kbits, int vbits) {
+    return cc_attn_q_ready() ? cc_ops()->attn_q(q, ka, va, o, sel, p, kbits, vbits) : -1;
+}
+/* the backend's routed experts' scratch in the caller's device memory (p, bytes), p NULL: its own again; 0 where the
+ * module has no such op */
+static inline int cc_moe_scratch_lend(void *p, size_t bytes) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, moe_scratch_lend) + sizeof t->moe_scratch_lend && t->moe_scratch_lend
+           ? t->moe_scratch_lend(p, bytes) : 0;
 }
 static inline int cc_attn_h(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
     return cc_kvh_ready() ? cc_ops()->attn_h(q, kc, vc, o, gate, sel, p) : 0;
@@ -1251,7 +1601,29 @@ static inline int cc_attn_full_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, attn_full) + sizeof t->attn_full && t->attn_full;
 }
 static inline int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) { return cc_attn_full_ready() ? cc_ops()->attn_full(qkv, o, p) : 0; }
-/* the VAE decoder's op (CcVae): 1 when the module has it (an older DLL: the CPU decodes) */
+/* the f16 GEMM by cuBLASLt and its fused neighbours (h16w, h16gemm, qi_resln, qi_swiglu): -1 where the module has not got them */
+static inline int cc_h16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, qi_swiglu) + sizeof t->qi_swiglu && t->h16w && t->h16gemm && t->qi_resln && t->qi_swiglu;
+}
+static inline int cc_h16w(ColiCudaTensor *w, CcBuf *wh, size_t off) { return cc_h16_ready() ? cc_ops()->h16w(w, wh, off) : -1; }
+static inline int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha) {
+    return cc_h16_ready() ? cc_ops()->h16gemm(wh, O, I, x, xo, S, y, yo, xh, ws, alpha) : -1;
+}
+static inline int cc_qi_resln(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps) {
+    return cc_h16_ready() ? cc_ops()->qi_resln(x, h, prm, g_off, s_off, xh, S, D, eps) : -1;
+}
+static inline int cc_qi_swiglu(CcBuf *gu, CcBuf *xh, int S, int M) { return cc_h16_ready() ? cc_ops()->qi_swiglu(gu, xh, S, M) : -1; }
+static inline int cc_qi_attn_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_h16_ready() && t->size >= offsetof(ColiCudaChainOps, qi_attn) + sizeof t->qi_attn && t->qi_qkvpost && t->qi_attn;
+}
+static inline int cc_qi_qkvpost(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh,
+                                int N, int L, int H, float eps) {
+    return cc_qi_attn_ready() ? cc_ops()->qi_qkvpost(qkv3, qo, pk, pv, prm, w_off, cs, qkvh, N, L, H, eps) : -1;
+}
+static inline int cc_qi_attn(CcBuf *qkvh, CcBuf *xh, int N, int L, int H) { return cc_qi_attn_ready() ? cc_ops()->qi_attn(qkvh, xh, N, L, H) : -1; }
+/* the VAE decoder's op (CcVae; mode 2: mode 0's taps x 2^-7 as halves, for h16gemm with alpha 128): 1 when the module has it (an older DLL: the CPU decodes) */
 static inline int cc_vae_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;

@@ -97,6 +97,7 @@ void qt_trunk_offer(const char *component, int layer, size_t bytes);
  * fit(0) is the placer taking its question back: the size fit gave was not placed after all (the experts it would
  * displace are worth more), so whatever the engine lowered to reach that size goes back to what it was. */
 void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room));
+void qt_trunk_offer_plan(size_t (*plan)(size_t room));   /* the last offer's size once its device's room is known */
 /* The automatic placement is a prediction; the engine measures it at startup
  * (one GEMV both ways, qwen36.c trunk_probe_gpu_wins) and withdraws the whole
  * trunk when the GPU loses, giving the bytes back to the expert budget. Only
@@ -109,6 +110,7 @@ void qt_experts_withdraw(const char *why);
 /* Bytes the engine will put on the device after the tier sizes itself (the CUDA chain's own
  * router, b|a and gate rows), kept out of the automatic allowance. Call before qt_init. */
 void qt_reserve(size_t bytes);
+size_t qt_headroom(size_t total);   /* what the allowance leaves free of a card of `total` bytes */
 /* The chain's KV mirrors at the whole context (full) and at their least (least), kept out of the automatic allowance
  * as qt_reserve's bytes; where the card would hold every expert of a GGUF with less of that room, the tier takes what
  * it lacks from it (down to least) and qt_mirror_room says what is left, the positions the chain plans its mirror for
@@ -380,10 +382,12 @@ static inline int  qt_lmhead_matmul(float*a,const float*b,int c,int d){(void)a;(
 static inline int  qt_place_of(const char*a,int b){(void)a;(void)b;return QT_PLACE_CPU;}
 static inline void qt_trunk_offer(const char*a,int b,size_t c){(void)a;(void)b;(void)c;}
 static inline void qt_trunk_offer_fit(const char*a,int b,size_t c,size_t(*f)(size_t)){(void)a;(void)b;(void)c;(void)f;}
+static inline void qt_trunk_offer_plan(size_t(*f)(size_t)){(void)f;}
 static inline int  qt_place_is_auto(void){return 0;}
 static inline void qt_trunk_withdraw(const char*a){(void)a;}
 static inline void qt_experts_withdraw(const char*a){(void)a;}
 static inline void qt_reserve(size_t b){(void)b;}
+static inline size_t qt_headroom(size_t t){(void)t;return (size_t)1<<30;}
 static inline void qt_reserve_mirror(size_t a,size_t b){(void)a;(void)b;}
 static inline size_t qt_mirror_room(void){return (size_t)-1;}
 static inline void qt_reserve_fn(size_t (*f)(size_t,int)){(void)f;}

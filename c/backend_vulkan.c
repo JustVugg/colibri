@@ -1179,13 +1179,41 @@ static void up_img_free(uint8_t *p, int aligned) {
 #endif
     free(p);
 }
+/* A driver on which imported host pages cost every submit: Linux's amdgpu driver (RADV, AMD's
+ * open-source driver) keeps imported pages as user pointers and checks them again in every
+ * command submission, so each submit grows with the bytes imported. An RX 6650 XT (RADV, Mesa
+ * 26.3) with Qwen3.8 IQ3_XXS and 6.5 GB of host pool imported: 3.5 tok/s, two thirds of the
+ * engine's thread in the submit's ioctl; the driver's own memory and staged copies, 18 to 28.
+ * On these drivers the host pool and the staged uploads take the driver's memory unless
+ * COLI_VK_HOST_POOL_IMPORT=1 or COLI_VK_UP_IMPORT=1. */
+static int vk_import_costly(VkPhysicalDevice phys) {
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(phys, &pp);
+    if (pp.apiVersion < VK_API_VERSION_1_2) return 0;
+    VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    return dp.driverID == VK_DRIVER_ID_MESA_RADV || dp.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+}
+/* An import's switch: "0" off, "1" on, unset on unless the driver pays for imports in every
+ * submit (vk_import_costly) */
+static int vk_import_wanted(const char *var, VkPhysicalDevice phys) {
+    const char *e = getenv(var);
+    if (e && *e) return *e != '0';
+    return !vk_import_costly(phys);
+}
 /* Copies straight from host memory on this device (up_import): VK_EXT_external_memory_host
- * enabled, staged uploads on, COLI_VK_UP_IMPORT not 0. After up_init. */
+ * enabled, staged uploads on, COLI_VK_UP_IMPORT (vk_import_wanted). After up_init. */
 static void up_import_init(VkUp *u, VkPhysicalDevice phys, int has_hostmem, const char *who) {
     u->imp_align = 0; u->imp_props = NULL;
 #ifdef VK_EXT_external_memory_host
-    const char *e = getenv("COLI_VK_UP_IMPORT");
-    if (!u->on || !u->dev || !has_hostmem || (e && *e == '0')) return;
+    if (!u->on || !u->dev || !has_hostmem) return;
+    if (!vk_import_wanted("COLI_VK_UP_IMPORT", phys)) {
+        if (!getenv("COLI_VK_UP_IMPORT"))
+            fprintf(stderr, "[VK] %sstaged uploads: every copy through the staging (this driver checks imported "
+                    "pages in every submit; COLI_VK_UP_IMPORT=1 imports them)\n", who);
+        return;
+    }
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
     vkGetPhysicalDeviceProperties2(phys, &p2);
@@ -2488,10 +2516,16 @@ static void pool_host_free(void *p) {
  * and the hybrid steps' CPU pairs read it at about 12 GB/s on twelve cores -- 133 us a
  * pair of Qwen3.6 int4 (1.57 MB) against 44 from cached memory (an RTX 3070 and a
  * Threadripper 3945WX). The device reads imported pages over PCIe at the same speed as its
- * own allocation (bench_hostmem). COLI_VK_HOST_POOL_IMPORT=0 keeps the driver's memory. */
+ * own allocation (bench_hostmem). COLI_VK_HOST_POOL_IMPORT=0 keeps the driver's memory, and so
+ * does a driver that checks imported pages in every submit (vk_import_costly) unless it is 1. */
 static int pool_import_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_VK_HOST_POOL_IMPORT"); on = !(e && *e == '0'); }
+    if (on < 0) {
+        on = vk_import_wanted("COLI_VK_HOST_POOL_IMPORT", G.phys);
+        if (!on && !getenv("COLI_VK_HOST_POOL_IMPORT") && G.has_hostmem)
+            fprintf(stderr, "[VK] host pool: the driver's memory (this driver checks imported pages in every submit; "
+                            "COLI_VK_HOST_POOL_IMPORT=1 imports the process's own)\n");
+    }
     return on && G.has_hostmem;
 }
 static int pool_import(VkWPool *P, VkBlk *bk, uint64_t cap, const VkMemoryAllocateFlagsInfo *afl) {
