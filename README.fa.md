@@ -86,15 +86,15 @@ Starting colibri
 
 ### اگر مشکلی پیش آمد
 
-| What you see | What to do |
+| آنچه مشاهده می‌کنید | کاری که باید انجام دهید |
 |---|---|
-| it stopped during the download | run the same command again: it resumes from the bytes already on disk |
-| `to use the GPU through ..., first run: <command>` | run that command, then the setup again: it rebuilds for the GPU and does not download again |
-| `the ... build failed`, for example `Unsupported gpu architecture` when the installed CUDA toolkit no longer supports the card | the setup checks the toolkit against the card first and picks Vulkan by itself, saying why; if a build still fails it offers the next one (Vulkan, then the CPU). `./start-here.sh --backend vulkan` forces Vulkan; `--no-gpu` stays on the CPU |
-| `needs N GB free for the download` | `--dir` with a folder on a bigger disk |
-| on WSL, the model folder is under `/mnt/c` | keep it on the Linux disk (the default, `~/colibri-models`): `/mnt/c` is many times slower |
-| you updated the checkout (`git pull`) | run `./start-here.sh` again: it rebuilds the engine when the sources changed, then starts it |
-| anything else | `c/coli logs -n 50` shows the log of a server started in the background (one started in the foreground prints to its own terminal) and `c/coli logs --install` the setup's; open an [issue](https://github.com/JustVugg/colibri/issues) with the last lines the setup printed |
+| دانلود متوقف شده است | همان دستور را دوباره اجرا کنید؛ دانلود از همان بخشی که روی دیسک ذخیره شده است ادامه پیدا می‌کند. |
+| پیام `to use the GPU through ..., first run: <command>` نمایش داده می‌شود | ابتدا دستور نمایش‌داده‌شده را اجرا کنید و سپس فرایند راه‌اندازی را دوباره اجرا کنید؛ موتور برای استفاده از GPU دوباره ساخته می‌شود و فایل‌ها مجدداً دانلود نمی‌شوند. |
+| پیام `the ... build failed` نمایش داده می‌شود؛ برای مثال، خطای `Unsupported gpu architecture`، زمانی که نسخه نصب‌شده CUDA Toolkit دیگر از کارت گرافیک پشتیبانی نمی‌کند | فرایند راه‌اندازی ابتدا سازگاری Toolkit با کارت گرافیک را بررسی می‌کند و در صورت نیاز، همراه با توضیح دلیل، به‌طور خودکار Vulkan را انتخاب می‌کند. اگر ساخت موتور همچنان ناموفق باشد، گزینه بعدی را پیشنهاد می‌دهد (ابتدا Vulkan و سپس CPU). دستور `./start-here.sh --backend vulkan` استفاده از Vulkan را اجباری می‌کند؛ گزینه `--no-gpu` نیز اجرای برنامه روی CPU را انتخاب می‌کند. |
+| فضای خالی موردنیاز برای دانلود، `N GB` است | گزینه `--dir` را همراه با مسیر پوشه‌ای روی دیسکی با فضای بیشتر وارد کنید. |
+| در WSL، پوشه مدل‌ها در مسیر `/mnt/c` قرار دارد | پوشه را روی دیسک لینوکس نگه دارید (مسیر پیش‌فرض `~/colibri-models`)؛ سرعت مسیر `/mnt/c` چندین برابر کمتر است. |
+| مخزن را به‌روزرسانی کرده‌اید (`git pull`) | دستور `./start-here.sh` را دوباره اجرا کنید؛ اگر کد منبع تغییر کرده باشد، موتور دوباره ساخته و سپس اجرا می‌شود. |
+| با مورد دیگری روبه‌رو شده‌اید | دستور `c/coli logs -n 50` گزارش رویدادهای سروری را نشان می‌دهد که در پس‌زمینه اجرا شده است (سروری که در حالت پیش‌زمینه اجرا شده باشد، گزارش را در همان ترمینال نمایش می‌دهد). دستور `c/coli logs --install` نیز گزارش فرایند راه‌اندازی را نشان می‌دهد. همراه با آخرین خطوطی که فرایند راه‌اندازی نمایش داده است، یک [گزارش خطا (Issue)](https://github.com/JustVugg/colibri/issues) ثبت کنید. |
 
 ### از دستیار هوش مصنوعی خود بخواهید آن را راه‌اندازی کند
 
