@@ -6893,8 +6893,8 @@ static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const 
     size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
     if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
-    if (dq) {   /* the codes as they are: no staged copies */
+    if (dq) {   /* the codes as they are: no staged copies. On AMD too: kc and vc are the codes then, which the
+                 * float16 kernels below would read as halves */
         dim3 gq = g;
         switch (G) {
         case 2: coli_launch(cc_attn_decg_k<2, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
@@ -6906,6 +6906,7 @@ static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const 
         }
         return;
     }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     if (win == 0 && ring == 0 && c->major >= 8 && cc_decg_stage<KT>(p, hc, sel, sm, &sms)) {
         /* the opt-in to sms bytes, once a size: a device that refuses it keeps the rows in place */
 #define CC_DGS(G_) do { static size_t set_b; static int bad; \
