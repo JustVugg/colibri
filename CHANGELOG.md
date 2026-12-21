@@ -272,6 +272,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
+  (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
+  rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
+  Where `attn_q_rows` is 0 the check is now skipped and says so; elsewhere -1 still fails it.
 - **Qwen3.8 CUDA chain: a long conversation on an 8 GB card keeps the chain.** The K/V mirrors double as a
   conversation grows; where the doubling did not fit (131072 positions are 3.4 GiB, about the whole arena of an
   8 GB card) the second try asked the card's free memory and the prompt staging's end, never the arena at the

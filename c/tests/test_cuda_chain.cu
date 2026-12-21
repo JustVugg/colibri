@@ -1159,11 +1159,20 @@ int main(void) {
                 const CcKvq put = {0, hd, KV, cap, cap, 0, 0, 0, 0, 0, hd, cap * hd, 0, 0, kbits, vbits};
                 const CcKvq rng = {2, hd, KV, cap, cap, 0, 0, 0, 0, cap, 0, 0, 0, 0, kbits, vbits};
                 int okq = ka && va && kh && vh && oa && ob2 && T->begin() && T->kvq(kb, vb, ka, va, NULL, NULL, NULL, NULL, &put) &&
-                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq) &&
-                          T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) == 1 && T->submit(1);
-                const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
-                snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
-                ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq);
+                /* attn_q: 1 launched, 0 failed, -1 not taken. Where attn_q_rows says 0 (a card before sm_80) it never takes
+                 * these rows and the caller reads the float16 copies: nothing to compare. Elsewhere -1 is a failure */
+                const int rq = okq ? T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) : 0;
+                const int none = rq < 0 && T->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof T->attn_q_rows &&
+                                 T->attn_q_rows && !T->attn_q_rows();
+                okq = okq && (rq == 1 || none) && T->submit(1);
+                if (okq && none) {
+                    printf("  (attn_q not taken on this device: the %d-bit keys' and %d-bit values' codes check skipped)\n", kbits, vbits);
+                } else {
+                    const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
+                    snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
+                    ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                }
                 T->free(ka); T->free(va); T->free(kh); T->free(vh); T->free(oa); T->free(ob2);
             }
             unsetenv("COLI_CUDA_ATTN_SG");
