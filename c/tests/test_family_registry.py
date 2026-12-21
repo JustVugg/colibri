@@ -181,6 +181,7 @@ class FamilyRegistryTest(unittest.TestCase):
                                     ("deepseek_v41", True), ("mimo", True),
                                     ("glm", True),   # Mistral-Large-4's pictures (expand_ml4_images); GLM-5.2's engine says vision=0
                                     ("inkling", True),   # Inkling-2's pictures (expand_inkling2_images); Inkling's renderer refuses them
+                                    ("nemochonk", True),   # expand_nemochonk_images; the engine says vision=0 without mmproj.gguf
                                     ("kimi", False), ("olmoe", False),
                                     ("deepseek_v4", False), ("qwen_image", False)):
             with self.subTest(family=family_id):
@@ -1181,6 +1182,8 @@ class FamilyRegistryTest(unittest.TestCase):
             # not a jinja template, so the replay prompt stays the bare text like V4.
             "deepseek_v41": "hello {world}",
             "hy4_flash": "hello {world}",
+            # NemoChonk: render_chat_nemochonk's cue, the default effort (high) in its settings block
+            "nemochonk": '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hello {world}[/INST]',
             # Ergo: render_chat_ergo's cue with thinking on, after the template's default system turn
             "ergo": ("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at "
                      "everything. Do not present yourself as a real human being; act as a helpful assistant."

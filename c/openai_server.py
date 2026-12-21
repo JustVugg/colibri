@@ -1348,7 +1348,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
-    if chat_flavor() == "mistral_large4":
+    if mistral_format():
         return parse_mistral_tool_calls(reply, tools) + (None, None)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return parse_inkling2_tool_calls(reply, tools) + (None, None)
@@ -1373,7 +1373,7 @@ def _tool_stream_markers():
         return (K3_TOOLS_OPEN,)
     if chat_flavor() == "muse":
         return (MUSE_ATEM_OPEN,)
-    if chat_flavor() == "mistral_large4":
+    if mistral_format():
         return (ML4_CALLS,)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return (INK2_CALL_OPEN,)
@@ -1499,7 +1499,7 @@ class ToolTextStream:
             return self.qwen.finish()
         if not self.in_tool and self.buf:
             self.emit(self.buf)
-        elif self.in_tool and ARCH in ("glm", "glm53") and chat_flavor() not in ("muse", "mistral_large4"):
+        elif self.in_tool and ARCH in ("glm", "glm53") and chat_flavor() not in ("muse", "mistral_large4", "nemochonk"):
             content, calls, _boxes, spans = parse_tool_calls_spans("".join(self.raw), self.tools)
             for begin, end, target in spans or ():
                 first = max(begin, self.emitted)
@@ -4777,6 +4777,51 @@ def expand_ml4_images(messages, model_dir, max_tokens=None):
     return rewritten, images
 
 
+NC_MAX_IMAGE_TOKENS = 256   # merged tokens a picture at most (NC_MAX_IMAGE_TOKENS): the tower runs on the CPU
+
+
+def expand_nemochonk_images(messages, model_dir, max_tokens=None):
+    """NemoChonk: each picture becomes its [IMG] rows (tools/mistral_image.py's placeholder, a row closed by
+    [IMG_BREAK], the last by [IMG_END]) as an nc_image block render_chat_nemochonk writes where the picture
+    was, and its patches (tools/nemochonk_image.py: the release's sizes and INTER_AREA resize). Returns
+    (messages, images); images are (patches, patch rows, patch columns), as the engine's IMAGE frame takes them."""
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+    try:
+        from nemochonk_image import MERGE, placeholder, preprocess
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); pip install pillow numpy",
+                       "messages")
+    images, rewritten = [], []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
+                                                    for p in content):
+            rewritten.append(message)
+            continue
+        parts = []
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("image_url", "input_image"):
+                try:
+                    patches, grid_h, grid_w = preprocess(_image_bytes_from_url(_image_part_url(part, kind)),
+                                                         model_dir, max_tokens)
+                except ImportError as problem:
+                    raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                                        "pip install pillow numpy", "messages")
+                images.append((patches, grid_h * MERGE, grid_w * MERGE))
+                parts.append({"type": "nc_image", "text": placeholder(grid_h, grid_w)})
+            else:
+                parts.append(part)
+        rewritten.append({**message, "content": parts})
+    return rewritten, images
+
+
+def nemochonk_has_vision(model_dir):
+    """Whether a NemoChonk container carries its vision tower: the mmproj.gguf its converter writes."""
+    return bool(model_dir) and (Path(model_dir) / "mmproj.gguf").is_file()
+
+
 def ml4_has_vision(model_dir):
     """Whether a Mistral-Large-4 folder has its vision tower: a GGUF folder's linked mmproj
     (gguf.json), or the mmproj.gguf a container converted from the FP8 release carries."""
@@ -5447,6 +5492,246 @@ def render_chat_mistral_large4(messages, enable_thinking=True, reasoning_effort=
         else:
             raise APIError(400, f"Only user, assistant, system and tool roles are supported, got {role}.", "messages")
     return "".join(out)
+
+
+# NemoChonk's (Mistral 5 Nano) prompt: the chat_template.jinja its GGUF release carries (tekken v15),
+# rendered here by hand as Mistral-Large-4's is: <s>; [AVAILABLE_TOOLS] and [MODEL_SETTINGS] before the
+# first user turn; developer read as system; consecutive turns of one role but system and tool merged;
+# a group of tool results sorted by the order of the calls they answer; an assistant turn ends </s>.
+# Reasoning effort low, high or max (high when unset): the template has no switch that turns it off.
+NC_EFFORTS = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium": "high", "high": "high",
+              "xhigh": "max", "max": "max"}
+
+
+def _nc_tools(tools):
+    out = []
+    for tool in tools:
+        fn = tool.get("function") or {}
+        desc, params = fn.get("description"), fn.get("parameters")
+        out.append({"type": tool.get("type", "function"),
+                    "function": {"name": fn.get("name"), "description": desc if desc is not None else "",
+                                 "parameters": params if params is not None else {}}})
+    return out
+
+
+def _nc_content(content, where, kinds, thinking, images):
+    if isinstance(content, str):
+        return content
+    if not content:
+        raise APIError(400, f"{where} must have non-empty content.", "messages")
+    blocks = list(content)
+    if images:   # one trailing picture after text blocks only: the picture first
+        img, texts, valid = None, [], True
+        for block in blocks:
+            kind = block.get("type") if isinstance(block, dict) else None
+            if kind == "text":
+                if block.get("text"):
+                    if img is not None:
+                        valid = False
+                    else:
+                        texts.append(block)
+            elif kind in ("image", "image_url", "nc_image") and img is None:
+                img = block
+            else:
+                valid = False
+        if valid and img is not None and texts:
+            blocks = [img] + texts
+    out = []
+    for block in blocks:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "text":
+            out.append(block.get("text", ""))
+        elif thinking and kind == "thinking":
+            out.append(ML4_THINK_OPEN + block.get("thinking", ""))
+            if block.get("closed", True):
+                out.append(ML4_THINK_CLOSE)
+        elif images and kind == "nc_image":   # expand_nc_images' rows of one picture
+            out.append(block["text"])
+        elif images and kind in ("image", "image_url", "input_image"):
+            raise APIError(400, "NemoChonk's pictures need its vision tower: convert the checkpoint with its "
+                                "vision weights and serve again.", "messages", "unsupported_content_type")
+        else:
+            raise APIError(400, f"Only {kinds} chunks are supported in {where}.", "messages")
+    return "".join(out)
+
+
+def _nc_merge(messages):
+    """The template's aggregation: developer as system, consecutive turns of one role (but system and
+    tool) as one, a reasoning field as a leading thinking chunk, a tool group in the calls' order."""
+    merged, group, role, pending = [], [], None, []
+
+    def flush(next_role):
+        nonlocal pending
+        if role == "tool":
+            tagged = []
+            for msg in group:
+                tid = msg.get("tool_call_id") or msg.get("call_id")
+                if not tid:
+                    raise APIError(400, "Tool message must have a call_id or tool_call_id.", "messages")
+                tagged.append({"id": tid, "kind": 1, "msg": msg})
+            matched, cur, idx, seen = [], None, None, False
+            for item in sorted(pending + tagged, key=lambda it: it["id"]):
+                if item["id"] != cur:
+                    cur, idx, seen = item["id"], None, False
+                if item["kind"] == 0:
+                    if idx is None:
+                        idx = item["idx"]
+                else:
+                    if seen:
+                        raise APIError(400, "Duplicate tool call id in tool results", "messages")
+                    if idx is None:
+                        raise APIError(400, "Unexpected tool call id in tool results", "messages")
+                    seen = True
+                    matched.append((idx, item["msg"]))
+            merged.extend(m for _, m in sorted(matched, key=lambda p: p[0]))
+            pending = []
+            return
+        if role is None:
+            return
+        text_parts, chunks, non_text, calls = [], [], False, []
+        for msg in group:
+            reasoning = msg.get("reasoning_content")
+            if reasoning is None:
+                reasoning = msg.get("reasoning")
+            content = msg.get("content")
+            if reasoning is not None and reasoning != "":
+                if content is not None and not isinstance(content, str):
+                    if any(isinstance(b, dict) and b.get("type") == "thinking" for b in content):
+                        raise APIError(400, "Message cannot have both thinking chunks in content and a "
+                                            "top-level `reasoning` or `reasoning_content` field.", "messages")
+                think = {"type": "thinking", "thinking": reasoning}
+                if isinstance(content, str) and content != "":
+                    content = [think, {"type": "text", "text": content}]
+                elif content is not None and not isinstance(content, str) and len(content) > 0:
+                    content = [think] + list(content)
+                else:
+                    content = [think]
+            if isinstance(content, str):
+                if content:
+                    text_parts.append(content)
+            elif content is not None:
+                parts = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        if block.get("text"):
+                            parts.append(block["text"])
+                    else:
+                        if parts:
+                            text_parts.append("".join(parts))
+                            parts = []
+                        if text_parts:
+                            chunks.append({"type": "text", "text": "\n\n".join(text_parts)})
+                            text_parts = []
+                        chunks.append(block)
+                        non_text = True
+                if parts:
+                    text_parts.append("".join(parts))
+            if msg.get("tool_calls") is not None:
+                calls.extend(msg["tool_calls"])
+        if non_text:
+            if text_parts:
+                chunks.append({"type": "text", "text": "\n\n".join(text_parts)})
+            body = chunks
+        else:
+            body = "\n\n".join(text_parts)
+        out = {"role": role, "content": body}
+        if calls:
+            out["tool_calls"] = calls
+        merged.append(out)
+        if role == "assistant" and next_role == "tool":
+            pending = [{"id": c["id"], "kind": 0, "idx": i} for i, c in enumerate(calls) if c.get("id")]
+
+    for message in list(messages) + [{"role": "__sentinel__"}]:
+        if message.get("role") == "developer":
+            message = {"role": "system", "content": message.get("content")}
+        r = message.get("role")
+        if r != role or r == "system":
+            flush(r)
+            if r != "__sentinel__":
+                if role is None:
+                    if r not in ("user", "system", "assistant"):
+                        raise APIError(400, f"Conversation must start with a user, system or assistant message, "
+                                            f"got {r}.", "messages")
+                elif r not in ML4_NEXT[role]:
+                    raise APIError(400, f"Unexpected role '{r}' after role '{role}'", "messages")
+                group, role = [message], r
+        else:
+            group.append(message)
+    return merged
+
+
+def render_chat_nemochonk(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                          tool_choice=None, add_generation_prompt=True, response_format=None):
+    """NemoChonk's prompt (its chat template, see NC_EFFORTS). enable_thinking False asks for the
+    lowest effort ("low")."""
+    if not messages:
+        raise APIError(400, "Conversation must have at least one message", "messages")
+    if len(messages) == 1 and messages[0].get("role") not in ("user", "system", "developer"):
+        raise APIError(400, "Conversation must start with a user message or system message", "messages")
+    if reasoning_effort is None:
+        effort = "high" if enable_thinking else "low"
+    elif reasoning_effort in NC_EFFORTS:
+        effort = NC_EFFORTS[reasoning_effort]
+    else:
+        raise APIError(400, 'reasoning_effort must be one of "low", "high", or "max"', "reasoning_effort")
+    schema = None
+    if response_format is not None:
+        kind = response_format.get("type", "text")
+        if kind not in ("text", "json_object", "json_schema"):
+            raise APIError(400, f"Response format type must be one of text, json_object or json_schema, got {kind}.",
+                           "response_format")
+        if kind == "json_schema":
+            js = response_format.get("json_schema")
+            if js is None or js.get("schema") is None:
+                raise APIError(400, "Response format `json_schema` must define the schema", "response_format")
+            schema = js["schema"]
+        elif kind == "json_object":
+            schema = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    if tool_choice == "none":
+        tools = None
+    tools, _ = _forced_tools(tools, tool_choice)
+    settings = ([f'"json_schema": {_ml4_json(schema)}'] if schema is not None else []) + [f'"reasoning_effort": "{effort}"']
+    preamble = (f"[AVAILABLE_TOOLS]{_ml4_json(_nc_tools(tools))}[/AVAILABLE_TOOLS]" if tools else "") + \
+        "[MODEL_SETTINGS]{" + ", ".join(settings) + "}[/MODEL_SETTINGS]"
+    out, emitted = [ML4_BOS], False
+    for msg in _nc_merge(messages):
+        role, content = msg["role"], msg.get("content")
+        if role == "user":
+            if not emitted:
+                out.append(preamble)
+                emitted = True
+            out.append("[INST]" + _nc_content(content, "user message content", "text, image and image_url",
+                                              False, True) + "[/INST]")
+        elif role == "assistant":
+            calls = msg.get("tool_calls") or []
+            if (content is None or content == "" or len(content) == 0) and not calls:
+                raise APIError(400, "Assistant message must have a string or a list of chunks in content or a list "
+                                    "of tool calls.", "messages")
+            if content:
+                out.append(_nc_content(content, "assistant message contents", "text and thinking", True, False))
+            for call in calls:
+                fn = call.get("function") or {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = _ml4_json(args)
+                elif args == "":
+                    args = "{}"
+                out.append(ML4_CALLS + fn.get("name", "") + ML4_ARGS + args)
+            out.append(ML4_EOS)
+        elif role == "tool":
+            out.append("[TOOL_RESULTS]" + _nc_content(content, "tool message contents", "text and image",
+                                                      False, True) + "[/TOOL_RESULTS]")
+        elif role == "system":
+            out.append("[SYSTEM_PROMPT]" + _nc_content(content, "system message contents", "text", False, False)
+                       + "[/SYSTEM_PROMPT]")
+        else:
+            raise APIError(400, f"Only user, assistant, system and tool roles are supported, got {role}.", "messages")
+    return "".join(out)
+
+
+def mistral_format():
+    """The Mistral chat format ([THINK], [TOOL_CALLS]name[ARGS]{json}): Mistral-Large-4's and NemoChonk's."""
+    return chat_flavor() in ("mistral_large4", "nemochonk")
 
 
 def ml4_think_filter(on_text):
@@ -6520,7 +6805,7 @@ def default_reasoning_effort():
     older opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH in ("mimo", "ergo") or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH in ("mimo", "ergo", "nemochonk") or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -6598,6 +6883,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if chat_flavor() == "mistral_large4":
         return render_chat_mistral_large4(messages, enable_thinking, reasoning_effort, tools,
                                           tool_choice, add_generation_prompt)
+    if ARCH == "nemochonk":
+        return render_chat_nemochonk(messages, enable_thinking, reasoning_effort, tools,
+                                     tool_choice, add_generation_prompt)
     if ARCH == "glm":
         return render_chat(messages, enable_thinking, reasoning_effort, tools,
                            tool_choice, add_generation_prompt)
@@ -6666,7 +6954,7 @@ def starts_in_reasoning(enable_thinking, add_generation_prompt=True):
         return True
     if chat_flavor() in ("flint", "muse"):   # a turn starts as text, and <think> opens reasoning
         return False
-    if chat_flavor() == "mistral_large4":   # its answer opens [THINK] itself (read as <think>)
+    if mistral_format():   # its answer opens [THINK] itself (read as <think>)
         return False
     return (enable_thinking or ARCH == "glm53" or chat_flavor() == "glm53_full") and add_generation_prompt
 
@@ -6693,7 +6981,7 @@ class ThinkingStreamSplit:
         self.thinking = initial_thinking
         # Flint writes <think> itself when it decides to reason: the opening marker switches
         # to reasoning there (every other family's prompt opened or closed the block already)
-        self.opens = chat_flavor() in ("flint", "muse", "mistral_large4")   # Muse Spark's through MuseChannels
+        self.opens = chat_flavor() in ("flint", "muse", "mistral_large4", "nemochonk")   # Muse Spark's through MuseChannels
         self.buf = ""
         self.track_spans = track_spans
         self.thinking_spans = []
@@ -6881,7 +7169,7 @@ def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt
             why = ("together with `logprobs`" if close is not None else "by the served model")
             raise APIError(400, f"`{param}` is not supported {why}.", param, "unsupported_parameter")
         return None
-    opener = ML4_THINK_OPEN if chat_flavor() == "mistral_large4" else None
+    opener = ML4_THINK_OPEN if mistral_format() else None
     thinking = bool(starts_in_reasoning(enable_thinking, add_generation_prompt))
     if not thinking and opener is None:
         return None                       # the prompt closed the block: nothing to limit
@@ -9421,7 +9709,7 @@ class Engine:
         tool_decoder = codecs.getincrementaldecoder("utf-8")("replace")
         sink = on_text
         late = []                         # text after a ThinkingBudget's STOP
-        if chat_flavor() == "mistral_large4":   # [THINK] as <think> before every splitter
+        if mistral_format():   # [THINK] as <think> before every splitter
             ml4_feed = ml4_think_filter(on_text)
             on_text = lambda text, _feed=ml4_feed: _feed(text)
 
@@ -9672,7 +9960,7 @@ class Engine:
                                          f"a reasoning budget of {think_budget.limit}; the answer starts\n")
                         if ending:
                             on_text(ending)
-                        if chat_flavor() == "mistral_large4":
+                        if mistral_format():
                             ml4_feed("", True)
                         answer = self.generate(
                             prompt + "".join(think_budget.pieces) + ending, left, temperature, top_p,
@@ -9681,7 +9969,7 @@ class Engine:
                             gbytes_before_ext=gbytes_before_ext, seed=seed)
                         return _joined_stats(value, answer)
                     value = dict(value, length_limited=True)   # no room for an answer
-                if chat_flavor() == "mistral_large4":
+                if mistral_format():
                     ml4_feed("", True)   # what waited as a possible marker's start
                 tool_tail = tool_decoder.decode(b"", final=True)
                 if tool_tail and on_tool is not None:
@@ -11858,6 +12146,8 @@ class APIHandler(BaseHTTPRequestHandler):
         reasoning_effort = body.get("reasoning_effort")
         efforts = ((None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "no_think", "max")
                    if ARCH == "hy4_flash" else
+                   (None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "max")
+                   if ARCH == "nemochonk" else
                    (None, "none", "off", "minimal", "low", "medium", "high", "xhigh"))
         if reasoning_effort not in efforts:
             raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
@@ -12120,6 +12410,11 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("INK2_MAX_IMAGE_TOKENS")
             messages, images = expand_inkling2_images(messages, model_dir,
                                                       int(ceiling) if ceiling else INK2_MAX_IMAGE_TOKENS)
+        elif ARCH == "nemochonk" and nemochonk_has_vision(model_dir):
+            # NemoChonk: Pixtral's patches (14, merge 2), mistral_common's sizes and INTER_AREA resize
+            ceiling = os.environ.get("NC_MAX_IMAGE_TOKENS")
+            messages, images = expand_nemochonk_images(messages, model_dir,
+                                                       int(ceiling) if ceiling else NC_MAX_IMAGE_TOKENS)
         elif CHAT_FLAVOR == "mistral_large4" and ml4_has_vision(model_dir):
             # Mistral-Large-4: Pixtral's patches (14, merge 2), [IMG] rows closed by [IMG_BREAK] / [IMG_END]
             ceiling = os.environ.get("ML4_MAX_IMAGE_TOKENS")

@@ -47,6 +47,7 @@ FILES = [
     "hy4_flash", "hy4_flash.exe",
     "ergo", "ergo.exe",
     "mimo", "mimo.exe",
+    "nemochonk", "nemochonk.exe", "libnemochonk_gpu.so", "nemochonk_hip.dll",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",
@@ -83,7 +84,7 @@ FILES = [
 # tools/ for the ctypes library; build/segment/ and build/ownership/ go as
 # whole directories below.
 ARTIFACT_GLOBS = ["tests/test_*", "tests/bench_*", "tests/fuzz_*",
-                  "tests/*_probe*", "tests/xdna_fake_helper*", "COLI_V4_UNIT_*.o",
+                  "tests/*_probe*", "tests/xdna_fake_helper*", "tests/nc_mma_check_*", "COLI_V4_UNIT_*.o",
                   "*.d", "tests/*.d", "tools/*.d",
                   # helper objects the tests link (#1741), one unit per command
                   "tests/*.o"]
