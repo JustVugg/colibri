@@ -331,6 +331,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_PFG_FEW_Q8", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q8_0 matrices of up to 8 outputs (a hyper-connection's inject) from a norm's f16 rows on gfx11; 0: the read from the floats again. */
     {"COLI_CUDA_PFG_UPMIX64", CE_BOOL, CE_QWEN38, 0, NULL}, /* A hyper-connection read's up projection and mix in blocks of 64 rows by 64 columns; 0: 256 by 16. */
+    {"COLI_CUDA_APPLY_NORM_RQ", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a prompt chunk's hyper-connection read from the apply's f16 rows (int8 tiles and the inject's sums from them) instead of from that pass. */
     {"COLI_CUDA_WRITE_REP_PIN", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt's first rows packed into a pinned buffer and copied in one piece (not the pageable 2D copy); 0: the 2D copy. */
     {"COLI_CUDA_PFG_F32W", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's float matrices (the router) on gfx11's f16 matrix cores as three f16 products (hi and lo halves); 0: the f32 GEMM. */
     {"COLI_CUDA_ATTN_W4", CE_BOOL, CE_QWEN38, 0, NULL}, /* gfx11's selection-list prompt attention four rows a block over the union of their lists (a key read once for four rows); 0: a block a row. */

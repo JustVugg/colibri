@@ -845,6 +845,13 @@ typedef struct ColiCudaChainOps {
     /* mhc_mix_split: a decode step's hyper-connection mix (fn: f32, (2 + H) H x H D, as matmul into m) and its split (as
      * mhc CC_MHC_SPLIT into hp) in one launch, the same bits; -1 where not taken (more than 8 rows, other shapes) */
     int  (*mhc_mix_split)(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p);
+    /* apply_norm_rq: apply_norm_r a block a row (its C segments), the outputs' f16 values not written but taken as dw's int8
+     * tiles at byte xt_off of xt (matmul_q8t's input: the int8 products matmul_h makes of those f16 rows, the same bits) and,
+     * iw given (a Q8_0 matrix of up to 8 outputs), its sums into iy (matmul_h's few-output sums, the same order); matmul_q8t:
+     * dw's product of those tiles into y. 1 done, 0 failed, -1 not taken (nothing launched) */
+    int  (*apply_norm_rq)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p, CcBuf *r,
+                          size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy);
+    int  (*matmul_q8t)(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -927,6 +934,16 @@ static inline int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_r) + sizeof o->apply_norm_r && o->apply_norm_r
            ? o->apply_norm_r(y, a, b, cb, e, pe, w, p, r, r_off, xh, xh_off) : -1;
+}
+static inline int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
+                                   CcBuf *r, size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_rq) + sizeof o->apply_norm_rq && o->apply_norm_rq
+           ? o->apply_norm_rq(y, a, b, cb, e, pe, w, p, r, r_off, dw, xt, xt_off, iw, iy) : -1;
+}
+static inline int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_q8t) + sizeof o->matmul_q8t && o->matmul_q8t ? o->matmul_q8t(t, xt, xt_off, y, n) : -1;
 }
 static inline int cc_matmul_h(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n) {
     const ColiCudaChainOps *o = cc_ops();

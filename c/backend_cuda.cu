@@ -7947,6 +7947,46 @@ extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, co
     return cuda_ok(cudaGetLastError(), "f16 block gemm launch (the caller's rows)") ? 1 : 0;
 #endif
 }
+/* y = x W^T for S rows of a Q8_0 matrix from int8 tiles the caller wrote (cuda_chain.cu's apply_norm_rq: the f16 rows
+ * coli_cuda_tensor_gemm_h_async would take, quantized as w8a::quant_k does), the same products as that call: 1 done, 0
+ * failed, -1 not taken (nothing launched). y NULL: whether it would take S rows (1) or not (-1) */
+extern "C" int coli_cuda_tensor_gemm_q8t_async(ColiCudaTensor *t, float *y_dev, const void *xt_dev, int S, void *stream) {
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    static int on = -1, pfg = -1;   /* pfg_from_h's and pfg_gemm's own switches */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_H"); on = !(e && *e == '0'); const char *f = getenv("COLI_CUDA_PFG"); pfg = !(f && *f == '0'); }
+    if (fault_injected()) return 0;
+    int dev = -1;
+    if (!t || !on || !pfg || S <= BD_GEMV_MAX_S || S < 96 || t->fmt != 108 || t->I % 32 || t->I % 8 || t->O <= 8 || !w8a_on() || t->O < (w8a_on() < 2 ? 64 : 1) ||
+        (size_t)t->row_words * 4 != (size_t)(t->I / 32) * 34 || cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev) || dev >= 64) { (void)cudaGetLastError(); return -1; }
+    if (!y_dev) return 1;
+    if (!xt_dev || ((uintptr_t)xt_dev & 15)) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return -1;
+    const cudaStream_t st = (cudaStream_t)stream;
+    const int8_t *xt = reinterpret_cast<const int8_t *>(xt_dev);
+    const unsigned tt = (unsigned)((S + 127) / 128);
+    if (t->O <= 512) coli_launch((w8a::gemm_k<64, 128, 4, 2, 4>), dim3(tt, (unsigned)((t->O + 63) / 64)), 256, 0, st, (const uint8_t *)t->weights, xt, y_dev,
+                                 (long long)S, t->O, t->I);
+    else coli_launch((w8a::gemm_k<128, 128, 2, 4, 2>), dim3(tt, (unsigned)((t->O + 127) / 128)), 256, 0, st, (const uint8_t *)t->weights, xt, y_dev,
+                     (long long)S, t->O, t->I);
+    return cuda_ok(cudaGetLastError(), "int8 matrix-core gemm launch (the caller's tiles)") ? 1 : 0;
+#else
+    (void)t; (void)y_dev; (void)xt_dev; (void)S; (void)stream; return -1;
+#endif
+}
+/* a Q8_0 matrix of up to 8 outputs whose rows coli_cuda_tensor_gemm_h_async takes from f16 rows in pfg_few_q8_k (a wave
+ * a row, a lane eight inputs a step): its weights' device address, or NULL */
+extern "C" const void *coli_cuda_tensor_few_q8(ColiCudaTensor *t) {
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_H"); on = !(e && *e == '0'); }
+    if (!t || !on || t->fmt != 108 || t->O > 8 || t->O < 1 || t->I % 32 || !pfg_few_q8_on() || !t->weights ||
+        (size_t)t->row_words * 4 != (size_t)(t->I / 32) * 34) return nullptr;
+    return t->weights;
+#else
+    (void)t; return nullptr;
+#endif
+}
 /* A resident tensor's device copy for the dense chain's routed experts (cuda_chain.cu's
  * table of CcExpert): its weights, its scales and the scales' group size (fmt 4). */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs) {

@@ -181,7 +181,7 @@ typedef struct {
      * rows from half hns_xo; hns_tag[k] the norm (its offset + 1) chunk k's rows (hns_n[k] of them) hold, 0 none */
     CcBuf *hns; size_t hns_xo; int hns_use, hns_tag[64], hns_n[64];
     int qsc_in_carve; unsigned long long qsc_carved;   /* mirror growths that carved a chunk's QSA scores with them (Q38_QSC_CARVE) */
-    unsigned long long hc_apn, hc_segn;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's) */
+    unsigned long long hc_apn, hc_segn, hc_apq;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's; of the chunks', from int8 tiles) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
     CcBuf *cs2, *pcs2, *kvd2, *emb2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs, kvd and emb (q38cc_lm_pipe) */
@@ -2231,6 +2231,17 @@ static int q38cc_gr_read_h(Q38CChain *ch, Model *m, GatedResidual *g, size_t nor
     return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
                              1.f, 1, ch->mixed, n, H, C, (float)C);
 }
+/* the rest of a read whose apply wrote down's int8 tiles at byte xb of hn and inject's sums (cc_apply_norm_rq): down from
+ * the tiles, then as q38cc_gr_read_h. 1 done, 0 failed */
+static int q38cc_gr_read_q(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj, size_t xb) {
+    Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
+    if (cc_matmul_q8t(q38cc_t(ch, &g->down), ch->hn, xb, ch->low, n) <= 0) return 0;
+    CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+    CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+    if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) || (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij))) return 0;
+    return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
+                             1.f, 1, ch->mixed, n, H, C, (float)C) > 0;
+}
 /* a layer-major segment's chunk at hoff, n rows: its next read's norm (norm_off) already made by its apply (hns) */
 static int q38cc_hns_has(const Q38CChain *ch, size_t norm_off, int n) {
     if (!ch->hns || ch->hyp != ch->hyper_all || ch->rows < 1 || ch->hoff % ch->rows) return 0;
@@ -2254,6 +2265,16 @@ static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t nor
     if (pe && n > 8) {
         const size_t xo = q38cc_apn_xo((size_t)n * C);
         if (!q38cc_hc_ronly_on() || !q38cc_apn_on() || (xo + (size_t)n * W) * 2 > cc_bytes(ch->hn)) return -1;
+        if (n >= 96) {   /* the apply and norm writing down's int8 tiles and inject's sums, no f16 rows (cc_apply_norm_rq) */
+            const int q = cc_apply_norm_rq(q38cc_hb(ch), a, b, cb, e, pe, ch->prm, &np, ch->hn, 0, q38cc_t(ch, &g->down), ch->hn, xo * 2,
+                                           inj ? q38cc_t(ch, &g->inject) : NULL, inj);
+            if (q == 0) return 0;
+            if (q > 0) {
+                if (!q38cc_gr_read_q(ch, m, g, norm_off, n, inj, xo * 2)) return 0;
+                ch->hc_apn++; ch->hc_apq++;
+                return 1;
+            }
+        }
         const int r = cc_apply_norm_r(q38cc_hb(ch), a, b, cb, e, pe, ch->prm, &np, ch->hn, 0, ch->hn, xo);
         if (r <= 0) return r;
         const int h = q38cc_gr_read_h(ch, m, g, norm_off, n, inj, ch->hn, 0, xo);
@@ -9190,7 +9211,8 @@ static void q38cc_report(Model *m) {
                 ch->lm_bk_ms[0], ch->lm_bk_ms[1], ch->lm_bk_ms[2], ch->lm_bk_ms[3], ch->lm_bk_ms[4]);
     if (ch->hc_apn || ch->hc_segn)
         fprintf(stderr, "[chain] qwen38: Q38_HC_APPLY_NORM: %llu hyper-connection reads of a prompt chunk normed by its apply in one pass, "
-                        "%llu of a layer-major segment's chunk (Q38_HC_SEG_NORM)\n", ch->hc_apn, ch->hc_segn);
+                        "%llu of a layer-major segment's chunk (Q38_HC_SEG_NORM); %llu with down's int8 tiles and inject's sums from "
+                        "that pass (COLI_CUDA_APPLY_NORM_RQ=0: from f16 rows)\n", ch->hc_apn, ch->hc_segn, ch->hc_apq);
     if (ch->hc_ronly)
         fprintf(stderr, "[chain] qwen38: Q38_HC_RONLY: %llu hyper-connection reads of a prompt chunk with hn never in floats (the norm's "
                         "factors and f16 copy, the mix from the residual)\n", ch->hc_ronly);

@@ -56,6 +56,8 @@ extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, con
 extern "C" int coli_cuda_load_module(void);
 extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream);
+extern "C" int coli_cuda_tensor_gemm_q8t_async(ColiCudaTensor *t, float *y_dev, const void *xt_dev, int S, void *stream);
+extern "C" const void *coli_cuda_tensor_few_q8(ColiCudaTensor *t);
 extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
                                                    const float *w, float post, int add1, int S, int H, int C, float fc, void *stream);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
@@ -8214,6 +8216,173 @@ static int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, co
                 comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
     return launched(c, "apply and norm_r") ? 1 : 0;
 }
+/* apply_norm_rq's int8 tiles (backend_cuda.cu's w8a layout: 16 tokens by 32 inputs a tile, the codes then the scales) */
+#define CC_Q8T_TT 16
+#define CC_Q8T_TB 576
+#define CC_Q8T_SOFF 512
+static size_t cc_q8t_bytes(int S, int K) { return (size_t)((S + 127) / 128) * 8 * (size_t)(K / 32) * CC_Q8T_TB; }
+/* cc_applynorm_r4_k a block a row (its C segments of D, C D <= 8192, D a multiple of 1024): the same apply and norm, then the
+ * outputs' f16 values (not written) as int8 tiles into xt, as w8a::quant_k quantizes f16 rows (8 lanes a 32-input block, its
+ * absolute maximum over 127), and, iw given, the sums of a Q8_0 matrix of O <= 8 rows of C D inputs into iy: wave o output
+ * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes */
+__global__ static void __launch_bounds__(256) cc_applynorm_rq_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+                                                               const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
+                                                               const float *__restrict__ w, CcNorm p, float *__restrict__ rout,
+                                                               int8_t *__restrict__ xt, const uint8_t *__restrict__ iw, int iO,
+                                                               float *__restrict__ iy) {
+    COLI_PDL_WAIT();
+    __shared__ __align__(16) float ys[8192];
+    __shared__ float part_s[8][33];
+    __shared__ float r_s[8];
+    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31, mg = t >> 5, C = p.per_row, D = p.D, K = C * D, nb = K / 32;
+    const bool comb = pe.op == CC_EW_COMBINE_HC_APPLY;
+    const float gg = comb && (pe.flags & 4) ? cc_sig(e[pe.e_off + row * pe.e_row]) : 1.f;
+    for (int j = 0; j < C; j++) {
+        const int g = row * C + j, xb = p.x_off + row * p.x_row + j * p.x_seg;
+        const float av = a[pe.a_off + row * pe.C + j];
+        float *ysj = ys + j * D;
+        for (int d = 4 * t; d < D; d += 1024) {
+            float4 tv;
+            if (comb) {
+                tv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (pe.flags & 1) tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
+                if (pe.flags & 2) {
+                    const float4 c4 = *reinterpret_cast<const float4 *>(cv + pe.c_off + row * pe.D + d);
+                    tv.x = tv.x + gg * c4.x; tv.y = tv.y + gg * c4.y; tv.z = tv.z + gg * c4.z; tv.w = tv.w + gg * c4.w;
+                }
+            } else tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
+            float4 yv = *reinterpret_cast<const float4 *>(y + xb + d);
+            yv.x += av * tv.x; yv.y += av * tv.y; yv.z += av * tv.z; yv.w += av * tv.w;
+            *reinterpret_cast<float4 *>(y + xb + d) = yv;
+            *reinterpret_cast<float4 *>(ysj + d) = yv;
+        }
+        __syncthreads();
+        float acc = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int i = lane + 32 * mg + 256 * k;
+            if (i < D) { const float v = ysj[i]; acc += v * v; }
+        }
+        part_s[mg][lane] = acc;
+        __syncthreads();
+        if (mg == 0) {
+            float pt[8];
+            #pragma unroll
+            for (int m = 0; m < 8; m++) pt[m] = part_s[m][lane];
+            #pragma unroll
+            for (int m = 0; m < 4; m++) pt[m] += pt[m + 4];
+            #pragma unroll
+            for (int m = 0; m < 2; m++) pt[m] += pt[m + 2];
+            pt[0] += pt[1];
+            float v = pt[0];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v = v + __shfl_down_sync(0xffffffffu, v, off);
+            const float tot = __shfl_sync(0xffffffffu, v, 0);
+            const float r = 1.f / sqrtf(tot / (float)D + p.eps);
+            if (lane == 0) { r_s[j] = r; rout[g] = r; }
+        }
+        __syncthreads();
+    }
+    const bool add1 = (p.flags & 1) != 0;
+    int8_t *trow = xt + (long long)(row / CC_Q8T_TT) * nb * CC_Q8T_TB;
+    const int tl = row % CC_Q8T_TT;
+    for (int j = 0; j < C; j++) {
+        const float r = r_s[j];
+        const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * D : 0);
+        for (int d = 4 * t; d < D; d += 1024) {
+            const float4 wk = *reinterpret_cast<const float4 *>(w + wb + d), xv = *reinterpret_cast<const float4 *>(ys + j * D + d);
+            const float o0 = xv.x * (add1 ? 1.f + wk.x : wk.x) * r * p.post, o1 = xv.y * (add1 ? 1.f + wk.y : wk.y) * r * p.post;
+            const float o2 = xv.z * (add1 ? 1.f + wk.z : wk.z) * r * p.post, o3 = xv.w * (add1 ? 1.f + wk.w : wk.w) * r * p.post;
+            const float v0 = __half2float(cc_h16(o0)), v1 = __half2float(cc_h16(o1)), v2 = __half2float(cc_h16(o2)), v3 = __half2float(cc_h16(o3));
+            float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float ds = mx / 127.f, id = ds != 0.f ? 1.f / ds : 0.f;
+            const uint32_t q0 = (uint8_t)(int8_t)roundf(v0 * id), q1 = (uint8_t)(int8_t)roundf(v1 * id), q2 = (uint8_t)(int8_t)roundf(v2 * id),
+                           q3 = (uint8_t)(int8_t)roundf(v3 * id);
+            const int kk = j * D + d, blk = kk / 32, pos = kk & 31;
+            int8_t *tile = trow + (long long)blk * CC_Q8T_TB;
+            *reinterpret_cast<uint32_t *>(tile + (pos >> 4) * 256 + tl * 16 + (pos & 15)) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if ((t & 7) == 0) *reinterpret_cast<float *>(tile + CC_Q8T_SOFF + tl * 4) = ds;
+        }
+    }
+    if (!iw || mg >= iO) return;
+    const int o = mg;
+    const size_t rb = (size_t)(K / 32) * 34;
+    float acc = 0.f;
+    for (int k = 8 * lane; k < K; k += 256) {
+        const int j = k / D, d = k - j * D;
+        const float r = r_s[j];
+        const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * D : 0);
+        const float4 wk0 = *reinterpret_cast<const float4 *>(w + wb + d), wk1 = *reinterpret_cast<const float4 *>(w + wb + d + 4);
+        const float4 x0 = *reinterpret_cast<const float4 *>(ys + k), x1 = *reinterpret_cast<const float4 *>(ys + k + 4);
+        const float xf[8] = {
+            __half2float(cc_h16(x0.x * (add1 ? 1.f + wk0.x : wk0.x) * r * p.post)), __half2float(cc_h16(x0.y * (add1 ? 1.f + wk0.y : wk0.y) * r * p.post)),
+            __half2float(cc_h16(x0.z * (add1 ? 1.f + wk0.z : wk0.z) * r * p.post)), __half2float(cc_h16(x0.w * (add1 ? 1.f + wk0.w : wk0.w) * r * p.post)),
+            __half2float(cc_h16(x1.x * (add1 ? 1.f + wk1.x : wk1.x) * r * p.post)), __half2float(cc_h16(x1.y * (add1 ? 1.f + wk1.y : wk1.y) * r * p.post)),
+            __half2float(cc_h16(x1.z * (add1 ? 1.f + wk1.z : wk1.z) * r * p.post)), __half2float(cc_h16(x1.w * (add1 ? 1.f + wk1.w : wk1.w) * r * p.post))};
+        const uint8_t *blk = iw + (size_t)o * rb + (size_t)(k / 32) * 34;
+        uint16_t dh;
+        __builtin_memcpy(&dh, blk, 2);
+        int8_t q[8];
+        __builtin_memcpy(q, blk + 2 + (k & 31), 8);
+        float dot = 0.f;
+        #pragma unroll
+        for (int jj = 0; jj < 8; jj++) dot += xf[jj] * (float)q[jj];
+        acc += __half2float(__ushort_as_half(dh)) * dot;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) iy[(size_t)row * iO + o] = acc;
+}
+static int cc_apply_norm_rq_on(void) {
+    static int on = -1;   /* COLI_CUDA_APPLY_NORM_RQ=0: apply_norm_r's f16 rows, then their int8 tiles and the inject's sums from them */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_APPLY_NORM_RQ"); on = !(e && *e == '0'); }
+    return on;
+}
+static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p, CcBuf *r,
+                            size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !y || !a || !b || !w || !p || !pe || !r || !xt || !dw || !cc_apply_norm_rq_on() || !cc_apply_norm_r_on()) return c ? -1 : 0;
+    const bool comb = pe->op == CC_EW_COMBINE_HC_APPLY;
+    if ((pe->op != CC_EW_HC_APPLY && !comb) || (comb && (((pe->flags & 2) && !cb) || ((pe->flags & 4) && !e) || !(pe->flags & 1))) ||
+        (p->flags & ~CC_NORM_ADD1) || p->D < 1024 || p->D % 1024 || p->per_row < 1 || p->per_row > 8 || p->per_row * p->D > 8192 ||
+        p->per_row != pe->C || p->D != pe->D || p->nseg < 1 || p->nseg % p->per_row || pe->n != p->nseg * p->D || p->x_seg != p->D ||
+        p->x_row != pe->C * pe->D || p->x_off != pe->y_off || p->x_off % 4 || p->w_off % 4 || pe->b_off % 4 || pe->c_off % 4)
+        return -1;
+    const int rows = p->nseg / p->per_row, K = p->per_row * p->D;
+    int fmt, I, O;
+    if (!coli_cuda_tensor_shape(dw, &fmt, &I, &O) || I != K || coli_cuda_tensor_device(dw) != c->device || coli_cuda_tensor_gemm_q8t_async(dw, nullptr, nullptr, rows, nullptr) <= 0)
+        return -1;
+    const uint8_t *iwp = nullptr;
+    int iO = 0;
+    if (iw) {
+        int f2, I2;
+        if (!iy || !coli_cuda_tensor_shape(iw, &f2, &I2, &iO) || I2 != K || coli_cuda_tensor_device(iw) != c->device ||
+            !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw))) return -1;
+    }
+    if ((pe->y_off + (size_t)pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes || (xt_off & 15) ||
+        xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (size_t)rows * iO * 4 > iy->bytes) ||
+        ((uintptr_t)fp(w) & 15) || ((uintptr_t)fp(y) & 15) || ((uintptr_t)fp(b) & 15) || (cb && ((uintptr_t)fp(cb) & 15))) return -1;
+    if (iw) cc_down_access(iy);
+    coli_launch(cc_applynorm_rq_k, dim3((unsigned)rows), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<int8_t *>(fpw(xt)) + xt_off, iwp, iO,
+                iw ? fpw(iy) : nullptr);
+    return launched(c, "apply and norm_rq") ? 1 : 0;
+}
+static int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !t || !xt || !y || n < 1) return c ? -1 : 0;
+    int fmt, I, O;
+    if (!coli_cuda_tensor_shape(t, &fmt, &I, &O) || coli_cuda_tensor_device(t) != c->device) return -1;
+    if (xt_off + cc_q8t_bytes(n, I) > xt->bytes || (size_t)n * O * 4 > y->bytes || (xt_off & 15)) return 0;
+    cc_down_access(y);
+    if (c->lost) return 0;
+    const int k = coli_cuda_tensor_gemm_q8t_async(t, y->d, reinterpret_cast<const char *>(fp(xt)) + xt_off, n, (void *)c->stream);
+    if (k > 0) { g_st.matmuls++; g_st.ops++; }
+    if (k == 0) c->lost = 1;
+    return k;
+}
 static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !y || !p || p->n < 1) return 0;
@@ -10133,5 +10302,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_attn_ep,
     cc_attn_q_rows,
     cc_mhc_mix_split,
+    cc_apply_norm_rq,
+    cc_matmul_q8t,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
