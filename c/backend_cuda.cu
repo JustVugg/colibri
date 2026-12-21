@@ -6313,6 +6313,49 @@ __global__ static void __launch_bounds__(256) pfg_few_k(const _Float16 *__restri
         if (lane == 0) y[(size_t)s * O + o] = v;
     }
 }
+/* pfg_few_k for a Q8_0 matrix (a hyper-connection's inject in a GGUF): a wave a row, a lane eight inputs a step (a
+ * quarter of a block: its codes times the block's scale), the sums down the wave */
+__global__ static void __launch_bounds__(256) pfg_few_q8_k(const _Float16 *__restrict__ xh, const uint8_t *__restrict__ W, float *__restrict__ y,
+                                                          int S, int I, int O) {
+    const int lane = threadIdx.x & 31, s = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (s >= S) return;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const _Float16 *xr = xh + (size_t)s * I;
+    const size_t rb = (size_t)(I / 32) * 34;
+    for (int k = 8 * lane; k < I; k += 256) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(xr + k);
+        typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+        const h2v p0 = __builtin_bit_cast(h2v, v.x), p1 = __builtin_bit_cast(h2v, v.y), p2 = __builtin_bit_cast(h2v, v.z), p3 = __builtin_bit_cast(h2v, v.w);
+        const float xf[8] = {(float)p0.x, (float)p0.y, (float)p1.x, (float)p1.y, (float)p2.x, (float)p2.y, (float)p3.x, (float)p3.y};
+        #pragma unroll
+        for (int o = 0; o < 8; o++) {
+            if (o >= O) break;
+            const uint8_t *blk = W + (size_t)o * rb + (size_t)(k / 32) * 34;
+            uint16_t dh;
+            __builtin_memcpy(&dh, blk, 2);
+            int8_t q[8];
+            __builtin_memcpy(q, blk + 2 + (k & 31), 8);
+            float dot = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) dot += xf[j] * (float)q[j];
+            acc[o] += __half2float(__ushort_as_half(dh)) * dot;
+        }
+    }
+    #pragma unroll
+    for (int o = 0; o < 8; o++) {
+        if (o >= O) break;
+        float v = acc[o];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) y[(size_t)s * O + o] = v;
+    }
+}
+/* COLI_CUDA_PFG_FEW_Q8=0: a Q8_0 matrix of up to 8 outputs not taken from f16 rows (its read from the floats again) */
+static int pfg_few_q8_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_FEW_Q8"); on = !(e && *e == '0'); }
+    return on;
+}
 /* a prompt chunk's rows from f16 rows (xg: a norm's published copy or the caller's): the matrix cores' GEMM, a float
  * matrix of up to 8 outputs (an inject) on pfg_few_k. 1 done, 0 failed, -1 not taken */
 static int pfg_from_h(DeviceContext *ctx, ColiCudaTensor *t, float *y, const _Float16 *xg, int S, cudaStream_t st) {
@@ -6323,6 +6366,10 @@ static int pfg_from_h(DeviceContext *ctx, ColiCudaTensor *t, float *y, const _Fl
     if (t->fmt == 0 && t->O <= 8 && t->weights && !t->scales && !((uintptr_t)t->weights & 15)) {
         coli_launch(pfg_few_k, dim3((unsigned)((S + 7) / 8)), 256, 0, st, xg, (const float *)t->weights, y, S, t->I, t->O);
         return cuda_ok(cudaGetLastError(), "f16 rows' few-output gemm launch") ? 1 : 0;
+    }
+    if (t->fmt == 108 && t->O <= 8 && t->I % 32 == 0 && pfg_few_q8_on() && (size_t)t->row_words * 4 == (size_t)(t->I / 32) * 34) {
+        coli_launch(pfg_few_q8_k, dim3((unsigned)((S + 7) / 8)), 256, 0, st, xg, (const uint8_t *)t->weights, y, S, t->I, t->O);
+        return cuda_ok(cudaGetLastError(), "f16 rows' few-output Q8_0 gemm launch") ? 1 : 0;
     }
     if (t->fmt < 100 || !bd_table(ctx)) return -1;
     return pfg_gemm(ctx, t, y, nullptr, S, st, xg) ? 1 : -1;
