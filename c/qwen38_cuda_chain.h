@@ -2587,6 +2587,99 @@ static inline const float *q38cc_rope_den(const Cfg *c, int half) {
  * 10689-token prompt 12.53 / 12.47 -> 12.28 / 12.12 s (Qwen3.8 Flash Next UD-IQ3_XXS, Radeon 8060S); on Linux, where
  * the reads at the layer cost little, the thread took 30-50 ms of a 12564-token prompt's 3.5 s (Qwen4, RTX PRO 4000).
  * COLI_CUDA_LM_PLE_EARLY=1 / 0: always / the rows read at the PLE layer, chunk by chunk */
+#ifdef _WIN32
+/* The rows read as an n-gram table reader with direct I/O reads them: each 4 KiB page that holds some (8 KiB where a row
+ * crosses into the next) read once from the part opened unbuffered and overlapped, 8 threads each with its own handle,
+ * completion port and 32 reads in flight (256 in all), the rows decoded from the page as each read completes. The
+ * buffered reads of 90-byte rows, a few in flight a thread, kept the drive at a low queue depth: a 10689-token prompt's
+ * 170992 rows took 997 ms, 358 of them waited for by the card. 1 read, 0 not (any failure: the caller's reads).
+ * COLI_CUDA_LM_PLE_DIRECT=0: the buffered reads */
+typedef struct { uint64_t page; uint32_t len; int64_t k0, k1; } Q38ccPleJob;
+typedef struct { OVERLAPPED ov; int64_t job; } Q38ccPleReq;
+#define Q38CC_PLE_NT 8
+#define Q38CC_PLE_QD 32
+static int q38cc_ple_direct(Model *m, const int64_t *rows, int64_t total, float *buf) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_DIRECT"); on = !(e && *e == '0'); }
+    const gguf_tensor *t = m->ple_gg;
+    if (!on || !t || total < 1) return 0;
+    const gguf_ctx *g = q38_gg_ctx_of(t);
+    const int64_t dim = m->c.ngram_head_dim, rb = gq_row_bytes(t->type, dim);
+    if (rb <= 0 || rb > 4096 || !g->paths || !g->paths[t->file]) return 0;
+    const char *path = g->paths[t->file];
+    Q38PleRef *refs = (Q38PleRef *)malloc((size_t)total * sizeof *refs);
+    Q38ccPleJob *jobs = (Q38ccPleJob *)malloc((size_t)total * sizeof *jobs);
+    if (!refs || !jobs) { free(refs); free(jobs); return 0; }
+    for (int64_t i = 0; i < total; i++) {
+        if (rows[i] < 0 || rows[i] >= t->ne[1]) { free(refs); free(jobs); return 0; }
+        refs[i].row = rows[i]; refs[i].at = i;
+    }
+    qsort(refs, (size_t)total, sizeof *refs, q38_ple_ref_cmp);
+    int64_t nj = 0;
+    for (int64_t k = 0; k < total; k++) {   /* a row in the last job's page(s) joins it, else a job of its own */
+        const uint64_t off = t->off + (uint64_t)refs[k].row * (uint64_t)rb;
+        if (nj && off >= jobs[nj - 1].page && off + (uint64_t)rb <= jobs[nj - 1].page + jobs[nj - 1].len) { jobs[nj - 1].k1 = k + 1; continue; }
+        const uint64_t page = off & ~(uint64_t)4095;
+        jobs[nj].page = page; jobs[nj].len = off + (uint64_t)rb <= page + 4096 ? 4096u : 8192u; jobs[nj].k0 = k; jobs[nj].k1 = k + 1;
+        nj++;
+    }
+    int fail = 0;
+    #pragma omp parallel num_threads(Q38CC_PLE_NT) reduction(|:fail)
+    {
+        const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+        const int64_t j0 = nj * tid / nt, j1 = nj * (tid + 1) / nt;
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
+        HANDLE port = h != INVALID_HANDLE_VALUE ? CreateIoCompletionPort(h, NULL, 0, 1) : NULL;
+        uint8_t *slab = port ? (uint8_t *)VirtualAlloc(NULL, (size_t)Q38CC_PLE_QD * 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+        Q38ccPleReq req[Q38CC_PLE_QD];
+        int freel[Q38CC_PLE_QD], nfree = 0, inflight = 0, bad = !slab;
+        for (int i = Q38CC_PLE_QD - 1; i >= 0; i--) freel[nfree++] = i;
+        int64_t next = j0;
+        while (!bad && (next < j1 || inflight > 0)) {
+            while (!bad && next < j1 && nfree > 0) {   /* the queue kept full */
+                const int r = freel[--nfree];
+                memset(&req[r].ov, 0, sizeof req[r].ov);
+                req[r].ov.Offset = (DWORD)(jobs[next].page & 0xFFFFFFFFu); req[r].ov.OffsetHigh = (DWORD)(jobs[next].page >> 32);
+                req[r].job = next;
+                if (!ReadFile(h, slab + (size_t)r * 8192, jobs[next].len, NULL, &req[r].ov) && GetLastError() != ERROR_IO_PENDING) {
+                    freel[nfree++] = r; bad = 1; break;
+                }
+                inflight++; next++;
+            }
+            if (inflight == 0) break;
+            OVERLAPPED_ENTRY done[Q38CC_PLE_QD];
+            ULONG nd = 0;
+            if (!GetQueuedCompletionStatusEx(port, done, Q38CC_PLE_QD, &nd, INFINITE, FALSE)) { bad = 1; break; }
+            for (ULONG i = 0; i < nd; i++) {
+                Q38ccPleReq *q = (Q38ccPleReq *)done[i].lpOverlapped;
+                const int r = (int)(q - req);
+                const Q38ccPleJob *jb = &jobs[q->job];
+                const DWORD got = done[i].dwNumberOfBytesTransferred;
+                for (int64_t k = jb->k0; k < jb->k1 && !bad; k++) {
+                    const uint64_t in = t->off + (uint64_t)refs[k].row * (uint64_t)rb - jb->page;
+                    if (in + (uint64_t)rb > got ||
+                        gq_dequant_row(t->type, slab + (size_t)r * 8192 + in, buf + (size_t)refs[k].at * dim, (int)dim)) bad = 1;
+                }
+                freel[nfree++] = r; inflight--;
+            }
+        }
+        while (inflight > 0) {   /* a failure: the reads in flight drained before their buffers go */
+            OVERLAPPED_ENTRY done[Q38CC_PLE_QD];
+            ULONG nd = 0;
+            if (!GetQueuedCompletionStatusEx(port, done, Q38CC_PLE_QD, &nd, INFINITE, FALSE)) break;
+            inflight -= (int)nd;
+        }
+        if (slab) VirtualFree(slab, 0, MEM_RELEASE);
+        if (port) CloseHandle(port);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        fail |= bad;
+    }
+    free(refs); free(jobs);
+    if (!fail) __atomic_fetch_add(&m->ple_rows_wanted, (uint64_t)total, __ATOMIC_RELAXED);
+    return !fail;
+}
+#endif
 typedef struct { pthread_t th; int live, S; Model *m; const int *ids; float *buf; } Q38ccPlePf;
 static Q38ccPlePf g_q38cc_plepf;
 static void *q38cc_plepf_main(void *arg) {
@@ -2597,11 +2690,17 @@ static void *q38cc_plepf_main(void *arg) {
     int64_t *rows = (int64_t *)malloc((size_t)total * sizeof(int64_t));
     if (buf && rows) {
         q38_ple_hash_rows(m, f->ids, f->S, rows);
+        int got = 0;
+#ifdef _WIN32
+        got = q38cc_ple_direct(m, rows, total, buf);
+#endif
         const gguf_tensor *t = m->ple_gg; const int64_t rb = gq_row_bytes(t->type, c->ngram_head_dim);
-        #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < total; i++)
-            if (rows[i] >= 0 && rows[i] < t->ne[1]) gguf_advise(q38_gg_ctx_of(t), t, rows[i] * rb, rb);
-        if (!q38_ple_coalesced(m, rows, total, buf)) {
+        if (!got) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < total; i++)
+                if (rows[i] >= 0 && rows[i] < t->ne[1]) gguf_advise(q38_gg_ctx_of(t), t, rows[i] * rb, rb);
+        }
+        if (!got && !q38_ple_coalesced(m, rows, total, buf)) {
             #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < total; i++) q38_ple_row(m, rows[i], buf + i * dim);
         }
