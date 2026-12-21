@@ -461,25 +461,25 @@ make qwen36 VK=1                          # ساخت یک موتور؛ در ای
 
 ## مستندات
 
-| topic | doc |
+| موضوع | doc |
 |---|---|
-| The one-step setup and the manual install, every platform | [quickstart.md](docs/quickstart.md) |
-| Setting up through an AI assistant, and the MCP server | [AI_SETUP.md](docs/AI_SETUP.md), [MCP_SERVER.md](docs/MCP_SERVER.md) |
-| The API: OpenAI, Anthropic, tools, KV slots | [api.md](docs/api.md) |
-| System One and the decision models | [systemone.md](docs/systemone.md), [laya.md](docs/laya.md), [gliner_decide.md](docs/gliner_decide.md), [clef.md](docs/clef.md) |
-| GGUF files: the architectures, the two modes, what each engine does with the blocks | [gguf.md](docs/gguf.md) |
-| The models on the Qwen3.6 engine (Flint, Muse Spark Open, LFM3-VL) and Mistral-Large-4 | [qwen36.md](docs/qwen36.md), [mistral-large4.md](docs/mistral-large4.md) |
-| The chat UI (`coli ui`) | [ui/README.md](ui/README.md) |
-| The terminal UI (`coli tui`) | [tui.md](docs/tui.md) |
-| Vulkan: the expert tier, the dense chain, cards without Resizable BAR | [vulkan.md](docs/vulkan.md) |
-| CUDA, and Qwen3.6's CUDA tier | [cuda.md](docs/cuda.md), [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
-| Apple Silicon, Windows | [metal.md](docs/metal.md), [windows.md](docs/windows.md) |
-| Tuning, the learning cache, prefetch | [tuning.md](docs/tuning.md) |
-| Speculative decoding: the MTP heads, prompt lookup, the gate | [speculative.md](docs/speculative.md) |
-| Several SSDs, several machines | [multidisk.md](docs/multidisk.md), [cluster.md](docs/cluster.md) |
-| Benchmarks and how to measure | [benchmarks.md](docs/benchmarks.md), [benchmarking.md](docs/benchmarking.md) |
-| Every option and environment variable | [SETTINGS.md](docs/SETTINGS.md), [ENVIRONMENT.md](docs/ENVIRONMENT.md) |
-| Grammar-forced drafts, and the experimental embedding ABIs | [grammar-draft.md](docs/grammar-draft.md), [segment-runtime.md](docs/segment-runtime.md), [edge-runtime.md](docs/edge-runtime.md) |
+| راه‌اندازی یک‌مرحله‌ای و نصب دستی در همه سیستم‌عامل‌ها | [quickstart.md](docs/quickstart.md) |
+| راه‌اندازی با دستیار هوش مصنوعی و سرور MCP | [AI_SETUP.md](docs/AI_SETUP.md), [MCP_SERVER.md](docs/MCP_SERVER.md) |
+| رابط برنامه‌نویسی (API): ‏OpenAI، ‏Anthropic، ابزارها و جایگاه‌های KV | [api.md](docs/api.md) |
+| سامانه System One و مدل‌های تصمیم‌گیری | [systemone.md](docs/systemone.md), [laya.md](docs/laya.md), [gliner_decide.md](docs/gliner_decide.md), [clef.md](docs/clef.md) |
+| فایل‌های GGUF: معماری‌ها، دو حالت و نحوه پردازش بلوک‌ها توسط هر موتور | [gguf.md](docs/gguf.md) |
+| مدل‌های مبتنی بر موتور Qwen3.6 (‏Flint، ‏Muse Spark Open و ‏LFM3-VL) و ‏Mistral-Large-4 | [qwen36.md](docs/qwen36.md), [mistral-large4.md](docs/mistral-large4.md) |
+| رابط کاربری گفت‌وگو (`coli ui`) | [ui/README.md](ui/README.md) |
+| رابط کاربری ترمینال (`coli tui`) | [tui.md](docs/tui.md) |
+| Vulkan: سطح متخصص‌ها، زنجیره متراکم و کارت‌های گرافیکی بدون Resizable BAR | [vulkan.md](docs/vulkan.md) |
+| CUDA و سطح CUDA در Qwen3.6 | [cuda.md](docs/cuda.md), [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
+| پردازنده‌های Apple Silicon و سیستم‌عامل Windows | [metal.md](docs/metal.md), [windows.md](docs/windows.md) |
+| تنظیمات بهینه‌سازی، حافظه نهان یادگیری و پیش‌واکشی (Prefetch) | [tuning.md](docs/tuning.md) |
+| رمزگشایی حدسی: سرشاخه‌های MTP، جست‌وجوی prompt و دروازه کنترل | [speculative.md](docs/speculative.md) |
+| استفاده از چند SSD و چند دستگاه | [multidisk.md](docs/multidisk.md), [cluster.md](docs/cluster.md) |
+| معیارهای سنجش عملکرد و روش اندازه‌گیری | [benchmarks.md](docs/benchmarks.md), [benchmarking.md](docs/benchmarking.md) |
+| همه گزینه‌ها و متغیرهای محیطی | [SETTINGS.md](docs/SETTINGS.md), [ENVIRONMENT.md](docs/ENVIRONMENT.md) |
+| پیش‌نویس‌های مبتنی بر دستور زبان و رابط‌های دودویی آزمایشی تعبیه‌سازی (Embedding ABI) | [grammar-draft.md](docs/grammar-draft.md), [segment-runtime.md](docs/segment-runtime.md), [edge-runtime.md](docs/edge-runtime.md) |
 
 ## ساختار مخزن
 
