@@ -8294,16 +8294,23 @@ static void q38_mtp_igpu_defaults(Model *m){
 }
 
 /* The values for the MTP head beside the CUDA chain with its layer and its routed experts on the
- * card (q38cc_head_card): the reference engine's window (its --spec 3 --spec-min-p 0.5): up to two
- * drafts a verify, each verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
+ * card (q38cc_head_card): a window of --spec 3 --spec-min-p 0.5: up to two drafts a verify, each
+ * verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
  * Qwen4-35B-A3B IQ3_XXS on an RTX PRO 4000, the whole card, decode tok/s against three drafts by the
  * gate's depth (spec_gate_pick_p): answers 135.6/150.9 -> 136.3/152.3, a 12k prompt 125.0/126.0 ->
- * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override
- * them (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
+ * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. HIP (coli_hip.dll): --spec 4's three drafts under the
+ * same 0.5. Radeon 8060S (gfx1151), Qwen3.8 Flash Next UD-IQ3_XXS, two fixed questions twice, in
+ * turn, tokens a second of the device's time: 61.0/61.3 -> 65.1/66.0 and 54.4/50.3 -> 54.5/51.1, the
+ * four answers 10.1 -> 9.8 s. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override them
+ * (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
 static void q38_mtp_card_defaults(Model *m){
     const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP"),*minp=getenv("Q38_MTP_MINP");
     m->mtp_minp=minp&&*minp?(float)atof(minp):0.5f;
+#ifdef COLI_HIP_DLL   /* the host of coli_hip.dll (Windows) */
+    if(!(drafts&&*drafts))m->mtp_drafts=3;
+#else
     if(!(drafts&&*drafts))m->mtp_drafts=m->mtp_minp>0.f?2:3;
+#endif
     if(!(pstep&&*pstep))m->mtp_pstep=1;
     fprintf(stderr,"[qwen38] MTP drafts per verify %d, verified while each one's probability is at least %.2f (the head on the card; "
                    "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",m->mtp_drafts,m->mtp_minp);
