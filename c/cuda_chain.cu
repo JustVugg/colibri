@@ -2915,6 +2915,108 @@ __global__ static void __launch_bounds__(128) cc_dnprep_k(const float *__restric
     bd[2 * i] = 1.f / (1.f + expf(-bv));
     bd[2 * i + 1] = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
 }
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+/* A prompt chunk's rows on gfx11's waves (wave32), the recurrence with four lanes a column: a block 32 of a value head's
+ * columns (VD / 32 blocks a head), lane g of a column holding its state rows 32 g .. 32 g + 31 in registers, so a row
+ * needs no barrier: the four k . s and q . s partials meet by shuffles, added in the order 0 + 1 + 2 + 3. q and k
+ * (cc_dnprep_k's, normalised), v, beta and decay staged in shared memory four rows at a time, the next four read into
+ * registers while these run. cc_dnrec_rows_k's arithmetic (s *= decay, delta = (v - k . s) beta, s += k delta,
+ * o = q . s), the dots summed in four parts; the gated norm after it (cc_dnnorm_k). KD 128. Grid VH * (VD / 32),
+ * 128 threads. */
+template <bool SNAP>
+__global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__restrict__ cv, const float *__restrict__ qk,
+        const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
+    constexpr int KD = 128, HT = 4, QRS = 36, QPF = HT * 2 * KD / 4 / 128;
+    __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];
+    __shared__ float sgb[2][2][HT];
+    __shared__ float sv[2][HT][32];
+    const int nvb = p.VD / 32, h = blockIdx.x / nvb, cb = blockIdx.x % nvb;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * 32 + cl;
+    const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
+    const int T = p.S;
+    float sr[32];
+    const size_t sb = (size_t)p.st_off + (size_t)h * KD * p.VD + col;
+    #pragma unroll
+    for (int r = 0; r < 32; r++) sr[r] = st[sb + (size_t)(g * 32 + r) * p.VD];
+    float4 pf[QPF];
+    float pv[HT], pgb = 0.f;
+    auto fetch = [&](int c) {
+        const int t0 = c * HT;
+        #pragma unroll
+        for (int u = 0; u < QPF; u++) {
+            const int i = tid + u * 128;
+            const int tt = i / (2 * KD / 4), rem = i % (2 * KD / 4), part = rem / (KD / 4), r4 = rem % (KD / 4);
+            const int t = t0 + tt;
+            pf[u] = t < T ? *reinterpret_cast<const float4 *>(qk + ((size_t)(t * 2 + part) * p.KH + kh) * KD + r4 * 4)
+                          : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (g == 0) {
+            #pragma unroll
+            for (int tt = 0; tt < HT; tt++) {
+                const int t = t0 + tt;
+                pv[tt] = t < T ? cv[p.cv_off + (size_t)t * p.cv_row + 2 * p.Ktot + h * p.VD + col] : 0.f;
+            }
+        }
+        if (tid < 2 * HT) {
+            const int t = t0 + (tid % HT);
+            pgb = t < T ? bd[((size_t)t * p.VH + h) * 2 + (tid < HT ? 1 : 0)] : 0.f;   /* decay | beta */
+        }
+    };
+    const int src0 = lane & 7, nch = (T + HT - 1) / HT;
+    if (nch > 0) fetch(0);
+    for (int c = 0; c < nch; c++) {
+        const int b = c & 1;
+        if (g == 0) {
+            #pragma unroll
+            for (int tt = 0; tt < HT; tt++) sv[b][tt][cl] = pv[tt];
+        }
+        #pragma unroll
+        for (int u = 0; u < QPF; u++) {
+            const int i = tid + u * 128;
+            const int tt = i / (2 * KD / 4), rem = i % (2 * KD / 4), part = rem / (KD / 4), r4 = rem % (KD / 4);
+            const int row = r4 * 4;
+            *reinterpret_cast<float4 *>(&sqk[b][tt][part][(row >> 5) * QRS + (row & 31)]) = pf[u];
+        }
+        if (tid < 2 * HT) sgb[b][tid / HT][tid % HT] = pgb;
+        __syncthreads();
+        if (c + 1 < nch) fetch(c + 1);
+        const int t0 = c * HT, nt = T - t0 < HT ? T - t0 : HT;
+        for (int tt = 0; tt < nt; tt++) {
+            float kk[32], qq[32];
+            {
+                const float4 *k4 = reinterpret_cast<const float4 *>(&sqk[b][tt][1][g * QRS]);
+                const float4 *q4 = reinterpret_cast<const float4 *>(&sqk[b][tt][0][g * QRS]);
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const float4 a = k4[j], e = q4[j];
+                    kk[4 * j] = a.x; kk[4 * j + 1] = a.y; kk[4 * j + 2] = a.z; kk[4 * j + 3] = a.w;
+                    qq[4 * j] = e.x; qq[4 * j + 1] = e.y; qq[4 * j + 2] = e.z; qq[4 * j + 3] = e.w;
+                }
+            }
+            const float decay = sgb[b][0][tt];
+            float kv = 0.f;
+            #pragma unroll
+            for (int r = 0; r < 32; r++) { sr[r] *= decay; kv += kk[r] * sr[r]; }
+            const float kvs = ((__shfl(kv, src0, 32) + __shfl(kv, src0 + 8, 32)) + __shfl(kv, src0 + 16, 32)) + __shfl(kv, src0 + 24, 32);
+            const float delta = (sv[b][tt][cl] - kvs) * sgb[b][1][tt];
+            float o = 0.f;
+            #pragma unroll
+            for (int r = 0; r < 32; r++) sr[r] += kk[r] * delta;
+            #pragma unroll
+            for (int r = 0; r < 32; r++) o += qq[r] * sr[r];
+            const float os = ((__shfl(o, src0, 32) + __shfl(o, src0 + 8, 32)) + __shfl(o, src0 + 16, 32)) + __shfl(o, src0 + 24, 32);
+            if (g == 0) y[p.y_off + (size_t)(t0 + tt) * p.y_row + h * p.VD + col] = os;
+            if (SNAP && t0 + tt == p.snap_row) {
+                #pragma unroll
+                for (int r = 0; r < 32; r++) snap[(size_t)p.snap_off + (size_t)h * KD * p.VD + (size_t)(g * 32 + r) * p.VD + col] = sr[r];
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 32; r++) st[sb + (size_t)(g * 32 + r) * p.VD] = sr[r];
+}
+#endif
 /* A prompt chunk's rows with the state spread over the device and in registers: cc_dnrec_rows_k gives
  * a value head one block of 128 (a column of the state a thread, every row's KD products in turn
  * against q and k in shared memory, and one block on each of 32 multiprocessors). Here P threads
@@ -7569,6 +7671,34 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
         return launched(c, "dnrec norm");
     }
 rows:
+#endif
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    /* COLI_CUDA_DNREC_QUAD (on): a prompt chunk's rows four lanes a column (cc_dnrec_quad_k), q and k prepared once
+     * (cc_dnprep_k) in the persistent scratch, the gated norm after it (cc_dnnorm_k) */
+    static int quad_on = -1;
+    if (quad_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_QUAD"); quad_on = !(e && *e == '0'); }
+    if (rows_on && quad_on && p->S >= CC_DNREC_ROWS && KD == 128 && p->VD % 32 == 0 && p->Ktot % 4 == 0) {
+        const size_t nq = (size_t)p->S * 2 * p->KH * KD, nbd = (size_t)p->S * p->VH * 2, need = (nq + nbd) * sizeof(float);
+        if (need > c->dn_scr_bytes || !c->dn_scr) {
+            const bool capturing = c->capturing;
+            float *np = nullptr;
+            if (!capturing && (!c->dn_scr || c->adec_n_old < 4) && cudaMalloc((void **)&np, need) == cudaSuccess) {
+                if (c->dn_scr) c->adec_old[c->adec_n_old++] = c->dn_scr;
+                c->dn_scr = np; c->dn_scr_bytes = need;
+            } else (void)cudaGetLastError();
+        }
+        if (need <= c->dn_scr_bytes && c->dn_scr) {
+            float *qk = c->dn_scr;
+            const int nvb = (p->S * 2 * p->KH + 3) / 4, nbb = (p->S * p->VH + 127) / 128;
+            coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
+            const unsigned gq = (unsigned)(p->VH * (p->VD / 32));
+            if (p->snap_row >= 0) coli_launch(cc_dnrec_quad_k<true>, gq, 128, 0, c->stream, a, (const float *)qk, (const float *)(qk + nq), s, yy, sn, *p);
+            else coli_launch(cc_dnrec_quad_k<false>, gq, 128, 0, c->stream, a, (const float *)qk, (const float *)(qk + nq), s, yy, sn, *p);
+            if (!launched(c, "dnrec quad")) return 0;
+            coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
+            return launched(c, "dnrec norm");
+        }
+    }
 #endif
     if (rows_on && p->S >= CC_DNREC_ROWS) {   /* a prompt chunk's rows, a block at a time */
         switch (KD) {
