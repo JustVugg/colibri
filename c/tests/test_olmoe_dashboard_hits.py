@@ -25,7 +25,8 @@ MAXTOK = 3
 
 def one_turn(prompt=b"abcabcabc"):
     """Run the engine in serve mode, submit one prompt, return the protocol
-    lines of the turn (DATA payloads consumed) up to and including HITS.
+    lines from READY (DATA payloads consumed) up to and including the grid the
+    engine resends after the turn's HITS.
     stdin stays open for the whole turn: the engine polls it per token and an
     EOF there is a cancel, which is what a `printf | ./olmoe` pipe gets."""
     env = dict(os.environ, SNAP=str(FIXTURE), SERVE="1")
@@ -41,7 +42,7 @@ def one_turn(prompt=b"abcabcabc"):
                 break
         p.stdin.write(f"SUBMIT 7 0 {len(prompt)} {MAXTOK} 0 1\n".encode() + prompt + b"\n")
         p.stdin.flush()
-        lines = []
+        lines, hits = [], False
         for _ in range(200):
             line = p.stdout.readline()
             if not line:
@@ -54,9 +55,10 @@ def one_turn(prompt=b"abcabcabc"):
                 p.stdout.readline()
                 continue
             lines.append(text)
-            if kind == "HITS":
+            hits = hits or kind == "HITS"
+            if hits and kind == "EMAP":
                 return lines
-        raise RuntimeError("no HITS within 200 lines after SUBMIT:\n" + "\n".join(lines[-10:]))
+        raise RuntimeError("no HITS and grid within 200 lines after SUBMIT:\n" + "\n".join(lines[-10:]))
     finally:
         p.stdin.close()
         try:
@@ -94,6 +96,27 @@ class OlmoeDashboardHitsTest(unittest.TestCase):
         self.assertEqual(len(hexs), ((int(rows) * int(cols) + 7) // 8) * 2)
         self.assertNotEqual(int(hexs, 16), 0,
                             "a 9-token prompt through MoE layers routed no expert at all")
+
+    def test_tiers_counts_the_grid(self):
+        """#3523: the Monitor's VRAM, RAM and disk figures are TIERS's, the grid's colours EMAP's,
+        at boot and after the turn. TIERS printed VRAM 0 while EMAP coloured the device's experts:
+        the two count the same experts now, each once."""
+        pairs, tiers = [], None
+        for line in self.lines:
+            if line.startswith("TIERS "):
+                tiers = line.split()
+            elif line.startswith("EMAP ") and tiers:
+                pairs.append((tiers, line.split()))
+                tiers = None
+        self.assertEqual(len(pairs), 2, "a TIERS before each grid: at boot and after the turn")
+        for tiers, (_, rows, cols, hexs) in pairs:
+            codes = [int(hexs[k:k + 2], 16) >> 6 for k in range(0, len(hexs), 2)]
+            self.assertEqual([int(x) for x in tiers[1:4]], [codes.count(2), codes.count(1), codes.count(0)],
+                             "TIERS vram ram disk against EMAP")
+            self.assertEqual(sum(int(x) for x in tiers[1:4]), int(rows) * int(cols))
+            if int(tiers[1]) == 0:
+                self.assertEqual(float(tiers[4]), 0.0, "no VRAM GB without VRAM experts")
+        self.assertGreater(int(pairs[1][0][1]) + int(pairs[1][0][2]), 0, "the turn's experts held after it")
 
     def test_prof_still_has_its_ten_fields(self):
         prof = self.line("PROF")

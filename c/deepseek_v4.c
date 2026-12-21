@@ -11883,26 +11883,38 @@ int COLI_V4_ROWS16_STORE_OPEN(
  *
  * The serve unit (COLI_V4_UNIT_GENERATE_STATS) calls these at turn
  * boundaries; the per-expert state lives here, so the store emits them.
- * V4 is CPU-only, so the VRAM tier is always 0 and "ram" means "resident in
- * the expert-store cache slots". Heat is the cumulative routing-selection
+ * "vram" counts the experts the device tier holds (Vulkan or CUDA), "ram" the
+ * ones resident in the expert-store cache slots and not on the device, each
+ * expert once, as EMAP colours it. Heat is the cumulative routing-selection
  * count (capped at 63, matching the GLM map's low-6-bit field).
  * ---------------------------------------------------------------------- */
+
+/* an expert's tier on the map: 0 disk, 1 the store's RAM slots, 2 the device (state->mutex held) */
+static int v4_store_tier(V4ExpertStoreState *state, int layer, int expert) {
+    V4ExpertSlot *slot = indexed_expert_slot(state, (ColiExpertKey){layer, expert});
+    int tier = slot && slot->slab && slot->expert == expert;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (coli_v4_expert_store_device_tier &&
+        coli_v4_expert_store_device_tier(layer, expert))
+        tier = 2;   /* on the device */
+#endif
+    return tier;
+}
 
 void coli_v4_expert_store_emit_tiers(ColiExpertStore *store) {
     V4ExpertStoreState *state;
     if (!store || !store->state) return;
     state = store->state;
-    int resident = 0;
+    int tiers[3] = {0, 0, 0};
     pthread_mutex_lock(&state->mutex);
-    for (int i = 0; i < state->layers * state->slots_per_layer; i++)
-        if (state->slots[i].slab && state->slots[i].expert >= 0) resident++;
+    for (int layer = 0; layer < state->layers; layer++)
+        for (int expert = 0; expert < state->experts_per_layer; expert++)
+            tiers[v4_store_tier(state, layer, expert)]++;
     pthread_mutex_unlock(&state->mutex);
-    int total = state->layers * state->experts_per_layer;
-    int ram = resident, disk = total - ram;
-    if (ram < 0) ram = 0;
-    if (disk < 0) disk = 0;
-    printf("TIERS 0 %d %d 0.00 %.2f\n", ram, disk,
-           (double)resident * state->record_bytes / 1e9);
+    /* the device holds an expert's record as the store's slot does */
+    printf("TIERS %d %d %d %.2f %.2f\n", tiers[2], tiers[1], tiers[0],
+           (double)tiers[2] * state->record_bytes / 1e9,
+           (double)tiers[1] * state->record_bytes / 1e9);
     fflush(stdout);
 }
 
@@ -11917,14 +11929,7 @@ void coli_v4_expert_store_emit_emap(ColiExpertStore *store) {
     pthread_mutex_lock(&state->mutex);
     for (size_t i = 0; i < cells; i++) {
         int layer = (int)(i / (size_t)cols), expert = (int)(i % (size_t)cols);
-        V4ExpertSlot *slot = indexed_expert_slot(
-            state, (ColiExpertKey){layer, expert});
-        int tier = slot && slot->slab && slot->expert == expert;
-#if defined(COLI_VULKAN) || defined(COLI_CUDA)
-        if (coli_v4_expert_store_device_tier &&
-            coli_v4_expert_store_device_tier(layer, expert))
-            tier = 2;   /* on the Vulkan device */
-#endif
+        int tier = v4_store_tier(state, layer, expert);
         int heat = state->eheat ? state->eheat[i] : 0;
         if (heat > 63) heat = 63;
         int b = (tier << 6) | heat;
