@@ -2597,17 +2597,27 @@ static int pool_blocks(int kind) {
  * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
  * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
  * before's sum about half the time), said once. 0: the steps run on the timelines instead
- * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
-static int ev_probe_run(void);
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). A frame that started only after the 2 s
+ * and then ran to its end says nothing either way: the device was busy (the tier's warm start
+ * copying its experts on the same device), so the probe runs again, up to EV_PROBE_TRIES times.
+ * An RX 6650 XT (RADV) found its frame late in 4 of 15 starts and took the timelines: 9 to 16
+ * tok/s against 17 to 25. */
+#define EV_PROBE_TRIES 4
+static int ev_probe_run(int last);
 /* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
  * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
 static int ev_probe(void) {
     const int up = pool_blocks(VKC_UP);
-    const int ok = ev_probe_run();
+    int ok = -1;
+    for (int t = 1; t <= EV_PROBE_TRIES && ok < 0; t++) {
+        ok = ev_probe_run(t == EV_PROBE_TRIES);
+        if (ok < 0) fprintf(stderr, "[VK] chain: the event probe's frame started after 2 s (the device busy); probing again\n");
+    }
     if (!up) pool_trim(VKC_UP);
-    return ok;
+    return ok > 0;
 }
-static int ev_probe_run(void) {
+/* 1 held, 0 not; -1 the frame started late and ran through (not `last`: the probe again) */
+static int ev_probe_run(int last) {
     if (KC.cur >= 0 || KC.lost) return 0;
     VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
@@ -2653,6 +2663,7 @@ static int ev_probe_run(void) {
     for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
     vkc_free(b); vkc_free(u); vkc_free(o);
     const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (!last && done && started == 0 && after == 2) return -1;
     if (done && started == 1 && held == 1 && after == 2 && !fresh)
         fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
                 "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");

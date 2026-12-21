@@ -670,6 +670,21 @@ def gguf_parts(first):
     return ["%s-%05d-of-%s.gguf" % (m.group(1), i, m.group(3)) for i in range(1, int(m.group(3)) + 1)] if m else [first]
 
 
+def files_signature(path, parts=None):
+    """What the files of a model folder look like now (name, size, time): the cached geometry
+    holds only while they do. A folder is read while it is still downloading too."""
+    out = []
+    names = [os.path.join(path, f) for f in os.listdir(path)
+             if f == "config.json" or f.endswith(".safetensors") or f.startswith("experts-")]
+    for p in sorted(names) + list(parts or []):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.append([os.path.basename(p), st.st_size, st.st_mtime_ns])
+    return out
+
+
 def local_geometry(path):
     """The same for a model folder on this disk: its shards, a linked GGUF, or the expert
     container next to the shards (Qwen3.8's experts-<format>, the one the gateway uses when it
@@ -682,10 +697,11 @@ def local_geometry(path):
         if gone:
             raise ValueError("manca il GGUF: %s" % gone[0])
     key = "local:" + path
+    sig = files_signature(path, parts)
     with _glock:
-        if key in GEO:
+        if key in GEO and GEO[key].get("files") == sig:
             return GEO[key]
-    g = {"source": "local"}
+    g = {"source": "local", "files": sig}
     g.update(geo_from_config(jload(os.path.join(path, "config.json"), {})))
     if parts:
         gg = gguf_geometry([(p, os.path.getsize(p), None) for p in parts])

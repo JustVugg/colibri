@@ -7,7 +7,9 @@ window; WSL agents open in a wsl.exe window. The UI runs in WSL or on Windows it
 from a Windows prompt, the desktop window): there WSL's agents are found and opened through
 wsl.exe in its default distribution, whose home this process writes through the
 wsl.localhost share. Each gets colibri through its own options and environment, never by
-rewriting the user's settings. The exception is pi, whose providers live
+rewriting the user's settings. On macOS the agents are found on the PATH of the user's login
+shell (as a new Terminal window has it) and open in a Terminal window through a .command
+script. The exception is pi, whose providers live
 only in ~/.pi/agent/models.json: there the provider that points at colibri gets the server's
 model added (the file copied aside first, nothing else in it touched).
 
@@ -16,7 +18,7 @@ before it calls launch(). launch() takes an agent from the list below, a model t
 server lists, a folder that exists and an API key of plain characters; nothing from the
 request reaches a command line unchecked, and the scripts it writes go to directories of
 this user's own."""
-import json, os, re, shutil, subprocess, threading, time, urllib.request
+import json, os, re, shutil, subprocess, sys, threading, time, urllib.request
 
 AGENTS = [
     {"id": "pi", "name": "Pi"},
@@ -30,7 +32,13 @@ WIRED = {"pi", "codex", "claude", "opencode", "openclaw", "hermes"}   # the ones
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9._-]{0,200}$")
 WINDIR_RE = re.compile(r"^[A-Za-z]:\\[^\"%&|<>^!\r\n]*$")   # nothing cmd would read as syntax
+MACDIR_RE = re.compile(r"^(~|/)[^\x00-\x1f\x7f]*$")   # an absolute path (or ~): the script quotes it
 ON_WIN = os.name == "nt"   # the UI on Windows itself: WSL only through wsl.exe
+ON_MAC = sys.platform == "darwin"
+
+
+def _on_mac():
+    return ON_MAC and not ON_WIN
 _cache = {"t": 0.0, "v": None}
 _lock = threading.Lock()
 _last_launch = [0.0]
@@ -125,10 +133,50 @@ def _detect_wsl():
     return found, meta
 
 
+# the user's login shell, interactive (nvm and the like load in ~/.zshrc): each agent's program
+# (whence -p in zsh, past an alias; command -v in bash and sh) and the PATH a Terminal window has
+_MAC_FIND = ('for a in pi codex claude opencode openclaw hermes; do '
+             'p=$(whence -p $a 2>/dev/null || command -v $a 2>/dev/null); '
+             'case "$p" in /*) echo "COLI_AGENT $a=$p";; esac; done; echo "COLI_PATH=$PATH"')
+_MAC_DIRS = ("~/.local/bin", "~/.opencode/bin", "~/.claude/local", "~/.bun/bin", "~/.npm-global/bin",
+             "/opt/homebrew/bin", "/usr/local/bin")
+
+
+def _detect_mac():
+    """({agent: its program}, the login shell's PATH or None)"""
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    if not os.path.isabs(shell) or not os.access(shell, os.X_OK):
+        shell = "/bin/zsh"
+    found, path = {}, None
+    for line in _run([shell, "-lic", _MAC_FIND], 30).splitlines():
+        m = re.match(r"^COLI_AGENT (\w+)=(/.+)$", line.strip())
+        if m and os.path.isfile(m.group(2)) and os.access(m.group(2), os.X_OK):
+            found[m.group(1)] = m.group(2)
+        elif line.startswith("COLI_PATH="):
+            path = line[len("COLI_PATH="):].strip() or None
+    # a shell that printed nothing (a broken rc file): this process's PATH and the usual folders
+    search = os.pathsep.join([os.environ.get("PATH", "")] + [os.path.expanduser(d) for d in _MAC_DIRS])
+    for a in AGENTS:
+        if a["id"] not in found:
+            p = shutil.which(a["id"], path=search)
+            if p:
+                found[a["id"]] = p
+    return found, path
+
+
 def detect(force=False):
     """[{id, name, installed, where ('windows'|'wsl'|None), path, wired}], cached 30 s"""
     with _lock:
         if not force and _cache["v"] and time.time() - _cache["t"] < 30:
+            return _cache["v"]
+        if _on_mac():
+            found, path = _detect_mac()
+            res = [{**a, "installed": a["id"] in found, "where": "mac" if a["id"] in found else None,
+                    "path": found.get(a["id"]), "wired": a["id"] in WIRED, "both": False} for a in AGENTS]
+            _cache.update(t=time.time(), mac_path=path,
+                          v={"agents": res, "win": {"path": None, "home": None, "temp": None},
+                             "wsl": {"distro": None, "home": None, "share": None},
+                             "mac": {"home": os.path.expanduser("~")}})
             return _cache["v"]
         win = _detect_windows() or {}
         wsl, wmeta = _detect_wsl()
@@ -166,7 +214,11 @@ def _pi_provider(models_json, base_v1, model, ctx, key):
             cfg = json.load(f)
     except FileNotFoundError:
         cfg = {}
+    if not isinstance(cfg, dict):
+        raise ValueError("il documento deve essere un oggetto JSON")
     provs = cfg.setdefault("providers", {})
+    if not isinstance(provs, dict):
+        raise ValueError("providers deve essere un oggetto JSON")
     name = next((n for n, p in provs.items() if isinstance(p, dict) and str(p.get("baseUrl", "")).rstrip("/") == base_v1), None)
     changed = False
     if name is None:
@@ -177,6 +229,8 @@ def _pi_provider(models_json, base_v1, model, ctx, key):
         provs[name] = {"baseUrl": base_v1, "api": "openai-completions", "apiKey": key or "colibri", "models": []}
         changed = True
     ms = provs[name].setdefault("models", [])
+    if not isinstance(ms, list):
+        raise ValueError("models deve essere una lista")
     if not any(isinstance(m, dict) and m.get("id") == model for m in ms):
         ms.append({"id": model, "name": model + " (colibri)", "reasoning": True, "input": ["text"],
                    "contextWindow": ctx, "maxTokens": max(1024, min(32768, ctx // 2))})
@@ -252,9 +306,18 @@ def _plan(agent, where, model, ctx, key, backend, ui):
     raise ValueError("agent not wired")
 
 
+def _opencode_major(a):
+    """opencode's major version where this process can run it (macOS, WSL from WSL, Windows from
+    Windows), else None"""
+    if not (a["where"] == "mac" or (a["where"] == "wsl") != ON_WIN):
+        return None
+    m = re.search(r"(\d+)\.\d+", _run([a["path"], "--version"], 30))
+    return int(m.group(1)) if m else None
+
+
 def launch(agent, model, folder, key, backend, ui):
     """Open `agent` in a new terminal window, pointed at colibri's `backend` with `model`, in
-    `folder` (a Windows path). Returns (ok, message)."""
+    `folder` (a Windows path; on macOS an absolute one). Returns (ok, message)."""
     if time.time() - _last_launch[0] < 2:
         return False, "un momento: un agente si sta già aprendo"
     info = detect()
@@ -273,13 +336,20 @@ def launch(agent, model, folder, key, backend, ui):
     if model not in models:
         return False, "il server colibri non ha il modello %s" % model
     ctx = models[model]
-    if not isinstance(folder, str) or not WINDIR_RE.match(folder):
+    if a["where"] == "mac":
+        if not isinstance(folder, str) or not MACDIR_RE.match(folder):
+            return False, "cartella non valida (un percorso completo, es. /Users/nome/progetto)"
+        ufolder = os.path.realpath(os.path.expanduser(folder))
+        if not os.path.isdir(ufolder):
+            return False, "la cartella %s non esiste" % folder
+    elif not isinstance(folder, str) or not WINDIR_RE.match(folder):
         return False, "cartella non valida (un percorso Windows, es. C:\\Users\\nome\\progetto)"
-    hfolder = _wslpath(folder)   # as this process opens it
-    if not hfolder or not os.path.isdir(hfolder):
-        return False, "la cartella %s non esiste" % folder
+    else:
+        hfolder = _wslpath(folder)   # as this process opens it
+        if not hfolder or not os.path.isdir(hfolder):
+            return False, "la cartella %s non esiste" % folder
+        ufolder = None
     wsl = info.get("wsl") or {}
-    ufolder = None
     if a["where"] == "wsl":   # as WSL has it
         ufolder = _wsl_path_of(wsl, folder) if ON_WIN else hfolder
         if not ufolder:
@@ -290,8 +360,14 @@ def launch(agent, model, folder, key, backend, ui):
                            "il suo 127.0.0.1. Con networkingMode=mirrored in %%USERPROFILE%%\\.wslconfig "
                            "(poi wsl --shutdown) WSL lo vede" % (a["name"], url))
     env, argv = _plan(agent, a["where"], model, ctx, key, backend, ui)
+    if agent == "opencode" and (_opencode_major(a) or 0) >= 2:
+        # opencode 2 has no -m on its main command, and its TUI talks to a background service
+        # that never sees this environment: a private server reads the config (its "model")
+        argv = ["--standalone"]
     # the agent's home: as the agent has it, and as this process writes its files
-    if a["where"] == "windows":
+    if a["where"] == "mac":
+        home_a = home_h = os.path.expanduser("~")
+    elif a["where"] == "windows":
         home_a = info["win"].get("home")
         home_h = _wslpath(home_a or "")
     else:
@@ -301,7 +377,12 @@ def launch(agent, model, folder, key, backend, ui):
         return False, "non trovo la cartella home"
     if agent == "pi":
         mj = os.path.join(home_h, ".pi", "agent", "models.json")
-        prov = _pi_provider(mj, backend.rstrip("/") + "/v1", model, ctx, key)
+        try:
+            prov = _pi_provider(mj, backend.rstrip("/") + "/v1", model, ctx, key)
+        except ValueError as e:
+            return False, "il file models.json di Pi non è valido: %s" % e
+        except OSError:
+            return False, "non riesco a leggere o aggiornare il file models.json di Pi"
         argv = ["--provider", prov, "--model", model]
     elif agent in ("openclaw", "hermes"):
         base_v1 = backend.rstrip("/") + "/v1"
@@ -310,12 +391,14 @@ def launch(agent, model, folder, key, backend, ui):
             env, argv = {"DO_NOT_TRACK": "1"}, ["--profile", "colibri", "chat"]
         else:
             d = _hermes_home(home_h, base_v1, model, ctx, key)
-            env = {"HERMES_HOME": home_a.rstrip("/") + "/.colibri/agents/hermes" if a["where"] == "wsl"
+            env = {"HERMES_HOME": home_a.rstrip("/") + "/.colibri/agents/hermes" if a["where"] in ("wsl", "mac")
                    else (_wslpath(d, to_unix=False) or d)}
             argv = []
     title = "colibri - " + a["name"]
     banner = "colibri: %s con %s su %s" % (a["name"], model, backend)
-    if a["where"] == "windows":
+    if a["where"] == "mac":
+        ok, msg = _open_mac(agent, a["path"], argv, env, ufolder, title, banner, _cache.get("mac_path"))
+    elif a["where"] == "windows":
         ok, msg = _open_windows(agent, a["path"], argv, env, folder, title, banner, info["win"])
     else:
         ok, msg = _open_wsl(agent, a["path"], argv, env, ufolder, title, banner, info["win"], wsl)
@@ -422,3 +505,31 @@ def _open_wsl(agent, path, argv, env, ufolder, title, banner, win, wsl):
         return False, "il nome della distribuzione WSL o la cartella home hanno caratteri che non so passare a cmd.exe"
     ok, err = _start(win, agent, title, "wsl.exe %s-- bash -l %s" % ("-d %s " % distro if distro else "", script))
     return (True, "aperto in una nuova finestra (WSL)") if ok else (False, err)
+
+
+def _open_mac(agent, path, argv, env, folder, title, banner, shell_path):
+    """a Terminal window running the agent: a .command script of this user's own, opened by
+    Terminal; the login shell's PATH (nvm, ~/.local/bin) and the agent's folder first"""
+    d = os.path.join(os.path.expanduser("~"), ".cache", "colibri-agents")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    script = os.path.join(d, agent + ".command")
+    lines = ["#!/bin/bash", "printf '\\033]0;%s\\007' " + _sq(title),
+             "export PATH=%s:%s" % (_sq(os.path.dirname(path)), _sq(shell_path) if shell_path else '"$PATH"')]
+    for k, v in env.items():
+        lines.append("export %s=%s" % (k, _sq(v)))
+    lines += ["cd %s || exit 1" % _sq(folder), "echo " + _sq(banner),
+              " ".join([_sq(path)] + [_sq(x) for x in argv]), 'exec "${SHELL:-/bin/zsh}" -l']
+    tmp = script + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o700)
+    os.replace(tmp, script)
+    try:
+        r = subprocess.run(["open", "-a", "Terminal", script], capture_output=True, text=True, timeout=15,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "non riesco ad aprire la finestra: %s" % e
+    if r.returncode != 0:
+        return False, "non riesco ad aprire la finestra: %s" % (r.stderr.strip() or r.returncode)
+    return True, "aperto in una nuova finestra del Terminale"

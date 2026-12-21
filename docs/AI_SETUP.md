@@ -301,4 +301,4 @@ says when the download is complete. Partial files end in `.part`.
 | `the <engine> CUDA build failed (full log: ...)` | the setup moved to the next backend; the log says why the CUDA build failed |
 | `Already set up: ...` but the user wants another model | `--reconfigure`, or `--model ID` |
 | `server.state` stays `loading` | `coli logs -n 50`; large models take minutes to load |
-| `plan warning: RAM budget cannot hold one expert slot` | the model does not fit in the free RAM: close programs or choose a smaller model |
+| `plan warning: RAM budget cannot hold one expert slot` | the model does not fit in the free RAM: close programs or choose a smaller model. With a large `--ctx`, the launch's refusal names the largest `--ctx` that starts (`--ctx N is the most that starts now`) |

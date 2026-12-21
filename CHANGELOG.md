@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
+  (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
+  residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
+  MXFP4 as released, the dense part int4. `coli serve`, `coli chat` and `coli web` drive it through the gateway.
+  The gateway renders the release's chat template byte for byte, with reasoning effort low, high or max,
+  reasoning and tool calls; the engine keeps the conversation's state between turns. With `CUDA=1` (compute 8.9
+  and newer):
+  - the dense part and the experts that fit on the card, the rest over the bus or on the CPU;
+  - the prompt in chunks on tensor cores;
+  - with every expert on the card, the step as CUDA graphs with no host waits.
+
+  Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
+  tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
   held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4
@@ -129,6 +143,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
 ### Changed
+
+- **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
+  tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
+  shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
+  engine with the same top-1 over 16 greedy steps on two prompts. sm_89 and newer compile the same code as before.
 
 - **Qwen4-35B-A3B on a small card: the routed experts stay in the dense chain's frame when the host
   pool is short.** A layer ran in the frame only when the card and the tier's host pool held all

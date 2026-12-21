@@ -180,6 +180,8 @@ OTHER_FAMILY_PATHS = {
     "ergo":            "Amazon Ergo is NOT converted: its experts already ship MXFP4, the "
                        "engine reads the release as downloaded or one of its GGUFs (coli "
                        "import); see docs/ergo.md",
+    "nemochonk":       "NemoChonk-Nano: use tools/convert_nemochonk_int4.py (MXFP4 experts as released, "
+                       "dense int4g64); see docs/nemochonk.md",
     "qwenimage21pipeline": "Qwen-Image-2.1 is NOT converted: the image engine reads the "
                            "diffusers checkpoint as downloaded; see docs/qwen-image.md",
     "laya_modernbert": "Laya is NOT converted: the decision engine reads the release "

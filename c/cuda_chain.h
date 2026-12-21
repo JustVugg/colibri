@@ -845,6 +845,24 @@ typedef struct ColiCudaChainOps {
     /* mhc_mix_split: a decode step's hyper-connection mix (fn: f32, (2 + H) H x H D, as matmul into m) and its split (as
      * mhc CC_MHC_SPLIT into hp) in one launch, the same bits; -1 where not taken (more than 8 rows, other shapes) */
     int  (*mhc_mix_split)(ColiCudaTensor *fn, CcBuf *x, CcBuf *m, CcBuf *hp, CcBuf *prm, const CcMhc *p);
+    /* h16w: an int8 tensor (fmt 1, a scale a row) as O x I halves into wh from half off on (each code x its row's
+     * scale), loading cuBLASLt (outside a frame). h16gemm: y (+yo, S rows of O) = alpha rows W^T by cuBLASLt's f16 GEMM
+     * over the O x I halves in wh, f32 sums (the reference engine's dit_gemm): the rows x (+xo, S rows of I) rounded to halves
+     * into xh first, or (x NULL) the halves xh holds; ws: the library's workspace. qi_resln: a row at a time, x += prm[g_off
+     * + c] * h (h given, written back), then LayerNorm(x) * prm[s_off + c] as halves into xh (ew's GATE_ADD and enc_norm's
+     * mode 0, the same floats). qi_swiglu: gu's rows [gate M | up M] to silu(gate) * up as halves into xh. All: 1 done,
+     * 0 failed, -1 not taken (no cuBLASLt, HIP, another format: nothing launched) */
+    int  (*h16w)(ColiCudaTensor *t, CcBuf *wh, size_t off);
+    int  (*h16gemm)(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha);
+    int  (*qi_resln)(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps);
+    int  (*qi_swiglu)(CcBuf *gu, CcBuf *xh, int S, int M);
+    /* the image transformer's attention as the reference engine runs it (CUDA sm_80 and later, hd 128). qi_qkvpost: an image
+     * token's q and k rows of qkv3 (+qo, rows of 3D) RMS-normed by prm's weights (q's at w_off, k's at w_off + 128) and turned
+     * by cs's pairs, its v, and a prompt token's k and v from pk and pv (rows of D), as halves head by head in qkvh: Q
+     * [H][N][128], K and V [H][L+N][128]. qi_attn: every query over every key of qkvh, the outputs as halves in xh's rows of
+     * H*128. Both: 1 done, 0 failed, -1 not taken (nothing queued). */
+    int  (*qi_qkvpost)(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh, int N, int L, int H, float eps);
+    int  (*qi_attn)(CcBuf *qkvh, CcBuf *xh, int N, int L, int H);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1583,7 +1601,29 @@ static inline int cc_attn_full_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, attn_full) + sizeof t->attn_full && t->attn_full;
 }
 static inline int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) { return cc_attn_full_ready() ? cc_ops()->attn_full(qkv, o, p) : 0; }
-/* the VAE decoder's op (CcVae): 1 when the module has it (an older DLL: the CPU decodes) */
+/* the f16 GEMM by cuBLASLt and its fused neighbours (h16w, h16gemm, qi_resln, qi_swiglu): -1 where the module has not got them */
+static inline int cc_h16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, qi_swiglu) + sizeof t->qi_swiglu && t->h16w && t->h16gemm && t->qi_resln && t->qi_swiglu;
+}
+static inline int cc_h16w(ColiCudaTensor *w, CcBuf *wh, size_t off) { return cc_h16_ready() ? cc_ops()->h16w(w, wh, off) : -1; }
+static inline int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha) {
+    return cc_h16_ready() ? cc_ops()->h16gemm(wh, O, I, x, xo, S, y, yo, xh, ws, alpha) : -1;
+}
+static inline int cc_qi_resln(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps) {
+    return cc_h16_ready() ? cc_ops()->qi_resln(x, h, prm, g_off, s_off, xh, S, D, eps) : -1;
+}
+static inline int cc_qi_swiglu(CcBuf *gu, CcBuf *xh, int S, int M) { return cc_h16_ready() ? cc_ops()->qi_swiglu(gu, xh, S, M) : -1; }
+static inline int cc_qi_attn_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_h16_ready() && t->size >= offsetof(ColiCudaChainOps, qi_attn) + sizeof t->qi_attn && t->qi_qkvpost && t->qi_attn;
+}
+static inline int cc_qi_qkvpost(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh,
+                                int N, int L, int H, float eps) {
+    return cc_qi_attn_ready() ? cc_ops()->qi_qkvpost(qkv3, qo, pk, pv, prm, w_off, cs, qkvh, N, L, H, eps) : -1;
+}
+static inline int cc_qi_attn(CcBuf *qkvh, CcBuf *xh, int N, int L, int H) { return cc_qi_attn_ready() ? cc_ops()->qi_attn(qkvh, xh, N, L, H) : -1; }
+/* the VAE decoder's op (CcVae; mode 2: mode 0's taps x 2^-7 as halves, for h16gemm with alpha 128): 1 when the module has it (an older DLL: the CPU decodes) */
 static inline int cc_vae_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;

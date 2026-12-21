@@ -8,8 +8,9 @@ on:
   pull_request:
     paths: ['.github/workflows/release.yml']
 
+# Read-only for every build job; only the release job below writes, and it holds no signing key.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # The version in the archives' names: the tag, or a stand-in on a pull request.
@@ -122,7 +123,7 @@ jobs:
       - name: Build engines
         run: |
           cd c
-          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide; do
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide; do
             extra=""
             case " ${{ matrix.metal }} " in *" $t "*) extra="METAL=1" ;; esac
             make $t ${{ matrix.make_args }} $extra
@@ -197,6 +198,8 @@ jobs:
           cp c/hy4_flash${{ matrix.ext }} dist/hy4_flash${{ matrix.ext }}
           cp c/ergo${{ matrix.ext }} dist/ergo${{ matrix.ext }}
           cp c/mimo${{ matrix.ext }} dist/mimo${{ matrix.ext }}
+          # NemoChonk: its CPU build here (no Vulkan path yet: the verify step's Vulkan-only list leaves it out)
+          cp c/nemochonk${{ matrix.ext }} dist/nemochonk${{ matrix.ext }}
           cp c/laya${{ matrix.ext }} dist/laya${{ matrix.ext }}
           cp c/gliner_decide${{ matrix.ext }} dist/gliner_decide${{ matrix.ext }}
           # the terminal interface, next to coli: `coli tui` looks for it there (tui_binary())
@@ -487,6 +490,45 @@ jobs:
           test -z "$bad" || { echo "FAIL: newer than glibc ${{ matrix.glibc }}:$bad"; exit 1; }
           echo "OK: $linked of $elfs ELF files link glibc, the newest version they need is $newest (at most ${{ matrix.glibc }})"
 
+      # The release as a terminal bundle and engine packages (c/tools/release_components.py, c/setup_components.py):
+      # this system's package of the engines just built (Vulkan on x86-64 Linux and Windows, Metal on macOS, the
+      # CPU on arm Linux), and the launcher with a Python of its own (tools/release_python.json's, pinned), whose
+      # `colibri launch` fetches the package for the machine instead of building. The archives above stay.
+      - name: Engine package and terminal bundle
+        shell: bash
+        run: |
+          V=${TAG#v}
+          case "${{ matrix.name }}" in
+            linux-x86_64|windows-x86_64) flavor=vulkan; backends=vulkan,cpu ;;
+            macos-arm64) flavor=metal; backends=metal,cpu ;;
+            *) flavor=cpu; backends=cpu ;;
+          esac
+          py=python3; command -v python3 > /dev/null || py=python
+          $py c/tools/release_components.py engine --platform ${{ matrix.name }} --flavor $flavor --backends $backends \
+            --version $V --bin-dir c --out dist/components
+          $py c/tools/release_components.py python --platform ${{ matrix.name }} --out pyroot
+          $py c/tools/release_components.py terminal --platform ${{ matrix.name }} --version $V --repo . \
+            --python-dir pyroot/python --out dist/components
+          ls -l dist/components
+
+      # The terminal bundle as a user meets it: unpacked, its own Python runs the launcher, and its setup lists the
+      # catalog without a Python of the system's (a launcher that cannot import, or a Python that does not start, is
+      # a release nobody can use)
+      - name: Verify the terminal bundle runs
+        shell: bash
+        run: |
+          V=${TAG#v}
+          mkdir -p tverify && cd tverify
+          if [ "${{ matrix.ext }}" = ".exe" ]; then
+            7z x ../dist/components/colibri-terminal-$V-${{ matrix.name }}.zip > /dev/null
+            cmd //c "colibri-terminal-$V-${{ matrix.name }}\\bin\\colibri.cmd --help" > help.txt
+          else
+            tar xzf ../dist/components/colibri-terminal-$V-${{ matrix.name }}.tar.gz
+            env -i HOME="$PWD" PATH=/usr/bin:/bin ./colibri-terminal-$V-${{ matrix.name }}/bin/colibri --help > help.txt
+          fi
+          grep -q "launch" help.txt || { echo "FAIL: the terminal bundle's colibri does not run"; cat help.txt; exit 1; }
+          echo "OK: the terminal bundle runs on its own Python"
+
       # Only the archives -- never the loose files. `dist/colibri-*.*` used to work by accident
       # (the engine was versioned, so it did not match); now that the engine is plainly named,
       # be explicit about what gets published.
@@ -496,6 +538,101 @@ jobs:
           path: |
             dist/colibri-*.zip
             dist/colibri-*.tar.gz
+            dist/components/colibri-*.zip
+            dist/components/colibri-*.tar.gz
+            dist/components/colibri-*.json
+
+  # Linux's CUDA engine packages (colibri-engine-<version>-linux-x86_64-cuda13-<engine>, one per engine): CUDA and Vulkan,
+  # CUDA_ARCH=portable (SASS for sm_80 to sm_121 and compute_120 PTX for newer cards) and the CUDA runtime linked in
+  # (CUDA_STATIC=1), so a machine needs only the NVIDIA driver: no toolkit, no library beside them. Ubuntu 24.04 for
+  # its glibc, as the main archive.
+  cuda-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit (compiler and the static runtime)
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '13.0.2'
+          method: network
+          # profiler-api: backend_cuda.cu and backend_cuda_dsv4.cu include cuda_profiler_api.h (Ledger's window),
+          # which neither the nvcc nor the cudart package brings
+          sub-packages: '["nvcc", "cudart", "profiler-api"]'
+      - run: bash .github/scripts/apt-install.sh libvulkan-dev glslc
+      - name: Build the engines with CUDA and Vulkan
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide; do
+            make -j"$(nproc)" $t CUDA=1 VK=1 CUDA_ARCH=portable CUDA_STATIC=1 ARCH=x86-64-v3 CUDA_HOME="$CUDA_PATH"
+          done
+          # DeepSeek V4's own Makefile: NO_TC=1 leaves out the opt-in cuBLASLt path, so the runtime is all it links
+          make -j"$(nproc)" deepseek-v4 CUDA=1 CUDA_ARCH=portable CUDA_STATIC=1 NO_TC=1 ARCH=x86-64-v3 CUDA_HOME="$CUDA_PATH"
+      # the runtime is in the engines: none may need libcudart, and every one must still be a CUDA build
+      - name: Verify the engines need only the driver
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide deepseek_v4; do
+            if readelf -d $t | grep -q 'NEEDED.*libcu\(dart\|blas\)'; then echo "FAIL: $t needs a CUDA toolkit library"; exit 1; fi
+            grep -aq 'libcuda.so.1' $t || { echo "FAIL: $t is not a CUDA build"; exit 1; }
+          done
+          echo "OK: every engine carries the CUDA runtime"
+      - name: Engine package
+        run: |
+          python3 c/tools/release_components.py engine --platform linux-x86_64 --flavor cuda13 --backends cuda,vulkan,cpu \
+            --archs sm_80,sm_86,sm_89,sm_90,sm_120,sm_121,compute_120 --min-nvidia 580.65 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-linux-x86_64-cuda13
+          path: |
+            dist/components/colibri-*.tar.gz
+            dist/components/colibri-*.json
+
+  # The aarch64 CUDA engine packages (colibri-engine-<version>-linux-aarch64-cuda13-<engine>): the DGX Spark (GB10, sm_121),
+  # GH200 (sm_90), GB200 (sm_100) and Jetson Thor (sm_110), CUDA_ARCH=portable-arm with a compute_90 PTX, the runtime linked
+  # in (CUDA_STATIC=1) and Vulkan beside it; ARCH=armv8.6-a: these CPUs all have the dot-product and int8 matrix
+  # instructions the CPU kernels use (the main aarch64 archive stays armv8-a for the Raspberry Pi). CUDA 13.0 from
+  # NVIDIA's sbsa repository.
+  cuda-linux-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit (sbsa) and the Vulkan headers
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-profiler-api-13-0 libvulkan-dev glslc
+          echo "CUDA_PATH=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+      - name: Build the engines with CUDA and Vulkan
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide; do
+            make -j"$(nproc)" $t CUDA=1 VK=1 CUDA_ARCH=portable-arm CUDA_STATIC=1 ARCH=armv8.6-a CUDA_HOME="$CUDA_PATH" NVCC="$CUDA_PATH/bin/nvcc"
+          done
+          make -j"$(nproc)" deepseek-v4 CUDA=1 CUDA_ARCH=portable-arm CUDA_STATIC=1 NO_TC=1 ARCH=armv8.6-a CUDA_HOME="$CUDA_PATH" \
+            NVCC="$CUDA_PATH/bin/nvcc"
+      - name: Verify the engines need only the driver
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide deepseek_v4; do
+            if readelf -d $t | grep -q 'NEEDED.*libcu\(dart\|blas\)'; then echo "FAIL: $t needs a CUDA toolkit library"; exit 1; fi
+            grep -aq 'libcuda.so.1' $t || { echo "FAIL: $t is not a CUDA build"; exit 1; }
+          done
+          echo "OK: every engine carries the CUDA runtime"
+      - name: Engine packages
+        run: |
+          python3 c/tools/release_components.py engine --platform linux-aarch64 --flavor cuda13 --backends cuda,vulkan,cpu \
+            --archs sm_90,sm_100,sm_110,sm_121,compute_90 --min-nvidia 580.65 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-linux-aarch64-cuda13
+          path: |
+            dist/components/colibri-*.tar.gz
+            dist/components/colibri-*.json
 
   # The Windows CUDA package, an archive of its own: coli_cuda.dll (CUDA_ARCH=portable:
   # SASS for sm_80/86/89/90/120 plus compute_120 PTX, so RTX 30, 40 and 50 cards and
@@ -606,15 +743,58 @@ jobs:
                   sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL + Vulkan build")
           print("OK: colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide load coli_cuda.dll and carry Vulkan")
           PYCHK
+      - name: Engine package
+        shell: bash
+        run: |
+          cp "$CUDA_PATH"/bin/cudart64_*.dll c/   # its path has spaces: the copy's name has none
+          extra=$(cd c && ls cudart64_*.dll | sed 's|^|--extra c/|' | tr '\n' ' ')
+          python c/tools/release_components.py engine --platform windows-x86_64 --flavor cuda --backends cuda,vulkan,cpu \
+            --archs sm_80,sm_86,sm_89,sm_90,sm_120,compute_120 --min-nvidia 570.65 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split $extra
       - uses: actions/upload-artifact@v4
         with:
           name: colibri-windows-x86_64-cuda
-          path: dist/colibri-*-cuda.zip
+          path: |
+            dist/colibri-*-cuda.zip
+            dist/components/colibri-*.zip
+            dist/components/colibri-*.json
 
+
+  # Linux's AMD engine packages (colibri-engine-<version>-linux-x86_64-rocm-<engine>): the CUDA backend compiled for
+  # ROCm through backend_gpu_compat.h (HIP=1), one build for every Radeon it lists (RDNA2, RDNA3, Strix Halo, RDNA4),
+  # and Vulkan beside it. It needs ROCm's runtime on the machine (the setup takes it where libamdhip64 answers;
+  # elsewhere an AMD card runs the Vulkan package).
+  hip-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    container: rocm/dev-ubuntu-24.04:6.4.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vulkan headers and the shader compiler
+        run: apt-get update -q && apt-get install -y -q libvulkan-dev glslc python3 make
+      - name: Build the engines with HIP and Vulkan
+        run: |
+          cd c
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo laya gliner_decide; do
+            make -j"$(nproc)" $t HIP=1 VK=1 ARCH=x86-64-v3 HIP_ARCH="gfx1030 gfx1100 gfx1101 gfx1102 gfx1151 gfx1200 gfx1201"
+          done
+      - name: Engine packages
+        run: |
+          python3 c/tools/release_components.py engine --platform linux-x86_64 --flavor rocm --backends hip,vulkan,cpu \
+            --archs gfx1030,gfx1100,gfx1101,gfx1102,gfx1151,gfx1200,gfx1201 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-linux-x86_64-rocm
+          path: |
+            dist/components/colibri-*.tar.gz
+            dist/components/colibri-*.json
   release:
-    needs: [build, cuda-windows]
+    needs: [build, cuda-windows, cuda-linux, cuda-linux-arm, hip-linux]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -628,6 +808,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=${GITHUB_REF#refs/tags/}
+          # the engine packages' and terminal bundles' index (setup_components.py reads it), from their sidecars, and
+          # the terminals as plain lines for the install scripts. The index goes up UNSIGNED: no terminal and no
+          # install script takes it until the maintainer runs `python3 c/tools/release_sign.py release $TAG` on
+          # their own machine, which checks every archive it names against the file GitHub holds and signs it there.
+          # The signing key is never in this repository or in CI.
+          python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
+          test ! -e artifacts/colibri-components.json.sig
+          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json
+          # the install scripts, as this release's own files (releases/latest/download/install.sh)
+          cp install.sh install.ps1 artifacts/
           # SHA256SUMS: lets anyone verify a download against what CI built. Named in
           # the response to #527 (Defender ML false positive) — the checksums are the
           # public, permanent form of the release-vs-artifact comparison done there.
@@ -652,11 +842,18 @@ jobs:
           # idempotent, so upload when the release exists and write notes only
           # when creating one. Notes a human already published are never
           # overwritten by the CHANGELOG fallback.
+          #
+          # A new release is a draft: nobody sees it (releases/latest skips drafts) until the maintainer has signed
+          # its index and published it (release_sign.py release does both). An upload to a release that was signed
+          # before replaces its index, and the old signature then no longer matches: terminals refuse it until it
+          # is signed again.
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists — uploading artifacts to it"
             gh release upload "$TAG" artifacts/* --clobber
           else
             gh release create "$TAG" artifacts/* \
+              --draft \
               --title "colibri ${TAG}" \
               --notes "$NOTES"
           fi
+          echo "NEXT: on the maintainer's machine, python3 c/tools/release_sign.py release $TAG"
