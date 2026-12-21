@@ -2581,7 +2581,64 @@ static inline const float *q38cc_rope_den(const Cfg *c, int half) {
     return den;
 }
 /* the n-gram rows of n tokens, in order, as q38_ple fills them (history and the verify's snapshot) */
+/* A prompt's PLE rows read on a thread of their own from its start (q38_ple_prefetch's reads: every row asked of the OS,
+ * then each read once, a run of adjacent rows in one read), while the card runs the layers before the PLE layer;
+ * q38cc_ple_rows takes them as q38_ple_prefetch's (m->ple_pref) when it first needs them. Windows by default: a
+ * 10689-token prompt 12.53 / 12.47 -> 12.28 / 12.12 s (Qwen3.8 Flash Next UD-IQ3_XXS, Radeon 8060S); on Linux, where
+ * the reads at the layer cost little, the thread took 30-50 ms of a 12564-token prompt's 3.5 s (Qwen4, RTX PRO 4000).
+ * COLI_CUDA_LM_PLE_EARLY=1 / 0: always / the rows read at the PLE layer, chunk by chunk */
+typedef struct { pthread_t th; int live, S; Model *m; const int *ids; float *buf; } Q38ccPlePf;
+static Q38ccPlePf g_q38cc_plepf;
+static void *q38cc_plepf_main(void *arg) {
+    Q38ccPlePf *f = (Q38ccPlePf *)arg;
+    Model *m = f->m; Cfg *c = &m->c;
+    const int64_t total = (int64_t)f->S * c->ngram_heads, dim = c->ngram_head_dim;
+    float *buf = (float *)malloc((size_t)total * dim * sizeof(float));
+    int64_t *rows = (int64_t *)malloc((size_t)total * sizeof(int64_t));
+    if (buf && rows) {
+        q38_ple_hash_rows(m, f->ids, f->S, rows);
+        const gguf_tensor *t = m->ple_gg; const int64_t rb = gq_row_bytes(t->type, c->ngram_head_dim);
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < total; i++)
+            if (rows[i] >= 0 && rows[i] < t->ne[1]) gguf_advise(q38_gg_ctx_of(t), t, rows[i] * rb, rb);
+        if (!q38_ple_coalesced(m, rows, total, buf)) {
+            #pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < total; i++) q38_ple_row(m, rows[i], buf + i * dim);
+        }
+    } else { free(buf); buf = NULL; }
+    free(rows);
+    f->buf = buf;
+    return NULL;
+}
+static void q38cc_plepf_start(Model *m, const int *ids, int S) {
+    static int on = -1;
+#ifdef _WIN32
+    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_EARLY"); on = !(e && *e == '0'); }
+#else
+    if (on < 0) { const char *e = getenv("COLI_CUDA_LM_PLE_EARLY"); on = e && *e == '1'; }
+#endif
+    Cfg *c = &m->c;
+    if (!on || g_q38cc_plepf.live || !m->ple_gg || m->ple_pref || m->mux_rows || c->ple_layer < 0 || S < 1024 ||
+        c->ngram_heads < 1 || c->ngram_head_dim < 1 || S > INT_MAX / c->ngram_heads) return;
+    g_q38cc_plepf = (Q38ccPlePf){0};
+    g_q38cc_plepf.m = m; g_q38cc_plepf.ids = ids; g_q38cc_plepf.S = S;
+    if (!pthread_create(&g_q38cc_plepf.th, NULL, q38cc_plepf_main, &g_q38cc_plepf)) g_q38cc_plepf.live = 1;
+}
+/* the thread's rows waited for: taken as m->ple_pref (take), or dropped; 1 taken */
+static int q38cc_plepf_join(Model *m, int take) {
+    if (!g_q38cc_plepf.live) return 0;
+    pthread_join(g_q38cc_plepf.th, NULL);
+    g_q38cc_plepf.live = 0;
+    float *buf = g_q38cc_plepf.buf;
+    g_q38cc_plepf.buf = NULL;
+    if (!buf) return 0;
+    if (!take || g_q38cc_plepf.m != m || m->ple_pref) { free(buf); return 0; }
+    m->ple_pref = buf; m->ple_pref_rows = g_q38cc_plepf.S;
+    return 1;
+}
+static int g_q38cc_plepf_took;
 static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) {
+    if (g_q38cc_plepf.live) g_q38cc_plepf_took |= q38cc_plepf_join(m, g_q38cc_plepf.ids == ids);
     Cfg *c = &m->c; int H = c->ngram_heads, D = c->ngram_head_dim, E = H * D;
     int64_t stk[256];
     int64_t *rids = (size_t)n * H <= 256 ? stk : (int64_t *)malloc((size_t)n * H * sizeof(int64_t));
@@ -7123,7 +7180,11 @@ static void q38cc_l1_join(Q38CChain *ch);
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                             float *hyper_h, int want_streams, float *logit, int rows) {
     const double t0 = now_s();
+    g_q38cc_plepf_took = 0;
+    q38cc_plepf_start(m, ids, S);
     const int r = q38cc_forward_lm_run(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
+    q38cc_plepf_join(m, 0);   /* not reached (a stop): dropped */
+    if (g_q38cc_plepf_took) { free(m->ple_pref); m->ple_pref = NULL; m->ple_pref_rows = 0; g_q38cc_plepf_took = 0; }
     q38cc_l1_join(ch);   /* the caller's rows whole */
     ch->lm_all_ms += (now_s() - t0) * 1e3;
     if (ch->lm_mshyb) { ch->lm_mshyb = 0; ch->stage_dirty = 1; }   /* the next prompt's staging as its layers want it */
