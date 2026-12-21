@@ -2497,7 +2497,8 @@ class VulkanPartialChainQwenOlmoeTest(unittest.TestCase):
                          info["dense_bytes"] - held)
 
     def test_qwen36_kv_priced_as_float16_unless_q36_kv_f32(self):
-        # kv16.h: K and V as float16 by default; the default context keeps its float32 steps
+        # kv16.h: K and V as float16 by default; the default context keeps its float32 steps where
+        # CUDA runs the model (#2900), and counts the halves elsewhere (#3436)
         self.write_qwen36()
         kwargs = dict(context=4096, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
         half = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
@@ -2505,8 +2506,10 @@ class VulkanPartialChainQwenOlmoeTest(unittest.TestCase):
         self.assertEqual(2 * half["sequence_state_bytes"], full["sequence_state_bytes"])
         self.assertEqual(full["runtime_bytes"] - half["runtime_bytes"], half["sequence_state_bytes"])
         for avail in (8 * GB, 32 * GB):
-            self.assertEqual(chat_context(self.model, env={}, available=avail),
+            self.assertEqual(chat_context(self.model, env={"COLI_CUDA": "1"}, available=avail),
                              chat_context(self.model, env={"Q36_KV": "f32"}, available=avail))
+            self.assertGreaterEqual(chat_context(self.model, env={}, available=avail)[0] or 0,
+                                    chat_context(self.model, env={"Q36_KV": "f32"}, available=avail)[0] or 0)
 
     def test_cuda_plan_leaves_qwen36_tier_to_size_each_card(self):
         # qwen36_tier.c reads CUDA_EXPERT_GB as GiB for each card: the plan's GB
@@ -2780,10 +2783,13 @@ class Qwen38PartialChainTest(unittest.TestCase):
         # the engine drops the list when its counts file is the expert history, in any spelling
         for same in ({"COLI_VOCAB_USAGE": "u", "COLI_USAGE": "./u"},
                      {"COLI_USAGE": "/model/.coli_vocab"},
-                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage"}):
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage.decode"},
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage", "Q38_HIST_PROMPT": "1"}):
             with self.subTest(env=same):
                 self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", same, "/model"), head["resident"])
         self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_USAGE": "/model/.coli_vocab"}, "/other"), 0)
+        # the decode's history is .coli_usage.decode: the old .coli_usage is another file
+        self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_VOCAB_USAGE": "/model/.coli_usage"}, "/model"), 0)
 
     def test_qwen38_device_only_credits_the_layers_on_the_device(self):
         from resource_plan import vk_chain_fit, _vk_released_tensor_bytes
@@ -3746,3 +3752,38 @@ class DarwinAvailableMemoryTest(unittest.TestCase):
         moved = MAC_M4_15_6.replace(f"{23809:>16}.", f"{123809:>16}.")
         self.assertNotEqual(moved, MAC_M4_15_6)
         self.assertEqual(darwin_available_bytes(moved), 4281696256)
+
+
+class LargestContextTest(unittest.TestCase):
+    """resource_plan.largest_context: the context a refused Qwen3.8 launch can start with (#3436)."""
+
+    @staticmethod
+    def plans(slots_at):
+        asked = []
+
+        def build(context):
+            asked.append(context)
+            return {"tiers": {"ram": {"cache_slots_per_layer": slots_at(context)}}}
+        return build, asked
+
+    def test_the_largest_multiple_of_1024_with_a_slot(self):
+        from resource_plan import largest_context
+        # one slot while the context leaves 10000 of 100000: 89088 the last multiple of 1024
+        build, asked = self.plans(lambda c: max(0, (100_000 - c) // 10_000))
+        self.assertEqual(largest_context(build, 128000), 89088)
+        self.assertLessEqual(len(asked), 9)   # 4096 first, then a bisection
+
+    def test_none_when_not_even_the_floor_starts(self):
+        from resource_plan import largest_context
+        build, asked = self.plans(lambda c: 0)
+        self.assertIsNone(largest_context(build, 128000))
+        self.assertEqual(asked, [4096])
+        build, asked = self.plans(lambda c: 5)
+        self.assertIsNone(largest_context(build, 4096))   # nothing below the floor to offer
+        self.assertEqual(asked, [])
+
+    def test_a_slot_count_is_an_integer(self):
+        from resource_plan import plan_has_cache_slot
+        for slots, has in ((1, True), (0, False), (True, False), (None, False), (2.0, False)):
+            with self.subTest(slots=slots):
+                self.assertEqual(plan_has_cache_slot({"tiers": {"ram": {"cache_slots_per_layer": slots}}}), has)

@@ -1,0 +1,17 @@
+{
+ "comment": "The terminal bundles' Python (tools/release_components.py terminal): python-build-standalone's install_only builds, pinned by release and SHA-256 (its SHA256SUMS), and the packages installed into it",
+ "release": "20261110",
+ "version": "3.12.16",
+ "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/{file}",
+ "builds": {
+  "linux-x86_64": {"file": "cpython-3.12.16+20261110-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                   "sha256": "c2f87d4b4e8db3abddb0f116c6ccfc503d0cbdbb9ee8faacddad1b679ec12e99"},
+  "linux-aarch64": {"file": "cpython-3.12.16+20261110-aarch64-unknown-linux-gnu-install_only.tar.gz",
+                    "sha256": "4792f81750282597fb2a3389fe18b945ed2ba6aad5e45ad406d122c58cb33081"},
+  "macos-arm64": {"file": "cpython-3.12.16+20261110-aarch64-apple-darwin-install_only.tar.gz",
+                  "sha256": "e956e60bc9465d577ef8062059aa05cd3a2665b4b8678a2ed24e432368330b8f"},
+  "windows-x86_64": {"file": "cpython-3.12.16+20261110-x86_64-pc-windows-msvc-install_only.tar.gz",
+                     "sha256": "e23fe5b16926de1d81661b1a97352e89fb167549c55a6825796ccd0f32ec7f1b"}
+ },
+ "packages": ["numpy==2.5.5", "pillow==13.0.0"]
+}

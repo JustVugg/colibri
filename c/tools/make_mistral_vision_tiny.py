@@ -135,6 +135,7 @@ def main():
     ap.add_argument("--grid", type=int, nargs=2, default=[6, 8], help="patch rows, patch columns")
     ap.add_argument("--eps", type=float, default=1e-5, help="the text model's RMSNorm eps")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--gelu-tanh", action="store_true", help="the adapter's GELU the tanh one (NemoChonk's)")
     ap.add_argument("--check", default=None, help="tests/mistral_vision_check: run it and compare within 1e-4")
     ap.add_argument("--release", type=Path, default=None, help="also write the tower in the release's layout here")
     ap.add_argument("--same-as", type=Path, default=None, help="check this mmproj is DIR's tower (nothing written)")
@@ -184,6 +185,8 @@ def main():
           ("clip.vision.image_std", ARR, (F32, [0.26862954, 0.26130258, 0.27577711])),
           ("clip.vision.attention.layer_norm_epsilon", F32, 1e-5), ("clip.rope.freq_base", F32, 10000.0),
           ("clip.use_silu", BOOL, True), ("clip.vision.spatial_merge_size", U32, m)]
+    if a.gelu_tanh:
+        kv.append(("clip.projector.gelu_tanh", BOOL, True))
     (a.out / "mmproj.gguf").write_bytes(_gguf_bytes(kv, tensors))
     if a.release:
         write_release(a.release, tensors, a)

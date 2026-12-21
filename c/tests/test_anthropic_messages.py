@@ -10,9 +10,11 @@ is the reference client from the issue — not merely that the handler returns 2
   - `x-api-key` auth, which is how Anthropic clients authenticate — Bearer keeps working;
   - the Anthropic error envelope, which is not the OpenAI one.
 """
+import io
 import json
 import os
 import re
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -34,7 +36,7 @@ class FakeEngine:
 
     def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None,
-                 on_tool=None, image=None):
+                 on_tool=None, image=None, think_budget=None):
         self.prompts.append(prompt)
         self.images.append(image)
         self.emitted = 0
@@ -108,6 +110,25 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(choice, {"type": "function", "function": {"name": "f"}})
         self.assertEqual(anthropic_tools({"tool_choice": {"type": "any"}})[1], "required")
         self.assertEqual(anthropic_tools({"tool_choice": {"type": "auto"}})[1], "auto")
+
+    def test_server_tool_type_is_refused_by_name(self):
+        # Claude Code's WebSearch arrives exactly like this: a versioned Anthropic
+        # server-tool type with no input_schema. Served as an empty-schema function
+        # it would be a tool nobody runs; it must be a named 400 instead.
+        with self.assertRaises(APIError) as caught:
+            anthropic_tools({"tools": [{"type": "web_search_20250305",
+                                        "name": "web_search", "max_uses": 5}]})
+        error = caught.exception
+        self.assertEqual(error.status, 400)
+        self.assertIn("web_search_20250305", error.message)
+        self.assertEqual(error.param, "tools.0.type")
+
+    def test_custom_and_untyped_client_tools_still_translate(self):
+        schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+        for tool in ({"name": "f", "input_schema": schema},
+                     {"type": "custom", "name": "f", "input_schema": schema}):
+            tools, _ = anthropic_tools({"tools": [tool]})
+            self.assertEqual(tools[0]["function"]["parameters"], schema)
 
     def test_system_role_rejection_triggers_claude_code_fallback(self):
         with self.assertRaises(APIError) as caught:
@@ -498,6 +519,22 @@ class MessagesHTTPTest(unittest.TestCase):
             {"type": "text", "text": "answer"},
         ])
 
+    def test_default_thinking_matches_chat_completions(self):
+        # a request that leaves thinking to the server gets the prompt
+        # /v1/chat/completions renders for the same messages
+        for arch, flavor, env in (("glm53", "glm53_full", {}), ("qwen36", "muse", {}),
+                                  ("qwen36", "qwen38", {}), ("mimo", None, {}),
+                                  ("glm", None, {}), ("glm", None, {"COLI_THINK": "1"})):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor), \
+                    patch.dict(os.environ, env):
+                self.post(self.base_body(), path="/v1/chat/completions").close()
+                self.post(self.base_body()).close()
+                self.post(self.base_body(**self.ADAPTIVE)).close()
+                chat, messages, adaptive = self.engine.prompts[-3:]
+                self.assertEqual(messages, chat)
+                self.assertEqual(adaptive, chat)
+
     def test_unknown_thinking_type_is_refused(self):
         for thinking in ({}, {"type": "on"}, {"type": None}):
             with self.subTest(thinking=thinking):
@@ -632,8 +669,10 @@ class MessagesHTTPTest(unittest.TestCase):
                     extra = {"thinking": thinking} if thinking else {}
                     with self.post(self.base_body(**extra)) as response:
                         content = json.load(response)["content"]
+                    # Muse Spark thinks unless told not to, as on /v1/chat/completions
+                    thinks = bool(thinking) or flavor == "muse"
                     self.assertEqual(content, ([{"type": "thinking", "thinking": "plan it",
-                                                 "signature": "colibri-local"}] if thinking else [])
+                                                 "signature": "colibri-local"}] if thinks else [])
                                      + [{"type": "text", "text": "The answer."}])
 
     def test_streamed_reasoning_a_model_opens_itself_is_split_off(self):
@@ -646,10 +685,11 @@ class MessagesHTTPTest(unittest.TestCase):
                     with self.post(self.base_body(stream=True, **extra)) as response:
                         payloads = [payload for _name, payload in self.events(response.read().decode())]
                     deltas = [p["delta"] for p in payloads if p["type"] == "content_block_delta"]
+                    thinks = bool(thinking) or flavor == "muse"
                     self.assertEqual("".join(d.get("thinking", "") for d in deltas),
-                                     "plan it" if thinking else "")
+                                     "plan it" if thinks else "")
                     self.assertEqual("".join(d.get("text", "") for d in deltas), "The answer.")
-                    self.assert_blocks_in_order(payloads, ["thinking", "text"] if thinking else ["text"])
+                    self.assert_blocks_in_order(payloads, ["thinking", "text"] if thinks else ["text"])
 
     def test_streamed_thinking_block_closes_when_there_is_no_reasoning(self):
         # an answer with no reasoning, and one that continues an assistant turn
@@ -781,8 +821,8 @@ class MessagesHTTPTest(unittest.TestCase):
     def test_error_types_follow_the_status(self):
         code, payload = self.error_of(lambda: self.post(self.base_body(), {"x-api-key": "no"}))
         self.assertEqual((code, payload["error"]["type"]), (401, "authentication_error"))
-        code, payload = self.error_of(lambda: self.post(self.base_body(model="other")))
-        self.assertEqual((code, payload["error"]["type"]), (404, "not_found_error"))
+        code, payload = self.error_of(lambda: self.post(self.base_body(model=7)))
+        self.assertEqual((code, payload["error"]["type"]), (400, "invalid_request_error"))
         self.engine.script = None                  # iterating None: the engine call fails
         code, payload = self.error_of(lambda: self.post(self.base_body()))
         self.assertEqual((code, payload["type"], payload["error"]["type"]),
@@ -799,11 +839,40 @@ class MessagesHTTPTest(unittest.TestCase):
 
     def test_openai_error_envelope_is_unchanged(self):
         code, payload = self.error_of(lambda: self.post(
-            {"model": "other", "messages": [{"role": "user", "content": "x"}]},
+            {"model": 7, "messages": [{"role": "user", "content": "x"}]},
             path="/v1/chat/completions"))
-        self.assertEqual(code, 404)
+        self.assertEqual(code, 400)
         self.assertEqual(payload["error"]["type"], "invalid_request_error")
         self.assertNotIn("type", payload)
+
+    def test_any_model_name_reaches_the_served_model(self):
+        """#3436: the chat shows "Qwen4-35b-A3b" for qwen4-35b-a3b-colibri, a client set up
+        with that name got a 404. One gateway serves one model: every name reaches it, the
+        answer carries the served id, and each other name is logged once."""
+        names = ("Qwen4-35b-A3b", "claude-haiku-4-5", "Qwen4-35b-A3b", None, "")
+        err = io.StringIO()
+        with patch.object(sys, "stderr", err):
+            for name in names:
+                body = self.base_body()
+                if name is None:
+                    del body["model"]
+                else:
+                    body["model"] = name
+                with self.post(body) as response:
+                    self.assertEqual(response.status, 200, name)
+                    self.assertEqual(json.load(response)["model"], "test-model", name)
+            chat = {"model": "gpt-4o", "max_tokens": 8, "messages": [{"role": "user", "content": "x"}]}
+            with self.post(chat, path="/v1/chat/completions") as response:
+                self.assertEqual(json.load(response)["model"], "test-model")
+        logged = [line for line in err.getvalue().splitlines() if "named the model" in line]
+        self.assertEqual(len(logged), 3, logged)
+        self.assertIn("'Qwen4-35b-A3b'", logged[0])
+        self.assertIn("test-model", logged[0])
+
+    def test_a_model_that_is_not_a_string_is_refused(self):
+        code, payload = self.error_of(lambda: self.post(self.base_body(model=["test-model"])))
+        self.assertEqual(code, 400)
+        self.assertIn("`model` must be a string", payload["error"]["message"])
 
     def test_count_tokens_estimates_without_generating(self):
         body = {"model": "test-model", "system": "Be brief.",

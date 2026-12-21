@@ -3229,14 +3229,16 @@ class CapSentinelShimTest(unittest.TestCase):
                                  expected)
                 planner.assert_not_called()
 
-    def test_v41_insufficient_ram_refuses_before_spawning(self):
+    def test_v41_insufficient_ram_starts_at_one_slot(self):
+        # no room for one slot a layer in the plan (which counts no card): one slot, the rest from
+        # the disk, not a refusal (a 16 GB box with a 12 GB card refused depending on the moment)
         model = self._model("deepseek_v41")
-        with patch("resource_plan.build_plan", return_value={
-                "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
-                patch("openai_server.subprocess.Popen") as popen:
-            with self.assertRaisesRegex(ValueError, "one expert slot"):
-                Engine("deepseek_v41", model, env={"RAM_GB": "8"})
-            popen.assert_not_called()
+        for arch in ("deepseek_v41", "mimo"):
+            with self.subTest(arch=arch), patch("resource_plan.build_plan", return_value={
+                    "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(cap_for_arch(arch, None, {"RAM_GB": "8"}, model=model), 1)
+                self.assertIn("from the disk", err.getvalue())
 
     def test_model_arch_reads_model_type(self):
         self.assertEqual(model_arch(self._model("glm_moe_dsa")), "glm")
@@ -5999,11 +6001,11 @@ class KeepAliveFramingTest(unittest.TestCase):
         self.assertEqual(status, 200, "the 401's unread body desynchronised the connection")
         self.assertEqual(json.loads(payload)["object"], "chat.completion")
 
-    def test_unknown_model_does_not_desync_the_next_request(self):
+    def test_refused_model_does_not_desync_the_next_request(self):
         server = self._server()
         conn = self._conn(server)
-        status, _ = self._post(conn, body=dict(self.CHAT, model="nope"))
-        self.assertEqual(status, 404)
+        status, _ = self._post(conn, body=dict(self.CHAT, model=["nope"]))
+        self.assertEqual(status, 400)
         status, _ = self._post(conn)
         self.assertEqual(status, 200)
 
@@ -6085,10 +6087,11 @@ class KeepAliveFramingTest(unittest.TestCase):
     def test_body_under_a_raised_cap_is_read(self):
         """A body over the 4 MiB default but under a raised MAX_BODY gets past the size check."""
         server = self._server()
-        body = dict(self.CHAT, model="other", pad="x" * (5 << 20))
+        body = dict(self.CHAT, model=7, pad="x" * (5 << 20))
         with patch.object(openai_server, "MAX_BODY", 8 << 20):
-            status, _ = self._post(self._conn(server), body)
-        self.assertEqual(status, 404)   # the model check, after the body was read
+            status, raw = self._post(self._conn(server), body)
+        self.assertEqual(status, 400)   # the model check, after the body was read
+        self.assertIn(b"`model` must be a string", raw)
 
     # --- a streaming 200 is close-framed, and says so ------------------------------------
 

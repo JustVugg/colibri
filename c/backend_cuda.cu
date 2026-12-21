@@ -1,7 +1,9 @@
 #include "backend_cuda.h"
 #include "qwen36_cuda_profile.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
+#include "cuda_chain.h"
+#include "cuda_fp4.h"
+  /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "fp8_format.h"   /* FP8_BLOCK: the shared fmt=8 scale-block edge (see that header) */
 
 #include "backend_gpu_compat.h"
@@ -164,7 +166,8 @@ typedef struct {
     size_t tensor_count, tensor_bytes;
     int group_pending; size_t group_pending_bytes;   /* async expert-group in flight (Inc.4) */
     void *moe_tab; size_t moe_tab_cap; float *moe_host; size_t moe_host_cap;   /* group_moe_launch's table and row ids */
-    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* persistent half scratch per stream for hcm_mix_k & hcm_moe (never regrown) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* half scratch per stream for hcm_mix_k & hcm_moe (hcm_scr_get: grown as a call needs) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_lent;      /* a caller's room for it (coli_cuda_hcm_scratch_lend), first */
     bd_u32 *bdtab;          /* blockdec_host.h's table, made with the first block-format tensor */
     size_t smem_optin;      /* shared bytes a block may ask for (the block GEMVs past 48 KiB) */
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
@@ -272,19 +275,18 @@ static DeviceContext *find_ctx(int device) {
 
 /* cudaSetDevice on every call doubles expert-matmul time on 2 GPUs when the
  * serial expert loop alternates devices (measured on RTX 5090 + 4090: 14.3s
- * -> 25.4s per 32 tokens). The current device is per-thread in the CUDA
- * runtime, so a thread-local cache skips the redundant switches. */
-static thread_local int g_current_device = -1;
-
+ * -> 25.4s per 32 tokens), so the switch is skipped when the thread is already
+ * on the device. The runtime is asked which one it is (cudaGetDevice reads the
+ * thread's own state, no driver call): the tier (cu_xb.cu) and the chain
+ * (cuda_chain.cu) switch it with cudaSetDevice of their own, which a cache kept
+ * here did not see, and the next call for the other device then ran on the
+ * wrong one with its streams and pointers (an illegal address on the first
+ * request with the chain on device 0 and the experts on device 1). */
 static int select_ctx(DeviceContext *ctx, bool force = false) {
     if (!ctx) return 0;
-    if (!force && g_current_device == ctx->device) return 1;
-    if (!cuda_ok(cudaSetDevice(ctx->device), "select device")) {
-        g_current_device = -1;
-        return 0;
-    }
-    g_current_device = ctx->device;
-    return 1;
+    int cur = -1;
+    if (!force && cudaGetDevice(&cur) == cudaSuccess && cur == ctx->device) return 1;
+    return cuda_ok(cudaSetDevice(ctx->device), "select device");
 }
 
 /* fmt=6 (E8/IQ3) geometry, mirroring quant.h. A super-block packs 256 weights
@@ -2212,11 +2214,11 @@ static std::mutex g_bdtab_mx;
 static const bd_u32 *bd_table(DeviceContext *ctx) {
     std::lock_guard<std::mutex> lk(g_bdtab_mx);
     if (ctx->bdtab) return ctx->bdtab;
-    std::vector<uint32_t> t(BDT_WORDS);
-    bdtab_fill(t.data(), NULL);
+    std::vector<uint32_t> t(BDT_CU_WORDS);
+    bd_cu_tab_fill(t.data());
     bd_u32 *d = NULL;
-    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_WORDS * 4), "block table allocation")) return NULL;
-    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
+    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_CU_WORDS * 4), "block table allocation")) return NULL;
+    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
     ctx->bdtab = d;
     return d;
 }
@@ -5240,6 +5242,9 @@ struct HcmArgs {
     const bd_u32 *tab;   /* the decoders' table (bd_table): IQ2_S's grid */
     const float *hn; float fc;   /* MIX: the hyper-connection read's normalized streams (rows of 4 O) and its divisor */
     HcgEpi ep;           /* a routed expert's activation and scales (hcm_moe; zero: silu(g) * u, no scale) */
+    /* MIX with mr: hn not written, each value from the residual's streams as the norm makes it: hn points at them
+     * (rows mrow floats apart), ((x wv) r) post, wv = 1 + w (madd1) or w (mw: the norm's weights, 4 O), r = mr[row 4 + b] */
+    const float *mr, *mw; float mpost; int mrow, madd1;
 };
 /* MIX (BN 128): Qwen3.8's hyper-connection read's up projection and its mix in one pass. The block's
  * weight rows are four streams' 32 outputs from n0 (row b O + n0 + i, output i of stream b, O the
@@ -5273,6 +5278,13 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     }
     /* the thread's NX of a step's 4 BM input chunks: rows (t >> 2) + 64 q, chunk t & 3 */
     const int xr = t >> 2, xc = t & 3;
+    if constexpr (MIX) {   /* the epilogue's hn lines (a row's four streams at n0, 128 bytes each) asked into L2 now, under the products */
+        for (int i = t; i < 4 * M; i += 256) {
+            const int r = i >> 2;
+            const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + (size_t)(i & 3) * O + n0));
+        }
+    }
     const __half *Xp[NX]; unsigned xd[NX]; bool xl[NX];
     #pragma unroll
     for (int q = 0; q < NX; q++) {
@@ -5366,8 +5378,10 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     } else if constexpr (MIX) {   /* the products' sigmoids through shared memory, 128 rows at a time, then each output's four streams in order */
         asm volatile("cp.async.wait_all;\n");
         float (*sg)[129] = reinterpret_cast<float (*)[129]>(hcm_sm);
+        /* PR rows a pass: 64 for a 128-row tile, whose sigmoids then fit the main loop's 40 KB, two blocks a multiprocessor */
+        constexpr int PR = BM == 128 ? 64 : 128;
         #pragma unroll
-        for (int pass = 0; pass < (BM + 127) / 128; pass++) {
+        for (int pass = 0; pass < (BM + PR - 1) / PR; pass++) {
             __syncthreads();   /* the main loop's stages, or the pass before, read */
             #pragma unroll
             for (int i = 0; i < 4; i++)
@@ -5375,21 +5389,30 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
                 for (int j = 0; j < NJ; j++)
                     #pragma unroll
                     for (int e = 0; e < 4; e += 2) {
-                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - 128 * pass, cl = wc * WN + j * 8 + tig * 2;
-                        if (r < 0 || r >= 128) continue;
+                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - PR * pass, cl = wc * WN + j * 8 + tig * 2;
+                        if (r < 0 || r >= PR) continue;
                         sg[r][cl] = 1.f / (1.f + expf(-acc[i][j][e]));
                         sg[r][cl + 1] = 1.f / (1.f + expf(-acc[i][j][e + 1]));
                     }
             __syncthreads();
             const int dd = t & 31;
-            for (int k = 0; k < 16; k++) {
-                const int rl = (t >> 5) + 8 * k, r = 128 * pass + rl;
+            for (int k = 0; k < PR / 8; k++) {
+                const int rl = (t >> 5) + 8 * k, r = PR * pass + rl;
                 if (r >= M || n0 + dd >= O) continue;
                 const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
-                const float *hr = A.hn + row * (size_t)(4 * O) + n0 + dd;
+                const float *hr = A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + n0 + dd;
                 float v = 0.f;
-                #pragma unroll
-                for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                if (A.mr) {   /* the norm's own expression for each of the row's four values */
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        const float wk = A.mw[(size_t)b * O + n0 + dd], wv = A.madd1 ? 1.f + wk : wk;
+                        const float hv = hr[(size_t)b * O] * wv * A.mr[row * 4 + b] * A.mpost;
+                        v += sg[rl][b * 32 + dd] * hv;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                }
                 A.y[row * A.ldy + n0 + dd] = v / A.fc;
             }
         }
@@ -5427,10 +5450,12 @@ __global__ static void __launch_bounds__(256, (HcmTile<BM, BN>::MINB)) hcm_dense
  * x = H / 32, y = S / BM */
 template<int T, int BM>
 __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_mix_k(float *__restrict__ y, const __half *__restrict__ xh,
-        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab) {
+        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab,
+        const float *__restrict__ mr, const float *__restrict__ mw, float mpost, int mrow, int madd1) {
     COLI_PDL_WAIT();
     const int m0 = blockIdx.y * BM;
     HcmArgs A = {y, H, nullptr, xh, I, nullptr, m0, S - m0 < BM ? S - m0 : BM, (int)blockIdx.x * 32, 0, I / HCM_BK, w, nullptr, rw, H, tab, hn, fc};
+    A.mr = mr; A.mw = mw; A.mpost = mpost; A.mrow = mrow; A.madd1 = madd1;
     hcm_body<T, BM, 128, false, true>(A);
 }
 /* a split K's partial sums, in the order of the splits */
@@ -5507,10 +5532,11 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * scratch the stream allocates and frees in its own order. COLI_CUDA_HCM_TILE and
  * COLI_CUDA_HCM_SPLIT (2 ..) force a tile and a split K. 0: not taken. COLI_CUDA_BD_HCM=0 keeps
  * the other tiles. */
+static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
-                    ColiCudaTensor *tu = nullptr) {
+                    ColiCudaTensor *tu = nullptr, bool pub = false, const __half *xg = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; return 0;
+    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; (void)xg; return 0;
 #else
     static int on = -1, ftile = 0, fsplit = 0;
     if (on < 0) {
@@ -5552,13 +5578,23 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     ns = (I + kc - 1) / kc;
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
     BdXqHeld *hh = nullptr;
-    void *xs = hcm_xh_scratch(st, n * 2, &hh);   /* the stream's f16 x, kept for the next GEMM of the same x */
-    const size_t sb = xs ? part : n * 2 + part;
+    /* xg: the caller's f16 rows (matmul_h), else the stream's f16 x, kept for the next GEMM of the same x */
+    void *xs = xg ? (void *)xg : hcm_xh_scratch(st, n * 2, &hh);
+    /* pub: x's published copy alone (x's floats never written: cc_norm_r), else not taken, nothing launched */
+    if (pub && !xg && !(xs && hh && hh->x == x && hh->S == S && hh->I == I)) return 0;
+    size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
-    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) {
+        /* a full card: no splits (their partial sums are the larger part), and without x's bytes either the caller's
+         * GEMV, whose kernels a decode step has loaded. Not the float tiles: their first launch on a card with 11 MiB
+         * free was refused for memory and every launch after it failed (the chain called the device lost). */
+        (void)cudaGetLastError(); scr = NULL;
+        ns = 1; kc = I; part = 0; sb = xs ? 0 : n * 2;
+        if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); t_hcd_nomem = 1; return 0; }
+    }
     long long n4 = (long long)(n / 4);
     void *xdst = xs ? xs : scr;
-    if (!(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
+    if (!pub && !xg && !(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
         hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xdst), n4);
         if (xs) *hh = {x, S, I};
     }
@@ -5597,13 +5633,23 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
  * then read again. 1 done, -1 not taken (another type, few rows, a K the tiles would split), 0 a failure */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
+    if (ctx->hcm_lent.p && ctx->hcm_lent.st == st && ctx->hcm_lent.cap >= need) return ctx->hcm_lent.p;
     int k = -1;
     for (int i = 0; i < 4 && k < 0; i++) if (ctx->hcm_scr[i].p && ctx->hcm_scr[i].st == st) k = i;
-    if (k >= 0) return ctx->hcm_scr[k].cap >= need ? ctx->hcm_scr[k].p : nullptr;
-    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
-    if (k < 0) return nullptr;
+    if (k >= 0 && ctx->hcm_scr[k].cap >= need) return ctx->hcm_scr[k].p;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return nullptr; }
+    if (k >= 0) {
+        /* a larger call than the stream's first (a prompt's chunks in one group after a chunk alone): the scratch grows.
+         * It stayed at its first size and each larger call asked cudaMallocAsync, which a card full of experts refused:
+         * the group then ran chunk by chunk (324 of 480 on 7.4 GiB of free VRAM, a 12564-token prompt). The stream's
+         * kernels that read the old one end first. */
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        (void)cudaFree(ctx->hcm_scr[k].p);
+        ctx->hcm_scr[k].p = nullptr; ctx->hcm_scr[k].cap = 0;
+    }
+    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
+    if (k < 0) return nullptr;
     size_t cap = need < ((size_t)8 << 20) ? ((size_t)8 << 20) : need;
     void *p = nullptr;
     if (cudaMalloc(&p, cap) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
@@ -5612,10 +5658,54 @@ static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
 }
 #endif
 
+/* the streams' scratch back to the card (hcm_scr_get grows it again at the next call that needs it), each stream's
+ * kernels done first; the bytes freed */
+/* A caller's device memory as the scratch of the stream's calls while it lends it (p NULL: no more), before the
+ * stream's own: a chain's long prompt lends a part of what it borrows from its expert arena, where the card's free
+ * memory is a few MiB short of a group's (an 8 GB card, 24 MiB asked and 19-27 free: 163-241 of 280 layer steps
+ * chunk by chunk). The caller ends the stream's work before it takes the room back. */
+extern "C" int coli_cuda_hcm_scratch_lend(int device, void *stream, void *p, size_t bytes) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx) return 0;
+    ctx->hcm_lent.st = (cudaStream_t)stream; ctx->hcm_lent.p = p; ctx->hcm_lent.cap = p ? bytes : 0;
+    return 1;
+}
+extern "C" size_t coli_cuda_hcm_scratch_trim(int device) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    size_t n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!ctx->hcm_scr[i].p) continue;
+        if (cudaStreamSynchronize(ctx->hcm_scr[i].st) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+        (void)cudaFree(ctx->hcm_scr[i].p);
+        n += ctx->hcm_scr[i].cap;
+        ctx->hcm_scr[i].st = nullptr; ctx->hcm_scr[i].p = nullptr; ctx->hcm_scr[i].cap = 0;
+    }
+    return n;
+}
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream) {
+    return hcmix_go(t, mixed, x, hn, S, H, C, fc, stream, nullptr, nullptr, 1.f, 0, 0);
+}
+/* the mix from the residual's streams R (rows R_row floats apart) and the norm's r (4 a row) and weights (4 H): hn never
+ * written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only. -1 not taken */
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; return -1;
+    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream;
+    return -1;
+#else
+    if (!R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
+    return hcmix_go(t, mixed, x, R, S, H, C, fc, stream, r, w, post, R_row, add1);
+#endif
+}
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)mr; (void)mw; (void)mpost; (void)mrow; (void)madd1;
+    return -1;
 #else
     if (fault_injected()) return 0;
     if (!t || !mixed || !x || !hn || C != 4 || H < 32 || H % 32 || t->O != C * H || ((uintptr_t)x & 15)) return -1;
@@ -5623,6 +5713,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX"); on = !(e && *e == '0'); }
     DeviceContext *ctx = find_ctx(t->device);
     if (!on || !select_ctx(ctx) || t->fmt < 100) return -1;
+    if (S <= BD_GEMV_MAX_S && mr) return -1;
     if (S <= BD_GEMV_MAX_S) {   /* a decode step's or a verify's rows: the GEMV's products and the mix in one launch */
         /* COLI_CUDA_HCMIX_DEC=0: the GEMV and the ew apart (the same bits); never where bd_tensor_gemv takes the float
          * form (COLI_CUDA_BD_FLOAT=1, GQ_EXACT=1) */
@@ -5655,7 +5746,13 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (!tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S || t->I % HCM_BK) return -1;
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
      * sums are the whole K */
-    const int big = S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
+    /* 128-row tiles past 128 rows too, two blocks a multiprocessor: the epilogue in 64-row passes fits the main loop's
+     * 40 KB, and a block's mix runs under the other's products (Qwen4-35B-A3B on an RTX PRO 4000, an 88k-token prompt:
+     * 1126 -> 948 ms of hcm_mix_k, the same bits). COLI_CUDA_HCMIX_BM=256: 256-row tiles past 128 rows, one a
+     * multiprocessor */
+    static int bm128 = -1;
+    if (bm128 < 0) { const char *e = getenv("COLI_CUDA_HCMIX_BM"); bm128 = !(e && atoi(e) == 256); }
+    const int big = !bm128 && S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
     const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
     if (blocks < slots && t->I / 512 >= 2) return -1;
     cudaStream_t st = (cudaStream_t)stream;
@@ -5663,7 +5760,9 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        /* no memory for the scratch is not a lost device: not taken, the caller's matmul and mix apart (a 4 GB card full
+         * to the last MiB answered 0 here, and the chain gave the prompt to the CPU) */
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
         scr_tmp = 1;
     }
     long long n4 = (long long)(n / 4);
@@ -5672,13 +5771,13 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     const bd_u32 *wv = (const bd_u32 *)t->weights, *tab = bd_table(ctx);
     const __half *xh = (const __half *)scr;
     #define HCMIX_GO(T_, BM_) do { \
-        constexpr size_t sm_ = HcmTile<BM_, 128>::SMEM > (size_t)128 * 129 * 4 ? HcmTile<BM_, 128>::SMEM : (size_t)128 * 129 * 4; \
+        constexpr size_t pr_ = BM_ == 128 ? 64 : 128, sm_ = HcmTile<BM_, 128>::SMEM > pr_ * 129 * 4 ? HcmTile<BM_, 128>::SMEM : pr_ * 129 * 4; \
         static unsigned set_ = 0; int dev_ = 0; (void)cudaGetDevice(&dev_); \
         if (dev_ < 32 && !(set_ & (1u << dev_))) { \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_); \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributePreferredSharedMemoryCarveout, 100); \
             (void)cudaGetLastError(); set_ |= 1u << dev_; } \
-        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab); } while (0)
+        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab, mr, mw, mpost, mrow, madd1); } while (0)
     #define HCMIX_T(BM_) do { switch (tt) { \
         case 1: HCMIX_GO(1, BM_); break;   case 30: HCMIX_GO(30, BM_); break; case 8: HCMIX_GO(8, BM_); break; \
         case 12: HCMIX_GO(12, BM_); break; case 13: HCMIX_GO(13, BM_); break; case 23: HCMIX_GO(23, BM_); break; \
@@ -5699,7 +5798,9 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;
+    t_hcd_nomem = 0;
     if (hcm_gemm(ctx, t, y, x, S, st)) return 1;   /* Q8_0 and the K-quants: f16 mma.sync, loads apart from decoding */
+    if (t_hcd_nomem) { t_hcd_nomem = 0; return 0; }   /* no memory for x's f16 copy: the GEMV (hcm_gemm) */
     if (!hcg_ok(ctx) || t->I % HCG_BK) return 0;
     dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
     const float *bt = reinterpret_cast<const float *>(tab);
@@ -6082,6 +6183,72 @@ __global__ static void __launch_bounds__(256) router_route_k(const float *__rest
     __threadfence();
     cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));
 }
+/* router_route_k with a warp an output (COLI_CUDA_ROUTER_WARP, on): the warp's lane l plays f32_gemv_k's threads l, l + 32,
+ * .. l + 224 (each its loads and fused multiply-adds in the same order), the tree's steps of 128 down to 32 in the lane's
+ * registers and those of 16 down to 1 by shuffles, so each logit is f32_gemv_k's bit for bit; then the routes as there.
+ * router_route_k spent a block of 256 threads and eight barriers on each of 256 outputs of each row: 15 us a layer for
+ * Qwen4-35B-A3B's 256 x 2048 router on an RTX PRO 4000 Blackwell (the reference engine's routes 6 us) */
+#define RRW_WARPS 8   /* 256 threads: cr_route_256w's 8 warps, a row each (S <= 8) */
+__global__ static void __launch_bounds__(32 * RRW_WARPS) router_route_w(const float *__restrict__ W, const float *__restrict__ x, int I,
+        float *l, const float *__restrict__ bias, int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+        int *__restrict__ ids2, float *__restrict__ w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+        uint4 *__restrict__ gxq, unsigned *count) {
+    COLI_PDL_WAIT();
+    __shared__ unsigned last;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, o = blockIdx.x * RRW_WARPS + wp;
+    if (o < p.E) {
+        const float *wr = W + (size_t)o * I;
+        for (int s = 0; s < p.S; s++) {
+            const float *xr = x + (size_t)s * I;
+            float part[8];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {   /* f32_gemv_k's thread lane + 32 j */
+                int i = lane + 32 * j;
+                float sum = 0.f;
+                for (; i + 7 * 256 < I; i += 8 * 256) {
+                    float a[8], b[8];
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+                }
+                for (; i < I; i += 256) sum = fmaf(xr[i], wr[i], sum);
+                part[j] = sum;
+            }
+            /* the tree: n = 128, 64, 32 between a lane's own threads, then 16 .. 1 across the lanes */
+            #pragma unroll
+            for (int j = 0; j < 4; j++) part[j] += part[j + 4];
+            #pragma unroll
+            for (int j = 0; j < 2; j++) part[j] += part[j + 2];
+            part[0] += part[1];
+            float t = part[0];
+            #pragma unroll
+            for (int n = 16; n; n >>= 1) { const float u = __shfl_down_sync(0xffffffffu, t, n); if (lane < n) t += u; }
+            if (lane == 0) l[p.l_off + s * p.l_row + o] = t;
+        }
+    }
+    if (gxq && lane == 0) {   /* x's blocks of 32 quantized as router_route_k's blocks o < I / 32 did, a warp a block */
+        for (int q = blockIdx.x * RRW_WARPS + wp; q < I / 32; q += gridDim.x * RRW_WARPS)
+            for (int s = 0; s < p.S; s++) {
+                uint4 *row = gxq + (size_t)s * (bd_x_bytes(I, 1) / 16);
+                float *rdx = reinterpret_cast<float *>(row + bd_xq_row(I));
+                bdx_quant_block(x + (size_t)s * I, I, 0, q, row, rdx, reinterpret_cast<int *>(rdx + I / 32));
+            }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(count, 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *count = 0u;
+    __threadfence();
+    cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));   /* as router_route_k's 8 warps: a row each */
+}
+static int router_warp_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ROUTER_WARP"); on = !(e && *e == '0'); }
+    return on;
+}
 /* router_route_k's launch: t an f32 matrix of p->E = 256 rows of I >= 1024 (tensor_gemm_async's f32_gemv_k), S of 1 to 8
  * rows of x (I floats each, packed), the logits at l as p says (l_off, l_row); ids2 and w2 (or none), xd with nx = I (or
  * none), flag's word v (or none), gxq (S rows of bd_x_bytes(I, 1), I a multiple of 128, or none) as router_route_k takes
@@ -6094,6 +6261,10 @@ extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float
         p->E != 256 || t->O != p->E || t->I < 1024 || (!ids2) != (!w2) || (xd && nx != t->I) || (gxq && t->I % 128)) return -1;
     DeviceContext *ctx = find_ctx(t->device);
     if (!select_ctx(ctx)) return 0;
+    if (router_warp_on())
+        coli_launch(router_route_w, dim3((unsigned)((t->O + RRW_WARPS - 1) / RRW_WARPS)), 32 * RRW_WARPS, 0, (cudaStream_t)stream, (const float *)t->weights,
+                    x, t->I, l, bias, ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
+    else
     coli_launch(router_route_k, dim3((unsigned)t->O, (unsigned)p->S), 256, 0, (cudaStream_t)stream, (const float *)t->weights, x, t->I, l, bias,
                 ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
     return cuda_ok(cudaGetLastError(), "chain router and routes launch");
@@ -6509,8 +6680,20 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
  * step's or a verify's: BD_GEMV_NR rows at most), in one launch (bd_gemv_multi_launch: x quantized once, every
  * output the bits of its own GEMV). 0: not taken here (fewer than 2 tensors, another type or width, rows bd_mmg_k
  * takes, GQ_EXACT's float form, COLI_CUDA_MULTI=0): the caller's matmuls do them. */
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc);
 extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
                                             const int *ep, const float *fc) {
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, x_dev, nullptr, S, stream, ep, fc);
+}
+/* the same for one row with each tensor's own x (xs[k]) */
+extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream) {
+    if (!xs) return 0;
+    for (int k = 0; k < n; k++) if (!xs[k] || ((uintptr_t)xs[k] & 15)) return 0;
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, xs[0], xs, 1, stream, nullptr, nullptr);
+}
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
@@ -6532,7 +6715,7 @@ extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, flo
         if (!mmq_too && bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
 #endif
         P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
-        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f;
+        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f; P.xm[k] = xs ? xs[k] : nullptr;
     }
     P.n = n;
     DeviceContext *bc = find_ctx(t[0]->device);
@@ -6856,7 +7039,48 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     return !fault_injected() && tensor_gemm_async(t, y_dev, x_dev, S, stream);
 }
+/* y = x W^T for a prompt chunk's rows from x's published f16 copy (coli_cuda_hcm_x_publish; x's floats are not read, a
+ * norm that wrote the copy alone: cc_norm_r): where tensor_gemm_async would take these rows to hcm_gemm. 1 done, -1 not
+ * taken (nothing launched: the caller's floats then), 0 a failure */
+extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)x_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !x_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)x_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, x_dev, S, (cudaStream_t)stream, nullptr, true)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (published rows)") ? 1 : 0;
+#endif
+}
 
+/* a prompt chunk's S rows from f16 rows the caller made (xh_dev, I halves a row: cuda_chain.cu's matmul_h after
+ * apply_norm_r), the f16 tiles of hcm_gemm with no conversion; -1 not taken (nothing launched) */
+extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)xh_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !xh_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)xh_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches, as the published rows' */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, nullptr, S, (cudaStream_t)stream, nullptr, true, (const __half *)xh_dev)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (the caller's rows)") ? 1 : 0;
+#endif
+}
 /* A resident tensor's device copy for the dense chain's routed experts (cuda_chain.cu's
  * table of CcExpert): its weights, its scales and the scales' group size (fmt 4). */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs) {
@@ -7050,6 +7274,10 @@ __global__ static void moe_sum_k(const CcExpert *__restrict__ tab, const int *__
  * GEMMs' tiles (64 rows of one expert each), each slot's place. The integers sit in hid
  * after the floats: cnt[E] base[E + 1] cur[E] ntile[1] te[T] tr[T] order[A] posof[A]. */
 struct MoeSort { int *cnt, *base, *cur, *ntile, *te, *tr, *order, *posof; int T, TR; };   /* TR: a tile's rows, 64 or 128 (hcm_moe's) */
+/* Blackwell's FP4 prompt experts (cuda_fp4.cu, its own translation unit built for sm_120a / sm_121a): its table
+ * when it is linked in, else none */
+static const ColiCudaFp4 *g_fp4;
+extern "C" void coli_cuda_fp4_register(const ColiCudaFp4 *t) { g_fp4 = t && t->size >= (int)sizeof(ColiCudaFp4) ? t : nullptr; }
 static MoeSort moe_sort_of(float *hid, const CcMoe *p) {
     size_t A = (size_t)(p->lay_S > 0 ? p->lay_S : p->S) * p->K;
     int *q = reinterpret_cast<int *>(hid + A * (size_t)(p->I + p->D));
@@ -7245,6 +7473,413 @@ __global__ static void hcm_half_rows_k(const float *__restrict__ x, int x_row, u
     (void)x; (void)x_row; (void)xh; (void)S; (void)D;
 #endif
 }
+/* ---- A prompt chunk's i-quant experts on the int8 tensor cores (hcm_moe's i8 path). An activation block of 32 values is
+ * x = d_x a, a = round(x / d_x) in -127..127, stored in natural order (per 64 values: 64 codes, then {d_0, d_1} and
+ * {d_0 sum a, d_1 sum a} for a minimum's term (Q4_K's), NAT_AB = 80); a weight sub-block of 32 values is w = d_w q, q the codebook's int8 entry with its signs
+ * (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S, ggml's grids). sum w x = d_w d_x sum q a, |sum q a| < 2^22: the mma
+ * starts from C = the bits of 1.5 * 2^23, so as_float(D) - 1.5 * 2^23 is the int32 dot as a float. A block of 512
+ * threads: 16 warps of 64 weight rows x 16 routed rows, WW of them along the weight rows; a tile is TR = 256 / WW rows
+ * of one expert (hcm_moe's m.TR: 64 or 128) against WR = 64 WW weight rows. A stage is 64 values of K: each weight row
+ * decoded by two threads (a 32-value sub-block each) into int8 and its scales in shared memory, double-buffered, the
+ * activations by cp.async four stages deep, the fragments by ldmatrix, mma m16n8k32 (m16n8k16 for the formats with a
+ * scale per 16 values). Gate/up: a tile row's gate and up rows of 8 features as an m16 tile, SwiGLU in the epilogue and
+ * H to int8 per 32 features (the down product's activations); down: f32 into the places' rows. The int8 activations
+ * round x and H as llama.cpp's MMQ does (q8_1 blocks of 32). COLI_CUDA_MOE_IQ8=0: the f16 tiles. */
+#define NAT_AB 80
+#define NAT_WLD 80
+#define NAT_NT 512
+#define NAT_AST 4
+#define NAT_MAGIC 0x4B400000
+#define NAT_MAGICF 12582912.0f
+__host__ __device__ constexpr int nat_bs(int t) { return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 12 ? 144 : t == 29 ? 56 : 110; }
+__host__ __device__ constexpr bool nat_per16(int t) { return t == 17 || t == 22 || t == 29; }
+__host__ __device__ constexpr bool nat_min(int t) { return t == 12; }   /* a minimum per sub-block: the activations' sums */
+__host__ __device__ constexpr int nat_rw(int t) { return t == 12 ? 10 : 5; }   /* raw words a sub-block */
+__host__ __device__ constexpr int nat_grid_bytes(int t) {
+    return t == 16 ? 2048 : t == 17 ? 4096 : t == 22 ? 8192 : t == 18 ? 1024 : t == 29 ? 16384 : t == 12 ? 0 : 2048;
+}
+__host__ __device__ constexpr int nat_grid_off(int t) {
+    return t == 16 ? BDT_IQ2XXS : t == 17 ? BDT_IQ2XS : t == 22 ? BDT_IQ2S : t == 18 ? BDT_IQ3XXS : t == 29 ? BDT_IQ1S : BDT_IQ3S;
+}
+static inline bool nat_type(int t) { return t == 16 || t == 17 || t == 22 || t == 18 || t == 21 || t == 12 || t == 29; }
+static inline bool nat_on(void) {   /* COLI_CUDA_MOE_IQ8=0: the f16 tiles */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_IQ8"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+/* types only the int8 tiles take (IQ1_M): hcm_moe takes the call for them, and gives it back where nat_moe does not */
+static inline bool nat_only(const CcMoe *p, const bd_u32 *btab) {
+    const int fd = p->fmt_d ? p->fmt_d : p->fmt;
+    return nat_on() && btab && nat_type(p->fmt - 100) && nat_type(fd - 100) && p->D % 256 == 0 && p->I % 256 == 0 && !p->act && p->esc_off <= 0;
+}
+static constexpr size_t nat_smem(int t, int ww) {
+    return (size_t)2 * (64 * ww) * NAT_WLD + (size_t)2 * (64 * ww) * 16 + (size_t)NAT_AST * (256 / ww) * NAT_AB + (size_t)2 * (256 / ww) * 4 +
+           (size_t)nat_grid_bytes(t);
+}
+/* rows of x (x_row floats apart, from x_off) into the blocks above, a warp per 64 values */
+__global__ static void nat_quant_k(const float *__restrict__ x, int x_off, int x_row, int S, int D, uint8_t *__restrict__ xa) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, nb = D / 64;
+    const long long w = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (w >= (long long)S * nb) return;
+    const int r = (int)(w / nb), b = (int)(w - (long long)r * nb);
+    const float *xr = x + x_off + (size_t)r * x_row + 64 * b;
+    const float r0 = xr[lane], r1 = xr[32 + lane];
+    const float v0 = isfinite(r0) ? r0 : 0.0f, v1 = isfinite(r1) ? r1 : 0.0f;
+    float a0 = fabsf(v0), a1 = fabsf(v1);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o)); a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o)); }
+    uint8_t *out = xa + (size_t)w * NAT_AB;
+    const int c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
+    const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+    out[lane] = (uint8_t)(int8_t)c0;
+    out[32 + lane] = (uint8_t)(int8_t)c1;
+    int s0 = c0, s1 = c1;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o); }
+    const float d0 = isfinite(a0) ? a0 / 127.0f : 0.0f, d1 = isfinite(a1) ? a1 / 127.0f : 0.0f;
+    if (lane == 0) *(float4 *)(out + 64) = make_float4(d0, d1, d0 * (float)s0, d1 * (float)s1);
+}
+#if HCM_BODY
+__device__ __forceinline__ void nat_cp16(void *dst, const void *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void nat_pf_l2(const void *p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
+__device__ __forceinline__ void nat_mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(NAT_MAGIC));
+}
+__device__ __forceinline__ void nat_mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a0), "r"(a1), "r"(b0), "r"(NAT_MAGIC));
+}
+__device__ __forceinline__ float nat_dotf(int d) { return __int_as_float(d) - NAT_MAGICF; }
+__device__ __forceinline__ void nat_ldsm4(uint32_t (&r)[4], const void *p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(p)) : "memory");
+}
+__device__ __forceinline__ uint32_t nat_ld16(const uint8_t *p) { return *(const uint16_t *)p; }
+__device__ __forceinline__ uint32_t nat_ld32(const uint8_t *p) { return nat_ld16(p) | (nat_ld16(p + 2) << 16); }
+__device__ __forceinline__ float nat_half(uint32_t w) { return __half2float(__ushort_as_half((unsigned short)w)); }
+/* ggml's sign unpacking: 7 bits of signs, the 8th their parity */
+__device__ __forceinline__ uint32_t nat_ksigns(uint32_t v) {
+    v &= 127;
+    return (v | (__popc(v) & 1) << 7) * 0x01010101u;
+}
+/* 8 bytes of a codebook entry with the sign byte s (broadcast) applied: bits 0-3 to qx, 4-7 to qy */
+__device__ __forceinline__ void nat_signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t &qx, uint32_t &qy) {
+    const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
+    qx = __vsub4(gx ^ m0, m0);
+    qy = __vsub4(gy ^ m1, m1);
+}
+/* the raw words of sub-block ib (0..7) of the 256-value block at bp */
+template <int T, int N> __device__ __forceinline__ void nat_load(const uint8_t *bp, int ib, uint32_t (&w)[N]) {
+    static_assert(N >= nat_rw(T), "raw words");
+    if constexpr (T == 12) {   /* Q4_K: the sub-block pair's 32 qs bytes (the nibble chosen in convert), d | dmin, the scale bytes, ib */
+        const uint8_t *q = bp + 16 + 32 * (ib >> 1);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = nat_ld32(q + 4 * k);
+        w[8] = nat_ld32(bp);
+        const uint8_t *sc = bp + 4;
+        w[9] = ib < 4 ? (uint32_t)sc[ib] | ((uint32_t)sc[ib + 4] << 8) : (uint32_t)sc[ib + 4] | ((uint32_t)sc[ib - 4] << 8) | ((uint32_t)sc[ib] << 16);
+        w[9] |= (uint32_t)ib << 24;
+    } else if constexpr (T == 29) {   /* IQ1_M: 4 qs bytes, 2 qh bytes, d (the scales' high nibbles) | the sub-block's 6 scale bits */
+        w[0] = nat_ld32(bp + 4 * ib);
+        w[1] = nat_ld16(bp + 32 + 2 * ib);
+        const uint32_t sc0 = nat_ld16(bp + 48), sc1 = nat_ld16(bp + 50), sc2 = nat_ld16(bp + 52), sc3 = nat_ld16(bp + 54);
+        const uint32_t d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const uint32_t tmp6 = (nat_ld16(bp + 48 + 2 * (ib >> 1)) >> (6 * (ib & 1))) & 0x3Fu;
+        w[2] = d16 | (tmp6 << 16);
+    } else if constexpr (T == 16) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp);
+    } else if constexpr (T == 17) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16);
+    } else if constexpr (T == 22) {
+        w[0] = nat_ld32(bp + 2 + 4 * ib); w[1] = nat_ld32(bp + 34 + 4 * ib);
+        w[2] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16) | ((uint32_t)bp[74 + ib] << 24);
+    } else if constexpr (T == 18) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld32(bp + 66 + 4 * ib); w[3] = nat_ld16(bp);
+    } else {   /* 21 IQ3_S */
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld32(bp + 74 + 4 * ib);
+        w[3] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16) | ((uint32_t)((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
+    }
+}
+/* the sub-block as 32 int8 (q[0..7], natural order) and its scales (s0: values 0-15, s1: 16-31) */
+/* Q4_K: s0 = d sc, s1 = -dmin m (the minimum's factor, times the activations' sums); IQ1_M: q = 8 (grid +- 1/8), s = d / 8 (2 sc + 1) */
+template <int T, int N> __device__ __forceinline__ void nat_convert(const uint32_t (&w)[N], const uint8_t *grid, uint32_t (&q)[8], float &s0, float &s1) {
+    if constexpr (T == 12) {
+        const int ib = (int)(w[9] >> 24), sh = 4 * (ib & 1);
+        uint32_t sc, mn;
+        if (ib < 4) { sc = w[9] & 63; mn = (w[9] >> 8) & 63; }
+        else { sc = (w[9] & 0xF) | (((w[9] >> 8) & 0xC0) >> 2); mn = ((w[9] >> 4) & 0xF) | (((w[9] >> 16) & 0xC0) >> 2); }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = (w[k] >> sh) & 0x0F0F0F0Fu;
+        s0 = nat_half(w[8]) * (float)sc;
+        s1 = -(nat_half(w[8] >> 16) * (float)mn);
+    } else if constexpr (T == 29) {
+        const uint2 *g = (const uint2 *)grid;   /* 2048 rows of 8 signed bytes (-1, 0, 1) */
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qh = (w[1] >> (4 * l)) & 0xFu;
+            const uint2 e = g[((w[0] >> (8 * l)) & 0xFFu) | ((qh & 7u) << 8)];
+            const uint32_t x8 = (e.x << 3) & 0xF8F8F8F8u, y8 = (e.y << 3) & 0xF8F8F8F8u;
+            q[2 * l] = (qh & 8u) ? __vsub4(x8, 0x01010101u) : __vadd4(x8, 0x01010101u);
+            q[2 * l + 1] = (qh & 8u) ? __vsub4(y8, 0x01010101u) : __vadd4(y8, 0x01010101u);
+        }
+        const float d = nat_half(w[2] & 0xFFFFu) * 0.125f;
+        const uint32_t t6 = (w[2] >> 16) & 0x3Fu;
+        s0 = d * (float)(2 * (t6 & 7u) + 1);
+        s1 = d * (float)(2 * ((t6 >> 3) & 7u) + 1);
+    } else if constexpr (T == 16) {
+        const uint2 *g = (const uint2 *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 e = g[(w[0] >> (8 * l)) & 255];
+            nat_signed8(e.x, e.y, nat_ksigns(w[1] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[2]) * (float)((w[1] >> 27) | 1) * 0.125f;
+    } else if constexpr (T == 17) {
+        const uint2 *g = (const uint2 *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t c = (w[l >> 1] >> (16 * (l & 1))) & 0xFFFF;
+            const uint2 e = g[c & 511];
+            nat_signed8(e.x, e.y, nat_ksigns(c >> 9), q[2 * l], q[2 * l + 1]);
+        }
+        const float d = nat_half(w[2]);
+        const uint32_t sc = w[2] >> 16;
+        s0 = d * (float)(2 * (sc & 15) + 1) * 0.125f;
+        s1 = d * (float)(2 * ((sc >> 4) & 15) + 1) * 0.125f;
+    } else if constexpr (T == 22) {
+        const uint2 *g = (const uint2 *)grid;
+        const uint32_t qh = (w[2] >> 16) & 255;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 e = g[((w[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+            nat_signed8(e.x, e.y, ((w[1] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+        }
+        const float d = nat_half(w[2]);
+        const uint32_t sc = w[2] >> 24;
+        s0 = d * (float)(2 * (sc & 15) + 1) * 0.125f;
+        s1 = d * (float)(2 * (sc >> 4) + 1) * 0.125f;
+    } else if constexpr (T == 18) {
+        const uint32_t *g = (const uint32_t *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
+            nat_signed8(g[i0], g[i1], nat_ksigns(w[2] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[3]) * (float)(2 * (w[2] >> 28) + 1) * 0.25f;
+    } else {
+        const uint32_t *g = (const uint32_t *)grid;
+        const uint32_t qh = (w[3] >> 16) & 255;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
+            nat_signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)], ((w[2] >> (8 * l)) & 255) * 0x01010101u,
+                        q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[3]) * (float)(1 + 2 * (w[3] >> 24));
+    }
+}
+#endif
+/* GU: a tile's rows of x (act: S rows of D / 64 blocks) against WR rows of gate and up (WR / 2 features from fb WR / 2),
+ * SwiGLU, H to int8 into hq (a place's I / 64 blocks). !GU: the places' H rows (act = hq) against WR rows of down from
+ * wrow0 + fb WR, f32 into yd (a place's ldy floats). blockIdx.x = fb, blockIdx.y = the sort's tile */
+template <int WT, bool GU, int WW>
+__global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__restrict__ tab, const uint8_t *__restrict__ act,
+        uint8_t *__restrict__ hq, float *__restrict__ yd, int ldy, int wrow0, MoeSort m, CcMoe p, const bd_u32 *__restrict__ btab) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    constexpr int TR = 256 / WW, WR = 64 * WW, NT = NAT_NT, AB = NAT_AB, WLD = NAT_WLD, AST = NAT_AST;
+    constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB, BS = nat_bs(WT);
+    constexpr bool K16 = nat_per16(WT);
+    extern __shared__ __align__(16) uint8_t nat_sm[];
+    uint8_t *wt = nat_sm;                                          /* [2][WR][WLD] decoded int8 weights */
+    float *ws = (float *)(nat_sm + 2 * WT_BYTES);                  /* [2][WR][4] their scales per 16 values */
+    uint8_t *stages = (uint8_t *)(ws + 2 * WS_FLOATS);             /* [AST][TR][AB] activations */
+    int *srow = (int *)(stages + AST * ACT_STAGE);                 /* [TR] the activation row of each tile row */
+    int *prow = srow + TR;                                         /* [TR] its place */
+    uint8_t *sgrid = (uint8_t *)(prow + TR);                       /* the codebook */
+    if ((int)blockIdx.y >= *m.ntile) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int wf = warp % WW, nb0 = 16 * (warp / WW);
+    {
+        const uint32_t *gs = btab + nat_grid_off(WT);
+        for (int i = tid; i < nat_grid_bytes(WT) / 4; i += NT) ((uint32_t *)sgrid)[i] = __ldg(gs + i);
+    }
+    int e;
+    const int nrows = moe_tile_rows(m, p, blockIdx.y, srow, prow, &e, GU ? 0 : 1);
+    const CcExpert ex = tab[p.t_off + e];
+    const int fb = blockIdx.x, rbase = fb * WR;
+    const int K = GU ? p.D : p.I, NS = K / 64, ACT_LD = NS * AB, rb = (int)(K / 256) * BS;   /* a weight row's bytes */
+    const int lm = lane >> 3, l8 = lane & 7;
+    const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLD + 16 * (lm >> 1);
+    const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
+    const bool dec = tid < 2 * WR;
+    const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
+    const uint8_t *wrow = GU ? (const uint8_t *)((ur & 8) ? ex.u : ex.g) + (size_t)(fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * rb
+                             : (const uint8_t *)ex.d + (size_t)(wrow0 + rbase + ur) * rb;
+    auto unit = [&](int s) -> const uint8_t * { return wrow + (s >> 2) * BS; };
+    auto sub = [&](int s) { return 2 * (s & 3) + uj; };
+    if (GU) {
+        if (dec) { nat_pf_l2(wrow + (uj ? BS - 1 : 0)); if (NS > 4) nat_pf_l2(wrow + BS + (uj ? BS - 1 : 0)); }
+    } else if (dec) {
+        for (int o = 128 * uj; o < rb + 127; o += 256) nat_pf_l2(wrow + min(o, rb - 1));
+    }
+    __syncthreads();   /* srow, prow, the grid */
+    if (tid < TR && tid >= nrows) srow[tid] = -1;
+    __syncthreads();
+    auto load_act = [&](int s) {
+        uint8_t *st = stages + (s % AST) * ACT_STAGE;
+        for (int c = tid; c < TR * 5; c += NT) {
+            const int r = c / 5, q = c % 5;
+            if (r < nrows) nat_cp16(st + r * AB + q * 16, act + (size_t)srow[r] * ACT_LD + s * AB + q * 16);
+        }
+    };
+    constexpr int RW = nat_rw(WT);
+    auto put = [&](const uint32_t (&raw)[RW], int buf) {
+        if (!dec) return;
+        uint32_t q[8];
+        float s0, s1;
+        nat_convert<WT>(raw, sgrid, q, s0, s1);
+        uint4 *d = (uint4 *)(wt + buf * WT_BYTES + ur * WLD + 32 * uj);
+        d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+        d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+        *(float2 *)(ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+    };
+    #pragma unroll
+    for (int s = 0; s < AST - 1; ++s) {
+        if (s < NS) load_act(s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    uint32_t raw[RW] = {};
+    if (dec) nat_load<WT>(unit(0), sub(0), raw);
+    put(raw, 0);
+    if (dec && NS > 1) nat_load<WT>(unit(1), sub(1), raw);
+    const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
+    float acc[4][2][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int n = 0; n < 2; ++n)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+    for (int s = 0; s < NS; ++s) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(AST - 2));
+        __syncthreads();
+        if (s + AST - 1 < NS) load_act(s + AST - 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        if (GU && (s & 3) == 0 && dec && (s >> 2) + 2 < NS / 4) nat_pf_l2(unit(s + 8) + (uj ? BS - 1 : 0));
+        if (on0) {
+            const uint8_t *W = wt + (s & 1) * WT_BYTES;
+            const float *S = ws + (s & 1) * WS_FLOATS;
+            const uint8_t *sa = stages + (s % AST) * ACT_STAGE;
+            float2 dx[2][2], sx[2][2];   /* [n8 tile][column 2 tig + cc]: the scales, and (a minimum's) the scaled sums */
+            #pragma unroll
+            for (int n = 0; n < 2; ++n)
+                #pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    if constexpr (nat_min(WT)) {
+                        const float4 v = *(const float4 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                        dx[n][cc] = make_float2(v.x, v.y); sx[n][cc] = make_float2(v.z, v.w);
+                    } else dx[n][cc] = *(const float2 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {   /* the stage's two 32-value halves */
+                uint32_t bq[4];
+                nat_ldsm4(bq, sa + b_off + 32 * h);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    nat_ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
+                    const float2 swa = *(const float2 *)(S + (64 * wf + 16 * i + g) * 4 + 2 * h);
+                    const float2 swb = *(const float2 *)(S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+                    #pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        if (n == 1 && !on1) break;
+                        if constexpr (K16) {
+                            int d0[4], d1[4];
+                            nat_mma16(d0, a[0], a[1], bq[2 * n]);
+                            nat_mma16(d1, a[2], a[3], bq[2 * n + 1]);
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float v = fmaf(q < 2 ? swa.y : swb.y, nat_dotf(d1[q]), (q < 2 ? swa.x : swb.x) * nat_dotf(d0[q]));
+                                acc[i][n][q] = fmaf(h ? dx[n][q & 1].y : dx[n][q & 1].x, v, acc[i][n][q]);
+                            }
+                        } else {
+                            int d[4];
+                            nat_mma32(d, a, bq[2 * n], bq[2 * n + 1]);
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float pp = (q < 2 ? swa.x : swb.x) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                acc[i][n][q] = fmaf(pp, nat_dotf(d[q]), acc[i][n][q]);
+                                if constexpr (nat_min(WT)) acc[i][n][q] = fmaf(q < 2 ? swa.y : swb.y, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        /* the next stage's weights into the other buffer (read after the next barrier) */
+        if (s + 1 < NS) {
+            put(raw, (s + 1) & 1);
+            if (dec && s + 2 < NS) nat_load<WT>(unit(s + 2), sub(s + 2), raw);
+        }
+    }
+    if (!on0) return;
+    if constexpr (GU) {
+        /* SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g, tile rows nb0 + 8 n + 2 tig + c; H to int8 per row over the
+         * warp's 32 features (one 32-value half-block of the down product's K) */
+        const int blk = WW * fb + wf, HB = (p.I / 64) * AB;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            if (n == 1 && !on1) break;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                float h[4], am = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                    const float hv = (gt / (1.f + expf(-gt))) * up;
+                    h[i] = isfinite(hv) ? hv : 0.0f;
+                    am = fmaxf(am, fabsf(h[i]));
+                }
+                #pragma unroll
+                for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                const int r = nb0 + 8 * n + 2 * tig + c;
+                int cd[4], cs = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { cd[i] = __float2int_rn(h[i] * inv); cs += cd[i]; }
+                #pragma unroll
+                for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);   /* the 32 features' codes */
+                if (r < nrows) {
+                    uint8_t *o = hq + (size_t)prow[r] * HB + (blk >> 1) * AB;
+                    const int hh = blk & 1;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t)(int8_t)cd[i];
+                    if (g == 0) { *(float *)(o + 64 + 4 * hh) = am / 127.0f; *(float *)(o + 72 + 4 * hh) = am / 127.0f * (float)cs; }
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                if (n == 1 && !on1) break;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int r = nb0 + 8 * n + 2 * tig + (q & 1);
+                    if (r < nrows) yd[(size_t)prow[r] * ldy + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
+                }
+            }
+    }
+#else
+    (void)tab; (void)act; (void)hq; (void)yd; (void)ldy; (void)wrow0; (void)m; (void)p; (void)btab;
+#endif
+}
 /* the experts through hcm_moe_*_k where their types and rows let them; 0: not taken (hcg_tile's) */
 /* whether hcm_moe takes this call's experts (their types and rows), before any allocation */
 static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) {
@@ -7254,7 +7889,12 @@ static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) 
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_HCM"); on = !(e && *e == '0'); }
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
-    if (!on || !ctx || ctx->compute_major < 8 || !tg || !td || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!on || !ctx || ctx->compute_major < 8 || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!tg || !td) {   /* the int8 tiles' alone (IQ1_M) */
+        if (!nat_only(p, btab)) return 0;
+        const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
+        return rbg && rbd && rbg % 4 == 0 && rbd % 4 == 0;
+    }
     if (tg == 1 || tg == 30 || td == 1 || td == 30) return 0;   /* 16-bit experts: hcg's tiles (HCM_MOE's types below) */
     if ((tg == 22 || td == 22 || tg == 21 || td == 21 || tg == 16 || td == 16 || tg == 17 || td == 17 || tg == 18 || td == 18) && !btab)
         return 0;   /* IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS and IQ3_XXS read their grids (and ksigns) from the decoders' table */
@@ -7279,6 +7919,91 @@ static inline void hcm_moe_attr_once(F fn) {
     }
 }
 #endif
+/* Q38_LM_PROF=1: hcm_moe's device time by part, each waited for, said once at the process's end */
+static double g_hcm_prof[4]; static unsigned long long g_hcm_prof_n[3];
+static void hcm_prof_say(void) {
+    if (g_hcm_prof_n[0])
+        fprintf(stderr, "[CUDA] Q38_LM_PROF: the f16 tiles of the routed experts, %llu calls (%llu rows, %llu tiles of the gate's and "
+                        "up's): %.1f ms the rows' halves, %.1f ms the gate and up, %.1f ms the hidden rows' halves, %.1f ms down and the sums\n",
+                g_hcm_prof_n[0], g_hcm_prof_n[1], g_hcm_prof_n[2], g_hcm_prof[0], g_hcm_prof[1], g_hcm_prof[2], g_hcm_prof[3]);
+}
+static int hcm_prof_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_PROF"); on = e && *e && *e != '0'; if (on) atexit(hcm_prof_say); }
+    return on;
+}
+static double hcm_prof_now(cudaStream_t st) {
+    (void)cudaStreamSynchronize(st);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();   /* MSVC has no clock_gettime */
+}
+/* hcm_moe found no memory for its scratch (the halves of the rows and of the hidden rows): none of its kernels
+ * was launched, the sort's alone were. coli_cuda_moe_cols_async answers -1 then (not taken), not 0. */
+static thread_local int t_hcm_nomem;
+/* hcm_moe's i8 path (nat_moe_k): 1 launched, 0 not taken (the f16 tiles then). xa: the scratch, S rows of D / 64 blocks */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+template <int T, bool GU, int WW, typename F>   /* a flag a kernel: the instances share F, their function's type */
+static inline void nat_attr_once(F fn, size_t smem) {
+    static unsigned set = 0;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 32 && !(set & (1u << dev))) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        (void)cudaGetLastError();
+        set |= 1u << dev;
+    }
+}
+#endif
+static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st, const bd_u32 *btab, int tg, int td,
+                   uint8_t *xa, int cols, const float *w, float *y) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)tab; (void)x; (void)hid; (void)m; (void)p; (void)st; (void)btab; (void)tg; (void)td; (void)xa; (void)cols; (void)w; (void)y; return 0;
+#else
+    const int WW = m.TR == 128 ? 2 : 4, WR = 64 * WW;
+    if (!nat_on() || !btab || !nat_type(tg) || !nat_type(td) || p->act || p->esc_off > 0 || p->D % 256 || p->I % 256 || (2 * p->I) % WR ||
+        p->I % (WR / 2) || p->D % WR || (cols > 0 && cols % WR) || p->x_row % 4 || p->x_off % 4 || (m.TR != 64 && m.TR != 128)) return 0;
+    {
+        static int dev_ok[32];   /* 0 not asked, 1 yes, 2 no: the opt-in shared memory the largest instance needs */
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void)cudaGetLastError(); return 0; }
+        if (!dev_ok[dev]) {
+            int smem = 0, major = 0;
+            const bool ok = cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            major >= 8 && (size_t)smem >= nat_smem(29, 4) && (size_t)smem >= nat_smem(29, 2);
+            if (!ok) (void)cudaGetLastError();
+            dev_ok[dev] = ok ? 1 : 2;
+        }
+        if (dev_ok[dev] != 1) return 0;
+    }
+    const long long nw = (long long)p->S * (p->D / 64);
+    coli_launch(nat_quant_k, (unsigned)((nw + 7) / 8), 256, 0, st, x, p->x_off, p->x_row, p->S, p->D, xa);
+    uint8_t *hq = reinterpret_cast<uint8_t *>(hid);
+    float *yd = hid + (size_t)p->S * p->K * p->I;
+    #define NAT_GO(T_, GU_, WW_, GX_, ACT_, LDY_, W0_, Q_) do { \
+        auto k_ = nat_moe_k<T_, GU_, WW_>; constexpr size_t sm_ = nat_smem(T_, WW_); nat_attr_once<T_, GU_, WW_>(k_, sm_); \
+        coli_launch(k_, dim3((unsigned)(GX_), (unsigned)m.T), dim3(NAT_NT), sm_, st, tab, (const uint8_t *)(ACT_), hq, yd, (LDY_), (W0_), m, (Q_), btab); } while (0)
+    #define NAT_T(T, GU_, GX_, ACT_, LDY_, W0_, Q_) do { if (WW == 2) { switch (T) { \
+        case 16: NAT_GO(16, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 22: NAT_GO(22, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        default: NAT_GO(21, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; } } else { switch (T) { \
+        case 16: NAT_GO(16, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 22: NAT_GO(22, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        default: NAT_GO(21, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; } } } while (0)
+    NAT_T(tg, true, 2 * p->I / WR, xa, 0, 0, *p);
+    for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
+        CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
+        if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
+        NAT_T(td, false, q.D / WR, hq, q.D, c0, q);
+        if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
+                                  (const float *)nullptr, y, m, q);
+    }
+    #undef NAT_T
+    #undef NAT_GO
+    return 1;
+#endif
+}
 static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st,
                    const bd_u32 *btab, int cols = 0, const float *w = nullptr, float *y = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -7288,17 +8013,44 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
     const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
     const size_t A = (size_t)p->S * p->K, nx = (size_t)p->S * p->D, nh = A * p->I, need = (nx + nh) * sizeof(__half) + 256;
+    const int ng = tg ? tg : p->fmt - 100, nd = td ? td : fd - 100;   /* the int8 tiles' types (IQ1_M theirs alone) */
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) {
+            (void)cudaGetLastError(); t_hcm_nomem = 1;
+            static int said;
+            if (!said) {
+                said = 1;
+                size_t fr = 0, tot = 0;
+                (void)cudaMemGetInfo(&fr, &tot); (void)cudaGetLastError();
+                fprintf(stderr, "[CUDA] no memory for a call's routed experts' scratch (%.1f MiB for %d rows, %.1f MiB free on the card): "
+                                "its rows go in smaller calls\n", need / 1048576.0, p->S, fr / 1048576.0);
+            }
+            return 0;
+        }
         scr_tmp = 1;
     }
     __half *xh = (__half *)scr, *hh = xh + (nx + 63) / 64 * 64;
     long long n4 = (long long)(nx / 4);
+    if (nat_moe(tab, x, hid, m, p, st, btab, ng, nd, (uint8_t *)scr, cols, w, y)) {   /* the i-quants on the int8 tensor cores */
+        cudaError_t le = cudaGetLastError();
+        if (scr_tmp) (void)cudaFreeAsync(scr, st);
+        return cuda_ok(le, "int8 moe block rows launch");
+    }
+    if (!tg || !td) {   /* a type the f16 tiles do not decode: nothing launched, the caller's tiles (or smaller calls) */
+        if (scr_tmp) (void)cudaFreeAsync(scr, st);
+        t_hcm_nomem = 1;
+        return 0;
+    }
+    const int prof = hcm_prof_on() && p->S >= 512;
+    double tp = prof ? hcm_prof_now(st) : 0;
+    #define HCM_PROF(k_) do { if (prof) { const double tn_ = hcm_prof_now(st); g_hcm_prof[k_] += tn_ - tp; tp = tn_; } } while (0)
     coli_launch(hcm_half_rows_k, (unsigned)((n4 + 255) / 256), 256, 0, st, x + p->x_off, p->x_row, reinterpret_cast<uint2 *>(xh), p->S, p->D);
     dim3 gg((unsigned)((2 * p->I + 127) / 128), (unsigned)m.T);
     const int rwg = (int)(rbg / 4), rwd = (int)(rbd / 4);
+    HCM_PROF(0);
+    if (prof) { g_hcm_prof_n[0]++; g_hcm_prof_n[1] += (unsigned long long)p->S; g_hcm_prof_n[2] += (unsigned long long)m.T; }
     #define HCM_MOE_C(K_, BM_, TT_, ...) case TT_: hcm_moe_attr_once<decltype(&K_<TT_, BM_>), BM_>(K_<TT_, BM_>); coli_launch(K_<TT_, BM_>, __VA_ARGS__); break
     #define HCM_MOE(K_, BM_, T_, ...) do { switch (T_) { \
         HCM_MOE_C(K_, BM_, 8, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 12, __VA_ARGS__); \
@@ -7315,7 +8067,9 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     } else {
         HCM_MOE(hcm_moe_gu_k, 64, tg, gg, 256, HcmTile<64, 128>::SMEM, st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
     }
+    HCM_PROF(1);
     coli_launch(hcm_half_k, (unsigned)((h4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(hid), reinterpret_cast<uint2 *>(hh), h4);
+    HCM_PROF(2);
     for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
         CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
         if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
@@ -7325,6 +8079,8 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
                                   (const float *)nullptr, y, m, q);
     }
+    HCM_PROF(3);
+    #undef HCM_PROF
     #undef HCM_MOE
     #undef HCM_MOE_C
     cudaError_t le = cudaGetLastError();
@@ -7344,11 +8100,17 @@ static int moe_rows_bd_launch(DeviceContext *ctx, const CcExpert *tab, const flo
      * products go to empty rows (a 545-token prompt 5% slower with them) */
     static int t128 = -2;
     if (t128 == -2) { const char *e = getenv("COLI_CUDA_MOE_TILE128"); t128 = e && *e ? atoi(e) : -1; }
-    m.TR = t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab) ? 128 : 64;
+    /* NVFP4 experts with SiTU-GLU on Blackwell's FP4 tensor cores (cuda_fp4.cu): tiles of 128 rows */
+    const int fp4 = cols == 0 && !w && g_fp4 && g_fp4->able(p);
+    m.TR = fp4 || (t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab)) ? 128 : 64;
     if (!cuda_ok(cudaMemsetAsync(m.cnt, 0, (size_t)p->E * sizeof(int), st), "chain moe sort")) return 0;
     coli_launch(moe_sort_count_k, ga, 256, 0, st, tab, ids, m, *p);
     coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p);
     coli_launch(moe_sort_place_k, ga, 256, 0, st, tab, ids, m, *p);
+    if (fp4) {
+        const CcFp4Sort fs = {m.cnt, m.base, m.ntile, m.te, m.tr, m.order, m.T};
+        if (g_fp4->moe_rows(tab, x, hid, fs, p, st)) return cuda_ok(cudaGetLastError(), "chain moe fp4 rows launch");
+    }
     if (hcm_moe(ctx, tab, x, hid, m, p, st, btab, cols, w, y)) return 1;
     if (cols > 0) return 0;   /* the slices are hcm_moe's alone (coli_cuda_moe_cols_async asked hcm_moe_able first) */
     if (m.TR != 64) { m.TR = 64; coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p); }   /* hcg's tiles are of 64 rows */
@@ -7870,6 +8632,130 @@ static int moe_bd_ok(const CcMoe *p) {
     return tg >= 0 && tg < 43 && td >= 0 && td < 43 && bd_fmt_ok(p->fmt) && bd_fmt_ok(td + 100) && bdi_moe_has(tg) && bdi_moe_has(td) &&
            p->D % BD_BLK[tg] == 0 && p->I % BD_BLK[td] == 0 && p->K <= CC_ROUTE_KMAX && !p->planar;
 }
+/* ---- a decode step's NVFP4 experts (a GGUF's blocks of 64: four UE4M3 scales, then four groups of 8 bytes, byte j
+ * of group g weights 16 g + j (low nibble) and 16 g + 8 + j (high)) as the reference engine's k_ink_moe_gu_m1_l1 and
+ * k_ink_moe_dn_m1_l1: 16 features (gate and up) or 16 row pairs (down) a block of 256, 16 lanes a row, x (hid) in
+ * half2 in shared memory (in the blocks' nibble order, so a byte's two weights are a half2), the weights decoded to
+ * half2 16 at a time, a half2 dot of 16 then float sums, a lane's units 32 weights (a row of 2304: 4.5 rounds of
+ * 16 lanes, theirs); gate and up through moe_glu, the down's rows as moe_bd_dn_k's ---- */
+/* a word of a group's bytes (byte k: weight j = k low nibble, 8 + k high) to four half2 of (w_j, w_8+j): the e2m1
+ * magnitudes' half high bytes from a table of 8 by __byte_perm (two lookups the 8 weights), the signs moved to the
+ * halves' sign bits; exact (each e2m1 value a half) */
+__device__ __forceinline__ void nv4_dec8(unsigned a, __half2 *w) {
+    const unsigned T0 = 0x3E3C3800u, T1 = 0x46444240u;   /* 0, 0.5, 1, 1.5 | 2, 3, 4, 6: their halves' high bytes */
+    const unsigned M0 = __byte_perm(T0, T1, a & 0x7777u), M1 = __byte_perm(T0, T1, (a >> 16) & 0x7777u), a4 = a << 4;
+    unsigned h[4];
+    h[0] = __byte_perm(M0, 0u, 0x1404u) | (__byte_perm(a4, a, 0x4000u) & 0x80008000u);
+    h[1] = __byte_perm(M0, 0u, 0x3424u) | (__byte_perm(a4, a, 0x5010u) & 0x80008000u);
+    h[2] = __byte_perm(M1, 0u, 0x1404u) | (__byte_perm(a4, a, 0x6020u) & 0x80008000u);
+    h[3] = __byte_perm(M1, 0u, 0x3424u) | (__byte_perm(a4, a, 0x7030u) & 0x80008000u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) w[i] = *reinterpret_cast<const __half2 *>(&h[i]);
+}
+__device__ __forceinline__ float nv4_dot16(const __half2 (&w)[8], const __half2 *xh) {
+    const uint4 v0 = *reinterpret_cast<const uint4 *>(xh), v1 = *reinterpret_cast<const uint4 *>(xh + 4);
+    const __half2 *x0 = reinterpret_cast<const __half2 *>(&v0), *x1 = reinterpret_cast<const __half2 *>(&v1);
+    __half2 a0 = __hmul2(w[0], x0[0]), a1 = __hmul2(w[1], x0[1]);
+    a0 = __hfma2(w[2], x0[2], a0); a1 = __hfma2(w[3], x0[3], a1);
+    a0 = __hfma2(w[4], x1[0], a0); a1 = __hfma2(w[5], x1[1], a1);
+    a0 = __hfma2(w[6], x1[2], a0); a1 = __hfma2(w[7], x1[3], a1);
+    const float2 f = __half22float2(__hadd2(a0, a1));
+    return f.x + f.y;
+}
+__device__ __forceinline__ float nv4_sc(unsigned b) {   /* the group's scale: UE4M3 (gq_ue4m3_half times the doubled table's 2) */
+    b &= 255u;
+    if (b == 0u || b == 0x7Fu) return 0.f;
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    return e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+}
+/* half u of a row's blocks of 64 (32 weights: two groups of 16, their scales): its dot with xh, x's 16 half2 of
+ * it in the groups' order (nv4_x) */
+__device__ __forceinline__ float nv4_unit(const unsigned char *row, int u, const __half2 *xh) {
+    const unsigned *q = reinterpret_cast<const unsigned *>(row + (size_t)(u >> 1) * 36);
+    const int j = u & 1;
+    const unsigned s = __ldg(q) >> (16 * j), a0 = __ldg(q + 1 + 4 * j), a1 = __ldg(q + 2 + 4 * j), a2 = __ldg(q + 3 + 4 * j), a3 = __ldg(q + 4 + 4 * j);
+    __half2 w[8];
+    nv4_dec8(a0, w); nv4_dec8(a1, w + 4);
+    const float d0 = nv4_dot16(w, xh);
+    nv4_dec8(a2, w); nv4_dec8(a3, w + 4);
+    return fmaf(nv4_dot16(w, xh + 8), nv4_sc(s >> 8), d0 * nv4_sc(s));
+}
+/* x's n floats to half2 in a block's shared memory in the groups' order: half2 8 g + j = (x 16 g + j, x 16 g + 8 + j) */
+__device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
+    for (int i = threadIdx.x; i < n / 2; i += blockDim.x) {
+        const int g = i >> 3, j = i & 7;
+        xs[i] = __floats2half2_rn(x[16 * g + j], x[16 * g + 8 + j]);
+    }
+}
+/* gate and up of slot blockIdx.y: x in half2 in shared memory (nv4_x), the hidden row out in half in the groups'
+ * order (hh: slot k's I halves at k * I), which the down kernel reads where it is (L1) */
+__global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
+        const int *__restrict__ ids, __half *__restrict__ hh, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    __shared__ __align__(16) __half2 xh[MOE_DIM_MAX / 2];
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, feat = (int)blockIdx.x * 16 + sub;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;   /* a host expert the staging holds (moe_bd_gu_k's) */
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    nv4_x(x + p.x_off, p.D, xh);
+    __syncthreads();
+    if (feat >= p.I) return;
+    const int nu = p.D / 32;
+    const size_t rb = (size_t)(p.D / 64) * 36;
+    const unsigned char *rg = (const unsigned char *)ex.g + (size_t)feat * rb, *ru = (const unsigned char *)ex.u + (size_t)feat * rb;
+    float ag = 0.f, au = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { ag += nv4_unit(rg, u, xh + u * 16); au += nv4_unit(ru, u, xh + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { ag += __shfl_xor_sync(0xFFFFFFFFu, ag, o); au += __shfl_xor_sync(0xFFFFFFFFu, au, o); }
+    const float kg = moe_esc(tab, p, e).x;
+    const int j = feat & 15;   /* feature 16 g + j: half 2 (8 g + j % 8) + j / 8 */
+    if (lg == 0) hh[(size_t)k * p.I + 2 * ((feat & ~15) / 2 + (j & 7)) + (j >> 3)] = __float2half_rn(moe_glu(p, ag * kg, au * kg));
+}
+__global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        const __half2 *__restrict__ hh, float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, r0 = ((int)blockIdx.x * 16 + sub) * 2;
+    const int e = ids[p.i_off + k];
+    if (e < 0 || r0 >= p.D) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    const __half2 *h = hh + (size_t)k * (p.I / 2);
+    const int nu = p.I / 32;
+    const size_t rb = (size_t)(p.I / 64) * 36;
+    const unsigned char *d0 = (const unsigned char *)ex.d + (size_t)r0 * rb, *d1 = d0 + rb;
+    const bool two = r0 + 1 < p.D;
+    float y0 = 0.f, y1 = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { y0 += nv4_unit(d0, u, h + u * 16); if (two) y1 += nv4_unit(d1, u, h + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, o); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, o); }
+    if (lg == 0) {
+        float *out = hid + (size_t)p.S * p.K * p.I + (size_t)k * p.D;
+        out[r0] = y0;
+        if (two) out[r0 + 1] = y1;
+    }
+}
+/* COLI_CUDA_MOE_NV4 (on): a decode step's single row of NVFP4 experts on moe_nv4_gu_k / moe_nv4_dn_k, with SiTU-GLU
+ * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range); hid's gate and up part holds the
+ * hidden rows in half (K * I / 2 floats) */
+static int moe_nv4_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
+                          const char *stg, size_t sslot) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_NV4"); on = !(e && *e == '0'); }
+    const int td = p->fmt_d ? p->fmt_d : p->fmt;
+    if (!on || p->fmt != 140 || td != 140 || p->S != 1 || p->act != 1 || p->planar || p->D % 64 || p->I % 64 ||
+        p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX) return 0;
+    __half *hh = reinterpret_cast<__half *>(hid);
+    coli_launch(moe_nv4_gu_k, dim3((unsigned)(p->I / 16), (unsigned)p->K), 256, 0, st, tab, x, ids, hh, *p, stg, sslot);
+    coli_launch(moe_nv4_dn_k, dim3((unsigned)((p->D + 31) / 32), (unsigned)p->K), 256, 0, st, tab, ids, (const __half2 *)hh, hid, *p, stg, sslot);
+    return cuda_ok(cudaGetLastError(), "chain moe nvfp4 launch");
+}
 static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
                          const uint4 *gxq = nullptr) {
     const bd_u32 *btab = bd_table(ctx);
@@ -7885,6 +8771,7 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         if (sn < 1) sn = 1;
         coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
+    if (moe_nv4_launch(tab, x, ids, hid, p, st, stg, sslot)) return 1;
     switch (tg) {
 #define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st, gxq); break;
         BD_MOE_TYPES(BD_GU_CASE)
@@ -8029,7 +8916,14 @@ extern "C" int coli_cuda_moe_cols_async(int device, const CcExpert *tab, const f
         !hcm_moe_able(bc, p, btab)) return -1;
     CcMoe q = *p; q.D = cols < p->D ? cols : p->D;   /* the sort's integers after the slots' I and a slice's outputs */
     MoeSort m = moe_sort_of(hid, &q);
-    return moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y) ? 1 : 0;
+    /* No memory for the tiles' scratch is not a lost device: the sort wrote hid alone, which the caller's own calls
+     * write again. A card full of experts refused the 40 MB a group of 1024 rows asks (the scratch held is a
+     * chunk's), the chain called the device lost and the CPU read a 12564-token prompt (Qwen4-35B-A3B IQ3_XXS, 7.4
+     * GiB free, every expert in the host pool, 512 rows a chunk: past 25 minutes against 10 s). */
+    t_hcm_nomem = 0;
+    const int r = moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y);
+    if (!r && t_hcm_nomem) return -1;
+    return r ? 1 : 0;
 }
 
 /* sm_89 Qwen3.6 native INT4-g64 experts and their INT8 and float projections.
@@ -9967,7 +10861,7 @@ __global__ static void __launch_bounds__(NTHR) f32_gemm_k(float *__restrict__ y,
     constexpr int TX_DIM = NTHR == 64 ? 8 : 16, TY_DIM = NTHR / TX_DIM;
     constexpr int RT = BM / TY_DIM, CT = BN / TX_DIM, R_STEP = NTHR / 16;
     constexpr int STAGES = (BM + BN <= 64) ? 2 : 1;
-    __shared__ alignas(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
+    __shared__ __align__(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
     int tx = threadIdx.x & (TX_DIM - 1), ty = threadIdx.x / TX_DIM, r0 = (int)blockIdx.y * BM, o0 = (int)blockIdx.x * BN;
     int ld_r = threadIdx.x >> 4, ld_k = (threadIdx.x & 15) * 4;
     bool align4 = ((I & 3) == 0) && (((uintptr_t)x & 15) == 0) && (((uintptr_t)w & 15) == 0);
