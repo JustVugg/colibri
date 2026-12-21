@@ -1682,6 +1682,8 @@ static int codes_of(int I) {
     for (int b = 0; b < KC_STAGES; b++) if (kc_codes[b] >= need) return b;
     return KC_STAGES;
 }
+/* vkc_matmul_epi's request while its matmul records: the op, its fc, a dispatch that took it, one that did not */
+static int g_mm_epi, g_mm_epi_done, g_mm_epi_plain; static float g_mm_fc;
 /* A block-format matrix (fmt >= 100, a GGUF's): qmatmul_bd.comp, its table at binding 2,
  * one row of outputs per workgroup row as the expert batch dispatches it; every row's
  * products as a decode step's. */
@@ -1821,7 +1823,9 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
         int steps = ti->I / 32, lpr = 1;
         if (e && *e) lpr = atoi(e); else while (lpr < 32 && lpr * 6 < steps) lpr *= 2;
         if (lpr < 1) lpr = 1;
-        struct { int fmt, S, I, O, rowWords, gs, lpr, nr; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr};
+        struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr,
+                                                                                  g_mm_epi, g_mm_fc};
+        g_mm_epi_done = g_mm_epi != 0;
         /* at most 256 workgroups, the rest by grid-stride: each stages x once for more rows
          * (an RTX PRO 4000: Q4_K 10240 x 2560 65 -> 57 us, IQ2_S 116 -> 95) */
         int rows_wg = 256 / lpr, wg = (ti->O + rows_wg - 1) / rows_wg;
@@ -1835,7 +1839,15 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     return ok;
 }
 static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
-    if (ti->fmt >= 100) return matmul_bd(ti, x, xb, y, yb, S);
+    if (ti->fmt >= 100) {
+        const int was = g_mm_epi_done;
+        g_mm_epi_done = 0;
+        const int ok = matmul_bd(ti, x, xb, y, yb, S);
+        if (!g_mm_epi_done) g_mm_epi_plain = 1;
+        g_mm_epi_done |= was;
+        return ok;
+    }
+    g_mm_epi_plain = 1;
     int path = -1;   /* GEMM slot, -1 the GEMV */
     if (KC.ngemm && S >= 2) {
         int take = KC.gemm_rows < 0 ? (KC.core.gemm_min_s && S >= KC.core.gemm_min_s &&
@@ -1918,6 +1930,22 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     return ok;
 }
 static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+/* vkc_matmul with chain_ew.comp's op `epi` (VKC_EW_HC_LOW or VKC_EW_HC_INJ, its fc) on the outputs in the GEMV's own
+ * dispatch, where the rows take chain_gemv_bd.comp: 1 so, -1 the matmul recorded without it (the caller's vkc_ew
+ * then), 0 refused. A decode step's dispatches are what it waits for, not their arithmetic. */
+int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_CHAIN_GEMV_EPI"); on = !(e && *e == '0'); }
+    if (!on || (epi != VKC_EW_HC_LOW && epi != VKC_EW_HC_INJ)) return vkc_matmul(t, x, xo, y, yo, S) ? -1 : 0;
+    g_mm_epi = epi; g_mm_fc = fc; g_mm_epi_done = 0; g_mm_epi_plain = 0;
+    int ok = vkc_matmul(t, x, xo, y, yo, S);
+    const int done = g_mm_epi_done && !g_mm_epi_plain;
+    g_mm_epi = 0;
+    if (!ok) return 0;
+    if (g_mm_epi_done && g_mm_epi_plain) return 0;   /* some rows with it, some without: no path does that */
+    KC.st.gemv_epi += done;
+    return done ? 1 : -1;
+}
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     ColiVkTensorInfo ti;
     if (KC.prof == 2 && vkc_tensor_info(t, &ti))
@@ -2175,6 +2203,20 @@ int vkc_attn_flash_rows(void) {
     int v = e && *e ? atoi(e) : 16;
     return v < 0 ? 0 : v;
 }
+/* A prompt chunk's rows with a selection list (Qwen3.8's QSA) on the matrix units too: chain_attn_flash
+ * masks each key block by the rows' lists. It walks every key block up to the rows' positions where
+ * chain_attnb walks a row's list alone, on units 8.5 to 13 times faster, so it takes the rows whose
+ * last position is within COLI_VK_ATTN_SEL_FLASH times a list's length (16; 0 = never): past that the
+ * blocked shader. Not bit-identical to it (f16 operands), as the plain causal case is not. */
+static int attn_sel_k(void) {
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("COLI_VK_ATTN_SEL_FLASH"); k = e && *e ? atoi(e) : 16; if (k < 0) k = 0; }
+    return k;
+}
+static int attn_sel_flash(const VkcAttn *a) {
+    const int k = attn_sel_k();
+    return k > 0 && a->sel_row > 1 && (long long)a->pos_base + a->S <= (long long)k * (a->sel_row - 1);
+}
 int vkc_attn_block_rows(void) {
     const char *e = getenv("COLI_VK_ATTN_BLOCK");
     int v = e && *e ? atoi(e) : 16;
@@ -2259,7 +2301,7 @@ static VkcBuf *adec_scratch(size_t bytes) {
     }
     return KC.adec_x = nb;
 }
-static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *snk, const VkcAttnW *w) {
+static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk, const VkcAttnW *w) {
     int S = w->a.S, last = w->a.pos_base + S;   /* the last row's positions */
     int n = w->win > 0 && w->win < last ? w->win : last;
     /* Only where a prompt chunk of this attention would take chain_attn_flash (f16, so a
@@ -2286,16 +2328,25 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * block, 279 us a layer; 64 (a workgroup a KV head) 325 us, its join alone 60 */
     VkPipeline gp = G >= 1 && w->a.hd == w->vd && w->a.k_off % 4 == 0 && w->a.v_off % 4 == 0 ? adg_pipe(w->a.hd, G) : VK_NULL_HANDLE;
     int hc = gp ? 4 * w->a.KVH : w->a.H, nb = 1;
+    const int lst = sel && w->a.sel_row > 0;
     for (int r = 0; r < S; r++) {   /* the most blocks a row takes, of its window's positions as the shader counts them */
         int nr = w->a.pos_base + r + 1;
         if (w->win > 0 && nr > w->win) nr = w->win;
         int Lr = attn_dec_len(nr, hc), m = (nr + Lr - 1) / Lr;
+        if (lst) {
+            /* a row's list holds at most sel_row - 1 entries (the shader reads the count): the most blocks any count
+             * up to that takes, by dec_len's rule (64 positions a block while hc * blocks <= 1024, then up to 256) */
+            int nx = w->a.pos_base + r + 1 < w->a.sel_row - 1 ? w->a.pos_base + r + 1 : w->a.sel_row - 1;
+            int a64 = (nx + 63) / 64, cap = 1024 / hc > (nx + 255) / 256 ? 1024 / hc : (nx + 255) / 256;
+            m = a64 < cap ? a64 : cap;
+            if (m < 1) m = 1;
+        }
         if (m > nb) nb = m;
     }
     VkcBuf *xs = adec_scratch((size_t)S * w->a.H * nb * (w->vd + 2) * 4);
     if (!xs) return 0;
     struct { VkcAttnW w; int mode, L, nb; } pc = {*w, gp ? 2 : 0, hc, nb};
-    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(NULL, 0), B(snk, 0), B(xs, 1)};
+    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(lst ? sel : NULL, 0), B(snk, 0), B(xs, 1)};
     VkPipeline p0 = adec_pipe();   /* a float16 cache's mode 0 where g_kvh */
     int ok = gp ? record(gp, bd, 8, &pc, sizeof pc, (uint32_t)w->a.KVH, (uint32_t)nb, (uint32_t)S)
                 : p0 && record(p0, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)nb, (uint32_t)S);
@@ -2303,7 +2354,7 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
     pc.mode = 1;
     bd[7].written = 0;
     ok = ok && record(KC.adec, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)S, 1);
-    KC.st.attn_dec += ok;
+    KC.st.attn_dec += ok; KC.st.attn_dec_sel += ok && lst;
     static int said[2];   /* the opt-in, said where it first takes effect (the split KV cache, say, never does) */
     if (ok && !KC.mod_fa && !said[g_kd]) {
         said[g_kd] = 1;
@@ -2324,7 +2375,8 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     int G = w.a.H / w.a.KVH, blk = vkc_attn_block_rows(), fl = vkc_attn_flash_rows(), fsub = 1, fgq = fa_group(G, &fsub);
     /* a prompt chunk's causal attention on the matrix units (chain_attn_flash), VKC_FA_ROWS / fgq
      * tokens a workgroup, fsub workgroups a kv head (fa_group); else the blocked shader, else chain_attn */
-    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && !(sel && w.a.sel_row > 0) && !w.kv_pm &&
+    const int lst = sel && w.a.sel_row > 0;
+    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && (!lst || (attn_sel_flash(&w.a) && !w.win)) && !w.kv_pm &&
                     w.vd == w.a.hd && w.a.hd % 64 == 0 && (!g_kvh || (w.a.k_off % 8 == 0 && w.a.v_off % 8 == 0))
                     ? fa_pipe(w.a.hd, fgq, fsub) : VK_NULL_HANDLE;
     /* the blocked shader's K and V a uvec4 a load: a float16 cache's rows of whole uvec4s,
@@ -2335,7 +2387,10 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     int blocked = kp != VK_NULL_HANDLE, br = w.a.sel_row > 0 ? 1 : 32 / G;
     /* a decode's or a verify's rows over many positions: split over them; a verify across
      * VKC_ATTN_DEC_MIN positions in two calls, its rows before it as their decode steps run */
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
+    /* rows with selection lists too (COLI_VK_ATTN_SEL_FLASH=0: chain_attn.comp), with no window or ring: the list's
+     * entries are the row's positions then, as chain_attn.comp reads them */
+    const int dl = !lst || (attn_sel_k() > 0 && !w.win && !w.ring);
+    if (!fp && !blocked && dl && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
         w.a.pos_base + 1 < VKC_ATTN_DEC_MIN && w.a.pos_base + w.a.S >= VKC_ATTN_DEC_MIN) {
         int k = VKC_ATTN_DEC_MIN - (w.a.pos_base + 1);
         VkcAttnW lo = *p, hi = *p;
@@ -2343,7 +2398,7 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         hi.a.S -= k; hi.a.pos_base += k; hi.a.q_off += k * p->a.q_row; hi.a.o_off += k * p->a.o_row; hi.a.g_off += k * p->a.g_row;
         return vkc_attn_w(q, kc, vc, o, gate, sel, snk, &lo) && vkc_attn_w(q, kc, vc, o, gate, sel, snk, &hi);
     }
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && attn_dec(q, kc, vc, o, gate, snk, &w)) return 1;
+    if (!fp && !blocked && dl && attn_dec(q, kc, vc, o, gate, sel, snk, &w)) return 1;
     /* the slices' budget counts chain_attnb's work: the matrix units do a unit of it 8.5 to 13
      * times faster (a Radeon 8060S, 186 -> 22 ms; Flint's 16K prompt on an RTX PRO 4000,
      * 100 -> 7.8 s), so a slice of theirs takes VKC_FA_SLICE times the units, about twice
@@ -2362,7 +2417,7 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         if (fp) {
             ok = record(fp, bd, 7, &x, sizeof x, (uint32_t)((x.a.S + VKC_FA_ROWS / fgq - 1) / (VKC_FA_ROWS / fgq)),
                         (uint32_t)(x.a.KVH * fsub), 1);
-            KC.st.attn_flash += ok;
+            KC.st.attn_flash += ok; KC.st.attn_flash_sel += ok && lst;
         } else if (blocked) {
             struct { VkcAttnW w; int br, B, anchor, part, st_off; } pc = {x, br, 0, 0, 0, 0};
             ok = record(kp, bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), 1);
@@ -2542,17 +2597,27 @@ static int pool_blocks(int kind) {
  * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
  * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
  * before's sum about half the time), said once. 0: the steps run on the timelines instead
- * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
-static int ev_probe_run(void);
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). A frame that started only after the 2 s
+ * and then ran to its end says nothing either way: the device was busy (the tier's warm start
+ * copying its experts on the same device), so the probe runs again, up to EV_PROBE_TRIES times.
+ * An RX 6650 XT (RADV) found its frame late in 4 of 15 starts and took the timelines: 9 to 16
+ * tok/s against 17 to 25. */
+#define EV_PROBE_TRIES 4
+static int ev_probe_run(int last);
 /* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
  * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
 static int ev_probe(void) {
     const int up = pool_blocks(VKC_UP);
-    const int ok = ev_probe_run();
+    int ok = -1;
+    for (int t = 1; t <= EV_PROBE_TRIES && ok < 0; t++) {
+        ok = ev_probe_run(t == EV_PROBE_TRIES);
+        if (ok < 0) fprintf(stderr, "[VK] chain: the event probe's frame started after 2 s (the device busy); probing again\n");
+    }
     if (!up) pool_trim(VKC_UP);
-    return ok;
+    return ok > 0;
 }
-static int ev_probe_run(void) {
+/* 1 held, 0 not; -1 the frame started late and ran through (not `last`: the probe again) */
+static int ev_probe_run(int last) {
     if (KC.cur >= 0 || KC.lost) return 0;
     VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
@@ -2598,6 +2663,7 @@ static int ev_probe_run(void) {
     for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
     vkc_free(b); vkc_free(u); vkc_free(o);
     const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (!last && done && started == 0 && after == 2) return -1;
     if (done && started == 1 && held == 1 && after == 2 && !fresh)
         fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
                 "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");

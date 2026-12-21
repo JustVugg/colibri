@@ -672,7 +672,8 @@ def env_for_engine(a, arch, plan=None):
             env.setdefault("OMP_DYNAMIC", "FALSE")
             if sys.platform != "win32":
                 env.setdefault("OMP_PROC_BIND", "close")
-                env.setdefault("OMP_PLACES", "cores")
+                from resource_plan import omp_places   # the performance cores first
+                env.setdefault("OMP_PLACES", omp_places())
     # DeepSeek V4.1 and GLM-5.3 streaming on the CUDA tier: the CPU computes the host pool's expert
     # pairs while the card computes its own, so on a hybrid CPU every physical core helps once the pairs
     # are handed out as they come (COLI_VK_HYBRID_SCHED=dynamic), and a few promotions a forward move a

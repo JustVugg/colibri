@@ -460,6 +460,9 @@ def package_hint(kinds, os_info=None, platform_name=None):
 #: on an integrated GPU the other engines stay on the CPU unless asked
 #: (--backend vulkan). A discrete GPU, with its own VRAM, runs Vulkan for every one.
 VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
+#: The engines with no Vulkan path yet: CUDA on an NVIDIA card, else the CPU. Without this the
+#: setup would build them with VK=1 and announce a Vulkan GPU the engine never uses.
+NO_VULKAN_ENGINES = frozenset({"nemochonk"})
 
 
 def _backend_label(decision):
@@ -511,6 +514,8 @@ CUDA_ENGINES = {
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
     "laya": {"object": "backend_cuda.o"},
+    # its own kernels: the prompt's indexer and attention on fp8 and f16 tensor cores (sm_89 and newer)
+    "nemochonk": {"object": "nemochonk_cuda.o", "min_compute": 89},
     "gliner_decide": {"object": "backend_cuda.o"},
     "qwen_image": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
@@ -602,6 +607,9 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
     if requested == "cpu":
         decision["reason"] = "CPU only, as requested"
         return decision
+    if requested == "vulkan" and family.id in NO_VULKAN_ENGINES:
+        raise SetupError(f"--backend vulkan: {family.display_name} has no Vulkan path yet; "
+                         "run with --backend auto (CUDA on an NVIDIA card, else the CPU)")
     cuda_engine = family.id in CUDA_ENGINES and host_os().startswith("linux")
     win_cuda = host_os() == "win32" and family.id in WINDOWS_CUDA_ENGINES
     blocked = None
@@ -657,6 +665,10 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
             text += f"; {blocked['fix']} for the CUDA path"
         return text
 
+    if vk and family.id in NO_VULKAN_ENGINES:
+        decision["reason"] = because("the CPU", f"{family.display_name} has no Vulkan path yet, "
+                                                f"so the {vk['name']} is not used: the engine runs on the CPU")
+        return decision
     if (vk and vk.get("type") == "integrated" and requested in ("auto", "cuda")
             and family.id not in VULKAN_IGPU_MEASURED):
         igpu = (f"{vk['name']} is an integrated GPU, which shares the CPU's RAM, "
@@ -784,7 +796,7 @@ def prebuilt_runs(family, backend, directory=None):
 RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
-#: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
+#: deepseek_v4, whose DLLs are their own, and nemochonk, whose kernels have no DLL yet (Linux only) (inkling's bf16 matrices come through the DLL's
 #: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
 #: and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",

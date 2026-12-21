@@ -122,6 +122,19 @@ either way, and the template's default applies; a client that sends
 `reasoning_content` back can set `preserve_thinking: true` to get the reuse
 too. Both values render byte for byte like the official `chat_template.jinja`.
 
+`thinking_budget: N` limits a chat request's reasoning to about N tokens (a positive
+integer, also read from `chat_template_kwargs`). When the reasoning reaches N the gateway
+stops the engine, closes the block as the model's template does, and the answer continues
+in the same slot with what is left of `max_tokens`. The few tokens the engine wrote before
+it read the stop are kept, so the reasoning can run slightly past N, and a character
+that takes several tokens counts once. `usage` adds up both parts; the closing marker is
+not counted. Without a budget a model that never closes its reasoning spends all of
+`max_tokens` there and returns an empty answer. `COLI_THINK_BUDGET=N` sets a default for
+the requests that name none. An engine that reuses the prefix it holds reads only the
+marker again; one that does not reads the prompt twice. Inkling, Kimi K3, Muse Spark,
+Flint and the models with no thinking mode refuse `thinking_budget` with a 400, as does a
+request with `logprobs`; the server default is ignored there.
+
 The server serves one generation at a time: the model stays in one persistent
 process, so concurrent HTTP requests queue instead of loading duplicate model
 copies. Tool calling depends on the active engine; see the support matrix below.
@@ -487,8 +500,11 @@ is enabled with `{"thinking": {"type": "enabled"}}` and translated to that
 architecture's reasoning protocol; OLMoE disables it explicitly.
 `{"type": "disabled"}` turns it off, and `{"type": "adaptive"}` (what Claude Code
 sends) leaves the choice to the model: the family's default, as with no
-`thinking` field (on for Qwen3.8, MiMo and LFM3, or for every family under
-`COLI_THINK=1`). Any other `type` is refused.
+`thinking` field and on `/v1/chat/completions` (on for Qwen3.8, Qwen4, the full
+GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
+`COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
+limits its reasoning like `thinking_budget` above; a model that does not support the
+limit runs without it.
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another

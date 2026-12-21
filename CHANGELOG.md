@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
+  (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
+  residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
+  MXFP4 as released, the dense part int4. `coli serve`, `coli chat` and `coli web` drive it through the gateway.
+  The gateway renders the release's chat template byte for byte, with reasoning effort low, high or max,
+  reasoning and tool calls; the engine keeps the conversation's state between turns. With `CUDA=1` (compute 8.9
+  and newer):
+  - the dense part and the experts that fit on the card, the rest over the bus or on the CPU;
+  - the prompt in chunks on tensor cores;
+  - with every expert on the card, the step as CUDA graphs with no host waits.
+
+  Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
+  tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
   held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4
@@ -128,8 +142,151 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
+### Changed
+
+- **Qwen4-35B-A3B on a small card: the routed experts stay in the dense chain's frame when the host
+  pool is short.** A layer ran in the frame only when the card and the tier's host pool held all
+  its experts; with 8 GB of VRAM and little free RAM every layer had one outside both and took the
+  host's step, 82 frames a forward instead of 31. An expert neither holds is now computed by the
+  engine inside the hybrid step, from its RAM cache or the disk, beside the pool's pairs
+  (`COLI_VK_HYBRID_COLD=0` turns it off). An RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of
+  RAM and six E-cores, the IQ3_XXS GGUF: 28-31 -> 37-41 tok/s, and 22-23 -> 29-30 at `--ctx 131072`.
+
+- **Qwen4-35B-A3B on an 8 GB card, CUDA: the card goes to the experts.** At `--ctx 131072` the chain's
+  K/V mirrors started at 65536 positions (2.2 GiB) and left 0.28 GB for the experts, 249 of 10240, 40 % of
+  a decode step's routes on the card. The mirrors now start lower, down to 8192 positions, while the card
+  is short of the experts, and grow as a conversation needs; the allowance leaves 512 MiB of a card of
+  8.5 GiB or less free instead of 1 GiB (the Vulkan tier's reserve too); and with fewer than half of the
+  main experts on the card the MTP head drafts once a verify instead of staying off. 7.4 GiB of free VRAM,
+  19 GB of RAM, six E-cores: 33-37 -> 76-80 tok/s.
+- **Qwen4-35B-A3B on an 8 GB card, CUDA: a long prompt beside a card full of experts.** A layer-major
+  segment's streams (256 MiB at 8192 rows) found no room and the prompt went chunk by chunk, each chunk
+  copying its layer's pooled experts again: the segment now halves until it fits. And where RAM holds only
+  a part of the experts the card leaves, so that every layer is hybrid, each chunk read its pooled experts
+  from RAM over the bus: they are copied to the card once a segment (`Q38_LM_HYBRID_POOL`). A 12564-token
+  prompt on 7.4 GiB of free VRAM: 29.2 -> 10.7 s with 60 GB of RAM, 310 -> 16.7 s with 19 GB.
+- **Qwen4-35B-A3B on an 8 GB card, Vulkan: the mirrors start small and the prompt keeps its chunks.** At
+  `--ctx 131072` the K/V mirrors took a quarter of the free memory, split, and left a prompt chunk 51 rows:
+  1892 experts on the card, a 12564-token prompt in 246 chunks and 140 s. The mirrors now start at 16384
+  positions and grow by taking the tier's coldest blocks back (`COLI_VK_KV_START`), a split leaves a chunk
+  its 512 rows, a prompt goes layer by layer beside a split mirror too (`COLI_VK_CHAIN_LAYERWISE_SPLIT`),
+  and the host pool takes the RAM that holds every expert the card leaves down to 1.5 GiB free. 7.4 GiB of
+  free VRAM, 19 GB of RAM, six E-cores: decode 27-28 -> 42-48 tok/s, that prompt 140 -> 31 s, decode after
+  it 17 -> 28 tok/s.
+- **Qwen3.8 CUDA chain: a long prompt past mirrors that started small.** Mirrors that start at 8192 positions
+  grow into the experts' arena, which the chain owned only where it promoted experts: beside a pool that
+  held every expert the card leaves the growth was refused and the prompt took the per-matrix path (12 GiB
+  free on the card: a 12564-token prompt 205 s and 11 tok/s after it; 16 GiB: 169 s and 13). The chain owns
+  the slots there too, and the pool takes a copy of the experts at the arena's end where RAM holds them:
+  9.5 s then 96 tok/s, and 4.4 s then 108. On 7.4 GiB a prompt's rows no longer count toward the
+  promotions beside a partial pool: decode after that prompt 37 -> 54-56 tok/s.
+- **Qwen3.8 CUDA chain: 512 prompt rows on 8 GB cards, and a chain that fits 4 GB.** 512 rows a chunk
+  from 7 to 13 GiB of VRAM (256 below): a 12564-token prompt on 7.4 GiB of free VRAM 16.8 -> 11.7 s with
+  19 GB of RAM and 10.7 -> 7.8 s with 60, decode within the runs' spread. Where the trunk leaves less than the
+  chain's smallest reserve, the prompt staging and the mirrors' start are lowered too, so the chain is
+  placed (3.0 GB free: 4.0-4.5 -> 7.4 tok/s; 3.8 GB free, where it was placed already, 29-33 tok/s).
+- **Qwen3.8 CUDA chain: a long prompt borrows the experts' end of the arena, and a hybrid layer runs on the
+  card.** While a prompt is read the arena's end goes to its segment's streams and staging and comes back
+  before the next decode step (16384-row segments where RAM allows), and a hybrid layer whose missed and
+  pooled experts all fit the staging runs with no host step (`Q38_LM_HYBRID_CARD`). Qwen4-35B-A3B IQ3_XXS,
+  a 12564-token prompt at `--ctx 131072`, 19 GB of RAM, six E-cores: 11.7 -> 6.4 s on 7.4 GiB of free VRAM,
+  10.6 s on 5.5 GiB, 5.3 s on 11.5 GiB.
+- **Qwen3.8 CUDA chain: a long prompt on a 4 GB card.** The K/V mirrors' growth past 8192 positions was
+  refused (440 MiB asked, 3 free) and the chain went off for good: a 12564-token prompt in 1812 s and 5.8
+  tok/s after it. The growth now gives back what a prompt can do without, asks for the positions the
+  forward needs, and places the mirrors in one block of the free memory and at the end of the prompt
+  staging, which gets it back at the next growth; a segment's streams that find no room on the card stay in
+  page-locked RAM the card reads (`COLI_CUDA_CHAIN_LM_MAPPED`); and a refused scratch of the f16 GEMM is
+  "not taken", not a lost device. 3.8 GiB of free VRAM, 19 GB of RAM, six E-cores: that prompt in 18.0 s,
+  35 tok/s after it. A step the chain declines now says why.
+- **Qwen3.8 CUDA chain: the host pool borrows the RAM a long conversation's K/V takes later.** At `--ctx 131072`
+  the K/V the host keeps for the whole context (3.44 GiB for Qwen4-35B-A3B) was left free from the start, so
+  with 19 GB of RAM the pool held a part of the experts the card leaves. The pool now takes that RAM too, its
+  coldest experts last, and gives it back 256 MiB at a time as the conversation grows: at a prompt's start,
+  for all its rows, or between decode steps, never inside a prompt (`COLI_CUDA_CHAIN_POOL_LOAN`; 0: none, a
+  number: the free GiB under which a block goes back). Beside the swaps a long prompt's loan of the arena's
+  end takes what the spare places cover, at their sizes, instead of being refused. Qwen4-35B-A3B IQ3_XXS, 7.4
+  GiB of free VRAM, 19 GB of RAM, six E-cores: decode 61-73 -> 78-81 tok/s, a 12564-token prompt 6.0 -> 4.8 s;
+  on the P-cores 88-94 -> 105-113 tok/s and 5.8 -> 4.7 s.
+- **Qwen3.8: the MTP head's first draft goes by its probability, and the gate remembers the last request.**
+  Where a verify's second row costs more than a doubtful draft is worth, the draft is left and the step is a
+  plain one (`Q38_MTP_PFIRST`); the gate now starts each request from the measures of the one before (the
+  forwards' times, the probability bins) instead of priors that let every draft through for its first 64
+  steps. After a prompt the counts of its rows are brought to a decode step's measure before the answer's
+  promotions (`COLI_CUDA_CHAIN_HEAT_PROMPT`).
+- **Qwen3.8 Vulkan chain: one MTP draft where the device holds most experts.** A prompt's rows before its last
+  chunk leave the head's K and V and nothing else, a prompt chunk at a time, and the head drafts once a verify,
+  taken by its probability, where the device has room for the chain and three quarters of the routed experts
+  (off as before with fewer: the head's prompt rows then wait for the host's). RTX PRO 4000, Qwen4-35B-A3B
+  IQ3_XXS at `--ctx 131072`: 24 GB, decode 82-85 -> 88-103 tok/s, 77 -> 90 after a 12564-token prompt, which
+  takes 7.6 -> 8.3 s; held to 16 GB, 76 -> 82-92 tok/s, 69-70 -> 79-80 after that prompt, 15.0 -> 13.3 s.
+- **Vulkan chain: rows with a selection list on the fast attention paths.** Qwen3.8's indexer gives a row
+  a list of positions once a conversation passes its budget (`--ctx 131072`): a prompt chunk's rows then
+  took `chain_attnb.comp` and a decode step's `chain_attn.comp`, a workgroup a head. The chunks run on the
+  matrix units, each thread building one row's mask of a block of keys (`COLI_VK_ATTN_SEL_FLASH`, positions
+  up to 16 times a list), and a decode step's list is split into blocks (`chain_attn_dec.comp`).
+  Qwen4-35B-A3B IQ3_XXS on an RTX PRO 4000, a 12564-token prompt: 25.5 -> 7.5 s and 54 -> 77 tok/s after
+  it; held to 7.4 GiB of free VRAM with 19 GB of RAM, 31 -> 13.0 s and 28 -> 36 tok/s.
+- **CUDA chain: a full card no longer loses the device over the expert tiles' scratch.** A prompt's grouped
+  expert pass asks the backend for f16 copies of its rows (40 MB for a group of 1024); refused on a card
+  full of experts, the chain called the device lost and the CPU read the prompt (Qwen4-35B-A3B IQ3_XXS,
+  7.4 GiB free, every expert in the host pool, 512 rows a chunk: a 12564-token prompt past 25 minutes).
+  The call now answers "not taken" and the chunks run one by one; the chain's reserve counts that scratch.
+- **Qwen3.8 CUDA chain: a prompt's copy of pooled experts stays in one block of the host pool.** Two blocks
+  can sit side by side in memory, and a run of experts joined across them was one copy the device refuses
+  ("fetch: invalid argument"): the chain called the device lost and the CPU read the prompt. A run ends
+  at its block's end.
+- **CUDA host pool on 12 GB of free RAM.** 4 GiB kept free left no pool, and without one the chain cannot
+  take the experts' arena for its K/V mirrors: 2 GiB are kept where 4 leave none. Decode 34-41 -> 48-52
+  tok/s, a 12564-token prompt 319 -> 18.7 s.
+- **Qwen3.8 CUDA chain: a long prompt's books of the tier once a chunk.** Each row of a prompt chunk
+  searched every slot of the card for its coldest resident (10240 slots, 12564 rows): 0.44 s of the host's
+  time in a 12564-token prompt. The search runs at the chunk's last row. An RTX PRO 4000 with the whole
+  model on the card, Qwen4-35B-A3B IQ3_XXS at `--ctx 131072`: that prompt 4.45 -> 4.0 s.
+- **Qwen3.8 CUDA chain: the card's experts follow the conversation beside a host pool that holds only the
+  ones the card leaves.** There the card kept the set it started with (the history's): a promotion had no
+  place for its victim, RAM held it nowhere else and the file gave it back. A resident now goes to a spare
+  place of the pool first, its bytes copied from the card, and its slot takes the next hot pooled expert a
+  frame routes to, whose own place becomes spare; no file read, and the residents the pool holds too (the
+  arena's end, what the K/V mirrors and a long prompt's loan take) stay (`COLI_CUDA_CHAIN_SWAP=0`: as
+  before). 12 GiB of free VRAM, 19 GB of RAM, six E-cores: the 150 tokens after a 12564-token prompt 88 ->
+  106 tok/s, after its cached repeat 88 -> 118; the prompt (5.3 s) and the short answers as before. 1201
+  experts moved in a run compared equal to the file's, byte for byte.
+- **Qwen3.8 CUDA chain: a long prompt's loan beside those swaps, and on a small arena.** With the swaps a
+  resident at the arena's end may have no copy in the pool, and the loan of that end to a long prompt was
+  refused: the prompt went in two segments, each copying its layers' pooled experts to the card (10.5 GB over
+  the bus). Such a resident now takes a spare pool place first, its bytes copied from the card, and comes back
+  by a promotion's copy. 12 GiB of free VRAM, 19 GB of RAM, six E-cores, a 12564-token prompt: 5.3 -> 4.1 s.
+  Where the arena cannot hold a longer segment's streams (5.5 GiB free: 0.63 GiB of arena once the mirrors
+  grew) the loan is of a group's scratch alone, so a layer's routed experts run a group's rows a call and not
+  two chunks' (1000 calls of 502 rows -> 160): that prompt 10.4 -> 8.4 s. A loan that is refused says why.
+- **CUDA: a refused scratch of the f16 GEMM tries without its splits before the float tiles.** On a card with
+  11 MiB free the K splits' partial sums were refused, the float tiles' first launch after it failed for
+  memory and every launch after that with it: the chain called the device lost. The GEMM now runs unsplit
+  (no scratch beyond the stream's own), and where even x's f16 copy has no room the rows take the GEMV.
+- **Qwen3.8 Vulkan chain: the hyper-connection read's activations in their GEMV's dispatch.** The low
+  rank's SiLU and the inject's sigmoid were an element-wise dispatch each after the GEMV that makes
+  their input; chain_gemv_bd.comp applies them to its outputs with the same expressions
+  (`vkc_matmul_epi`, `COLI_VK_CHAIN_GEMV_EPI=0`: a dispatch each). 160 dispatches fewer a decode step
+  (1492 -> 1333), the same text; an RTX PRO 4000, Qwen4-35B-A3B IQ3_XXS: decode 83.5 -> 85 tok/s.
+
 ### Fixed
 
+- **Qwen3.8 CUDA chain: a long conversation on an 8 GB card keeps the chain.** The K/V mirrors double as a
+  conversation grows; where the doubling did not fit (131072 positions are 3.4 GiB, about the whole arena of an
+  8 GB card) the second try asked the card's free memory and the prompt staging's end, never the arena at the
+  positions the forward needs, and the chain went to the per-matrix path. Now it takes them from the arena's
+  end. Qwen4-35B-A3B IQ3_XXS, 7.4 GiB of free VRAM, 19 GB of RAM, an 87875-token prompt: 3057 -> 56 s, decode
+  after it 5 -> 22 tok/s.
+- **Qwen3.8 CUDA chain: after a long prompt the decode keeps the CPU's path where it measured faster.** The K/V
+  mirrors' growth into the arena moved a decode step's pooled experts to the bus's path even where the CPU's had
+  measured faster; it now stays where it measured a tenth faster at least. 8 GB card, six P-cores: 55-64 ->
+  78-84 tok/s after a 12564-token prompt.
+- **Qwen3.8 CUDA chain: a verify after a long prompt on an 8 GB card no longer gives the device up.** A lookup
+  verify of 4 or 5 drafts asked for its state copies only when it came, after a long prompt had taken what the
+  card left: refused, the verify went to the CPU, whose matmuls found no memory either, and the chain ran on the
+  CPU from there (7.4 GiB of free VRAM, a 12564-token prompt). Beside a card short of the experts the copies
+  the MTP head's verifies need are now reserved at the first decode step, and no verify takes more drafts.
 - **Vulkan without Resizable BAR: the expert tier no longer stops when the window is full (#3330).** On a card
   whose host-visible device memory is a window of a few hundred MiB, another process (a browser, the compositor)
   can take all of it; the expert batch's first scratch was refused and the tier stopped for good, every expert on

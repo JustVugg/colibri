@@ -123,7 +123,7 @@ jobs:
       - name: Build engines
         run: |
           cd c
-          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide; do
+          for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide; do
             extra=""
             case " ${{ matrix.metal }} " in *" $t "*) extra="METAL=1" ;; esac
             make $t ${{ matrix.make_args }} $extra
@@ -198,6 +198,8 @@ jobs:
           cp c/hy4_flash${{ matrix.ext }} dist/hy4_flash${{ matrix.ext }}
           cp c/ergo${{ matrix.ext }} dist/ergo${{ matrix.ext }}
           cp c/mimo${{ matrix.ext }} dist/mimo${{ matrix.ext }}
+          # NemoChonk: its CPU build here (no Vulkan path yet: the verify step's Vulkan-only list leaves it out)
+          cp c/nemochonk${{ matrix.ext }} dist/nemochonk${{ matrix.ext }}
           cp c/laya${{ matrix.ext }} dist/laya${{ matrix.ext }}
           cp c/gliner_decide${{ matrix.ext }} dist/gliner_decide${{ matrix.ext }}
           # the terminal interface, next to coli: `coli tui` looks for it there (tui_binary())

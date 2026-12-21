@@ -3229,14 +3229,16 @@ class CapSentinelShimTest(unittest.TestCase):
                                  expected)
                 planner.assert_not_called()
 
-    def test_v41_insufficient_ram_refuses_before_spawning(self):
+    def test_v41_insufficient_ram_starts_at_one_slot(self):
+        # no room for one slot a layer in the plan (which counts no card): one slot, the rest from
+        # the disk, not a refusal (a 16 GB box with a 12 GB card refused depending on the moment)
         model = self._model("deepseek_v41")
-        with patch("resource_plan.build_plan", return_value={
-                "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
-                patch("openai_server.subprocess.Popen") as popen:
-            with self.assertRaisesRegex(ValueError, "one expert slot"):
-                Engine("deepseek_v41", model, env={"RAM_GB": "8"})
-            popen.assert_not_called()
+        for arch in ("deepseek_v41", "mimo"):
+            with self.subTest(arch=arch), patch("resource_plan.build_plan", return_value={
+                    "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(cap_for_arch(arch, None, {"RAM_GB": "8"}, model=model), 1)
+                self.assertIn("from the disk", err.getvalue())
 
     def test_model_arch_reads_model_type(self):
         self.assertEqual(model_arch(self._model("glm_moe_dsa")), "glm")
