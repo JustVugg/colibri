@@ -8312,8 +8312,10 @@ static void q38_mtp_card_defaults(Model *m){
     if(!(drafts&&*drafts))m->mtp_drafts=m->mtp_minp>0.f?2:3;
 #endif
     if(!(pstep&&*pstep))m->mtp_pstep=1;
-    fprintf(stderr,"[qwen38] MTP drafts per verify %d, verified while each one's probability is at least %.2f (the head on the card; "
-                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",m->mtp_drafts,m->mtp_minp);
+    char dn[16];   /* Q38_MTP_DRAFTS as given (q38's spec setup reads it), else the default */
+    snprintf(dn,sizeof dn,"%d",m->mtp_drafts);
+    fprintf(stderr,"[qwen38] MTP drafts per verify %s, verified while each one's probability is at least %.2f (the head on the card; "
+                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",drafts&&*drafts?drafts:dn,m->mtp_minp);
 }
 
 static int q38_tm_enabled(void) {
