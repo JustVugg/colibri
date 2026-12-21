@@ -1077,6 +1077,45 @@ def _ergo_geometry(config, context, _model_dir):
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
+def _nemochonk_geometry(config, context, _model_dir):
+    """NemoChonk (Mistral 5 Nano): what nemochonk.c allocates per context, in f32.
+
+        attention layers (and the MTP block's)  context * (k + v) rows of kv_heads * head_dim,
+                                                 plus the DSA indexer's keys: index_head_dim and a scale
+        GDP layers                               a recurrent state of heads * dk * dv and three conv rows (fixed)
+
+    Workspace: the prompt's 64-row block, the residual's three copies and the expert latent."""
+    layers = _required_int(config, "num_hidden_layers", "nemochonk")
+    attn = _required_int(config, "num_attention_layers", "nemochonk") + _optional_int(config, "num_nextn_predict_layers")
+    experts = _required_int(config, "n_routed_experts", "nemochonk")
+    hidden = _required_int(config, "hidden_size", "nemochonk")
+    kv = _required_int(config, "num_key_value_heads", "nemochonk")
+    head_dim = _required_int(config, "head_dim", "nemochonk")
+    idx = _required_int(config, "index_head_dim", "nemochonk")
+    gh = _required_int(config, "linear_num_heads", "nemochonk")
+    dk = _required_int(config, "linear_key_head_dim", "nemochonk")
+    dv = _required_int(config, "linear_value_head_dim", "nemochonk")
+    state = attn * context * (2 * kv * head_dim + idx + 1) * 4
+    fixed = (layers - attn) * (gh * dk * dv + 3 * 3 * gh * max(dk, dv)) * 4
+    workspace = 64 * hidden * 12 * 4
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+# NemoChonk's container: a layer's experts as the release names them (w1, w2 and their scales),
+# the MTP block's under mtp_layers. -- filed after the backbone's layers, as deepseek_v41's DSpark
+_NC_EXPERT = re.compile(r"^(mtp_)?layers\.(\d+)\.experts\.(\d+)\.")
+
+
+def _nemochonk_expert_inventory(name, size, config, _dtype=None):
+    match = _NC_EXPERT.match(name)
+    if match is None:
+        return ()
+    layer = int(match.group(2))
+    if match.group(1):
+        layer += _required_int(config, "num_hidden_layers", "nemochonk")
+    return ((layer, int(match.group(3)), size),)
+
+
 # What the checkpoint carries and mimo.c never loads: the three MTP layers (no
 # speculative decoding yet) and the audio encoder (text and images only).
 _MIMO_NOT_LOADED = re.compile(r"^(?:model\.mtp\.|audio_encoder\.|speech_embeddings\.)")
@@ -1892,6 +1931,39 @@ FAMILIES = (
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         has_cli_adapter=False,
+    ),
+    FamilyDescriptor(
+        id="nemochonk",
+        model_types=("nemochonk",),
+        display_name="NemoChonk-Nano",
+        display_scale="95B",
+        reference_experts=512,
+        engine_artifact="nemochonk",
+        engine_aliases=(),
+        engine_group="nemochonk",
+        internal_arch="nemochonk",
+        build_target="nemochonk",
+        process_names=("nemochonk",),
+        default_model_id="nemochonk-nano-colibri",
+        cli_adapter="nemochonk",
+        gateway_adapter="nemochonk",
+        planner_id="nemochonk",
+        planner_geometry=_nemochonk_geometry,
+        planner_unsupported_reason="",
+        # CUDA=1 (nemochonk_cuda.cu): the dense part and as many experts as fit on the card
+        supports_accelerator=True,
+        expert_inventory=_nemochonk_expert_inventory,
+        config_section="root",
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 10, "CTX"),
+        # tools ([TOOL_CALLS]name[ARGS]{json}) and thinking ([THINK]..[/THINK], effort low/high/max), as
+        # Mistral Large 4's; pictures through the Pixtral tower when the container carries mmproj.gguf
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        has_gateway_adapter=True,
+        # driven through the gateway (SERVE), as mimo
+        has_cli_adapter=False,
+        # render_chat_nemochonk's cue: the default effort (high) in the settings block, no system turn
+        tune_prompt_template=('<s>[MODEL_SETTINGS]{{"reasoning_effort": "high"}}[/MODEL_SETTINGS]'
+                              "[INST]{prompt}[/INST]"),
     ),
     FamilyDescriptor(
         id="ergo",

@@ -28,13 +28,9 @@
 #ifndef _WIN32
 #include <unistd.h>   /* access: WSL2's /dev/dxg (cc_flush_on) */
 #endif
-#if !defined(_WIN32) && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && defined(__has_include)
-#if __has_include(<cublasLt.h>)   /* a toolkit without cuBLAS's headers (the compiler alone): no CC_LT */
-#include <cublasLt.h>   /* its types alone: ink2_f8mm loads the library at run time (cuda_inkc.cuh) */
-#include <cuda_fp8.h>
-#include <dlfcn.h>
-#define CC_LT 1
-#endif
+#include "cuda_lt.cuh"   /* cuBLASLt at run time (CC_LT): the f16 GEMM of h16w / h16mm */
+#ifdef CC_LT
+#include <cuda_fp8.h>   /* ink2_f8mm's e4m3 conversions */
 #endif
 
 /* Two of backend_cuda.cu's, for this file alone (the same DLL / object set, never the
@@ -6897,8 +6893,8 @@ static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const 
     size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
     if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
-    if (dq) {   /* the codes as they are: no staged copies */
+    if (dq) {   /* the codes as they are: no staged copies. On AMD too: kc and vc are the codes then, which the
+                 * float16 kernels below would read as halves */
         dim3 gq = g;
         switch (G) {
         case 2: coli_launch(cc_attn_decg_k<2, KT, false, true>, gq, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel, qd); break;
@@ -6910,6 +6906,7 @@ static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const 
         }
         return;
     }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     if (win == 0 && ring == 0 && c->major >= 8 && cc_decg_stage<KT>(p, hc, sel, sm, &sms)) {
         /* the opt-in to sms bytes, once a size: a device that refuses it keeps the rows in place */
 #define CC_DGS(G_) do { static size_t set_b; static int bad; \
@@ -8285,7 +8282,7 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
     COLI_PDL_WAIT();
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.n) return;
-    if (p.mode == 0) {
+    if (p.mode == 0 || p.mode == 2) {
         const int C3 = 3 * p.C, C9 = 9 * p.C;
         const int px = (int)(i / C9), rem = (int)(i - (long long)px * C9);
         const int kx = rem / C3, r2 = rem - kx * C3, ky = r2 / p.C, c = r2 - ky * p.C;
@@ -8293,7 +8290,8 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
         const int sy = row + ky - 1, sx = col + kx - 1;
         float v = 0.f;
         if (sy >= 0 && sy < p.Ho && sx >= 0 && sx < p.Wo) v = x[p.x_off + ((size_t)(sy >> p.up) * p.W + (sx >> p.up)) * p.C + c];
-        o[p.o_off + i] = v;
+        if (p.mode == 2) reinterpret_cast<__half *>(o)[p.o_off + i] = __float2half_rn(v * 0.0078125f);   /* x 2^-7: f16's range */
+        else o[p.o_off + i] = v;
     } else {
         const int px = (int)(i / p.Co), oc = (int)(i - (long long)px * p.Co);
         const int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
@@ -8303,7 +8301,7 @@ __global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__
 }
 static int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) {
     CcCtx *c = live();
-    if (!c || !x || !o || !p || p->n < 1 || p->C < 1 || p->Wo < 1 || (p->mode != 0 && p->mode != 1) || (p->mode == 1 && (!tab || p->Co < 1)))
+    if (!c || !x || !o || !p || p->n < 1 || p->C < 1 || p->Wo < 1 || p->mode < 0 || p->mode > 2 || (p->mode == 1 && (!tab || p->Co < 1)))
         return 0;
     coli_launch(cc_vae_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fp(x), fpw(o), tab ? (const int *)tab->d : nullptr, *p);
     return launched(c, "vae taps");
@@ -9299,6 +9297,415 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
+/* ---- an image transformer's big products by cuBLASLt's f16 GEMM, as the reference engine's dit_gemm: the matrix held
+ * as halves on the card (made once from the tensor's int8 rows, each weight code x its row's scale rounded to f16), the
+ * input rows rounded to halves (the f16 the chain's own tiles give them), f32 sums. Qwen-Image-2.1's 4096-row products on
+ * a GB10: 25 -> 89 TFLOP/s. */
+#ifdef CC_LT
+__global__ static void __launch_bounds__(256) cc_h16w_k(const int8_t *__restrict__ w, const float *__restrict__ sc,
+                                                        __half *__restrict__ o, size_t n, int K) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+        o[i] = __float2half_rn((float)w[i] * sc[i / (size_t)K]);
+}
+__global__ static void __launch_bounds__(256) cc_h16wf_k(const float *__restrict__ w, __half *__restrict__ o, size_t n) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) o[i] = __float2half_rn(w[i]);
+}
+__global__ static void __launch_bounds__(256) cc_f2h_k(const float *__restrict__ x, __half2 *__restrict__ o, size_t n2) {
+    COLI_PDL_WAIT();
+    const float2 *x2 = reinterpret_cast<const float2 *>(x);
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n2; i += (size_t)gridDim.x * 256) o[i] = __float22half2_rn(x2[i]);
+}
+static CcLtPlan g_h16p[128];
+static int g_h16n;
+static const CcLtPlan *cc_h16_plan(int M, int N, int K, size_t wsb) {
+    for (int i = 0; i < g_h16n; i++)
+        if (g_h16p[i].M == M && g_h16p[i].N == N && g_h16p[i].K == K) return g_h16p[i].ok ? &g_h16p[i] : nullptr;
+    if (g_h16n == 128) return nullptr;
+    CcLtPlan *p = &g_h16p[g_h16n++];
+    *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
+    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t res = {};
+    int found = 0;
+    if (g_lt.md_create(&p->md, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof opT) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.md_set(p->md, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof opN) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->la, CUDA_R_16F, (uint64_t)K, (uint64_t)N, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lb, CUDA_R_16F, (uint64_t)K, (uint64_t)M, K) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.ml_create(&p->lc, CUDA_R_32F, (uint64_t)N, (uint64_t)M, N) != CUBLAS_STATUS_SUCCESS ||
+        g_lt.pr_create(&pref) != CUBLAS_STATUS_SUCCESS)
+        return nullptr;
+    const int hs = g_lt.pr_set(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb) == CUBLAS_STATUS_SUCCESS &&
+                   g_lt.heur(g_lt.lt, p->md, p->la, p->lb, p->lc, p->lc, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+    g_lt.pr_destroy(pref);
+    if (!hs) return nullptr;
+    p->algo = res.algo;
+    p->ok = 1;
+    return p;
+}
+#endif
+/* h16w: the int8 tensor t (fmt 1, a scale a row) as O x I halves into wh from half off on (the matrices of one product
+ * one after another: q, k and v; gate and up); also loads cuBLASLt (outside a frame).
+ * 1 done, 0 failed, -1 not taken (no cuBLASLt, another format, wh too small: nothing launched) */
+static int cc_h16w(ColiCudaTensor *t, CcBuf *wh, size_t off) {
+#ifdef CC_LT
+    CcCtx *c = live();
+    if (!c || c->capturing) return c ? -1 : 0;
+    int f, I, O;
+    const void *w; const float *sc;
+    if (!t || !wh || !coli_cuda_tensor_shape(t, &f, &I, &O) || (f != 1 && f != 0) || I % 8 || O % 8 || off % 8 ||
+        (off + (size_t)I * O) * 2 > wh->bytes || !coli_cuda_tensor_dev(t, &w, &sc, nullptr) || (f == 1 && !sc) || !cc_lt_load())
+        return -1;
+    const size_t n = (size_t)I * O;
+    const dim3 g(grid1(n, 256) < 4096u ? grid1(n, 256) : 4096u);
+    if (f == 1) coli_launch(cc_h16w_k, g, 256, 0, c->stream, (const int8_t *)w, sc, reinterpret_cast<__half *>(fpw(wh)) + off, n, I);
+    else coli_launch(cc_h16wf_k, g, 256, 0, c->stream, (const float *)w, reinterpret_cast<__half *>(fpw(wh)) + off, n);
+    return launched(c, "h16w");
+#else
+    (void)t; (void)wh; (void)off;
+    return -1;
+#endif
+}
+/* h16gemm: y (+yo, S rows of O) = rows W^T, W the O x I halves in wh, the rows x (+xo, S rows of I) rounded to halves
+ * into xh first, or (x NULL) the halves xh holds already (qi_resln's, qi_swiglu's); ws: cuBLASLt's workspace.
+ * 1 done, 0 failed, -1 not taken (nothing launched) */
+static int cc_h16gemm(CcBuf *wh, int O, int I, CcBuf *x, size_t xo, int S, CcBuf *y, size_t yo, CcBuf *xh, CcBuf *ws, float alpha) {
+#ifdef CC_LT
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (g_lt.state <= 0 || !wh || !y || !xh || !ws || S < 1 || I < 8 || O < 8 || I % 8 || O % 8 || (size_t)I * O * 2 > wh->bytes ||
+        (x && (xo + (size_t)S * I) * 4 > x->bytes) || (yo + (size_t)S * O) * 4 > y->bytes || (size_t)S * I * 2 > xh->bytes ||
+        ((xo | yo) & 3))
+        return -1;
+    const CcLtPlan *pl = cc_h16_plan(S, O, I, ws->bytes);
+    if (!pl) return -1;
+    if (x) {
+        const size_t n2 = (size_t)S * I / 2;
+        coli_launch(cc_f2h_k, dim3(grid1(n2, 256) < 4096u ? grid1(n2, 256) : 4096u), 256, 0, c->stream, fp(x) + xo,
+                    reinterpret_cast<__half2 *>(fpw(xh)), n2);
+    }
+    const float zero = 0.f;
+    float *yp = fpw(y) + yo;
+    if (g_lt.matmul(g_lt.lt, pl->md, &alpha, fp(wh), pl->la, fp(xh), pl->lb, &zero, yp, pl->lc, yp, pl->lc, &pl->algo,
+                    fpw(ws), ws->bytes, c->stream) != CUBLAS_STATUS_SUCCESS)
+        return 0;
+    return launched(c, "h16gemm");
+#else
+    (void)wh; (void)O; (void)I; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)xh; (void)ws; (void)alpha;
+    return -1;
+#endif
+}
+/* qi_resln: a row a block, as ew's CC_EW_GATE_ADD then enc_norm's LayerNorm (mode 0) did it, the same floats, in one
+ * launch: (h given) x += prm[g_off + c] * h, written back; then LayerNorm(x) * prm[s_off + c] rounded to halves into
+ * xh (what h16gemm's conversion made of enc_norm's floats): the reference engine's res_ln_mod_f16. D <= 4096 */
+__global__ static void __launch_bounds__(256) cc_qi_resln_k(float *__restrict__ x, const float *__restrict__ h,
+                                                            const float *__restrict__ prm, __half *__restrict__ xh, int D,
+                                                            int g_off, int s_off, float eps) {
+    COLI_PDL_WAIT();
+    __shared__ double red[256];
+    const int tid = threadIdx.x;
+    const size_t rb = (size_t)blockIdx.x * D;
+    float t[16];
+    double s = 0.0;
+    for (int k = 0; k < 16; k++) {
+        const int i = tid + 256 * k;
+        t[k] = 0.0f;
+        if (i < D) {
+            float v = x[rb + i];
+            if (h) { v = v + prm[g_off + i] * h[rb + i]; x[rb + i] = v; }
+            t[k] = v;
+            s += v;
+        }
+    }
+    const double mean = cc_enc_sum256(s, red, tid) / D;
+    double q = 0.0;
+    for (int k = 0; k < 16; k++) { const int i = tid + 256 * k; if (i < D) { const double c = (double)t[k] - mean; q += c * c; } }
+    const double var = cc_enc_sum256(q, red, tid) / D;
+    const float rstd = (float)(1.0 / sqrt(var + (double)eps));
+    for (int k = 0; k < 16; k++) {
+        const int i = tid + 256 * k;
+        if (i < D) xh[rb + i] = __float2half_rn((float)((double)t[k] - mean) * rstd * prm[s_off + i]);
+    }
+}
+/* qi_swiglu: gu's rows [gate M | up M] (one h16gemm of the two matrices) to silu(gate) * up as ew's CC_EW_SWIGLU, rounded
+ * to halves into xh for the next h16gemm: the reference engine's swiglu_f16 */
+__global__ static void __launch_bounds__(256) cc_qi_swiglu_k(const float *__restrict__ gu, __half *__restrict__ xh, size_t n, int M) {
+    COLI_PDL_WAIT();
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) {
+        const size_t r = i / (size_t)M, c = i - r * (size_t)M;
+        const float g = gu[r * 2 * (size_t)M + c];
+        xh[i] = __float2half_rn((g / (1.f + expf(-g))) * gu[r * 2 * (size_t)M + M + c]);
+    }
+}
+static int cc_qi_resln(CcBuf *x, CcBuf *h, CcBuf *prm, int g_off, int s_off, CcBuf *xh, int S, int D, float eps) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!x || !prm || !xh || S < 1 || D < 1 || D > 4096 || (size_t)S * D * 4 > x->bytes || (h && (size_t)S * D * 4 > h->bytes) ||
+        (size_t)S * D * 2 > xh->bytes || g_off < 0 || s_off < 0 || (size_t)(s_off + D) * 4 > prm->bytes || (h && (size_t)(g_off + D) * 4 > prm->bytes))
+        return -1;
+    coli_launch(cc_qi_resln_k, dim3((unsigned)S), 256, 0, c->stream, fpw(x), h ? fp(h) : (const float *)nullptr, fp(prm),
+                reinterpret_cast<__half *>(fpw(xh)), D, g_off, s_off, eps);
+    return launched(c, "qi_resln");
+}
+static int cc_qi_swiglu(CcBuf *gu, CcBuf *xh, int S, int M) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    const size_t n = (size_t)S * M;
+    if (!gu || !xh || S < 1 || M < 1 || n * 2 * 4 > gu->bytes || n * 2 > xh->bytes) return -1;
+    coli_launch(cc_qi_swiglu_k, dim3(grid1(n, 256) < 8192u ? grid1(n, 256) : 8192u), 256, 0, c->stream, fp(gu),
+                reinterpret_cast<__half *>(fpw(xh)), n, M);
+    return launched(c, "qi_swiglu");
+}
+
+/* qi_qkvpost: the reference engine's qkv_post. A warp a (token, head), hd 128: an image token's q and k rows of qkv3
+ * (+qo, rows of 3D) RMS-normed by prm's weights (w_off: q's, w_off + hd: k's), then turned by cs's pairs (cc_norm and
+ * cc_mla_rope's style 1, the same products), and its v, as halves head by head: Q [H][N][hd], K and V [H][L+N][hd] in
+ * qkvh; a prompt token's k and v from pk and pv (rows of D, already normed and turned). */
+__global__ static void __launch_bounds__(256) cc_qi_qkvpost_k(const float *__restrict__ qkv, const float *__restrict__ pk,
+                                                              const float *__restrict__ pv, const float *__restrict__ prm,
+                                                              const float *__restrict__ cs, __half *__restrict__ qkvh,
+                                                              size_t qo, int w_off, int N, int L, int H, float eps) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, wg = (int)blockIdx.x * 8 + (threadIdx.x >> 5), T = L + N, D = H * 128;
+    if (wg >= T * H) return;
+    const int t = wg / H, h = wg - t * H;
+    __half *Q = qkvh, *K = qkvh + (size_t)N * D, *V = K + (size_t)T * D;
+    const size_t kd = ((size_t)h * T + t) * 128;
+    if (t < L) {
+        const float4 a = *reinterpret_cast<const float4 *>(pk + (size_t)t * D + h * 128 + lane * 4);
+        const float4 b = *reinterpret_cast<const float4 *>(pv + (size_t)t * D + h * 128 + lane * 4);
+        __half2 *ko = reinterpret_cast<__half2 *>(K + kd + lane * 4), *vo = reinterpret_cast<__half2 *>(V + kd + lane * 4);
+        ko[0] = __floats2half2_rn(a.x, a.y); ko[1] = __floats2half2_rn(a.z, a.w);
+        vo[0] = __floats2half2_rn(b.x, b.y); vo[1] = __floats2half2_rn(b.z, b.w);
+        return;
+    }
+    const int n = t - L;
+    const float *row = qkv + qo + (size_t)n * 3 * D + h * 128;
+    const float *c = cs + (size_t)n * 128;
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {   /* q, then k */
+        const float *x = row + j * D, *w = prm + w_off + j * 128;
+        const float2 x0 = *reinterpret_cast<const float2 *>(x + 2 * lane), x1 = *reinterpret_cast<const float2 *>(x + 2 * lane + 64);
+        float v = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        const float r = 1.f / sqrtf(v / 128.f + eps);
+        __half *o = j ? K + kd : Q + ((size_t)h * N + n) * 128;
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int pr = lane + 32 * u;
+            const float2 xv = u ? x1 : x0;
+            const float a = __fmul_rn(__fmul_rn(xv.x, w[2 * pr]), r), b = __fmul_rn(__fmul_rn(xv.y, w[2 * pr + 1]), r);
+            const float cc = c[2 * pr], sn = c[2 * pr + 1];
+            o[pr] = __float2half_rn(__fsub_rn(__fmul_rn(a, cc), __fmul_rn(b, sn)));
+            o[pr + 64] = __float2half_rn(__fadd_rn(__fmul_rn(b, cc), __fmul_rn(a, sn)));
+        }
+    }
+    const float4 b = *reinterpret_cast<const float4 *>(row + 2 * D + lane * 4);
+    __half2 *vo = reinterpret_cast<__half2 *>(V + kd + lane * 4);
+    vo[0] = __floats2half2_rn(b.x, b.y); vo[1] = __floats2half2_rn(b.z, b.w);
+}
+static int cc_qi_qkvpost(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh,
+                         int N, int L, int H, float eps) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    const size_t D = (size_t)H * 128, T = (size_t)L + N;
+    if (!qkv3 || !prm || !cs || !qkvh || N < 1 || L < 0 || H < 1 || (L && (!pk || !pv)) || (qo & 3) ||
+        (qo + (size_t)N * 3 * D) * 4 > qkv3->bytes || (L && ((size_t)L * D * 4 > pk->bytes || (size_t)L * D * 4 > pv->bytes)) ||
+        (size_t)(w_off + 256) * 4 > prm->bytes || (size_t)N * 128 * 4 > cs->bytes || (N + 2 * T) * D * 2 > qkvh->bytes)
+        return -1;
+    coli_launch(cc_qi_qkvpost_k, dim3((unsigned)((T * H + 7) / 8)), 256, 0, c->stream, fp(qkv3), L ? fp(pk) : (const float *)nullptr,
+                L ? fp(pv) : (const float *)nullptr, fp(prm), fp(cs), reinterpret_cast<__half *>(fpw(qkvh)), qo, w_off, N, L, H, eps);
+    return launched(c, "qi_qkvpost");
+}
+/* qi_attn: the reference engine's attn_fast for NVIDIA (sm_80 and later), line for line: mma.sync m16n8k16 f16 -> f32
+ * flash attention, 8 warps x 16 queries a block, 64-key tiles of K and V double-buffered by cp.async, ldmatrix (.trans
+ * for V), the softmax online in f32 by exp2, P in f16; over qi_qkvpost's Q, K and V (hd 128, every key), the outputs as
+ * halves in rows of H*128: the next product's operand. */
+#define QA_NW 8
+#define QA_BQ (QA_NW * 16)
+#define QA_BKV 64
+#define QA_LD (128 + 8)
+#define QA_SMEM (4 * QA_BKV * QA_LD * 2)
+__device__ __forceinline__ void qa_mma16816(float *c, const uint32_t *a, const uint32_t *b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)c; (void)a; (void)b;
+#endif
+}
+__device__ __forceinline__ uint32_t qa_pack2(float x, float y) {
+    __half2 h = __floats2half2_rn(x, y);
+    return *reinterpret_cast<uint32_t *>(&h);
+}
+__device__ __forceinline__ void qa_ldsm_x4(uint32_t *r, const __half *p, bool trans) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    if (trans)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+    (void)r; (void)p; (void)trans;
+#endif
+}
+__device__ __forceinline__ void qa_cp16(__half *dst, const __half *src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(dst);
+    const int n = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(n));
+#else
+    (void)dst; (void)src; (void)ok;
+#endif
+}
+__global__ static void __launch_bounds__(QA_NW * 32) cc_qi_attn_k(const __half *__restrict__ Q, const __half *__restrict__ K,
+                                                                 const __half *__restrict__ V, __half *__restrict__ O,
+                                                                 int H, int nq, int nkv, float scale_log2) {
+    COLI_PDL_WAIT();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    extern __shared__ __align__(16) unsigned char qa_raw[];
+    __half *qa_smem = reinterpret_cast<__half *>(qa_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r = lane >> 2, c2 = (lane & 3) * 2, lr = lane & 7, lq = lane >> 3;
+    const int head = blockIdx.y, q0 = blockIdx.x * QA_BQ + warp * 16;
+    const __half *Qh = Q + (size_t)head * nq * 128;
+    const __half *Kh = K + (size_t)head * nkv * 128;
+    const __half *Vh = V + (size_t)head * nkv * 128;
+    auto tile = [&](int st, int kv) { return qa_smem + ((st * 2 + kv) * QA_BKV) * QA_LD; };
+    auto load = [&](int st, int k0) {
+        for (int e = tid * 8; e < QA_BKV * 128; e += QA_NW * 32 * 8) {
+            const int rr = e / 128, cc = e % 128, key = k0 + rr;
+            const bool ok = key < nkv;
+            const size_t off = (size_t)(ok ? key : 0) * 128 + cc;
+            qa_cp16(tile(st, 0) + rr * QA_LD + cc, Kh + off, ok);
+            qa_cp16(tile(st, 1) + rr * QA_LD + cc, Vh + off, ok);
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+    uint32_t qa[128 / 16][4];
+    {
+        const int r0 = min(q0 + r, nq - 1), r1 = min(q0 + r + 8, nq - 1);
+        for (int kc = 0; kc < 128 / 16; ++kc) {
+            qa[kc][0] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r0 * 128 + kc * 16 + c2);
+            qa[kc][1] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r1 * 128 + kc * 16 + c2);
+            qa[kc][2] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r0 * 128 + kc * 16 + c2 + 8);
+            qa[kc][3] = *reinterpret_cast<const uint32_t *>(Qh + (size_t)r1 * 128 + kc * 16 + c2 + 8);
+        }
+    }
+    float o[128 / 8][4];
+    for (int n = 0; n < 128 / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    const int ntiles = (nkv + QA_BKV - 1) / QA_BKV;
+    load(0, 0);
+    for (int it = 0; it < ntiles; ++it) {
+        const int st = it & 1, k0 = it * QA_BKV;
+        if (it + 1 < ntiles) {
+            load(st ^ 1, k0 + QA_BKV);
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+        const __half *sK = tile(st, 0);
+        const __half *sV = tile(st, 1);
+        float s[QA_BKV / 8][4];
+        for (int t = 0; t < QA_BKV / 8; ++t) {
+            s[t][0] = s[t][1] = s[t][2] = s[t][3] = 0.f;
+            for (int kc = 0; kc < 128 / 16; kc += 2) {
+                uint32_t b[4];
+                qa_ldsm_x4(b, sK + (t * 8 + lr) * QA_LD + kc * 16 + lq * 8, false);
+                qa_mma16816(s[t], qa[kc], b);
+                qa_mma16816(s[t], qa[kc + 1], b + 2);
+            }
+        }
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+        for (int t = 0; t < QA_BKV / 8; ++t)
+            for (int j = 0; j < 2; ++j) {
+                const bool ok = k0 + t * 8 + c2 + j < nkv;
+                s[t][j] = ok ? s[t][j] * scale_log2 : -INFINITY;
+                s[t][2 + j] = ok ? s[t][2 + j] * scale_log2 : -INFINITY;
+                mx0 = fmaxf(mx0, s[t][j]);
+                mx1 = fmaxf(mx1, s[t][2 + j]);
+            }
+        for (int off = 1; off < 4; off <<= 1) {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffff, mx0, off));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffff, mx1, off));
+        }
+        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+        const float a0 = exp2f(m0 - mn0), a1 = exp2f(m1 - mn1);
+        float sum0 = 0.f, sum1 = 0.f;
+        for (int t = 0; t < QA_BKV / 8; ++t)
+            for (int j = 0; j < 2; ++j) {
+                s[t][j] = exp2f(s[t][j] - mn0);
+                s[t][2 + j] = exp2f(s[t][2 + j] - mn1);
+                sum0 += s[t][j];
+                sum1 += s[t][2 + j];
+            }
+        for (int off = 1; off < 4; off <<= 1) {
+            sum0 += __shfl_xor_sync(0xffffffff, sum0, off);
+            sum1 += __shfl_xor_sync(0xffffffff, sum1, off);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        m0 = mn0;
+        m1 = mn1;
+        for (int n = 0; n < 128 / 8; ++n) {
+            o[n][0] *= a0; o[n][1] *= a0; o[n][2] *= a1; o[n][3] *= a1;
+        }
+        for (int kc = 0; kc < QA_BKV / 16; ++kc) {
+            uint32_t pa[4];
+            pa[0] = qa_pack2(s[2 * kc][0], s[2 * kc][1]);
+            pa[1] = qa_pack2(s[2 * kc][2], s[2 * kc][3]);
+            pa[2] = qa_pack2(s[2 * kc + 1][0], s[2 * kc + 1][1]);
+            pa[3] = qa_pack2(s[2 * kc + 1][2], s[2 * kc + 1][3]);
+            for (int n = 0; n < 128 / 8; n += 2) {
+                uint32_t b[4];
+                qa_ldsm_x4(b, sV + (kc * 16 + (lq & 1) * 8 + lr) * QA_LD + n * 8 + (lq >> 1) * 8, true);
+                qa_mma16816(o[n], pa, b);
+                qa_mma16816(o[n + 1], pa, b + 2);
+            }
+        }
+        __syncthreads();
+    }
+    const int row0 = q0 + r, row1 = q0 + r + 8;
+    for (int n = 0; n < 128 / 8; ++n) {
+        if (row0 < nq) *reinterpret_cast<__half2 *>(O + (size_t)row0 * H * 128 + head * 128 + n * 8 + c2) = __floats2half2_rn(o[n][0] / l0, o[n][1] / l0);
+        if (row1 < nq) *reinterpret_cast<__half2 *>(O + (size_t)row1 * H * 128 + head * 128 + n * 8 + c2) = __floats2half2_rn(o[n][2] / l1, o[n][3] / l1);
+    }
+#else
+    (void)Q; (void)K; (void)V; (void)O; (void)H; (void)nq; (void)nkv; (void)scale_log2;
+#endif
+}
+static int cc_qi_attn(CcBuf *qkvh, CcBuf *xh, int N, int L, int H) {
+    CcCtx *c = live();
+    if (!c) return 0;
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)qkvh; (void)xh; (void)N; (void)L; (void)H;
+    return -1;
+#else
+    static int attr = 0;   /* 1 taken, -1 refused */
+    if (!attr) {
+        int major = 0;
+        attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c->device) == cudaSuccess && major >= 8 &&
+               cudaFuncSetAttribute(cc_qi_attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, QA_SMEM) == cudaSuccess ? 1 : -1;
+        if (attr < 0) (void)cudaGetLastError();
+    }
+    const size_t D = (size_t)H * 128, T = (size_t)L + N;
+    if (attr < 0 || !qkvh || !xh || N < 1 || L < 0 || H < 1 || H > 65535 || (N + 2 * T) * D * 2 > qkvh->bytes || (size_t)N * D * 2 > xh->bytes)
+        return -1;
+    const __half *Q = reinterpret_cast<const __half *>(fp(qkvh)), *K = Q + (size_t)N * D, *V = K + T * D;
+    coli_launch(cc_qi_attn_k, dim3((unsigned)((N + QA_BQ - 1) / QA_BQ), (unsigned)H), QA_NW * 32, QA_SMEM, c->stream, Q, K, V,
+                reinterpret_cast<__half *>(fpw(xh)), H, N, (int)T, (float)(1.0 / sqrt(128.0) * 1.4426950408889634));
+    return launched(c, "qi_attn");
+#endif
+}
+
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
@@ -9398,5 +9805,11 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ink2_attn_ep,
     cc_attn_q_rows,
     cc_mhc_mix_split,
+    cc_h16w,
+    cc_h16gemm,
+    cc_qi_resln,
+    cc_qi_swiglu,
+    cc_qi_qkvpost,
+    cc_qi_attn,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

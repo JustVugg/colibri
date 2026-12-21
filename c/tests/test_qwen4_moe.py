@@ -119,6 +119,19 @@ class TestQwen4MoeSupport(unittest.TestCase):
             self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {"Q38_KV": "f32"},
                                                  geom.halved_state_bytes), geom.context_state_bytes)
 
+    def test_chat_context_counts_the_state_as_the_engine_holds_it(self):
+        # #3436: a Radeon 780M box with about 10 GB free. 65536 is 3.0 GB of float32 state, more than a
+        # quarter of it, and 1.7 GB as the served engine holds it (K and V as float16): 65536 for a
+        # coding agent's prompt, not 32768. Where CUDA runs it, or with Q38_KV=f32, the float32 steps.
+        from resource_plan import GB, chat_context
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "config.json").write_text(json.dumps(_qwen4_config()), encoding="utf-8")
+            context, why = chat_context(d, {"COLI_VULKAN": "1"}, available=10 * GB)
+            self.assertEqual(context, 65536)
+            self.assertIn("65536 tokens of context (1.7 GB of conversation state", why)
+            self.assertEqual(chat_context(d, {"COLI_CUDA": "1"}, available=10 * GB)[0], 32768)
+            self.assertEqual(chat_context(d, {"Q38_KV": "f32"}, available=10 * GB)[0], 32768)
+
     def test_detect_chat_flavor_qwen4_from_config_and_compat_template(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
