@@ -7802,7 +7802,7 @@ static int nhm_h16_on(void) {
 template<int WF, bool GU, bool H16 = false>
 __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ act,
                                                         _Float16 *__restrict__ hh, float *__restrict__ hid, MoeSort m, CcMoe p,
-                                                        const bd_u32 *__restrict__ btab) {
+                                                        const bd_u32 *__restrict__ btab, int nhm_colskip) {
     using namespace nhm;
     __shared__ __align__(32) _Float16 wt[NWR][HLD];
     __shared__ __align__(32) _Float16 bt[TP][HLD];
@@ -7855,6 +7855,8 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     wdst[2] = make_uint4(wb[0], wb[1], wb[2], wb[3]); wdst[3] = make_uint4(wb[4], wb[5], wb[6], wb[7]);
     bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
     const bool on = 64 * wn < nrows;
+    /* the wave's 16-row columns with rows in them (COLI_CUDA_NHM_COLSKIP=0: all four) */
+    const int ncol = nhm_colskip ? min(4, (nrows - 64 * wn + 15) >> 4) : 4;
     f8 acc[2][4];
     #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -7869,7 +7871,7 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
             b0 = bsrc[8 * (s + 1)]; b1 = bsrc[8 * (s + 1) + 1]; b2 = bsrc[8 * (s + 1) + 2]; b3 = bsrc[8 * (s + 1) + 3];
         }
         __syncthreads();
-        if (on) {
+        if (on && ncol == 4) {
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const h16 B0 = ld(&bt[64 * wn + l16][16 * q]), B1 = ld(&bt[64 * wn + 16 + l16][16 * q]);
@@ -7879,6 +7881,18 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
                 acc[0][2] = wmma(A0, B2, acc[0][2]); acc[0][3] = wmma(A0, B3, acc[0][3]);
                 acc[1][0] = wmma(A1, B0, acc[1][0]); acc[1][1] = wmma(A1, B1, acc[1][1]);
                 acc[1][2] = wmma(A1, B2, acc[1][2]); acc[1][3] = wmma(A1, B3, acc[1][3]);
+            }
+        } else if (on) {   /* a tile's last rows: only the 16-row columns that hold some */
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const h16 A0 = ld(&wt[32 * wm + l16][16 * q]), A1 = ld(&wt[32 * wm + 16 + l16][16 * q]);
+                #pragma unroll
+                for (int nt = 0; nt < 3; ++nt)
+                    if (nt < ncol) {
+                        const h16 Bn = ld(&bt[64 * wn + 16 * nt + l16][16 * q]);
+                        acc[0][nt] = wmma(A0, Bn, acc[0][nt]);
+                        acc[1][nt] = wmma(A1, Bn, acc[1][nt]);
+                    }
             }
         }
         if (next) {
@@ -7966,8 +7980,10 @@ static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
     const long long nx = (long long)p->S * (p->D / 4);
     coli_launch(nhm_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, x + p->x_off, p->x_row, p->S, p->D, reinterpret_cast<uint2 *>(xh));
     dim3 gg((unsigned)(p->I / 64), (unsigned)m.T), gd((unsigned)(p->D / 128), (unsigned)m.T);
-    NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab);
-    NHM_LAUNCH(false, p->fmt_d ? p->fmt_d : p->fmt, gd, st, tab, hh, hh, hid, m, *p, btab);
+    static int cs = -1;
+    if (cs < 0) { const char *e = getenv("COLI_CUDA_NHM_COLSKIP"); cs = !(e && *e == '0'); }
+    NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab, cs);
+    NHM_LAUNCH(false, p->fmt_d ? p->fmt_d : p->fmt, gd, st, tab, hh, hh, hid, m, *p, btab, cs);
     return cuda_ok(cudaGetLastError(), "f16 matrix-core experts launch");
 }
 #undef NHM_LAUNCH
