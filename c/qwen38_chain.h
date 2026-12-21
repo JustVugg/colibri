@@ -259,6 +259,12 @@ static int q38c_kv_start(void) {
     if (w < 0) { const char *e = getenv("COLI_VK_KV_START"); w = e && *e ? atoi(e) : Q38C_KV_START; if (w < 0) w = 0; w = (w + 1023) / 1024 * 1024; }
     return w;
 }
+/* COLI_VK_KV_GROW_SHARED=0: a device on the host's RAM (an integrated GPU) reserves the mirrors' whole context */
+static int q38c_kv_grow_shared(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_KV_GROW_SHARED"); on = !(e && *e == '0'); }
+    return on;
+}
 static int g_q38c_kv_grows;   /* the tier left the mirrors their start only (q38c_late_bytes): they grow by taking it back */
 static size_t q38c_late_bytes(Model *m, int ctx, size_t others) {
     Q38Chain *ch = q38c_of(m, 0);
@@ -272,7 +278,7 @@ static size_t q38c_late_bytes(Model *m, int ctx, size_t others) {
     const size_t avail = vkc_dev_avail(), step = 512 * q38c_prompt_row_bytes(m, ctx);
     size_t kv = (size_t)ch->n_attn * 2 * kvo * es * (size_t)ctx + keys, q = avail / 4;
     const int st = q38c_kv_start();
-    if (st > 0 && ctx > st && !coli_vk_device_shares_ram() && g_q38_mux_slots < 2 && avail < kv + step + others) {
+    if (st > 0 && ctx > st && (!coli_vk_device_shares_ram() || q38c_kv_grow_shared()) && g_q38_mux_slots < 2 && avail < kv + step + others) {
         kv = (size_t)ch->n_attn * 2 * kvo * es * (size_t)st + keys;
         g_q38c_kv_grows = 1;
     }
