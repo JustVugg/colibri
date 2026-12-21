@@ -12,7 +12,8 @@
 // operand tile is contiguous in shared memory. The item's 8 accumulator tiles (2 of rows x 4
 // of outputs: gate 2 and up 2 with GATE_UP) go to the subgroups in turn (qmatmul_grp_qc.comp's
 // way). Not bit-identical to qmatmul_grp_bd.comp (f16 operands). Host gates: I % 64 == 0 and
-// every expert of the batch in the batch's types.
+// every expert of the batch in the batch's types. CM8 (qmatmul_grp*_bdc_m8.spv): matrix units of
+// 8 x 16 x 16 only (Intel's Arc), each 16-row tile as two 8-row halves, the same sums.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -108,10 +109,19 @@ void main() {
     bs_tables_fill(T, int(tid));
 
     // accumulator tile c = sgi + j * nsg: rows tile c & 1, outputs tile c >> 1
+#ifdef CM8
+    // 8 x 16 x 16 units (Intel's Arc): each 16-row tile as two 8-row halves, the same B for both
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint j = 0u; j < 2u; j++) [[unroll]] for (uint h = 0u; h < 2u; h++)
+        acc[j][h] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+#else
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2];
     [[unroll]] for (uint j = 0u; j < 2u; j++) acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+#endif
     uint nc = 8u / nsg;   // tiles per subgroup: 1 (eight of 32) or 2 (four of 64)
 
     for (uint k0 = 0u; k0 < K; k0 += TK) {
@@ -149,15 +159,28 @@ void main() {
             if (j >= nc) break;   // subgroup-uniform
             uint c = sgi + j * nsg, t = c & 1u, q = c >> 1u;
             [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
+#ifdef CM8
+                coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    coopMatLoad(A, sx, (t * 4u + kt) * 32u + h * 16u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[j][h] = coopMatMulAdd(A, B, acc[j][h]);
+                }
+#else
                 coopMatLoad(A, sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
                 acc[j] = coopMatMulAdd(A, B, acc[j]);
+#endif
             }
         }
     }
     [[unroll]] for (uint j = 0u; j < 2u; j++) {
         if (j >= nc) break;
+#ifdef CM8
+        coopMatStore(acc[j][0], sacc, (sgi + j * nsg) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[j][1], sacc, (sgi + j * nsg) * 256u + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#else
         coopMatStore(acc[j], sacc, (sgi + j * nsg) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
     }
     barrier();
     const float es = grp_esc(eb);

@@ -3499,6 +3499,13 @@ static VkPipeline grp_pipe(int v, int t, int coop) {
             if (coop_on("COLI_VK_GRP_COOP")) {
                 if (!KC.mod_grpc[v]) KC.mod_grpc[v] = load_module(KC.core.spv_path, cfile[v]);
                 KC.grpc[v][t] = coop_pipe(KC.mod_grpc[v], &si);
+            } else if (KC.core.coop_m8 == 32) {   /* 8 x 16 x 16 units only (Intel's Arc): the two-half tiles, at subgroups of 32 */
+                static const char *mfile[2] = {"qmatmul_grp_bdc_m8.spv", "qmatmul_grp_gate_up_bdc_m8.spv"};
+                const char *e = getenv("COLI_VK_GRP_COOP");
+                if (!(e && *e == '0')) {
+                    if (!KC.mod_grpc[v]) KC.mod_grpc[v] = load_module(KC.core.spv_path, mfile[v]);
+                    KC.grpc[v][t] = coop_pipe_sg(KC.mod_grpc[v], &si, 32);
+                }
             }
         }
         return KC.grpc[v][t];
