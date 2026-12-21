@@ -486,6 +486,12 @@ static int g_q38cc_lm_fit;   /* the segment q38cc_reserve_fit lowered it to (0: 
 static int q38cc_lm_rows(void) {
     static int r = -1;
     if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 0; }
+#ifdef COLI_HIP_DLL
+    /* q38cc_hip_big_shared's card: 32768, a prompt's rows one segment, its final streams all kept on the card for the MTP
+     * head (the first segment's came down and went up again: 335 MB each way at 8192 rows). Radeon 8060S, Qwen3.8 Flash
+     * Next UD-IQ3_XXS, a 10689-token prompt, two pairs: 17.60 / 17.51 -> 17.12 / 17.17 s, the reserve 11.46 -> 13.01 GiB */
+    if (!r && !g_q38cc_lm_fit && q38cc_hip_big_shared(0)) return 32768;
+#endif
     return r ? r : g_q38cc_lm_fit ? g_q38cc_lm_fit : 8192;
 }
 /* a prompt of up to this many rows may compute its pooled experts on the CPU (q38cc_pool_groups)
