@@ -5695,13 +5695,25 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
                                                  float fc, void *stream) {
     return hcmix_go(t, mixed, x, hn, S, H, C, fc, stream, nullptr, nullptr, 1.f, 0, 0);
 }
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st);
+#endif
 /* the mix from the residual's streams R (rows R_row floats apart) and the norm's r (4 a row) and weights (4 H): hn never
  * written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only. -1 not taken */
 extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
                                                    const float *w, float post, int add1, int S, int H, int C, float fc, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if HCG_BODY
+    if (fault_injected()) return 0;
+    if (!t || !mixed || !x || !R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return -1;
+    return pfg_upmix(ctx, t, mixed, x, R, R_row, r, w, post, add1, S, H, C, fc, (cudaStream_t)stream);
+#else
     (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream;
     return -1;
+#endif
 #else
     if (!R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
     return hcmix_go(t, mixed, x, R, S, H, C, fc, stream, r, w, post, R_row, add1);
@@ -6019,11 +6031,11 @@ static int pfg_device(int dev) {
     return known[dev] > 0;
 }
 /* the f16 operands' scratch, a device's (the chain's one stream on it), grown seldom: freeing waits for the stream */
-static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
+static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, const _Float16 *xg = nullptr) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
     const int I = t->I, O = t->O;
-    if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)x & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
+    if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }
     static void *buf[64]; static size_t cap[64];
@@ -6038,14 +6050,138 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]);
     uint4 *wh = reinterpret_cast<uint4 *>(reinterpret_cast<char *>(buf[dev]) + xb);
     const long long nx = (long long)S * (I / 4), nw = (long long)O * (I / 16);
-    coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
+    if (!xg) coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
     coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
                 t->row_words, wh, ld);
-    const _Float16 *X = reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
+    /* xg: the caller's f16 rows (a norm's published copy), I halves a row */
+    const _Float16 *X = xg ? xg : reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
+    const int ldx = xg ? I : ld;
     const unsigned mt = (unsigned)((S + pfg::BM - 1) / pfg::BM);
-    if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ld, ld);
-    else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ld, ld);
+    if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
+    else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
     return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch");
+}
+/* y (S rows of O <= 8) = xh W^T from f16 rows (xh, I halves a row) and float weights (fmt 0: a hyper-connection's
+ * inject): a wave a row, a lane eight inputs a step, the sums down the wave */
+__global__ static void __launch_bounds__(256) pfg_few_k(const _Float16 *__restrict__ xh, const float *__restrict__ W, float *__restrict__ y,
+                                                       int S, int I, int O) {
+    const int lane = threadIdx.x & 31, s = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (s >= S) return;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const _Float16 *xr = xh + (size_t)s * I;
+    for (int k = 8 * lane; k < I; k += 256) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(xr + k);
+        typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+        const h2v p0 = __builtin_bit_cast(h2v, v.x), p1 = __builtin_bit_cast(h2v, v.y), p2 = __builtin_bit_cast(h2v, v.z), p3 = __builtin_bit_cast(h2v, v.w);
+        const float xf[8] = {(float)p0.x, (float)p0.y, (float)p1.x, (float)p1.y, (float)p2.x, (float)p2.y, (float)p3.x, (float)p3.y};
+        #pragma unroll
+        for (int o = 0; o < 8; o++) {
+            if (o >= O) break;
+            const float4 w0 = *reinterpret_cast<const float4 *>(W + (size_t)o * I + k), w1 = *reinterpret_cast<const float4 *>(W + (size_t)o * I + k + 4);
+            acc[o] += xf[0] * w0.x + xf[1] * w0.y + xf[2] * w0.z + xf[3] * w0.w + xf[4] * w1.x + xf[5] * w1.y + xf[6] * w1.z + xf[7] * w1.w;
+        }
+    }
+    #pragma unroll
+    for (int o = 0; o < 8; o++) {
+        if (o >= O) break;
+        float v = acc[o];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) y[(size_t)s * O + o] = v;
+    }
+}
+/* a prompt chunk's rows from f16 rows (xg: a norm's published copy or the caller's): the matrix cores' GEMM, a float
+ * matrix of up to 8 outputs (an inject) on pfg_few_k. 1 done, 0 failed, -1 not taken */
+static int pfg_from_h(DeviceContext *ctx, ColiCudaTensor *t, float *y, const _Float16 *xg, int S, cudaStream_t st) {
+    static int on = -1;   /* COLI_CUDA_PFG_H=0: these rows' GEMMs from the floats */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_H"); on = !(e && *e == '0'); }
+    int dev = -1;
+    if (!on || ((uintptr_t)xg & 15) || t->I % 8 || cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return -1; }
+    if (t->fmt == 0 && t->O <= 8 && t->weights && !t->scales && !((uintptr_t)t->weights & 15)) {
+        coli_launch(pfg_few_k, dim3((unsigned)((S + 7) / 8)), 256, 0, st, xg, (const float *)t->weights, y, S, t->I, t->O);
+        return cuda_ok(cudaGetLastError(), "f16 rows' few-output gemm launch") ? 1 : 0;
+    }
+    if (t->fmt < 100 || !bd_table(ctx)) return -1;
+    return pfg_gemm(ctx, t, y, nullptr, S, st, xg) ? 1 : -1;
+}
+/* A hyper-connection read's up projection and its mix in one pass, on gfx11's matrix cores: a block 256 rows by 16
+ * columns of each of the four streams, the up weights' 64 rows decoded to f16 into shared memory once (rows of I + 8
+ * halves), each wave 16 rows of x from memory (rounded to f16 as pfg_xh_k rounds), FP32 sums, then
+ * mixed = (sum over b of sigmoid(the product's column b H + d) (R's value b * (1 + w or w) * r * post)) / fc, the norm's
+ * own expression for each value of the streams (hcm_mix_k's epilogue): the product's S rows of 4 H never written */
+__global__ static void __launch_bounds__(512) pfg_upmix_k(const float *__restrict__ x, const bd_u32 *__restrict__ W, const bd_u32 *__restrict__ tab,
+                                                         int fmt, int rw, int I, int H, int S, const float *__restrict__ R, int R_row,
+                                                         const float *__restrict__ r, const float *__restrict__ w, float post, int add1, float fc,
+                                                         float *__restrict__ mixed) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    extern __shared__ __align__(16) _Float16 sB[];
+    const int LD = I + 8, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int d0 = (int)blockIdx.x * 16, per = I / 16, t = fmt - 100;
+    for (int u = tid; u < 64 * per; u += 512) {
+        const int rr = u / per, k = (u - rr * per) * 16, c = rr >> 4, dd = rr & 15;
+        const bd_u32 *Wr = W + (size_t)(c * H + d0 + dd) * rw;
+        bd_u32 h[8];
+        if (!bd_dec16h(t, Wr, (bd_u32)k, h)) {
+            float f[16];
+            if (!bd_dec16(t, Wr, (bd_u32)k, tab, f)) {
+                int wv[32]; float sA, mA, sB2, mB;
+                bdf_decode(fmt, Wr, (bd_u32)(k >> 5), tab, wv, sA, mA, sB2, mB);
+                #pragma unroll
+                for (int j = 0; j < 16; j++) f[j] = (k >> 4) & 1 ? sB2 * (float)wv[16 + j] - mB : sA * (float)wv[j] - mA;
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; j++) h[j] = bd_h2u(__halves2half2(hcg_h(f[2 * j]), hcg_h(f[2 * j + 1])));
+        }
+        uint4 *d = reinterpret_cast<uint4 *>(sB + (size_t)rr * LD + k);
+        d[0] = make_uint4(h[0], h[1], h[2], h[3]); d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+    __syncthreads();
+    const long long t0 = (long long)blockIdx.y * 256 + 16 * wave;
+    if (t0 >= S) return;
+    const long long ta = t0 + l16 < S ? t0 + l16 : S - 1;
+    const float *arow = x + ta * I;
+    pfg::f8 acc[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) acc[c] = pfg::f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int ks = 0; ks < I; ks += 16) {
+        const float4 *ap = reinterpret_cast<const float4 *>(arow + ks);
+        const float4 v0 = ap[0], v1 = ap[1], v2 = ap[2], v3 = ap[3];
+        const uint32_t aw[8] = {bd_h2u(__halves2half2(hcg_h(v0.x), hcg_h(v0.y))), bd_h2u(__halves2half2(hcg_h(v0.z), hcg_h(v0.w))),
+                                bd_h2u(__halves2half2(hcg_h(v1.x), hcg_h(v1.y))), bd_h2u(__halves2half2(hcg_h(v1.z), hcg_h(v1.w))),
+                                bd_h2u(__halves2half2(hcg_h(v2.x), hcg_h(v2.y))), bd_h2u(__halves2half2(hcg_h(v2.z), hcg_h(v2.w))),
+                                bd_h2u(__halves2half2(hcg_h(v3.x), hcg_h(v3.y))), bd_h2u(__halves2half2(hcg_h(v3.z), hcg_h(v3.w)))};
+        const pfg::h16 a = __builtin_bit_cast(pfg::h16, aw);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c)
+            acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pfg::frag(sB + (size_t)(c * 16 + l16) * LD + ks), acc[c]);
+    }
+    const int d = d0 + l16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const long long tt = t0 + 2 * i + hi;
+        if (tt >= S) continue;
+        float v = 0.f;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float wk = w[(size_t)b * H + d], wv = add1 ? 1.f + wk : wk;
+            const float hv = R[tt * R_row + (size_t)b * H + d] * wv * r[tt * 4 + b] * post;
+            v += (1.f / (1.f + expf(-acc[b][i]))) * hv;
+        }
+        mixed[tt * H + d] = v / fc;
+    }
+#endif
+}
+static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st) {
+    static int on = -1;   /* COLI_CUDA_PFG_UPMIX=0: not taken (the up projection and the mix apart) */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_UPMIX"); on = !(e && *e == '0'); }
+    int dev = -1;
+    const size_t sm = (size_t)64 * (t->I + 8) * 2;
+    if (!on || C != 4 || H % 16 || t->I % 16 || t->O != C * H || t->fmt < 100 || sm > 64 * 1024 || ((uintptr_t)x & 15) || !bd_table(ctx) ||
+        cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return -1; }
+    coli_launch(pfg_upmix_k, dim3((unsigned)(H / 16), (unsigned)((S + 255) / 256)), 512, sm, st, x, (const bd_u32 *)t->weights, bd_table(ctx),
+                t->fmt, t->row_words, t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
+    return cuda_ok(cudaGetLastError(), "f16 up projection and mix launch") ? 1 : 0;
 }
 #endif
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
@@ -7352,7 +7488,18 @@ extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, cons
  * taken (nothing launched: the caller's floats then), 0 a failure */
 extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if HCG_BODY
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !x_dev || S <= BD_GEMV_MAX_S) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return -1;
+    BdXqHeld *hh = nullptr;
+    void *xs = hcm_xh_scratch((cudaStream_t)stream, (size_t)S * t->I * 2, &hh);
+    if (!xs || !hh || hh->x != x_dev || hh->S != S || hh->I != t->I) return -1;
+    return pfg_from_h(ctx, t, y_dev, (const _Float16 *)xs, S, (cudaStream_t)stream);
+#else
     (void)t; (void)y_dev; (void)x_dev; (void)S; (void)stream; return -1;
+#endif
 #else
     if (fault_injected()) return 0;
     if (!t || !y_dev || !x_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)x_dev & 15)) return -1;
@@ -7373,7 +7520,15 @@ extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, 
  * apply_norm_r), the f16 tiles of hcm_gemm with no conversion; -1 not taken (nothing launched) */
 extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if HCG_BODY
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !xh_dev || S <= BD_GEMV_MAX_S) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return -1;
+    return pfg_from_h(ctx, t, y_dev, (const _Float16 *)xh_dev, S, (cudaStream_t)stream);
+#else
     (void)t; (void)y_dev; (void)xh_dev; (void)S; (void)stream; return -1;
+#endif
 #else
     if (fault_injected()) return 0;
     if (!t || !y_dev || !xh_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)xh_dev & 15)) return -1;

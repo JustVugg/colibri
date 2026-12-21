@@ -603,6 +603,42 @@ __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict
         }
     }
 }
+/* norm_r for segments past 2048 (a hyper-connection's streams of 2560), as a hyper-connection read's norm with row
+ * factors does it: a block a segment, a thread its elements tid + 256 k (k < KN) in registers, their squares' sum, the
+ * block's tree, the factor at y[g] and each output in f16 (cc_norm_wk's expressions) */
+template<int KN>
+__global__ static void __launch_bounds__(256) cc_norm_rb_k(const float *__restrict__ x, const float *__restrict__ w,
+                                                           float *__restrict__ y, CcNorm p, __half *__restrict__ yh) {
+    __shared__ float red[8];
+    const int g = (int)blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int row = g / p.per_row, j = g - row * p.per_row;
+    const int xb = p.x_off + row * p.x_row + j * p.x_seg, yb = p.y_off + row * p.y_row + j * p.y_seg;
+    const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    float xv[KN], acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < KN; k++) {
+        const int i = tid + 256 * k;
+        xv[k] = i < p.D ? x[xb + i] : 0.f;
+        acc += xv[k] * xv[k];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) red[wid] = acc;
+    __syncthreads();
+    float tot = 0.f;
+    #pragma unroll
+    for (int q = 0; q < 8; q++) tot += red[q];
+    const float r = (p.flags & 4) ? 1.f / sqrtf(tot + p.eps) : 1.f / sqrtf(tot / (float)p.D + p.eps);
+    if (tid == 0) y[g] = r;
+    #pragma unroll
+    for (int k = 0; k < KN; k++) {
+        const int i = tid + 256 * k;
+        if (i >= p.D) continue;
+        const float wk = (p.flags & 2) ? 0.f : w[wb + i];
+        const float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wk : wk);
+        yh[yb + i] = cc_h16(xv[k] * wv * r * p.post);
+    }
+}
 /* cc_addnorm: a block a row, a thread elements tid + 256 k as cc_norm_k's loops take them and its
  * tree, so each sum, scale and product is cc_norm_k's and the add cc_ew_k's (the products and the
  * add spelled out: an fma would round once where the kernels apart round twice). NV: D <= 256 NV */
@@ -6589,7 +6625,13 @@ static int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
  * published as y's for matmul_pub (whose GEMMs read it alone) */
 static int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
-    if (!c || !x || !y || !w || !p || p->nseg < 64 || p->D < 1 || p->D > 8 * 256 || p->per_row < 1 || c->device_profile || p->eps < 0.f) return -1;
+    int big = 0;   /* segments of 2049 to 4096: cc_norm_rb_k, where the rows' GEMMs from the f16 copy are the matrix cores' */
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    static int rb = -1;   /* COLI_CUDA_NORM_RB=0: not taken past 2048 */
+    if (rb < 0) { const char *e = getenv("COLI_CUDA_NORM_RB"); rb = !(e && *e == '0'); }
+    big = rb && p && p->D > 8 * 256 && p->D <= 16 * 256;
+#endif
+    if (!c || !x || !y || !w || !p || p->nseg < 64 || p->D < 1 || (p->D > 8 * 256 && !big) || p->per_row < 1 || c->device_profile || p->eps < 0.f) return -1;
     static int wk = -1, on = -1;
     if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
     if (on < 0) { const char *e = getenv("COLI_CUDA_NORM_HALF"); on = !(e && *e == '0'); }
@@ -6600,7 +6642,9 @@ static int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     __half *yh = (__half *)coli_cuda_hcm_x_publish((void *)c->stream, yy, S, I);
     if (!yh) return -1;
     CcNorm q = *p; q.flags |= CC_NORM_R;
-    coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), yy, q, yh);
+    if (big && p->D <= 10 * 256) coli_launch(cc_norm_rb_k<10>, dim3((unsigned)p->nseg), 256, 0, c->stream, fp(x), fp(w), yy, q, yh);
+    else if (big) coli_launch(cc_norm_rb_k<16>, dim3((unsigned)p->nseg), 256, 0, c->stream, fp(x), fp(w), yy, q, yh);
+    else coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), yy, q, yh);
     return launched(c, "norm factors and f16 copy");
 }
 static int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
