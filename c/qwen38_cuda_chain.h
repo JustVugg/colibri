@@ -2617,6 +2617,18 @@ static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) 
             m->snap_ple_history_len[s] = m->ple_history_len;
         }
     }
+    /* a chunk's rows read as q38_ple_prefetch reads them (q38_ple_coalesced: each row once, a run of adjacent rows in
+     * one read) when none came from a prefetch. Windows by default, where a read is a call of its own: a 10689-token
+     * prompt 13.99 / 14.00 -> 13.44 / 13.45 s (Qwen3.8 Flash Next UD-IQ3_XXS, Radeon 8060S); on Linux a row's pread
+     * from the page cache is cheap and the sort 10-20 ms of a 12564-token prompt's 3.5 s (Qwen4, RTX PRO 4000).
+     * Q38_PLE_COALESCE=1 / 0: always / a read a row */
+#ifdef _WIN32
+    const int pco = 1;
+#else
+    const int pco = 0;
+#endif
+    if (rids && n_read == n * H && n_read >= 64 && q38_env_bool("Q38_PLE_COALESCE", pco) && q38_ple_coalesced(m, rids, n_read, emb))
+        n_read = 0;
     if (rids && n_read > 0) {
         int tot = n * H;
         #pragma omp parallel for schedule(static) if (n_read >= 16)
