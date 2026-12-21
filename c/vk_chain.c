@@ -537,6 +537,22 @@ static VkPipeline coop_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
     if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
+/* coop_pipe at subgroups of sg: the 8-row matrix units' shaders (Intel's Arc: KC.core.coop_m8) */
+static VkPipeline coop_pipe_sg(VkShaderModule m, const VkSpecializationInfo *si, int sg) {
+    host_first();
+    if (!m || (sg != 64 && sg != 32)) return VK_NULL_HANDLE;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = si},
+        .layout = KC.pl};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return p;
+}
 /* COLI_VK_<name>=0 keeps a family of matrix-unit shaders off */
 static int g_fa_m8;   /* KC.mod_fa is chain_attn_flash_m8.spv (8-row matrix units): a prompt chunk's attention only */
 static int coop_on(const char *env) {
@@ -1775,6 +1791,17 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
             VkSpecializationMapEntry me = {0, 0, 4};
             VkSpecializationInfo si = {1, &me, 4, &v};
             KC.bdgc[t] = coop_pipe(KC.mod_bdgc, &si);
+        } else if (KC.bd && KC.core.coop_m8 == 32 && kc_shared_limit() >= GEMM_BDC_SHARED) {
+            /* 8 x 16 x 16 units only (Intel's Arc): the same tiles as two 8-row halves (qmatmul_gemm_bdc_m8.spv), at
+             * subgroups of 32 (eight a workgroup, the patches' room); COLI_VK_CHAIN_GEMM_M8=0 the plain tiled GEMM */
+            const char *e = getenv("COLI_VK_CHAIN_GEMM_M8");
+            if (!(e && *e == '0')) {
+                if (!KC.mod_bdgc) KC.mod_bdgc = load_module(KC.core.spv_path, "qmatmul_gemm_bdc_m8.spv");
+                int32_t v = t;
+                VkSpecializationMapEntry me = {0, 0, 4};
+                VkSpecializationInfo si = {1, &me, 4, &v};
+                KC.bdgc[t] = coop_pipe_sg(KC.mod_bdgc, &si, 32);
+            }
         }
     }
     if (KC.bdgc[t]) return KC.bdgc[t];

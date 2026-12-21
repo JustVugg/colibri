@@ -8,7 +8,8 @@
 // shared memory. The 16 accumulator tiles (4 of x rows x 4 of outputs) go to the subgroups
 // in turn; a full tile is stored straight into y, a partial one through the subgroup's patch,
 // so rows past S and outputs past O are never written. Not bit-identical to
-// qmatmul_gemm_bd.comp (f16 operands). Needs I a multiple of 64.
+// qmatmul_gemm_bd.comp (f16 operands). Needs I a multiple of 64. CM8 (qmatmul_gemm_bdc_m8.spv): matrix
+// units of 8 x 16 x 16 only (Intel's Arc), each 16-row x tile as two 8-row halves, the same sums.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -65,10 +66,19 @@ void main() {
     uint S = uint(p.S), K = uint(p.I), O = uint(p.O);
     bs_tables_fill(T, int(tid));
     // accumulator tile c = sgi + j * nsg: x rows tile c & 3, outputs tile c >> 2
+#ifdef CM8
+    // 8 x 16 x 16 units (Intel's Arc): each 16-row tile as two 8-row halves, the same B for both
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) [[unroll]] for (uint h = 0u; h < 2u; h++)
+        acc[j][h] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+#else
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
     [[unroll]] for (uint j = 0u; j < 4u; j++) acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+#endif
     uint nc = 16u / nsg;   // tiles per subgroup: 2 (eight of 32) or 4 (four of 64)
     for (uint k0 = 0u; k0 < K; k0 += TK) {
         barrier();   // the last step is read (and, the first time, the tables are in)
@@ -90,9 +100,17 @@ void main() {
             if (j >= nc) break;   // subgroup-uniform
             uint c = sgi + j * nsg, t = c & 3u, q = c >> 2u;
             [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
+#ifdef CM8
+                coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    coopMatLoad(A, sx, (t * 4u + kt) * 32u + h * 16u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[j][h] = coopMatMulAdd(A, B, acc[j][h]);
+                }
+#else
                 coopMatLoad(A, sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
                 acc[j] = coopMatMulAdd(A, B, acc[j]);
+#endif
             }
         }
     }
@@ -102,9 +120,19 @@ void main() {
         uint c = sgi + j * nsg, r0 = s0 + (c & 3u) * 16u, n0 = o0 + (c >> 2u) * 16u;
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
         if (r0 + 16u <= S && n0 + 16u <= O) {
+#ifdef CM8
+            coopMatStore(acc[j][0], y, r0 * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[j][1], y, (r0 + 8u) * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
+#else
             coopMatStore(acc[j], y, r0 * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
+#endif
         } else {
+#ifdef CM8
+            coopMatStore(acc[j][0], spatch, sgi * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[j][1], spatch, sgi * 256u + 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#else
             coopMatStore(acc[j], spatch, sgi * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
             subgroupMemoryBarrierShared(); subgroupBarrier();
             for (uint e = lane; e < 256u; e += sgsz) {
                 uint rr = e / 16u, n = e % 16u;
