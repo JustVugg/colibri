@@ -5243,7 +5243,8 @@ __global__ static void __launch_bounds__(256) cc_route_256w_k(const float *__res
     cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5));
 }
 __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict__ l, const float *__restrict__ bias,
-                                                         int *__restrict__ ids, float *__restrict__ w, CcRoute p) {
+                                                         int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+                                                         int *__restrict__ ids2, float *__restrict__ w2) {
     COLI_PDL_WAIT();
     const float NEG = -3.402823466e38f;
     __shared__ float sc[1024], pk[1024], rv[256], gv[64], wv[32];
@@ -5347,6 +5348,7 @@ __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict
         if (norm) x = x / div;
         ids[p.i_off + s * p.i_row + tid] = b;
         w[p.w_off + s * p.w_row + tid] = x * p.scale;
+        if (ids2) { ids2[p.i_off + s * p.i_row + tid] = b; w2[p.w_off + s * p.w_row + tid] = x * p.scale; }   /* cc_route_dup's */
     }
 }
 /* the hybrid steps' flags: the device's word in host memory once the stream gets here
@@ -7797,7 +7799,7 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
             return launched(c, "route");
         }
     }
-    coli_launch(cc_route_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
+    coli_launch(cc_route_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)nullptr, (float *)nullptr);
     return launched(c, "route");
 }
 /* cc_route's picks into ids and w and, at the same offsets, into ids2 and w2 (a decode step's routes for the host's
@@ -7807,6 +7809,19 @@ static int cc_flush_on(int dev);
 static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
                         CcBuf *flag, size_t word, unsigned v, const CcRoute *p) {
     CcCtx *c = live(flag ? CC_ORDERED : CC_OVERLAP_DOWN);   /* a word joins the readbacks before it, as cc_signal */
+    if (c && l && ids && w && ids2 && w2 && p && p->E != 256 && !xd && !flag && p->S >= 1 && p->S <= 8 && p->E <= CC_ROUTE_EMAX &&
+        p->K >= 1 && p->K <= CC_ROUTE_KMAX && p->K <= p->E && p->kind >= 0 && p->kind <= 2 && p->n_group >= 0 && p->n_group <= 1 &&
+        p->has_bias >= 0 && p->has_bias <= 2 && !(p->has_bias && !bias) && p->temp > 0.f) {
+        /* other expert counts (Qwen3.8's 512): cc_route's kernel writing the host's copies too, where the route and two copies
+         * were three launches. Radeon 8060S (gfx1151), a decode step of Qwen3.8 UD-IQ3_XXS: the 96 copies cost 0.8 ms of 34 */
+        const size_t ni = (size_t)(p->i_off + (p->S - 1) * p->i_row + p->K) * 4, nw = (size_t)(p->w_off + (p->S - 1) * p->w_row + p->K) * 4;
+        if ((size_t)(p->l_off + (p->S - 1) * p->l_row + p->E) * 4 > l->bytes || ni > ids->bytes || ni > ids2->bytes || nw > w->bytes ||
+            nw > w2->bytes) return -1;
+        cc_down_access(ids2); cc_down_access(w2);
+        g_st.bytes_down += (size_t)p->S * p->K * 8;
+        coli_launch(cc_route_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)ids2->d, w2->d);
+        return launched(c, "route") ? 1 : 0;
+    }
     if (!c || !l || !ids || !w || !ids2 || !w2 || !p || p->S < 1 || p->S > 8 || p->E != 256 || p->K < 1 || p->K > 32 ||
         (p->kind != 0 && p->kind != 1) || p->n_group > 1 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.f))
         return -1;
