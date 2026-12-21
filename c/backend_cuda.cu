@@ -7733,6 +7733,195 @@ __global__ static void __launch_bounds__(256) hcg_moe_dn_bd_k(const CcExpert *__
     HcgEpi ep = {0, 0.f, 0.f, 0.f, p.esc_off > 0 ? moe_esc(tab, p, e).y : 0.f};   /* down's scale outside the matrix */
     hcg_tile<WF, 1>(hid + A * p.I, p.D, pr, hid, p.I, xr, M, W, Sc, p.fmt_d ? p.fmt_d : p.fmt, p.D, p.I, blockIdx.x * TCG_BN, 0, 0, -1, nullptr, ep);
 }
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+/* ---- a prompt chunk's GGUF experts on gfx11's matrix cores, the layout of a native f16 expert kernel: a block of 256
+ * threads takes 128 weight rows (gate and up interleaved, row 2 j gate's output j and 2 j + 1 up's; down's 128 outputs) by
+ * 128 routed rows of one expert, K 64 a step; the routed rows' inputs f16 rows read as they are (x converted once a
+ * call, gate and up's outputs written as f16 for down). Waves 4 x 2: 32 weight rows by 64 routed rows each, 2 x 4
+ * products of 16 x 16 a step of 16. Gate's and up's sums of a row meet through permlanex16. */
+namespace nhm {
+typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+constexpr int HLD = 72, NWR = 128, TP = 128;
+__device__ __forceinline__ f8 wmma(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
+__device__ __forceinline__ h16 ld(const _Float16 *p) {
+    const uint4 *q = reinterpret_cast<const uint4 *>(p);
+    struct { uint4 x, y; } t{q[0], q[1]};
+    return __builtin_bit_cast(h16, t);
+}
+__device__ __forceinline__ uint32_t pack(float a, float b) {
+    return bd_h2u(__halves2half2(hcg_h(a), hcg_h(b)));
+}
+/* 16 weights of row n from k, f16 two a word: the decoders hcg_tile's WF picks */
+template<int WF>
+__device__ __forceinline__ void dec16(const uint8_t *__restrict__ W, const bd_u32 *__restrict__ tab, int fmt, int n, int K, int k, bd_u32 (&h)[8]) {
+    const int t = WF == 100 ? fmt - 100 : WF - 200;
+    const size_t rw = ((size_t)K / __ldg(tab + BDT_BLK + t) * __ldg(tab + BDT_BYTES + t) + 3) / 4;
+    const bd_u32 *Wr = reinterpret_cast<const bd_u32 *>(W) + (size_t)n * rw;
+    if (bd_dec16h(t, Wr, (bd_u32)k, h)) return;
+    float f[16];
+    if (!bd_dec16(t, Wr, (bd_u32)k, tab, f)) {
+        int wv[32]; float sA, mA, sB, mB;
+        bdf_decode(fmt, Wr, (bd_u32)(k >> 5), tab, wv, sA, mA, sB, mB);
+        #pragma unroll
+        for (int j = 0; j < 16; j++) f[j] = (k >> 4) & 1 ? sB * (float)wv[16 + j] - mB : sA * (float)wv[j] - mA;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) h[j] = pack(f[2 * j], f[2 * j + 1]);
+}
+}   /* namespace nhm */
+/* GU: gate and up (fmt) of x's f16 rows (xh, D a row) into hh's f16 rows (I a row, the routed rows' places); else down
+ * (fmt_d) of hh's rows into hid + A I's float rows (D a row) */
+template<int WF, bool GU>
+__global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ act,
+                                                        _Float16 *__restrict__ hh, float *__restrict__ hid, MoeSort m, CcMoe p,
+                                                        const bd_u32 *__restrict__ btab) {
+    using namespace nhm;
+    __shared__ __align__(32) _Float16 wt[NWR][HLD];
+    __shared__ __align__(32) _Float16 bt[TP][HLD];
+    __shared__ int srow[TP];
+    if ((int)blockIdx.y >= *m.ntile) return;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
+    const int tl = blockIdx.y, fb = blockIdx.x, e = m.te[tl], r0 = m.tr[tl];
+    const int nrows = min(TP, m.cnt[e] - r0), pos0 = m.base[e] + r0;
+    if (tid < TP) {
+        const int pos = pos0 + min(tid, nrows - 1);
+        srow[tid] = GU ? m.order[pos] / p.K : pos;
+    }
+    const CcExpert ex = tab[p.t_off + e];
+    const int K = GU ? p.D : p.I, fmt = GU ? p.fmt : (p.fmt_d ? p.fmt_d : p.fmt);
+    const int ur = tid >> 1, uj = tid & 1;
+    const uint8_t *W = GU ? (const uint8_t *)((ur & 1) ? ex.u : ex.g) : (const uint8_t *)ex.d;
+    const int wrow = GU ? fb * (NWR / 2) + (ur >> 1) : fb * NWR + ur;
+    const int NS = K / 64;
+    __syncthreads();
+    const uint4 *bsrc = reinterpret_cast<const uint4 *>(act + (size_t)srow[ur] * K + 32 * uj);
+    bd_u32 wa[8], wb[8];
+    dec16<WF>(W, btab, fmt, wrow, K, 32 * uj, wa);
+    dec16<WF>(W, btab, fmt, wrow, K, 32 * uj + 16, wb);
+    uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
+    uint4 *wdst = reinterpret_cast<uint4 *>(&wt[ur][32 * uj]);
+    uint4 *bdst = reinterpret_cast<uint4 *>(&bt[ur][32 * uj]);
+    wdst[0] = make_uint4(wa[0], wa[1], wa[2], wa[3]); wdst[1] = make_uint4(wa[4], wa[5], wa[6], wa[7]);
+    wdst[2] = make_uint4(wb[0], wb[1], wb[2], wb[3]); wdst[3] = make_uint4(wb[4], wb[5], wb[6], wb[7]);
+    bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+    const bool on = 64 * wn < nrows;
+    f8 acc[2][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) acc[mt][nt] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll 1
+    for (int s = 0; s < NS; ++s) {
+        const bool next = s + 1 < NS;
+        if (next) {   /* the next step's weights and inputs in flight while this one's products run */
+            dec16<WF>(W, btab, fmt, wrow, K, 64 * (s + 1) + 32 * uj, wa);
+            dec16<WF>(W, btab, fmt, wrow, K, 64 * (s + 1) + 32 * uj + 16, wb);
+            b0 = bsrc[8 * (s + 1)]; b1 = bsrc[8 * (s + 1) + 1]; b2 = bsrc[8 * (s + 1) + 2]; b3 = bsrc[8 * (s + 1) + 3];
+        }
+        __syncthreads();
+        if (on) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const h16 B0 = ld(&bt[64 * wn + l16][16 * q]), B1 = ld(&bt[64 * wn + 16 + l16][16 * q]);
+                const h16 B2 = ld(&bt[64 * wn + 32 + l16][16 * q]), B3 = ld(&bt[64 * wn + 48 + l16][16 * q]);
+                const h16 A0 = ld(&wt[32 * wm + l16][16 * q]), A1 = ld(&wt[32 * wm + 16 + l16][16 * q]);
+                acc[0][0] = wmma(A0, B0, acc[0][0]); acc[0][1] = wmma(A0, B1, acc[0][1]);
+                acc[0][2] = wmma(A0, B2, acc[0][2]); acc[0][3] = wmma(A0, B3, acc[0][3]);
+                acc[1][0] = wmma(A1, B0, acc[1][0]); acc[1][1] = wmma(A1, B1, acc[1][1]);
+                acc[1][2] = wmma(A1, B2, acc[1][2]); acc[1][3] = wmma(A1, B3, acc[1][3]);
+            }
+        }
+        if (next) {
+            __syncthreads();
+            wdst[0] = make_uint4(wa[0], wa[1], wa[2], wa[3]); wdst[1] = make_uint4(wa[4], wa[5], wa[6], wa[7]);
+            wdst[2] = make_uint4(wb[0], wb[1], wb[2], wb[3]); wdst[3] = make_uint4(wb[4], wb[5], wb[6], wb[7]);
+            bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
+        }
+    }
+    if (!on) return;
+    if constexpr (GU) {
+        const HcgEpi ep = {p.act, p.act_a, p.act_b, p.esc_off > 0 ? moe_esc(tab, p, e).x : 0.f, 0.f};
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                float hv[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float up = __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(acc[mt][nt][i]), __float_as_int(acc[mt][nt][i]),
+                                                                                 0x76543210u, 0xfedcba98u, false, false));
+                    hv[i] = hcg_epi_glu(ep, acc[mt][nt][i], up);
+                }
+                const int r = 64 * wn + 16 * nt + l16;
+                if (hi == 0 && r < nrows)
+                    *reinterpret_cast<uint4 *>(hh + (size_t)(pos0 + r) * p.I + fb * 64 + 16 * wm + 8 * mt) =
+                        make_uint4(pack(hv[0], hv[1]), pack(hv[2], hv[3]), pack(hv[4], hv[5]), pack(hv[6], hv[7]));
+            }
+    } else {
+        const float osc = p.esc_off > 0 ? moe_esc(tab, p, e).y : 0.f;
+        float *Y = hid + (size_t)p.S * p.K * p.I;
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int r = 64 * wn + 16 * nt + l16;
+                if (r < nrows) {
+                    float *d = Y + (size_t)(pos0 + r) * p.D + fb * NWR + 32 * wm + 16 * mt + hi;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) d[2 * i] = osc != 0.f ? acc[mt][nt][i] * osc : acc[mt][nt][i];
+                }
+            }
+    }
+}
+/* x's S rows (x_row floats apart) as f16 rows of D */
+__global__ static void __launch_bounds__(256) nhm_xh_k(const float *__restrict__ x, int x_row, int S, int D, uint2 *__restrict__ xh) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x, per = D / 4;
+    if (i >= (long long)S * per) return;
+    const int s = (int)(i / per), k = (int)(i - (long long)s * per) * 4;
+    const float4 v = *reinterpret_cast<const float4 *>(x + (size_t)s * x_row + k);
+    xh[((size_t)s * D + k) / 4] = make_uint2(nhm::pack(v.x, v.y), nhm::pack(v.z, v.w));
+}
+/* the experts through nhm_moe_k where the device has gfx11's matrix cores and the shapes fit (COLI_CUDA_NHMOE=0: never) */
+static int nhm_moe_able(const CcMoe *p, const float *x) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NHMOE"); on = !(e && *e == '0'); }
+    int dev = -1;
+    if (!on || p->fmt < 100 || p->planar || p->D % 128 || p->I % 64 || p->x_row % 4 || ((uintptr_t)(x + p->x_off) & 15)) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    return pfg_device(dev);
+}
+#define NHM_LAUNCH(GU, fmt, grid, st, ...) do { \
+    switch (hcg_bt_wf(fmt)) { \
+    case 208: nhm_moe_k<208, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 210: nhm_moe_k<210, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 211: nhm_moe_k<211, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 212: nhm_moe_k<212, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 213: nhm_moe_k<213, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 214: nhm_moe_k<214, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 216: nhm_moe_k<216, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 217: nhm_moe_k<217, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 218: nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 221: nhm_moe_k<221, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 222: nhm_moe_k<222, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 223: nhm_moe_k<223, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; default: nhm_moe_k<100, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    } } while (0)
+static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, const bd_u32 *btab, cudaStream_t st) {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return 0; }
+    static void *buf[64]; static size_t cap[64];
+    const size_t A = (size_t)p->S * p->K, xb = ((size_t)p->S * p->D * 2 + 255) / 256 * 256, need = xb + A * p->I * 2;
+    if (cap[dev] < need) {
+        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
+        cap[dev] = need;
+    }
+    _Float16 *xh = reinterpret_cast<_Float16 *>(buf[dev]), *hh = reinterpret_cast<_Float16 *>(reinterpret_cast<char *>(buf[dev]) + xb);
+    const long long nx = (long long)p->S * (p->D / 4);
+    coli_launch(nhm_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, x + p->x_off, p->x_row, p->S, p->D, reinterpret_cast<uint2 *>(xh));
+    dim3 gg((unsigned)(p->I / 64), (unsigned)m.T), gd((unsigned)(p->D / 128), (unsigned)m.T);
+    NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab);
+    NHM_LAUNCH(false, p->fmt_d ? p->fmt_d : p->fmt, gd, st, tab, hh, hh, hid, m, *p, btab);
+    return cuda_ok(cudaGetLastError(), "f16 matrix-core experts launch");
+}
+#undef NHM_LAUNCH
+#endif
 /* A prompt chunk's GGUF experts of Q8_0, Q4_K, Q5_K or Q6_K through hcm_body (hcm_dense_k's
  * products: the weights' loads apart from their decoding) instead of hcg_tile's: a tile's up to 64
  * rows of one expert (moe_tile_rows), the gate and up in one pass (GLU) into hid's places, then the
@@ -8411,6 +8600,11 @@ static int moe_rows_bd_launch(DeviceContext *ctx, const CcExpert *tab, const flo
     /* NVFP4 experts with SiTU-GLU on Blackwell's FP4 tensor cores (cuda_fp4.cu): tiles of 128 rows */
     const int fp4 = cols == 0 && !w && g_fp4 && g_fp4->able(p);
     m.TR = fp4 || (t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab)) ? 128 : 64;
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    /* gfx11's f16 experts (nhm_moe): tiles of 128 rows */
+    const int nhm = cols == 0 && !w && !fp4 && nhm_moe_able(p, x);
+    if (nhm) m.TR = 128;
+#endif
     if (!cuda_ok(cudaMemsetAsync(m.cnt, 0, (size_t)p->E * sizeof(int), st), "chain moe sort")) return 0;
     coli_launch(moe_sort_count_k, ga, 256, 0, st, tab, ids, m, *p);
     coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p);
@@ -8421,6 +8615,12 @@ static int moe_rows_bd_launch(DeviceContext *ctx, const CcExpert *tab, const flo
     }
     if (hcm_moe(ctx, tab, x, hid, m, p, st, btab, cols, w, y)) return 1;
     if (cols > 0) return 0;   /* the slices are hcm_moe's alone (coli_cuda_moe_cols_async asked hcm_moe_able first) */
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    if (nhm) {
+        if (nhm_moe(tab, x, hid, m, p, btab, st)) return 1;
+        m.TR = 64; coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p);
+    }
+#endif
     if (m.TR != 64) { m.TR = 64; coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p); }   /* hcg's tiles are of 64 rows */
     dim3 gg((unsigned)((p->I + TCG_BN - 1) / TCG_BN), (unsigned)m.T), gd((unsigned)((p->D + TCG_BN - 1) / TCG_BN), (unsigned)m.T);
     HCG_BT_LAUNCH(hcg_moe_gu_bd_k, p->fmt, gg, st, tab, x, hid, m, *p, btab);
