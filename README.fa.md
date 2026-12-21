@@ -19,7 +19,7 @@ $ ./coli chat
 
 [![برای من یک قهوه بخر](https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=justvugg&button_colour=FFDD00&font_colour=000000&font_family=Poppins&outline_colour=000000&coffee_colour=ffffff)](https://www.buymeacoffee.com/justvugg)
 
-colibri رایگان و متن‌باز است. اگر روی رایانه شما جای خودش را پیدا کرده، خرید یک قهوه به تأمین هزینه موتور بعدی و افزایش سرعت بعدی کمک می‌کند.
+این پروژه رایگان و متن‌باز است. اگر این نرم‌افزار در رایانه شما جای خودش را پیدا کرده و برایتان مفید بوده است، با خرید یک قهوه می‌توانید به تأمین هزینه توسعه موتور بعدی و افزایش سرعت آن کمک کنید.
 
 <a id="get-started"></a>
 <a id="the-one-step-way"></a>
