@@ -340,6 +340,7 @@ typedef struct Q38ccConv {
     int *kv_valid, *pk_valid, cap, dn_where, host_zero;
 } Q38ccConv;
 static Q38CChain *q38cc_of(Model *m) { return (Q38CChain *)m->cchain; }
+#define Q38CC_MTP_TAIL 128   /* a prompt's last MTP head rows that run whole (q38cc_mtp_rows) */
 /* layer i is an attention layer: the MTP head's (i == c.layers) is */
 static int q38cc_attn_at(const Cfg *c, int i) { return i < c->layers ? c->is_attn[i] != 0 : 1; }
 /* the MTP head's layer beside the chain: the model has the head, Q38_MTP=0 does not turn it off and
@@ -2395,7 +2396,11 @@ static int q38cc_kv_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t n) {
     const int r = q38cc_kvd_async_on() ? cc_copy_down(dst, doff, src, 0, n) : -1;
     return r < 0 ? cc_copy(dst, doff, src, 0, n) : r;
 }
-static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
+/* kvonly: the rows leave only their K and V rows, the index keys and the pooled blocks (a prompt's MTP head rows before its
+ * last ones: nothing reads their attention): no selections, no queries' norm and rope, no attention, no output */
+static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb, int kvonly);
+static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) { return q38cc_attention_x(ch, m, l, i, n, pb, 0); }
+static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb, int kvonly) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
     int IQ = c->idx_qheads, ID = c->idx_dim, R = c->idx_ratio, ipw = (IQ + 1) * ID;
@@ -2461,7 +2466,7 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
         ok = cc_qsa(ch->ik[i], ch->prm, ch->pk[i], ch->pcs, NULL, NULL, &pp);
         ch->pk_valid[i] = nb;
     }
-    for (int r0 = 0; ok && r0 < n; r0 += sr) {   /* q38cc_qsa_rows of them at once over the same scores (qsc) */
+    for (int r0 = 0; ok && !kvonly && r0 < n; r0 += sr) {   /* q38cc_qsa_rows of them at once over the same scores (qsc) */
         const int rn = n - r0 < sr ? n - r0 : sr;
         CcQsa ps = {1, ID, R, 0, 0, rn, pb + r0, c->idx_budget, IQ, r0 * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0,
                     r0 * q38cc_selrow(c), 0};
@@ -2474,10 +2479,11 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     int krope = -1, qrope = -1;   /* k's norm, rope (and float16 rounding) in one launch, q's norm and rope in another */
     if (ok && nrope) {
         krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, ch->cs, &rk, kv16);
-        if (krope > 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+        if (krope > 0) qrope = kvonly ? 1 : cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
         if (krope == 0 || qrope == 0) ok = 0;
         if (krope > 0) ch->norm_ropes += qrope > 0 ? 2 : 1;
     }
+    if (kvonly && krope <= 0) qrope = 1;
     ok = ok && (krope > 0 || cc_norm(ch->k, ch->prm, ch->k, &kn)) && (qrope > 0 || cc_norm(ch->q, ch->prm, ch->q, &qn)) &&
          (!half || ((krope > 0 || cc_rope(ch->k, ch->cs, &rk)) && (qrope > 0 || cc_rope(ch->q, ch->cs, &rq))));
     CcEw r16 = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
@@ -2510,6 +2516,7 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     }
     free(rg); free(ri);
     if (!ok) return 0;
+    if (kvonly) { ch->kq_layer = ch->kc_layer = -1; return 1; }   /* the copies of a layer's positions: this one's changed */
     CcAttn at = {n, QH, KVH, D, pb, ch->cap, 0, qo, 2 * D, D, qo, 2 * D, 1, 0, QH * D, 0, q38cc_selrow(c),
                  1.f / sqrtf((float)D), 0, 0};
     if (ch->kvq) {
@@ -9072,8 +9079,16 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
     if (ch->kv_valid[L] > pos_base) ch->kv_valid[L] = pos_base;
     if (ch->kh_keep[L] > pos_base) ch->kh_keep[L] = pos_base;
     if (ch->pk_valid[L] > pos_base / R) ch->pk_valid[L] = pos_base / R;
-    for (int base = 0; base < S; base += rows) {
-        int n = S - base < rows ? S - base : rows, pb = pos_base + base, last = base + n == S;
+    /* a prompt's rows but its last Q38CC_MTP_TAIL leave only K and V (q38cc_attention_x's kvonly), as a chunk before the
+     * last leaves them: the last chunk's other rows run apart (Q38_MTP_KV_ONLY=0: every row's attention, the last chunk whole) */
+    static int kvo_on = -1;
+    if (kvo_on < 0) { const char *e = getenv("Q38_MTP_KV_ONLY"); kvo_on = !(e && *e == '0'); }
+    static int mlp_all = -1;
+    if (mlp_all < 0) { const char *e = getenv("Q38_MTP_PROMPT_MLP"); mlp_all = e && *e == '1'; }
+    for (int base = 0, n = 0; base < S; base += n) {
+        n = S - base < rows ? S - base : rows;
+        if (kvo_on && S - base <= rows && S - base > 2 * Q38CC_MTP_TAIL) n = S - base - Q38CC_MTP_TAIL;
+        int pb = pos_base + base, last = base + n == S;
         float *fin_h = (float *)cc_ptr(ch->fin);
         /* a prompt's rows on the team (2048 rows' embeddings and angles took ~20 ms on one core of the host) */
         #pragma omp parallel for schedule(static) if(n >= 64)
@@ -9110,12 +9125,10 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
         int ok = cc_norm(ch->fin, ch->prm, ch->mixed, &en) && cc_matmul(q38cc_t(ch, &m->mtp_fc_emb), ch->mixed, 0, ch->blk, 0, n) &&
                  cc_norm(ch->hyper, ch->prm, ch->hn, &hn) && cc_matmul(q38cc_t(ch, &m->mtp_fc_hid), ch->hn, 0, ch->hyper, 0, n * C) &&
                  cc_ew(ch->hyper, ch->ones, ch->blk, NULL, NULL, &add);
-        ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[L], n, ch->inj_a) && q38cc_attention(ch, m, l, L, n, pb);
+        ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[L], n, ch->inj_a) && q38cc_attention_x(ch, m, l, L, n, pb, kvo_on && !last && !mlp_all);
         /* a chunk before the prompt's last: the head's K and V rows are all it leaves (the next chunk takes the streams
          * from the host again, and the hidden row and the draft come from the last chunk), so its MLP and routed experts
          * are not run. Q38_MTP_PROMPT_MLP=1 runs them anyway (the same K, V and draft) */
-        static int mlp_all = -1;
-        if (mlp_all < 0) { const char *e = getenv("Q38_MTP_PROMPT_MLP"); mlp_all = e && *e == '1'; }
         if (!last && !mlp_all) {
             ok = ok && cc_submit(1);
             if (!ok) goto lost;

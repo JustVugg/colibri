@@ -1183,6 +1183,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_MTP_MINP", CE_FLOAT, CE_QWEN38, 0, NULL},
     {"Q38_MTP_PFIRST", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MTP_PROMPT_MLP", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_MTP_KV_ONLY", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a prompt's MTP head rows before its last 128 run their attention too (the CUDA chain). */
     {"Q38_MTP_PSTEP", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MTP_VOCAB", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_MTP_WIRING", CE_STR, CE_QWEN38, 0, NULL},
