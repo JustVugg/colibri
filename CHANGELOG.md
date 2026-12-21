@@ -144,6 +144,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
+  tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
+  shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
+  engine with the same top-1 over 16 greedy steps on two prompts. sm_89 and newer compile the same code as before.
+
 - **Qwen4-35B-A3B on a small card: the routed experts stay in the dense chain's frame when the host
   pool is short.** A layer ran in the frame only when the card and the tier's host pool held all
   its experts; with 8 GB of VRAM and little free RAM every layer had one outside both and took the
