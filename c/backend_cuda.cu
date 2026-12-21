@@ -8228,6 +8228,388 @@ static int nhm_dm16_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_DM16"); on = !(e && *e == '0'); }
     return on;
 }
+/* ---- a prompt chunk's K-quant experts with the weights' codes in registers: Q4_K or Q5_K gate and up as one 16-row
+ * matrix tile a wave (8 gate rows, their 8 up rows), Q8_0, Q5_K or Q6_K down 16 rows a wave, 128 routed rows a block; the
+ * activations are the only shared-memory stage. A gfx11 WMMA reads row r's A operand from one lane only (r for even
+ * rows, r + 16 for odd), so each lane decodes one K16 half of its row's K32 block and one permlanex16 a dword hands the
+ * reading lane the other: every weight decoded once a wave. A weight is code * (d sc) - dmin mn rounded once to an f16
+ * pair (a code's half from 1024 + q less 1024), two K16 WMMAs a K32 block in K order. Radeon 8060S, Qwen4-35B-A3B
+ * UD-Q4_K_XL (Q4_K gate/up, Q5_K/Q6_K down) */
+namespace gfm {
+typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+constexpr int Q4K_BYTES = 144, Q5K_BYTES = 176, Q6K_BYTES = 210;
+__device__ __forceinline__ f8 wmma(h16 a, h16 b, f8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
+/* bit s of each of w's four bytes, packed into bits 0-3 */
+__device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) & 0x01010101u) * 0x01020408u) >> 24u; }
+/* bits 0-3 of `bits` to bit 4 of bytes 0-3 */
+__device__ __forceinline__ uint32_t spread_high(uint32_t bits) { return (__umul24(bits, 0x00204081u) & 0x01010101u) << 4u; }
+/* lane i gets lane i ^ 16's v */
+__device__ __forceinline__ uint32_t swap_halves(uint32_t v) {
+    uint32_t old;
+    asm("" : "=v"(old));
+    return (uint32_t)__builtin_amdgcn_permlanex16((int)old, (int)v, 0x76543210, 0xfedcba98, false, false);
+}
+/* four code bytes as halves: 1024 + q, plus magic (-1024, or -1152 for a signed byte carried as q + 128), then the affine */
+__device__ __forceinline__ void codes_h(uint32_t codes, __half2 magic, __half2 scale2, __half2 bias2, __half2 &lo, __half2 &hi) {
+    const uint32_t p0 = __builtin_amdgcn_perm(codes, 0x64646464u, 0x01050004u);
+    const uint32_t p1 = __builtin_amdgcn_perm(codes, 0x64646464u, 0x03070206u);
+    lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
+    hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
+}
+/* the 16 codes (0-63, a byte each) of elements 16 part + 0..15 of K32 block b of a Q6_K superblock */
+__device__ __forceinline__ void q6k_codes(const uint8_t *sb, int b, int part, uint32_t (&codes)[4]) {
+    const int n = b / 4, q = b % 4;
+    uint32_t ql[4], qh[4];
+    __builtin_memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
+    __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
+    const unsigned lo = 4u * (unsigned)(q / 2), hs = 2u * (unsigned)q;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) codes[i] = ((ql[i] >> lo) & 0x0F0F0F0Fu) | (((qh[i] >> hs) & 0x03030303u) << 4u);
+}
+/* d * scale of 16-element group g of a Q6_K superblock */
+__device__ __forceinline__ float q6k_scale(const uint8_t *sb, int g) {
+    const int8_t sc = (int8_t)sb[192 + g];
+    uint16_t d;
+    __builtin_memcpy(&d, sb + 208, 2);
+    return __half2float(__ushort_as_half(d)) * (float)sc;
+}
+}   /* namespace gfm */
+/* Q4_K (Q5K false) or Q5_K gate and up of x's f16 rows (act, D a row) into hh's f16 rows (I a row): grid (I / 64, tiles) */
+template<bool Q5K>
+__global__ static void __launch_bounds__(256) gfm_pair_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ act,
+                                                         _Float16 *__restrict__ hh, MoeSort ms, CcMoe p) {
+    using namespace gfm;
+    constexpr int BN = 128, BK = 2, TT = BN / 16, ROWS = 64;
+    constexpr size_t BB = Q5K ? Q5K_BYTES : Q4K_BYTES;
+    constexpr int AST = BN + 1, ACT_B = BK * 4 * AST * 16, PST = ROWS + 2, EPI_B = BN * PST * 2;
+    constexpr int LDS_B = ACT_B > EPI_B ? ACT_B : EPI_B;
+    __shared__ __attribute__((aligned(16))) uint8_t lds[LDS_B];
+    uint4 *s_act = reinterpret_cast<uint4 *>(lds);
+    if ((int)blockIdx.y >= *ms.ntile) return;
+    const int tl = blockIdx.y, e = ms.te[tl], r0 = ms.tr[tl];
+    const int nrows = min(BN, ms.cnt[e] - r0), pos0 = ms.base[e] + r0;
+    const int live = min(TT, (nrows + 15) / 16);
+    const int k = p.D, m_i = p.I, num_sb = k / 256;
+    const size_t row_bytes = (size_t)(k / 256) * BB;
+    const int tid = threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
+    const int r_block = (int)blockIdx.x * ROWS;
+    const int row = r_block + wave_id * 8 + (sub_lane % 8);
+    const bool row_live = row < m_i;
+    const int f_c = half_id ^ (sub_lane & 1);
+    const CcExpert ex = tab[p.t_off + e];
+    const uint8_t *w_row = (const uint8_t *)(sub_lane < 8 ? ex.g : ex.u) + (size_t)(row_live ? row : m_i - 1) * row_bytes;
+    constexpr int AF = BN * BK * 4 / 256;
+    const _Float16 *a_src[AF];
+    int a_slot[AF];
+    #pragma unroll
+    for (int i = 0; i < AF; ++i) {
+        const int chunk = tid + i * 256, t = chunk / (BK * 4), sub = chunk % (BK * 4);
+        a_src[i] = t < nrows ? act + (size_t)(ms.order[pos0 + t] / p.K) * k + sub * 8 : nullptr;
+        a_slot[i] = sub * AST + t;
+    }
+    uint4 raw_header, raw_codes[4], raw_qh[2];
+    uint4 header = make_uint4(0u, 0u, 0u, 0u), codes[4], qh[2];
+    uint4 a_data[AF];
+    #pragma unroll
+    for (int i = 0; i < AF; ++i) a_data[i] = make_uint4(0u, 0u, 0u, 0u);
+    const auto fetch_stage = [&]<int G>(int sb) {
+        if constexpr (G == 0) {
+            const uint4 *chunks = reinterpret_cast<const uint4 *>(w_row + (size_t)sb * BB);
+            constexpr int CC = Q5K ? 3 : 1;
+            raw_header = chunks[0];
+            if constexpr (Q5K) { raw_qh[0] = chunks[1]; raw_qh[1] = chunks[2]; }
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) raw_codes[g] = chunks[CC + g * 2 + f_c];
+        }
+        const int kb0 = sb * 8 + G * 2;
+        #pragma unroll
+        for (int i = 0; i < AF; ++i)
+            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4 *>(a_src[i] + kb0 * 32);
+    };
+    uint32_t own_scale = 0, own_high = 0;
+    const auto commit_stage = [&]<int G>() {
+        if constexpr (G == 0) {
+            header = raw_header;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) codes[g] = raw_codes[g];
+            if constexpr (Q5K) { qh[0] = raw_qh[0]; qh[1] = raw_qh[1]; }
+        }
+        const int sb32 = 2 * G + f_c;
+        const unsigned shift = 8u * ((unsigned)sb32 & 3u);
+        const uint32_t scale_byte = header.y >> shift, min_byte = header.z >> shift;
+        uint32_t sc, mn;
+        if (sb32 < 4) { sc = scale_byte & 0x3Fu; mn = min_byte & 0x3Fu; }
+        else {
+            const uint32_t packed = header.w >> shift;
+            sc = (packed & 0x0Fu) | ((scale_byte & 0xC0u) >> 2u);
+            mn = ((packed >> 4u) & 0x0Fu) | ((min_byte & 0xC0u) >> 2u);
+        }
+        const __half2 dm = __builtin_bit_cast(__half2, header.x);
+        const float scale = row_live ? __low2float(dm) * (float)sc : 0.f, offset = row_live ? __high2float(dm) * (float)mn : 0.f;
+        own_scale = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
+        if constexpr (Q5K) {
+            const uint32_t q[8] = {qh[0].x, qh[0].y, qh[0].z, qh[0].w, qh[1].x, qh[1].y, qh[1].z, qh[1].w};
+            uint32_t high = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) high |= gather_bit(q[i], sb32) << (4 * i);
+            own_high = high;
+        }
+        #pragma unroll
+        for (int i = 0; i < AF; ++i) s_act[a_slot[i]] = a_data[i];
+    };
+    f8 acc[TT];
+    #pragma unroll
+    for (int j = 0; j < TT; ++j) acc[j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    const __half2 magic = __floats2half2_rn(-1024.f, -1024.f);
+    const auto compute_stage = [&]<int G>() {
+        const uint4 c = codes[G];
+        const uint32_t words[4] = {c.x, c.y, c.z, c.w};
+        const uint32_t peer_scale = swap_halves(own_scale), peer_high = Q5K ? swap_halves(own_high) : 0u;
+        #pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+            const __half2 sb = __builtin_bit_cast(__half2, f_c == kb ? own_scale : peer_scale);
+            const __half2 scale2 = __low2half2(sb), bias2 = __high2half2(sb);
+            const uint32_t high = Q5K ? ((f_c == kb ? own_high : peer_high) >> (16u * f_c)) : 0u;
+            __half2 h[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t nib = (words[i] >> (4u * kb)) & 0x0F0F0F0Fu;
+                if constexpr (Q5K) nib |= spread_high((high >> (4 * i)) & 0xFu);
+                codes_h(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+            }
+            typedef uint32_t v8u __attribute__((ext_vector_type(8)));
+            v8u own, peer;
+            __builtin_memcpy(&own, &h[0], 32);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) peer[i] = swap_halves(own[i]);
+            const h16 a_lo = __builtin_bit_cast(h16, own), a_hi = __builtin_bit_cast(h16, peer);
+            #pragma unroll
+            for (int j = 0; j < TT; ++j) {
+                asm volatile("" ::: "memory");   /* one token tile's fragments live at a time */
+                if (j >= live) continue;
+                const uint4 *frag = s_act + (kb * 4) * AST + j * 16 + sub_lane;
+                uint4 b[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) b[q] = frag[q * AST];
+                h16 b_lo, b_hi;
+                __builtin_memcpy(&b_lo, &b[0], 32);
+                __builtin_memcpy(&b_hi, &b[2], 32);
+                acc[j] = wmma(a_lo, b_lo, acc[j]);
+                acc[j] = wmma(a_hi, b_hi, acc[j]);
+            }
+        }
+    };
+    const auto run_stage = [&]<int G>(int sb) {
+        commit_stage.template operator()<G>();
+        __syncthreads();
+        if constexpr (G < 3) fetch_stage.template operator()<G + 1>(sb);
+        else if (sb + 1 < num_sb) fetch_stage.template operator()<0>(sb + 1);
+        compute_stage.template operator()<G>();
+        __syncthreads();
+    };
+    fetch_stage.template operator()<0>(0);
+    for (int sb = 0; sb < num_sb; ++sb) {
+        run_stage.template operator()<0>(sb);
+        run_stage.template operator()<1>(sb);
+        run_stage.template operator()<2>(sb);
+        run_stage.template operator()<3>(sb);
+    }
+    /* lane (token n, rows 2 l + half) holds gate rows in acc[j][l], up rows in acc[j][l + 4]: the activation, then the
+     * f16 results staged once so the stores cover the 64 outputs of a row */
+    const HcgEpi ep = {p.act, p.act_a, p.act_b, p.esc_off > 0 ? moe_esc(tab, p, e).x : 0.f, 0.f};
+    __half *scratch = reinterpret_cast<__half *>(lds);
+    #pragma unroll
+    for (int j = 0; j < TT; ++j) {
+        if (j >= live) continue;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l)
+            scratch[(j * 16 + sub_lane) * PST + wave_id * 8 + 2 * l + half_id] = __float2half(hcg_epi_glu(ep, acc[j][l], acc[j][l + 4]));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int unit = 0; unit < BN * ROWS / (2 * 256); ++unit) {
+        const int flat = (unit * 256 + tid) * 2, t = flat / ROWS, r = r_block + flat % ROWS;
+        if (t < nrows && r < m_i)
+            *reinterpret_cast<__half2 *>(hh + (size_t)(pos0 + t) * p.I + r) = *reinterpret_cast<const __half2 *>(scratch + t * PST + flat % ROWS);
+    }
+}
+/* down of hh's f16 rows (I a row) into hid's second part (D a row; f16 when dm16): T 0 Q8_0, 2 Q5_K, 3 Q6_K; grid (D / 128, tiles) */
+template<int T>
+__global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ hh,
+                                                         float *__restrict__ hid, MoeSort ms, CcMoe p, int dm16) {
+    using namespace gfm;
+    constexpr int BN = 128, BK = 2, TT = BN / 16;
+    constexpr bool K5 = T == 2, K6 = T == 3;
+    constexpr int BLK = 34;   /* Q8_0 */
+    constexpr int AST = BN + 1, ACT_B = BK * 4 * AST * 16;
+    __shared__ __attribute__((aligned(16))) uint8_t lds[ACT_B];
+    uint4 *s_act = reinterpret_cast<uint4 *>(lds);
+    if ((int)blockIdx.y >= *ms.ntile) return;
+    const int tl = blockIdx.y, e = ms.te[tl], r0 = ms.tr[tl];
+    const int nrows = min(BN, ms.cnt[e] - r0), pos0 = ms.base[e] + r0;
+    const int live = min(TT, (nrows + 15) / 16);
+    const int k = p.I, m_i = p.D, num_kb = k / 32;
+    const size_t row_bytes = K5 ? (size_t)(k / 256) * Q5K_BYTES : K6 ? (size_t)(k / 256) * Q6K_BYTES : (size_t)(k / 32) * BLK;
+    const int tid = threadIdx.x, wave_id = tid >> 5, lane_id = tid & 31, sub_lane = lane_id & 15, half_id = lane_id >> 4;
+    const int r_block = (int)blockIdx.x * 128;
+    const int f_c = half_id ^ (sub_lane & 1);
+    const int row = r_block + wave_id * 16 + sub_lane;
+    const bool row_live = row < m_i;
+    const CcExpert ex = tab[p.t_off + e];
+    const uint8_t *w_row = (const uint8_t *)ex.d + (size_t)(row_live ? row : m_i - 1) * row_bytes;
+    constexpr int AF = BN * BK * 4 / 256;
+    const _Float16 *a_src[AF];
+    int a_slot[AF];
+    #pragma unroll
+    for (int i = 0; i < AF; ++i) {
+        const int chunk = tid + i * 256, t = chunk / (BK * 4), sub = chunk % (BK * 4);
+        a_src[i] = t < nrows ? hh + (size_t)(pos0 + t) * k + sub * 8 : nullptr;
+        a_slot[i] = sub * AST + t;
+    }
+    uint4 w_codes[2][BK];
+    uint32_t w_head[2][BK];
+    uint4 q5k_h[K5 ? 2 : 1], q5k_qh[K5 ? 2 : 1], q5k_c[K5 ? 2 : 1];
+    uint4 a_data[AF];
+    #pragma unroll
+    for (int i = 0; i < AF; ++i) a_data[i] = make_uint4(0u, 0u, 0u, 0u);
+    const auto fetch_stage = [&]<int S>(int kb0) {
+        if constexpr (K5) {
+            const int sb32 = kb0 % 8;
+            const uint4 *sb = reinterpret_cast<const uint4 *>(w_row + (size_t)(kb0 / 8) * Q5K_BYTES);
+            q5k_h[S] = sb[0];
+            q5k_qh[S] = sb[1 + f_c];
+            q5k_c[S] = sb[3 + (sb32 / 2) * 2 + f_c];
+        } else if constexpr (K6) {
+            #pragma unroll
+            for (int b = 0; b < BK; ++b) {
+                const int blk = kb0 + b;
+                const uint8_t *sb = w_row + (size_t)(blk / 8) * Q6K_BYTES;
+                uint32_t cd[4];
+                q6k_codes(sb, blk % 8, f_c, cd);
+                w_codes[S][b] = make_uint4(cd[0], cd[1], cd[2], cd[3]);
+                const float scale = q6k_scale(sb, 8 * ((blk % 8) / 4) + 2 * (blk % 4) + f_c);
+                w_head[S][b] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, 0.f));
+            }
+        } else {
+            #pragma unroll
+            for (int b = 0; b < BK; ++b) {
+                const uint8_t *blk = w_row + (size_t)(kb0 + b) * BLK;
+                w_head[S][b] = *reinterpret_cast<const uint16_t *>(blk);
+                __builtin_memcpy(&w_codes[S][b], blk + 2 + 16 * f_c, 16);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < AF; ++i)
+            if (a_src[i] != nullptr) a_data[i] = *reinterpret_cast<const uint4 *>(a_src[i] + kb0 * 32);
+    };
+    f8 acc[TT];
+    #pragma unroll
+    for (int j = 0; j < TT; ++j) acc[j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr float MAGIC = K5 ? -1024.f : K6 ? -1056.f : -1152.f;
+    const __half2 magic = __floats2half2_rn(MAGIC, MAGIC);
+    const auto compute_stage = [&]<int S>(int kb0) {
+        #pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+            uint32_t scale_bias, q5k_high = 0;
+            uint4 c;
+            if constexpr (K5) {
+                const int sb32 = (kb0 % 8) + kb;
+                const uint4 h = q5k_h[S], qh = q5k_qh[S];
+                const unsigned shift = 8u * ((unsigned)sb32 & 3u);
+                const uint32_t scale_byte = h.y >> shift, min_byte = h.z >> shift;
+                uint32_t sc, mn;
+                if (sb32 < 4) { sc = scale_byte & 0x3Fu; mn = min_byte & 0x3Fu; }
+                else {
+                    const uint32_t packed = h.w >> shift;
+                    sc = (packed & 0x0Fu) | ((scale_byte & 0xC0u) >> 2u);
+                    mn = ((packed >> 4u) & 0x0Fu) | ((min_byte & 0xC0u) >> 2u);
+                }
+                const __half2 dm = __builtin_bit_cast(__half2, h.x);
+                const float scale = row_live ? __low2float(dm) * (float)sc : 0.f, offset = row_live ? __high2float(dm) * (float)mn : 0.f;
+                scale_bias = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
+                const uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) q5k_high |= gather_bit(qhw[i], sb32) << (4 * i);
+                const unsigned nib_shift = 4u * (unsigned)kb;
+                const uint4 cd = q5k_c[S];
+                c = make_uint4((cd.x >> nib_shift) & 0x0F0F0F0Fu, (cd.y >> nib_shift) & 0x0F0F0F0Fu, (cd.z >> nib_shift) & 0x0F0F0F0Fu,
+                               (cd.w >> nib_shift) & 0x0F0F0F0Fu);
+            } else {
+                scale_bias = row_live ? w_head[S][kb] : 0u;
+                c = w_codes[S][kb];
+            }
+            const __half2 sbh = __builtin_bit_cast(__half2, scale_bias);
+            const __half2 scale2 = __low2half2(sbh), bias2 = __high2half2(sbh);
+            const uint32_t words[4] = {c.x, c.y, c.z, c.w};
+            __half2 h[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t nib;
+                if constexpr (K5) nib = words[i] | spread_high((q5k_high >> (4 * i)) & 0xFu);
+                else if constexpr (K6) nib = words[i];
+                else nib = words[i] ^ 0x80808080u;
+                codes_h(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+            }
+            typedef uint32_t v8u __attribute__((ext_vector_type(8)));
+            v8u own, peer;
+            __builtin_memcpy(&own, &h[0], 32);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) peer[i] = swap_halves(own[i]);
+            const h16 a_lo = __builtin_bit_cast(h16, own), a_hi = __builtin_bit_cast(h16, peer);
+            #pragma unroll
+            for (int j = 0; j < TT; ++j) {
+                asm volatile("" ::: "memory");
+                if (j >= live) continue;
+                const uint4 *frag = s_act + (kb * 4) * AST + j * 16 + sub_lane;
+                uint4 b[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) b[q] = frag[q * AST];
+                h16 b_lo, b_hi;
+                __builtin_memcpy(&b_lo, &b[0], 32);
+                __builtin_memcpy(&b_hi, &b[2], 32);
+                acc[j] = wmma(a_lo, b_lo, acc[j]);
+                acc[j] = wmma(a_hi, b_hi, acc[j]);
+            }
+        }
+    };
+    const auto run_stage = [&]<int S>(int kb0) {
+        #pragma unroll
+        for (int i = 0; i < AF; ++i) s_act[a_slot[i]] = a_data[i];
+        __syncthreads();
+        if (kb0 + BK < num_kb) fetch_stage.template operator()<1 - S>(kb0 + BK);
+        __builtin_amdgcn_sched_barrier(0);
+        compute_stage.template operator()<S>(kb0);
+        __syncthreads();
+    };
+    fetch_stage.template operator()<0>(0);
+    for (int kb0 = 0; kb0 < num_kb; kb0 += 2 * BK) {
+        run_stage.template operator()<0>(kb0);
+        if (kb0 + BK < num_kb) run_stage.template operator()<1>(kb0 + BK);
+    }
+    /* lane (token j 16 + sub_lane, rows 2 i + half) holds acc[j][i] */
+    const float osc = p.esc_off > 0 ? moe_esc(tab, p, e).y : 0.f;
+    float *Y = hid + (size_t)p.S * p.K * p.I;
+    #pragma unroll
+    for (int j = 0; j < TT; ++j) {
+        const int t = j * 16 + sub_lane;
+        if (j >= live || t >= nrows) continue;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r_block + wave_id * 16 + 2 * i + half_id;
+            if (r >= m_i) continue;
+            const float v = osc != 0.f ? acc[j][i] * osc : acc[j][i];
+            if (dm16) reinterpret_cast<_Float16 *>(Y)[(size_t)(pos0 + t) * p.D + r] = (_Float16)fminf(fmaxf(v, -65504.f), 65504.f);
+            else Y[(size_t)(pos0 + t) * p.D + r] = v;
+        }
+    }
+}
+/* COLI_CUDA_GFM=0: the K-quant experts through nhm_moe_k (the float decoder) */
+static int gfm_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_GFM"); on = !(e && *e == '0'); }
+    return on;
+}
 template<int WF, bool GU, bool H16 = false>
 static void nhm_go(dim3 grid, cudaStream_t st, const CcExpert *tab, const _Float16 *act, _Float16 *hh, float *hid, MoeSort m, CcMoe p,
                    const bd_u32 *btab, int cs) {
@@ -8264,8 +8646,17 @@ static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
     dim3 gg((unsigned)(p->I / 64), (unsigned)m.T), gd((unsigned)(p->D / 128), (unsigned)m.T);
     static int cs = -1;
     if (cs < 0) { const char *e = getenv("COLI_CUDA_NHM_COLSKIP"); cs = !(e && *e == '0'); }
-    NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab, cs);
-    NHM_LAUNCH(false, p->fmt_d ? p->fmt_d : p->fmt, gd, st, tab, hh, hh, hid, m, *p, btab, cs);
+    const int fd = p->fmt_d ? p->fmt_d : p->fmt, gk = gfm_on() && p->D % 256 == 0 && p->I % 64 == 0;
+    if (gk && (p->fmt == 112 || p->fmt == 113)) {   /* Q4_K / Q5_K gate and up with their codes in registers */
+        if (p->fmt == 112) gfm_pair_k<false><<<gg, 256, 0, st>>>(tab, xh, hh, m, *p);
+        else gfm_pair_k<true><<<gg, 256, 0, st>>>(tab, xh, hh, m, *p);
+    } else NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab, cs);
+    if (gk && p->I % 256 == 0 && (fd == 108 || fd == 113 || fd == 114)) {   /* Q8_0 / Q5_K / Q6_K down, the same */
+        const int dm16 = nhm_dm16_on();
+        if (fd == 108) gfm_down_k<0><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
+        else if (fd == 113) gfm_down_k<2><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
+        else gfm_down_k<3><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
+    } else NHM_LAUNCH(false, fd, gd, st, tab, hh, hh, hid, m, *p, btab, cs);
     moe_h16_mark(hid, nhm_dm16_on());
     return cuda_ok(cudaGetLastError(), "f16 matrix-core experts launch");
 }

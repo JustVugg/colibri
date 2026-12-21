@@ -329,6 +329,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RELATTN_SPLIT", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},
+    {"COLI_CUDA_GFM", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q4_K/Q5_K gate-up and Q8_0/Q5_K/Q6_K down experts on gfx11 with the codes in registers; 0: the f16 tile kernel's float decoder. */
     {"COLI_CUDA_RESID",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER",                 CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER_ROUTE", CE_BOOL, CE_QWEN, 0, NULL}, /* A qwen38 decode step's router and its routes in one launch, x quantized there for the routed experts; 0: two launches. */
