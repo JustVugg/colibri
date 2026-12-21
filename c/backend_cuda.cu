@@ -6564,6 +6564,87 @@ __global__ static void __launch_bounds__(512) pfg_upmix64_k(const float *__restr
     }
 #endif
 }
+/* pfg_upmix64_k with its operands in f16 once a call: the up weights decoded into Wh (O rows of I, pfg_upw16_k: the same
+ * 16-weight decodes) and x's rows into xh (hcg_h's rounding), where every block decoded the weights again (S / 64 times)
+ * and every column block rounded x again; the same products in the same order and the same mix: the same bits */
+__global__ static void __launch_bounds__(256) pfg_upw16_k(const bd_u32 *__restrict__ W, const bd_u32 *__restrict__ tab, int fmt, int rw, int I,
+                                                         int O, uint4 *__restrict__ Wh) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int per = I / 16;
+    const long long u = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (u >= (long long)O * per) return;
+    const int rr = (int)(u / per), k = (int)(u - (long long)rr * per) * 16, t = fmt - 100;
+    const bd_u32 *Wr = W + (size_t)rr * rw;
+    bd_u32 h[8];
+    if (!bd_dec16h(t, Wr, (bd_u32)k, h)) {
+        float f[16];
+        if (!bd_dec16(t, Wr, (bd_u32)k, tab, f)) {
+            int wv[32]; float sA, mA, sB2, mB;
+            bdf_decode(fmt, Wr, (bd_u32)(k >> 5), tab, wv, sA, mA, sB2, mB);
+            #pragma unroll
+            for (int j = 0; j < 16; j++) f[j] = (k >> 4) & 1 ? sB2 * (float)wv[16 + j] - mB : sA * (float)wv[j] - mA;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) h[j] = bd_h2u(__halves2half2(hcg_h(f[2 * j]), hcg_h(f[2 * j + 1])));
+    }
+    uint4 *d = Wh + ((size_t)rr * I + k) / 8;
+    d[0] = make_uint4(h[0], h[1], h[2], h[3]); d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+#endif
+}
+__global__ static void __launch_bounds__(256) pfg_xh16_k(const float4 *__restrict__ x, long long n4, uint2 *__restrict__ xh) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    xh[i] = make_uint2(bd_h2u(__halves2half2(hcg_h(v.x), hcg_h(v.y))), bd_h2u(__halves2half2(hcg_h(v.z), hcg_h(v.w))));
+}
+__global__ static void __launch_bounds__(512) pfg_upmix64h_k(const _Float16 *__restrict__ xh, const uint4 *__restrict__ Wh, int I, int H, int S,
+                                                            const float *__restrict__ R, int R_row, const float *__restrict__ r,
+                                                            const float *__restrict__ w, float post, int add1, float fc, float *__restrict__ mixed) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int KC = 64, LD = KC + 8;
+    __shared__ __align__(16) _Float16 sB[256 * LD];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4, ct = wave & 3;
+    const int d0 = (int)blockIdx.x * 64;
+    const long long t0 = (long long)blockIdx.y * 64 + 16 * (wave >> 2);
+    const bool live = t0 < S;
+    const long long ta = live ? (t0 + l16 < S ? t0 + l16 : S - 1) : 0;
+    const _Float16 *arow = xh + ta * I;
+    pfg::f8 acc[4];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) acc[c] = pfg::f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int kc = 0; kc < I; kc += KC) {
+        if (kc) __syncthreads();
+        for (int u = tid; u < 256 * (KC / 8); u += 512) {
+            const int rr = u / (KC / 8), k = kc + (u - rr * (KC / 8)) * 8, c = rr >> 6, dd = rr & 63;
+            *reinterpret_cast<uint4 *>(sB + (size_t)rr * LD + (k - kc)) = Wh[((size_t)(c * H + d0 + dd) * I + k) / 8];
+        }
+        __syncthreads();
+        if (live)
+            #pragma unroll
+            for (int ks = 0; ks < KC; ks += 16) {
+                const pfg::h16 a = pfg::frag(arow + kc + ks);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pfg::frag(sB + (size_t)(c * 64 + 16 * ct + l16) * LD + ks), acc[c]);
+            }
+    }
+    if (!live) return;
+    const int d = d0 + 16 * ct + l16;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const long long tt = t0 + 2 * i + hi;
+        if (tt >= S) continue;
+        float v = 0.f;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float wk = w[(size_t)b * H + d], wv = add1 ? 1.f + wk : wk;
+            const float hv = R[tt * R_row + (size_t)b * H + d] * wv * r[tt * 4 + b] * post;
+            v += (1.f / (1.f + expf(-acc[b][i]))) * hv;
+        }
+        mixed[tt * H + d] = v / fc;
+    }
+#endif
+}
 static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
                      const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st) {
     static int on = -1;   /* COLI_CUDA_PFG_UPMIX=0: not taken (the up projection and the mix apart) */
@@ -6574,6 +6655,29 @@ static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const 
         cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return -1; }
     static int b64 = -1;   /* COLI_CUDA_PFG_UPMIX64=0: blocks of 256 rows by 16 columns (pfg_upmix_k) */
     if (b64 < 0) { const char *e = getenv("COLI_CUDA_PFG_UPMIX64"); b64 = !(e && *e == '0'); }
+    static int h16 = -1;   /* COLI_CUDA_PFG_UPMIX_H16=0: each block decodes the weights and rounds x itself (pfg_upmix64_k) */
+    if (h16 < 0) { const char *e = getenv("COLI_CUDA_PFG_UPMIX_H16"); h16 = !(e && *e == '0'); }
+    if (b64 && h16 && H % 64 == 0 && t->I % 64 == 0 && dev >= 0 && dev < 64) {
+        static void *buf[64]; static size_t cap[64];
+        const size_t wb = (size_t)4 * H * t->I * 2, need = wb + (size_t)S * t->I * 2;
+        if (cap[dev] < need) {
+            if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+            buf[dev] = nullptr; cap[dev] = 0;
+            if (cudaMalloc(&buf[dev], need) == cudaSuccess) cap[dev] = need;
+            else { (void)cudaGetLastError(); buf[dev] = nullptr; }
+        }
+        if (buf[dev]) {
+            uint4 *Wh = reinterpret_cast<uint4 *>(buf[dev]);
+            _Float16 *xh = reinterpret_cast<_Float16 *>(reinterpret_cast<char *>(buf[dev]) + wb);
+            const long long nw = (long long)4 * H * (t->I / 16), n4 = (long long)S * t->I / 4;
+            coli_launch(pfg_upw16_k, (unsigned)((nw + 255) / 256), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, t->row_words,
+                        t->I, 4 * H, Wh);
+            coli_launch(pfg_xh16_k, (unsigned)((n4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(x), n4, reinterpret_cast<uint2 *>(xh));
+            coli_launch(pfg_upmix64h_k, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, (const _Float16 *)xh, (const uint4 *)Wh,
+                        t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
+            return cuda_ok(cudaGetLastError(), "f16 up projection and mix launch (f16 operands)") ? 1 : 0;
+        }
+    }
     if (b64 && H % 64 == 0 && t->I % 64 == 0) {
         coli_launch(pfg_upmix64_k, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, x, (const bd_u32 *)t->weights, bd_table(ctx),
                     t->fmt, t->row_words, t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
