@@ -74,13 +74,13 @@ Starting colibri
 
 | Option | What it does |
 |---|---|
-| `--list` | every model against this machine, and why one does not fit |
-| `--model ID` | install that model (the ids are in [the tables below](#which-model-for-my-machine)) |
-| `--yes` | no questions: take the recommendation |
-| `--dir DIR` | put the models on another disk (default `~/colibri-models`) |
-| `--backend vulkan`, `cuda` or `cpu` | choose the engine build yourself; `--no-gpu` is `--backend cpu` |
-| `--model-dir DIR` | use a model you already downloaded |
-| `--reconfigure` | choose another model |
+| `--list` | همه مدل‌ها را با مشخصات این رایانه مقایسه می‌کند و توضیح می‌دهد چرا بعضی مدل‌ها مناسب نیستند |
+| `--model ID` | مدل مشخص‌شده را نصب می‌کند (شناسه‌ها در [جدول‌های زیر](#which-model-for-my-machine) آمده‌اند) |
+| `--yes` | بدون پرسیدن سؤال، پیشنهاد را می‌پذیرد |
+| `--dir DIR` | مدل‌ها را روی دیسک دیگری ذخیره می‌کند (مسیر پیش‌فرض `~/colibri-models` است) |
+| `--backend vulkan`، `cuda` یا `cpu` | ساخت موتور را به‌صورت دستی انتخاب می‌کند؛ گزینه `--no-gpu` معادل `--backend cpu` است |
+| `--model-dir DIR` | از مدلی استفاده می‌کند که قبلاً دانلود کرده‌اید |
+| `--reconfigure` | امکان انتخاب مدل دیگری را فراهم می‌کند |
 
 جزئیات هر مرحله: [docs/quickstart.md](docs/quickstart.md#the-one-step-way).
 
