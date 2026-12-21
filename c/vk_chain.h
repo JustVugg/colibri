@@ -130,6 +130,9 @@ int  vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes);
 
 /* y[S][O] = x[S][I] @ W^T for a resident tensor (its fmt, I, O); x and y at float offsets */
 int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+/* vkc_matmul with chain_ew.comp's VKC_EW_HC_LOW or VKC_EW_HC_INJ (fc its divisor) on the outputs in the GEMV's own
+ * dispatch: 1 so, -1 the matmul recorded without it (the caller's vkc_ew follows), 0 refused */
+int  vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc);
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);
@@ -984,10 +987,13 @@ typedef struct {
     size_t dev_bytes;             /* live chain buffers */
     unsigned long long attn_blocked;   /* attention calls through chain_attnb (blocks of rows) */
     unsigned long long attn_flash;     /* attention calls through chain_attn_flash (matrix units) */
+    unsigned long long attn_flash_sel; /* of them with a selection list (COLI_VK_ATTN_SEL_FLASH) */
+    unsigned long long attn_dec_sel;   /* chain_attn_dec's calls whose rows carry a selection list (the same knob) */
     unsigned long long attn_slices;    /* extra submissions that cut a long attention (COLI_VK_ATTN_SLICE) */
     unsigned long long tile_gemms;     /* prompt matmuls on the matrix units (chain_gemm.comp, qmatmul_gemm_bdc.comp) */
     unsigned long long moe_i8;         /* routed-expert layer steps in the CPU's integer form (chain_moe_i8) */
     unsigned long long gemv_i8;        /* a GGUF's dense GEMVs in it (chain_gemv_bd_i8) */
+    unsigned long long gemv_epi;       /* GEMVs with an element-wise step in their dispatch (vkc_matmul_epi) */
     unsigned long long copy_grids;     /* region lists copied by one dispatch (chain_copy2d, vkc_copy_regions) */
     unsigned long long grp_coop;       /* grouped expert GEMMs on the matrix units (qmatmul_grp_qc, qmatmul_grp*_bdc) */
     unsigned long long gemv_xg;        /* decode GEMVs whose row is past the staging: x from its buffer (chain_gemv.comp XG) */

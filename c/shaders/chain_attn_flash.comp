@@ -1,8 +1,8 @@
 #version 450
 // The dense chain's attention core on the matrix units (vk_chain.c, VKC_P_ATTN_FLASH):
-// chain_attn.comp's causal case (no selection list or second V width, a head-major cache;
-// a sliding window, a ring and a sink logit per head as chain_attnb.comp takes them) for a
-// prompt chunk, KHR cooperative matrix f16 x f16 -> f32.
+// chain_attn.comp's causal case (no second V width, a head-major cache; a sliding window, a
+// ring and a sink logit per head as chain_attnb.comp takes them; a selection list per row as
+// a mask, below) for a prompt chunk, KHR cooperative matrix f16 x f16 -> f32.
 // Same bindings and push constants as chain_attn.comp, so vkc_attn_w picks either.
 // After llama.cpp's flash_attn_cm1.comp (MIT): BC keys a step, 256 invocations, the
 // softmax on a shared copy of the scores. For Qwen3.6 on RADV, Flint on an RTX PRO 4000:
@@ -21,6 +21,12 @@
 //    window (win > 0) t > pos_base + token(r) - win; the key blocks before the first row's
 //    window are skipped. A ring (ring > 0) keeps position t in row t % ring. A sink starts
 //    each row's softmax at m = sink, l = 1 (one more term of the denominator, no value).
+//  * a selection list (sel_row > 0: a row's count, -1 none, then its positions ascending,
+//    as chain_qsa.comp writes them): each token's mask of the key block from the part of
+//    its list the block covers, the scores outside it dropped as the causal ones are; a
+//    block no token of the workgroup selects from is skipped, to the next one any does.
+//    Every key block up to the rows' positions is walked otherwise, so the host takes this
+//    only while the positions are few times the lists' length (vk_chain.c, vkc_attn_w).
 // Q is scaled before its f16 rounding; P = exp(s - m) is in (0, 1]. Not bit-identical
 // to chain_attn.comp (f16 operands); the CPU's order differs from both anyway.
 // Grid: x = ceil(S / (64/GQ)) token groups, y = kv heads x SUB. HD, GQ, BC, SPLIT and SUB
@@ -55,6 +61,7 @@ layout(std430, binding = 1) readonly buffer KBH { uvec4 kch[]; };
 layout(std430, binding = 2) readonly buffer VBH { uvec4 vch[]; };
 layout(std430, binding = 3) buffer OB { float o[]; };
 layout(std430, binding = 4) readonly buffer GB { float gt[]; };
+layout(std430, binding = 5) readonly buffer LB { int sel[]; };
 layout(std430, binding = 6) readonly buffer SB { float snk[]; };
 layout(push_constant) uniform P {   // chain_attn.comp's; the fields after v_off are zero here
     int S, H, KVH, hd, pos_base, cap;
@@ -75,6 +82,8 @@ shared uvec4 skv[BC * HD / 8u];
 shared float ss[R * BC];               // scores, tile (row tile, key tile) at (rt * KT + kt) * 256; output staging at the end
 shared float16_t sp[R * BC];           // P, the same tiles
 shared float sinvl[R];                 // 1 / l per row
+shared uint smk[2u * R];               // a selection list: a token's mask of the key block (two words: BC up to 64)
+shared int snext[R];                   // and its list's next position past the block (none: 0x7fffffff)
 
 uint pk(float a, float b) { return packFloat2x16(f16vec2(float16_t(a), float16_t(b))); }
 // an activation operand: held to +-65504 (a value past it would round to inf and the tile's
@@ -109,6 +118,38 @@ void stage(uint g, uint k0, uint nt, uint tid, bool isv) {
     }
 }
 
+// thread j < TPW: token t0 + j's mask of keys k0 .. k0 + BC - 1, cur its place in its list
+void sel_mask(uint tid, uint t0, uint S, uint k0, inout int cur) {
+    if (tid >= TPW) return;
+    uint tk = t0 + tid, m0 = 0u, m1 = 0u;
+    int nx = 0x7fffffff;
+    if (tk < S) {
+        int lb = p.sel_off + int(tk) * p.sel_row, n = sel[lb];
+        if (n < 0) { m0 = 0xffffffffu; m1 = 0xffffffffu; nx = int(k0 + BC); }   // no list: every position
+        else {
+            while (cur < n) {
+                int pos = sel[lb + 1 + cur];
+                if (pos >= int(k0 + BC)) { nx = pos; break; }
+                if (pos >= int(k0)) { uint b = uint(pos) - k0; if (b < 32u) m0 |= 1u << b; else m1 |= 1u << (b - 32u); }
+                cur++;
+            }
+        }
+    }
+    smk[2u * tid] = m0; smk[2u * tid + 1u] = m1; snext[tid] = nx;
+}
+// after sel_mask and a barrier: whether any token selects a key of block kb; if none, kb moves to
+// the block before the next one any does (the loop's kb++ lands on it), or past the last
+bool sel_block(inout uint kb, uint nkb) {
+    uint any = 0u; int mn = 0x7fffffff;
+    for (uint j = 0u; j < TPW; j++) { any |= smk[2u * j] | smk[2u * j + 1u]; mn = min(mn, snext[j]); }
+    barrier();                                       // the masks are rewritten for the next block
+    if (any != 0u) return true;
+    uint nk = mn == 0x7fffffff ? nkb : uint(mn) / BC;
+    if (nk > kb + 1u) kb = nk - 1u;
+    return false;
+}
+bool sel_has(uint tok, uint kl) { return ((smk[2u * tok + (kl >> 5u)] >> (kl & 31u)) & 1u) != 0u; }
+
 void main() {
     uint tid = gl_LocalInvocationID.x, sgi = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     uint S = uint(p.S), g = gl_WorkGroupID.y, kvh = g / SUB;   // g: the GQ query heads g * GQ .., of kv head kvh
@@ -124,6 +165,8 @@ void main() {
     uint row = tid >> 2u, cl = tid & 3u;
     uint rtok = t0 + row / GQ;
     uint qpos = uint(p.pos_base) + min(rtok, S - 1u);
+    bool selm = p.sel_row > 0;
+    int scur = 0;
 
     // Q (scaled) -> f16 A tiles in registers, BC rows at a time through skv
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[NDT];
@@ -152,6 +195,11 @@ void main() {
 
     // pass 1: row max and sum
     for (uint kb = kb_lo; kb < nkb; kb++) {
+        if (selm) {
+            sel_mask(tid, t0, S, kb * BC, scur);
+            barrier();
+            if (!sel_block(kb, nkb)) continue;
+        }
         stage(kvh, kb * BC, nt, tid, false);
         barrier();
         [[unroll]] for (uint i = 0u; i < KTS; i++) {
@@ -168,7 +216,7 @@ void main() {
         float sv[BC / 4u];
         [[unroll]] for (uint i = 0u; i < BC / 4u; i++) {
             uint kl = i * 4u + cl, key = kb * BC + kl;
-            sv[i] = key <= qpos && (win == 0u || key + win > qpos) ? ss[((row >> 4u) * KT + (kl >> 4u)) * 256u + (row & 15u) * 16u + (kl & 15u)] : -1e30;
+            sv[i] = key <= qpos && (win == 0u || key + win > qpos) && (!selm || sel_has(row / GQ, kl)) ? ss[((row >> 4u) * KT + (kl >> 4u)) * 256u + (row & 15u) * 16u + (kl & 15u)] : -1e30;
             bm = max(bm, sv[i]);
         }
         bm = subgroupClusteredMax(bm, 4u);
@@ -186,7 +234,13 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Oa[NDS];
     [[unroll]] for (uint u = 0u; u < NDS; u++) Oa[u] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> PA;
+    scur = 0;
     for (uint kb = kb_lo; kb < nkb; kb++) {
+        if (selm) {
+            sel_mask(tid, t0, S, kb * BC, scur);
+            barrier();
+            if (!sel_block(kb, nkb)) continue;
+        }
         stage(kvh, kb * BC, nt, tid, false);
         barrier();
         [[unroll]] for (uint i = 0u; i < KTS; i++) {
@@ -202,7 +256,7 @@ void main() {
         [[unroll]] for (uint i = 0u; i < BC / 4u; i++) {
             uint kl = i * 4u + cl, key = kb * BC + kl;
             uint at = ((row >> 4u) * KT + (kl >> 4u)) * 256u + (row & 15u) * 16u + (kl & 15u);
-            sp[at] = float16_t(key <= qpos && (win == 0u || key + win > qpos) ? exp(ss[at] - m) : 0.0);
+            sp[at] = float16_t(key <= qpos && (win == 0u || key + win > qpos) && (!selm || sel_has(row / GQ, kl)) ? exp(ss[at] - m) : 0.0);
         }
         stage(kvh, kb * BC, nt, tid, true);
         barrier();

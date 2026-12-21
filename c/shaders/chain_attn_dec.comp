@@ -15,9 +15,12 @@
 //           eight heads a KV head after an 18K prompt read 74 MB of rows a layer eight times.
 //           K and V four floats a load (vec4 sums: not mode 0's bits; a verify's rows still
 //           get their decode steps' bits, each row its own blocks).
-// The bindings and push constants are chain_attn.comp's (no selection list: the host
-// keeps those there), plus the scratch at binding 7 and mode, L, nb. Each row takes the
-// blocks its own positions choose (dec_len), so a verify's row has its decode step's bits.
+// The bindings and push constants are chain_attn.comp's, plus the scratch at binding 7 and
+// mode, L, nb. Each row takes the blocks its own positions choose (dec_len), so a verify's
+// row has its decode step's bits. A row with a selection list (sel_row > 0 and a count that
+// is not negative) takes the blocks of its list's entries, the positions read from the list:
+// chain_attn.comp walked a list of 2051 entries 128 at a time in one workgroup a head, 0.61 ms
+// a layer after a 12564-token prompt on an RTX PRO 4000 against 0.07 ms after a short one.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -37,6 +40,7 @@ float kf(int i) { return KV16 ? unpackHalf2x16(kch[i >> 1])[i & 1] : kc[i]; }
 float vf(int i) { return KV16 ? unpackHalf2x16(vch[i >> 1])[i & 1] : vc[i]; }
 layout(std430, binding = 3) writeonly buffer OB { float o[]; };
 layout(std430, binding = 4) readonly buffer GB { float gt[]; };
+layout(std430, binding = 5) readonly buffer LB { int sel[]; };
 layout(std430, binding = 6) readonly buffer SB { float snk[]; };
 layout(std430, binding = 7) buffer XB { float xs[]; };   // per (row, head, block): m, l, acc[vd]
 layout(std430, binding = 1) readonly buffer KB4 { vec4 kc4[]; };   // mode 2: K and V four floats a load
@@ -74,6 +78,15 @@ int dec_len(int n) {
     return L;
 }
 
+// a row's list: where it starts and its entries, or -1 where the row takes every position
+int row_list(int s, out int lb) {
+    lb = 0;
+    if (p.sel_row <= 0) return -1;
+    lb = p.sel_off + s * p.sel_row;
+    return sel[lb];
+}
+#define TP(i) (list ? sel[lb + 1 + (i)] : first + (i))
+
 void main() {
     int tid = int(gl_LocalInvocationID.x), sg = int(gl_SubgroupID), nsg = int(gl_NumSubgroups);
     int lane = int(gl_SubgroupInvocationID), sgs = int(gl_SubgroupSize);
@@ -83,7 +96,9 @@ void main() {
         int b = int(gl_WorkGroupID.y), s = int(gl_WorkGroupID.z);
         int kvh = h / (p.H / p.KVH);
         int first = p.win > 0 ? max(0, p.pos_base + s - p.win + 1) : 0;
-        int n = p.pos_base + s + 1 - first, L = dec_len(n);
+        int lb, lc = row_list(s, lb);
+        bool list = lc >= 0;
+        int n = list ? lc : p.pos_base + s + 1 - first, L = dec_len(n);
         int t0 = b * L, cnt = min(L, n - t0);
         int xo = ((s * p.H + h) * p.nb + b) * stride;
         if (cnt <= 0) {   // past the row's positions: an empty block
@@ -97,7 +112,7 @@ void main() {
         int kbase = kvh * p.cap;
         // the block's scores: a subgroup a position, its lanes over the head dim
         for (int j = sg; j < cnt; j += nsg) {
-            int t = first + t0 + j, r = p.ring > 0 ? t % p.ring : t;
+            int t = TP(t0 + j), r = p.ring > 0 ? t % p.ring : t;
             int kb = p.k_off + (p.kv_pm != 0 ? r * p.KVH + kvh : kbase + r) * p.hd;
             float a = 0.0;
             for (int d = lane; d < p.hd; d += sgs) a += qs[d] * kf(kb + d);
@@ -125,7 +140,7 @@ void main() {
         for (int d = tid; d < vd; d += 256) {
             float acc = 0.0;
             for (int j = 0; j < cnt; j++) {
-                int t = first + t0 + j, r = p.ring > 0 ? t % p.ring : t;
+                int t = TP(t0 + j), r = p.ring > 0 ? t % p.ring : t;
                 int vb = p.v_off + (p.kv_pm != 0 ? r * p.KVH + kvh : kbase + r) * vd;
                 acc += sc[j] * vf(vb + d);
             }
@@ -141,7 +156,9 @@ void main() {
         const int NV = HDQ / 4;
         int kvh = h, b = int(gl_WorkGroupID.y), s = int(gl_WorkGroupID.z);
         int first = p.win > 0 ? max(0, p.pos_base + s - p.win + 1) : 0;
-        int n = p.pos_base + s + 1 - first, L = dec_len(n);
+        int lb, lc = row_list(s, lb);
+        bool list = lc >= 0;
+        int n = list ? lc : p.pos_base + s + 1 - first, L = dec_len(n);
         int t0 = b * L, cnt = min(L, n - t0);
         int xo0 = ((s * p.H + kvh * GQ) * p.nb + b) * stride, xg = p.nb * stride;   // head kvh * GQ + g at xo0 + g * xg
         if (cnt <= 0) {
@@ -165,7 +182,7 @@ void main() {
         for (int g = 0; g < GQ; g++) mx[g] = -3.0e38;
         int part = tid % TPP;
         for (int j = tid / TPP; j < cnt; j += 256 / TPP) {
-            int t = first + t0 + j, r = p.ring > 0 ? t % p.ring : t;
+            int t = TP(t0 + j), r = p.ring > 0 ? t % p.ring : t;
             int kb4 = (p.k_off + (p.kv_pm != 0 ? r * p.KVH + kvh : kbase + r) * HDQ) / 4;
             float a[GQ];
             for (int g = 0; g < GQ; g++) a[g] = 0.0;
@@ -209,7 +226,7 @@ void main() {
         for (; j + 3 * NGW < cnt; j += 4 * NGW) {
             vec4 va[4], vb[4];
             [[unroll]] for (int u4 = 0; u4 < 4; u4++) {
-                int t = first + t0 + j + u4 * NGW, r = p.ring > 0 ? t % p.ring : t;
+                int t = TP(t0 + j + u4 * NGW), r = p.ring > 0 ? t % p.ring : t;
                 int vb4 = (p.v_off + (p.kv_pm != 0 ? r * p.KVH + kvh : kbase + r) * HDQ) / 4;
                 if (KV16) {
                     uvec4 u = vc16[vb4 / 2 + c];
@@ -220,7 +237,7 @@ void main() {
                 for (int g = 0; g < GQ; g++) { float w = sc[g * 256 + j + u4 * NGW]; acc[g] += w * va[u4]; acc2[g] += w * vb[u4]; }
         }
         for (; j < cnt; j += NGW) {
-            int t = first + t0 + j, r = p.ring > 0 ? t % p.ring : t;
+            int t = TP(t0 + j), r = p.ring > 0 ? t % p.ring : t;
             int vb4 = (p.v_off + (p.kv_pm != 0 ? r * p.KVH + kvh : kbase + r) * HDQ) / 4;
             vec4 v0, v1;
             if (KV16) {
@@ -261,7 +278,8 @@ void main() {
     // time, so the bits are a weight a value's. vd at most 512 (the host's head dims: 256)
     int s = int(gl_WorkGroupID.y);
     int first = p.win > 0 ? max(0, p.pos_base + s - p.win + 1) : 0;
-    int n = p.pos_base + s + 1 - first, L = dec_len(n), nb = (n + L - 1) / L;
+    int lb, lc = row_list(s, lb);
+    int n = lc >= 0 ? lc : p.pos_base + s + 1 - first, L = dec_len(n), nb = (n + L - 1) / L;
     int xo = (s * p.H + h) * p.nb * stride;
     float mm = -3.0e38;
     for (int b = tid; b < nb; b += 256) mm = max(mm, xs[xo + b * stride]);

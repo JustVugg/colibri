@@ -120,6 +120,7 @@ int main(void) {
     {
         const size_t saved_free = fake_free_bytes;
         fake_free_bytes = (1ull << 30) + 100 * MiB;           /* 100 MiB past the 1 GiB headroom */
+        setenv("COLI_CUDA_HEADROOM_MB", "1024", 1);           /* the fake card is a small one: its headroom would be less */
         fresh("", "0", 1, "");                                /* the allowance from the free memory */
         qt_reserve_mirror(60 * MiB, 10 * MiB);                /* the whole context's mirrors, a short chat's */
         qt_trunk_offer("lmhead", 0, 10 * MiB);
@@ -146,6 +147,13 @@ int main(void) {
         qt_shutdown();
         qt_reserve_mirror(0, 0);
         fake_free_bytes = saved_free;
+        unsetenv("COLI_CUDA_HEADROOM_MB");
+        /* the headroom by the card's size: half a GiB or a little more up to 8.5 GiB, 1 GiB past that */
+        check(qt_headroom(8ull << 30) >= 512 * MiB && qt_headroom(8ull << 30) < (1ull << 30), "an 8 GiB card keeps less than 1 GiB free");
+        check(qt_headroom(24ull << 30) == (1ull << 30), "a 24 GiB card keeps 1 GiB free");
+        setenv("COLI_CUDA_HEADROOM_MB", "300", 1);
+        check(qt_headroom(24ull << 30) == 300 * MiB, "COLI_CUDA_HEADROOM_MB sets it");
+        unsetenv("COLI_CUDA_HEADROOM_MB");
     }
 
     /* ---- 3. heat decides: hot marginal experts keep their VRAM ---- */

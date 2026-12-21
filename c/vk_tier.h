@@ -251,6 +251,16 @@ typedef struct {
      * device's memory a layer at a time (vk_dmoe.h): when the host pool will hold experts,
      * room for a layer's share of them comes out of the budget (vkt_stage_room). */
     int stage;
+    /* Optional: an expert that neither the device nor the host pool holds, computed by the
+     * engine as its CPU path computes one (its RAM cache, else the disk): expert eid of
+     * `layer` on the n rows x[r] (hidden floats each), its outputs at out + r * hidden.
+     * With it the dense chain's hybrid steps take such an expert too (vk_dmoe.h,
+     * VKT_HX_COLD), so a layer keeps its place in the chain's frame when the host pool is
+     * short of the experts the device leaves: without it one expert outside both sent the
+     * whole layer to the host's step. Called on the engine thread while a frame is in
+     * flight: no tier call from it (the engine notes the expert once the frame is done).
+     * 1 = computed. Uses load_ctx. COLI_VK_HYBRID_COLD=0 turns it off. */
+    int  (*cold_rows)(void *ctx, int layer, int eid, const float *const *x, int n, float *out);
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -366,6 +376,15 @@ int  vkt_dev_changes(unsigned since, int *slots, int max);
 typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const float *sg, *su, *sd; int gsgu, gsd; } VktHostExpert;
 int  vkt_dev_table_hybrid(int layer, uint32_t *entries, VktHostExpert *hx);
 int  vkt_dev_entry(int layer, int eid, uint32_t *ent, uint32_t *ent_hybrid, VktHostExpert *hx, uint8_t *host);
+/* hx[e].g of an expert neither the device nor the host pool holds, where the engine computes
+ * such experts itself (VktConfig.cold_rows): a zero entry as a host pool expert's, and no rows
+ * (vkt_host_pairs never takes it; vkt_cold_rows does). */
+#define VKT_HX_COLD ((const uint8_t *)(uintptr_t)1)
+/* 1 when the hybrid tables mark such experts (the engine gave cold_rows, a discrete device,
+ * one device, a host pool short of every expert, SwiGLU, COLI_VK_HYBRID_COLD not 0) */
+int  vkt_cold_on(void);
+/* expert eid of main layer `layer` on n rows, by the engine (cold_rows); 0 = not computed */
+int  vkt_cold_rows(int layer, int eid, const float *const *x, int n, float *out);
 /* The CPU's form of np pairs of the host pool's experts (the hybrid steps: vk_dmoe.h's, and
  * the tier's own batch steps): pair p is hx[p] on the row xr[p] (D floats), its output into
  * out + p * D. SwiGLU, the gate clamped from above at limit and up to [-limit, limit] first
@@ -423,6 +442,9 @@ static inline size_t vkt_give_back(size_t b){(void)b;return 0;}
 static inline size_t vkt_take_back(size_t b){(void)b;return 0;}
 typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const float *sg, *su, *sd; int gsgu, gsd; } VktHostExpert;
 static inline int vkt_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
+#define VKT_HX_COLD ((const uint8_t *)(uintptr_t)1)
+static inline int vkt_cold_on(void){return 0;}
+static inline int vkt_cold_rows(int l,int e,const float *const *x,int n,float *o){(void)l;(void)e;(void)x;(void)n;(void)o;return 0;}
 static inline int vkt_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
 static inline int vkt_host_pairs(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;return 0;}
 static inline int vkt_host_pairs_w(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o,const float *w){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;(void)w;return 0;}

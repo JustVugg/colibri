@@ -198,6 +198,7 @@ static struct {
      * the issue (hy_keep_x: an engine may free x once the issue returns, as DeepSeek V4 does),
      * hy_src their sources, hy_nx how many */
     int hybrid, hy_n, chy, cho; int *hy_of;
+    int cold;                            /* the hybrid tables mark the experts outside device and host pool (vkt_cold_on) */
     int hy_big;                          /* a prompt step's host pool experts of at most hy_big rows on the CPU too (0: none) */
     unsigned long long hyb_steps, hyb_pairs;
     VktHostExpert *hy_v; const VktHostExpert **hy_hx; const float **hy_x;
@@ -914,7 +915,10 @@ static void new_forward(void) {
         for (size_t i = 0; i < n; i++) T.s[i].heat = tier_decay_value(T.s[i].heat);
         T.decay_at = T.tick + VKT_DECAY_TOKENS;
     }
-    refresh_candidates();
+    /* every expert resident without a host pool (T.full's promotions are the other reader): nothing to make room
+     * for, the list is never read; the scan of every slot cost a decode step tens of microseconds on the host */
+    if (!T.full && (size_t)T.resident >= (size_t)T.c.layers * T.c.experts) memset(T.ncand, 0, sizeof T.ncand);
+    else refresh_candidates();
 }
 
 /* The bytes of an expert the CPU just computed pass by: promote it when there is
@@ -2745,6 +2749,16 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
 }
 /* a0 > 0 (a split step, every pair one row): the hidden dimension from a0 on only, gate's and up's rows and
  * down's columns; the device computed the rest */
+/* COLI_VK_HOST_Q8K (on): an IQ1_S, IQ1_M or IQ2_XXS matrix of the pairs against a Q8_K form of its activation (gq_dot_iq_q8k: the
+ * reference engine's CPU lane's form, a block's integer sums over its 256 values), not gq_rows_f8's per 32. DeepSeek V4.1
+ * Flash's ISTA IQ1_M files (IQ1_S experts on 17 of 40 layers) on an RTX PRO 4000 and an i5-13500, 200-token answers,
+ * runs alternated: 380 -> 368 us a host pool pair, 18.4 / 17.9 / 16.1 -> 18.7-19.0 / 18.1-18.8 / 16.6 tok/s;
+ * IQ1_M too (the other layers' experts): 370 -> 358-361 us; the grid indices by pdep (GQ_PDEP_FAST): 361 -> 344 us */
+static int host_q8k_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_HOST_Q8K"); on = !(e && *e == '0'); }
+    return on;
+}
 static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                         float limit, int nt, float *gu, float *hh, float *dn, const float *pw, int a0) {
     if (np < 1) return 1;
@@ -2760,6 +2774,7 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
     gq_act ax = {0}, *ag = calloc((size_t)np, sizeof(gq_act)), *ah = calloc((size_t)np, sizeof(gq_act));
     HyAct *pg = calloc((size_t)np, sizeof(HyAct)), *ph = calloc((size_t)np, sizeof(HyAct));   /* the pair kernels' form of ag, ah */
     float *xb = NULL, *dq = NULL;
+    gq_q8k *xk = NULL, *hk = NULL;   /* the Q8_K forms of the activations: x's rows (gate, up), hh's (down) (host_q8k_on) */
     if (!xa || !ord || !gs || !gx || !key || !xo || !ho || !ag || !ah || !pg || !ph) { err = 2; goto out; }
     for (int p = 0; p < np; p++) key[p] = (HyKey){hx[p]->g, p};
     qsort(key, (size_t)np, sizeof(HyKey), hy_key_cmp);
@@ -2792,6 +2807,16 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
         if (err) goto out;
     }
     float *dy = dq ? dq : dn;
+#ifdef GQ_IQ1S_Q8K
+    /* a split step's too (COLI_VK_HYBRID_SPLIT, a0 a multiple of 256): gate and up read all of x, down the columns from a0 */
+    if (!f8 && host_q8k_on() && !gq_exact_mode() && D % 256 == 0 && I % 256 == 0) {   /* GQ_EXACT=1: the float reference */
+        int wg = 0, wd = 0;
+        for (int p = 0; p < np; p++) { wg |= gq_iq_q8k_type(hx[p]->tg); wd |= gq_iq_q8k_type(hx[p]->td); }
+        if (wg && (xk = malloc((size_t)nx * (D / 256) * sizeof(gq_q8k))))
+            for (int r = 0; r < nx; r++) gq_q8k_set(xb + (size_t)r * D, D, xk + (size_t)r * (D / 256));
+        if (wd) hk = malloc((size_t)np * ((I - a0) / 256) * sizeof(gq_q8k));
+    }
+#endif
     /* gate and up of every group, the activation, then down: one parallel region, the
      * rows handed out in chunks (the cores of a hybrid CPU do not run at one speed) */
     hy_sched();
@@ -2814,6 +2839,16 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
             const int o0 = a0 ? (k_ < chf ? a0 + 8 * k_ : I + a0 + 8 * (k_ - chf)) : k_ * 8;
             const int o1 = o0 + 8 < 2 * I ? o0 + 8 : 2 * I, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
+#ifdef GQ_IQ1S_Q8K
+            if (xk && gq_iq_q8k_type(h->tg)) {
+                for (int o = o0; o < o1; o++) {
+                    const int oo = o < I ? o : o - I;
+                    const uint8_t *row = (o < I ? h->g : h->u) + (size_t)oo * h->rgu;
+                    for (int q = q0; q < gs[g + 1]; q++) gu[(size_t)q * 2 * I + o] = gq_dot_iq_q8k(h->tg, D, row, xk + (size_t)xa[ord[q]] * (D / 256));
+                }
+                continue;
+            }
+#endif
             const int whole = o1 - o0 == 8 && (o1 <= I || o0 >= I);
             if (whole && h->tg >= 0 && gq_f8_ok(h->tg, D)) {
                 const int oo = o0 < I ? o0 : o0 - I;
@@ -2857,6 +2892,12 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
                 }
             }
         }
+#ifdef GQ_IQ1S_Q8K
+        if (hk) {   /* hk is the team's: every thread takes it */
+            #pragma omp for schedule(static)
+            for (int q = 0; q < np; q++) gq_q8k_set(hh + (size_t)q * I + a0, I - a0, hk + (size_t)q * ((I - a0) / 256));
+        }
+#endif
         if (!f8) {   /* f8 is the team's, so every thread takes the same branch */
             #pragma omp for schedule(static)
             for (int g = 0; g < ng; g++)
@@ -2871,6 +2912,14 @@ static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, 
             if (!tmp) continue;
             const int g = (int)(c / cd), o0 = (int)(c % cd) * 8, o1 = o0 + 8 < D ? o0 + 8 : D, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
+#ifdef GQ_IQ1S_Q8K
+            if (hk && gq_iq_q8k_type(h->td)) {
+                const size_t ab = a0 ? (size_t)gq_row_bytes(h->td, a0) : 0, nk = (size_t)(I - a0) / 256;
+                for (int o = o0; o < o1; o++)
+                    for (int q = q0; q < gs[g + 1]; q++) dy[(size_t)q * D + o] = gq_dot_iq_q8k(h->td, I - a0, h->d + (size_t)o * h->rd + ab, hk + (size_t)q * nk);
+                continue;
+            }
+#endif
             if (o1 - o0 == 8 && h->td >= 0 && gq_f8_ok(h->td, I - a0)) {
                 gq_rows_f8(dy + (size_t)q0 * D + o0, D, &ah[g], h->d + (size_t)o0 * h->rd + (a0 ? gq_row_bytes(h->td, a0) : 0),
                            (int64_t)h->rd, h->td, I - a0, 8);
@@ -2896,6 +2945,7 @@ out:
     gq_act_free(&ax);
     for (int g = 0; ag && ah && g < np; g++) { gq_act_free(&ag[g]); gq_act_free(&ah[g]); }
     for (int g = 0; pg && ph && g < np; g++) { hy_act_free(&pg[g]); hy_act_free(&ph[g]); }
+    free(xk); free(hk);
     free(xa); free(ord); free(gs); free(gx); free(key); free(xo); free(ho); free(ag); free(ah); free(pg); free(ph); free(xb); free(dq);
     return !err;
 }
@@ -3615,6 +3665,14 @@ static void host_init(long long all) {
     if (left <= 0) return;
     const double GiB = 1073741824.0;
     double want = g && *g ? atof(g) * GiB : (double)mem_available() - 4.0 * GiB - (double)T.c.ram_later;
+    /* 4 GiB of the RAM stay free. Where that leaves the pool short of the experts the device leaves, down to 1.5 for
+     * as much as holds them all, else 2: a pool short of a few experts ends every prompt chunk's frame for the host
+     * (the others from the RAM cache or the disk). Qwen4-35B-A3B IQ3_XXS, 7.4 GiB of free VRAM and 19 GB of RAM: 6096
+     * of 7724 experts in the pool, 2.01 GiB short, a 12564-token prompt in 57 s against 31 with them all. */
+    if (!(g && *g)) {
+        const double need = (double)left * (double)T.exp_bytes + (double)((size_t)256 << 20);
+        if (want < need) want = want + 2.5 * GiB >= need ? need : want + 2.0 * GiB;
+    }
     /* The driver's heap for the system RAM the device reads (coli_vk_tier_host_heap_room) is
      * not all the RAM: about half of it on Windows, three quarters with NVIDIA's on Linux.
      * Past its room the pool's blocks are refused, and the experts planned there were in
@@ -3943,7 +4001,18 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         const char *ae = getenv("COLI_VK_TIER_ATS");
         T.ats = T.uma && !(ae && *ae == '0') && T.c.load && T.c.release && T.c.in_ram && coli_vk_device_ats();
     }
-    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", 1.0) * GiB;
+    /* the reserve: 1 GiB, and half of it on a discrete card of 8.5 GiB or less (0.625 under Windows, whose driver
+     * pages a card's memory to RAM near its end): a gigabyte is an eighth of such a card and about 900 of
+     * Qwen4-35B-A3B's IQ3_XXS experts (7.4 GiB free, 131072 positions: 29-30 -> 36-38 tok/s at 0.3) */
+    double reserve_def = 1.0;
+    if (!T.uma && coli_vk_device_local_bytes() > 0 && (double)coli_vk_device_local_bytes() <= 8.5 * GiB) {
+#ifdef _WIN32
+        reserve_def = 0.625;
+#else
+        reserve_def = 0.5;
+#endif
+    }
+    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
     const char *cap = getenv("COLI_VK_TIER_GB");
@@ -4186,6 +4255,11 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
      * (hy_act_v4); Kimi K3's SiTU stays on the device. */
     const char *hy = getenv("COLI_VK_HYBRID");
     T.hybrid = T.dmax[2] > 0 && (T.c.act == VKT_ACT_SWIGLU || T.c.act == VKT_ACT_SWIGLU_V4) && !(hy && *hy == '0');
+    /* and the experts neither holds, by the engine (VktConfig.cold_rows), in the dense chain's hybrid steps: a
+     * discrete card short of its experts with a host pool short of the rest. A pool that holds every expert
+     * (T.full) has none; a second device's experts are not the chain's device's. */
+    const char *hc = getenv("COLI_VK_HYBRID_COLD");
+    T.cold = T.c.cold_rows && !T.uma && !T.d2 && !T.full && T.c.act == VKT_ACT_SWIGLU && !(hy && *hy == '0') && !(hc && *hc == '0');
     /* and a prompt step's host pool experts of at most COLI_VK_HYBRID_BIG_ROWS rows */
     const char *hbr = getenv("COLI_VK_HYBRID_BIG_ROWS");
     T.hy_big = hbr && *hbr ? atoi(hbr) : 2;
@@ -4353,7 +4427,12 @@ static int dev_entry_hybrid(int layer, int e, uint32_t *o, VktHostExpert *hx) {
     VSlot *v = slot(layer, e);
     memset(o, 0, COLI_VK_XB_ENTRY * sizeof *o);
     memset(hx, 0, sizeof *hx);
-    if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex) return 0;
+    if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex) {
+        /* neither the device nor the host pool: the engine's (queued, on its way out, never taken) */
+        if (!T.cold || layer >= T.main_layers || (v->state == VS_RESIDENT && v->dev != 0)) return 0;
+        hx->g = VKT_HX_COLD;
+        return 1;
+    }
     if (host_view(layer, e, hx)) return 1;
     return coli_vk_xb_expert_entry(v->ex, o) ? 1 : -1;
 }
@@ -4393,7 +4472,12 @@ void vkt_dev_count(int layer, int S, int K, const int *idx) {
 }
 /* T.full: the promotions that landed into the slot table, at a frame's start (vk_dmoe.h)
  * where nothing reads the experts: the table read next has them. */
-void vkt_settle(void) { if (T.on && T.full) quiesce(); }
+void vkt_settle(void) { if (T.on && (T.full || T.cold)) quiesce(); }
+int vkt_cold_on(void) { return T.on && T.cold; }
+int vkt_cold_rows(int layer, int eid, const float *const *x, int n, float *out) {
+    if (!T.on || !T.cold || layer < 0 || layer >= T.main_layers || eid < 0 || eid >= T.c.experts || n < 1 || !x || !out) return 0;
+    return T.c.cold_rows(T.c.load_ctx, layer, eid, x, n, out);
+}
 int vkt_layers(void) { return T.on ? T.c.layers : 0; }
 static VSlot *g_old_slots;   /* the slot table of the tier shut down last (vkt_shutdown) */
 static uint32_t *g_old_routed, *g_old_seq;

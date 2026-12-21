@@ -41,6 +41,10 @@ SOURCE_TOKEN = re.compile(
     r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/|'
     + GETENV.pattern, re.DOTALL)
 ROW = re.compile(r'^\s*\{"([A-Z0-9_]+)"\s*,')
+# The Windows loader reads its variables with GetEnvironmentVariableW, the wide
+# name in a `#define <NAME>_VAR L"COLI_..."` (backend_loader.c's
+# COLI_HIP_RUNTIME_DIR): such a define is a read too.
+WIDE_READ = re.compile(r'^\s*#\s*define\s+\w+_VAR\s+L"([A-Z0-9_]+)"', re.MULTILINE)
 
 
 def scan_sources():
@@ -58,6 +62,10 @@ def scan_sources():
             path = os.path.join(root, f)
             with open(path, errors="replace") as fh:
                 source = fh.read()
+                for m in WIDE_READ.finditer(source):
+                    n = source.count("\n", 0, m.start()) + 1
+                    found.setdefault(m.group(1), []).append(
+                        "%s:%d" % (os.path.relpath(path, C_DIR), n))
                 for m in SOURCE_TOKEN.finditer(source):
                     if m.group(1) is not None:
                         n = source.count("\n", 0, m.start()) + 1
