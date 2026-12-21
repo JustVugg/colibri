@@ -113,6 +113,7 @@ struct CcCtx {
     cudaEvent_t up_ev[CC_UP_MARKS]; unsigned up_seq, up_made; cudaEvent_t up_after;
     float *adec; size_t adec_bytes;   /* cc_attn_dec_k's blocks */
     float *dn_scr; size_t dn_scr_bytes;   /* cc_dnrec_split_k persistent qk/bd scratch */
+    int qsa_R;                            /* the last selection's block of positions (cc_qsa's mode 1), 0 before one */
     float *pick_scr; size_t pick_scr_bytes;   /* cc_pick_launch multi-block scratch */
     unsigned *rr_count;   /* cc_router_route's word: its blocks' count, 0 between launches */
     /* the scratch a resize retired: freed once a later frame has been waited for (a stream
@@ -1694,6 +1695,192 @@ __global__ static void __launch_bounds__(128) cc_attn_w11(const float *__restric
             float v = acc[j][i] * inv;
             if (p.has_gate) v *= 1.f / (1.f + __expf(-grow[d]));
             orow[d] = v;
+        }
+    }
+#else
+    (void)q; (void)kc; (void)vc; (void)o; (void)gt; (void)sel; (void)p; (void)G;
+#endif
+}
+/* cc_attn_w11 for four rows a block: the four rows' G query heads (G a multiple of 4, up to 16) the 4 G rows of RB = G / 4
+ * 16-row tiles, the keys walked 16 at a time (four blocks of four positions) over the union of the four rows' lists: a
+ * key read once for four rows. Each row still applies its own list: a block's four bits say which rows' lists hold it
+ * (the lists are whole blocks of a multiple of four positions, then the positions up to the row's own), and a row's keys
+ * end at its own position. Eight waves: 2 RB of them the q.k of a row tile over half the dimensions each, then four
+ * threads a row the online softmax, then every wave p.v over 32 of the 256 dimensions; the next tile's K and V read
+ * into registers while this one's run. The union's blocks in shared memory, a nibble each (up to CC_W4_NB blocks).
+ * Grid: x = kv heads, y = groups of four rows; 256 threads. */
+#define CC_W4_NB 16384
+__device__ __forceinline__ cc_w11_h16 cc_w4_frag(const _Float16 *p) {
+    const uint4 a = *reinterpret_cast<const uint4 *>(p), b = *reinterpret_cast<const uint4 *>(p + 8);
+    struct { uint4 x, y; } t{a, b};
+    return __builtin_bit_cast(cc_w11_h16, t);
+}
+template<typename KT, int RB>
+__global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict__ q, const KT *__restrict__ kc,
+        const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
+#if CC_W11_BODY
+    constexpr int HD = 256, KS = HD + 8, VS = 16 + 8, NR = RB * 16, NW = CC_W4_NB / 8;
+    __shared__ unsigned memw[NW];
+    __shared__ __align__(16) _Float16 k_lds[16 * KS];
+    __shared__ __align__(16) _Float16 v_lds[HD * VS];
+    __shared__ float s_lds[2][RB][16][17];
+    __shared__ __align__(16) _Float16 p_lds[NR * VS];
+    __shared__ float row_scale[NR], row_sum[NR];
+    const int kvh = blockIdx.x, s0 = blockIdx.y * 4, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, sub = lane & 15, half = lane >> 4;
+    const int live_n = p.S - s0 < 4 ? p.S - s0 : 4;
+    const int qmax = p.pos_base + s0 + live_n - 1, nb = qmax / 4 + 1, nw = (nb + 7) / 8;
+    const size_t kbase = (size_t)kvh * p.cap;
+    for (int w = tid; w < nw; w += 256) memw[w] = 0u;
+    __syncthreads();
+    for (int r = 0; r < live_n; r++) {
+        const int s = s0 + r, qp = p.pos_base + s;
+        int c = -1, lb = 0;
+        if (p.sel_row > 0) { lb = p.sel_off + s * p.sel_row; c = sel[lb]; }
+        if (c >= 0) {
+            for (int i = tid; i < c; i += 256) { const int b = sel[lb + 1 + i] >> 2; atomicOr(&memw[b >> 3], 1u << ((b & 7) * 4 + r)); }
+        } else {
+            for (int b = tid; b <= qp / 4; b += 256) atomicOr(&memw[b >> 3], 1u << ((b & 7) * 4 + r));
+        }
+    }
+    __syncthreads();
+    const auto next_nz = [&](int b) {
+        while (b < nb) {
+            const int w = b >> 3;
+            const unsigned bits = memw[w] >> ((b & 7) * 4);
+            if (bits) return b + (int)(__builtin_ctz(bits) >> 2);
+            b = (w + 1) << 3;
+        }
+        return nb;
+    };
+    struct Tile { int blk[4]; unsigned mem; int count; };
+    const auto gather = [&](int b, Tile &t) {
+        t.count = 0; t.mem = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            b = next_nz(b);
+            if (b < nb) { t.blk[j] = b; t.mem |= ((memw[b >> 3] >> ((b & 7) * 4)) & 15u) << (4 * j); t.count++; b++; }
+            else t.blk[j] = -1;
+        }
+        return b;
+    };
+    /* K: thread tid key tid / 16, dimensions 16 (tid % 16) ..; V: key tid % 16, dimensions 16 (tid / 16) .. */
+    const int kkey = tid >> 4, kd = (tid & 15) * 16, vkey = tid & 15, vd = (tid >> 4) * 16;
+    cc_w11_h16 kr, vr;
+    const auto load = [&](const Tile &t) {
+        const int kb = t.blk[kkey >> 2], vb = t.blk[vkey >> 2];
+        if (kb >= 0) kr = cc_w11_kv16(kc, (size_t)p.k_off + (kbase + (size_t)(kb * 4 + (kkey & 3))) * HD + kd);
+        else {
+            #pragma unroll
+            for (int i = 0; i < 16; i++) kr[i] = (_Float16)0.f;
+        }
+        if (vb >= 0) vr = cc_w11_kv16(vc, (size_t)p.v_off + (kbase + (size_t)(vb * 4 + (vkey & 3))) * HD + vd);
+        else {
+            #pragma unroll
+            for (int i = 0; i < 16; i++) vr[i] = (_Float16)0.f;
+        }
+    };
+    /* q fragments: waves 0 .. 2 RB - 1, row tile wave % RB, dimensions 128 (wave / RB) .. */
+    const int s_rb = wave % RB, s_kh = wave / RB;
+    cc_w11_h16 qf[8];
+    if (wave < 2 * RB) {
+        const int idx = s_rb * 16 + sub, qi = idx / G, h = idx % G, s = s0 + qi;
+        const bool lv = qi < live_n;
+        const float *src = q + p.q_off + (size_t)(lv ? s : s0) * p.q_row + (size_t)(kvh * G + h) * p.q_seg + s_kh * 128;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float4 v = lv ? *reinterpret_cast<const float4 *>(src + ks * 16 + 4 * j) : make_float4(0.f, 0.f, 0.f, 0.f);
+                qf[ks][4 * j] = (_Float16)(v.x * p.scale); qf[ks][4 * j + 1] = (_Float16)(v.y * p.scale);
+                qf[ks][4 * j + 2] = (_Float16)(v.z * p.scale); qf[ks][4 * j + 3] = (_Float16)(v.w * p.scale);
+            }
+        }
+    }
+    cc_w11_f8 acc[RB][2];
+    #pragma unroll
+    for (int rb = 0; rb < RB; rb++) { acc[rb][0] = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0}; acc[rb][1] = acc[rb][0]; }
+    float run_max = -3.0e38f, run_sum = 0.f;
+    const int rg = tid >> 2, seg = tid & 3;
+    Tile cur, nxt;
+    int cursor = gather(0, cur);
+    if (cur.count) load(cur);
+    while (cur.count) {
+        __syncthreads();   /* the last tile's p.v is done with k_lds, v_lds and p_lds */
+        {
+            uint4 *d = reinterpret_cast<uint4 *>(&k_lds[kkey * KS + kd]);
+            struct { uint4 x, y; } u = __builtin_bit_cast(decltype(u), kr);
+            d[0] = u.x; d[1] = u.y;
+            #pragma unroll
+            for (int i = 0; i < 16; i++) v_lds[(vd + i) * VS + vkey] = vr[i];
+        }
+        cursor = gather(cursor, nxt);
+        if (nxt.count) load(nxt);
+        __syncthreads();
+        if (wave < 2 * RB) {
+            cc_w11_f8 sc = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int ks = 0; ks < 8; ks++) sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[ks], cc_w4_frag(&k_lds[sub * KS + s_kh * 128 + ks * 16]), sc);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) s_lds[s_kh][s_rb][2 * i + half][sub] = sc[i];
+        }
+        __syncthreads();
+        if (rg < NR) {
+            const int rb = rg >> 4, row = rg & 15, qi = rg / G;
+            const bool lv = qi < live_n;
+            const int qp = p.pos_base + s0 + qi, blk = cur.blk[seg];
+            const bool sel_ok = lv && blk >= 0 && ((cur.mem >> (4 * seg + qi)) & 1u);
+            float x[4], mx = -3.0e38f;
+            #pragma unroll
+            for (int m = 0; m < 4; m++) {
+                const int key = seg * 4 + m;
+                x[m] = sel_ok && blk * 4 + m <= qp ? s_lds[0][rb][row][key] + s_lds[1][rb][row][key] : -3.0e38f;
+                mx = fmaxf(mx, x[m]);
+            }
+            mx = fmaxf(mx, __shfl_xor(mx, 1, 32)); mx = fmaxf(mx, __shfl_xor(mx, 2, 32));
+            const float mn = fmaxf(run_max, mx), a = __expf(run_max - mn);
+            float sum = 0.f;
+            #pragma unroll
+            for (int m = 0; m < 4; m++) {
+                const float pv = x[m] > -1e38f ? __expf(x[m] - mn) : 0.f;
+                p_lds[rg * VS + seg * 4 + m] = (_Float16)pv; sum += pv;
+            }
+            sum += __shfl_xor(sum, 1, 32); sum += __shfl_xor(sum, 2, 32);
+            run_max = mn; run_sum = run_sum * a + sum;
+            if (seg == 0) row_scale[rg] = a;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int rb = 0; rb < RB; rb++) {
+            float al[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) al[i] = row_scale[rb * 16 + 2 * i + half];
+            const cc_w11_h16 pf = cc_w4_frag(&p_lds[(rb * 16 + sub) * VS]);
+            #pragma unroll
+            for (int t = 0; t < 2; t++) {
+                #pragma unroll
+                for (int i = 0; i < 8; i++) acc[rb][t][i] *= al[i];
+                acc[rb][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pf, cc_w4_frag(&v_lds[((wave + 8 * t) * 16 + sub) * VS]), acc[rb][t]);
+            }
+        }
+        cur = nxt;
+    }
+    if (rg < NR && seg == 0) row_sum[rg] = run_sum;
+    __syncthreads();
+    #pragma unroll
+    for (int rb = 0; rb < RB; rb++) {
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int row = rb * 16 + 2 * i + half, qi = row / G, hh = row % G;
+            if (qi >= live_n) continue;
+            const int s = s0 + qi, h = kvh * G + hh;
+            const float li = row_sum[row], inv = li > 0.f ? 1.f / li : 0.f;
+            #pragma unroll
+            for (int t = 0; t < 2; t++) {
+                const int d = (wave + 8 * t) * 16 + sub;
+                float v = acc[rb][t][i] * inv;
+                if (p.has_gate) v *= 1.f / (1.f + __expf(-gt[p.g_off + (size_t)s * p.g_row + (size_t)h * p.g_seg + d]));
+                o[p.o_off + (size_t)s * p.o_row + (size_t)h * HD + d] = v;
+            }
         }
     }
 #else
@@ -7528,6 +7715,19 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
 #else
     if (stc && fl > 0 && p->S >= fl && p->sel_row > 0 && p->hd == 256 && G <= 16 && (p->q_off | p->q_row | p->q_seg | p->k_off | p->v_off) % 4 == 0 &&
         cc_w11_able(c)) {
+        /* COLI_CUDA_ATTN_W4 (on): four rows a block over their lists' union (cc_attn_w4), the lists' blocks a multiple of
+         * four positions and up to CC_W4_NB blocks of four */
+        static int w4 = -1;
+        if (w4 < 0) { const char *e = getenv("COLI_CUDA_ATTN_W4"); w4 = !(e && *e == '0'); }
+        const int nbk = (p->pos_base + p->S - 1) / 4 + 1;
+        if (w4 && G % 4 == 0 && G <= 16 && nbk <= CC_W4_NB && c->qsa_R > 0 && c->qsa_R % 4 == 0) {
+            const dim3 g4((unsigned)p->KVH, (unsigned)((p->S + 3) / 4));
+            if (G == 4) coli_launch(cc_attn_w4<KT, 1>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else if (G == 8) coli_launch(cc_attn_w4<KT, 2>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else if (G == 12) coli_launch(cc_attn_w4<KT, 3>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else coli_launch(cc_attn_w4<KT, 4>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            return launched(c, "attn (matrix cores, four rows over their lists)");
+        }
         coli_launch(cc_attn_w11<KT>, dim3((unsigned)p->KVH, (unsigned)p->S), 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
         return launched(c, "attn (matrix cores, a selection list)");
     }
@@ -8118,6 +8318,7 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
             }
         }
         else coli_launch(cc_qsa_k, (unsigned)p->S, 128, 0, c->stream, fp(src), nullptr, fpw(pk), nullptr, fpw(sc), (int *)sel->d, *p);
+        c->qsa_R = p->R;
     } else return 0;
     return launched(c, "qsa");
 }
