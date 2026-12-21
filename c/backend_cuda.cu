@@ -5799,11 +5799,263 @@ static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float
 static int hcg_ok(const DeviceContext *ctx);
 /* a prompt chunk's rows of a block-format tensor: the f16 tiles (hcg_tile WF 100), I a
  * multiple of 64; 0 where the device has no f16 fragments (the GEMV takes them) */
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+/* A prompt chunk's rows of a GGUF block matrix on gfx11's matrix cores (RDNA3 / 3.5: gfx1100-1103, gfx1150, gfx1151):
+ * the weights decoded to f16 (hcg_fetch_w<100>'s values: bd_dec16h, bd_dec16, bdf_decode) and x rounded to f16, each in
+ * rows of I + 64 halves (a row of a multiple of 4 KB keeps landing on the same memory channels), then pfg's f16 GEMM:
+ * 128 x 256 tiles (128 x 128 under 1024 outputs), eight waves of 64 x 64, the weights streamed from memory once a group
+ * of 8 row tiles, FP32 sums. Radeon 8060S, 2048 rows: Q6_K 2560 x 6144 4.60 -> 1.42 ms of GEMM, 10240 x 2560 4.83 ->
+ * 2.39, Q8_0 320 x 10240 2.05 -> 0.48 (128 x 128 tiles from 256 outputs). Rounding-level against the rocWMMA tiles (the same f16 operands, the k order
+ * another). COLI_CUDA_PFG=0: those tiles. */
+namespace pfg {
+typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+constexpr int BM = 128, BK = 32, LDK = BK + 8, GM = 8;
+__device__ __forceinline__ h16 frag(const _Float16* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(h16, w);
+}
+template <int BN, int WN>
+__global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+                                              float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                              int ldx, int ldw) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int TN = WN / 16, NB = BN / 64;
+    __shared__ __align__(16) _Float16 sA[2][BM][LDK];
+    __shared__ __align__(16) _Float16 sB[2][BN][LDK];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 2, sq = tid & 3;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    f8 acc[4][TN];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    uint4 ra0 = ldA(0, sr), ra1 = ldA(0, sr + 64), rb0 = ldB(0, sr), rb1 = ldB(0, sr + 64), rb2 = rb0, rb3 = rb0;
+    if constexpr (NB > 2) { rb2 = ldB(0, sr + 128); rb3 = ldB(0, sr + 192); }
+    int buf = 0;
+    *reinterpret_cast<uint4*>(&sA[0][sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[0][sr + 64][8 * sq]) = ra1;
+    *reinterpret_cast<uint4*>(&sB[0][sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[0][sr + 64][8 * sq]) = rb1;
+    if constexpr (NB > 2) { *reinterpret_cast<uint4*>(&sB[0][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[0][sr + 192][8 * sq]) = rb3; }
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) {
+            ra0 = ldA(k0 + BK, sr); ra1 = ldA(k0 + BK, sr + 64); rb0 = ldB(k0 + BK, sr); rb1 = ldB(k0 + BK, sr + 64);
+            if constexpr (NB > 2) { rb2 = ldB(k0 + BK, sr + 128); rb3 = ldB(k0 + BK, sr + 192); }
+        }
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            h16 a[4], bb[TN];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = frag(&sA[buf][64 * wm + 16 * i + l16][ks]);
+#pragma unroll
+            for (int j = 0; j < TN; ++j) bb[j] = frag(&sB[buf][WN * wn + 16 * j + l16][ks]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], bb[j], acc[i][j]);
+        }
+        if (more) {
+            const int nb = buf ^ 1;
+            *reinterpret_cast<uint4*>(&sA[nb][sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[nb][sr + 64][8 * sq]) = ra1;
+            *reinterpret_cast<uint4*>(&sB[nb][sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[nb][sr + 64][8 * sq]) = rb1;
+            if constexpr (NB > 2) { *reinterpret_cast<uint4*>(&sB[nb][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[nb][sr + 192][8 * sq]) = rb3; }
+            __syncthreads();
+            buf = nb;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#endif
+}
+// The 128 x 256 kernel with a 64-k LDS tile (single buffer, the next tile in 12 named staging registers, 2 barriers
+// per tile: half the loop trips and barriers per k of the BK 32 double buffer). Each accumulator takes the same
+// WMMAs in the same k order as `kernel`: the same bits. K a multiple of 64.
+__global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+                                                   float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                                   int ldx, int ldw) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;            // 32 rows per pass, 8 x 8 halves per row
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = frag(&sA[ar][ks]), a1 = frag(&sA[ar + 16][ks]), a2 = frag(&sA[ar + 32][ks]),
+                      a3 = frag(&sA[ar + 48][ks]);
+            const h16 b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]),
+                      b3 = frag(&sB[br + 48][ks]);
+#define PFG_ROW(i, a)                                                                                                 \
+    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]);                                         \
+    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]);                                         \
+    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]);                                         \
+    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+            PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
+#undef PFG_ROW
+        }
+        if (more) {
+            __syncthreads();   // every wave is done reading the tile
+            store();
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#endif
+}
+}   /* namespace pfg */
+
+__global__ static void __launch_bounds__(256) pfg_wh_k(const bd_u32 *__restrict__ W, const bd_u32 *__restrict__ tab, int fmt, int I, int O,
+                                                      int rw, uint4 *__restrict__ wh, int ldw) {
+    const long long u = (long long)blockIdx.x * 256 + threadIdx.x, per = I / 16;   /* 16 weights a thread */
+    if (u >= (long long)O * per) return;
+    const int n = (int)(u / per), k = (int)(u - (long long)n * per) * 16, t = fmt - 100;
+    const bd_u32 *Wr = W + (size_t)n * rw;
+    bd_u32 h[8];
+    if (!bd_dec16h(t, Wr, (bd_u32)k, h)) {
+        float f[16];
+        if (!bd_dec16(t, Wr, (bd_u32)k, tab, f)) {
+            int wv[32]; float sA, mA, sB, mB;
+            bdf_decode(fmt, Wr, (bd_u32)(k >> 5), tab, wv, sA, mA, sB, mB);
+            #pragma unroll
+            for (int j = 0; j < 16; j++) f[j] = (k >> 4) & 1 ? sB * (float)wv[16 + j] - mB : sA * (float)wv[j] - mA;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) h[j] = bd_h2u(__halves2half2(hcg_h(f[2 * j]), hcg_h(f[2 * j + 1])));
+    }
+    uint4 *d = wh + ((size_t)n * ldw + k) / 8;
+    d[0] = make_uint4(h[0], h[1], h[2], h[3]); d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+}
+__global__ static void __launch_bounds__(256) pfg_xh_k(const float4 *__restrict__ x, int S, int I, uint2 *__restrict__ xh, int ldx) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x, per = I / 4;   /* 4 inputs a thread */
+    if (i >= (long long)S * per) return;
+    const int s = (int)(i / per), k = (int)(i - (long long)s * per) * 4;
+    const float4 v = x[(size_t)s * per + k / 4];
+    xh[((size_t)s * ldx + k) / 4] = make_uint2(bd_h2u(__halves2half2(hcg_h(v.x), hcg_h(v.y))), bd_h2u(__halves2half2(hcg_h(v.z), hcg_h(v.w))));
+}
+/* the device's gfx11 matrix cores: 1 yes, 0 no (cached a device) */
+static int pfg_device(int dev) {
+    static signed char known[64];
+    if (dev < 0 || dev >= 64) return 0;
+    if (!known[dev]) {
+        cudaDeviceProp pr;
+        int ok = cudaGetDeviceProperties(&pr, dev) == cudaSuccess;
+        const char *a = ok ? pr.gcnArchName : "";
+        ok = ok && (!strncmp(a, "gfx1100", 7) || !strncmp(a, "gfx1101", 7) || !strncmp(a, "gfx1102", 7) || !strncmp(a, "gfx1103", 7) ||
+                    !strncmp(a, "gfx1150", 7) || !strncmp(a, "gfx1151", 7));
+        known[dev] = ok ? 1 : -1;
+    }
+    return known[dev] > 0;
+}
+/* the f16 operands' scratch, a device's (the chain's one stream on it), grown seldom: freeing waits for the stream */
+static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
+    const int I = t->I, O = t->O;
+    if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)x & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }
+    static void *buf[64]; static size_t cap[64];
+    const int ld = I + 64;
+    const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
+    if (cap[dev] < need) {
+        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
+        cap[dev] = need;
+    }
+    uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]);
+    uint4 *wh = reinterpret_cast<uint4 *>(reinterpret_cast<char *>(buf[dev]) + xb);
+    const long long nx = (long long)S * (I / 4), nw = (long long)O * (I / 16);
+    coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
+    coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
+                t->row_words, wh, ld);
+    const _Float16 *X = reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
+    const unsigned mt = (unsigned)((S + pfg::BM - 1) / pfg::BM);
+    if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ld, ld);
+    else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ld, ld);
+    return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch");
+}
+#endif
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
     const bd_u32 *tab = bd_table(ctx);
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    if (pfg_gemm(ctx, t, y, x, S, st)) return 1;
+#endif
     t_hcd_nomem = 0;
     if (hcm_gemm(ctx, t, y, x, S, st)) return 1;   /* Q8_0 and the K-quants: f16 mma.sync, loads apart from decoding */
     if (t_hcd_nomem) { t_hcd_nomem = 0; return 0; }   /* no memory for x's f16 copy: the GEMV (hcm_gemm) */
