@@ -6030,11 +6030,234 @@ static int pfg_device(int dev) {
     }
     return known[dev] > 0;
 }
+/* ---- a prompt chunk's Q8_0 products in int8 on gfx11's matrix cores: the rows' activations quantized as Q8_0 does it
+ * (a scale a 32 inputs, absmax / 127) into tiles of 16 rows by one 32-input block (the codes in the order the WMMA reads
+ * them, two 256-byte halves of 16 rows by 16 codes, then the 16 rows' scales), the weights' blocks as stored, int32 sums
+ * of each block's 32 products, then dx * sum and one FMA with the weight's scale into the f32 sums. Twice the f16
+ * WMMA's rate and no weight decoding; Radeon 8060S, Qwen4-35B-A3B's Q8_0 projections */
+namespace w8a {
+constexpr int TT = 16, TB = 576, SOFF = 512;
+typedef int v4i __attribute__((ext_vector_type(4)));
+typedef int v8i __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ v8i wmma(v4i a, v4i b, v8i c) { return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true); }
+__device__ __forceinline__ float ld(const float *x) { return *x; }
+__device__ __forceinline__ float ld(const _Float16 *x) { return (float)*x; }
+/* 8 lanes a (row, block), 4 inputs a lane */
+template<typename X>
+__global__ static void __launch_bounds__(256) quant_k(const X *__restrict__ x, int8_t *__restrict__ y, long long S, int K, int ldx) {
+    const int nb = K / 32;
+    const long long b = ((long long)blockIdx.x * 256 + threadIdx.x) >> 3;
+    const int l8 = threadIdx.x & 7;
+    if (b >= S * nb) return;
+    const long long tok = b / nb;
+    const int blk = (int)(b - tok * nb);
+    const X *xr = x + tok * ldx + blk * 32 + l8 * 4;
+    const float v0 = ld(xr), v1 = ld(xr + 1), v2 = ld(xr + 2), v3 = ld(xr + 3);
+    float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    const float d = mx / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+    const uint32_t q0 = (uint8_t)(int8_t)roundf(v0 * id), q1 = (uint8_t)(int8_t)roundf(v1 * id), q2 = (uint8_t)(int8_t)roundf(v2 * id),
+                   q3 = (uint8_t)(int8_t)roundf(v3 * id);
+    int8_t *tile = y + ((tok / TT) * nb + blk) * (long long)TB;
+    const int tl = (int)(tok % TT), pos = l8 * 4;
+    *reinterpret_cast<uint32_t *>(tile + (pos >> 4) * 256 + tl * 16 + (pos & 15)) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (l8 == 0) *reinterpret_cast<float *>(tile + SOFF + tl * 4) = d;
+}
+/* token tiles in groups, each group sweeping every row tile before the next starts (its activations stay in the caches
+ * while the weights stream past): 256-token groups for matrices up to 8 MiB, else 1024 from 4096 rows on */
+__device__ __forceinline__ unsigned group_tokens(long long S, long long m, long long k) {
+    if (m * (k / 32) * 34 <= (8ll << 20)) return 256u;
+    return S >= 4096 ? 1024u : 4096u;
+}
+/* y (S rows of m) = x W^T, W m rows of K / 32 Q8_0 blocks, x's tiles: a block BM rows by BN tokens, BK blocks a stage,
+ * the waves WM row groups by WN token groups; rows and blocks past the ends clamped, their scales zero */
+template<int BM, int BN, int BK, int WM, int WN>
+__global__ static void __launch_bounds__(256) gemm_k(const uint8_t *__restrict__ w, const int8_t *__restrict__ xt, float *__restrict__ y,
+                                                     long long S, int m, int k) {
+    static_assert(WM * WN == 8 && BM % (16 * WM) == 0 && BN % (16 * WN) == 0 && BN / 16 <= 8, "tiles");
+    constexpr int RT = BM / 16, KT = BN / 16, WRT = RT / WM, WKT = KT / WN;
+    constexpr int AB = BK * RT * 32 * 16, DWB = BK * RT * 16 * 4, BB = BK * KT * 32 * 16, DXB = BK * KT * 16 * 4;
+    constexpr int LDS = AB + DWB + BB + DXB;
+    static_assert(LDS >= 8 * 512 * 4 && WRT % 2 == 0, "epilogue");
+    __shared__ __attribute__((aligned(16))) uint8_t lds[LDS];
+    auto *s_a = reinterpret_cast<v4i (*)[RT][32]>(lds);
+    auto *s_dw = reinterpret_cast<float (*)[RT][16]>(lds + AB);
+    auto *s_b = reinterpret_cast<v4i (*)[KT][32]>(lds + AB + DWB);
+    auto *s_dx = reinterpret_cast<float (*)[KT][16]>(lds + AB + DWB + BB);
+    const int nb = k / 32;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, sl = lane & 15, hf = lane >> 4, wr = wave / WN, wt = wave % WN;
+    /* the grouped raster: grid.x token tiles, grid.y row tiles */
+    const unsigned gt = max(1u, group_tokens(S, m, k) / BN), per = gt * gridDim.y, lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const unsigned grp = lin / per, first = grp * gt, width = min(gt, gridDim.x - first), rem = lin - grp * per;
+    const long long r_block = (long long)(rem / width) * BM, t_block = (long long)(first + rem % width) * BN;
+    float acc[WRT][WKT][8];
+    #pragma unroll
+    for (int i = 0; i < WRT; ++i)
+        #pragma unroll
+        for (int j = 0; j < WKT; ++j)
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) acc[i][j][l] = 0.f;
+    constexpr int PF = BM * BK / 256;
+    v4i r_q0[PF], r_q1[PF], r_b[BK];
+    float r_dw[PF], r_dx[BK], live[PF];
+    const uint8_t *w_row[PF];
+    #pragma unroll
+    for (int p = 0; p < PF; ++p) {
+        const int r = (int)r_block + (p * 256 + tid) / BK;
+        w_row[p] = w + (size_t)(r < m ? r : m - 1) * nb * 34;
+        live[p] = r < m ? 1.f : 0.f;
+    }
+    const int bt = wave;   /* a wave a token tile */
+    const int8_t *b_base = xt + ((t_block / TT) + bt) * (long long)nb * TB;
+    const bool b_live = bt < KT;
+    const auto fetch = [&](int kb0) {
+        #pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int kb = kb0 + (p * 256 + tid) % BK, kc = kb < nb ? kb : nb - 1;
+            const uint8_t *blk = w_row[p] + (size_t)kc * 34;
+            __builtin_memcpy(&r_q0[p], blk + 2, 16);
+            __builtin_memcpy(&r_q1[p], blk + 18, 16);
+            uint16_t dh;
+            __builtin_memcpy(&dh, blk, 2);
+            r_dw[p] = __half2float(__ushort_as_half(dh)) * (kb < nb ? live[p] : 0.f);
+        }
+        if (b_live) {
+            #pragma unroll
+            for (int i = 0; i < BK; ++i) {
+                const int kb = kb0 + i, kc = kb < nb ? kb : nb - 1;
+                const int8_t *tile = b_base + (size_t)kc * TB;
+                r_b[i] = reinterpret_cast<const v4i *>(tile)[lane];
+                r_dx[i] = (kb < nb ? 1.f : 0.f) * reinterpret_cast<const float *>(tile + SOFF)[lane & 15];
+            }
+        }
+    };
+    const auto commit = [&]() {
+        #pragma unroll
+        for (int p = 0; p < PF; ++p) {
+            const int idx = p * 256 + tid, rr = idx / BK, kk = idx % BK, rs = rr / 16, rl = rr % 16;
+            s_a[kk][rs][rl] = r_q0[p];
+            s_a[kk][rs][16 + rl] = r_q1[p];
+            s_dw[kk][rs][rl % 2 == 0 ? rl / 2 : 8 + rl / 2] = r_dw[p];
+        }
+        if (b_live) {
+            #pragma unroll
+            for (int i = 0; i < BK; ++i) {
+                s_b[i][bt][lane] = r_b[i];
+                if (lane < 16) s_dx[i][bt][lane] = r_dx[i];
+            }
+        }
+    };
+    fetch(0);
+    for (int kb0 = 0; kb0 < nb; kb0 += BK) {
+        commit();
+        __syncthreads();
+        if (kb0 + BK < nb) fetch(kb0 + BK);
+        #pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+            v4i a0[WRT], a1[WRT];
+            float dw[WRT][8];
+            #pragma unroll
+            for (int i = 0; i < WRT; ++i) {
+                const int rs = wr * WRT + i;
+                a0[i] = s_a[kb][rs][sl];
+                a1[i] = s_a[kb][rs][16 + sl];
+                const float4 lo = *reinterpret_cast<const float4 *>(&s_dw[kb][rs][hf * 8]);
+                const float4 up = *reinterpret_cast<const float4 *>(&s_dw[kb][rs][hf * 8 + 4]);
+                dw[i][0] = lo.x; dw[i][1] = lo.y; dw[i][2] = lo.z; dw[i][3] = lo.w;
+                dw[i][4] = up.x; dw[i][5] = up.y; dw[i][6] = up.z; dw[i][7] = up.w;
+            }
+            #pragma unroll
+            for (int j = 0; j < WKT; ++j) {
+                const int ts = wt * WKT + j;
+                const v4i b0 = s_b[kb][ts][sl], b1 = s_b[kb][ts][16 + sl];
+                const float dx = s_dx[kb][ts][sl];
+                #pragma unroll
+                for (int i = 0; i < WRT; ++i) {
+                    v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+                    c = wmma(a0[i], b0, c);
+                    c = wmma(a1[i], b1, c);
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) acc[i][j][l] = __fmaf_rn(__fmul_rn(dx, (float)c[l]), dw[i][l], acc[i][j][l]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    /* through shared memory two row tiles at a time: each store 32 consecutive outputs of one row */
+    __syncthreads();
+    float *sc = reinterpret_cast<float *>(lds) + wave * 16 * 32;
+    #pragma unroll
+    for (int i = 0; i < WRT; i += 2) {
+        #pragma unroll
+        for (int j = 0; j < WKT; ++j) {
+            #pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                sc[sl * 32 + 2 * l + hf] = acc[i][j][l];
+                sc[sl * 32 + 16 + 2 * l + hf] = acc[i + 1][j][l];
+            }
+            __builtin_amdgcn_wave_barrier();
+            const long long r0 = r_block + (wr * WRT + i) * 16, t0 = t_block + (wt * WKT + j) * 16;
+            const int tl = lane >> 1, rl = (lane & 1) * 16;
+            const long long tok = t0 + tl;
+            const float4 *src = reinterpret_cast<const float4 *>(sc + tl * 32 + rl);
+            if (tok < S && r0 + 32 <= m) {
+                float4 *dst = reinterpret_cast<float4 *>(y + tok * m + r0 + rl);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) dst[q] = src[q];
+            } else if (tok < S) {
+                #pragma unroll
+                for (int q = 0; q < 16; ++q)
+                    if (r0 + rl + q < m) y[tok * m + r0 + rl + q] = sc[tl * 32 + rl + q];
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+    }
+}
+}   /* namespace w8a */
+/* COLI_CUDA_W8A8: 1 (default) the Q8_0 products of a norm's f16 rows (a hyper-connection read's down and inject: rows
+ * whose scale the norm settled; not the inject's few outputs, which set how the residual is rewritten), 2 every Q8_0 product of a prompt chunk (a question over a 10k-token text drifts by its
+ * 40th word: int8 rows of the projections' raw inputs lose too much), 0 none: the f16 tiles (pfg_gemm's decoded weights) */
+static int w8a_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_W8A8"); on = e && *e ? atoi(e) : 1; }
+    return on;
+}
+/* y = x W^T for S >= 96 rows of a Q8_0 matrix, x f32 (x) or f16 (xg) rows of I: 1 done, 0 not taken */
+static int w8a_gemm(ColiCudaTensor *t, float *y, const float *x, const _Float16 *xg, int S, int dev, cudaStream_t st) {
+    const int I = t->I, O = t->O;
+    if (!w8a_on() || (!xg && w8a_on() < 2) || t->fmt != 108 || S < 96 || I % 32 || O < (w8a_on() < 2 ? 64 : 1) || (size_t)t->row_words * 4 != (size_t)(I / 32) * 34 || dev < 0 || dev >= 64)
+        return 0;
+    static void *buf[64]; static size_t cap[64];
+    const long long tiles = ((long long)S + 127) / 128 * 8;
+    const size_t need = (size_t)tiles * (I / 32) * w8a::TB;
+    if (cap[dev] < need) {
+        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
+        cap[dev] = need;
+    }
+    int8_t *xt = reinterpret_cast<int8_t *>(buf[dev]);
+    const long long nq = (long long)S * (I / 32) * 8;
+    if (xg) coli_launch(w8a::quant_k<_Float16>, dim3((unsigned)((nq + 255) / 256)), 256, 0, st, xg, xt, (long long)S, I, I);
+    else coli_launch(w8a::quant_k<float>, dim3((unsigned)((nq + 255) / 256)), 256, 0, st, x, xt, (long long)S, I, I);
+    const unsigned tt = (unsigned)((S + 127) / 128);
+    if (O <= 512) coli_launch((w8a::gemm_k<64, 128, 4, 2, 4>), dim3(tt, (unsigned)((O + 63) / 64)), 256, 0, st, (const uint8_t *)t->weights, xt, y,
+                              (long long)S, O, I);
+    else coli_launch((w8a::gemm_k<128, 128, 2, 4, 2>), dim3(tt, (unsigned)((O + 127) / 128)), 256, 0, st, (const uint8_t *)t->weights, xt, y,
+                     (long long)S, O, I);
+    return cuda_ok(cudaGetLastError(), "int8 matrix-core gemm launch");
+}
 /* the f16 operands' scratch, a device's (the chain's one stream on it), grown seldom: freeing waits for the stream */
 static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, const _Float16 *xg = nullptr) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
     const int I = t->I, O = t->O;
+    if (on && t->fmt == 108 && S >= 96 && !((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) {   /* Q8_0: int8 products */
+        int d8 = -1;
+        if (cudaGetDevice(&d8) == cudaSuccess && pfg_device(d8) && w8a_gemm(t, y, x, xg, S, d8, st)) return 1;
+        (void)cudaGetLastError();
+    }
     if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }

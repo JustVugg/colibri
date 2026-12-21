@@ -329,6 +329,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RELATTN_SPLIT", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},
+    {"COLI_CUDA_W8A8", CE_INT, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q8_0 products on gfx11 in int8 (the rows quantized as Q8_0, int8 matrix cores): 1 a norm's f16 rows (default), 2 all, 0 none. */
     {"COLI_CUDA_GFM", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q4_K/Q5_K gate-up and Q8_0/Q5_K/Q6_K down experts on gfx11 with the codes in registers; 0: the f16 tile kernel's float decoder. */
     {"COLI_CUDA_RESID",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER",                 CE_INT   , CE_COLIBRI                                      , 0             , NULL},
