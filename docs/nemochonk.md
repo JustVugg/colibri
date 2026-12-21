@@ -75,8 +75,11 @@ When every expert fits on the card, a table on the card says where each one is. 
 runs without waiting on the host, captured as CUDA graphs between attention blocks.
 
 The prompt runs in chunks of 512 tokens. Its experts are streamed through a ring of slots, and
-the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tensor cores, so
-the CUDA build needs compute 8.9 or newer (RTX 40, RTX 50 and RTX PRO Blackwell, GB10).
+the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tensor cores
+(compute 8.9 and newer: RTX 40, RTX 50 and RTX PRO Blackwell, GB10). On older cards each
+tensor-core instruction the card lacks (ldmatrix below sm_75, the f16 and s8 products below sm_80,
+the e4m3 product below sm_89) is built as the shuffle version `nemochonk_mma.cuh` gives AMD; a
+V100 (sm_70) runs the engine that way.
 
 Measured, greedy:
 
