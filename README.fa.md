@@ -164,14 +164,14 @@ Starting colibri
 ‏| **Kimi K3** (2.8T): بزرگ‌ترین مدل | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | حدود 9.4 ثانیه برای هر توکن؛ متخصص‌ها با سرعت 6.3 GB/s خوانده می‌شوند |
 ‏| **Kimi K3.1 Pro** (2.8T): مدل K3 با attention تنک پس از 2048 توکن | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | |
 
-**به‌صورت دستی: یک مرحله تبدیل یا آماده‌سازی پس از دانلود**
+**By hand: a conversion or preparation step after the download**
 
-| مدل | حجم دانلود، سپس حجم روی دیسک | RAM | GPU | عملکرد اندازه‌گیری‌شده |
-|---|---|---:|---|---|
-‏| **OLMoE** (7B): مدل کوچک برای آشنایی با ابزارها | 14 GB؛ پس از تبدیل به int8 برابر 7 GB | 8 GB | Vulkan | 22-23 tok/s (A، CPU) |
-‏| Qwen3.8-27B (متراکم): متن و تصویر | 56 GB؛ پس از تبدیل 51 GB | 20 GB in int4, 30 GB in int8 | Vulkan | 3.45 tok/s در int4 و 2.1 در int8 (سرور CPU با 16 رشته) |
-‏| **GLM-5.3-Flash** (321B): بینایی و ابزارها | 328 GB؛ تبدیل قطعه‌به‌قطعه به 195 GB | 25 GB | CUDA، Vulkan | حدود 20 ثانیه برای هر توکن در حالت گرم و 44 ثانیه در حالت سرد (6 هسته، 25 GB، دیسک معمولی) |
-‏| **DeepSeek V4.1 Flash** (552B): بینایی و ابزارها؛ بدون تبدیل، اما با یک مرحله آماده‌سازی اولیه | 510 GB | About 18 GB plus the expert cache (24.8 GB peak with 8 experts per layer) | Vulkan | 0.21-0.24 tok/s (سرور CPU با 16 رشته که 68٪ متخصص‌ها را در حافظه نگه می‌دارد) |
+| Model | Download, then on disk | RAM | GPU | Measured |
+|---|---|---|---|---|
+| **OLMoE** (7B): small, to learn the tools on | 14 GB, 7 GB after conversion to int8 | 8 GB | Vulkan | 22-23 tok/s (A, CPU) |
+| Qwen3.8-27B (dense): text and images | 56 GB, 51 GB after conversion | 20 GB in int4, 30 GB in int8 | Vulkan | 3.45 tok/s in int4, 2.1 in int8 (16-thread CPU server) |
+| **GLM-5.3-Flash** (321B): vision and tools | 328 GB, converted shard by shard to 195 GB | 25 GB | CUDA, Vulkan | about 20 s per token warm, 44 s cold (6 cores, 25 GB, ordinary disk) |
+| **DeepSeek V4.1 Flash** (552B): vision and tools, no conversion but a one-off preparation | 510 GB | about 18 GB plus the expert cache (24.8 GB peak with 8 per layer) | Vulkan | 0.21-0.24 tok/s (16-thread CPU server holding 68% of the experts) |
 
 <a id="from-a-gguf"></a>
 
