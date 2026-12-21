@@ -461,7 +461,7 @@ make qwen36 VK=1                          # ساخت یک موتور؛ در ای
 
 ## مستندات
 
-| موضوع | doc |
+| موضوع | سند |
 |---|---|
 | راه‌اندازی یک‌مرحله‌ای و نصب دستی در همه سیستم‌عامل‌ها | [quickstart.md](docs/quickstart.md) |
 | راه‌اندازی با دستیار هوش مصنوعی و سرور MCP | [AI_SETUP.md](docs/AI_SETUP.md), [MCP_SERVER.md](docs/MCP_SERVER.md) |
