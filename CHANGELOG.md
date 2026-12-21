@@ -152,6 +152,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   (`COLI_VK_HYBRID_COLD=0` turns it off). An RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of
   RAM and six E-cores, the IQ3_XXS GGUF: 28-31 -> 37-41 tok/s, and 22-23 -> 29-30 at `--ctx 131072`.
 
+- **nemochonk on compute 7.0: a decode step over every key takes the plain split attention.** Below the DSA's
+  topk (2048 keys) a decode step attends to all of them, and `NC_ATTN_DMMA`'s kernel scores them with f16
+  products that a V100 can only emulate with shuffles. There it now goes to the plain split kernel, as with
+  `NC_ATTN_DMMA=0`, but the DSA's gathered keys and the prompt keep `NC_ATTN_DMMA`'s kernels, so the keys a query
+  attends to don't change (`NC_ATTN_DMMA=0` turns the selection off). V100, Mistral 5 Nano through `coli serve`,
+  12 alternating launches: decode 64.3 -> 68.4 tok/s; two 5.9K-token prompts give the same text byte for byte.
+  `NC_ATTN_DMMA_DENSE=1` keeps the old path; other cards and HIP don't change.
 - **Qwen4-35B-A3B on an 8 GB card, CUDA: the card goes to the experts.** At `--ctx 131072` the chain's
   K/V mirrors started at 65536 positions (2.2 GiB) and left 0.28 GB for the experts, 249 of 10240, 40 % of
   a decode step's routes on the card. The mirrors now start lower, down to 8192 positions, while the card

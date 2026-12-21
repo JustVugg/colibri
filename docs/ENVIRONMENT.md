@@ -1224,6 +1224,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_SPLIT_ATTN` | 1 | Decode: the attention over the keys split across blocks and merged. 0: one block a head (and the K/V in f32). |
 | `NC_ATTN_TC` | 1 | Prompt: the attention on f16 tensor cores (mma.sync). 0: the plain kernel (and the K/V in f32). |
 | `NC_ATTN_DMMA` | 1 | Decode: the split attention's scores on f16 tensor cores. 0: the plain kernel. |
+| `NC_ATTN_DMMA_DENSE` | 1; 0 on compute 7.0 | Decode with `NC_ATTN_DMMA` on: a step that attends to every key (up to the DSA's topk) on the tensor-core kernel too. 0: the plain split kernel for those steps; the DSA's gathered keys and the prompt keep the tensor-core kernel. |
 | `NC_ATTN_KS4` | 1 | Decode: the split attention reads four keys a step. 0: one. |
 | `NC_ATTN_ROWS` | 64 | Prompt: query rows a block of the attention (16 or more). |
 | `NC_ATTN_SPLITS` | 8 | Decode: the attention's splits per multiprocessor (at most 1000 in all). |
