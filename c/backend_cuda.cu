@@ -7712,6 +7712,50 @@ __global__ static void f32_few_rows_k(float *__restrict__ y, const float *__rest
         __syncthreads();
     }
 }
+/* f32_few_rows_k with the rows' trees at once: every (row, output) sum in shared memory, the steps across the waves
+ * (128, 64, 32 apart) for all of them between three barriers, then a wave a row the steps within it by shuffles: each
+ * sum the same partials added in the same pairs, so the same bits; f32_few_rows_k ran a row's tree after another's,
+ * eight barriers each (O * F32_FEW_ROWS * 256 floats of shared memory: O <= 4) */
+__global__ static void __launch_bounds__(256) f32_few_rows2_k(float *__restrict__ y, const float *__restrict__ x, const float *__restrict__ w,
+                                                             int I, int O, int S) {
+    COLI_PDL_WAIT();
+    extern __shared__ float part[];   /* [row * O + o][256] */
+    const int s0 = blockIdx.x * F32_FEW_ROWS, nr = min(F32_FEW_ROWS, S - s0), t = threadIdx.x;
+    float sum[F32_FEW_ROWS][4];
+    #pragma unroll
+    for (int r = 0; r < F32_FEW_ROWS; r++)
+        #pragma unroll
+        for (int o = 0; o < 4; o++) sum[r][o] = 0.0f;
+    for (int i = t; i < I; i += 256) {
+        float wv[4];
+        #pragma unroll
+        for (int o = 0; o < 4; o++) wv[o] = o < O ? w[(size_t)o * I + i] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < F32_FEW_ROWS; r++) if (r < nr) {
+            const float xv = x[(size_t)(s0 + r) * I + i];
+            #pragma unroll
+            for (int o = 0; o < 4; o++) if (o < O) sum[r][o] += xv * wv[o];
+        }
+    }
+    const int np = nr * O;
+    #pragma unroll
+    for (int r = 0; r < F32_FEW_ROWS; r++)
+        #pragma unroll
+        for (int o = 0; o < 4; o++) if (r < nr && o < O) part[(r * O + o) * 256 + t] = sum[r][o];
+    __syncthreads();
+    for (int n = 128; n >= 32; n >>= 1) {
+        if (t < n) for (int q = 0; q < np; q++) part[q * 256 + t] += part[q * 256 + t + n];
+        __syncthreads();
+    }
+    const int lane = t & 31, r = t >> 5;
+    if (r >= nr) return;
+    for (int o = 0; o < O; o++) {
+        float v = part[(r * O + o) * 256 + lane];
+        #pragma unroll
+        for (int n = 16; n; n >>= 1) v += __shfl_down(v, n, 32);
+        if (lane == 0) y[(size_t)(s0 + r) * O + o] = v;
+    }
+}
 #endif
 
 /* gemv_i8_w4's split partials on HIP: a buffer a stream that stays for the process, grown (the stream
@@ -7947,6 +7991,12 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
     }
     if (t->fmt == 0 && S > GEMV_I8_MAX_S && t->O <= F32_FEW_MAX) {   /* few outputs, a chunk's rows: a block a row */
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        static int tw = -1;   /* COLI_CUDA_F32_FEW_TREES=0: a row's tree after another's (f32_few_rows_k) */
+        if (tw < 0) { const char *e = getenv("COLI_CUDA_F32_FEW_TREES"); tw = !(e && *e == '0'); }
+        if (tw && t->O <= 4)
+            coli_launch(f32_few_rows2_k, dim3((unsigned)((S + F32_FEW_ROWS - 1) / F32_FEW_ROWS)), 256,
+                        (size_t)F32_FEW_ROWS * t->O * 256 * sizeof(float), st, y_dev, x_dev, (const float *)t->weights, t->I, t->O, S);
+        else
         coli_launch(f32_few_rows_k, dim3((unsigned)((S + F32_FEW_ROWS - 1) / F32_FEW_ROWS)), 256, 0, st, y_dev, x_dev,
                     (const float *)t->weights, t->I, t->O, S);
 #else
