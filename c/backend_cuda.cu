@@ -7033,6 +7033,46 @@ __global__ static void f32_few_k(float *__restrict__ y, const float *__restrict_
     }
     if ((int)threadIdx.x < O) y[(size_t)s * O + threadIdx.x] = partial[threadIdx.x][0];
 }
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+/* f32_few_k with F32_FEW_ROWS rows a block (the last block's fewer): the weights read once for all of them, each row's
+ * sums f32_few_k's (the same thread's inputs in the same order, the same tree), so the same bits. Radeon 8060S, 4 x
+ * 10240 at 2048 rows: 1.57-1.67 -> 1.14-1.24 ms (on an RTX PRO 4000 0.24 -> 0.36: CUDA keeps a row a block) */
+#define F32_FEW_ROWS 8
+__global__ static void f32_few_rows_k(float *__restrict__ y, const float *__restrict__ x, const float *__restrict__ w, int I, int O, int S) {
+    COLI_PDL_WAIT();
+    const int s0 = blockIdx.x * F32_FEW_ROWS, nr = min(F32_FEW_ROWS, S - s0);
+    float sum[F32_FEW_ROWS][F32_FEW_MAX];
+    #pragma unroll
+    for (int r = 0; r < F32_FEW_ROWS; r++)
+        #pragma unroll
+        for (int o = 0; o < F32_FEW_MAX; o++) sum[r][o] = 0.0f;
+    for (int i = threadIdx.x; i < I; i += blockDim.x) {
+        float wv[F32_FEW_MAX];
+        #pragma unroll
+        for (int o = 0; o < F32_FEW_MAX; o++) wv[o] = o < O ? w[(size_t)o * I + i] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < F32_FEW_ROWS; r++) if (r < nr) {
+            const float xv = x[(size_t)(s0 + r) * I + i];
+            #pragma unroll
+            for (int o = 0; o < F32_FEW_MAX; o++) if (o < O) sum[r][o] += xv * wv[o];
+        }
+    }
+    __shared__ float partial[F32_FEW_MAX][256];
+    for (int r = 0; r < nr; r++) {
+        #pragma unroll
+        for (int o = 0; o < F32_FEW_MAX; o++) if (o < O) partial[o][threadIdx.x] = sum[r][o];
+        __syncthreads();
+        for (int n = blockDim.x >> 1; n; n >>= 1) {
+            if (threadIdx.x < n)
+                #pragma unroll
+                for (int o = 0; o < F32_FEW_MAX; o++) if (o < O) partial[o][threadIdx.x] += partial[o][threadIdx.x + n];
+            __syncthreads();
+        }
+        if ((int)threadIdx.x < O) y[(size_t)(s0 + r) * O + threadIdx.x] = partial[threadIdx.x][0];
+        __syncthreads();
+    }
+}
+#endif
 
 /* gemv_i8_w4's split partials on HIP: a buffer a stream that stays for the process, grown (the stream
  * synchronized first) when a call needs more. The stream-ordered allocator gave each call its own
@@ -7263,7 +7303,12 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
         return cuda_ok(cudaGetLastError(), "chain f32 gemv launch");
     }
     if (t->fmt == 0 && S > GEMV_I8_MAX_S && t->O <= F32_FEW_MAX) {   /* few outputs, a chunk's rows: a block a row */
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        coli_launch(f32_few_rows_k, dim3((unsigned)((S + F32_FEW_ROWS - 1) / F32_FEW_ROWS)), 256, 0, st, y_dev, x_dev,
+                    (const float *)t->weights, t->I, t->O, S);
+#else
         coli_launch(f32_few_k, dim3((unsigned)S), 256, 0, st, y_dev, x_dev, (const float *)t->weights, t->I, t->O);
+#endif
         return cuda_ok(cudaGetLastError(), "chain f32 few-outputs launch");
     }
     /* COLI_CUDA_F8_TILES=1 (DeepSeek V4's checkpoint on its CUDA chain sets it): a prompt chunk's rows of an fp8 matrix
