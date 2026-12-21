@@ -6284,6 +6284,56 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
     return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch");
 }
+/* f32 rows split into f16 pairs (hi = the value rounded, lo = what that left, rounded) and laid out three times along
+ * K: rows of x as hi, lo, hi (w 0), of a weight matrix as hi, hi, lo (w 1), so one f16 product over 3 K sums
+ * x_hi w_hi + x_lo w_hi + x_hi w_lo: the f32 product to about 2^-21 of each term (x_lo w_lo left out). 4 values a thread */
+__global__ static void __launch_bounds__(256) pfg_split_k(const float4 *__restrict__ x, long long rows, int I, uint2 *__restrict__ d, int ld, int w) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x, per = I / 4;
+    if (i >= rows * per) return;
+    const long long r = i / per;
+    const int k = (int)(i - r * per) * 4;
+    const float4 v = x[r * per + k / 4];
+    const __half h0 = hcg_h(v.x), h1 = hcg_h(v.y), h2 = hcg_h(v.z), h3 = hcg_h(v.w);
+    const uint2 hi = make_uint2(bd_h2u(__halves2half2(h0, h1)), bd_h2u(__halves2half2(h2, h3)));
+    const uint2 lo = make_uint2(bd_h2u(__halves2half2(hcg_h(v.x - __half2float(h0)), hcg_h(v.y - __half2float(h1)))),
+                                bd_h2u(__halves2half2(hcg_h(v.z - __half2float(h2)), hcg_h(v.w - __half2float(h3)))));
+    uint2 *row = d + (size_t)r * ld / 4 + k / 4;
+    row[0] = hi;
+    row[I / 4] = w ? hi : lo;
+    row[2 * (I / 4)] = w ? lo : hi;
+}
+/* COLI_CUDA_PFG_F32W=0: a prompt chunk's float matrices (the router) on the f32 GEMM */
+static int pfg_f32w_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_F32W"); on = !(e && *e == '0'); }
+    return on;
+}
+/* y = x W^T for a prompt chunk's rows of a float matrix (the router: 256 outputs of 2048) on gfx11's f16 matrix cores
+ * as three f16 products (pfg_split_k), f32 sums: 1 done, 0 not taken */
+static int pfg_f32w(ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
+    const int I = t->I, O = t->O, K = 3 * I;
+    int dev = -1;
+    if (!pfg_f32w_on() || t->fmt != 0 || t->scales || S < 96 || O < 64 || I % 64 || ((uintptr_t)x & 15) || ((uintptr_t)t->weights & 15) ||
+        cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev) || dev >= 64) { (void)cudaGetLastError(); return 0; }
+    static void *buf[64]; static size_t cap[64];
+    const int ld = K + 64;
+    const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
+    if (cap[dev] < need) {
+        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
+        cap[dev] = need;
+    }
+    uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]), *wh = reinterpret_cast<uint2 *>(reinterpret_cast<char *>(buf[dev]) + xb);
+    const long long nx = (long long)S * (I / 4), nw = (long long)O * (I / 4);
+    coli_launch(pfg_split_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), (long long)S, I, xh, ld, 0);
+    coli_launch(pfg_split_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(t->weights), (long long)O, I, wh, ld, 1);
+    const _Float16 *X = reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
+    const unsigned mt = (unsigned)((S + pfg::BM - 1) / pfg::BM);
+    if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, K, O, 0, ld, ld);
+    else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, K, O, 0, ld, ld);
+    return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch (float weights, three products)");
+}
 /* y (S rows of O <= 8) = xh W^T from f16 rows (xh, I halves a row) and float weights (fmt 0: a hyper-connection's
  * inject): a wave a row, a lane eight inputs a step, the sums down the wave */
 __global__ static void __launch_bounds__(256) pfg_few_k(const _Float16 *__restrict__ xh, const float *__restrict__ W, float *__restrict__ y,
@@ -7702,6 +7752,9 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
         else coli_launch(tcg_dense_k<4>, g, 128, 0, st, y_dev, x_dev, w, t->scales, t->gs, S, t->I, t->O);
         return cuda_ok(cudaGetLastError(), "chain tensor-core gemm launch");
     }
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    if (t->fmt == 0 && pfg_f32w(t, y_dev, x_dev, S, st)) return 1;
+#endif
     if (t->fmt == 0 && S > GEMV_I8_MAX_S && t->O >= 16)   /* a decode step's rows keep quant_matmul's bits, as a single gate row does */
         return f32_gemm_launch(ctx, y_dev, x_dev, (const float *)t->weights, S, t->I, t->O, st);
     if (t->fmt == 0 && S <= GEMV_I8_MAX_S && t->O <= 512 && t->I >= 1024) {   /* few outputs, long rows: quant_matmul's bits */
