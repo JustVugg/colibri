@@ -10,9 +10,11 @@ is the reference client from the issue — not merely that the handler returns 2
   - `x-api-key` auth, which is how Anthropic clients authenticate — Bearer keeps working;
   - the Anthropic error envelope, which is not the OpenAI one.
 """
+import io
 import json
 import os
 import re
+import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -819,8 +821,8 @@ class MessagesHTTPTest(unittest.TestCase):
     def test_error_types_follow_the_status(self):
         code, payload = self.error_of(lambda: self.post(self.base_body(), {"x-api-key": "no"}))
         self.assertEqual((code, payload["error"]["type"]), (401, "authentication_error"))
-        code, payload = self.error_of(lambda: self.post(self.base_body(model="other")))
-        self.assertEqual((code, payload["error"]["type"]), (404, "not_found_error"))
+        code, payload = self.error_of(lambda: self.post(self.base_body(model=7)))
+        self.assertEqual((code, payload["error"]["type"]), (400, "invalid_request_error"))
         self.engine.script = None                  # iterating None: the engine call fails
         code, payload = self.error_of(lambda: self.post(self.base_body()))
         self.assertEqual((code, payload["type"], payload["error"]["type"]),
@@ -837,11 +839,40 @@ class MessagesHTTPTest(unittest.TestCase):
 
     def test_openai_error_envelope_is_unchanged(self):
         code, payload = self.error_of(lambda: self.post(
-            {"model": "other", "messages": [{"role": "user", "content": "x"}]},
+            {"model": 7, "messages": [{"role": "user", "content": "x"}]},
             path="/v1/chat/completions"))
-        self.assertEqual(code, 404)
+        self.assertEqual(code, 400)
         self.assertEqual(payload["error"]["type"], "invalid_request_error")
         self.assertNotIn("type", payload)
+
+    def test_any_model_name_reaches_the_served_model(self):
+        """#3436: the chat shows "Qwen4-35b-A3b" for qwen4-35b-a3b-colibri, a client set up
+        with that name got a 404. One gateway serves one model: every name reaches it, the
+        answer carries the served id, and each other name is logged once."""
+        names = ("Qwen4-35b-A3b", "claude-haiku-4-5", "Qwen4-35b-A3b", None, "")
+        err = io.StringIO()
+        with patch.object(sys, "stderr", err):
+            for name in names:
+                body = self.base_body()
+                if name is None:
+                    del body["model"]
+                else:
+                    body["model"] = name
+                with self.post(body) as response:
+                    self.assertEqual(response.status, 200, name)
+                    self.assertEqual(json.load(response)["model"], "test-model", name)
+            chat = {"model": "gpt-4o", "max_tokens": 8, "messages": [{"role": "user", "content": "x"}]}
+            with self.post(chat, path="/v1/chat/completions") as response:
+                self.assertEqual(json.load(response)["model"], "test-model")
+        logged = [line for line in err.getvalue().splitlines() if "named the model" in line]
+        self.assertEqual(len(logged), 3, logged)
+        self.assertIn("'Qwen4-35b-A3b'", logged[0])
+        self.assertIn("test-model", logged[0])
+
+    def test_a_model_that_is_not_a_string_is_refused(self):
+        code, payload = self.error_of(lambda: self.post(self.base_body(model=["test-model"])))
+        self.assertEqual(code, 400)
+        self.assertIn("`model` must be a string", payload["error"]["message"])
 
     def test_count_tokens_estimates_without_generating(self):
         body = {"model": "test-model", "system": "Be brief.",

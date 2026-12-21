@@ -192,11 +192,12 @@ class ResponsesDisconnectTest(unittest.TestCase):
 
     def test_upstream_validation_error_cleans_up_request_monitor(self):
         engine, endpoint, path = self.harness(True, ScriptedEngine())
-        req = Request(endpoint.geturl() + path, data=json.dumps({"input": "hello", "model": "unknown"}).encode(), headers={
+        # any model name reaches the served model (#3436): one that is not a string is the refusal
+        req = Request(endpoint.geturl() + path, data=json.dumps({"input": "hello", "model": 7}).encode(), headers={
             "Content-Type": "application/json", "Authorization": "Bearer secret"})
         with self.assertRaises(HTTPError) as caught:
             urlopen(req, timeout=3)
-        self.assertEqual(caught.exception.code, 404)
+        self.assertEqual(caught.exception.code, 400)
         self.assertEqual(engine.calls, [])
         self.assert_watchers_finished()
 

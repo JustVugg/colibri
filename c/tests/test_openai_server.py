@@ -6001,11 +6001,11 @@ class KeepAliveFramingTest(unittest.TestCase):
         self.assertEqual(status, 200, "the 401's unread body desynchronised the connection")
         self.assertEqual(json.loads(payload)["object"], "chat.completion")
 
-    def test_unknown_model_does_not_desync_the_next_request(self):
+    def test_refused_model_does_not_desync_the_next_request(self):
         server = self._server()
         conn = self._conn(server)
-        status, _ = self._post(conn, body=dict(self.CHAT, model="nope"))
-        self.assertEqual(status, 404)
+        status, _ = self._post(conn, body=dict(self.CHAT, model=["nope"]))
+        self.assertEqual(status, 400)
         status, _ = self._post(conn)
         self.assertEqual(status, 200)
 
@@ -6087,10 +6087,11 @@ class KeepAliveFramingTest(unittest.TestCase):
     def test_body_under_a_raised_cap_is_read(self):
         """A body over the 4 MiB default but under a raised MAX_BODY gets past the size check."""
         server = self._server()
-        body = dict(self.CHAT, model="other", pad="x" * (5 << 20))
+        body = dict(self.CHAT, model=7, pad="x" * (5 << 20))
         with patch.object(openai_server, "MAX_BODY", 8 << 20):
-            status, _ = self._post(self._conn(server), body)
-        self.assertEqual(status, 404)   # the model check, after the body was read
+            status, raw = self._post(self._conn(server), body)
+        self.assertEqual(status, 400)   # the model check, after the body was read
+        self.assertIn(b"`model` must be a string", raw)
 
     # --- a streaming 200 is close-framed, and says so ------------------------------------
 
