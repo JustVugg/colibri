@@ -134,6 +134,7 @@ typedef struct {
      * dm_banks banks in dm_stage, dm_bank each staged layer's (-1: none) */
     CcExpert *dm_hostb; int *dm_partb, *dm_fro, *dm_frn, *dm_bank; CcFetch *dm_fr; CcBuf *dm_tabb, *dm_stage;
     int dm_stage_off, dm_banks; unsigned long long dm_staged, dm_stage_bytes;
+    int dm_stage_cap;   /* a GGUF's staging held fewer than a layer's host-pool experts (the rest the host's step); 0 every one */
     unsigned long long hp_follows, hp_joined, hp_left; double hp_ms;   /* the pool following the residents */
     /* a chunk of up to Q36CC_ROUTED_ROWS rows (dm_routed) copies only the experts its rows route
      * to: dm_frx each expert's first region in dm_fr (-1: none), dm_used and dm_rfr a layer's list */
@@ -1976,6 +1977,7 @@ static size_t q36cc_mirror_held(Q36CChain *ch, Model *m) {
 /* The staged table of a GGUF's experts (q36cc_stage_table): each layer's experts in the host pool
  * at slots of the largest layer's three matrices, 256-byte aligned each; one copy an expert where
  * its gate and up end on 256 bytes (its rows back to back as the RAM holds them), else three. */
+#define Q36CC_STAGE_PART_LEAST 32   /* a partial staging's fewest experts a layer */
 static int q36cc_stage_table_gguf(Q36CChain *ch, Model *m) {
     Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts;
     size_t ne = (size_t)L * E, stride = 0;
@@ -2006,8 +2008,23 @@ static int q36cc_stage_table_gguf(Q36CChain *ch, Model *m) {
      * they grow (q36cc_stage_drop). Kept for every model, Qwen3.6 UD-Q4_K_M with 7 GiB free kept
      * 1.3 GB that no one had set aside and found none to stage in: 97 tok/s for any prompt. */
     size_t fb = 0, tb = 0, full = q36cc_mirror_bytes(m, qwen36_max_ctx()), held = q36cc_mirror_held(ch, m);
-    size_t left = full > held ? full - held : 0, need = (size_t)(hmax ? hmax : 1) * stride;
-    if (!ch->dm_stage && coli_cuda_mem_info(ch->dev, &fb, &tb) && fb < need + left + ((size_t)256 << 20)) return 0;
+    size_t left = full > held ? full - held : 0;
+    if (ch->dm_stage_cap > 0 && hmax > ch->dm_stage_cap) hmax = ch->dm_stage_cap;
+    size_t need = (size_t)(hmax ? hmax : 1) * stride;
+    const size_t keep = left + ((size_t)256 << 20);
+    if (!ch->dm_stage && coli_cuda_mem_info(ch->dev, &fb, &tb) && fb < need + keep) {
+        /* not every host-pool expert of the fullest layer fits beside the mirrors' room: as many as do, the others
+         * the host's step (dm_partb). An 8 GB card with Qwen3.6 UD-Q4_K_M at a 32K context had room for 150 of its
+         * ~210, and its 12.5K prompt ran every one on the host's step instead: 254 s. Q36_STAGE_PART=0: none then */
+        static int part = -1;
+        if (part < 0) { const char *e = getenv("Q36_STAGE_PART"); part = !(e && *e == '0'); }
+        const size_t fit = stride && fb > keep ? (fb - keep) / stride : 0;
+        if (!part || fit < Q36CC_STAGE_PART_LEAST || (int)fit >= hmax) return 0;
+        fprintf(stderr, "[chain] qwen36: a prompt chunk stages %zu of a layer's up to %d host-pool experts (%.2f GB free, "
+                        "%.2f GB kept for the mirrors); the others go to the host's step (Q36_STAGE_PART=0: none staged)\n",
+                fit, hmax, fb / 1073741824.0, left / 1073741824.0);
+        hmax = ch->dm_stage_cap = (int)fit;
+    }
     if (!stride || !q36cc_stage_reserve(&ch->dm_stage, (size_t)(hmax ? hmax : 1) * stride) ||
         !cc_reserve(&ch->dm_tabb, ne * sizeof(CcExpert), CC_DEV)) return 0;
     const char *base = (const char *)cc_dev_addr(ch->dm_stage);
@@ -2217,8 +2234,15 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
     return 1;
 }
 /* layer i's table and whether some of its experts are elsewhere (the host's), for a step of n rows */
+/* a partial staging (dm_stage_cap) leaves the host some of a chunk's experts anyway: a chunk of up to this many rows
+ * stages none, its residents on the device and the rest on the host at once (q36cc_chunk_hyb). A 41-token prompt copied
+ * 160 experts of each of the 40 layers over the bus: 0.77 -> 1.02 s */
+#define Q36CC_PART_STAGE_ROWS 128
+static int q36cc_staged_chunk(const Q36CChain *ch, int n) {
+    return n > (ch->dm_stage_cap > 0 ? Q36CC_PART_STAGE_ROWS : Q36CC_STAGE_ROWS) && !ch->dm_stage_off && ch->dm_stage && ch->dm_tabb;
+}
 static CcBuf *q36cc_dm_tab(Q36CChain *ch, int i, int n, int *part) {
-    if (n > Q36CC_STAGE_ROWS && !ch->dm_stage_off && ch->dm_stage && ch->dm_tabb) { *part = ch->dm_partb[i]; return ch->dm_tabb; }
+    if (q36cc_staged_chunk(ch, n)) { *part = ch->dm_partb[i]; return ch->dm_tabb; }
     *part = ch->dm_part[i];
     return ch->dm_tab;
 }
@@ -2228,7 +2252,21 @@ static int q36cc_banks(const Q36CChain *ch) { return ch->dm_banks > 1 ? ch->dm_b
 /* whether layer i of a step on table tab stages its experts, and the copy of the skip-th such layer
  * from layer i on (1: the first) into its bank in the staging (none: nothing to copy); with one
  * bank the calls are fetch, fetch_wait and fetch_done, with two their _at ones */
-static int q36cc_stages(Q36CChain *ch, CcBuf *tab, int i) { return tab == ch->dm_tabb && ch->dm_frn[i] > 0 && !ch->dm_partb[i]; }
+/* A prompt chunk's layer with experts in neither the card nor the staging (a GGUF's): its residents and staged experts on
+ * the device and the others on the host at once, each of those read once for all its rows (moe_gq_run), instead of the
+ * whole layer on the host's step a token at a time. An 8 GB card with Qwen3.6 UD-Q4_K_M: every layer such, a 12.5K
+ * prompt 254 s. Q36_CHUNK_HYBRID=0: such a layer the host's step */
+static int q36cc_chunk_hyb_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q36_CHUNK_HYBRID"); on = !(e && *e == '0'); }
+    return on;
+}
+static int q36cc_chunk_hyb(const Q36CChain *ch, int n) {
+    return n > Q36CC_STAGE_ROWS && ch->dm_fmt >= 100 && q36cc_chunk_hyb_on();
+}
+static int q36cc_stages(Q36CChain *ch, CcBuf *tab, int i) {
+    return tab == ch->dm_tabb && ch->dm_frn[i] > 0 && (!ch->dm_partb[i] || (ch->dm_fmt >= 100 && q36cc_chunk_hyb_on()));
+}
 static int q36cc_stage_from(Q36CChain *ch, Model *m, int i, int skip) {
     for (; i < m->c.n_layers; i++) {
         if (!q36cc_stages(ch, ch->dm_tabb, i) || --skip) continue;
@@ -2323,9 +2361,30 @@ static int q36cc_dm_serve(Q36CChain *ch, Model *m, int i, int n, unsigned v) {
     double t1 = tm_now();
     const int *ids = (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * n * K;
     const float *w = (const float *)cc_ptr(ch->dm_wd) + (size_t)i * n * K, *x = (const float *)cc_ptr(ch->h2d);
+    /* a prompt chunk on the staged table: the staged experts are the device's too */
+    const int stb = q36cc_staged_chunk(ch, n) && ch->dm_hostb;
+    if (q36cc_chunk_hyb(ch, n)) {   /* the chunk's misses at once, each expert read once for its rows */
+        int *mi = malloc((size_t)n * K * sizeof(int));
+        uint8_t *seen = calloc((size_t)E, 1);
+        if (!mi || !seen) { free(mi); free(seen); return 0; }
+        for (int r = 0; r < n * K; r++) {
+            const int e = ids[r];
+            const size_t j = (size_t)i * E + e;
+            if (e < 0 || ch->dm_res[j] || (stb && ch->dm_hostb[j].g)) { mi[r] = -1; continue; }
+            mi[r] = e; ch->dm_pairs++;
+            if (!seen[e]) { seen[e] = 1; Slot *sl = expert_hold(m, i, e); tier_offer_slot(m, i, e, sl); slot_release(sl); }
+        }
+        memset(ch->host_routed, 0, (size_t)n * D * sizeof(float));
+        moe_gq_run(m, i, x, n, ch->host_routed, mi, w);
+        free(mi); free(seen);
+    } else
     for (int s = 0; s < n; s++) {
         uint32_t mask = 0; int any = 0;
-        for (int k = 0; k < K; k++) { int e = ids[s * K + k]; if (e < 0 || ch->dm_res[(size_t)i * E + e]) mask |= 1u << k; else { any = 1; ch->dm_pairs++; } }
+        for (int k = 0; k < K; k++) {
+            int e = ids[s * K + k];
+            if (e < 0 || ch->dm_res[(size_t)i * E + e] || (stb && ch->dm_hostb[(size_t)i * E + e].g)) mask |= 1u << k;
+            else { any = 1; ch->dm_pairs++; }
+        }
         float *o = ch->host_routed + (size_t)s * D;
         memset(o, 0, (size_t)D * sizeof(float));
         if (any) qt_cpu_misses(m, i, x + (size_t)s * D, ids + s * K, w + s * K, mask, o, ch->dm_g, ch->dm_u, ch->dm_hh);
@@ -2679,11 +2738,14 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             const int routed_l = E > 0 && !q36_dense_l(c, i);   /* a Flint dense layer: its MLP only */
             int dpart = 0;
             if (dm && routed_l) (void)q36cc_dm_tab(ch, i, n, &dpart);
-            if (ok && dm && routed_l && (n <= Q36CC_DM_ROWS || !dpart)) {   /* routed in the frame, the residents (and a prompt chunk's
+            if (ok && dm && routed_l && (n <= Q36CC_DM_ROWS || !dpart || q36cc_chunk_hyb(ch, n))) {   /* routed in the frame, the residents (and a prompt chunk's
                                                               * host pool) here; a hybrid layer's host share once the next is recorded */
                 unsigned v = 0;
                 ch->dm_ran[i] = 1;
-                ok = q36cc_dm_layer(ch, m, l, i, n, &v);
+                /* a short chunk's staged layer waits for the device after its router (q36cc_dm_layer): the hybrid
+                 * layer before it served first, or the device would wait for that host's rows */
+                if (ok && pend_v && ch->dm_routed && n > Q36CC_DM_ROWS) { ok = q36cc_dm_serve(ch, m, pend_i, n, pend_v); pend_v = 0; }
+                ok = ok && q36cc_dm_layer(ch, m, l, i, n, &v);
                 if (!v) dm_ids_defer = 1;
                 if (ok && pend_v) ok = q36cc_dm_serve(ch, m, pend_i, n, pend_v);
                 pend_i = i; pend_v = v; routed = ch->dm_y; pending = 1;

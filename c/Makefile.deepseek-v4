@@ -219,6 +219,12 @@ V4_CUDA_GENCODE = -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,c
                   -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 \
                   -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 \
                   -gencode arch=compute_90,code=compute_90
+else ifeq ($(CUDA_ARCH),portable-arm)
+# The aarch64 release's set (the Makefile's portable-arm): GH200 (sm_90), GB200 (sm_100), Jetson Thor (sm_110), the
+# GB10 of a DGX Spark (sm_121) and a compute_90 PTX; CUDA >= 13.0
+V4_CUDA_GENCODE = -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
+                  -gencode arch=compute_110,code=sm_110 -gencode arch=compute_121,code=sm_121 \
+                  -gencode arch=compute_90,code=compute_90
 else
 V4_CUDA_GENCODE = -arch=$(CUDA_ARCH)
 endif
@@ -237,8 +243,12 @@ V4_WIN_EXTRA_OBJS += backend_cuda_dsv4.o
 # driver package (and WSL2's /usr/lib/wsl/lib) ships libcuda.so.1 but often no
 # libcuda.so dev symlink. rpath so the binary finds the toolkit's libcudart /
 # libcublasLt without an ld.so.conf entry.
-LDFLAGS += -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -Wl,-rpath,$(CUDA_HOME)/lib64 \
-           -lcudart -lcuda -lcublasLt -lstdc++
+# CUDA_STATIC=1 (a release's engine package, tools/release_components.py): the CUDA runtime linked in, with NO_TC=1
+# no cuBLASLt either, so the engine needs only the driver's libcuda.
+CUDA_STATIC ?= 0
+V4_CUDART = $(if $(filter 1,$(CUDA_STATIC)),-lcudart_static -ldl -lrt -lpthread,-Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart)
+V4_CUBLASLT = $(if $(filter 1,$(NO_TC)),,-lcublasLt)
+LDFLAGS += -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs $(V4_CUDART) -lcuda $(V4_CUBLASLT) -lstdc++
 endif
 endif
 
@@ -282,7 +292,8 @@ endif
 V4_CUT_OBJS ?=
 ifneq ($(strip $(V4_CUT_OBJS)),)
 CFLAGS += -DCOLI_CUDA
-LDFLAGS += -lcublas
+# CUDA_STATIC=1: no cuBLAS (the tier calls none; a release's package needs only the driver)
+LDFLAGS += $(if $(filter 1,$(CUDA_STATIC)),,-lcublas)
 endif
 VK ?= 0
 GLSLC ?= glslc

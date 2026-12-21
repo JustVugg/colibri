@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -2047,6 +2047,11 @@ jobs:
           /tmp/tt16
           gcc -O3 -march=x86-64-v3 -fopenmp -I. tests/test_tile16.c -o /tmp/tt16v3 -lm
           /tmp/tt16v3
+          # the host pool's IQ1_S / IQ1_M / IQ2_XXS rows against a Q8_K activation: with pdep (x86-64-v3 has BMI2) and without
+          gcc -O3 -march=x86-64-v3 -I. tests/test_iq_q8k.c -o /tmp/tiq -lm
+          /tmp/tiq
+          gcc -O3 -march=x86-64-v3 -mno-bmi2 -I. tests/test_iq_q8k.c -o /tmp/tiqnb -lm
+          /tmp/tiqnb
           # Q2_K's fused row kernel against the unpack + gq_dot_i8 path: the same two ISAs
           gcc -O3 -march=native -fopenmp -I. tests/test_gq_q2_k.c -o /tmp/tq2k -lm
           /tmp/tq2k
@@ -2136,6 +2141,14 @@ jobs:
           # rotation): the engine's rows within 1e-4 of the numpy reference's; the same tower in
           # the release's names through tools/ml4_mmproj.py gives that file tensor for tensor
           make mistral-vision-check
+      - name: nemochonk tiny reference (tools/make_nemochonk_tiny.py)
+        # The float32 Torch reference for Mistral 5 Nano (GGUF arch nemochonk) and its tiny GGUF
+        # fixture: the tests generate their own fixtures, pin the GGUF layout and the ref.json
+        # format, and check the reference's invariants. No engine yet; the cross-check against
+        # llama.cpp is not run here. Pure Python loops, about 25 s.
+        run: |
+          cd c
+          python3 -m unittest tests.test_nemochonk_tiny -v
       - name: Oracle allowance and failure regressions
         run: |
           cd c

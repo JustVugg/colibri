@@ -180,6 +180,7 @@ Starting colibri
 | **DeepSeek V4.1 Flash** (552B): зрение и инструменты, без конвертации, но с разовой подготовкой | 510 GB | около 18 GB плюс кэш экспертов (пик 24.8 GB при 8 на слой) | Vulkan | 0.21-0.24 tok/s (сервер CPU на 16 потоков, который держит 68% экспертов) |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
 
 <a id="from-a-gguf"></a>
 

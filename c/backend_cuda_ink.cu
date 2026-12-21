@@ -2,8 +2,10 @@
  * One warp per output row, both operands rounded to bf16, f32 accumulate:
  * the same numeric contract as the CPU vdpbf16ps path (matmul_h), so GPU
  * and CPU runs stay closely comparable. */
-#include <cuda_runtime.h>
+#include "backend_gpu_compat.h"   /* nvcc: the CUDA runtime; hipcc (HIP=1): its HIP names */
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
 #include <cuda_bf16.h>
+#endif
 #include <stdio.h>
 #include "backend_cuda_ink.h"
 #include "cuda_uma.h"

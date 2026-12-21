@@ -287,9 +287,15 @@ class ImagesEndpointTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Access-Control-Allow-Origin"), "http://localhost:5173")
 
-    def test_wrong_model_is_404(self):
-        status, _h, _raw = self.gw.generate(prompt="x", model="gpt-image-1")
-        self.assertEqual(status, 404)
+    def test_any_model_name_reaches_the_served_model(self):
+        # one gateway serves one model (#3436): a client's own name for it, OpenAI's default
+        # among them, is answered by it; a name that is not a string is refused
+        status, _h, raw = self.gw.generate(prompt="x", model="gpt-image-1")
+        self.assertEqual(status, 200, raw)
+        status, _h, raw = self.gw.generate(prompt="x", model=7)
+        status, error = self.error(status, raw)
+        self.assertEqual(status, 400)
+        self.assertIn("`model` must be a string", error["message"])
 
     def test_engine_error_before_any_frame_is_an_http_error(self):
         status, _h, raw = self.gw.generate(prompt="__stub_error__", size="256x256")

@@ -111,6 +111,13 @@ static int v41u_seg_env(void) {
     if (seg < 0) { const char *e = getenv("COLI_CUDA_V41_SEG"); seg = e && atoi(e) > 0 ? atoi(e) : 16384; }
     return seg;
 }
+/* V41_CUDA_MULTI (on; 0 off): the matmuls of a step that read the same rows (wq_a and wkv, the shared expert's w1 and
+ * w3) in one launch, and a decode row's wo_a groups six a launch (cc_matmul_n_ew, cc_matmul_nx: the same bits) */
+static int v41u_multi_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_MULTI"); on = !(e && *e == '0'); }
+    return on;
+}
 static int v41u_rows_env(void) {
     static int rows = -1;
     if (rows < 0) { const char *e = getenv("COLI_CUDA_V41_ROWS"); rows = e && atoi(e) > 0 ? atoi(e) : 256; }
@@ -341,7 +348,12 @@ static int v41u_pre(V41U *ch, Model *m, ColiCudaTensor *fn, size_t hco, CcBuf *h
     Cfg *c = &m->c; const int H = c->hc_mult, D = c->dim, HD = H * D, nm = (2 + H) * H, hr = 2 * H + H * H;
     CcMhc sp = {n, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, (int)hco, 0, c->norm_eps, c->hc_eps, 0.f};
     CcMhc co = sp;
-    return cc_ops()->matmul(fn, ch->xs, 0, ch->mix, 0, n) && cc_mhc(CC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp) &&
+    /* the mix and the split in one launch where the backend takes them (the same bits; V41_MHC_FUSED=0 two) */
+    static int fused = -1;
+    if (fused < 0) { const char *e = getenv("V41_MHC_FUSED"); fused = !(e && *e == '0'); }
+    const int f = fused ? cc_mhc_mix_split(fn, ch->xs, ch->mix, hp, ch->prm, &sp) : -1;
+    if (f == 0) return 0;
+    return (f > 0 || (cc_ops()->matmul(fn, ch->xs, 0, ch->mix, 0, n) && cc_mhc(CC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp))) &&
            cc_mhc(CC_MHC_COLLAPSE, ch->xs, NULL, prev, NULL, ch->col, &co) &&
            v41u_norm(ch, ch->col, 0, D, lno, ch->nrm, 0, D, n, D, c->norm_eps);
 }
@@ -362,8 +374,17 @@ static int v41u_wo_a(V41U *ch, Model *m, Layer *l, int nr) {
     const Cfg *c = &m->c; const W8 *w = &l->wo_a;
     const int og = c->o_groups, ol = c->o_lora, pg = w->I;
     int ok = 1;
-    if (nr == 1) {
-        for (int k = 0; ok && k < og; k++) ok = cc_ops()->matmul(v41u_woa(w, k, ol), ch->heads, (size_t)k * pg, ch->grp, (size_t)k * ol, 1);
+    if (nr == 1) {   /* the groups' matmuls, each of its own heads, up to 6 a launch where the backend takes them (the same bits) */
+        for (int k0 = 0; ok && k0 < og; k0 += 6) {
+            const int n = og - k0 < 6 ? og - k0 : 6;
+            ColiCudaTensor *t[6]; CcBuf *xs[6], *ys[6]; size_t xo[6], yo[6];
+            for (int j = 0; j < n; j++) {
+                t[j] = v41u_woa(w, k0 + j, ol); xs[j] = ch->heads; ys[j] = ch->grp;
+                xo[j] = (size_t)(k0 + j) * pg; yo[j] = (size_t)(k0 + j) * ol;
+            }
+            if (v41u_multi_on() && n > 1) ok = cc_matmul_nx(t, n, xs, xo, ys, yo);
+            else for (int j = 0; ok && j < n; j++) ok = cc_ops()->matmul(t[j], ch->heads, xo[j], ch->grp, yo[j], 1);
+        }
         return ok;
     }
     static CcRegion *rg; static int crg;
@@ -387,10 +408,14 @@ static int v41u_attention(V41U *ch, Model *m, int i, const V41UFwd *f) {
     const int nr = f->nr, pb = f->pb, qrow = nh * hd, LR = ch->W + ch->K;
     const int tcs = r > 0 ? f->csB + (ch->rmax - 1) * rd : 0;   /* rope_for(layer): the row of position pb */
     const ColiCudaChainOps *o = cc_ops();
-    int ok = o->matmul(v41u_t8(&l->wq_a), ch->nrm, 0, ch->qa, 0, nr) &&
+    /* wq_a and wkv read the same rows: one launch where the backend takes them (cc_matmul_n_ew, the same bits) */
+    ColiCudaTensor *qk[2] = {v41u_t8(&l->wq_a), v41u_t8(&l->wkv)};
+    CcBuf *qky[2] = {ch->qa, ch->kv};
+    const size_t qko[2] = {0, 0};
+    int ok = (v41u_multi_on() ? cc_matmul_n_ew(qk, 2, ch->nrm, 0, qky, qko, nr, NULL)
+                              : o->matmul(qk[0], ch->nrm, 0, ch->qa, 0, nr) && o->matmul(qk[1], ch->nrm, 0, ch->kv, 0, nr)) &&
              v41u_norm(ch, ch->qa, 0, QL, ch->o_qn[i], ch->qr, 0, QL, nr, QL, c->norm_eps) &&
              o->matmul(v41u_t8(&l->wq_b), ch->qr, 0, ch->q, 0, nr) &&
-             o->matmul(v41u_t8(&l->wkv), ch->nrm, 0, ch->kv, 0, nr) &&
              v41u_norm(ch, ch->kv, 0, hd, ch->o_kn[i], ch->kv, 0, hd, nr, hd, c->norm_eps) &&
              v41u_rope(ch, m, ch->q, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 0) &&
              v41u_rope(ch, m, ch->kv, nr, 1, hd - rd, hd, 0, tcs, rd, 0);
@@ -447,7 +472,19 @@ static int v41u_attention(V41U *ch, Model *m, int i, const V41UFwd *f) {
         ok = ok && cc_ds_topk(ch->isc, f->list, &tp);
     }
     if (!ok) return 0;
-    CcDsAttn a = {nr, nh, hd, ch->W + (r > 0 ? ch->K : 0), f->lo, LR, ch->Wd, 0, 0, 0, qrow, 0, qrow, (int)ch->o_sink[i], 0,
+    /* the list's rows that can hold an entry: the window's W, then of the K picks the first width = (pb + nr) / r at most
+     * (the compressed rows there are; ccd_topk_k puts its picks first and -1 after them). A -1 weighs exactly 0 in every
+     * sum (its score -inf, its row skipped), so the rows past them are left out with the same bits - at a short context
+     * most of the K (V41_ATTN_ALL=1: all W + K, as before) */
+    int sel = r > 0 ? ch->K : 0;
+    static int all = -1;
+    if (all < 0) { const char *e = getenv("V41_ATTN_ALL"); all = e && *e == '1'; }
+    if (r > 0 && !all) {
+        const int ro = c->compress_ratio[c->index_owner[i]];   /* the picks are rows of the owner's cache: the wider */
+        const int wi = (pb + nr) / r, wo = ro > 0 ? (pb + nr) / ro : ch->K, width = wi > wo ? wi : wo;
+        if (width < sel) sel = width;
+    }
+    CcDsAttn a = {nr, nh, hd, ch->W + sel, f->lo, LR, ch->Wd, 0, 0, 0, qrow, 0, qrow, (int)ch->o_sink[i], 0,
                   1.0f / sqrtf((float)hd)};
     return cc_ds_attn(ch->q, ch->win[i], r > 0 ? ch->ckv[c->index_owner[i]] : NULL, f->list, ch->prm, ch->heads, &a) &&
            v41u_rope(ch, m, ch->heads, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 1) &&
@@ -457,7 +494,11 @@ static int v41u_shared(V41U *ch, Model *m, Layer *l, int nr) {   /* silu(min(w1 
     Cfg *c = &m->c; const int I = c->moe_inter;
     CcMhc sw = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nr * I, 0.f, 0.f, c->swiglu_limit > 0.0f ? c->swiglu_limit : INFINITY};
     const ColiCudaChainOps *o = cc_ops();
-    return o->matmul(v41u_t8(&l->sh_w1), ch->nrm, 0, ch->gs, 0, nr) && o->matmul(v41u_t8(&l->sh_w3), ch->nrm, 0, ch->us, 0, nr) &&
+    ColiCudaTensor *w13[2] = {v41u_t8(&l->sh_w1), v41u_t8(&l->sh_w3)};
+    CcBuf *y13[2] = {ch->gs, ch->us};
+    const size_t o13[2] = {0, 0};
+    return (v41u_multi_on() ? cc_matmul_n_ew(w13, 2, ch->nrm, 0, y13, o13, nr, NULL)
+                            : o->matmul(w13[0], ch->nrm, 0, ch->gs, 0, nr) && o->matmul(w13[1], ch->nrm, 0, ch->us, 0, nr)) &&
            cc_mhc(CC_SWIGLU_CLAMP, ch->gs, ch->us, NULL, NULL, ch->hs, &sw) &&
            o->matmul(v41u_t8(&l->sh_w2), ch->hs, 0, ch->ds, 0, nr);
 }

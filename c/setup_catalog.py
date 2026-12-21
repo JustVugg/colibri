@@ -444,15 +444,26 @@ CATALOG = (
 
 
 def catalog():
-    """The built-in entries, plus any from the JSON list COLI_SETUP_CATALOG names:
+    """The built-in entries, the versions `colibri launch` added (<setup home>/models-added.json), plus any from
+    the JSON list COLI_SETUP_CATALOG names:
     a mirror, a private repository, or a test fixture served by a fake hub. An
     extra entry with a built-in id replaces it."""
     entries = {entry.id: entry for entry in CATALOG}
+    known = {f.name for f in fields(CatalogModel)}
+    # the versions `colibri launch` added (launch_models.py: a GGUF repository's other versions, a Hub model)
+    try:
+        import launch_models
+        for item in launch_models.added_entries():
+            values = {k: tuple(tuple(x) if isinstance(x, list) else x for x in v) if isinstance(v, list) else v
+                      for k, v in item.items() if k in known}
+            if values.get("id") and values["id"] not in entries:
+                entries[values["id"]] = CatalogModel(**values)
+    except Exception:   # a damaged file: the built-in catalog
+        pass
     path = os.environ.get("COLI_SETUP_CATALOG")
     if path:
         with open(path, encoding="utf-8") as handle:
             extra = json.load(handle)
-        known = {f.name for f in fields(CatalogModel)}
         geo = ("resident_gb", "experts_gb", "dense_read_gb", "active_gb", "layers", "tpf", "cost")
         for item in extra if isinstance(extra, list) else []:
             values = {k: tuple(v) if isinstance(v, list) else v

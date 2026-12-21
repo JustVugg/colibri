@@ -176,10 +176,44 @@ static void test_gate_p(void) {
     CHECK(spec_gate_pick_p(&g, SPEC_SRC_MTP, 4, NULL, NULL) == 4, "no estimates: every draft");
 }
 
+/* A request's gate starts from the last one's measures (spec_gate_carry). */
+static void test_gate_carry(void) {
+    SpecGate a, b;
+    spec_gate_init(&a, 0);
+    for (int i = 0; i < 12; i++) { spec_gate_forward(&a, 1, 0.010); spec_gate_forward(&a, 2, 0.0125); }
+    float lo = 0.15f, hi = 0.95f;
+    for (int i = 0; i < 40; i++) { spec_gate_result_p(&a, SPEC_SRC_MTP, 1, 0, &lo); spec_gate_result_p(&a, SPEC_SRC_MTP, 1, 1, &hi); }
+    spec_gate_init(&b, 0);
+    CHECK(b.t_w[1] == 0.0 && fabs(spec_gate_rows_cost(&b, 2) - (1.0 + SPEC_RHO0)) < 1e-12, "a new gate knows no forward");
+    spec_gate_carry(&b, &a, 4.0);
+    CHECK(fabs(b.t[1] - a.t[1]) < 1e-12 && fabs(b.t[2] - a.t[2]) < 1e-12 && b.t_w[1] == 4.0 && b.t_w[2] == 4.0,
+          "the forwards' times, at most 4 of their weight: %g %g (%g %g)", b.t[1], b.t[2], b.t_w[1], b.t_w[2]);
+    CHECK(fabs(spec_gate_rows_cost(&b, 2) - 1.25) < 1e-9, "a second row's cost: %g", spec_gate_rows_cost(&b, 2));
+    CHECK(spec_gate_p_rate(&b, SPEC_SRC_MTP, lo) < 0.05 && spec_gate_p_rate(&b, SPEC_SRC_MTP, hi) > 0.95,
+          "the bins: %g %g", spec_gate_p_rate(&b, SPEC_SRC_MTP, lo), spec_gate_p_rate(&b, SPEC_SRC_MTP, hi));
+    CHECK(b.acc[SPEC_SRC_MTP][0] == 0.8 && b.verifies[SPEC_SRC_MTP] == 0 && b.prop[SPEC_SRC_MTP][0] == 0 && b.since_plain == 0,
+          "the acceptances by position and the counts start over");
+    /* a doubtful first draft is not worth the second row, a sure one is */
+    CHECK(spec_gate_pick_p(&b, SPEC_SRC_MTP, 1, &lo, NULL) == 0, "a draft of p %.2f: a plain step", lo);
+    CHECK(spec_gate_pick_p(&b, SPEC_SRC_MTP, 1, &hi, NULL) == 1, "a draft of p %.2f: verified", hi);
+    /* the new request's measures move what was carried */
+    for (int i = 0; i < 8; i++) spec_gate_forward(&b, 1, 0.020);
+    CHECK(b.t[1] > 0.016 && b.t[1] < 0.020, "eight forwards of the new request: T(1) %g", b.t[1]);
+    /* a gate that is off carries nothing, and nothing is carried into one */
+    SpecGate off;
+    spec_gate_init(&off, 1);
+    spec_gate_carry(&off, &a, 4.0);
+    CHECK(off.t_w[1] == 0.0, "into a gate that is off");
+    spec_gate_init(&b, 0);
+    spec_gate_carry(&b, &off, 4.0);
+    CHECK(b.t_w[1] == 0.0, "from a gate that is off");
+}
+
 int main(void) {
     test_lookup();
     test_gate();
     test_gate_p();
+    test_gate_carry();
     if (fails) { printf("test_spec_draft: %d failure(s)\n", fails); return 1; }
     printf("test_spec_draft: prompt lookup and the gate behave as spec_draft.h says\n");
     return 0;
