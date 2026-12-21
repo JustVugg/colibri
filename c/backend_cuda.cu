@@ -7736,7 +7736,20 @@ __global__ static void moe_sum_k(const CcExpert *__restrict__ tab, const int *__
 /* A prompt chunk's slots by expert (S > CC_MOE_FRAME_ROWS): counts, offsets and the
  * GEMMs' tiles (64 rows of one expert each), each slot's place. The integers sit in hid
  * after the floats: cnt[E] base[E + 1] cur[E] ntile[1] te[T] tr[T] order[A] posof[A]. */
-struct MoeSort { int *cnt, *base, *cur, *ntile, *te, *tr, *order, *posof; int T, TR; };   /* TR: a tile's rows, 64 or 128 (hcm_moe's) */
+struct MoeSort { int *cnt, *base, *cur, *ntile, *te, *tr, *order, *posof; int T, TR; };
+/* the buffers (hid) whose down rows the last first part wrote as f16, for the second part's sum (a call with parts 1, then
+ * one with parts 2 on the same hid, as the layer-major prompts' last chunk does) */
+static const float *g_moe_h16[16];
+static void moe_h16_mark(const float *hid, int on) {
+    int i = 0;
+    while (i < 16 && g_moe_h16[i] != hid) i++;
+    if (on && i == 16) { for (i = 0; i < 16 && g_moe_h16[i]; i++) {} if (i < 16) g_moe_h16[i] = hid; }
+    else if (!on && i < 16) g_moe_h16[i] = nullptr;
+}
+static int moe_h16_is(const float *hid) {
+    for (int i = 0; i < 16; i++) if (g_moe_h16[i] == hid) return 1;
+    return 0;
+}   /* TR: a tile's rows, 64 or 128 (hcm_moe's) */
 /* Blackwell's FP4 prompt experts (cuda_fp4.cu, its own translation unit built for sm_120a / sm_121a): its table
  * when it is linked in, else none */
 static const ColiCudaFp4 *g_fp4;
@@ -7818,7 +7831,7 @@ __global__ static void __launch_bounds__(128) tcg_moe_dn_k(const CcExpert *__res
 }
 /* y[s] = the host's row (or 0), then each held slot's w * down, in rank order (its place) */
 __global__ static void moe_rows_sum_k(const float *__restrict__ w, const float *__restrict__ hid, const float *__restrict__ hy,
-                                      float *__restrict__ y, MoeSort m, CcMoe p) {
+                                      float *__restrict__ y, MoeSort m, CcMoe p, int h16) {
     COLI_PDL_WAIT();
     int s = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
     if (d >= p.D) return;
@@ -7826,7 +7839,8 @@ __global__ static void moe_rows_sum_k(const float *__restrict__ w, const float *
     float v = p.h_off >= 0 ? hy[p.h_off + (size_t)s * p.D + d] : 0.f;
     for (int k = 0; k < p.K; k++) {
         int pos = m.posof[(p.lay_s0 + s) * p.K + k];
-        if (pos >= 0) v += w[p.w_off + s * p.w_row + k] * yd[(size_t)pos * p.D + d];
+        if (pos >= 0)   /* h16: the rows as f16 (nhm_moe_k's down) */
+            v += w[p.w_off + s * p.w_row + k] * (h16 ? __half2float(reinterpret_cast<const __half *>(yd)[(size_t)pos * p.D + d]) : yd[(size_t)pos * p.D + d]);
     }
     y[p.y_off + (size_t)s * p.y_row + d] = v;
 }
@@ -8015,7 +8029,7 @@ static int nhm_iq4nl_on(void) {
 template<int WF, bool GU, bool H16 = false>
 __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ act,
                                                         _Float16 *__restrict__ hh, float *__restrict__ hid, MoeSort m, CcMoe p,
-                                                        const bd_u32 *__restrict__ btab, int nhm_colskip) {
+                                                        const bd_u32 *__restrict__ btab, int nhm_colskip, int dm16) {
     using namespace nhm;
     __shared__ __align__(32) _Float16 wt[NWR][HLD];
     __shared__ __align__(32) _Float16 bt[TP][HLD];
@@ -8162,7 +8176,14 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int r = 64 * wn + 16 * nt + l16;
-                if (r < nrows) {
+                if (r < nrows && dm16) {   /* the rows as f16 (moe_rows_sum_k reads them so), held to +-65504 */
+                    _Float16 *d = reinterpret_cast<_Float16 *>(Y) + (size_t)(pos0 + r) * p.D + fb * NWR + 32 * wm + 16 * mt + hi;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float v = osc != 0.f ? acc[mt][nt][i] * osc : acc[mt][nt][i];
+                        d[2 * i] = (_Float16)fminf(fmaxf(v, -65504.f), 65504.f);
+                    }
+                } else if (r < nrows) {
                     float *d = Y + (size_t)(pos0 + r) * p.D + fb * NWR + 32 * wm + 16 * mt + hi;
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) d[2 * i] = osc != 0.f ? acc[mt][nt][i] * osc : acc[mt][nt][i];
@@ -8187,18 +8208,30 @@ static int nhm_moe_able(const CcMoe *p, const float *x) {
     if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
     return pfg_device(dev);
 }
+/* COLI_CUDA_NHM_DM16=0: down's rows as floats (else f16, half the bytes written and summed) */
+static int nhm_dm16_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_DM16"); on = !(e && *e == '0'); }
+    return on;
+}
+template<int WF, bool GU, bool H16 = false>
+static void nhm_go(dim3 grid, cudaStream_t st, const CcExpert *tab, const _Float16 *act, _Float16 *hh, float *hid, MoeSort m, CcMoe p,
+                   const bd_u32 *btab, int cs) {
+    const int dm16 = !GU && nhm_dm16_on();
+    nhm_moe_k<WF, GU, H16><<<grid, 256, 0, st>>>(tab, act, hh, hid, m, p, btab, cs, dm16);
+}
 #define NHM_LAUNCH(GU, fmt, grid, st, ...) do { \
     switch (hcg_bt_wf(fmt)) { \
-    case 208: nhm_moe_k<208, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 210: nhm_moe_k<210, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 211: nhm_moe_k<211, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 212: nhm_moe_k<212, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 213: nhm_moe_k<213, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 214: nhm_moe_k<214, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 216: nhm_moe_k<216, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 217: nhm_moe_k<217, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 218: if (nhm_h16_on()) nhm_moe_k<218, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
-              else nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: if (nhm_iq4nl_on()) nhm_moe_k<220, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
-              else nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 221: nhm_moe_k<221, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 222: if (nhm_iq2s_on()) nhm_moe_k<222, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
-              else nhm_moe_k<222, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 223: nhm_moe_k<223, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; default: nhm_moe_k<100, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 208: nhm_go<208, GU>(grid, st, __VA_ARGS__); break; case 210: nhm_go<210, GU>(grid, st, __VA_ARGS__); break; \
+    case 211: nhm_go<211, GU>(grid, st, __VA_ARGS__); break; case 212: nhm_go<212, GU>(grid, st, __VA_ARGS__); break; \
+    case 213: nhm_go<213, GU>(grid, st, __VA_ARGS__); break; case 214: nhm_go<214, GU>(grid, st, __VA_ARGS__); break; \
+    case 216: nhm_go<216, GU>(grid, st, __VA_ARGS__); break; case 217: nhm_go<217, GU>(grid, st, __VA_ARGS__); break; \
+    case 218: if (nhm_h16_on()) nhm_go<218, GU, true>(grid, st, __VA_ARGS__); \
+              else nhm_go<218, GU>(grid, st, __VA_ARGS__); break; case 220: if (nhm_iq4nl_on()) nhm_go<220, GU, true>(grid, st, __VA_ARGS__); \
+              else nhm_go<220, GU>(grid, st, __VA_ARGS__); break; \
+    case 221: nhm_go<221, GU>(grid, st, __VA_ARGS__); break; case 222: if (nhm_iq2s_on()) nhm_go<222, GU, true>(grid, st, __VA_ARGS__); \
+              else nhm_go<222, GU>(grid, st, __VA_ARGS__); break; \
+    case 223: nhm_go<223, GU>(grid, st, __VA_ARGS__); break; default: nhm_go<100, GU>(grid, st, __VA_ARGS__); break; \
     } } while (0)
 static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, const bd_u32 *btab, cudaStream_t st) {
     int dev = -1;
@@ -8219,6 +8252,7 @@ static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
     if (cs < 0) { const char *e = getenv("COLI_CUDA_NHM_COLSKIP"); cs = !(e && *e == '0'); }
     NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab, cs);
     NHM_LAUNCH(false, p->fmt_d ? p->fmt_d : p->fmt, gd, st, tab, hh, hh, hid, m, *p, btab, cs);
+    moe_h16_mark(hid, nhm_dm16_on());
     return cuda_ok(cudaGetLastError(), "f16 matrix-core experts launch");
 }
 #undef NHM_LAUNCH
@@ -8795,7 +8829,7 @@ static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
         if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
         NAT_T(td, false, q.D / WR, hq, q.D, c0, q);
         if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
-                                  (const float *)nullptr, y, m, q);
+                                  (const float *)nullptr, y, m, q, 0);
     }
     #undef NAT_T
     #undef NAT_GO
@@ -8875,7 +8909,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         if (m.TR == 128) HCM_MOE(hcm_moe_dn_k, 128, td, gs, 256, HcmTile<128, 128>::SMEM, st, tab, (const __half *)hh, hid, m, q, rwd, btab, c0);
         else HCM_MOE(hcm_moe_dn_k, 64, td, gs, 256, HcmTile<64, 128>::SMEM, st, tab, (const __half *)hh, hid, m, q, rwd, btab, c0);
         if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
-                                  (const float *)nullptr, y, m, q);
+                                  (const float *)nullptr, y, m, q, 0);
     }
     HCM_PROF(3);
     #undef HCM_PROF
@@ -9663,12 +9697,13 @@ static int moe_async(int device, const CcExpert *tab, const float *x, const int 
                     (!x || ((uintptr_t)(x + p->x_off) & 15) == 0) && p->x_row % 4 == 0;
         MoeSort bm = moe_sort_of(hid, p);
         const uint4 *gq = gxq && p->x_off == 0 && p->x_row == p->D && p->D % 128 == 0 ? (const uint4 *)gxq : nullptr;
+        if (p->parts & 1) moe_h16_mark(hid, 0);   /* nhm_moe marks it again where it writes f16 rows */
         if ((p->parts & 1) && (!x || !(brows ? moe_rows_bd_launch(bc, tab, x, ids, hid, bm, p, btab, bst) : moe_bd_launch(bc, tab, x, ids, hid, p, bst, gq))))
             return 0;
         if (p->parts & 2) {
             if (!w || !y || (p->h_off >= 0 && !hy)) return 0;
             dim3 g((unsigned)((p->D + 255) / 256), (unsigned)p->S);
-            if (brows) coli_launch(moe_rows_sum_k, g, 256, 0, bst, w, hid, hy, y, bm, *p);
+            if (brows) coli_launch(moe_rows_sum_k, g, 256, 0, bst, w, hid, hy, y, bm, *p, moe_h16_is(hid));
             else coli_launch(moe_sum_k, g, 256, 0, bst, tab, ids, w, hid, hy, y, *p);
             if (!cuda_ok(cudaGetLastError(), "chain moe sum launch")) return 0;
         }
@@ -9705,7 +9740,7 @@ static int moe_async(int device, const CcExpert *tab, const float *x, const int 
     if (p->parts & 2) {
         if (!w || !y || (p->h_off >= 0 && !hy)) return 0;
         dim3 g((unsigned)((p->D + 255) / 256), (unsigned)p->S);
-        if (rows) coli_launch(moe_rows_sum_k, g, 256, 0, st, w, hid, hy, y, m, *p);
+        if (rows) coli_launch(moe_rows_sum_k, g, 256, 0, st, w, hid, hy, y, m, *p, 0);
         else coli_launch(moe_sum_k, g, 256, 0, st, tab, ids, w, hid, hy, y, *p);
         if (!cuda_ok(cudaGetLastError(), "chain moe sum launch")) return 0;
     }
