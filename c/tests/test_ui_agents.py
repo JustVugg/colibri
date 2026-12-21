@@ -100,7 +100,7 @@ class WindowsHost(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn("models.json", msg)
                 self.assertEqual(path.read_text(encoding="utf-8"), bad)
-                self.assertEqual(list(path.parent.iterdir()), [path])
+                self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])   # no temporary file left
                 self.assertEqual(self.started, [])
 
         path.write_text(json.dumps({"providers": {"local": provider}}), encoding="utf-8")
@@ -137,6 +137,7 @@ class WslFind(unittest.TestCase):
         self.assertIn("COLI_HOME=%s\n" % home, out)
 
 
+@unittest.skipIf(os.name == "nt", "macOS's side: POSIX paths and file modes")
 class MacHost(unittest.TestCase):
     """the UI on macOS: agents from the login shell's PATH, opened in Terminal through a
     .command script; the shell and `open` are stand-ins, HOME a temporary directory"""
