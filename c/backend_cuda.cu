@@ -7769,10 +7769,37 @@ __device__ __forceinline__ void dec16(const uint8_t *__restrict__ W, const bd_u3
     #pragma unroll
     for (int j = 0; j < 8; j++) h[j] = pack(f[2 * j], f[2 * j + 1]);
 }
+/* IQ3_XXS's 16 weights at k in f16 from the block's f16 tables (g16: a grid row's four values, s16: a ksigns entry's eight
+ * sign bits in f16 places): the grid's values ^ their signs times the sub-block's scale as one f16, two at a time (the
+ * float form's d (0.5 + ls) 0.5 v rounded once; here the scale rounded, then each product) */
+__device__ __forceinline__ void dec16_iq3xxs(const bd_u32 *__restrict__ Wr, int k, const uint2 *__restrict__ g16,
+                                             const uint4 *__restrict__ s16, bd_u32 (&h)[8]) {
+    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+    const bd_u32 b = (bd_u32)k >> 8, e = (bd_u32)k & 255u, ib = e >> 5, l0 = (e & 31u) >> 3, base = b * 98u;
+    const float d = bd_f16at(Wr, base);
+    const bd_u32 a = bd_ldu(Wr, base + 66u + 4u * ib), qw = bd_ldu(Wr, base + 2u + 8u * ib + 2u * l0);
+    const _Float16 sc = (_Float16)(d * (0.5f + (float)(a >> 28)) * 0.5f);
+    const h2v s2 = {sc, sc};
+    #pragma unroll
+    for (int ll = 0; ll < 2; ll++) {
+        const uint2 g0 = g16[(qw >> (16 * ll)) & 255u], g1 = g16[(qw >> (16 * ll + 8)) & 255u];
+        const uint4 sg = s16[(a >> (7u * (l0 + (bd_u32)ll))) & 127u];
+        h[4 * ll + 0] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g0.x ^ sg.x) * s2);
+        h[4 * ll + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g0.y ^ sg.y) * s2);
+        h[4 * ll + 2] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g1.x ^ sg.z) * s2);
+        h[4 * ll + 3] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, g1.y ^ sg.w) * s2);
+    }
+}
 }   /* namespace nhm */
+/* COLI_CUDA_NHM_H16=0: IQ3_XXS's weights through the float decoder (nhm::dec16) */
+static int nhm_h16_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NHM_H16"); on = !(e && *e == '0'); }
+    return on;
+}
 /* GU: gate and up (fmt) of x's f16 rows (xh, D a row) into hh's f16 rows (I a row, the routed rows' places); else down
  * (fmt_d) of hh's rows into hid + A I's float rows (D a row) */
-template<int WF, bool GU>
+template<int WF, bool GU, bool H16 = false>
 __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restrict__ tab, const _Float16 *__restrict__ act,
                                                         _Float16 *__restrict__ hh, float *__restrict__ hid, MoeSort m, CcMoe p,
                                                         const bd_u32 *__restrict__ btab) {
@@ -7780,8 +7807,24 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     __shared__ __align__(32) _Float16 wt[NWR][HLD];
     __shared__ __align__(32) _Float16 bt[TP][HLD];
     __shared__ int srow[TP];
+    __shared__ uint2 g16[H16 ? 256 : 1];
+    __shared__ uint4 s16[H16 ? 128 : 1];
     if ((int)blockIdx.y >= *m.ntile) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
+    if constexpr (H16) {   /* IQ3_XXS's grid rows as f16 (values 4 .. 62, exact) and ksigns' sign masks */
+        const bd_u32 gw = __ldg(btab + BDT_IQ3XXS + tid);
+        typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+        const h2v lo = {(_Float16)(float)(gw & 255u), (_Float16)(float)((gw >> 8) & 255u)};
+        const h2v hv = {(_Float16)(float)((gw >> 16) & 255u), (_Float16)(float)(gw >> 24)};
+        g16[tid] = make_uint2(__builtin_bit_cast(uint32_t, lo), __builtin_bit_cast(uint32_t, hv));
+        if (tid < 128) {
+            const bd_u32 sb = __ldg(btab + BDT_KSIGNS + tid);
+            bd_u32 w4[4];
+            #pragma unroll
+            for (int q = 0; q < 4; q++) w4[q] = (((sb >> (2 * q)) & 1u) << 15) | (((sb >> (2 * q + 1)) & 1u) << 31);
+            s16[tid] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+        }
+    }
     const int tl = blockIdx.y, fb = blockIdx.x, e = m.te[tl], r0 = m.tr[tl];
     const int nrows = min(TP, m.cnt[e] - r0), pos0 = m.base[e] + r0;
     if (tid < TP) {
@@ -7796,9 +7839,15 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     const int NS = K / 64;
     __syncthreads();
     const uint4 *bsrc = reinterpret_cast<const uint4 *>(act + (size_t)srow[ur] * K + 32 * uj);
+    const bd_u32 *Wr16 = nullptr;
+    if constexpr (H16) Wr16 = reinterpret_cast<const bd_u32 *>(W) + (size_t)wrow * (((size_t)K / 256 * 98 + 3) / 4);
+    auto dec = [&](int k, bd_u32 (&h)[8]) {
+        if constexpr (H16) dec16_iq3xxs(Wr16, k, g16, s16, h);
+        else dec16<WF>(W, btab, fmt, wrow, K, k, h);
+    };
     bd_u32 wa[8], wb[8];
-    dec16<WF>(W, btab, fmt, wrow, K, 32 * uj, wa);
-    dec16<WF>(W, btab, fmt, wrow, K, 32 * uj + 16, wb);
+    dec(32 * uj, wa);
+    dec(32 * uj + 16, wb);
     uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
     uint4 *wdst = reinterpret_cast<uint4 *>(&wt[ur][32 * uj]);
     uint4 *bdst = reinterpret_cast<uint4 *>(&bt[ur][32 * uj]);
@@ -7815,8 +7864,8 @@ __global__ static void __launch_bounds__(256) nhm_moe_k(const CcExpert *__restri
     for (int s = 0; s < NS; ++s) {
         const bool next = s + 1 < NS;
         if (next) {   /* the next step's weights and inputs in flight while this one's products run */
-            dec16<WF>(W, btab, fmt, wrow, K, 64 * (s + 1) + 32 * uj, wa);
-            dec16<WF>(W, btab, fmt, wrow, K, 64 * (s + 1) + 32 * uj + 16, wb);
+            dec(64 * (s + 1) + 32 * uj, wa);
+            dec(64 * (s + 1) + 32 * uj + 16, wb);
             b0 = bsrc[8 * (s + 1)]; b1 = bsrc[8 * (s + 1) + 1]; b2 = bsrc[8 * (s + 1) + 2]; b3 = bsrc[8 * (s + 1) + 3];
         }
         __syncthreads();
@@ -7897,7 +7946,8 @@ static int nhm_moe_able(const CcMoe *p, const float *x) {
     case 211: nhm_moe_k<211, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 212: nhm_moe_k<212, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 213: nhm_moe_k<213, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 214: nhm_moe_k<214, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 216: nhm_moe_k<216, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 217: nhm_moe_k<217, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
-    case 218: nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
+    case 218: if (nhm_h16_on()) nhm_moe_k<218, GU, true><<<grid, 256, 0, st>>>(__VA_ARGS__); \
+              else nhm_moe_k<218, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 220: nhm_moe_k<220, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 221: nhm_moe_k<221, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; case 222: nhm_moe_k<222, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     case 223: nhm_moe_k<223, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; default: nhm_moe_k<100, GU><<<grid, 256, 0, st>>>(__VA_ARGS__); break; \
     } } while (0)
