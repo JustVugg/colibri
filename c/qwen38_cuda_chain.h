@@ -416,6 +416,23 @@ static int q38cc_rows_env(void) {
     int r = e && *e ? atoi(e) : 2048;
     return r < 1 ? 1 : r > 8192 ? 8192 : r;
 }
+#ifdef COLI_HIP_DLL
+/* HIP on Windows, a card that shares the host's memory on a host of 48 GB or more (Strix Halo): 8192 rows a chunk. A
+ * layer's experts then see four chunks' rows at once, each expert's weights decoded once for more rows. Asked of the
+ * host, not the card: the reserve is planned before the card is opened (its memory 0 then), and the chunk's rows must be
+ * the planned ones. Radeon 8060S (gfx1151, 64 GiB to the card), Qwen3.8 Flash Next UD-IQ3_XXS, a 10689-token prompt, two
+ * runs each: 2048 rows 20.83 / 20.81 s, 4096 18.81 / 18.75, 8192 18.52 / 18.49; the chain's reserve 6.40 -> 11.46 GiB,
+ * chat decode the same (63.5-65.6 against 63.2-64.9 tok/s) */
+static int q38cc_hip_big_shared(int dev) {
+    static int v = -1;
+    if (v < 0) {
+        double total_gb = 0, now_gb = 0;
+        if (coli_cuda_device_integrated(dev)) compat_meminfo_gb(&total_gb, &now_gb);
+        v = total_gb >= 48.0;
+    }
+    return v;
+}
+#endif
 /* Card-sized prompt chunk rows when COLI_CUDA_CHAIN_ROWS is unset: <=12 GiB GPUs keep ~0.9 GiB more VRAM for experts. */
 static int q38cc_rows_for_card(int dev) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
@@ -430,6 +447,9 @@ static int q38cc_rows_for_card(int dev) {
         size_t fr = 0, t = 0;
         if (coli_cuda_mem_info(dev, &fr, &t) && t > 0) { tot = t; if (dev >= 0 && dev < 8) tots[dev] = t; }
     }
+#ifdef COLI_HIP_DLL
+    if (q38cc_hip_big_shared(dev)) return rs && rs < 8192 ? rs : 8192;
+#endif
     if (tot > 0) {
         /* 256 up to 7 GiB. Up to 9 it was 256 too: Qwen4-35B-A3B IQ3_XXS at --ctx 131072, a 12564-token prompt on 7.4
          * GiB of free VRAM 16.8 s at 256 rows, 11.7 at 512 and 11.8 at 1024, decode 76-83 / 74-78 / 72-73 tok/s. On
