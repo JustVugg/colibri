@@ -164,7 +164,7 @@ Starting colibri
 ‏| **Kimi K3** (2.8T): بزرگ‌ترین مدل | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | حدود 9.4 ثانیه برای هر توکن؛ متخصص‌ها با سرعت 6.3 GB/s خوانده می‌شوند |
 ‏| **Kimi K3.1 Pro** (2.8T): مدل K3 با attention تنک پس از 2048 توکن | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | |
 
-**By hand: a conversion or preparation step after the download**
+**به‌صورت دستی: یک مرحله تبدیل یا آماده‌سازی پس از دانلود**
 
 | Model | Download, then on disk | RAM | GPU | Measured |
 |---|---|---|---|---|
