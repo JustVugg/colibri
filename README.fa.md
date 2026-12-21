@@ -72,29 +72,29 @@ Starting colibri
 
 گزینه‌ها را پس از `./start-here.sh` یا `START-HERE.bat` قرار دهید:
 
-| گزینه | عملکرد |
+| Option | What it does |
 |---|---|
-‏| `--list` | همه مدل‌ها را در مقایسه با این رایانه نشان می‌دهد و توضیح می‌دهد چرا بعضی مدل‌ها مناسب نیستند |
-‏| `--model ID` | مدل مشخص‌شده را نصب می‌کند (شناسه‌ها در [جدول‌های زیر](#which-model-for-my-machine) آمده‌اند) |
-‏| `--yes` | بدون پرسیدن سؤال، پیشنهاد را می‌پذیرد |
-‏| `--dir DIR` | مدل‌ها را روی دیسک دیگری ذخیره می‌کند (پیش‌فرض `~/colibri-models`) |
-‏| `--backend vulkan`، `cuda` یا `cpu` | ساخت موتور را به‌صورت دستی انتخاب می‌کند؛ `--no-gpu` معادل `--backend cpu` است |
-‏| `--model-dir DIR` | از مدلی استفاده می‌کند که قبلاً دانلود کرده‌اید |
-‏| `--reconfigure` | امکان انتخاب مدل دیگری را می‌دهد |
+| `--list` | every model against this machine, and why one does not fit |
+| `--model ID` | install that model (the ids are in [the tables below](#which-model-for-my-machine)) |
+| `--yes` | no questions: take the recommendation |
+| `--dir DIR` | put the models on another disk (default `~/colibri-models`) |
+| `--backend vulkan`, `cuda` or `cpu` | choose the engine build yourself; `--no-gpu` is `--backend cpu` |
+| `--model-dir DIR` | use a model you already downloaded |
+| `--reconfigure` | choose another model |
 
 جزئیات هر مرحله: [docs/quickstart.md](docs/quickstart.md#the-one-step-way).
 
 ### اگر مشکلی پیش آمد
 
-| چیزی که می‌بینید | کاری که باید انجام دهید |
+| What you see | What to do |
 |---|---|
-| دانلود در میانه راه متوقف شد | همان فرمان را دوباره اجرا کنید؛ دانلود از داده‌هایی که از قبل روی دیسک هستند ادامه پیدا می‌کند |
-| پیام `to use the GPU through ..., first run: <command>` | آن فرمان را اجرا کنید و سپس راه‌اندازی را دوباره انجام دهید؛ موتور برای GPU ساخته می‌شود و دانلود دوباره انجام نخواهد شد |
-| پیام `the ... build failed`، برای مثال `Unsupported gpu architecture` وقتی CUDA toolkit نصب‌شده دیگر از کارت پشتیبانی نمی‌کند | ابتدا سازگاری toolkit با کارت بررسی می‌شود و در صورت لزوم Vulkan به‌طور خودکار انتخاب و علت اعلام می‌شود؛ اگر ساخت باز هم شکست بخورد، گزینه بعدی پیشنهاد می‌شود (ابتدا Vulkan و سپس CPU). فرمان `./start-here.sh --backend vulkan`، Vulkan را اجباری می‌کند؛ `--no-gpu` نیز اجرا روی CPU را حفظ می‌کند |
-| پیام `needs N GB free for the download` | از `--dir` همراه پوشه‌ای روی دیسکی با فضای بیشتر استفاده کنید |
-| در WSL، پوشه مدل زیر `/mnt/c` قرار گرفته است | آن را روی دیسک Linux نگه دارید (محل پیش‌فرض `~/colibri-models`)؛ مسیر `/mnt/c` چندین برابر کندتر است |
-| مخزن را به‌روزرسانی کرده‌اید (`git pull`) | دوباره `./start-here.sh` را اجرا کنید؛ اگر کد منبع تغییر کرده باشد موتور دوباره ساخته و سپس اجرا می‌شود |
-| سایر مشکلات | فرمان `c/coli logs -n 50` گزارش سروری را که در پس‌زمینه اجرا شده نشان می‌دهد (سروری که در پیش‌زمینه اجرا شده، گزارش را در ترمینال خودش چاپ می‌کند) و `c/coli logs --install` گزارش فرایند راه‌اندازی را نشان می‌دهد؛ همراه آخرین خطوط چاپ‌شده توسط راه‌اندازی، یک [issue](https://github.com/JustVugg/colibri/issues) ثبت کنید |
+| it stopped during the download | run the same command again: it resumes from the bytes already on disk |
+| `to use the GPU through ..., first run: <command>` | run that command, then the setup again: it rebuilds for the GPU and does not download again |
+| `the ... build failed`, for example `Unsupported gpu architecture` when the installed CUDA toolkit no longer supports the card | the setup checks the toolkit against the card first and picks Vulkan by itself, saying why; if a build still fails it offers the next one (Vulkan, then the CPU). `./start-here.sh --backend vulkan` forces Vulkan; `--no-gpu` stays on the CPU |
+| `needs N GB free for the download` | `--dir` with a folder on a bigger disk |
+| on WSL, the model folder is under `/mnt/c` | keep it on the Linux disk (the default, `~/colibri-models`): `/mnt/c` is many times slower |
+| you updated the checkout (`git pull`) | run `./start-here.sh` again: it rebuilds the engine when the sources changed, then starts it |
+| anything else | `c/coli logs -n 50` shows the log of a server started in the background (one started in the foreground prints to its own terminal) and `c/coli logs --install` the setup's; open an [issue](https://github.com/JustVugg/colibri/issues) with the last lines the setup printed |
 
 ### از دستیار هوش مصنوعی خود بخواهید آن را راه‌اندازی کند
 
@@ -129,40 +129,40 @@ Starting colibri
 
 **مدل‌های کوچک؛ اجرا از RAM**
 
-| مدل | `--model` | حجم دانلود | RAM | GPU | عملکرد اندازه‌گیری‌شده |
-|---|---|---:|---:|---|---|
-‏| **Qwen3.6-35B-A3B**: گفت‌وگو همراه با استدلال و ابزارها | `qwen36-35b` | 23 GB | 10 / 20 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | 6.0 tok/s روی CPU، با Vulkan روی GPU یکپارچه 9.9 (A)؛ با CUDA برابر 30.0 (C) |
-‏| **Qwen4-35B-A3B** UD-Q4_K_XL: گفت‌وگو همراه با استدلال، تصویر و ابزارها، به‌همراه سرِ MTP آن (GGUF از unsloth، [qwen38.md](docs/qwen38.md#qwen4-35b-a3b)) | `qwen4-35b` | 37 GB | 10 / 28 GB | CUDA، Vulkan | با CUDA برابر 78-106 tok/s، با پیش‌نویس‌ساز DFlash2 برابر 72-133 و با Vulkan برابر 61-65؛ روی CPU برابر 9.6-13 (D) |
-‏| Qwen4-35B-A3B GSQ-RCO IQ3_XXS: همان مدل با 3.25 بیت برای هر وزن و 14 GB وزن برای کارت (GGUF از ISTA-DASLab) | `qwen4-35b-iq3` | 38 GB | 8 / 18 GB | CUDA، Vulkan | با CUDA برابر 105-132 tok/s و با Vulkan برابر 79-80؛ ساخت IQ2_S با CUDA به 118-140 می‌رسد (D) |
-‏| Qwen3-Coder-30B-A3B UD-Q4_K_XL: کدنویسی و فراخوانی ابزار، بدون استدلال (GGUF از unsloth) | `qwen3-coder` | 17.7 GB | 8 / 18 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | با CUDA برابر 123.9-124.8 tok/s و با Vulkan برابر 107.5-109.0 (D)؛ روی CPU برابر 26.1-27.5 (A) |
-‏| Qwen3-Coder-30B-A3B UD-Q3_K_XL: متخصص‌های 3 بیتی، مناسب 16 GB | `qwen3-coder-q3` | 13.8 GB | 7 / 15 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | روی CPU برابر 28.9-30.4 tok/s (A) |
-‏| **Inkling-2-Mini** UD-Q4_K_XL: گفت‌وگو، تصویر و ابزارها، با مجوز Apache 2.0 (GGUF از unsloth) | `inkling2-mini` | 18 GB | 6 / 21 GB | CUDA، Vulkan | با CUDA برابر 42.5-43.2 tok/s و با Vulkan برابر 40.1-41.1؛ پردازش prompt با 2.9K توکن به‌ترتیب 1212 و 830 tok/s؛ روی CPU برابر 8.0-8.1 (D) |
-‏| Inkling-2-Mini UD-IQ2_XXS: همان مدل با متخصص‌های 2 بیتی، مناسب 8 تا 16 GB | `inkling2-mini-iq2` | 9 GB | 4 / 12 GB | CUDA، Vulkan | با CUDA برابر 47.7-49.3 tok/s و با Vulkan برابر 47.1-47.7؛ سرعت prompt به‌ترتیب 942 و 810؛ روی CPU برابر 8.4 (D) |
-‏| **Ternary-Bonsai-2.5-27B**: مدل Qwen3.8-27B که همه وزن‌هایش ‎-1، 0 یا ‎+1 هستند؛ دارای استدلال، ابزارها و سرِ MTP، با مجوز Apache 2.0 (GGUF از Prism ML، [gguf.md](docs/gguf.md#prism-mls-ternary-files-prismhadamard)) | `bonsai-27b` | 7.9 GB | 10 / 12 GB | CUDA، Vulkan | روی CPU برابر 6.8-7.5 tok/s و با سرِ MTP برابر 9.2-14.8 (A)؛ با CUDA برابر 29.8-41.5 و با سرِ MTP برابر 44.3-74.7؛ با Vulkan برابر 17.9-21.6 و با سرِ MTP برابر 17.6-30.6 (D) |
-‏| **Qwen3.8-27B** UD-Q4_K_XL: مدل متراکم، دارای استدلال و ابزارها، به‌همراه سرِ MTP (GGUF از unsloth) | `qwen38-27b` | 18 GB | 20 / 24 GB | CUDA، Vulkan | با CUDA برابر 39.4-57.5 tok/s و با Vulkan برابر 18.5-26.9 (D)؛ روی CPU برابر 5.3-7.8 (A) |
-‏| Qwen3.8-27B UD-IQ2_XXS: همان مدل با وزن‌های 2 بیتی و سرِ MTP، مناسب کارت‌های 8 تا 12 GB | `qwen38-27b-iq2` | 9 GB | 10 / 12 GB | CUDA، Vulkan | با CUDA برابر 46.4-71.9 tok/s؛ با Vulkan روی کارت 12 GB برابر 15.8-18.6 (D)؛ روی CPU برابر 7.3-10.3 (A) |
-‏| **Flint** UD-Q4_K_XL: مدل MoE با 40B پارامتر و 2.5B پارامتر فعال، متن و ابزارها، با مجوز Apache 2.0 (GGUF از unsloth) | `flint` | 25 GB | 8 / 28 GB | CUDA، Vulkan | با CUDA برابر 87.6-90.6 tok/s و با Vulkan برابر 69.4-82.3 (D)؛ روی CPU برابر 9.9-18.8 (A) |
-‏| Flint UD-Q3_K_XL: متخصص‌های 3 بیتی، مناسب 16 تا 24 GB حافظه RAM | `flint-q3` | 18 GB | 7 / 21 GB | CUDA، Vulkan | با CUDA برابر 115.8-119.2 tok/s و با Vulkan برابر 102.1-106.9؛ پردازش prompt با 2.5K توکن به 2995 و 2656 tok/s می‌رسد (D)؛ روی CPU برابر 16.6-24.3 (A) |
-‏| Ternary-Bonsai-2-9B: همان خانواده در اندازه 9B | `bonsai-9b` | 2.6 GB | 4 / 6 GB | CUDA، Vulkan | با CUDA برابر 100.9-105.2 tok/s و با Vulkan برابر 56.8-60.5 (D)؛ روی CPU برابر 21.6-23.3 (A) |
-‏| Ternary-Bonsai-2-4B: همان خانواده در اندازه 4B | `bonsai-4b` | 1.2 GB | 3 / 4 GB | CUDA، Vulkan | با CUDA برابر 175.7-183.0 tok/s و با Vulkan برابر 109.2-110.6 (D)؛ روی CPU برابر 34.8-39.2 (A) |
-‏| **Qwen-Image-2.1**: تبدیل متن به تصویر، با مجوز غیرتجاری؛ برای RAM کمتر، [نسخه‌های GGUF آن](docs/qwen-image.md#gguf-unsloth): حجم 10 GB روی دیسک و اوج مصرف 5.9 GB | `qwen-image-2.1` | 33 GB | 12 / 18 GB | CUDA، Vulkan | تولید یک تصویر 768x512 در 2 دقیقه و 40 ثانیه (CPU با 8 هسته Zen 4)؛ هر گام 512x512 در transformer هشت‌بیتی آن با CUDA برابر 0.79 ثانیه (D) |
+| Model | `--model` | Download | RAM | GPU | Measured |
+|---|---|---|---|---|---|
+| **Qwen3.6-35B-A3B**: chat with thinking and tools | `qwen36-35b` | 23 GB | 10 / 20 GB | CUDA, Vulkan (integrated too) | 6.0 tok/s on the CPU, 9.9 with Vulkan on the integrated GPU (A); 30.0 with CUDA (C) |
+| **Qwen4-35B-A3B** UD-Q4_K_XL: chat with thinking, pictures and tools, its MTP head (unsloth's GGUF, [qwen38.md](docs/qwen38.md#qwen4-35b-a3b)) | `qwen4-35b` | 37 GB | 10 / 28 GB | CUDA, Vulkan | 78-106 tok/s with CUDA, 72-133 with the DFlash2 drafter, 61-65 with Vulkan; 9.6-13 on the CPU (D) |
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS: the same in 3.25 bits a weight, 14 GB of weights for the card (ISTA-DASLab's GGUF) | `qwen4-35b-iq3` | 38 GB | 8 / 18 GB | CUDA, Vulkan | 105-132 tok/s with CUDA, 79-80 with Vulkan; the IQ2_S build 118-140 with CUDA (D) |
+| Qwen3-Coder-30B-A3B UD-Q4_K_XL: code and tool calls, no thinking (unsloth's GGUF) | `qwen3-coder` | 17.7 GB | 8 / 18 GB | CUDA, Vulkan (integrated too) | 123.9-124.8 tok/s with CUDA, 107.5-109.0 with Vulkan (D); 26.1-27.5 on the CPU (A) |
+| Qwen3-Coder-30B-A3B UD-Q3_K_XL: 3-bit experts, for 16 GB | `qwen3-coder-q3` | 13.8 GB | 7 / 15 GB | CUDA, Vulkan (integrated too) | 28.9-30.4 tok/s on the CPU (A) |
+| **Inkling-2-Mini** UD-Q4_K_XL: chat, pictures and tools, Apache 2.0 (unsloth's GGUF) | `inkling2-mini` | 18 GB | 6 / 21 GB | CUDA, Vulkan | 42.5-43.2 tok/s with CUDA, 40.1-41.1 with Vulkan, a 2.9K-token prompt at 1212 and 830 tok/s; 8.0-8.1 on the CPU (D) |
+| Inkling-2-Mini UD-IQ2_XXS: the same with 2-bit experts, for 8 to 16 GB | `inkling2-mini-iq2` | 9 GB | 4 / 12 GB | CUDA, Vulkan | 47.7-49.3 tok/s with CUDA, 47.1-47.7 with Vulkan, the prompt at 942 and 810 tok/s; 8.4 on the CPU (D) |
+| **Ternary-Bonsai-2.5-27B**: Qwen3.8-27B with every weight -1, 0 or +1, thinking and tools, its MTP head, Apache 2.0 (Prism ML's GGUF, [gguf.md](docs/gguf.md#prism-mls-ternary-files-prismhadamard)) | `bonsai-27b` | 7.9 GB | 10 / 12 GB | CUDA, Vulkan | 6.8-7.5 tok/s on the CPU, 9.2-14.8 with its MTP head (A); 29.8-41.5 with CUDA, 44.3-74.7 with its MTP head, 17.9-21.6 with Vulkan, 17.6-30.6 with its MTP head (D) |
+| **Qwen3.8-27B** UD-Q4_K_XL: dense, thinking and tools, its MTP head (unsloth's GGUF) | `qwen38-27b` | 18 GB | 20 / 24 GB | CUDA, Vulkan | 39.4-57.5 tok/s with CUDA, 18.5-26.9 with Vulkan (D); 5.3-7.8 on the CPU (A) |
+| Qwen3.8-27B UD-IQ2_XXS: the same in 2-bit weights with its MTP head, for 8 to 12 GB cards | `qwen38-27b-iq2` | 9 GB | 10 / 12 GB | CUDA, Vulkan | 46.4-71.9 tok/s with CUDA, 15.8-18.6 with Vulkan on 12 GB (D); 7.3-10.3 on the CPU (A) |
+| **Flint** UD-Q4_K_XL: 40B MoE, 2.5B active, text and tools, Apache 2.0 (unsloth's GGUF) | `flint` | 25 GB | 8 / 28 GB | CUDA, Vulkan | 87.6-90.6 tok/s with CUDA, 69.4-82.3 with Vulkan (D); 9.9-18.8 on the CPU (A) |
+| Flint UD-Q3_K_XL: 3-bit experts, for 16 to 24 GB of RAM | `flint-q3` | 18 GB | 7 / 21 GB | CUDA, Vulkan | 115.8-119.2 tok/s with CUDA, 102.1-106.9 with Vulkan, a 2.5K-token prompt at 2995 and 2656 tok/s (D); 16.6-24.3 on the CPU (A) |
+| Ternary-Bonsai-2-9B: the same at 9B | `bonsai-9b` | 2.6 GB | 4 / 6 GB | CUDA, Vulkan | 100.9-105.2 tok/s with CUDA, 56.8-60.5 with Vulkan (D); 21.6-23.3 on the CPU (A) |
+| Ternary-Bonsai-2-4B: the same at 4B | `bonsai-4b` | 1.2 GB | 3 / 4 GB | CUDA, Vulkan | 175.7-183.0 tok/s with CUDA, 109.2-110.6 with Vulkan (D); 34.8-39.2 on the CPU (A) |
+| **Qwen-Image-2.1**: text to picture, non-commercial licence; with less RAM, [its GGUFs](docs/qwen-image.md#gguf-unsloth): 10 GB on disk, a 5.9 GB peak | `qwen-image-2.1` | 33 GB | 12 / 18 GB | CUDA, Vulkan | one 768x512 picture in 2 min 40 s (8 Zen 4 cores, CPU); its int8 transformer 0.79 s a 512x512 step with CUDA (D) |
 
 **مدل‌های بزرگ؛ متخصص‌های آن‌ها به‌صورت جریانی از دیسک خوانده می‌شوند** (سرعت به دیسک وابسته است: درایو سریع NVMe بیشترین کمک را می‌کند)
 
-| مدل | `--model` | حجم دانلود | RAM | GPU | عملکرد اندازه‌گیری‌شده |
-|---|---|---:|---:|---|---|
-‏| DeepSeek V4 Flash REAP 150B: تعداد 132 متخصص از مجموع 256 متخصص | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA، Vulkan | |
-‏| **DeepSeek V4 Flash** (284B): ابزارها | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA، Vulkan | 0.93 tok/s با 32 GB (Ryzen 7 5800X)، 1.24 با 63 GB (Ryzen 9 5950X)، فقط CPU؛ با CUDA برابر 1.5-1.6 (RTX 5080، 32 GB، دو NVMe) |
-‏| **MiMo-V2.6 Flash** (309B): بینایی و ابزارها | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA، Vulkan | 2.34-3.37 tok/s (A، CPU) |
-‏| **Qwen3.8-Flash-Next** (125B + 51B n-gram): بینایی و ابزارها | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | 1.91-2.56 tok/s با 32-96 متخصص در هر لایه؛ با متخصص‌های اختیاری int4 برابر 3.99 (A، CPU) |
-‏| **Qwen3.8-Flash-Next** UD-IQ2_XS: متخصص‌های 2 بیتی و سرِ MTP آن (GGUF از unsloth) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | با CUDA برابر 55.8-56.6 tok/s و با Vulkan برابر 36.3-36.7، با نیمی از مدل روی کارت؛ روی CPU برابر 7.5-8.2 (D) |
-‏| Qwen3.8-Flash-Next UD-IQ3_XXS: متخصص‌های 3 بیتی و سرِ MTP آن (GGUF از unsloth) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA، Vulkan (همچنین GPU یکپارچه) | با CUDA برابر 41.5-41.6 tok/s و با Vulkan برابر 33.0-33.4، با نیمی از مدل روی کارت (D) |
-‏| **GLM-5.2** (744B): مدل مرجع، همراه با سرِ MTP | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA، Vulkan | 0.05-0.1 tok/s در حالت سرد روی لپ‌تاپی با 25 GB؛ 1.83 روی Ryzen AI Max+ 395 با 128 GB؛ 9.0-9.2 روی 6x RTX 5090 |
-‏| GLM-5.3 (744B): همان موتور، بدون سرِ MTP | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA، Vulkan | |
-‏| **Inkling** (975B): متخصص‌های int4 و وزن‌های متراکم bf16 | `inkling` | 514 GB | 120 / 128 GB در حالت دانلودشده؛ 25 GB پس از [تبدیل متراکم](docs/inkling.md) | CUDA، Vulkan | 0.25 tok/s (Ryzen 9 7900، حافظه 187 GB، RTX A6000) |
-‏| MiMo-V2.6 Pro (1.02T): بینایی و ابزارها | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA، Vulkan | 0.66-0.79 tok/s (A، CPU) |
-‏| **Kimi K3** (2.8T): بزرگ‌ترین مدل | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | حدود 9.4 ثانیه برای هر توکن؛ متخصص‌ها با سرعت 6.3 GB/s خوانده می‌شوند |
-‏| **Kimi K3.1 Pro** (2.8T): مدل K3 با attention تنک پس از 2048 توکن | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA، Vulkan | |
+| Model | `--model` | Download | RAM | GPU | Measured |
+|---|---|---|---|---|---|
+| DeepSeek V4 Flash REAP 150B: 132 of the 256 experts | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA, Vulkan | |
+| **DeepSeek V4 Flash** (284B): tools | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA, Vulkan | 0.93 tok/s with 32 GB (Ryzen 7 5800X), 1.24 with 63 GB (Ryzen 9 5950X), CPU only; 1.5-1.6 with CUDA (RTX 5080, 32 GB, two NVMe) |
+| **MiMo-V2.6 Flash** (309B): vision and tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s (A, CPU) |
+| **Qwen3.8-Flash-Next** (125B + 51B n-gram): vision and tools | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA, Vulkan (integrated too) | 1.91-2.56 tok/s with 32-96 experts per layer; 3.99 with the optional int4 experts (A, CPU) |
+| **Qwen3.8-Flash-Next** UD-IQ2_XS: 2-bit experts and its MTP head (unsloth's GGUF) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA, Vulkan (integrated too) | 55.8-56.6 tok/s with CUDA, 36.3-36.7 with Vulkan, half on the card; 7.5-8.2 on the CPU (D) |
+| Qwen3.8-Flash-Next UD-IQ3_XXS: 3-bit experts and its MTP head (unsloth's GGUF) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA, Vulkan (integrated too) | 41.5-41.6 tok/s with CUDA, 33.0-33.4 with Vulkan, half on the card (D) |
+| **GLM-5.2** (744B): the reference model, with the MTP head | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA, Vulkan | 0.05-0.1 tok/s cold on a 25 GB laptop; 1.83 on a 128 GB Ryzen AI Max+ 395; 9.0-9.2 on 6x RTX 5090 |
+| GLM-5.3 (744B): the same engine, no MTP head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
+| **Inkling** (975B): int4 experts, bf16 dense weights | `inkling` | 514 GB | 120 / 128 GB as downloaded; 25 GB after a [dense conversion](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
+| MiMo-V2.6 Pro (1.02T): vision and tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| **Kimi K3** (2.8T): the largest | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | about 9.4 s per token, experts read at 6.3 GB/s |
+| **Kimi K3.1 Pro** (2.8T): K3 with sparse attention past 2048 tokens | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 
 **به‌صورت دستی: یک مرحله تبدیل یا آماده‌سازی پس از دانلود**
 
@@ -179,29 +179,29 @@ Starting colibri
 
 فرمان `./coli import` نخستین فایل یک مجموعه GGUF (همراه با بخش‌های دیگر آن در همان پوشه) را می‌گیرد و پوشه مدل را در کنار آن می‌سازد؛ سپس مانند هر مدل دیگری، مسیر آن پوشه را به `--model` می‌دهید ([gguf.md](docs/gguf.md)). هیچ تبدیلی انجام نمی‌شود و کوانتش دوباره صورت نمی‌گیرد: بلوک‌ها دقیقاً با همان قالبی اجرا می‌شوند که فایل دارد؛ از IQ1_S تا Q8_0، F16، BF16 و MXFP4. موتور همه مدل‌های گفت‌وگویی بالا نیز GGUF را می‌خواند ([معماری‌ها](docs/gguf.md#supported-architectures)). مدل‌های زیر با قالب GGUF عرضه شده‌اند:
 
-| مدل | فایل GGUF | GPU | عملکرد اندازه‌گیری‌شده |
+| Model | GGUF | GPU | Measured |
 |---|---|---|---|
-‏| **Mistral-Large-4** (1T، با 52B پارامتر فعال): متن، تصویر، استدلال و ابزارها | unsloth، از UD-IQ1_S با حجم 233 GB | CUDA، Vulkan | با CUDA برابر 1.34-1.36 tok/s و با Vulkan برابر 1.16-1.17 (D) |
-‏| **Muse Spark Open** (816B، با 42B پارامتر فعال): متن و ابزارها، تحت توافق‌نامه مجوز Meta | unsloth، از UD-IQ1_S با حجم 176 GB تا UD-Q4_K_XL با حجم 505 GB | CUDA، Vulkan | با Vulkan برابر 1.55-1.58 tok/s، با CUDA برابر 1.34-1.40 و روی CPU برابر 0.83-0.89 (D) |
-‏| **Inkling-2-Small** (594B، با 17B پارامتر فعال): متن، تصویر و ابزارها، مجوز Apache 2.0 ([inkling.md](docs/inkling.md#inkling-2-small)) | unsloth، از UD-IQ1_S با حجم 171.7 GB تا UD-Q4_K_XL با حجم 354 GB؛ تصویر از طریق فایل mmproj؛ یا نسخه int4 g64 ما از انتشار NVFP4 | CUDA، Vulkan | نسخه UD-IQ1_S: با CUDA برابر 2.80-2.87 tok/s و با Vulkan برابر 2.75-2.82 (D) |
-‏| **Inkling-2-Mini** (26.4B، با 3.4B پارامتر فعال و تکرار سه‌باره لایه‌های میانی): متن، تصویر و ابزارها، مجوز Apache 2.0 ([inkling.md](docs/inkling.md#inkling-2-mini)) | unsloth، از UD-IQ2_XXS با حجم 8.5 GB تا UD-Q4_K_XL با حجم 17.6 GB؛ تصویر از طریق فایل mmproj؛ یا نسخه int4 g64 ما از انتشار NVFP4 | CUDA، Vulkan | نسخه UD-Q4_K_XL: با CUDA برابر 42.5-43.2 tok/s و با Vulkan برابر 40.1-41.1؛ prompt با 2.9K توکن به‌ترتیب با سرعت 1212 و 830 tok/s پردازش می‌شود؛ روی CPU برابر 8.0-8.1 (D) |
-‏| **Flint** (40B، با 2.5B پارامتر فعال): متن و ابزارها، مجوز Apache 2.0 ([qwen36.md](docs/qwen36.md#flint)) | unsloth، از UD-IQ1_M با حجم 11.4 GB تا BF16 با حجم 79.6 GB | CUDA، Vulkan | نسخه UD-Q4_K_XL: با CUDA برابر 87.6-90.6 tok/s و با Vulkan برابر 69.4-82.3 (D)؛ روی CPU برابر 9.9-18.8 (A) |
-‏| **Qwen3.8-27B** (متراکم): متن، استدلال و ابزارها، همراه با سرِ MTP ([qwen36.md](docs/qwen36.md#the-dense-27b)) | unsloth، از UD-IQ2_XXS با حجم 7.2 GB تا UD-Q4_K_XL با حجم 17.7 GB | CUDA، Vulkan | نسخه UD-Q4_K_XL همراه با سرِ MTP: با CUDA برابر 39.4-57.5 tok/s و با Vulkan برابر 18.5-26.9 (D)؛ روی CPU برابر 5.3-7.8 (A) |
-‏| **Ternary-Bonsai-2.5-27B**، **2-9B** و **2-4B** (متراکم؛ هر وزن ‎-1، 0 یا ‎+1): استدلال و ابزارها، مجوز Apache 2.0 ([gguf.md](docs/gguf.md#prism-mls-ternary-files-prismhadamard)) | Prism ML، از Q2_0 با حجم 1.2 GB (مدل 4B) تا 7.9 GB (مدل 2.5-27B همراه با سرِ MTP) | CUDA، Vulkan | مدل 2.5-27B همراه با سرِ MTP: با CUDA برابر 44.3-74.7 tok/s، با Vulkan برابر 17.6-30.6 (D) و روی CPU برابر 9.2-14.8 (A) |
-‏| **LFM3-VL-2B**: متن، تصویر و ابزارها، مجوز LFM Open License | LiquidAI، از QAD-Q4_0 تا BF16 (یا checkpoint تبدیل‌شده) | CUDA، Vulkan | Q4_K_M: با CUDA برابر 235.1 tok/s، با Vulkan برابر 214.1 و روی CPU برابر 34.5 (D) |
-‏| **Qwen-Image-2.1** و نسخه **Turbo** آن: تبدیل متن به تصویر، مجوز غیرتجاری ([qwen-image.md](docs/qwen-image.md#gguf-unsloth)) | unsloth، از Q2_K با حجم 2.5 GB تا F16 با حجم 14.2 GB، همراه با فایل GGUF مدل Qwen3-VL-8B-Instruct به‌عنوان رمزگذار متن | CUDA، Vulkan | نسخه Turbo Q4_K_M در وضوح 1024x1024 و با 8 گام: با CUDA برابر 24 ثانیه (1.6 ثانیه برای هر گام) و با Vulkan برابر 47 ثانیه (4.2 ثانیه برای هر گام) (D)؛ در وضوح 512x512 روی CPU برابر 8.4-9.3 ثانیه برای هر گام (A) |
-‏| **Qwen4-35B-A3B** (35B، با 3B پارامتر فعال و جدول n-gram بیست‌میلیاردی): متن، تصویر، استدلال و ابزارها ([qwen38.md](docs/qwen38.md#qwen4-35b-a3b)) | unsloth، از UD-IQ1_M با حجم 22 GB تا Q8_0 با حجم 60 GB همراه با جدول n-gram؛ نسخه GSQ-RCO از ISTA-DASLab، از IQ2_S با حجم 13.4 GB تا IQ3_S با حجم 16.6 GB و جدول n-gram جداگانه (BF16 با حجم 41 GB یا Q8_0 با حجم 22 GB که هنگام import پیوند داده می‌شود)؛ تصویر از طریق mmproj | CUDA، Vulkan | نسخه UD-Q4_K_XL: با CUDA برابر 78-106 tok/s، با Vulkan برابر 61-65 و روی CPU برابر 9.6-13 (D) |
-‏| **Qwen3-Coder-30B-A3B**: کدنویسی و فراخوانی ابزار، مجوز Apache 2.0 ([qwen36.md](docs/qwen36.md#unsloths-ggufs-the-setups-qwen3-coder)) | unsloth، از UD-IQ1_S با حجم 8.9 GB تا UD-Q8_K_XL با حجم 36.0 GB | CUDA، Vulkan | نسخه UD-Q4_K_XL: با CUDA برابر 123.9-124.8 tok/s، با Vulkan برابر 107.5-109.0 (D) و روی CPU برابر 26.1-27.5 (A) |
+| **Mistral-Large-4** (1T, 52B active): text, pictures, reasoning and tools | unsloth, UD-IQ1_S 233 GB | CUDA, Vulkan | 1.34-1.36 tok/s with CUDA, 1.16-1.17 with Vulkan (D) |
+| **Muse Spark Open** (816B, 42B active): text and tools, under Meta's licence agreement | unsloth, UD-IQ1_S 176 GB to UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1.55-1.58 tok/s with Vulkan, 1.34-1.40 with CUDA, 0.83-0.89 on the CPU (D) |
+| **Inkling-2-Small** (594B, 17B active): text, pictures and tools, Apache 2.0 ([inkling.md](docs/inkling.md#inkling-2-small)) | unsloth, UD-IQ1_S 171.7 GB to UD-Q4_K_XL 354 GB, pictures through its mmproj; or our int4 g64 from the NVFP4 release | CUDA, Vulkan | UD-IQ1_S: 2.80-2.87 tok/s with CUDA, 2.75-2.82 with Vulkan (D) |
+| **Inkling-2-Mini** (26.4B, 3.4B active, its middle layers three times): text, pictures and tools, Apache 2.0 ([inkling.md](docs/inkling.md#inkling-2-mini)) | unsloth, UD-IQ2_XXS 8.5 GB to UD-Q4_K_XL 17.6 GB, pictures through its mmproj; or our int4 g64 from the NVFP4 release | CUDA, Vulkan | UD-Q4_K_XL: 42.5-43.2 tok/s with CUDA, 40.1-41.1 with Vulkan, a 2.9K-token prompt at 1212 and 830 tok/s, 8.0-8.1 on the CPU (D) |
+| **Flint** (40B, 2.5B active): text and tools, Apache 2.0 ([qwen36.md](docs/qwen36.md#flint)) | unsloth, UD-IQ1_M 11.4 GB to BF16 79.6 GB | CUDA, Vulkan | UD-Q4_K_XL: 87.6-90.6 tok/s with CUDA, 69.4-82.3 with Vulkan (D), 9.9-18.8 on the CPU (A) |
+| **Qwen3.8-27B** (dense): text, thinking and tools, its MTP head ([qwen36.md](docs/qwen36.md#the-dense-27b)) | unsloth, UD-IQ2_XXS 7.2 GB to UD-Q4_K_XL 17.7 GB | CUDA, Vulkan | UD-Q4_K_XL with its head: 39.4-57.5 tok/s with CUDA, 18.5-26.9 with Vulkan (D), 5.3-7.8 on the CPU (A) |
+| **Ternary-Bonsai-2.5-27B**, **2-9B**, **2-4B** (dense, every weight -1, 0 or +1): thinking and tools, Apache 2.0 ([gguf.md](docs/gguf.md#prism-mls-ternary-files-prismhadamard)) | Prism ML, Q2_0 1.2 GB (4B) to 7.9 GB (2.5-27B with its MTP head) | CUDA, Vulkan | 2.5-27B with its head: 44.3-74.7 tok/s with CUDA, 17.6-30.6 with Vulkan (D), 9.2-14.8 on the CPU (A) |
+| **LFM3-VL-2B**: text, pictures and tools, LFM Open License | LiquidAI, QAD-Q4_0 to BF16 (or the checkpoint, converted) | CUDA, Vulkan | Q4_K_M: 235.1 tok/s with CUDA, 214.1 with Vulkan, 34.5 on the CPU (D) |
+| **Qwen-Image-2.1** and its **Turbo**: text to picture, non-commercial licence ([qwen-image.md](docs/qwen-image.md#gguf-unsloth)) | unsloth, Q2_K 2.5 GB to F16 14.2 GB, with a Qwen3-VL-8B-Instruct GGUF as the text encoder | CUDA, Vulkan | Turbo Q4_K_M, 1024x1024 in 8 steps: 24 s with CUDA (1.6 s a step), 47 s with Vulkan (4.2 s a step) (D); at 512x512 8.4-9.3 s a step on the CPU (A) |
+| **Qwen4-35B-A3B** (35B, 3B active, a 20B n-gram table): text, pictures, thinking and tools ([qwen38.md](docs/qwen38.md#qwen4-35b-a3b)) | unsloth, UD-IQ1_M 22 GB to Q8_0 60 GB with the n-gram table; ISTA-DASLab's GSQ-RCO, IQ2_S 13.4 GB to IQ3_S 16.6 GB, the n-gram table apart (BF16 41 GB or Q8_0 22 GB, linked on import); pictures through its mmproj | CUDA, Vulkan | UD-Q4_K_XL: 78-106 tok/s with CUDA, 61-65 with Vulkan, 9.6-13 on the CPU (D) |
+| **Qwen3-Coder-30B-A3B**: code and tool calls, Apache 2.0 ([qwen36.md](docs/qwen36.md#unsloths-ggufs-the-setups-qwen3-coder)) | unsloth, UD-IQ1_S 8.9 GB to UD-Q8_K_XL 36.0 GB | CUDA, Vulkan | UD-Q4_K_XL: 123.9-124.8 tok/s with CUDA, 107.5-109.0 with Vulkan (D), 26.1-27.5 on the CPU (A) |
 
 مدل‌های بزرگ‌ترِ جدول‌های بالا، در قالب GGUF و روی همان دستگاه: [بنچمارک‌ها](#large-models-on-the-same-machine).
 
 **مدل‌های تصمیم‌گیری** (به پرسش‌های [System One](#system-one-a-decision-with-a-probability) پاسخ می‌دهند و برای گفت‌وگو طراحی نشده‌اند)
 
-| مدل | حجم دانلود و سپس حجم روی دیسک | RAM | GPU | عملکرد اندازه‌گیری‌شده |
-|---|---|---:|---|---|
-‏| **Laya** (Convai Innovations)، انگلیسی | 0.85 GB | 1.7 GB | CPU، CUDA | 219 ms برای یک پرسش و 882 ms برای سه پرسش (B)؛ دوازده پرسش در 0.69 ثانیه با CUDA و 11.4-13.0 ثانیه روی CPU (D) |
-‏| **GLiNER2.5-Decide** (fastino)، انگلیسی | 1.95 GB | 1.9 GB | CPU، CUDA | 294 ms برای یک پرسش و 897 ms برای سه پرسش (B، زیر بار کاری)؛ دوازده پرسش در 0.16-0.21 ثانیه با CUDA و 2.0-2.6 ثانیه روی CPU (D) |
-‏| **Clef** (Cloudflare): مدل Qwen3.8-27B همراه با سرِ تصمیم‌گیری که قابلیت گفت‌وگو هم دارد | 55 GB؛ پس از تبدیل 52 GB | از 19 GB در int4 تا 55 GB در f16 | CPU | 20.4 ثانیه برای هر درخواست در int8 (A) |
+| Model | Download, then on disk | RAM | GPU | Measured |
+|---|---|---|---|---|
+| **Laya** (Convai Innovations), English | 0.85 GB | 1.7 GB | CPU, CUDA | 219 ms for one question, 882 ms for three (B); twelve in 0.69 s with CUDA, 11.4-13.0 s on the CPU (D) |
+| **GLiNER2.5-Decide** (fastino), English | 1.95 GB | 1.9 GB | CPU, CUDA | 294 ms for one question, 897 ms for three (B, under load); twelve in 0.16-0.21 s with CUDA, 2.0-2.6 s on the CPU (D) |
+| **Clef** (Cloudflare): Qwen3.8-27B with a decision head, it also chats | 55 GB, 52 GB after conversion | 19 GB in int4 to 55 GB in f16 | CPU | 20.4 s per request in int8 (A) |
 
 مشخصات دستگاه‌ها:
 **A** رایانه رومیزی Ryzen 7 PRO 8700GE (با 8 هسته، 61-64 GB حافظه DDR5، NVMe و GPU یکپارچه Radeon 780M)؛
@@ -228,13 +228,13 @@ Starting colibri
 
 اندازه‌گیری‌ها روی GPU یکپارچه Radeon 780M دستگاه A انجام شده‌اند؛ فایل‌های مدل پیش از هر اجرا از page cache خارج شده‌اند و 100 توکن رمزگشایی شده است ([vulkan.md](docs/vulkan.md#the-chain-on-a-radeon-780m)):
 
-‏| | CPU | Vulkan، لایه متخصص‌ها | Vulkan، لایه متخصص‌ها و زنجیره متراکم |
-|---|---:|---:|---:|
-‏| Qwen3.6-35B-A3B، رمزگشایی | 6.0 tok/s | 8.0 tok/s | **9.9 tok/s** |
-‏| Qwen3.6-35B-A3B، prompt با 512 توکن | 35.7 s | 12.2 s | **9.5 s** |
-‏| Qwen3.8-Flash-Next (متخصص‌های int4)، رمزگشایی | 3.5 tok/s | **3.8 tok/s** | 3.2 tok/s |
-‏| Qwen3.8-Flash-Next، prompt با 512 توکن | 43.6 s | 38.7 s | **30.1 s** |
-‏| OLMoE، رمزگشایی (گرم) | **23.1 tok/s** | 12.8 tok/s | 17.3 tok/s |
+| | CPU | Vulkan, expert tier | Vulkan, tier and dense chain |
+|---|---|---|---|
+| Qwen3.6-35B-A3B, decode | 6.0 tok/s | 8.0 tok/s | **9.9 tok/s** |
+| Qwen3.6-35B-A3B, a 512-token prompt | 35.7 s | 12.2 s | **9.5 s** |
+| Qwen3.8-Flash-Next (int4 experts), decode | 3.5 tok/s | **3.8 tok/s** | 3.2 tok/s |
+| Qwen3.8-Flash-Next, a 512-token prompt | 43.6 s | 38.7 s | **30.1 s** |
+| OLMoE, decode (warm) | **23.1 tok/s** | 12.8 tok/s | 17.3 tok/s |
 
 GPU یکپارچه از RAM مشترک با CPU استفاده می‌کند. مزیت آن کاهش محاسبات و خواندن از دیسک برای متخصص‌هایی است که در اختیار دارد؛ بنابراین برای مدلی مانند Qwen3.6 سودمند است، اما ممکن است مدل کوچکی مانند OLMoE که متخصص‌هایش از قبل در RAM قرار دارند، کندتر شود. به همین دلیل راه‌اندازی، Vulkan را برای GPU یکپارچه فقط در Qwen3.6، Qwen3-Coder و Qwen3.8-Flash-Next فعال می‌کند و هر موتور خودش تصمیم می‌گیرد زنجیره متراکم را نیز روی آن اجرا کند یا نه (Qwen3.6 بله، Qwen3.8 خیر). گزینه `--backend vulkan` در هر صورت Vulkan را درخواست می‌کند.
 
@@ -369,35 +369,35 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 دستگاه i5-13500 با 62 GB حافظه RAM و RTX PRO 4000 Blackwell SFF (24 GB، توان 70 W)؛ هر مدل از طریق `coli serve` ارائه شده است: یک prompt تازه با 450 توکن و سپس پاسخ جریانی با 128 توکن، با احتساب HTTP درخواست؛ بهترین نتیجه از دو اجرا، بر حسب tok/s.
 
-‏| GGUF | prompt با CUDA | رمزگشایی CUDA | prompt با Vulkan | رمزگشایی Vulkan | prompt با CPU | رمزگشایی CPU |
+| GGUF | CUDA prompt | CUDA decode | Vulkan prompt | Vulkan decode | CPU prompt | CPU decode |
 |---|---:|---:|---:|---:|---:|---:|
-‏| Qwen3.6-35B-A3B UD-Q4_K_M | 3,491 | 104.8 | 2,076 | 92.9 | 122.6 | 13.9 |
-‏| LFM3-VL-2B Q4_K_M | 12,317 | 235.1 | 8,174 | 214.1 | 286.5 | 34.5 |
-‏| OLMoE-1B-7B-0125-Instruct Q4_K_M | 10,418 | 354.6 | 6,867 | 299.4 | 279.9 | 47.4 |
-‏| LFM3-VL-2B F16 | 11,524 | 103.4 | 7,767 | 99.3 | 49.7 | 6.4 |
-‏| Qwen3.8-Flash-Next IQ2_XS (68 GB؛ متخصص‌هایی که روی کارت جا نمی‌شوند در RAM می‌مانند) | 217.1 | 51.4 | 214.3 | 50.6 | 38.3 | 9.3 |
+| Qwen3.6-35B-A3B UD-Q4_K_M | 3,491 | 104.8 | 2,076 | 92.9 | 122.6 | 13.9 |
+| LFM3-VL-2B Q4_K_M | 12,317 | 235.1 | 8,174 | 214.1 | 286.5 | 34.5 |
+| OLMoE-1B-7B-0125-Instruct Q4_K_M | 10,418 | 354.6 | 6,867 | 299.4 | 279.9 | 47.4 |
+| LFM3-VL-2B F16 | 11,524 | 103.4 | 7,767 | 99.3 | 49.7 | 6.4 |
+| Qwen3.8-Flash-Next IQ2_XS (68 GB: the experts the card cannot hold stay in RAM) | 217.1 | 51.4 | 214.3 | 50.6 | 38.3 | 9.3 |
 
 ### مدل‌های بزرگ روی همان دستگاه
 
 دوباره دستگاه D؛ هر مدل از GGUF منتشرشده خود و از طریق `coli serve` اجرا شده است. داده‌هایی که نه در کارت و نه در RAM جا می‌شوند، از دو درایو NVMe خوانده می‌شوند. توکن در ثانیه، مطابق صفحهٔ هر مدل:
 
-‏| GGUF | حجم | backend | prompt | رمزگشایی |
+| GGUF | size | backend | prompt | decode |
 |---|---:|---|---:|---:|
-‏| Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
-‏| Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
-‏| Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
-‏| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 توکن در 86.9 ثانیه | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
-‏| MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
-‏| DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-‏| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
-‏| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
-‏| DeepSeek V4.1 Flash UD-IQ1_S | — | Vulkan | 31.8 tok/s با 3,403 توکن | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
-‏| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-‏| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
-‏| Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
-‏| Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 توکن در 66-82 ثانیه | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
-‏| GLM-5.2 UD-IQ1_S | 202 GB | Vulkan | — | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
-‏| Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 توکن در 46.5 ثانیه | 0.349 ([gguf.md](docs/gguf.md)) |
+| Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
+| Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
+| Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 tokens in 86.9 s | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
+| DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
+| DeepSeek V4.1 Flash UD-IQ1_S | | Vulkan | 31.8 over 3,403 tokens | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
+| Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
+| Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 tokens in 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
+| GLM-5.2 UD-IQ1_S | 202 GB | Vulkan | | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
+| Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 tokens in 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
 † برای نسخه 2.2.0 روی دستگاه D اندازه‌گیری شده است: prompt با 1000 توکن و سپس رمزگشایی 300 توکن.
 ‡ برای نسخه 2.3.0 روی دستگاه D و به همان روش اندازه‌گیری شده است؛ چهار پاسخ در هر سرور: prompt پس از پاسخ اول و رمزگشایی پاسخ‌های بعدی.
@@ -448,38 +448,38 @@ make qwen36 VK=1                          # ساخت یک موتور؛ در ای
 
 هدف colibri این است که مدل‌های پیشرفته کمتر به سخت‌افزار کمیاب وابسته باشند و هزینه اجرای آن‌ها کاهش یابد. برای این کار باید روش ذخیره‌سازی و جابه‌جایی وزن‌ها را تغییر داد، تعیین کرد چه چیزی در VRAM، RAM یا فضای ذخیره‌سازی قرار بگیرد، کار CPU و GPU را هم‌پوشانی کرد و روش‌های تازه رمزگشایی را آزمود. هیچ چیزی صرفاً به دلیل رایج بودن حفظ نمی‌شود و هیچ روشی فقط به این دلیل پذیرفته نمی‌شود که در یک بنچمارک کوچک سریع به نظر می‌رسد؛ معیار نهایی، استنتاج سرتاسری روی دستگاه‌های واقعی است، همراه با اندازه‌گیری کیفیت در کنار سرعت. پرسش‌های باز پروژه:
 
-| فرضیه | شواهد موجود | آزمایشی که هنوز لازم است |
+| hypothesis | evidence so far | experiment still needed |
 |---|---|---|
-| سابقه مسیریابی می‌تواند متخصص‌ها را بهتر از روش ساده LRU جای‌دهی کند | pinهای یادگرفته‌شده عملکرد بارهای کاری تکراری را بهتر می‌کنند، اما ممکن است بیش از حد با یک prompt خاص سازگار شوند | آزمون‌های A/B روی داده‌های کنارگذاشته‌شده و در نشست‌های مختلف، برای کدنویسی، گفت‌وگو، زبان‌های گوناگون و زمینه‌های طولانی |
-| چند SSD می‌توانند پهنای‌باند مستقل را به سرعت رمزگشایی تبدیل کنند | دو درایو NVMe مستقل، افزایش 37.5% در رمزگشایی نشان داده‌اند؛ درایو سوم کندتر، پس از توزیع وزن‌دار بار، خنثی بوده است ([اندازه‌گیری‌ها](docs/multidisk.md#what-has-been-measured)) | تکرار آزمایش با سرعت درایوها، آرایش کنترلرها و وضعیت‌های مختلف حافظه نهان |
-| برنامه‌ریز آگاه از سخت‌افزار می‌تواند به‌طور خودکار به بهترین پیکربندی هر دستگاه نزدیک شود | بودجه RAM/VRAM و چندین backend اکنون شناسایی می‌شوند و راه‌اندازی، نوع ساخت را انتخاب می‌کند | مقایسه طرح تولیدشده با پیمایش کنترل‌شده پارامترها روی لپ‌تاپ‌ها، ایستگاه‌های کاری، میزبان‌های NUMA و سیستم‌های چند GPU |
-| بازنمایی‌های بدون اتلاف یا با کیفیت محدودشده می‌توانند جابه‌جایی وزن‌ها را به‌اندازه‌ای کاهش دهند که مؤثر باشد | آزمایش‌های حذف قالب و کوانتش، همراه با معیارهای صحت و کیفیت وجود دارند | اندازه‌گیری هم‌زمان کیفیت، بایت‌های جابه‌جاشده، تأخیر و هزینه هر توکن مفید؛ نه فقط نسبت فشرده‌سازی |
-| حدس‌زنی آگاه از مسیریابی، پیش از مقیم‌شدن تقریباً کامل وزن‌ها نیز می‌تواند سودمند باشد | پیش‌نویس‌های MTP و دستور زبان کار می‌کنند، اما در نرخ برخورد متخصص حدود 85٪، برای MTP افت 32٪ نیز اندازه‌گیری شده است | ترسیم محدوده سربه‌سر بر اساس پذیرش پیش‌نویس، نرخ برخورد متخصص، اجتماع دسته‌ای و عمق پیش‌نویس |
-| هم‌پوشانی CPU/GPU می‌تواند انتقال و همگام‌سازی را پنهان کند، نه اینکه فقط گلوگاه را جابه‌جا کند | بهبودهایی با CUDA، Metal و Vulkan وجود دارد، اما CPUهای سریع، GPUهای یکپارچه و اقامت اندک وزن‌ها می‌توانند آن‌ها را از بین ببرند | پروفایل‌گیری مرحله‌به‌مرحله و آزمون‌های A/B با تغییر یک متغیر روی سیستم‌های PCIe، حافظه یکپارچه و وزن‌های کاملاً مقیم؛ همچنین آزمایش کارت‌های مجزای بیشتری برای سطح و زنجیره Vulkan، فراتر از تنها کارت اندازه‌گیری‌شده (RTX PRO 4000) |
+| Routing history can place experts better than plain LRU | learned pins improve repeated workloads, but can overfit a prompt | held-out, cross-session A/Bs across coding, chat, multilingual, and long-context workloads |
+| Multiple SSDs can turn independent bandwidth into decode speed | two independent NVMe drives measured +37.5% decode; a slower third drive was neutral after weighted striping ([measurements](docs/multidisk.md#what-has-been-measured)) | reproduce across drive speeds, controller layouts, and cache states |
+| A hardware-aware planner can approach each machine's best configuration automatically | RAM/VRAM budgets and several backends are detected today, and the setup picks the build | compare the generated plan with a controlled parameter sweep across laptops, workstations, NUMA hosts, and multi-GPU systems |
+| Lossless or quality-bounded representations can reduce weight movement enough to matter | format and quantization ablations exist, with correctness/quality gates | reproduce quality, bytes moved, latency, and cost per useful token together, not compression ratio alone |
+| Routing-aware speculation can pay before near-full residency | MTP and grammar drafts work, but MTP has also measured a 32% loss around 85% expert hit | map the break-even surface across acceptance, expert hit rate, batch union, and draft depth |
+| CPU/GPU overlap can hide transfer and synchronization rather than merely move the bottleneck | CUDA, Metal and Vulkan wins exist, but fast CPUs, integrated GPUs and low residency can erase them | per-stage profiles and one-variable A/Bs across PCIe, unified-memory, and full-resident machines, and more discrete cards for the Vulkan tier and chain than the one measured (an RTX PRO 4000) |
 
 می‌خواهید کمک کنید؟ یکی از ردیف‌ها را انتخاب کنید و نتایج منفی را هم منتشر کنید. سخت‌افزار، commit، مدل، فرمان دقیق، prompt، وضعیت حافظه نهان، توان عملیاتی، زمان رسیدن به نخستین توکن، نرخ برخورد متخصص، بایت‌های خوانده‌شده و بررسی کیفیت را ثبت کنید؛ یک متغیر را تغییر دهید، آزمایش را تکرار کنید و گزارش خام را پیوست کنید. از [CONTRIBUTING.md](CONTRIBUTING.md) و [روش بنچمارک‌گیری](docs/benchmarking.md) شروع کنید و سپس یک [issue جدید](https://github.com/JustVugg/colibri/issues/new) ثبت کنید. یک شکست کنترل‌شده و قابل‌تکرار از یک عدد سرعت بالا و بی‌توضیح ارزشمندتر است.
 
 ## مستندات
 
-| موضوع | سند |
+| topic | doc |
 |---|---|
-| راه‌اندازی یک‌مرحله‌ای و نصب دستی در همه سیستم‌عامل‌ها | [quickstart.md](docs/quickstart.md) |
-| راه‌اندازی از طریق دستیار هوش مصنوعی و سرور MCP | [AI_SETUP.md](docs/AI_SETUP.md)، [MCP_SERVER.md](docs/MCP_SERVER.md) |
-‏| APIهای OpenAI و Anthropic، ابزارها و اسلات‌های KV | [api.md](docs/api.md) |
-‏| System One و مدل‌های تصمیم‌گیری | [systemone.md](docs/systemone.md)، [laya.md](docs/laya.md)، [gliner_decide.md](docs/gliner_decide.md)، [clef.md](docs/clef.md) |
-| فایل‌های GGUF: معماری‌ها، دو حالت و عملکرد هر موتور با بلوک‌ها | [gguf.md](docs/gguf.md) |
-| مدل‌های موتور Qwen3.6 (Flint، Muse Spark Open و LFM3-VL) و Mistral-Large-4 | [qwen36.md](docs/qwen36.md)، [mistral-large4.md](docs/mistral-large4.md) |
-| رابط گفت‌وگو (`coli ui`) | [ui/README.md](ui/README.md) |
-| رابط ترمینال (`coli tui`) | [tui.md](docs/tui.md) |
-‏| Vulkan: سطح متخصص‌ها، زنجیره متراکم و کارت‌های فاقد Resizable BAR | [vulkan.md](docs/vulkan.md) |
-‏| CUDA و سطح CUDA در Qwen3.6 | [cuda.md](docs/cuda.md)، [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
-‏| Apple Silicon و Windows | [metal.md](docs/metal.md)، [windows.md](docs/windows.md) |
-| تنظیم عملکرد، حافظه نهان یادگیرنده و پیش‌بارگذاری | [tuning.md](docs/tuning.md) |
-| رمزگشایی حدسی: سرهای MTP، جست‌وجوی prompt و دروازه | [speculative.md](docs/speculative.md) |
-| چند SSD و چند رایانه | [multidisk.md](docs/multidisk.md)، [cluster.md](docs/cluster.md) |
-| بنچمارک‌ها و روش اندازه‌گیری | [benchmarks.md](docs/benchmarks.md)، [benchmarking.md](docs/benchmarking.md) |
-| همه گزینه‌ها و متغیرهای محیطی | [SETTINGS.md](docs/SETTINGS.md)، [ENVIRONMENT.md](docs/ENVIRONMENT.md) |
-| پیش‌نویس‌های محدودشده با دستور زبان و ABIهای آزمایشی embedding | [grammar-draft.md](docs/grammar-draft.md)، [segment-runtime.md](docs/segment-runtime.md)، [edge-runtime.md](docs/edge-runtime.md) |
+| The one-step setup and the manual install, every platform | [quickstart.md](docs/quickstart.md) |
+| Setting up through an AI assistant, and the MCP server | [AI_SETUP.md](docs/AI_SETUP.md), [MCP_SERVER.md](docs/MCP_SERVER.md) |
+| The API: OpenAI, Anthropic, tools, KV slots | [api.md](docs/api.md) |
+| System One and the decision models | [systemone.md](docs/systemone.md), [laya.md](docs/laya.md), [gliner_decide.md](docs/gliner_decide.md), [clef.md](docs/clef.md) |
+| GGUF files: the architectures, the two modes, what each engine does with the blocks | [gguf.md](docs/gguf.md) |
+| The models on the Qwen3.6 engine (Flint, Muse Spark Open, LFM3-VL) and Mistral-Large-4 | [qwen36.md](docs/qwen36.md), [mistral-large4.md](docs/mistral-large4.md) |
+| The chat UI (`coli ui`) | [ui/README.md](ui/README.md) |
+| The terminal UI (`coli tui`) | [tui.md](docs/tui.md) |
+| Vulkan: the expert tier, the dense chain, cards without Resizable BAR | [vulkan.md](docs/vulkan.md) |
+| CUDA, and Qwen3.6's CUDA tier | [cuda.md](docs/cuda.md), [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
+| Apple Silicon, Windows | [metal.md](docs/metal.md), [windows.md](docs/windows.md) |
+| Tuning, the learning cache, prefetch | [tuning.md](docs/tuning.md) |
+| Speculative decoding: the MTP heads, prompt lookup, the gate | [speculative.md](docs/speculative.md) |
+| Several SSDs, several machines | [multidisk.md](docs/multidisk.md), [cluster.md](docs/cluster.md) |
+| Benchmarks and how to measure | [benchmarks.md](docs/benchmarks.md), [benchmarking.md](docs/benchmarking.md) |
+| Every option and environment variable | [SETTINGS.md](docs/SETTINGS.md), [ENVIRONMENT.md](docs/ENVIRONMENT.md) |
+| Grammar-forced drafts, and the experimental embedding ABIs | [grammar-draft.md](docs/grammar-draft.md), [segment-runtime.md](docs/segment-runtime.md), [edge-runtime.md](docs/edge-runtime.md) |
 
 ## ساختار مخزن
 
