@@ -872,6 +872,7 @@ VK_SPV   += shaders/chain_kvs.spv
 VK_SPV   += shaders/chain_enc.spv
 # the attention core on the matrix units for prompt chunks (optional at run time)
 VK_SPV   += shaders/chain_attn_flash.spv
+VK_SPV   += shaders/chain_attn_flash_m8.spv
 # a diffusion step's attention, every query row over every key row (made on first use;
 # qwenimage_chain.h)
 VK_SPV   += shaders/chain_attn_full.spv shaders/chain_attn_coop.spv
@@ -1171,6 +1172,11 @@ shaders/chain_qsa.spv: shaders/chain_qsa.h
 shaders/chain_attn_flash.spv: shaders/chain_attn_flash.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 $< -o $@ || { [ -f $@ ] && touch $@ && \
+	  echo "warning: $(GLSLC) cannot compile $<, keeping the committed $@" >&2; }
+# its twin for 8 x 16 x 16 matrix units (Intel's Arc): each 16-row tile as two of 8
+shaders/chain_attn_flash_m8.spv: shaders/chain_attn_flash.comp
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DCM8 $< -o $@ || { [ -f $@ ] && touch $@ && \
 	  echo "warning: $(GLSLC) cannot compile $<, keeping the committed $@" >&2; }
 # The cooperative-matrix GEMM needs a glslc that knows GL_KHR_cooperative_matrix
 # (shaderc 2023.6+). An older one keeps the committed .spv instead of failing the build;
