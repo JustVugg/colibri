@@ -3502,6 +3502,173 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
     #pragma unroll
     for (int r = 0; r < 32; r++) st[sb + (size_t)(g * 32 + r) * p.VD] = sr[r];
 }
+/* A prompt chunk's rows a value head a block (8 waves): lane 4 j + g holds two state columns' rows 32 g .. 32 g + 31, so
+ * each q and k value read from shared memory serves two columns; the output from the decayed state before its update
+ * (o = (decay s) . q + (k . q) delta: one pass of dots, not two, the same value with other roundings). Four rows a window
+ * in shared memory, three windows of loads ahead in registers (waves 0-3 a row's q and k each, 4-7 its v, convolved here
+ * from the raw rows, and z); the gated norm of a window's rows (cc_dnnorm_k's arithmetic) by half the waves after it,
+ * its f16 copy too where yh. KD = VD = 128. Radeon 8060S, a 1686-token prompt 0.800 -> 0.775 s, 8190 tokens 3.01 -> 2.85 s
+ * (with the norm, 65.8 -> 43.1 ms of kernels). COLI_CUDA_DNREC_GDN=1: on (off: other last bits) */
+__global__ static void __launch_bounds__(256) cc_dnrec_gdn_k(const float *__restrict__ cv, const float *__restrict__ qk,
+        const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, const float *__restrict__ ring,
+        const float *__restrict__ prm, CcDnRec p, CcDnConv cp, const float *__restrict__ zin, __half *__restrict__ yh, int ldh) {
+    constexpr int KD = 128, VD = 128, W = 4, NR = 2, KV = 8;
+    __shared__ float4 s_qk[2][2][W][32];
+    __shared__ float4 s_v[2][W][32];
+    __shared__ float s_misc[2][W][3];   /* k . q, decay, beta */
+    __shared__ float s_o[2][W][VD];
+    __shared__ float4 s_z[3][W][32];
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int seg = lane & 3, rg = lane >> 2, vec0 = seg * KV;
+    const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
+    const int T = p.S, last = T - 1, nw = (T + W - 1) / W;
+    auto colof = [&](int rr) { return wave * 16 + rr * 8 + rg; };
+    const size_t sb = (size_t)p.st_off + (size_t)h * KD * VD;
+    float4 sr[NR][KV];
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++)
+        #pragma unroll
+        for (int i = 0; i < KV; i++) {
+            const float *b = st + sb + (size_t)(4 * (vec0 + i)) * VD + colof(rr);
+            sr[rr][i] = make_float4(b[0], b[VD], b[2 * VD], b[3 * VD]);
+        }
+    const bool qkw = wave < W;
+    const int lt = wave % W;
+    const int vch = 2 * p.Ktot + h * VD + 4 * lane;
+    float4 cw0 = make_float4(0.f, 0.f, 0.f, 0.f), cw1 = cw0, cw2 = cw0, cw3 = cw0;
+    if (!qkw) {
+        const float *w = prm + cp.w_off + (size_t)vch * 4;
+        cw0 = make_float4(w[0], w[4], w[8], w[12]); cw1 = make_float4(w[1], w[5], w[9], w[13]);
+        cw2 = make_float4(w[2], w[6], w[10], w[14]); cw3 = make_float4(w[3], w[7], w[11], w[15]);
+    }
+    struct Win { float4 a, b, c, d, e; float gate; };
+    auto rawv = [&](int r) -> float4 {
+        if (r >= 0) return *reinterpret_cast<const float4 *>(cv + p.cv_off + (size_t)r * p.cv_row + vch);
+        const float *g = ring + cp.ring_off + (size_t)vch * 3 + 3 + r;
+        return make_float4(g[0], g[3], g[6], g[9]);
+    };
+    auto load = [&](int w, Win &x) {
+        const int t = min(w * W + lt, last);
+        if (qkw) {
+            x.a = *reinterpret_cast<const float4 *>(qk + ((size_t)(t * 2) * p.KH + kh) * KD + 4 * lane);
+            x.b = *reinterpret_cast<const float4 *>(qk + ((size_t)(t * 2 + 1) * p.KH + kh) * KD + 4 * lane);
+        } else {
+            x.a = rawv(t); x.b = rawv(t - 1); x.c = rawv(t - 2); x.d = rawv(t - 3);
+            x.e = *reinterpret_cast<const float4 *>(zin + p.z_off + (size_t)t * p.z_row + h * VD + 4 * lane);
+            x.gate = lane < 2 ? bd[2 * ((size_t)t * p.VH + h) + (lane == 0 ? 1 : 0)] : 0.f;
+        }
+    };
+    const int slot = (lane % KV) * 4 + lane / KV;   /* float4 `lane` of a row at [i][seg] */
+    auto commit = [&](const Win &x, int l, int zs) {
+        if (qkw) {
+            s_qk[l][0][lt][slot] = x.a; s_qk[l][1][lt][slot] = x.b;
+            float kq = x.a.x * x.b.x + x.a.y * x.b.y + x.a.z * x.b.z + x.a.w * x.b.w;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) kq += cc_shfl_xor(kq, m);
+            if (lane == 0) s_misc[l][lt][0] = kq;
+        } else {
+            auto cnv = [&](float w0, float w1, float w2, float w3, float v0, float v1, float v2, float xx) {
+                const float acc = cc_dnconv4_sum(w0, w1, w2, w3, v0, v1, v2, xx);
+                return acc / (1.f + expf(-acc));
+            };
+            s_v[l][lt][lane] = make_float4(cnv(cw0.x, cw1.x, cw2.x, cw3.x, x.d.x, x.c.x, x.b.x, x.a.x),
+                                           cnv(cw0.y, cw1.y, cw2.y, cw3.y, x.d.y, x.c.y, x.b.y, x.a.y),
+                                           cnv(cw0.z, cw1.z, cw2.z, cw3.z, x.d.z, x.c.z, x.b.z, x.a.z),
+                                           cnv(cw0.w, cw1.w, cw2.w, cw3.w, x.d.w, x.c.w, x.b.w, x.a.w));
+            s_z[zs][lt][lane] = x.e;
+            if (lane < 2) s_misc[l][lt][lane == 0 ? 1 : 2] = x.gate;
+        }
+    };
+    auto bar = [] {
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_barrier();
+        asm volatile("" ::: "memory");
+    };
+    float nwt[4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) nwt[r] = prm[p.prm_off + 2 * p.VH + r * 32 + lane];
+    auto epilogue = [&](int w, int zs) {
+        const int t = w * W + lt;
+        if (t >= T) return;
+        const float *zr = reinterpret_cast<const float *>(s_z[zs][lt]);
+        float v[4], oo = 0.f;
+        #pragma unroll
+        for (int r = 0; r < 4; r++) { v[r] = s_o[w & 1][lt][r * 32 + lane]; oo += v[r] * v[r]; }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) oo += cc_shfl_xor(oo, m);
+        const float rr = 1.f / sqrtf(oo / (float)VD + p.eps);
+        float *yr = y + p.y_off + (size_t)t * p.y_row + h * VD;
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int c = r * 32 + lane;
+            const float zv = zr[c], gt = (p.flags & 1) ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv));
+            const float o = v[r] * rr * nwt[r] * gt;
+            yr[c] = o;
+            if (yh) yh[(size_t)t * ldh + h * VD + c] = cc_h16(o);
+        }
+    };
+    auto qsum = [](float x) { return ((cc_quad_bcast<0>(x) + cc_quad_bcast<1>(x)) + cc_quad_bcast<2>(x)) + cc_quad_bcast<3>(x); };
+    Win r0, r1, r2;
+    load(0, r0); load(1, r1); load(2, r2);
+    commit(r0, 0, 0);
+    bar();
+    auto window = [&](int w, int k, Win &cur, const Win &next) {
+        if (w >= nw) return;
+        const int l = w & 1;
+        load(w + 3, cur);
+        const int te = min(W, T - w * W);
+        for (int tl = 0; tl < te; tl++) {
+            const float4 *q4 = s_qk[l][0][tl], *k4 = s_qk[l][1][tl];
+            const float decay = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, s_misc[l][tl][1])));
+            float u[NR], pq[NR];
+            float4 kc[KV];
+            #pragma unroll
+            for (int i = 0; i < KV; i++) {
+                const float4 qv = q4[i * 4 + seg];
+                kc[i] = k4[i * 4 + seg];
+                #pragma unroll
+                for (int rr = 0; rr < NR; rr++) {
+                    float4 &e = sr[rr][i];
+                    e.x *= decay; e.y *= decay; e.z *= decay; e.w *= decay;
+                    if (i == 0) { u[rr] = e.x * kc[i].x; pq[rr] = e.x * qv.x; }
+                    else { u[rr] = __fmaf_rn(e.x, kc[i].x, u[rr]); pq[rr] = __fmaf_rn(e.x, qv.x, pq[rr]); }
+                    u[rr] = __fmaf_rn(e.y, kc[i].y, u[rr]); pq[rr] = __fmaf_rn(e.y, qv.y, pq[rr]);
+                    u[rr] = __fmaf_rn(e.z, kc[i].z, u[rr]); pq[rr] = __fmaf_rn(e.z, qv.z, pq[rr]);
+                    u[rr] = __fmaf_rn(e.w, kc[i].w, u[rr]); pq[rr] = __fmaf_rn(e.w, qv.w, pq[rr]);
+                }
+            }
+            const float kq = s_misc[l][tl][0], beta = s_misc[l][tl][2];
+            const float *vv = reinterpret_cast<const float *>(s_v[l][tl]);
+            #pragma unroll
+            for (int rr = 0; rr < NR; rr++) {
+                const float us = qsum(u[rr]), ps = qsum(pq[rr]);
+                const int col = colof(rr);
+                const float delta = (vv[col] - us) * beta;
+                s_o[l][tl][col] = __fmaf_rn(kq, delta, ps);
+                #pragma unroll
+                for (int i = 0; i < KV; i++) {
+                    sr[rr][i].x = __fmaf_rn(delta, kc[i].x, sr[rr][i].x); sr[rr][i].y = __fmaf_rn(delta, kc[i].y, sr[rr][i].y);
+                    sr[rr][i].z = __fmaf_rn(delta, kc[i].z, sr[rr][i].z); sr[rr][i].w = __fmaf_rn(delta, kc[i].w, sr[rr][i].w);
+                }
+            }
+        }
+        if (w + 1 < nw) commit(next, l ^ 1, (k + 1) % 3);
+        bar();
+        if (wave / W == l) epilogue(w, k);
+    };
+    for (int w = 0; w < nw; w += 3) {
+        window(w, 0, r0, r1);
+        window(w + 1, 1, r1, r2);
+        window(w + 2, 2, r2, r0);
+    }
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++)
+        #pragma unroll
+        for (int i = 0; i < KV; i++) {
+            float *b = st + sb + (size_t)(4 * (vec0 + i)) * VD + colof(rr);
+            b[0] = sr[rr][i].x; b[VD] = sr[rr][i].y; b[2 * VD] = sr[rr][i].z; b[3 * VD] = sr[rr][i].w;
+        }
+}
 #endif
 /* A prompt chunk's rows with the state spread over the device and in registers: cc_dnrec_rows_k gives
  * a value head one block of 128 (a column of the state a thread, every row's KD products in turn
@@ -8335,10 +8502,24 @@ rows:
             if (fc) {
                 const float *rg = fp(ring);
                 coli_launch(cc_dnprep_conv_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, rg, b, pr, qk, qk + nq, nvb, *p, *fc);
+                static int gdn = -1;   /* COLI_CUDA_DNREC_GDN=1: a head a block, the norm in it (cc_dnrec_gdn_k) */
+                if (gdn < 0) { const char *e = getenv("COLI_CUDA_DNREC_GDN"); gdn = e && *e == '1'; }
+                if (gdn && dpp && p->VD == 128 && p->Ktot % 4 == 0 && p->cv_off % 4 == 0 && p->cv_row % 4 == 0 &&
+                    p->z_off % 4 == 0 && p->z_row % 4 == 0) {
+                    static int pub = -1;
+                    if (pub < 0) { const char *e = getenv("COLI_CUDA_DNNORM_PUB"); pub = !(e && *e == '0'); }
+                    const int I = p->VH * p->VD;
+                    int ldh = 0;
+                    __half *yh = pub && p->y_off == 0 && p->y_row == I ? (__half *)coli_cuda_pfg_x_publish(c->stream, yy, p->S, I, &ldh) : nullptr;
+                    coli_launch(cc_dnrec_gdn_k, (unsigned)p->VH, 256, 0, c->stream, a, qa, ba, s, yy, rg, pr, *p, *fc, zz, yh, ldh);
+                    if (!launched(c, "dnrec gdn")) return 0;
+                    if (yh) g_mm_last = {yy, p->S, I, t_cc_seq, c->stream};
+                } else {
                 if (dpp) coli_launch((cc_dnrec_quad_k<false, true, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
                 else coli_launch((cc_dnrec_quad_k<false, false, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
                 if (!launched(c, "dnrec quad, convolved")) return 0;
                 if (!cc_dnnorm_pub(c, zz, pr, yy, p)) return 0;
+                }
                 coli_launch(cc_dnconv_ring_k, grid1((size_t)fc->CD, 128), 128, 0, c->stream, a, fpw(ring), (float *)nullptr, *fc);
                 return launched(c, "dnconv ring");
             }
