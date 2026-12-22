@@ -1849,8 +1849,24 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             uint4 *d = reinterpret_cast<uint4 *>(&k_lds[kkey * KS + kd]);
             struct { uint4 x, y; } u = __builtin_bit_cast(decltype(u), kr);
             d[0] = u.x; d[1] = u.y;
+#if !defined(COLI_CUDA_ATTN_W4_VPAIR) || COLI_CUDA_ATTN_W4_VPAIR
+            /* V transposed a key pair a word: lanes 2j and 2j + 1 hold keys 2j and 2j + 1 of the same dims; each takes its
+             * partner's word (DPP swap), the even lane stores the pair's even dim, the odd lane the odd one: 8 stores of
+             * 4 bytes, not 16 of 2 (the same values): a 10675-token prompt on a Radeon 8060S 4.33 -> 4.30 s */
+            {
+                const bool odd = (vkey & 1) != 0;
+                const struct { unsigned w[8]; } vw = __builtin_bit_cast(decltype(vw), vr);
+                #pragma unroll
+                for (int w = 0; w < 8; w++) {
+                    const unsigned own = vw.w[w], partner = (unsigned)__builtin_amdgcn_mov_dpp((int)own, 0xB1, 0xF, 0xF, false);
+                    const unsigned pair = odd ? __builtin_amdgcn_perm(partner, own, 0x03020706u) : __builtin_amdgcn_perm(partner, own, 0x05040100u);
+                    *reinterpret_cast<unsigned *>(&v_lds[(vd + 2 * w + (odd ? 1 : 0)) * VS + (vkey & ~1)]) = pair;
+                }
+            }
+#else
             #pragma unroll
             for (int i = 0; i < 16; i++) v_lds[(vd + i) * VS + vkey] = vr[i];
+#endif
         }
         cursor = gather(cursor, nxt);
         if (nxt.count) load(nxt);
@@ -6643,6 +6659,7 @@ static int cc_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
     cc_down_access(dst);
     (void)fp(src);
     if (c->lost) return 0;
+    if (getenv("COLI_DBG_COPY")) fprintf(stderr, "CPYDBG %d %d %zu\n", dst->kind, src->kind, n);
     if (!ordered_copies && n * 4 <= CC_COPY_K_MAX && cc_copy_k_on()) {
         size_t blocks = (n / 4 + 255) / 256;
         if (blocks < 1) blocks = 1;
