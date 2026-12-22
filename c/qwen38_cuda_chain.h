@@ -7246,12 +7246,13 @@ static int q38cc_moe_group(Q38CChain *ch, Model *m, Layer *l, int i, int c0, int
 /* a group's chunk at row o of the group, n rows: its mixed rows and injection back, the shared expert,
  * its routes where the books read them (dm_idsd, dm_wd at layer i) and its experts' sums into dm_y */
 /* xo: the chunk's first row in mg_x, mg_inj, mg_ids and mg_w (the segment's where mg_wide), o in mg_y (the group's) */
-static int q38cc_moe_group_take(Q38CChain *ch, Model *m, Layer *l, int i, int xo, int o, int n) {
+/* y: the sums copied into dm_y (0: the apply reads them in mg_y, q38cc_lm_moe_apply's ro) */
+static int q38cc_moe_group_take(Q38CChain *ch, Model *m, Layer *l, int i, int xo, int o, int n, int y) {
     Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, K = c->topk;
     const size_t io = (size_t)i * ch->rows * K;
     ch->dm_steps++; ch->mg_chunks++;
     return cc_copy(ch->mixed, 0, ch->mg_x, (size_t)xo * H, (size_t)n * H) && cc_copy(ch->inj_m, 0, ch->mg_inj, (size_t)xo * C, (size_t)n * C) &&
-           q38cc_shared(ch, m, l, i, n) && cc_copy(ch->dm_y, 0, ch->mg_y, (size_t)o * H, (size_t)n * H) &&
+           q38cc_shared(ch, m, l, i, n) && (!y || cc_copy(ch->dm_y, 0, ch->mg_y, (size_t)o * H, (size_t)n * H)) &&
            cc_copy(ch->dm_idsd, io, ch->mg_ids, (size_t)xo * K, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->mg_w, (size_t)xo * K, (size_t)n * K);
 }
 /* 1 done, 0 declined before any layer ran, -1 lost */
@@ -7480,14 +7481,20 @@ static int q38cc_lm_attn_apply(Q38CChain *ch, Model *m, int i, int n) {
 }
 /* a layer-major chunk's combine and apply (layer i), layer i + 1's attention read's norm made by it where nothing
  * between writes the streams (the PLE layer, the drafter's taps) */
-static int q38cc_lm_moe_apply(Q38CChain *ch, Model *m, int i, int n, CcBuf *routed) {
+/* routed's rows from float ro (a group's sums where they are, mg_y: the copy into dm_y only where the apply below is not
+ * taken): a 10675-token prompt on a Radeon 8060S 4.075 -> 4.062 s, six pairs */
+static int q38cc_lm_moe_apply(Q38CChain *ch, Model *m, int i, int n, CcBuf *routed, size_t ro) {
     const Cfg *c = &m->c;
     if (i + 1 < c->layers && i + 1 != c->ple_layer && !q38cc_df(m) && ch->hns_use) {
         if (!cc_side_join()) return 0;
         CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
-                   q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+                   q38cc_ho(ch, c->hc_width), 0, (int)ro, 0, 0, 1.f};
         const int r = q38cc_lm_apply_n(ch, m, &cb, ch->inj_m, routed, ch->ds, ch->sgd, ch->o_an[i + 1], n, &m->L[i + 1].attn_gr);
         if (r >= 0) return r;
+    }
+    if (routed != ch->dm_y || ro) {
+        if (!cc_copy(ch->dm_y, 0, routed, ro, (size_t)n * c->hidden)) return 0;
+        routed = ch->dm_y;
     }
     return q38cc_moe_apply(ch, m, n, routed);
 }
@@ -7887,12 +7894,16 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 int ok = 1;
                 const int prof = q38cc_lm_prof();
                 double tp = prof ? (cc_finish(), now_s()) : 0;
-                if (c0 < ge) ok = ok && q38cc_moe_group_take(ch, m, l, i, ch->mg_wide ? c0 - g0 : c0 - gs, c0 - gs, n);
+                /* the apply reads the group's sums where they are, in mg_y (Q38_LM_SUMS_IN_PLACE=0: copied into dm_y first) */
+                static int sip = -1;
+                if (sip < 0) { const char *e = getenv("Q38_LM_SUMS_IN_PLACE"); sip = !(e && *e == '0'); }
+                const int gy = c0 < ge && sip;
+                if (c0 < ge) ok = ok && q38cc_moe_group_take(ch, m, l, i, ch->mg_wide ? c0 - g0 : c0 - gs, c0 - gs, n, !gy);
                 else if (host_i) ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) && q38cc_lmh_chunk(ch, m, l, i, n);
                 else ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
                           q38cc_dm_layer_lm(ch, m, l, i, n, c0 == g0, c0 + n >= g0 + gn);
                 if (prof) { cc_finish(); const double tn = now_s(); ch->lm_prof_ms[7] += (tn - tp) * 1e3; tp = tn; }
-                ok = ok && q38cc_lm_moe_apply(ch, m, i, n, ch->dm_y);
+                ok = ok && q38cc_lm_moe_apply(ch, m, i, n, gy ? ch->mg_y : ch->dm_y, gy ? (size_t)(c0 - gs) * c->hidden : 0);
                 if (prof) { cc_finish(); const double tn = now_s(); ch->lm_prof_ms[8] += (tn - tp) * 1e3; tp = tn; }
                 if (ok) q38cc_df_tap(m, ch, i, n, c0 - g0);
                 /* the streams down (q38cc_forward reserved hypd): a lazy segment's last row only */
