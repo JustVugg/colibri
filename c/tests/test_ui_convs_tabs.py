@@ -13,12 +13,23 @@ NODE = shutil.which("node")
 
 
 def page_functions():
-    text = PAGE.read_text(encoding="utf-8")
-    want = ("const load=", "const save=", "function mergeConvs(", "function goneConvs(", "function saveConvs(")
-    lines = [line for line in text.splitlines() if line.startswith(want)]
-    if len(lines) != len(want):
-        raise AssertionError(f"ui/index.html: expected {want}, found {[l[:20] for l in lines]}")
-    return "\n".join(lines)
+    """each wanted line of the page with the indented lines that carry it on (saveConvs and
+    the helpers it calls when the storage is full span several)"""
+    text = PAGE.read_text(encoding="utf-8").splitlines()
+    want = ("const load=", "const save=", "function mergeConvs(", "function goneConvs(", "function picCount(",
+            "function noPics(", "function noteLost(", "function saveConvs(")
+    out, found = [], []
+    for i, line in enumerate(text):
+        if line.startswith(want):
+            found.append(line[:20])
+            out.append(line)
+            for more in text[i + 1:]:
+                if not more[:1].isspace():
+                    break
+                out.append(more)
+    if len(found) != len(want):
+        raise AssertionError(f"ui/index.html: expected {want}, found {found}")
+    return "\n".join(out)
 
 
 SCRIPT = r"""

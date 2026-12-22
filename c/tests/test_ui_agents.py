@@ -165,7 +165,7 @@ class MacHost(unittest.TestCase):
         patches = [mock.patch.object(agents, "ON_WIN", False), mock.patch.object(agents, "ON_MAC", True),
                    mock.patch.dict(os.environ, {"HOME": self.home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh"}),
                    mock.patch.object(agents, "_run", lambda cmd, timeout=20: shell_out if cmd[1:2] == ["-lic"] else ""),
-                   mock.patch.object(agents, "_models", lambda backend: {"q38": 65536}),
+                   mock.patch.object(agents, "_models", lambda backend, key="": {"q38": 65536}),
                    mock.patch.object(agents.subprocess, "run", opened)]
         for p in patches:
             p.start()
