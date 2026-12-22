@@ -207,6 +207,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/agents" and not post:
             return self._json(200, agents.detect())
         if path == "/agents/refresh" and post:
+            # the page sends '{}': read it, or it becomes the next request line on this connection
+            n = int(self.headers.get("Content-Length") or 0)
+            if 0 < n <= 4096:
+                self.rfile.read(n)
+            else:
+                self.close_connection = n > 0
             return self._json(200, agents.detect(force=True))
         if path == "/agents/launch" and post:
             n = int(self.headers.get("Content-Length") or 0)
