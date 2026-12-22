@@ -1158,11 +1158,20 @@ int main(void) {
                 const CcKvq put = {0, hd, KV, cap, cap, 0, 0, 0, 0, 0, hd, cap * hd, 0, 0, kbits, vbits};
                 const CcKvq rng = {2, hd, KV, cap, cap, 0, 0, 0, 0, cap, 0, 0, 0, 0, kbits, vbits};
                 int okq = ka && va && kh && vh && oa && ob2 && T->begin() && T->kvq(kb, vb, ka, va, NULL, NULL, NULL, NULL, &put) &&
-                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq) &&
-                          T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) == 1 && T->submit(1);
-                const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
-                snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
-                ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq);
+                /* attn_q: 1 launched, 0 failed, -1 not taken. Where attn_q_rows says 0 (a card before sm_80) it never takes
+                 * these rows and the caller reads the float16 copies: nothing to compare. Elsewhere -1 is a failure */
+                const int rq = okq ? T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) : 0;
+                const int none = rq < 0 && T->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof T->attn_q_rows &&
+                                 T->attn_q_rows && !T->attn_q_rows();
+                okq = okq && (rq == 1 || none) && T->submit(1);
+                if (okq && none) {
+                    printf("  (attn_q not taken on this device: the %d-bit keys' and %d-bit values' codes check skipped)\n", kbits, vbits);
+                } else {
+                    const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
+                    snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
+                    ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                }
                 T->free(ka); T->free(va); T->free(kh); T->free(vh); T->free(oa); T->free(ob2);
             }
             unsetenv("COLI_CUDA_ATTN_SG");
@@ -1514,6 +1523,43 @@ int main(void) {
         for (int r = 0; r < NS; r++) same = same && rs[0][r] == rs[1][r] && cs[0][r] == cs[1][r];
         ck(same, "the same bits: outputs, the state and the ring carried, the seven states and rings copied");
     }
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    /* sm 7.0: cc_dnrec_dec_k's rows are the prompt path's (cc_dnprep_k, cc_dnrec_split_k, cc_dnnorm_k) bit for bit:
+     * eight rows in one call (the prompt path) against eight calls of one row (the decode kernel) */
+    {
+        int dev = 0, ma = 0, mi = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+        const char *de = getenv("COLI_CUDA_DNREC_DEC"), *re = getenv("COLI_CUDA_DNREC_ROWS");
+        const char *se = getenv("COLI_CUDA_DNREC_SPLIT"), *fe = getenv("COLI_CUDA_DNREC_CFG");   /* the prompt path as dev runs it: split, 8 x 4 */
+        if (ma == 7 && mi == 0 && !(de && *de == '0') && !(re && *re == '0') && !(se && *se == '0') && !(fe && atoi(fe) != 84)) {
+            printf("dnrec: sm_70 decode rows\n");
+            const int KD = 128, S = 8, VH = 4, KH = 2, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;
+            std::vector<float> cv = rnd((size_t)S * CD, 111), ab = rnd((size_t)S * 2 * VH, 112), z = rnd((size_t)S * vd, 113), st = rnd((size_t)VH * KD * VD, 114, 0.1f);
+            std::vector<float> prm(2 * VH + VD); unsigned sd = 115; for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&sd); prm[VH + h] = 0.2f * frand(&sd); } for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&sd);
+            for (int fl = 0; fl < 8; fl += 7) {   /* flags 0, and 7: the sigmoid gate, a GGUF's A, its tiled value heads */
+                std::vector<float> ys[2], sts[2];
+                for (int one = 0; one < 2; one++) {
+                    CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf((size_t)S * vd * 4, CC_DEV);
+                    int ok = T->begin();
+                    if (!one) {
+                        CcDnRec p = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                        ok = ok && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                    } else
+                        for (int r = 0; r < S && ok; r++) {
+                            CcDnRec p = {1, VH, KH, VD, Ktot, r * CD, CD, r * 2 * VH, 2 * VH, VH + r * 2 * VH, 2 * VH, r * vd, vd, r * vd, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                            ok = T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                        }
+                    ck(ok && T->submit(1), one ? "eight calls of one row" : "one call of eight rows");
+                    ys[one] = down(yb, (size_t)S * vd); sts[one] = down(sb, st.size());
+                    T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb);
+                }
+                ck(ys[0] == ys[1] && sts[0] == sts[1], fl ? "sm_70 decode rows, flags 7: the prompt path's bits" : "sm_70 decode rows: the prompt path's bits");
+            }
+        }
+    }
+#endif
     printf("ew\n");
     {
         const int R = 3, D = 40, C = 4, n = R * D;
