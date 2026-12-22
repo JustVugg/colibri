@@ -11200,7 +11200,10 @@ static void emap_emit(Model *m){
     uint8_t *cells=calloc((size_t)rows*cols,1);
     pthread_mutex_lock(&g_pilot_mx);
     for(int i=0;i<rows;i++) for(int e=0;e<cols;e++)
-        cells[(size_t)i*cols+e]=(uint8_t)(((qt_is_resident(i,e)||vkt_resident(i,e))?2:slot_indexed(m,i,e)?1:0)<<6);   /* 2 = on a CUDA/Vulkan device */
+    {
+        const int held=qt_is_resident(i,e)?2:vkt_map_tier(i,e);   /* 2 on a CUDA/Vulkan device, 1 in the host pool (RAM) */
+        cells[(size_t)i*cols+e]=(uint8_t)((held?held:slot_indexed(m,i,e)?1:0)<<6);
+    }
     pthread_mutex_unlock(&g_pilot_mx);
 #ifdef QWEN36_METAL_GRAPH
     if(QWEN_GRAPH(m))   /* the graph's experts are in its one cache, which takes its own lock */

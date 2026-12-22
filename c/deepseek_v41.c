@@ -6040,7 +6040,8 @@ static void serve_emap(Model *m) {
             for (int k = 0; k < cache->n; k++) if (cache->slot[k].eid == e) { resident = 1; break; }
             int byte = resident << 6;    /* tier in bits 6-7; no usage counter here, heat 0 */
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) byte = 2 << 6;   /* on the Vulkan device */
+            int held = XT(map_tier)(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) byte = held << 6;
 #endif
             hex[w++] = "0123456789abcdef"[byte >> 4];
             hex[w++] = "0123456789abcdef"[byte & 15];

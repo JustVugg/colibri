@@ -4160,7 +4160,8 @@ static void serve_emap(Model *m){
     for(int i=0;i<c->n_layers;i++){
         if(!m->L[i].sparse) continue;
         for(int e=0;e<E;e++){
-            int b=(XT(resident)(i,e)?2:slot_indexed(m,i,e)?1:0)<<6;
+            int held=XT(map_tier)(i,e);   /* 2 on the device, 1 in its host pool (RAM) */
+            int b=(held?held:slot_indexed(m,i,e)?1:0)<<6;
             hex[w++]="0123456789abcdef"[b>>4]; hex[w++]="0123456789abcdef"[b&15];
         }
     }

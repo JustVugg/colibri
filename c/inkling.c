@@ -5369,7 +5369,7 @@ static void serve_tiers_emap(Model *m) {
     int64_t slotb = m->xq ? m->rb13*2*I + m->rb2*D + (m->ns13+m->ns2)*4
                   : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
     /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=the CUDA or Vulkan device)<<6 | heat(6b: log2 usage).
-     * TIERS counts the same tiers, an expert once: one on the device is a VRAM expert even while the
+     * TIERS counts the same tiers, an expert once: one in the device's memory is a VRAM expert even while the
      * RAM cache still holds its copy (the cache gives such slots up first, XT(ram_first)). */
     int tiers[3] = {0, 0, 0};
     char *hex = malloc((size_t)nsp*E*2 + 1); int w = 0;
@@ -5379,7 +5379,8 @@ static void serve_tiers_emap(Model *m) {
             Slot *resident = slot_indexed(m, i, e);
             int tier = resident && resident->filled;
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) tier = 2;   /* on the device */
+            int held = XT(map_tier)(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) tier = held;
 #endif
             tiers[tier]++;
             uint32_t u = m->eusage[i] ? m->eusage[i][e] : 0;
