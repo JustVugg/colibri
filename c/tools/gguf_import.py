@@ -1517,7 +1517,7 @@ def mtp_head_ok(path, meta, layers):
         if int(hm.get(p + "nextn_predict_layers", 0)) != 1:
             return "not one MTP layer (nextn_predict_layers)"
         for k in ("block_count", "embedding_length", "expert_count", "expert_feed_forward_length"):
-            if p + k not in meta:   # a dense model has no experts
+            if p + k not in meta or isinstance(meta[p + k], list):   # a dense model has no experts; a value a layer (NemoChonk's)
                 continue
             want = int(meta[p + k]) + (1 - int(meta.get(p + "nextn_predict_layers", 0)) if k == "block_count" else 0)
             if int(hm.get(p + k, -1)) != want:
@@ -2388,6 +2388,16 @@ def main():
             cfg["mtp_num_hidden_layers"] = 1
             cfg["mtp"] = {"layer_types": ["full_attention"], "rope_theta": cfg["rope_parameters"]["rope_theta"]}
             cfg["mtp_use_dedicated_embeddings"] = False
+    # NemoChonk's MTP head ships as its own GGUF (mtp-*.gguf, blk.<layers> with nextn.*): one next to the model is
+    # linked, the engine drafts with it when asked (NC_MTP=1)
+    if arch == "nemochonk" and not args.no_mtp:
+        for cand in ([args.mtp] if args.mtp else mtp_candidates(src)):
+            why = mtp_head_ok(cand, meta, layers)
+            if not why:
+                mtp_file = cand.resolve(); mtp_where = str(mtp_file); break
+            if args.mtp:
+                sys.exit(f"--mtp {cand}: {why}")
+            print(f"  {cand.name}: not this model's MTP head ({why})")
     # MiMo's MTP layers ship as their own GGUF (mtp-*.gguf, blk.<layers>.. with nextn.*): one next to
     # the model is linked, the engine drafts with it on the CUDA chain (mimo.c, MIMO_MTP=0: not)
     if arch == "mimo2" and not args.no_mtp:

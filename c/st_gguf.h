@@ -582,6 +582,32 @@ static const st_gg_name st_gg_nc_layer[] = {
     {"ffn_up_exps.weight", "experts.%d.w1.weight"}, {"ffn_down_exps.weight", "experts.%d.w2.weight"},
     {NULL, NULL}};
 
+/* NemoChonk's MTP head, its own mtp-*.gguf (blk.<layers>, gguf.json "mtp"): the snapshot's mtp_* names in full (the map's
+ * layer prefix empty); its embedding and output are the model's */
+static const st_gg_name st_gg_nc_mtp_glob[] = {   /* its copies of the model's embedding and output, apart (unread) */
+    {"token_embd.weight", "mtp_file.tok_embeddings.weight"}, {"output.weight", "mtp_file.output.weight"}, {NULL, NULL}};
+static const st_gg_name st_gg_nc_mtp_layer[] = {
+    {"attn_norm.weight", "mtp_layers.0.attention_norm.weight"}, {"ffn_norm.weight", "mtp_layers.0.ffn_norm.weight"},
+    {"attn_q.weight", "mtp_layers.0.attention.wq.weight"}, {"attn_k.weight", "mtp_layers.0.attention.wk.weight"},
+    {"attn_v.weight", "mtp_layers.0.attention.wv.weight"}, {"attn_output.weight", "mtp_layers.0.attention.wo.weight"},
+    {"indexer.attn_q_b.weight", "mtp_layers.0.attention.indexer.wq_b.weight"},
+    {"indexer.attn_k.weight", "mtp_layers.0.attention.indexer.wk.weight"},
+    {"indexer.proj.weight", "mtp_layers.0.attention.indexer.weights_proj.weight"},
+    {"indexer.q_norm.weight", "mtp_layers.0.attention.indexer.q_input_norm.weight"},
+    {"indexer.q_norm.bias", "mtp_layers.0.attention.indexer.q_input_norm.bias"},
+    {"indexer.k_norm.weight", "mtp_layers.0.attention.indexer.k_norm.weight"},
+    {"indexer.k_norm.bias", "mtp_layers.0.attention.indexer.k_norm.bias"},
+    {"ffn_pre_exp_norm.weight", "mtp_layers.0.shortcut_moe_pre_norm.weight"},
+    {"ffn_gate_inp.weight", "mtp_layers.0.gate.weight"}, {"exp_probs_b.bias", "mtp_layers.0.router_biases"},
+    {"ffn_latent_down.weight", "mtp_layers.0.routed_expert_down_proj.weight"},
+    {"ffn_latent_up.weight", "mtp_layers.0.routed_expert_up_proj.weight"},
+    {"ffn_routed_norm.weight", "mtp_layers.0.routed_expert_norm.weight"},
+    {"ffn_up_shexp.weight", "mtp_layers.0.shared_experts.w1.weight"}, {"ffn_down_shexp.weight", "mtp_layers.0.shared_experts.w2.weight"},
+    {"ffn_up_exps.weight", "mtp_layers.0.experts.%d.w1.weight"}, {"ffn_down_exps.weight", "mtp_layers.0.experts.%d.w2.weight"},
+    {"nextn.eh_proj.weight", "mtp_linear.weight"}, {"nextn.enorm.weight", "mtp_norm_e.weight"},
+    {"nextn.hnorm.weight", "mtp_norm_h.weight"}, {"nextn.shared_head_norm.weight", "mtp_norm.weight"},
+    {NULL, NULL}};
+
 static const st_gg_map st_gguf_maps[] = {
     {"nemochonk", "layers.%d.", st_gg_nc_glob, st_gg_nc_layer, NULL, NULL},
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
@@ -842,6 +868,14 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         const char *ta = gguf_get_str(T, "general.architecture");
         if (!ta || strcmp(ta, "mimo2")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not MiMo's MTP layers (architecture '%s')", tpath, ta ? ta : "?");
         const st_gg_map mt = {"mimo2", map->layer_fmt, st_gg_none_glob, map->layer, NULL, NULL};
+        st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
+    }
+    if (tpath[0] && arch && !strcmp(arch, "nemochonk")) {   /* NemoChonk's MTP head */
+        gguf_ctx *T = &st_gguf_mtp;
+        if (gguf_open(T, tpath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", tpath, T->err);
+        const char *ta = gguf_get_str(T, "general.architecture");
+        if (!ta || strcmp(ta, "nemochonk")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not NemoChonk's MTP head (architecture '%s')", tpath, ta ? ta : "?");
+        const st_gg_map mt = {"nemochonk", "", st_gg_nc_mtp_glob, st_gg_nc_mtp_layer, NULL, NULL};
         st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
     }
     int vis = 0;

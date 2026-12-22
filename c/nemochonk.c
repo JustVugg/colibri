@@ -280,7 +280,7 @@ static void nc_gg_req(Mat *m, int bits) {
 }
 static void nc_gg_for_card(void) {
     if (!g_gg) return;
-    for (int bi = 0; bi < M.nb; bi++) {
+    for (int bi = 0; bi < M.nb + (M.mtp ? 1 : 0); bi++) {   /* (the MTP head's block too) */
         Block *B = &M.b[bi];
         Mat *q4[] = {&B->wq, &B->wk, &B->wv, &B->wog, &B->wo, &B->iq, &B->ik, &B->w1, &B->w2, &B->down, &B->up, &B->sw1, &B->sw2};
         for (size_t k = 0; k < sizeof q4 / sizeof *q4; k++) nc_gg_req(q4[k], 4);
@@ -288,6 +288,7 @@ static void nc_gg_for_card(void) {
         for (size_t k = 0; k < sizeof f32 / sizeof *f32; k++) nc_gg_req(f32[k], 32);
     }
     nc_gg_req(&M.out, 8);
+    if (M.mtp) nc_gg_req(&M.mtp_lin, 4);   /* (the CPU head keeps the file's rows in g_mtp_lin) */
 }
 static int jint(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return (int)v->num; }
 static double jnum(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return v->num; }
@@ -650,7 +651,12 @@ static void mtp_load(void) {
     B->renorm = vecf("mtp_layers.%d.routed_expert_norm.weight", 0);
     B->sw1 = mat("mtp_layers.%d.shared_experts.w1.weight", 0); B->sw2 = mat("mtp_layers.%d.shared_experts.w2.weight", 0);
     B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
-    for (int e = 0; e < M.nexp; e++) {
+    for (int e = 0; e < M.nexp && g_gg; e++) {   /* a GGUF head's experts: ggml rows, no scales */
+        char nm[160]; st_tensor *t;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, &t); B->ex[e].t1 = t->dtype - ST_GGML_BASE;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w2.weight", e); B->ex[e].w2 = tp(nm, &t); B->ex[e].t2 = t->dtype - ST_GGML_BASE;
+    }
+    for (int e = 0; e < M.nexp && !g_gg; e++) {
         char nm[160];
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, NULL);
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight_scale", e); B->ex[e].s1 = tp(nm, NULL);
