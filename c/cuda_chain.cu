@@ -3184,6 +3184,91 @@ __global__ static void __launch_bounds__(32) cc_dnrec_vs_k(const float *__restri
         for (int k = 0; k < KD; k++) st[sb + k * p.VD + v] = col[k];
     }
 }
+/* cc_dnrec_vs_k with a column over G threads (block (32, G)): thread (lane, g) the column's rows g KD / G .. + KD / G - 1,
+ * the column's dots joined over shared memory in g's order. G times the waves on the state's reads; other last bits than
+ * cc_dnrec_vs_k (the dots' order). The q and k norms by wave 0, cc_dnrec_vs_k's sums. COLI_CUDA_DNREC_VSG (4 under HIP;
+ * 8, or 0 for cc_dnrec_vs_k). Radeon 8060S, Qwen4-35B-A3B: 33 tokens without MTP 0.830-0.836 -> 0.800-0.810 s, with
+ * MTP 53.1 -> 55.8 tok/s */
+template <int KD, int G, bool SN>
+__global__ static void __launch_bounds__(32 * G) cc_dnrec_vsg_k(const float *__restrict__ cv, const float *__restrict__ ab,
+        float *__restrict__ st, const float *__restrict__ prm, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
+    COLI_PDL_WAIT();
+    constexpr int KP = KD / G;
+    __shared__ float qn[KD];
+    __shared__ float kn[KD];
+    __shared__ float red[2][G][32];
+    const int h = blockIdx.x, lane = threadIdx.x, g = threadIdx.y, v = (int)blockIdx.y * 32 + lane, k0 = g * KP;
+    const bool own = v < p.VD;
+    const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
+    float col[KP];
+    const int sb = p.st_off + h * KD * p.VD, nb = p.snap_off + h * KD * p.VD;
+    #pragma unroll
+    for (int k = 0; k < KP; k++) col[k] = own ? st[sb + (k0 + k) * p.VD + v] : 0.f;
+    const float alog = prm[p.prm_off + h], dtb = prm[p.prm_off + p.VH + h];
+    for (int s = 0; s < p.S; s++) {
+        const int cb = p.cv_off + s * p.cv_row;
+        if (g == 0) {
+            float qt[4], kt[4], qv4[4], kv4[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int k = j * 32 + lane;
+                const float qv = k < KD ? cv[cb + kh * KD + k] : 0.f, kv = k < KD ? cv[cb + p.Ktot + kh * KD + k] : 0.f;
+                qv4[j] = qv; kv4[j] = kv;
+                qt[j] = 0.f + qv * qv; kt[j] = 0.f + kv * kv;
+                if (k >= KD) { qt[j] = 0.f; kt[j] = 0.f; }
+            }
+            const float qs2 = cc_dn_tree128(qt[0], qt[1], qt[2], qt[3]), ks2 = cc_dn_tree128(kt[0], kt[1], kt[2], kt[3]);
+            const float qsc = 1.f / sqrtf(qs2 + 1e-6f) * p.qscale;
+            const float ksc = 1.f / sqrtf(ks2 + 1e-6f);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int k = j * 32 + lane;
+                if (k < KD) { qn[k] = qv4[j] * qsc; kn[k] = kv4[j] * ksc; }
+            }
+        }
+        __syncthreads();
+        const float bv = ab[p.b_off + s * p.b_row + h], av = ab[p.a_off + s * p.a_row + h];
+        const float beta = 1.f / (1.f + expf(-bv));
+        const float decay = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
+        float kvs = 0.f;
+        #pragma unroll
+        for (int k = 0; k < KP; k++) { col[k] *= decay; kvs += kn[k0 + k] * col[k]; }
+        red[0][g][lane] = kvs;
+        __syncthreads();
+        kvs = 0.f;
+        #pragma unroll
+        for (int i = 0; i < G; i++) kvs += red[0][i][lane];
+        const float vin = own ? cv[cb + 2 * p.Ktot + h * p.VD + v] : 0.f;
+        const float delta = (vin - kvs) * beta;
+        float o = 0.f;
+        #pragma unroll
+        for (int k = 0; k < KP; k++) col[k] += kn[k0 + k] * delta;
+        #pragma unroll
+        for (int k = 0; k < KP; k++) o += qn[k0 + k] * col[k];
+        red[1][g][lane] = o;
+        __syncthreads();
+        if (g == 0 && own) {
+            o = 0.f;
+            #pragma unroll
+            for (int i = 0; i < G; i++) o += red[1][i][lane];
+            y[p.y_off + s * p.y_row + h * p.VD + v] = o;
+        }
+        if (own && s == p.snap_row) {
+            #pragma unroll
+            for (int k = 0; k < KP; k++) snap[nb + (k0 + k) * p.VD + v] = col[k];
+        }
+        if (SN && own && s < p.snap_n) {
+            float *dst = (float *)(uintptr_t)reinterpret_cast<const unsigned long long *>(snap + p.snap_off)[s] + h * KD * p.VD;
+            #pragma unroll
+            for (int k = 0; k < KP; k++) dst[(k0 + k) * p.VD + v] = col[k];
+        }
+        __syncthreads();
+    }
+    if (own) {
+        #pragma unroll
+        for (int k = 0; k < KP; k++) st[sb + (k0 + k) * p.VD + v] = col[k];
+    }
+}
 /* cc_dnrec_k's gated norm of row s (blockIdx.y), head h (blockIdx.x), o in y: its tree, its expressions */
 __global__ static void __launch_bounds__(128) cc_dnrec_vnorm_k(const float *__restrict__ z, const float *__restrict__ prm,
                                                                float *__restrict__ y, CcDnRec p, __half *__restrict__ yh = nullptr,
@@ -8404,7 +8489,17 @@ static int cc_dnrec_x(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *
         const dim3 gv((unsigned)p->VH, (unsigned)((p->VD + 31) / 32));
 #define CC_DV(KD_) do { if (p->snap_n > 0) coli_launch(cc_dnrec_vs_k<KD_, true>, gv, 32, 0, c->stream, a, b, s, pr, yy, sn, *p); \
                         else coli_launch(cc_dnrec_vs_k<KD_, false>, gv, 32, 0, c->stream, a, b, s, pr, yy, sn, *p); } while (0)
-        switch (KD) {
+        static int vsg = -1;
+        if (vsg < 0) { const char *e = getenv("COLI_CUDA_DNREC_VSG"); vsg = e && *e ? atoi(e) : 4; }
+        if (KD == 128 && (vsg == 4 || vsg == 8)) {
+            if (vsg == 8) {
+                if (p->snap_n > 0) coli_launch(cc_dnrec_vsg_k<128, 8, true>, gv, dim3(32, 8), 0, c->stream, a, b, s, pr, yy, sn, *p);
+                else coli_launch(cc_dnrec_vsg_k<128, 8, false>, gv, dim3(32, 8), 0, c->stream, a, b, s, pr, yy, sn, *p);
+            } else {
+                if (p->snap_n > 0) coli_launch(cc_dnrec_vsg_k<128, 4, true>, gv, dim3(32, 4), 0, c->stream, a, b, s, pr, yy, sn, *p);
+                else coli_launch(cc_dnrec_vsg_k<128, 4, false>, gv, dim3(32, 4), 0, c->stream, a, b, s, pr, yy, sn, *p);
+            }
+        } else switch (KD) {
         case 4: CC_DV(4); break;   case 8: CC_DV(8); break;   case 16: CC_DV(16); break;
         case 32: CC_DV(32); break; case 64: CC_DV(64); break; case 128: CC_DV(128); break;
         default: return 0;

@@ -245,6 +245,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_DNREC_ROWS", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_DNREC_SPLIT", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_DNREC_TC", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL}, /* A prompt chunk's DeltaNet recurrence in chunks of 32 tokens on the tensor cores; 0: a token at a time (COLI_CUDA_DNREC_KH). */
+    {"COLI_CUDA_DNREC_VSG", CE_INT, CE_QWEN38, 0, NULL}, /* Under HIP a decode step's or a verify's DeltaNet column of 128 rows over this many threads (4; 8, or 0 for one thread a column): other last bits. */
     {"COLI_CUDA_DNREC_VSPLIT", CE_BOOL, CE_QWEN38, 0, NULL}, /* Under HIP a decode step's or a verify's DeltaNet rows over VD / 32 blocks a head, the same bits; 0: a block a head. */
     {"COLI_CUDA_DNTC_PREPK", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_DNTC_RAW", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
