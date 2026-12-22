@@ -95,7 +95,7 @@ static struct {
     float *route;          /* mapped: ids (as int) then weights */
     uint8_t *slots; size_t slot_bytes; int nslots, nact, clock;
     int *slot_layer, *slot_exp, *slot_used, *slot_claim, next_free, hand;
-    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd, *iwq; int *isel, *insel; uint8_t *iq8; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum; int early, scr_on, scr_check, maxo, ysz, same_step, mtp, pair, res, res_want, graph, nmoe_n; int *stab; float *rdev; int8_t *hq2; float *hqs2; int *hqsum2; DMat mlin; float *mne, *mnh, *mn; DMat scr; float *slog, *ccv; int *cci; long long scr_n, scr_bad; cudaEvent_t rt_ev, moe_ev;
+    uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dmma_dense, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd, *iwq; int *isel, *insel; uint8_t *iq8; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum; int early, scr_on, scr_check, maxo, ysz, same_step, mtp, pair, res, res_want, graph, nmoe_n; int *stab; float *rdev; int8_t *hq2; float *hqs2; int *hqsum2; DMat mlin; float *mne, *mnh, *mn; DMat scr; float *slog, *ccv; int *cci; long long scr_n, scr_bad; cudaEvent_t rt_ev, moe_ev;
     cudaStream_t st;
     long long hits, misses;
 } D;
@@ -1556,6 +1556,14 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_GEMM_DB"); D.gemm_db = !e || atoi(e); }
     { const char *e = getenv("NC_ATTN_KS4"); D.ks4 = !e || atoi(e); }
     { const char *e = getenv("NC_ATTN_DMMA"); D.dmma = (!e || atoi(e)) && D.kv16 && m->nh == 16 && D.max_split >= 4; }
+    /* a decode step with every key (up to the DSA's topk, nothing gathered) on dmma's kernel too, or on the plain split one.
+     * On compute 7.0 the plain one: there dmma's f16 products are emulated with shuffles. The DSA's gathered keys and the
+     * prompt stay on dmma's kernels wherever it is on, so the keys a query attends to are the same either way */
+    { const char *e = getenv("NC_ATTN_DMMA_DENSE"); int ma = 0, mi = 0;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+      cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, 0); cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, 0);
+#endif
+      D.dmma_dense = e ? atoi(e) != 0 : !(ma == 7 && mi == 0); }
     { const char *e = getenv("NC_MX_TM"); D.mtm = (!e || atoi(e) == 64) && D.gemm_tc ? 64 : 32; }
     { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
@@ -1692,7 +1700,7 @@ static void attn_tok(NcModel *m, Block *B, DBlock *d, const float *x, float *P, 
                     dsel = D.isel; Ts = D.dsa_k;
                 } else k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
             }
-            if (D.dmma) {   /* four slices a block, of whole 16-key steps */
+            if (D.dmma && (dsel || D.dmma_dense)) {   /* four slices a block, of whole 16-key steps */
                 static const int drows = getenv("NC_DSA_DROWS") ? atoi(getenv("NC_DSA_DROWS")) : 16;   /* the DSA's gathered keys: short slices, many blocks */
                 const int ar = dsel ? drows : D.attn_rows;
                 const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * ar - 1) / (4 * ar))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
