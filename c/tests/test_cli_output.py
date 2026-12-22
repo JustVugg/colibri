@@ -43,6 +43,13 @@ class CliOutputLanguageTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--allowed-host", result.stdout)
 
+    def test_attachment_flags_are_mutually_exclusive(self):
+        for command in ("chat", "tui"):
+            with self.subTest(command=command):
+                result = self.run_cli(command, "--attach", "--no-attach")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("not allowed with argument", result.stderr)
+
     def test_tune_help_describes_measured_safe_profile(self):
         result = self.run_cli("tune", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -168,6 +175,8 @@ class ChatCapForwardingTest(unittest.TestCase):
         class FakeProc:
             def __init__(self, cmd, **_kw):
                 captured["cmd"] = cmd
+                Path(cmd[cmd.index("--ready-file") + 1]).write_text(
+                    json.dumps({"port": 49152}), encoding="utf-8")
             def poll(self):
                 return None
             def terminate(self):
@@ -189,16 +198,17 @@ class ChatCapForwardingTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, model, ignore_errors=True)
         (Path(model) / "config.json").write_text(json.dumps({"model_type": "inkling"}))
         args = types.SimpleNamespace(model=model, cap=cap, ngen=256, api_key=None,
-                                     no_attach=True, attach=None)
+                                     no_attach=False, attach=None)
         with mock.patch.object(coli, "need_model"), \
              mock.patch.object(coli, "banner"), \
              mock.patch.object(coli, "engine_for", return_value="/stub/inkling"), \
              mock.patch.object(coli, "env_for_engine", return_value={}), \
-             mock.patch.object(coli, "server_probe", return_value="inkling-colibri"), \
-             mock.patch.object(coli, "chat_attached"), \
+             mock.patch.object(coli, "server_probe", side_effect=AssertionError("unexpected probe")), \
+             mock.patch.object(coli, "chat_attached") as attached, \
              mock.patch.object(coli, "Spinner", FakeSpinner), \
              mock.patch("subprocess.Popen", FakeProc):
             coli.cmd_chat(args)
+        attached.assert_called_once_with(args, "http://127.0.0.1:49152", "inkling-colibri")
         return captured["cmd"]
 
     def test_explicit_cap_rides_along(self):
@@ -215,6 +225,149 @@ class ChatCapForwardingTest(unittest.TestCase):
     def test_absent_cap_stays_absent(self):
         cmd = self._chat_server_cmd(cap=None)
         self.assertNotIn("--cap", cmd)
+
+    def test_private_gateway_does_not_reuse_the_public_port(self):
+        cmd = self._chat_server_cmd(cap=None)
+        self.assertEqual(cmd[cmd.index("--port") + 1], "0")
+        self.assertIn("--ready-file", cmd)
+
+
+class ChatAttachmentPolicyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = SourceFileLoader("coli_attachment_under_test", str(CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.coli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.coli)
+
+    def arguments(self, **overrides):
+        values = dict(model="requested-model", cap=None, ngen=16,
+                      api_key="private-test-key", no_attach=False, attach=None)
+        values.update(overrides)
+        return types.SimpleNamespace(**values)
+
+    def test_default_chat_never_probes_an_existing_listener(self):
+        coli = self.coli
+        args = self.arguments()
+        with mock.patch.object(coli, "server_probe", return_value="other-model") as probe, \
+             mock.patch.object(coli, "server_restarting") as restarting, \
+             mock.patch.object(coli, "server_model_entry", return_value={}), \
+             mock.patch.object(coli, "chat_attached") as attached, \
+             mock.patch.object(coli, "banner"), \
+             mock.patch.object(coli, "need_model", side_effect=SystemExit("private path")) as need:
+            with self.assertRaisesRegex(SystemExit, "private path"):
+                coli.cmd_chat(args)
+        need.assert_called_once_with("requested-model")
+        probe.assert_not_called()
+        restarting.assert_not_called()
+        attached.assert_not_called()
+
+    def test_no_attach_remains_compatible(self):
+        coli = self.coli
+        with mock.patch.object(coli, "server_probe") as probe, \
+             mock.patch.object(coli, "need_model", side_effect=SystemExit("private path")):
+            with self.assertRaisesRegex(SystemExit, "private path"):
+                coli.cmd_chat(self.arguments(no_attach=True))
+        probe.assert_not_called()
+
+    def test_explicit_chat_attachment_keeps_the_selected_server(self):
+        coli = self.coli
+        for base in ("http://127.0.0.1:8000", "https://chosen.example"):
+            with self.subTest(base=base):
+                args = self.arguments(attach=base)
+                with mock.patch.object(coli, "server_probe", return_value="chosen-model") as probe, \
+                     mock.patch.object(coli, "server_model_entry", return_value={}), \
+                     mock.patch.object(coli, "chat_attached") as attached, \
+                     mock.patch.object(coli, "need_model") as need, \
+                     mock.patch.object(coli, "banner"):
+                    coli.cmd_chat(args)
+                probe.assert_called_once_with(base, "private-test-key")
+                attached.assert_called_once_with(args, base, "chosen-model")
+                need.assert_not_called()
+
+    def test_missing_explicit_server_does_not_fall_back_to_another_model(self):
+        coli = self.coli
+        with mock.patch.object(coli, "server_probe", return_value=None), \
+             mock.patch.object(coli, "server_restarting", return_value=False), \
+             mock.patch.object(coli, "need_model") as need:
+            with self.assertRaisesRegex(SystemExit, "--attach: no coli serve"):
+                coli.cmd_chat(self.arguments(attach="http://127.0.0.1:8000"))
+        need.assert_not_called()
+
+    def test_default_tui_never_probes_an_existing_listener(self):
+        coli = self.coli
+        with mock.patch.object(coli, "tui_binary", return_value=str(CLI)), \
+             mock.patch.object(coli, "server_probe", return_value="other-model") as probe, \
+             mock.patch.object(coli, "run_tui") as run, \
+             mock.patch.object(coli, "need_model", side_effect=SystemExit("private path")):
+            with self.assertRaisesRegex(SystemExit, "private path"):
+                coli.cmd_tui(self.arguments())
+        probe.assert_not_called()
+        run.assert_not_called()
+
+    def test_explicit_tui_attachment_still_works(self):
+        coli = self.coli
+        args = self.arguments(attach="http://127.0.0.1:8000")
+        with mock.patch.object(coli, "tui_binary", return_value=str(CLI)), \
+             mock.patch.object(coli, "server_probe", return_value="chosen-model") as probe, \
+             mock.patch.object(coli, "run_tui", return_value=0) as run:
+            with self.assertRaises(SystemExit) as stopped:
+                coli.cmd_tui(args)
+        self.assertEqual(stopped.exception.code, 0)
+        probe.assert_called_once_with(args.attach, args.api_key)
+        run.assert_called_once_with(args, args.attach)
+
+    def test_private_tui_uses_its_childs_readiness_and_cleans_up(self):
+        coli = self.coli
+        args = self.arguments()
+        process = mock.Mock()
+        process.poll.return_value = None
+        captured = {}
+        family = coli.family_by_id("inkling")
+        resolved = types.SimpleNamespace(descriptor=family)
+
+        def start(cmd, **kwargs):
+            captured["cmd"] = cmd
+            ready = Path(cmd[cmd.index("--ready-file") + 1])
+            captured["ready"] = ready
+            ready.write_text('{"port": 49153}', encoding="utf-8")
+            return process
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(coli, "tui_binary", return_value=str(CLI)), \
+             mock.patch.object(coli, "need_model"), \
+             mock.patch.object(coli, "resolve_model", return_value=resolved), \
+             mock.patch("family_registry.default_model_id", return_value="private-model"), \
+             mock.patch.object(coli, "engine_for", return_value="unused"), \
+             mock.patch.object(coli, "env_for_engine", return_value={}), \
+             mock.patch.object(coli, "server_probe", side_effect=AssertionError("unexpected probe")), \
+             mock.patch.object(coli, "run_tui", return_value=0) as run, \
+             mock.patch.object(coli, "Spinner"), \
+             mock.patch.object(coli.tempfile, "gettempdir", return_value=directory), \
+             mock.patch.object(coli.subprocess, "Popen", side_effect=start), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit) as stopped:
+                coli.cmd_tui(args)
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertEqual(captured["cmd"][captured["cmd"].index("--port") + 1], "0")
+        run.assert_called_once_with(args, "http://127.0.0.1:49153")
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=10)
+        self.assertFalse(captured["ready"].parent.exists())
+
+    def test_private_server_address_requires_a_valid_readiness_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready.json"
+            self.assertIsNone(self.coli.private_server_base(ready))
+            ready.write_text('{"port":', encoding="utf-8")
+            self.assertIsNone(self.coli.private_server_base(ready))
+            for value in (0, 65536, True, "8000", None):
+                with self.subTest(value=value):
+                    ready.write_text(json.dumps({"port": value}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "invalid port"):
+                        self.coli.private_server_base(ready)
+            ready.write_text('{"port": 49152}', encoding="utf-8")
+            self.assertEqual(self.coli.private_server_base(ready), "http://127.0.0.1:49152")
 
 
 class BannerModelLineTest(unittest.TestCase):
@@ -666,7 +819,7 @@ class ServerRestartingTest(unittest.TestCase):
             port = sock.getsockname()[1]
         self.assertFalse(self.coli.server_restarting(f"http://127.0.0.1:{port}", timeout=0.5))
 
-    def test_chat_waits_for_a_restarting_server_and_attaches(self):
+    def test_explicit_chat_waits_for_a_restarting_server_and_attaches(self):
         coli = self.coli
 
         class FakeSpinner:
@@ -676,7 +829,8 @@ class ServerRestartingTest(unittest.TestCase):
                 pass
             def stop(self):
                 pass
-        args = types.SimpleNamespace(model=None, api_key=None, no_attach=False, attach=None)
+        args = types.SimpleNamespace(model=None, api_key=None, no_attach=False,
+                                     attach="http://127.0.0.1:8000")
         with mock.patch.object(coli, "server_probe", side_effect=[None, None, "flint-colibri"]), \
              mock.patch.object(coli, "server_restarting", side_effect=[True, True, True]), \
              mock.patch.object(coli, "server_model_entry", return_value={}), \

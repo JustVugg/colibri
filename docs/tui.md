@@ -13,14 +13,18 @@ the expert map reads `/experts`.
 ## Start it
 
 ```bash
-coli tui                       # on the coli serve at http://127.0.0.1:8000
-coli tui --attach URL          # on another one
+coli tui --attach              # explicitly use the coli serve at http://127.0.0.1:8000
+coli tui --attach URL          # explicitly choose another trusted server
 coli tui --model /nvme/qwen38  # starts a server for the model, stops it when you quit
 ```
 
+Without `--attach`, a model is required and a private server is started on an
+OS-assigned loopback port. An existing localhost listener is never selected
+automatically. `--no-attach` remains accepted for compatibility.
+
 With `--model`, the server's output goes to `colibri-tui-server.log` in the
 system's temporary directory: on the terminal it would draw over the interface.
-A server started with `--api-key` needs the same key: `coli tui --api-key KEY`,
+A server started with `--api-key` needs the same key: `coli tui --attach --api-key KEY`,
 or `COLI_API_KEY` in the environment.
 
 The binary runs on its own as well:

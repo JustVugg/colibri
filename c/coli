@@ -2164,6 +2164,18 @@ def server_probe(base, api_key=None, timeout=1.5):
     except Exception:
         return None
 
+def private_server_base(ready_file):
+    """Read the bound port from our child's file in an owner-private directory."""
+    try:
+        with open(ready_file, encoding="utf-8") as f:
+            ready = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    port = ready.get("port") if isinstance(ready, dict) else None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("private server reported an invalid port")
+    return f"http://127.0.0.1:{port}"
+
 def server_restarting(base, api_key=None, timeout=1.5):
     """Is the coli serve at `base` starting its engine again? Its /health answers 503
     "restarting" while it does (openai_server.keep_engine, #2290): server_probe sees no
@@ -3416,21 +3428,20 @@ def run_tui(a, base):
     return subprocess.call([tui_binary(), "--server", base], env=env)
 
 def cmd_tui(a):
-    """`coli tui`: the TUI attached to a running coli serve (--attach, else localhost:8000), or to a
+    """`coli tui`: the TUI explicitly attached to a running coli serve, or to a
     server it starts for --model and stops when the TUI quits. The server's output goes to a log:
     on the terminal it would draw over the interface."""
     if not os.path.exists(tui_binary()):
         sys.exit(f"colibri-tui is not built: run `make -C c colibri-tui` (docs/tui.md)")
-    base = getattr(a, "attach", None) or "http://127.0.0.1:8000"
-    if not getattr(a, "no_attach", False):
+    base = getattr(a, "attach", None)
+    if base and not getattr(a, "no_attach", False):
         mid = server_probe(base, getattr(a, "api_key", None))
         if mid:
             sys.exit(run_tui(a, base))
-        if getattr(a, "attach", None):
-            sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
+        sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
     if not a.model:
-        sys.exit("coli tui: no coli serve answers at http://127.0.0.1:8000. Start one "
-                 "(coli serve --model <dir>) or give the model here: coli tui --model <dir>")
+        sys.exit("coli tui: use --model <dir> for a private server, or --attach [URL] "
+                 "to choose an existing coli serve")
     need_model(a.model)
     resolved = resolve_model(a.model); family = resolved.descriptor; arch = family.id
     if not family.has_gateway_adapter:
@@ -3442,39 +3453,41 @@ def cmd_tui(a):
     from family_registry import default_model_id
     model_id = default_model_id(resolved)
     import openai_server
-    cmd = [sys.executable, openai_server.__file__, "--model", a.model, "--engine", engine, "--arch", arch,
-           "--model-id", model_id, "--host", "127.0.0.1", "--port", "8000", "--max-tokens", str(serve_max_tokens(a))]
-    if a.cap is not None: cmd += ["--cap", str(a.cap)]
-    if a.api_key: cmd += ["--api-key", a.api_key]
-    log_path = os.path.join(tempfile.gettempdir(), "colibri-tui-server.log")
-    with open(log_path, "w", encoding="utf-8") as log:
-        p = subprocess.Popen(cmd, env=env_for_engine(a, arch), stdout=log, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL)
-    try:
-        sp = Spinner(f"loading {model_id}…"); sp.start()
-        for _ in range(1800):
-            if p.poll() is not None:
-                sp.stop(); sys.exit(f"{model_id} server exited while loading: see {log_path}")
-            if server_probe("http://127.0.0.1:8000", a.api_key, timeout=1.0):
-                sp.stop()
-                code = run_tui(a, "http://127.0.0.1:8000")
-                print(f"  {C.dim}the server's log: {log_path}{C.r}")
-                sys.exit(code)
-            time.sleep(1)
-        sp.stop(); sys.exit(f"timed out loading {model_id}: see {log_path}")
-    finally:
-        if p.poll() is None:
-            p.terminate()
-            try: p.wait(timeout=10)
-            except subprocess.TimeoutExpired: p.kill()
+    with tempfile.TemporaryDirectory(prefix="colibri-tui-") as private_dir:
+        ready_file = os.path.join(private_dir, "ready.json")
+        cmd = [sys.executable, openai_server.__file__, "--model", a.model, "--engine", engine, "--arch", arch,
+               "--model-id", model_id, "--host", "127.0.0.1", "--port", "0", "--ready-file", ready_file,
+               "--max-tokens", str(serve_max_tokens(a))]
+        if a.cap is not None: cmd += ["--cap", str(a.cap)]
+        if a.api_key: cmd += ["--api-key", a.api_key]
+        log_path = os.path.join(tempfile.gettempdir(), "colibri-tui-server.log")
+        with open(log_path, "w", encoding="utf-8") as log:
+            p = subprocess.Popen(cmd, env=env_for_engine(a, arch), stdout=log, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL)
+        try:
+            sp = Spinner(f"loading {model_id}…"); sp.start()
+            for _ in range(1800):
+                if p.poll() is not None:
+                    sp.stop(); sys.exit(f"{model_id} server exited while loading: see {log_path}")
+                base = private_server_base(ready_file)
+                if base:
+                    sp.stop()
+                    code = run_tui(a, base)
+                    print(f"  {C.dim}the server's log: {log_path}{C.r}")
+                    sys.exit(code)
+                time.sleep(1)
+            sp.stop(); sys.exit(f"timed out loading {model_id}: see {log_path}")
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try: p.wait(timeout=10)
+                except subprocess.TimeoutExpired: p.kill(); p.wait()
 
 def cmd_chat(a):
-    # ATTACH: a running `coli serve` beats a private engine every time — the load
-    # (34-136 s) and the cache warmth survive between sessions. Explicit --attach
-    # wins; otherwise probe localhost quietly and use it if it's there. --no-attach
-    # forces the old behaviour. The probe costs ~1 ms when nothing is listening.
-    if not getattr(a,"no_attach",False):
-        base=getattr(a,"attach",None) or "http://127.0.0.1:8000"
+    # A loopback listener is not proof of ownership. Only contact an existing
+    # server when the user explicitly selects it, before sending any API key.
+    if getattr(a,"attach",None) and not getattr(a,"no_attach",False):
+        base=a.attach
         mid=server_probe(base, getattr(a,"api_key",None))
         if not mid and server_restarting(base, getattr(a,"api_key",None)):
             sp=Spinner(f"{base} is starting its engine again…"); sp.start()
@@ -3486,27 +3499,18 @@ def cmd_chat(a):
         if mid:
             entry=server_model_entry(base, getattr(a,"api_key",None))
             serves_images="image_generation" in (entry.get("capabilities") or [])
-            wants_images=bool(a.model) and is_image_model(a.model)
-            # A server of the other kind is not the model asked for: an image
-            # --model must not end up chatting with a text server (or the other
-            # way round) just because something listens on the port. An
-            # explicit --attach still means "that server, whatever it is".
-            if getattr(a,"attach",None) or not a.model or serves_images==wants_images:
-                if serves_images:
-                    banner(f"images · {mid} · attached")
-                    image_repl(a, RemoteImageBackend(base, mid, getattr(a,"api_key",None),
-                                                     entry.get("image")), mid)
-                    print(f"  {C.dim}goodbye: the engine keeps running for the next session{C.r}")
-                    return
-                if "decision" in (entry.get("capabilities") or []):
-                    sys.exit(f"{C.yel}{base} serves {mid}, a decision model:{C.r} it does not chat. "
-                             f"POST /v1/systemone to it (docs/systemone.md)")
-                banner(f"chat · {mid} · attached")
-                chat_attached(a, base, mid); return
-            print(f"  {C.dim}{base} serves {mid}, not an "
-                  f"{'image' if wants_images else 'text'} model: starting a private engine{C.r}")
-        elif getattr(a,"attach",None):
-            sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
+            if serves_images:
+                banner(f"images · {mid} · attached")
+                image_repl(a, RemoteImageBackend(base, mid, getattr(a,"api_key",None),
+                                                 entry.get("image")), mid)
+                print(f"  {C.dim}goodbye: the engine keeps running for the next session{C.r}")
+                return
+            if "decision" in (entry.get("capabilities") or []):
+                sys.exit(f"{C.yel}{base} serves {mid}, a decision model:{C.r} it does not chat. "
+                         f"POST /v1/systemone to it (docs/systemone.md)")
+            banner(f"chat · {mid} · attached")
+            chat_attached(a, base, mid); return
+        sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
     need_model(a.model)
     resolved=resolve_model(a.model); family=resolved.descriptor
     arch=family.id
@@ -3539,29 +3543,32 @@ def cmd_chat(a):
         # change); absent stays absent, and openai_server translates the
         # missing flag per model arch (cap_for_arch, #379: non-glm gets the
         # legacy 8, an explicit value -- 0 included -- passes verbatim).
-        cmd=[sys.executable,openai_server.__file__,"--model",a.model,
-             "--engine",engine,"--arch",arch,"--model-id",model_id,
-             "--host","127.0.0.1","--port","8000","--max-tokens",
-             str(serve_max_tokens(a))]
-        if a.cap is not None: cmd+=["--cap",str(a.cap)]
-        if a.api_key: cmd+=["--api-key",a.api_key]
-        p=subprocess.Popen(cmd,env=env_for_engine(a,arch))
-        try:
-            sp=Spinner(f"loading {model_id}…"); sp.start()
-            for _ in range(1800):
-                if p.poll() is not None:
-                    sp.stop(); sys.exit(f"{model_id} server exited while loading")
-                if server_probe("http://127.0.0.1:8000",a.api_key,timeout=1.0):
-                    sp.stop()
-                    chat_attached(a,"http://127.0.0.1:8000",model_id)
-                    return
-                time.sleep(1)
-            sp.stop(); sys.exit(f"timed out loading {model_id}")
-        finally:
-            if p.poll() is None:
-                p.terminate()
-                try: p.wait(timeout=10)
-                except subprocess.TimeoutExpired: p.kill()
+        with tempfile.TemporaryDirectory(prefix="colibri-chat-") as private_dir:
+            ready_file=os.path.join(private_dir,"ready.json")
+            cmd=[sys.executable,openai_server.__file__,"--model",a.model,
+                 "--engine",engine,"--arch",arch,"--model-id",model_id,
+                 "--host","127.0.0.1","--port","0","--ready-file",ready_file,
+                 "--max-tokens",str(serve_max_tokens(a))]
+            if a.cap is not None: cmd+=["--cap",str(a.cap)]
+            if a.api_key: cmd+=["--api-key",a.api_key]
+            p=subprocess.Popen(cmd,env=env_for_engine(a,arch))
+            try:
+                sp=Spinner(f"loading {model_id}…"); sp.start()
+                for _ in range(1800):
+                    if p.poll() is not None:
+                        sp.stop(); sys.exit(f"{model_id} server exited while loading")
+                    base=private_server_base(ready_file)
+                    if base:
+                        sp.stop()
+                        chat_attached(a,base,model_id)
+                        return
+                    time.sleep(1)
+                sp.stop(); sys.exit(f"timed out loading {model_id}")
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    try: p.wait(timeout=10)
+                    except subprocess.TimeoutExpired: p.kill(); p.wait()
     need_model(a.model)
     banner(f"chat · {os.path.basename(a.model)} · ram {a.ram or '-'}GB · topp {a.topp or 'off'}", model=a.model)
     kv_resume_notice(a.model)
@@ -4629,12 +4636,13 @@ def main():
                     help="one local PNG, JPEG, or WebP reference for an edit-capable image model")
     pc=sub.add_parser("chat", parents=[common])
     for flag,kw in image_flags: pc.add_argument(flag,**kw)
-    pc.add_argument("--attach", nargs="?", const="http://127.0.0.1:8000", default=None,
+    chat_attachment=pc.add_mutually_exclusive_group()
+    chat_attachment.add_argument("--attach", nargs="?", const="http://127.0.0.1:8000", default=None,
                     help="chat against a running `coli serve` instead of spawning an engine "
                          "(keeps the model loaded and the expert cache warm across chat sessions). "
                          "Bare --attach probes localhost:8000.")
-    pc.add_argument("--no-attach", action="store_true",
-                    help="never auto-attach, always spawn a private engine")
+    chat_attachment.add_argument("--no-attach", action="store_true",
+                    help="spawn a private engine (the default; retained for compatibility)")
     pc.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"))
     pc.add_argument("--file", action="append", default=None, metavar="PATH",
                     help="a text file or a PDF whose text goes with your first message (repeatable); "
@@ -4645,9 +4653,11 @@ def main():
                          "Counts are exact when the server reports completion_tokens, ~estimated otherwise.")
     pt=sub.add_parser("tui", parents=[common],
                       help="the terminal interface (colibri-tui) on a running coli serve, or on one it starts for --model")
-    pt.add_argument("--attach", default=None, metavar="URL",
-                    help="the coli serve to use (default: http://127.0.0.1:8000 when it answers)")
-    pt.add_argument("--no-attach", action="store_true", help="always start a server for --model")
+    tui_attachment=pt.add_mutually_exclusive_group()
+    tui_attachment.add_argument("--attach", nargs="?", const="http://127.0.0.1:8000", default=None, metavar="URL",
+                    help="explicitly choose a coli serve (bare --attach uses http://127.0.0.1:8000)")
+    tui_attachment.add_argument("--no-attach", action="store_true",
+                    help="start a private server for --model (the default; retained for compatibility)")
     pt.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"))
     ps=sub.add_parser("serve", parents=[common])
     ps.add_argument("--host",default="127.0.0.1"); ps.add_argument("--port",type=int,default=8000)
