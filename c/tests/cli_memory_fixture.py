@@ -10,13 +10,14 @@ from unittest import mock
 def memory_inputs(directory):
     root = Path(directory)
     meminfo, membership = root / "meminfo", root / "membership"
-    meminfo.write_text("MemAvailable: 16777216 kB\n", encoding="ascii")  # 16 GiB on the host
-    membership.write_text("0::/worker\n", encoding="ascii")
+    # Bytes, not text: a Windows Python writes text with CRLF line ends, which no procfs or cgroupfs file has.
+    meminfo.write_bytes(b"MemAvailable: 16777216 kB\n")  # 16 GiB on the host
+    membership.write_bytes(b"0::/worker\n")
     cgroup = root / "cgroup"
     worker = cgroup / "worker"
     worker.mkdir(parents=True)
-    (worker / "memory.max").write_text(f"{9 << 30}\n", encoding="ascii")
-    (worker / "memory.current").write_text(f"{1 << 30}\n", encoding="ascii")
+    (worker / "memory.max").write_bytes(f"{9 << 30}\n".encode("ascii"))
+    (worker / "memory.current").write_bytes(f"{1 << 30}\n".encode("ascii"))
     # No mountinfo: the supported fixed-root layout. Never consult the real cgroupfs.
     return dict(meminfo_path=meminfo, proc_cgroup_path=membership, cgroup_root=cgroup,
                 proc_mountinfo_path=root / "absent-mountinfo")
