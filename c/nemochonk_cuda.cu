@@ -3376,7 +3376,14 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
                 if (f >= 0) CK(cudaEventRecord(PF.used[fbank(f)], D.st));
             }
-            while (ci < ce.size()) cpu_one();
+            if (ci < ce.size()) {   /* the rest at once, an expert a thread (a short prompt's: a few rows each, hundreds of them; an RTX PRO 4000 server's CPU reads MXFP4 experts at 42 GB/s so, its RAM's rate, against 32 with the threads inside one) */
+                if (!gathered) { CK(cudaEventSynchronize(PF.gath)); gathered = true; }
+                const double a = pf_now(); const int c0 = (int)ci, c1 = (int)ce.size();
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (int c = c0; c < c1; c++)
+                    nc_cpu_expert_rows(m, &B->ex[ce[c]], PF.h_cin + (size_t)cbeg[c] * m->lat, cbeg[c + 1] - cbeg[c], PF.h_cout + (size_t)cbeg[c] * m->lat);
+                ci = ce.size(); PF.t_cpu += pf_now() - a;
+            }
             if (ncr) k_rows_scatter<<<ncr, 256, 0, D.st>>>(PF.O, PF.d_cout, PF.d_cidx + (size_t)m->nexp * PF.cpu_rows, m->lat);
             k_ex_tail_b<<<ns, 768, 0, D.st>>>(PF.O, PF.d_route, d->renorm, PF.lat2, m->lat, K, m->eps);
             gemm_b(PF.U, PF.lat2, d->up, ns, EP_ADD);
