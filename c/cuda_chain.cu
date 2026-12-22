@@ -1756,12 +1756,18 @@ __device__ __forceinline__ cc_w11_h16 cc_w4_frag(const _Float16 *p) {
 /* ROT: a 4-bit cache's output, rotated back and gated as kvq's mode 4 (p.has_gate 2, the gate's sigmoid with expf):
  * each row written as it is, then a wave a row reads it back (cc_wht256_w), gates and writes it (the same bits): a
  * 10675-token prompt on a Radeon 8060S 4.42 -> 4.34 s */
+/* the union's words in dynamic shared memory, as many as the chunk's last row needs (the launch's), not CC_W4_NB / 8,
+ * and eight waves a SIMD (192 registers, none spilled; 202 were seven): four blocks to a work-group processor where
+ * three fit. A 10675-token prompt on a Radeon 8060S 4.26 -> 4.24 s */
+#ifndef COLI_CUDA_ATTN_W4_LB
+#define COLI_CUDA_ATTN_W4_LB 8
+#endif
 template<typename KT, int RB, bool ROT = false>
-__global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict__ q, const KT *__restrict__ kc,
+__global__ static void __launch_bounds__(256, COLI_CUDA_ATTN_W4_LB) cc_attn_w4(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
 #if CC_W11_BODY
-    constexpr int HD = 256, KS = HD + 8, VS = 16 + 8, NR = RB * 16, NW = CC_W4_NB / 8;
-    __shared__ unsigned memw[NW];
+    constexpr int HD = 256, KS = HD + 8, VS = 16 + 8, NR = RB * 16;
+    extern __shared__ unsigned memw[];
     __shared__ __align__(16) _Float16 k_lds[16 * KS];
     __shared__ __align__(16) _Float16 v_lds[HD * VS];
     __shared__ float s_lds[2][RB][16][17];
@@ -8035,17 +8041,18 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         const int nbk = (p->pos_base + p->S - 1) / 4 + 1;
         if (w4 && G % 4 == 0 && G <= 16 && nbk <= CC_W4_NB && c->qsa_R > 0 && c->qsa_R % 4 == 0) {
             const dim3 g4((unsigned)p->KVH, (unsigned)((p->S + 3) / 4));
+            const size_t w4b = (size_t)((nbk + 7) / 8) * 4;   /* the union's words (cc_attn_w4's memw) */
             if (p->has_gate == 2) {
-                if (G == 4) coli_launch((cc_attn_w4<KT, 1, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-                else if (G == 8) coli_launch((cc_attn_w4<KT, 2, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-                else if (G == 12) coli_launch((cc_attn_w4<KT, 3, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-                else coli_launch((cc_attn_w4<KT, 4, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                if (G == 4) coli_launch((cc_attn_w4<KT, 1, true>), g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else if (G == 8) coli_launch((cc_attn_w4<KT, 2, true>), g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else if (G == 12) coli_launch((cc_attn_w4<KT, 3, true>), g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else coli_launch((cc_attn_w4<KT, 4, true>), g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
                 return launched(c, "attn (matrix cores, four rows over their lists, rotated back)");
             }
-            if (G == 4) coli_launch(cc_attn_w4<KT, 1>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-            else if (G == 8) coli_launch(cc_attn_w4<KT, 2>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-            else if (G == 12) coli_launch(cc_attn_w4<KT, 3>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
-            else coli_launch(cc_attn_w4<KT, 4>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            if (G == 4) coli_launch(cc_attn_w4<KT, 1>, g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else if (G == 8) coli_launch(cc_attn_w4<KT, 2>, g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else if (G == 12) coli_launch(cc_attn_w4<KT, 3>, g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+            else coli_launch(cc_attn_w4<KT, 4>, g4, 256, w4b, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
             return launched(c, "attn (matrix cores, four rows over their lists)");
         }
         coli_launch(cc_attn_w11<KT>, dim3((unsigned)p->KVH, (unsigned)p->S), 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
