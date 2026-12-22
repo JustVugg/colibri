@@ -244,8 +244,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, AssertionError):
                 return self._json(400, {"ok": False, "message": "richiesta non valida"})
             backend = "%s://%s" % (self.backend.scheme, self.backend.netloc)
-            ok, msg = agents.launch(req.get("agent"), req.get("model"), req.get("folder"), req.get("key") or "",
-                                    backend, "http://127.0.0.1:%d" % self.port)
+            # the page's key, else the gateway's own (#3475): the agent talks to that gateway with it
+            ok, msg = agents.launch(req.get("agent"), req.get("model"), req.get("folder"),
+                                    req.get("key") or self._gateway_key() or "", backend, "http://127.0.0.1:%d" % self.port)
             return self._json(200 if ok else 400, {"ok": ok, "message": msg})
         return self._json(404, {"error": "no such route"})
 

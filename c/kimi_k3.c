@@ -535,18 +535,16 @@ static int kimima_forward_metal(Model *m, Layer *l, int li, const float *x, int 
 static void w_matmul(float *y, const float *x, const W *w, int S){
 #ifdef COLI_METAL
     if(g_k3_metal && coli_metal_available()){
+        /* 0 from Metal (a failed command buffer, a format it refuses): the CPU path below (#3486) */
         if(w->fmt==0){
             /* fmt=0 is raw f32, no scales needed — Metal shader handles it */
-            coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->f, NULL, 0, S, w->I, w->O, 0);
-            return;
+            if(coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->f, NULL, 0, S, w->I, w->O, 0)) return;
         }
         if(w->fmt==1){
-            coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->q8, w->s, 1, S, w->I, w->O, 0);
-            return;
+            if(coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->q8, w->s, 1, S, w->I, w->O, 0)) return;
         }
         if(w->fmt==4){
-            coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->q4, w->s, 4, S, w->I, w->O, w->gs);
-            return;
+            if(coli_metal_matmul((ColiMetalTensor**)&((W*)w)->metal, y, x, w->q4, w->s, 4, S, w->I, w->O, w->gs)) return;
         }
     }
 #endif
@@ -578,8 +576,7 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
 static void k3_matmul_f32(void *tens, float *y, const float *x, const float *W, int S, int I, int O){
 #ifdef COLI_METAL
     if(g_k3_metal && coli_metal_available()){
-        coli_metal_matmul((ColiMetalTensor**)tens, y, x, W, NULL, 0, S, I, O, 0);
-        return;
+        if(coli_metal_matmul((ColiMetalTensor**)tens, y, x, W, NULL, 0, S, I, O, 0)) return;   /* else the CPU (#3486) */
     }
 #endif
     matmul(y,x,W,S,I,O);
@@ -4934,6 +4931,10 @@ int main(int argc, char **argv){
              k3_usage(argv[0]); return 1; }
     fprintf(stderr,"[K3] prompt: %d tokens | ngen %d | temp %.2f\n",np,ngen,temp);
     int max_t=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):np+ngen;
+    if(max_t<np || max_t<1){   /* the prefill writes np rows of the MLA cache: past max_t, past the buffers (#3477) */
+        fprintf(stderr,"[K3] K3_MAXT=%d is smaller than the prompt (%d tokens): raise it or leave it unset\n",max_t,np);
+        return 2;
+    }
     kv_alloc(&m,max_t);
     if(getenv("K3_LOGITS")){
         g_lfp=fopen(getenv("K3_LOGITS"),"wb");

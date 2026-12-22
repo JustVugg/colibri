@@ -609,6 +609,17 @@ class TuiInteractionTest(unittest.TestCase):
                          [[{"role": "user", "content": "line one\nline two\nline three\nline four"}]])
         self.quit(s)
 
+    def test_a_long_paste_is_sent_whole(self):
+        # #3484: the input held 4095 bytes and dropped the rest of a paste without a word
+        s, _ = self.serve(FakeServer)
+        text = "".join("line %05d of a pasted log\n" % i for i in range(500)).rstrip("\n")   # ~13 KB
+        s.type("\x1b[200~" + text + "\x1b[201~")
+        s.pump(0.5)
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s, 20), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text)
+        self.quit(s)
+
     def test_words_and_lines_in_the_input(self):
         s, _ = self.serve(FakeServer)
         s.type("alpha beta gamma")

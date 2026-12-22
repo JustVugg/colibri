@@ -3160,7 +3160,8 @@ def image_settings(a, info):
         except ImageRequestError as error: sys.exit(f"{C.yel}--size: {error}{C.r}")
         problem = check_size(width, height, info)
         if problem: sys.exit(f"{C.yel}--size: {problem}{C.r}")
-    steps = getattr(a, "steps", None) or info["default_steps"]
+    steps = getattr(a, "steps", None)
+    if steps is None: steps = info["default_steps"]   # --steps 0 is the user's, and check_steps refuses it (#3488)
     problem = check_steps(steps)
     if problem: sys.exit(f"{C.yel}--steps: {problem}{C.r}")
     seed = getattr(a, "seed", None)
