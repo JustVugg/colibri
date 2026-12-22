@@ -1711,6 +1711,9 @@ __global__ static void __launch_bounds__(128) cc_attn_w11(const float *__restric
  * threads a row the online softmax, then every wave p.v over 32 of the 256 dimensions; the next tile's K and V read
  * into registers while this one's run. The union's blocks in shared memory, a nibble each (up to CC_W4_NB blocks).
  * Grid: x = kv heads, y = groups of four rows; 256 threads. */
+/* the key loop's barriers wait for shared memory only: its loads of the next tile's K and V stay in flight (a
+ * __syncthreads waits for them too, and the prefetch hid nothing); a 10675-token prompt on a Radeon 8060S 4.51 -> 4.48 s */
+#define CC_W4_SYNC() do { asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_s_barrier(); asm volatile("" ::: "memory"); } while (0)
 #define CC_W4_NB 16384
 __device__ __forceinline__ cc_w11_h16 cc_w4_frag(const _Float16 *p) {
     const uint4 a = *reinterpret_cast<const uint4 *>(p), b = *reinterpret_cast<const uint4 *>(p + 8);
@@ -1807,7 +1810,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
     int cursor = gather(0, cur);
     if (cur.count) load(cur);
     while (cur.count) {
-        __syncthreads();   /* the last tile's p.v is done with k_lds, v_lds and p_lds */
+        CC_W4_SYNC();   /* the last tile's p.v is done with k_lds, v_lds and p_lds */
         {
             uint4 *d = reinterpret_cast<uint4 *>(&k_lds[kkey * KS + kd]);
             struct { uint4 x, y; } u = __builtin_bit_cast(decltype(u), kr);
@@ -1817,7 +1820,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
         }
         cursor = gather(cursor, nxt);
         if (nxt.count) load(nxt);
-        __syncthreads();
+        CC_W4_SYNC();
         if (wave < 2 * RB) {
             cc_w11_f8 sc = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
@@ -1825,7 +1828,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             #pragma unroll
             for (int i = 0; i < 8; i++) s_lds[s_kh][s_rb][2 * i + half][sub] = sc[i];
         }
-        __syncthreads();
+        CC_W4_SYNC();
         if (rg < NR) {
             const int rb = rg >> 4, row = rg & 15, qi = rg / G;
             const bool lv = qi < live_n;
@@ -1850,7 +1853,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             run_max = mn; run_sum = run_sum * a + sum;
             if (seg == 0) row_scale[rg] = a;
         }
-        __syncthreads();
+        CC_W4_SYNC();
         #pragma unroll
         for (int rb = 0; rb < RB; rb++) {
             float al[8];
