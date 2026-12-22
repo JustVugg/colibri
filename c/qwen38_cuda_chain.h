@@ -8915,7 +8915,12 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     ch->pc_prompt = q38cc_pc_take(ch, m, S);   /* a short prompt's pooled experts on the CPU */
     pd = q38cc_pd_begin(ch, S); pd_t0 = now_s();
     if (S > Q38CC_DM_ROWS && ch->pool_of) { if (ch->pc_prompt) ch->pc_took++; else ch->pc_staged++; }
-    if (S > rows && rows > Q38CC_DM_ROWS && E > 0 && ch->dm_on && q38cc_layer_major() && !mixed_h &&
+    /* a prompt of one chunk and Q38_LM_ONE_MIN rows or more (1024; 0 never) layer by layer too: its streams in BF16 between
+     * the ops (on a Radeon 8060S 1686 tokens 0.83 -> 0.81 s, 8190 3.25 -> 3.08 s); a short one's layers cost more that way (36 rows
+     * 0.148 -> 0.160 s) */
+    static int lm_one = -1;
+    if (lm_one < 0) { const char *e = getenv("Q38_LM_ONE_MIN"); lm_one = e && *e ? atoi(e) : 1024; }
+    if ((S > rows || (lm_one > 0 && S >= lm_one && S > Q38CC_DM_ROWS)) && rows > Q38CC_DM_ROWS && E > 0 && ch->dm_on && q38cc_layer_major() && !mixed_h &&
         m->snap_rows <= 0) {
         int r = q38cc_forward_lm(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
         ch->hyp = NULL; ch->hoff = 0;   /* the streams' ops back on hyper, however it ended */
