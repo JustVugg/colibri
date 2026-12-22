@@ -606,6 +606,23 @@ a.cite{display:inline-grid;place-items:center;min-width:17px;height:17px;padding
 .hint{display:none}
 .input,.area,.navsearch input,select{font-size:16px}   /* iOS zooms the page into a smaller field */
 }
+
+/* ---------------- a phone on its side: the rail scrolls instead of setting the page's height,
+   and the composer leaves room for the conversation */
+@media (max-height:520px) and (pointer:coarse){
+.app{grid-template-rows:minmax(0,1fr)}
+.rail{min-height:0;overflow-y:auto;gap:2px;padding:6px 0;scrollbar-width:none}
+.rail>*{flex:none}
+.rail>.rail__spacer{flex:1}
+.rail__logo{margin-bottom:2px}
+.top{height:46px}
+.empty{padding-bottom:0}
+.dock{padding:0 16px 8px}
+.composer{min-height:50px;padding-top:6px;padding-bottom:6px}
+.composer textarea{max-height:28dvh}
+#hintText{display:none}
+.hint{margin-top:4px}
+}
 </style>
 </head>
 <body>
