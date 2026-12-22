@@ -7747,18 +7747,49 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
     return draft;
 }
 
+/* A prompt's snapshot where its answer starts, taken inside the forward that reads it to its end (q38_serve_prefill_at,
+ * Q38_SNAP_INPASS): g_q38_snap_at the prompt's position there; step() leaves row at - 1's logits in g_q38_snap_lo, the
+ * MTP head's place there in g_q38_snap_mtp_len, _pend_n and _pend, and g_q38_snap_ok 1 when the chain took the states
+ * there (q38cc_snap_pre_begin). g_q38_snap_pre: q38_prefix_cache_save's state is that one, not the live one */
+static int g_q38_snap_at=0,g_q38_snap_ok=0,g_q38_snap_pre=0,g_q38_snap_mtp_len=0,g_q38_snap_pend_n=0;
+static float *g_q38_snap_lo=NULL,*g_q38_snap_pend=NULL;
+
 static float *step(Model *m,const int *ids,int S,int pos_base) {
     float *streams=NULL;
     if(S>8)q38_pf_mark("step",pos_base,S);
+    int k=0,nl=1;   /* an in-pass snapshot after this forward's row k - 1: the last S - k + 1 rows' logits */
 #ifdef COLI_CUDA
+    if(g_q38_snap_at>0){
+        k=g_q38_snap_at-pos_base;
+        if(k<8||k>=S||S-k>16||!(g_q38_snap_lo||(g_q38_snap_lo=(float*)malloc((size_t)m->c.vocab*sizeof(float))))||
+           (m->mtp&&!g_q38_snap_pend&&!(g_q38_snap_pend=(float*)malloc((size_t)m->c.hc_width*sizeof(float))))||
+           !q38cc_snap_pre_begin(m,k)){
+            if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] in-pass snapshot at %d: not started (row %d of %d)\n",g_q38_snap_at,k,S);
+            k=0;
+        }
+        else nl=S-k+1;
+    }
     g_q38cc_streams_lazy=m->mtp!=0;   /* the streams' only reader is q38_mtp_feed, next */
 #endif
-    float *logit=q38_forward(m,ids,S,pos_base,1,m->mtp?&streams:NULL);
+    float *logit=q38_forward(m,ids,S,pos_base,nl,m->mtp?&streams:NULL);
 #ifdef COLI_CUDA
     g_q38cc_streams_lazy=0;
+    if(k){
+        const int V=m->c.vocab;
+        g_q38_snap_ok=q38cc_snap_pre_end(m)&&logit&&(!m->mtp||(streams&&q38cc_stream_row(m,streams,k-1,g_q38_snap_pend)));
+        if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] in-pass snapshot at row %d of %d (from %d): %s\n",k,S,pos_base,g_q38_snap_ok?"taken":"not taken");
+        if(logit){
+            if(g_q38_snap_ok)memcpy(g_q38_snap_lo,logit,(size_t)V*sizeof(float));   /* row k - 1, the first of the nl */
+            memmove(logit,logit+(size_t)(nl-1)*V,(size_t)V*sizeof(float));   /* the last row's, as step() gives */
+        }
+    }
 #endif
     if(S>8)q38_pf_mark("forward done",pos_base,S);
     if(logit&&streams){q38_mtp_feed(m,ids,S,pos_base,streams);if(S>8)q38_pf_mark("mtp feed done",pos_base,S);}
+    if(k&&g_q38_snap_ok){   /* where the head stood after row k - 1: as a feed that stopped there leaves it */
+        if(m->mtp&&m->mtp_pend_n==1&&m->mtp_len==pos_base+S-1){g_q38_snap_mtp_len=pos_base+k-1;g_q38_snap_pend_n=1;}
+        else{g_q38_snap_mtp_len=m->mtp_len<pos_base+k-1?m->mtp_len:pos_base+k-1;g_q38_snap_pend_n=0;}
+    }
 #ifdef COLI_CUDA
     q38cc_streams_drop(m);
 #endif

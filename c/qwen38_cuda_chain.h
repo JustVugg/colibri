@@ -170,6 +170,7 @@ typedef struct {
     unsigned long long lm_mapped, lm_mapped_rows;   /* prompts whose segments' streams stayed in page-locked RAM, their rows */
     unsigned long long lm_pipe;   /* layer-major prompts whose first passes kept a chunk's frame in flight */
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
+    int ps_pre, ps_ple;        /* the DeltaNet layers an in-pass snapshot copied (q38cc_snap_pre_begin), its PLE ring */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
     CcBuf *qkv, *z, *ab, *cv, *dny, *lg, *gs, *us, *hs, *ds, *sgd;
@@ -384,6 +385,9 @@ static int g_q38cc_hyper_one = 0;
  * leaves its final streams in hyper_all for q38cc_mtp_rows to copy on the card, and only its last row comes down (the
  * rest on demand, q38cc_streams_host); COLI_CUDA_CHAIN_LAZY_STREAMS=0 brings every row down */
 static int g_q38cc_streams_lazy = 0;
+/* a forward's rows before an in-pass snapshot (q38cc_snap_pre_begin): each DeltaNet layer runs them, copies its state and
+ * ring into ps, then the rest; 0 none */
+static int g_q38cc_snap_k = 0;
 static int q38cc_lazy_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAZY_STREAMS"); on = !(e && *e == '0'); }
@@ -1979,6 +1983,41 @@ static int q38cc_snap_take(Model *m, float **rec, float **conv, float *ple) {
     ch->ps_valid = 0;
     return 1;
 }
+/* A prompt's snapshot where its answer starts taken inside its forward (Q38_SNAP_INPASS): each DeltaNet layer runs the rows
+ * before row k, copies its state and ring into ps (q38cc_snap_pre_copy), then the rest; the caller takes row k - 1's
+ * logits and streams from the same forward; the PLE ring after row k - 1 too (q38cc_ple_x). 0: not taken here */
+static int q38cc_snap_pre_begin(Model *m, int k) {
+    Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
+    if (!ch || !ch->ok || ch->failed || k < 1) return 0;   /* the states go up at the forward's start (q38cc_forward) */
+    ch->ps_valid = 0; ch->ps_pre = 0; ch->ps_ple = 0;
+    if (!cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) return 0;
+    g_q38cc_snap_k = k;
+    return 1;
+}
+/* 1 when every DeltaNet layer's state went into ps where the snapshot stops (then q38cc_snap_take's, as q38cc_snap_down's) */
+static int q38cc_snap_pre_end(Model *m) {
+    g_q38cc_snap_k = 0;
+    Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
+    if (!ch) return 0;
+    int nd = 0;
+    for (int i = 0; i < m->c.layers; i++) nd += !m->c.is_attn[i];
+    ch->ps_valid = ch->ok && !ch->failed && ch->dn_where == Q38CC_DEV && ch->ps_pre == nd && (!(ch->ple_ring && m->PLE_conv_state) || ch->ps_ple);
+    if (getenv("COLI_PREFIX_LOG"))
+        fprintf(stderr, "[PREFIX] in-pass snapshot: %d of %d DeltaNet layers, PLE ring %d of %d, chain %s\n", ch->ps_pre, nd, ch->ps_ple,
+                !!(ch->ple_ring && m->PLE_conv_state), ch->ok && !ch->failed ? "ok" : "failed");
+    ch->ps_pre = 0; ch->ps_ple = 0;
+    return ch->ps_valid;
+}
+/* row r of a forward's streams, from the card where they wait there (q38cc_streams_lazy) */
+static int q38cc_stream_row(Model *m, const float *streams, int r, float *out) {
+    Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
+    const int W = m->c.hc_width;
+    const float *src = streams + (size_t)r * W;
+    if (ch && ch->lz_h && src >= ch->lz_h && src + W <= ch->lz_h + (size_t)ch->lz_n * W)
+        return !cc_lost() && cc_read(ch->hyper_all, (size_t)(src - ch->lz_h), out, (size_t)W * 4);
+    memcpy(out, src, (size_t)W * 4);
+    return 1;
+}
 /* the chain takes a prompt of n rows in one chunk: a served prompt's stop lands before it or not
  * at all (q38cc_forward checks it between chunks), so its state needs no copy to come back to */
 static int q38cc_one_chunk(Model *m, int n) {
@@ -2644,6 +2683,16 @@ static int q38cc_snap_tab(Q38CChain *ch, Model *m, int i, int c0, int ns, int *r
     *rec_off = i * 2 * Q38_SPEC_SNAPS * 2; *ring_off = *rec_off + Q38_SPEC_SNAPS * 2;
     return 1;
 }
+/* layer i's DeltaNet state and conv ring where an in-pass snapshot stops, into ps at the layer's place (q38cc_snap_down's) */
+static int q38cc_snap_pre_copy(Q38CChain *ch, Model *m, int i) {
+    const Cfg *c = &m->c;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    size_t o = 0;
+    for (int j = 0; j < i; j++) if (!c->is_attn[j]) o += nr + nc;
+    if (!cc_copy(ch->ps, o, ch->rec[i], 0, nr) || !cc_copy(ch->ps, o + nr, ch->ring[i], 0, nc)) return 0;
+    ch->ps_pre++;
+    return 1;
+}
 static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c0, int ns) {
     Cfg *c = &m->c;
     int VH = c->dn_vheads, CD = c->dn_conv_dim, V = VH * c->dn_vdim;
@@ -2656,10 +2705,13 @@ static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c
                       : cc_matmul_n(dw, 4, ch->mixed, 0, dy, dyo, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q38cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
-    int segs = ns > 1 && !one ? ns : 1;
+    /* an in-pass snapshot inside this chunk: its rows before it, the state and ring copied into ps, then the rest */
+    const int sk = !ns && g_q38cc_snap_k > c0 && g_q38cc_snap_k <= c0 + n ? g_q38cc_snap_k - c0 : 0, split = sk && sk < n;
+    int segs = split ? 2 : ns > 1 && !one ? ns : 1;
     for (int r = 0; r < segs && ok; r++) {
         int s0 = ns > 1 ? r : 0, len = ns > 1 && r < ns - 1 ? 1 : n - s0, snap_row = ns && !one ? 0 : -1, slot = ns ? c0 + r : 0;
         if (one) { s0 = 0; len = n; }
+        if (split) { s0 = r ? sk : 0; len = r ? n - sk : sk; }
         CcDnConv cp = {len, CD, c->dn_convk, s0 * CD, CD, s0 * CD, CD, snap_row, 1, (int)ch->o_conv[i], 0, one ? ring_off : 0, one ? ns : 0};
         CcDnRec rp = {len, VH, c->dn_kheads, c->dn_vdim, c->dn_kheads * c->dn_kdim, s0 * CD, CD,
                       fused_ba ? s0 * 2 * VH : s0 * VH, fused_ba ? 2 * VH : VH,
@@ -2673,6 +2725,7 @@ static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c
         else if (fz < 0)
             ok = cc_dnconv(ch->qkv, ch->prm, ch->ring[i], ch->cv, one ? ch->snap_tab : ch->ring_snap[slot][i], &cp) &&
                  cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, ch->rec[i], ch->prm, ch->dny, one ? ch->snap_tab : ch->rec_snap[slot][i], &rp);
+        if (ok && sk && r == 0) ok = q38cc_snap_pre_copy(ch, m, i);
     }
     return ok && cc_matmul(q38cc_t(ch, &l->dn_out), ch->dny, 0, ch->blk, 0, n);
 }
@@ -2940,9 +2993,19 @@ static int q38cc_ple_x(Q38CChain *ch, Model *m, int n, int c0, int ns) {
     ok = ok && cc_ple(ch->keys, q38cc_hb(ch), ch->val, ch->prm, ch->gated, ch->normv, NULL, NULL, &g);
     if (ns <= 1) {
         int snap = ns ? ch->ple_slot[1 + c0] : ch->ple_slot[1];
-        CcPle cv = {1, n, c->hc_count, H, c->ple_convk, c->ngram_size, 0, q38cc_ho(ch, W), 0, ns ? 0 : -1,
+        /* an in-pass snapshot inside this chunk: the ring after its row k - 1, into ps after the DeltaNet layers' */
+        const int sk = !ns && g_q38cc_snap_k > c0 && g_q38cc_snap_k <= c0 + n ? g_q38cc_snap_k - 1 - c0 : -1;
+        CcPle cv = {1, n, c->hc_count, H, c->ple_convk, c->ngram_size, 0, q38cc_ho(ch, W), 0, ns ? 0 : sk,
                     (int)((size_t)snap * pc), c->eps, 0, (int)ch->o_pconv, (int)((size_t)ch->ple_slot[0] * pc)};
-        return ok && cc_ple(NULL, q38cc_hb(ch), NULL, NULL, ch->gated, ch->normv, ch->prm, ch->ple_ring, &cv);
+        ok = ok && cc_ple(NULL, q38cc_hb(ch), NULL, NULL, ch->gated, ch->normv, ch->prm, ch->ple_ring, &cv);
+        if (ok && sk >= 0 && m->PLE_conv_state) {
+            size_t o = 0;
+            const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+            for (int j = 0; j < c->layers; j++) if (!c->is_attn[j]) o += nr + nc;
+            ok = cc_copy(ch->ps, o, ch->ple_ring, (size_t)snap * pc, pc);
+            if (ok) ch->ps_ple = 1;
+        }
+        return ok;
     }
     ok = ok && cc_reserve(&ch->gseg, (size_t)n * W * 4, CC_DEV) && cc_reserve(&ch->nseg, (size_t)n * W * 4, CC_DEV);
     for (int r = 0; r < ns && ok; r++) {
@@ -8956,7 +9019,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         }
         if (dm) memset(ch->dm_ran, 0, (size_t)L);
         /* a short prompt's chunk with the pool's slots on the CPU: two lanes (q38cc_chunk_lanes) */
-        int lanes = !mx && dm && q38cc_lanes_on() && n >= q38cc_lanes_min() && ns == 0 && q38cc_pc_step(ch, n) && q38cc_dm_tab(ch, n) == ch->dm_tabd;
+        int lanes = !mx && dm && q38cc_lanes_on() && n >= q38cc_lanes_min() && ns == 0 && g_q38cc_snap_k <= 0 && q38cc_pc_step(ch, n) && q38cc_dm_tab(ch, n) == ch->dm_tabd;
         for (int i = 0; i < L && lanes; i++) lanes = !ch->dm_part[i];
         if (lanes && !q38cc_lane_ready(ch, m, n)) {
             if (cc_lost()) { q38cc_lost_at = __LINE__; goto lost; }
