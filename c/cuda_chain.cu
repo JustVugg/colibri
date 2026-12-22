@@ -500,6 +500,25 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_k(const float *x, con
  * 16 to 1 by shuffles in the same order, then the same products, the rope's pairs and the rounding: the same bits, without
  * a block of 256 threads and its eight barriers a head. Qwen4's decode step, its heads of 256: 8.9 us a launch on an RTX
  * PRO 4000 Blackwell (the reference engine's norm and rope 3.6 us) */
+/* cc_wht256 of a warp's 256 values, value lane + 32 m in v[m]: the levels 1 to 16 across the lanes by shuffles, 32 to
+ * 128 inside a lane, each value a + b or b - a as there, then times 1/16 (the same bits) */
+__device__ static inline void cc_wht256_w(float v[8], int lane) {
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        #pragma unroll
+        for (int m = 0; m < 8; m++) { const float b = cc_shfl_xor(v[m], h); v[m] = (lane & h) ? b - v[m] : v[m] + b; }
+    }
+    #pragma unroll
+    for (int k = 1; k < 8; k <<= 1) {
+        float o[8];
+        #pragma unroll
+        for (int m = 0; m < 8; m++) o[m] = (m & k) ? v[m ^ k] - v[m] : v[m] + v[m ^ k];
+        #pragma unroll
+        for (int m = 0; m < 8; m++) v[m] = o[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; m++) v[m] *= 0.0625f;
+}
 /* ROT (D 256): each segment then rotated as kvq's mode 3 rotates a query head (cc_wht256: Sylvester order, the levels
  * 1 to 16 across the lanes by shuffles, 32 to 128 inside a lane, each value a + b or b - a as there, then times 1/16):
  * the same bits, a pass over q fewer (a 10675-token prompt on a Radeon 8060S 4.47 -> 4.40 s) */
@@ -556,21 +575,9 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_w(const float *x, con
         float v[8];
         #pragma unroll
         for (int m = 0; m < 8; m++) v[m] = y[yb + lane + 32 * m];
+        cc_wht256_w(v, lane);
         #pragma unroll
-        for (int h = 1; h < 32; h <<= 1) {
-            #pragma unroll
-            for (int m = 0; m < 8; m++) { const float b = cc_shfl_xor(v[m], h); v[m] = (lane & h) ? b - v[m] : v[m] + b; }
-        }
-        #pragma unroll
-        for (int k = 1; k < 8; k <<= 1) {
-            float o[8];
-            #pragma unroll
-            for (int m = 0; m < 8; m++) o[m] = (m & k) ? v[m ^ k] - v[m] : v[m] + v[m ^ k];
-            #pragma unroll
-            for (int m = 0; m < 8; m++) v[m] = o[m];
-        }
-        #pragma unroll
-        for (int m = 0; m < 8; m++) y[yb + lane + 32 * m] = v[m] * 0.0625f;
+        for (int m = 0; m < 8; m++) y[yb + lane + 32 * m] = v[m];
     }
 }
 /* cc_norm_k for D <= 2048 with a warp a segment, eight segments a block: lane l holds cc_norm_k's threads
@@ -1744,7 +1751,10 @@ __device__ __forceinline__ cc_w11_h16 cc_w4_frag(const _Float16 *p) {
     struct { uint4 x, y; } t{a, b};
     return __builtin_bit_cast(cc_w11_h16, t);
 }
-template<typename KT, int RB>
+/* ROT: a 4-bit cache's output, rotated back and gated as kvq's mode 4 (p.has_gate 2, the gate's sigmoid with expf):
+ * each row written as it is, then a wave a row reads it back (cc_wht256_w), gates and writes it (the same bits): a
+ * 10675-token prompt on a Radeon 8060S 4.42 -> 4.34 s */
+template<typename KT, int RB, bool ROT = false>
 __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
 #if CC_W11_BODY
@@ -1907,9 +1917,25 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             for (int t = 0; t < 2; t++) {
                 const int d = (wave + 8 * t) * 16 + sub;
                 float v = acc[rb][t][i] * inv;
-                if (p.has_gate) v *= 1.f / (1.f + __expf(-gt[p.g_off + (size_t)s * p.g_row + (size_t)h * p.g_seg + d]));
+                if (!ROT && p.has_gate) v *= 1.f / (1.f + __expf(-gt[p.g_off + (size_t)s * p.g_row + (size_t)h * p.g_seg + d]));
                 o[p.o_off + (size_t)s * p.o_row + (size_t)h * HD + d] = v;
             }
+        }
+    }
+    if (ROT) {
+        __syncthreads();   /* the block's rows written: read back across its waves */
+        for (int row = wave; row < NR; row += 8) {
+            const int qi = row / G, hh = row % G;
+            if (qi >= live_n) continue;
+            const int s = s0 + qi, h = kvh * G + hh;
+            float *r = o + p.o_off + (size_t)s * p.o_row + (size_t)h * HD;
+            const float *g = gt + p.g_off + (size_t)s * p.g_row + (size_t)h * p.g_seg;
+            float v[8];
+            #pragma unroll
+            for (int m = 0; m < 8; m++) v[m] = r[lane + 32 * m];
+            cc_wht256_w(v, lane);
+            #pragma unroll
+            for (int m = 0; m < 8; m++) r[lane + 32 * m] = v[m] * (1.f / (1.f + expf(-g[lane + 32 * m])));
         }
     }
 #else
@@ -7638,6 +7664,21 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     if (!c || !q || !kc || !vc || !o || !p || p->S < 1 || p->H < 1 || p->KVH < 1 || p->H % p->KVH || p->hd < 1 || p->hd > 256) return 0;
     if (p->has_gate && !gate) return 0;
     if (p->sel_row > 0 && !sel) return 0;
+    /* has_gate 2: the output rotated back, then gated (kvq's mode 4), only where cc_attn_w4 takes the rows; -1 elsewhere,
+     * the caller then attends with has_gate 0 and rotates apart */
+    if (p->has_gate == 2) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        static int w4r = -1;
+        if (w4r < 0) { const char *e = getenv("COLI_CUDA_ATTN_W4"); w4r = !(e && *e == '0'); }
+        const char *fe = getenv("COLI_CUDA_CHAIN_FLASH"), *te = getenv("COLI_CUDA_ATTN_SEL_TC");
+        const int fl2 = fe && *fe ? atoi(fe) : 16, G2 = p->H / p->KVH, nbk = (p->pos_base + p->S - 1) / 4 + 1;
+        if (dq || !w4r || (te && *te == '0') || fl2 <= 0 || p->S < fl2 || p->sel_row <= 0 || p->hd != 256 || G2 % 4 || G2 > 16 ||
+            (p->q_off | p->q_row | p->q_seg | p->k_off | p->v_off) % 4 || !cc_w11_able(c) || nbk > CC_W4_NB || c->qsa_R <= 0 ||
+            c->qsa_R % 4) return -1;
+#else
+        return -1;
+#endif
+    }
     if (dq && (p->S > CC_ATTN_DEC_ROWS || p->sel_row < 2 || c->device_profile)) return -1;
     /* a prompt chunk's plain causal attention on the tensor cores (cc_attn_fk), from
      * COLI_CUDA_CHAIN_FLASH rows (16; 0 = never): sm_70 and later, head dim 64, 128 or 256,
@@ -7801,6 +7842,13 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         const int nbk = (p->pos_base + p->S - 1) / 4 + 1;
         if (w4 && G % 4 == 0 && G <= 16 && nbk <= CC_W4_NB && c->qsa_R > 0 && c->qsa_R % 4 == 0) {
             const dim3 g4((unsigned)p->KVH, (unsigned)((p->S + 3) / 4));
+            if (p->has_gate == 2) {
+                if (G == 4) coli_launch((cc_attn_w4<KT, 1, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else if (G == 8) coli_launch((cc_attn_w4<KT, 2, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else if (G == 12) coli_launch((cc_attn_w4<KT, 3, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                else coli_launch((cc_attn_w4<KT, 4, true>), g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
+                return launched(c, "attn (matrix cores, four rows over their lists, rotated back)");
+            }
             if (G == 4) coli_launch(cc_attn_w4<KT, 1>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
             else if (G == 8) coli_launch(cc_attn_w4<KT, 2>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);
             else if (G == 12) coli_launch(cc_attn_w4<KT, 3>, g4, 256, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, *p, G);

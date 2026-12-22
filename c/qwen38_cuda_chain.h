@@ -2533,7 +2533,7 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
          * step's selected rows, or a prompt chunk's positions up to its last, layer i's kept from its last chunk), its
          * output rotated back and gated (the gate reads the unrotated output) */
         const CcKvq qr = {3, D, KVH, ch->cap, n, QH, pb, 0, 0, 0, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
-        int qd = -1;
+        int qd = -1, ort = 0;
         ok = qrot || cc_kvq(ch->q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &qr);
         at.has_gate = 0;
         if (ok && n <= 8 && !ch->kpg && (qd = cc_attn_q(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->sel, &at, ch->kvq, q38cc_kvq_vbits())) >= 0) {
@@ -2555,13 +2555,23 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
         } else if (ok) {
             const int from = ch->kq_layer == i && ch->kq_upto <= pb ? ch->kq_upto : 0;
             const CcKvq r = {2, D, KVH, ch->cap, pb + n - from, QH, from, 0, 0, ch->cap, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
-            ok = q38cc_kvq_at(ch, m, i, NULL, NULL, ch->kq_rk, ch->kq_rv, NULL, NULL, r) &&   /* q38cc_kvq_bufs' */
-                 cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->sel, &at);
+            ok = q38cc_kvq_at(ch, m, i, NULL, NULL, ch->kq_rk, ch->kq_rv, NULL, NULL, r);   /* q38cc_kvq_bufs' */
+            /* the output rotated back and gated in the attention's launch where it takes them (has_gate 2), apart elsewhere.
+             * COLI_CUDA_ORT_FUSE=0: apart */
+            static int orf = -1;
+            if (orf < 0) { const char *e = getenv("COLI_CUDA_ORT_FUSE"); orf = !(e && *e == '0'); }
+            if (ok && orf) {
+                CcAttn a2 = at; a2.has_gate = 2;
+                ort = cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->sel, &a2);
+                if (ort == 0) ok = 0;
+                ort = ort > 0;
+            }
+            ok = ok && (ort || cc_attn_h(ch->q, ch->kq_rk, ch->kq_rv, ch->ctx, ch->q, ch->sel, &at));
             ch->kq_layer = ok ? i : -1; ch->kq_upto = pb + n; ch->kc_layer = -1;
             ch->kq_ranges++; ch->kq_range_pos += (unsigned long long)(pb + n - from);
         }
         const CcKvq og = {4, D, KVH, ch->cap, n, QH, pb, 0, 0, 0, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
-        return ok && cc_kvq(ch->ctx, ch->q, NULL, NULL, NULL, NULL, NULL, NULL, &og) && cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
+        return ok && (ort || cc_kvq(ch->ctx, ch->q, NULL, NULL, NULL, NULL, NULL, NULL, &og)) && cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
     }
     return (ch->kvh ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
                     : cc_attn(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)) &&
