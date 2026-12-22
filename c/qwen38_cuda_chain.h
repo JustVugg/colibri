@@ -171,6 +171,7 @@ typedef struct {
     unsigned long long lm_pipe;   /* layer-major prompts whose first passes kept a chunk's frame in flight */
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
     int ps_pre, ps_ple;        /* the DeltaNet layers an in-pass snapshot copied (q38cc_snap_pre_begin), its PLE ring */
+    CcBuf *psd; int ps_dev;    /* an in-pass snapshot's copies on the card (psd), brought down into ps when taken */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
     CcBuf *qkv, *z, *ab, *cv, *dny, *lg, *gs, *us, *hs, *ds, *sgd;
@@ -1952,7 +1953,7 @@ static int q38cc_snap_down(Model *m) {
     const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
     const size_t np = ch->ple_ring && m->PLE_conv_state ? q38cc_ple_cells(c) : 0;
     size_t o = 0;
-    ch->ps_valid = 0;
+    ch->ps_valid = 0; ch->ps_dev = 0;
     if (!cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) return 0;
     int ok = cc_begin();
     for (int i = 0; i < c->layers && ok; i++) {
@@ -1971,6 +1972,10 @@ static int q38cc_snap_down(Model *m) {
 static int q38cc_snap_take(Model *m, float **rec, float **conv, float *ple) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ps_valid || !cc_finish()) return 0;
+    if (ch->ps_dev) {   /* an in-pass snapshot's copies, still on the card */
+        ch->ps_dev = 0;
+        if (!ch->psd || cc_lost() || !cc_read(ch->psd, 0, cc_ptr(ch->ps), q38cc_snap_floats(ch, m) * 4)) { ch->ps_valid = 0; return 0; }
+    }
     Cfg *c = &m->c;
     const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
     const float *p = (const float *)cc_ptr(ch->ps);
@@ -1989,8 +1994,10 @@ static int q38cc_snap_take(Model *m, float **rec, float **conv, float *ple) {
 static int q38cc_snap_pre_begin(Model *m, int k) {
     Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
     if (!ch || !ch->ok || ch->failed || k < 1) return 0;   /* the states go up at the forward's start (q38cc_forward) */
-    ch->ps_valid = 0; ch->ps_pre = 0; ch->ps_ple = 0;
-    if (!cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) return 0;
+    ch->ps_valid = 0; ch->ps_pre = 0; ch->ps_ple = 0; ch->ps_dev = 0;
+    /* the copies on the card, down only when the snapshot is taken: written into page-locked RAM by the frame they took
+     * 9.4 ms of a 1686-token prompt's (30 layers' 2.2 MB, Radeon 8060S) */
+    if (!cc_reserve(&ch->psd, q38cc_snap_floats(ch, m) * 4, CC_DEV) || !cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) return 0;
     g_q38cc_snap_k = k;
     return 1;
 }
@@ -2002,6 +2009,7 @@ static int q38cc_snap_pre_end(Model *m) {
     int nd = 0;
     for (int i = 0; i < m->c.layers; i++) nd += !m->c.is_attn[i];
     ch->ps_valid = ch->ok && !ch->failed && ch->dn_where == Q38CC_DEV && ch->ps_pre == nd && (!(ch->ple_ring && m->PLE_conv_state) || ch->ps_ple);
+    ch->ps_dev = ch->ps_valid;
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] in-pass snapshot: %d of %d DeltaNet layers, PLE ring %d of %d, chain %s\n", ch->ps_pre, nd, ch->ps_ple,
                 !!(ch->ple_ring && m->PLE_conv_state), ch->ok && !ch->failed ? "ok" : "failed");
@@ -2689,7 +2697,7 @@ static int q38cc_snap_pre_copy(Q38CChain *ch, Model *m, int i) {
     const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
     size_t o = 0;
     for (int j = 0; j < i; j++) if (!c->is_attn[j]) o += nr + nc;
-    if (!cc_copy(ch->ps, o, ch->rec[i], 0, nr) || !cc_copy(ch->ps, o + nr, ch->ring[i], 0, nc)) return 0;
+    if (!cc_copy(ch->psd, o, ch->rec[i], 0, nr) || !cc_copy(ch->psd, o + nr, ch->ring[i], 0, nc)) return 0;
     ch->ps_pre++;
     return 1;
 }
@@ -3002,7 +3010,7 @@ static int q38cc_ple_x(Q38CChain *ch, Model *m, int n, int c0, int ns) {
             size_t o = 0;
             const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
             for (int j = 0; j < c->layers; j++) if (!c->is_attn[j]) o += nr + nc;
-            ok = cc_copy(ch->ps, o, ch->ple_ring, (size_t)snap * pc, pc);
+            ok = cc_copy(ch->psd, o, ch->ple_ring, (size_t)snap * pc, pc);
             if (ok) ch->ps_ple = 1;
         }
         return ok;
