@@ -79,7 +79,10 @@ def link_ngram_part(part, tables):
     except OSError:
         try:
             os.symlink(pick, part)
-        except OSError:
+        except OSError as e:
+            print(f"[gguf] could not link {pick.name} as {part.name} in {part.parent}: {e}. "
+                  f"A folder on exFAT or FAT takes neither hard links nor symlinks: link or copy the table "
+                  f"to that name by hand, or put the model on a disk that does.", file=sys.stderr)
             return None
     print(f"[gguf] {part.name}: the n-gram table {pick.name} linked under the part's name"
           + (f" (of {len(tables)} tables, the BF16 one)" if len(tables) > 1 else ""), file=sys.stderr)
