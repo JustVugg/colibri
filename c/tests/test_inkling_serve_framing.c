@@ -68,7 +68,7 @@ static void test_controls_and_queue_full_preserve_behavior(void)
     assert(serve_read_cmd(input,output,"live")==1); fclose(input);
     static const char stop[]="STOP live\n";
     input=bytes_input(stop,sizeof(stop)-1);
-    assert(serve_read_cmd(input,output,"live")==0); fclose(input);
+    assert(serve_read_cmd(input,output,"live")==2); fclose(input);   /* STOP ends the turn through DONE (#3368) */
 
     g_qn=SRV_QMAX;
     static const char full[]="SUBMIT full 0 1 1 0 1 4\nxWXYZ\n";

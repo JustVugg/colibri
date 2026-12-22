@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        if code >= 400:   # a refusal may leave the body unread; kept alive, it would parse as the next request (#3381)
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(b)
 
@@ -231,7 +233,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = n > 0
             return self._json(200, agents.detect(force=True))
         if path == "/agents/launch" and post:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = responses_shim.body_length(self)
+            if n is None:
+                return
             if n <= 0 or n > 4096:
                 return self._json(400, {"ok": False, "message": "richiesta non valida"})
             try:
@@ -270,7 +274,9 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self, u=None):
         is_gateway = u is None
         u = u or self.backend
-        length = int(self.headers.get("Content-Length") or 0)
+        length = responses_shim.body_length(self)
+        if length is None:
+            return
         body = self.rfile.read(length) if length else None
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in HOP and k.lower() not in ("origin", "cookie")}
@@ -304,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
-                    if k.lower() not in HOP:
+                    if k.lower() not in HOP and k.lower() not in ("server", "date"):   # send_response wrote ours
                         self.send_header(k, v)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Cache-Control", "no-store")
@@ -351,7 +357,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy(self.models_backend)
         if self.models is None:
             return self._json(404, {"error": {"message": "no models service on this server (--models-backend)"}})
-        n = int(self.headers.get("Content-Length") or 0)
+        n = responses_shim.body_length(self)
+        if n is None:
+            return
         if n > 65536:
             return self._json(413, {"error": "richiesta troppo grande"})
         u = urllib.parse.urlparse(self.path)
@@ -363,7 +371,9 @@ class Handler(BaseHTTPRequestHandler):
         page elsewhere cannot without a CORS preflight this server never grants)"""
         if not self._local_ok(False) or self.headers.get("X-Colibri-UI") != "1":
             return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
-        n = int(self.headers.get("Content-Length") or 0)
+        n = responses_shim.body_length(self)
+        if n is None:
+            return
         if n <= 0:
             return self._json(400, {"error": "file vuoto"})
         if n > docs.MAX_BYTES:

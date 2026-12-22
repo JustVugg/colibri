@@ -152,6 +152,11 @@ DECISION <id> <n>\n<n bytes of JSON>\n    # once
 DONE <id> STAT 0 <tok_s> 0.0 <rss_gb> <tokens_read> 0
 ```
 
+`<tok_s>` is the decode rate: `<emitted>` divided by the seconds from the end of
+the prompt's prefill to the end of decoding, so a long prompt does not lower it.
+`<hit_pct>` is the turn's own expert-cache hit rate: the hits and misses of this
+request (its prefill and decode), not the process's running totals.
+
 Kimi K3 emits a zero-byte `TOOL` frame immediately after `ACCEPT` for every
 chat request. That frame declares the sideband authoritative even when no tool
 call follows. Real K3 special-token structure and its enclosed tool payload use

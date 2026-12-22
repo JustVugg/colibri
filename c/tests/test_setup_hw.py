@@ -204,6 +204,14 @@ class CpuParsing(unittest.TestCase):
         present = {40}                                  # AVX2 only
         self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: code in present), ["avx2"])
 
+    def test_windows_arm64_feature_codes(self):
+        # 43 is PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE (dot product), not base NEON (#3385).
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: code == 43, "ARM64"),
+                         ["asimd", "asimddp"])
+        # NEON is baseline on Arm64: reported even without the dot-product flag.
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: False, "ARM64"), ["asimd"])
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: False, "AMD64"), [])
+
 
 class SystemParsing(unittest.TestCase):
     def test_wsl_from_kernel_release(self):
