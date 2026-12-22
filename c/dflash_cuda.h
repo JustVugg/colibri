@@ -44,6 +44,7 @@ typedef struct {
 
 typedef struct {
     int on, failed, dev;
+    int selector_confidence;   /* use adjusted scores for the verification gate */
     int next_layer_mix;   /* capture policy belongs to the target engine */
     int D, L, H, KV, hd, I, bs, mask, gs, G, rank, topk, nt, tl[DF_MAX_T], V, causal, select;
     float eps, theta;
@@ -401,6 +402,35 @@ static int df_ready(const DfDrafter *d, int pos) { return d->on && pos >= 1 && d
 
 static inline float df_bf16(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
 
+/* Candidate ids follow the K logits in the device result. Keep the same
+ * predecessor and winner in both modes. Only the gate sees the temperature. */
+static int df_select_one(const DfDrafter *d, const float *v, const float *gt, int prev, float *prob) {
+    const int K = d->topk, rk = d->rank;
+    const uint16_t *a = d->A + (size_t)prev * rk;
+    float ag[DF_MAX_RANK], scores[DF_MAX_K];
+    for (int j = 0; j < rk; j++) ag[j] = df_bf16(a[j]) * gt[j];
+    int best = 0;
+    float bs = -INFINITY, z = 0.f;
+    for (int c = 0; c < K; c++) {
+        int id; memcpy(&id, v + K + c, 4);
+        if (id < 0 || id >= d->V) { scores[c] = -INFINITY; continue; }
+        const uint16_t *b = d->B + (size_t)id * rk;
+        float s = v[c];
+        for (int j = 0; j < rk; j++) s += ag[j] * df_bf16(b[j]);
+        scores[c] = s;
+        if (s > bs) { bs = s; best = c; }
+    }
+    if (d->selector_confidence) {
+        for (int c = 0; c < K; c++) z += expf((scores[c] - bs) * 0.5f);
+        *prob = z > 0.f ? 1.f / z : 0.f;
+    } else {
+        for (int c = 0; c < K; c++) z += expf(v[c] - v[0]);
+        *prob = z > 0.f ? expf(v[best] - v[0]) / z : 0.f;
+    }
+    int id; memcpy(&id, v + K + best, 4);
+    return id;
+}
+
 /* The block after tok (about to be fed at pos, its embedding emb): up to kmax drafts into out, their
  * probabilities among the position's candidates into prob. One frame, waited for. 0: none. */
 static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, int *out, float *prob) {
@@ -459,23 +489,8 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
         int prev = tok;
         for (int t = 0; t < k; t++) {
             const float *v = tp + (size_t)t * 2 * K, *gt = hg + (size_t)t * d->rank;
-            const uint16_t *a = d->A + (size_t)prev * d->rank;
-            float ag[DF_MAX_RANK];
-            const int rk = d->rank;
-            for (int j = 0; j < rk; j++) ag[j] = df_bf16(a[j]) * gt[j];
-            int best = 0; float bs = -INFINITY, z = 0.f;
-            for (int c = 0; c < K; c++) {
-                int id; memcpy(&id, v + K + c, 4);
-                if (id < 0 || id >= V) continue;
-                const uint16_t *b = d->B + (size_t)id * d->rank;
-                float s = v[c];
-                for (int j = 0; j < rk; j++) s += ag[j] * df_bf16(b[j]);
-                if (s > bs) { bs = s; best = c; }
-            }
-            for (int c = 0; c < K; c++) z += expf(v[c] - v[0]);
-            int id; memcpy(&id, v + K + best, 4);
-            out[t] = id; prob[t] = z > 0.f ? expf(v[best] - v[0]) / z : 0.f;
-            prev = id;
+            out[t] = df_select_one(d, v, gt, prev, &prob[t]);
+            prev = out[t];
         }
     } else {
         const char *pk = (const char *)cc_ptr(d->pick);
@@ -483,6 +498,52 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     }
     d->blocks++; d->ms += (now_s() - t0) * 1e3;
     return k;
+}
+/* The cache's rows [0, n) on the host, every layer's K and V, head by head: a prefix store checkpoint's, so a
+ * conversation the target takes from the store drafts from its first step instead of standing down until a
+ * prompt from position 0 (#3442). The rows are the drafter's own: kept only while they are ids[0, n)'s. */
+typedef struct { int n, L, KV, hd; float *k, *v; } DfRows;
+static void df_rows_free(DfRows *r) { free(r->k); free(r->v); memset(r, 0, sizeof *r); }
+static size_t df_rows_bytes(const DfRows *r) { return r->k ? 2 * (size_t)r->n * r->L * r->KV * r->hd * sizeof(float) : 0; }
+/* rows [0, n) into r when the cache holds them as ids[0, n)'s; 0 (r empty) otherwise */
+static int df_rows_save(DfDrafter *d, const int *ids, int n, DfRows *r) {
+    memset(r, 0, sizeof *r);
+    if (!d->on || n < 1 || !ids || d->len < n || n > d->cap || memcmp(d->ids, ids, (size_t)n * sizeof(int))) return 0;
+    const size_t per = (size_t)n * d->hd, all = (size_t)d->L * d->KV * per;
+    r->k = (float *)malloc(all * sizeof(float)); r->v = (float *)malloc(all * sizeof(float));
+    int ok = r->k && r->v;
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
+        const size_t src = (size_t)lh * d->cap * d->hd;
+        ok = cc_read(d->kc, src, r->k + (size_t)lh * per, per * sizeof(float)) &&
+             cc_read(d->vc, src, r->v + (size_t)lh * per, per * sizeof(float));
+    }
+    if (!ok) { df_rows_free(r); return 0; }
+    r->n = n; r->L = d->L; r->KV = d->KV; r->hd = d->hd;
+    return 1;
+}
+/* r's rows back into the cache as ids[0, r->n)'s: the next forward from r->n finds them its own (df_note).
+ * 0 when r has none or another drafter's shape; a failed write leaves the cache empty. */
+static int df_rows_load(DfDrafter *d, const DfRows *r, const int *ids) {
+    if (!d->on || !r->k || !ids || r->L != d->L || r->KV != d->KV || r->hd != d->hd || r->n < 1 || r->n > d->cap) return 0;
+    if (r->n > d->ids_cap) {
+        int c = d->ids_cap ? d->ids_cap : 1024;
+        while (c < r->n) c *= 2;
+        int *t = (int *)realloc(d->ids, (size_t)c * sizeof(int));
+        if (!t) return 0;
+        d->ids = t; d->ids_cap = c;
+    }
+    const size_t per = (size_t)r->n * d->hd;
+    int ok = cc_begin();
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
+        const size_t dst = (size_t)lh * d->cap * d->hd;
+        ok = cc_write(d->kc, dst, r->k + (size_t)lh * per, per * sizeof(float)) &&
+             cc_write(d->vc, dst, r->v + (size_t)lh * per, per * sizeof(float));
+    }
+    ok = cc_submit(1) && ok;
+    if (!ok) { d->len = 0; return 0; }
+    memcpy(d->ids, ids, (size_t)r->n * sizeof(int));
+    d->len = r->n; d->fed = 0;
+    return 1;
 }
 static void df_report(const DfDrafter *d) {
     if (!d->on && !d->blocks) return;

@@ -159,6 +159,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_ATTN_GROUPED", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ATTN_LONG_PLAIN", CE_STR, CE_QWEN, 0, NULL}, /* When set, bypass the one-pass long-prefix specialization. */
     {"COLI_CUDA_ATTN_PREFIX",            CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+    {"COLI_CUDA_ATTN_SEL_PACK", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_ATTN_SEL_PIPE", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ATTN_SEL_TC", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ATTN_SG", CE_INT , CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL}, /* QSA prompt attention over a whole-card 4/8-bit K/V cache's codes, a block per (row, kv head); 0 off, 2 also from float16 copies. */
     {"COLI_CUDA_ATTN_SHARD",             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -1111,6 +1113,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_ACT_DUMP", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_ACT_DUMP_LAYERS", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_ACT_STATS", CE_STR, CE_QWEN38, 0, NULL},
+    {"Q38_DFLASH_SELECTOR_CONFIDENCE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_DIRECT",                       CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
     {"Q38_DN_GPU", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_DRAFT_HEAD", CE_STR, CE_QWEN38, 0, NULL},

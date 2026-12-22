@@ -3790,7 +3790,9 @@ static void q38_ple_row_out(Model *m,int s,const float *keys,const float *value,
         q38_rms0(kn+(int64_t)b*H,keys+(int64_t)b*H,l->ple_norm_key+(int64_t)b*H,H,c->eps);
         q38_rms0(qn+(int64_t)b*H,hyper_s+(int64_t)b*H,l->ple_norm_query+(int64_t)b*H,H,c->eps);
         float dot=0.f;for(int d=0;d<H;d++)dot+=kn[(int64_t)b*H+d]*qn[(int64_t)b*H+d];dot/=sqrtf((float)H);
-        float shaped=copysignf(sqrtf(fmaxf(fabsf(dot),1e-6f)),dot),g=q38_sigmoid(shaped);
+        /* PLE applies sign(dot) after the magnitude floor. Both zeros have sign 0. */
+        float shaped=dot==0.f?0.f:copysignf(sqrtf(fmaxf(fabsf(dot),1e-6f)),dot);
+        float g=q38_sigmoid(shaped);
         for(int d=0;d<H;d++)gated[(int64_t)b*H+d]=g*value[d];
         q38_rms0(norm+(int64_t)b*H,gated+(int64_t)b*H,l->ple_norm_conv+(int64_t)b*H,H,c->eps);
     }
@@ -5148,6 +5150,7 @@ static void q38_tier_warm(Model *m,int hist) {
 }
 #ifdef COLI_CUDA
 static size_t q38cc_reserve_bytes(Model *m);   /* qwen38_cuda_chain.h */
+static void q38cc_rows_plan_reset(void);   /* qwen38_cuda_chain.h */
 static int q38cc_kv_start_of(int cap);
 static size_t q38cc_stage_mb_env(void); static size_t q38cc_prompt_stage_bytes(Model *m); static size_t q38cc_gguf_stride(Model *m);
 static int q38cc_env_on(void);
@@ -5163,6 +5166,7 @@ static size_t q38cc_reserve_fit(size_t room);
 static size_t q38cc_reserve_planned(size_t room);   /* qwen38_cuda_chain.h */
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
+    q38cc_rows_plan_reset();   /* this load's plan sets the prompts' rows (q38cc_rows_for_card) */
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
     /* a card that shares the host's memory (a GB10): the plan's CUDA_EXPERT_GB is the experts and the trunk out of the

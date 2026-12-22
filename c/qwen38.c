@@ -1187,6 +1187,8 @@ static void q38_df_attach(Model *m) {
     if (m->mtp) fprintf(stderr, "[dflash] the drafter drafts, the MTP head stays off\n");
     df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m, m->c.layers,
             m->c.qwen4_moe ? m->c.layers : 0);
+    if (m->c.qwen4_moe && g_q38_df.on && g_q38_df.select)
+        g_q38_df.selector_confidence = q38_env_bool("Q38_DFLASH_SELECTOR_CONFIDENCE", 0);
 }
 #else
 static int q38_df_on(void) { return 0; }
@@ -1233,6 +1235,25 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     return sp;
 }
 
+/* Allow two 20-digit counters and the percentage at each draft position. */
+#define Q38_DEPTH_BUFSZ (48 + 64 * Q38_SPEC_SNAPS)
+static void q38_spec_depth(const Q38Spec *sp, char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = 0;
+    if (sp->depth == 1) return;
+    int n = 3;   /* keep the native head's three columns, extend through the last proposal */
+    for (int j = n; j < Q38_SPEC_SNAPS; j++)
+        if (sp->depth_prop[j]) n = j + 1;
+    int at = snprintf(buf, cap, " | %s, by position:", sp->depth ? "fixed depth" : "depth by the gate");
+    for (int j = 0; j < n && at >= 0 && (size_t)at < cap; j++) {
+        int w = snprintf(buf + at, cap - (size_t)at, " %d %.1f%% (%llu/%llu)", j + 1,
+                         sp->depth_prop[j] ? 100.0 * sp->depth_hit[j] / sp->depth_prop[j] : 0.0,
+                         (unsigned long long)sp->depth_hit[j], (unsigned long long)sp->depth_prop[j]);
+        if (w < 0) break;
+        at += w;
+    }
+}
+
 /* Acceptance and tokens per forward, colibri.c's speculation line: a run's
  * at the end, a serve turn's after its DONE (stderr, never the wire). Tokens
  * are the decode tokens fed after the prompt, forwards the ones that fed them;
@@ -1240,20 +1261,15 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
  * than one, and prompt lookup has a line of its own. */
 static void q38_spec_report(const Model *m, const Q38Spec *sp, const char *scope) {
     if (m->mtp || q38_df_on()) {
-        char depth[160] = "";
-        if (sp->depth != 1) {
-            int at = snprintf(depth, sizeof depth, " | %s, by position:", sp->depth ? "fixed depth" : "depth by the gate");
-            for (int j = 0; j < 3 && at < (int)sizeof depth; j++)
-                at += snprintf(depth + at, sizeof depth - (size_t)at, " %d %.1f%% (%llu/%llu)", j + 1,
-                               sp->depth_prop[j] ? 100.0 * sp->depth_hit[j] / sp->depth_prop[j] : 0.0,
-                               (unsigned long long)sp->depth_hit[j], (unsigned long long)sp->depth_prop[j]);
-        }
+        char depth[Q38_DEPTH_BUFSZ];
+        q38_spec_depth(sp, depth, sizeof depth);
         fprintf(stderr, "[qwen38 MTP] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | "
                         "acceptance %.1f%% (%llu/%llu drafts) | wiring %c%s%s%s%s\n", scope,
                 sp->forwards ? (double)sp->tokens / sp->forwards : 0.0,
                 (unsigned long long)sp->forwards, (unsigned long long)sp->tokens,
                 sp->drafts ? 100.0 * sp->accepted / sp->drafts : 0.0,
-                (unsigned long long)sp->accepted, (unsigned long long)sp->drafts, m->mtp_wiring,
+                (unsigned long long)sp->accepted, (unsigned long long)sp->drafts,
+                q38_df_on() ? '-' : m->mtp_wiring,   /* no native wiring, possibly NUL, for DFlash */
                 sp->force ? ", Q38_MTP_FORCE=" : "",
                 sp->force == 'r' ? "reject" : sp->force == 'a' ? "accept" : sp->force == 'm' ? "mixed" :
                 sp->force == 'c' ? "cycle" : sp->force == 'w' ? "row" : "", depth,
@@ -1693,7 +1709,11 @@ static int q38_prefix_geometry(const Model *m,size_t *rec_cells,
 static ColiPinPool g_q38_pins;
 typedef struct { float **rec, **conv, *ple; int64_t ple_hist[2]; int ple_len; int n_layers;
                  float *mtp_pend; int mtp_len, mtp_pend_n, mtp_pend_tok[Q38_SPEC_ROWS];
-                 float *ikt; int ikt_pos, ikt_len; } Q38PinState;   /* ikt: the index keys' block still filling (q38_ikt_*) */
+                 float *ikt; int ikt_pos, ikt_len;   /* ikt: the index keys' block still filling (q38_ikt_*) */
+#ifdef COLI_CUDA
+                 DfRows df;   /* DFlash2's drafter rows [0, P): a store checkpoint's only (q38_ps_save_st) */
+#endif
+               } Q38PinState;
 
 /* The MTP head's place in the sequence travels with every snapshot of the
  * recurrent state: its KV rows below mtp_len stay valid wherever the
@@ -1721,7 +1741,11 @@ static void q38_pin_state_free(void *v){
         if (st->rec)  free(st->rec[i]);
         if (st->conv) free(st->conv[i]);
     }
-    free(st->rec); free(st->conv); free(st->ple); free(st->mtp_pend); free(st->ikt); free(st);
+    free(st->rec); free(st->conv); free(st->ple); free(st->mtp_pend); free(st->ikt);
+#ifdef COLI_CUDA
+    df_rows_free(&st->df);
+#endif
+    free(st);
 }
 /* Where the host keeps the index keys pooled (Model.IKP), a state carries the float rows of the block still filling
  * at its position, as the card's ring holds them: the rows before it may be given back by then (q38_ik_release).
@@ -2565,6 +2589,10 @@ static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
         if(m->ikp_on&&(!st->ikt||st->ikt_pos+st->ikt_len!=P)){q38_pin_state_free(st);free(parts);return 0;}   /* its pooled keys' rows */
         size_t sb=sizeof *st+ple*sizeof(float)+(st->ikt?q38_ikt_floats(m)*sizeof(float):0);
         for(int i=0;i<m->c.layers;i++)if(!m->c.is_attn[i])sb+=(rec+conv)*sizeof(float);
+#ifdef COLI_CUDA
+        /* DFlash2's drafter rows ride with the checkpoint: a request that takes it drafts at once (#3442) */
+        if(g_q38_df.on&&!st->df.k&&df_rows_save(&g_q38_df,ids,P,&st->df))sb+=df_rows_bytes(&st->df);
+#endif
         avail=compat_mem_available_gb()*1024.0;
         kept=coli_ps_save(&g_q38_ps,ids,P,parts,np,st,sb,q38_pin_state_free,avail);
     }else q38_pin_state_free(st);
@@ -2672,6 +2700,10 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     m->kv_len=P;
     kv_prefix_clear(&m->kvp);
     kv_prefix_record(&m->kvp,ids,0,P);
+#ifdef COLI_CUDA
+    /* DFlash2's drafter: the checkpoint's rows, or (none kept) it stands down until a prompt from 0 */
+    const int df_took=st->df.k&&df_rows_load(&g_q38_df,&st->df,ids);
+#endif
 #ifdef COLI_VULKAN
     q38c_rollback(m,-1,keep);   /* the mirrors' watermarks to what stayed: the rows past it go up again */
     q38c_mtp_host(m,keep);      /* the MTP head's layer too, which the rollback leaves */
@@ -2684,6 +2716,9 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
     if(getenv("COLI_PREFIX_LOG")){
         fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint, %d rows in place; the slot held %d)\n",
                 P,np,h.depth,g_q38_ps.B,keep,held);
+#ifdef COLI_CUDA
+        if(g_q38_df.on)fprintf(stderr,"[PREFIX] DFlash2's drafter rows %s\n",df_took?"from the checkpoint":"not in the checkpoint: it stands down");
+#endif
         fflush(stderr);
     }
     coli_ps_hit_free(&h);

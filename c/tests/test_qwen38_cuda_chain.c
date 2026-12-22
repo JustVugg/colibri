@@ -216,6 +216,23 @@ static int t_df_tap(CcBuf *x,CcBuf *y,const CcDfTap *p) {
         g_q38_df.on = 0;
     return 1;
 }
+static void t_df_confidence(void) {
+    uint16_t a[] = {0x3f80, 0xbf80}, b[] = {0, 0x4080};   /* +1, -1 and 0, 4 */
+    DfDrafter d = {.rank=1, .topk=2, .V=2, .A=a, .B=b};
+    float v[] = {1002, 1000, 0, 0}, gt = 1.f, p;
+    int ids[] = {0, 1};
+    memcpy(v + 2, ids, sizeof ids);
+    int first = df_select_one(&d, v, &gt, 0, &p);
+    tk(first == 1 && fabsf(p - 0.11920292f) < 1e-6f, "default confidence uses the chosen token's raw logit");
+    d.selector_confidence = 1;
+    int next = df_select_one(&d, v, &gt, 0, &p);
+    tk(next == first && fabsf(p - 0.73105858f) < 1e-6f, "selector confidence uses the adjusted winner at temperature two");
+    tk(df_select_one(&d, v, &gt, next, &p) == 0 && fabsf(p - 0.95257413f) < 1e-6f,
+       "second position follows the selected predecessor");
+    gt = 0.5f;
+    tk(df_select_one(&d, v, &gt, 0, &p) == 0 && p == 0.5f, "equal scores keep the first candidate");
+}
+
 static void t_df_policy(void) {
     DfDrafter d = {.D=2048, .V=248320, .L=5, .bs=8, .mask=248077, .rank=256, .topk=16,
                    .nt=5, .tl={19,23,27,31,35}};
@@ -268,6 +285,42 @@ static void t_df_capture(void) {
     tk(!d->on,"feature capacity failure disables drafting");
     fcc_free(ch.hyper);fcc_free(ch.mixed);fcc_free(d->feat);memset(d,0,sizeof *d);
     fake_chain_table=saved;
+}
+
+/* DFlash2's drafter rows through a prefix store checkpoint (#3442): saved only while the cache holds them as the
+ * prompt's, put back at every layer and head (the cache's stride is cap, the host's n), the drafter's place
+ * with them, refused for another drafter's shape; the checkpoint's state frees them. */
+static void t_df_rows(void) {
+    const int was_up=fake_chain_up;fcc_init(0);
+    DfDrafter *d=&g_q38_df;memset(d,0,sizeof *d);
+    d->on=1;d->L=2;d->KV=2;d->hd=4;d->cap=8;
+    const int cells=d->L*d->KV*d->cap*d->hd;
+    d->kc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);d->vc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);
+    float *k=cc_ptr(d->kc),*v=cc_ptr(d->vc);
+    for(int i=0;i<cells;i++){k[i]=(float)i+0.25f;v[i]=-(float)i-0.5f;}
+    int ids[5]={7,3,9,1,4},other[5]={7,3,8,1,4};
+    d->ids_cap=8;d->ids=(int*)malloc(8*sizeof(int));memcpy(d->ids,ids,sizeof ids);d->len=5;
+    DfRows r;
+    tk(!df_rows_save(d,other,3,&r)&&!r.k,"rows another prompt's: not saved");
+    tk(!df_rows_save(d,ids,6,&r)&&!r.k,"more rows than the cache holds: not saved");
+    tk(df_rows_save(d,ids,3,&r)&&r.n==3&&df_rows_bytes(&r)==2u*3*2*2*4*sizeof(float),"rows [0, 3) saved, their bytes counted");
+    float *k0=(float*)malloc((size_t)cells*sizeof(float)),*v0=(float*)malloc((size_t)cells*sizeof(float));
+    memcpy(k0,k,(size_t)cells*sizeof(float));memcpy(v0,v,(size_t)cells*sizeof(float));
+    for(int i=0;i<cells;i++){k[i]=99.f;v[i]=-99.f;}
+    d->len=0;d->fed=4;d->ids[0]=42;
+    int ok=df_rows_load(d,&r,ids);
+    int same=1;
+    for(int lh=0;lh<d->L*d->KV;lh++)for(int t=0;t<d->cap;t++)for(int j=0;j<d->hd;j++){
+        const int at=(lh*d->cap+t)*d->hd+j;
+        if(t<3?(k[at]!=k0[at]||v[at]!=v0[at]):(k[at]!=99.f||v[at]!=-99.f))same=0;
+    }
+    tk(ok&&same,"rows [0, 3) back at every layer and head, the rest untouched");
+    tk(d->len==3&&d->fed==0&&!memcmp(d->ids,ids,3*sizeof(int))&&df_ready(d,3),"the drafter's place: 3 rows of the prompt, ready to draft at 3");
+    d->KV=1;tk(!df_rows_load(d,&r,ids),"another drafter's shape: refused");d->KV=2;
+    d->on=0;tk(!df_rows_load(d,&r,ids)&&!df_rows_save(d,ids,3,&(DfRows){0}),"drafter off: neither");d->on=1;
+    Q38PinState *st=(Q38PinState*)calloc(1,sizeof *st);st->df=r;q38_pin_state_free(st);   /* ASan: the rows go with it */
+    free(k0);free(v0);free(d->ids);fcc_free(d->kc);fcc_free(d->vc);memset(d,0,sizeof *d);
+    fake_chain_up=was_up;
 }
 
 /* Drive the real forward loops on the fake card. Use identical empty routed
@@ -327,6 +380,31 @@ static int t_forward_features(int mode, float *features) {
     q38_model_free(&m); qt_shutdown();
     return ok;
 }
+static void t_df_report(void) {
+    Q38Spec sp = {0};
+    char depth[Q38_DEPTH_BUFSZ], gate[384];
+    spec_gate_init(&sp.gate, 0);
+    sp.depth = 7;
+    for (int j = 0; j < 7; j++) {
+        sp.depth_prop[j] = 10;
+        sp.depth_hit[j] = 9 - j;
+    }
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 6 40.0% (4/10) 7 30.0% (3/10)") != NULL, "seven draft positions");
+    sp.depth = 0;
+    sp.depth_prop[6] = sp.depth_hit[6] = UINT64_MAX;
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 7 100.0% (18446744073709551615/18446744073709551615)") != NULL, "auto depth and wide counters");
+    memset(sp.depth_prop, 0, sizeof sp.depth_prop);
+    memset(sp.depth_hit, 0, sizeof sp.depth_hit);
+    sp.depth = 3;
+    q38_spec_depth(&sp, depth, sizeof depth);
+    tk(strstr(depth, " 3 0.0% (0/0)") && !strstr(depth, " 4 "), "native MTP keeps three positions");
+    spec_gate_result(&sp.gate, SPEC_SRC_MTP, 7, 6);
+    spec_gate_describe(&sp.gate, SPEC_SRC_MTP, gate, sizeof gate);
+    tk(strstr(gate, " 0.67 0.33") != NULL, "gate includes sixth and seventh conditional rates");
+}
+
 /* A picture's 3D rope positions (m->mpos) through the chain: the angles it writes for its rows
  * (q38_rope_at) are the ones the CPU turns by (q38_rope3), so a forward over rows whose three axes
  * differ is as near the CPU's as the chain's forward of the same rows without them is to the
@@ -520,10 +598,45 @@ static void plan_table(void) {
     free(m->L); free(c->is_attn); free(m);
 }
 
+/* With orthogonal keys and queries, sign(0) leaves the gate at sigmoid(0).
+ * The other streams exercise both signs below the magnitude floor. */
+static void t_ple_gate(void) {
+    Model m = {0};
+    Layer l = {0};
+    int id = 1;
+    int64_t hist[2] = {0};
+    float emb = 1.f, key[] = {1,0, 1,0, 1,0}, val[] = {2,-2};
+    float hyp[] = {0,1, 1e-8f,1, -1e-8f,1}, prm[18] = {0};
+    float ring[18] = {0}, conv[12] = {0}, cpu[6], gpu[6], norm[6];
+    m.c.hidden = 2; m.c.hc_count = 3; m.c.hc_width = 6; m.c.eps = 1e-6f;
+    m.c.ple_convk = 2; m.c.ngram_size = 3;
+    m.c.ple_dim = m.c.ngram_heads = m.c.ngram_head_dim = 1;
+    m.ple_pref = &emb; m.ple_pref_rows = 1; m.ple_history = hist; m.PLE_conv_state = ring;
+    m.L = &l;
+    l.ple_key = (Q38Weight){.data=key, .rows=6, .cols=1, .kind=Q38_WEIGHT_F32};
+    l.ple_value = (Q38Weight){.data=val, .rows=2, .cols=1, .kind=Q38_WEIGHT_F32};
+    l.ple_norm_key = prm; l.ple_norm_query = prm + 6; l.ple_norm_conv = prm + 12;
+    l.ple_conv = conv;
+    q38_ple(&m, &id, 1, hyp, cpu);
+    tk(cpu[0] == 1.f && cpu[1] == -1.f, "PLE zero dot product passes half the value");
+    tk(fabsf(cpu[2] - 1.0005f) < 1e-6f && fabsf(cpu[4] - 0.9995f) < 1e-6f,
+       "PLE small nonzero dots retain the signed floor");
+    CcBuf k = {.d=key}, h = {.d=hyp}, v = {.d=val}, p = {.d=prm}, g = {.d=gpu}, n = {.d=norm};
+    CcPle op = {0, 1, 3, 2, 2, 3, 0, 0, 0, -1, 0, 1e-6f, 0, 0, 0};
+    fcc_init(0);
+    tk(fcc_ple(&k, &h, &v, &p, &g, &n, NULL, NULL, &op) && gpu[0] == 1.f && gpu[1] == -1.f,
+       "chain PLE gate agrees at zero");
+    fcc_shutdown();
+}
+
 int main(void) {
+    t_ple_gate();
     t_df_policy();
     t_df_capture();
+    t_df_rows();
+    t_df_confidence();
     t_host_share();
+    t_df_report();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);
     setenv("NOSTREAM", "1", 1);
