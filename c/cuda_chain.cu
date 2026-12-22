@@ -3148,7 +3148,15 @@ __global__ static void __launch_bounds__(128) cc_dnprep_k(const float *__restric
  * registers while these run. cc_dnrec_rows_k's arithmetic (s *= decay, delta = (v - k . s) beta, s += k delta,
  * o = q . s), the dots summed in four parts; the gated norm after it (cc_dnnorm_k). KD 128. Grid VH * (VD / 32),
  * 128 threads. */
-template <bool SNAP>
+/* a value of lane i of each four (DPP quad_perm broadcast: register to register, no LDS) */
+template <int I_>
+__device__ static inline float cc_quad_bcast(float x) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), I_ * 0x55, 0xF, 0xF, false));
+}
+/* DPP: a column's four lanes adjacent (lane & 3 its part), their partials met by DPP broadcasts in the order 0 + 1 + 2 + 3
+ * (the same sums as the shuffles' from lanes 8 apart; a 10675-token prompt on a Radeon 8060S 4.53 -> 4.48 s;
+ * COLI_CUDA_DNREC_DPP=0 those) */
+template <bool SNAP, bool DPP>
 __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__restrict__ cv, const float *__restrict__ qk,
         const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
     constexpr int KD = 128, HT = 4, QRS = 36, QPF = HT * 2 * KD / 4 / 128;
@@ -3157,7 +3165,7 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
     __shared__ float sv[2][HT][32];
     const int nvb = p.VD / 32, h = blockIdx.x / nvb, cb = blockIdx.x % nvb;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * 32 + cl;
+    const int g = DPP ? lane & 3 : lane >> 3, cl = wave * 8 + (DPP ? lane >> 2 : lane & 7), col = cb * 32 + cl;
     const int kh = (p.flags & 4) ? h % p.KH : h / (p.VH / p.KH);
     const int T = p.S;
     float sr[32];
@@ -3223,14 +3231,16 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
             float kv = 0.f;
             #pragma unroll
             for (int r = 0; r < 32; r++) { sr[r] *= decay; kv += kk[r] * sr[r]; }
-            const float kvs = ((__shfl(kv, src0, 32) + __shfl(kv, src0 + 8, 32)) + __shfl(kv, src0 + 16, 32)) + __shfl(kv, src0 + 24, 32);
+            const float kvs = DPP ? ((cc_quad_bcast<0>(kv) + cc_quad_bcast<1>(kv)) + cc_quad_bcast<2>(kv)) + cc_quad_bcast<3>(kv)
+                                  : ((__shfl(kv, src0, 32) + __shfl(kv, src0 + 8, 32)) + __shfl(kv, src0 + 16, 32)) + __shfl(kv, src0 + 24, 32);
             const float delta = (sv[b][tt][cl] - kvs) * sgb[b][1][tt];
             float o = 0.f;
             #pragma unroll
             for (int r = 0; r < 32; r++) sr[r] += kk[r] * delta;
             #pragma unroll
             for (int r = 0; r < 32; r++) o += qq[r] * sr[r];
-            const float os = ((__shfl(o, src0, 32) + __shfl(o, src0 + 8, 32)) + __shfl(o, src0 + 16, 32)) + __shfl(o, src0 + 24, 32);
+            const float os = DPP ? ((cc_quad_bcast<0>(o) + cc_quad_bcast<1>(o)) + cc_quad_bcast<2>(o)) + cc_quad_bcast<3>(o)
+                                 : ((__shfl(o, src0, 32) + __shfl(o, src0 + 8, 32)) + __shfl(o, src0 + 16, 32)) + __shfl(o, src0 + 24, 32);
             if (g == 0) y[p.y_off + (size_t)(t0 + tt) * p.y_row + h * p.VD + col] = os;
             if (SNAP && t0 + tt == p.snap_row) {
                 #pragma unroll
@@ -7975,8 +7985,14 @@ rows:
             const int nvb = (p->S * 2 * p->KH + 3) / 4, nbb = (p->S * p->VH + 127) / 128;
             coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
             const unsigned gq = (unsigned)(p->VH * (p->VD / 32));
-            if (p->snap_row >= 0) coli_launch(cc_dnrec_quad_k<true>, gq, 128, 0, c->stream, a, (const float *)qk, (const float *)(qk + nq), s, yy, sn, *p);
-            else coli_launch(cc_dnrec_quad_k<false>, gq, 128, 0, c->stream, a, (const float *)qk, (const float *)(qk + nq), s, yy, sn, *p);
+            static int dpp = -1;
+            if (dpp < 0) { const char *e = getenv("COLI_CUDA_DNREC_DPP"); dpp = !(e && *e == '0'); }
+            const float *qa = qk, *ba = qk + nq;
+            if (p->snap_row >= 0) {
+                if (dpp) coli_launch(cc_dnrec_quad_k<true, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
+                else coli_launch(cc_dnrec_quad_k<true, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
+            } else if (dpp) coli_launch(cc_dnrec_quad_k<false, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
+            else coli_launch(cc_dnrec_quad_k<false, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
             if (!launched(c, "dnrec quad")) return 0;
             coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
             return launched(c, "dnrec norm");
