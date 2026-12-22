@@ -3255,7 +3255,12 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
             if(q38_ps_save(m,ids,from))q38_psd_mark(m,ids,from);
         }
     }
-    const int a=snap_ok?q38_answer_start(ids,np):-1;
+    /* A prompt shorter than COLI_ANSWER_SNAP_MIN tokens (512) in one pass, its snapshot where it ends: the answer's
+     * opening read apart cost a forward of its own (a 36-token request on a Radeon 8060S 0.172 -> 0.148 s), and a client
+     * that renders the opening otherwise reads at most that many tokens again */
+    static int snap_min=-1;
+    if(snap_min<0){const char *e=getenv("COLI_ANSWER_SNAP_MIN");snap_min=e&&*e?atoi(e):512;if(snap_min<0)snap_min=0;}
+    const int a=snap_ok&&np>=snap_min?q38_answer_start(ids,np):-1;
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
     float *lo=q38_serve_prefill(m,ids,from,a,ctl);
     if(!lo)return NULL;
