@@ -3508,7 +3508,7 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
  * in shared memory, three windows of loads ahead in registers (waves 0-3 a row's q and k each, 4-7 its v, convolved here
  * from the raw rows, and z); the gated norm of a window's rows (cc_dnnorm_k's arithmetic) by half the waves after it,
  * its f16 copy too where yh. KD = VD = 128. Radeon 8060S, a 1686-token prompt 0.800 -> 0.775 s, 8190 tokens 3.01 -> 2.85 s
- * (with the norm, 65.8 -> 43.1 ms of kernels). COLI_CUDA_DNREC_GDN=1: on (off: other last bits) */
+ * (with the norm, 65.8 -> 43.1 ms of kernels). COLI_CUDA_DNREC_GDN=0: off (other last bits) */
 __global__ static void __launch_bounds__(256) cc_dnrec_gdn_k(const float *__restrict__ cv, const float *__restrict__ qk,
         const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, const float *__restrict__ ring,
         const float *__restrict__ prm, CcDnRec p, CcDnConv cp, const float *__restrict__ zin, __half *__restrict__ yh, int ldh) {
@@ -8502,8 +8502,8 @@ rows:
             if (fc) {
                 const float *rg = fp(ring);
                 coli_launch(cc_dnprep_conv_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, rg, b, pr, qk, qk + nq, nvb, *p, *fc);
-                static int gdn = -1;   /* COLI_CUDA_DNREC_GDN=1: a head a block, the norm in it (cc_dnrec_gdn_k) */
-                if (gdn < 0) { const char *e = getenv("COLI_CUDA_DNREC_GDN"); gdn = e && *e == '1'; }
+                static int gdn = -1;   /* COLI_CUDA_DNREC_GDN=0: four blocks a head, the norm after (cc_dnrec_quad_k) */
+                if (gdn < 0) { const char *e = getenv("COLI_CUDA_DNREC_GDN"); gdn = !(e && *e == '0'); }
                 if (gdn && dpp && p->VD == 128 && p->Ktot % 4 == 0 && p->cv_off % 4 == 0 && p->cv_row % 4 == 0 &&
                     p->z_off % 4 == 0 && p->z_row % 4 == 0) {
                     static int pub = -1;
