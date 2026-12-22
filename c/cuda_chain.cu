@@ -1814,18 +1814,44 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
     /* K: thread tid key tid / 16, dimensions 16 (tid % 16) ..; V: key tid % 16, dimensions 16 (tid / 16) .. */
     const int kkey = tid >> 4, kd = (tid & 15) * 16, vkey = tid & 15, vd = (tid >> 4) * 16;
     cc_w11_h16 kr, vr;
-    const auto load = [&](const Tile &t) {
-        const int kb = pick(t, kkey >> 2), vb = pick(t, vkey >> 2);
+    const auto load_k = [&](const Tile &t) {
+        const int kb = pick(t, kkey >> 2);
         if (kb >= 0) kr = cc_w11_kv16(kc, (size_t)p.k_off + (kbase + (size_t)(kb * 4 + (kkey & 3))) * HD + kd);
         else {
             #pragma unroll
             for (int i = 0; i < 16; i++) kr[i] = (_Float16)0.f;
         }
+    };
+    const auto load_v = [&](const Tile &t) {
+        const int vb = pick(t, vkey >> 2);
         if (vb >= 0) vr = cc_w11_kv16(vc, (size_t)p.v_off + (kbase + (size_t)(vb * 4 + (vkey & 3))) * HD + vd);
         else {
             #pragma unroll
             for (int i = 0; i < 16; i++) vr[i] = (_Float16)0.f;
         }
+    };
+    const auto stage_k = [&]() {
+        uint4 *d = reinterpret_cast<uint4 *>(&k_lds[kkey * KS + kd]);
+        struct { uint4 x, y; } u = __builtin_bit_cast(decltype(u), kr);
+        d[0] = u.x; d[1] = u.y;
+    };
+    const auto stage_v = [&]() {
+#if !defined(COLI_CUDA_ATTN_W4_VPAIR) || COLI_CUDA_ATTN_W4_VPAIR
+        /* V transposed a key pair a word: lanes 2j and 2j + 1 hold keys 2j and 2j + 1 of the same dims; each takes its
+         * partner's word (DPP swap), the even lane stores the pair's even dim, the odd lane the odd one: 8 stores of
+         * 4 bytes, not 16 of 2 (the same values): a 10675-token prompt on a Radeon 8060S 4.33 -> 4.30 s */
+        const bool odd = (vkey & 1) != 0;
+        const struct { unsigned w[8]; } vw = __builtin_bit_cast(decltype(vw), vr);
+        #pragma unroll
+        for (int w = 0; w < 8; w++) {
+            const unsigned own = vw.w[w], partner = (unsigned)__builtin_amdgcn_mov_dpp((int)own, 0xB1, 0xF, 0xF, false);
+            const unsigned pair = odd ? __builtin_amdgcn_perm(partner, own, 0x03020706u) : __builtin_amdgcn_perm(partner, own, 0x05040100u);
+            *reinterpret_cast<unsigned *>(&v_lds[(vd + 2 * w + (odd ? 1 : 0)) * VS + (vkey & ~1)]) = pair;
+        }
+#else
+        #pragma unroll
+        for (int i = 0; i < 16; i++) v_lds[(vd + i) * VS + vkey] = vr[i];
+#endif
     };
     /* q fragments: waves 0 .. 2 RB - 1, row tile wave % RB, dimensions 128 (wave / RB) .. */
     const int s_rb = wave % RB, s_kh = wave / RB;
@@ -1849,37 +1875,8 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
     for (int rb = 0; rb < RB; rb++) { acc[rb][0] = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0}; acc[rb][1] = acc[rb][0]; }
     float run_max = -3.0e38f, run_sum = 0.f;
     const int rg = tid >> 2, seg = tid & 3;
-    Tile cur, nxt;
-    int cursor = gather(0, cur);
-    if (cur.count) load(cur);
-    while (cur.count) {
-        CC_W4_SYNC();   /* the last tile's p.v is done with k_lds, v_lds and p_lds */
-        {
-            uint4 *d = reinterpret_cast<uint4 *>(&k_lds[kkey * KS + kd]);
-            struct { uint4 x, y; } u = __builtin_bit_cast(decltype(u), kr);
-            d[0] = u.x; d[1] = u.y;
-#if !defined(COLI_CUDA_ATTN_W4_VPAIR) || COLI_CUDA_ATTN_W4_VPAIR
-            /* V transposed a key pair a word: lanes 2j and 2j + 1 hold keys 2j and 2j + 1 of the same dims; each takes its
-             * partner's word (DPP swap), the even lane stores the pair's even dim, the odd lane the odd one: 8 stores of
-             * 4 bytes, not 16 of 2 (the same values): a 10675-token prompt on a Radeon 8060S 4.33 -> 4.30 s */
-            {
-                const bool odd = (vkey & 1) != 0;
-                const struct { unsigned w[8]; } vw = __builtin_bit_cast(decltype(vw), vr);
-                #pragma unroll
-                for (int w = 0; w < 8; w++) {
-                    const unsigned own = vw.w[w], partner = (unsigned)__builtin_amdgcn_mov_dpp((int)own, 0xB1, 0xF, 0xF, false);
-                    const unsigned pair = odd ? __builtin_amdgcn_perm(partner, own, 0x03020706u) : __builtin_amdgcn_perm(partner, own, 0x05040100u);
-                    *reinterpret_cast<unsigned *>(&v_lds[(vd + 2 * w + (odd ? 1 : 0)) * VS + (vkey & ~1)]) = pair;
-                }
-            }
-#else
-            #pragma unroll
-            for (int i = 0; i < 16; i++) v_lds[(vd + i) * VS + vkey] = vr[i];
-#endif
-        }
-        cursor = gather(cursor, nxt);
-        if (nxt.count) load(nxt);
-        CC_W4_SYNC();
+    /* S = Q K^T of the tile in k_lds, each half of the dimensions its own slot */
+    const auto scores = [&]() {
         if (wave < 2 * RB) {
             cc_w11_f8 sc = cc_w11_f8{0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
@@ -1887,12 +1884,14 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             #pragma unroll
             for (int i = 0; i < 8; i++) s_lds[s_kh][s_rb][2 * i + half][sub] = sc[i];
         }
-        CC_W4_SYNC();
+    };
+    /* the online softmax of tile t's scores: four threads a row, P into p_lds, the rescale into row_scale */
+    const auto softmax = [&](const Tile &t) {
         if (rg < NR) {
             const int rb = rg >> 4, row = rg & 15, qi = rg / G;
             const bool lv = qi < live_n;
-            const int qp = p.pos_base + s0 + qi, blk = pick(cur, seg);
-            const bool sel_ok = lv && blk >= 0 && ((cur.mem >> (4 * seg + qi)) & 1u);
+            const int qp = p.pos_base + s0 + qi, blk = pick(t, seg);
+            const bool sel_ok = lv && blk >= 0 && ((t.mem >> (4 * seg + qi)) & 1u);
             float x[4], mx = -3.0e38f;
             #pragma unroll
             for (int m = 0; m < 4; m++) {
@@ -1912,7 +1911,9 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
             run_max = mn; run_sum = run_sum * a + sum;
             if (seg == 0) row_scale[rg] = a;
         }
-        CC_W4_SYNC();
+    };
+    /* O = O * rescale + P V of the tile in p_lds and v_lds */
+    const auto accumulate = [&]() {
         #pragma unroll
         for (int rb = 0; rb < RB; rb++) {
             float al[8];
@@ -1926,8 +1927,59 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
                 acc[rb][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pf, cc_w4_frag(&v_lds[((wave + 8 * t) * 16 + sub) * VS]), acc[rb][t]);
             }
         }
+    };
+#if !defined(COLI_CUDA_ATTN_W4_PIPE) || COLI_CUDA_ATTN_W4_PIPE
+    /* the key sweep in two phases a tile, two barriers, not four: phase A the score waves' S of tile j + 1 while every
+     * wave adds tile j's P V, phase B tile j + 1's softmax while K of tile j + 2 and V of j + 1 are staged (their
+     * registers read a step earlier). Each row's S, P, rescale and sums as the sequential sweep's: a 10675-token prompt
+     * on a Radeon 8060S 4.26 -> 4.24 s. COLI_CUDA_ATTN_W4_PIPE=0 at build: four barriers a tile */
+    Tile cur, nxt, kt;
+    int cursor = gather(0, cur);
+    if (cur.count) { load_k(cur); load_v(cur); }
+    stage_k(); stage_v();
+    cursor = gather(cursor, nxt);
+    if (nxt.count) { load_k(nxt); load_v(nxt); }
+    CC_W4_SYNC();
+    if (cur.count) scores();
+    CC_W4_SYNC();
+    if (cur.count) softmax(cur);
+    stage_k();   /* K of tile 1; V of tile 1 waits in vr for v_lds to be done with tile 0 */
+    cursor = gather(cursor, kt);
+    if (kt.count) load_k(kt);
+    CC_W4_SYNC();
+    while (cur.count) {
+        if (nxt.count) scores();
+        accumulate();
+        /* the p.v products before the barrier, not sunk behind the softmax */
+        #pragma unroll
+        for (int rb = 0; rb < RB; rb++) { asm volatile("" : "+v"(acc[rb][0])); asm volatile("" : "+v"(acc[rb][1])); }
+        CC_W4_SYNC();
+        if (nxt.count) softmax(nxt);
+        stage_v(); stage_k();
+        cur = nxt; nxt = kt;
+        cursor = gather(cursor, kt);
+        if (kt.count) load_k(kt);
+        if (nxt.count) load_v(nxt);
+        CC_W4_SYNC();
+    }
+#else
+    Tile cur, nxt;
+    int cursor = gather(0, cur);
+    if (cur.count) { load_k(cur); load_v(cur); }
+    while (cur.count) {
+        CC_W4_SYNC();   /* the last tile's p.v is done with k_lds, v_lds and p_lds */
+        stage_k(); stage_v();
+        cursor = gather(cursor, nxt);
+        if (nxt.count) { load_k(nxt); load_v(nxt); }
+        CC_W4_SYNC();
+        scores();
+        CC_W4_SYNC();
+        softmax(cur);
+        CC_W4_SYNC();
+        accumulate();
         cur = nxt;
     }
+#endif
     if (rg < NR && seg == 0) row_sum[rg] = run_sum;
     __syncthreads();
     #pragma unroll
