@@ -3059,7 +3059,7 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
 static int run_serve(Model *m, Tok *tok) {
     Cfg *c = &m->c;
     coli_serve_stdio_init();
-    if (!coli_serve_write_ready_caps(stdout, rss_gb(), m->vis ? "vision=1" : "vision=0")) return 1;
+    if (!coli_serve_write_ready_caps(stdout, rss_gb(), m->vis ? "vision=1 score=0" : "vision=0 score=0")) return 1;
 
     ColiServeWireProfile prof;
     memset(&prof, 0, sizeof(prof));

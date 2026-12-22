@@ -348,7 +348,12 @@ static int url_rest(const uint32_t *c, int n, int k)
     return nonspace_run(c, n, k + 3);
 }
 
-static int split_match(const uint32_t *c, int n, int p)
+/* The e-mail branch's run of [a-z0-9._%+-] from p ends where the run from any later position inside it
+ * ends, and what follows it is the same: kept for the run, so a long run with no e-mail after it is
+ * scanned once, not once per position (#3431). from = -1: nothing kept. */
+typedef struct { int from, to, mail; } MailRun;
+
+static int split_match(const uint32_t *c, int n, int p, MailRun *run)
 {
     /* https?://[^\s]+ (the 's' tried first, as the greedy ? does), www\.[^\s]+ */
     if (p + 4 <= n && py_lit(c[p], 'h') && py_lit(c[p + 1], 't') && py_lit(c[p + 2], 't') &&
@@ -364,21 +369,25 @@ static int split_match(const uint32_t *c, int n, int p)
     }
     /* e-mail: the local part cannot contain '@', so only its longest run can be
      * followed by one; the domain backtracks to the last ".xx" that fits */
-    {
-        int k = p;
+    if (run->from >= 0 && p >= run->from && p < run->to) {
+        if (run->mail >= 0) return run->mail;
+    } else {
+        int k = p, mail = -1;
         while (k < n && (py_az(c[k]) || py_digit_ascii(c[k]) || c[k] == '.' || c[k] == '_' ||
                          c[k] == '%' || c[k] == '+' || c[k] == '-'))
             k++;
         if (k > p && k < n && c[k] == '@') {
             int d0 = k + 1, d1 = d0;
             while (d1 < n && (py_az(c[d1]) || py_digit_ascii(c[d1]) || c[d1] == '.' || c[d1] == '-')) d1++;
-            for (int split = d1 - 1; split >= d0 + 1; split--) {
+            for (int split = d1 - 1; split >= d0 + 1 && mail < 0; split--) {
                 if (c[split] != '.') continue;
                 int e = split + 1;
                 while (e < n && py_az(c[e])) e++;
-                if (e - (split + 1) >= 2) return e;
+                if (e - (split + 1) >= 2) mail = e;
             }
         }
+        if (k > p) { run->from = p; run->to = k; run->mail = mail; }
+        if (mail >= 0) return mail;
     }
     /* @handle */
     if (c[p] == '@') {
@@ -412,8 +421,9 @@ static void split_words(const char *text, size_t len, Words *out)
         if (n == cap) { cap *= 2; c = (uint32_t *)xrealloc(c, (size_t)cap * sizeof(uint32_t)); }
         c[n++] = cp;
     }
+    MailRun run = {-1, 0, -1};
     for (int p = 0; p < n;) {
-        int e = split_match(c, n, p);
+        int e = split_match(c, n, p, &run);
         if (e < 0) { p++; continue; }
         Str w = {0};
         py_lower(c + p, e - p, &w);
