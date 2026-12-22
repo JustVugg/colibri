@@ -93,6 +93,9 @@ struct ColiCudaTensor {
 #endif
     RaggedKVEntry ragged[512];
     int ragged_count;
+    void *pfg_w;               /* pfg_gemm's f16 rows of the weights, kept (pfg_w_keep); NULL: converted each product */
+    const void *pfg_w_of;      /* the weights they were made from: read only while they are still the tensor's */
+    int pfg_w_tried;           /* pfg_w_keep asked once (1 from the start: a tensor whose rows change, none kept) */
 };
 
 /* The chain can attest adjacent operations. Standalone callers retain the five-argument entry. */
@@ -2256,6 +2259,8 @@ static void ledger_tensor(const ColiCudaTensor *t) {
 static int bd_rows_copy_at(ColiCudaTensor *t, const void *weights, int row0, int n, int zero_pad) {
     size_t rb = bd_file_row_bytes(t->fmt, t->I), pitch = (size_t)t->row_words * 4;
     char *dst = static_cast<char *>(t->weights) + (size_t)row0 * pitch;
+    if (t->pfg_w) { cudaFree(t->pfg_w); t->pfg_w = nullptr; }   /* new rows: pfg_gemm's f16 copy made again at its next product */
+    t->pfg_w_tried = 0;
     if (pitch == rb) return cuda_ok(cudaMemcpy(dst, weights, rb * (size_t)n, cudaMemcpyHostToDevice), "block tensor upload") &&
                             upload_settled("block tensor upload");
     return (!zero_pad || cuda_ok(cudaMemset(t->weights, 0, t->weight_bytes), "block tensor padding")) &&
@@ -4009,6 +4014,7 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
         if (ctx->tensor_bytes >= bytes) ctx->tensor_bytes -= bytes;
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
+    if (tensor->pfg_w) cudaFree(tensor->pfg_w);
     if (tensor->scales && !tensor->arena) cudaFree(tensor->scales);
     for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
     std::free(tensor);
@@ -6325,6 +6331,21 @@ static int w8a_gemm(ColiCudaTensor *t, float *y, const float *x, const _Float16 
  * rows its x holds (pfg_held: the conversion's, or a producer's copy, coli_cuda_pfg_x_publish) */
 static void *pfg_buf[64]; static size_t pfg_cap[64];
 static struct PfgHeld { const float *x; int S, I; cudaStream_t st; } pfg_held[64];
+/* A matrix's f16 rows for pfg_gemm, kept: a device allocation of `bytes` while the device keeps a quarter of its memory and
+ * 6 GiB at least free beside it, NULL past that. A prompt's products then read the weights' f16 rows instead of decoding
+ * them into the scratch each time (the same values: pfg_wh_k's, once): a 1686-token prompt on a Radeon 8060S 0.855 -> 0.831 s,
+ * the same tokens. COLI_CUDA_PFG_WKEEP=0: never */
+static void *pfg_w_keep(size_t bytes) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_WKEEP"); on = !(e && *e == '0'); }
+    size_t fr = 0, tot = 0;
+    if (!on || cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    const size_t keep = tot / 4 > ((size_t)6 << 30) ? tot / 4 : ((size_t)6 << 30);
+    if (fr < bytes + keep) return nullptr;
+    void *p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    return p;
+}
 static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, const _Float16 *xg = nullptr) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
@@ -6360,8 +6381,20 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
         coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
         held[dev] = {x, S, I, st};
     }
-    coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
-                t->row_words, wh, ld);
+    /* the weights' f16 rows kept on the device where they fit (pfg_w_keep): converted once, the same values every product */
+    if (!t->pfg_w_tried) {
+        t->pfg_w_tried = 1;
+        void *k = pfg_w_keep((size_t)O * ld * 2);
+        if (k) {
+            coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
+                        t->row_words, reinterpret_cast<uint4 *>(k), ld);
+            t->pfg_w = k; t->pfg_w_of = t->weights;
+        }
+    }
+    if (t->pfg_w && t->pfg_w_of == t->weights) wh = reinterpret_cast<uint4 *>(t->pfg_w);
+    else
+        coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
+                    t->row_words, wh, ld);
     /* xg: the caller's f16 rows (a norm's published copy), I halves a row */
     const _Float16 *X = xg ? xg : reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
     const int ldx = xg ? I : ld;
@@ -6847,6 +6880,7 @@ extern "C" int coli_cuda_bd_gemm_raw(int device, const void *w, int fmt, int I, 
     if (!t && !(t = (ColiCudaTensor *)calloc(1, sizeof *t))) return 0;
     t->weights = const_cast<void *>(w); t->scales = nullptr; t->fmt = fmt; t->I = I; t->O = O; t->device = device;
     t->row_words = row_words; t->weight_bytes = (size_t)row_words * 4 * (size_t)O;
+    t->pfg_w_tried = 1;   /* other rows each call: none kept */
     return bd_tensor_gemm(ctx, t, y, x, S, (cudaStream_t)stream);
 }
 extern "C" int coli_cuda_host_register(void *p, size_t bytes) {
@@ -8134,7 +8168,7 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
             ColiCudaTensor h;
             std::memset(&h, 0, sizeof h);
             h.weights = wh; h.fmt = 101; h.I = t->I; h.O = t->O; h.device = t->device; h.ng = 1;
-            h.row_words = t->I / 2; h.weight_bytes = n * sizeof(__half);
+            h.row_words = t->I / 2; h.weight_bytes = n * sizeof(__half); h.pfg_w_tried = 1;   /* a product's own rows: none kept */
             const int ok = cuda_ok(cudaGetLastError(), "fp8 rows to f16") && bd_tensor_gemm(ctx, &h, y_dev, x_dev, S, st);
             (void)cudaFreeAsync(wh, st);
             if (ok) return 1;
