@@ -52,6 +52,7 @@ extern "C" int coli_cuda_tensor_pair_async(ColiCudaTensor *t0, ColiCudaTensor *t
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
+extern "C" void *coli_cuda_pfg_x_extend(void *stream, const float *x, int S0, int S1, int I, int *ld);
 extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *ids_dev, float *y_dev, const float *x_dev, int n, void *stream);
 /* and the routed experts' kernels (cc_moe), on the same terms, and a resident tensor's device copy */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs);
@@ -3185,7 +3186,8 @@ __global__ static void __launch_bounds__(32) cc_dnrec_vs_k(const float *__restri
 }
 /* cc_dnrec_k's gated norm of row s (blockIdx.y), head h (blockIdx.x), o in y: its tree, its expressions */
 __global__ static void __launch_bounds__(128) cc_dnrec_vnorm_k(const float *__restrict__ z, const float *__restrict__ prm,
-                                                               float *__restrict__ y, CcDnRec p) {
+                                                               float *__restrict__ y, CcDnRec p, __half *__restrict__ yh = nullptr,
+                                                               int ldh = 0) {
     COLI_PDL_WAIT();
     __shared__ float red[128];
     const int h = blockIdx.x, s = blockIdx.y, v = threadIdx.x;
@@ -3203,7 +3205,9 @@ __global__ static void __launch_bounds__(128) cc_dnrec_vnorm_k(const float *__re
         const float nw = prm[p.prm_off + 2 * p.VH + v];
         const float zv = z[p.z_off + s * p.z_row + h * p.VD + v];
         const float g = (p.flags & 1) ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv));
-        y[yi] = o * r * nw * g;
+        const float out = o * r * nw * g;
+        y[yi] = out;
+        if (yh) yh[(size_t)s * ldh + h * p.VD + v] = cc_h16(out);   /* the published rows' next ones (coli_cuda_pfg_x_extend) */
     }
 }
 #define CC_DNREC_ROWS 8   /* rows from which cc_dnrec takes cc_dnrec_rows_k (COLI_CUDA_DNREC_ROWS=0 never) */
@@ -7338,8 +7342,21 @@ static int cc_matmul_h(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, si
     if (r == 0) c->lost = 1;
     return r;
 }
+static int cc_matmul_hcmix_x(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                             int add1, CcBuf *y, int n, int H, int C, float fc, int lo);
+/* COLI_CUDA_MIX_PUB=1: the mix's f16 copy of mixed published for the next f16 GEMM. Off: the mix's stores grew 6.5 ms of a
+ * 1686-token prompt (Radeon 8060S) and the projection after it is seldom the next call */
+static int cc_mix_pub_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("COLI_CUDA_MIX_PUB"); on = e && *e == '1'; } return on; }
 static int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
                              int add1, CcBuf *y, int n, int H, int C, float fc) {
+    return cc_matmul_hcmix_x(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc, 0);
+}
+static int cc_matmul_hcmix_lo(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                              int add1, CcBuf *y, int n, int H, int C, float fc) {
+    return cc_matmul_hcmix_x(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc, 1);
+}
+static int cc_matmul_hcmix_x(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                             int add1, CcBuf *y, int n, int H, int C, float fc, int lo) {
     CcCtx *c = live();
     if (!c || !t || !x || !R || !r || !w || !y || n < 1) return c ? -1 : 0;
     if ((R_off + (size_t)n * R_row) * 4 > R->bytes || (size_t)n * C * 4 > r->bytes || (w_off + (size_t)C * H) * 4 > w->bytes ||
@@ -7347,11 +7364,13 @@ static int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off
     if (c->lost) return 0;
     const void *Rp = R->half ? (const void *)(hp(R) + R_off) : (const void *)(fp(R) + R_off);
     const int k = coli_cuda_tensor_gemm_hcmix_r_async(t, fpw(y), fp(x), Rp, R_row, fp(r), fp(w) + w_off, post, add1, n, H, C, fc,
-                                                      (void *)c->stream, R->half);
+                                                      (void *)c->stream, R->half | (lo ? 2 : 0) | (cc_mix_pub_on() ? 4 : 0));
+    if (k == 2) g_mm_last = {y->d, n, H, t_cc_seq, c->stream};   /* mixed's f16 copy published: the next matmul of it reads that */
+    if (k < 0 && lo) return -1;   /* the backend did not take x before its HC_LOW: nothing launched */
     if (k < 0 && R->half) { cc_half_trip(R); return 0; }   /* the BF16 streams: the backend's mix or nothing */
     if (k > 0) { g_st.matmuls++; g_st.ops++; }
     if (k == 0) c->lost = 1;
-    return k;
+    return k > 0 ? 1 : k;
 }
 static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p) {
     CcCtx *c = live();
@@ -8392,8 +8411,20 @@ static int cc_dnrec_x(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *
         }
 #undef CC_DV
         if (!launched(c, "dnrec vsplit")) return 0;
-        coli_launch(cc_dnrec_vnorm_k, dim3((unsigned)p->VH, (unsigned)p->S), 128, 0, c->stream, zz, pr, yy, *p);
-        return launched(c, "dnrec vnorm");
+        /* the rows right after a prompt chunk's first rows whose f16 copy the recurrence published (cc_dnrec_gdn_k's, the chunk
+         * split where the answer's snapshot is taken): the rest's written after them, the out projection's conversion not run
+         * (COLI_CUDA_DNNORM_PUB=0: the conversion) */
+        static int pub = -1;
+        if (pub < 0) { const char *e = getenv("COLI_CUDA_DNNORM_PUB"); pub = !(e && *e == '0'); }
+        const int I = p->VH * p->VD, S0 = g_mm_last.S;
+        int ldh = 0;
+        __half *yh = pub && p->y_row == I && g_mm_last.x == yy && g_mm_last.st == c->stream && g_mm_last.I == I &&
+                     (size_t)p->y_off == (size_t)S0 * I ? (__half *)coli_cuda_pfg_x_extend(c->stream, yy, S0, S0 + p->S, I, &ldh) : nullptr;
+        coli_launch(cc_dnrec_vnorm_k, dim3((unsigned)p->VH, (unsigned)p->S), 128, 0, c->stream, zz, pr, yy, *p,
+                    yh ? yh + (size_t)S0 * ldh : nullptr, ldh);
+        if (!launched(c, "dnrec vnorm")) return 0;
+        if (yh) g_mm_last = {yy, S0 + p->S, I, t_cc_seq, c->stream};
+        return 1;
     }
 #endif
     const bool prepare_recurrence = cc_uses_feature(c, Q36_DNREC) && p->snap_n == 0 && KD == 128 && p->VD == 128;
@@ -9208,9 +9239,17 @@ extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float
                                             void *gxq, unsigned *count, void *stream);
 static int cc_router_route(ColiCudaTensor *t, CcBuf *x, CcBuf *l, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *xd, int nx,
                            CcBuf *flag, size_t word, unsigned v, CcBuf *xq, const CcRoute *p) {
+    /* an AMD GPU: the two calls unless COLI_CUDA_ROUTER_ROUTE=1. A Radeon 8060S's decode step (Qwen4-35B-A3B): the one
+     * launch's 256 warps of word loads 67 us a layer, f32_gemv_k's 256 blocks then the routes 28 + 11 (a step 1 ms less);
+     * a host's word (flag) still takes the one launch */
     static int on = -1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ROUTER_ROUTE"); on = e && *e == '1'; }
+    if (!on && !flag) return -1;
+#else
     if (on < 0) { const char *e = getenv("COLI_CUDA_ROUTER_ROUTE"); on = !(e && *e == '0'); }
     if (!on) return -1;
+#endif
     CcCtx *c = live(flag ? CC_ORDERED : CC_OVERLAP_DOWN);
     if (!c || !t || !x || !l || !ids || !w || !p || (!ids2) != (!w2) || p->S < 1 || p->S > 8 || p->E != 256 || p->K < 1 || p->K > 32 ||
         (p->kind != 0 && p->kind != 1) || p->n_group > 1 || p->has_bias != 0 || !(p->temp > 0.f) || c->device_profile) return -1;
@@ -10908,5 +10947,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_dnconv_rec,
     cc_buf_half,
     cc_copy_h16,
+    cc_matmul_hcmix_lo,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

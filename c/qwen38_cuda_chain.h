@@ -2298,32 +2298,44 @@ static size_t q38cc_apn_xo(size_t factors) { return (2 * factors + 7) & ~(size_t
 /* a read of rows their apply normed (apply_norm_r): down and inject from the f16 rows at half xo of X, the factors (at
  * float fo of X) into hn's start for the mix from the residual. 1 done, 0 failed, -1 not taken (what was launched the
  * full read writes again) */
-static int q38cc_gr_read_h(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj, CcBuf *X, size_t fo, size_t xo) {
+/* a read's up projection and mix from down's rows in low before their HC_LOW: where the backend takes them, the HC_LOW as it
+ * rounds them (cc_matmul_hcmix_lo, the same bits), else the ew then cc_matmul_hcmix_r. COLI_CUDA_HCMIX_LO=0: always apart */
+static int q38cc_gr_upmix(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX_LO"); on = !(e && *e == '0'); }
+    if (on) {
+        const int f = cc_matmul_hcmix_lo(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
+                                         1.f, 1, ch->mixed, n, H, C, (float)C);
+        if (f >= 0) return f;
+    }
+    CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+    if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo)) return 0;
+    return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
+                             1.f, 1, ch->mixed, n, H, C, (float)C);
+}
+static int q38cc_gr_read_h(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj, CcBuf *X, size_t fo, size_t xo) {
+    Cfg *c = &m->c; const int C = c->hc_count;
     const int a0 = cc_matmul_h(q38cc_t(ch, &g->down), X, xo, ch->low, 0, n);
     if (a0 <= 0) return a0;
     const int a1 = inj ? cc_matmul_h(q38cc_t(ch, &g->inject), X, xo, inj, 0, n) : 1;
     if (a1 <= 0) return a1;
-    CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) || (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij))) return 0;
+    if (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij)) return 0;
     if (X != ch->hn || fo) { if (!cc_copy(ch->hn, 0, X, fo, (size_t)n * C)) return 0; }
-    return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
-                             1.f, 1, ch->mixed, n, H, C, (float)C);
+    return q38cc_gr_upmix(ch, m, g, norm_off, n);
 }
 /* the rest of a read whose apply wrote down's int8 tiles at byte xb of hn and inject's sums (cc_apply_norm_rq): down from
  * the tiles, then as q38cc_gr_read_h. 1 done, 0 failed */
 static int q38cc_gr_read_q(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj, CcBuf *X, size_t fo, size_t xb,
                            CcBuf *is, size_t io) {
-    Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
+    Cfg *c = &m->c; const int C = c->hc_count;
     if (cc_matmul_q8t(q38cc_t(ch, &g->down), X, xb, ch->low, n) <= 0) return 0;
-    if (inj && is && !cc_copy(inj, 0, is, io, (size_t)n * C)) return 0;   /* the inject's sums, where the apply left them */
+    /* the inject's sums where the apply left them, through their HC_INJ into inj in one launch (the copy and the ew's bits) */
+    CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, is ? (int)io : 0, 0, 0, 0, (float)C};
+    if (inj && !cc_ew(inj, is ? is : inj, NULL, NULL, NULL, &ij)) return 0;
     if (X != ch->hn || fo) { if (!cc_copy(ch->hn, 0, X, fo, (size_t)n * C)) return 0; }
-    CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    if (!cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) || (inj && !cc_ew(inj, inj, NULL, NULL, NULL, &ij))) return 0;
-    return cc_matmul_hcmix_r(q38cc_t(ch, &g->up), ch->low, q38cc_hb(ch), (size_t)q38cc_ho(ch, W), W, ch->hn, ch->prm, norm_off,
-                             1.f, 1, ch->mixed, n, H, C, (float)C) > 0;
+    return q38cc_gr_upmix(ch, m, g, norm_off, n) > 0;
 }
 /* a layer-major segment's chunk at hoff, n rows: its next read's norm (norm_off) already made by its apply (hns) */
 static int q38cc_hns_has(const Q38CChain *ch, size_t norm_off, int n) {

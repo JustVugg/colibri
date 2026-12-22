@@ -862,6 +862,11 @@ typedef struct ColiCudaChainOps {
      * doff, floats into BF16 (to_half: rounded to nearest even) or BF16 into floats. 1 done, 0 failed */
     int  (*buf_half)(CcBuf *b, int on);
     int  (*copy_h16)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half);
+    /* matmul_hcmix_lo: matmul_hcmix_r with x the down projection's rows before their HC_LOW (CcEw op 3 at fc): the backend
+     * applies it as it rounds x for the up projection, the same bits as the ew then matmul_hcmix_r. -1 not taken (nothing
+     * launched: the ew and matmul_hcmix_r then) */
+    int  (*matmul_hcmix_lo)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                            int add1, CcBuf *y, int n, int H, int C, float fc);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -940,6 +945,12 @@ static inline int cc_copy_h16(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, 
 static inline int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, matmul_pub) + sizeof o->matmul_pub && o->matmul_pub ? o->matmul_pub(t, x, y, yo, n) : -1;
+}
+static inline int cc_matmul_hcmix_lo(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
+                                     float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_hcmix_lo) + sizeof o->matmul_hcmix_lo && o->matmul_hcmix_lo
+           ? o->matmul_hcmix_lo(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc) : -1;
 }
 static inline int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
                                     float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
