@@ -47,6 +47,7 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
 extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
                                             const int *ep, const float *fc);
 extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream);
+extern "C" void *coli_cuda_pfg_x_publish(void *stream, const float *x, int S, int I, int *ld);
 extern "C" int coli_cuda_tensor_pair_async(ColiCudaTensor *t0, ColiCudaTensor *t1, float *y0, float *y1, const float *x, int S, void *stream);
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
@@ -4784,8 +4785,9 @@ __global__ static void __launch_bounds__(256) cc_dnrec_norm_k(const float *__res
     }
 }
 /* cc_dnrec_split_k's rows: each (row, head)'s gated RMSNorm in place, a warp each, cc_dnrec_rows_k's sums */
+/* yh: each value's f16 copy too (cc_h16, pfg_xh_k's rounding), row s at s ldh halves (coli_cuda_pfg_x_publish's) */
 __global__ static void __launch_bounds__(128) cc_dnnorm_k(const float *__restrict__ z, const float *__restrict__ prm,
-                                                           float *__restrict__ y, CcDnRec p) {
+                                                           float *__restrict__ y, CcDnRec p, __half *__restrict__ yh = nullptr, int ldh = 0) {
     COLI_PDL_WAIT();
     const int g = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (g >= p.S * p.VH) return;
@@ -4799,7 +4801,9 @@ __global__ static void __launch_bounds__(128) cc_dnnorm_k(const float *__restric
     for (int c = lane; c < p.VD; c += 32) {
         float zv = z[p.z_off + s * p.z_row + h * p.VD + c];
         float gt = (p.flags & 1) ? 1.f / (1.f + expf(-zv)) : zv / (1.f + expf(-zv));
-        yr[c] = yr[c] * rr * prm[p.prm_off + 2 * p.VH + c] * gt;
+        const float v = yr[c] * rr * prm[p.prm_off + 2 * p.VH + c] * gt;
+        yr[c] = v;
+        if (yh) yh[(size_t)s * ldh + h * p.VD + c] = cc_h16(v);
     }
 }
 __device__ static float cc_sig(float x) { return 1.f / (1.f + expf(-x)); }
@@ -8126,6 +8130,22 @@ static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, 
 }
 /* fc, ring: cv the raw rows, the convolution (CcDnConv fc, its ring) taken in the preparation and the recurrence
  * (cc_dnconv_rec): only the quad form, -1 elsewhere before anything is launched */
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+/* cc_dnnorm_k of a prompt chunk's rows with their f16 copy where the next f16 GEMM of y reads it (coli_cuda_pfg_x_publish),
+ * y then that matmul's x unchanged (g_mm_last): the out projection's conversion not run, the same halves (a 10675-token
+ * prompt on a Radeon 8060S 4.30 -> 4.28 s, six pairs). COLI_CUDA_DNNORM_PUB=0: the conversion */
+static int cc_dnnorm_pub(CcCtx *c, const float *zz, const float *pr, float *yy, const CcDnRec *p) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_DNNORM_PUB"); on = !(e && *e == '0'); }
+    const int I = p->VH * p->VD;
+    int ldh = 0;
+    __half *yh = on && p->y_off == 0 && p->y_row == I ? (__half *)coli_cuda_pfg_x_publish(c->stream, yy, p->S, I, &ldh) : nullptr;
+    coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p, yh, ldh);
+    if (!launched(c, "dnrec norm")) return 0;
+    if (yh) g_mm_last = {yy, p->S, I, t_cc_seq, c->stream};   /* the next matmul of y: its f16 copy is there */
+    return 1;
+}
+#endif
 static int cc_dnrec_x(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, CcBuf *snap, const CcDnRec *p,
                       const CcDnConv *fc, CcBuf *ring) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
@@ -8267,8 +8287,7 @@ rows:
                 if (dpp) coli_launch((cc_dnrec_quad_k<false, true, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
                 else coli_launch((cc_dnrec_quad_k<false, false, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
                 if (!launched(c, "dnrec quad, convolved")) return 0;
-                coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
-                if (!launched(c, "dnrec norm")) return 0;
+                if (!cc_dnnorm_pub(c, zz, pr, yy, p)) return 0;
                 coli_launch(cc_dnconv_ring_k, grid1((size_t)fc->CD, 128), 128, 0, c->stream, a, fpw(ring), (float *)nullptr, *fc);
                 return launched(c, "dnconv ring");
             }
@@ -8279,8 +8298,7 @@ rows:
             } else if (dpp) coli_launch(cc_dnrec_quad_k<false, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
             else coli_launch(cc_dnrec_quad_k<false, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
             if (!launched(c, "dnrec quad")) return 0;
-            coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
-            return launched(c, "dnrec norm");
+            return cc_dnnorm_pub(c, zz, pr, yy, p);
         }
     }
 #endif

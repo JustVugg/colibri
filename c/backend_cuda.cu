@@ -6320,7 +6320,10 @@ static int w8a_gemm(ColiCudaTensor *t, float *y, const float *x, const _Float16 
                      (long long)S, O, I);
     return cuda_ok(cudaGetLastError(), "int8 matrix-core gemm launch");
 }
-/* the f16 operands' scratch, a device's (the chain's one stream on it), grown seldom: freeing waits for the stream */
+/* the f16 operands' scratch, a device's (the chain's one stream on it), grown seldom: freeing waits for the stream; the
+ * rows its x holds (pfg_held: the conversion's, or a producer's copy, coli_cuda_pfg_x_publish) */
+static void *pfg_buf[64]; static size_t pfg_cap[64];
+static struct PfgHeld { const float *x; int S, I; cudaStream_t st; } pfg_held[64];
 static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, const _Float16 *xg = nullptr) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
@@ -6333,8 +6336,8 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }
-    static void *buf[64]; static size_t cap[64];
-    static struct { const float *x; int S, I; cudaStream_t st; } held[64];   /* the rows the scratch's x holds */
+    void **buf = pfg_buf; size_t *cap = pfg_cap;
+    PfgHeld *held = pfg_held;   /* the rows the scratch's x holds */
     const int ld = I + 64;
     const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
     if (cap[dev] < need) {
@@ -6365,6 +6368,25 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
     else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
     return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch");
+}
+/* the scratch where pfg_gemm's f16 rows of x go (S rows of I halves, *ld halves apart: pfg_xh_k's layout), recorded as
+ * x's: a producer that writes them there itself (hcg_h's rounding) and makes the next matmul of x one that vouches x
+ * unchanged (g_bd_x_same) saves that GEMM the conversion. NULL where pfg_gemm would not keep them (the scratch smaller,
+ * rows it does not take) */
+extern "C" void *coli_cuda_pfg_x_publish(void *stream, const float *x, int S, int I, int *ld) {
+    static int on = -1, keep = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_PFG"); on = !(e && *e == '0'); }
+    if (keep < 0) { const char *e = getenv("COLI_CUDA_PFG_XH_KEEP"); keep = !(e && *e == '0'); }
+    int dev = -1;
+    if (!on || !keep || !x || !ld || S < 96 || I % 64 || ((uintptr_t)x & 15) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
+        !pfg_device(dev)) { (void)cudaGetLastError(); return nullptr; }
+    cudaStream_t st = (cudaStream_t)stream;
+    bd_xq_forget(st); hcm_xh_forget(st);   /* x's new values: no other copy of the old ones stays */
+    const size_t xb = ((size_t)S * (I + 64) * 2 + 255) / 256 * 256;
+    if (!pfg_buf[dev] || pfg_cap[dev] < xb) return nullptr;
+    pfg_held[dev] = {x, S, I, st};
+    *ld = I + 64;
+    return pfg_buf[dev];
 }
 /* f32 rows split into f16 pairs (hi = the value rounded, lo = what that left, rounded) and laid out three times along
  * K: rows of x as hi, lo, hi (w 0), of a weight matrix as hi, hi, lo (w 1), so one f16 product over 3 K sums
