@@ -9284,7 +9284,8 @@ __global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restr
     constexpr bool K5 = T == 2, K6 = T == 3;
     constexpr int BLK = 34;   /* Q8_0 */
     constexpr int AST = BN + 1, ACT_B = BK * 4 * AST * 16;
-    __shared__ __attribute__((aligned(16))) uint8_t lds[ACT_B];
+    constexpr int OST = 128 + 8, ET = 64, EPI_B = ET * OST * 2;   /* the f16 epilogue's half tile, rows padded */
+    __shared__ __attribute__((aligned(16))) uint8_t lds[ACT_B > EPI_B ? ACT_B : EPI_B];
     uint4 *s_act = reinterpret_cast<uint4 *>(lds);
     if ((int)blockIdx.y >= *ms.ntile) return;
     const int tl = blockIdx.y, e = ms.te[tl], r0 = ms.tr[tl];
@@ -9431,6 +9432,38 @@ __global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restr
     /* lane (token j 16 + sub_lane, rows 2 i + half) holds acc[j][i] */
     const float osc = p.esc_off > 0 ? moe_esc(tab, p, e).y : 0.f;
     float *Y = hid + (size_t)p.S * p.K * p.I;
+    /* f16 rows: half the tile's values staged in shared memory, then each token's 128 rows stored 16 bytes a lane (the
+     * WMMA layout wrote 2 bytes a lane across 16 tokens' rows); the same values (on a Radeon 8060S 1686 tokens 0.814 -> 0.798 s,
+     * 8190 3.12 -> 2.99 s). COLI_CUDA_GFM_EPI=0: those stores */
+    if (dm16 == 2 && p.D % 8 == 0) {
+        _Float16 *scratch = reinterpret_cast<_Float16 *>(lds), *Yh = reinterpret_cast<_Float16 *>(Y);
+        #pragma unroll
+        for (int part = 0; part < BN / ET; ++part) {
+            if (part * (ET / 16) >= live) break;
+            if (part > 0) __syncthreads();
+            #pragma unroll
+            for (int jj = 0; jj < ET / 16; ++jj) {
+                const int j = part * (ET / 16) + jj;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float v = osc != 0.f ? acc[j][i] * osc : acc[j][i];
+                    scratch[(jj * 16 + sub_lane) * OST + wave_id * 16 + 2 * i + half_id] = (_Float16)fminf(fmaxf(v, -65504.f), 65504.f);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int unit = 0; unit < ET * 16 / 256; ++unit) {
+                const int flat = unit * 256 + tid, tr = flat / 16, chunk = flat % 16;
+                const int t = part * ET + tr, r = r_block + chunk * 8;
+                if (t >= nrows || r >= m_i) continue;
+                const _Float16 *src = scratch + tr * OST + chunk * 8;
+                _Float16 *o = Yh + (size_t)(pos0 + t) * p.D + r;
+                if (r + 8 <= m_i) *reinterpret_cast<uint4 *>(o) = *reinterpret_cast<const uint4 *>(src);
+                else for (int q = 0; q < 8 && r + q < m_i; ++q) o[q] = src[q];
+            }
+        }
+        return;
+    }
     #pragma unroll
     for (int j = 0; j < TT; ++j) {
         const int t = j * 16 + sub_lane;
@@ -9493,7 +9526,9 @@ static int nhm_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
         else gfm_pair_k<true><<<gg, 256, 0, st>>>(tab, xh, hh, m, *p);
     } else NHM_LAUNCH(true, p->fmt, gg, st, tab, xh, hh, hid, m, *p, btab, cs);
     if (gk && p->I % 256 == 0 && (fd == 108 || fd == 113 || fd == 114)) {   /* Q8_0 / Q5_K / Q6_K down, the same */
-        const int dm16 = nhm_dm16_on();
+        static int epi = -1;
+        if (epi < 0) { const char *e = getenv("COLI_CUDA_GFM_EPI"); epi = !(e && *e == '0'); }
+        const int dm16 = nhm_dm16_on() ? (epi ? 2 : 1) : 0;   /* 2: gfm_down_k's staged f16 stores */
         if (fd == 108) gfm_down_k<0><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
         else if (fd == 113) gfm_down_k<2><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
         else gfm_down_k<3><<<gd, 256, 0, st>>>(tab, hh, hid, m, *p, dm16);
