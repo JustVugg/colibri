@@ -6065,6 +6065,48 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
         }
 #endif
 }
+/* A prompt chunk of fewer than 64 rows: each wave 16 outputs and every row (RT tiles of 16), its operands straight from the
+ * f16 rows in memory, two waves a block, so a narrow matrix still spreads over the device (the 8192 x 256 hyper-connection
+ * projection: 4 blocks of 64 x 64 before, 8 now) where kernel's and hcg_dense_k's tiles leave most of it idle. Each output's
+ * sum kernel's: the same WMMAs over the same f16 operands in K order, from zero */
+template <int RT>
+__global__ void __launch_bounds__(64) narrow(const _Float16* __restrict__ X, const _Float16* __restrict__ W, float* __restrict__ Y,
+                                             int M, int N, int K, int ldy, int ldx, int ldw) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int lane = threadIdx.x & 31, l16 = lane & 15, hi = lane >> 4;
+    const int n0 = ((int)blockIdx.x * 2 + (int)(threadIdx.x >> 5)) * 16;
+    if (n0 >= N) return;
+    const _Float16* wr = W + (size_t) min(n0 + l16, N - 1) * ldw;
+    const _Float16* xr[RT];
+#pragma unroll
+    for (int r = 0; r < RT; ++r) xr[r] = X + (size_t) min(16 * r + l16, M - 1) * ldx;
+    f8 acc[RT];
+#pragma unroll
+    for (int r = 0; r < RT; ++r) acc[r] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < K; k += 32) {
+        const h16 b0 = frag(wr + k), b1 = frag(wr + k + 16);
+        h16 a0[RT], a1[RT];
+#pragma unroll
+        for (int r = 0; r < RT; ++r) { a0[r] = frag(xr[r] + k); a1[r] = frag(xr[r] + k + 16); }
+#pragma unroll
+        for (int r = 0; r < RT; ++r) {
+            acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0[r], b0, acc[r]);
+            acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1[r], b1, acc[r]);
+        }
+    }
+    const int n = n0 + l16;
+    if (n >= N) return;
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = 16 * r + 2 * e + hi;
+            if (m < M) Y[(size_t) m * ldy + n] = acc[r][e];
+        }
+#else
+    (void) X; (void) W; (void) Y; (void) M; (void) N; (void) K; (void) ldy; (void) ldx; (void) ldw;
+#endif
+}
 }   /* namespace pfg */
 
 __global__ static void __launch_bounds__(256) pfg_wh_k(const bd_u32 *__restrict__ W, const bd_u32 *__restrict__ tab, int fmt, int I, int O,
@@ -6355,32 +6397,20 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
         if (cudaGetDevice(&d8) == cudaSuccess && pfg_device(d8) && w8a_gemm(t, y, x, xg, S, d8, st)) return 1;
         (void)cudaGetLastError();
     }
-    if (!on || t->fmt < 100 || S < 64 || O < 256 || I % 64 || ((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
+    /* fewer than 64 rows (past the GEMV's): pfg::narrow over the kept f16 rows, and no product here where none are kept: a
+     * 36-token request on a Radeon 8060S 0.190 -> 0.176 s. Their sums are kernel's, not hcg_dense_k's (other bits, the
+     * same as a longer prompt's). COLI_CUDA_PFG_NARROW=0: hcg_dense_k's tiles */
+    static int narrow = -1;
+    if (narrow < 0) { const char *e = getenv("COLI_CUDA_PFG_NARROW"); narrow = !(e && *e == '0'); }
+    const int small = S < 64;
+    if (!on || t->fmt < 100 || (small ? !narrow || S <= BD_GEMV_MAX_S : O < 256) || I % 64 ||
+        ((uintptr_t)(xg ? (const void *)xg : (const void *)x) & 15)) return 0;   /* 320 outputs: 2.05 -> 0.48 ms */
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }
     void **buf = pfg_buf; size_t *cap = pfg_cap;
     PfgHeld *held = pfg_held;   /* the rows the scratch's x holds */
     const int ld = I + 64;
-    const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
-    if (cap[dev] < need) {
-        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
-        buf[dev] = nullptr; cap[dev] = 0;
-        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
-        cap[dev] = need;
-        held[dev].x = nullptr;   /* a new scratch: no kept rows */
-    }
-    uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]);
-    uint4 *wh = reinterpret_cast<uint4 *>(reinterpret_cast<char *>(buf[dev]) + xb);
-    const long long nx = (long long)S * (I / 4), nw = (long long)O * (I / 16);
-    /* x's f16 rows kept in the scratch: two products of one x in a row (the shared expert's gate and up) convert it once,
-     * when the caller vouched x unchanged (g_bd_x_same); a 10675-token prompt on a Radeon 8060S 4.62 -> 4.58 s.
-     * COLI_CUDA_PFG_XH_KEEP=0: a conversion each product */
-    static int keep = -1;
-    if (keep < 0) { const char *e = getenv("COLI_CUDA_PFG_XH_KEEP"); keep = !(e && *e == '0'); }
-    if (!xg && !(keep && g_bd_x_same && held[dev].x == x && held[dev].S == S && held[dev].I == I && held[dev].st == st)) {
-        coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
-        held[dev] = {x, S, I, st};
-    }
+    const long long nw = (long long)O * (I / 16);
     /* the weights' f16 rows kept on the device where they fit (pfg_w_keep): converted once, the same values every product */
     if (!t->pfg_w_tried) {
         t->pfg_w_tried = 1;
@@ -6391,13 +6421,45 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
             t->pfg_w = k; t->pfg_w_of = t->weights;
         }
     }
-    if (t->pfg_w && t->pfg_w_of == t->weights) wh = reinterpret_cast<uint4 *>(t->pfg_w);
+    const int kept = t->pfg_w && t->pfg_w_of == t->weights;
+    if (small && !kept) return 0;
+    const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
+    if (cap[dev] < need) {
+        if (buf[dev] && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
+        cap[dev] = need;
+        held[dev].x = nullptr;   /* a new scratch: no kept rows */
+    }
+    uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]);
+    uint4 *wh = reinterpret_cast<uint4 *>(reinterpret_cast<char *>(buf[dev]) + xb);
+    const long long nx = (long long)S * (I / 4);
+    /* x's f16 rows kept in the scratch: two products of one x in a row (the shared expert's gate and up) convert it once,
+     * when the caller vouched x unchanged (g_bd_x_same); a 10675-token prompt on a Radeon 8060S 4.62 -> 4.58 s.
+     * COLI_CUDA_PFG_XH_KEEP=0: a conversion each product */
+    static int keep = -1;
+    if (keep < 0) { const char *e = getenv("COLI_CUDA_PFG_XH_KEEP"); keep = !(e && *e == '0'); }
+    if (!xg && !(keep && g_bd_x_same && held[dev].x == x && held[dev].S == S && held[dev].I == I && held[dev].st == st)) {
+        coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
+        held[dev] = {x, S, I, st};
+    }
+    if (kept) wh = reinterpret_cast<uint4 *>(t->pfg_w);
     else
         coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
                     t->row_words, wh, ld);
     /* xg: the caller's f16 rows (a norm's published copy), I halves a row */
     const _Float16 *X = xg ? xg : reinterpret_cast<const _Float16 *>(xh), *Wt = reinterpret_cast<const _Float16 *>(wh);
     const int ldx = xg ? I : ld;
+    if (small) {
+        const dim3 g((unsigned)((O + 31) / 32));
+        switch ((S + 15) / 16) {
+        case 1: coli_launch(pfg::narrow<1>, g, 64, 0, st, X, Wt, y, S, O, I, O, ldx, ld); break;
+        case 2: coli_launch(pfg::narrow<2>, g, 64, 0, st, X, Wt, y, S, O, I, O, ldx, ld); break;
+        case 3: coli_launch(pfg::narrow<3>, g, 64, 0, st, X, Wt, y, S, O, I, O, ldx, ld); break;
+        default: coli_launch(pfg::narrow<4>, g, 64, 0, st, X, Wt, y, S, O, I, O, ldx, ld); break;
+        }
+        return cuda_ok(cudaGetLastError(), "f16 matrix-core gemm launch (few rows)");
+    }
     const unsigned mt = (unsigned)((S + pfg::BM - 1) / pfg::BM);
     if (O >= 1024) coli_launch(pfg::kernel_bk64, dim3(mt * (unsigned)((O + 255) / 256)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
     else coli_launch((pfg::kernel<128, 32>), dim3(mt * (unsigned)((O + 127) / 128)), 256, 0, st, X, Wt, y, S, O, I, O, 0, ldx, ld);
