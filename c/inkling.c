@@ -5363,13 +5363,15 @@ static void serve_hwinfo(Model *m) {
 
 static void serve_tiers_emap(Model *m) {
     Cfg *c = &m->c; int E = c->n_experts;
-    int nsp = 0, filled = 0;
-    for (int i = 0; i < c->n_layers; i++) if (c->sparse[i]) { nsp++; filled += m->cache[i].n; }
+    int nsp = 0;
+    for (int i = 0; i < c->n_layers; i++) if (c->sparse[i]) nsp++;
     int64_t I = c->moe_inter, D = c->hidden;
     int64_t slotb = m->xq ? m->rb13*2*I + m->rb2*D + (m->ns13+m->ns2)*4
                   : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
-    printf("TIERS 0 %d %d 0.00 %.2f\n", filled, nsp*E - filled, filled*(double)slotb/1e9);
-    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=Vulkan device)<<6 | heat(6b: log2 usage) */
+    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=the CUDA or Vulkan device)<<6 | heat(6b: log2 usage).
+     * TIERS counts the same tiers, an expert once: one on the device is a VRAM expert even while the
+     * RAM cache still holds its copy (the cache gives such slots up first, XT(ram_first)). */
+    int tiers[3] = {0, 0, 0};
     char *hex = malloc((size_t)nsp*E*2 + 1); int w = 0;
     for (int i = 0; i < c->n_layers; i++) {
         if (!c->sparse[i]) continue;
@@ -5379,13 +5381,20 @@ static void serve_tiers_emap(Model *m) {
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
             if (XT(resident)(i, e)) tier = 2;   /* on the device */
 #endif
+            tiers[tier]++;
             uint32_t u = m->eusage[i] ? m->eusage[i][e] : 0;
             int heat = 0; while (u) { heat++; u >>= 1; } if (heat > 63) heat = 63;
             int b = (tier << 6) | heat;
-            hex[w++] = "0123456789abcdef"[b >> 4];
-            hex[w++] = "0123456789abcdef"[b & 15];
+            if (hex) {
+                hex[w++] = "0123456789abcdef"[b >> 4];
+                hex[w++] = "0123456789abcdef"[b & 15];
+            }
         }
     }
+    /* the device holds an expert's bytes as the RAM cache's slot does (the file's codes) */
+    printf("TIERS %d %d %d %.2f %.2f\n", tiers[2], tiers[1], tiers[0],
+           tiers[2]*(double)slotb/1e9, tiers[1]*(double)slotb/1e9);
+    if (!hex) { fflush(stdout); return; }
     hex[w] = 0;
     printf("EMAP %d %d %s\n", nsp, E, hex);
     fflush(stdout); free(hex);
