@@ -5168,6 +5168,10 @@ static int attn_pipe_prefill(Model *m, Layer *l, int layer, const float *x, int 
         memcpy(coli_kv_row(m->Rc[layer],pos_base+s,R),chost+(size_t)s*(kvl+R)+kvl,R*4);
     }
     if(m->kv_dev_valid[layer]>pos_base) m->kv_dev_valid[layer]=pos_base;
+    if(g_cuda_enabled && l->kv_b.cuda){
+        int st0=m->kv->kv_start?m->kv->kv_start[layer]:0;
+        coli_cuda_ragged_forget(l->kv_b.cuda,m->kv,pos_base>st0?pos_base-st0:0);
+    }
     m->t_aproj+=now_s()-t0; t0=now_s();
 #ifdef COLI_CUDA
     /* Negativo (2026-07-13): P2P a stella dal device di casa serializza ~95MB/layer
@@ -5660,6 +5664,10 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
 #ifdef COLI_CUDA
         if(ks==m->kv&&m->kv_dev_valid&&layer<=c->n_layers&&m->kv_dev_valid[layer]>pos)
             m->kv_dev_valid[layer]=pos;              /* riga riscritta: l'ombra si accorcia */
+        if(g_cuda_enabled && l->kv_b.cuda && ks){
+            int st0=ks->kv_start?ks->kv_start[layer]:0;
+            coli_cuda_ragged_forget(l->kv_b.cuda,ks,pos>st0?pos-st0:0);
+        }
 #endif
 #ifdef COLI_VULKAN
         if(ks==m->kv&&m->vk_kv_valid&&layer<=c->n_layers&&m->vk_kv_valid[layer]>pos)
@@ -8739,6 +8747,18 @@ static void layers_forward_range(Model *m, float *x, int S, int pos_base,
     layers_forward_rows_range(m,x,S,pos_base,NULL,NULL,layer_begin,layer_end);
 }
 
+#ifdef COLI_CUDA
+static void kv_ragged_invalidate(Model *m, const KVState *k, int from_pos){
+    if(!m||!k||!g_cuda_enabled) return;
+    for(int i=0;i<m->c.n_layers;i++){
+        if(!m->L[i].kv_b.cuda) continue;
+        int st0=k->kv_start?k->kv_start[i]:0;
+        int rel=from_pos>st0?from_pos-st0:0;
+        coli_cuda_ragged_forget(m->L[i].kv_b.cuda,k,rel);
+    }
+}
+#endif
+
 #include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 static void kv_alloc(Model *m, int max_t){
     Cfg *c=&m->c;
@@ -8764,6 +8784,7 @@ static void kv_alloc(Model *m, int max_t){
 #endif
 #ifdef COLI_CUDA
     glmu_kv_reset(m);                                    /* the CUDA chain's */
+    kv_ragged_invalidate(m,k,0);
 #endif
     if(k->Lc){ for(int i=0;i<c->n_layers+1;i++){
 #ifdef COLI_METAL
@@ -11193,6 +11214,9 @@ static void serve_ctx_init(Model *m, ServeCtx *s, const char *snap, int slot, in
     if(slot==0) snprintf(s->kv.disk_path,sizeof(s->kv.disk_path),"%s/.coli_kv",snap);
     else snprintf(s->kv.disk_path,sizeof(s->kv.disk_path),"%s/.coli_kv.%d",snap,slot);
     s->len=kv_disk_load(m,s->hist,maxctx); if(s->len>0) s->first=0;
+#ifdef COLI_CUDA
+    if(s->len>0) kv_ragged_invalidate(m,&s->kv,0);
+#endif
 }
 
 static void serve_ctx_free(Model *m, ServeCtx *s){
@@ -11550,6 +11574,7 @@ static void glm_unpark(Model *m, ServeCtx *sc, int maxctx){
 #endif
 #ifdef COLI_CUDA
         glmu_host_rows(m,&sc->kv,0);
+        kv_ragged_invalidate(m,&sc->kv,0);
 #endif
         kv_disk_truncate(m,g_glm_park_from);   /* the next append writes the conversation's rows past it */
     }
@@ -11786,6 +11811,9 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
         /* kept parked from the last request: the disk's rows past this prefix are no longer the
          * conversation's either, so its return truncates from here */
         if(g_glm_park.on && prefix<g_glm_park_from) g_glm_park_from=prefix;
+#ifdef COLI_CUDA
+        kv_ragged_invalidate(m,&sc->kv,prefix);
+#endif
         kv_disk_truncate(m,sc->len); }
     /* Cross-slot prefix adoption (COLI_KV_SHARE=1): if another slot's history
      * shares a longer prefix with this prompt, copy its KV rows instead of
@@ -11814,6 +11842,7 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
 #endif
 #ifdef COLI_CUDA
             glmu_host_rows(m,&sc->kv,from);
+            kv_ragged_invalidate(m,&sc->kv,from);
 #endif
             sc->len=blen;
             if(m->has_mtp) m->kv_start[cc->n_layers]=-1;   /* MTP rows are per-slot decode state */
