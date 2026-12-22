@@ -130,7 +130,8 @@ model needed): the products at 1 to 8 rows in every type, the hyper-connection r
 shared and routed experts and their sum, DeltaNet with its snapshots (bit-exact) and the attention.
 With Metal on, prompt chunks are 2048 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
 `Q38_PREFILL_WORKSPACE_MIB=1536`) instead of 32, so each expert meets its rows together;
-a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`), each group's
+a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`; half the cache
+when it holds fewer than two groups), each group's
 cache misses read from disk while the GPU computes the group before (`Q38_METAL_PIPE=0`: every
 read first, then one GPU run). Qwen4-35B-A3B IQ4_XS on an M2 Max 32 GB, a 2062-token prompt at
 a cap of 169: 11.0 s to the first token before, 9.8 s with the overlap, 9.0 s with 2048-row
@@ -144,6 +145,21 @@ of float sums (the CPU also rounds activations to int8, the GPU does not). The w
 reads stay resident (a residency set on the queue, macOS 15): otherwise each command buffer made
 them resident again, about 30 ms a layer's experts when memory is short. `Q38_METAL_RESIDENT=0`
 turns that off.
+
+`Q38_METAL_AHEAD=1` (0, off): once a layer's routed experts are done, four reader threads read the
+next layer's uncached experts into a buffer while the GPU computes, and the GPU reads them there in
+place as it reads the cache slots (the same bytes, the same kernels). It reads with a GGUF and
+`Q38_METAL_PIPE` on, when a prompt chunk of the layer before used at least three quarters of the
+experts (with fewer, the layer leaves too many of the reads unused and the prompt comes slower), for a
+layer whose cache holds at least two experts but not all of them, and whose experts' types the GPU
+reads; not for the layers the Vulkan tier takes nor the one after them, nor while the routed experts'
+input statistics are collected, nor for the first layer of a forward, which no layer before asks for
+(each segment of a served prompt is a forward). The buffer, one a process at the largest layer's
+size, is outside `--ram`: 562 MiB for Qwen4-35B-A3B UD-Q4_K_M, so leave it off on an 8 GB Mac; under
+the free-RAM floor plus the buffer it stays off, with one line on stderr. The experts it serves do not
+enter the cache, so after a long prompt the first tokens find it cold and come a little slower. With
+`COLI_TIMERS=1` a command-line run ends with a `[qwen38 read-ahead]` line: the experts read ahead,
+and those no route took (the last layer held is not counted).
 
 Measured on an M2 Max (32 GB, Qwen4-35B-A3B UD-Q4_K_XL, 2624-token prompt): first token 107-123 s
 on the CPU, 11 s with Metal (20 s before the hyper-connection reads went to the GPU and the
@@ -184,6 +200,12 @@ the step's single command buffer, 18 GB made resident at once took 20 s.
 `Q38_METAL_DN_CHUNK=1` runs the DeltaNet recurrence in its chunked form (chunks of 16 tokens, a
 triangular solve each) instead of the token scan: the same values to float rounding, but slower
 there (15 against 8 ms for 1024 rows), the scan's 32 heads already filling the GPU.
+
+`Q38_METAL_POLL_US=<us>` (off by default) has the CPU poll for the end of the command buffers it
+waits on instead of sleeping in `waitUntilCompleted`, which can return well after a short command
+buffer is done: each command buffer signals a shared event as its last command, and a wait checks
+the event every `Q38_METAL_POLL_STEP_US` microseconds (25) for up to `<us>`, then falls back to
+`waitUntilCompleted`. It costs some CPU time while it polls.
 
 The Metal kernels decode the i-quants of 256-weight blocks too (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
 IQ3_S, with the CPU decoder's arithmetic; their grids are compiled into the kernels from `ggml_grids.h`),
@@ -1409,3 +1431,18 @@ every run that links it, so a text-only run sets `Q38_VISION=0` or
 `Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
 checkpoint, and a copy of the checkpoint without it plus the same tower written
 as an mmproj.
+
+## Calibrating Metal keep-alive on Apple Silicon
+
+Qwen4 can use a second Metal queue to keep the GPU active during decode. This uses the technique described by [Michele Piperno](https://github.com/JustVugg/colibri/issues/2426#issuecomment-7677124278). The normal engine default is off. `Q38_METAL_KEEPALIVE_MS` accepts an idle window of 1–1000 milliseconds. After that window the worker sleeps until the next decode submission.
+
+Build `qwen38` with `make -C c qwen38 METAL=1`. For energy measurements supply the optional macmon executable (its JSON pipe reports CPU and GPU watts). From the repository root:
+
+```sh
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority energy
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority speed --run prompt.txt
+```
+
+Use the cache cap appropriate to your model and memory budget. The first call runs 18 fresh greedy 160-token decodes in six rounds, one for each ordering of standard Metal, polled wait and 200 ms keep-alive. It checks matching output hashes before saving the measurements. The balanced priority selects [Michele Piperno’s polled wait](https://github.com/JustVugg/colibri/discussions/208#discussioncomment-20477427) (3000 µs window, 25 µs step, keep-alive off). Use `--priority balanced` to run it. The speed policy maximizes median decode tok/s. The energy policy minimizes median CPU-plus-GPU joules per output token and uses standard Metal if power coverage is insufficient. Supply `--meter /path/to/macmon` for a non-default installation.
+
+Profiles live in `~/Library/Caches/colibri/qwen4-metal`. The key includes the Mac identity, OS version, engine and GGUF file metadata, model configuration, thread and engine tuning settings, cache cap and meter. Selecting a different priority reuses the saved trials. Use `--refresh` to replace the measurements or `--cache` to select a different local cache directory.

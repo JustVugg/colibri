@@ -666,3 +666,10 @@ compared layer by layer this way.
 - A `STOP` or `CANCEL` sent during a prompt takes effect once the prompt is
   read: the graph does not poll controls between layers as the CPU engine does
   ([serve_protocol.md](serve_protocol.md)).
+
+
+## Concurrent text generation
+
+Set `COLIBRI_QWEN_BATCH=1` and `KV_SLOTS=2` through `6` to opt in to a shared Metal graph. Each slot reserves its own KV cache and DeltaNet state for the configured `Q36_MAXT`. Weights and the expert cache are shared. Metal multislot decoding disables MTP.
+
+By default, the engine processes each prompt in full. Set `COLIBRI_PREFILL_CHUNK` to a positive token count to interleave prompt blocks with decoding for active requests. Smaller blocks trade prompt throughput for more frequent opportunities to emit text.

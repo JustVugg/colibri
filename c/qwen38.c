@@ -1157,7 +1157,7 @@ static void q38_validate_ids(const Cfg *c, const int *ids, int count,
  * default 2, the depth measured fastest on a Ryzen 8700GE, CPU and Vulkan chain
  * alike, docs/speculative.md, and 1 where q38_mtp_igpu_defaults sets it; 0 or
  * auto lets the gate pick); prompt-lookup drafts under
- * COLI_LOOKUP=1, up to COLI_LOOKUP_DRAFTS (1..5, default 5); the forced modes
+ * COLI_LOOKUP=1, up to COLI_LOOKUP_DRAFTS (1..5, default 5, 4 in a METAL=1 build); the forced modes
  * the tests use (Q38_MTP_FORCE, COLI_LOOKUP_FORCE), and COLI_SPEC_GATE=0,
  * which drafts every proposal in full. */
 static int q38_spec_force_mode(const char *name, const char *value, int max_row, int lookup, int *row) {
@@ -1209,7 +1209,13 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
         else { fprintf(stderr, "Q38_MTP_DRAFTS must be 1 to %d, or 0 (auto: the gate picks)\n", dmax); exit(1); }
     }
     sp.lookup = q38_env_bool("COLI_LOOKUP", 1);   /* on by default, always gated (docs/speculative.md) */
+#ifdef Q38_METAL
+    /* 4: the Metal decode chain keeps 4 DeltaNet snapshots, so a verify of 5 drafts ran on the CPU,
+     * whose sums round otherwise, and the text hung on the gate's timings */
+    sp.lookup_max = q38_env_positive_int("COLI_LOOKUP_DRAFTS", 4, Q38_SPEC_ROWS - 1);
+#else
     sp.lookup_max = q38_env_positive_int("COLI_LOOKUP_DRAFTS", 5, Q38_SPEC_ROWS - 1);
+#endif
     sp.lk_force = q38_spec_force_mode("COLI_LOOKUP_FORCE", getenv("COLI_LOOKUP_FORCE"), Q38_SPEC_ROWS - 1, 1,
                                       &sp.lk_force_row);
     spec_gate_init(&sp.gate, !q38_env_bool("COLI_SPEC_GATE", 1));
