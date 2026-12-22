@@ -104,6 +104,8 @@ typedef struct {
     int dn_where, host_zero, snap_valid;
     CcBuf *hyper, *hn, *low, *mix, *mixed, *inj_a, *inj_m, *blk, *q, *k, *v, *ip, *ctx, *qsc, *sel;
     CcBuf *hyper_all;                          /* every row's streams through a prompt run layer by layer (q38cc_forward_lm) */
+    CcBuf *hyf;                                /* a chunk's streams in floats where hyper_all keeps BF16 (h16: q38cc_hw_in) */
+    int h16, hw_off, hw_n;                     /* hyper_all's values BF16 bits; the chunk q38cc_hw_in put in hyf */
     const float *lz_h; int lz_n;               /* q38cc_streams_lazy: the host rows whose final streams stay in hyper_all */
     /* the streams the hyper-connections read and write (q38cc_gr_read, q38cc_gr_apply, q38cc_ple):
      * hyper, or (hyp) a prompt chunk's rows of hyper_all from row hoff, in place */
@@ -182,7 +184,7 @@ typedef struct {
     CcBuf *hns; size_t hns_xo; int hns_use, hns_tag[64], hns_n[64];
     CcBuf *hns_inj; int hns_q[64];   /* chunk k's apply wrote down's int8 tiles where its f16 rows go and inject's sums at hns_inj[hoff C] */
     int qsc_in_carve; unsigned long long qsc_carved;   /* mirror growths that carved a chunk's QSA scores with them (Q38_QSC_CARVE) */
-    unsigned long long hc_apn, hc_segn, hc_apq, hc_segq;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's; of the chunks', from int8 tiles) */
+    unsigned long long hc_apn, hc_segn, hc_apq, hc_segq, hc_bf16_segs;   /* hyper-connection reads from rows their apply normed (a chunk's, a segment's; of the chunks', from int8 tiles) */
     unsigned long long l1_async;   /* the segments whose last layer took that */
     pthread_t l1_th; int l1_live, l1_n, l1_W; float *l1_dst; const float *l1_src;   /* hyps' copy to the caller's rows (q38cc_l1_start) */
     CcBuf *cs2, *pcs2, *kvd2, *emb2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs, kvd and emb (q38cc_lm_pipe) */
@@ -1489,13 +1491,13 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
 static size_t q38cc_lstride(const Q38CChain *ch, int i);
 static size_t q38cc_mirror_give(Q38CChain *ch, Model *m) {
     if (ch->lend_base) return 0;
-    CcBuf **b[] = {&ch->hyper_all, &ch->mg_x, &ch->mg_y, &ch->mg_inj, &ch->mg_ids, &ch->mg_w, &ch->mg_hid, &ch->hns, &ch->hns_inj};
+    CcBuf **b[] = {&ch->hyper_all, &ch->mg_x, &ch->mg_y, &ch->mg_inj, &ch->mg_ids, &ch->mg_w, &ch->mg_hid, &ch->hns, &ch->hns_inj, &ch->hyf};
     size_t n = 0;
     /* the rows the host still waits for come down first (q38cc_streams_lazy) */
     if (ch->lz_h && ch->hyper_all && !cc_lost() && cc_read(ch->hyper_all, 0, (float *)ch->lz_h, (size_t)ch->lz_n * m->c.hc_width * 4)) ch->lazy_back++;
     cc_finish();
     for (size_t k = 0; k < sizeof b / sizeof *b; k++) { if (*b[k]) { n += cc_bytes(*b[k]); cc_free(*b[k]); *b[k] = NULL; } }
-    ch->mg_cap = 0; ch->mg_wide = 0; ch->lz_h = NULL;
+    ch->mg_cap = 0; ch->mg_wide = 0; ch->lz_h = NULL; ch->h16 = 0;
     n += cc_moe_scratch_trim();
     return n;
 }
@@ -2197,6 +2199,35 @@ static int q38cc_push_state(Q38CChain *ch, Model *m, int pos_base) {
 /* ---- pieces ---------------------------------------------------------------------- */
 static CcBuf *q38cc_hb(const Q38CChain *ch) { return ch->hyp ? ch->hyp : ch->hyper; }
 static int q38cc_ho(const Q38CChain *ch, int W) { return ch->hyp ? ch->hoff * W : 0; }
+/* Q38_HC_BF16 (on, coli_hip.dll's host): a prompt run layer by layer keeps its rows' streams in hyper_all as BF16 bits, a
+ * float's top half rounded to nearest even as each op stores it, the ops' arithmetic in floats: half the bytes for the ops
+ * that read and write them most, a chunk's apply and its next read's norm (apply_norm_rq, apply_norm_r) and the up
+ * projection's mix (matmul_hcmix_r). The others (the first layer's read, the PLE layer's, the last layer's apply and the
+ * final read, a chunk of 8 rows or fewer) take the chunk's rows into floats in hyf and back (q38cc_hw_in, q38cc_hw_out).
+ * A 10675-token prompt on a Radeon 8060S 4.15 -> 4.08 s; the words of an answer may change, as BF16 rounds the streams */
+static int q38cc_hc_bf16_on(void) {
+#ifdef COLI_HIP_DLL
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_HC_BF16"); on = !(e && *e == '0'); }
+    return on;
+#else
+    return 0;
+#endif
+}
+/* the chunk's streams (n rows at hoff) into floats in hyf, the ops then read and write those: 2 done, 1 nothing to do (the
+ * streams floats, or already there), 0 failed */
+static int q38cc_hw_in(Q38CChain *ch, int n, int W) {
+    if (!ch->h16 || ch->hyp != ch->hyper_all) return 1;
+    if (!ch->hyf || !cc_copy_h16(ch->hyf, 0, ch->hyper_all, (size_t)ch->hoff * W, (size_t)n * W, 0)) return 0;
+    ch->hw_off = ch->hoff; ch->hw_n = n; ch->hyp = ch->hyf; ch->hoff = 0;
+    return 2;
+}
+/* back from q38cc_hw_in's w (2: the rows in hyf), the floats into hyper_all's BF16 where the ops wrote them (back) */
+static int q38cc_hw_out(Q38CChain *ch, int w, int W, int back) {
+    if (w != 2) return 1;
+    ch->hyp = ch->hyper_all; ch->hoff = ch->hw_off;
+    return !back || cc_copy_h16(ch->hyper_all, (size_t)ch->hoff * W, ch->hyf, 0, (size_t)ch->hw_n * W, 1);
+}
 /* gr_read with the apply before it in its norm's launch (pe: the apply's ew, with a, b, cb, e): a decode step's or a
  * verify's rows (cc_apply_norm_q, the same bits as the apply then the norm); -1 where that was not taken and nothing was
  * launched (the caller's apply then q38cc_gr_read), else gr_read's own result */
@@ -2253,8 +2284,21 @@ static int q38cc_hns_has(const Q38CChain *ch, size_t norm_off, int n) {
     const int k = ch->hoff / ch->rows;
     return k >= 0 && k < 64 && ch->hns_tag[k] == (int)norm_off + 1 && ch->hns_n[k] == n;
 }
+static int q38cc_gr_read_x0(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
+                            const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e);
+/* BF16 streams (h16): a read whose norm the chunk's apply made reads them (the mix from hyper_all's BF16), any other (and
+ * an apply before it, pe) from the chunk's floats in hyf, written back after an apply */
 static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
                            const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e) {
+    if (!ch->h16 || ch->hyp != ch->hyper_all || (!pe && n > 8 && q38cc_hns_has(ch, norm_off, n)))
+        return q38cc_gr_read_x0(ch, m, g, norm_off, n, inj, pe, a, b, cb, e);
+    const int W = m->c.hc_width, w = q38cc_hw_in(ch, n, W);
+    if (!w) return 0;
+    const int r = q38cc_gr_read_x0(ch, m, g, norm_off, n, inj, pe, a, b, cb, e);
+    return q38cc_hw_out(ch, w, W, pe && r > 0) ? r : 0;
+}
+static int q38cc_gr_read_x0(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
+                            const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
     CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
     /* a segment's chunk whose apply made this norm (q38cc_lm_apply): the read from its f16 rows and factors */
@@ -2348,8 +2392,10 @@ static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t nor
 }
 static int q38cc_gr_apply(Q38CChain *ch, Model *m, CcBuf *inj, int n) {
     Cfg *c = &m->c;
+    const int w = q38cc_hw_in(ch, n, c->hc_width);   /* BF16 streams: the apply on the chunk's floats */
+    if (!w) return 0;
     CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
-    return cc_ew(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap);
+    return cc_ew(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap) && q38cc_hw_out(ch, w, c->hc_width, 1);
 }
 /* gr_apply (inj_ap) then gr_read of g: one launch for the apply and the norm where the backend takes it */
 static int q38cc_apply_read(Q38CChain *ch, Model *m, CcBuf *inj_ap, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
@@ -2875,7 +2921,12 @@ static ColiCudaTensor *q38cc_tb(Q38CChain *ch, Q38Weight *w) {
     w->cc = t;
     return t;
 }
-static int q38cc_ple(Q38CChain *ch, Model *m, int n, int c0, int ns) {
+static int q38cc_ple_x(Q38CChain *ch, Model *m, int n, int c0, int ns);
+static int q38cc_ple(Q38CChain *ch, Model *m, int n, int c0, int ns) {   /* BF16 streams: the PLE on the chunk's floats */
+    const int W = m->c.hc_width, w = q38cc_hw_in(ch, n, W);
+    return w && q38cc_ple_x(ch, m, n, c0, ns) && q38cc_hw_out(ch, w, W, 1);
+}
+static int q38cc_ple_x(Q38CChain *ch, Model *m, int n, int c0, int ns) {
     Cfg *c = &m->c; Layer *l = &m->L[c->ple_layer];
     int W = c->hc_width, H = c->hidden, E = c->ngram_heads * c->ngram_head_dim;
     size_t pc = q38cc_ple_cells(c);
@@ -2921,12 +2972,14 @@ static int q38cc_shared(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
 static int q38cc_moe_apply(Q38CChain *ch, Model *m, int n, CcBuf *routed) {
     Cfg *c = &m->c;
     if (!cc_side_join()) return 0;   /* the shared expert's branch (q38cc_dm_route), where it had one */
+    const int w = q38cc_hw_in(ch, n, c->hc_width);   /* BF16 streams: the apply on the chunk's floats */
+    if (!w) return 0;
     CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
                q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
-    if (cc_ew(q38cc_hb(ch), ch->inj_m, routed, ch->ds, ch->sgd, &cb)) return 1;
+    if (cc_ew(q38cc_hb(ch), ch->inj_m, routed, ch->ds, ch->sgd, &cb)) return q38cc_hw_out(ch, w, c->hc_width, 1);
     if (cc_lost()) return 0;
     CcEw c1 = {CC_EW_COMBINE, n * c->hidden, c->hidden, 1, 1 | 2 | 4 | 8, 1, 0, 0, 0, 0, 0, 1.f};
-    return cc_ew(ch->blk, NULL, routed, ch->ds, ch->sgd, &c1) && q38cc_gr_apply(ch, m, ch->inj_m, n);
+    return cc_ew(ch->blk, NULL, routed, ch->ds, ch->sgd, &c1) && q38cc_gr_apply(ch, m, ch->inj_m, n) && q38cc_hw_out(ch, w, c->hc_width, 1);
 }
 /* moe_apply then gr_read of g: one launch for the combine, the apply and the norm where the backend takes it */
 static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, GatedResidual *g, size_t norm_off, CcBuf *inj) {
@@ -4038,6 +4091,7 @@ static void q38cc_lend_back(Q38CChain *ch, Model *m) {
     cc_free(ch->hyper_all); cc_free(ch->mg_x); cc_free(ch->mg_y); cc_free(ch->mg_inj); cc_free(ch->mg_ids); cc_free(ch->mg_w); cc_free(ch->mg_hid);
     ch->hyper_all = ch->mg_x = ch->mg_y = ch->mg_inj = ch->mg_ids = ch->mg_w = ch->mg_hid = NULL; ch->mg_cap = 0; ch->mg_wide = 0;
     cc_free(ch->hns); ch->hns = NULL; ch->hns_use = 0;
+    cc_free(ch->hyf); ch->hyf = NULL; ch->h16 = 0;
     cc_free(ch->hns_inj); ch->hns_inj = NULL;
     if (alive) (void)cc_moe_scratch_lend(NULL, 0);   /* the backend's scratch its own again (q38cc_forward_lm's loan) */
     char *base = ch->lend_base; const size_t bytes = ch->lend_bytes, limit = ch->ar_bytes;
@@ -7693,7 +7747,20 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
         const int lazy = want_streams && g_q38cc_streams_lazy && q38cc_lazy_on() && g0 + gn >= S;   /* the last segment's streams stay */
         const int one = g_q38cc_hyper_one;   /* the rows' first stream only: the chain writes it into each */
         int up = q38cc_frame_begin(ch);
-        if (up && one > 1) {
+        /* BF16 streams where hyf holds a chunk's floats and nothing reads the streams as floats between the ops (the
+         * drafter's taps); each chunk's rows written into hyf, then hyper_all's BF16 from them */
+        if (ch->hyper_all && ch->h16) (void)cc_buf_half(ch->hyper_all, 0);
+        ch->h16 = up && q38cc_hc_bf16_on() && !q38cc_df(m) && ch->hyper_all && cc_bytes(ch->hyper_all) >= (size_t)gn * W * 4 &&
+                  cc_reserve(&ch->hyf, (size_t)rows * W * 4, CC_DEV) && cc_buf_half(ch->hyper_all, 1);
+        if (ch->h16) {
+            for (int r0 = 0; up && r0 < gn; r0 += rows) {
+                const int nr = gn - r0 < rows ? gn - r0 : rows;
+                const int wr = one > 1 ? cc_write_rep(ch->hyf, 0, (size_t)W, hyper_h + (size_t)(g0 + r0) * W, (size_t)W, (size_t)(W / one), nr, one)
+                                       : cc_write(ch->hyf, 0, hyper_h + (size_t)(g0 + r0) * W, (size_t)nr * W * 4);
+                up = wr > 0 && cc_copy_h16(ch->hyper_all, (size_t)r0 * W, ch->hyf, 0, (size_t)nr * W, 1);
+            }
+            ch->hc_bf16_segs++;
+        } else if (up && one > 1) {
             int wr = cc_write_rep(ch->hyper_all, 0, (size_t)W, hyper_h + (size_t)g0 * W, (size_t)W, (size_t)(W / one), gn, one);
             if (wr < 0) {   /* the streams in mapped memory (COLI_CUDA_CHAIN_LM_MAPPED): the host writes the copies, no frame reading them */
                 float *d = (float *)cc_ptr(ch->hyper_all);
@@ -7831,10 +7898,14 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 /* the streams down (q38cc_forward reserved hypd): a lazy segment's last row only */
                 const int last_in = c0 <= S - 1 && S - 1 < c0 + n;
                 const int def = async_ok && c0 < ge;   /* this chunk without its own wait */
-                if (ok && want_streams && i == L - 1 && !lazy)
-                    ok = def ? cc_copy(ch->hyps, (size_t)(c0 - g0) * W, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W)
-                             : cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W);
-                if (ok && want_streams && i == L - 1 && lazy && last_in) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(S - 1 - g0) * W, (size_t)W);
+                if (ok && want_streams && i == L - 1 && !lazy)   /* BF16 streams: back into floats */
+                    ok = def ? (ch->h16 ? cc_copy_h16(ch->hyps, (size_t)(c0 - g0) * W, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W, 0)
+                                        : cc_copy(ch->hyps, (size_t)(c0 - g0) * W, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W))
+                             : (ch->h16 ? cc_copy_h16(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W, 0)
+                                        : cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W));
+                if (ok && want_streams && i == L - 1 && lazy && last_in)
+                    ok = ch->h16 ? cc_copy_h16(ch->hypd, 0, ch->hyper_all, (size_t)(S - 1 - g0) * W, (size_t)W, 0)
+                                 : cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(S - 1 - g0) * W, (size_t)W);
                 int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = n - lo0;
                 if (ok && i == L - 1 && lo0 < n && c0 + n > S - nlogits) {
                     int dst = c0 + lo0 - (S - nlogits);
@@ -7930,6 +8001,14 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     }
     ch->lm_pick_ms += (now_s() - t_pick) * 1e3;
     memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * V * sizeof(float));
+    if (want_streams && g_q38cc_streams_lazy && q38cc_lazy_on() && ch->h16) {   /* BF16 streams: the rows that wait, floats */
+        const int g0 = (S - 1) / SEG * SEG;
+        CcBuf *f = NULL;
+        if (!q38cc_frame_begin(ch) || !cc_reserve(&f, (size_t)(S - g0) * W * 4, CC_DEV) ||
+            !cc_copy_h16(f, 0, ch->hyper_all, 0, (size_t)(S - g0) * W, 0) || !cc_submit(1)) { cc_free(f); return q38cc_lm_stop(ch, __LINE__, -1); }
+        (void)cc_buf_half(ch->hyper_all, 0);
+        cc_free(ch->hyper_all); ch->hyper_all = f; ch->h16 = 0;
+    }
     if (want_streams && g_q38cc_streams_lazy && q38cc_lazy_on()) {   /* the last segment's rows wait in hyper_all */
         const int g0 = (S - 1) / SEG * SEG;
         ch->lz_h = hyper_h + (size_t)g0 * W; ch->lz_n = S - g0;
@@ -9272,6 +9351,9 @@ static void q38cc_report(Model *m) {
                         "%llu of a layer-major segment's chunk (Q38_HC_SEG_NORM); %llu with down's int8 tiles and inject's sums from "
                         "that pass (COLI_CUDA_APPLY_NORM_RQ=0: from f16 rows), %llu of the segments' chunks\n", ch->hc_apn, ch->hc_segn,
                 ch->hc_apq, ch->hc_segq);
+    if (ch->hc_bf16_segs)
+        fprintf(stderr, "[chain] qwen38: Q38_HC_BF16: %llu layer-major segments with their streams in BF16 (Q38_HC_BF16=0: floats)\n",
+                ch->hc_bf16_segs);
     if (ch->hc_ronly)
         fprintf(stderr, "[chain] qwen38: Q38_HC_RONLY: %llu hyper-connection reads of a prompt chunk with hn never in floats (the norm's "
                         "factors and f16 copy, the mix from the residual)\n", ch->hc_ronly);

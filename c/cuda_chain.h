@@ -857,6 +857,11 @@ typedef struct ColiCudaChainOps {
      * -1 not taken (nothing launched) */
     int  (*dnconv_rec)(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, const CcDnConv *cp,
                        const CcDnRec *p);
+    /* buf_half: b's values BF16 bits (on) or floats (0): only the ops that read them as such take it (apply_norm_rq,
+     * apply_norm_r, matmul_hcmix_r, copy_h16), any other stops the chain; copy_h16: n values from src at soff into dst at
+     * doff, floats into BF16 (to_half: rounded to nearest even) or BF16 into floats. 1 done, 0 failed */
+    int  (*buf_half)(CcBuf *b, int on);
+    int  (*copy_h16)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -923,6 +928,14 @@ static inline int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, 
 static inline int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, norm_r) + sizeof o->norm_r && o->norm_r ? o->norm_r(x, w, y, p) : -1;
+}
+static inline int cc_buf_half(CcBuf *b, int on) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, buf_half) + sizeof o->buf_half && o->buf_half ? o->buf_half(b, on) : 0;
+}
+static inline int cc_copy_h16(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, copy_h16) + sizeof o->copy_h16 && o->copy_h16 ? o->copy_h16(dst, doff, src, soff, n, to_half) : 0;
 }
 static inline int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
     const ColiCudaChainOps *o = cc_ops();

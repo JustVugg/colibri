@@ -60,8 +60,8 @@ extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, 
 extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_gemm_q8t_async(ColiCudaTensor *t, float *y_dev, const void *xt_dev, int S, void *stream);
 extern "C" const void *coli_cuda_tensor_few_q8(ColiCudaTensor *t);
-extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
-                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream);
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const void *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream, int rh);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream);
 extern "C" int coli_cuda_moe_cols_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
@@ -85,7 +85,8 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; };   /* view: memory the caller owns */
+struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; int half; };   /* view: memory the caller owns;
+                                                                                                    * half: its values BF16 bits (buf_half) */
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -245,11 +246,21 @@ static void cc_down_access(const CcBuf *b) {
         (void)cc_join_down(&g_cc[g_cur]);
 }
 unsigned grid1(size_t n, unsigned block) { size_t g = (n + block - 1) / block; return g > 0x7fffffffu ? 0x7fffffffu : (unsigned)g; }
+/* a buffer of BF16 values (buf_half: a prompt's streams) reaches only the ops that read it as such (hpw); any other op that
+ * asks for its floats stops the chain, once said */
+int g_half_pass = 0;
+static void cc_half_trip(const CcBuf *b) {
+    static int said = 0;
+    if (!said++) fprintf(stderr, "[chain] a buffer of BF16 values (%zu bytes) asked for as floats: the chain stops\n", b->bytes);
+    if (g_cur >= 0) g_cc[g_cur].lost = 1;
+}
 const float *fp(const CcBuf *b) {
+    if (b && b->half && !g_half_pass) cc_half_trip(b);
     if (b && b->kind == CC_DOWN) cc_down_access(b);
     return b ? b->d : nullptr;
 }
 float *fpw(CcBuf *b) {
+    if (b && b->half && !g_half_pass) cc_half_trip(b);
     if (b && g_cur >= 0 && g_cc[g_cur].device_profile) {
         cc_down_access(b);
         coli_cuda_qx_invalidate(b->dev, b->d, b->bytes / sizeof(float));
@@ -257,6 +268,9 @@ float *fpw(CcBuf *b) {
     return b ? b->d : nullptr;
 }
 }
+
+static unsigned short *hpw(CcBuf *b) { g_half_pass = 1; float *p = fpw(b); g_half_pass = 0; return reinterpret_cast<unsigned short *>(p); }
+static const unsigned short *hp(const CcBuf *b) { g_half_pass = 1; const float *p = fp(b); g_half_pass = 0; return reinterpret_cast<const unsigned short *>(p); }
 
 /* ---- kernels: shaders/chain_*.comp, line for line --------------------------- */
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
@@ -589,6 +603,34 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_w(const float *x, con
  * 40,000 segments of 2048 a site) */
 /* the backend's hcg_h: a float to the nearest half, within its range, a NaN staying one (hcm_half_k's rounding) */
 __device__ __forceinline__ __half cc_h16(float f) { return __float2half_rn(f != f ? f : fminf(fmaxf(f, -65504.f), 65504.f)); }
+/* four values of a prompt's streams, floats or BF16 bits (buf_half: a float's top half rounded to nearest even as it is
+ * stored, read back exactly; the arithmetic stays in floats) */
+typedef unsigned short cc_bf16;
+__device__ __forceinline__ unsigned cc_bf16_bits(float x) { const unsigned u = __float_as_uint(x); return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16; }
+__device__ __forceinline__ float4 cc_ld4(const float *p) { return *reinterpret_cast<const float4 *>(p); }
+__device__ __forceinline__ float4 cc_ld4(const cc_bf16 *p) {
+    const uint2 u = *reinterpret_cast<const uint2 *>(p);
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+}
+__device__ __forceinline__ void cc_st4(float *p, float4 v) { *reinterpret_cast<float4 *>(p) = v; }
+__device__ __forceinline__ void cc_st4(cc_bf16 *p, float4 v) {
+    *reinterpret_cast<uint2 *>(p) = make_uint2(cc_bf16_bits(v.x) | (cc_bf16_bits(v.y) << 16), cc_bf16_bits(v.z) | (cc_bf16_bits(v.w) << 16));
+}
+/* n values between floats and BF16 bits (to_half: cc_bf16_bits' rounding; else exact), four a thread where both ends allow */
+template<bool TO_HALF>
+__global__ static void __launch_bounds__(256) cc_h16_copy_k(void *__restrict__ dst, const void *__restrict__ src, long long n) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (4 * i >= n) return;
+    if (4 * i + 4 <= n) {
+        if (TO_HALF) cc_st4(reinterpret_cast<cc_bf16 *>(dst) + 4 * i, cc_ld4(reinterpret_cast<const float *>(src) + 4 * i));
+        else cc_st4(reinterpret_cast<float *>(dst) + 4 * i, cc_ld4(reinterpret_cast<const cc_bf16 *>(src) + 4 * i));
+        return;
+    }
+    for (long long k = 4 * i; k < n; k++) {
+        if (TO_HALF) reinterpret_cast<cc_bf16 *>(dst)[k] = (cc_bf16)cc_bf16_bits(reinterpret_cast<const float *>(src)[k]);
+        else reinterpret_cast<float *>(dst)[k] = __uint_as_float((unsigned)reinterpret_cast<const cc_bf16 *>(src)[k] << 16);
+    }
+}
 /* yh: each output also as a half at its index (norm_half: the f16 copy hcm_half_k would make of y for the GEMM after) */
 __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict__ x, const float *__restrict__ w,
                                                          float *__restrict__ y, CcNorm p, __half *__restrict__ yh) {
@@ -7136,8 +7178,10 @@ static int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off
     if ((R_off + (size_t)n * R_row) * 4 > R->bytes || (size_t)n * C * 4 > r->bytes || (w_off + (size_t)C * H) * 4 > w->bytes ||
         (size_t)n * H * 4 > y->bytes) return 0;
     if (c->lost) return 0;
-    const int k = coli_cuda_tensor_gemm_hcmix_r_async(t, fpw(y), fp(x), fp(R) + R_off, R_row, fp(r), fp(w) + w_off, post, add1, n, H, C, fc,
-                                                      (void *)c->stream);
+    const void *Rp = R->half ? (const void *)(hp(R) + R_off) : (const void *)(fp(R) + R_off);
+    const int k = coli_cuda_tensor_gemm_hcmix_r_async(t, fpw(y), fp(x), Rp, R_row, fp(r), fp(w) + w_off, post, add1, n, H, C, fc,
+                                                      (void *)c->stream, R->half);
+    if (k < 0 && R->half) { cc_half_trip(R); return 0; }   /* the BF16 streams: the backend's mix or nothing */
     if (k > 0) { g_st.matmuls++; g_st.ops++; }
     if (k == 0) c->lost = 1;
     return k;
@@ -8466,7 +8510,8 @@ __global__ static void __launch_bounds__(256) cc_applynorm_r_k(float *__restrict
 /* cc_applynorm_r_k four elements a thread (D a multiple of 4 up to 2048, every offset of whole float4s, the f16 rows' of
  * whole half quads): the rows read and written as float4s, kept in shared memory, the sums of squares from there in
  * cc_norm_wk's order (the same bits) */
-__global__ static void __launch_bounds__(256) cc_applynorm_r4_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+template<typename YT>
+__global__ static void __launch_bounds__(256) cc_applynorm_r4_k(YT *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                                                const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
                                                                const float *__restrict__ w, CcNorm p, float *__restrict__ rout,
                                                                __half *__restrict__ yh) {
@@ -8491,9 +8536,9 @@ __global__ static void __launch_bounds__(256) cc_applynorm_r4_k(float *__restric
                 tv.x = tv.x + gg * c4.x; tv.y = tv.y + gg * c4.y; tv.z = tv.z + gg * c4.z; tv.w = tv.w + gg * c4.w;
             }
         } else tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
-        float4 yv = *reinterpret_cast<const float4 *>(y + xb + d);
+        float4 yv = cc_ld4(y + xb + d);
         yv.x += av * tv.x; yv.y += av * tv.y; yv.z += av * tv.z; yv.w += av * tv.w;
-        *reinterpret_cast<float4 *>(y + xb + d) = yv;
+        cc_st4(y + xb + d, yv);
         *reinterpret_cast<float4 *>(ys + d) = yv;
     }
     __syncthreads();
@@ -8557,9 +8602,13 @@ static int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, co
     if (vec < 0) { const char *ev = getenv("COLI_CUDA_EW_VEC"); vec = !(ev && *ev == '0'); }
     const bool v4 = vec && p->D % 4 == 0 && p->x_off % 4 == 0 && p->x_row % 4 == 0 && p->w_off % 4 == 0 && pe->b_off % 4 == 0 &&
                     pe->c_off % 4 == 0 && (xh_off + (size_t)p->y_off) % 4 == 0 && p->y_row % 4 == 0 && p->y_seg % 4 == 0 &&
-                    ((uintptr_t)fp(w) & 15) == 0 && ((uintptr_t)fp(y) & 15) == 0 && ((uintptr_t)fp(b) & 15) == 0 &&
+                    ((uintptr_t)fp(w) & 15) == 0 && ((uintptr_t)y->d & 15) == 0 && ((uintptr_t)fp(b) & 15) == 0 &&
                     (!cb || ((uintptr_t)fp(cb) & 15) == 0) && ((uintptr_t)fp(xh) & 7) == 0;
-    if (v4) coli_launch(cc_applynorm_r4_k, dim3((unsigned)p->nseg), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+    if (y->half && !v4) { cc_half_trip(y); return 0; }   /* the BF16 streams: the four-value kernel only */
+    if (v4 && y->half)
+        coli_launch((cc_applynorm_r4_k<cc_bf16>), dim3((unsigned)p->nseg), 256, 0, c->stream, hpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                    comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
+    else if (v4) coli_launch((cc_applynorm_r4_k<float>), dim3((unsigned)p->nseg), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
                         comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
     else coli_launch(cc_applynorm_r_k, dim3((unsigned)p->nseg), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
                 comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<__half *>(fpw(xh)) + xh_off);
@@ -8574,7 +8623,8 @@ static size_t cc_q8t_bytes(int S, int K) { return (size_t)((S + 127) / 128) * 8 
  * outputs' f16 values (not written) as int8 tiles into xt, as w8a::quant_k quantizes f16 rows (8 lanes a 32-input block, its
  * absolute maximum over 127), and, iw given, the sums of a Q8_0 matrix of O <= 8 rows of C D inputs into iy: wave o output
  * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes */
-__global__ static void __launch_bounds__(256) cc_applynorm_rq_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+template<typename YT>
+__global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                                                const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
                                                                const float *__restrict__ w, CcNorm p, float *__restrict__ rout,
                                                                int8_t *__restrict__ xt, const uint8_t *__restrict__ iw, int iO,
@@ -8600,9 +8650,9 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(float *__restric
                     tv.x = tv.x + gg * c4.x; tv.y = tv.y + gg * c4.y; tv.z = tv.z + gg * c4.z; tv.w = tv.w + gg * c4.w;
                 }
             } else tv = *reinterpret_cast<const float4 *>(b + pe.b_off + row * pe.D + d);
-            float4 yv = *reinterpret_cast<const float4 *>(y + xb + d);
+            float4 yv = cc_ld4(y + xb + d);
             yv.x += av * tv.x; yv.y += av * tv.y; yv.z += av * tv.z; yv.w += av * tv.w;
-            *reinterpret_cast<float4 *>(y + xb + d) = yv;
+            cc_st4(y + xb + d, yv);
             *reinterpret_cast<float4 *>(ysj + d) = yv;
         }
         __syncthreads();
@@ -8712,11 +8762,16 @@ static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, c
     }
     if ((pe->y_off + (size_t)pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes || (xt_off & 15) ||
         xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (iy_off + (size_t)rows * iO) * 4 > iy->bytes) ||
-        ((uintptr_t)fp(w) & 15) || ((uintptr_t)fp(y) & 15) || ((uintptr_t)fp(b) & 15) || (cb && ((uintptr_t)fp(cb) & 15))) return -1;
+        ((uintptr_t)fp(w) & 15) || ((uintptr_t)y->d & 15) || ((uintptr_t)fp(b) & 15) || (cb && ((uintptr_t)fp(cb) & 15))) return -1;
     if (iw) cc_down_access(iy);
-    coli_launch(cc_applynorm_rq_k, dim3((unsigned)rows), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
-                comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<int8_t *>(fpw(xt)) + xt_off, iwp, iO,
-                iw ? fpw(iy) + iy_off : nullptr);
+    if (y->half)
+        coli_launch((cc_applynorm_rq_k<cc_bf16>), dim3((unsigned)rows), 256, 0, c->stream, hpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                    comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<int8_t *>(fpw(xt)) + xt_off, iwp, iO,
+                    iw ? fpw(iy) + iy_off : nullptr);
+    else
+        coli_launch((cc_applynorm_rq_k<float>), dim3((unsigned)rows), 256, 0, c->stream, fpw(y), fp(a), fp(b), comb && (pe->flags & 2) ? fp(cb) : nullptr,
+                    comb && (pe->flags & 4) ? fp(e) : nullptr, *pe, fp(w), *p, fpw(r) + r_off, reinterpret_cast<int8_t *>(fpw(xt)) + xt_off, iwp, iO,
+                    iw ? fpw(iy) + iy_off : nullptr);
     return launched(c, "apply and norm_rq") ? 1 : 0;
 }
 static int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
@@ -10553,6 +10608,22 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #endif
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4 | CC_MOE_CLAMP | CC_ROUTE_GIVEN; }
+/* buf_half: b's values BF16 bits from now (on) or floats (0); copy_h16: n values from src at soff to dst at doff, floats to
+ * BF16 bits (to_half, dst marked half, cc_bf16_bits' rounding) or back (src marked half, exact). 1 done, 0 failed */
+static int cc_buf_half(CcBuf *b, int on) {
+    if (!b) return 0;
+    b->half = on ? 1 : 0;
+    return 1;
+}
+static int cc_copy_h16(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !dst || !src || (to_half ? !dst->half || src->half : dst->half || !src->half)) return 0;
+    if (!n) return 1;
+    if ((doff + n) * (to_half ? 2 : 4) > dst->bytes || (soff + n) * (to_half ? 4 : 2) > src->bytes) return 0;
+    if (to_half) coli_launch(cc_h16_copy_k<true>, grid1((n + 3) / 4, 256), 256, 0, c->stream, (void *)(hpw(dst) + doff), (const void *)(fp(src) + soff), (long long)n);
+    else coli_launch(cc_h16_copy_k<false>, grid1((n + 3) / 4, 256), 256, 0, c->stream, (void *)(fpw(dst) + doff), (const void *)(hp(src) + soff), (long long)n);
+    return launched(c, "streams to or from BF16");
+}
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
@@ -10654,5 +10725,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_apply_norm_rq,
     cc_matmul_q8t,
     cc_dnconv_rec,
+    cc_buf_half,
+    cc_copy_h16,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

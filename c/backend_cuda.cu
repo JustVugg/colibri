@@ -5768,27 +5768,28 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     return hcmix_go(t, mixed, x, hn, S, H, C, fc, stream, nullptr, nullptr, 1.f, 0, 0);
 }
 #if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
-static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
-                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st);
+static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const void *R, int R_row, const float *r,
+                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st, int rh);
 #endif
-/* the mix from the residual's streams R (rows R_row floats apart) and the norm's r (4 a row) and weights (4 H): hn never
- * written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only. -1 not taken */
-extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
-                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream) {
+/* the mix from the residual's streams R (rows R_row values apart: floats, or BF16 bits where rh) and the norm's r (4 a row)
+ * and weights (4 H): hn never written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only.
+ * -1 not taken */
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const void *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream, int rh) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
 #if HCG_BODY
     if (fault_injected()) return 0;
     if (!t || !mixed || !x || !R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
     DeviceContext *ctx = find_ctx(t->device);
     if (!select_ctx(ctx)) return -1;
-    return pfg_upmix(ctx, t, mixed, x, R, R_row, r, w, post, add1, S, H, C, fc, (cudaStream_t)stream);
+    return pfg_upmix(ctx, t, mixed, x, R, R_row, r, w, post, add1, S, H, C, fc, (cudaStream_t)stream, rh);
 #else
-    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream;
+    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)rh;
     return -1;
 #endif
 #else
-    if (!R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
-    return hcmix_go(t, mixed, x, R, S, H, C, fc, stream, r, w, post, R_row, add1);
+    if (rh || !R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
+    return hcmix_go(t, mixed, x, (const float *)R, S, H, C, fc, stream, r, w, post, R_row, add1);
 #endif
 }
 static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
@@ -6701,8 +6702,12 @@ __global__ static void __launch_bounds__(256) pfg_xh16_k(const float4 *__restric
     const float4 v = x[i];
     xh[i] = make_uint2(bd_h2u(__halves2half2(hcg_h(v.x), hcg_h(v.y))), bd_h2u(__halves2half2(hcg_h(v.z), hcg_h(v.w))));
 }
+/* R floats, or BF16 bits (unsigned short: a prompt's streams the chain keeps so, read back exactly) */
+__device__ __forceinline__ float pfg_rv(const float *R, size_t i) { return R[i]; }
+__device__ __forceinline__ float pfg_rv(const unsigned short *R, size_t i) { return __uint_as_float((unsigned)R[i] << 16); }
+template<typename RT>
 __global__ static void __launch_bounds__(512) pfg_upmix64h_k(const _Float16 *__restrict__ xh, const uint4 *__restrict__ Wh, int I, int H, int S,
-                                                            const float *__restrict__ R, int R_row, const float *__restrict__ r,
+                                                            const RT *__restrict__ R, int R_row, const float *__restrict__ r,
                                                             const float *__restrict__ w, float post, int add1, float fc, float *__restrict__ mixed) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int KC = 64, LD = KC + 8;
@@ -6742,15 +6747,16 @@ __global__ static void __launch_bounds__(512) pfg_upmix64h_k(const _Float16 *__r
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const float wk = w[(size_t)b * H + d], wv = add1 ? 1.f + wk : wk;
-            const float hv = R[tt * R_row + (size_t)b * H + d] * wv * r[tt * 4 + b] * post;
+            const float hv = pfg_rv(R, (size_t)(tt * R_row + (size_t)b * H + d)) * wv * r[tt * 4 + b] * post;
             v += (1.f / (1.f + expf(-acc[b][i]))) * hv;
         }
         mixed[tt * H + d] = v / fc;
     }
 #endif
 }
-static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
-                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st) {
+static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const float *x, const void *Rv, int R_row, const float *r,
+                     const float *w, float post, int add1, int S, int H, int C, float fc, cudaStream_t st, int rh) {
+    const float *R = reinterpret_cast<const float *>(Rv);
     static int on = -1;   /* COLI_CUDA_PFG_UPMIX=0: not taken (the up projection and the mix apart) */
     if (on < 0) { const char *e = getenv("COLI_CUDA_PFG_UPMIX"); on = !(e && *e == '0'); }
     int dev = -1;
@@ -6777,11 +6783,14 @@ static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const 
             coli_launch(pfg_upw16_k, (unsigned)((nw + 255) / 256), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, t->row_words,
                         t->I, 4 * H, Wh);
             coli_launch(pfg_xh16_k, (unsigned)((n4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(x), n4, reinterpret_cast<uint2 *>(xh));
-            coli_launch(pfg_upmix64h_k, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, (const _Float16 *)xh, (const uint4 *)Wh,
-                        t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
+            if (rh) coli_launch(pfg_upmix64h_k<unsigned short>, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, (const _Float16 *)xh,
+                                (const uint4 *)Wh, t->I, H, S, reinterpret_cast<const unsigned short *>(Rv), R_row, r, w, post, add1, fc, mixed);
+            else coli_launch(pfg_upmix64h_k<float>, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, (const _Float16 *)xh,
+                             (const uint4 *)Wh, t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
             return cuda_ok(cudaGetLastError(), "f16 up projection and mix launch (f16 operands)") ? 1 : 0;
         }
     }
+    if (rh) return -1;   /* BF16 streams: pfg_upmix64h_k's or none */
     if (b64 && H % 64 == 0 && t->I % 64 == 0) {
         coli_launch(pfg_upmix64_k, dim3((unsigned)(H / 64), (unsigned)((S + 63) / 64)), 512, 0, st, x, (const bd_u32 *)t->weights, bd_table(ctx),
                     t->fmt, t->row_words, t->I, H, S, R, R_row, r, w, post, add1, fc, mixed);
