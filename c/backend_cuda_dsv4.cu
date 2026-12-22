@@ -1149,7 +1149,7 @@ static int kv_device_ok(int layer, int device) {
  * because nobody has run it.
  *
  * This is a RUNTIME gate and is separate from what the build actually contains:
- * a binary compiled with CUDA_ARCH=portable still has no sm_61 or sm_75 code in
+ * a binary compiled with CUDA_ARCH=portable still has no sm_61, sm_70 or sm_75 code in
  * it. Use CUDA_ARCH=portable-pre-ampere for those cards. Saying yes here for a
  * card the build has no cubin for surfaces as a "no kernel image is available"
  * launch failure, not a wrong answer. */
