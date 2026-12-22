@@ -852,6 +852,11 @@ typedef struct ColiCudaChainOps {
     int  (*apply_norm_rq)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p, CcBuf *r,
                           size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy, size_t iy_off);
     int  (*matmul_q8t)(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n);
+    /* dnconv_rec: dnconv (cp) then dnrec (p) of a prompt chunk's rows, the convolved rows not written (each value convolved
+     * where the recurrence's preparation and rows read it, from in, the ring after them): the same bits. 1 done, 0 failed,
+     * -1 not taken (nothing launched) */
+    int  (*dnconv_rec)(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, const CcDnConv *cp,
+                       const CcDnRec *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -941,6 +946,12 @@ static inline int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBu
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_rq) + sizeof o->apply_norm_rq && o->apply_norm_rq
            ? o->apply_norm_rq(y, a, b, cb, e, pe, w, p, r, r_off, dw, xt, xt_off, iw, iy, iy_off) : -1;
+}
+static inline int cc_dnconv_rec(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y,
+                                const CcDnConv *cp, const CcDnRec *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, dnconv_rec) + sizeof o->dnconv_rec && o->dnconv_rec
+           ? o->dnconv_rec(KD, in, ring, ab, z, st, prm, y, cp, p) : -1;
 }
 static inline int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
     const ColiCudaChainOps *o = cc_ops();

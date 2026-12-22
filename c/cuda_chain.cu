@@ -3194,6 +3194,61 @@ __global__ static void __launch_bounds__(128) cc_dnprep_k(const float *__restric
     bd[2 * i + 1] = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
 }
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+/* a prompt row's convolved value of channel ch, from the raw rows (xin, CcDnConv's in_off / in_row; the rows before the
+ * chunk in the ring) as cc_dnconv_run_k takes it, order 1 (CK 4): its fused products as gfx1151's code of it has them
+ * (w0 v0 rounded, then w3 x, w1 v1, w2 v2 each fused onto it): the same bits, every value of a 7903-row prompt's
+ * layers on a Radeon 8060S */
+__device__ static inline float cc_dnconv4_sum(float w0, float w1, float w2, float w3, float v0, float v1, float v2, float x) {
+    float acc = __fmaf_rn(w3, x, __fmul_rn(w0, v0));
+    acc = __fmaf_rn(w1, v1, acc);
+    return __fmaf_rn(w2, v2, acc);
+}
+__device__ static inline float cc_dnconv4_at(const float *__restrict__ xin, const float *__restrict__ ring,
+                                             const float *__restrict__ w, int ch, int s, const CcDnConv &cp) {
+    auto in = [&](int r) -> float {
+        return r >= 0 ? xin[cp.in_off + (long long)r * cp.in_row + ch] : ring[(long long)cp.ring_off + (long long)ch * 3 + 3 + r];
+    };
+    const float w0 = w[cp.w_off + ch * 4], w1 = w[cp.w_off + ch * 4 + 1], w2 = w[cp.w_off + ch * 4 + 2], w3 = w[cp.w_off + ch * 4 + 3];
+    const float v0 = in(s - 3), v1 = in(s - 2), v2 = in(s - 1), x = in(s);
+    const float acc = cc_dnconv4_sum(w0, w1, w2, w3, v0, v1, v2, x);
+    return acc / (1.f + expf(-acc));
+}
+/* cc_dnprep_k (KD 128) over the raw rows: each q and k value convolved here (cc_dnconv4_at), not read from cv */
+__global__ static void __launch_bounds__(128) cc_dnprep_conv_k(const float *__restrict__ xin, const float *__restrict__ ring,
+        const float *__restrict__ ab, const float *__restrict__ prm, float *__restrict__ qk, float *__restrict__ bd, int nvb,
+        CcDnRec p, CcDnConv cp) {
+    constexpr int KD = 128;
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31;
+    if ((int)blockIdx.x < nvb) {
+        const int g = blockIdx.x * 4 + (threadIdx.x >> 5);
+        if (g >= p.S * 2 * p.KH) return;
+        const int s = g / (2 * p.KH), rem = g - s * 2 * p.KH, isk = rem / p.KH, kh = rem - isk * p.KH;
+        const int c0 = isk * p.Ktot + kh * KD;
+        float xv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) xv[j] = cc_dnconv4_at(xin, ring, prm, c0 + lane + 32 * j, s, cp);
+        /* cc_dnprep_k's sum from 0 in the same order: its first square rounded, each next fused onto it (left to the
+         * compiler, 0 + x0 x0 + x1 x1 fuses x0 x0 onto x1 x1 instead) */
+        float a = __fmul_rn(xv[0], xv[0]);
+        #pragma unroll
+        for (int j = 1; j < 4; j++) a = __fmaf_rn(xv[j], xv[j], a);
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) a += cc_shfl_xor(a, m);
+        const float sc = 1.f / sqrtf(a + 1e-6f) * (isk ? 1.f : p.qscale);
+        float *o = qk + (size_t)g * KD;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) o[lane + 32 * j] = xv[j] * sc;
+        return;
+    }
+    const int i = ((int)blockIdx.x - nvb) * 128 + threadIdx.x;
+    if (i >= p.S * p.VH) return;
+    const int s = i / p.VH, h = i - s * p.VH;
+    const float alog = prm[p.prm_off + h], dtb = prm[p.prm_off + p.VH + h];
+    const float bv = ab[p.b_off + s * p.b_row + h], av = ab[p.a_off + s * p.a_row + h];
+    bd[2 * i] = 1.f / (1.f + expf(-bv));
+    bd[2 * i + 1] = expf(((p.flags & 2) ? alog : -expf(alog)) * cc_softplus(av + dtb));
+}
 /* A prompt chunk's rows on gfx11's waves (wave32), the recurrence with four lanes a column: a block 32 of a value head's
  * columns (VD / 32 blocks a head), lane g of a column holding its state rows 32 g .. 32 g + 31 in registers, so a row
  * needs no barrier: the four k . s and q . s partials meet by shuffles, added in the order 0 + 1 + 2 + 3. q and k
@@ -3209,9 +3264,11 @@ __device__ static inline float cc_quad_bcast(float x) {
 /* DPP: a column's four lanes adjacent (lane & 3 its part), their partials met by DPP broadcasts in the order 0 + 1 + 2 + 3
  * (the same sums as the shuffles' from lanes 8 apart; a 10675-token prompt on a Radeon 8060S 4.53 -> 4.48 s;
  * COLI_CUDA_DNREC_DPP=0 those) */
-template <bool SNAP, bool DPP>
+/* CONV: v convolved here from the raw rows cv (cc_dnconv4_at's expression, the three rows before in registers) */
+template <bool SNAP, bool DPP, bool CONV = false>
 __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__restrict__ cv, const float *__restrict__ qk,
-        const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p) {
+        const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p,
+        const float *__restrict__ ring, const float *__restrict__ cw, CcDnConv cp) {
     constexpr int KD = 128, HT = 4, QRS = 36, QPF = HT * 2 * KD / 4 / 128;
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];
     __shared__ float sgb[2][2][HT];
@@ -3227,6 +3284,13 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
     for (int r = 0; r < 32; r++) sr[r] = st[sb + (size_t)(g * 32 + r) * p.VD];
     float4 pf[QPF];
     float pv[HT], pgb = 0.f;
+    const int vch = 2 * p.Ktot + h * p.VD + col;
+    float ra0 = 0.f, ra1 = 0.f, ra2 = 0.f, cw0 = 0.f, cw1 = 0.f, cw2 = 0.f, cw3 = 0.f;
+    if (CONV && g == 0) {
+        const long long rb = (long long)cp.ring_off + (long long)vch * 3;
+        ra0 = ring[rb]; ra1 = ring[rb + 1]; ra2 = ring[rb + 2];
+        cw0 = cw[cp.w_off + vch * 4]; cw1 = cw[cp.w_off + vch * 4 + 1]; cw2 = cw[cp.w_off + vch * 4 + 2]; cw3 = cw[cp.w_off + vch * 4 + 3];
+    }
     auto fetch = [&](int c) {
         const int t0 = c * HT;
         #pragma unroll
@@ -3241,7 +3305,14 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
             #pragma unroll
             for (int tt = 0; tt < HT; tt++) {
                 const int t = t0 + tt;
-                pv[tt] = t < T ? cv[p.cv_off + (size_t)t * p.cv_row + 2 * p.Ktot + h * p.VD + col] : 0.f;
+                if (CONV) {
+                    if (t < T) {
+                        const float x = cv[p.cv_off + (size_t)t * p.cv_row + vch];
+                        const float acc = cc_dnconv4_sum(cw0, cw1, cw2, cw3, ra0, ra1, ra2, x);
+                        pv[tt] = acc / (1.f + expf(-acc));
+                        ra0 = ra1; ra1 = ra2; ra2 = x;
+                    } else pv[tt] = 0.f;
+                } else pv[tt] = t < T ? cv[p.cv_off + (size_t)t * p.cv_row + vch] : 0.f;
             }
         }
         if (tid < 2 * HT) {
@@ -7935,7 +8006,10 @@ static int cc_dnconv(CcBuf *in, CcBuf *w, CcBuf *ring, CcBuf *out, CcBuf *snap, 
     else coli_launch(cc_dnconv_k<false>, grid1((size_t)p->CD, 64), 64, 0, c->stream, fp(in), fp(w), fpw(ring), fpw(out), fpw(snap), *p);
     return launched(c, "dnconv");
 }
-static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, CcBuf *snap, const CcDnRec *p) {
+/* fc, ring: cv the raw rows, the convolution (CcDnConv fc, its ring) taken in the preparation and the recurrence
+ * (cc_dnconv_rec): only the quad form, -1 elsewhere before anything is launched */
+static int cc_dnrec_x(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, CcBuf *snap, const CcDnRec *p,
+                      const CcDnConv *fc, CcBuf *ring) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !cv || !ab || !z || !st || !prm || !y || !p || p->S < 1 || p->VH < 1 || p->KH < 1 || p->VH % p->KH ||
         p->VD < 1 || p->VD > 128) return 0;
@@ -7948,6 +8022,7 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
      * three rows 1.44-1.46 -> 1.32-1.36 of a one-row forward */
     static int vsplit = -1;
     if (vsplit < 0) { const char *e = getenv("COLI_CUDA_DNREC_VSPLIT"); vsplit = !(e && *e == '0'); }
+    if (fc && (p->S < CC_DNREC_ROWS || p->snap_n > 0)) return -1;
     if (vsplit && p->S < CC_DNREC_ROWS && KD >= 4 && KD <= 128 && y != z && y != cv) {
         const float *a = fp(cv), *b = fp(ab), *zz = fp(z), *pr = fp(prm);
         float *s = fpw(st), *yy = fpw(y), *sn = (p->snap_row >= 0 || p->snap_n > 0) ? fpw(snap) : nullptr;
@@ -7966,6 +8041,7 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     }
 #endif
     const bool prepare_recurrence = cc_uses_feature(c, Q36_DNREC) && p->snap_n == 0 && KD == 128 && p->VD == 128;
+    if (fc && prepare_recurrence) return -1;
     if (prepare_recurrence && p->S < CC_DNREC_ROWS)
         return cc_dnrec_prepared(cv, ab, z, st, prm, y, snap, p);
     const float *a = fp(cv), *b = fp(ab), *zz = fp(z), *pr = fp(prm);
@@ -7974,6 +8050,7 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     static int rows_on = -1;
     if (rows_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_ROWS"); rows_on = !(e && *e == '0'); }
 #if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))   /* HIP keeps cc_dnrec_rows_k */
+    if (fc) return -1;
     static int split_on = -1;
     if (split_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_SPLIT"); split_on = !(e && *e == '0'); }
     /* COLI_CUDA_DNREC_SPLIT=0: cc_dnrec_rows_k. COLI_CUDA_DNREC_CFG=PC (tests): P threads over C columns */
@@ -8048,6 +8125,7 @@ rows:
      * (cc_dnprep_k) in the persistent scratch, the gated norm after it (cc_dnnorm_k) */
     static int quad_on = -1;
     if (quad_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_QUAD"); quad_on = !(e && *e == '0'); }
+    if (fc && !(rows_on && quad_on && KD == 128 && p->VD % 32 == 0 && p->Ktot % 4 == 0)) return -1;
     if (rows_on && quad_on && p->S >= CC_DNREC_ROWS && KD == 128 && p->VD % 32 == 0 && p->Ktot % 4 == 0) {
         const size_t nq = (size_t)p->S * 2 * p->KH * KD, nbd = (size_t)p->S * p->VH * 2, need = (nq + nbd) * sizeof(float);
         if (need > c->dn_scr_bytes || !c->dn_scr) {
@@ -8061,22 +8139,34 @@ rows:
         if (need <= c->dn_scr_bytes && c->dn_scr) {
             float *qk = c->dn_scr;
             const int nvb = (p->S * 2 * p->KH + 3) / 4, nbb = (p->S * p->VH + 127) / 128;
-            coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
             const unsigned gq = (unsigned)(p->VH * (p->VD / 32));
             static int dpp = -1;
             if (dpp < 0) { const char *e = getenv("COLI_CUDA_DNREC_DPP"); dpp = !(e && *e == '0'); }
             const float *qa = qk, *ba = qk + nq;
+            if (fc) {
+                const float *rg = fp(ring);
+                coli_launch(cc_dnprep_conv_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, rg, b, pr, qk, qk + nq, nvb, *p, *fc);
+                if (dpp) coli_launch((cc_dnrec_quad_k<false, true, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
+                else coli_launch((cc_dnrec_quad_k<false, false, true>), gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, rg, pr, *fc);
+                if (!launched(c, "dnrec quad, convolved")) return 0;
+                coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
+                if (!launched(c, "dnrec norm")) return 0;
+                coli_launch(cc_dnconv_ring_k, grid1((size_t)fc->CD, 128), 128, 0, c->stream, a, fpw(ring), (float *)nullptr, *fc);
+                return launched(c, "dnconv ring");
+            }
+            coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
             if (p->snap_row >= 0) {
-                if (dpp) coli_launch(cc_dnrec_quad_k<true, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
-                else coli_launch(cc_dnrec_quad_k<true, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
-            } else if (dpp) coli_launch(cc_dnrec_quad_k<false, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
-            else coli_launch(cc_dnrec_quad_k<false, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p);
+                if (dpp) coli_launch(cc_dnrec_quad_k<true, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
+                else coli_launch(cc_dnrec_quad_k<true, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
+            } else if (dpp) coli_launch(cc_dnrec_quad_k<false, true>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
+            else coli_launch(cc_dnrec_quad_k<false, false>, gq, 128, 0, c->stream, a, qa, ba, s, yy, sn, *p, (const float *)nullptr, (const float *)nullptr, CcDnConv{});
             if (!launched(c, "dnrec quad")) return 0;
             coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
             return launched(c, "dnrec norm");
         }
     }
 #endif
+    if (fc) return -1;   /* the quad form's scratch not had: nothing launched */
     if (rows_on && p->S >= CC_DNREC_ROWS) {   /* a prompt chunk's rows, a block at a time */
         switch (KD) {
         case 4:   coli_launch(cc_dnrec_rows_k<4, 16>, (unsigned)p->VH, 128, 0, c->stream, a, b, zz, s, pr, yy, sn, *p); return launched(c, "dnrec rows");
@@ -8104,6 +8194,28 @@ one:
     }
 #undef CC_DR
     return launched(c, "dnrec");
+}
+static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, CcBuf *snap, const CcDnRec *p) {
+    return cc_dnrec_x(KD, cv, ab, z, st, prm, y, snap, p, nullptr, nullptr);
+}
+/* dnconv_rec: dnconv (cp, order 1, CK 4, w in prm) then dnrec (p) of a prompt chunk's rows in fewer passes: the convolved
+ * rows not written, each value convolved where the preparation and the recurrence read it, the ring after (the same
+ * bits): a 10675-token prompt on a Radeon 8060S 4.37 -> 4.34 s. 1 done, 0 failed, -1 not taken (nothing launched).
+ * COLI_CUDA_DNCONV_FUSE=0: never */
+static int cc_dnconv_rec(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y,
+                         const CcDnConv *cp, const CcDnRec *p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_DNCONV_FUSE"); on = !(e && *e == '0'); }
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!on || !c || !in || !ring || !cp || !p || cp->S != p->S || cp->S <= 16 || cp->S >= 65536 || cp->CK != 4 || cp->order != 1 ||
+        cp->snap_n || cp->snap_row >= 0 || p->snap_row >= 0 || p->snap_n || cp->in_off != p->cv_off || cp->in_row != p->cv_row ||
+        cp->CD != 2 * p->Ktot + p->VH * p->VD || cc_uses_feature(c, Q36_DNCONV) || y == in || z == in) return -1;
+    return cc_dnrec_x(KD, in, ab, z, st, prm, y, nullptr, p, cp, ring);
+#else
+    (void)KD; (void)in; (void)ring; (void)ab; (void)z; (void)st; (void)prm; (void)y; (void)cp; (void)p;
+    return -1;
+#endif
 }
 /* CC_EW_HC_APPLY four elements a thread (D a multiple of 4, the offsets of whole float4s): the four of a stream's
  * segment share its a, b's four are contiguous, the same y += a * b each (the same contraction, the same bits) */
@@ -10398,5 +10510,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_mhc_mix_split,
     cc_apply_norm_rq,
     cc_matmul_q8t,
+    cc_dnconv_rec,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
