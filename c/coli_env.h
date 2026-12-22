@@ -335,6 +335,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_F32_FEW_TREES", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a prompt chunk's float products of up to 4 outputs (the shared expert's gate) sum a row after another. */
     {"COLI_CUDA_PFG_XH_KEEP", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a prompt chunk's f16 GEMM converts its rows every product (the same rows twice in a row: once). */
     {"COLI_CUDA_DNREC_DPP", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: the prompt's DeltaNet recurrence meets a column's four partials by shuffles (DPP broadcasts: the same sums). */
+    {"COLI_CUDA_QROT_FUSE", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a 4-bit K/V cache's queries rotated by their own launch after the norm and rope (the same bits). */
     {"COLI_CUDA_APPLY_NORM_RQ", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a prompt chunk's hyper-connection read from the apply's f16 rows (int8 tiles and the inject's sums from them) instead of from that pass. */
     {"COLI_CUDA_WRITE_REP_PIN", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt's first rows packed into a pinned buffer and copied in one piece (not the pageable 2D copy); 0: the 2D copy. */
     {"COLI_CUDA_PFG_F32W", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's float matrices (the router) on gfx11's f16 matrix cores as three f16 products (hi and lo halves); 0: the f32 GEMM. */

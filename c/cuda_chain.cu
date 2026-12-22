@@ -500,7 +500,10 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_k(const float *x, con
  * 16 to 1 by shuffles in the same order, then the same products, the rope's pairs and the rounding: the same bits, without
  * a block of 256 threads and its eight barriers a head. Qwen4's decode step, its heads of 256: 8.9 us a launch on an RTX
  * PRO 4000 Blackwell (the reference engine's norm and rope 3.6 us) */
-template <bool F16>
+/* ROT (D 256): each segment then rotated as kvq's mode 3 rotates a query head (cc_wht256: Sylvester order, the levels
+ * 1 to 16 across the lanes by shuffles, 32 to 128 inside a lane, each value a + b or b - a as there, then times 1/16):
+ * the same bits, a pass over q fewer (a 10675-token prompt on a Radeon 8060S 4.47 -> 4.40 s) */
+template <bool F16, bool ROT = false>
 __global__ static void __launch_bounds__(256) cc_norm_rope_w(const float *x, const float *__restrict__ w, float *y, CcNorm p,
                                                             const float *__restrict__ cs, CcRope rp) {
     COLI_PDL_WAIT();
@@ -547,6 +550,27 @@ __global__ static void __launch_bounds__(256) cc_norm_rope_w(const float *x, con
     if (F16) {
         __syncwarp();
         for (int i = lane; i < p.D; i += 32) y[yb + i] = cc_f16_round(y[yb + i]);
+    }
+    if (ROT) {
+        __syncwarp();
+        float v[8];
+        #pragma unroll
+        for (int m = 0; m < 8; m++) v[m] = y[yb + lane + 32 * m];
+        #pragma unroll
+        for (int h = 1; h < 32; h <<= 1) {
+            #pragma unroll
+            for (int m = 0; m < 8; m++) { const float b = cc_shfl_xor(v[m], h); v[m] = (lane & h) ? b - v[m] : v[m] + b; }
+        }
+        #pragma unroll
+        for (int k = 1; k < 8; k <<= 1) {
+            float o[8];
+            #pragma unroll
+            for (int m = 0; m < 8; m++) o[m] = (m & k) ? v[m ^ k] - v[m] : v[m] + v[m ^ k];
+            #pragma unroll
+            for (int m = 0; m < 8; m++) v[m] = o[m];
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; m++) y[yb + lane + 32 * m] = v[m] * 0.0625f;
     }
 }
 /* cc_norm_k for D <= 2048 with a warp a segment, eight segments a block: lane l holds cc_norm_k's threads
@@ -6797,9 +6821,12 @@ static int cc_norm_rope(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs
         return -1;
     static int wp = -1;   /* COLI_CUDA_NORM_ROPE_WARP=0: a block a segment */
     if (wp < 0) { const char *e = getenv("COLI_CUDA_NORM_ROPE_WARP"); wp = !(e && *e == '0'); }
+    /* f16 2: the segments then rotated (kvq's mode 3 of a query head), the warp form only (D 256); -1 elsewhere */
+    if (f16 == 2 && !(wp && p->D == 256)) return -1;
     if (wp && p->D <= 256) {
         const unsigned nb = (unsigned)((p->nseg + 7) / 8);
-        if (f16) coli_launch(cc_norm_rope_w<true>, dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
+        if (f16 == 2) coli_launch((cc_norm_rope_w<false, true>), dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
+        else if (f16) coli_launch(cc_norm_rope_w<true>, dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
         else coli_launch(cc_norm_rope_w<false>, dim3(nb), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p, fp(cs), *pr);
         return launched(c, "norm and rope");
     }

@@ -2477,9 +2477,18 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     ok = ok && cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n);
     const int kv16 = q38_kv16();
     int krope = -1, qrope = -1;   /* k's norm, rope (and float16 rounding) in one launch, q's norm and rope in another */
+    /* a 4-bit cache's queries rotated in the same launch (cc_norm_rope's 2; kvq's mode 3 otherwise). COLI_CUDA_QROT_FUSE=0:
+     * the rotation apart */
+    static int qrf = -1;
+    if (qrf < 0) { const char *e = getenv("COLI_CUDA_QROT_FUSE"); qrf = !(e && *e == '0'); }
+    int qrot = 0;
     if (ok && nrope) {
         krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, ch->cs, &rk, kv16);
-        if (krope > 0) qrope = kvonly ? 1 : cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+        if (krope > 0 && !kvonly && qrf && ch->kvq && D == 256) {
+            qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 2);
+            qrot = qrope > 0;
+            if (qrope < 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+        } else if (krope > 0) qrope = kvonly ? 1 : cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
         if (krope == 0 || qrope == 0) ok = 0;
         if (krope > 0) ch->norm_ropes += qrope > 0 ? 2 : 1;
     }
@@ -2525,7 +2534,7 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
          * output rotated back and gated (the gate reads the unrotated output) */
         const CcKvq qr = {3, D, KVH, ch->cap, n, QH, pb, 0, 0, 0, qo, 2 * D, D, QH * D, ch->kvq, q38cc_kvq_vbits()};
         int qd = -1;
-        ok = cc_kvq(ch->q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &qr);
+        ok = qrot || cc_kvq(ch->q, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &qr);
         at.has_gate = 0;
         if (ok && n <= 8 && !ch->kpg && (qd = cc_attn_q(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->sel, &at, ch->kvq, q38cc_kvq_vbits())) >= 0) {
             ok = qd;   /* a step's selected rows read as codes (cc_attn_q's decode form): no float16 copies of them */
