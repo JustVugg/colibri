@@ -47,6 +47,7 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
 extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
                                             const int *ep, const float *fc);
 extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream);
+extern "C" int coli_cuda_tensor_pair_async(ColiCudaTensor *t0, ColiCudaTensor *t1, float *y0, float *y1, const float *x, int S, void *stream);
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
@@ -7145,9 +7146,47 @@ static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p
     #undef CC_AN
     return launched(c, "addnorm");
 }
+/* a prompt chunk's n matmuls of one x where two in a row the backend takes in one pass (coli_cuda_tensor_pair_async:
+ * DeltaNet's b and a), the rest one by one (cc_matmul): the same bits as n cc_matmul's. -1 no such two (nothing run) */
+static int cc_matmul_pairs(CcCtx *c, ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+    int pair[6] = {0}, any = 0;
+    for (int k = 0; k + 1 < n; k++) {
+        int f0, I0, O0, f1, I1, O1;
+        if (!w[k] || !w[k + 1] || !y[k] || !y[k + 1] || !coli_cuda_tensor_shape(w[k], &f0, &I0, &O0) || !coli_cuda_tensor_shape(w[k + 1], &f1, &I1, &O1) ||
+            coli_cuda_tensor_device(w[k]) != c->device || coli_cuda_tensor_device(w[k + 1]) != c->device) return -1;
+        if ((size_t)(xo + (size_t)S * I0) * 4 > x->bytes || (size_t)(yo[k] + (size_t)S * O0) * 4 > y[k]->bytes ||
+            (size_t)(yo[k + 1] + (size_t)S * O1) * 4 > y[k + 1]->bytes) continue;
+        if (coli_cuda_tensor_pair_async(w[k], w[k + 1], nullptr, nullptr, x->d + xo, S, (void *)c->stream) == 1) { pair[k] = 1; any = 1; k++; }
+    }
+    if (!any) return -1;
+    for (int k = 0; k < n; k++) {
+        if (!pair[k]) { if (!cc_matmul(w[k], x, xo, y[k], yo[k], S)) return 0; continue; }
+        CcCtx *cc = live(CC_OVERLAP_DOWN);
+        if (!cc) return 0;
+        cc_down_access(y[k]); cc_down_access(y[k + 1]);
+        (void)fp(x);
+        if (cc->lost) return 0;
+        auto &last = g_mm_last;
+        const float *xp = x->d + xo;
+        int fmt, I, O;
+        (void)coli_cuda_tensor_shape(w[k], &fmt, &I, &O);
+        coli_cuda_bd_x_same(last.x == xp && last.S == S && last.I == I && last.st == cc->stream && last.seq + 1 == t_cc_seq);
+        const int r = coli_cuda_tensor_pair_async(w[k], w[k + 1], y[k]->d + yo[k], y[k + 1]->d + yo[k + 1], xp, S, (void *)cc->stream);
+        coli_cuda_bd_x_same(0);
+        last = {xp, S, I, t_cc_seq, cc->stream};
+        if (r != 1) { if (cc->capturing) cc->cap_broke = 1; else cc->lost = 1; last.x = nullptr; return 0; }
+        g_st.matmuls += 2; g_st.ops++;
+        k++;
+    }
+    return 1;
+}
 static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
                            const CcEw *const *ew) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (c && w && x && y && yo && n >= 2 && n <= 6 && S > 8 && !ew) {   /* a prompt chunk's: two narrow ones of a row in one pass */
+        const int r = cc_matmul_pairs(c, w, n, x, xo, y, yo, S);
+        if (r >= 0) return r;
+    }
     if (!c || !w || !x || !y || !yo || n < 1 || n > 6 || S < 1 || S > 8) return c ? -1 : 0;
     float *yd[6];
     int ep[6] = {0}; float fc[6] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};

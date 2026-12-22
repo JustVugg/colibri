@@ -4725,6 +4725,78 @@ __global__ static void __launch_bounds__(256) hcg2_dense_k(float *__restrict__ y
     (void)y; (void)x; (void)w; (void)sc; (void)gs; (void)S; (void)I; (void)O; (void)kc;
 #endif
 }
+/* two narrow matrices of one x (up to 32 outputs each, one format and width: DeltaNet's b and a) in one pass of x: a
+ * block 64 rows by 64 weight rows (the first 32 the first matrix's, the next 32 the second's), eight warps of 16 rows by
+ * 32 outputs. Each output's f16 operands (hcg_fetch_x / hcg_fetch_w's) and its 16-wide steps in hcg2_dense_k's order:
+ * the same sums. hcg2_dense_k gave each of them 128-output tiles of which 32 were the matrix's, and read x twice: a
+ * 10675-token prompt on a Radeon 8060S 4.30 -> 4.28 s */
+template<int WF>
+__global__ static void __launch_bounds__(256) hcg2p_k(float *__restrict__ y0, float *__restrict__ y1, const float *__restrict__ x,
+                                                      const uint8_t *__restrict__ w0, const uint8_t *__restrict__ w1,
+                                                      const float *__restrict__ sc, int gs, int S, int I, int O0, int O1) {
+    COLI_PDL_WAIT();
+#if HCG_BODY
+    using namespace nvcuda;
+    __shared__ __align__(32) unsigned char sm[2 * 64 * HCG_LDH * 2];
+    __shared__ int rows[64];
+    __half (*Xs)[HCG_LDH] = reinterpret_cast<__half (*)[HCG_LDH]>(sm);
+    __half (*Ws)[HCG_LDH] = reinterpret_cast<__half (*)[HCG_LDH]>(sm + 64 * HCG_LDH * 2);
+    const int m0 = blockIdx.x * 64, M = S - m0 < 64 ? S - m0 : 64;
+    if (threadIdx.x < 64) rows[threadIdx.x] = m0 + ((int)threadIdx.x < M ? (int)threadIdx.x : 0);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, wr = warp & 3, wc = warp >> 2, wrow = threadIdx.x >> 2;
+    const uint8_t *wt = wrow < 32 ? w0 : w1;
+    const int wn = wrow & 31, wN = wrow < 32 ? O0 : O1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    #pragma unroll
+    for (int j = 0; j < 2; j++) wmma::fill_fragment(acc[j], 0.f);
+    HcgW<WF> rw; float4 rx[4];
+    hcg_fetch_x(rx, x, I, rows, M, 0);
+    hcg_fetch_w<WF>(rw, wt, sc, gs, 1, wn, wN, 0, I, 0);
+    hcg_store_x(Xs, rx);
+    hcg_store_w<WF>(Ws, rw, 0);
+    __syncthreads();
+    for (int k0 = 0; k0 < I; k0 += HCG_BK) {
+        const bool next = k0 + HCG_BK < I;   /* block-uniform */
+        if (next) {
+            hcg_fetch_x(rx, x, I, rows, M, k0 + HCG_BK);
+            hcg_fetch_w<WF>(rw, wt, sc, gs, 1, wn, wN, k0 + HCG_BK, I, 0);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < HCG_BK / 16; kk++) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::load_matrix_sync(a, &Xs[wr * 16][kk * 16], HCG_LDH);
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, &Ws[wc * 32 + j * 16][kk * 16], HCG_LDH);
+                wmma::mma_sync(acc[j], a, b, acc[j]);
+            }
+        }
+        __syncthreads();
+        if (next) {
+            hcg_store_x(Xs, rx);
+            hcg_store_w<WF>(Ws, rw, 0);
+            __syncthreads();
+        }
+    }
+    float *P = reinterpret_cast<float *>(sm) + warp * 16 * 20;
+    const int lane = threadIdx.x & 31, O = wc ? O1 : O0;
+    float *Y = wc ? y1 : y0;
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        wmma::store_matrix_sync(P, acc[j], 20, wmma::mem_row_major);
+        __syncwarp();
+        for (int e = lane; e < 256; e += 32) {
+            const int r = wr * 16 + (e >> 4), c = j * 16 + (e & 15);
+            if (r < M && c < O) Y[(size_t)(m0 + r) * O + c] = P[(e >> 4) * 20 + (e & 15)];
+        }
+        __syncwarp();
+    }
+#else
+    (void)y0; (void)y1; (void)x; (void)w0; (void)w1; (void)sc; (void)gs; (void)S; (void)I; (void)O0; (void)O1;
+#endif
+}
 /* x in f16 for the prompt GEMMs (hcm_gemm): a buffer a stream and device that keeps the last conversion, used again
  * when the caller vouched that x is unchanged since (g_bd_x_same: the chain's q, k and v; DeltaNet's qkv, z, b and a;
  * a hyper-connection's down and inject), as bd_xq_scratch keeps the GEMVs' quantized x. A stream's kernels run in
@@ -8049,6 +8121,34 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
 
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     return !fault_injected() && tensor_gemm_async(t, y_dev, x_dev, S, stream);
+}
+/* y0 = x W0^T and y1 = x W1^T for a prompt chunk's S rows in one pass of x (hcg2p_k) where tensor_gemm_async would give
+ * each hcg2_dense_k (gfx11, a GGUF format, up to 32 outputs, the same width): the same bits. y0 NULL: whether it would
+ * take them, nothing launched. 1 done (or would be), 0 not taken, -1 a failure. COLI_CUDA_HCG_PAIR=0: never */
+extern "C" int coli_cuda_tensor_pair_async(ColiCudaTensor *t0, ColiCudaTensor *t1, float *y0, float *y1, const float *x, int S, void *stream) {
+#if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    static int on = -1, exact = 0, tiles = 1, big = 1;
+    if (on < 0) {
+        const char *e = getenv("COLI_CUDA_HCG_PAIR"); on = !(e && *e == '0');
+        const char *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT"), *tl = getenv("COLI_CUDA_BD_TILES"), *b2 = getenv("COLI_CUDA_BD_TILE2");
+        exact = (f && *f == '1') || (q && *q == '1'); tiles = !(tl && *tl == '0'); big = !(b2 && *b2 == '0');
+    }
+    if (!on || exact || !tiles || !big || fault_injected() || !t0 || !t1 || !x || t0->device != t1->device || t0->fmt < 100 || t1->fmt != t0->fmt ||
+        t0->I != t1->I || t0->row_words != t1->row_words || t0->I % HCG_BK || t0->O < 1 || t0->O > 32 || t1->O < 1 || t1->O > 32 ||
+        S <= TCG_BM || ((uintptr_t)x & 15) || (t0->fmt == 108 && w8a_on() >= 2)) return 0;   /* w8a_on 2: pfg_gemm's int8 takes them */
+    DeviceContext *ctx = find_ctx(t0->device);
+    if (!select_ctx(ctx) || !hcg_ok(ctx) || !bd_table(ctx)) return 0;
+    if (!y0) return 1;
+    if (!y1) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    if (!g_bd_x_same) { bd_xq_forget(st); hcm_xh_forget(st); }   /* as tensor_gemm_async */
+    const float *bt = reinterpret_cast<const float *>(bd_table(ctx));
+    HCG_BT_LAUNCH(hcg2p_k, t0->fmt, dim3((unsigned)((S + 63) / 64)), st, y0, y1, x, (const uint8_t *)t0->weights, (const uint8_t *)t1->weights,
+                  bt, t0->fmt, S, t0->I, t0->O, t1->O);
+    return cuda_ok(cudaGetLastError(), "paired block gemm launch") ? 1 : -1;
+#else
+    (void)t0; (void)t1; (void)y0; (void)y1; (void)x; (void)S; (void)stream; return 0;
+#endif
 }
 /* y = x W^T for a prompt chunk's rows from x's published f16 copy (coli_cuda_hcm_x_publish; x's floats are not read, a
  * norm that wrote the copy alone: cc_norm_r): where tensor_gemm_async would take these rows to hcm_gemm. 1 done, -1 not
