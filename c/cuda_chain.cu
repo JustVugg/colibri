@@ -5250,6 +5250,9 @@ __device__ static int cc_qsr_excl(int v, int *s_warp, int *total) {
     __syncthreads();
     return r;
 }
+/* the keys' loops skip the slots past a thread's blocks (continue, not break): every key[j] a constant index of the
+ * unrolled loops, the array in registers, not scratch memory (the same selection): a 10675-token prompt on a Radeon
+ * 8060S 4.27 -> 4.25 s */
 template <int PER>
 __global__ static void __launch_bounds__(CC_QSR_T) cc_qsa_sel_reg(const float *__restrict__ scg, int *__restrict__ sel, CcQsa p) {
     COLI_PDL_WAIT();
@@ -5276,10 +5279,8 @@ __global__ static void __launch_bounds__(CC_QSR_T) cc_qsa_sel_reg(const float *_
         __syncwarp();
         const unsigned hi = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         #pragma unroll
-        for (int j = 0; j < PER; ++j) {
-            if (b0 + j >= b1) break;
-            if ((key[j] & hi) == (prefix & hi)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], 1);
-        }
+        for (int j = 0; j < PER; ++j)
+            if (b0 + j < b1 && (key[j] & hi) == (prefix & hi)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], 1);
         __syncthreads();
         if (t < 256) {   /* the warps' histograms into warp 0's */
             int a = 0;
@@ -5312,7 +5313,7 @@ __global__ static void __launch_bounds__(CC_QSR_T) cc_qsa_sel_reg(const float *_
     int gt = 0, eq = 0;
     #pragma unroll
     for (int j = 0; j < PER; ++j) {
-        if (b0 + j >= b1) break;
+        if (b0 + j >= b1) continue;
         if (key[j] > prefix) gt++;
         else if (key[j] == prefix) eq++;
     }
@@ -5326,7 +5327,7 @@ __global__ static void __launch_bounds__(CC_QSR_T) cc_qsa_sel_reg(const float *_
     #pragma unroll
     for (int j = 0; j < PER; ++j) {
         const int b = b0 + j;
-        if (b >= b1) break;
+        if (b >= b1) continue;
         if (key[j] > prefix || (key[j] == prefix && eq_left-- > 0)) {
             for (int r = 0; r < p.R; r++) sel[lb + 1 + wpos * p.R + r] = b * p.R + r;
             wpos++;
