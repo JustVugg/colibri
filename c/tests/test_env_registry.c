@@ -18,10 +18,18 @@ int main(void) {
     assert(coli_env_find("V41_DSPARK")->engines == CE_DSV41);
     assert(coli_env_find("V41_READ_DEPTH")->engines == CE_DSV41);
     assert(coli_env_find("Q38_TRUNK_GPU")->engines == CE_QWEN38);
+    assert(coli_env_find("COLI_PREFIX_LOG")->engines & CE_GLM53);   /* glm53.c's own reader */
+    assert(coli_env_find("COLI_VK_CHAIN_MUX")->engines == (CE_COLIBRI | CE_QWEN | CE_GLM53));   /* glm_chain.h's */
+    assert(coli_env_find("CTX")->engines & CE_GLM53);   /* glm_chain.h sizes its scratch from it */
     assert(coli_env_find("COLI_PLACE")->engines == (CE_QWEN | CE_QWEN38));
+    assert(coli_env_find("COLI_CUDA_EXACT_SLOTS")->engines == (CE_QWEN | CE_QWEN38));
     assert(coli_env_find("CACHE_ROUTE")->engines & CE_QWEN);
+    assert(coli_env_find("COLI_MODEL")->engines == (CE_COLIBRI | CE_QWEN | CE_QWEN38));   /* both Qwens fall back to it for SNAP */
+    assert(coli_env_find("COLI_MODEL_DIRS")->engines & CE_OLMOE);   /* olmoe.c's st_init_multi */
     assert(coli_env_find("COLI_PROMPT_BREAK_AFTER")->engines & CE_QWEN);   /* qwen36.c's own reader */
+    assert(coli_env_find("COLI_KV_PREFIX")->engines & CE_KIMI && coli_env_find("COLI_KV_PREFIX")->engines & CE_INKLING);
     assert(coli_env_find("SNAP")->engines & CE_DSV41);
+    assert(coli_env_find("COLI_CUDA_VISION")->engines == (CE_QWEN | CE_QWEN38));
     assert(coli_env_find("MIMO_CAP")->engines == CE_MIMO);   /* read through mimo.c's env_int() */
     assert(coli_env_find("SNAP")->engines & CE_MIMO);
     assert(coli_env_is_ours("MIMO_CA"));

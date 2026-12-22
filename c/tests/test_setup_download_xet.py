@@ -66,7 +66,11 @@ class XetDownloadTest(unittest.TestCase):
         return [r for r in self.hub.requests if "/cdn/" in r["path"]]
 
     def test_every_file_through_the_library_when_asked(self):
-        self.run_download({"COLI_HF_XET": "1"}, self.fake_module())
+        # The hub owns its transport. Logging the selected downloader must not initialise native Xet.
+        with mock.patch.dict(sys.modules, {"hf_xet": None}), \
+             mock.patch("builtins.__import__", wraps=self._real_import) as imports:
+            self.run_download({"COLI_HF_XET": "1"}, self.fake_module())
+        self.assertNotIn("hf_xet", [call.args[0] for call in imports.call_args_list])
         self.assertEqual(sorted(c[1] for c in self.calls), sorted(self.files))
         self.assertEqual(self.cdn_requests(), [])
         self.assertTrue(any(s.startswith("downloader: huggingface_hub 1.2.3") for s in self.said), self.said)

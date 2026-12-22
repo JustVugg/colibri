@@ -165,6 +165,35 @@ On the CPU of machine A the same document's prompt reads at 88 and 143 tok/s.
 
 The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
 
+## Small official Qwen GGUFs
+
+These are official dense Qwen3.5 and Qwen3 text checkpoints in unsloth's
+`Q4_K_M` quantization, under Apache 2.0. `coli setup` lists all seven and
+installs them by ID, for example `coli setup --model qwen3.5-2b`. They are
+excluded from automatic recommendations.
+
+Measured with `coli serve` at commit `c8c28186`, CPU only (`--gpu none`),
+on an Intel Core i5-10500H laptop (6 cores / 12 threads, up
+to 4.5 GHz, 32 GB DDR4, NVMe, GTX 1650 4 GB idle) with a warm page cache.
+Temperature was 0, thinking was off, and each answer was capped at 200 tokens.
+Peak RSS is for the serve process tree. Decode ranges span the two prompts,
+a fire sprinkler explanation and an iterative Fibonacci function. Sizes
+are in decimal GB.
+
+| Setup ID | File | Size (GB) | Peak RSS (GB) | Decode (tok/s) | Load (s) |
+|---|---|---:|---:|---:|---:|
+| `qwen3.5-9b` | `Qwen3.5-9B-Q4_K_M.gguf` | 5.68 | 5.75 | 5.64-5.84 | 5.1 |
+| `qwen3.5-4b` | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 | 3.46 | 10.10-10.25 | 2.8 |
+| `qwen3.5-2b` | `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 | 1.84 | 21.52-21.84 | 2.0 |
+| `qwen3.5-0.8b` | `Qwen3.5-0.8B-Q4_K_M.gguf` | 0.53 | 0.94 | 43.63-45.82 | 1.6 |
+| `qwen3-4b` | `Qwen3-4B-Q4_K_M.gguf` | 2.50 | 2.86 | 11.32-12.02 | 2.3 |
+| `qwen3-1.7b` | `Qwen3-1.7B-Q4_K_M.gguf` | 1.11 | 1.47 | 23.14-25.11 | 1.5 |
+| `qwen3-0.6b` | `Qwen3-0.6B-Q4_K_M.gguf` | 0.40 | 0.66 | 64.85-65.56 | 1.1 |
+
+The 0.6B and 0.8B are best suited to simple tasks. Both gave readable
+sprinkler explanations and reached the token cap before finishing the
+Fibonacci function.
+
 ## Ollama's files
 
 The blobs Ollama pulls for Qwen3.5 / Qwen3.6 (`qwen3.6:35b`: 23.9 GB, Q4_K_M, under `/usr/share/ollama/.ollama/models/blobs/sha256-...` on Linux) come from Ollama's own converter, not llama.cpp's, and differ in three places `coli import` and the qwen36 engine know: `attention.head_count_kv` is an array per layer (0 on the DeltaNet layers), whose maximum is the config's; the DeltaNet's dt bias is `blk.N.ssm_dt` (llama.cpp's `ssm_dt.bias`, the same values); and the MTP head (`mtp.*`) and the vision tower (`v.*`, `mm.*`) sit in the model's file, which the engine leaves unread. `ssm.v_head_reordered` and `rope.mrope_interleaved` carry no change of layout. A symlink with a `.gguf` suffix on the blob serves as the import's file:
