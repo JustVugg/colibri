@@ -1323,6 +1323,17 @@ GQ_EXACT_FN static void gq_ublk(int t, const uint8_t *b, int8_t *w, float *sw, f
             vst1q_s8(w + 128 * c + 96 + 16 * h, vreinterpretq_s8_u8(vshrq_n_u8(q, 6)));
         }
         return; }
+    case GQ_Q2_0: {
+        /* element 4k+r is in bits 2r of code byte k: the four pairs of 16 bytes, stored
+         * interleaved by vst4q, are the 64 elements in order */
+        const uint8x16_t v = vld1q_u8(b + 2), m3 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+        uint8x16x4_t e;
+        e.val[0] = vsubq_u8(vandq_u8(v, m3), one);
+        e.val[1] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 2), m3), one);
+        e.val[2] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 4), m3), one);
+        e.val[3] = vsubq_u8(vshrq_n_u8(v, 6), one);
+        vst4q_u8((uint8_t *)w, e);
+        gq_set_g(sw, mw, 0, 4, gq_f16(gq_rd16(b)), 0.f); return; }
     default: break;
     }
 #endif
