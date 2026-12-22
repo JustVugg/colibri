@@ -2351,9 +2351,12 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * Arc Pro B60 (Xe2, its cooperative matrices 8 rows tall: no flash module; an SR-IOV VF, Mesa
      * ANV 26.0.8, the chain on at subgroups of 16) decoded Qwen3.6 after a 16K prompt at 5.03
      * tok/s, chain_attn's 16 workgroups walking every position, and at 35.52 with =2 (32K: 2.71
-     * -> 33.88; after a short prompt 37.21 -> 38.00), its prompts as fast, the same answers */
+     * -> 33.88; after a short prompt 37.21 -> 38.00), its prompts as fast, the same answers. A device with
+     * 8-row matrix units (g_fa_m8: the prompt's chunks on chain_attn_flash_m8, f16) takes it too: an Arc B390
+     * (Qwen4 35B-A3B Q3_K, --ctx 131072, on battery) wrote 1000 tokens in 78.5 and 77.8 s, 12 tok/s at the end,
+     * chain_attn walking every position a head; split, 70.3 and 71.1 s, 15 tok/s at the end */
     int G = w->a.H / w->a.KVH, fsub = 1, fgq = fa_group(G, &fsub);
-    if (!(((KC.mod_fa && !g_fa_m8) || adec_knob() == 2) && vkc_attn_flash_rows() > 0 && !w->kv_pm && w->vd == w->a.hd &&
+    if (!((KC.mod_fa || adec_knob() == 2) && vkc_attn_flash_rows() > 0 && !w->kv_pm && w->vd == w->a.hd &&
           w->a.hd % 64 == 0 && (!g_kvh || (w->a.k_off % 8 == 0 && w->a.v_off % 8 == 0)) &&
           (!KC.mod_fa || g_fa_m8 || fa_pipe(w->a.hd, fgq, fsub)))) return 0;
     if (S < 1 || S > VKC_ATTN_DEC_ROWS || n < VKC_ATTN_DEC_MIN || w->a.pos_base + 1 < VKC_ATTN_DEC_MIN || !adec_pipe()) return 0;
