@@ -826,6 +826,62 @@ def mistral_large4_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def nemochonk_config(meta, tensors, overrides=None):
+    """Mistral's NemoChonk (Mistral 5 Nano) as the nemochonk engine reads it: config.json for the planner
+    (the snapshot's keys) and params.json in Mistral's shape (nemochonk_params). The layer pattern from the
+    blocks: a GDP mixer where the block has no KV head, attention where it has one; a dense FFN where
+    feed_forward_length is set, a MoE where expert_feed_forward_length is, none where neither is."""
+    p = "nemochonk."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    per = lambda k: [int(x) for x in need(k)][:layers] if isinstance(need(k), (list, tuple)) else [int(need(k))] * layers
+    kv, ff, eff = per("attention.head_count_kv"), per("feed_forward_length"), per("expert_feed_forward_length")
+    pattern = "".join(("*" if kv[i] else "M") + ("E" if eff[i] else "-" if ff[i] else "") for i in range(layers))
+    heads, dk = int(need("ssm.time_step_rank")), int(need("ssm.state_size"))
+    inner = int(need("ssm.inner_size"))
+    k0 = tensors.get("blk.0.attn_k.weight") or next((v for n, v in tensors.items() if n.endswith(".attn_k.weight") and not kv[int(n.split(".")[1])]), None)
+    hh = k0["dims"][1] // (heads * dk) if k0 else 3
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    vocab = int(meta.get(p + "vocab_size", emb["dims"][1]))
+    params = {
+        "dim": int(need("embedding_length")), "n_layers": len(pattern), "head_dim": int(need("attention.key_length")),
+        "hidden_dim": max(ff), "n_heads": int(need("attention.head_count")), "n_kv_heads": max(kv),
+        "rope_theta": float(meta.get(p + "rope.freq_base", 10000.0)),
+        "norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)), "vocab_size": vocab,
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "dsa": {"topk": int(need("attention.indexer.top_k")), "n_heads": int(need("attention.indexer.head_count")),
+                "head_dim": int(need("attention.indexer.key_length")),
+                "norm_eps": float(meta.get(p + "attention.layer_norm_epsilon", 1e-6))},
+        "moe": {"num_experts": int(need("expert_count")), "num_experts_per_tok": int(need("expert_used_count")),
+                "routed_scale": float(need("expert_weights_scale")), "expert_hidden_dim": max(eff),
+                "num_shared_experts": int(meta.get(p + "expert_shared_count", 1)),
+                "expert_latent_dim": int(need("moe_latent_size")),
+                "router_bias_space": str(meta.get(p + "router_bias_space", "score"))},
+        "gdp": {"n_qk_heads": heads, "n_v_heads": heads, "qk_head_dim": dk, "v_head_dim": inner // heads,
+                "conv_kernel_size": int(meta.get(p + "ssm.conv_kernel", 4)), "num_householder": hh},
+        # the GGUF has the retention computed (hc_*_mix's diagonal): max_forget only shapes the snapshot's logits
+        "residual": {"wide_residual": {"num_residuals": int(need("hyper_connection.count")),
+                                       "retention": {"max_forget": 0.1}}},
+        "squared_relu_tanh_clamp_scale": 16.0,   # Mistral's ClampedReLU2 (the GGUF does not carry it)
+        "hybrid_layer_pattern": pattern,
+    }
+    cfg = {
+        "architectures": ["NemoChonkForCausalLM"], "model_type": "nemochonk",
+        "hidden_size": params["dim"], "num_hidden_layers": layers,
+        "num_attention_layers": sum(1 for x in kv if x), "num_moe_layers": sum(1 for x in eff if x),
+        "num_attention_heads": params["n_heads"], "num_key_value_heads": max(kv), "head_dim": params["head_dim"],
+        "vocab_size": vocab, "max_position_embeddings": params["max_position_embeddings"],
+        "n_routed_experts": params["moe"]["num_experts"], "num_experts_per_tok": params["moe"]["num_experts_per_tok"],
+        "moe_intermediate_size": max(eff), "moe_latent_size": params["moe"]["expert_latent_dim"],
+        "index_head_dim": params["dsa"]["head_dim"], "index_topk": params["dsa"]["topk"],
+        "linear_num_heads": heads, "linear_key_head_dim": dk, "linear_value_head_dim": inner // heads,
+        "num_nextn_predict_layers": 0,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+        "nemochonk_params": params,
+    }
+    return cfg, layers
+
+
 def ergo_config(meta, tensors, overrides=None):
     """Amazon Ergo as the ergo engine's config.json, the release's shape, from llama.cpp's GGUFs and
     from antirez's DwarfStar one (antirez/ergo-gguf): the layer kinds from llama.cpp's sliding-window
@@ -1425,8 +1481,8 @@ def hy_v4_flash_engram(meta, cfg):
     }
 
 
-COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe", "nemochonk"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "nemochonk": nemochonk_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1726,12 +1782,12 @@ TEKKEN_NUM3_SPLITS = [r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll
                       r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
 # Qwen4's (Qwen/Qwen4-35B-A3B tokenizer-compat/tokenizer.json): Qwen2/Qwen3.5 split + ignore_merges
 QWEN4_SPLITS = [r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
-PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKEN_NUM3_SPLITS, "flint": FLINT_SPLITS, "kimi-k2": KIMI_SPLITS, "deepseek-v3": DEEPSEEK_SPLITS, "joyai-llm": DEEPSEEK_SPLITS,
+PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKEN_NUM3_SPLITS, "tekken": TEKKEN_NUM3_SPLITS, "flint": FLINT_SPLITS, "kimi-k2": KIMI_SPLITS, "deepseek-v3": DEEPSEEK_SPLITS, "joyai-llm": DEEPSEEK_SPLITS,
               "hunyuan-dense": DEEPSEEK_SPLITS, "hy_v4": DEEPSEEK_SPLITS,
               "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS, "qwen4": QWEN4_SPLITS}
 # BPE options of the tokenizer.json a family ships (the GGUF does not carry them)
 PRE_MODEL = {"inkling": {"ignore_merges": True}, "gpt-4o": {"ignore_merges": True}, "glm4": {"ignore_merges": True},
-             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}, "qwen4": {"ignore_merges": True}}
+             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}, "tekken": {"ignore_merges": True}, "qwen4": {"ignore_merges": True}}
 
 
 def pre_tokenizer(pre):
@@ -2366,6 +2422,8 @@ def main():
                       ("generation_config.json", gen)):
         (args.out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=1 if name != "tokenizer.json" else None),
                                      encoding="utf-8")
+    if arch == "nemochonk":   # the engine reads Mistral's params.json (nemochonk.c's load)
+        (args.out / "params.json").write_text(json.dumps(cfg["nemochonk_params"], indent=1), encoding="utf-8")
     if arch == "deepseek41" and (engram := deepseek41_engram(meta, cfg)):
         (args.out / "dsv41_engram.json").write_text(json.dumps(engram), encoding="utf-8")
     if arch == "hy_v4_flash" and (engram := hy_v4_flash_engram(meta, cfg)):

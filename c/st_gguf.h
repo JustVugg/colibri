@@ -545,7 +545,45 @@ static const st_gg_name st_gg_hy4_layer[] = {
     {"nextn.hnorm.weight", "hnorm.weight"}, {"nextn.shared_head_norm.weight", "shared_head.norm.weight"},
     {NULL, NULL}};
 
+/* Mistral's NemoChonk (nemochonk): the int4g64 snapshot's names (tools/convert_nemochonk_int4.py) under the GGUF's
+ * block index (nemochonk.c reads the blocks by it). The converter's values: the streams' read and write weights after
+ * their sigmoids, the retention as the diagonal of hc_*_mix, ssm_a as -exp(A_log), the three convolutions as one
+ * tensor (q, k then v channels); nemochonk.c takes them so. */
+static const st_gg_name st_gg_nc_glob[] = {
+    {"token_embd.weight", "tok_embeddings.weight"}, {"output.weight", "output.weight"},
+    {"output_norm.weight", "norm.weight"}, {"hc_head_read.weight", "wide_residual_readout.read_logit"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_nc_layer[] = {
+    {"attn_norm.weight", "attention_norm.weight"}, {"ffn_norm.weight", "ffn_norm.weight"},
+    {"hc_attn_read.weight", "attention_connection.reader.read_logit"},
+    {"hc_attn_write.weight", "attention_connection.writer.write_logit"},
+    {"hc_attn_mix.weight", "attention_connection.writer.discount.retention_logit"},
+    {"hc_ffn_read.weight", "ffn_connection.reader.read_logit"},
+    {"hc_ffn_write.weight", "ffn_connection.writer.write_logit"},
+    {"hc_ffn_mix.weight", "ffn_connection.writer.discount.retention_logit"},
+    {"hc_moe_read.weight", "shortcut_moe_reader.read_logit"},
+    {"attn_q.weight", "attention.wq.weight"}, {"attn_k.weight", "attention.wk.weight"},
+    {"attn_v.weight", "attention.wv.weight"}, {"attn_gate.weight", "attention.wo_gate.weight"},
+    {"attn_output.weight", "attention.wo.weight"},
+    {"ssm_alpha.weight", "attention.w_decay.weight"}, {"ssm_beta.weight", "attention.w_beta.weight"},
+    {"ssm_conv1d.weight", "attention.conv1d.weight"}, {"ssm_a.weight", "attention.decay.A"},
+    {"ssm_dt.bias", "attention.decay.dt_bias"}, {"ssm_norm.weight", "attention.o_norm.weight"},
+    {"indexer.attn_q_b.weight", "attention.indexer.wq_b.weight"}, {"indexer.attn_k.weight", "attention.indexer.wk.weight"},
+    {"indexer.proj.weight", "attention.indexer.weights_proj.weight"},
+    {"indexer.q_norm.weight", "attention.indexer.q_input_norm.weight"},
+    {"indexer.q_norm.bias", "attention.indexer.q_input_norm.bias"},
+    {"indexer.k_norm.weight", "attention.indexer.k_norm.weight"}, {"indexer.k_norm.bias", "attention.indexer.k_norm.bias"},
+    {"ffn_up.weight", "ffn.ffn.w1.weight"}, {"ffn_down.weight", "ffn.ffn.w2.weight"},
+    {"ffn_pre_exp_norm.weight", "shortcut_moe_pre_norm.weight"},
+    {"ffn_gate_inp.weight", "gate.weight"}, {"exp_probs_b.bias", "router_biases"},
+    {"ffn_latent_down.weight", "routed_expert_down_proj.weight"}, {"ffn_latent_up.weight", "routed_expert_up_proj.weight"},
+    {"ffn_routed_norm.weight", "routed_expert_norm.weight"},
+    {"ffn_up_shexp.weight", "shared_experts.w1.weight"}, {"ffn_down_shexp.weight", "shared_experts.w2.weight"},
+    {"ffn_up_exps.weight", "experts.%d.w1.weight"}, {"ffn_down_exps.weight", "experts.%d.w2.weight"},
+    {NULL, NULL}};
+
 static const st_gg_map st_gguf_maps[] = {
+    {"nemochonk", "layers.%d.", st_gg_nc_glob, st_gg_nc_layer, NULL, NULL},
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
     {"ergo", "layers.%d.", st_gg_ergo_glob, st_gg_ergo_layer, NULL, NULL},
