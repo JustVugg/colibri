@@ -6262,6 +6262,7 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || !pfg_device(dev)) { (void)cudaGetLastError(); return 0; }
     static void *buf[64]; static size_t cap[64];
+    static struct { const float *x; int S, I; cudaStream_t st; } held[64];   /* the rows the scratch's x holds */
     const int ld = I + 64;
     const size_t xb = ((size_t)S * ld * 2 + 255) / 256 * 256, need = xb + (size_t)O * ld * 2;
     if (cap[dev] < need) {
@@ -6269,11 +6270,20 @@ static int pfg_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
         buf[dev] = nullptr; cap[dev] = 0;
         if (cudaMalloc(&buf[dev], need) != cudaSuccess) { (void)cudaGetLastError(); buf[dev] = nullptr; return 0; }
         cap[dev] = need;
+        held[dev].x = nullptr;   /* a new scratch: no kept rows */
     }
     uint2 *xh = reinterpret_cast<uint2 *>(buf[dev]);
     uint4 *wh = reinterpret_cast<uint4 *>(reinterpret_cast<char *>(buf[dev]) + xb);
     const long long nx = (long long)S * (I / 4), nw = (long long)O * (I / 16);
-    if (!xg) coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
+    /* x's f16 rows kept in the scratch: two products of one x in a row (the shared expert's gate and up) convert it once,
+     * when the caller vouched x unchanged (g_bd_x_same); a 10675-token prompt on a Radeon 8060S 4.62 -> 4.58 s.
+     * COLI_CUDA_PFG_XH_KEEP=0: a conversion each product */
+    static int keep = -1;
+    if (keep < 0) { const char *e = getenv("COLI_CUDA_PFG_XH_KEEP"); keep = !(e && *e == '0'); }
+    if (!xg && !(keep && g_bd_x_same && held[dev].x == x && held[dev].S == S && held[dev].I == I && held[dev].st == st)) {
+        coli_launch(pfg_xh_k, dim3((unsigned)((nx + 255) / 256)), 256, 0, st, reinterpret_cast<const float4 *>(x), S, I, xh, ld);
+        held[dev] = {x, S, I, st};
+    }
     coli_launch(pfg_wh_k, dim3((unsigned)((nw + 255) / 256)), 256, 0, st, (const bd_u32 *)t->weights, bd_table(ctx), t->fmt, I, O,
                 t->row_words, wh, ld);
     /* xg: the caller's f16 rows (a norm's published copy), I halves a row */
