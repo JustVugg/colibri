@@ -642,6 +642,7 @@ static gguf_ctx st_gguf_meta;
 static gguf_ctx st_gguf_head;   /* gguf.json "dspark": a draft head's own GGUF, when there is one */
 static gguf_ctx st_gguf_vis;    /* gguf.json "mmproj": Inkling-2's vision tower, when there is one */
 static gguf_ctx st_gguf_mtp;    /* gguf.json "mtp": MiMo's MTP layers' own GGUF, when there is one */
+static gguf_ctx st_gguf_eng;    /* gguf.json "engram": DeepSeek V4.1's engram table in a GGUF of its own */
 static int st_gguf_active;
 
 static int st_gguf_dtype(int type) {
@@ -828,10 +829,11 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
     char *arena = NULL; jval *root = json_parse(buf, &arena);
     jval *gv = root ? json_get(root, "gguf") : NULL, *hv = root ? json_get(root, "dspark") : NULL;
     jval *av = root ? json_get(root, "arch") : NULL, *mv = root ? json_get(root, "mmproj") : NULL;
-    jval *tv = root ? json_get(root, "mtp") : NULL;
+    jval *tv = root ? json_get(root, "mtp") : NULL, *ev = root ? json_get(root, "engram") : NULL;
     const char *g = gv && gv->t == J_STR ? gv->str : NULL;
     if (!g || !*g) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no \"gguf\" path", gj);
-    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "", tpath[4096] = "";
+    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "", tpath[4096] = "", epath[4096] = "";
+    if (ev && ev->t == J_STR && ev->str[0]) gguf_path_join(epath, sizeof epath, snap_dir, ev->str);
     if (tv && tv->t == J_STR && tv->str[0]) gguf_path_join(tpath, sizeof tpath, snap_dir, tv->str);
     if (av && av->t == J_STR) snprintf(jarch, sizeof jarch, "%s", av->str);
     gguf_path_join(path, sizeof path, snap_dir, g);
@@ -878,6 +880,21 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         const st_gg_map mt = {"nemochonk", "", st_gg_nc_mtp_glob, st_gg_nc_mtp_layer, NULL, NULL};
         st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
     }
+    int eng = 0;
+    if (epath[0] && arch && !strcmp(arch, "deepseek41")) {   /* the engram's table: per_layer_token_embd under the model's map */
+        gguf_ctx *E = &st_gguf_eng;
+        if (gguf_open(E, epath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", epath, E->err);
+        const int was = S->n;
+        if (S->n + E->n_tensors + 16 > S->cap) {
+            S->cap = S->n + E->n_tensors + 16;
+            st_tensor *t = (st_tensor *)realloc(S->t, (size_t)S->cap * sizeof(st_tensor));
+            if (!t) coli_load_fail(COLI_LOAD_FAIL_NOMEM, "out of memory indexing the GGUF");
+            S->t = t;
+        }
+        st_gguf_index(S, E, map, epath, arch, 0, &experts, &renamed, &kept);
+        eng = S->n - was;
+        if (!eng) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no engram table in it", epath);
+    }
     int vis = 0;
     if (mpath[0] && arch && (!strcmp(arch, "inkling2") || !strcmp(arch, "inkling2_loop"))) {   /* the vision tower's own file (the other engines read theirs) */
         gguf_ctx *V = &st_gguf_vis;
@@ -915,6 +932,7 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
             packed ? "matrices of the container's expert slots" : "fused expert tensors split", kept);
     if (head) fprintf(stderr, "[gguf] the DSpark head from %s: %d of those tensors\n", hpath, head);
     if (vis) fprintf(stderr, "[gguf] the vision tower from %s: %d of those tensors\n", mpath, vis);
+    if (eng) fprintf(stderr, "[gguf] the engram table from %s\n", epath);
     return 1;
 }
 
