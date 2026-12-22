@@ -1792,6 +1792,15 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
         return nb;
     };
     struct Tile { int blk[4]; unsigned mem; int count; };
+    /* a tile's block j (j a thread's own, not a constant) by selects: an index into blk put the tiles in scratch
+     * memory, stored and read back each tile; a 10675-token prompt on a Radeon 8060S 4.31 -> 4.26 s */
+    const auto pick = [](const Tile &t, int j) {
+#if !defined(COLI_CUDA_ATTN_W4_PICK) || COLI_CUDA_ATTN_W4_PICK
+        return j == 0 ? t.blk[0] : j == 1 ? t.blk[1] : j == 2 ? t.blk[2] : t.blk[3];
+#else
+        return t.blk[j];
+#endif
+    };
     const auto gather = [&](int b, Tile &t) {
         t.count = 0; t.mem = 0u;
         #pragma unroll
@@ -1806,7 +1815,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
     const int kkey = tid >> 4, kd = (tid & 15) * 16, vkey = tid & 15, vd = (tid >> 4) * 16;
     cc_w11_h16 kr, vr;
     const auto load = [&](const Tile &t) {
-        const int kb = t.blk[kkey >> 2], vb = t.blk[vkey >> 2];
+        const int kb = pick(t, kkey >> 2), vb = pick(t, vkey >> 2);
         if (kb >= 0) kr = cc_w11_kv16(kc, (size_t)p.k_off + (kbase + (size_t)(kb * 4 + (kkey & 3))) * HD + kd);
         else {
             #pragma unroll
@@ -1882,7 +1891,7 @@ __global__ static void __launch_bounds__(256) cc_attn_w4(const float *__restrict
         if (rg < NR) {
             const int rb = rg >> 4, row = rg & 15, qi = rg / G;
             const bool lv = qi < live_n;
-            const int qp = p.pos_base + s0 + qi, blk = cur.blk[seg];
+            const int qp = p.pos_base + s0 + qi, blk = pick(cur, seg);
             const bool sel_ok = lv && blk >= 0 && ((cur.mem >> (4 * seg + qi)) & 1u);
             float x[4], mx = -3.0e38f;
             #pragma unroll
