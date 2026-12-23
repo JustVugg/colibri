@@ -284,6 +284,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`make cuda-test` on cards of 33 to 64 multiprocessors (an RTX 4070 has 46).** `gemv_sk_part_test` still expected an int8
+  matrix's inputs to split until its blocks fill the multiprocessors twice; since the split-K threshold was tightened they
+  split when the blocks are fewer than the multiprocessors. `ENVIRONMENT.md` says so too, and that `COLI_CUDA_SK_PART` is
+  on by default.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
