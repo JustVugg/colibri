@@ -1,0 +1,200 @@
+# Qwen3.6-35B-A3B, int4 experts in groups of 64 and an int8 trunk, its first 4 layers of 40: a prompt and its answer, Q36_EXPERT_JOBS=0 against the default, tmpfs: the model in RAM, as fast as a disk can be
+# SNAP=<model> N_NEW=65 COLI_LOOKUP=0 COLI_TEMP=0 OMP_NUM_THREADS=8 [Q36_EXPERT_JOBS=0] ./qwen36 224 4 prompt-ram224.txt
+# Prompt: prompt-ram224.txt (sha256 cee2385e085c66b975aa1cbe81780579d8c9b1390f4eac94399b16e8ef24ef7e)
+# A warm-up run of the default, not counted, then 3 rounds, the arms alternated.
+===== warm-up: Q36_EXPERT_JOBS=unset, 5.2 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 1.247 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 98.0% (hit=52101 miss=1083)
+Speed: 24.42 tok/s (2.7s for 65 tokens)
+===== round 1: Q36_EXPERT_JOBS=0, 5.7 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 1.834 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 96.7% (hit=51422 miss=1762)
+Speed: 20.46 tok/s (3.2s for 65 tokens)
+===== round 1: Q36_EXPERT_JOBS=unset, 5.1 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 1.138 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 98.0% (hit=52101 miss=1083)
+Speed: 25.80 tok/s (2.5s for 65 tokens)
+===== round 2: Q36_EXPERT_JOBS=unset, 5.0 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 1.129 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 98.0% (hit=52101 miss=1083)
+Speed: 26.57 tok/s (2.4s for 65 tokens)
+===== round 2: Q36_EXPERT_JOBS=0, 5.8 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 1.748 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 96.7% (hit=51422 miss=1762)
+Speed: 21.02 tok/s (3.1s for 65 tokens)
+===== round 3: Q36_EXPERT_JOBS=0, 5.8 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 1.780 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 96.7% (hit=51422 miss=1762)
+Speed: 20.23 tok/s (3.2s for 65 tokens)
+===== round 3: Q36_EXPERT_JOBS=unset, 5.2 s of wall time, rc 0
+<abilityability์ahuí́�lestablishnessesheetsheetsheetsheetsheetsheetsampus Ide়isableable新/new/newnessesheetsheetsamisterdamsterdamverdotiaux়edbrosaellaneous-purpose-purposeüseologyיסilingsค์ままstrumentationbaughappellei以下是小编sicalidaditiesenbergedel品的ernelizedize
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=224/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36-4/tokenizer.json
+[enc] prompt tokens: 1598 | generating 65 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=1
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 30 matrices quantized during load, 2.4 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 30 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (65 new tokens):
+Text : [qwen36] KV cache: float16, 0.02 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 65 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 1.123 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 98.0% (hit=52101 miss=1083)
+Speed: 24.87 tok/s (2.6s for 65 tokens)
