@@ -50,6 +50,8 @@ static int allocated_here(const void *p) {
 
 /* the engine's reads: as slow as a disk's, and how many ran at the same time */
 static int read_us, reading, most_reading;
+/* by the engine's clock: MinGW's usleep() is Sleep(us / 1000), no pause at all below a millisecond */
+static void slow_for(int us) { for (const double until = now_s() + 1e-6 * us; now_s() < until; ) usleep((unsigned)us); }
 static int meet;   /* the reads wait for each other until so many have been under way at once; for 20 s, and once, if they never are */
 static void meet_others(void) {
     for (const double until = now_s() + 20; __atomic_load_n(&most_reading, __ATOMIC_RELAXED) < __atomic_load_n(&meet, __ATOMIC_RELAXED); usleep(50))
@@ -61,7 +63,7 @@ static ssize_t slow_pread(int fd, void *buf, size_t n, off_t off) {
     const int now = __atomic_add_fetch(&reading, 1, __ATOMIC_RELAXED);
     int most = __atomic_load_n(&most_reading, __ATOMIC_RELAXED);
     while (now > most && !__atomic_compare_exchange_n(&most_reading, &most, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-    if (read_us && !quick) { usleep((unsigned)read_us); meet_others(); }
+    if (read_us && !quick) { slow_for(read_us); meet_others(); }
     Model *m = __atomic_exchange_n(&loaded, NULL, __ATOMIC_ACQ_REL);
     if (m) { pthread_mutex_lock(&g_pilot_mx); m->t_disk += 1000; pthread_mutex_unlock(&g_pilot_mx); }
 #ifdef _WIN32
