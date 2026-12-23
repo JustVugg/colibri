@@ -284,6 +284,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **qwen36: the per-head widths in `qwen36_meta.json` are checked at load.** `k_head_dim`, `v_head_dim`,
+  `q_head_dim` and `o_in` now have to agree with `head_dim` the way the attention uses them; a container whose
+  numbers disagree stops at load and names the field, where before it showed up later as a weight shape error or
+  as wrong output. Containers from `tools/convert_qwen36.py` and GGUF files already agree.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
