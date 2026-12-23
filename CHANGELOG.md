@@ -7,6 +7,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **The desktop app does what the terminal does.** The window (`desktop/`) opens on two new screens of the
+  chat page (`ui/app.py`):
+  - *Start*: every model `colibri launch` knows, a search of Hugging Face's GGUFs (each file's header read before
+    anything is downloaded) or a GGUF of one's own. Then the version, the models folder, the context, the requests
+    at once, pictures, who may use it (this computer, the network, a Cloudflare address, Tailscale) and a preset.
+    It runs `colibri launch`'s stages with their bars: the engine package for the machine, the download, the
+    backends measured against each other, the access and its key.
+  - *Share*: the addresses, the API key (shown, copied, made anew), who may use it, a curl and a Python
+    example, and the settings each coding app needs, written into its own file with the old one kept.
+
+  A server another colibri started (a terminal, an older install) shows which folder it runs from, and a setup
+  whose engine is gone shows as out of date. The settings can keep the model serving when the window closes.
+- **Desktop installers.** Each release builds the app as an installer with the terminal bundle inside it, so
+  nothing else needs installing: an NSIS `setup.exe` for Windows (the user's own account), a `.dmg` for macOS on
+  Apple silicon, and a `.deb` for Linux x86-64 and aarch64, plus an AppImage on x86-64. The release workflow
+  installs or unpacks each one and runs the terminal inside it. They are not signed yet (desktop/README.md).
 - **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
   (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
   residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
@@ -284,6 +300,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
+  own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
+  the launch kept the first one. The trials now run on 127.0.0.1.
+- **A server another colibri started on the same port is not taken for this setup's.** `coli serve`'s pidfile names
+  the model it serves; a live server with another model counts as another program's, so `coli start` moves to the
+  next port instead of reporting the other model as this one ready.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
