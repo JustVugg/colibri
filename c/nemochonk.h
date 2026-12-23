@@ -1,7 +1,12 @@
 /* nemochonk.h: the model as nemochonk.c loads it, shared with the CUDA path (nemochonk_cuda.cu). */
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #define NS 3          /* the wide residual's streams */
 
 typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it) */
@@ -47,6 +52,32 @@ typedef struct {
      * -1 the token's own embedding; NULL none */
     const float *vis_rows; const int *vis_map; int vis_len;
 } NcModel;
+/* NC_ADVISE (on): an expert about to be read asked of the OS whole. The shards are mapped, so one the page cache does not
+ * hold is otherwise read a fault at a time, by the thread that copies or multiplies it; asked for as soon as the router
+ * has picked, a step's missing experts are read side by side. Only advice: the bytes are the mapping's either way */
+static inline int nc_advise_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NC_ADVISE"); on = !e || atoi(e); }
+    return on;
+}
+static inline void nc_advise(const NcModel *m, const Expert *x) {
+#if !defined(_WIN32) && defined(MADV_WILLNEED)
+    const uint8_t *const p[4] = {x->w1, x->s1, x->w2, x->s2};
+    const size_t o = (size_t)m->einter, l = (size_t)m->lat, n[4] = {o * (l / 2), o * (l / 32), l * (o / 2), l * (o / 32)};
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    if (!nc_advise_on()) return;
+    for (int i = 0; i < 4;) {   /* the pieces that follow one another in the file in one call: all four in the release's */
+        const uint8_t *a = p[i]; size_t len = n[i++];
+        while (i < 4 && p[i] == a + len) len += n[i++];
+        /* 128 KB a call: Linux reads no more of one than the device's read-ahead or its largest request, whichever is
+         * more, and drops the rest without a word (128 KB of an expert's 3.3 MB on a drive left at the default) */
+        for (uintptr_t q = (uintptr_t)a & ~(pg - 1), end = (uintptr_t)a + len; q < end; q += 128 << 10)
+            (void)madvise((void *)q, end - q < 128 << 10 ? (size_t)(end - q) : (size_t)128 << 10, MADV_WILLNEED);
+    }
+#else
+    (void)m; (void)x;
+#endif
+}
 /* the input row of token tok at position pos: the picture's row there, else the token's bf16 embedding */
 static inline void nc_embed_row(const NcModel *m, int tok, int pos, float *out) {
     const int D = m->dim;

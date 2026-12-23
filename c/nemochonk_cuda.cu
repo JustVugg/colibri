@@ -1608,6 +1608,10 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         else miss[nm++] = k;
         slot[k] = s;
     }
+    if (nm && nc_advise_on()) {   /* the card's share and the CPU's */
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nm; i++) nc_advise(m, &m->b[bi].ex[ids[miss[i]]]);
+    }
     const double share = D.free_all && D.next_free < D.nact ? 1.0 : D.gpu_share;
     const int ngpu_miss = nm ? (int)ceil(nm * share - 1e-9) : 0;
     *ncpu = 0;
@@ -3051,6 +3055,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }
                     const double a = pf_now();
                     #pragma omp parallel for schedule(dynamic, 1)
+                    for (int i = c0; i < c1; i++) nc_advise(m, &B->ex[cand[i]]);
+                    #pragma omp parallel for schedule(dynamic, 1)
                     for (int i = c0; i < c1; i++) {
                         const Expert *X = &B->ex[cand[i]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + (i - c0)) * D.slot_bytes;
                         memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
@@ -3101,6 +3107,13 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             int nrest = 0;
             for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0 && !on_cpu[e]) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
             const int nfill = 2 + (nrest + PF.R - 1) / PF.R;
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (size_t i = 0; i < ce.size(); i++) nc_advise(m, &B->ex[ce[i]]);
+            auto advise_fill = [&](int f) {
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (size_t g = 0; g < ge.size(); g++) if (fill_of[g] == f) nc_advise(m, &B->ex[ge[g]]);
+            };
+            advise_fill(2);   /* each of the next ones while the one before is staged */
             auto fbank = [&](int f) { return bankA ^ (f & 1); };
             PF.bank = bankA ^ (nfill & 1);
             const int ng = (int)ge.size();
@@ -3148,6 +3161,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         cudaGetLastError();
                         { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }   /* the stage's last upload done */
                         const double a = pf_now();
+                        advise_fill(f + 1);
                         #pragma omp parallel for schedule(dynamic, 1)
                         for (int g = g0; g < ge1; g++) {
                             const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + pos_of[g]) * D.slot_bytes;

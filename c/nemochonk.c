@@ -411,6 +411,10 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
         ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
     }
     for (int k = 0; k < K; k++) { w[k] = w[k] / sum * M.rscale; g_routes[k] = ids[k]; }
+    if (nc_advise_on()) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int k = 0; k < K; k++) nc_advise(&M, &B->ex[ids[k]]);
+    }
     float *lat = xm((size_t)L * 4), *acc = xz((size_t)L * 4), *h = xm((size_t)I * 4), *o = xm((size_t)L * 4);
     mm(lat, sc, &B->down);
     for (int k = 0; k < K; k++) {

@@ -1209,6 +1209,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | Variable | Default | Effect |
 |---|---|---|
 | `NC_CACHE_GB` | the card's free memory | Card memory, in GB, for the expert slots (`--cache-gb`); the rest of the experts are read from RAM or the SSD as they are picked. |
+| `NC_ADVISE` | 1 | An expert about to be read is asked of the OS whole (`MADV_WILLNEED`) as soon as the router has picked it, a step's missing ones side by side, on the card's path and the CPU's; 0: read from the mapping a fault at a time. Only advice: the bytes are the same. No effect on Windows. |
 | `NC_GPU_SHARE` | measured | The share of a step's missing experts computed on the card (the rest on the CPU while it waits). Unset: from the host-to-card link measured at start (0.29-0.35 on PCIe gen4 x8). |
 | `NC_FREE_ALL` | 1 | Every missing expert to the card while a slot is still free (before the pool fills); 0: NC_GPU_SHARE from the first step. |
 | `NC_HIT_FIRST` | 1 | Decode: the experts already on the card run first, the missing ones while they arrive. 0: in the routing's order. |
