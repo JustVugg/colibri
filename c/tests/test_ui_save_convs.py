@@ -31,7 +31,8 @@ from pathlib import Path
 
 PAGE = Path(__file__).resolve().parents[2] / "ui" / "index.html"
 KEY = "colibri.local.convs"
-FUNCTIONS = ("picCount", "noPics", "saveConvs", "noteLost")
+NOW = 1700000000000   # the page's clock under the harness: the open conversation's stamp changes nothing
+FUNCTIONS = ("picCount", "noPics", "mergeConvs", "goneConvs", "saveConvs", "noteLost")
 HELPERS = ("load", "save")
 PICTURES = ("La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, "
             "non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.")
@@ -60,10 +61,17 @@ def function_source(source, name):
 # browser with storage disabled does. `runs` are the successive states of CONVS saved in
 # one session; `cur` is the index of the open conversation in each. `$('#lostNote')` is a fake
 # notice that records each text written to it; `close` closes it after every run but the last.
+# One tab: a stored conversation a run leaves out was deleted here, so it goes in the deleted
+# list as the delete button puts it (#3432), a key the quota does not count, and saveConvs's
+# merge with the stored list must keep every conversation of CONVS (it may reorder them and
+# stamp the open one: every test conversation carries the harness's clock as its stamp
+# already, so the stamp changes no byte).
 HARNESS = r"""
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+Date.now = () => NOW;
 const store = new Map(Object.entries(input.stored));
-const used = () => [...store].reduce((n, [k, v]) => n + k.length + v.length, 0);
+const GONE = input.key + '.gone';
+const used = () => [...store].filter(([k]) => k !== GONE).reduce((n, [k, v]) => n + k.length + v.length, 0);
 const localStorage = {
   getItem(k) { if (input.broken) throw new Error('denied'); return store.has(k) ? store.get(k) : null; },
   setItem(k, v) {
@@ -85,9 +93,13 @@ let threw = null, untouched = true;
 try {
   for (const [r, run] of input.runs.entries()) {
     CONVS = run; cur = input.cur === null ? null : CONVS[input.cur];
-    const before = JSON.stringify(CONVS);
+    let old = []; try { old = JSON.parse(store.get(input.key) || '[]'); } catch (e) {}
+    const ids = new Set(CONVS.map(c => c.id)), gone = JSON.parse(store.get(GONE) || '{}');
+    for (const c of Array.isArray(old) ? old : []) if (c && c.id && !ids.has(c.id)) gone[c.id] = Date.now();
+    if (Object.keys(gone).length) store.set(GONE, JSON.stringify(gone));
     saveConvs();
-    untouched = untouched && JSON.stringify(CONVS) === before;
+    const after = new Set(CONVS.map(c => c.id));
+    untouched = untouched && [...ids].every(id => after.has(id));
     if (input.close && r < input.runs.length - 1) note.hidden = true;
   }
 } catch (e) { threw = String(e); }
@@ -103,7 +115,7 @@ def conv(i, size=10, pics=0, drawn=False):
     if drawn:
         messages.append({"role": "assistant", "content": "", "image": "data:image/jpeg;base64," + "B" * 1000,
                          "imageInfo": {"width": 64, "height": 64}})
-    return {"id": f"c{i}", "title": f"chat {i}", "t": 0, "messages": messages}
+    return {"id": f"c{i}", "title": f"chat {i}", "t": 0, "u": NOW, "messages": messages}
 
 
 def stripped(c, n=None):
@@ -145,7 +157,10 @@ class SaveConvsSource(unittest.TestCase):
         self.assertLess(removed.start(), saved, "the handler must save after it removes the conversation")
 
     def test_saveConvs_leaves_the_list_in_memory_alone(self):
-        self.assertIsNone(re.search(r"\bCONVS\s*=[^=]", self.fn), "saveConvs must not replace CONVS")
+        # its one assignment merges the other tabs' changes in (#3432): every conversation of
+        # CONVS stays, but one deleted in another tab; what fits the quota never trims it
+        rest = re.sub(r"\bCONVS\s*=\s*mergeConvs\(CONVS,", "", self.fn, count=1)
+        self.assertIsNone(re.search(r"\bCONVS\s*=[^=]", rest), "saveConvs must not replace CONVS but by the tabs' merge")
         self.assertIn("removeItem", self.fn, "saveConvs never clears the stored conversations")
 
     def test_the_thread_renders_a_placeholder_for_dropped_pictures(self):
@@ -180,7 +195,7 @@ class SaveConvsBehaviour(unittest.TestCase):
                 raise AssertionError(f"the {name}() helper was not found in ui/index.html")
             code.append(m.group(0))
         code += [function_source(page, name) for name in FUNCTIONS]
-        cls.script = HARNESS.replace("PAGE_CODE", "\n".join(code))
+        cls.script = HARNESS.replace("PAGE_CODE", "\n".join(code)).replace("NOW;", f"{NOW};", 1)
 
     def run_page(self, convs, stored=None, quota=10**7, broken=False, raw=None, cur=None, times=1, then=(),
                  close=False):
@@ -192,7 +207,7 @@ class SaveConvsBehaviour(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         result = json.loads(out.stdout)
         self.assertIsNone(result["threw"], "saveConvs must not throw")
-        self.assertTrue(result["untouched"], "saveConvs must not change CONVS")
+        self.assertTrue(result["untouched"], "saveConvs must keep every conversation of CONVS")
         value = result["stored"].get(KEY)
         self.last_shown = result["shown"]
         return (None if value is None else json.loads(value)), result["notes"]

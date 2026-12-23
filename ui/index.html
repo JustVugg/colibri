@@ -1242,7 +1242,7 @@ popToggle($('#exportBtn'),$('#exportPop'));popToggle($('#plusBtn'),$('#plusPop')
 /* #3432: each tab holds its own CONVS, and a save wrote that whole list over what the other tabs had stored.
    Before a write the stored list is merged in by id: the later change wins (`u`, else `t`), and a deletion is a
    time in colibri.local.convs.gone that removes every copy changed before it, so a merge does not bring it back. */
-function mergeConvs(mine,stored,gone){const at=new Map(),when=c=>c.u||c.t||0;for(const c of [...mine,...(stored||[])]){if(!c||!c.id||(gone[c.id]||0)>=when(c))continue;const o=at.get(c.id);if(!o||when(c)>when(o))at.set(c.id,c)}return [...at.values()].sort((a,b)=>(b.t||0)-(a.t||0))}
+function mergeConvs(mine,stored,gone){const at=new Map(),when=c=>c.u||c.t||0;for(const c of [...mine,...(Array.isArray(stored)?stored:[])]){if(!c||!c.id||gone[c.id]>=when(c))continue;const o=at.get(c.id);if(!o||when(c)>when(o))at.set(c.id,c)}return [...at.values()].sort((a,b)=>(b.t||0)-(a.t||0))}
 function goneConvs(){const g=load('colibri.local.convs.gone')||{},old=Date.now()-30*864e5;for(const k in g)if(!(g[k]>=old))delete g[k];return g}
 let CONVS=mergeConvs([],load('colibri.local.convs'),goneConvs()),cur=null,busy=false,stopFlag=false,abortCtl=null,phase='idle';
 const ta=$('#prompt'),send=$('#send'),thread=$('#thread'),stage=$('#stage'),chips=$('#cchips');
