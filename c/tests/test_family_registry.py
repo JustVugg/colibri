@@ -563,6 +563,7 @@ class FamilyRegistryTest(unittest.TestCase):
             "deepseek_v4": {
                 "model_type": "deepseek_v4",
                 "hidden_size": 2048,
+                "hc_mult": 4,
                 "num_hidden_layers": 4,
                 "num_attention_heads": 16,
                 "head_dim": 32,
@@ -976,6 +977,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1006,6 +1008,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1033,6 +1036,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1048,18 +1052,54 @@ class FamilyRegistryTest(unittest.TestCase):
         family = by_id["deepseek_v4"]
         resolved = type("R", (), {"descriptor": family, "family_config": config,
                                    "model_dir": "."})()
-        geometry = planner_geometry(resolved, 32)
-        ctx = 32
         q_width = 16 * 32       # heads * head_dim
         oa_width = 4 * 64       # o_groups * o_lora_rank
-        expected = (ctx * (16 + 2 * q_width + 32 + oa_width) +
-                    max(16, 32)) * 4
-        self.assertEqual(geometry.workspace_bytes, expected)
+        row = 16 + 2 * q_width + 32 + oa_width
+        streams = 2 * 4 * 2048 * 4      # state + next: hc_mult * hidden floats a row
+
+        def expected(block_rows, segment_rows):
+            return (block_rows * row + max(16, 32)) * 4 + segment_rows * streams
+
+        # a short prompt: one block, one segment, both the context's rows
+        self.assertEqual(planner_geometry(resolved, 32).workspace_bytes, expected(32, 32))
+        # deepseek_v4.c's blocks are 128 rows and its segments 4096: past them nothing grows
+        self.assertEqual(planner_geometry(resolved, 1000).workspace_bytes, expected(128, 1000))
+        full = planner_geometry(resolved, 262144)
+        self.assertEqual(full.workspace_bytes, expected(128, 4096))
+        self.assertEqual(planner_geometry(resolved, 8192).workspace_bytes, full.workspace_bytes)
+        # the conversation's own state still scales with the context
+        self.assertGreater(full.context_state_bytes, planner_geometry(resolved, 8192).context_state_bytes)
+        # the engine's settings, read as its atoi does: V4_PREFILL_SEGMENT at least 64,
+        # V4_PREFILL_CHUNK in [1, 128] (anything else is 128)
+        cases = (({"V4_PREFILL_SEGMENT": "1024"}, expected(128, 1024)),
+                 ({"V4_PREFILL_SEGMENT": "16"}, expected(64, 64)),
+                 ({"V4_PREFILL_SEGMENT": "junk"}, expected(64, 64)),
+                 ({"V4_PREFILL_CHUNK": "32"}, expected(32, 4096)),
+                 ({"V4_PREFILL_CHUNK": "512"}, expected(128, 4096)),
+                 ({"V4_PREFILL_CHUNK": "0"}, expected(128, 4096)))
+        for env, want in cases:
+            with self.subTest(env=env), mock.patch.dict("os.environ", env):
+                self.assertEqual(planner_geometry(resolved, 262144).workspace_bytes, want)
+
+    def test_dsv4_geometry_needs_hc_mult(self):
+        # the engine refuses a config without hc_mult (deepseek_v4.c: required_int)
+        config = {
+            "model_type": "deepseek_v4", "hidden_size": 2048, "num_hidden_layers": 4,
+            "num_attention_heads": 16, "head_dim": 32, "q_lora_rank": 16, "o_groups": 4,
+            "o_lora_rank": 64, "sliding_window": 8, "index_head_dim": 24,
+            "n_routed_experts": 32, "compress_ratios": [0, 2, 4, 4],
+        }
+        by_id, _ = _build_registry(FAMILIES)
+        resolved = type("R", (), {"descriptor": by_id["deepseek_v4"], "family_config": config,
+                                   "model_dir": "."})()
+        with self.assertRaises(ValueError):
+            planner_geometry(resolved, 32)
 
     def test_dsv4_geometry_rejects_bad_compress_ratios(self):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1090,6 +1130,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,

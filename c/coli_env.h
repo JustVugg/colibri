@@ -514,6 +514,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
     {"COLI_TIER_PF_ASYNC", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TIMERS",                      CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+    {"COLI_TOP_K", CE_INT, CE_QWEN38, 0, NULL},
     {"COLI_TRAIN_METAL_MIN", CE_INT, 0, 0, NULL},
     {"COLI_TRUNK_PROBE", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_TUI_SIXEL", CE_STR, 0, 0, NULL},
@@ -887,6 +888,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM53_VERBOSE",                    CE_BOOL  , CE_GLM53                                        , 0             , NULL},
     {"GLM_SEGMENT_DBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GLM_SEGMENT_EBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
+    {"GOMP_SPINCOUNT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_HY4, 0, NULL},   /* omp_spin.c, the Windows gcc builds' OpenMP runtime (libgomp reads it everywhere else) */
     {"GPU_DEV",                          CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"GQ_EXACT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"GQ_NODECODE", CE_STR, CE_QWEN, 0, NULL},
@@ -1072,6 +1074,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_HY4 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_NEMOCHONK, 0, NULL},
     {"OMP_PLACES", CE_STR, CE_DSV4 | CE_GLM53 | CE_DSV41, 0, NULL},
     {"OMP_PROC_BIND", CE_STR, CE_DSV4 | CE_GLM53 | CE_DSV41, 0, NULL},
+    {"OMP_WAIT_POLICY", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_HY4, 0, NULL},   /* omp_spin.c, as GOMP_SPINCOUNT */
     {"OPENAI",                           CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
     {"ORACLE_STRICT", CE_BOOL, CE_COLIBRI, 0, NULL},
     {"ORACLE_TF_MAX_MISMATCHES",          CE_INT   , CE_COLIBRI | CE_QWEN, 0             , NULL},
@@ -1460,7 +1463,8 @@ static const char *coli_env_suggest(const char *name) {
 /* Set by `coli serve` on the engine it starts and read back by coli, or read only by the
  * gateway (`openai_server.py`), never by an engine: not an unknown variable. */
 static int coli_env_launcher_only(const char *n) {
-    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE") || !strcmp(n, "NC_MAX_IMAGE_TOKENS");
+    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE") || !strcmp(n, "NC_MAX_IMAGE_TOKENS") ||
+           !strcmp(n, "COLI_TOP_P");
 }
 
 static int coli_env_is_ours(const char *n) {
