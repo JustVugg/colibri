@@ -207,6 +207,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_POOL_EXACT", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL_GB", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL_LOAN", CE_STR, CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_CHAIN_POOL_NEAR", CE_INT, CE_QWEN38, 0, NULL}, /* qwen38: a pool may lack one in N of the experts the card leaves and keep the swaps (32; 0: every one) */
     {"COLI_CUDA_CHAIN_POOL_READ", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL_STAGE", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL_THREADS", CE_INT, CE_QWEN38, 0, NULL},

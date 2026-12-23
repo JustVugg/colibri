@@ -3407,6 +3407,17 @@ static void q38cc_heat_prompt(Q38CChain *ch, Model *m) {
     for (size_t j = 0; j < (size_t)m->c.layers * m->c.experts; j++) ch->heat[j] >>= sh;
 }
 /* COLI_CUDA_CHAIN_PROMOTE_PARTIAL=0: promotions only where the host pool holds every expert (as before) */
+/* The experts the card leaves that a pool may lack and still keep the card's set and its swaps (q38cc_swap_init), not
+ * the SSD's regime: one in COLI_CUDA_CHAIN_POOL_NEAR (32; 0: none). The pool takes the history's most used first, so
+ * those it lacks are the coldest, and the host reads them from the RAM cache or the file as it does an expert the
+ * mirrors put out. A RAM a few hundred MB short of every one (8095 of 8118 pooled) took the SSD's regime, its
+ * promotions from the file and no swaps: an 8 GB card, Qwen4-35B-A3B IQ3_XXS, decode 91-104 tok/s against 114-117. */
+#define Q38CC_POOL_NEAR 32
+static int q38cc_pool_near(int left) {
+    const char *e = getenv("COLI_CUDA_CHAIN_POOL_NEAR");
+    const int d = e && *e ? atoi(e) : Q38CC_POOL_NEAR;
+    return d > 0 ? left / d : 0;
+}
 static int q38cc_promote_partial_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_PARTIAL"); on = !(e && *e == '0'); }
@@ -4409,9 +4420,15 @@ static void q38cc_pool_init(Model *m) {
      * holds every one of them but not the card's own (a RAM cap the card's set leaves room in) keeps the card's
      * set: a promotion there put out an expert RAM held nowhere else, which the file then gave back (an RTX 5090,
      * Qwen3.8 IQ1_M at --ram 16: 1671 of 1671 pooled, 0.3-1.4 GB read a request, decode 15-55% slower) */
-    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 && ch->pool_n >= left) {
-        fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
-                        "promotions from the file\n", ch->pool_n);
+    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 &&
+             ch->pool_n >= left - q38cc_pool_near(left)) {
+        if (ch->pool_n >= left)
+            fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
+                            "promotions from the file\n", ch->pool_n);
+        else
+            fprintf(stderr, "[chain] qwen38: the host pool holds %d of the %d experts the card leaves, the history's coldest out "
+                            "(COLI_CUDA_CHAIN_POOL_NEAR): the card keeps its set, no promotions from the file; the host reads the "
+                            "others\n", ch->pool_n, left);
         /* mirrors that start below the context's (q38cc_reserve_planned) grow from the experts' arena, which is the
          * chain's only once it owns the slots: without them a 12564-token prompt found the mirrors' growth refused
          * and took the per-matrix path (12 GiB free on the card, 19 GB of RAM: 205 s, decode 11 tok/s after it).
