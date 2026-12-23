@@ -245,14 +245,16 @@ typedef struct {
      * the pooled experts so; the CPU's rate measured over decode steps (pb_*). pb_cur: the share the decode table holds,
      * pb_num in a decode step's, 0 in a prompt chunk's (whose GEMMs would read the bus's share over it row tile by row
      * tile: a 52-token prompt's first token 0.6 -> 3.2 s), the table rewritten where a forward's differs */
-    uint8_t *dm_tdb; int pb_num, pb_on, pb_win, pb_upd, pb_cur; double pb_link, pb_ms0, pb_acc_ms; unsigned long long pb_jobs0, pb_acc_jobs;
+    uint8_t *dm_tdb; int pb_num, pb_on, pb_win, pb_upd, pb_cur, pb_use, pb_fix; double pb_link, pb_ms0, pb_acc_ms; unsigned long long pb_jobs0, pb_acc_jobs;
     /* a decode step's pooled experts: the CPU's or the bus's (q38cc_pd_*). pd_mode 0 measured, 1 the
      * CPU's, 2 the bus's; pd_dec 1 once decided (pd_bus), pd_now this forward's (1: the bus);
      * pd_stg the staging given to cc_moe; the round's steps (pd_k from pd_k0) and times by path
-     * and rows, the next round at pd_next */
+     * (0 the CPU's, 1 the bus's, 2 the CPU's with the bus's share, pb_use) and rows, the next round at
+     * pd_next; pd_split 1 where the share was the choice; pd_drop the paths a round measures no more
+     * (Q38CC_PD_DROP), pd_turn the measured steps the round gave its paths in turn */
     int pd_mode, pd_dec, pd_bus, pd_now, pd_stg, pd_rounds, pd_st_n; size_t pd_st_slot;
     unsigned long long pd_k, pd_k0, pd_next;
-    double pd_t[2][16], pd_ms[2]; int pd_n[2][16], pd_rows;
+    double pd_t[3][16], pd_ms[3]; int pd_n[3][16], pd_rows, pd_split, pd_drop, pd_turn;
     /* the host pool (q38cc_pool_init): pool_n experts in pool_nb buffers of pool_per, pool_of[l*E+e] its slot or -1 */
     CcBuf **pool_buf; int pool_nb, pool_per, pool_n; size_t pool_stride; int32_t *pool_of;
     /* the pool packed at each layer's own expert size (NULL: places of the largest layer's): a
@@ -1463,7 +1465,7 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
          * Where the CPU's measured a tenth faster at least, it stays: an 8 GB card beside six P-cores, 13.81 ms a step
          * with the CPU's and 18.79 over the bus, decoded 105-116 tok/s before that prompt and 55-64 after it over the
          * bus */
-        if (out > 0 && ch->pd_mode == 0 && ch->pd_dec && !ch->pd_bus && !(ch->pd_ms[0] > 0 && ch->pd_ms[0] < 0.9 * ch->pd_ms[1]))
+        if (out > 0 && ch->pd_mode == 0 && ch->pd_dec && !ch->pd_bus && !(ch->pd_ms[ch->pd_split ? 2 : 0] > 0 && ch->pd_ms[ch->pd_split ? 2 : 0] < 0.9 * ch->pd_ms[1]))
             ch->pd_bus = 1;
     }
     ch->kv_carved = bytes;
@@ -3194,6 +3196,7 @@ static void q38cc_pb_init(Q38CChain *ch) {
     ch->pb_num = 0; ch->pb_on = 0; ch->pb_win = 0; ch->pb_upd = 0; ch->pb_acc_ms = 0; ch->pb_acc_jobs = 0;
     ch->pb_ms0 = ch->pc_ms; ch->pb_jobs0 = ch->pc_pairs; ch->pb_link = ch->pc_bus_gbs;
     const char *e = getenv("COLI_CUDA_CHAIN_POOL_BUS");
+    ch->pb_fix = e && *e && atof(e) > 0;   /* a share asked for: the CPU's path takes it */
     if (!ch->pool_cpu || ch->i4_pool || ch->pd_mode != 0 || coli_cuda_device_integrated(ch->dev) || (e && *e && atof(e) <= 0)) return;
     if (e && *e) ch->pb_num = q38cc_pb_num_of(atof(e) > 1 ? 1 : atof(e));
     else if (ch->pb_link > 0) {
@@ -3404,6 +3407,17 @@ static void q38cc_heat_prompt(Q38CChain *ch, Model *m) {
     for (size_t j = 0; j < (size_t)m->c.layers * m->c.experts; j++) ch->heat[j] >>= sh;
 }
 /* COLI_CUDA_CHAIN_PROMOTE_PARTIAL=0: promotions only where the host pool holds every expert (as before) */
+/* The experts the card leaves that a pool may lack and still keep the card's set and its swaps (q38cc_swap_init), not
+ * the SSD's regime: one in COLI_CUDA_CHAIN_POOL_NEAR (32; 0: none). The pool takes the history's most used first, so
+ * those it lacks are the coldest, and the host reads them from the RAM cache or the file as it does an expert the
+ * mirrors put out. A RAM a few hundred MB short of every one (8095 of 8118 pooled) took the SSD's regime, its
+ * promotions from the file and no swaps: an 8 GB card, Qwen4-35B-A3B IQ3_XXS, decode 91-104 tok/s against 114-117. */
+#define Q38CC_POOL_NEAR 32
+static int q38cc_pool_near(int left) {
+    const char *e = getenv("COLI_CUDA_CHAIN_POOL_NEAR");
+    const int d = e && *e ? atoi(e) : Q38CC_POOL_NEAR;
+    return d > 0 ? left / d : 0;
+}
 static int q38cc_promote_partial_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_PARTIAL"); on = !(e && *e == '0'); }
@@ -4417,9 +4431,15 @@ static void q38cc_pool_init(Model *m) {
      * holds every one of them but not the card's own (a RAM cap the card's set leaves room in) keeps the card's
      * set: a promotion there put out an expert RAM held nowhere else, which the file then gave back (an RTX 5090,
      * Qwen3.8 IQ1_M at --ram 16: 1671 of 1671 pooled, 0.3-1.4 GB read a request, decode 15-55% slower) */
-    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 && ch->pool_n >= left) {
-        fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
-                        "promotions from the file\n", ch->pool_n);
+    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 &&
+             ch->pool_n >= left - q38cc_pool_near(left)) {
+        if (ch->pool_n >= left)
+            fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
+                            "promotions from the file\n", ch->pool_n);
+        else
+            fprintf(stderr, "[chain] qwen38: the host pool holds %d of the %d experts the card leaves, the history's coldest out "
+                            "(COLI_CUDA_CHAIN_POOL_NEAR): the card keeps its set, no promotions from the file; the host reads the "
+                            "others\n", ch->pool_n, left);
         /* mirrors that start below the context's (q38cc_reserve_planned) grow from the experts' arena, which is the
          * chain's only once it owns the slots: without them a 12564-token prompt found the mirrors' growth refused
          * and took the per-matrix path (12 GiB free on the card, 19 GB of RAM: 205 s, decode 11 tok/s after it).
@@ -4535,7 +4555,7 @@ static int q38cc_dm_begin(Q38CChain *ch, Model *m, int n) {
     Cfg *c = &m->c; int L = c->layers, E = c->experts, K = c->topk;
     size_t ne = (size_t)L * E;
     if (n <= Q38CC_DM_ROWS) q38cc_loan_check(ch, m, n);   /* a decode step's; a prompt's once, as its forward starts */
-    const int pbw = n <= Q38CC_DM_ROWS ? ch->pb_num : 0;   /* the bus's share of the pooled experts: a decode step's only */
+    const int pbw = n <= Q38CC_DM_ROWS && ch->pb_use ? ch->pb_num : 0;   /* the bus's share of the pooled experts: a decode step's only, where its path takes it */
     if (!ch->late_prev && ch->dm_late && cc_ptr(ch->dm_late)) {
         ch->late_prev = (int *)malloc((size_t)L * Q38CC_LATE_MAX * sizeof(int)); ch->late_prevn = (int *)calloc((size_t)L, sizeof(int));
         ch->late_dirty = (int *)malloc((size_t)L * sizeof(int)); ch->late_ndirty = 0;
@@ -8014,52 +8034,99 @@ static void q38cc_prewarm(Model *m) {
 #define Q38CC_PD_MAX 512
 #define Q38CC_PD_EVERY 4096
 #define Q38CC_PD_MARGIN 0.02
+/* a path whose mean over Q38CC_PD_EARLY steps of a row count is Q38CC_PD_DROP times another's is measured no more
+ * in the round: each slow path's steps cost the decode (six E-cores of an i5-13500 beside an 8 GB card: 35 ms a
+ * step with the CPU's, 30 shared, 17 over the bus; measuring all three to Q38CC_PD_N steps took warm2 from 84.7 to
+ * 69.0 tok/s) */
+#define Q38CC_PD_EARLY 8
+#define Q38CC_PD_DROP 1.3
 _Static_assert(Q38CC_DM_ROWS < 16, "pd_t holds a time a row count up to 15");
-/* this forward's path: pd_now, and cc_moe's staging (the pool's in a step over the bus) */
-static void q38cc_pd_set(Q38CChain *ch, int bus) {
-    ch->pd_now = bus;
+/* this forward's path: pd_now, pb_use, and cc_moe's staging (the pool's in a step over the bus). Path 2, the
+ * CPU's with the bus's share of the pooled experts (q38cc_pb_*), is measured as a path of its own: beside six
+ * P-cores (i5-13500, an 8 GB card emulated, Qwen4-35B-A3B IQ3_XXS) the share at 0.20 made the CPU's step 19.8 ms
+ * against 13.8 without it, so the measure took the bus's (19.3) and decoded 74-89 tok/s instead of 112-119 */
+static void q38cc_pd_set(Q38CChain *ch, int path) {
+    const int bus = path == 1;
+    ch->pd_now = bus; ch->pb_use = path == 2 || (path == 0 && ch->pb_fix);
     const int want = bus && ch->pool_stage;
     if (want != ch->pd_stg && cc_moe_stage(want ? ch->pool_stage : NULL, want ? ch->pd_st_slot : 0, want ? ch->pd_st_n : 0)) ch->pd_stg = want;
 }
-/* a forward of S rows: 0 the CPU's, 1 the bus's, -1 not a measured decode step */
+/* the paths measured: the share's too where there is one, and it is not asked for */
+static int q38cc_pd_paths(const Q38CChain *ch) { return ch->pb_num > 0 && !ch->pb_fix ? 3 : 2; }
+/* a forward of S rows: 0 the CPU's, 1 the bus's, 2 the CPU's with the bus's share, -1 not a measured decode step */
 static int q38cc_pd_begin(Q38CChain *ch, int S) {
-    if (ch->pd_mode != 0 || !ch->pool_of) return -1;
+    if (ch->pd_mode != 0 || !ch->pool_of) { ch->pb_use = 1; return -1; }
     if (!ch->pool_cpu) { q38cc_pd_set(ch, 1); return -1; }   /* the decode table refused (q38cc_dm_begin): the bus's */
     if (S > Q38CC_DM_ROWS) { q38cc_pd_set(ch, 0); return -1; }
     if (ch->pd_dec && ch->pd_k >= ch->pd_next) {   /* the next round */
-        ch->pd_dec = 0; ch->pd_k0 = ch->pd_k;
+        ch->pd_dec = 0; ch->pd_k0 = ch->pd_k; ch->pd_drop = 0; ch->pd_turn = 0;
         memset(ch->pd_t, 0, sizeof ch->pd_t); memset(ch->pd_n, 0, sizeof ch->pd_n);
     }
-    const int bus = ch->pd_dec ? ch->pd_bus : (int)(((ch->pd_k - ch->pd_k0) / Q38CC_PD_BLK) & 1);
-    q38cc_pd_set(ch, bus);
-    return bus;
+    int path = ch->pd_dec ? (ch->pd_bus ? 1 : ch->pd_split ? 2 : 0) : -1;
+    if (path < 0) {   /* the paths still measured, Q38CC_PD_BLK steps each in turn */
+        int live[3], nl = 0;
+        for (int p = 0; p < q38cc_pd_paths(ch); p++) if (!(ch->pd_drop >> p & 1)) live[nl++] = p;
+        path = live[(ch->pd_turn++ / Q38CC_PD_BLK) % nl];
+    }
+    q38cc_pd_set(ch, path);
+    return path;
 }
-/* its end: the step's time (sec, 0 for none) on its path's books, the choice once both have enough */
+/* its end: the step's time (sec, 0 for none) on its path's books, the choice once every path has enough */
 static void q38cc_pd_end(Q38CChain *ch, int S, int pd, double sec) {
     if (pd < 0) return;
     q38cc_pd_set(ch, 0);
     ch->pd_k++;
     if (ch->pd_dec || sec <= 0) return;
     ch->pd_t[pd][S] += sec; ch->pd_n[pd][S]++;
-    int r = 0;
-    double cpu = 0, bus = 0, wt = 0;
-    for (int s = 1; s <= Q38CC_DM_ROWS && !r; s++)
-        if (ch->pd_n[0][s] >= Q38CC_PD_N && ch->pd_n[1][s] >= Q38CC_PD_N) { r = s; cpu = ch->pd_t[0][s] / ch->pd_n[0][s]; bus = ch->pd_t[1][s] / ch->pd_n[1][s]; }
+    const int np = q38cc_pd_paths(ch);
+    if (ch->pd_n[pd][S] >= Q38CC_PD_EARLY)   /* a slow path dropped, or this one */
+        for (int q = 0; q < np; q++) {
+            if (q == pd || (ch->pd_drop >> q & 1) || ch->pd_n[q][S] < Q38CC_PD_EARLY) continue;
+            const double a = ch->pd_t[pd][S] / ch->pd_n[pd][S], b = ch->pd_t[q][S] / ch->pd_n[q][S];
+            if (a > Q38CC_PD_DROP * b) { ch->pd_drop |= 1 << pd; break; }
+            if (b > Q38CC_PD_DROP * a) ch->pd_drop |= 1 << q;
+        }
+    int r = 0, nlive = 0;
+    double t[3] = {0, 0, 0}, wt = 0;
+    for (int p = 0; p < np; p++) nlive += !(ch->pd_drop >> p & 1);
+    for (int s = 1; s <= Q38CC_DM_ROWS && !r; s++) {   /* the row count every path still measured has enough of */
+        int p = 0;
+        while (p < np && ((ch->pd_drop >> p & 1) || ch->pd_n[p][s] >= Q38CC_PD_N)) p++;
+        if (p < np) continue;
+        r = s;
+        for (p = 0; p < np; p++) t[p] = ch->pd_n[p][s] ? ch->pd_t[p][s] / ch->pd_n[p][s] : 0;
+    }
+    if (!r && nlive == 1) {   /* one path left: its row count with the most steps, the others' means where they have them */
+        int lp = 0;
+        while (ch->pd_drop >> lp & 1) lp++;
+        for (int s = 1; s <= Q38CC_DM_ROWS; s++) if (ch->pd_n[lp][s] >= Q38CC_PD_EARLY && (!r || ch->pd_n[lp][s] > ch->pd_n[lp][r])) r = s;
+    }
+    if (r && nlive == 1) for (int p = 0; p < np; p++) t[p] = ch->pd_n[p][r] ? ch->pd_t[p][r] / ch->pd_n[p][r] : 0;
     if (!r) {
         if (ch->pd_k - ch->pd_k0 < Q38CC_PD_MAX) return;
         for (int s = 1; s <= Q38CC_DM_ROWS; s++) {
-            const int w = ch->pd_n[0][s] < ch->pd_n[1][s] ? ch->pd_n[0][s] : ch->pd_n[1][s];
-            if (w > 0) { cpu += w * ch->pd_t[0][s] / ch->pd_n[0][s]; bus += w * ch->pd_t[1][s] / ch->pd_n[1][s]; wt += w; }
+            int w = -1;
+            for (int p = 0; p < np; p++) if (!(ch->pd_drop >> p & 1) && (w < 0 || ch->pd_n[p][s] < w)) w = ch->pd_n[p][s];
+            if (w > 0) { for (int p = 0; p < np; p++) if (!(ch->pd_drop >> p & 1)) t[p] += w * ch->pd_t[p][s] / ch->pd_n[p][s]; wt += w; }
         }
-        if (wt > 0) { cpu /= wt; bus /= wt; }
+        if (wt > 0) for (int p = 0; p < np; p++) t[p] /= wt;
     }
-    const int was = ch->pd_rounds ? ch->pd_bus : -1;
-    ch->pd_bus = cpu > 0 && bus > 0 && bus < cpu * (1.0 - Q38CC_PD_MARGIN);
+    const int was = ch->pd_rounds ? (ch->pd_bus ? 1 : ch->pd_split ? 2 : 0) : -1;
+    const int d0 = ch->pd_drop & 1, d1 = ch->pd_drop >> 1 & 1, d2 = ch->pd_drop >> 2 & 1;
+    ch->pd_split = np > 2 && !d2 && t[2] > 0 && (d0 || (t[0] > 0 && t[2] < t[0] * (1.0 - Q38CC_PD_MARGIN)));   /* the share where it is measured faster */
+    const double cpu = ch->pd_split ? t[2] : t[0], bus = t[1];
+    ch->pd_bus = !d1 && bus > 0 && (d0 && (np < 3 || d2) ? 1 : cpu > 0 && bus < cpu * (1.0 - Q38CC_PD_MARGIN));
     ch->pd_dec = 1; ch->pd_next = ch->pd_k + Q38CC_PD_EVERY; ch->pd_rounds++;
-    ch->pd_ms[0] = cpu * 1e3; ch->pd_ms[1] = bus * 1e3; ch->pd_rows = r;
-    if (ch->pd_bus != was)
-        fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s: %.2f ms a step%s%.0d with the CPU's, %.2f over the bus\n",
-                ch->pd_bus ? "read by the device over the bus" : "on the CPU", cpu * 1e3, r ? " of " : "", r, bus * 1e3);
+    for (int p = 0; p < 3; p++) ch->pd_ms[p] = t[p] * 1e3;
+    ch->pd_rows = r;
+    const int now = ch->pd_bus ? 1 : ch->pd_split ? 2 : 0;
+    if (now != was) {
+        char sh[48] = "";
+        if (np > 2) snprintf(sh, sizeof sh, ", %.2f with %.2f of them over the bus", t[2] * 1e3, ch->pb_num / 256.0);
+        fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s: %.2f ms a step%s%.0d with the CPU's, %.2f over the bus%s\n",
+                now == 1 ? "read by the device over the bus" : now == 2 ? "shared between the CPU and the bus" : "on the CPU",
+                t[0] * 1e3, r ? " of " : "", r, bus * 1e3, sh);
+    }
 }
 /* Every layer for S rows. hyper_h: the rows' streams in, the final ones out when
  * want_streams; mixed_h (or NULL): every row's final mixed row, for the prefill
@@ -9111,8 +9178,9 @@ static void q38cc_report(Model *m) {
                         "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
     if (ch->pd_rounds)
         fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s, as %llu measures found (the last: %.2f ms a step with the CPU's, "
-                        "%.2f over the bus; COLI_CUDA_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n", ch->pd_bus ? "over the bus" : "on the CPU",
-                (unsigned long long)ch->pd_rounds, ch->pd_ms[0], ch->pd_ms[1]);
+                        "%.2f over the bus, %.2f shared; COLI_CUDA_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n",
+                ch->pd_bus ? "over the bus" : ch->pd_split ? "shared between the CPU and the bus" : "on the CPU",
+                (unsigned long long)ch->pd_rounds, ch->pd_ms[0], ch->pd_ms[1], ch->pd_ms[2]);
     if (ch->dv_drafts) fprintf(stderr, "[chain] qwen38: %llu drafts from the draft list's lm_head rows on the card\n", ch->dv_drafts);
     if (ch->hd_rows) fprintf(stderr, "[chain] qwen38: %llu MTP head rows with their routed experts on the pool's server\n", ch->hd_rows);
     if (ch->hd_card_rows) fprintf(stderr, "[chain] qwen38: %llu MTP head rows with their routed experts on the card (%s)\n", ch->hd_card_rows, gq_type_name(ch->hd_fmt - 100));
