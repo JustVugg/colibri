@@ -1101,15 +1101,27 @@ static inline void xf_down_rows(float *y, const XfExpert *e, const XfAct *h, int
  *
  * Work is split into (expert, row chunk) items twice: gate+up over F rows, then
  * down over H rows. A prompt of S rows routed to the same expert reads that
- * expert's weights from DRAM once per chunk, the other rows hit cache. */
+ * expert's weights from DRAM once per chunk, the other rows hit cache.
+ *
+ * xf_pairs_compute is the same work on a list of n pairs, pair i the row row[i] of
+ * x through experts[i], the rows' activations made once before it (xf_rows_act): the
+ * threads of a team take an expert each (expert_jobs.h), and xf_moe_sum adds the
+ * outputs at the end. */
+static inline size_t xf_rows_bytes(int S, int H) {   /* S rows' activations */
+    size_t b = (size_t)S * ((size_t)H + 64) + (size_t)S * (size_t)(H / XF_BLOCK) * sizeof(float) /* xq, xsum */
+             + (size_t)S * (H / 32 + H / 16) * 4 + 256;                                          /* XF_MODE_R16 */
+    return (b + 63) & ~(size_t)63;
+}
+static inline size_t xf_pairs_scratch_bytes(size_t n, int F) {   /* the outputs in the caller's ctb */
+    return n * 2 * (size_t)F * sizeof(float)                       /* g,u per pair */
+         + n * (size_t)F * sizeof(float)                           /* h per pair */
+         + n * ((size_t)F + 64) + n * (size_t)(F / XF_BLOCK) * sizeof(float) /* hq, hsum (i8 mode) */
+         + n * sizeof(int) * 4 + 4096
+         + n * (size_t)(F / 32 + F / 16) * 4 + n * sizeof(int) * 3 + 1024;   /* XF_MODE_R16 */
+}
 static inline size_t xf_moe_scratch_bytes(int S, int K, int H, int F) {
     size_t n = (size_t)S * K;
-    return n * (2 * (size_t)F + (size_t)H) * sizeof(float)      /* g,u per (s,k); contrib per (s,k) */
-         + n * (size_t)F * sizeof(float)                           /* h per (s,k) */
-         + n * ((size_t)F + 64) + n * (size_t)(F / XF_BLOCK) * sizeof(float) /* hq, hsum (i8 mode) */
-         + (size_t)S * ((size_t)H + 64) + (size_t)S * (size_t)(H / XF_BLOCK) * sizeof(float) /* xq, xsum */
-         + n * sizeof(int) * 4 + 4096
-         + (n * (size_t)(F / 32 + F / 16) + (size_t)S * (H / 32 + H / 16)) * 4 + n * sizeof(int) * 3 + 1024;   /* XF_MODE_R16 */
+    return xf_rows_bytes(S, H) + xf_pairs_scratch_bytes(n, F) + n * (size_t)H * sizeof(float);   /* contrib per (s,k) */
 }
 
 /* How many rows from s0 one run can take when the caller's cache holds `cap`
@@ -1145,23 +1157,23 @@ static inline int xf_rows_fit(const int *idx, int s0, int S, int K, int cap, int
 #define XF_MODE_R16 2
 #define XF_MODE_A32 3
 #ifdef XF16_ON
-/* xf_moe_compute's work in that mode: the same (expert, row chunk) items, rows by 16, each
+/* xf_pairs_compute's work in that mode: the same (expert, row chunk) items, rows by 16, each
  * expert's routed rows handed to the kernel as pointers (no gather) */
-static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, int K, int H, int F,
-                                        const int *idx, const XfExpert *const *experts, void *scratch, int planar) {
-    const size_t n = (size_t)S * K;
-    char *p = (char *)scratch;
+static inline float *xf_pairs_compute_r16(float *ctb_out, const void *act, int S, const int *row, size_t n, int K, int H, int F,
+                                          const int *idx, const XfExpert *const *experts, void *scratch, int planar) {
+    char *p = (char *)act;
 #define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    const int8_t *xq   = XF_TAKE(int8_t, (size_t)S * H);   /* as xf_rows_act left them */
+    const float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
+    const int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
+    p = (char *)scratch;
     float *g     = XF_TAKE(float, n * F);
     float *u     = XF_TAKE(float, n * F);
     float *h     = XF_TAKE(float, n * F);
-    float *ctb   = XF_TAKE(float, n * H);
+    float *ctb   = XF_TAKE(float, ctb_out ? 0 : n * H);
     int8_t *hq   = XF_TAKE(int8_t, n * F);
     float *hdx   = XF_TAKE(float, n * (F / 32));
     int32_t *hxs = XF_TAKE(int32_t, n * (F / 16));
-    int8_t *xq   = XF_TAKE(int8_t, (size_t)S * H);
-    float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
-    int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
     int *uniq    = XF_TAKE(int, n);          /* distinct expert ids, in first-seen order */
     int *head    = XF_TAKE(int, n);
     int *next    = XF_TAKE(int, n);
@@ -1170,16 +1182,14 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
 #undef XF_TAKE
     if (ctb_out) ctb = ctb_out;
 
-    #pragma omp parallel for schedule(static) if (S >= 8)
-    for (int s = 0; s < S; s++) xf_act32(x + (size_t)s * H, H, xq + (size_t)s * H, xdx + (size_t)s * (H / 32), xxs + (size_t)s * (H / 16));
-
-    int nu = 0;
-    for (int s = 0; s < S; s++) for (int k = 0; k < K; k++) {
-        int i = s * K + k; next[i] = -1;
+    int nu = 0, *tail = start;               /* the last pair of each chain, until the offsets take its place */
+    for (int i = 0; i < (int)n; i++) {
+        next[i] = -1;
         if (idx[i] < 0 || !experts[i]) continue;
         int j = 0; for (; j < nu; j++) if (uniq[j] == idx[i]) break;
         if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; nu++; }
-        else { int t = head[j]; while (next[t] >= 0) t = next[t]; next[t] = i; }
+        else next[tail[j]] = i;
+        tail[j] = i;
     }
     if (nu == 0) return NULL;
     start[0] = 0;
@@ -1187,9 +1197,9 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
 
     int T = 1;
 #ifdef _OPENMP
-    T = omp_get_max_threads();
+    if (!omp_in_parallel()) T = omp_get_max_threads();   /* else the call is one thread's (expert_jobs.h) */
 #endif
-    /* chunking as xf_moe_compute's, rows in multiples of 16 */
+    /* chunking as xf_pairs_compute's, rows in multiples of 16 */
     int cF = (4 * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
     int cH = (4 * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
     int rowsF = (F + cF - 1) / cF; rowsF = (rowsF + 15) & ~15; cF = (F + rowsF - 1) / rowsF;
@@ -1206,7 +1216,7 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
             const int m = start[e + 1] - j0 < XF16_PAIRS ? start[e + 1] - j0 : XF16_PAIRS;
             float *yg[XF16_PAIRS], *yu[XF16_PAIRS]; const int8_t *xp[XF16_PAIRS]; const float *dp[XF16_PAIRS]; const int32_t *sp[XF16_PAIRS];
             for (int j = 0; j < m; j++) {
-                const int i = ord[j0 + j], s = i / K;
+                const int i = ord[j0 + j], s = row ? row[i] : i / K;
                 yg[j] = g + (size_t)i * F; yu[j] = u + (size_t)i * F;
                 xp[j] = xq + (size_t)s * H; dp[j] = xdx + (size_t)s * (H / 32); sp[j] = xxs + (size_t)s * (H / 16);
             }
@@ -1257,53 +1267,75 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
 }
 #endif
 
-/* The per-(s,k) expert outputs alone: ctb[(s*K+k)*H ..] = expert_k(x[s]) for every
- * pair with an expert, nothing summed. ctb may be the caller's (an engine that adds
- * other outputs in the same rank order, vk_tier.h) or NULL: then it is carved from
- * scratch. Returns it, or NULL when no pair has an expert (nothing written). */
-static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K, int H, int F,
-                                    const int *idx, const XfExpert *const *experts,
-                                    int mode, void *scratch) {
-#ifdef XF16_ON
-    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_moe_compute_r16(ctb_out, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32);
-#endif
-    const size_t n = (size_t)S * K;
-    char *p = (char *)scratch;
+/* The activations of the S rows of x as xf_pairs_compute takes them in this mode, in act
+ * (xf_rows_bytes): once per row, however many calls share them. */
+static inline void xf_rows_act(void *act, const float *x, int S, int H, int mode) {
+    char *p = (char *)act;
 #define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    int8_t *xq = XF_TAKE(int8_t, (size_t)S * H);
+#ifdef XF16_ON
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) {
+        float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
+        int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++) xf_act32(x + (size_t)s * H, H, xq + (size_t)s * H, xdx + (size_t)s * (H / 32), xxs + (size_t)s * (H / 16));
+        return;
+    }
+#endif
+    float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
+    float *xsx  = XF_TAKE(float, S);
+#undef XF_TAKE
+    if (!mode) return;   /* the float kernel reads x */
+    #pragma omp parallel for schedule(static) if (S >= 8)
+    for (int s = 0; s < S; s++) xsx[s] = xf_act_i8(x + (size_t)s * H, H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK));
+}
+
+/* The outputs of n pairs alone: ctb[i*H ..] = experts[i] on the row row[i] of x (of S
+ * rows, their activations in act; row NULL: pair i is rank i % K of row i / K) for every
+ * pair with an expert, idx[i] its id, nothing summed. ctb may be the caller's or NULL:
+ * then it is carved from scratch (xf_moe_scratch_bytes). Returns ctb, or NULL when no
+ * pair has an expert (nothing written). */
+static inline float *xf_pairs_compute(float *ctb_out, const float *x, const void *act, int S, const int *row, size_t n, int K, int H, int F,
+                                      const int *idx, const XfExpert *const *experts,
+                                      int mode, void *scratch) {
+#ifdef XF16_ON
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_pairs_compute_r16(ctb_out, act, S, row, n, K, H, F, idx, experts, scratch, mode == XF_MODE_A32);
+#endif
+    char *p = (char *)act;
+#define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    const int8_t *xq  = XF_TAKE(int8_t, (size_t)S * H);   /* as xf_rows_act left them */
+    const float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
+    const float *xsx  = XF_TAKE(float, S);
+    p = (char *)scratch;
     float *g    = XF_TAKE(float, n * F);
     float *u    = XF_TAKE(float, n * F);
     float *h    = XF_TAKE(float, n * F);
-    float *ctb  = XF_TAKE(float, n * H);
+    float *ctb  = XF_TAKE(float, ctb_out ? 0 : n * H);
     int8_t *hq  = XF_TAKE(int8_t, n * F);
     float *hsum = XF_TAKE(float, n * (F / XF_BLOCK));
     float *hsx  = XF_TAKE(float, n);
-    int8_t *xq  = XF_TAKE(int8_t, (size_t)S * H);
-    float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
-    float *xsx  = XF_TAKE(float, S);
     int *uniq   = XF_TAKE(int, n);          /* distinct expert ids, in first-seen order */
     int *head   = XF_TAKE(int, n);          /* first (s,k) pair index of each distinct expert */
     int *next   = XF_TAKE(int, n);          /* chain of pairs sharing an expert */
-    int *cnt    = XF_TAKE(int, n);
+    int *tail   = XF_TAKE(int, n);          /* the last pair of each chain */
 #undef XF_TAKE
     if (ctb_out) ctb = ctb_out;
 
-    /* activations once per token */
-    if (mode) for (int s = 0; s < S; s++) xsx[s] = xf_act_i8(x + (size_t)s * H, H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK));
-
     /* group the (s,k) pairs by expert */
     int nu = 0;
-    for (int s = 0; s < S; s++) for (int k = 0; k < K; k++) {
-        int i = s * K + k; next[i] = -1;
+    for (int i = 0; i < (int)n; i++) {
+        next[i] = -1;
         if (idx[i] < 0 || !experts[i]) continue;
         int j = 0; for (; j < nu; j++) if (uniq[j] == idx[i]) break;
-        if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; cnt[nu] = 1; nu++; }
-        else { int t = head[j]; while (next[t] >= 0) t = next[t]; next[t] = i; cnt[j]++; }
+        if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; nu++; }
+        else next[tail[j]] = i;
+        tail[j] = i;
     }
     if (nu == 0) return NULL;
 
     int T = 1;
 #ifdef _OPENMP
-    T = omp_get_max_threads();
+    if (!omp_in_parallel()) T = omp_get_max_threads();   /* else the call is one thread's (expert_jobs.h) */
 #endif
     /* chunking: enough items to feed every thread, rows in multiples of 8 */
     int cF = (4 * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 8) cF = F / 8 > 0 ? F / 8 : 1;
@@ -1317,7 +1349,7 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
         int e = it / cF, c = it % cF;
         int r0 = c * rowsF, r1 = r0 + rowsF; if (r1 > F) r1 = F;
         for (int i = head[e]; i >= 0; i = next[i]) {
-            int s = i / K;
+            int s = row ? row[i] : i / K;
             XfAct a = { x + (size_t)s * H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK), mode ? xsx[s] : 0.f };
             xf_gate_up_rows(g + (size_t)i * F, u + (size_t)i * F, experts[i], &a, H, r0, r1, mode);
         }
@@ -1342,21 +1374,37 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
     return ctb;
 }
 
-static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
-                              const int *idx, const float *val, const XfExpert *const *experts,
-                              int mode, void *scratch) {
-    float *ctb = xf_moe_compute(NULL, x, S, K, H, F, idx, experts, mode, scratch);
-    if (!ctb) return;
-    /* rank-order sum per token: out[s] += sum_k val[s][k] * ctb[s][k] */
+/* One layer's (s,k) outputs: xf_pairs_compute with every rank of every row a pair, so
+ * ctb[(s*K+k)*H ..] = expert_k(x[s]) (an engine that adds other outputs in the same
+ * rank order gives its own, vk_tier.h). */
+static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K, int H, int F,
+                                    const int *idx, const XfExpert *const *experts,
+                                    int mode, void *scratch) {
+    xf_rows_act(scratch, x, S, H, mode);
+    return xf_pairs_compute(ctb_out, x, scratch, S, NULL, (size_t)S * K, K, H, F, idx, experts, mode, (char *)scratch + xf_rows_bytes(S, H));
+}
+
+/* Rank-order sum per token: out[s] += sum_k val[s][k] * the output of (s,k), which is
+ * ctb[at[s*K+k]*H ..], or ctb[(s*K+k)*H ..] with at NULL; pairs without an id, or
+ * without an expert when experts is given, add nothing. */
+static inline void xf_moe_sum(float *out, int S, int K, int H, const int *idx, const float *val,
+                              const XfExpert *const *experts, const float *ctb, const int *at) {
     #pragma omp parallel for schedule(static)
     for (int s = 0; s < S; s++) {
         float *os = out + (size_t)s * H;
         for (int k = 0; k < K; k++) {
-            int i = s * K + k; if (idx[i] < 0 || !experts[i]) continue;
-            float w = val[i]; const float *c = ctb + (size_t)i * H;
+            int i = s * K + k; if (idx[i] < 0 || (experts && !experts[i])) continue;
+            float w = val[i]; const float *c = ctb + (size_t)(at ? at[i] : i) * H;
             for (int d = 0; d < H; d++) os[d] += w * c[d];
         }
     }
+}
+
+static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
+                              const int *idx, const float *val, const XfExpert *const *experts,
+                              int mode, void *scratch) {
+    float *ctb = xf_moe_compute(NULL, x, S, K, H, F, idx, experts, mode, scratch);
+    if (ctb) xf_moe_sum(out, S, K, H, idx, val, experts, ctb, NULL);
 }
 
 static inline void xf_moe_run(float *out, const float *x, int S, int K, int H, int F,

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../expert_ffn.h"
+#include "../expert_jobs.h"
 
 static unsigned g_seed = 12345;
 static unsigned rnd(void) { g_seed = g_seed * 1103515245u + 12345u; return g_seed >> 8; }
@@ -175,6 +176,35 @@ static void test_layer(int S, int K, int H, int F, int NE, int mode) {
         free(o4);
         if (cap >= NE) break;
     }
+    /* ... and by expert, in expert_jobs.h's order: the rows' activations made once, groups of up to cap
+     * experts by the team, then an expert a thread; each expert once for all its rows, the outputs a
+     * row a pair and summed at the end. */
+    uint8_t *res = calloc((size_t)NE, 1); for (int e = 0; e < NE; e += 3) res[e] = 1;
+    int *row = malloc(sizeof(int) * S * K), *ids = malloc(sizeof(int) * S * K), *at = malloc(sizeof(int) * S * K);
+    const XfExpert **pex = malloc(sizeof(void *) * S * K);
+    float *ctb = malloc(sizeof(float) * S * K * H), *o5 = malloc(sizeof(float) * S * H);
+    void *act = malloc(xf_rows_bytes(S, H));
+    ExpertJobs w; CHECK(expert_jobs_plan(&w, idx, S * K, NE, res), "plan failed");
+    for (int p = 0; p < w.first[w.n]; p++) { const int i = w.pair[p]; row[p] = i / K; ids[p] = idx[i]; pex[p] = rex[i]; at[i] = p; }
+    xf_rows_act(act, x, S, H, mode);
+    for (int cap = 1, alone = 0; !alone; cap = cap * 3 < NE ? cap * 3 : NE) {
+        alone = cap >= NE;
+        for (int way = 0; way <= alone; way++) {
+            memset(ctb, 0, sizeof(float) * S * K * H); memset(o5, 0, sizeof(float) * S * H);
+            #pragma omp parallel for schedule(dynamic, 1) if (way)
+            for (int a = 0; a < w.n; a += way ? 1 : cap) {
+                const int p0 = w.first[a], np = w.first[way ? a + 1 : a + cap < w.n ? a + cap : w.n] - p0;
+                void *psc = malloc(xf_pairs_scratch_bytes((size_t)np, F));
+                xf_pairs_compute(ctb + (size_t)p0 * H, x, act, S, row + p0, (size_t)np, 1, H, F, ids + p0, pex + p0, mode, psc);
+                free(psc);
+            }
+            xf_moe_sum(o5, S, K, H, idx, val, NULL, ctb, at);
+            bad = 0; for (int i = 0; i < S * H; i++) if (o5[i] != o2[i]) { if (!bad) printf("  first diff at %d: %.9g vs %.9g\n", i, o5[i], o2[i]); bad++; }
+            CHECK(bad == 0, "layer S=%d K=%d mode=%d: %d of %d outputs differ by expert, %d at a time%s", S, K, mode, bad, S * H, way ? 1 : cap, way ? ", one a thread" : "");
+        }
+    }
+    printf("layer S=%2d K=%d H=%4d F=%4d mode=%d: bit-identical by expert, by the team and one a thread\n", S, K, H, F, mode);
+    expert_jobs_free(&w); free(o5); free(ctb); free(res); free(row); free(ids); free(at); free((void *)pex); free(act);
     if (E16) { for (int e = 0; e < NE; e++) { free((void *)E16[e].g4); free((void *)E16[e].u4); free((void *)E16[e].d4); } free(E16); free(ex16); }
     for (int e = 0; e < NE; e++) { free((void *)E[e].g4); free((void *)E[e].u4); free((void *)E[e].d4); free((void *)E[e].gs); free((void *)E[e].us); free((void *)E[e].ds); }
     free(E); free(tmp); free(vals); free(x); free(idx); free(val); free(ex); free(o1); free(o2); free(scratch);
