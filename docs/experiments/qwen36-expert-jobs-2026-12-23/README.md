@@ -2,7 +2,7 @@
 
 A layer whose cache lacks some of the experts a step asks for: in token order, read again each time they were evicted (`Q36_EXPERT_JOBS=0`), or each read once, every thread taking an expert (the default). One binary, one variable: `Q36_EXPERT_JOBS`.
 
-Commit `ed1a9ff53063df47dc1a01aba5eda7ba3c859ee6` on dev `57b4f9abf597`. Qwen3.6-35B-A3B converted with `tools/convert_qwen36.py` (int4 experts in groups of 64, an int8 trunk), cut to its first layers: the times are of those layers, the text they write means nothing.
+Commit `ed1a9ff53063df47dc1a01aba5eda7ba3c859ee6` on dev `57b4f9abf597`. Qwen3.6-35B-A3B in the published container `Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64` (int4 experts in groups of 64, a float16 trunk the engine holds as int8), cut to its first layers: the times are of those layers, the text they write means nothing.
 
 Machine: AMD Ryzen 9 7940HX with Radeon Graphics, 8 CPUs in the container; 15.2 GiB in the virtual machine; Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0. Two sessions of a quarter of an hour in one night, nothing else running. Medians of the counted rounds, the arms alternated,
 after a warm-up not counted; every run's output is in the evidence files, less the blanks at the ends of its lines.
