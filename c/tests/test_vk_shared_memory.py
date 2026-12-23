@@ -2,7 +2,8 @@
 
 Vulkan lets a device offer as little as 16 KiB of compute shared memory per workgroup
 (maxComputeSharedMemorySize). The GPUs colibri meets offer at least 32 KiB (Apple through
-MoltenVK and Lavapipe 32 KiB, NVIDIA's Pascal and Turing 48 KiB, AMD and Intel 64 KiB), and
+MoltenVK and Lavapipe 32 KiB, an RX 7600 on AMD's own Windows driver 32 KiB, NVIDIA's Pascal and
+Turing 48 KiB, AMD under RADV and Intel 64 KiB), and
 a pipeline that declares more is invalid: NVIDIA's driver built chain_gemv2 with 64 KiB on a
 48 KiB Quadro P2000 and lost the device at the first decode. A shader may declare more than
 the guaranteed minimum only if the host can shrink it: the array's length a specialization
