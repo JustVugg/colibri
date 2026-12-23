@@ -93,7 +93,8 @@ KEEP_EXT = (".c", ".h", ".cc", ".cpp", ".cu", ".mm", ".py", ".txt", ".json",
 # Directories to remove. build/segment/ holds only build output (the
 # segment-library objects, their .d and the archive); an object left there
 # without its .d would be a built target whose headers are untracked (#1741).
-DIRS = ["tests/__pycache__", "build/ownership", "build/segment"]
+# omp_spin/ holds the Windows gcc builds' OpenMP runtime archive (Makefile, OMP_SPIN_LIB).
+DIRS = ["tests/__pycache__", "build/ownership", "build/segment", "omp_spin"]
 
 def clean():
     """Remove everything above, relative to the current directory."""

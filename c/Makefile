@@ -144,7 +144,7 @@ CFLAGS  = -D_FILE_OFFSET_BITS=64 -O3 -march=$(ARCH) -fopenmp -Wall -Wextra -Wno-
 # #pragma comment(lib,"psapi.lib") for MSVC, but MinGW gcc ignores that pragma
 # (warns), so link psapi explicitly or the build fails undefined-reference on
 # modern GCC (e.g. 16.x under UCRT). Harmless where the pragma also resolves it.
-LDFLAGS = -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
+LDFLAGS = $(OMP_SPIN_LFLAGS) -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
 # The -static link needs libgomp.a. Since gcc 16 MSYS2 ships it in its own package
 # (mingw-w64-ucrt-x86_64-libgomp) instead of pulling it in with gcc, so a fresh
 # install has -fopenmp but no archive, and the link stops with a bare
@@ -160,6 +160,22 @@ OMP_PKG := $(if $(findstring clang,$(notdir $(DETECT_CC))),llvm-openmp,libgomp)
 OMP_DOC := $(if $(findstring clang,$(notdir $(DETECT_CC))),docs/deepseek-v4.md,docs/windows.md)
 ifeq ($(shell $(DETECT_CC) -print-file-name=lib$(OMP_LIB).a 2>/dev/null),lib$(OMP_LIB).a)
 $(warning $(DETECT_CC) has no lib$(OMP_LIB).a, so the -static -fopenmp link will fail with "cannot find -l$(OMP_LIB)". In the "MSYS2 UCRT64" shell run: pacman -S --needed mingw-w64-ucrt-x86_64-$(OMP_PKG) ($(OMP_DOC)))
+endif
+endif
+endif
+# MinGW's libgomp never spins: its barriers and the end of every parallel region wait on a
+# semaphore (config/posix/bar.c), so OMP_WAIT_POLICY and GOMP_SPINCOUNT do nothing here, and an
+# empty region costs 44 us at 16 threads (Ryzen 9 7940HX, Windows 11; about 1 us spinning).
+# A gcc build links omp_spin.c instead: the same OpenMP calls, with a team that spins between
+# regions, from a libgomp.a of its own (omp_spin/) that -fopenmp's -lgomp finds before MinGW's,
+# so a call it does not implement fails the link instead of reaching MinGW's runtime (ld takes
+# every -L for every -l, so OMP_SPIN_LFLAGS leads LDFLAGS). OMP_SPIN=0 links MinGW's libgomp.
+# clang (its MinGW triple says windows-gnu, gcc's mingw32) links LLVM's libomp, which spins (#2286).
+ifneq ($(OMP_SPIN),0)
+ifneq (,$(findstring mingw,$(TRIPLET)))
+ifeq (,$(findstring clang,$(notdir $(DETECT_CC))))
+OMP_SPIN_LIB := omp_spin/libgomp.a
+OMP_SPIN_LFLAGS := -Lomp_spin
 endif
 endif
 endif
@@ -633,6 +649,19 @@ TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_ownership$(EXE) \
 	tests/test_v4_serve_framing$(EXE) \
 	tests/test_segment_adapters_registration$(EXE) \
 	tests/test_edge_adapters_registration$(EXE)
+endif
+
+# omp_spin.c's runtime for the gcc builds on Windows (OMP_SPIN_LIB, above). Every NAME$(EXE)
+# rule has it as a prerequisite (the names with a dash too, which RULE_NAMES leaves out:
+# qpack-inspect, qwen36-canonical, colibri-tui), so no binary links MinGW's libgomp because it
+# was built first.
+ifneq ($(OMP_SPIN_LIB),)
+OMP_SPIN_EXES := $(shell sed -n 's|^\([A-Za-z0-9_/.-]*\)\$$(EXE):.*|\1|p' $(firstword $(MAKEFILE_LIST)))
+$(OMP_SPIN_LIB): omp_spin.c
+	@mkdir -p omp_spin
+	$(CC) $(CFLAGS) -c omp_spin.c -o omp_spin/omp_spin.o
+	$(AR) rcs $@ omp_spin/omp_spin.o
+$(addsuffix $(EXE),$(OMP_SPIN_EXES)): $(OMP_SPIN_LIB)
 endif
 
 # Windows CUDA/HIP DLL path: host links the loader, NOT cudart or amdhip64.
@@ -3461,6 +3490,13 @@ tests/test_compat_overlapped$(EXE): tests/test_compat_overlapped.c
 
 tests/test_st_shared_read$(EXE): tests/test_st_shared_read.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# omp_spin.c linked ahead of the platform's OpenMP runtime: its calls are omp_spin.c's
+tests/omp_spin.o: omp_spin.c
+	$(CC) $(CFLAGS) -c omp_spin.c -o $@
+
+tests/test_omp_spin$(EXE): tests/test_omp_spin.c tests/omp_spin.o
+	$(CC) $(CFLAGS) $< tests/omp_spin.o -o $@ $(LDFLAGS)
 
 tests/test_compat_prefetch$(EXE): tests/test_compat_prefetch.c $(if $(IS_WIN),tests/compat_prefetch_module.dll)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
