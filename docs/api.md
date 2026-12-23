@@ -131,9 +131,14 @@ that takes several tokens counts once. `usage` adds up both parts; the closing m
 not counted. Without a budget a model that never closes its reasoning spends all of
 `max_tokens` there and returns an empty answer. `COLI_THINK_BUDGET=N` sets a default for
 the requests that name none. An engine that reuses the prefix it holds reads only the
-marker again; one that does not reads the prompt twice. Inkling, Kimi K3, Muse Spark,
-Flint and the models with no thinking mode refuse `thinking_budget` with a 400, as does a
-request with `logprobs`; the server default is ignored there.
+marker again; one that does not reads the prompt twice. On Inkling-2 the budget ends the
+reasoning part and opens the text part, as its template writes a turn. With tools offered it
+ends the reasoning part and the model opens the next part, a call or text; one more reasoning
+part is ended at once, into the text part. A reasoning part the model ends by itself is left
+as it is. The first
+Inkling, Kimi K3, Muse Spark, Flint and the models with no thinking mode refuse
+`thinking_budget` with a 400, as does a request with `logprobs`; the server default is
+ignored there.
 
 The server serves one generation at a time: the model stays in one persistent
 process, so concurrent HTTP requests queue instead of loading duplicate model
