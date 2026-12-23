@@ -284,6 +284,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **NemoChonk: a served session's expert usage reaches the next start's warm start.** `coli serve` and `coli web`
+  wrote `.nc_usage` only when the gateway closed the engine's stdin. Ctrl-C in the terminal and a service's stop
+  signal the engine directly, so it ended before that and the history of the session was lost. It is now written
+  after each request, once the answer is out, as colibri.c does.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
