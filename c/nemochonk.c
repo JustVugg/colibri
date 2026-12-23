@@ -657,7 +657,7 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
         const double t0 = now();
         int i0 = 0;
 #ifdef NC_CUDA
-        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { nc_cuda_prefill(&M, nw, k - 1); i0 = k - 1; } }
+        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { const int p0 = M.pos; nc_cuda_prefill(&M, nw, k - 1); i0 = M.pos - p0; } }   /* (what it read: nothing without room for its workspace) */
 #endif
         for (int i = i0; i < k; i++) step(cuda, nw[i], lg, 1, best, bv);
         n += k;
@@ -874,9 +874,10 @@ static int run_serve(Tok *T, int cuda) {
 #ifdef NC_CUDA
         { const char *e = getenv("NC_PREFILL"); if (cuda && n - 1 - from > 8 && (!e || atoi(e))) {   /* the prompt but its last token in chunks, a CANCEL between */
             const int CH = 8192;
-            for (; i < n - 1 && !cancelled; i += (n - 1 - i < CH ? n - 1 - i : CH)) {
-                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            while (i < n - 1 && !(cancelled = serve_poll_cancel(&prof, cmd.id))) {
                 nc_cuda_prefill(&M, ids + i, n - 1 - i < CH ? n - 1 - i : CH);
+                if (M.pos == i) break;   /* no room for its workspace: a token at a time, below */
+                i = M.pos;
             }
         } }
 #endif
@@ -1002,7 +1003,7 @@ int main(int argc, char **argv) {
     int best[16]; float bv[16]; const int K = top;
     int i0 = 0;
 #ifdef NC_CUDA
-    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
+    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = M.pos; } }   /* (what it read: nothing without room for its workspace) */
 #endif
     int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
     float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;

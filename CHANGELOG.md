@@ -284,6 +284,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **NemoChonk: a prompt the card has no room to read in chunks is read, not skipped.** With few expert slots (a small
+  card, or a long context's K/V) the chunked prefill has no room for its workspace; it said "a token at a time" and
+  returned, but its three callers (`--prompt`, `--chat`, `SERVE=1`) went on as if the prompt had been read, and the
+  model answered from the last token alone. They now go on from where the read stopped.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
