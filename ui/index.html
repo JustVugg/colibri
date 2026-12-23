@@ -1114,7 +1114,7 @@ let LANG=(()=>{const q=new URLSearchParams(location.search).get('lang');if(q&&LA
   const n=(navigator.language||'en').toLowerCase();return Object.keys(LANGS).find(k=>k.toLowerCase()===n)||Object.keys(LANGS).find(k=>k.split('-')[0]===n.split('-')[0])||'en'})();
 let LOC=LOCS[LANG]||'en-US',DEC=(1.5).toLocaleString(LOC).replace(/\d/g,'')||'.';
 const I18N_MISS=new Set();window.__i18nMiss=I18N_MISS;
-const I18N_NUM=/\d+(?:[.,]\d+)*/g;
+const I18N_NUM=/\d+(?:[.,]\d+|[\u00a0\u202f]\d{3}(?!\d))*/g;   /* a no-break space groups the digits in French (1 234) */
 function tr(s){
   if(LANG==='it'||!s)return s;const D=I18N[LANG];if(!D)return s;
   const t=s.trim();if(!t||!/\p{L}/u.test(t))return s;
