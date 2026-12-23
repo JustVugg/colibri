@@ -1,0 +1,79 @@
+{
+  "scope": "CPU-only native raw-prompt tokenizer preflight, registered JSON route only",
+  "flags": [
+    "-D_FILE_OFFSET_BITS=64",
+    "-O0",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-Wl,--gc-sections",
+    "-Wno-unknown-pragmas"
+  ],
+  "executable_sha256": "3b40f92b4292ab2a03895c72293f909d1cd2db204064771815722ffa83077b60",
+  "tool_source_sha256": "680a82c88c3a5a0c3a50a0c3c557464665f85f723916f98bbfee693accc3f61d",
+  "qwen_source_sha256": "fae96615a77983a613989d99f209414147ceead1599341fb3f492630739814fe",
+  "tokenizer_sha256": "aef33b834eb88f4b341793dea22e04777dad152cc02a144ffb238d15e4d14e10",
+  "gpu_jobs": 0,
+  "model_loads": 0,
+  "cases": [
+    {
+      "name": "pilot_short",
+      "reference": "observed native ACCEPT/CONTEXT_EXCEEDED",
+      "expected_tokens": 51,
+      "result": {
+        "native_prompt_tokens": 51,
+        "generation_budget": 32,
+        "capacity": 2048,
+        "fits": true,
+        "gpu_jobs": 0
+      },
+      "exit_code": 0,
+      "wall_s": 0.7790745999955107
+    },
+    {
+      "name": "pilot_long",
+      "reference": "observed native ACCEPT/CONTEXT_EXCEEDED",
+      "expected_tokens": 1437,
+      "result": {
+        "native_prompt_tokens": 1437,
+        "generation_budget": 32,
+        "capacity": 2048,
+        "fits": true,
+        "gpu_jobs": 0
+      },
+      "exit_code": 0,
+      "wall_s": 0.18763489999400917
+    },
+    {
+      "name": "heldout_mid",
+      "reference": "observed native ACCEPT/CONTEXT_EXCEEDED",
+      "expected_tokens": 263,
+      "result": {
+        "native_prompt_tokens": 263,
+        "generation_budget": 32,
+        "capacity": 2048,
+        "fits": true,
+        "gpu_jobs": 0
+      },
+      "exit_code": 0,
+      "wall_s": 0.1895304999925429
+    },
+    {
+      "name": "heldout_long",
+      "reference": "observed native ACCEPT/CONTEXT_EXCEEDED",
+      "expected_tokens": 2083,
+      "result": {
+        "native_prompt_tokens": 2083,
+        "generation_budget": 32,
+        "capacity": 2048,
+        "fits": false,
+        "gpu_jobs": 0
+      },
+      "exit_code": 4,
+      "wall_s": 0.18413979999604635
+    }
+  ],
+  "build_seconds": 1.8332469000015408,
+  "passed": true,
+  "private_executable": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-token-budget-7ljhddtw\\token-budget.exe",
+  "total_wall_s": 3.176694399997359
+}

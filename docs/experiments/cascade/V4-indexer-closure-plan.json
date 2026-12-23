@@ -1,0 +1,192 @@
+{
+  "id": "CASCADE-V4-INDEXER-CLOSURE-001",
+  "status": "FROZEN_NOT_EXECUTED",
+  "procedure": "ADAPTIVE_TRANSFER_DOE; unchanged-unit object closure, not layout repair/performance",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "scope_sha256": "0da1f52911e5e28eb1886b96b7bc95f3da05348e8f38591ae7ce20c6802280e0",
+  "hybrid_summary_sha256": "756462ca1df20c50eacc10c2662a7267fd423ab9d707ddd1c493ab4ad409d7f9",
+  "head_closure_sha256": "d07674d1cf05f05872695269faf2cee805e12becdb17a6b28ef20ae3b9a405d3",
+  "original_closure_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "provider_plan_sha256": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+  "engine_summary_sha256": "89fab8aa75d638300a5f4aa8f631ada4c8b0a2732499769e0bf1cfeea6701cdf",
+  "layer_summary_sha256": "a687ef021c708fce30e6f03bacd29ee3b6ae50e48d59e1cf0cd1b8e437cf9293",
+  "hypothesis": "Original public INDEXER accessor can be supplied by unchanged INDEXER, with at most its one known COMPRESSOR provider, without new project dependencies or collisions",
+  "compiler_sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4",
+  "nm": {
+    "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+    "sha256": "8caa517c26c786feae41f97b42f9942a25a44d8662feab2c1c5943055f47710c",
+    "version": "GNU nm (Binutils for MinGW-W64 x86_64, built by Brecht Sanders, r3) 2.47.20260726"
+  },
+  "configuration": "Exact original Windows/LTO=0 child-Make flags, GPU_TIER/DUAL retained, no COLI_VULKAN or COLI_CUDA injection. No model/context/precision/cache/RNG/selector changes.",
+  "private_copy": "New approved-temp sealed original-source/header copy, byte-identical. No prototype composition, source/Make/header/layout edit, snapshot compilation or integration.",
+  "first_command": [
+    "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "-D_GNU_SOURCE",
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-include",
+    "pthread.h",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-Wno-misleading-indentation",
+    "-Wno-unused-function",
+    "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+    "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+    "-DCOLI_V4_GPU_TIER",
+    "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+    "-D_FILE_OFFSET_BITS=64",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-MMD",
+    "-MP",
+    "-MF",
+    "indexer.o.d",
+    "-DCOLI_V4_UNIT_INDEXER",
+    "-c",
+    "deepseek_v4.c",
+    "-o",
+    "indexer.o"
+  ],
+  "conditional_companion_command": [
+    "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "-D_GNU_SOURCE",
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-include",
+    "pthread.h",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-Wno-misleading-indentation",
+    "-Wno-unused-function",
+    "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+    "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+    "-DCOLI_V4_GPU_TIER",
+    "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+    "-D_FILE_OFFSET_BITS=64",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-MMD",
+    "-MP",
+    "-MF",
+    "compressor.o.d",
+    "-DCOLI_V4_UNIT_COMPRESSOR",
+    "-c",
+    "deepseek_v4.c",
+    "-o",
+    "compressor.o"
+  ],
+  "nm_commands": [
+    [
+      "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+      "-g",
+      "-P",
+      "indexer.o"
+    ],
+    [
+      "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+      "-g",
+      "-P",
+      "compressor.o"
+    ]
+  ],
+  "admission": [
+    "Verify all original inputs/retained objects, compiler/nm and all qualified layer/head/engine/hybrid artifact seals",
+    "Copy original native inputs privately and verify bytes; reuse previous artifacts/symbol receipts without rerun"
+  ],
+  "stages": [
+    {
+      "id": "S1-indexer",
+      "gate": "One unchanged INDEXER compile and nm. Strong project definitions exactly predicted current-flag exports, required public accessor once, no retained/helper collision. Record all project/system undefineds."
+    },
+    {
+      "id": "S2-dependency",
+      "gate": "Subtract measured indexer definitions and sealed retained/helper definitions from measured required project symbols. If empty, skip companion. If nonempty subset of frozen companion export whitelist, admit exactly COMPRESSOR. Any other name is HOLD; no unplanned provider."
+    },
+    {
+      "id": "S3-companion",
+      "gate": "If admitted, one unchanged COMPRESSOR compile/nm. Exact predicted project exports, no collision with retained/helper/INDEXER. Preserve all observed undefineds; no alternate flags or retries."
+    },
+    {
+      "id": "S4-union",
+      "gate": "Recompute project undefined-minus-defined union from all sealed retained/qualified helpers plus new object(s). Require empty project remainder and no new project collision; otherwise HOLD. Controls/reference namespaces excluded. No actual link or native run."
+    }
+  ],
+  "predictions": {
+    "indexer_project_exports": [
+      "coli_v4_indexer_advance",
+      "coli_v4_indexer_bind_weights",
+      "coli_v4_indexer_compressed_count",
+      "coli_v4_indexer_compressed_values",
+      "coli_v4_indexer_create",
+      "coli_v4_indexer_destroy",
+      "coli_v4_indexer_reset",
+      "coli_v4_indexer_select_batch",
+      "coli_v4_indexer_set_count",
+      "coli_v4_indexer_step",
+      "coli_v4_indexer_step_projected",
+      "coli_v4_indexer_view"
+    ],
+    "disabled_vulkan_export": "coli_v4_indexer_reserve",
+    "expected_new_indexer_project_dependencies": [
+      "coli_v4_compressor_advance",
+      "coli_v4_compressor_bind_weights",
+      "coli_v4_compressor_create_with_options",
+      "coli_v4_compressor_destroy",
+      "coli_v4_compressor_reset",
+      "coli_v4_compressor_step"
+    ],
+    "companion_export_admission_whitelist": [
+      "coli_v4_compressor_advance",
+      "coli_v4_compressor_bind_weights",
+      "coli_v4_compressor_create",
+      "coli_v4_compressor_create_with_options",
+      "coli_v4_compressor_destroy",
+      "coli_v4_compressor_reset",
+      "coli_v4_compressor_step",
+      "coli_v4_compressor_view"
+    ],
+    "compressor_project_exports": [
+      "coli_v4_compressor_advance",
+      "coli_v4_compressor_bind_weights",
+      "coli_v4_compressor_create",
+      "coli_v4_compressor_create_with_options",
+      "coli_v4_compressor_destroy",
+      "coli_v4_compressor_reset",
+      "coli_v4_compressor_step",
+      "coli_v4_compressor_view"
+    ],
+    "final_original_project_symbol_union": [],
+    "are_measured_results": false
+  },
+  "limits": {
+    "compiler_jobs": 1,
+    "compile_commands": 2,
+    "compile_per_command_s": 30,
+    "compile_total_s": 60,
+    "nm_commands": 2,
+    "nm_per_command_s": 5,
+    "total_wall_s": 80,
+    "preprocess_commands": 0,
+    "links": 0,
+    "native_runs": 0,
+    "GPU_jobs": 0,
+    "full_regression_retries": 0,
+    "automatic_retries": 0
+  },
+  "stop": "Any drift/compile/symbol/collision/timeout/uncovered dependency failure stops and preserves negatives; no extra provider, accessor shim, layout merge, link or full-regression release.",
+  "scope_limit": "Empty project-symbol union, if measured, is not actual link success, library resolution, live/snapshot ABI validation, indexer/compressor numerical/cache correctness, model/G3 or native regression/G5.",
+  "integration_blockers_retained": [
+    "layer-helper fixture/Make oracle gate",
+    "shared scratch consumer helper prerequisite",
+    "layer-resident owner-codegen qualification"
+  ],
+  "native_commands_executed_this_freeze": 0,
+  "integrated": false,
+  "G5": "HOLD"
+}

@@ -1,0 +1,228 @@
+{
+  "id": "CASCADE-Q36-G4-001",
+  "phase": "retained_source_build_and_CPU_gates",
+  "source_commit": "dd513f205872908436e8fc001652ec0d47bc61d0",
+  "source_header_normalized_sha256": "d1790464ed3be64df7bc2741d836fafc2d505e2d0ef72f61b30782925ceed625",
+  "flags": [
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-DCOLI_CUDA",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter"
+  ],
+  "link_flags": [
+    "-lm",
+    "-fopenmp",
+    "-static",
+    "-lpsapi"
+  ],
+  "runs": [
+    {
+      "fixture": "test_qwen36_sample",
+      "selector": null,
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED",
+      "executable_sha256": "c63ae77fe11dbd4f713ca530b9ed0e14af83352cdac53f967b657a573a991e48"
+    },
+    {
+      "fixture": "test_qwen36_sample",
+      "selector": "1",
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED",
+      "executable_sha256": "c63ae77fe11dbd4f713ca530b9ed0e14af83352cdac53f967b657a573a991e48"
+    },
+    {
+      "fixture": "test_qwen36_sample",
+      "selector": "other",
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED",
+      "executable_sha256": "c63ae77fe11dbd4f713ca530b9ed0e14af83352cdac53f967b657a573a991e48"
+    },
+    {
+      "fixture": "test_qwen36_sample_radix",
+      "selector": null,
+      "output": "sort/RNG correctness: 609 checks, 0 failures, mode=qsort",
+      "executable_sha256": "e35f6789750c96f8149c1d25b98f58983218a891b1063681666537a78452da69"
+    },
+    {
+      "fixture": "test_qwen36_sample_radix",
+      "selector": "1",
+      "output": "sort/RNG correctness: 609 checks, 0 failures, mode=radix",
+      "executable_sha256": "e35f6789750c96f8149c1d25b98f58983218a891b1063681666537a78452da69"
+    },
+    {
+      "fixture": "test_qwen36_sample_radix",
+      "selector": "other",
+      "output": "sort/RNG correctness: 609 checks, 0 failures, mode=qsort",
+      "executable_sha256": "e35f6789750c96f8149c1d25b98f58983218a891b1063681666537a78452da69"
+    }
+  ],
+  "steps": [
+    {
+      "name": "test_qwen36_sample-build",
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-DCOLI_CUDA",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "C:\\Users\\giaco\\Development\\colibri-cascade\\c\\tests\\test_qwen36_sample.c",
+        "-o",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "exit_code": 0,
+      "wall_s": 1.270710600001621,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "test_qwen36_sample-None",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample.exe"
+      ],
+      "exit_code": 0,
+      "wall_s": 9.011222400004044,
+      "output_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41"
+    },
+    {
+      "name": "test_qwen36_sample-1",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample.exe"
+      ],
+      "exit_code": 0,
+      "wall_s": 4.4413024999958,
+      "output_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41"
+    },
+    {
+      "name": "test_qwen36_sample-other",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample.exe"
+      ],
+      "exit_code": 0,
+      "wall_s": 8.468293199999607,
+      "output_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41"
+    },
+    {
+      "name": "test_qwen36_sample_radix-build",
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-DCOLI_CUDA",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "C:\\Users\\giaco\\Development\\colibri-cascade\\c\\tests\\test_qwen36_sample_radix.c",
+        "-o",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample_radix.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "exit_code": 0,
+      "wall_s": 0.9274525000073481,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "test_qwen36_sample_radix-None",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample_radix.exe",
+        "qsort"
+      ],
+      "exit_code": 0,
+      "wall_s": 0.8627439999982016,
+      "output_sha256": "b5137ecd377232c893094e0b743a810f647865e3cf5053e4ced7d0aa09682dd3"
+    },
+    {
+      "name": "test_qwen36_sample_radix-1",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample_radix.exe",
+        "radix"
+      ],
+      "exit_code": 0,
+      "wall_s": 0.16284669999731705,
+      "output_sha256": "d462840ec4d8660910fcf404a426f74f41307e32b38d356f8950ef9e4c262983"
+    },
+    {
+      "name": "test_qwen36_sample_radix-other",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\test_qwen36_sample_radix.exe",
+        "qsort"
+      ],
+      "exit_code": 0,
+      "wall_s": 0.47921689999930095,
+      "output_sha256": "b5137ecd377232c893094e0b743a810f647865e3cf5053e4ced7d0aa09682dd3"
+    },
+    {
+      "name": "retained-host-build",
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-DCOLI_CUDA",
+        "-Wno-unused-function",
+        "-Wno-unused-parameter",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\c\\qwen36.c",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\c\\qwen36_tier.c",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\c\\backend_loader.c",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\c\\cu_tier.c",
+        "-o",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c\\c\\retained.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "exit_code": 0,
+      "wall_s": 41.42799739999464,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-retained-u7zwuk0c",
+  "complete": true,
+  "gpu_jobs": 0,
+  "installed_changes": false,
+  "artifacts": {
+    "coli_cuda.dll": {
+      "bytes": 118558208,
+      "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+    },
+    "cudart64_12.dll": {
+      "bytes": 573952,
+      "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+    },
+    "retained.exe": {
+      "bytes": 3219300,
+      "sha256": "2bee10f4fdcb37ede2ccc8038b2df695e4c1c6be60e411b8a1b888666d1da8f1"
+    }
+  },
+  "backend_provenance": {
+    "kind": "retained installed reference binary, copied read-only to private staging",
+    "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+    "source_revision_of_binary": null,
+    "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+    "same_backend_all_arms": true,
+    "copied_files": [
+      "coli_cuda.dll",
+      "cudart64_12.dll"
+    ]
+  },
+  "wall_s": 68.94415340000705
+}

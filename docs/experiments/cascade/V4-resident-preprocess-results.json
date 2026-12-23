@@ -1,0 +1,59 @@
+{
+  "id": "CASCADE-V4-RESIDENT-PREPROCESS-001",
+  "plan_sha256": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+  "complete": false,
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "source_files_verified": 613,
+  "retained_objects_verified": 18,
+  "steps": [
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-DCOLI_V4_GPU_TIER",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "resident.d",
+        "-DCOLI_V4_UNIT_LAYER_RESIDENT",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "resident.i"
+      ],
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.24242870000307448,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "compilations": 0,
+  "links": 0,
+  "native_executions": 0,
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD",
+  "wall_s": 2.2596415000007255,
+  "error": {
+    "type": "AssertionError",
+    "message": "('Unexpected preprocessing result; HOLD', ['coli_v4_layer_data', 'coli_v4_layer_free', 'coli_v4_layer_load', 'coli_v4_layer_plan', 'coli_v4_layer_validate'])"
+  }
+}

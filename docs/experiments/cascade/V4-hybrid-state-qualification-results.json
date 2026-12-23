@@ -1,0 +1,1956 @@
+{
+  "id": "CASCADE-V4-HYBRID-STATE-QUALIFICATION-001",
+  "plan_sha256": "1e272dc8c2c30928f3b1f915fdecdee9a475787ee80bb377fc9a5f0e79786b9c",
+  "driver_sha256": "03cca6854e342509e7e1dc9cfea9044805f7c4c17e4bae5bfc672e4ad435335d",
+  "complete": true,
+  "stages": {
+    "S0-source": true,
+    "S2-owner": true,
+    "S1-preprocess": true,
+    "S3-helper": true,
+    "S4-reference-fixture": true,
+    "S5-fresh-process": true,
+    "S6-union": true
+  },
+  "steps": [
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "owner.i.d",
+        "-DCOLI_V4_UNIT_BLOCK_HYBRID",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "owner.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\baseline",
+      "label": "pp-original-owner",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.24201440000615548,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "owner.i.d",
+        "-DCOLI_V4_UNIT_BLOCK_HYBRID",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "owner.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "pp-candidate-owner",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.23232569999527186,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "owner.o.d",
+        "-DCOLI_V4_UNIT_BLOCK_HYBRID",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "owner.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\baseline",
+      "label": "compile-original-owner",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 1.1604482999973698,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "owner.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\baseline",
+      "label": "nm-original-owner",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.030254099998273887,
+      "log_sha256": "db847dbd2771084fcf9a61b507a8445e8a57cca356c95d19f5900d9563ccda3c"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "owner.o.d",
+        "-DCOLI_V4_UNIT_BLOCK_HYBRID",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "owner.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-candidate-owner",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 1.1464607000089018,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "owner.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "nm-candidate-owner",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.026468999989447184,
+      "log_sha256": "50e2a2eac1838d23093ee81ab34ebe4885d14fe274fc31a89056eb8b4d3d3301"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T0D0.i.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "T0D0.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "pp-T0D0",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.059453099995153025,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T0D0.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "T0D0.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-T0D0",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.10138459999870975,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "-A",
+        "T0D0.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "nm-T0D0",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.03536330000497401,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T0D1.i.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "T0D1.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "pp-T0D1",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.05499520000012126,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T0D1.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "T0D1.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-T0D1",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.08498789998702705,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "-A",
+        "T0D1.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "nm-T0D1",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.02830760000506416,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D0.i.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "T1D0.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "pp-T1D0",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.2409833000128856,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D0.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "T1D0.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-T1D0",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.46097520001058,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-I.",
+        "-Dcoli_v4_hybrid_enabled=reference_coli_v4_hybrid_enabled",
+        "-Dcoli_v4_hot_split_auto=reference_coli_v4_hot_split_auto",
+        "-Dcoli_v4_hot_split_on=reference_coli_v4_hot_split_on",
+        "-Dcoli_v4_gpu_resident_first=reference_coli_v4_gpu_resident_first",
+        "-Dg_v4_hyb_fill_bw=reference_g_v4_hyb_fill_bw",
+        "-Dg_v4_hyb_host_bw=reference_g_v4_hyb_host_bw",
+        "-Dg_v4_hyb_gpu_n=reference_g_v4_hyb_gpu_n",
+        "-Dg_v4_hyb_cpu_n=reference_g_v4_hyb_cpu_n",
+        "-Dg_v4_hyb_upload_n=reference_g_v4_hyb_upload_n",
+        "-Dg_v4_hyb_skip_n=reference_g_v4_hyb_skip_n",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D0-ref.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "qualification/reference.c",
+        "-o",
+        "T1D0-ref.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-ref-T1D0",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.45529119999264367,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "-A",
+        "T1D0.o",
+        "T1D0-ref.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "nm-T1D0",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.030833099997835234,
+      "log_sha256": "5e16e48c06813869ba03250b7e5ea99c27769c8b8abb97d31ad193cb10bcc8cd"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D1.i.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-E",
+        "deepseek_v4.c",
+        "-o",
+        "T1D1.i"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "pp-T1D1",
+      "family": "preprocess",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.2319065000046976,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D1.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "T1D1.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-T1D1",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.45309170000837184,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-I.",
+        "-Dcoli_v4_hybrid_enabled=reference_coli_v4_hybrid_enabled",
+        "-Dcoli_v4_hot_split_auto=reference_coli_v4_hot_split_auto",
+        "-Dcoli_v4_hot_split_on=reference_coli_v4_hot_split_on",
+        "-Dcoli_v4_gpu_resident_first=reference_coli_v4_gpu_resident_first",
+        "-Dg_v4_hyb_fill_bw=reference_g_v4_hyb_fill_bw",
+        "-Dg_v4_hyb_host_bw=reference_g_v4_hyb_host_bw",
+        "-Dg_v4_hyb_gpu_n=reference_g_v4_hyb_gpu_n",
+        "-Dg_v4_hyb_cpu_n=reference_g_v4_hyb_cpu_n",
+        "-Dg_v4_hyb_upload_n=reference_g_v4_hyb_upload_n",
+        "-Dg_v4_hyb_skip_n=reference_g_v4_hyb_skip_n",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "T1D1-ref.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "qualification/reference.c",
+        "-o",
+        "T1D1-ref.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-ref-T1D1",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.44945470000675414,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "-A",
+        "T1D1.o",
+        "T1D1-ref.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "nm-T1D1",
+      "family": "nm",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.03680110001005232,
+      "log_sha256": "7399a14d6ed61d0ff267956e8d9ff4b7a49eb3e634958aa715a553dd30d87c52"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "fixture.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "qualification/v4_hybrid_fixture.c",
+        "-o",
+        "fixture.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-fixture.o",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.5273636999918381,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-DCOLI_V4_GPU_TIER",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "observer.o.d",
+        "-DCOLI_V4_UNIT_HYBRID_STATE_HELPER",
+        "-c",
+        "qualification/v4_hybrid_observer.c",
+        "-o",
+        "observer.o"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "compile-observer.o",
+      "family": "compile",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.4682045000081416,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+        "T1D0.o",
+        "T1D0-ref.o",
+        "fixture.o",
+        "observer.o",
+        "-o",
+        "T1D0.exe",
+        "-pthread",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "link-T1D0",
+      "family": "link",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.08247920000576414,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+        "T1D1.o",
+        "T1D1-ref.o",
+        "fixture.o",
+        "observer.o",
+        "-o",
+        "T1D1.exe",
+        "-pthread",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "link-T1D1",
+      "family": "link",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.06857119999767747,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "1",
+        "0",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P00",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.374855199988815,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "1",
+        "0",
+        "0",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P01",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.008124899992253631,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P02",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.010971899988362566,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "1",
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P03",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.006816199995228089,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "1",
+        "0",
+        "1",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P04",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.007375599991064519,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "1",
+        "0",
+        "1",
+        "1",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P05",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.00650199998926837,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P06",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.007055900001432747,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "1",
+        "0",
+        "1",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P07",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.004861599998548627,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "1",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P08",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.007372599997324869,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "0",
+        "1",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P09",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.005788100010249764,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "0",
+        "0",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P10",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.010872200000449084,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D0.exe",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D0-P11",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.004644400003599003,
+      "log_sha256": "5f95dae1511eaf554d1769e125bcbc20ef13fcf399446362cb164569158e7af2"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "1",
+        "0",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P00",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.9950048000027891,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "1",
+        "0",
+        "0",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P01",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.006854200008092448,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P02",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.012705899993306957,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "1",
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P03",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.008327599993208423,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "1",
+        "0",
+        "1",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P04",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.011880600010044873,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "1",
+        "0",
+        "1",
+        "1",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P05",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.006711099995300174,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P06",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.010266900004353374,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "1",
+        "0",
+        "1",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P07",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.005353200001991354,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "1",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P08",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.011584400010178797,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "0",
+        "1",
+        "0",
+        "0"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P09",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.006620500003919005,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "0",
+        "0",
+        "1",
+        "7"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P10",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.011167400007252581,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.exe",
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "-3"
+      ],
+      "cwd": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate",
+      "label": "run-T1D1-P11",
+      "family": "native",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.004631799994967878,
+      "log_sha256": "1f334258dc515e9a983fb0e12abd3037b77a9655b9e69220a97e770abef6300e"
+    }
+  ],
+  "cells": {
+    "T0D0": {
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 0,
+      "nm": "\n",
+      "tagged_nm": "",
+      "definitions": [],
+      "undefined": [],
+      "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+    },
+    "T0D1": {
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 1,
+      "nm": "\n",
+      "tagged_nm": "",
+      "definitions": [],
+      "undefined": [],
+      "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+    },
+    "T1D0": {
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 0,
+      "nm": "atoi U         \ncoli_v4_gpu_resident_first T 0 \ncoli_v4_hot_split_auto T 10 \ncoli_v4_hot_split_on T 20 \ncoli_v4_hybrid_enabled T 90 \ng_v4_hyb_cpu_n B 10 \ng_v4_hyb_fill_bw B 28 \ng_v4_hyb_gpu_n B 18 \ng_v4_hyb_host_bw B 20 \ng_v4_hyb_skip_n B 0 \ng_v4_hyb_upload_n B 8 \ngetenv U         \n",
+      "tagged_nm": "T1D0.o: atoi U         \nT1D0.o: coli_v4_gpu_resident_first T 0 \nT1D0.o: coli_v4_hot_split_auto T 10 \nT1D0.o: coli_v4_hot_split_on T 20 \nT1D0.o: coli_v4_hybrid_enabled T 90 \nT1D0.o: g_v4_hyb_cpu_n B 10 \nT1D0.o: g_v4_hyb_fill_bw B 28 \nT1D0.o: g_v4_hyb_gpu_n B 18 \nT1D0.o: g_v4_hyb_host_bw B 20 \nT1D0.o: g_v4_hyb_skip_n B 0 \nT1D0.o: g_v4_hyb_upload_n B 8 \nT1D0.o: getenv U         \nT1D0-ref.o: atoi U         \nT1D0-ref.o: getenv U         \nT1D0-ref.o: reference_coli_v4_gpu_resident_first T 0 \nT1D0-ref.o: reference_coli_v4_hot_split_auto T 10 \nT1D0-ref.o: reference_coli_v4_hot_split_on T 20 \nT1D0-ref.o: reference_coli_v4_hybrid_enabled T 90 \nT1D0-ref.o: reference_g_v4_hyb_cpu_n B 10 \nT1D0-ref.o: reference_g_v4_hyb_fill_bw B 28 \nT1D0-ref.o: reference_g_v4_hyb_gpu_n B 18 \nT1D0-ref.o: reference_g_v4_hyb_host_bw B 20 \nT1D0-ref.o: reference_g_v4_hyb_skip_n B 0 \nT1D0-ref.o: reference_g_v4_hyb_upload_n B 8 \n",
+      "definitions": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "undefined": [
+        "atoi",
+        "getenv"
+      ],
+      "object_sha256": "81a1647048c6921c4332d2f4d219415a65cac2758e9cd703c415f5e5c20a1481"
+    },
+    "T1D1": {
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 1,
+      "nm": "atoi U         \ncoli_v4_gpu_resident_first T 0 \ncoli_v4_hot_split_auto T 50 \ncoli_v4_hot_split_on T 60 \ncoli_v4_hybrid_enabled T d0 \ng_v4_hyb_cpu_n B 10 \ng_v4_hyb_fill_bw B 28 \ng_v4_hyb_gpu_n B 18 \ng_v4_hyb_host_bw B 20 \ng_v4_hyb_skip_n B 0 \ng_v4_hyb_upload_n B 8 \ngetenv U         \n",
+      "tagged_nm": "T1D1.o: atoi U         \nT1D1.o: coli_v4_gpu_resident_first T 0 \nT1D1.o: coli_v4_hot_split_auto T 50 \nT1D1.o: coli_v4_hot_split_on T 60 \nT1D1.o: coli_v4_hybrid_enabled T d0 \nT1D1.o: g_v4_hyb_cpu_n B 10 \nT1D1.o: g_v4_hyb_fill_bw B 28 \nT1D1.o: g_v4_hyb_gpu_n B 18 \nT1D1.o: g_v4_hyb_host_bw B 20 \nT1D1.o: g_v4_hyb_skip_n B 0 \nT1D1.o: g_v4_hyb_upload_n B 8 \nT1D1.o: getenv U         \nT1D1-ref.o: atoi U         \nT1D1-ref.o: getenv U         \nT1D1-ref.o: reference_coli_v4_gpu_resident_first T 0 \nT1D1-ref.o: reference_coli_v4_hot_split_auto T 50 \nT1D1-ref.o: reference_coli_v4_hot_split_on T 60 \nT1D1-ref.o: reference_coli_v4_hybrid_enabled T d0 \nT1D1-ref.o: reference_g_v4_hyb_cpu_n B 10 \nT1D1-ref.o: reference_g_v4_hyb_fill_bw B 28 \nT1D1-ref.o: reference_g_v4_hyb_gpu_n B 18 \nT1D1-ref.o: reference_g_v4_hyb_host_bw B 20 \nT1D1-ref.o: reference_g_v4_hyb_skip_n B 0 \nT1D1-ref.o: reference_g_v4_hyb_upload_n B 8 \n",
+      "definitions": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "undefined": [
+        "atoi",
+        "getenv"
+      ],
+      "object_sha256": "73a559312db84d1ea71a277169673685df8d6ee4a39d0c81caf610c91a5c5518"
+    }
+  },
+  "profiles": [
+    {
+      "cell": "T1D0",
+      "profile_id": "P00",
+      "startup_env": {
+        "DSV4_HYBRID": null,
+        "V4_HOT_SPLIT": null,
+        "V4_GPU_RESIDENT_FIRST": null
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P01",
+      "startup_env": {
+        "DSV4_HYBRID": "",
+        "V4_HOT_SPLIT": "",
+        "V4_GPU_RESIDENT_FIRST": ""
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P02",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P03",
+      "startup_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P04",
+      "startup_env": {
+        "DSV4_HYBRID": "-1",
+        "V4_HOT_SPLIT": "-1",
+        "V4_GPU_RESIDENT_FIRST": "-1"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P05",
+      "startup_env": {
+        "DSV4_HYBRID": "2",
+        "V4_HOT_SPLIT": "2",
+        "V4_GPU_RESIDENT_FIRST": "2"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P06",
+      "startup_env": {
+        "DSV4_HYBRID": "junk",
+        "V4_HOT_SPLIT": "junk",
+        "V4_GPU_RESIDENT_FIRST": "junk"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P07",
+      "startup_env": {
+        "DSV4_HYBRID": "  +1tail",
+        "V4_HOT_SPLIT": "  +1tail",
+        "V4_GPU_RESIDENT_FIRST": "  +1tail"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P08",
+      "startup_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P09",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P10",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D0",
+      "profile_id": "P11",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "   ",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 0,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P00",
+      "startup_env": {
+        "DSV4_HYBRID": null,
+        "V4_HOT_SPLIT": null,
+        "V4_GPU_RESIDENT_FIRST": null
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P01",
+      "startup_env": {
+        "DSV4_HYBRID": "",
+        "V4_HOT_SPLIT": "",
+        "V4_GPU_RESIDENT_FIRST": ""
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P02",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P03",
+      "startup_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P04",
+      "startup_env": {
+        "DSV4_HYBRID": "-1",
+        "V4_HOT_SPLIT": "-1",
+        "V4_GPU_RESIDENT_FIRST": "-1"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P05",
+      "startup_env": {
+        "DSV4_HYBRID": "2",
+        "V4_HOT_SPLIT": "2",
+        "V4_GPU_RESIDENT_FIRST": "2"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P06",
+      "startup_env": {
+        "DSV4_HYBRID": "junk",
+        "V4_HOT_SPLIT": "junk",
+        "V4_GPU_RESIDENT_FIRST": "junk"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P07",
+      "startup_env": {
+        "DSV4_HYBRID": "  +1tail",
+        "V4_HOT_SPLIT": "  +1tail",
+        "V4_GPU_RESIDENT_FIRST": "  +1tail"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P08",
+      "startup_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P09",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P10",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    },
+    {
+      "cell": "T1D1",
+      "profile_id": "P11",
+      "startup_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "   ",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      },
+      "result": {
+        "checks": 434,
+        "matched": true,
+        "dual": 1,
+        "GPU_calls": 0
+      }
+    }
+  ],
+  "preprocess_commands": 6,
+  "compile_commands": 10,
+  "nm_commands": 6,
+  "links": 2,
+  "native_selector_processes": 24,
+  "GPU_jobs": 0,
+  "full_links": 0,
+  "full_regression_retries": 0,
+  "integrated": false,
+  "old_negatives_waived": false,
+  "G5": "HOLD",
+  "wall_s": 14.771693899994716,
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5",
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "candidate_patch": "--- a/c/deepseek_v4.c\n+++ b/c/deepseek_v4.c\n@@ -5372,6 +5372,51 @@\n }\n #endif /* COLI_V4_UNIT_SPARSE_ATTENTION */\n \n+#if (defined(COLI_V4_UNIT_BLOCK_HYBRID) || defined(COLI_V4_UNIT_HYBRID_STATE_HELPER)) && defined(COLI_V4_GPU_TIER)\n+#include \"deepseek_v4_internal.h\"\n+#include <stdlib.h>\n+static int g_v4_hot_split_auto;\n+double g_v4_hyb_fill_bw;   /* experts/s uploaded, EMA */\n+double g_v4_hyb_host_bw;   /* experts/s host-computed, EMA */\n+unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;\n+unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;\n+\n+int coli_v4_gpu_resident_first(void) {\n+#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER\n+    static int on = -1;\n+    if (on < 0) {\n+        const char *setting = getenv(\"V4_GPU_RESIDENT_FIRST\");\n+        on = setting && atoi(setting) != 0;\n+    }\n+    return on;\n+#else\n+    /* only the dual-loader pipeline has VRAM-first lookups: without it every\n+     * routed expert is still looked up, so its RAM pins must stay */\n+    return 0;\n+#endif\n+}\n+\n+void coli_v4_hot_split_auto(int on) { g_v4_hot_split_auto = on; }\n+\n+int coli_v4_hot_split_on(void) {\n+    static int setting = -2;\n+    if (setting == -2) {\n+        const char *text = getenv(\"V4_HOT_SPLIT\");\n+        setting = text && *text ? atoi(text) != 0 : -1;\n+    }\n+    return setting >= 0 ? setting : g_v4_hot_split_auto;\n+}\n+\n+int coli_v4_hybrid_enabled(void) {\n+    static int on = -1;\n+    if (on < 0) {\n+        const char *setting = getenv(\"DSV4_HYBRID\");\n+        on = setting && atoi(setting) != 0;\n+    }\n+    return on;\n+}\n+#endif\n+\n #ifdef COLI_V4_UNIT_BLOCK_HYBRID\n \n /* Why the MoE step failed, for the block to put in its error string.\n@@ -6162,14 +6207,7 @@\n  * in deepseek_v4_hybrid.h from live bandwidth EMAs. Off by default until the\n  * split is validated on real GPUs; when off, the engine byte-for-byte keeps\n  * its historical behaviour. */\n-int coli_v4_hybrid_enabled(void) {\n-    static int on = -1;\n-    if (on < 0) {\n-        const char *setting = getenv(\"DSV4_HYBRID\");\n-        on = setting && atoi(setting) != 0;\n-    }\n-    return on;\n-}\n+\n /* V4_HOT_SPLIT (for a card that holds few experts): VRAM keeps the\n  * experts decode uses most and the CPU computes the others at the same time.\n  * A token's mirrored experts start on the GPU as soon as the layer has routed\n@@ -6179,19 +6217,12 @@\n  * the layer, at most one expert joins the cache, the most used of those the\n  * CPU computed, if it has earned the place (coli_v4_gpu_expert_admit_hot).\n  * Needs the shared experts in RAM: the backend runs one job at a time. */\n-static int g_v4_hot_split_auto;\n+\n /* V4_HOT_SPLIT unset: what the GPU unit picks at engine open (v4_gpu_place:\n  * on for one HIP card whose dense mirrors, the shared experts with them,\n  * stay in RAM); 0 or 1 decides. */\n-void coli_v4_hot_split_auto(int on) { g_v4_hot_split_auto = on; }\n-int coli_v4_hot_split_on(void) {\n-    static int setting = -2;\n-    if (setting == -2) {\n-        const char *text = getenv(\"V4_HOT_SPLIT\");\n-        setting = text && *text ? atoi(text) != 0 : -1;\n-    }\n-    return setting >= 0 ? setting : g_v4_hot_split_auto;\n-}\n+\n+\n #define V4_HOT_MAX_EXPERTS 16\n typedef struct {\n     void *gates[V4_HOT_MAX_EXPERTS], *ups[V4_HOT_MAX_EXPERTS], *downs[V4_HOT_MAX_EXPERTS];\n@@ -6214,10 +6245,10 @@\n }\n /* Non-static on purpose: the serve unit prints these counters, and under the\n  * per-unit amalgam build that is a different object file. */\n-double g_v4_hyb_fill_bw;   /* experts/s uploaded, EMA */\n-double g_v4_hyb_host_bw;   /* experts/s host-computed, EMA */\n-unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;\n-unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;\n+\n+\n+\n+\n #endif\n \n #if (defined(COLI_VULKAN) || defined(COLI_CUDA)) && defined(COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER)\n@@ -6360,20 +6391,7 @@\n  * (coli_v4_expert_store_vram_held), so their RAM slots age out of the LRU and\n  * the RAM tier holds experts that are not in VRAM: VRAM mirrors ADD to the\n  * cache instead of duplicating RAM residents. */\n-int coli_v4_gpu_resident_first(void) {\n-#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER\n-    static int on = -1;\n-    if (on < 0) {\n-        const char *setting = getenv(\"V4_GPU_RESIDENT_FIRST\");\n-        on = setting && atoi(setting) != 0;\n-    }\n-    return on;\n-#else\n-    /* only the dual-loader pipeline has VRAM-first lookups: without it every\n-     * routed expert is still looked up, so its RAM pins must stay */\n-    return 0;\n-#endif\n-}\n+\n #endif\n \n #ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER\n",
+  "fixture_sha256": {
+    "v4_hybrid_fixture.c": "40dc064f932d2be47d6928990b5e4c199ad93cf744a02c84b256ece38ccf0b1a",
+    "v4_hybrid_observer.c": "530f472be95e69f285e2af7df70a2b5a58a738c2fd92dd4e5f749357dc60a545"
+  },
+  "original_inputs_verified": 616,
+  "retained_objects_verified": 18,
+  "owner_nm": {
+    "original": "___chkstk_ms U         \n__emutls_get_address U         \n__imp___acrt_iob_func U         \n__mingw_fprintf U         \n__mingw_snprintf U         \n__mingw_vsnprintf U         \natexit U         \natoi U         \ncalloc U         \nclock_gettime64 U         \ncoli_bf16_decode U         \ncoli_bf16_round U         \ncoli_bf16_round_array U         \ncoli_fp8_matmul_batch_ref U         \ncoli_v4_attention_token_ref U         \ncoli_v4_attention_window_batch_ref U         \ncoli_v4_attention_window_token_ref U         \ncoli_v4_block_token_ref T ab60 \ncoli_v4_block_token_serial_ref T a9d0 \ncoli_v4_block_window_batch_ref T abd0 \ncoli_v4_block_window_rows_ref T c040 \ncoli_v4_block_window_token_ref T abc0 \ncoli_v4_block_window_token_serial_ref T aa30 \ncoli_v4_expert_forward_batch_ref U         \ncoli_v4_expert_forward_ref U         \ncoli_v4_expert_store_add_matmul U         \ncoli_v4_expert_store_add_wait U         \ncoli_v4_expert_store_lease_capacity U         \ncoli_v4_expert_store_note_vram U         \ncoli_v4_gpu_expert_admit_hot U         \ncoli_v4_gpu_expert_attach U         \ncoli_v4_gpu_expert_attach_async U         \ncoli_v4_gpu_expert_attach_queued U         \ncoli_v4_gpu_expert_drain U         \ncoli_v4_gpu_expert_peek U         \ncoli_v4_gpu_expert_upload_join U         \ncoli_v4_gpu_expert_upload_settle U         \ncoli_v4_gpu_expert_uploads U         \ncoli_v4_gpu_experts_resident U         \ncoli_v4_gpu_hot_pick U         \ncoli_v4_gpu_hot_touch U         \ncoli_v4_gpu_kv_cache_invalidate_all U         \ncoli_v4_gpu_mhc_post_batch U         \ncoli_v4_gpu_mhc_pre_norm_batch U         \ncoli_v4_gpu_moe_batch_union U         \ncoli_v4_gpu_moe_resident U         \ncoli_v4_gpu_peer_pool_up U         \ncoli_v4_gpu_resident_first T ab10 \ncoli_v4_gpu_resident_route U         \ncoli_v4_gpu_route U         \ncoli_v4_hc_post U         \ncoli_v4_hc_post_team U         \ncoli_v4_hc_pre_team U         \ncoli_v4_hot_split_auto T aa90 \ncoli_v4_hot_split_on T aaa0 \ncoli_v4_hybrid_enabled T aa40 \ncoli_v4_layer_data U         \ncoli_v4_layer_gpu U         \ncoli_v4_rmsnorm U         \ncoli_v4_route_bf16 U         \ncoli_v4_route_bf16_logits U         \ncoli_v4_shared_expert_forward_ref U         \ncoli_v4_swiglu U         \ncoli_v4_upload_thread_on U         \ndsv4_cuda_expert_group U         \ndsv4_cuda_lost U         \ndsv4_cuda_moe U         \nfree U         \ng_v4_dec_attach_s B 18 \ng_v4_dec_calls B 38 \ng_v4_dec_counting B 40 \ng_v4_dec_fetch_s B 20 \ng_v4_dec_gpu_s B 10 \ng_v4_dec_store_fetches B 0 \ng_v4_dec_total_s B 28 \ng_v4_dec_uploads B 30 \ng_v4_gpu_first_hits B 8 \ng_v4_hyb_cpu_n B 58 \ng_v4_hyb_fill_bw B 70 \ng_v4_hyb_gpu_n B 60 \ng_v4_hyb_host_bw B 68 \ng_v4_hyb_skip_n B 48 \ng_v4_hyb_upload_n B 50 \ngetenv U         \nmalloc U         \nmemcpy U         \nmemset U         \npthread_cond_broadcast U         \npthread_cond_wait U         \npthread_create U         \npthread_join U         \npthread_mutex_lock U         \npthread_mutex_unlock U         \npthread_once U         \n",
+    "candidate": "___chkstk_ms U         \n__emutls_get_address U         \n__imp___acrt_iob_func U         \n__mingw_fprintf U         \n__mingw_snprintf U         \n__mingw_vsnprintf U         \natexit U         \natoi U         \ncalloc U         \nclock_gettime64 U         \ncoli_bf16_decode U         \ncoli_bf16_round U         \ncoli_bf16_round_array U         \ncoli_fp8_matmul_batch_ref U         \ncoli_v4_attention_token_ref U         \ncoli_v4_attention_window_batch_ref U         \ncoli_v4_attention_window_token_ref U         \ncoli_v4_block_token_ref T ab60 \ncoli_v4_block_token_serial_ref T aaf0 \ncoli_v4_block_window_batch_ref T abd0 \ncoli_v4_block_window_rows_ref T c040 \ncoli_v4_block_window_token_ref T abc0 \ncoli_v4_block_window_token_serial_ref T ab50 \ncoli_v4_expert_forward_batch_ref U         \ncoli_v4_expert_forward_ref U         \ncoli_v4_expert_store_add_matmul U         \ncoli_v4_expert_store_add_wait U         \ncoli_v4_expert_store_lease_capacity U         \ncoli_v4_expert_store_note_vram U         \ncoli_v4_gpu_expert_admit_hot U         \ncoli_v4_gpu_expert_attach U         \ncoli_v4_gpu_expert_attach_async U         \ncoli_v4_gpu_expert_attach_queued U         \ncoli_v4_gpu_expert_drain U         \ncoli_v4_gpu_expert_peek U         \ncoli_v4_gpu_expert_upload_join U         \ncoli_v4_gpu_expert_upload_settle U         \ncoli_v4_gpu_expert_uploads U         \ncoli_v4_gpu_experts_resident U         \ncoli_v4_gpu_hot_pick U         \ncoli_v4_gpu_hot_touch U         \ncoli_v4_gpu_kv_cache_invalidate_all U         \ncoli_v4_gpu_mhc_post_batch U         \ncoli_v4_gpu_mhc_pre_norm_batch U         \ncoli_v4_gpu_moe_batch_union U         \ncoli_v4_gpu_moe_resident U         \ncoli_v4_gpu_peer_pool_up U         \ncoli_v4_gpu_resident_first T a9d0 \ncoli_v4_gpu_resident_route U         \ncoli_v4_gpu_route U         \ncoli_v4_hc_post U         \ncoli_v4_hc_post_team U         \ncoli_v4_hc_pre_team U         \ncoli_v4_hot_split_auto T aa20 \ncoli_v4_hot_split_on T aa30 \ncoli_v4_hybrid_enabled T aaa0 \ncoli_v4_layer_data U         \ncoli_v4_layer_gpu U         \ncoli_v4_rmsnorm U         \ncoli_v4_route_bf16 U         \ncoli_v4_route_bf16_logits U         \ncoli_v4_shared_expert_forward_ref U         \ncoli_v4_swiglu U         \ncoli_v4_upload_thread_on U         \ndsv4_cuda_expert_group U         \ndsv4_cuda_lost U         \ndsv4_cuda_moe U         \nfree U         \ng_v4_dec_attach_s B 18 \ng_v4_dec_calls B 38 \ng_v4_dec_counting B 40 \ng_v4_dec_fetch_s B 20 \ng_v4_dec_gpu_s B 10 \ng_v4_dec_store_fetches B 0 \ng_v4_dec_total_s B 28 \ng_v4_dec_uploads B 30 \ng_v4_gpu_first_hits B 8 \ng_v4_hyb_cpu_n B 58 \ng_v4_hyb_fill_bw B 70 \ng_v4_hyb_gpu_n B 60 \ng_v4_hyb_host_bw B 68 \ng_v4_hyb_skip_n B 48 \ng_v4_hyb_upload_n B 50 \ngetenv U         \nmalloc U         \nmemcpy U         \nmemset U         \npthread_cond_broadcast U         \npthread_cond_wait U         \npthread_create U         \npthread_join U         \npthread_mutex_lock U         \npthread_mutex_unlock U         \npthread_once U         \n"
+  },
+  "recomputed_original_symbol_union": [
+    "coli_v4_indexer_compressed_values"
+  ],
+  "original_objects_unchanged": true,
+  "all_other_original_inputs_unchanged": true,
+  "total_checks": 10416,
+  "artifact_sha256": {
+    "baseline/owner.i": "b0a2afd73e6e8a6da647137cccdc74fd964f1b18ecf322ac10dee47bb21eeb25",
+    "baseline/owner.i.d": "b5575176799bec7f99c62a6962ff6817c2d8eb73eec1bb0da4bb25ebcc558cc0",
+    "baseline/owner.o": "7ef7310c415ed6ab03426fed26662d5984bda32aca46f932de7597d8e8b057de",
+    "baseline/owner.o.d": "b3a86491c2aca671d674cc34ce6791c9154c14a38a7c518111909ee275d57be6",
+    "candidate/fixture.o": "c6190ad9f73376ffb3074c1c7a8cb15892ccb12e2d0f821376d0f3553fb69cb1",
+    "candidate/fixture.o.d": "4f1c99e69d880016608e9ee3de6905169d769e82e24cc2b3ba7d9cf6b987f2e9",
+    "candidate/observer.o": "8f16aa02f76bcd71514275c1f3ca4e7319081bd9fab1e3314d81b0fa87ce5dd6",
+    "candidate/observer.o.d": "3889987e1977526c2f618b14eb706c3c45b59543b670cc0f3c94493f339c2bf3",
+    "candidate/owner.i": "1b31f0af9d599cf93f09265ac1481b9d08f83ba5c3664a8089dfe9f2f83aeb8d",
+    "candidate/owner.i.d": "b5575176799bec7f99c62a6962ff6817c2d8eb73eec1bb0da4bb25ebcc558cc0",
+    "candidate/owner.o": "345a7b32e3a54c415dbb8e85ef1b0a3b3f3c314ff9109cdf716c0041f150235c",
+    "candidate/owner.o.d": "b3a86491c2aca671d674cc34ce6791c9154c14a38a7c518111909ee275d57be6",
+    "candidate/T0D0.i": "6cd4f9e40ea8bd80cbc7de4270ec24afbf5acbec36b4a80de4a1d069b69db488",
+    "candidate/T0D0.i.d": "0ef4439e6a903d729eb7430f84c1aa1bae05d55dccbdd3295e5c8055e56144ad",
+    "candidate/T0D0.o": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5",
+    "candidate/T0D0.o.d": "ff065df6d7b836edaf8fe897fe9887624e91d8052576b56daf1c9b2be4ecbed9",
+    "candidate/T0D1.i": "6cd4f9e40ea8bd80cbc7de4270ec24afbf5acbec36b4a80de4a1d069b69db488",
+    "candidate/T0D1.i.d": "0ef4439e6a903d729eb7430f84c1aa1bae05d55dccbdd3295e5c8055e56144ad",
+    "candidate/T0D1.o": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5",
+    "candidate/T0D1.o.d": "e695407a04fba6c2d7109d746aa8839d6060a60e593ed6d4db5f68e24a37569f",
+    "candidate/T1D0-ref.o": "128be39dad8878b78cc1544e70bcbcd274baa7213f40bd1669eecbefb249ed17",
+    "candidate/T1D0-ref.o.d": "7e7c5faedc3fe3a2aaaf1e4d4b4651a138aee0ad3b7e66d034b8a2276696401c",
+    "candidate/T1D0.exe": "587e3e94deece251f94e872345f2b170db358aa77573a323f6ac367e39e153e9",
+    "candidate/T1D0.i": "d8b1506f4672a389fe37f5a83bc2f9b27e222e9abd88e2e26df7fee177650769",
+    "candidate/T1D0.i.d": "6bf67ebb6066d0075aea168efe347a36d9f64b892569de2ef397b28cdcb1fc6e",
+    "candidate/T1D0.o": "81a1647048c6921c4332d2f4d219415a65cac2758e9cd703c415f5e5c20a1481",
+    "candidate/T1D0.o.d": "56f6d4741bdb9f4a33d4dfcd98d1ccab609bb3c55f9381957a4601ff461a15a2",
+    "candidate/T1D1-ref.o": "42c942144a1e1b55dd976c3f45628785f7cdb2fe6cbf1f59ca19ee3f53e99e62",
+    "candidate/T1D1-ref.o.d": "6430ec87a7d5a8dc794612b804cdcbfac1024b03b0bf20d65c89986f695ff523",
+    "candidate/T1D1.exe": "c8528027faa887ad087cdc3f41c777e5464541d9ce455d70888ca9499d2c273e",
+    "candidate/T1D1.i": "fbb548bb75b46df222cc90b592281d9dec7e014042c960c61c78361d5057e395",
+    "candidate/T1D1.i.d": "6bf67ebb6066d0075aea168efe347a36d9f64b892569de2ef397b28cdcb1fc6e",
+    "candidate/T1D1.o": "73a559312db84d1ea71a277169673685df8d6ee4a39d0c81caf610c91a5c5518",
+    "candidate/T1D1.o.d": "2a7619686f64747be3f4513003290114890ae9a986ad699286aa93185179ad72"
+  },
+  "decision": "PRIVATE_HYBRID_STATE_PASS; opaque indexer alone in symbol union, not full-link/regression/G5"
+}

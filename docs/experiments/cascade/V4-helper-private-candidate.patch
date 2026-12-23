@@ -1,0 +1,245 @@
+--- a/c/deepseek_v4.c
++++ b/c/deepseek_v4.c
+@@ -594,6 +594,52 @@
+ 
+ #endif /* COLI_V4_UNIT_ST */
+ 
++
++#if defined(COLI_V4_UNIT_LAYER_RESIDENT) || defined(COLI_V4_UNIT_LAYER_GPU_HELPERS)
++#include "deepseek_v4_internal.h"
++#include <stdio.h>
++#include <string.h>
++
++void *coli_v4_layer_gpu(const ColiDeepSeekV4LayerWeights *weights,
++                        const char *suffix) {
++    if (!weights || !suffix) return NULL;
++    char name[COLI_V4_MAX_TENSOR_NAME];
++    /* Most resident tensors are "<suffix>.weight"; the ffn.gate.bias mirror is
++     * attached to the bare "<suffix>" name, so fall back to the exact tensor. */
++    snprintf(name, sizeof(name), "layers.%d.%s.weight", weights->plan.layer,
++             suffix);
++    for (size_t i = 0; i < weights->plan.tensor_count; i++)
++        if (strcmp(weights->plan.tensors[i].name, name) == 0)
++            return weights->gpu[i];
++    snprintf(name, sizeof(name), "layers.%d.%s", weights->plan.layer, suffix);
++    for (size_t i = 0; i < weights->plan.tensor_count; i++)
++        if (strcmp(weights->plan.tensors[i].name, name) == 0)
++            return weights->gpu[i];
++    return NULL;
++}
++
++int coli_v4_layer_gpu_set(ColiDeepSeekV4LayerWeights *weights,
++                          const char *suffix, void *handle) {
++    if (!weights || !suffix) return -1;
++    char name[COLI_V4_MAX_TENSOR_NAME];
++    snprintf(name, sizeof(name), "layers.%d.%s.weight", weights->plan.layer,
++             suffix);
++    for (size_t i = 0; i < weights->plan.tensor_count; i++) {
++        if (strcmp(weights->plan.tensors[i].name, name) == 0) {
++            weights->gpu[i] = handle;
++            return 0;
++        }
++    }
++    snprintf(name, sizeof(name), "layers.%d.%s", weights->plan.layer, suffix);
++    for (size_t i = 0; i < weights->plan.tensor_count; i++) {
++        if (strcmp(weights->plan.tensors[i].name, name) == 0) {
++            weights->gpu[i] = handle;
++            return 0;
++        }
++    }
++    return -1;
++}
++#endif
+ 
+ #ifdef COLI_V4_UNIT_LAYER_RESIDENT
+ /* ######## deepseek_v4_layer_resident.c ######## */
+@@ -1087,45 +1133,9 @@
+     return NULL;
+ }
+ 
+-void *coli_v4_layer_gpu(const ColiDeepSeekV4LayerWeights *weights,
+-                        const char *suffix) {
+-    if (!weights || !suffix) return NULL;
+-    char name[COLI_V4_MAX_TENSOR_NAME];
+-    /* Most resident tensors are "<suffix>.weight"; the ffn.gate.bias mirror is
+-     * attached to the bare "<suffix>" name, so fall back to the exact tensor. */
+-    snprintf(name, sizeof(name), "layers.%d.%s.weight", weights->plan.layer,
+-             suffix);
+-    for (size_t i = 0; i < weights->plan.tensor_count; i++)
+-        if (strcmp(weights->plan.tensors[i].name, name) == 0)
+-            return weights->gpu[i];
+-    snprintf(name, sizeof(name), "layers.%d.%s", weights->plan.layer, suffix);
+-    for (size_t i = 0; i < weights->plan.tensor_count; i++)
+-        if (strcmp(weights->plan.tensors[i].name, name) == 0)
+-            return weights->gpu[i];
+-    return NULL;
+-}
+-
+-int coli_v4_layer_gpu_set(ColiDeepSeekV4LayerWeights *weights,
+-                          const char *suffix, void *handle) {
+-    if (!weights || !suffix) return -1;
+-    char name[COLI_V4_MAX_TENSOR_NAME];
+-    snprintf(name, sizeof(name), "layers.%d.%s.weight", weights->plan.layer,
+-             suffix);
+-    for (size_t i = 0; i < weights->plan.tensor_count; i++) {
+-        if (strcmp(weights->plan.tensors[i].name, name) == 0) {
+-            weights->gpu[i] = handle;
+-            return 0;
+-        }
+-    }
+-    snprintf(name, sizeof(name), "layers.%d.%s", weights->plan.layer, suffix);
+-    for (size_t i = 0; i < weights->plan.tensor_count; i++) {
+-        if (strcmp(weights->plan.tensors[i].name, name) == 0) {
+-            weights->gpu[i] = handle;
+-            return 0;
+-        }
+-    }
+-    return -1;
+-}
++
++
++
+ /* ---- end include deepseek_v4_layer.c ---- */
+ 
+ #undef coli_v4_layer_free
+--- a/c/Makefile
++++ b/c/Makefile
+@@ -3380,6 +3380,7 @@
+ 
+ V4_HOT_TEST_OBJ = COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o
+ V4_BATCH_TEST_OBJ = COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o
++V4_LAYER_GPU_TEST_OBJ = COLI_V4_UNIT_LAYER_GPU_HELPERS.o
+ V4_TEST_LINK_OBJS = \
+ 	COLI_V4_UNIT_ST.o \
+ 	COLI_V4_UNIT_CONFIG.o \
+@@ -3391,6 +3392,7 @@
+ 	$(filter-out COLI_V4_UNIT_EXPERT_STORE.o COLI_V4_UNIT_EXPERT.o,$(addsuffix .o,$(V4_TEST_UNITS))) \
+ 	$(V4_HOT_TEST_OBJ) \
+ 	$(V4_BATCH_TEST_OBJ) \
++	$(V4_LAYER_GPU_TEST_OBJ) \
+ 	COLI_V4_UNIT_EXPERT_ROWS16.o \
+ 	COLI_V4_UNIT_NATIVE_QUANT.o \
+ 	COLI_V4_UNIT_NATIVE_QUANT_DUAL.o \
+@@ -3414,6 +3416,7 @@
+ 		COLI_V4_UNIT_EXPERT_ROWS16.o \
+ 		$(V4_HOT_TEST_OBJ) \
+ 		$(V4_BATCH_TEST_OBJ) \
++		$(V4_LAYER_GPU_TEST_OBJ) \
+ 		$(V4_TEST_EXTRA_TARGETS)
+ 	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(V4_TEST_LINK_OBJS) \
+ 		-o $@ -pthread $(LDFLAGS)
+--- a/c/Makefile.deepseek-v4
++++ b/c/Makefile.deepseek-v4
+@@ -314,6 +314,7 @@
+ TEST_UNIT_OBJS = $(addsuffix .o,$(V4_TEST_UNITS))
+ V4_HOT_TEST_OBJ = COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o
+ V4_BATCH_TEST_OBJ = COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o
++V4_LAYER_GPU_TEST_OBJ = COLI_V4_UNIT_LAYER_GPU_HELPERS.o
+ V4_OBJS = $(TARGET_OBJS) $(V4_WIN_EXTRA_OBJS) $(REGISTRY_OBJ) $(V4_VK_OBJ) $(V4_CUT_OBJS)
+ REGISTRY_OBJ = expert_store_registry.o
+ V4_SERVE_TEST := tests/test_v4_serve_framing$(if $(IS_WIN),.exe,)
+@@ -321,7 +322,7 @@
+ 
+ # Include every C object, even when its backend is disabled in this invocation.
+ V4_C_DEP_OBJS = $(sort $(TARGET_OBJS) $(TEST_UNIT_OBJS) $(REGISTRY_OBJ) \
+-    $(V4_HOT_TEST_OBJ) $(V4_BATCH_TEST_OBJ) backend_loader_dsv4.o \
++    $(V4_HOT_TEST_OBJ) $(V4_BATCH_TEST_OBJ) $(V4_LAYER_GPU_TEST_OBJ) backend_loader_dsv4.o \
+     backend_vulkan_v4.o vk_tier_v4.o vk_chain_v4.o)
+ V4_C_DEPS = $(V4_C_DEP_OBJS:.o=.d)
+ V4_DEPFLAGS = -MMD -MP -MF $(@:.o=.d)
+@@ -415,7 +416,7 @@
+ 	$(V4_FLAGS_STAMP)
+ 	$(CC) $(CFLAGS) $(V4_DEPFLAGS) -c expert_store_registry.c -o $@
+ 
+-$(TARGET_OBJS) $(TEST_UNIT_OBJS): %.o: deepseek_v4.c coli_env.h deepseek_v4.h \
++$(TARGET_OBJS) $(TEST_UNIT_OBJS) $(V4_LAYER_GPU_TEST_OBJ): %.o: deepseek_v4.c coli_env.h deepseek_v4.h \
+ 	deepseek_v4_internal.h deepseek_v4_gpu_devices.h deepseek_v4_dspark.inc st.h json.h compat.h tensor.h quant.h fp8_format.h sse41_kernels.h \
+ 	route_trace.h vk_tier.h deepseek_v4_chain.h vk_chain.h \
+ 	native_quant.h native_quant_batch.h native_quant_dual.h \
+--- /dev/null
++++ b/c/tests/test_v4_layer_gpu_helpers.c
+@@ -0,0 +1,84 @@
++/* Private deterministic helper qualification; no model or backend calls. */
++#include "deepseek_v4_internal.h"
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++void *reference_layer_gpu(const ColiDeepSeekV4LayerWeights *, const char *);
++int reference_layer_gpu_set(ColiDeepSeekV4LayerWeights *, const char *, void *);
++
++static unsigned checks;
++static int handles[64];
++#define CHECK(x) do { checks++; if (!(x)) { \
++    fprintf(stderr, "helper check failed line=%d\n", __LINE__); exit(1); } } while (0)
++
++static void compare(ColiDeepSeekV4LayerWeights *a, ColiDeepSeekV4LayerWeights *b,
++                    const char *suffix, void *handle, int null_weights) {
++    ColiDeepSeekV4LayerWeights *ca = null_weights ? NULL : a;
++    ColiDeepSeekV4LayerWeights *cb = null_weights ? NULL : b;
++    CHECK(coli_v4_layer_gpu(ca, suffix) == reference_layer_gpu(cb, suffix));
++    CHECK(memcmp(a->gpu, b->gpu, sizeof(a->gpu)) == 0);
++    CHECK(coli_v4_layer_gpu_set(ca, suffix, handle) ==
++          reference_layer_gpu_set(cb, suffix, handle));
++    CHECK(memcmp(a->gpu, b->gpu, sizeof(a->gpu)) == 0);
++    CHECK(coli_v4_layer_gpu(ca, suffix) == reference_layer_gpu(cb, suffix));
++    CHECK(memcmp(a, b, sizeof(*a)) == 0); /* includes all non-target sentinels */
++}
++
++int main(void) {
++    const int layers[] = {-1, 0, 1, 17, 1024, INT_MAX};
++    const size_t counts[] = {0, 1, 3, 7, COLI_V4_MAX_LAYER_TENSORS};
++    const char *queries[] = {NULL, "", "query", "bare", "missing", "duplicate"};
++    ColiDeepSeekV4LayerWeights a, b;
++    for (size_t l = 0; l < sizeof(layers)/sizeof(*layers); ++l)
++    for (size_t n = 0; n < sizeof(counts)/sizeof(*counts); ++n)
++    for (int mode = 0; mode < 4; ++mode) {
++        memset(&a, 0, sizeof(a));
++        a.plan.layer = layers[l];
++        a.plan.tensor_count = counts[n];
++        for (size_t i = 0; i < COLI_V4_MAX_LAYER_TENSORS; ++i) {
++            snprintf(a.plan.tensors[i].name, sizeof(a.plan.tensors[i].name),
++                     "layers.%d.sentinel%zu.weight", a.plan.layer, i);
++            a.gpu[i] = &handles[i];
++            a.data[i] = &handles[63];
++        }
++        if (a.plan.tensor_count) {
++            size_t at = mode == 0 ? 0 : mode == 1 ? a.plan.tensor_count / 2 :
++                        a.plan.tensor_count - 1;
++            snprintf(a.plan.tensors[at].name, sizeof(a.plan.tensors[at].name),
++                     "layers.%d.query%s", a.plan.layer, mode == 3 ? "" : ".weight");
++            if (a.plan.tensor_count >= 3) {
++                snprintf(a.plan.tensors[0].name, sizeof(a.plan.tensors[0].name),
++                         "layers.%d.duplicate.weight", a.plan.layer);
++                snprintf(a.plan.tensors[1].name, sizeof(a.plan.tensors[1].name),
++                         "layers.%d.duplicate.weight", a.plan.layer);
++                snprintf(a.plan.tensors[2].name, sizeof(a.plan.tensors[2].name),
++                         "layers.%d.bare", a.plan.layer);
++            }
++        }
++        b = a;
++        for (size_t q = 0; q < sizeof(queries)/sizeof(*queries); ++q) {
++            compare(&a, &b, queries[q], &handles[61], 0);
++            compare(&a, &b, queries[q], NULL, 0);
++            compare(&a, &b, queries[q], &handles[62], 1);
++        }
++    }
++    /* Independent explicit precedence/first-match oracle, not just reference equality. */
++    memset(&a, 0, sizeof(a));
++    a.plan.layer = 3;
++    a.plan.tensor_count = 3;
++    strcpy(a.plan.tensors[0].name, "layers.3.target");
++    strcpy(a.plan.tensors[1].name, "layers.3.target.weight");
++    strcpy(a.plan.tensors[2].name, "layers.3.target.weight");
++    a.gpu[0] = &handles[0]; a.gpu[1] = &handles[1]; a.gpu[2] = &handles[2];
++    CHECK(coli_v4_layer_gpu(&a, "target") == &handles[1]);
++    CHECK(coli_v4_layer_gpu_set(&a, "target", NULL) == 0);
++    CHECK(a.gpu[0] == &handles[0] && a.gpu[1] == NULL && a.gpu[2] == &handles[2]);
++    CHECK(coli_v4_layer_gpu(&a, "target") == NULL);
++    CHECK(coli_v4_layer_gpu_set(&a, "absent", &handles[4]) == -1);
++    CHECK(coli_v4_layer_gpu(NULL, "target") == NULL);
++    CHECK(coli_v4_layer_gpu_set(NULL, "target", &handles[4]) == -1);
++    printf("{\"checks\":%u,\"matched\":true,\"GPU_calls\":0}\n", checks);
++    return 0;
++}

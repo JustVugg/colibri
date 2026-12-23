@@ -1,0 +1,15 @@
+{
+  "id": "CASCADE-Q36-G5-PREFIX-BIND-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prerequisite": "targeted-discrimination-results.json complete with six unmodified prefix-store methods passing on the pinned320 fixture",
+  "minimal_fix": "Dedicated test-only QWEN36_PREFIX_STORE_TINY override, retaining QWEN36_TINY fallback; fail closed on wrong vocabulary before server startup",
+  "preservation": "Keep every existing prefix-store output/logit/cache assertion and the original128 fixture/failed receipt unchanged. No runtime source, precision, model weights or cache changes.",
+  "validation": {
+    "cases": "Six existing native contracts plus three metadata/fixture-selection unit tests",
+    "environment": "Global QWEN36_TINY deliberately points at original128 fixture; dedicated override points at separately pinned320 fixture",
+    "artifacts": "Same pinned CPU host; reuse generated320 files, no regeneration/build/package installation",
+    "gates": "Exactly9 passes; no skips/errors; verify original128 converted files still match hashes"
+  },
+  "budget": {"maximum_wall_s": 60, "GPU_jobs": 0, "automatic_retry": false},
+  "G5": "HOLD; fixture routing proof does not close non-reproduced Make/Vulkan failures or full C/actual-recipient scope"
+}

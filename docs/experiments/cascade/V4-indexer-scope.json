@@ -1,0 +1,144 @@
+{
+  "id": "CASCADE-V4-INDEXER-SCOPE-001",
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "driver_sha256": "abb2c867bfb2fa7dab257aeb25f59ded4d7e87e616a216143198d6c491f791e7",
+  "hybrid_summary_sha256": "756462ca1df20c50eacc10c2662a7267fd423ab9d707ddd1c493ab4ad409d7f9",
+  "source_sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c",
+  "actual_live_layout": {
+    "definition": "struct ColiDeepSeekV4Indexer {\n    const ColiDeepSeekV4LayerWeights *weights;\n    const ColiDeepSeekV4Config *config;\n    ColiDeepSeekV4CompressorState *compressor;\n    int layer;\n    int capacity;\n    int count;\n    float *compressed;\n    /* Persistent arena scratch buffer for coli_v4_indexer_select_batch.\n     * Assumes single-threaded execution per indexer instance (standard in SERVE chunk prefill). */\n    void *scratch_buf;\n    size_t scratch_cap;\n    char in_use;\n};",
+    "definition_sha256": "1ac52f27d2ddf339b067e2b76730a11d67eb97be632db853a1d05e3cb34cc4b0",
+    "fields": [
+      "const ColiDeepSeekV4LayerWeights *weights;",
+      "const ColiDeepSeekV4Config *config;",
+      "ColiDeepSeekV4CompressorState *compressor;",
+      "int layer;",
+      "int capacity;",
+      "int count;",
+      "float *compressed;",
+      "void *scratch_buf;",
+      "size_t scratch_cap;",
+      "char in_use;"
+    ],
+    "field_count": 10,
+    "source_line": 4448
+  },
+  "actual_snapshot_layout": {
+    "definition": "struct ColiDeepSeekV4Indexer {\n    const ColiDeepSeekV4LayerWeights *weights;\n    const ColiDeepSeekV4Config *config;\n    ColiDeepSeekV4CompressorState *compressor;\n    int layer;\n    int capacity;\n    int count;\n    float *compressed;\n};",
+    "definition_sha256": "83715511d7577616a8b18965bb3314be9b84d699033e9db1c02b029b5e84aba2",
+    "fields": [
+      "const ColiDeepSeekV4LayerWeights *weights;",
+      "const ColiDeepSeekV4Config *config;",
+      "ColiDeepSeekV4CompressorState *compressor;",
+      "int layer;",
+      "int capacity;",
+      "int count;",
+      "float *compressed;"
+    ],
+    "field_count": 7,
+    "source_line": 8603
+  },
+  "same_prefix_does_not_prove_C_type_or_ABI_equivalence": true,
+  "layout_size_alignment_or_runtime_failure_measured": false,
+  "snapshot_macro_aliases": {
+    "coli_v4_indexer_create": "snapshot_copy_indexer_create",
+    "coli_v4_indexer_bind_weights": "snapshot_copy_indexer_bind_weights",
+    "coli_v4_indexer_reset": "snapshot_copy_indexer_reset",
+    "coli_v4_indexer_destroy": "snapshot_copy_indexer_destroy",
+    "coli_v4_indexer_step": "snapshot_copy_indexer_step",
+    "coli_v4_indexer_step_projected": "snapshot_copy_indexer_step_projected",
+    "coli_v4_indexer_compressed_values": "snapshot_copy_indexer_values",
+    "coli_v4_indexer_compressed_count": "snapshot_copy_indexer_count"
+  },
+  "alias_scope": "Source #define/#undef evidence only; no new preprocessing. INDEXER_SNAPSHOT maps accessor to snapshot_copy_indexer_values, not missing public name.",
+  "accessor_definitions": [
+    {
+      "symbol": "coli_v4_indexer_compressed_values",
+      "definition_sha256": "8fc1ef740f80bef5af247f810737c0ce4820aff0b183775950085b9b20320ef5",
+      "definition": "const float *coli_v4_indexer_compressed_values(\n    const ColiDeepSeekV4Indexer *state) {\n    return state ? state->compressed : NULL;\n}",
+      "unit": "COLI_V4_UNIT_INDEXER",
+      "source_line": 5269
+    },
+    {
+      "symbol": "coli_v4_indexer_compressed_values",
+      "definition_sha256": "8fc1ef740f80bef5af247f810737c0ce4820aff0b183775950085b9b20320ef5",
+      "definition": "const float *coli_v4_indexer_compressed_values(\n    const ColiDeepSeekV4Indexer *state) {\n    return state ? state->compressed : NULL;\n}",
+      "unit": "COLI_V4_UNIT_INDEXER_SNAPSHOT",
+      "source_line": 8868
+    }
+  ],
+  "opaque_public_declaration": "typedef struct ColiDeepSeekV4Indexer ColiDeepSeekV4Indexer;",
+  "lexical_indexer_calls_not_already_supplied": [
+    "coli_v4_compressor_advance",
+    "coli_v4_compressor_bind_weights",
+    "coli_v4_compressor_create_with_options",
+    "coli_v4_compressor_destroy",
+    "coli_v4_compressor_reset",
+    "coli_v4_compressor_step",
+    "coli_v4_ggml_view",
+    "coli_v4_vk_fp8"
+  ],
+  "lexical_companion_calls": [
+    "coli_v4_compressor_advance",
+    "coli_v4_compressor_bind_weights",
+    "coli_v4_compressor_create_with_options",
+    "coli_v4_compressor_destroy",
+    "coli_v4_compressor_reset",
+    "coli_v4_compressor_step"
+  ],
+  "lexical_inline_or_disabled_calls": [
+    "coli_v4_ggml_view",
+    "coli_v4_vk_fp8"
+  ],
+  "inline_or_branch_evidence": [
+    "deepseek_v4_internal.h: static inline coli_v4_ggml_view",
+    "native_quant.h: coli_v4_vk_fp8 is static inline under COLI_VULKAN, absent from frozen compile flags"
+  ],
+  "indexer_source_export_upper_bound": [
+    "coli_v4_indexer_advance",
+    "coli_v4_indexer_bind_weights",
+    "coli_v4_indexer_compressed_count",
+    "coli_v4_indexer_compressed_values",
+    "coli_v4_indexer_create",
+    "coli_v4_indexer_destroy",
+    "coli_v4_indexer_reserve",
+    "coli_v4_indexer_reset",
+    "coli_v4_indexer_select_batch",
+    "coli_v4_indexer_set_count",
+    "coli_v4_indexer_step",
+    "coli_v4_indexer_step_projected",
+    "coli_v4_indexer_view"
+  ],
+  "compressor_source_exports": [
+    "coli_v4_compressor_advance",
+    "coli_v4_compressor_bind_weights",
+    "coli_v4_compressor_create",
+    "coli_v4_compressor_create_with_options",
+    "coli_v4_compressor_destroy",
+    "coli_v4_compressor_reset",
+    "coli_v4_compressor_step",
+    "coli_v4_compressor_view"
+  ],
+  "decision": "Prefer unchanged INDEXER then at most one measured-dependency-admitted unchanged COMPRESSOR object over a new layout/accessor split",
+  "alternatives": [
+    {
+      "choice": "NO_CHANGE",
+      "decision": "Retains current one-name boundary with no extra evidence"
+    },
+    {
+      "choice": "snapshot alias as missing public accessor",
+      "decision": "Reject: renamed symbol, different private layout; no type-punning or name substitution"
+    },
+    {
+      "choice": "new shared layout/accessor region",
+      "decision": "Defer: requires layout/alias/owner/behavior proofs; greater cost/risk than unchanged objects"
+    },
+    {
+      "choice": "unchanged units",
+      "decision": "Select bounded symbol-closure probe; no layout or native source edit"
+    }
+  ],
+  "native_source_changes": 0,
+  "native_commands": 0,
+  "G5": "HOLD",
+  "wall_s": 0.015116599999601021
+}

@@ -1,0 +1,33 @@
+{
+  "experiment": "CASCADE-Q36-G5-CPU-001",
+  "ownership_gate": {
+    "command": "python c/tools/cascade/test_regression.py -v",
+    "tests": 2,
+    "passed": true,
+    "scope": "Kill-on-close Windows Job closes owned parent and descendant; bounded plan checks",
+    "setup_failures_preserved": [
+      "Initial inline ownership assertion incorrectly required nonzero exit. Job kill-on-close can return exit=0; no workload was launched.",
+      "Follow-up inline command had a PowerShell quoting syntax error; no child was launched."
+    ],
+    "correction": "File-based fixture observes handles for both parent and descendant and requires early termination, not a nonzero exit code."
+  },
+  "dependencies": {
+    "torch": false,
+    "transformers": false,
+    "safetensors": false,
+    "numpy": true,
+    "tokenizers": false,
+    "requests": true,
+    "fastapi": false,
+    "httpx": true,
+    "pytest": true
+  },
+  "Dory_queue_read": {
+    "path": "../colibri-dory/docs/experiments/dory-native/COORDINATION.md",
+    "scope": "Read-only live queue/header review",
+    "finding": "No new experimental GPU/timing work queued in latest entries; no claim of physical GPU exclusion or Dory modification."
+  },
+  "GPU_jobs": 0,
+  "model_starts": 0,
+  "installed_changes": false
+}

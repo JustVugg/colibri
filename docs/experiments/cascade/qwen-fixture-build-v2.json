@@ -1,0 +1,60 @@
+{
+  "experiment": "CASCADE-Q36-G5-GENERATE-002",
+  "source_commit": "3d18488234317e6663ecedaf2d1836598953e5cb",
+  "plan_sha256": "cf07d12e7ed5ee1e0e9e562a87d7d04c88960d86a0198d9709317b8c15b2029a",
+  "python_version": "3.14.6 | packaged by Anaconda, Inc. | (main, Jul  9 2026, 14:29:05) [MSC v.1942 64 bit (AMD64)]",
+  "python_tag": "cp314",
+  "platform_tag": "win_amd64",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-ft2opivv",
+  "steps": [
+    {
+      "name": "create-private-venv",
+      "command": [
+        "C:\\ProgramData\\anaconda3\\python.exe",
+        "-m",
+        "venv",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-ft2opivv\\venv"
+      ],
+      "exit_code": 0,
+      "wall_s": 3.8911181000003126,
+      "private_log": "create-private-venv.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "owned_job_closed": true
+    },
+    {
+      "name": "resolve-binary-dependencies",
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-ft2opivv\\venv\\Scripts\\python.exe",
+        "-m",
+        "pip",
+        "install",
+        "--dry-run",
+        "--ignore-installed",
+        "--only-binary=:all:",
+        "--no-input",
+        "--index-url",
+        "https://pypi.org/simple",
+        "--report",
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-fixture-ft2opivv\\resolution.json",
+        "torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp314-cp314-win_amd64.whl#sha256=f60e2565f261542efac07e25208fb3fc55c6fe82314a5a9cbee971edb5f27713",
+        "transformers==5.24.1",
+        "safetensors==0.8.0",
+        "numpy==2.5.5"
+      ],
+      "exit_code": 0,
+      "wall_s": 18.610246000011102,
+      "private_log": "resolve-binary-dependencies.log",
+      "log_sha256": "7b40c8e4179f5bb4cd2462402f93f97f6c0362c0a6200d05a98171b162ac5926",
+      "owned_job_closed": true
+    }
+  ],
+  "complete": false,
+  "GPU_model_starts": 0,
+  "installed_changes": false,
+  "G5": "HOLD: fixture provisioning only",
+  "wall_s": 22.598264500004007,
+  "error": {
+    "type": "UnicodeDecodeError",
+    "message": "'charmap' codec can't decode byte 0x81 in position 35830: character maps to <undefined>"
+  }
+}

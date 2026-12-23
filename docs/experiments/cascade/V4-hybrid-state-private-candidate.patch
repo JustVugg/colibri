@@ -1,0 +1,130 @@
+--- a/c/deepseek_v4.c
++++ b/c/deepseek_v4.c
+@@ -5372,6 +5372,51 @@
+ }
+ #endif /* COLI_V4_UNIT_SPARSE_ATTENTION */
+ 
++#if (defined(COLI_V4_UNIT_BLOCK_HYBRID) || defined(COLI_V4_UNIT_HYBRID_STATE_HELPER)) && defined(COLI_V4_GPU_TIER)
++#include "deepseek_v4_internal.h"
++#include <stdlib.h>
++static int g_v4_hot_split_auto;
++double g_v4_hyb_fill_bw;   /* experts/s uploaded, EMA */
++double g_v4_hyb_host_bw;   /* experts/s host-computed, EMA */
++unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;
++unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;
++
++int coli_v4_gpu_resident_first(void) {
++#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER
++    static int on = -1;
++    if (on < 0) {
++        const char *setting = getenv("V4_GPU_RESIDENT_FIRST");
++        on = setting && atoi(setting) != 0;
++    }
++    return on;
++#else
++    /* only the dual-loader pipeline has VRAM-first lookups: without it every
++     * routed expert is still looked up, so its RAM pins must stay */
++    return 0;
++#endif
++}
++
++void coli_v4_hot_split_auto(int on) { g_v4_hot_split_auto = on; }
++
++int coli_v4_hot_split_on(void) {
++    static int setting = -2;
++    if (setting == -2) {
++        const char *text = getenv("V4_HOT_SPLIT");
++        setting = text && *text ? atoi(text) != 0 : -1;
++    }
++    return setting >= 0 ? setting : g_v4_hot_split_auto;
++}
++
++int coli_v4_hybrid_enabled(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *setting = getenv("DSV4_HYBRID");
++        on = setting && atoi(setting) != 0;
++    }
++    return on;
++}
++#endif
++
+ #ifdef COLI_V4_UNIT_BLOCK_HYBRID
+ 
+ /* Why the MoE step failed, for the block to put in its error string.
+@@ -6162,14 +6207,7 @@
+  * in deepseek_v4_hybrid.h from live bandwidth EMAs. Off by default until the
+  * split is validated on real GPUs; when off, the engine byte-for-byte keeps
+  * its historical behaviour. */
+-int coli_v4_hybrid_enabled(void) {
+-    static int on = -1;
+-    if (on < 0) {
+-        const char *setting = getenv("DSV4_HYBRID");
+-        on = setting && atoi(setting) != 0;
+-    }
+-    return on;
+-}
++
+ /* V4_HOT_SPLIT (for a card that holds few experts): VRAM keeps the
+  * experts decode uses most and the CPU computes the others at the same time.
+  * A token's mirrored experts start on the GPU as soon as the layer has routed
+@@ -6179,19 +6217,12 @@
+  * the layer, at most one expert joins the cache, the most used of those the
+  * CPU computed, if it has earned the place (coli_v4_gpu_expert_admit_hot).
+  * Needs the shared experts in RAM: the backend runs one job at a time. */
+-static int g_v4_hot_split_auto;
++
+ /* V4_HOT_SPLIT unset: what the GPU unit picks at engine open (v4_gpu_place:
+  * on for one HIP card whose dense mirrors, the shared experts with them,
+  * stay in RAM); 0 or 1 decides. */
+-void coli_v4_hot_split_auto(int on) { g_v4_hot_split_auto = on; }
+-int coli_v4_hot_split_on(void) {
+-    static int setting = -2;
+-    if (setting == -2) {
+-        const char *text = getenv("V4_HOT_SPLIT");
+-        setting = text && *text ? atoi(text) != 0 : -1;
+-    }
+-    return setting >= 0 ? setting : g_v4_hot_split_auto;
+-}
++
++
+ #define V4_HOT_MAX_EXPERTS 16
+ typedef struct {
+     void *gates[V4_HOT_MAX_EXPERTS], *ups[V4_HOT_MAX_EXPERTS], *downs[V4_HOT_MAX_EXPERTS];
+@@ -6214,10 +6245,10 @@
+ }
+ /* Non-static on purpose: the serve unit prints these counters, and under the
+  * per-unit amalgam build that is a different object file. */
+-double g_v4_hyb_fill_bw;   /* experts/s uploaded, EMA */
+-double g_v4_hyb_host_bw;   /* experts/s host-computed, EMA */
+-unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;
+-unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;
++
++
++
++
+ #endif
+ 
+ #if (defined(COLI_VULKAN) || defined(COLI_CUDA)) && defined(COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER)
+@@ -6360,20 +6391,7 @@
+  * (coli_v4_expert_store_vram_held), so their RAM slots age out of the LRU and
+  * the RAM tier holds experts that are not in VRAM: VRAM mirrors ADD to the
+  * cache instead of duplicating RAM residents. */
+-int coli_v4_gpu_resident_first(void) {
+-#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER
+-    static int on = -1;
+-    if (on < 0) {
+-        const char *setting = getenv("V4_GPU_RESIDENT_FIRST");
+-        on = setting && atoi(setting) != 0;
+-    }
+-    return on;
+-#else
+-    /* only the dual-loader pipeline has VRAM-first lookups: without it every
+-     * routed expert is still looked up, so its RAM pins must stay */
+-    return 0;
+-#endif
+-}
++
+ #endif
+ 
+ #ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER

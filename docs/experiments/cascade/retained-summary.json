@@ -1,0 +1,50 @@
+{
+  "experiment": "CASCADE-Q36-G4-001",
+  "source_commit": "dd513f205872908436e8fc001652ec0d47bc61d0",
+  "shared_source_retained": true,
+  "default": "off; only exact startup string1 enables",
+  "instrumentation": "normal retained native host, no CASCADE wrapper; existing environment/prefix logs enabled",
+  "CPU_gates": {
+    "sampler": "1612/1612 draws x3 startup states",
+    "rank_RNG": "609 checks,0 failures x3 startup states on Windows"
+  },
+  "retained_native_cells": 4,
+  "all_cells_and_prototype_outputs_equal": true,
+  "contrast_scope": "one cell per corner, no error estimate or general performance qualification",
+  "contrasts": [
+    {
+      "prefix": 0,
+      "exact_outputs": true,
+      "sampled_request_rate_change_pct": 120.34922706999716,
+      "greedy_control_change_pct": 0.23154807814200762
+    },
+    {
+      "prefix": 1,
+      "exact_outputs": true,
+      "sampled_request_rate_change_pct": 149.39679876607178,
+      "greedy_control_change_pct": -0.06684013705172687
+    }
+  ],
+  "radix_latency_savings_s_by_prefix": {
+    "0": 0.646472000007634,
+    "1": 0.667367900008685
+  },
+  "difference_of_latency_savings_s": 0.020895900001050904,
+  "interaction_warning": "Saturated 2x2 has no residual degrees of freedom. Report latency contrasts; reciprocal throughput interactions need not indicate algorithmic synergy.",
+  "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed",
+  "G5": "pending full configured regression/API/tools/cancellation/artifact/rollback scope",
+  "promoted": false,
+  "installed_changes": false,
+  "cost": {
+    "source_build_CPU_gate_wall_s": 68.94415340000705,
+    "native_wall_s": 31.745178799988935,
+    "model_starts": 4
+  },
+  "limits": [
+    "one model, hardware, seed/context and full-sort regime",
+    "retained backend binary source revision remains unknown",
+    "no full-vector forward-state or model RNG-state dump",
+    "GPU memory is sampled device-wide including desktop; process peak RSS does not isolate scratch",
+    "full API/tool/cancel/configured G5 and reviewed integration remain pending"
+  ]
+}

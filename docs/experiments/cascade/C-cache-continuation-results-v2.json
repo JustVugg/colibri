@@ -1,0 +1,71 @@
+{
+  "experiment": "CASCADE-Q36-G5-C-CONTINUE-002",
+  "preflight": false,
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "plan_sha256": "61c10903a7d8a6e44630ac7723add9dc85dd2fe4b543702200fbc162fb1ca79a",
+  "driver_commit": "bea89aecbe7565d0b43c1884f12a87a67890d345",
+  "driver_sha256": "7412a3e6d35ab3e97e27c495a26234ea245a6ccf8cd767ba3d4da927efb70e09",
+  "original_receipt_sha256": "5e1adbafd7f455796bfde9cd5a329ff602a732ed9f020fb412bc2592fa0f46cd",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h",
+  "steps": [
+    {
+      "name": "inventory",
+      "exit_code": 0,
+      "timed_out": false,
+      "wall_s": 0.29691669999738224,
+      "private_log": "continue-C-v2-inventory.log",
+      "log_sha256": "16209a4052f3e7f249fc164dcfc03b5a6b7acf36d2bd719c57aed9f85538659b",
+      "owned_job_closed": true
+    },
+    {
+      "name": "remaining-build",
+      "exit_code": 2,
+      "timed_out": false,
+      "wall_s": 497.757866800006,
+      "private_log": "continue-C-v2-remaining-build.log",
+      "log_sha256": "c3936dcaad1482274e3ef4b05aba0daa635c4d66942bd53060060c5fb907b78d",
+      "owned_job_closed": true
+    }
+  ],
+  "C_tests": [],
+  "complete": false,
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD; native completion cannot waive earlier Python inspection negatives or actual-recipient audit gaps",
+  "wall_s": 499.1766989000025,
+  "native_source_files_verified": 666,
+  "source_identity_scope": "Cached native files exact versus frozen Git blobs; current branch compared after LF/CRLF transport normalization only",
+  "sealed_cache_verified": 135,
+  "compiler_version": "gcc.exe (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.2.0",
+  "compiler_sha256_now": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4",
+  "compiler_seal_scope": "Historical build receipts pin path/version, not old compiler binary bytes; current hash is not retrospective reconstruction",
+  "configured_entries": 295,
+  "configured_unique_entries": 291,
+  "duplicate_aliases": {
+    "tests/test_v4_hybrid_policy.exe": 2,
+    "tests/test_k3_fill_budget.exe": 2,
+    "tests/test_v4_gpu_devices.exe": 2,
+    "tests/test_v4_bank_pair.exe": 2
+  },
+  "preserved_prior_artifacts": [
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.exe",
+      "before_sha256": "fbb7c86dcb1c5a20357f1220afc34be5bdb619b7daf1cee81e47afd4fd9c04b6",
+      "saved_relative_path": "sealed-before-v2/tests/test_olmoe_segment_lifecycle.exe"
+    },
+    {
+      "path": "tests/segment_runtime_nocuda.o",
+      "before_sha256": "251c7a8965b3c972c5c7da996f81f0460a09910bbc0bac3a57722dd0c3475835",
+      "saved_relative_path": "sealed-before-v2/tests/segment_runtime_nocuda.o"
+    },
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.d",
+      "before_sha256": "a18394bdd08e022c7b4305b2670c2e40e8a6e97cde5f2d697636d2e921641899",
+      "saved_relative_path": "sealed-before-v2/tests/test_olmoe_segment_lifecycle.d"
+    }
+  ],
+  "error": {
+    "type": "AssertionError",
+    "message": "C build HOLD, no retry"
+  }
+}

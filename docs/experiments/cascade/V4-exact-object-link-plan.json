@@ -1,0 +1,935 @@
+{
+  "id": "CASCADE-V4-EXACT-OBJECT-LINK-002",
+  "status": "FROZEN_NOT_EXECUTED",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "procedure": "ADAPTIVE_TRANSFER_DOE; private matched link discriminator",
+  "extends_without_overwriting": "CASCADE-V4-MATCHED-LINK-001",
+  "driver_sha256": "8c74356691f9eb48a3b388d02e10226e9e3f727faa01ae118ea2157448d25cd2",
+  "evidence_sha256": {
+    "V4-matched-link-plan.json": "7accfc10a8f5ea5971153dfae3abebaeb6aa7d4d5cd4c6113920f9210e1d5731",
+    "V4-symbol-closure-analysis.json": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+    "V4-indexer-continuation-summary.json": "5b4256d5c96343eeafa4f90356b383d2dd861b8a39d48c00f3f1d6b932529452",
+    "V4-indexer-continuation-results.json": "e857c8cf14b7239ed724de886425578874f350c92dea1fd90d4a4b52fb25a211",
+    "V4-indexer-continuation-plan.json": "d0965ca1f07b830483d6988fe47867c1f0d2a6d9ea67a68de8803dbe9b0b7438",
+    "V4-indexer-closure-results.json": "d93d7ac7490878857ae1af112f4c5d037e0458ec667a75180302938337c4f9f5",
+    "V4-resident-preprocess-plan.json": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+    "C-cache-continuation-results-v2.json": "fc62f89705bcb0dcf4933b38cad680f564735f506ddc34dcc6013e034da1044b",
+    "V4-helper-summary.json": "a687ef021c708fce30e6f03bacd29ee3b6ae50e48d59e1cf0cd1b8e437cf9293",
+    "V4-helper-continuation-results.json": "bb2d8f09df67d1b2bd5d1ea742e1416fec34c2c2c24a9b35d1cfbecd70a41de2",
+    "V4-engine-config-summary.json": "89fab8aa75d638300a5f4aa8f631ada4c8b0a2732499769e0bf1cfeea6701cdf",
+    "V4-engine-config-qualification-results.json": "96e5092004eaabcb38068d61c11fe8581c5b835c2b8e88406a26adcb6d356f79",
+    "V4-hybrid-state-summary.json": "756462ca1df20c50eacc10c2662a7267fd423ab9d707ddd1c493ab4ad409d7f9",
+    "V4-hybrid-state-qualification-results.json": "4416d10a369441c524955cdb7841ac9da1a1a60f6e0b007993cfbd39f2e7d33f",
+    "V4-head-cache-closure-results.json": "d07674d1cf05f05872695269faf2cee805e12becdb17a6b28ef20ae3b9a405d3"
+  },
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "configuration": "Original Windows x86-64-v3/LTO=0 CPU test block; retain original final-host compile/link flags, not per-unit child-Make flags",
+  "alternatives": [
+    {
+      "choice": "NO_CHANGE",
+      "decision": "Retains negative and actual-link uncertainty at zero native cost"
+    },
+    {
+      "choice": "sealed object A/B link only",
+      "decision": "Selected smallest actual-link discriminator; one common test object"
+    },
+    {
+      "choice": "rebuild providers/full Make or regression",
+      "decision": "Rejected: unnecessary cost and outside this admission"
+    },
+    {
+      "choice": "stubs, backend/precision flags, GC/LTO or ignored unresolveds",
+      "decision": "Rejected: confounds closure with changed retention/semantics"
+    }
+  ],
+  "tool_seals": [
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+      "sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+      "sha256": "8caa517c26c786feae41f97b42f9942a25a44d8662feab2c1c5943055f47710c"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\ld.exe",
+      "sha256": "10f5a42bf947f20cd635920f82b8dbd57472b0cfcf9b43b26ce34fec8585311e"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\bin\\ld.exe",
+      "sha256": "10f5a42bf947f20cd635920f82b8dbd57472b0cfcf9b43b26ce34fec8585311e"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\libexec\\gcc\\x86_64-w64-mingw32\\16.2.0\\collect2.exe",
+      "sha256": "e868c086629a01e6d290116f894482bad671efebd453550fbe61a1ae121cee4e"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\libexec\\gcc\\x86_64-w64-mingw32\\16.2.0\\cc1.exe",
+      "sha256": "f44b800bed609e324ebabe03f3e92ee47be6787ab02340d02a24ca2e4098f012"
+    }
+  ],
+  "runtime_link_input_seals": [
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libmingw32.a",
+      "sha256": "177a5ac1e358bc6c11e82096fa7f74edae3f583ea3c7c2feb3615028babdb806"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libmingwex.a",
+      "sha256": "7df43256e40cb5546a6b273e92d038f00237d3075624818cfb6de423b48864d6"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libmsvcrt.a",
+      "sha256": "b3c63598864580f809dc1cf20564c067f5ee262029b9122ea8538a17d8559499"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libucrt.a",
+      "sha256": "b3c63598864580f809dc1cf20564c067f5ee262029b9122ea8538a17d8559499"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\lib\\gcc\\x86_64-w64-mingw32\\16.2.0\\libgcc.a",
+      "sha256": "6641a501e266ed812395ff73d0948b34c1862276d9604675dcd01293af97e1c0"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\16.2.0\\libgcc.a",
+      "sha256": "6641a501e266ed812395ff73d0948b34c1862276d9604675dcd01293af97e1c0"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\lib\\gcc\\x86_64-w64-mingw32\\16.2.0\\libgcc_eh.a",
+      "sha256": "5bfc914fa2998e40e1c600ac9e189df862ff08b7b5760310e63cb5534d57e4ab"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\16.2.0\\libgcc_eh.a",
+      "sha256": "5bfc914fa2998e40e1c600ac9e189df862ff08b7b5760310e63cb5534d57e4ab"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\lib\\libgomp.a",
+      "sha256": "ca2b8082b4bb3d3c635f5be56a9de94498acda90b540e0b4a56b186ece5dc1c2"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libwinpthread.a",
+      "sha256": "2ba744915add8200008969a2ac40ba79da354fb023ec0eec053e0c870b675b0c"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libpthread.a",
+      "sha256": "2ba744915add8200008969a2ac40ba79da354fb023ec0eec053e0c870b675b0c"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\libpsapi.a",
+      "sha256": "c2f415d2bf01dd4ecb3c1f54fac79b8ae80005009d2e37e249aa47cc0fed4310"
+    },
+    {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\x86_64-w64-mingw32\\lib\\crt2.o",
+      "sha256": "02c1ad7529de04a081d522e002b39a7e1cfdcd60ccfc9a4373c282fa24bb3539"
+    }
+  ],
+  "input_seals_from": "V4-symbol-closure-analysis.json native_input_seals + source_seals",
+  "input_count_verified": 616,
+  "test_source": "tests/test_deepseek_v4.c",
+  "test_source_sha256": "0ef73ea38ffa1f98c1a4e22f1478b07f7337f588c0888d1d9a221f58919173df",
+  "objects": [
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_ST.o",
+      "copy_as": "COLI_V4_UNIT_ST.o",
+      "sha256": "e6773f3496f33a06a81aff2d0f03e89244420e5f331fda8f104c12d7f499580f",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_float_tensor_free",
+        "coli_owned_tensor_free",
+        "coli_st_dtype_name",
+        "coli_st_expert_route",
+        "coli_st_find",
+        "coli_st_index_close",
+        "coli_st_index_open",
+        "coli_st_mirror_active",
+        "coli_st_mirror_nrep",
+        "coli_st_mirror_setup",
+        "coli_st_prefetch_at",
+        "coli_st_prefetch_at_rep",
+        "coli_st_read_at",
+        "coli_st_read_at_rep",
+        "coli_st_read_at_streaming",
+        "coli_st_read_at_streaming_rep",
+        "coli_st_read_tensor",
+        "coli_st_shard_count",
+        "coli_st_shard_path",
+        "coli_st_streaming_direct_available",
+        "coli_st_streaming_direct_available_rep",
+        "coli_st_tensor_count",
+        "coli_st_tensor_shard",
+        "coli_tensor_load_f32",
+        "coli_tensor_load_fp8",
+        "g_v4_mir_bytes",
+        "g_v4_mir_nread"
+      ],
+      "project_undefined": [
+        "coli_bf16_decode"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_CONFIG.o",
+      "copy_as": "COLI_V4_UNIT_CONFIG.o",
+      "sha256": "fedb546c025da4597b4ea106e8b2dee34b083f32133e4f7ad096b5a3632564c6",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_config_load",
+        "coli_v4_config_parse"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_MATH.o",
+      "copy_as": "COLI_V4_UNIT_MATH.o",
+      "sha256": "a02e7000437a6fb03b21f69fa70f99a8961a2f3cbffff213afeba326fca0389c",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_hc_post",
+        "coli_v4_hc_post_team",
+        "coli_v4_hc_pre",
+        "coli_v4_hc_pre_team",
+        "coli_v4_hc_split_sinkhorn",
+        "coli_v4_rmsnorm",
+        "coli_v4_rope_apply",
+        "coli_v4_rope_position",
+        "coli_v4_rope_precompute",
+        "coli_v4_rope_precompute_range",
+        "coli_v4_route",
+        "coli_v4_swiglu"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_ROUTE_BF16.o",
+      "copy_as": "COLI_V4_UNIT_ROUTE_BF16.o",
+      "sha256": "438db4aacb1216764095ecfbe4033fbd850b3d20951e16aec4a312c54416c632",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_route_bf16",
+        "coli_v4_route_bf16_logits",
+        "coli_v4_route_forced_only_reload"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_SPARSE_ATTENTION.o",
+      "copy_as": "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+      "sha256": "d07d9e90f6293527dd5975445412be4dbc2fc6d79b6e9728ba5d63881d079220",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_sparse_attention_ref"
+      ],
+      "project_undefined": [
+        "coli_bf16_round"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_RESOURCE_PLAN.o",
+      "copy_as": "COLI_V4_UNIT_RESOURCE_PLAN.o",
+      "sha256": "b66640461d5a6b107199f156c6c2d43e4528ab718f9396985d8d56befeacfe9d",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_os_available_memory",
+        "coli_v4_resident_tier_plan",
+        "coli_v4_resource_plan_compute"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_PROMPT.o",
+      "copy_as": "COLI_V4_UNIT_PROMPT.o",
+      "sha256": "64c2ea543bf74032129555822c6b64b860fc8054be7230349f435538b9c0cc8d",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_prompt_build"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_KV_CACHE.o",
+      "copy_as": "COLI_V4_UNIT_KV_CACHE.o",
+      "sha256": "19c1652d5e0d38bb0e7c6e5ff8ac50134e8238ed3e59da629bdf696feab5b67e",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_kv_cache_create",
+        "coli_v4_kv_cache_destroy",
+        "coli_v4_kv_cache_indices",
+        "coli_v4_kv_cache_put_compressed",
+        "coli_v4_kv_cache_put_window",
+        "coli_v4_kv_cache_reset",
+        "coli_v4_kv_cache_value_count",
+        "coli_v4_kv_cache_values"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_ATTENTION_CACHE.o",
+      "copy_as": "COLI_V4_UNIT_ATTENTION_CACHE.o",
+      "sha256": "c96ec5011952bee0b7c3803077f61ca12c7584e8ef5567e04b0963a33969ee60",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_attention_cache_create",
+        "coli_v4_attention_cache_destroy",
+        "coli_v4_attention_cache_reset",
+        "coli_v4_attention_cache_step"
+      ],
+      "project_undefined": [
+        "coli_v4_kv_cache_create",
+        "coli_v4_kv_cache_destroy",
+        "coli_v4_kv_cache_indices",
+        "coli_v4_kv_cache_put_compressed",
+        "coli_v4_kv_cache_put_window",
+        "coli_v4_kv_cache_reset",
+        "coli_v4_kv_cache_value_count",
+        "coli_v4_kv_cache_values",
+        "coli_v4_sparse_attention_ref"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_LAYER.o",
+      "copy_as": "COLI_V4_UNIT_LAYER.o",
+      "sha256": "114ad19b6fa7dacb92298642b8e36c4cae961e56c13c7a619058c0e1a460fe21",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_layer_data",
+        "coli_v4_layer_free",
+        "coli_v4_layer_load",
+        "coli_v4_layer_plan",
+        "coli_v4_layer_validate"
+      ],
+      "project_undefined": [
+        "coli_st_find",
+        "coli_st_read_tensor"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+      "copy_as": "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+      "sha256": "dfc2d7931d312d63f6c7e9857292a60e562f8dd730216b9a311d572cfa1e3ab2",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_deepseek_v4_expert_store_open",
+        "coli_deepseek_v4_expert_store_open_base",
+        "coli_v4_expert_store_add_matmul",
+        "coli_v4_expert_store_add_wait",
+        "coli_v4_expert_store_disk_sec",
+        "coli_v4_expert_store_emit_emap",
+        "coli_v4_expert_store_emit_hits",
+        "coli_v4_expert_store_emit_tiers",
+        "coli_v4_expert_store_lease_capacity",
+        "coli_v4_expert_store_lookup_uncounted",
+        "coli_v4_expert_store_matmul_sec",
+        "coli_v4_expert_store_note_union",
+        "coli_v4_expert_store_note_vram",
+        "coli_v4_expert_store_prefill_pool",
+        "coli_v4_expert_store_prewarm",
+        "coli_v4_expert_store_prompt_sweep",
+        "coli_v4_expert_store_ram_first",
+        "coli_v4_expert_store_ram_gave",
+        "coli_v4_expert_store_touch_union",
+        "coli_v4_expert_store_vram_held",
+        "coli_v4_expert_store_wait_sec",
+        "coli_v4_test_direct_fallbacks",
+        "coli_v4_test_direct_reads",
+        "coli_v4_test_expert_books",
+        "coli_v4_test_expert_pinned",
+        "coli_v4_test_expert_read_hook",
+        "coli_v4_test_expert_slot_index",
+        "coli_v4_test_expert_victim_probes",
+        "coli_v4_test_expert_wait_hook",
+        "coli_v4_test_force_streaming_direct",
+        "coli_v4_test_reset_direct_io_stats"
+      ],
+      "project_undefined": [
+        "coli_fp4_pack_rows16_v10",
+        "coli_st_expert_route",
+        "coli_st_find",
+        "coli_st_index_close",
+        "coli_st_index_open",
+        "coli_st_mirror_setup",
+        "coli_st_prefetch_at_rep",
+        "coli_st_read_at_rep",
+        "coli_st_read_at_streaming_rep",
+        "coli_st_streaming_direct_available",
+        "coli_st_streaming_direct_available_rep",
+        "coli_st_tensor_shard",
+        "coli_v4_gpu_moe_batch_wanted",
+        "coli_v4_os_available_memory",
+        "g_v4_mir_bytes",
+        "g_v4_mir_nread"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+      "copy_as": "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+      "sha256": "49a61fc5fc61c0c74018b62f1c91205979696634c5454a583ee9df55ad6c9e8f",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_fp4_matmul_batch_ref",
+        "coli_fp8_grouped_matvec_ref",
+        "coli_fp8_matmul_batch_pre",
+        "coli_fp8_matmul_batch_ref",
+        "coli_v4_test_fp4_batch_calls"
+      ],
+      "project_undefined": [
+        "coli_fp4_matmul_batch_rows16_order",
+        "coli_fp8_activation_qdq_ref",
+        "coli_v4_gpu_fp8_matmul_batch",
+        "coli_v4_qdq_scratch"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_EXPERT_ROWS16.o",
+      "copy_as": "COLI_V4_UNIT_EXPERT_ROWS16.o",
+      "sha256": "f0eef278998e05a03027cb1954715c3f2b5d1e56110f9e36ad808ef3251ae53a",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_expert_forward_batch_ref",
+        "coli_v4_expert_forward_ref",
+        "coli_v4_expert_forward_v17_fallback",
+        "coli_v4_shared_expert_forward_ref"
+      ],
+      "project_undefined": [
+        "coli_bf16_round",
+        "coli_bf16_round_array",
+        "coli_fp4_dual_matvec_ref",
+        "coli_fp4_dual_matvec_rows16_v10",
+        "coli_fp4_matmul_batch_ref",
+        "coli_fp4_matvec_ref",
+        "coli_fp4_matvec_rows16_v10",
+        "coli_fp8_dual_matvec_ref",
+        "coli_fp8_matvec_ref",
+        "coli_v4_swiglu"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_NATIVE_QUANT.o",
+      "copy_as": "COLI_V4_UNIT_NATIVE_QUANT.o",
+      "sha256": "053b3a37c3c5c24655572a31045f2d52639d15c7b94e47352f526f3bac1a5f6c",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_bf16_decode",
+        "coli_bf16_round",
+        "coli_bf16_round_array",
+        "coli_e2m1_decode",
+        "coli_e4m3fn_decode",
+        "coli_e4m3fn_encode",
+        "coli_e8m0_decode",
+        "coli_e8m0_table",
+        "coli_fp4_activation_qdq_ref",
+        "coli_fp4_matmul_batch_rows16_order",
+        "coli_fp4_matvec_ref",
+        "coli_fp4_matvec_rows16_order",
+        "coli_fp8_activation_qdq_ref",
+        "coli_fp8_matvec_pre",
+        "coli_fp8_matvec_ref",
+        "coli_hadamard_bf16_ref",
+        "coli_v4_qdq_scratch"
+      ],
+      "project_undefined": [
+        "coli_v4_gpu_fp8_matvec",
+        "coli_v4_gpu_matvec_grouped"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+      "copy_as": "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+      "sha256": "a853ee79281e09cddf4907b467926501634849e08910f659fb05ee5eb65279be",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_fp4_dual_matvec_ref",
+        "coli_fp8_dual_matvec_ref"
+      ],
+      "project_undefined": [
+        "coli_fp4_matvec_ref",
+        "coli_fp4_matvec_rows16_order",
+        "coli_fp8_activation_qdq_ref",
+        "coli_fp8_matvec_ref",
+        "coli_v4_gpu_fp8_matvec",
+        "coli_v4_gpu_matvec_grouped",
+        "coli_v4_qdq_scratch"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+      "copy_as": "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+      "sha256": "28eebcca401f1fd380a44847623c543b9aa65b4df5184533b8d783e5183e6a3d",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_fp4_dual_matvec_rows16_v10",
+        "coli_fp4_matvec_rows16_v10",
+        "coli_fp4_pack_rows16_v10"
+      ],
+      "project_undefined": [
+        "coli_e2m1_decode",
+        "coli_e8m0_table",
+        "coli_fp8_activation_qdq_ref",
+        "coli_v4_qdq_scratch"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\COLI_V4_UNIT_GPU.o",
+      "copy_as": "COLI_V4_UNIT_GPU.o",
+      "sha256": "32c7cfc57a18f6b0a3eb713702216712728ef516d839ba9efeaf28fe18a95d48",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [
+        "coli_v4_gpu_attention_decode_chain",
+        "coli_v4_gpu_attention_decode_fused",
+        "coli_v4_gpu_attention_wo_batch",
+        "coli_v4_gpu_attn_batch_wanted",
+        "coli_v4_gpu_attn_default",
+        "coli_v4_gpu_bf16_project_multi",
+        "coli_v4_gpu_compressor_project",
+        "coli_v4_gpu_compressor_project_batch",
+        "coli_v4_gpu_decode_proj_multi",
+        "coli_v4_gpu_dspark_expert_attach",
+        "coli_v4_gpu_dspark_mirrors_ensure",
+        "coli_v4_gpu_engine_close",
+        "coli_v4_gpu_engine_open",
+        "coli_v4_gpu_expert_admit_hot",
+        "coli_v4_gpu_expert_attach",
+        "coli_v4_gpu_expert_attach_async",
+        "coli_v4_gpu_expert_attach_queued",
+        "coli_v4_gpu_expert_drain",
+        "coli_v4_gpu_expert_peek",
+        "coli_v4_gpu_expert_upload_join",
+        "coli_v4_gpu_expert_upload_settle",
+        "coli_v4_gpu_expert_uploads",
+        "coli_v4_gpu_experts_init",
+        "coli_v4_gpu_experts_preload",
+        "coli_v4_gpu_experts_resident",
+        "coli_v4_gpu_fp8_matmul_batch",
+        "coli_v4_gpu_fp8_matvec",
+        "coli_v4_gpu_fp8_ref_matmul",
+        "coli_v4_gpu_head_batch",
+        "coli_v4_gpu_head_lazy",
+        "coli_v4_gpu_head_ready",
+        "coli_v4_gpu_head_scores",
+        "coli_v4_gpu_head_upload",
+        "coli_v4_gpu_hot_pick",
+        "coli_v4_gpu_hot_touch",
+        "coli_v4_gpu_indexer_fused_wanted",
+        "coli_v4_gpu_indexer_keys_reset",
+        "coli_v4_gpu_indexer_prepare",
+        "coli_v4_gpu_indexer_resident_prepare",
+        "coli_v4_gpu_indexer_score_batch",
+        "coli_v4_gpu_kv_cache_advance",
+        "coli_v4_gpu_kv_cache_invalidate_all",
+        "coli_v4_gpu_kv_cache_mark",
+        "coli_v4_gpu_kv_cache_poison",
+        "coli_v4_gpu_kv_cache_sync",
+        "coli_v4_gpu_kv_comp_append",
+        "coli_v4_gpu_kv_ring_append",
+        "coli_v4_gpu_layer_upload",
+        "coli_v4_gpu_matvec_grouped",
+        "coli_v4_gpu_mhc_post_batch",
+        "coli_v4_gpu_mhc_pre_norm_batch",
+        "coli_v4_gpu_moe_batch_hint",
+        "coli_v4_gpu_moe_batch_prefill",
+        "coli_v4_gpu_moe_batch_release",
+        "coli_v4_gpu_moe_batch_union",
+        "coli_v4_gpu_moe_batch_wanted",
+        "coli_v4_gpu_moe_resident",
+        "coli_v4_gpu_peer_pool_up",
+        "coli_v4_gpu_proj_batch",
+        "coli_v4_gpu_resident_route",
+        "coli_v4_gpu_route",
+        "coli_v4_gpu_sparse_attention_batch",
+        "coli_v4_gpu_sparse_attention_batch_cached",
+        "coli_v4_gpu_sparse_attention_batch_cached_idx",
+        "coli_v4_gpu_wo_decode",
+        "coli_v4_upload_thread_on"
+      ],
+      "project_undefined": [
+        "coli_st_find",
+        "coli_v4_engine_config",
+        "coli_v4_expert_store_add_wait",
+        "coli_v4_expert_store_lookup_uncounted",
+        "coli_v4_expert_store_note_union",
+        "coli_v4_expert_store_touch_union",
+        "coli_v4_expert_store_vram_held",
+        "coli_v4_gpu_resident_first",
+        "coli_v4_head_cache_load",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "coli_v4_layer_data",
+        "coli_v4_layer_gpu",
+        "coli_v4_layer_gpu_set",
+        "coli_v4_layer_load",
+        "coli_v4_os_available_memory",
+        "coli_v4_route_bf16_logits",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-l15xjs4h\\c\\backend_loader_dsv4.o",
+      "copy_as": "backend_loader_dsv4.o",
+      "sha256": "d01e332858e9d8c51c257105da738a41b6aadac0383d8fe155322dfb1708c490",
+      "receipt": "V4-symbol-closure-analysis.json",
+      "project_exports": [],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-helper-n2k4dz6z\\c\\COLI_V4_UNIT_LAYER_GPU_HELPERS.o",
+      "copy_as": "provider-layer.o",
+      "sha256": "10086065cf0181533d13763dfdd4a62c39c1639f4d143cbeeaf32c3a14f3d425",
+      "receipt": "V4-helper-continuation-results.json",
+      "project_exports": [
+        "coli_v4_layer_gpu",
+        "coli_v4_layer_gpu_set"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-engine-config-kmgty35x\\candidate\\engine-helper.o",
+      "copy_as": "provider-engine.o",
+      "sha256": "ed2facf1f7cd729d73a575afff880b653068acf24d0b40af599f10030206998d",
+      "receipt": "V4-engine-config-qualification-results.json",
+      "project_exports": [
+        "coli_v4_engine_config"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-hybrid-9ex5oqw5\\candidate\\T1D1.o",
+      "copy_as": "provider-hybrid.o",
+      "sha256": "73a559312db84d1ea71a277169673685df8d6ee4a39d0c81caf610c91a5c5518",
+      "receipt": "V4-hybrid-state-qualification-results.json",
+      "project_exports": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "project_undefined": []
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-head-xe962qtd\\c\\head-cache.o",
+      "copy_as": "provider-head.o",
+      "sha256": "33b8985ef86f60050b6f929a5a86aabe2091733af4bc83ac66a798aad23b500d",
+      "receipt": "V4-head-cache-closure-results.json",
+      "project_exports": [
+        "coli_st_read_at_engine",
+        "coli_v4_head_cache_bytes",
+        "coli_v4_head_cache_data",
+        "coli_v4_head_cache_load",
+        "coli_v4_head_cache_probe"
+      ],
+      "project_undefined": [
+        "coli_st_find",
+        "coli_st_read_at",
+        "coli_st_tensor_shard"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-indexer-516vg_nd\\c\\indexer.o",
+      "copy_as": "provider-indexer.o",
+      "sha256": "661918c54716c700a410f011da9149714bfcc7a43ee27bfecd9b074cad4961cf",
+      "receipt": "V4-indexer-closure-results.json",
+      "project_exports": [
+        "coli_v4_indexer_advance",
+        "coli_v4_indexer_bind_weights",
+        "coli_v4_indexer_compressed_count",
+        "coli_v4_indexer_compressed_values",
+        "coli_v4_indexer_create",
+        "coli_v4_indexer_destroy",
+        "coli_v4_indexer_reset",
+        "coli_v4_indexer_select_batch",
+        "coli_v4_indexer_step",
+        "coli_v4_indexer_step_projected",
+        "coli_v4_indexer_view"
+      ],
+      "project_undefined": [
+        "coli_bf16_decode",
+        "coli_bf16_round_array",
+        "coli_fp4_activation_qdq_ref",
+        "coli_fp8_activation_qdq_ref",
+        "coli_fp8_matvec_ref",
+        "coli_hadamard_bf16_ref",
+        "coli_v4_compressor_advance",
+        "coli_v4_compressor_bind_weights",
+        "coli_v4_compressor_create_with_options",
+        "coli_v4_compressor_destroy",
+        "coli_v4_compressor_reset",
+        "coli_v4_compressor_step",
+        "coli_v4_gpu_fp8_ref_matmul",
+        "coli_v4_gpu_indexer_keys_reset",
+        "coli_v4_gpu_indexer_prepare",
+        "coli_v4_gpu_indexer_score_batch",
+        "coli_v4_layer_data",
+        "coli_v4_layer_gpu",
+        "coli_v4_rope_apply",
+        "coli_v4_rope_position"
+      ]
+    },
+    {
+      "source_path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-indexer-continue-ogkendvh\\c\\compressor.o",
+      "copy_as": "provider-compressor.o",
+      "sha256": "03f69d2fae502c64814117e76f15028cadb6e741a52a25f22fe2dd4d35e99b7c",
+      "receipt": "V4-indexer-continuation-results.json",
+      "project_exports": [
+        "coli_v4_compressor_advance",
+        "coli_v4_compressor_bind_weights",
+        "coli_v4_compressor_create",
+        "coli_v4_compressor_create_with_options",
+        "coli_v4_compressor_destroy",
+        "coli_v4_compressor_reset",
+        "coli_v4_compressor_step",
+        "coli_v4_compressor_view"
+      ],
+      "project_undefined": [
+        "coli_bf16_decode",
+        "coli_bf16_round_array",
+        "coli_fp4_activation_qdq_ref",
+        "coli_fp8_activation_qdq_ref",
+        "coli_hadamard_bf16_ref",
+        "coli_v4_gpu_compressor_project",
+        "coli_v4_layer_data",
+        "coli_v4_rmsnorm",
+        "coli_v4_rope_apply",
+        "coli_v4_rope_position"
+      ]
+    }
+  ],
+  "original_objects": [
+    "COLI_V4_UNIT_ST.o",
+    "COLI_V4_UNIT_CONFIG.o",
+    "COLI_V4_UNIT_MATH.o",
+    "COLI_V4_UNIT_ROUTE_BF16.o",
+    "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+    "COLI_V4_UNIT_RESOURCE_PLAN.o",
+    "COLI_V4_UNIT_PROMPT.o",
+    "COLI_V4_UNIT_KV_CACHE.o",
+    "COLI_V4_UNIT_ATTENTION_CACHE.o",
+    "COLI_V4_UNIT_LAYER.o",
+    "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+    "COLI_V4_UNIT_EXPERT_ROWS16.o",
+    "COLI_V4_UNIT_NATIVE_QUANT.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+    "COLI_V4_UNIT_GPU.o",
+    "backend_loader_dsv4.o"
+  ],
+  "provider_objects": [
+    "provider-layer.o",
+    "provider-engine.o",
+    "provider-hybrid.o",
+    "provider-head.o",
+    "provider-indexer.o",
+    "provider-compressor.o"
+  ],
+  "excluded_objects": "No runtime/owner/reference/fixture/observer/T0/T1D0 controls or helper-check executables; only the six enumerated providers",
+  "environment": {
+    "COMSPEC": "C:\\Windows\\system32\\cmd.exe",
+    "PATHEXT": ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL",
+    "PROGRAMDATA": "C:\\ProgramData",
+    "SYSTEMROOT": "C:\\Windows",
+    "TEMP": "C:\\Users\\giaco\\AppData\\Local\\Temp",
+    "TMP": "C:\\Users\\giaco\\AppData\\Local\\Temp",
+    "WINDIR": "C:\\Windows",
+    "PYTHONUTF8": "1",
+    "PYTHONIOENCODING": "utf-8",
+    "CC": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "OS": "Windows_NT",
+    "OMP_NUM_THREADS": "2",
+    "COLI_NO_OMP_TUNE": "1",
+    "COLI_CUDA": "0",
+    "COLI_CUDA_CHAIN": "0",
+    "DORY_CPU_SAMPLE_RADIX": "1",
+    "USAGE_SAVE": "0"
+  },
+  "environment_policy": "Same sanitized Windows system/path allowlist as sealed provider runs; prepend compiler bin. No inherited compiler flags/search overrides, CUDA/Vulkan variables or user selector overrides. Save actual environment before commands.",
+  "private_isolation": "New approved-temp directory; byte-copy and hash all original inputs and24 objects there. Never write original cache, prior private directories, Dory or installed artifacts. Distinct outputs initially absent.",
+  "compile_command": [
+    "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-Wno-misleading-indentation",
+    "-Wno-unused-function",
+    "-D_FILE_OFFSET_BITS=64",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-MMD",
+    "-MP",
+    "-DCOLI_V4_TEST_HOOKS",
+    "-MF",
+    "common-test.o.d",
+    "-c",
+    "tests/test_deepseek_v4.c",
+    "-o",
+    "common-test.o"
+  ],
+  "test_nm_command": [
+    "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+    "-g",
+    "--format=posix",
+    "common-test.o"
+  ],
+  "arms": [
+    {
+      "id": "A-original",
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-DCOLI_V4_TEST_HOOKS",
+        "common-test.o",
+        "COLI_V4_UNIT_ST.o",
+        "COLI_V4_UNIT_CONFIG.o",
+        "COLI_V4_UNIT_MATH.o",
+        "COLI_V4_UNIT_ROUTE_BF16.o",
+        "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+        "COLI_V4_UNIT_RESOURCE_PLAN.o",
+        "COLI_V4_UNIT_PROMPT.o",
+        "COLI_V4_UNIT_KV_CACHE.o",
+        "COLI_V4_UNIT_ATTENTION_CACHE.o",
+        "COLI_V4_UNIT_LAYER.o",
+        "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+        "COLI_V4_UNIT_EXPERT_ROWS16.o",
+        "COLI_V4_UNIT_NATIVE_QUANT.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+        "COLI_V4_UNIT_GPU.o",
+        "backend_loader_dsv4.o",
+        "-o",
+        "A-original.exe",
+        "-pthread",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "prediction": "Nonzero exit, no timeout, exactly eleven distinct project undefined names; not a new native/runtime failure",
+      "expected_project_undefined": [
+        "coli_v4_engine_config",
+        "coli_v4_gpu_resident_first",
+        "coli_v4_head_cache_load",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "coli_v4_layer_gpu",
+        "coli_v4_layer_gpu_set",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ]
+    },
+    {
+      "id": "B-provider",
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-DCOLI_V4_TEST_HOOKS",
+        "common-test.o",
+        "COLI_V4_UNIT_ST.o",
+        "COLI_V4_UNIT_CONFIG.o",
+        "COLI_V4_UNIT_MATH.o",
+        "COLI_V4_UNIT_ROUTE_BF16.o",
+        "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+        "COLI_V4_UNIT_RESOURCE_PLAN.o",
+        "COLI_V4_UNIT_PROMPT.o",
+        "COLI_V4_UNIT_KV_CACHE.o",
+        "COLI_V4_UNIT_ATTENTION_CACHE.o",
+        "COLI_V4_UNIT_LAYER.o",
+        "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+        "COLI_V4_UNIT_EXPERT_ROWS16.o",
+        "COLI_V4_UNIT_NATIVE_QUANT.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+        "COLI_V4_UNIT_GPU.o",
+        "backend_loader_dsv4.o",
+        "provider-layer.o",
+        "provider-engine.o",
+        "provider-hybrid.o",
+        "provider-head.o",
+        "provider-indexer.o",
+        "provider-compressor.o",
+        "-o",
+        "B-provider.exe",
+        "-pthread",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "prediction": "Exit0, no timeout, nonempty x86-64 PE output; no runtime or correctness claim"
+    }
+  ],
+  "predictions_are_measured_results": false,
+  "precommand_gates": [
+    "Revalidate every evidence/tool/library/input/object seal, no drift fallback or alternate provider",
+    "Recompute saved project export ownership and empty provider union; validate exact commands and full original flag order",
+    "Compile unchanged test source once, hash object+depfile, run exactly one nm inspection",
+    "Using saved object tables and fresh test table require no project export collisions and no additional missing project names; strong all-symbol duplicates are HOLD, weak/COMDAT must be distinguished",
+    "Require A missing project-name set still exactly frozen eleven before links; if test object supplies one or adds another stop, do not adjust oracle"
+  ],
+  "execution_order": "S0 identity/copy; S1 one common test compile/nm; S2 A-original link; S3 only after exact expected A failure, B-provider link",
+  "matched_control": "Same byte-identical common-test.o, original18 object copies, flags/libraries/environment/cwd. B differs solely by six enumerated provider inputs and output pathname. Hash all inputs before/after both arms.",
+  "diagnostics": "Preserve full stdout/stderr, exact commands/cwd/environment, elapsed times, exit/timed_out/owned-job-closed fields and all output hashes. Extract linker undefined project names without counting duplicate diagnostics.",
+  "limits": {
+    "compiler_jobs": 1,
+    "test_compilations": 1,
+    "provider_rebuilds": 0,
+    "nm_commands": 1,
+    "preprocess_commands": 0,
+    "compile_timeout_s": 45,
+    "nm_timeout_s": 5,
+    "link_commands": 2,
+    "link_timeout_per_arm_s": 30,
+    "total_wall_s": 125,
+    "native_runs": 0,
+    "GPU_jobs": 0,
+    "full_regression_retries": 0,
+    "automatic_retries": 0
+  },
+  "stop": "Any drift, extra symbol/collision, timeout, compile/nm failure, A mismatch or B failure => HOLD; preserve raw output, no retry/augmentation/alternate library/flags/provider. Expected A failure alone allows B once.",
+  "success_scope": "A exact expected failure plus B actual link success supports only private test-link provider closure. PE machine0x8664 inspected as bytes, never executed.",
+  "postconditions": "Original/prior/current copied inputs unchanged, shared test object unchanged, no owned workers; no integration or installed artifacts/default change",
+  "remaining_blockers": "Helper fixture Make gate, scratch prerequisite, resident owner codegen, snapshot ABI, native regression, Python negatives, partial G3, cross-model/recipient API/tools/cancellation/default/rollback remain open",
+  "native_commands_this_freeze": 0,
+  "integrated": false,
+  "old_negative_waived": false,
+  "native_regression_inventory_execution_credit": 0,
+  "G5": "HOLD",
+  "freeze_wall_s": 0.4620373999932781
+}

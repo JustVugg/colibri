@@ -1,0 +1,58 @@
+{
+  "id": "CASCADE-V4-INDEXER-STOP-EVALUATION-001",
+  "raw_negative_sha256": "d93d7ac7490878857ae1af112f4c5d037e0458ec667a75180302938337c4f9f5",
+  "plan_sha256": "88ccf456e6c3fd150eac7041123d8550182c5540ca016a7c737e8f006d02ebc1",
+  "driver_sha256": "9b6f632e5e17226674cc6272f907e872bfa018bd466e8e44caf1b1df5884598a",
+  "read_only_evaluation_complete": true,
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "native_compile_and_nm_successful": true,
+  "frozen_export_gate": "HOLD_RETAINED",
+  "expected_project_export_count": 12,
+  "actual_project_export_count": 11,
+  "missing_predicted_export": [
+    "coli_v4_indexer_set_count"
+  ],
+  "unexpected_actual_export": [],
+  "source_guard_line": 5285,
+  "source_guard_definition": "#ifdef COLI_VULKAN\nint coli_v4_indexer_reserve(ColiDeepSeekV4Indexer *state, int rows) {\n    if (!state || rows < 0) return -1;\n    if (rows <= state->capacity) return 0;\n    int dimension = state->config->index_head_dim, capacity = state->capacity > 0 ? state->capacity : 16;\n    while (capacity < rows) capacity *= 2;\n    float *grown = realloc(state->compressed, (size_t)capacity * dimension * sizeof(*grown));\n    if (!grown) return -1;\n    memset(grown + (size_t)state->capacity * dimension, 0,\n           (size_t)(capacity - state->capacity) * dimension * sizeof(*grown));\n    state->compressed = grown;\n    state->capacity = capacity;\n    return 0;\n}\nint coli_v4_indexer_set_count(ColiDeepSeekV4Indexer *state, int count) {\n    if (!state || count < 0 || count > state->capacity) return -1;\n    state->count = count;\n    return 0;\n}\n#endif",
+  "diagnosis": "Frozen source prediction excluded reserve but overlooked set_count in the same Vulkan-only block. Original flags define no COLI_VULKAN, so both exports are absent. No source repair or backend change indicated by this result.",
+  "public_accessor_present": true,
+  "project_export_collisions": [],
+  "measured_new_indexer_project_dependencies": [
+    "coli_v4_compressor_advance",
+    "coli_v4_compressor_bind_weights",
+    "coli_v4_compressor_create_with_options",
+    "coli_v4_compressor_destroy",
+    "coli_v4_compressor_reset",
+    "coli_v4_compressor_step"
+  ],
+  "dependencies_fit_frozen_whitelist_read_only": true,
+  "companion_admitted": false,
+  "companion_compiled": false,
+  "admission_boundary": "Raw S1 failed before S2; evaluating saved names does not grant COMPRESSOR admission or waive the export mismatch.",
+  "prior_qualified_project_union_retained": [
+    "coli_v4_indexer_compressed_values"
+  ],
+  "candidate_partial_project_union_not_qualified": [
+    "coli_v4_compressor_advance",
+    "coli_v4_compressor_bind_weights",
+    "coli_v4_compressor_create_with_options",
+    "coli_v4_compressor_destroy",
+    "coli_v4_compressor_reset",
+    "coli_v4_compressor_step"
+  ],
+  "object_sha256": "661918c54716c700a410f011da9149714bfcc7a43ee27bfecd9b074cad4961cf",
+  "depfile_sha256": "6b79307db7bdca56561cf4d9fce207fac200f2385283c474736340efae1cef52",
+  "all_copied_inputs_unchanged": true,
+  "original_objects_unchanged": true,
+  "new_compile_commands": 0,
+  "new_nm_commands": 0,
+  "links": 0,
+  "native_runs": 0,
+  "GPU_jobs": 0,
+  "full_regression_retries": 0,
+  "integrated": false,
+  "old_negative_waived": false,
+  "next": "Review full relevant guard span and freeze a distinct no-INDEXER-rebuild continuation only after corrected export oracle/identity gates; no automatic continuation now.",
+  "G5": "HOLD"
+}

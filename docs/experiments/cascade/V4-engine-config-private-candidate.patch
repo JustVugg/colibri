@@ -1,0 +1,28 @@
+--- a/c/deepseek_v4.c
++++ b/c/deepseek_v4.c
+@@ -12477,6 +12477,14 @@
+ }
+ #endif /* COLI_V4_UNIT_ROUTE_BF16 */
+ 
++#if defined(COLI_V4_UNIT_RUNTIME) || defined(COLI_V4_UNIT_ENGINE_CONFIG_HELPER)
++#include "deepseek_v4_internal.h"
++
++const ColiDeepSeekV4Config *coli_v4_engine_config(const ColiV4Engine *engine) {
++    return engine ? &engine->config : NULL;
++}
++#endif
++
+ #ifdef COLI_V4_UNIT_RUNTIME
+ /* ######## deepseek_v4_runtime.c / engine ######## */
+ #include "deepseek_v4_internal.h"
+@@ -12678,9 +12686,7 @@
+ 
+ #endif
+ 
+-const ColiDeepSeekV4Config *coli_v4_engine_config(const ColiV4Engine *engine) {
+-    return engine ? &engine->config : NULL;
+-}
++
+ 
+ ColiSafetensorsIndex *coli_v4_engine_target_index(ColiV4Engine *engine) {
+     return engine ? engine->target_index : NULL;

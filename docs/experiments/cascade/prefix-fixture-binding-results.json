@@ -1,0 +1,66 @@
+{
+  "experiment": "CASCADE-Q36-G5-PREFIX-BIND-001",
+  "source_commit": "a99666bbad739323785b6efa95495bb21bae4228",
+  "plan_sha256": "1226f4d3e048e762558dcdc68ddcccd477bc6a31545953dd90bbda4c2deae945",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-prefix-binding-hj805vih",
+  "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+  "complete": true,
+  "global_fixture": "original128",
+  "dedicated_fixture": "separately pinned320",
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD; fixture routing proof does not close non-reproduced Make/Vulkan failures or full C/actual-recipient scope",
+  "tests_run": 9,
+  "outcomes": [
+    {
+      "id": "tests.test_qwen36_prefix_store.PrefixStoreFixtureConfigurationTest.test_dedicated_fixture_takes_precedence",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.PrefixStoreFixtureConfigurationTest.test_expected_vocabulary_supports_text_config_wrapper",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.PrefixStoreFixtureConfigurationTest.test_wrong_vocabulary_is_rejected_before_native_start",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_budget_too_small_keeps_nothing",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_first_conversation_comes_back",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_new_conversation_on_the_same_system_prompt",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_read_out_reads_everything",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_store_off",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_two_slots_the_other_slot",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "original128_preserved": true,
+  "owned_job_closed": true,
+  "exit_code": 0,
+  "wall_s": 1.5170402000076137,
+  "private_log_sha256": "bc9810aa8f813a61cae64acb9a1059df36d459a640b0027d27a6d269ba218739"
+}

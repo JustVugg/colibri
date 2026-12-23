@@ -1,0 +1,471 @@
+{
+  "experiment": "CASCADE-Q36-G5-TARGETED-001",
+  "source_commit": "ba3daa7f3c53276f7c9383ee4a39ac4ff4ef726c",
+  "plan_sha256": "5438bc59223ae7fe83250439002bfd6eb8b4212bfd8855bb9e2258e170ed6573",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-targeted-_fapq4g7",
+  "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+  "source_controls": [
+    {
+      "path": "c/tests/test_qwen36_prefix_store.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "9dfcef97a8f8da3f2b3969762a97bafc2393485c0d17f05206a4708a3c670439",
+      "base_sha256": "9dfcef97a8f8da3f2b3969762a97bafc2393485c0d17f05206a4708a3c670439"
+    },
+    {
+      "path": "c/tests/test_makefile_deps.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "86138a5096674e494a4374d1aa78221662257ae97e947ede481790b0b32d975a",
+      "base_sha256": "86138a5096674e494a4374d1aa78221662257ae97e947ede481790b0b32d975a"
+    },
+    {
+      "path": "c/tests/test_makefile_vk_obj.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "e9aa0379df5618aa05940e96cf0e4cca7d4caf2f0aeca67faef6d472578d343a",
+      "base_sha256": "e9aa0379df5618aa05940e96cf0e4cca7d4caf2f0aeca67faef6d472578d343a"
+    },
+    {
+      "path": "c/colibri.c",
+      "byte_identical_to_base": true,
+      "current_sha256": "e932efc452e1e21576d27bf43c322bcda4df90c8159fff7f56bab8cd29a8f331",
+      "base_sha256": "e932efc452e1e21576d27bf43c322bcda4df90c8159fff7f56bab8cd29a8f331"
+    }
+  ],
+  "OLMOE_rule_identical_to_base": true,
+  "steps": [
+    {
+      "name": "sanitized",
+      "exit_code": 0,
+      "private_log": "sanitized.log",
+      "log_sha256": "3ef14ae05cdc29c491ff873978c2d9e45d0286dcd95fdbf52ae10e9faf222217",
+      "owned_job_closed": true
+    },
+    {
+      "name": "explicit-native",
+      "exit_code": 0,
+      "private_log": "explicit-native.log",
+      "log_sha256": "927a21138ab4ee8a8b201e83c88d5f1a72756d358f5f798bb1ffb9c98c4381a6",
+      "owned_job_closed": true
+    },
+    {
+      "name": "generate-independent-v320",
+      "exit_code": 0,
+      "private_log": "generate-independent-v320.log",
+      "log_sha256": "a8bb66ac1ec926e21ff711f7da470614649bffec4f336b553fac53b95486e1ac",
+      "owned_job_closed": true
+    },
+    {
+      "name": "convert-v320",
+      "exit_code": 0,
+      "private_log": "convert-v320.log",
+      "log_sha256": "0d667f055e7659515c5c1b462cc57e7b46e8d872f46f8a6dd3ca4588b1ec1fb5",
+      "owned_job_closed": true
+    },
+    {
+      "name": "unchanged-prefix-store-v320",
+      "exit_code": 0,
+      "private_log": "unchanged-prefix-store-v320.log",
+      "log_sha256": "77b079bcf105b40b379b9b86457de537003ab415c20711275094828d0a933b36",
+      "owned_job_closed": true
+    }
+  ],
+  "probes": [
+    {
+      "condition": "sanitized",
+      "environment": {
+        "OS": null,
+        "SHELL": null,
+        "CC": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe"
+      },
+      "make": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\w64devkit\\bin\\make.EXE",
+      "exe": ".exe",
+      "generated_bin_count": 399,
+      "olmoe_target": "tests/test_olmoe_segment_real.exe",
+      "olmoe_command_keys": [
+        "build/segment/olmoe.o",
+        "build/segment/segment_runtime.o",
+        "build/segment/edge_runtime.o",
+        "tests/test_olmoe_segment_real.exe"
+      ],
+      "olmoe_target_found": true,
+      "olmoe_command": [
+        "gcc",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-MMD",
+        "-MP",
+        "-include",
+        "pthread.h",
+        "-DCOLI_SEGMENT_ADAPTER",
+        "-DCOLI_EDGE_ADAPTER",
+        "-DCOLI_SEGMENT_TEST_REGISTER=coli_olmoe_segment_adapter_register",
+        "tests/test_segment_adapters_real.c",
+        "build/segment/olmoe.o",
+        "build/segment/segment_runtime.o",
+        "build/segment/edge_runtime.o",
+        "-o",
+        "tests/test_olmoe_segment_real.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "Vulkan_dry_exit": 0,
+      "Vulkan_dry_stderr": "",
+      "Vulkan_colibri_command": [
+        "gcc",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-MMD",
+        "-MP",
+        "-DCOLI_VULKAN",
+        "colibri.c",
+        "backend_vulkan.o",
+        "vk_tier.o",
+        "vk_chain.o",
+        "-o",
+        "colibri.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "Vulkan_unresolved_symbols": [
+        "coli_vk_attention_absorb",
+        "coli_vk_attention_absorb_project",
+        "coli_vk_attn_qprep",
+        "coli_vk_available",
+        "coli_vk_block_elems",
+        "coli_vk_chain_decide",
+        "coli_vk_dense_decide",
+        "coli_vk_dense_host_decide",
+        "coli_vk_dense_host_dropped",
+        "coli_vk_dense_host_layers",
+        "coli_vk_dense_host_placed",
+        "coli_vk_dense_host_reloaded",
+        "coli_vk_dev2_available",
+        "coli_vk_dev2_open_env",
+        "coli_vk_device_local_bytes_dev",
+        "coli_vk_device_shares_ram",
+        "coli_vk_expert_group",
+        "coli_vk_expert_group_issue2",
+        "coli_vk_expert_group_take2",
+        "coli_vk_free_bytes",
+        "coli_vk_import_alignment",
+        "coli_vk_init",
+        "coli_vk_init_dev2",
+        "coli_vk_kv_grow",
+        "coli_vk_kv_reset",
+        "coli_vk_kv_row",
+        "coli_vk_mark_lost_dev",
+        "coli_vk_matmul",
+        "coli_vk_matmul_pair",
+        "coli_vk_mem_budget",
+        "coli_vk_mem_budget2",
+        "coli_vk_mem_budget_dev",
+        "coli_vk_mem_info",
+        "coli_vk_mem_info_dev",
+        "coli_vk_say_unused",
+        "coli_vk_shader_path",
+        "coli_vk_shutdown",
+        "coli_vk_tensor_bytes",
+        "coli_vk_tensor_dev",
+        "coli_vk_tensor_ensure",
+        "coli_vk_tensor_ensure2",
+        "coli_vk_tensor_free",
+        "coli_vk_tensor_payload"
+      ],
+      "preprocessor_calls": [
+        {
+          "command": [
+            "gcc",
+            "-E",
+            "-D_FILE_OFFSET_BITS=64",
+            "-O3",
+            "-march=x86-64-v3",
+            "-fopenmp",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-Wno-misleading-indentation",
+            "-Wno-unused-function",
+            "-DCOLI_VULKAN",
+            "-fopenmp",
+            "colibri.c"
+          ],
+          "exit_code": 0,
+          "stderr": ""
+        }
+      ],
+      "preprocessing_succeeded": true
+    },
+    {
+      "condition": "explicit-native",
+      "environment": {
+        "OS": "Windows_NT",
+        "SHELL": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/w64devkit/bin/sh.exe",
+        "CC": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe"
+      },
+      "make": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\w64devkit\\bin\\make.EXE",
+      "exe": ".exe",
+      "generated_bin_count": 399,
+      "olmoe_target": "tests/test_olmoe_segment_real.exe",
+      "olmoe_command_keys": [
+        "build/segment/olmoe.o",
+        "build/segment/segment_runtime.o",
+        "build/segment/edge_runtime.o",
+        "tests/test_olmoe_segment_real.exe"
+      ],
+      "olmoe_target_found": true,
+      "olmoe_command": [
+        "gcc",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-MMD",
+        "-MP",
+        "-include",
+        "pthread.h",
+        "-DCOLI_SEGMENT_ADAPTER",
+        "-DCOLI_EDGE_ADAPTER",
+        "-DCOLI_SEGMENT_TEST_REGISTER=coli_olmoe_segment_adapter_register",
+        "tests/test_segment_adapters_real.c",
+        "build/segment/olmoe.o",
+        "build/segment/segment_runtime.o",
+        "build/segment/edge_runtime.o",
+        "-o",
+        "tests/test_olmoe_segment_real.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "Vulkan_dry_exit": 0,
+      "Vulkan_dry_stderr": "",
+      "Vulkan_colibri_command": [
+        "gcc",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-MMD",
+        "-MP",
+        "-DCOLI_VULKAN",
+        "colibri.c",
+        "backend_vulkan.o",
+        "vk_tier.o",
+        "vk_chain.o",
+        "-o",
+        "colibri.exe",
+        "-lm",
+        "-fopenmp",
+        "-static",
+        "-lpsapi"
+      ],
+      "Vulkan_unresolved_symbols": [
+        "coli_vk_attention_absorb",
+        "coli_vk_attention_absorb_project",
+        "coli_vk_attn_qprep",
+        "coli_vk_available",
+        "coli_vk_block_elems",
+        "coli_vk_chain_decide",
+        "coli_vk_dense_decide",
+        "coli_vk_dense_host_decide",
+        "coli_vk_dense_host_dropped",
+        "coli_vk_dense_host_layers",
+        "coli_vk_dense_host_placed",
+        "coli_vk_dense_host_reloaded",
+        "coli_vk_dev2_available",
+        "coli_vk_dev2_open_env",
+        "coli_vk_device_local_bytes_dev",
+        "coli_vk_device_shares_ram",
+        "coli_vk_expert_group",
+        "coli_vk_expert_group_issue2",
+        "coli_vk_expert_group_take2",
+        "coli_vk_free_bytes",
+        "coli_vk_import_alignment",
+        "coli_vk_init",
+        "coli_vk_init_dev2",
+        "coli_vk_kv_grow",
+        "coli_vk_kv_reset",
+        "coli_vk_kv_row",
+        "coli_vk_mark_lost_dev",
+        "coli_vk_matmul",
+        "coli_vk_matmul_pair",
+        "coli_vk_mem_budget",
+        "coli_vk_mem_budget2",
+        "coli_vk_mem_budget_dev",
+        "coli_vk_mem_info",
+        "coli_vk_mem_info_dev",
+        "coli_vk_say_unused",
+        "coli_vk_shader_path",
+        "coli_vk_shutdown",
+        "coli_vk_tensor_bytes",
+        "coli_vk_tensor_dev",
+        "coli_vk_tensor_ensure",
+        "coli_vk_tensor_ensure2",
+        "coli_vk_tensor_free",
+        "coli_vk_tensor_payload"
+      ],
+      "preprocessor_calls": [
+        {
+          "command": [
+            "gcc",
+            "-E",
+            "-D_FILE_OFFSET_BITS=64",
+            "-O3",
+            "-march=x86-64-v3",
+            "-fopenmp",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-Wno-misleading-indentation",
+            "-Wno-unused-function",
+            "-DCOLI_VULKAN",
+            "-fopenmp",
+            "colibri.c"
+          ],
+          "exit_code": 0,
+          "stderr": ""
+        }
+      ],
+      "preprocessing_succeeded": true
+    }
+  ],
+  "complete": true,
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD: targeted discrimination only",
+  "wall_s": 10.804072899991297,
+  "fixture_files": {
+    "qwen36_tiny_v320/config.json": {
+      "bytes": 1328,
+      "sha256": "04b54333a353c97cafaa7e474ff972230c950526096aeca8cc6600be1a3fea5f"
+    },
+    "qwen36_tiny_v320/generation_config.json": {
+      "bytes": 160,
+      "sha256": "6376829d8c14d467c0af8238a18bba3130a7e9e622fbbcc8cd7d5bd408c511b8"
+    },
+    "qwen36_tiny_v320/model.safetensors": {
+      "bytes": 2552904,
+      "sha256": "b6a527b1f58ab668d9cb215b7caa86263cd7f2238fb44eb634814d7ffafc0907"
+    },
+    "qwen36_tiny_v320/ref_full.json": {
+      "bytes": 556,
+      "sha256": "3c2dd97efc732593c7cd3da0f86f95eceff23a49aee3ad55746a17541433c121"
+    },
+    "qwen36_tiny_v320_c/config.hf.json": {
+      "bytes": 1328,
+      "sha256": "04b54333a353c97cafaa7e474ff972230c950526096aeca8cc6600be1a3fea5f"
+    },
+    "qwen36_tiny_v320_c/config.json": {
+      "bytes": 1264,
+      "sha256": "d3ce7ee6a8b0911044e9c34963710898f26499f4b337dffc31b5c7fc964a9b92"
+    },
+    "qwen36_tiny_v320_c/generation_config.json": {
+      "bytes": 160,
+      "sha256": "6376829d8c14d467c0af8238a18bba3130a7e9e622fbbcc8cd7d5bd408c511b8"
+    },
+    "qwen36_tiny_v320_c/model-00000.safetensors": {
+      "bytes": 106056,
+      "sha256": "60ed3f2e26d5c312a8c362b45e8ddd30b7986d2c0607d1f23fe96c42211d88d2"
+    },
+    "qwen36_tiny_v320_c/model-00001.safetensors": {
+      "bytes": 106056,
+      "sha256": "83e24e0405aa3c8e65428dc9d6a3700ac6fd758d4d77587db8299cd058dc808c"
+    },
+    "qwen36_tiny_v320_c/model-00002.safetensors": {
+      "bytes": 106056,
+      "sha256": "b4e42ead74b3962a98498f4c61b7c3ddaa69cf8fc2eccd9b5b47c0e11e104163"
+    },
+    "qwen36_tiny_v320_c/model-00003.safetensors": {
+      "bytes": 102688,
+      "sha256": "68f1dee051593bd622c75425dc8faf278bf31c4661d78cae9bfc79f90f83c5b8"
+    },
+    "qwen36_tiny_v320_c/model-00004.safetensors": {
+      "bytes": 106056,
+      "sha256": "a03d6243166cfd3915cff9318e642ba16fd4aed566d96325483a6abe6b40c19f"
+    },
+    "qwen36_tiny_v320_c/model-00005.safetensors": {
+      "bytes": 106056,
+      "sha256": "2f091971a6bfc4e886a21c1fe861ab057d306361e82d8a5209c188a76b150a19"
+    },
+    "qwen36_tiny_v320_c/model-00006.safetensors": {
+      "bytes": 106056,
+      "sha256": "a2bce83d8634c1f7908aba7e18bc8f772a4e23dfb1cf2e45355ac51a1d692030"
+    },
+    "qwen36_tiny_v320_c/model-00007.safetensors": {
+      "bytes": 102688,
+      "sha256": "e3d0b89ee6a1a09e40d61d09b0ec4dae2d4691174571e14f24bc48b4f3c673fa"
+    },
+    "qwen36_tiny_v320_c/model-globals.safetensors": {
+      "bytes": 82304,
+      "sha256": "a05fd52bcd13dbd5964ec533a7a4e68a094467e8143829ca5c92b5885e6e436e"
+    },
+    "qwen36_tiny_v320_c/qwen36_meta.json": {
+      "bytes": 1008,
+      "sha256": "b3d92174a5fae880459a39986fd16a34ba8d530f54f3122b235ed9ad06e73288"
+    },
+    "qwen36_tiny_v320_c/README.md": {
+      "bytes": 473,
+      "sha256": "103dbd9268f0289cd825c6c8071ffb338267d11f079a5e3a6f5efcdf2d7c7f3d"
+    }
+  },
+  "prefix_tests_run": 6,
+  "prefix_outcomes": [
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_budget_too_small_keeps_nothing",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_first_conversation_comes_back",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_new_conversation_on_the_same_system_prompt",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_read_out_reads_everything",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_store_off",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_two_slots_the_other_slot",
+      "status": "pass",
+      "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ]
+}
