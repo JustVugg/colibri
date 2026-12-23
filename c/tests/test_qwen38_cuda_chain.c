@@ -750,14 +750,24 @@ int main(void) {
         fake_chain_dev_cap = b0 + lay + lay / 2;
         int r1 = q38cc_forward(&rm, NULL, 1, 0, 1, NULL, 0, NULL, NULL);
         for (int i = 0; i < 4; i++) none = none && !kc[i] && !vc[i] && !ik[i] && !pk[i];
-        tk(r1 == 0 && rc.failed && rc.cap == 0, "the second layer's mirrors refused: the per-matrix path");
+        tk(r1 == 0 && !rc.failed && rc.park == 1 && rc.cap == 0, "the second layer's mirrors refused: this conversation on the per-matrix path");
         tk(none && fake_chain_dev_bytes == b0, "the first layer's mirrors and the second's half given back");
-        rc.failed = 0;
+        fake_chain_dev_cap = 0;   /* the card's room unlimited: the conversation's next step still asks nothing of it */
+        tk(q38cc_forward(&rm, NULL, 1, 1, 1, NULL, 0, NULL, NULL) == 0 && rc.park == 1 && fake_chain_dev_bytes == b0,
+           "parked: the conversation's next step takes nothing from the card");
+        tk(!q38cc_one_chunk(&rm, 1), "parked: a prompt is not the chain's in one chunk");
         fake_chain_dev_cap = b0 + 3 * lay + 16;   /* every mirror, not a row's 256-byte streams */
-        int r2 = q38cc_forward(&rm, NULL, 1, 0, 1, NULL, 0, NULL, NULL);
+        int r2 = q38cc_forward(&rm, NULL, 1, 0, 1, NULL, 0, NULL, NULL);   /* a conversation from the start: asked again */
         none = 1;
         for (int i = 0; i < 4; i++) none = none && !kc[i] && !vc[i] && !ik[i] && !pk[i];
-        tk(r2 == 0 && rc.failed && none && fake_chain_dev_bytes == b0, "the scratch refused: every mirror given back");
+        tk(r2 == 0 && !rc.failed && rc.park == 1 && none && fake_chain_dev_bytes == b0,
+           "from the start the card is asked again: the scratch refused, every mirror given back");
+        tk(rc.rows == 0 && !rc.host_emb, "the scratch refused: the rows as they were, for the host's rows (none yet)");
+        rc.conv = (struct Q38ccConv *)&rm;   /* several conversations on the card (KV_SLOTS); not read before the refusal */
+        fake_chain_dev_cap = b0 + lay + lay / 2;
+        tk(q38cc_forward(&rm, NULL, 1, 0, 1, NULL, 0, NULL, NULL) == 0 && rc.failed && fake_chain_dev_bytes == b0,
+           "several conversations on the card: a refusal leaves the chain off");
+        rc.conv = NULL;
         fake_chain_dev_cap = 0;
         tk(q38cc_forward(&rm, NULL, 1, 0, 1, NULL, 0, NULL, NULL) == 0 && fake_chain_dev_bytes == b0,
            "the chain stays off: a later forward takes nothing from the card");
