@@ -500,6 +500,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
     {"COLI_TIER_PF_ASYNC", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TIMERS",                      CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+    {"COLI_TOP_K", CE_INT, CE_QWEN38, 0, NULL},
     {"COLI_TRAIN_METAL_MIN", CE_INT, 0, 0, NULL},
     {"COLI_TRUNK_PROBE", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_TUI_SIXEL", CE_STR, 0, 0, NULL},
@@ -1443,7 +1444,8 @@ static const char *coli_env_suggest(const char *name) {
 /* Set by `coli serve` on the engine it starts and read back by coli, or read only by the
  * gateway (`openai_server.py`), never by an engine: not an unknown variable. */
 static int coli_env_launcher_only(const char *n) {
-    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE") || !strcmp(n, "NC_MAX_IMAGE_TOKENS");
+    return !strcmp(n, "COLI_SERVE_PORT") || !strcmp(n, "COLI_TOOL_TRACE") || !strcmp(n, "NC_MAX_IMAGE_TOKENS") ||
+           !strcmp(n, "COLI_TOP_P");
 }
 
 static int coli_env_is_ours(const char *n) {
