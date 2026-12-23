@@ -4636,7 +4636,8 @@ def _preprocess_hy4_image(data, max_tokens=None):
         raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
                             "pip install pillow numpy", "messages")
     try:
-        picture = Image.open(io.BytesIO(data)).convert("RGB")
+        from image_upright import upright
+        picture = upright(Image.open(io.BytesIO(data))).convert("RGB")
     except Exception as problem:
         raise APIError(400, f"the picture could not be read ({problem}).", "messages")
     width, height = picture.size
@@ -7696,6 +7697,31 @@ def validate_tools(body):
 MAX_CHOICES = 16
 
 
+def validate_tools_and_choice(body):
+    validate_tools(body)
+    choice = body.get("tool_choice")
+    if choice is not None:
+        if isinstance(choice, str):
+            if choice not in ("auto", "none", "required"):
+                raise APIError(400, "`tool_choice` must be one of \"auto\", \"none\", \"required\", "
+                                    "or a function object.", "tool_choice", "unsupported_value")
+        elif isinstance(choice, dict):
+            name = _tool_choice_name(choice)
+            if not name:
+                raise APIError(400, "`tool_choice` function object must include a name.",
+                               "tool_choice", "invalid_value")
+            declared = [(t.get("function", t) if isinstance(t, dict) else {}).get("name")
+                        for t in (body.get("tools") or body.get("functions") or [])]
+            if name not in declared:
+                raise APIError(400, f"`tool_choice` names {name!r}, which is not in `tools`.",
+                               "tool_choice", "invalid_value")
+        else:
+            raise APIError(400, "`tool_choice` must be a string or a function object.",
+                           "tool_choice", "invalid_value")
+        if choice != "none" and not (body.get("tools") or body.get("functions")):
+            raise APIError(400, "`tool_choice` requires `tools`.", "tool_choice", "invalid_value")
+
+
 def generation_options(body, limit):
     n = body.get("n", 1)
     if n is None:
@@ -7731,28 +7757,7 @@ def generation_options(body, limit):
             raise APIError(400, "Colibri supports only text output via `modalities`.",
                            "modalities", "unsupported_value")
     # `tools`/`functions` are handled by render_chat (declaration) + parse_tool_calls (output).
-    validate_tools(body)
-    choice = body.get("tool_choice")
-    if choice is not None:
-        if isinstance(choice, str):
-            if choice not in ("auto", "none", "required"):
-                raise APIError(400, "`tool_choice` must be one of \"auto\", \"none\", \"required\", "
-                                    "or a function object.", "tool_choice", "unsupported_value")
-        elif isinstance(choice, dict):
-            name = _tool_choice_name(choice)
-            if not name:
-                raise APIError(400, "`tool_choice` function object must include a name.",
-                               "tool_choice", "invalid_value")
-            declared = [(t.get("function", t) if isinstance(t, dict) else {}).get("name")
-                        for t in (body.get("tools") or body.get("functions") or [])]
-            if name not in declared:
-                raise APIError(400, f"`tool_choice` names {name!r}, which is not in `tools`.",
-                               "tool_choice", "invalid_value")
-        else:
-            raise APIError(400, "`tool_choice` must be a string or a function object.",
-                           "tool_choice", "invalid_value")
-        if choice != "none" and not (body.get("tools") or body.get("functions")):
-            raise APIError(400, "`tool_choice` requires `tools`.", "tool_choice", "invalid_value")
+    validate_tools_and_choice(body)
     stop_sequences = parse_stop_sequences(body)
     if body.get("frequency_penalty", 0) or body.get("presence_penalty", 0):
         raise APIError(400, "Token penalties are not supported yet.", None, "unsupported_parameter")
@@ -8991,6 +8996,12 @@ def engine_chats(engine):
     return getattr(engine, "chats", True) is not False
 
 
+def engine_scores(engine):
+    """False only for an engine that said score=0: it returns no log probabilities (no ECHO
+    frames), so /v1/systemone cannot score options on it (#3434)."""
+    return getattr(engine, "scores", True) is not False
+
+
 # Request-scoped frames that show the engine is still working on that request.
 _PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
 
@@ -9177,6 +9188,9 @@ class Engine:
         # means it has nothing else: the generating endpoints answer 400.
         self.decides = self.caps.get("decide") == "1"
         self.chats = self.caps.get("chat") != "0"
+        # score=0: no log probabilities from this engine, so no /v1/systemone through the
+        # logprob channel (hy4_flash, #3434).
+        self.scores = self.caps.get("score") != "0"
         # decide_record=raw: the engine renders the request the way its own reference
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
@@ -10314,6 +10328,8 @@ class APIServer(ThreadingHTTPServer):
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
             return ["systemone", "decision"]
+        if not engine_decides(self.engine) and not engine_scores(self.engine):
+            return ["chat"]   # no log probabilities to score options with (#3434)
         return ["chat", "systemone"]
 
     def jev_model_card(self):
@@ -10720,10 +10736,15 @@ class APIHandler(BaseHTTPRequestHandler):
         if not self.server.api_key:
             return True
         import hmac
-        if hmac.compare_digest(self.headers.get("Authorization", ""),
-                               f"Bearer {self.server.api_key}"):
+        def _const_eq(a, b):
+            return hmac.compare_digest(
+                a.encode("utf-8", "surrogateescape"),
+                b.encode("utf-8", "surrogateescape"),
+            )
+        if _const_eq(self.headers.get("Authorization", ""),
+                     f"Bearer {self.server.api_key}"):
             return True
-        return hmac.compare_digest(self.headers.get("x-api-key", ""), self.server.api_key)
+        return _const_eq(self.headers.get("x-api-key", ""), self.server.api_key)
 
     def require_auth(self):
         if not self._is_authed():
@@ -11001,6 +11022,11 @@ class APIHandler(BaseHTTPRequestHandler):
                                     "questions with calibrated probabilities and does not generate "
                                     "text. POST /v1/systemone instead.",
                                "model", "unsupported_endpoint")
+            if (path == "/v1/systemone" and not engine_decides(self.server.engine)
+                    and not engine_scores(self.server.engine)):
+                raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
+                                    "cannot score the options of POST /v1/systemone.",
+                               "model", "unsupported_endpoint")
             if path == "/v1/images/generations":
                 self.image_generation(body, request_id)
             elif path == "/v1/images/edits":
@@ -11117,6 +11143,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     # evicted. Forget it, so the next request takes it anew.
                     self.server.pinned_prefixes.pop(cache_slot, None)
                 scored = []
+                # An option that starts as another does ("1" and "10", "merge" and "merge
+                # later") holds the shorter one's tokens plus more, so on its tokens alone it
+                # can never score above it. Where the answer ends is then part of the answer:
+                # each option of such a set is read with a newline after it, and that token's
+                # log-probability counts too (#3422). Sets without such a pair are read as
+                # before.
+                end = "\n" if any(a != b and b.startswith(a) for a in choices for b in choices) else ""
                 for option in choices:
                     # Il cliente se n'e andato: smettere subito invece di
                     # macinare le opzioni restanti per nessuno. Con una sola
@@ -11125,7 +11158,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     # al timeout -- e' cosi che sono usciti i primi 429.
                     if self.client_disconnected():
                         raise ClientCancelled()
-                    _, tail = score(prefix + " " + option, False)
+                    _, tail = score(prefix + " " + option + end, False)
                     rows = [e for e in tail if e["pos"] >= n_prefix and e["logprob"] is not None]
                     if not rows:
                         raise APIError(502, "The engine returned no log probabilities for an "
@@ -11559,6 +11592,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                          cancelled=self.client_disconnected, reference=reference)
             except image_engine.ImageCancelled:
                 raise ClientCancelled() from None
+            except image_engine.ImagePromptError as error:
+                raise APIError(400, str(error), error.param, "invalid_value") from None
             except image_engine.ImageEngineError as error:
                 raise APIError(500, f"The image engine failed: {error}", None, "engine_error",
                                "server_error") from None
@@ -11674,6 +11709,13 @@ class APIHandler(BaseHTTPRequestHandler):
                                       "param": None, "code": "cancelled"}})
             write(b"data: [DONE]\n\n")
             raise ClientCancelled() from None       # counted as cancelled, not completed
+        except image_engine.ImagePromptError as error:
+            if not state["started"]:
+                raise APIError(400, str(error), error.param, "invalid_value") from None
+            event("error", {"error": {"message": str(error), "type": "invalid_request_error",
+                                      "param": error.param, "code": "invalid_value"}})
+            write(b"data: [DONE]\n\n")
+            return
         except image_engine.ImageEngineError as error:
             if not state["started"]:
                 raise APIError(500, f"The image engine failed: {error}", None, "engine_error",
@@ -11753,7 +11795,11 @@ class APIHandler(BaseHTTPRequestHandler):
             return error_object(error)
         kind = ANTHROPIC_ERROR_TYPES.get(
             error.status, "api_error" if error.status >= 500 else "invalid_request_error")
-        return {"type": "error", "error": {"type": kind, "message": error.message}}
+        message = error.message
+        if error.code == "context_length_exceeded" and getattr(error, "context", None):
+            used, limit = error.context
+            message = f"prompt is too long: {used} tokens > {limit} maximum"
+        return {"type": "error", "error": {"type": kind, "message": message}}
 
     def _generation_request_options(self, body, chat):
         """The request's generation options, validated, with no work admitted and no engine
@@ -12621,6 +12667,7 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tools"] = tools
         if tool_choice is not None:
             translated["tool_choice"] = tool_choice
+        validate_tools_and_choice(translated)
         if tool_choice == "none":
             tools = None
         add_generation_prompt = resolve_generation_prompt(messages, body)
@@ -12742,12 +12789,15 @@ class APIHandler(BaseHTTPRequestHandler):
                     request_id, queue_headers)
                 return
 
-            if not self._early_stream:   # else they went out while the request waited (_QueueHeartbeat)
-                self._send_stream_headers(request_id, queue_headers)
-            connected = [True]
+            connected = [False]
+            stream_started = [False]
+            ka_thread = [None]
             write_lock = threading.Lock()
             last_write = [time.time()]
             ka_stop = threading.Event()
+            text_index = 1 if enable_thinking else 0
+            stream_state = {"thinking_closed": not enable_thinking,
+                            "text_started": not enable_thinking, "blank": ""}
 
             def send_event(name, payload):
                 if not connected[0]:
@@ -12770,23 +12820,30 @@ class APIHandler(BaseHTTPRequestHandler):
                     if time.time() - last_write[0] >= 10.0:
                         send_event("ping", {"type": "ping"})
 
-            send_event("message_start", {"type": "message_start", "message": {
-                "id": message_id, "type": "message", "role": "assistant",
-                "model": self.server.model_id, "content": [], "stop_reason": None,
-                "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
-            text_index = 1 if enable_thinking else 0
-            stream_state = {"thinking_closed": not enable_thinking,
-                            "text_started": not enable_thinking, "blank": ""}
-            if enable_thinking:
-                send_event("content_block_start", {"type": "content_block_start", "index": 0,
-                    "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
-            else:
-                send_event("content_block_start", {"type": "content_block_start", "index": 0,
-                                                   "content_block": {"type": "text", "text": ""}})
-            ka_thread = threading.Thread(target=keepalive, daemon=True)
-            ka_thread.start()
-            stream_cleanup.callback(ka_thread.join, timeout=2)
-            stream_cleanup.callback(ka_stop.set)
+            def start_stream(_accept_info=None):
+                if stream_started[0]:
+                    return
+                stream_started[0] = True
+                if not self._early_stream:   # else they went out while the request waited (_QueueHeartbeat)
+                    self._send_stream_headers(request_id, queue_headers)
+                self._stream_opened = True
+                connected[0] = True
+                last_write[0] = time.time()
+                prompt_tokens = (_accept_info or {}).get("prompt_tokens") or 0
+                send_event("message_start", {"type": "message_start", "message": {
+                    "id": message_id, "type": "message", "role": "assistant",
+                    "model": self.server.model_id, "content": [], "stop_reason": None,
+                    "stop_sequence": None, "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}}})
+                if enable_thinking:
+                    send_event("content_block_start", {"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+                else:
+                    send_event("content_block_start", {"type": "content_block_start", "index": 0,
+                                                       "content_block": {"type": "text", "text": ""}})
+                ka_thread[0] = threading.Thread(target=keepalive, daemon=True)
+                ka_thread[0].start()
+                stream_cleanup.callback(ka_thread[0].join, timeout=2)
+                stream_cleanup.callback(ka_stop.set)
 
             raw = []
             sideband = ToolSideband(ARCH == "kimi" and bool(tools), stop_sequences,
@@ -12842,6 +12899,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     initial_thinking=starts_in_reasoning(enable_thinking, add_generation_prompt))
 
             def on_text(chunk):
+                start_stream()
                 raw.append(chunk)
                 (split.feed if split else emit_answer)(chunk)
 
@@ -12853,9 +12911,11 @@ class APIHandler(BaseHTTPRequestHandler):
             channels = chat_channels(stop_filter.feed)   # Muse Spark's messages first
             stats = self.server.generate(
                 prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                lambda: not connected[0], grammar=grammar, stopped=generation_stopped,
+                lambda: (not connected[0]) if stream_started[0] else self.client_disconnected(),
+                grammar=grammar, stopped=generation_stopped, on_accept=start_stream,
                 **({"on_tool": sideband.feed} if sideband.enabled else {}),
                 **({"image": image} if image is not None else {}), **extension)
+            start_stream()
             if channels:
                 channels.finish()
             stop_filter.finish()
@@ -12866,7 +12926,8 @@ class APIHandler(BaseHTTPRequestHandler):
             if tool_text:
                 tool_text.finish()
             ka_stop.set()
-            ka_thread.join(timeout=2)
+            if ka_thread[0] is not None:
+                ka_thread[0].join(timeout=2)
             if stream_state["text_started"]:
                 send_event("content_block_stop", {"type": "content_block_stop",
                                                   "index": text_index})

@@ -140,8 +140,25 @@ class Screen:
     def screen(self):
         return "\n".join("".join(row).rstrip() for row in self.grid.cells)
 
-    def type(self, data):
-        os.write(self.fd, data.encode() if isinstance(data, str) else data)
+    def type(self, data, seconds=30):
+        """Written in pieces, reading what the TUI writes meanwhile: a pseudo-terminal's input queue is small
+        (about 1 KB on macOS), and a TUI blocked on a full output queue stops reading its input, so one blocking
+        write of a long paste waited on the TUI while the TUI waited on us."""
+        import fcntl
+        data = data.encode() if isinstance(data, str) else data
+        flags = fcntl.fcntl(self.fd, fcntl.F_GETFL)
+        fcntl.fcntl(self.fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        end = time.time() + seconds
+        try:
+            while data:
+                try:
+                    data = data[os.write(self.fd, data[:1024]):]
+                except BlockingIOError:
+                    if time.time() > end:
+                        raise AssertionError("the TUI stopped reading its input: %d bytes left" % len(data))
+                    self.pump(0.02)
+        finally:
+            fcntl.fcntl(self.fd, fcntl.F_SETFL, flags)
 
     def close(self, seconds=5):
         end = time.time() + seconds
@@ -607,6 +624,17 @@ class TuiInteractionTest(unittest.TestCase):
         self.assertTrue(s.wait_shows("fake server"), s.screen())
         self.assertEqual(messages(FakeServer.seen),
                          [[{"role": "user", "content": "line one\nline two\nline three\nline four"}]])
+        self.quit(s)
+
+    def test_a_long_paste_is_sent_whole(self):
+        # #3484: the input held 4095 bytes and dropped the rest of a paste without a word
+        s, _ = self.serve(FakeServer)
+        text = "".join("line %05d of a pasted log\n" % i for i in range(500)).rstrip("\n")   # ~13 KB
+        s.type("\x1b[200~" + text + "\x1b[201~")
+        s.pump(0.5)
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s, 20), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text)
         self.quit(s)
 
     def test_words_and_lines_in_the_input(self):

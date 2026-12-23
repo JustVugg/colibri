@@ -131,6 +131,13 @@ class ClusterWorkerReRegisterTests(unittest.TestCase):
             def start(self):
                 self.target()
 
+        class Engine:                           # listening at once, then exits 0
+            def __init__(self, *_a, **_kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *_exc): return False
+            def wait(self): return 0
+            def kill(self): pass
+
         a = types.SimpleNamespace(model="/m", cap=24, ebits=8, dbits=8, port=9100,
                                   layers="all", coordinator=f"http://{host}:{port}",
                                   advertise_host="10.0.0.2", node_id="mac-a")
@@ -141,7 +148,8 @@ class ClusterWorkerReRegisterTests(unittest.TestCase):
                     mock.patch.object(coli, "env_for", return_value={}), \
                     mock.patch.object(coli, "threading",
                                       types.SimpleNamespace(Event=Ticks, Thread=Inline)), \
-                    mock.patch.object(coli.subprocess, "call", return_value=0), \
+                    mock.patch.object(coli.subprocess, "Popen", Engine), \
+                    mock.patch.object(coli, "wait_for_listen", return_value=True), \
                     mock.patch("builtins.print"):
                 coli.cmd_cluster_worker(a)
             self.assertEqual(servers[-1].registry.expert_endpoints(), ["10.0.0.2:9100"])

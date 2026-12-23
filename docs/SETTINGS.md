@@ -51,8 +51,8 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `--cap` | `0` (auto) | `<cap>` argv | Expert-cache cap (starting point; see `CAP_RAISE`). `0` lets the engine pick: `8` historically, `1` on Metal + macOS when the model volume measures fast (F_NOCACHE probe ≥ `COLI_SSD_FAST_GBS`, cached in `<model>/.coli_ssd` — #379). An explicit value always wins. |
 | `--ngen` | `1024` for `run`; for a chat server (`serve`, `web`, `chat`) none: a response may run to the end of the context | `NGEN` | Max tokens to generate. A reasoning model's turn is its reasoning plus its answer, so a chat server leaves the ceiling to the context (#382); `--ngen` sets one. |
 | `--temp` | none (`0`=greedy; engine default 1.0) | `TEMP` | Sampling temperature. |
-| `--topp` | `0` | `TOPP` | Top-p filter. |
-| `--topk` | `0` | `TOPK` | Top-k filter. |
+| `--topp` | `0` | `TOPP` | Adaptive expert routing (not sampling): keep each token's routed experts up to this cumulative gate weight. Sampling's top-p is `NUCLEUS`. |
+| `--topk` | `0` | `TOPK` | Routed experts per token (not sampling): overrides the model's `num_experts_per_tok`. |
 | `--repin` | `0` | `REPIN` | Re-pin experts every N tokens. |
 | `--policy` | `quality` | `COLI_POLICY` | `quality` \| `balanced` \| `experimental-fast`. |
 | `--gpu` | `None` | `COLI_GPU(S)` | `auto`, `none`, or a device list like `0,1`. On a Vulkan build without CUDA: `COLI_VULKAN=1` and `COLI_VK_DEV` (a second index: `COLI_VK_DEV2`), at most two devices; `none` also sets `COLI_VULKAN=0`. |

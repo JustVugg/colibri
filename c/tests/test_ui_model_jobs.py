@@ -35,6 +35,23 @@ class ModelJobIdentityTests(unittest.TestCase):
             self.assertRegex(job['id'], r'^[0-9a-f]+$')
             self.assertEqual(job['started'], 1700000000.123)
 
+    def test_a_second_start_of_one_model_returns_the_running_job(self):
+        # #3425: two starts appended to one .part, and the corrupt file was reported done
+        started = []
+        entry = SimpleNamespace(id='m', name='m', repo='fixture/m', revision='main', include=(),
+                                exclude=(), post_install=())
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(models, 'roots', return_value=[tmp]), \
+                patch.object(models.setup_catalog, 'by_id', return_value=entry), \
+                patch.object(models, 'threading', SimpleNamespace(
+                    Thread=lambda **kw: SimpleNamespace(start=lambda: started.append(kw)))):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                jobs = list(pool.map(lambda _: models.start_catalog_download('m'), range(8)))
+            self.assertEqual(len({j['id'] for j in jobs}), 1)
+            self.assertEqual(len(started), 1)
+            jobs[0]['state'] = 'error'   # a finished job does not hold the place
+            self.assertNotEqual(models.start_catalog_download('m')['id'], jobs[0]['id'])
+
     def test_http_downloads_in_same_millisecond_list_and_cancel_independently(self):
         parked = threading.Event()
         condition = threading.Condition()

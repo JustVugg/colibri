@@ -4646,9 +4646,17 @@ static void gguf_map_experts(Model *m) {
             x->packed = gguf_mark(&g_gg, nm);
             x->tg = (int)tt[3 * i]; x->tu = (int)tt[3 * i + 1]; x->td = (int)tt[3 * i + 2];
             x->eb_g = (int64_t)bb[3 * i]; x->eb_u = (int64_t)bb[3 * i + 1]; x->eb_d = (int64_t)bb[3 * i + 2]; x->stride = (int64_t)ss[i];
-            int ok = x->packed && x->packed->ne[0] == x->stride && x->packed->ne[1] == c->n_experts &&
-                     x->eb_g == gq_row_bytes(x->tg, q36_eh(c)) * c->inter && x->eb_u == gq_row_bytes(x->tu, q36_eh(c)) * c->inter &&
-                     x->eb_d == gq_row_bytes(x->td, c->inter) * q36_eh(c) && x->eb_g + x->eb_u + x->eb_d <= x->stride;
+            for (int k = 0; k < 3; k++)
+                if (!gguf_file_type_ok((int)tt[3 * i + k])) {
+                    fprintf(stderr, "colibri container: layer %d expert matrix %d: type %d (%s) is not one a file holds\n",
+                            i, k, (int)tt[3 * i + k], gq_type_name((int)tt[3 * i + k]));
+                    exit(1);
+                }
+            /* gate and up are [inter, eh], down [eh, inter]; each fits what the slot has left */
+            int ok = x->packed && gguf_packed_tensor_ok(x->packed, ss[i]) && x->packed->ne[1] == c->n_experts &&
+                     gguf_packed_matrix_ok(x->tg, q36_eh(c), c->inter, bb[3 * i], ss[i]) &&
+                     gguf_packed_matrix_ok(x->tu, q36_eh(c), c->inter, bb[3 * i + 1], ss[i] - bb[3 * i]) &&
+                     gguf_packed_matrix_ok(x->td, c->inter, q36_eh(c), bb[3 * i + 2], ss[i] - bb[3 * i] - bb[3 * i + 1]);
             if (!ok) { fprintf(stderr, "colibri container: layer %d expert tensor disagrees with its declared layout\n", i); exit(1); }
             int64_t tot = x->eb_g + x->eb_u + x->eb_d;
             if (tot > m->gqe_max) m->gqe_max = tot;

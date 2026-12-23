@@ -106,6 +106,7 @@ typedef struct {
     float **owned_ptrs;
     int n_owned;
     int cap_owned;
+    int bad_shape;                      /* hy4_vision_load_gguf: a tensor not the size its config gives */
 } Hy4VisionTower;
 
 static inline Hy4VisionCfg hy4_vision_cfg_default(void) {
@@ -556,11 +557,19 @@ static void hy4_vision_free(Hy4VisionTower *vt) {
     memset(vt, 0, sizeof(*vt));
 }
 
+/* want: the element count the config gives the tensor; the forward pass reads that many, so a
+ * tensor of another size is refused (vt->bad_shape) rather than read past */
 static const float *hy4v_gguf_load_tensor(Hy4VisionTower *vt, const gguf_ctx *g,
-                                          const char *name, int required) {
+                                          const char *name, int64_t want) {
     const gguf_tensor *t = gguf_mark(g, name);
     if (!t) return NULL;
     int64_t numel = t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
+    if (numel != want) {
+        fprintf(stderr, "[hy4] mmproj tensor %s has %lld elements, its config gives %lld\n",
+                name, (long long)numel, (long long)want);
+        vt->bad_shape = 1;
+        return NULL;
+    }
     if (numel <= 0) return NULL;
     float *buf = (float *)malloc((size_t)numel * sizeof(float));
     if (!buf) return NULL;
@@ -579,7 +588,6 @@ static const float *hy4v_gguf_load_tensor(Hy4VisionTower *vt, const gguf_ctx *g,
         vt->cap_owned  = new_cap;
     }
     vt->owned_ptrs[vt->n_owned++] = buf;
-    (void)required;
     return buf;
 }
 
@@ -604,7 +612,8 @@ static int hy4_vision_load_gguf(Hy4VisionTower *vt, const char *gguf_path) {
     c->out_hidden = (int)gguf_get_int(&g, "clip.vision.projection_dim", c->out_hidden);
     c->eps        = (float)gguf_get_float(&g, "clip.vision.attention.layer_norm_epsilon", c->eps);
 
-    if (c->heads <= 0 || c->hidden <= 0 || (c->hidden % c->heads) != 0) {
+    if (c->heads <= 0 || c->hidden <= 0 || (c->hidden % c->heads) != 0 ||
+        c->depth < 0 || c->inter <= 0 || c->patch_size <= 0 || c->merge_size <= 0) {
         gguf_close(&g);
         hy4_vision_free(vt);
         return -1;
@@ -634,24 +643,27 @@ static int hy4_vision_load_gguf(Hy4VisionTower *vt, const char *gguf_path) {
         c->out_hidden = (int)(t_mm2->n_dims >= 4 ? t_mm2->ne[3] : t_mm2->ne[1]);
     }
 
-    vt->patch_w   = hy4v_gguf_load_tensor(vt, &g, "v.patch_embd.weight", 1);
-    vt->patch_b   = hy4v_gguf_load_tensor(vt, &g, "v.patch_embd.bias", 0);
-    vt->pos_embd  = hy4v_gguf_load_tensor(vt, &g, "v.position_embd.weight", 0);
-    vt->post_ln_w = hy4v_gguf_load_tensor(vt, &g, "v.post_ln.weight", 0);
-    vt->post_ln_b = hy4v_gguf_load_tensor(vt, &g, "v.post_ln.bias", 0);
+    const int64_t hid = c->hidden, inter = c->inter, pi = c->proj_inter, out = c->out_hidden;
+    const int64_t mm = (int64_t)c->merge_size * c->merge_size, pp = (int64_t)c->patch_size * c->patch_size;
+    vt->patch_w   = hy4v_gguf_load_tensor(vt, &g, "v.patch_embd.weight", hid * c->in_channels * pp);
+    vt->patch_b   = hy4v_gguf_load_tensor(vt, &g, "v.patch_embd.bias", hid);
+    vt->pos_embd  = hy4v_gguf_load_tensor(vt, &g, "v.position_embd.weight",
+                                          (int64_t)c->pos_grid_size * c->pos_grid_size * hid);
+    vt->post_ln_w = hy4v_gguf_load_tensor(vt, &g, "v.post_ln.weight", hid);
+    vt->post_ln_b = hy4v_gguf_load_tensor(vt, &g, "v.post_ln.bias", hid);
 
-    vt->mm_pre_norm_w = hy4v_gguf_load_tensor(vt, &g, "mm.pre_norm.weight", 0);
-    vt->mm_0_w        = hy4v_gguf_load_tensor(vt, &g, "mm.0.weight", 1);
-    vt->mm_0_b        = hy4v_gguf_load_tensor(vt, &g, "mm.0.bias", 0);
-    vt->mm_1_w        = hy4v_gguf_load_tensor(vt, &g, "mm.2.weight", 1);
-    vt->mm_1_b        = hy4v_gguf_load_tensor(vt, &g, "mm.2.bias", 0);
-    vt->image_newline = hy4v_gguf_load_tensor(vt, &g, "mm.image_newline", 0);
+    vt->mm_pre_norm_w = hy4v_gguf_load_tensor(vt, &g, "mm.pre_norm.weight", hid);
+    vt->mm_0_w        = hy4v_gguf_load_tensor(vt, &g, "mm.0.weight", pi * hid * mm);
+    vt->mm_0_b        = hy4v_gguf_load_tensor(vt, &g, "mm.0.bias", pi);
+    vt->mm_1_w        = hy4v_gguf_load_tensor(vt, &g, "mm.2.weight", out * pi);
+    vt->mm_1_b        = hy4v_gguf_load_tensor(vt, &g, "mm.2.bias", out);
+    vt->image_newline = hy4v_gguf_load_tensor(vt, &g, "mm.image_newline", out);
     if (!vt->image_newline) {
-        vt->image_newline = hy4v_gguf_load_tensor(vt, &g, "v.image_newline", 0);
+        vt->image_newline = hy4v_gguf_load_tensor(vt, &g, "v.image_newline", out);
     }
     c->append_newline = (vt->image_newline != NULL) ? 1 : 0;
 
-    if (!vt->patch_w || !vt->mm_0_w || !vt->mm_1_w) {
+    if (vt->bad_shape || !vt->patch_w || !vt->mm_0_w || !vt->mm_1_w) {
         gguf_close(&g);
         hy4_vision_free(vt);
         return -1;
@@ -668,51 +680,51 @@ static int hy4_vision_load_gguf(Hy4VisionTower *vt, const char *gguf_path) {
         for (int b = 0; b < c->depth; b++) {
             Hy4VisionBlock *blk = &vt->blocks[b];
             snprintf(name, sizeof(name), "v.blk.%d.ln1.weight", b);
-            blk->ln1_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+            blk->ln1_w = hy4v_gguf_load_tensor(vt, &g, name, hid);
             snprintf(name, sizeof(name), "v.blk.%d.ln1.bias", b);
-            blk->ln1_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->ln1_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
 
             snprintf(name, sizeof(name), "v.blk.%d.attn_qkv.weight", b);
-            blk->qkv_w = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->qkv_w = hy4v_gguf_load_tensor(vt, &g, name, 3 * hid * hid);
             snprintf(name, sizeof(name), "v.blk.%d.attn_qkv.bias", b);
-            blk->qkv_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->qkv_b = hy4v_gguf_load_tensor(vt, &g, name, 3 * hid);
 
             if (!blk->qkv_w) {
                 snprintf(name, sizeof(name), "v.blk.%d.attn_q.weight", b);
-                blk->q_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+                blk->q_w = hy4v_gguf_load_tensor(vt, &g, name, hid * hid);
                 snprintf(name, sizeof(name), "v.blk.%d.attn_q.bias", b);
-                blk->q_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+                blk->q_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
                 snprintf(name, sizeof(name), "v.blk.%d.attn_k.weight", b);
-                blk->k_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+                blk->k_w = hy4v_gguf_load_tensor(vt, &g, name, hid * hid);
                 snprintf(name, sizeof(name), "v.blk.%d.attn_k.bias", b);
-                blk->k_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+                blk->k_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
                 snprintf(name, sizeof(name), "v.blk.%d.attn_v.weight", b);
-                blk->v_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+                blk->v_w = hy4v_gguf_load_tensor(vt, &g, name, hid * hid);
                 snprintf(name, sizeof(name), "v.blk.%d.attn_v.bias", b);
-                blk->v_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+                blk->v_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
             }
 
             snprintf(name, sizeof(name), "v.blk.%d.attn_out.weight", b);
-            blk->out_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+            blk->out_w = hy4v_gguf_load_tensor(vt, &g, name, hid * hid);
             snprintf(name, sizeof(name), "v.blk.%d.attn_out.bias", b);
-            blk->out_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->out_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
 
             snprintf(name, sizeof(name), "v.blk.%d.ln2.weight", b);
-            blk->ln2_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+            blk->ln2_w = hy4v_gguf_load_tensor(vt, &g, name, hid);
             snprintf(name, sizeof(name), "v.blk.%d.ln2.bias", b);
-            blk->ln2_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->ln2_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
 
             snprintf(name, sizeof(name), "v.blk.%d.ffn_up.weight", b);
-            blk->fc1_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+            blk->fc1_w = hy4v_gguf_load_tensor(vt, &g, name, inter * hid);
             snprintf(name, sizeof(name), "v.blk.%d.ffn_up.bias", b);
-            blk->fc1_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->fc1_b = hy4v_gguf_load_tensor(vt, &g, name, inter);
 
             snprintf(name, sizeof(name), "v.blk.%d.ffn_down.weight", b);
-            blk->fc2_w = hy4v_gguf_load_tensor(vt, &g, name, 1);
+            blk->fc2_w = hy4v_gguf_load_tensor(vt, &g, name, hid * inter);
             snprintf(name, sizeof(name), "v.blk.%d.ffn_down.bias", b);
-            blk->fc2_b = hy4v_gguf_load_tensor(vt, &g, name, 0);
+            blk->fc2_b = hy4v_gguf_load_tensor(vt, &g, name, hid);
 
-            if (!blk->ln1_w || (!blk->qkv_w && (!blk->q_w || !blk->k_w || !blk->v_w)) ||
+            if (vt->bad_shape || !blk->ln1_w || (!blk->qkv_w && (!blk->q_w || !blk->k_w || !blk->v_w)) ||
                 !blk->out_w || !blk->ln2_w || !blk->fc1_w || !blk->fc2_w) {
                 gguf_close(&g);
                 hy4_vision_free(vt);

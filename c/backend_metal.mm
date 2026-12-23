@@ -1274,6 +1274,12 @@ extern "C" int coli_metal_matmul(ColiMetalTensor **tp, float *y, const float *x,
     [e setBytes:&NT length:4 atIndex:8]; [e setBytes:&gs length:4 atIndex:9];
     [e dispatchThreadgroups:MTLSizeMake(((size_t)NT+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {   /* y untouched: the caller's CPU path computes it (#3486) */
+      fprintf(stderr,"[metal] matmul command buffer failed (status=%ld): %s\n",
+              (long)cb.status,
+              cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
+      return 0;
+    }
     memcpy(y, [by contents], (size_t)S*O*sizeof(float));
   }
   return 1;
