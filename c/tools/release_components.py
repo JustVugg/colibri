@@ -220,7 +220,8 @@ def cmd_terminal(a):
         shutil.copytree(os.path.join(c_dir, "profiles"), os.path.join(app, "profiles"))
     ui = os.path.join(a.repo, "ui")
     os.makedirs(os.path.join(app, "ui"))
-    for f in ("index.html", "server.py", "agents.py", "responses_shim.py", "web.py", "models.py", "docs.py", "README.md"):
+    for f in ("index.html", "server.py", "agents.py", "responses_shim.py", "web.py", "models.py", "docs.py", "app.py",
+              "README.md"):
         if os.path.isfile(os.path.join(ui, f)):
             shutil.copy2(os.path.join(ui, f), os.path.join(app, "ui", f))
     tui = os.path.join(c_dir, "colibri-tui" + (".exe" if win else ""))
