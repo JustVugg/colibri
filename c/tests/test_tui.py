@@ -140,8 +140,25 @@ class Screen:
     def screen(self):
         return "\n".join("".join(row).rstrip() for row in self.grid.cells)
 
-    def type(self, data):
-        os.write(self.fd, data.encode() if isinstance(data, str) else data)
+    def type(self, data, seconds=30):
+        """Written in pieces, reading what the TUI writes meanwhile: a pseudo-terminal's input queue is small
+        (about 1 KB on macOS), and a TUI blocked on a full output queue stops reading its input, so one blocking
+        write of a long paste waited on the TUI while the TUI waited on us."""
+        import fcntl
+        data = data.encode() if isinstance(data, str) else data
+        flags = fcntl.fcntl(self.fd, fcntl.F_GETFL)
+        fcntl.fcntl(self.fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        end = time.time() + seconds
+        try:
+            while data:
+                try:
+                    data = data[os.write(self.fd, data[:1024]):]
+                except BlockingIOError:
+                    if time.time() > end:
+                        raise AssertionError("the TUI stopped reading its input: %d bytes left" % len(data))
+                    self.pump(0.02)
+        finally:
+            fcntl.fcntl(self.fd, fcntl.F_SETFL, flags)
 
     def close(self, seconds=5):
         end = time.time() + seconds
