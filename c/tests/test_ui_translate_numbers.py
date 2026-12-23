@@ -8,6 +8,7 @@ own translation code, read from index.html, under node.
 import json
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -24,8 +25,12 @@ def translate(lang, numbers, texts=()):
         + code + "\n" + nf
         + "\nprocess.stdout.write(JSON.stringify([numbers.map(n=>[nf(n),tr(nf(n)+' caratteri')]),texts.map(tr)]));\n"
     )
-    out = subprocess.run(["node", "-e", script], input=json.dumps([lang, numbers, list(texts)]), capture_output=True,
-                         text=True, encoding="utf-8", check=True)
+    # a file, not `node -e`: one argument holds at most 128 KiB on Linux, and the page's translations are more
+    with tempfile.TemporaryDirectory() as d:
+        js = Path(d) / "tr.js"
+        js.write_text(script, encoding="utf-8")
+        out = subprocess.run(["node", str(js)], input=json.dumps([lang, numbers, list(texts)]), capture_output=True,
+                             text=True, encoding="utf-8", check=True)
     return json.loads(out.stdout)
 
 
