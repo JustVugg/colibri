@@ -51,21 +51,31 @@ typedef struct {
     /* a picture's rows (the vision tower's, dim wide) at the prompt's [IMG] positions: vis_map[pos] the row,
      * -1 the token's own embedding; NULL none */
     const float *vis_rows; const int *vis_map; int vis_len;
+    int advise;   /* nc_advise_on: set once the shards are mapped */
 } NcModel;
-/* NC_ADVISE (on): an expert about to be read asked of the OS whole. The shards are mapped, so one the page cache does not
+/* NC_ADVISE: an expert about to be read asked of the OS whole. The shards are mapped, so one the page cache does not
  * hold is otherwise read a fault at a time, by the thread that copies or multiplies it; asked for as soon as the router
- * has picked, a step's missing experts are read side by side. Only advice: the bytes are the mapping's either way */
-static inline int nc_advise_on(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NC_ADVISE"); on = !e || atoi(e); }
-    return on;
+ * has picked, a step's missing experts are read side by side. Only advice: the bytes are the mapping's either way.
+ * Unset, on only when the shards are more than 85% of the RAM (nc_advise_pick): where the page cache holds them all
+ * the calls only cost (Mistral 5 Nano, RTX PRO 4000 with 62 GB of RAM: decode 62.8-66.1 tok/s on, 65.3-67.6 off) */
+static inline int nc_advise_on(const NcModel *m) { return m->advise; }
+static inline int nc_advise_pick(size_t shard_bytes) {
+    const char *e = getenv("NC_ADVISE");
+    if (e && *e) return atoi(e) != 0;
+#if !defined(_WIN32) && defined(_SC_PHYS_PAGES)
+    const long pages = sysconf(_SC_PHYS_PAGES), pg = sysconf(_SC_PAGESIZE);
+    return pages > 0 && pg > 0 && (double)shard_bytes > 0.85 * (double)pages * (double)pg;
+#else
+    (void)shard_bytes;
+    return 0;
+#endif
 }
 static inline void nc_advise(const NcModel *m, const Expert *x) {
 #if !defined(_WIN32) && defined(MADV_WILLNEED)
     const uint8_t *const p[4] = {x->w1, x->s1, x->w2, x->s2};
     const size_t o = (size_t)m->einter, l = (size_t)m->lat, n[4] = {o * (l / 2), o * (l / 32), l * (o / 2), l * (o / 32)};
     const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-    if (!nc_advise_on()) return;
+    if (!nc_advise_on(m)) return;
     for (int i = 0; i < 4;) {   /* the pieces that follow one another in the file in one call: all four in the release's */
         const uint8_t *a = p[i]; size_t len = n[i++];
         while (i < 4 && p[i] == a + len) len += n[i++];
@@ -122,7 +132,7 @@ void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int
  * engine cannot link; Linux: libnemochonk_gpu.so, to check the same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
-#define NC_GPU_ABI 2
+#define NC_GPU_ABI 3
 typedef struct {
     void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
     void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);

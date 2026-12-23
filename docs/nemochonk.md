@@ -101,7 +101,7 @@ over the bus or computed on the CPU, the share set from the link measured at sta
 (`NC_GPU_SHARE`). The picks of a MoE block are made before its mixer, so its missing experts
 load during it. An expert that neither the card nor the page cache holds is asked of the OS whole as soon
 as it is picked, a step's missing ones side by side (`NC_ADVISE`), not read from the mapping a fault at a
-time.
+time. This is on only when the shards are more than 85% of the RAM: when the page cache holds them all, the calls only cost.
 
 When every expert fits on the card, a table on the card says where each one is. The step then
 runs without waiting on the host, captured as CUDA graphs between attention blocks.

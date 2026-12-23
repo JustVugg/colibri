@@ -1608,7 +1608,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         else miss[nm++] = k;
         slot[k] = s;
     }
-    if (nm && nc_advise_on()) {   /* the card's share and the CPU's */
+    if (nm && nc_advise_on(m)) {   /* the card's share and the CPU's */
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nm; i++) nc_advise(m, &m->b[bi].ex[ids[miss[i]]]);
     }

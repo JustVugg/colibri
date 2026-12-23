@@ -11,7 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   hold was read a fault at a time by the thread that copied or multiplied it. The engine now asks the OS for a step's
   missing experts (`MADV_WILLNEED`) as soon as the router has picked them, in decode and in the prompt, on the card's
   path and the CPU's. Mistral 5 Nano on an RTX 4070 12 GB with 27 GB of RAM: decode 6.18 -> 9.57 tok/s, a 1577-token
-  prompt 37.6 -> 25.0 s, the same text (docs/experiments/nemochonk-advise-2026-12-23.md). `NC_ADVISE=0` turns it off.
+  prompt 37.6 -> 25.0 s, the same text (docs/experiments/nemochonk-advise-2026-12-23.md). On by itself only when the shards are more than 85% of the RAM: with the whole model in the page cache (62 GB of RAM, RTX PRO 4000) the calls cost 2-3% of the decode. `NC_ADVISE=0` or `1` forces it.
 - **NemoChonk: the prefix store.** `coli serve`, `chat` and `web` keep every prompt Mistral 5 Nano reads by content
   (`prefix_store.h`, as the other engines do): a new conversation on the same system prompt and tools, or one back
   after another took the slot, reads only what is new. The attention rows go straight between the card and the store

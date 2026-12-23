@@ -175,6 +175,10 @@ static void load(const char *dir) {
         if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
         g_base[f] = (uint8_t *)d;
     }
+    { size_t sb = 0; for (int f = 0; f < g_S.nfd; f++) sb += (size_t)g_S.sizes[f];
+      M.advise = nc_advise_pick(sb);
+      if (getenv("NC_ADVISE") == NULL && M.advise)
+          fprintf(stderr, "nemochonk: the shards (%.1f GB) are more than 85%% of the RAM: missing experts asked of the OS whole (NC_ADVISE=0 off)\n", sb / 1e9); }
     M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
         char c = pat[i];
@@ -413,7 +417,7 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
         ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
     }
     for (int k = 0; k < K; k++) { w[k] = w[k] / sum * M.rscale; g_routes[k] = ids[k]; }
-    if (nc_advise_on()) {
+    if (nc_advise_on(&M)) {
         #pragma omp parallel for schedule(dynamic, 1)
         for (int k = 0; k < K; k++) nc_advise(&M, &B->ex[ids[k]]);
     }
