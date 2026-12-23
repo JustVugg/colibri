@@ -1091,8 +1091,8 @@ int main(int argc, char **argv) {
     load(dir); g_dir = dir;
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
+    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);   /* run_serve's too, on the CPU build */
 #ifdef NC_CUDA
-    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
 #ifdef NC_GPU_DLL
