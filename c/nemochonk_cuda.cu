@@ -2281,6 +2281,26 @@ extern "C" void nc_cuda_state(NcModel *m, int op) {
     g_vw_n = 0;
 }
 
+extern "C" int nc_cuda_cache(NcModel *m, int bi, NcCache out[4]) {
+    const Block *B = &m->b[bi]; DBlock *d = &D.b[bi];
+    CK(cudaStreamSynchronize(D.st));
+    if (B->mixer == 'M') {
+        out[0] = {d->st, (size_t)m->gH * m->gdv * m->gdk * 4}; out[1] = {d->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = {d->hk, (size_t)B->wk.O * 3 * 4}; out[3] = {d->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    const size_t e = D.kv16 ? 2 : 4;
+    out[0] = {d->kc, B->wk.O * e}; out[1] = {d->vc, B->wv.O * e};
+    if (!d->ik8) return 2;
+    out[2] = {d->ik8, 128}; out[3] = {d->iks, 4};
+    return 4;
+}
+extern "C" void nc_cuda_cache_copy(void *host, void *cache, size_t n, int out) {   /* on the engine's stream, as nc_cuda_state */
+    if (out) CK(cudaMemcpyAsync(host, cache, n, cudaMemcpyDeviceToHost, D.st));
+    else CK(cudaMemcpyAsync(cache, host, n, cudaMemcpyHostToDevice, D.st));
+    CK(cudaStreamSynchronize(D.st));
+}
+
 extern "C" void nc_cuda_keep(NcModel *m, int n) {
     if (g_vw_pos0 < 0 || n < 1 || n > g_vw_n) return;
     if (n < g_vw_n)
@@ -3406,6 +3426,7 @@ extern "C" NC_EXPORT int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
     gpu->keep = nc_cuda_keep; gpu->mtp = nc_cuda_mtp; gpu->state = nc_cuda_state; gpu->prefill = nc_cuda_prefill;
     gpu->warm = nc_cuda_warm; gpu->save_usage = nc_cuda_save_usage;
     gpu->vis_mm = nc_cuda_vis_mm; gpu->vis_attn = nc_cuda_vis_attn; gpu->vis_free = nc_cuda_vis_free;
+    gpu->cache = nc_cuda_cache; gpu->cache_copy = nc_cuda_cache_copy;
     return 1;
 }
 #endif

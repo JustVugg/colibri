@@ -102,6 +102,12 @@ void nc_cuda_keep(NcModel *m, int n);
 int  nc_cuda_mtp(NcModel *m, const int *toks, int t, int pos0);
 void nc_cuda_state(NcModel *m, int op);   /* the recurrent state: 0 zeroed, 1 kept aside, 2 back from it */   /* the MTP head over t positions from pos0 (the last step's states, the tokens after them): the last one's draft */   /* after a verify step with save: its first n tokens kept, the GDP state after them */
 void nc_cuda_prefill(NcModel *m, const int *toks, int n);   /* the prompt's rows in chunks, from m->pos */
+/* block bi's caches where the backend keeps them, for the prefix store (nemochonk.c nc_ps_*). An attention block:
+ * the K and V rows and, with an indexer, its keys' codes and scales, row bytes a position. A GDP block: its state and
+ * its three conv histories, row bytes in all. How many; the work in flight on them done first */
+typedef struct { void *base; size_t row; } NcCache;
+int  nc_cuda_cache(NcModel *m, int bi, NcCache out[4]);
+void nc_cuda_cache_copy(void *host, void *cache, size_t n, int out);   /* n bytes of one to the host (out) or back */
 void nc_cuda_warm(NcModel *m, const char *usage_path);        /* the slots filled from the routing history, if any */
 void nc_cuda_save_usage(NcModel *m, const char *usage_path);
 /* the vision tower's y[S, O] = x[S, I] w^T on the card (w bf16 or f32 rows): 1 done, 0 left to the CPU; then freed */
@@ -116,7 +122,7 @@ void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int
  * engine cannot link; Linux: libnemochonk_gpu.so, to check the same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
-#define NC_GPU_ABI 1
+#define NC_GPU_ABI 2
 typedef struct {
     void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
     void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
@@ -135,6 +141,8 @@ typedef struct {
     int  (*vis_mm)(const void *w, int bf16, int O, int I, const float *x, int S, float *y);
     int  (*vis_attn)(const float *q, const float *k, const float *v, float *att, int N, int H, int hd, float scale);
     void (*vis_free)(void);
+    int  (*cache)(NcModel *m, int bi, NcCache out[4]);
+    void (*cache_copy)(void *host, void *cache, size_t n, int out);
 } NcGpu;
 typedef int (*nc_gpu_open_fn)(int abi, const NcHost *host, NcGpu *gpu);
 #ifdef __cplusplus
