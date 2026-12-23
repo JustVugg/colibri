@@ -83,6 +83,10 @@ checkpoint's state is 32 MB. `COLI_PREFIX_STORE_MB` sets the budget (40% of the 
 once the model is loaded, up to 8 GiB, off under 1 GiB), `COLI_PREFIX_STORE=0` turns it off,
 `COLI_PREFIX_LOG=1` says what each request took.
 
+Mistral 5 Nano on an RTX 4070 12 GB with 27 GB of RAM: a new question on a 4200-token system prompt already
+read gives its first token in 2.5 s instead of 21.5, and a conversation back after another took the slot in
+2.0 s instead of 17.4 ([the measurements](experiments/nemochonk-prefix-store-2026-12-23.md)).
+
 `tests/test_nemochonk_prefix_store.py` holds every request that took the store to a fresh engine reading
 the same prompt, each step's top five logits to the last digit on the CPU, on a random model in the
 engine's container. `NC_TEST_CUDA=1` runs it on the card, `NC_TEST_METAL=1` on an Apple GPU: three conversations taking turns on the slot
