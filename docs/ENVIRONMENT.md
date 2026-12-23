@@ -1252,7 +1252,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NCM_DUMP_POS` | 0 | macOS: the position `NCM_DUMP` writes. |
 | `NC_PF_LOG` | off | Set: the prompt's streaming counters and waits on stderr. |
 | `NC_NO_WARM` | off | Set: no warm start (the experts of the usage history are not loaded on the card at start). |
-| `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written at exit. |
+| `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written (after each request when serving, else at exit). |
 | `NC_SCREEN` | 1 | The output head screened with a 4-bit copy, the best rows then computed exactly. 0: the int8 head on every row. |
 | `NC_SCREEN_CHECK` | off | Tests: the screen's picks checked against the full head. |
 | `NC_MTP` | 0 | Drafts a round from the MTP head on the card (1); the text is the same. 0: off (it was not faster on the machines measured). |

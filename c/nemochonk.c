@@ -808,7 +808,7 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
     return NULL;
 }
 
-static int run_serve(Tok *T, int cuda) {
+static int run_serve(Tok *T, int cuda, const char *usage) {
     coli_serve_stdio_init();
     g_cuda = cuda;
     const int vision = nc_has_tower();
@@ -908,6 +908,9 @@ static int run_serve(Tok *T, int cuda) {
         coli_serve_write_done(stdout, cmd.id, &done);
         fprintf(stderr, "nemochonk serve: %d prompt tokens (%d read again from %d) in %.2f s, %d answer tokens %.2f tok/s\n",
                 n, n - from, from, t1 - t0, gen, done.tokens_per_second);
+#ifdef NC_CUDA
+        if (cuda && usage) nc_cuda_save_usage(&M, usage);   /* after the answer went out: Ctrl-C and a service's stop reach this process before the gateway closes its stdin */
+#endif
         coli_serve_command_dispose(&cmd);
         if (cancelled == 2) break;
     }
@@ -980,13 +983,7 @@ int main(int argc, char **argv) {
         if (mtp_depth > 8) mtp_depth = 8;
         g_hf = xm((size_t)M.dim * 4);
     }
-    if (serve) {
-        const int rc = run_serve(&T, cuda);
-#ifdef NC_CUDA
-        if (cuda && !getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage);
-#endif
-        return rc;
-    }
+    if (serve) return run_serve(&T, cuda, getenv("NC_NO_USAGE_SAVE") ? NULL : usage);
     if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
     if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
