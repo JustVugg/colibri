@@ -860,6 +860,35 @@ def _inkling_geometry(config, context, _model_dir):
 
 
 
+# deepseek_v4.c reads a prompt in segments of V4_PREFILL_SEGMENT rows (4096, at least 64:
+# session_generate_impl's prefill loop) and each segment's attention in blocks of V4_PREFILL_CHUNK
+# rows (128, clamped to [1, 128]: target_batch), so the prompt's buffers hold a block or a
+# segment, never the context.
+_DSV4_PREFILL_SEGMENT_ROWS = 4096
+_DSV4_PREFILL_CHUNK_ROWS = 128
+
+
+def _dsv4_env_rows(name, default):
+    """An engine row setting as C's atoi reads it: unset is the default, junk is 0."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip() or 0)
+    except ValueError:
+        return 0
+
+
+def _dsv4_prompt_rows(context):
+    """(segment rows, attention block rows) of one prompt forward, as deepseek_v4.c picks them."""
+    segment = max(64, _dsv4_env_rows("V4_PREFILL_SEGMENT", _DSV4_PREFILL_SEGMENT_ROWS))
+    chunk = _dsv4_env_rows("V4_PREFILL_CHUNK", _DSV4_PREFILL_CHUNK_ROWS)
+    if chunk < 1 or chunk > _DSV4_PREFILL_CHUNK_ROWS:
+        chunk = _DSV4_PREFILL_CHUNK_ROWS
+    segment = min(context, segment)
+    return segment, min(segment, chunk)
+
+
 def _dsv4_geometry(config, context, _model_dir):
     """DeepSeek V4: sliding-window ring + per-layer compressor/indexer states.
 
@@ -878,18 +907,24 @@ def _dsv4_geometry(config, context, _model_dir):
     indexer states scale with ``context / ratio`` and belong in
     context_state_bytes.
 
-    Workspace mirrors the batched-attention scratch set
-    (deepseek_v4.c:2741-2750): qa (q_rank), q (q_width), kv (head_dim),
-    attended (q_width), oa (oa_width), norm (max(q_rank, head_dim)) -- with
-    q_width = heads * head_dim and oa_width = o_groups * o_lora_rank. With
-    batch == context at prefill the peak is the sum of the batch-wide float
-    buffers plus the single norm buffer.
+    Workspace is what a prompt holds besides that state, at the rows the engine
+    gives one forward (_dsv4_prompt_rows): the batched-attention scratch set
+    (coli_v4_attention_window_batch_ref) for one block of rows -- qa (q_rank),
+    q (q_width), kv (head_dim), attended (q_width), oa (oa_width), norm
+    (max(q_rank, head_dim)), with q_width = heads * head_dim and oa_width =
+    o_groups * o_lora_rank -- and the prompt's two arrays of hyper-connection
+    streams (state and next, hc_mult * hidden_size floats a row) for one
+    segment, as the engine's own v4_state_later counts them. A block is 128
+    rows and a segment 4096, so past 4096 tokens the workspace stops growing
+    with the context (it was sized at the whole context's rows: 78 GB at
+    262144 for V4 Flash, against about 0.5 GB the engine takes).
 
     Experts: configured_experts = n_routed_experts.
     """
     layers = _required_int(config, "num_hidden_layers", "deepseek_v4")
     experts = _required_int(config, "n_routed_experts", "deepseek_v4")
-    _required_int(config, "hidden_size", "deepseek_v4")
+    hidden = _required_int(config, "hidden_size", "deepseek_v4")
+    hc_mult = _required_int(config, "hc_mult", "deepseek_v4")
     heads = _required_int(config, "num_attention_heads", "deepseek_v4")
     head_dim = _required_int(config, "head_dim", "deepseek_v4")
     q_rank = _required_int(config, "q_lora_rank", "deepseek_v4")
@@ -919,11 +954,14 @@ def _dsv4_geometry(config, context, _model_dir):
             raise ValueError("deepseek_v4: compress_ratios entries must be "
                              "non-negative integers")
 
-    # Batched-attention scratch (prefill, batch == context).
+    # A prompt's attention scratch for one block of rows, and its hyper-connection
+    # streams (state, next) for one segment.
+    segment_rows, block_rows = _dsv4_prompt_rows(context)
     q_width = heads * head_dim
     oa_width = o_groups * o_rank
-    workspace = (context * (q_rank + 2 * q_width + head_dim + oa_width) +
+    workspace = (block_rows * (q_rank + 2 * q_width + head_dim + oa_width) +
                  max(q_rank, head_dim)) * 4
+    workspace += 2 * segment_rows * hc_mult * hidden * 4
 
     return PlannerGeometry(state, fixed, workspace, experts)
 

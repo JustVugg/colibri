@@ -7818,7 +7818,16 @@ def generation_options(body, limit):
                 temperature = 0.7
         except ValueError:
             temperature = 0.7
-    top_p = 0.9 if top_p is None else top_p
+    if top_p is None:
+        # COLI_TOP_P is the server's top_p for a request that names none, as COLI_TEMP is
+        # its temperature: a model card's sampling (Qwen4: 0.95) set once on the server
+        # for clients that send neither. Unset or outside (0, 1]: 0.9 as before.
+        try:
+            top_p = float(os.environ.get("COLI_TOP_P", "0.9"))
+            if not math.isfinite(top_p) or not 0 < top_p <= 1:
+                top_p = 0.9
+        except ValueError:
+            top_p = 0.9
     if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1:
         raise APIError(400, f"`{maximum_param}` must be a positive integer.", maximum_param)
     if maximum > limit:
