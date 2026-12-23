@@ -729,7 +729,7 @@ static struct {
                                    * down, gt[2 * layer + {0,1}] (the MTP head's at index nl) */
     size_t exp_bytes;             /* one expert on the device */
 } g_vkt;
-static int vk_tier_resident_count(Model *m);
+static int vk_tier_resident_count(Model *m,int *pool);
 static void vk_tier_turn(Model *m);   /* "[VK] tier colibri turn: ..." after a serve turn */
 #ifdef COLI_VULKAN
 static int g_vk_dense;        /* COLI_VK_DENSE=1: run the resident dense matmuls (attention
@@ -12493,9 +12493,12 @@ static void vk_tier_report_run(void){
     if(g_vk_model) XT(report)("run",g_vk_model->hit_pin+g_vk_model->hit_ecache,g_vk_model->miss);
 }
 static void vk_tier_turn(Model *m){ XT(report)("turn",m->hit_pin+m->hit_ecache,m->miss); }
-static int vk_tier_resident_count(Model *m){
-    int n=0; if(!XT(ready)()) return 0;
-    for(int i=0;i<m->c.n_layers;i++) for(int e=0;e<m->c.n_experts;e++) n+=XT(resident)(i,e);
+/* the tier's residents; *pool: those of them in its host pool (RAM) */
+static int vk_tier_resident_count(Model *m,int *pool){
+    int n=0; *pool=0; if(!XT(ready)()) return 0;
+    for(int i=0;i<m->c.n_layers;i++) for(int e=0;e<m->c.n_experts;e++){
+        const int held=XT(map_tier)(i,e); n+=held!=0; *pool+=held==1;
+    }
     return n;
 }
 #ifdef COLI_CUDA

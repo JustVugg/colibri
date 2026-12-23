@@ -3428,6 +3428,9 @@ int vkt_resident(int layer, int eid) {
     return T.on && layer >= 0 && layer < T.c.layers && eid >= 0 && eid < T.c.experts &&
            slot(layer, eid)->state == VS_RESIDENT;
 }
+int vkt_map_tier(int layer, int eid) {
+    return !vkt_resident(layer, eid) ? 0 : slot(layer, eid)->host ? 1 : 2;
+}
 int vkt_ready(void) { return T.on; }
 int vkt_lost(void) { return T.lost; }
 

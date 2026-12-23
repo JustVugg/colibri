@@ -3331,7 +3331,8 @@ static void serve_tiers_emap(Model *m) {
             int tier = 0;
             for (int z = 0; z < lc->n; z++) if (lc->slots[z].eid == e) { tier = 1; break; }
 #ifdef COLI_VULKAN
-            if (vkt_resident(i, e)) tier = 2;   /* on the Vulkan device */
+            int held = vkt_map_tier(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) tier = held;
 #endif
             if (chain) tier = 2;
             tiers[tier]++;
