@@ -203,6 +203,11 @@ static inline int coli_ps_layout(ColiPrefixStore *s, const ColiPsPart *parts, in
     return 1;
 }
 
+/* A part's bytes a into the store's buf (out) or back. An engine whose rows are on a card (nemochonk.c)
+ * defines its own before the include; a save calls it from several threads. */
+#ifndef COLI_PS_COPY
+#define COLI_PS_COPY(buf, a, len, out) memcpy((out) ? (buf) : (a), (out) ? (a) : (buf), len)
+#endif
 /* rows of positions [t0, t0 + n) of every part into buf (out) or from it (!out); t0 a block's
  * start, so a compressed part's rows are its groups [t0 / per, (t0 + n) / per) */
 static inline void coli_ps_rows(const ColiPsPart *parts, int nparts, int t0, int n, char *buf, int out) {
@@ -213,7 +218,7 @@ static inline void coli_ps_rows(const ColiPsPart *parts, int nparts, int t0, int
         if (!len) continue;
         for (int h = 0; h < q->heads; h++) {
             char *a = (char *)q->base + (size_t)h * q->head_stride + (size_t)(t0 / per) * q->row;
-            if (out) memcpy(buf, a, len); else memcpy(a, buf, len);
+            COLI_PS_COPY(buf, a, len, out);
             buf += len;
         }
     }

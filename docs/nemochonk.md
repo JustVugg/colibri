@@ -61,7 +61,33 @@ next turn of the conversation does not run it again and goes on from the state.
 
 The engine keeps the conversation's state between requests. A request that goes on from what
 the engine read goes on from there; one that re-sends the last prompt with more turns goes on
-from a checkpoint kept at that prompt's end. Anything else starts from zero.
+from a checkpoint kept at that prompt's end. Anything else goes on from what the prefix store has
+of it, or starts from zero. `COLI_KV_PREFIX=0` reads every prompt whole.
+
+### Every prompt kept: the prefix store
+
+The GDP blocks carry a recurrence that cannot be wound back, and the engine serves one conversation
+at a time. A new conversation on the same system prompt and tools read its whole prompt again; so did
+a conversation back after another took the slot. `prefix_store.h` keeps the prompts read, as the other
+engines do ([qwen36.md](qwen36.md#the-prefix-store)): the attention blocks' K/V rows and indexer keys in
+blocks of 256 tokens named by their tokens, shared by every prompt that starts with them, and
+checkpoints of the GDP blocks' states and conv histories. A checkpoint is kept where a prompt's
+messages start (`[INST]`) and, once another conversation takes the slot, where the one that leaves
+stood and where its last prompt ended (a client that sends the reply back without its reasoning parts
+there). A request takes the deepest checkpoint its prompt starts with when it reaches further than the
+slot. A picture's prompt neither keeps nor takes anything.
+
+With the K/V on the card, the rows go straight between the card and the store's blocks, in the card's
+format (f16 K/V, fp8 keys: 9.2 KB a token over the 8 attention blocks; 20.5 KB in f32 on the CPU). A
+checkpoint's state is 32 MB. `COLI_PREFIX_STORE_MB` sets the budget (40% of the RAM free above 2.5 GiB
+once the model is loaded, up to 8 GiB, off under 1 GiB), `COLI_PREFIX_STORE=0` turns it off,
+`COLI_PREFIX_LOG=1` says what each request took.
+
+`tests/test_nemochonk_prefix_store.py` holds every request that took the store to a fresh engine reading
+the same prompt, each step's top five logits to the last digit on the CPU, on a random model in the
+engine's container. `NC_TEST_CUDA=1` runs it on the card, `NC_TEST_METAL=1` on an Apple GPU: three conversations taking turns on the slot
+each give, to the last digit, what they give on an engine of their own. Leaving out the GDP state or
+the indexer's keys makes it fail.
 
 ## On the card
 

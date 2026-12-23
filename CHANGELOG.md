@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **NemoChonk: the prefix store.** `coli serve`, `chat` and `web` keep every prompt Mistral 5 Nano reads by content
+  (`prefix_store.h`, as the other engines do): a new conversation on the same system prompt and tools, or one back
+  after another took the slot, reads only what is new. The attention rows go straight between the card and the store
+  in the card's format. `COLI_PREFIX_STORE=0` turns it off; `COLI_KV_PREFIX=0` now turns all reuse off on this engine,
+  and `COLI_LOGIT_DUMP=1` prints its served steps' top five logits.
 - **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
   (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
   residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
