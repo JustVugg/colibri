@@ -62,10 +62,17 @@ __device__ __forceinline__ unsigned nc_byte_perm(unsigned x, unsigned y, unsigne
 #include <chrono>
 #include "nemochonk.h"
 #include "nemochonk_mma.cuh"
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+#include "backend_gpu_compat.h"
+#endif
+#include "cuda_bd.cuh"   /* a GGUF's block decoders (bdf_decode): its IQ and K-quant experts as MXFP4 on the card */
+/* a ggml row's bytes for I weights (the decoders' table: blocks of BD_BLK weights, BD_BYTES bytes each) */
+static size_t gq_row_bytes_t(int t, int I) { return (size_t)I / BD_BLK[t] * BD_BYTES[t]; }
 #ifdef NC_GPU_LIB   /* built as the library the engine loads (nemochonk.h's NcGpu): the CPU experts are the host's */
 static NcHost g_host;
 #define nc_cpu_expert(...) g_host.expert(__VA_ARGS__)
 #define nc_cpu_expert_rows(...) g_host.expert_rows(__VA_ARGS__)
+#define nc_cpu_expert_mx(...) g_host.expert_mx(__VA_ARGS__)
 #endif
 
 /* a kernel's dynamic shared memory past the default 48 KB (CUDA's opt-in). HIP has no such opt-in: the dynamic share is
@@ -86,6 +93,7 @@ struct DBlock {
     float *hq, *hk, *hv, *st, *kc, *vc;
     DMat iq, ik, iw; float *iqn_w, *iqn_b, *ikn_w, *ikn_b, *iks; uint8_t *ik8;   /* the DSA indexer (ik8 null: none) */
     int *slot_of;          /* host: expert -> slot, -1 none */
+    int *ehit, pr_slot, pr_e, pr_on; cudaEvent_t pr_ev;   /* promotion: the CPU's runs an expert, the copy in flight */
 };
 static struct {
     DBlock *b;
@@ -98,6 +106,13 @@ static struct {
     uint8_t *stage; float *h_emb, *h_lat, *h_O, *d_emb, *d_lat, *h_tv, *d_tv; int *h_ti, *d_ti; double gpu_share; long long cpu_n; int q8; uint32_t *use; int split_attn, max_split, attn_tc, gemm_tc, sgemm, gdp2, pf_ahead, stage_pipe, hit_first, free_all, tail_skip, mtm, gemm_db, kv16, ks4, attn_rows, dmma, dmma_dense, dsa_k, dsa_nh; float *ixn, *iqv, *ikv, *iwv, *ilg, *dpart, *dpmd, *iwq; int *isel, *insel; uint8_t *iq8; long long skipped; cudaStream_t cp; cudaEvent_t cp_ev; float *apart, *apmd; int8_t *xq, *hq; float *xqs, *hqs; int *xqsum, *hqsum; int early, scr_on, scr_check, maxo, ysz, same_step, mtp, pair, res, res_want, graph, nmoe_n; int *stab; float *rdev; int8_t *hq2; float *hqs2; int *hqsum2; DMat mlin; float *mne, *mnh, *mn; DMat scr; float *slog, *ccv; int *cci; long long scr_n, scr_bad; cudaEvent_t rt_ev, moe_ev;
     cudaStream_t st;
     long long hits, misses;
+    /* a GGUF's experts of another ggml type (gg): their rows as the file has them, each padded to rw1 / rw2 words (16-byte
+     * steps), staged and uploaded so, then made MXFP4 in their slot on the card (k_gg2mx); tab the decoders' table */
+    int gg, rw1, rw2; size_t gw2o; bd_u32 *gtab;   /* (an expert's two types in its staged slot's last 8 bytes) */
+    /* promotion (NC_PROMOTE=n, 8 by default: on an RTX PRO 4000, 3 promoted so often its host copies cost a 4k prompt's decode 6 %, 16 too rarely for a short one): the misses on the CPU, and an expert the CPU ran n times goes to a slot
+     * on the copy stream behind the step, one a layer at a time, into a slot no step used for 40 clocks; its slot is
+     * the expert's once the copy is done (nc_promo_commit) */
+    int promote; uint8_t *pring; cudaEvent_t pring_ev[4], pr_after; int pring_cur; long long promos;
 } D;
 static void res_on(NcModel *m);
 static const float *g_hrow[4];   /* the last step's tokens' final states (the MTP head's input) */
@@ -1573,6 +1588,27 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { const char *e = getenv("NC_PAIR"); D.pair = !e || atoi(e); }
     /* the expert slots: what the card has left, less a margin, or cache_gb */
     D.slot_bytes = (size_t)m->einter * (m->lat / 2) + (size_t)m->einter * (m->lat / 32) + (size_t)m->lat * (m->einter / 2) + (size_t)m->lat * (m->einter / 32);
+    for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) {   /* a GGUF's experts of other ggml types: raw rows, MXFP4 on the card */
+        const Block *B = &m->b[i];
+        static const int host_mx = getenv("NC_GG_HOSTMX") && atoi(getenv("NC_GG_HOSTMX"));   /* MXFP4's reorder on the host */
+        if (B->ffn != 'E' || !B->ex || B->ex[0].s1 || (host_mx && B->ex[0].t1 == 39 && B->ex[0].t2 == 39)) continue;
+        for (int e = 0; e < m->nexp; e++) {
+            const Expert *X = &B->ex[e];
+            if (!bd_fmt_ok(100 + X->t1) || !bd_fmt_ok(100 + X->t2) || m->lat % BD_BLK[X->t1] || m->einter % BD_BLK[X->t2]) {
+                fprintf(stderr, "nemochonk cuda: expert ggml types %d/%d have no decoder on the card\n", X->t1, X->t2); return 1;
+            }
+            D.gg = 1;
+            D.rw1 = std::max(D.rw1, (int)((gq_row_bytes_t(X->t1, m->lat) + 15) / 16 * 4));
+            D.rw2 = std::max(D.rw2, (int)((gq_row_bytes_t(X->t2, m->einter) + 15) / 16 * 4));
+        }
+    }
+    if (D.gg) {
+        D.gw2o = (size_t)m->einter * D.rw1 * 4;
+        D.slot_bytes = std::max(D.slot_bytes, D.gw2o + (size_t)m->lat * D.rw2 * 4 + 8);
+        std::vector<uint32_t> t(BDT_CU_WORDS); bd_cu_tab_fill(t.data());
+        D.gtab = (bd_u32 *)dup(t.data(), (size_t)BDT_CU_WORDS * 4);
+        fprintf(stderr, "nemochonk cuda: the GGUF's experts uploaded as the file has them, made MXFP4 on the card (rows of %d and %d words)\n", D.rw1, D.rw2);
+    }
     D.slot_bytes = (D.slot_bytes + 255) & ~(size_t)255;
     size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
     size_t want = cache_gb > 0 ? (size_t)(cache_gb * (1ull << 30)) : (fr > (1ull << 30) ? fr - (1ull << 30) : 0);
@@ -1587,11 +1623,169 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     D.nact = D.nslots;
     CK(cudaHostAlloc((void **)&D.stage, (size_t)KMAX * D.slot_bytes, 0));
     D.use = (uint32_t *)calloc((size_t)(m->nb + 1) * m->nexp, 4);
+    { const char *e = getenv("NC_PROMOTE"); D.promote = e ? atoi(e) : 8; }
+    if (D.promote > 0) {
+        if (!getenv("NC_GPU_SHARE")) D.gpu_share = 0.0;   /* the misses the CPU's, the slots filled behind the steps */
+        CK(cudaHostAlloc((void **)&D.pring, (size_t)4 * D.slot_bytes, 0));
+        for (int i = 0; i < 4; i++) CK(cudaEventCreateWithFlags(&D.pring_ev[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&D.pr_after, cudaEventDisableTiming));
+        for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) {
+            DBlock *d = &D.b[i]; if (!d->slot_of) continue;
+            d->ehit = (int *)calloc(m->nexp, sizeof(int)); d->pr_slot = -1;
+            CK(cudaEventCreateWithFlags(&d->pr_ev, cudaEventDisableTiming));
+        }
+        fprintf(stderr, "nemochonk cuda: the misses on the CPU, an expert it ran %d times promoted to a slot behind the steps (NC_PROMOTE=0: the card's share above)\n", D.promote);
+    }
     fprintf(stderr, "nemochonk cuda: dense %.2f GB on the card, %d expert slots (%.1f GB, %.0f%% of %d)\n",
             (dense0 - fr) / 1e9, D.nslots, D.nslots * (double)D.slot_bytes / 1e9, 100.0 * D.nslots / (nmoe * m->nexp), nmoe * m->nexp);
     return 0;
 }
 
+/* MXFP4 of 32 floats as nemochonk.c's nc_mx_quant: the shared exponent of the largest magnitude or the one above it,
+ * whichever leaves the smaller squared error; e2m1 codes, two a byte (the even one low) */
+__device__ __forceinline__ int nc_e2m1_c(float a) {
+    return a < 0.25f ? 0 : a < 0.75f ? 1 : a < 1.25f ? 2 : a < 1.75f ? 3 : a < 2.5f ? 4 : a < 3.5f ? 5 : a < 5.f ? 6 : 7;
+}
+__constant__ float NC_E2M1D[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+/* blockIdx.y the expert: its raw rows at raw + y * stride (w1's einter rows of rw1 words, then w2's at w2o), its slot at
+ * dst + y * stride; a thread a unit of 32 weights, w1's units then w2's */
+__global__ void k_gg2mx(const uint8_t *__restrict__ raw, uint8_t *__restrict__ dst, size_t stride, const bd_u32 *__restrict__ tab,
+                        int L, int E, int rw1, int rw2, size_t w2o) {
+    const size_t n1 = (size_t)E * (L / 32), n2 = (size_t)L * (E / 32);
+    const size_t u = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= n1 + n2) return;
+    const uint8_t *R = raw + (size_t)blockIdx.y * stride; uint8_t *S = dst + (size_t)blockIdx.y * stride;
+    const int f1 = 100 + ((const int32_t *)(R + stride - 8))[0], f2 = 100 + ((const int32_t *)(R + stride - 8))[1];
+    const size_t s1o = (size_t)E * (L / 2), w2d = s1o + (size_t)E * (L / 32), s2o = w2d + (size_t)L * (E / 2);
+    int fmt, I, row, unit; const bd_u32 *W; uint8_t *q, *sc;
+    if (u < n1) { row = (int)(u / (L / 32)); unit = (int)(u % (L / 32)); fmt = f1; I = L; W = (const bd_u32 *)(R + (size_t)row * rw1 * 4); q = S + (size_t)row * (L / 2) + unit * 16; sc = S + s1o + (size_t)row * (L / 32) + unit; }
+    else { const size_t v = u - n1; row = (int)(v / (E / 32)); unit = (int)(v % (E / 32)); fmt = f2; I = E; W = (const bd_u32 *)(R + w2o + (size_t)row * rw2 * 4); q = S + w2d + (size_t)row * (E / 2) + unit * 16; sc = S + s2o + (size_t)row * (E / 32) + unit; }
+    (void)I;
+    int wv[32]; float sA, mA, sB, mB;
+    bdf_decode(fmt, W, (bd_u32)unit, tab, wv, sA, mA, sB, mB);
+    float v[32], am = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 32; i++) { v[i] = i < 16 ? sA * (float)wv[i] - mA : sB * (float)wv[i] - mB; am = fmaxf(am, fabsf(v[i])); }
+    uint8_t out[16]; uint8_t se = 0;
+    if (am > 0.f) {
+        int ex; frexpf(am, &ex); const int e0 = ex - 1 - 2;   /* floor(log2(am)) - 2 */
+        float err[2];
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            int e = e0 + k; e = e < -127 ? -127 : e > 127 ? 127 : e;
+            const float inv = ldexpf(1.f, -e), s = ldexpf(1.f, e); float er = 0.f;
+            for (int i = 0; i < 32; i++) { const int c = nc_e2m1_c(fabsf(v[i]) * inv); const float d = (v[i] < 0.f ? -NC_E2M1D[c] : NC_E2M1D[c]) * s - v[i]; er += d * d; }
+            err[k] = er;
+        }
+        int e = e0 + (err[1] < err[0] ? 1 : 0); e = e < -127 ? -127 : e > 127 ? 127 : e;
+        const float inv = ldexpf(1.f, -e);
+        for (int j = 0; j < 16; j++) {
+            int c0 = nc_e2m1_c(fabsf(v[2 * j]) * inv), c1 = nc_e2m1_c(fabsf(v[2 * j + 1]) * inv);
+            c0 |= v[2 * j] < 0.f && c0 ? 8 : 0; c1 |= v[2 * j + 1] < 0.f && c1 ? 8 : 0;
+            out[j] = (uint8_t)(c0 | (c1 << 4));
+        }
+        se = (uint8_t)(e + 127);
+    } else for (int j = 0; j < 16; j++) out[j] = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) q[j] = out[j];
+    *sc = se;
+}
+/* n experts' staged slots (src, the host's, slot_bytes apart) up to dst on stream s: copied as they are, or (gg) the raw
+ * rows to a buffer of the stream's own on the card, then made MXFP4 into dst */
+static void nc_up(uint8_t *dst, const uint8_t *src, int n, cudaStream_t s) {
+    if (n <= 0) return;
+    if (!D.gg) { CK(cudaMemcpyAsync(dst, src, (size_t)n * D.slot_bytes, cudaMemcpyHostToDevice, s)); return; }
+    static struct { cudaStream_t s; uint8_t *p; int cap; } rb[8]; static int nrb;
+    int i = 0; while (i < nrb && rb[i].s != s) i++;
+    if (i == nrb) { if (nrb == 8) { fprintf(stderr, "nemochonk cuda: too many upload streams\n"); exit(1); } rb[i].s = s; rb[i].p = nullptr; rb[i].cap = 0; nrb++; }
+    if (rb[i].cap < n) {
+        if (rb[i].p) { CK(cudaStreamSynchronize(s)); CK(cudaFree(rb[i].p)); }
+        rb[i].cap = std::max(n, KMAX); CK(cudaMalloc((void **)&rb[i].p, (size_t)rb[i].cap * D.slot_bytes));
+    }
+    CK(cudaMemcpyAsync(rb[i].p, src, (size_t)n * D.slot_bytes, cudaMemcpyHostToDevice, s));
+    const NcModel *m = g_m; const size_t units = (size_t)m->einter * (m->lat / 32) * 2;
+    k_gg2mx<<<dim3((unsigned)((units + 255) / 256), (unsigned)n), 256, 0, s>>>(rb[i].p, dst, D.slot_bytes, D.gtab, m->lat, m->einter, D.rw1, D.rw2, D.gw2o);
+}
+/* an expert's slot bytes from the host: the snapshot's MXFP4 (w1, its scales, w2, its scales) copied, or a GGUF's ggml
+ * MXFP4 rows (type 39: a block of 32 as its UE8M0 scale, then 16 bytes of codes 0..15 low and 16..31 high) into the
+ * same layout: the codes in pairs (even low), the scales apart. The same values: the GGUF's table is the e2m1 one doubled
+ * and its scale halved. A GGUF's other expert types (IQ, K-quants) the host requantizes to MXFP4 (nc_cpu_expert_mx) */
+static void nc_mx_from_gg(const uint8_t *src, uint8_t *q, uint8_t *sc, int rows, int K) {
+    const int nb = K / 32;
+    for (int r = 0; r < rows; r++)
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = src + ((size_t)r * nb + b) * 17;
+            sc[(size_t)r * nb + b] = blk[0];
+            uint8_t nib[32];
+            for (int j = 0; j < 16; j++) { nib[j] = blk[1 + j] & 15; nib[j + 16] = blk[1 + j] >> 4; }
+            uint8_t *d = q + (size_t)r * (K / 2) + b * 16;
+            for (int j = 0; j < 16; j++) d[j] = (uint8_t)(nib[2 * j] | (nib[2 * j + 1] << 4));
+        }
+}
+static void nc_stage_one(const NcModel *m, const Expert *X, uint8_t *st) {
+    const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
+    if (X->s1) { memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32)); return; }
+    if (D.gg) {   /* the file's rows, padded: the card makes them MXFP4 (nc_up) */
+        const size_t r1 = (size_t)gq_row_bytes_t(X->t1, m->lat), r2 = (size_t)gq_row_bytes_t(X->t2, m->einter);
+        for (int r = 0; r < m->einter; r++) { uint8_t *d = st + (size_t)r * D.rw1 * 4; memcpy(d, X->w1 + (size_t)r * r1, r1); memset(d + r1, 0, (size_t)D.rw1 * 4 - r1); }
+        for (int r = 0; r < m->lat; r++) { uint8_t *d = st + D.gw2o + (size_t)r * D.rw2 * 4; memcpy(d, X->w2 + (size_t)r * r2, r2); memset(d + r2, 0, (size_t)D.rw2 * 4 - r2); }
+        int32_t ty[2] = {X->t1, X->t2}; memcpy(st + D.slot_bytes - 8, ty, 8);   /* the types (a layer's own), for k_gg2mx */
+        return;
+    }
+    if (X->t1 != 39 || X->t2 != 39) { nc_cpu_expert_mx(m, X, st); return; }   /* other ggml types: requantized to MXFP4 on the host */
+    nc_mx_from_gg(X->w1, st, st + s1o, m->einter, m->lat);
+    nc_mx_from_gg(X->w2, st + w2o, st + s2o, m->lat, m->einter);
+}
+/* a layer's promotion whose copy is done: the slot the expert's (wait: until it is) */
+static void nc_promo_commit(int bi, bool wait = false) {
+    DBlock *d = &D.b[bi];
+    if (!d->pr_on) return;
+    if (wait) CK(cudaEventSynchronize(d->pr_ev));
+    else if (cudaEventQuery(d->pr_ev) != cudaSuccess) { cudaGetLastError(); return; }
+    const int s = d->pr_slot, e = d->pr_e;
+    d->pr_on = 0;
+    if (d->slot_of[e] >= 0) { D.slot_layer[s] = -1; D.slot_used[s] = 0; return; }   /* the expert took a slot meanwhile */
+    D.slot_layer[s] = bi; D.slot_exp[s] = e; D.slot_used[s] = 1; D.slot_claim[s] = D.clock; d->slot_of[e] = s;
+}
+static void nc_promo_flush(const NcModel *m) {   /* every layer's copy done and taken (before a prompt borrows slots) */
+    if (D.promote <= 0) return;
+    for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) if (D.b[i].slot_of) nc_promo_commit(i, true);
+}
+/* after a step's CPU runs: the expert of them the CPU ran most, at least D.promote times, to a slot on the copy stream
+ * once the work already on the step's stream is done (the victim slot's last readers); the host's bytes staged over
+ * the threads */
+static void nc_stage_one(const NcModel *m, const Expert *X, uint8_t *st);
+static void nc_up(uint8_t *dst, const uint8_t *src, int n, cudaStream_t s);
+static void nc_promote(NcModel *m, int bi, const int *ids, const int *on_cpu, int ncpu) {
+    DBlock *d = &D.b[bi];
+    if (D.promote <= 0 || !ncpu || !d->ehit) return;
+    int cand = -1;
+    for (int i = 0; i < ncpu; i++) {
+        const int e = ids[on_cpu[i]];
+        if (++d->ehit[e] >= D.promote && d->slot_of[e] < 0 && (cand < 0 || d->ehit[e] > d->ehit[cand])) cand = e;
+    }
+    if (cand < 0 || d->pr_on) return;
+    const int ri = D.pring_cur;
+    if (cudaEventQuery(D.pring_ev[ri]) != cudaSuccess) { cudaGetLastError(); return; }
+    int victim = -1;
+    if (D.next_free < D.nact) victim = D.next_free++;
+    else {
+        int best = 0;
+        for (int sl = 0; sl < D.nact; sl++)
+            if (D.slot_layer[sl] >= 0 && D.slot_claim[sl] <= D.clock - 40 && (victim < 0 || D.slot_claim[sl] < best)) { victim = sl; best = D.slot_claim[sl]; }
+    }
+    if (victim < 0) return;
+    if (D.slot_layer[victim] >= 0) D.b[D.slot_layer[victim]].slot_of[D.slot_exp[victim]] = -1;
+    D.slot_layer[victim] = -2; D.slot_used[victim] = 0;
+    uint8_t *st = D.pring + (size_t)ri * D.slot_bytes;
+    const Expert *X = &m->b[bi].ex[cand];
+    nc_stage_one(m, X, st);
+    CK(cudaEventRecord(D.pr_after, D.st)); CK(cudaStreamWaitEvent(D.cp, D.pr_after, 0));
+    nc_up(D.slots + (size_t)victim * D.slot_bytes, st, 1, D.cp);
+    CK(cudaEventRecord(D.pring_ev[ri], D.cp)); CK(cudaEventRecord(d->pr_ev, D.cp));
+    D.pring_cur = (ri + 1) % 4;
+    d->pr_slot = victim; d->pr_e = cand; d->pr_on = 1; d->ehit[cand] = 0; D.promos++;
+}
 /* the picks' slots: a hit stays; of the misses the card's share (NC_GPU_SHARE, 0.55 to start)
  * take a slot by CLOCK and are copied from the host's mapping, the rest (the lowest ranked) the CPU computes without a
  * slot. Returns the picks the card runs in p (p.k their ranks), on_cpu the CPU's */
@@ -1600,6 +1794,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
     DBlock *d = &D.b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int miss[KMAX], nm = 0, slot[KMAX];
+    nc_promo_commit(bi);
     if (!D.same_step) D.clock++;   /* a verify step's tokens one clock: none takes another's slot */
     for (int k = 0; k < m->topk; k++) {
         int s = d->slot_of[ids[k]];
@@ -1625,7 +1820,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         if (D.next_free < D.nact) best = D.next_free++;
         else for (int scan = 0; scan < 2 * D.nact; scan++) {
             const int c = D.hand; D.hand = (D.hand + 1) % D.nact;
-            if (D.slot_claim[c] == D.clock) continue;
+            if (D.slot_claim[c] == D.clock || D.slot_layer[c] == -2) continue;   /* (-2: a promotion's copy in flight) */
             if (D.slot_used[c]) { D.slot_used[c] = 0; continue; }
             best = c; break;
         }
@@ -1662,7 +1857,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
 static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t cst) {
     Block *B = &m->b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
-    if (nm && D.stage_pipe) {   /* a miss at a time, its pieces over every thread, its upload while the next is staged */
+    if (nm && D.stage_pipe && B->ex[ids[miss[0]]].s1) {   /* a miss at a time, its pieces over every thread, its upload while the next is staged */
         const size_t CH = (size_t)256 << 10;
         for (int i = 0; i < nm; i++) {
             const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
@@ -1680,9 +1875,9 @@ static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, co
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nm; i++) {
             const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
-            memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+            nc_stage_one(m, X, st);
         }
-        for (int i = 0; i < nm; i++) CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, D.slot_bytes, cudaMemcpyHostToDevice, cst));
+        for (int i = 0; i < nm; i++) nc_up(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, 1, cst);
     }
 }
 
@@ -1929,6 +2124,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             for (int i = 0; i < ncpu; i++) nc_cpu_expert(m, &B->ex[ids[on_cpu[i]]], D.h_lat, D.h_O + (size_t)i * m->lat);
             for (int i = 0; i < ncpu; i++) CK(cudaMemcpyAsync(D.O + (size_t)on_cpu[i] * m->lat, D.h_O + (size_t)i * m->lat, (size_t)m->lat * 4, cudaMemcpyHostToDevice, D.st));
         }
+        nc_promote(m, bi, ids, on_cpu, ncpu);
         k_ex_tail<<<1, 768, 0, D.st>>>(D.O, tw, d->renorm, D.lat2, m->lat, m->topk, m->eps);
         gemv(D.U, D.lat2, d->up, EP_ADD);
         CK(cudaEventRecord(D.moe_ev, D.st));
@@ -2921,6 +3117,7 @@ static void gemm_b(float *y, const float *x, const DMat &m, int nt, int ep = EP_
 /* the prompt's tokens toks[0..n) from position m->pos; the logits are the caller's next step's */
 extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     const int Dm = m->dim, K = m->topk;
+    nc_promo_flush(m);   /* the promotions' copies done before the prompt borrows slots */
     if (!PF.C) {
         const char *e = getenv("NC_PCHUNK"); PF.C = e ? atoi(e) : 512; if (PF.C < 32) PF.C = 32;
         e = getenv("NC_PSUPER"); PF.route_n = e ? atoi(e) : 16384; if (PF.route_n < PF.C) PF.route_n = PF.C;
@@ -3079,12 +3276,12 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     #pragma omp parallel for schedule(dynamic, 1)
                     for (int i = c0; i < c1; i++) {
                         const Expert *X = &B->ex[cand[i]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + (i - c0)) * D.slot_bytes;
-                        memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+                        nc_stage_one(m, X, st);
                     }
                     PF.t_copy += pf_now() - a;
                     for (int i = c0; i < c1; i++) { pre_e[f].push_back(cand[i]); pre_at[cand[i]] = f * PF.R + i - c0; }
                     CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));
-                    CK(cudaMemcpyAsync(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, (size_t)(c1 - c0) * D.slot_bytes, cudaMemcpyHostToDevice, PF.cp));
+                    nc_up(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, c1 - c0, PF.cp);
                     CK(cudaEventRecord(PF.up[bk], PF.cp));
                     PF.ahead += c1 - c0;
                 }
@@ -3185,11 +3382,11 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         #pragma omp parallel for schedule(dynamic, 1)
                         for (int g = g0; g < ge1; g++) {
                             const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + pos_of[g]) * D.slot_bytes;
-                            memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+                            nc_stage_one(m, X, st);
                         }
                         PF.t_copy += pf_now() - a;
                         CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));   /* the products that read this ring before */
-                        CK(cudaMemcpyAsync(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, (size_t)(ge1 - g0) * D.slot_bytes, cudaMemcpyHostToDevice, PF.cp));
+                        nc_up(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, ge1 - g0, PF.cp);
                         CK(cudaEventRecord(PF.up[bk], PF.cp));
                     }
                     CK(cudaStreamWaitEvent(D.st, PF.up[bk], 0));
@@ -3213,7 +3410,14 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 else k_tgemm<32, true><<<dim3((m->lat + 63) / 64, i1 - i0), 256, 0, D.st>>>(q);
                 if (f >= 0) CK(cudaEventRecord(PF.used[fbank(f)], D.st));
             }
-            while (ci < ce.size()) cpu_one();
+            if (ci < ce.size()) {   /* the rest at once, an expert a thread (a short prompt's: a few rows each, hundreds of them; an RTX PRO 4000 server's CPU reads MXFP4 experts at 42 GB/s so, its RAM's rate, against 32 with the threads inside one) */
+                if (!gathered) { CK(cudaEventSynchronize(PF.gath)); gathered = true; }
+                const double a = pf_now(); const int c0 = (int)ci, c1 = (int)ce.size();
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (int c = c0; c < c1; c++)
+                    nc_cpu_expert_rows(m, &B->ex[ce[c]], PF.h_cin + (size_t)cbeg[c] * m->lat, cbeg[c + 1] - cbeg[c], PF.h_cout + (size_t)cbeg[c] * m->lat);
+                ci = ce.size(); PF.t_cpu += pf_now() - a;
+            }
             if (ncr) k_rows_scatter<<<ncr, 256, 0, D.st>>>(PF.O, PF.d_cout, PF.d_cidx + (size_t)m->nexp * PF.cpu_rows, m->lat);
             k_ex_tail_b<<<ns, 768, 0, D.st>>>(PF.O, PF.d_route, d->renorm, PF.lat2, m->lat, K, m->eps);
             gemm_b(PF.U, PF.lat2, d->up, ns, EP_ADD);
@@ -3246,11 +3450,11 @@ static void res_on(NcModel *m) {
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nb; i++) {
             const Expert *X = &m->b[out[b0 + i] / m->nexp].ex[out[b0 + i] % m->nexp]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
-            memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+            nc_stage_one(m, X, st);
         }
         for (int i = 0; i < nb; i++) {
             const int bi = out[b0 + i] / m->nexp, e = out[b0 + i] % m->nexp, sl = fr[b0 + i];
-            CK(cudaMemcpyAsync(D.slots + (size_t)sl * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, D.slot_bytes, cudaMemcpyHostToDevice, D.st));
+            nc_up(D.slots + (size_t)sl * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, 1, D.st);
             D.slot_layer[sl] = bi; D.slot_exp[sl] = e; D.b[bi].slot_of[e] = sl;
         }
     }
@@ -3284,11 +3488,11 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
         for (int i = 0; i < nb; i++) {
             const int bi = all[b0 + i].second / m->nexp, e = all[b0 + i].second % m->nexp;
             const Expert *X = &m->b[bi].ex[e]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
-            memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+            nc_stage_one(m, X, st);
         }
         for (int i = 0; i < nb; i++) {
             const int bi = all[b0 + i].second / m->nexp, e = all[b0 + i].second % m->nexp, sl = D.next_free++;
-            CK(cudaMemcpyAsync(D.slots + (size_t)sl * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, D.slot_bytes, cudaMemcpyHostToDevice, D.st));
+            nc_up(D.slots + (size_t)sl * D.slot_bytes, D.stage + (size_t)i * D.slot_bytes, 1, D.st);
             D.slot_layer[sl] = bi; D.slot_exp[sl] = e; D.b[bi].slot_of[e] = sl;
         }
         CK(cudaStreamSynchronize(D.st));
@@ -3409,7 +3613,7 @@ extern "C" void nc_cuda_save_usage(NcModel *m, const char *path) {
 }
 
 extern "C" void nc_cuda_stats(char *out, int n) {
-    snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld of them on the CPU%s", D.hits, D.misses, D.hits + D.misses ? 100.0 * D.hits / (D.hits + D.misses) : 0.0, D.cpu_n, D.skipped ? ", some skipped (NC_TAIL_SKIP)" : "");
+    snprintf(out, n, "experts: %lld hits, %lld misses (%.1f%% hit), %lld of them on the CPU, %lld promoted%s", D.hits, D.misses, D.hits + D.misses ? 100.0 * D.hits / (D.hits + D.misses) : 0.0, D.cpu_n, D.promos, D.skipped ? ", some skipped (NC_TAIL_SKIP)" : "");
     if (D.scr_n) fprintf(stderr, "nemochonk cuda: screen check: %lld tokens, %lld with other picks than the whole product\n", D.scr_n, D.scr_bad);
 }
 

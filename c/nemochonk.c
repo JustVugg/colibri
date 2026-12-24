@@ -19,6 +19,7 @@
 #include <omp.h>
 #include "compat.h"
 #include "json.h"
+#define ST_GGUF   /* a gguf_import folder reads as the snapshot (st_gguf.h, its "nemochonk" names) */
 #include "st.h"
 #include "quant.h"
 #include "tok.h"
@@ -79,7 +80,7 @@ static int nc_gpu_load(void) {
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)dlsym(h, "nc_gpu_open") : NULL;
 #endif
-    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows};
+    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx};
     if (!open || !open(NC_GPU_ABI, &host, &g_gpu)) {
         fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
         return 0;
@@ -107,6 +108,7 @@ static int nc_gpu_load(void) {
 static NcModel M;
 static shards g_S;
 static uint8_t **g_base;   /* the shard files mapped, by st_fidx */
+static int g_gg;           /* the model a GGUF (gguf_import's folder): its blocks by index, its matrices in ggml types */
 
 static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
 static void *xz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
@@ -127,6 +129,11 @@ static float *vec(const char *name) {   /* a small tensor widened to f32 */
 static float *vecf(const char *fmt, int i) { char n[256]; snprintf(n, sizeof n, fmt, i); return vec(n); }
 static void logit3(const char *fmt, int i, float *o, int kind) {   /* kind 0 sigmoid, 1 2*sigmoid, 2 retention */
     float *v = vecf(fmt, i);
+    if (g_gg) {   /* a GGUF has them computed: the read and write weights, the retention as hc_*_mix's diagonal */
+        char n[256]; snprintf(n, sizeof n, fmt, i); st_tensor *t = st_find(&g_S, n);
+        for (int s = 0; s < NS; s++) o[s] = kind == 2 && t->numel == NS * NS ? v[s * NS + s] : v[s];
+        free(v); return;
+    }
     for (int s = 0; s < NS; s++) {
         float sg = 1.f / (1.f + expf(-v[s]));
         o[s] = kind == 0 ? sg : kind == 1 ? 2.f * sg : 1.f - M.maxf * (1.f / (1.f + expf(v[s])));
@@ -136,19 +143,155 @@ static void logit3(const char *fmt, int i, float *o, int kind) {   /* kind 0 sig
 static Mat mat(const char *fmt, int i) {
     char n[256], qn[264]; snprintf(n, sizeof n, fmt, i); snprintf(qn, sizeof qn, "%s.qs", n);
     Mat m = {0}; st_tensor *t; const void *p = tp(n, &t);
-    if (st_has(&g_S, qn)) {
+    if (t->dtype >= ST_GGML_BASE) {   /* a GGUF's quantized rows, read where the file has them */
+        m.kind = NC_GGML + (t->dtype - ST_GGML_BASE); m.q = p; m.O = (int)t->shape[0]; m.I = (int)t->shape[1];
+    } else if (st_has(&g_S, qn)) {
         m.q = p; m.s = tp(qn, NULL); m.O = (int)t->shape[0];
         if (t->dtype == 3 && !strstr(n, "output.")) { m.kind = 4; m.I = (int)t->shape[1] * 2; }
         else { m.kind = 8; m.I = (int)t->shape[1]; }
     } else { m.kind = 32; m.O = (int)t->shape[0]; m.I = (int)t->shape[1]; m.f = vec(n); if (t->dtype == 0) m.bf = p; }
     return m;
 }
+/* a GGUF's GDP rows key-major ((j H + h) d + c, j of the nh Householder keys, h of the H heads) into the snapshot's
+ * head-major order ((h nh + j) d + c): k's (d = dk), v's (d = dv) and beta's (d = 1) rows, their convolution's channels too */
+static int nc_gg_src(int r, int H, int nh, int d) { const int c = r % d, hj = r / d, h = hj / nh, j = hj % nh; return (j * H + h) * d + c; }
+static void nc_gg_perm(Mat *m, int H, int nh, int d) {
+    if (m->O != H * nh * d) { fprintf(stderr, "nemochonk: a GDP matrix of %d rows, not %d x %d x %d\n", m->O, H, nh, d); exit(1); }
+    if (m->kind >= NC_GGML) {
+        const int64_t rb = gq_row_bytes(m->kind - NC_GGML, m->I);
+        uint8_t *q = xm((size_t)rb * m->O);
+        for (int r = 0; r < m->O; r++) memcpy(q + (size_t)r * rb, m->q + (size_t)nc_gg_src(r, H, nh, d) * rb, (size_t)rb);
+        m->q = q;
+    } else if (m->kind == 32) {
+        float *f = xm((size_t)m->O * m->I * 4);
+        for (int r = 0; r < m->O; r++) memcpy(f + (size_t)r * m->I, m->f + (size_t)nc_gg_src(r, H, nh, d) * m->I, (size_t)m->I * 4);
+        free(m->f); m->f = f; m->bf = NULL;
+    } else { fprintf(stderr, "nemochonk: a GGUF's GDP matrix of kind %d\n", m->kind); exit(1); }
+}
+static float *nc_gg_perm_taps(const float *t, int H, int nh, int d) {   /* the convolution's channels, four taps each */
+    const int C = H * nh * d; float *o = xm((size_t)C * 16);
+    for (int r = 0; r < C; r++) memcpy(o + (size_t)r * 4, t + (size_t)nc_gg_src(r, H, nh, d) * 4, 16);
+    return o;
+}
 static void mm(float *y, const float *x, const Mat *m) {
-    if (m->kind == 4) matmul_i4_grouped(y, x, m->q, m->s, 1, m->I, m->O, 64);
+    if (m->kind >= NC_GGML) { if (gq_matmul(y, x, m->q, m->kind - NC_GGML, 1, m->I, m->O)) { fprintf(stderr, "nemochonk: ggml type %d\n", m->kind - NC_GGML); exit(1); } }
+    else if (m->kind == 4) matmul_i4_grouped(y, x, m->q, m->s, 1, m->I, m->O, 64);
     else if (m->kind == 8) matmul_q(y, x, (const int8_t *)m->q, m->s, 1, m->I, m->O);
     else matmul(y, x, m->f, 1, m->I, m->O);
 }
 
+/* an expert's matrix: MXFP4 with its scales (the snapshot's), or a GGUF's ggml rows of type t */
+static void nc_ex_mm(float *y, const float *x, const uint8_t *w, const uint8_t *s, int t, int S, int I, int O) {
+    if (!s) { if (gq_matmul(y, x, w, t, S, I, O)) { fprintf(stderr, "nemochonk: expert ggml type %d\n", t); exit(1); } }
+    else matmul_mxfp4(y, x, w, s, S, I, O);
+}
+/* MXFP4 of n floats (n a multiple of 32): each 32 a UE8M0 scale 2^(e - 127) and e2m1 codes (sign, then the index of
+ * 0, 0.5, 1, 1.5, 2, 3, 4, 6), two a byte (the even one low). The scale's exponent is the shared one of the block's
+ * largest magnitude (floor(log2(amax)) - 2) or the one above it, whichever leaves the smaller squared error */
+static const float NC_E2M1[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+static int nc_e2m1_code(float a) {   /* a >= 0 in units of the scale: the nearest magnitude's index, 6 past it */
+    return a < 0.25f ? 0 : a < 0.75f ? 1 : a < 1.25f ? 2 : a < 1.75f ? 3 : a < 2.5f ? 4 : a < 3.5f ? 5 : a < 5.f ? 6 : 7;
+}
+static void nc_mx_quant(const float *x, int n, uint8_t *q, uint8_t *sc) {
+    for (int b = 0; b < n / 32; b++) {
+        const float *v = x + b * 32; float am = 0.f;
+        for (int i = 0; i < 32; i++) am = fmaxf(am, fabsf(v[i]));
+        int best = 0; uint8_t code[32];
+        if (am > 0.f) {
+            const int e0 = (int)floorf(log2f(am)) - 2; double err[2]; uint8_t cs[2][32];
+            for (int k = 0; k < 2; k++) {
+                int e = e0 + k; if (e < -127) e = -127; if (e > 127) e = 127;
+                const float inv = ldexpf(1.f, -e), s = ldexpf(1.f, e); double er = 0.;
+                for (int i = 0; i < 32; i++) {
+                    const int c = nc_e2m1_code(fabsf(v[i]) * inv);
+                    const float d = (v[i] < 0.f ? -NC_E2M1[c] : NC_E2M1[c]) * s - v[i]; er += (double)d * d;
+                    cs[k][i] = (uint8_t)(c | (v[i] < 0.f && c ? 8 : 0));
+                }
+                err[k] = er;
+            }
+            best = err[1] < err[0];
+            int e = e0 + best; if (e < -127) e = -127; if (e > 127) e = 127;
+            sc[b] = (uint8_t)(e + 127); memcpy(code, cs[best], 32);
+        } else { sc[b] = 0; memset(code, 0, 32); }
+        for (int j = 0; j < 16; j++) q[b * 16 + j] = (uint8_t)(code[2 * j] | (code[2 * j + 1] << 4));
+    }
+}
+static void nc_mx_rows(const uint8_t *w, int t, int O, int I, uint8_t *q, uint8_t *sc) {
+    const int64_t rb = gq_row_bytes(t, I); float *row = xm((size_t)I * 4);
+    for (int r = 0; r < O; r++) {
+        gq_dequant_row(t, w + (size_t)r * rb, row, I);
+        nc_mx_quant(row, I, q + (size_t)r * (I / 2), sc + (size_t)r * (I / 32));
+    }
+    free(row);
+}
+void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst) {
+    const size_t L = (size_t)m->lat, E = (size_t)m->einter;
+    uint8_t *q1 = dst, *s1 = q1 + E * (L / 2), *q2 = s1 + E * (L / 32), *s2 = q2 + L * (E / 2);
+    nc_mx_rows(x->w1, x->t1, (int)E, (int)L, q1, s1);
+    nc_mx_rows(x->w2, x->t2, (int)L, (int)E, q2, s2);
+}
+/* A GGUF's matrices in the snapshot's formats, for the card's kernels (nc_cuda_init): int4g64 where the snapshot has it
+ * (tools/convert_nemochonk_int4.py's quant_int4_grouped), int8 rows for the output head (quant_int8_rows), from the
+ * file's ggml rows or floats. The router, the GDP's gates and the indexer's head weights stay floats, as there */
+static float *nc_gg_rowsf(const Mat *m) {
+    float *w = xm((size_t)m->O * m->I * 4);
+    if (m->kind >= NC_GGML) {
+        const int t = m->kind - NC_GGML; const int64_t rb = gq_row_bytes(t, m->I);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < m->O; r++) gq_dequant_row(t, m->q + (size_t)r * rb, w + (size_t)r * m->I, m->I);
+    } else memcpy(w, m->f, (size_t)m->O * m->I * 4);
+    return w;
+}
+static void nc_gg_req(Mat *m, int bits) {
+    if (!m->O || m->kind == 4 || m->kind == 8 || (m->kind != 32 && m->kind < NC_GGML)) return;
+    if (bits == 32) { if (m->kind == 32) return; m->f = nc_gg_rowsf(m); m->kind = 32; m->q = NULL; m->s = NULL; m->bf = NULL; return; }
+    float *w = nc_gg_rowsf(m);
+    const int O = m->O, I = m->I;
+    if (bits == 4) {
+        if (I % 64) { fprintf(stderr, "nemochonk: a matrix of %d inputs for int4g64\n", I); exit(1); }
+        uint8_t *q = xm((size_t)O * I / 2); float *sc = xm((size_t)O * (I / 64) * 4);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < O; r++)
+            for (int g = 0; g < I / 64; g++) {
+                const float *x = w + (size_t)r * I + g * 64; float am = 0.f;
+                for (int i = 0; i < 64; i++) am = fmaxf(am, fabsf(x[i]));
+                float s = am / 7.f; if (s < 1e-8f) s = 1e-8f;
+                sc[(size_t)r * (I / 64) + g] = s;
+                uint8_t *d = q + (size_t)r * (I / 2) + g * 32;
+                for (int j = 0; j < 32; j++) {
+                    int lo = (int)rintf(x[2 * j] / s), hi = (int)rintf(x[2 * j + 1] / s);
+                    lo = lo < -8 ? -8 : lo > 7 ? 7 : lo; hi = hi < -8 ? -8 : hi > 7 ? 7 : hi;
+                    d[j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+                }
+            }
+        m->q = q; m->s = sc; m->kind = 4;
+    } else {
+        int8_t *q = xm((size_t)O * I); float *sc = xm((size_t)O * 4);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < O; r++) {
+            const float *x = w + (size_t)r * I; float am = 0.f;
+            for (int i = 0; i < I; i++) am = fmaxf(am, fabsf(x[i]));
+            float s = am / 127.f; if (s < 1e-12f) s = 1e-12f;
+            sc[r] = s;
+            for (int i = 0; i < I; i++) { int v = (int)rintf(x[i] / s); q[(size_t)r * I + i] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+        }
+        m->q = (const uint8_t *)q; m->s = sc; m->kind = 8;
+    }
+    m->f = NULL; m->bf = NULL;
+    free(w);
+}
+static void nc_gg_for_card(void) {
+    if (!g_gg) return;
+    for (int bi = 0; bi < M.nb + (M.mtp ? 1 : 0); bi++) {   /* (the MTP head's block too) */
+        Block *B = &M.b[bi];
+        Mat *q4[] = {&B->wq, &B->wk, &B->wv, &B->wog, &B->wo, &B->iq, &B->ik, &B->w1, &B->w2, &B->down, &B->up, &B->sw1, &B->sw2};
+        for (size_t k = 0; k < sizeof q4 / sizeof *q4; k++) nc_gg_req(q4[k], 4);
+        Mat *f32[] = {&B->wdec, &B->wbeta, &B->gate, &B->iw};
+        for (size_t k = 0; k < sizeof f32 / sizeof *f32; k++) nc_gg_req(f32[k], 32);
+    }
+    nc_gg_req(&M.out, 8);
+    if (M.mtp) nc_gg_req(&M.mtp_lin, 4);   /* (the CPU head keeps the file's rows in g_mtp_lin) */
+}
 static int jint(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return (int)v->num; }
 static double jnum(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return v->num; }
 
@@ -169,6 +312,7 @@ static void load(const char *dir) {
     const char *pat = json_get(P, "hybrid_layer_pattern")->str;
 
     st_init(&g_S, dir);
+    { char gj[1100]; snprintf(gj, sizeof gj, "%s/gguf.json", dir); FILE *gf = fopen(gj, "rb"); if (gf) { g_gg = 1; fclose(gf); } }
     g_base = xz(sizeof(uint8_t *) * (size_t)g_S.nfd);
     for (int f = 0; f < g_S.nfd; f++) {   /* read only, the files whole (compat.h: a view on Windows) */
         compat_ro_map mp; const void *d;
@@ -186,6 +330,7 @@ static void load(const char *dir) {
         Block *B = &M.b[M.nb - 1]; char nm[128]; snprintf(nm, sizeof nm, "layers.%d.ffn_norm.weight", i);
         B->ffn = c; B->fidx = st_has(&g_S, nm) ? i : B->idx;
     }
+    if (g_gg) for (int bi = 0; bi < M.nb; bi++) M.b[bi].idx = M.b[bi].fidx = bi;   /* a GGUF's block, mixer and FFN alike */
     for (int bi = 0; bi < M.nb; bi++) {
         Block *B = &M.b[bi]; int i = B->idx, fi = B->fidx;
         logit3("layers.%d.attention_connection.reader.read_logit", i, B->rd_att, 0);
@@ -197,9 +342,22 @@ static void load(const char *dir) {
             B->wv = mat("layers.%d.attention.wv.weight", i); B->wog = mat("layers.%d.attention.wo_gate.weight", i);
             B->wdec = mat("layers.%d.attention.w_decay.weight", i); B->wbeta = mat("layers.%d.attention.w_beta.weight", i);
             B->wo = mat("layers.%d.attention.wo.weight", i);
+            if (g_gg) {   /* one tensor of q's, k's then v's channels, four taps each; A as -exp(A_log) */
+                float *cv = vecf("layers.%d.attention.conv1d.weight", i);
+                const size_t nq = (size_t)B->wq.O * 4, nk = (size_t)B->wk.O * 4, nv = (size_t)B->wv.O * 4;
+                B->qconv = xm(nq * 4); B->kconv = xm(nk * 4); B->vconv = xm(nv * 4);
+                const int nh = M.gnh;
+                memcpy(B->qconv, cv, nq * 4); free(B->kconv); free(B->vconv);
+                B->kconv = nc_gg_perm_taps(cv + nq, M.gH, nh, M.gdk); B->vconv = nc_gg_perm_taps(cv + nq + nk, M.gH, nh, M.gdv); free(cv);
+                nc_gg_perm(&B->wk, M.gH, nh, M.gdk); nc_gg_perm(&B->wv, M.gH, nh, M.gdv); nc_gg_perm(&B->wbeta, M.gH, nh, 1);
+                B->A = vecf("layers.%d.attention.decay.A", i);
+                for (int h = 0; h < M.gH; h++) B->A[h] = logf(-B->A[h]);
+            } else {
             B->qconv = vecf("layers.%d.attention.q_conv1d.weight", i); B->kconv = vecf("layers.%d.attention.k_conv1d.weight", i);
             B->vconv = vecf("layers.%d.attention.v_conv1d.weight", i);
-            B->A = vecf("layers.%d.attention.decay.A_log", i); B->dtb = vecf("layers.%d.attention.decay.dt_bias", i);
+            B->A = vecf("layers.%d.attention.decay.A_log", i);
+            }
+            B->dtb = vecf("layers.%d.attention.decay.dt_bias", i);
             B->onorm = vecf("layers.%d.attention.o_norm.weight", i);
             B->hq = xz((size_t)B->wq.O * 3 * 4); B->hk = xz((size_t)B->wk.O * 3 * 4); B->hv = xz((size_t)B->wv.O * 3 * 4);
             B->st = xz((size_t)M.gH * M.gdv * M.gdk * 4);
@@ -230,7 +388,12 @@ static void load(const char *dir) {
         B->renorm = vecf("layers.%d.routed_expert_norm.weight", fi);
         B->sw1 = mat("layers.%d.shared_experts.w1.weight", fi); B->sw2 = mat("layers.%d.shared_experts.w2.weight", fi);
         B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
-        for (int e = 0; e < M.nexp; e++) {
+        for (int e = 0; e < M.nexp && g_gg; e++) {   /* a GGUF's experts: their ggml rows, no scales */
+            char nm[160]; st_tensor *t;
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight", fi, e); B->ex[e].w1 = tp(nm, &t); B->ex[e].t1 = t->dtype - ST_GGML_BASE;
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w2.weight", fi, e); B->ex[e].w2 = tp(nm, &t); B->ex[e].t2 = t->dtype - ST_GGML_BASE;
+        }
+        for (int e = 0; e < M.nexp && !g_gg; e++) {
             char nm[160];
             snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight", fi, e); B->ex[e].w1 = tp(nm, NULL);
             snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight_scale", fi, e); B->ex[e].s1 = tp(nm, NULL);
@@ -243,7 +406,20 @@ static void load(const char *dir) {
         char nm[128]; st_tensor *t; snprintf(nm, sizeof nm, "layers.%d.experts.0.w1.weight", M.b[bi].fidx);
         tp(nm, &t); M.einter = (int)t->shape[0]; break;
     }
-    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t); }
+    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t);
+      if (t->dtype >= ST_GGML_BASE) {   /* a GGUF's quantized table as the bf16 rows nc_embed_row reads (round to nearest even) */
+          const int gt = t->dtype - ST_GGML_BASE; const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+          uint16_t *e = xm((size_t)V * D * 2);
+          #pragma omp parallel
+          { float *row = xm((size_t)D * 4);
+            #pragma omp for schedule(static)
+            for (int64_t v = 0; v < V; v++) {
+                gq_dequant_row(gt, (const uint8_t *)M.emb + (size_t)v * rb, row, D);
+                for (int64_t d = 0; d < D; d++) { union { float f; uint32_t u; } b; b.f = row[d]; e[(size_t)v * D + d] = (uint16_t)((b.u + 0x7fff + ((b.u >> 16) & 1)) >> 16); }
+            }
+            free(row); }
+          M.emb = e;
+      } }
     M.out = mat("output.weight%.0d", 0);
     M.norm = vec("norm.weight");
     logit3("wide_residual_readout.read_logit%.0d", 0, M.rd_out, 0);
@@ -425,9 +601,9 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
     mm(lat, sc, &B->down);
     for (int k = 0; k < K; k++) {
         const Expert *X = &B->ex[ids[k]];
-        matmul_mxfp4(h, lat, X->w1, X->s1, 1, L, I);
+        nc_ex_mm(h, lat, X->w1, X->s1, X->t1, 1, L, I);
         for (int i = 0; i < I; i++) h[i] = relu2c(h[i]);
-        matmul_mxfp4(o, h, X->w2, X->s2, 1, I, L);
+        nc_ex_mm(o, h, X->w2, X->s2, X->t2, 1, I, L);
         for (int i = 0; i < L; i++) acc[i] += w[k] * o[i];
     }
     rms(acc, B->renorm, L);
@@ -442,16 +618,16 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
 /* an expert over S rows of the latent (a prompt's few-row missing experts, nc_cuda_prefill) */
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out) {
     float *h = xm((size_t)S * m->einter * 4);
-    matmul_mxfp4(h, lat, x->w1, x->s1, S, m->lat, m->einter);
+    nc_ex_mm(h, lat, x->w1, x->s1, x->t1, S, m->lat, m->einter);
     for (size_t i = 0; i < (size_t)S * m->einter; i++) h[i] = relu2c(h[i]);
-    matmul_mxfp4(out, h, x->w2, x->s2, S, m->einter, m->lat);
+    nc_ex_mm(out, h, x->w2, x->s2, x->t2, S, m->einter, m->lat);
     free(h);
 }
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out) {
     float *h = xm((size_t)m->einter * 4);
-    matmul_mxfp4(h, lat, x->w1, x->s1, 1, m->lat, m->einter);
+    nc_ex_mm(h, lat, x->w1, x->s1, x->t1, 1, m->lat, m->einter);
     for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
-    matmul_mxfp4(out, h, x->w2, x->s2, 1, m->einter, m->lat);
+    nc_ex_mm(out, h, x->w2, x->s2, x->t2, 1, m->einter, m->lat);
     free(h);
 }
 
@@ -485,7 +661,12 @@ static void mtp_load(void) {
     B->renorm = vecf("mtp_layers.%d.routed_expert_norm.weight", 0);
     B->sw1 = mat("mtp_layers.%d.shared_experts.w1.weight", 0); B->sw2 = mat("mtp_layers.%d.shared_experts.w2.weight", 0);
     B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
-    for (int e = 0; e < M.nexp; e++) {
+    for (int e = 0; e < M.nexp && g_gg; e++) {   /* a GGUF head's experts: ggml rows, no scales */
+        char nm[160]; st_tensor *t;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, &t); B->ex[e].t1 = t->dtype - ST_GGML_BASE;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w2.weight", e); B->ex[e].w2 = tp(nm, &t); B->ex[e].t2 = t->dtype - ST_GGML_BASE;
+    }
+    for (int e = 0; e < M.nexp && !g_gg; e++) {
         char nm[160];
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, NULL);
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight_scale", e); B->ex[e].s1 = tp(nm, NULL);
@@ -1105,6 +1286,7 @@ int main(int argc, char **argv) {
         cuda = 0;   /* the gateway's engine still serves, on the CPU */
     }
 #endif
+    if (cuda) nc_gg_for_card();   /* a GGUF's dense matrices in the formats the card's kernels read */
     if (cuda && nc_cuda_init(&M, cache_gb)) {
         if (!serve) { fprintf(stderr, "nemochonk: --cuda, but no card\n"); return 1; }
         fprintf(stderr, "nemochonk: no CUDA card, the CPU\n"); cuda = 0;   /* the gateway's engine still serves */

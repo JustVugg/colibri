@@ -9,8 +9,9 @@
 #endif
 #define NS 3          /* the wide residual's streams */
 
-typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it) */
-typedef struct { const uint8_t *w1, *s1, *w2, *s2; } Expert;
+typedef struct { int kind, O, I; const uint8_t *q; const float *s; float *f; const uint16_t *bf; } Mat;   /* kind 4 int4g64, 8 int8 rows, 32 f32 (bf: the file's bf16 when it had it), NC_GGML + t a GGUF's ggml type t (q its rows) */
+#define NC_GGML 1000
+typedef struct { const uint8_t *w1, *s1, *w2, *s2; int t1, t2; } Expert;   /* t1, t2: a GGUF's ggml types (s1, s2 NULL), 0 MXFP4 */
 
 typedef struct {
     char mixer;           /* 'M' GDP, '*' attention */
@@ -127,15 +128,18 @@ void nc_cuda_vis_free(void);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
+/* a GGUF expert of another ggml type as the card's MXFP4 slot (w1's codes, its scales, w2's codes, its scales) */
+void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst);
 
 /* The GPU path as a library the engine loads at run time (Windows: nemochonk_hip.dll, built by hipcc, which a MinGW
  * engine cannot link; Linux: libnemochonk_gpu.so, to check the same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
-#define NC_GPU_ABI 3
+#define NC_GPU_ABI 4
 typedef struct {
     void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
     void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
+    void (*expert_mx)(const NcModel *m, const Expert *x, uint8_t *dst);
 } NcHost;
 typedef struct {
     int  (*init)(NcModel *m, double cache_gb);

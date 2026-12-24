@@ -151,6 +151,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the host pool. Qwen4 at 32,768 positions on an RTX PRO 4000: four chats at once at 129.1 tok/s together against
   76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
+- **A reasoning budget for Inkling-2 (#3544).** `thinking_budget`, `budget_tokens` on `/v1/messages` and
+  `COLI_THINK_BUDGET` now work on Inkling-2 checkpoints: past the budget the gateway ends the reasoning part and
+  opens the text part, as the model's template writes a turn, and the answer gets what is left of `max_tokens`.
+  With tools offered it ends the reasoning part and the model opens the next part, a call or text; one more
+  reasoning part is ended at once, into the text part. A reasoning part the model ends by itself is left as it
+  is. The first Inkling's checkpoints still refuse a budget.
 
 ### Changed
 
