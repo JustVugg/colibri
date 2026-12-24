@@ -1,0 +1,323 @@
+# Qwen3.6-35B-A3B, int4 experts in groups of 64 and an int8 trunk, its first 8 layers of 40: a prompt and its answer, Q36_EXPERT_JOBS=0 against the default, tmpfs: the model in RAM, as fast as a disk can be
+# SNAP=<model> N_NEW=257 COLI_LOOKUP=0 COLI_TEMP=0 OMP_NUM_THREADS=8 [Q36_EXPERT_JOBS=0] ./qwen36 64 4 prompt-ram.txt
+# Prompt: prompt-ram.txt (sha256 b166801f1300eec7c1da7234c2fee9d6b7f25d6556bdc0d0c5c5dd367c361ce2)
+# A warm-up run of the default, not counted, then 5 rounds, the arms alternated.
+===== warm-up: Q36_EXPERT_JOBS=unset, 10.8 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.9s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.05s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.792 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 33.84 tok/s (7.6s for 257 tokens)
+===== round 1: Q36_EXPERT_JOBS=0, 14.6 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 2.9s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 4.380 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 71.6% (hit=34381 miss=13619)
+Speed: 22.58 tok/s (11.4s for 257 tokens)
+===== round 1: Q36_EXPERT_JOBS=unset, 11.2 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.751 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 33.45 tok/s (7.7s for 257 tokens)
+===== round 2: Q36_EXPERT_JOBS=unset, 11.3 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.766 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 33.47 tok/s (7.7s for 257 tokens)
+===== round 2: Q36_EXPERT_JOBS=0, 15.2 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 4.515 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 71.6% (hit=34381 miss=13619)
+Speed: 21.88 tok/s (11.7s for 257 tokens)
+===== round 3: Q36_EXPERT_JOBS=0, 15.4 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.4s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 4.358 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 71.6% (hit=34381 miss=13619)
+Speed: 22.05 tok/s (11.7s for 257 tokens)
+===== round 3: Q36_EXPERT_JOBS=unset, 11.1 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.2s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.762 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 33.81 tok/s (7.6s for 257 tokens)
+===== round 4: Q36_EXPERT_JOBS=unset, 11.2 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.755 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 33.74 tok/s (7.6s for 257 tokens)
+===== round 4: Q36_EXPERT_JOBS=0, 15.0 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.1s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 4.387 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 71.6% (hit=34381 miss=13619)
+Speed: 22.14 tok/s (11.6s for 257 tokens)
+===== round 5: Q36_EXPERT_JOBS=0, 15.3 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.3s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.off.bin
+
+TTFT: 4.484 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 71.6% (hit=34381 miss=13619)
+Speed: 22.11 tok/s (11.6s for 257 tokens)
+===== round 5: Q36_EXPERT_JOBS=unset, 11.2 s of wall time, rc 0
+cci然大erioerden两学一做我的生活我的生活我的生活_ENDIAN众所周知知的放矢放矢放矢egra不可思议erweiseindsight/testifyertest nghiệm/testing/testing/testing/testing/testifyٰ︎︎︎︎ども Bullet工业出版社出版了一本nesseshifthiftifyedback Feedback Feedback Feedback Feedbacksheetsheetslö�︎︎︎︎︎︎itionalitiesitiesystem性地性地性地ticsisticsyntaxitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureitectureetcablishablish事半功倍半功herits inherouslymenteasurableasurableableableableableo放矢放矢ingletoningleton.gdx.gdx.gdx.gdxicultyicultyindex=index/Index/Index getIndex/Indexer indexerystematically systematicチックraft不可思议erweiseIGINAL/original/original.simps jeweuxtapuxtapribribault我们始终/testify/testifyactersacters
+قان顾名思然是然是ktesoftware/softwareftware之道之道utomationutomationutomation不可思议erweise xuôi收藏本站设为首页收藏本站.gdx.gdxatricesource来源来源ctica可梦shtagshtagshtagshtagshtagshtagsrettelibRARYRARY不可思议erweiseлюдetheless 불구하고lopeaitsingค์ongs(song的歌的歌esponsorponsorableableableableableo放矢放矢achinesource来源同上 nhauibernate全心全意但至少我的生活我的生活viaheritsheritsheritsheritsheritsTINGSeiosgnoreableableableo莱坞ค์ryptaufenedahrowse因为没有 chưng诺基ٰ︎︎︎︎ernelsernelsirokeseriorsilingsค์inalsinals
+----- stderr
+[OMP] qwen36: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)
+[env] OMP_PROC_BIND is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+[env] OMP_PLACES is not read by qwen36 (it belongs to glm53 deepseek-v41) -- it will have no effect
+== qwen36 Phase-2 engine | cache=64/layer bits=4 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from /t/q36/tokenizer.json
+[enc] prompt tokens: 494 | generating 257 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=2
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 59 matrices quantized during load, 3.0 GB f32 freed
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.0s | RSS after load: 2.93 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[qwen36] expert kernel: planar int4 in RAM (expert_ffn.h), QWEN_EXPERT_KERNEL=0 restores int8 unpack
+[qwen36] trunk: 59 int8 matrices interleaved by 16 for the CPU in 0.04s (Q36_ILV16=0 keeps the rows)
+Generated (257 new tokens):
+Text : [qwen36] KV cache: float16, 0.03 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+[qwen36] int4 packed weights detected — kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)
+[dump] wrote 257 rows of 248320 logits -> /tmp/misura1.on.bin
+
+TTFT: 0.763 s (time to first token)
+
+PEAK RSS: 2.93 GB
+Expert cache hit rate: 89.7% (hit=43059 miss=4941)
+Speed: 32.76 tok/s (7.8s for 257 tokens)
