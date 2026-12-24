@@ -146,6 +146,24 @@ text requests the experimental `COLI_SYCL_KV_DEVICES` and
 `COLI_SYCL_KV_HOST_LAYERS` options can place whole layers of the mirror
 on peers or in host memory. See [the environment reference](ENVIRONMENT.md).
 
+### Known limits on Arc Pro B60
+
+The Qwen3.6 SYCL path is experimental. It requires a SYCL build and an
+explicit request for the GPU. Two incidents remain unresolved.
+
+* With 262,144 positions reserved for an 8,448-token prompt, a B60 lost
+  its device after a copy-engine timeout and the kernel reset the tile.
+  Later runs with smaller expert allocations completed. This does not
+  establish a safe maximum or identify the cause. Size the cache for the
+  actual request and leave space on each card for scratch and transfers.
+* In a separate run, the kernel reported an RCU stall in the Xe driver
+  while a monitor read per-process DRM file-descriptor statistics during
+  teardown. Avoid polling GPU `fdinfo` during these runs.
+
+Stop testing on a device loss or kernel stall and check the kernel log
+before further use. To avoid this experimental path, use the CPU build.
+Disabling oneDNN alone leaves the SYCL backend active.
+
 ## Choosing the card
 
 - `COLI_SYCL=1` switches the card path on for an engine (the counterpart of `COLI_CUDA=1`). `COLI_GPU` and `COLI_GPUS` (`COLI_GPUS=0,1`)
