@@ -308,6 +308,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   card, or a long context's K/V) the chunked prefill has no room for its workspace; it said "a token at a time" and
   returned, but its three callers (`--prompt`, `--chat`, `SERVE=1`) went on as if the prompt had been read, and the
   model answered from the last token alone. They now go on from where the read stopped.
+- **Qwen3.8 CUDA chain: `--vram` above the card's free memory, and a refusal of the card's memory (#3553).**
+  - A `--vram` / `CUDA_EXPERT_GB` above what the card has free is lowered at load to the automatic allowance's
+    most (the free memory less the headroom and what the engine keeps for its K/V mirrors), and a line says so.
+    It left the chain's buffers no room: Qwen4-35B-A3B IQ3_XXS with 6.5 GB free and `--vram 7.6`, 100000
+    positions, on an RTX PRO 4000 held to that free memory, answered 120 tokens in 46.2 s on the per-matrix path;
+    with the allowance lowered (5.5 GB), 1.5 s, and a 12564-token prompt in 5.1 s.
+  - A refusal of the card's memory names the buffer (the K/V mirrors, the 4-bit K/V's reads, a chunk's buffers,
+    the streams, the logits, the mixed rows), the rows and positions, its size where known and the card's free
+    memory, before the first request too. It was one line, "device memory for N rows refused".
+  - After a refusal only that conversation runs on the per-matrix path: a forward from the start, or of fewer
+    positions than were refused, asks the card again. The chain was off for the rest of the process. With
+    several conversations on the card (`KV_SLOTS`) it stays off, as before.
+  - The first prompt no longer crashes the engine after a chunk's buffers were refused before it: the refusal
+    left the chunk's rows counted as reserved, and the prompt wrote its n-gram rows into host memory that was
+    never allocated (SIGSEGV twice in the case above before the third start ran on the per-matrix path).
 - **qwen36: the per-head widths in `qwen36_meta.json` are checked at load.** `k_head_dim`, `v_head_dim`,
   `q_head_dim` and `o_in` now have to agree with `head_dim` the way the attention uses them; a container whose
   numbers disagree stops at load and names the field, where before it showed up later as a weight shape error or
