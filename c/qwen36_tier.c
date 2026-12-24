@@ -1096,11 +1096,28 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     size_t capacity[QT_MAX_DEV], pcap[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
     const char *bg=getenv("CUDA_EXPERT_GB");
     for(int i=0;i<G.ndev;i++){
-        size_t freeb=0,totb=0; coli_cuda_mem_info(G.dev[i],&freeb,&totb);
+        size_t freeb=0,totb=0; const int known = coli_cuda_mem_info(G.dev[i],&freeb,&totb) && totb > 0;
         capdev[i] = G.dev[i];
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
                    : (freeb>qt_headroom(totb)+G_reserve+G_mirror_full ? freeb-qt_headroom(totb)-G_reserve-G_mirror_full : 0);
+        /* The number is the user's word up to what the card has: past its free memory less the headroom and what the
+         * engine keeps beside the tier (its reserve, the K/V mirrors at their least), the trunk and the experts took
+         * the room of the chain's own buffers, which its first request then found refused. Qwen4-35B-A3B IQ3_XXS on an
+         * RTX 3070 with 7.3 GB free and --vram 7.6, 100000 positions: the chain off, 0 % of the routes on the card and
+         * the experts read from the disk, the first request 48 s; with --vram 6.5 its prompt took 1.7 s (#3553). So
+         * the allowance is the automatic one's at most, with the mirrors at their least, and the line says so. */
+        if((bg && strcmp(bg,"auto") && atof(bg)>0) && known && !coli_cuda_device_integrated(G.dev[i])){
+            const size_t keep = qt_headroom(totb) + G_reserve + G_mirror_least, top = freeb > keep ? freeb - keep : 0;
+            if(capacity[i] > top){
+                fprintf(stderr,"[qtier] dev %d: CUDA_EXPERT_GB=%s (--vram) is more than the card has for it: %.1f GB free, "
+                               "%.1f GB of it kept (%.1f GB headroom, COLI_CUDA_HEADROOM_MB; %.1f GB for the engine's K/V "
+                               "mirrors and buffers); the allowance lowered to %.1f GB\n",
+                        G.dev[i], bg, freeb/1073741824.0, keep/1073741824.0, qt_headroom(totb)/1073741824.0,
+                        (G_reserve + G_mirror_least)/1073741824.0, top/1073741824.0);
+                capacity[i] = top;
+            }
+        }
         /* a card that shares the host's memory: the plan's CUDA_EXPERT_GB is the experts and the trunk out of the shared
          * pool, the chain's own reserve (its K/V mirrors, its scratch) not in it; taken from it, Qwen3.8-Flash-Next's
          * int4-g64 experts left 2065 of 24576 to the CPU with 35 GB of the memory unused (the RAM caches brake at what
