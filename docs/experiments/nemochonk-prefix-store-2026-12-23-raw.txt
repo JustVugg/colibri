@@ -1,0 +1,53 @@
+NemoChonk-Nano-95B-A7B (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py, engine nemochonk built with CUDA=1.
+Box: Ryzen 5 7600 (6 cores), 32 GB of DDR5-6000 of which WSL2 has 27 GB, RTX 4070 12 GB on PCIe gen4 x16 (driver 621.47, CUDA 13.4), Crucial P5 500 GB NVMe, the container on ext4 in a VHD on it, Debian 13.7, kernel 6.18.58.1-microsoft-standard-WSL2, gcc 14.2.0. read_ahead_kb 128.
+Engine: this branch with the NC_ADVISE branch merged into it, the same binary in both arms.
+Both arms: SERVE=1 CTX=16384 NC_GPU_SHARE=0.55 NC_NO_USAGE_SAVE=1 COLI_LOGIT_DUMP=1 COLI_PREFIX_LOG=1; store=0 is COLI_PREFIX_STORE=0, store=1 is COLI_PREFIX_STORE=1. Order 0 1, 1 0, 0 1, each a new process after `echo 3 > /proc/sys/vm/drop_caches`.
+One process answers five requests in turn (SUBMIT, temperature 0, 48 tokens at most):
+  a1  system prompt A (characters 0-14000 of docs/ENVIRONMENT.md), a question
+  b1  system prompt A, another question
+  c1  system prompt C (characters 60000-74000 of the same file), a question
+  a2  a1, its reply, a second question
+  c2  system prompt C, another question
+read: the prompt tokens the engine read, the others came from its state or the store. first_token_s: from the request's last byte to the reply's first. logits0: the first step's best token and its logit. logits_md5: every step's top 5.
+
+store=0 rep=1 req=a1 prompt=4205 read=4205 first_token_s=24.235 steps=48 logits0=34:28.493746 logits_md5=85f08d89 text_md5=a9a6ce58
+store=0 rep=1 req=b1 prompt=4203 read=4203 first_token_s=19.210 steps=48 logits0=34:30.339649 logits_md5=3e396ecc text_md5=02bd35f6
+store=0 rep=1 req=c1 prompt=4050 read=4050 first_token_s=17.335 steps=48 logits0=34:31.876659 logits_md5=67210091 text_md5=b50da357
+store=0 rep=1 req=a2 prompt=4262 read=4262 first_token_s=15.275 steps=48 logits0=34:25.838879 logits_md5=6ea7710d text_md5=e3aa6e67
+store=0 rep=1 req=c2 prompt=4050 read=4050 first_token_s=14.251 steps=27 logits0=34:32.591625 logits_md5=582d6599 text_md5=3eecf700
+store=1 rep=1 req=a1 prompt=4205 read=4205 first_token_s=24.645 steps=48 logits0=34:28.877495 logits_md5=283c77a1 text_md5=5a8ecd31
+store=1 rep=1 req=b1 prompt=4203 read=12 first_token_s=2.071 steps=48 logits0=34:30.029436 logits_md5=631d3862 text_md5=02bd35f6
+store=1 rep=1 req=c1 prompt=4050 read=4050 first_token_s=16.458 steps=48 logits0=34:32.076015 logits_md5=ed5fa113 text_md5=68d03d0b
+store=1 rep=1 req=a2 prompt=4262 read=71 first_token_s=1.914 steps=48 logits0=34:26.085873 logits_md5=4905308e text_md5=c4d666fa
+store=1 rep=1 req=c2 prompt=4050 read=12 first_token_s=0.495 steps=27 logits0=34:32.318207 logits_md5=5396827d text_md5=3eecf700
+store=1 rep=2 req=a1 prompt=4205 read=4205 first_token_s=29.565 steps=48 logits0=34:28.877495 logits_md5=283c77a1 text_md5=5a8ecd31
+store=1 rep=2 req=b1 prompt=4203 read=12 first_token_s=2.544 steps=48 logits0=34:30.029436 logits_md5=631d3862 text_md5=02bd35f6
+store=1 rep=2 req=c1 prompt=4050 read=4050 first_token_s=17.894 steps=48 logits0=34:32.076015 logits_md5=ed5fa113 text_md5=68d03d0b
+store=1 rep=2 req=a2 prompt=4262 read=71 first_token_s=2.139 steps=48 logits0=34:26.085873 logits_md5=4905308e text_md5=c4d666fa
+store=1 rep=2 req=c2 prompt=4050 read=12 first_token_s=0.835 steps=27 logits0=34:32.318207 logits_md5=5396827d text_md5=3eecf700
+store=0 rep=2 req=a1 prompt=4205 read=4205 first_token_s=30.496 steps=48 logits0=34:28.493746 logits_md5=85f08d89 text_md5=a9a6ce58
+store=0 rep=2 req=b1 prompt=4203 read=4203 first_token_s=23.408 steps=48 logits0=34:30.339649 logits_md5=3e396ecc text_md5=02bd35f6
+store=0 rep=2 req=c1 prompt=4050 read=4050 first_token_s=18.808 steps=48 logits0=34:31.876659 logits_md5=67210091 text_md5=b50da357
+store=0 rep=2 req=a2 prompt=4262 read=4262 first_token_s=17.379 steps=48 logits0=34:25.838879 logits_md5=6ea7710d text_md5=e3aa6e67
+store=0 rep=2 req=c2 prompt=4050 read=4050 first_token_s=16.433 steps=27 logits0=34:32.591625 logits_md5=582d6599 text_md5=3eecf700
+store=0 rep=3 req=a1 prompt=4205 read=4205 first_token_s=28.981 steps=48 logits0=34:28.493746 logits_md5=85f08d89 text_md5=a9a6ce58
+store=0 rep=3 req=b1 prompt=4203 read=4203 first_token_s=21.509 steps=48 logits0=34:30.339649 logits_md5=3e396ecc text_md5=02bd35f6
+store=0 rep=3 req=c1 prompt=4050 read=4050 first_token_s=19.940 steps=48 logits0=34:31.876659 logits_md5=67210091 text_md5=b50da357
+store=0 rep=3 req=a2 prompt=4262 read=4262 first_token_s=19.987 steps=48 logits0=34:25.838879 logits_md5=6ea7710d text_md5=e3aa6e67
+store=0 rep=3 req=c2 prompt=4050 read=4050 first_token_s=14.126 steps=27 logits0=34:32.591625 logits_md5=582d6599 text_md5=3eecf700
+store=1 rep=3 req=a1 prompt=4205 read=4205 first_token_s=24.193 steps=48 logits0=34:28.877495 logits_md5=283c77a1 text_md5=5a8ecd31
+store=1 rep=3 req=b1 prompt=4203 read=12 first_token_s=2.633 steps=48 logits0=34:30.029436 logits_md5=631d3862 text_md5=02bd35f6
+store=1 rep=3 req=c1 prompt=4050 read=4050 first_token_s=16.559 steps=48 logits0=34:32.076015 logits_md5=ed5fa113 text_md5=68d03d0b
+store=1 rep=3 req=a2 prompt=4262 read=71 first_token_s=1.989 steps=48 logits0=34:26.085873 logits_md5=4905308e text_md5=c4d666fa
+store=1 rep=3 req=c2 prompt=4050 read=12 first_token_s=0.528 steps=27 logits0=34:32.318207 logits_md5=5396827d text_md5=3eecf700
+@@ log
+[PREFIX] store: up to 8192 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[PREFIX] 4191 of 4203 prompt tokens from the store (16 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] 4191 of 4262 prompt tokens from the store (16 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] 4038 of 4050 prompt tokens from the store (15 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] store: 5 lookups, 3 from the store (12420 prompt tokens not read again); 133.0 MiB in 31 blocks and 2 checkpoints, 0 evicted
+
+@@ a conversation back from the store against the same one that never left the slot (NC_GPU_SHARE=1 NC_PF_CPU_ROWS=0 COLI_PREFIX_STORE_BLOCK=16)
+never left : [PREFIX] reusing 4252 of 4262 prompt tokens
+back       : [PREFIX] 4252 of 4262 prompt tokens from the store (265 blocks of 16 and a checkpoint; the slot held 0)
+first reply: text and logits identical. second reply, 64 steps: text identical, every step's top 5 logits identical

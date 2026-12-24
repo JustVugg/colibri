@@ -1803,6 +1803,10 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         else miss[nm++] = k;
         slot[k] = s;
     }
+    if (nm && nc_advise_on(m)) {   /* the card's share and the CPU's */
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nm; i++) nc_advise(m, &m->b[bi].ex[ids[miss[i]]]);
+    }
     const double share = D.free_all && D.next_free < D.nact ? 1.0 : D.gpu_share;
     const int ngpu_miss = nm ? (int)ceil(nm * share - 1e-9) : 0;
     *ncpu = 0;
@@ -2471,6 +2475,26 @@ extern "C" void nc_cuda_state(NcModel *m, int op) {
     }
     CK(cudaStreamSynchronize(D.st));
     g_vw_n = 0;
+}
+
+extern "C" int nc_cuda_cache(NcModel *m, int bi, NcCache out[4]) {
+    const Block *B = &m->b[bi]; DBlock *d = &D.b[bi];
+    CK(cudaStreamSynchronize(D.st));
+    if (B->mixer == 'M') {
+        out[0] = {d->st, (size_t)m->gH * m->gdv * m->gdk * 4}; out[1] = {d->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = {d->hk, (size_t)B->wk.O * 3 * 4}; out[3] = {d->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    const size_t e = D.kv16 ? 2 : 4;
+    out[0] = {d->kc, B->wk.O * e}; out[1] = {d->vc, B->wv.O * e};
+    if (!d->ik8) return 2;
+    out[2] = {d->ik8, 128}; out[3] = {d->iks, 4};
+    return 4;
+}
+extern "C" void nc_cuda_cache_copy(void *host, void *cache, size_t n, int out) {   /* on the engine's stream, as nc_cuda_state */
+    if (out) CK(cudaMemcpyAsync(host, cache, n, cudaMemcpyDeviceToHost, D.st));
+    else CK(cudaMemcpyAsync(cache, host, n, cudaMemcpyHostToDevice, D.st));
+    CK(cudaStreamSynchronize(D.st));
 }
 
 extern "C" void nc_cuda_keep(NcModel *m, int n) {
@@ -3248,6 +3272,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }
                     const double a = pf_now();
                     #pragma omp parallel for schedule(dynamic, 1)
+                    for (int i = c0; i < c1; i++) nc_advise(m, &B->ex[cand[i]]);
+                    #pragma omp parallel for schedule(dynamic, 1)
                     for (int i = c0; i < c1; i++) {
                         const Expert *X = &B->ex[cand[i]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + (i - c0)) * D.slot_bytes;
                         nc_stage_one(m, X, st);
@@ -3298,6 +3324,13 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             int nrest = 0;
             for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0 && !on_cpu[e]) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
             const int nfill = 2 + (nrest + PF.R - 1) / PF.R;
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (size_t i = 0; i < ce.size(); i++) nc_advise(m, &B->ex[ce[i]]);
+            auto advise_fill = [&](int f) {
+                #pragma omp parallel for schedule(dynamic, 1)
+                for (size_t g = 0; g < ge.size(); g++) if (fill_of[g] == f) nc_advise(m, &B->ex[ge[g]]);
+            };
+            advise_fill(2);   /* each of the next ones while the one before is staged */
             auto fbank = [&](int f) { return bankA ^ (f & 1); };
             PF.bank = bankA ^ (nfill & 1);
             const int ng = (int)ge.size();
@@ -3345,6 +3378,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         cudaGetLastError();
                         { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }   /* the stage's last upload done */
                         const double a = pf_now();
+                        advise_fill(f + 1);
                         #pragma omp parallel for schedule(dynamic, 1)
                         for (int g = g0; g < ge1; g++) {
                             const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + pos_of[g]) * D.slot_bytes;
@@ -3596,6 +3630,7 @@ extern "C" NC_EXPORT int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
     gpu->keep = nc_cuda_keep; gpu->mtp = nc_cuda_mtp; gpu->state = nc_cuda_state; gpu->prefill = nc_cuda_prefill;
     gpu->warm = nc_cuda_warm; gpu->save_usage = nc_cuda_save_usage;
     gpu->vis_mm = nc_cuda_vis_mm; gpu->vis_attn = nc_cuda_vis_attn; gpu->vis_free = nc_cuda_vis_free;
+    gpu->cache = nc_cuda_cache; gpu->cache_copy = nc_cuda_cache_copy;
     return 1;
 }
 #endif

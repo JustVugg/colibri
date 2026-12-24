@@ -7,6 +7,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **NemoChonk: the missing experts read whole, side by side.** The shards are mapped, so an expert the page cache did not
+  hold was read a fault at a time by the thread that copied or multiplied it. The engine now asks the OS for a step's
+  missing experts (`MADV_WILLNEED`) as soon as the router has picked them, in decode and in the prompt, on the card's
+  path and the CPU's. Mistral 5 Nano on an RTX 4070 12 GB with 27 GB of RAM: decode 6.18 -> 9.57 tok/s, a 1577-token
+  prompt 37.6 -> 25.0 s, the same text (docs/experiments/nemochonk-advise-2026-12-23.md). On by itself only when the shards are more than 85% of the RAM: with the whole model in the page cache (62 GB of RAM, RTX PRO 4000) the calls cost 2-3% of the decode. `NC_ADVISE=0` or `1` forces it.
+- **NemoChonk: the prefix store.** `coli serve`, `chat` and `web` keep every prompt Mistral 5 Nano reads by content
+  (`prefix_store.h`, as the other engines do): a new conversation on the same system prompt and tools, or one back
+  after another took the slot, reads only what is new. The attention rows go straight between the card and the store
+  in the card's format. `COLI_PREFIX_STORE=0` turns it off; `COLI_KV_PREFIX=0` now turns all reuse off on this engine,
+  and `COLI_LOGIT_DUMP=1` prints its served steps' top five logits.
 - **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
   (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
   residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
@@ -290,6 +300,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **NemoChonk: a served session's expert usage reaches the next start's warm start.** `coli serve` and `coli web`
+  wrote `.nc_usage` only when the gateway closed the engine's stdin. Ctrl-C in the terminal and a service's stop
+  signal the engine directly, so it ended before that and the history of the session was lost. It is now written
+  after each request, once the answer is out, as colibri.c does.
+- **NemoChonk: a prompt the card has no room to read in chunks is read, not skipped.** With few expert slots (a small
+  card, or a long context's K/V) the chunked prefill has no room for its workspace; it said "a token at a time" and
+  returned, but its three callers (`--prompt`, `--chat`, `SERVE=1`) went on as if the prompt had been read, and the
+  model answered from the last token alone. They now go on from where the read stopped.
 - **Qwen3.8 CUDA chain: `--vram` above the card's free memory, and a refusal of the card's memory (#3553).**
   - A `--vram` / `CUDA_EXPERT_GB` above what the card has free is lowered at load to the automatic allowance's
     most (the free memory less the headroom and what the engine keeps for its K/V mirrors), and a line says so.
