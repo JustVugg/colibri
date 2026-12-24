@@ -407,8 +407,10 @@ static void load(const char *dir) {
         tp(nm, &t); M.einter = (int)t->shape[0]; break;
     }
     { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t);
-      if (t->dtype >= ST_GGML_BASE) {   /* a GGUF's quantized table as the bf16 rows nc_embed_row reads (round to nearest even) */
-          const int gt = t->dtype - ST_GGML_BASE; const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+      if (t->dtype != 0) {   /* F16, F32 or quantized rows to bf16 for nc_embed_row and mtp_step (round to nearest even) */
+          const int gt = st_ggml_type_any(t->dtype);
+          const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+          if (rb < 0) { fprintf(stderr, "nemochonk: unsupported tok_embeddings.weight dtype %d or row width %lld\n", t->dtype, (long long)D); exit(1); }
           uint16_t *e = xm((size_t)V * D * 2);
           #pragma omp parallel
           { float *row = xm((size_t)D * 4);
