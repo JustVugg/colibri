@@ -2404,8 +2404,14 @@ jobs:
           # plus PTX, one file for the 30xx, 40xx and 50xx cards (#1405). The
           # runner cannot execute it; the artifact below is for the people who
           # can, until the release ships it.
-          # --threads 0: nvcc compiles the portable fatbin's five architectures at once
-          NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable
+          # --threads 0: nvcc compiles the portable fatbin's five architectures at once. Its device link then
+          # fails now and then with "nvlink fatal: Could not read file ...tmpxft..._dlink.reg.c" (#3551 on
+          # 2026-12-24, as the DeepSeek V4 DLLs below): once more one target at a time
+          NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable || {
+            echo "cuda-dll failed with --threads 0; building it again one target at a time"
+            rm -f coli_cuda.dll coli_cuda.lib coli_cuda.exp
+            make cuda-dll CUDA_ARCH=portable
+          }
           test -f coli_cuda.dll || { echo "cuda-dll reported success but produced no DLL" >&2; exit 1; }
           ls -l coli_cuda.dll
           echo "coli_cuda.dll built (MSVC host, portable gencode)"
@@ -2475,7 +2481,12 @@ jobs:
           cd c
           # the same nemochonk_cuda.cu that Linux links into nemochonk (CUDA=1) or loads as libnemochonk_gpu.so,
           # with MSVC as nvcc's host compiler; nemochonk.exe takes its one export, nc_gpu_open (#3558)
-          NVCC_APPEND_FLAGS="--threads 0" make nemochonk-cuda-dll CUDA_ARCH=portable
+          # (the same nvlink failure as cuda-dll's now and then with --threads 0: once more one target at a time)
+          NVCC_APPEND_FLAGS="--threads 0" make nemochonk-cuda-dll CUDA_ARCH=portable || {
+            echo "nemochonk-cuda-dll failed with --threads 0; building it again one target at a time"
+            rm -f nemochonk_cuda.dll nemochonk_cuda.lib nemochonk_cuda.exp
+            make nemochonk-cuda-dll CUDA_ARCH=portable
+          }
           test -f nemochonk_cuda.dll || { echo "nemochonk-cuda-dll reported success but produced no DLL" >&2; exit 1; }
           objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open || { echo "nemochonk_cuda.dll does not export nc_gpu_open" >&2; exit 1; }
           deps=$(objdump -p nemochonk_cuda.dll | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u | tr '\n' ' ')
