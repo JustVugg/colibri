@@ -3478,6 +3478,7 @@ static int is_dir(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
          * (COLI_CUDA=1) and COLI_VULKAN was not set: the dense chain runs a layer's work on the card in one

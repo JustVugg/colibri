@@ -518,10 +518,13 @@ static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
  * instead of 1x 256-bit op). NO FMA here -- this branch targets Sandy Bridge
  * which has no FMA -- so use explicit mul+add for the inner accumulation. */
 static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
-    __m128i va_lo = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)a));        /* lower 8 int8 -> 8 int16 */
-    __m128i vb_lo = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)b));
-    __m128i va_hi = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(a + 8)));   /* upper 8 int8 -> 8 int16 */
-    __m128i vb_hi = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(b + 8)));
+    /* 8-byte loads: _mm_cvtepi8_epi16 reads only the low 8 bytes, and a 16-byte load at a + 8 would read
+     * 8 bytes past the end of the last block of a row (AddressSanitizer: heap-buffer-overflow in
+     * test_olmoe_matmul_q and test_olmoe_moe_by_expert). The values are unchanged. */
+    __m128i va_lo = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)a));        /* lower 8 int8 -> 8 int16 */
+    __m128i vb_lo = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)b));
+    __m128i va_hi = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(a + 8)));   /* upper 8 int8 -> 8 int16 */
+    __m128i vb_hi = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(b + 8)));
     __m128i p_lo = _mm_madd_epi16(va_lo, vb_lo);   /* 4 x int32 from 8 int16 pairs */
     __m128i p_hi = _mm_madd_epi16(va_hi, vb_hi);   /* 4 x int32 from 8 int16 pairs */
     __m128i sum = _mm_add_epi32(p_lo, p_hi);
@@ -3565,6 +3568,7 @@ static int ref_fits(const int *prompt, int np, const int *full, int nfull, int v
 
 #ifndef OLMOE_NO_MAIN
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_omp_hot_team(argv, "olmoe", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));   /* omp_tune.h */
     coli_omp_tune_threads("olmoe");   /* squadra sui core fisici: vedi omp_tune.h */
     /* Registry check: an unknown or wrong-engine variable is silently ignored

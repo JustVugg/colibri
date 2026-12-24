@@ -8296,6 +8296,52 @@ class ChatFlavorLogprobsGateTest(unittest.TestCase):
                     else:
                         self.assertEqual(engine.supports_logprobs_echo,
                                          family_id in declared)
+                    # a completion runs no flavor's parser: the family's wire decides alone
+                    self.assertEqual(engine.supports_completion_echo, family_id in declared)
+
+    def test_mistral_large4_rewrites_a_completion_so_its_echo_stays_closed(self):
+        # generate() turns Mistral-Large-4's [THINK] into <think> on every endpoint, so the
+        # generated records would no longer describe the text a completion returns.
+        engine = self._engine("glm", "mistral_large4")
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertFalse(engine.supports_completion_echo)
+
+    def test_a_completion_echo_passes_on_a_qwen36_engine_with_the_qwen38_template(self):
+        # What coli bench reads a Qwen3.8-27B (or Qwen3-Coder, Flint, Muse Spark, LFM3)
+        # checkpoint of the qwen36 engine through: the raw prompt, read out from 0.
+        submits = []
+
+        def respond(process, frame):
+            if not frame.startswith(b"SUBMIT "):
+                return
+            submits.append(frame.split(b"\n", 1)[0])
+            request_id = frame.split()[1]
+            process.stdout.feed(b"ACCEPT " + request_id + b" 3\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 3 0 nan 0\nThe\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 4 1 -2.5 1 11 -0.5\n sun\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 6 2 -0.25 1 12 -0.25\n rises\n")
+            process.stdout.feed(b"DATA " + request_id + b" 3 -0.1 1 13 -0.1\n in\n")
+            process.stdout.feed(b"DONE " + request_id + b" STAT 1 2.5 0 1.0 3 0\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("engine", "model", family=family_by_id("qwen36"))
+        self.addCleanup(engine.close)
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertTrue(engine.supports_completion_echo)
+        base = _spawn_test_server(self, engine)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"):
+            with _post_completions(base, {"model": "test-model", "prompt": "The sun rises",
+                                          "max_tokens": 1, "temperature": 0, "logprobs": 1,
+                                          "echo": True}) as response:
+                reply = json.load(response)
+        self.assertEqual(len(submits), 1)
+        self.assertIn(b" logprobs=1", submits[0])
+        logprobs = reply["choices"][0]["logprobs"]
+        self.assertEqual(logprobs["tokens"], ["The", " sun", " rises", " in"])
+        self.assertEqual(logprobs["token_logprobs"], [None, -2.5, -0.25, -0.1])
+        self.assertEqual(reply["usage"]["prompt_tokens"], 3)
 
     def test_logprobs_is_refused_on_a_qwen36_engine_with_the_qwen38_template(self):
         engine = self._engine("qwen36", "qwen38")

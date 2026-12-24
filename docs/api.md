@@ -232,10 +232,17 @@ the argmax. Per-token values are printed by the engine to six decimal digits of 
 Non-finite values (a degenerate all-`-inf` logit row, say) serialize as JSON `null`, never
 a clamped number.
 
-These endpoints request the numeric per-token channel only from a glm or a MiMo engine,
-the two that read out every prompt position `echo` needs; on every other engine the
-request returns a named 400 rather than being silently ignored. That is a
-statement about what these endpoints request, and about nothing else.
+These endpoints request the numeric per-token channel only from an engine whose family
+reads out every prompt position `echo` needs (`logprobs_echo` in `c/family_registry.py`:
+glm, qwen36, mimo and ergo); on every other engine the request returns a named 400 rather
+than being silently ignored. A checkpoint that ships another family's chat template (a
+Qwen3.8-27B, Qwen3-Coder, Flint, Muse Spark or LFM3 checkpoint on the qwen36 engine) keeps
+the channel on `/v1/completions`, which renders no template and parses no tool call, and
+loses it on chat, where that template's tool-call parser reports no spans to align the
+records with. Mistral-Large-4 has it on neither: its `[THINK]` markers are rewritten on
+every endpoint. That is a statement about what these endpoints request, and about nothing
+else. `coli bench` scores every such model through `/v1/completions` (`echo`, `logprobs: 1`,
+`max_tokens: 1`), as lm-evaluation-harness does with an OpenAI-compatible server.
 
 Known limitations, current build:
 
@@ -764,8 +771,10 @@ The context itself: a server whose context variable nobody set (`--ctx`, or the
 family's `CTX`, `Q36_MAXT`, ...) picks the largest of 16384, 32768, 65536, 131072
 and 262144 tokens (up to the family's maximum) whose conversation state, for every
 KV slot, takes at most a quarter of the memory up to 65536 tokens and a tenth
-beyond (`RAM_GB` when set, the available memory otherwise), and the family's own
-default when even 16384 does not fit that. The larger share up to 64k is for
+beyond (`RAM_GB` when set, the available memory otherwise; on a card run the free
+memory of the smallest card the run uses, when that is less, since the chain keeps
+the conversation state's mirrors on the card), and the family's own default when
+even 16384 does not fit that. The larger share up to 64k is for
 coding agents, which do not run on less. DeepSeek V4.1 and MiMo, whose expert cache
 the plan sizes and which do not start without a slot a layer, count the prompt's
 workspace beside the state: V4.1 prefills a prompt in one forward (about 200 KB a

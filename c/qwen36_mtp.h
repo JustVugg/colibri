@@ -703,11 +703,11 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
 #ifdef COLI_CUDA
     if (q36_mc_init(m)) {   /* the head on the CUDA chain's device; hid NULL: its own state of the row before */
         if (!logits ? q36_mc_kv_rows(m, tok, hid, R, pos0) : R == 1 && q36_mc_row(m, tok[0], hid, pos0, logits)) return;
-        fprintf(stderr, "[mtp] the head's CUDA frames failed: it stays off\n");
+        fprintf(stderr, "[mtp] the head's " COLI_GPU_W " frames failed: it stays off\n");
         p->on = 0; return;
     }
     if (q36_cuda_tier_drafts(m)) {   /* beside the CUDA chain the CPU's head costs about half a decode step a draft */
-        fprintf(stderr, "[mtp] the head is not on the CUDA chain's device (Q36_MTP_GPU=0 or it did not fit): it stays off\n");
+        fprintf(stderr, "[mtp] the head is not on the " COLI_GPU_W " chain's device (Q36_MTP_GPU=0 or it did not fit): it stays off\n");
         p->on = 0; return;
     }
 #endif
@@ -922,7 +922,7 @@ static void q36_mtp_attach(Model *m) {
      * (qwen36_mtp_cuda.h). */
     if ((qt_ready() || m->dn_dev) && !q36_cuda_tier_drafts(m)) {
         if (!autod)
-            fprintf(stderr, "[mtp] Q36_MTP=1: the head stays off under a CUDA tier holding part of the experts, "
+            fprintf(stderr, "[mtp] Q36_MTP=1: the head stays off under a " COLI_GPU_W " tier holding part of the experts, "
                             "where there are no speculative steps\n");
         return;
     }

@@ -110,3 +110,49 @@ class RegistryScannerTest(unittest.TestCase):
                 code, said = self._run()
                 self.assertEqual(code, 1)
                 self.assertIn(expected, said)
+
+    def test_sycl_and_runtime_consumers_keep_registry_rows(self):
+        (self.root / "sycl").mkdir()
+        backend = self.root / "sycl" / "backend.cpp"
+        backend.write_text('getenv("COLI_TEST");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_TEST", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"OMP_PROC_BIND", CE_STR, CE_QWEN, 0, NULL},\n};\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(registry.main(), 0)
+        backend.write_text('// getenv("COLI_TEST")\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        self.assertIn("no code reads it: COLI_TEST", error.getvalue())
+
+    def test_a_sycl_name_is_covered_by_its_cuda_row(self):
+        """A SYCL build reads COLI_CUDA_<x> also as COLI_SYCL_<x> (coli_env_sycl_aliases): one row, not two."""
+        (self.root / "engine.c").write_text('getenv("COLI_SYCL_CHAIN");\ngetenv("COLI_SYCL_NOPE");\ngetenv("SYCL_EXPERT_GB");\n'
+                                            'getenv("COLI_SYCL");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_CUDA", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"COLI_CUDA_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"CUDA_EXPERT_GB", CE_BOOL, CE_QWEN, 0, NULL},\n};\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        said = error.getvalue()
+        self.assertIn("missing from coli_env.h: COLI_SYCL_NOPE", said)
+        for covered in ("COLI_SYCL_CHAIN", "SYCL_EXPERT_GB", "missing from coli_env.h: COLI_SYCL "):
+            self.assertNotIn(covered, said)
+        self.assertNotIn("no code reads it", said)            # the rows are read under the SYCL names
+        self.assertIsNone(registry.sycl_alias_of("COLI_SYCL_X", {"COLI_SYCL_X", "COLI_CUDA_X"}))   # a row of its own
+
+    def test_a_cuda_row_and_a_sycl_row_of_one_suffix_are_refused(self):
+        (self.root / "engine.c").write_text('getenv("COLI_SYCL_CHAIN");\ngetenv("COLI_CUDA_CHAIN");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_CUDA_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"COLI_SYCL_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n};\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        self.assertIn("COLI_SYCL_CHAIN and COLI_CUDA_CHAIN are both rows", error.getvalue())

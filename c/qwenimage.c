@@ -2174,6 +2174,7 @@ static void usage(void){
 }
 
 int main(int argc, char **argv){
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_QWENIMAGE, "qwenimage");
     coli_env_dump(CE_QWENIMAGE, "qwenimage");
     /* Windows: the IMAGE and PREVIEW frames carry raw bytes; a text-mode stdout

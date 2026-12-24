@@ -4780,6 +4780,7 @@ vkc_restart_if_lost("kimi_k3");   /* a device lost for real: a fresh engine (the
 
 #ifndef KIMI_K3_NO_MAIN
 int main(int argc, char **argv){
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_omp_tune_threads("kimi_k3");   /* squadra sui core fisici, niente spin-wait: vedi omp_tune.h */
     /* Registry check: an unknown or wrong-engine variable is silently ignored
      * otherwise, and the run then reports a plausible number for the WRONG

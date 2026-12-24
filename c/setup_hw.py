@@ -885,6 +885,149 @@ def detect_vulkan(wsl=None, home=None):
     return result
 
 
+# ---------------------------------------------------------------- Intel (the SYCL backend's cards)
+
+INTEL_VENDOR = 0x8086
+#: Data Center GPU Max (Ponte Vecchio): the ids of Intel's i915 driver (0x0b69, 0x0b6e, 0x0bd0-0x0bdb),
+#: the same set c/coli's PVC_DEVICE_IDS keeps
+INTEL_PVC_IDS = frozenset({0x0b69, 0x0b6e} | set(range(0x0bd0, 0x0bdc)))
+#: The names a card goes by when lspci (and its pci.ids) is not there to say, from c/sycl/README.md's
+#: device ids; lspci's name wins
+INTEL_NAMES = {0xe211: "Arc Pro B60", 0xe223: "Arc Pro B70", 0xe20b: "Arc B580", 0xe20c: "Arc B570",
+               0x0bda: "Data Center GPU Max 1100", 0x0bd5: "Data Center GPU Max 1550"}
+#: A card's memory (bytes) where nothing on the machine says it before oneAPI is there (the kernel's
+#: sysfs has no figure for an xe card): the speed estimates of the model menu read it. The B60's is what
+#: its driver reports (24,480 MiB, c/sycl/README.md); the others are the parts' nominal sizes.
+INTEL_MEMORY = {0xe211: 24480 * 2**20, 0xe223: 32 * 2**30, 0x0bda: 48 * 2**30, 0x0bd5: 128 * 2**30}
+#: How the families read in a sentence
+INTEL_FAMILY_NAMES = {"bmg": "Battlemage", "pvc": "Data Center GPU Max"}
+
+
+def intel_family(device_id):
+    """The family the SYCL build compiles a card's kernels ahead of time for (the Makefile's
+    SYCL_DEVICES, ocloc's device names): "bmg" for Battlemage, the 0xe2xx block of ids (the Arc
+    B-series and Arc Pro B50, B60, B70), "pvc" for a Data Center GPU Max, None for any other Intel GPU
+    (the build then carries SPIR-V, which the driver compiles at first use). The engine itself decides
+    nothing from this: the device profile is read from the card when it is opened."""
+    if device_id is None:
+        return None
+    if 0xe200 <= device_id <= 0xe2ff:
+        return "bmg"
+    if device_id in INTEL_PVC_IDS:
+        return "pvc"
+    return None
+
+
+def _hex(value):
+    try:
+        return int(str(value).strip(), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_lspci_names(text):
+    """{PCI address: name} from `lspci -D -nn -mm -d 8086:`: the device field without its id, the
+    marketing name where pci.ids gives one in brackets ("Battlemage G21 [Arc Pro B60] [e211]" is
+    "Arc Pro B60")."""
+    names = {}
+    for line in (text or "").splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) != 2:
+            continue
+        fields = re.findall(r'"([^"]*)"', parts[1])
+        if len(fields) < 3:
+            continue
+        device = re.sub(r"\s*\[[0-9a-fA-F]{4}\]\s*$", "", fields[2]).strip()
+        bracket = re.search(r"\[([^\]]+)\]\s*$", device)
+        names[parts[0].lower()] = (bracket.group(1) if bracket else device) or None
+    return names
+
+
+def intel_gpus_from_pci(devices, names=None, access=None):
+    """The Intel GPUs among `devices` (read_pci_devices' records: vendor 0x8086, a display class
+    0x03xxxx), in PCI address order, which is the order the SYCL backend numbers the cards in when the
+    runtime sees them all (its coli-sycl-list). Each: address, device id, name, family (intel_family),
+    the kernel driver bound (xe, i915, or None), the render node and whether this user can open it
+    (`access(node)`: {"access": bool, "group": name}), and the memory where INTEL_MEMORY knows it."""
+    names = names or {}
+    access = access or render_access
+    cards = []
+    for entry in sorted(devices or [], key=lambda e: e.get("address") or ""):
+        vendor, device, klass = _hex(entry.get("vendor")), _hex(entry.get("device")), _hex(entry.get("class"))
+        if vendor != INTEL_VENDOR or klass is None or (klass >> 16) != 0x03:
+            continue
+        render = next((n for n in entry.get("drm") or [] if re.fullmatch(r"renderD\d+", n)), None)
+        node = f"/dev/dri/{render}" if render else None
+        state = access(node) if node else {"access": False, "group": None}
+        address = (entry.get("address") or "").lower()
+        cards.append({
+            "index": len(cards), "pci_address": address,
+            "device_id": f"0x{device:04x}" if device is not None else None,
+            "name": names.get(address) or INTEL_NAMES.get(device) or
+                    (f"Intel GPU 0x{device:04x}" if device is not None else "Intel GPU"),
+            "family": intel_family(device),
+            "driver": entry.get("driver") or None,
+            "render_node": node, "render_access": bool(state.get("access")),
+            "render_group": state.get("group"),
+            "integrated": address.startswith("0000:00:"),
+            "total_bytes": INTEL_MEMORY.get(device),
+        })
+    return cards
+
+
+def render_access(node):
+    """Whether this user can open the render node (the device the SYCL runtime opens) and the group
+    that owns it (render, or video on older systems)."""
+    group = None
+    try:
+        import grp
+        group = grp.getgrgid(os.stat(node).st_gid).gr_name
+    except (ImportError, KeyError, OSError):
+        pass
+    return {"access": os.access(node, os.R_OK | os.W_OK), "group": group}
+
+
+def read_pci_devices(root="/sys/bus/pci/devices"):
+    """Every PCI device's vendor, device and class ids, the kernel driver bound to it and its DRM
+    nodes, as sysfs writes them (strings): no tool needed, nothing opened."""
+    out = []
+    try:
+        addresses = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for address in addresses:
+        path = os.path.join(root, address)
+
+        def read(name):
+            try:
+                with open(os.path.join(path, name), encoding="ascii", errors="replace") as handle:
+                    return handle.read(64).strip()
+            except OSError:
+                return None
+        driver = os.path.join(path, "driver")
+        try:
+            drm = sorted(os.listdir(os.path.join(path, "drm")))
+        except OSError:
+            drm = []
+        out.append({"address": address, "vendor": read("vendor"), "device": read("device"),
+                    "class": read("class"),
+                    "driver": os.path.basename(os.path.realpath(driver)) if os.path.exists(driver) else None,
+                    "drm": drm})
+    return out
+
+
+def detect_intel():
+    """The Intel GPUs, from the PCI list in sysfs (Linux only: the SYCL build is Linux only). Needs no
+    oneAPI and opens no device; lspci, when it is installed, names them."""
+    if not host_os().startswith("linux"):
+        return []
+    devices = read_pci_devices()
+    if not any(_hex(d.get("vendor")) == INTEL_VENDOR for d in devices):
+        return []
+    names = parse_lspci_names(_run(["lspci", "-D", "-nn", "-mm", "-d", "8086:"])) if shutil.which("lspci") else {}
+    return intel_gpus_from_pci(devices, names)
+
+
 # ---------------------------------------------------------------- Windows video (informational)
 
 
@@ -926,14 +1069,15 @@ def _run(cmd, timeout=10):
         return ""
 
 
-def gpu_summary(vulkan, nvidia):
+def gpu_summary(vulkan, nvidia, intel=None):
     """What the setup acts on: the Vulkan device the engine would pick (when it
-    is a usable GPU) and the NVIDIA cards."""
+    is a usable GPU), the NVIDIA cards and the Intel cards (the SYCL backend's)."""
     devices = vulkan.get("devices", []) if vulkan else []
     best = best_vulkan_device(devices)
     usable = best if best is not None and vulkan_usable(best) else None
+    intel = list(intel or [])
     return {"vulkan": usable, "vulkan_icd": vulkan.get("icd") if vulkan else None,
-            "nvidia": nvidia, "has_gpu": bool(usable or nvidia)}
+            "nvidia": nvidia, "intel": intel, "has_gpu": bool(usable or nvidia or intel)}
 
 
 def detect(target_dir=None, probe_gpu=True):
@@ -947,6 +1091,7 @@ def detect(target_dir=None, probe_gpu=True):
         "disk": None,
         "vulkan": {"devices": [], "icd": None, "source": None},
         "nvidia": [],
+        "intel": [],
         "windows_video": [],
     }
     if target:
@@ -955,9 +1100,10 @@ def detect(target_dir=None, probe_gpu=True):
     if probe_gpu:
         report["vulkan"] = detect_vulkan(wsl=os_info.get("wsl"))
         report["nvidia"] = detect_nvidia()
+        report["intel"] = detect_intel()
         if not report["vulkan"]["devices"]:
             report["windows_video"] = detect_windows_video()
-    report["gpu"] = gpu_summary(report["vulkan"], report["nvidia"])
+    report["gpu"] = gpu_summary(report["vulkan"], report["nvidia"], report["intel"])
     return report
 
 
@@ -1015,6 +1161,15 @@ def format_report(report):
         lines.append(f"  GPU     {card['name']} (NVIDIA, {memory}"
                      + (f", compute {card['compute_cap']}" if card.get("compute_cap") else "")
                      + (f", driver {card['driver']}" if card.get("driver") else "") + ")")
+        shown = True
+    for card in gpu.get("intel") or []:
+        family = INTEL_FAMILY_NAMES.get(card.get("family"), "a family the build does not name")
+        driver = f"driver {card['driver']}" if card.get("driver") else "no kernel driver bound"
+        memory = f", {fmt_gb(card['total_bytes'])}" if card.get("total_bytes") else ""
+        lines.append(f"  GPU     Intel {card['name']} (Intel, {family}{memory}, {driver}, {card['pci_address']})")
+        if card.get("render_node") and not card.get("render_access"):
+            group = card.get("render_group") or "render"
+            lines.append(f"          note: {card['render_node']} is not open to this user (group {group})")
         shown = True
     if not shown:
         cpu_only = [d for d in report.get("vulkan", {}).get("devices", []) if d.get("type") == "cpu"]

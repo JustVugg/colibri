@@ -1144,11 +1144,15 @@ static inline int xf_rows_fit(const int *idx, int s0, int S, int K, int cap, int
  * where XF16_ON. */
 #define XF_MODE_R16 2
 #define XF_MODE_A32 3
+#ifdef XF_Q36_AMX
+#include "expert_ffn_amx.h"
+#endif
 #ifdef XF16_ON
 /* xf_moe_compute's work in that mode: the same (expert, row chunk) items, rows by 16, each
  * expert's routed rows handed to the kernel as pointers (no gather) */
 static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, int K, int H, int F,
-                                        const int *idx, const XfExpert *const *experts, void *scratch, int planar) {
+                                        const int *idx, const XfExpert *const *experts, void *scratch, int planar,
+                                        float *add_out, const float *add_val) {
     const size_t n = (size_t)S * K;
     char *p = (char *)scratch;
 #define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
@@ -1190,14 +1194,22 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
     T = omp_get_max_threads();
 #endif
     /* chunking as xf_moe_compute's, rows in multiples of 16 */
-    int cF = (4 * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
-    int cH = (4 * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
+    /* a decode token has a few big items: eight a thread, so the last one of a thread is a small share */
+    const int per_thr = S == 1 ? 8 : 4;
+    int cF = (per_thr * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
+    int cH = (per_thr * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
     int rowsF = (F + cF - 1) / cF; rowsF = (rowsF + 15) & ~15; cF = (F + rowsF - 1) / rowsF;
     int rowsH = (H + cH - 1) / cH; rowsH = (rowsH + 15) & ~15; cH = (H + rowsH - 1) / rowsH;
     const size_t gbH = xf16_group_bytes(H), gbF = xf16_group_bytes(F);
+#ifdef XF_AMX_A32
+    const int amx_min = planar && S > 1 && xf_layout_ok(H) && xf_layout_ok(F) ? xf_amx_min_rows() : 0;
+#endif
 #define XF16_PAIRS 64
-    /* phase 1: gate+up for every (expert, chunk), all rows routed to that expert */
-    #pragma omp parallel for schedule(dynamic, 1)
+    /* one region for the phases (a fork a layer, not four): phase 1 gate+up for every (expert, chunk),
+     * all rows routed to that expert; the hidden rows; phase 2 down; the rank-order sum if asked */
+    #pragma omp parallel
+    {
+    #pragma omp for schedule(dynamic, 1)
     for (int it = 0; it < nu * cF; it++) {
         int e = it / cF, c = it % cF;
         int r0 = c * rowsF, r1 = r0 + rowsF; if (r1 > F) r1 = F;
@@ -1210,6 +1222,14 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
                 yg[j] = g + (size_t)i * F; yu[j] = u + (size_t)i * F;
                 xp[j] = xq + (size_t)s * H; dp[j] = xdx + (size_t)s * (H / 32); sp[j] = xxs + (size_t)s * (H / 16);
             }
+#ifdef XF_AMX_A32
+            if (amx_min && m >= amx_min) {
+                xf_amx_a32_rows(yg, ex->g4, ex->gs, xp, dp, H, m, r0, r1);
+                xf_amx_a32_rows(yu, ex->u4, ex->us, xp, dp, H, m, r0, r1);
+                if (c == 0) __atomic_fetch_add(&xf_amx_used, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+#endif
             if (planar)
                 for (int o = r0; o < r1; o++) {
                     const uint8_t *wg = ex->g4 + (size_t)o * xf_row_bytes(H), *wu = ex->u4 + (size_t)o * xf_row_bytes(H);
@@ -1224,14 +1244,14 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
         }
     }
     /* hidden rows, quantized once per pair */
-    #pragma omp parallel for schedule(static)
+    #pragma omp for schedule(static)
     for (int i = 0; i < (int)n; i++) {
         if (idx[i] < 0 || !experts[i]) continue;
         xf_swiglu(h + (size_t)i * F, g + (size_t)i * F, u + (size_t)i * F, F);
         xf_act32(h + (size_t)i * F, F, hq + (size_t)i * F, hdx + (size_t)i * (F / 32), hxs + (size_t)i * (F / 16));
     }
     /* phase 2: down for every (expert, chunk) */
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp for schedule(dynamic, 1)
     for (int it = 0; it < nu * cH; it++) {
         int e = it / cH, c = it % cH;
         int r0 = c * rowsH, r1 = r0 + rowsH; if (r1 > H) r1 = H;
@@ -1243,6 +1263,12 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
                 const int i = ord[j0 + j];
                 yd[j] = ctb + (size_t)i * H; xp[j] = hq + (size_t)i * F; dp[j] = hdx + (size_t)i * (F / 32); sp[j] = hxs + (size_t)i * (F / 16);
             }
+#ifdef XF_AMX_A32
+            if (amx_min && m >= amx_min) {
+                xf_amx_a32_rows(yd, ex->d4, ex->ds, xp, dp, F, m, r0, r1);
+                continue;
+            }
+#endif
             if (planar)
                 for (int o = r0; o < r1; o++) {
                     const uint8_t *wd = ex->d4 + (size_t)o * xf_row_bytes(F); const float *sd = ex->ds + (size_t)o * (F / XF_BLOCK);
@@ -1251,6 +1277,20 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
             else
                 for (int o = r0; o < r1; o += 16) xf16_rows(yd, o, ex->d4 + (size_t)(o / 16) * gbF, xp, dp, sp, F, m);
         }
+    }
+    if (add_out) {   /* out[s] += sum_k val[s][k] * ctb[s][k], k in rank order, each output alone */
+        const int nb = (H + 255) / 256;
+        #pragma omp for schedule(static)
+        for (int it = 0; it < S * nb; it++) {
+            const int s = it / nb, d0 = (it % nb) * 256, d1 = d0 + 256 < H ? d0 + 256 : H;
+            float *os = add_out + (size_t)s * H;
+            for (int k = 0; k < K; k++) {
+                const int i = s * K + k; if (idx[i] < 0 || !experts[i]) continue;
+                const float w = add_val[i]; const float *c = ctb + (size_t)i * H;
+                for (int d = d0; d < d1; d++) os[d] += w * c[d];
+            }
+        }
+    }
     }
 #undef XF16_PAIRS
     return ctb;
@@ -1265,7 +1305,7 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
                                     const int *idx, const XfExpert *const *experts,
                                     int mode, void *scratch) {
 #ifdef XF16_ON
-    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_moe_compute_r16(ctb_out, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32);
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_moe_compute_r16(ctb_out, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32, NULL, NULL);
 #endif
     const size_t n = (size_t)S * K;
     char *p = (char *)scratch;
@@ -1345,6 +1385,12 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
 static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
                               const int *idx, const float *val, const XfExpert *const *experts,
                               int mode, void *scratch) {
+#ifdef XF16_ON
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) {   /* the sum inside the compute's region */
+        xf_moe_compute_r16(NULL, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32, out, val);
+        return;
+    }
+#endif
     float *ctb = xf_moe_compute(NULL, x, S, K, H, F, idx, experts, mode, scratch);
     if (!ctb) return;
     /* rank-order sum per token: out[s] += sum_k val[s][k] * ctb[s][k] */

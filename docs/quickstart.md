@@ -52,7 +52,8 @@ cd colibri
 Both run `coli setup`, which does the rest:
 
 1. **Finds your hardware**: RAM, free disk where the model goes, CPU features,
-   and GPUs (any Vulkan GPU with its memory, NVIDIA cards through nvidia-smi).
+   and GPUs (any Vulkan GPU with its memory, NVIDIA cards through nvidia-smi,
+   Intel cards from the PCI list).
 2. **Recommends the model that runs best there**, in a short numbered menu
    with download sizes and each model's estimated decode speed; Enter takes the
    recommendation. It measures the RAM's bandwidth (two seconds), reads each
@@ -75,8 +76,13 @@ Both run `coli setup`, which does the rest:
    only when the installed CUDA toolkit can build for your card: CUDA 13, for
    example, no longer builds for Maxwell, Pascal or Volta cards (a V100), so
    there the setup says so and uses Vulkan. If a GPU build fails anyway, it
-   moves to the next one (CUDA, then Vulkan, then the CPU) and tells you where
-   the build log is.
+   moves to the next one (CUDA, then the SYCL backend, then Vulkan, then the
+   CPU) and tells you where the build log is. An Intel card (Arc B-series, Arc
+   Pro B50, B60, B70, Data Center GPU Max) runs on the SYCL backend: when the
+   oneAPI compiler or the GPU's compute runtime is missing, the setup lists the
+   packages and the commands and installs them only if you say yes
+   ([Intel GPUs](#intel-gpus-the-sycl-backend) below), and it ends with a
+   check that the card computes what the CPU computes.
 4. **Downloads the model** with progress and resume. Interrupt it whenever you
    like: running it again continues where it stopped.
 5. **Starts colibri** and opens the chat in your browser, and prints the
@@ -137,8 +143,49 @@ download through Windows' `curl.exe` into the same folder.
 Useful options (`c/coli setup --help` lists them all): `--yes` takes every
 default without asking, `--model ID` picks a model (`--list` shows the ids
 against your machine), `--dir DIR` puts the models elsewhere, `--no-gpu` keeps
-everything on the CPU, `--backend vulkan` (or `cuda`) picks the GPU path
-yourself, `--model-dir DIR` uses a model you already have.
+everything on the CPU, `--backend vulkan` (or `cuda`, or `sycl` for an Intel
+card) picks the GPU path yourself, `--gpu 1` picks the Intel card, `--install`
+installs what the SYCL backend needs without asking, `--model-dir DIR` uses a
+model you already have.
+
+### Intel GPUs: the SYCL backend
+
+On Linux, an Intel card runs on colibri's SYCL backend (Level Zero), built
+with Intel's oneAPI compiler. What it needs:
+
+- the card's kernel driver: `xe` (Linux 6.12 and newer for the Arc B-series;
+  `lspci -k` shows it), and your user in the group that owns
+  `/dev/dri/renderD*` (`render`);
+- the oneAPI DPC++/C++ compiler, `intel-oneapi-compiler-dpcpp-cpp`, from
+  Intel's oneAPI repository;
+- the GPU's compute runtime with Level Zero and `ocloc`: on Ubuntu 25.04 and
+  newer, and Debian 13, `intel-opencl-icd libze-intel-gpu1 libze1 intel-ocloc`
+  from the distribution (an older release takes Intel's packages,
+  <https://dgpu-docs.intel.com>).
+
+`coli setup` checks all of this, shows what is missing with the exact
+commands, and asks before it runs them (`sudo` asks for your password). Say
+no, and it prints the commands and carries on with the CPU; run them yourself
+and rerun the setup. By hand, on Ubuntu:
+
+```bash
+curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+  | sudo gpg --dearmor --yes -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+echo 'deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' \
+  | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-opencl-icd libze-intel-gpu1 libze1 intel-ocloc libhwloc15
+python3 c/coli setup --backend sycl --gpu 0
+```
+
+The build is `make qwen36 SYCL=1 SYCL_DEVICES=bmg` (`pvc` for a Data Center
+GPU Max) in oneAPI's environment; the setup reads `setvars.sh` for it and
+keeps the library folders the engine needs, so nothing has to be sourced
+afterwards. Before it saves the configuration it runs the Level Zero checks:
+the card listed, a kernel on it bit-checked against the CPU, the engine's
+first answer on it. `coli doctor --gpu` runs them again later. The details:
+[AI_SETUP.md](AI_SETUP.md#how-the-engine-build-is-chosen) and
+[c/sycl/README.md](../c/sycl/README.md).
 
 The rest of this page is the same thing done by hand, step by step.
 
@@ -425,6 +472,7 @@ emulator or a hypervisor that reports fewer features than it runs).
 | Topic | Doc |
 |---|---|
 | Windows native build (and CUDA DLL) | [docs/windows.md](windows.md) |
+| Intel GPUs: the SYCL backend | [c/sycl/README.md](../c/sycl/README.md) |
 | Tuning: cache, prefetch, speculation | [docs/tuning.md](tuning.md) |
 | OpenAI-compatible API + the chat in the browser | [docs/api.md](api.md) |
 | Every environment variable | [docs/ENVIRONMENT.md](ENVIRONMENT.md) |

@@ -219,15 +219,62 @@ class ResourcePlanTest(unittest.TestCase):
         cases = (("disk", 0.50, [], 2), ("compute", 1.0, [], 2),
                  ("compute", 1.0, gpu, 2), ("mixed", 0.80, gpu + gpu, 1))
         core = [_auto_tune(*case, False, engine_group="colibri-core") for case in cases]
-        self.assertEqual({key for tune in core for key in tune},
-                         {"DRAFT", "PIPE", "COLI_CUDA_PIPE", "COLI_NUMA",
-                          "_numa_hint", "PIN_GB"})
+        core_keys = {key for tune in core for key in tune}
+        self.assertEqual(core_keys, {"DRAFT", "PIPE", "COLI_CUDA_PIPE", "COLI_NUMA",
+                                     "_numa_hint", "PIN_GB"})
         groups = {family.engine_group for family in all_families()} - {"colibri-core"}
         self.assertIn("qwen36", groups)
+        # qwen36 has knobs of its own here (COLI_NUMA on a CPU run with several memory nodes,
+        # OMP_PROC_BIND with a card; the tests below); none of colibri.c's reach any sibling
         for group in sorted(groups):
             for case in cases:
                 with self.subTest(engine_group=group, case=case[:2]):
-                    self.assertEqual(_auto_tune(*case, False, engine_group=group), {})
+                    tune = _auto_tune(*case, False, engine_group=group)
+                    self.assertFalse(set(tune) & core_keys, tune)
+                    if group != "qwen36":
+                        self.assertEqual(tune, {})
+
+    def test_qwen36_cpu_plan_spreads_memory_over_several_nodes(self):
+        """qwen36 is the one sibling that reads COLI_NUMA: a CPU plan on a host
+        with more than one memory node sets it; one node, or a card in the
+        plan, does not; the other knobs stay colibri.c's."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "GPU", "total_bytes": 24 * GB, "free_bytes": 24 * GB}]
+        spread = _auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=2)
+        self.assertEqual(set(spread), {"COLI_NUMA"})
+        self.assertEqual(spread["COLI_NUMA"]["value"], "1")
+        self.assertEqual(_auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=1), {})
+        self.assertNotIn("COLI_NUMA", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen36", memory_nodes=2))
+        self.assertEqual(_auto_tune("compute", 1.0, [], 2, False, engine_group="qwen38", memory_nodes=2), {})
+
+    def test_qwen36_card_run_binds_its_cpu_team(self):
+        """A qwen36 card run's CPU team is bound (OMP_PROC_BIND=close): unbound, two B60s
+        decoded at 84 or 14 tok/s run to run; bound, 83 every time. A CPU run is left to the
+        engine's own binding (omp_tune.h); the other engines are not touched."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "GPU", "total_bytes": 24 * GB, "free_bytes": 24 * GB}]
+        card = _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen36", memory_nodes=2)
+        self.assertEqual(card, {"OMP_PROC_BIND": card["OMP_PROC_BIND"]})
+        self.assertEqual(card["OMP_PROC_BIND"]["value"], "close")
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=2))
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen38"))
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="colibri-core"))
+
+    def test_qwen36_cpu_team_is_one_memory_nodes_cores(self):
+        """qwen36 on a CPU with several memory nodes decodes fastest with one node's
+        worth of threads (60 cores in two nodes: 30 threads 47 tok/s, 60 threads 41);
+        one node, a card in the plan, or another engine keep the whole team."""
+        from resource_plan import qwen36_cpu_team
+
+        self.assertEqual(qwen36_cpu_team(60, 2, False, "qwen36"), 30)
+        self.assertEqual(qwen36_cpu_team(64, 4, False, "qwen36"), 16)
+        self.assertEqual(qwen36_cpu_team(1, 2, False, "qwen36"), 1)
+        self.assertIsNone(qwen36_cpu_team(60, 1, False, "qwen36"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, True, "qwen36"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, False, "qwen38"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, False, "colibri-core"))
 
     def test_unified_memory_streaming_reads_direct_and_queued(self):
         """A GPU that shares the host's memory, the model streamed from the disk: colibri.c's
@@ -907,6 +954,95 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         self.assertEqual(devices[0]["free_bytes"], 5000 * 1024 * 1024)
         self.assertNotIn("compute_cap", devices[0])
+
+    B60_LIST = json.dumps({"devices": [
+        {"index": i, "name": "Intel(R) Arc(TM) Pro B60 Graphics", "pci_address": addr,
+         "pci_device_id": "0xe211", "profile": "bmg-sg16", "arch": "bmg", "gen": "xe2",
+         "integrated": False, "total_bytes": 25669140480, "free_bytes": free,
+         "platform": "Level-Zero", "driver": "1.17"}
+        for i, (addr, free) in enumerate((("0000:42:00.0", 24341508096), ("0000:46:00.0", 1 << 30),
+                                          ("0000:96:00.0", None), ("0000:9a:00.0", 99 << 40)))]})
+
+    def intel(self, stdout=None, tool=Path("/opt/colibri/c/coli-sycl-list"), error=None):
+        from resource_plan import _discover_intel_gpus
+        ran = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout or "", stderr="")
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._sycl_list_executable", return_value=tool), \
+             mock.patch("resource_plan.subprocess.run", return_value=ran, side_effect=error) as run:
+            return _discover_intel_gpus(), run
+
+    def test_intel_gpus_are_the_sycl_backends_list(self):
+        """`coli plan` on four Arc Pro B60 cards with a SYCL engine said "no supported GPU
+        detected": nothing listed an Intel card. The SYCL build's lister does, in the
+        engine's order, and its bytes are the budget."""
+        devices, run = self.intel(self.B60_LIST)
+        self.assertEqual(run.call_args[0][0], ["/opt/colibri/c/coli-sycl-list", "--json"])
+        self.assertEqual([d["index"] for d in devices], [0, 1, 2, 3])
+        self.assertEqual(devices[0], {"index": 0, "name": "Intel(R) Arc(TM) Pro B60 Graphics",
+                                      "total_bytes": 25669140480, "free_bytes": 24341508096,
+                                      "unified_memory": False, "backend": "sycl",
+                                      "pci_address": "0000:42:00.0", "pci_device_id": "0xe211",
+                                      "arch": "bmg"})
+        self.assertEqual(devices[1]["free_bytes"], 1 << 30)
+        # no free-memory query: found, and not a budget
+        self.assertIsNone(devices[2]["free_bytes"])
+        from resource_plan import plans_placement
+        self.assertEqual([plans_placement(d) for d in devices], [True, True, False, True])
+        # a free figure above the total is not believed past the total
+        self.assertEqual(devices[3]["free_bytes"], 25669140480)
+
+    def test_intel_integrated_part_is_unified(self):
+        listed = json.dumps({"devices": [{"index": 0, "name": "Intel(R) Arc(TM) Graphics", "integrated": True,
+                                          "total_bytes": 57 << 30, "free_bytes": 50 << 30}]})
+        devices, _ = self.intel(listed)
+        self.assertTrue(devices[0]["unified_memory"])
+        self.assertEqual(devices[0]["free_bytes"], 50 << 30)
+
+    def test_intel_discovery_invents_nothing(self):
+        from resource_plan import _discover_intel_gpus
+        self.assertEqual(self.intel(self.B60_LIST, tool=None)[0], [])      # not a SYCL build
+        self.assertEqual(self.intel('{"devices": []}')[0], [])             # no GPU the runtime sees
+        for bad in ("", "0 GPU devices", "[]", '{"devices": 4}', '{"devices": [7, "x", {}]}',
+                    '{"devices": [{"index": true, "name": "x", "total_bytes": 1}]}',
+                    '{"devices": [{"index": 0, "name": "", "total_bytes": 1}]}',
+                    '{"devices": [{"index": 0, "name": "x", "total_bytes": 0}]}',
+                    '{"devices": [{"index": 0, "name": "x", "total_bytes": "24 GB"}]}'):
+            with self.subTest(output=bad):
+                self.assertEqual(self.intel(bad)[0], [])
+        # a lister that cannot run says so (the plan prints it): the loader's own line for
+        # a failed exit, the exception otherwise; a lister that ran clears it
+        from resource_plan import sycl_list_failure
+        for error, said in ((OSError("no libsycl"), "no libsycl"),
+                            (subprocess.TimeoutExpired("coli-sycl-list", 30), "timed out"),
+                            (subprocess.CalledProcessError(127, "coli-sycl-list",
+                                                           stderr="./coli-sycl-list: error while loading shared "
+                                                                  "libraries: libsycl.so.9: cannot open shared object file\n"),
+                             "libsycl.so.9")):
+            with self.subTest(error=error):
+                self.assertEqual(self.intel(self.B60_LIST, error=error)[0], [])
+                self.assertIn(said, sycl_list_failure())
+                self.assertIn("coli-sycl-list", sycl_list_failure())
+        self.assertEqual(len(self.intel(self.B60_LIST)[0]), 4)
+        self.assertIsNone(sycl_list_failure())
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch("resource_plan._sycl_list_executable") as tool:
+            self.assertEqual(_discover_intel_gpus(), [])
+            tool.assert_not_called()
+
+    def test_intel_comes_after_nvidia_and_amd(self):
+        nvidia = [{"index": 0, "name": "RTX", "total_bytes": 1, "free_bytes": 1, "unified_memory": False}]
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._discover_nvidia_gpus", return_value=nvidia), \
+             mock.patch("resource_plan._discover_amd_gpus") as amd, \
+             mock.patch("resource_plan._discover_intel_gpus") as intel:
+            self.assertEqual(discover_gpus(), nvidia)
+            amd.assert_not_called()
+            intel.assert_not_called()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._discover_nvidia_gpus", return_value=[]), \
+             mock.patch("resource_plan._discover_amd_gpus", return_value=[]), \
+             mock.patch("resource_plan._discover_intel_gpus", return_value=["b60"]):
+            self.assertEqual(discover_gpus(), ["b60"])
 
     def test_nvidia_unified_device_is_marked_from_name(self):
         output = "0, NVIDIA GB10, 130000, 120000\n"

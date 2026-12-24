@@ -20,6 +20,7 @@
  * stays on the primary device. A second device that fails gives its experts back
  * to the CPU and the tier goes on with the primary one. */
 #ifdef COLI_VULKAN
+#include "backend_names.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4238,7 +4239,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
                                  human((double)T.c.chain_bytes, hb, sizeof hb));
     if (T.stage_room) fprintf(stderr, "; %s for a prompt chunk's host pool experts", human((double)T.stage_room, hb, sizeof hb));
     fprintf(stderr, "), %s, %s queue, up to %d promotions per token%s%s",
-            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : vkt_plan_gb_set() ? "shared RAM, the plan's share (CUDA_EXPERT_GB)"
+            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : vkt_plan_gb_set() ? "shared RAM, the plan's share (" COLI_GPU_SWN "EXPERT_GB)"
                                                                      : "shared RAM: a quarter of what the expert cache leaves")
                   : "device memory", coli_vk_xb_queue_shared() ? "shared" : "own", T.rate,
             T.balance ? ", balanced against the CPU" : "", T.sync ? ", uploads awaited (COLI_VK_TIER_SYNC)" : "");

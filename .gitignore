@@ -48,6 +48,7 @@ c/iobench.exe
 c/tok_test
 c/backend_cuda.o
 c/backend_cuda_test
+c/coli-sycl-list
 c/backend_loader.o
 c/coli_cuda.dll
 c/coli_cuda.lib
@@ -72,6 +73,7 @@ c/compile_err.txt
 c/tests/test_*
 !c/tests/test_*.c
 !c/tests/test_*.cu
+!c/tests/test_sycl_loss_cpu.cpp
 !c/tests/test_*.mm
 !c/tests/test_*.py
 # scratch fixture directories the test binaries write at run time
@@ -88,6 +90,10 @@ c/tests/i4r16_*
 # make mistral-vision-check's binary (not test_*: test-c would run it without its arguments)
 c/tests/mistral_vision_check
 c/tests/mistral_vision_check.exe
+c/tests/export_qwen38_fp8_stages
+c/tests/export_qwen38_fp8_stages.exe
+c/tests/export_qwen38_fp8_native
+c/tests/export_qwen38_fp8_native.exe
 c/tests/fuzz_*
 !c/tests/fuzz_*.c
 !c/tests/fuzz_*.cu
