@@ -54,7 +54,7 @@ static int act_set(gq_act *a, const float *x, int S, int I) { return gq_act_set(
 int main(void) {
     static const int types[] = { GQ_Q4_0, GQ_Q4_1, GQ_Q5_0, GQ_Q5_1, GQ_Q8_0, GQ_IQ4_NL, GQ_MXFP4, GQ_Q2_K, GQ_Q3_K,
                                  GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_IQ4_XS, GQ_IQ2_XXS, GQ_IQ2_XS, GQ_IQ2_S, GQ_IQ3_XXS,
-                                 GQ_IQ3_S, GQ_IQ1_S, GQ_IQ1_M, GQ_Q2_0 };
+                                 GQ_IQ3_S, GQ_IQ1_S, GQ_IQ1_M, GQ_Q2_0, GQ_Q1_0 };
     enum { I = 512, O = 16, SMAX = GQ_EXACT_ROWS };
     float *x = malloc(sizeof(float) * SMAX * I), *y1 = malloc(sizeof(float) * SMAX * O), *yS = malloc(sizeof(float) * SMAX * O);
     uint8_t *w = malloc((size_t)O * I * 2);

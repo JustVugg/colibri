@@ -159,6 +159,68 @@ class WireTest(BudgetCase):
         self.assertEqual("".join(out), "<think>abc</think>ok")
         self.assertEqual(turns.submits[1][1], "P[THINK]abc[/THINK]")
 
+    def inkling2_turn(self, turns, limit=3, tools=False):
+        engine = self.engine(turns, arch="inkling")
+        self.enterContext(patch("openai_server.CHAT_FLAVOR", "inkling2"))
+        out = []
+        engine.generate("P", 100, 0.5, 0.9, out.append,
+                        think_budget=thinking_budget(limit, "thinking_budget", True, True, tools=tools))
+        return "".join(out)
+
+    def test_inkling2_s_reasoning_part_is_ended_and_its_text_part_opened(self):
+        """Inkling-2 opens its turn and its reasoning part itself: the budget counts from the part's
+        marker on, and the turn continues where the template puts the answer, a text part."""
+        head = ["<|message_model|>", "<|content_thinking|>"]
+        turns = Turns({"text": head + ["a", "b"], "late": ["c"]},
+                      {"text": ["ok", "<|end_message|>", "<|content_model_end_sampling|>"]})
+        text = self.inkling2_turn(turns)
+        ending = "<|end_message|><|message_model|><|content_text|>"
+        self.assertEqual(text, "".join(head) + "abc" + ending + "ok<|end_message|><|content_model_end_sampling|>")
+        self.assertEqual(turns.controls, ["STOP"])
+        self.assertEqual(turns.submits[1][1], "P" + "".join(head) + "abc" + ending)
+        self.assertEqual(openai_server.split_inkling2(text), ("ok", "abc"))
+
+    def test_inkling2_s_reasoning_that_ends_by_itself_is_one_request(self):
+        """Ended in time, the part may be followed by a tool call: nothing after it is counted."""
+        for after in (["<|message_model|>", "<|content_text|>"] + ["x"] * 6,
+                      ["<|message_model|>f", "<|content_invoke_tool_json|>"] + ["{}"] * 6):
+            with self.subTest(after=after[1]):
+                turns = Turns({"text": ["<|message_model|>", "<|content_thinking|>", "a",
+                                        "<|end_message|>"] + after})
+                self.inkling2_turn(turns)
+                self.assertEqual((len(turns.submits), turns.controls), (1, []))
+
+    def test_inkling2_with_tools_opens_the_next_part_itself(self):
+        """With tools offered the reasoning part is ended and the model opens the next part: sent into
+        a text part, Inkling-2-Mini said what it would look up and ended its turn without the call."""
+        head = ["<|message_model|>", "<|content_thinking|>"]
+        call = ["get_weather", "<|content_invoke_tool_json|>", '{"name":"get_weather","args":{}}', "<|end_message|>"]
+        turns = Turns({"text": head + ["a", "b"], "late": ["c"]}, {"text": call})
+        text = self.inkling2_turn(turns, tools=True)
+        self.assertEqual(turns.controls, ["STOP"])
+        self.assertEqual(turns.submits[1][1], "P" + "".join(head) + "abc<|end_message|><|message_model|>")
+        self.assertTrue(text.endswith("abc<|end_message|><|message_model|>" + "".join(call)))
+
+    def test_inkling2_with_tools_a_second_reasoning_part_is_ended_at_once(self):
+        head = ["<|message_model|>", "<|content_thinking|>"]
+        turns = Turns({"text": head + ["a", "b"], "late": ["c"]},
+                      {"text": ["<|content_thinking|>", "more"], "late": ["x"]},
+                      {"text": ["ok", "<|end_message|>"]})
+        text = self.inkling2_turn(turns, tools=True)
+        self.assertEqual(turns.controls, ["STOP", "STOP"])
+        self.assertEqual(turns.submits[2][1], turns.submits[1][1] + "<|content_thinking|>morex"
+                         + "<|end_message|><|message_model|><|content_text|>")
+        self.assertEqual(openai_server.split_inkling2(text), ("ok", "abcmorex"))
+        self.assertEqual(len(turns.submits), 3)
+
+    def test_inkling2_s_turn_opened_as_text_is_not_counted(self):
+        for prompt_opened in (False, True):   # thinking off: the prompt opened the text part
+            with self.subTest(prompt_opened=prompt_opened):
+                turns = Turns({"text": ([] if prompt_opened else ["<|message_model|>", "<|content_text|>"])
+                                       + ["x"] * 9})
+                self.inkling2_turn(turns)
+                self.assertEqual((len(turns.submits), turns.controls), (1, []))
+
 
 class RequestTest(BudgetCase):
     def test_each_family_ends_its_reasoning_as_its_template_does(self):
@@ -168,7 +230,8 @@ class RequestTest(BudgetCase):
                 ("qwen36", "lfm3", "</think>"), ("qwen38", None, "\n</think>\n\n"),
                 ("qwen36", None, "\n</think>\n\n"), ("qwen36", "qwen38", "\n</think>\n\n"),
                 ("hy4_flash", None, openai_server.HY4_THINK_CLOSE), ("ergo", None, "<ctrl2>"),
-                ("glm", "mistral_large4", "[/THINK]"), ("inkling", None, None), ("kimi", None, None),
+                ("glm", "mistral_large4", "[/THINK]"), ("inkling", None, None),
+                ("inkling", "inkling2", "<|end_message|><|message_model|><|content_text|>"), ("kimi", None, None),
                 ("qwen36", "muse", None), ("qwen36", "flint", None), ("olmoe", None, None),
                 ("qwen36", "qwen3_coder", None)):
             with self.subTest(arch=arch, flavor=flavor), patch("openai_server.ARCH", arch), \
@@ -260,6 +323,44 @@ class HttpTest(BudgetCase):
                 status, error = _error_body(self, lambda: _post_chat(base, dict(self.CHAT, **body)))
                 self.assertEqual((status, error["param"]), (400, param))
         self.assertEqual(self.turns.submits, [])
+
+    def test_inkling2_chat_completion(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                base = self.serve({"text": ["<|message_model|>", "<|content_thinking|>", "r1", "r2"], "late": ["r3"]},
+                                  {"text": ["an", "swer", "<|end_message|>", "<|content_model_end_sampling|>"]},
+                                  arch="inkling")
+                self.enterContext(patch("openai_server.CHAT_FLAVOR", "inkling2"))
+                with _post_chat(base, dict(self.CHAT, thinking_budget=3, stream=stream)) as response:
+                    if stream:
+                        events = [json.loads(line[6:]) for line in response.read().decode().splitlines()
+                                  if line.startswith("data: {")]
+                        deltas = [e["choices"][0]["delta"] for e in events if e["choices"]]
+                        got = ("".join(d.get("reasoning_content") or "" for d in deltas),
+                               "".join(d.get("content") or "" for d in deltas))
+                    else:
+                        message = json.load(response)["choices"][0]["message"]
+                        got = (message["reasoning_content"], message["content"])
+                self.assertEqual(got, ("r1r2r3", "answer"))
+                self.assertEqual(self.turns.controls, ["STOP"])
+                self.assertTrue(self.turns.submits[1][1].endswith(
+                    "<|content_thinking|>r1r2r3<|end_message|><|message_model|><|content_text|>"))
+
+    def test_inkling2_tool_call_after_the_budget(self):
+        base = self.serve({"text": ["<|message_model|>", "<|content_thinking|>", "r1", "r2"], "late": ["r3"]},
+                          {"text": ["get_weather", "<|content_invoke_tool_json|>",
+                                    '{"name":"get_weather","args":{"city":"Rome"}}', "<|end_message|>",
+                                    "<|content_model_end_sampling|>"]}, arch="inkling")
+        self.enterContext(patch("openai_server.CHAT_FLAVOR", "inkling2"))
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}}}}]
+        with _post_chat(base, dict(self.CHAT, thinking_budget=3, tools=tools)) as response:
+            choice = json.load(response)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["reasoning_content"], "r1r2r3")
+        self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                          for c in choice["message"]["tool_calls"]], [("get_weather", {"city": "Rome"})])
+        self.assertTrue(self.turns.submits[1][1].endswith("r1r2r3<|end_message|><|message_model|>"))
 
     def test_a_family_whose_block_the_gateway_cannot_end(self):
         base = self.serve({"text": ["ok"]}, arch="inkling")

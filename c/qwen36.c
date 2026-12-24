@@ -2849,6 +2849,17 @@ static void validate_cfg(const Cfg *c, int n_layers_from_config) {
              c->q_heads, c->kv_heads);
     CFG_NEED(c->k_head_dim > 0 && c->v_head_dim > 0 && c->q_head_dim > 0,
              "per-head dims must be positive");
+    /* The attention takes one width per head: query, key, value, their norms and
+     * each head's output are head_dim floats, a query head may carry its output
+     * gate after it (as wide again), and o_proj reads all the heads' outputs. */
+    CFG_NEED(c->k_head_dim == c->head_dim && c->v_head_dim == c->head_dim,
+             "k_head_dim %d / v_head_dim %d differ from head_dim %d",
+             c->k_head_dim, c->v_head_dim, c->head_dim);
+    CFG_NEED(c->q_head_dim == c->head_dim || (int64_t)c->q_head_dim == 2 * (int64_t)c->head_dim,
+             "q_head_dim %d is neither head_dim %d nor twice it (query and output gate)",
+             c->q_head_dim, c->head_dim);
+    CFG_NEED((int64_t)c->o_in == (int64_t)c->q_heads * c->head_dim,
+             "o_in %d is not q_heads %d x head_dim %d", c->o_in, c->q_heads, c->head_dim);
     /* LFM3's conv layers: the ring of hidden channels, convk - 1 rows, and nothing else */
     if (c->lfm3 && c->n_active < c->n_layers)
         CFG_NEED(c->dn_convk >= 2 && c->dn_conv_dim == c->hidden && c->dn_vheads == 0,

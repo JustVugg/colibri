@@ -7074,15 +7074,23 @@ def _split_thinking(text, enable_thinking, track_spans, add_generation_prompt=Tr
 
 
 # Reasoning families with no entry in think_close(): the engine frames their channels
-# itself (Inkling's parts, Kimi K3's </think>), or the model opens a message per channel
-# (Muse Spark, Flint), so there is no one string that ends the block.
+# itself (Kimi K3's </think>), or the model opens a message per channel (Muse Spark, Flint),
+# so there is no one string that ends the block. "inkling" is the first Inkling's template;
+# Inkling-2's checkpoints (chat flavor "inkling2") have one (think_close).
 NO_THINK_BUDGET = ("inkling", "kimi", "muse", "flint")
+# Inkling-2's reasoning is a part the model opens itself, under its own turn's header, and
+# ends as every part ends; the answer is the text part after it. render_chat_inkling2 writes
+# a past turn so, and an ended part leaves the model free to open a text or a tool call.
+INK2_THINK_OPEN, INK2_PART_END = "<|content_thinking|>", "<|end_message|>"
+INK2_THINK_CLOSE = INK2_PART_END + "<|message_model|><|content_text|>"
 
 
 def think_close():
     """What the served checkpoint's template writes where a turn's reasoning ends and its
     answer starts, as the engine reads it, or None where the gateway cannot end the block."""
     flavor = chat_flavor()
+    if flavor == "inkling2":
+        return INK2_THINK_CLOSE
     if not template_thinks() or ARCH in NO_THINK_BUDGET or flavor in NO_THINK_BUDGET:
         return None
     if ARCH == "hy4_flash":
@@ -7106,11 +7114,14 @@ class ThinkingBudget:
     reasoning and the template's own end of it. No engine knows about budgets: it sees a
     stopped request and one that extends it."""
 
-    def __init__(self, limit, close, thinking=True, opener=None):
+    def __init__(self, limit, close, thinking=True, opener=None, marker=None, then=None):
         self.limit = limit
         self.close = close
-        self.marker = close.strip()
-        self.opener = opener              # the model opens the block itself (Mistral-Large-4)
+        self.then = then                  # the budget the turn continues under (None: none)
+        # where the model's own end of the block shows: the start of `close`. Inkling-2 ends
+        # its reasoning part and may then open a tool call instead of the text part.
+        self.marker = marker or close.strip()
+        self.opener = opener              # the model opens the block itself (Mistral-Large-4, Inkling-2)
         self.thinking = thinking
         self.closed = False
         self.cut = False                  # the STOP went out for this budget
@@ -7152,11 +7163,13 @@ class ThinkingBudget:
         return self.close
 
 
-def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt=True, logprobs=0):
+def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt=True, logprobs=0,
+                    tools=False):
     """A request's ThinkingBudget, or None. `value` is what the client sent (None: nothing,
     and COLI_THINK_BUDGET applies). `strict` refuses a budget the served model cannot keep;
     without it, as for a server-wide default or Anthropic's `budget_tokens`, which that API
-    makes every thinking request carry, the request runs without one."""
+    makes every thinking request carry, the request runs without one. `tools`: the prompt
+    offers tools."""
     if value is None:
         strict = False
         value = default_thinking_budget()
@@ -7170,11 +7183,24 @@ def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt
             why = ("together with `logprobs`" if close is not None else "by the served model")
             raise APIError(400, f"`{param}` is not supported {why}.", param, "unsupported_parameter")
         return None
-    opener = ML4_THINK_OPEN if mistral_format() else None
-    thinking = bool(starts_in_reasoning(enable_thinking, add_generation_prompt))
+    opener = marker = then = None
+    if mistral_format():
+        opener = ML4_THINK_OPEN
+    elif chat_flavor() == "inkling2":
+        # its prompt opens no part, thinking or not (with tools, or an effort level, the model
+        # reasons as it chooses): the budget starts where a reasoning part does
+        opener, marker = INK2_THINK_OPEN, INK2_PART_END
+        if tools:
+            # A call is a part of its own, and a turn sent into a text part ends there without
+            # one (Inkling-2-Mini: "I'll check both cities.", then the end of its turn). The
+            # reasoning part is ended and the model opens the next part; one more reasoning
+            # part is ended at once, into the text part.
+            then = ThinkingBudget(1, close, False, opener, marker)
+            close = INK2_PART_END + "<|message_model|>"
+    thinking = opener is None and bool(starts_in_reasoning(enable_thinking, add_generation_prompt))
     if not thinking and opener is None:
         return None                       # the prompt closed the block: nothing to limit
-    return ThinkingBudget(value, close, thinking, opener)
+    return ThinkingBudget(value, close, thinking, opener, marker, then)
 
 
 def default_thinking_budget():
@@ -9989,7 +10015,7 @@ class Engine:
                             prompt + "".join(think_budget.pieces) + ending, left, temperature, top_p,
                             sink, cache_slot, cancelled=cancelled, grammar=grammar, stopped=stopped,
                             audio=audio, on_tool=on_tool, image=image,
-                            gbytes_before_ext=gbytes_before_ext, seed=seed)
+                            gbytes_before_ext=gbytes_before_ext, seed=seed, think_budget=think_budget.then)
                         return _joined_stats(value, answer)
                     value = dict(value, length_limited=True)   # no room for an answer
                 if mistral_format():
@@ -11875,7 +11901,8 @@ class APIHandler(BaseHTTPRequestHandler):
             n = 1
         def budget_of():
             return (thinking_budget(body.get("thinking_budget"), "thinking_budget", True, enable_thinking,
-                                    add_generation_prompt, engine_k) if chat else None)
+                                    add_generation_prompt, engine_k, bool(tools) and tool_choice != "none")
+                    if chat else None)
         # A budget counts one answer's tokens: each of the n choices gets its own. The first
         # is made here, so a budget the model cannot keep is refused before anything runs.
         budgets = [budget_of()]
@@ -12699,7 +12726,7 @@ class APIHandler(BaseHTTPRequestHandler):
         stop_sequences, ignore_leading_stop = stop_policy(body, True)
         stop_sequences = tuple(stop_sequences) + tuple(client_stops)
         budget = thinking_budget(body.get("thinking_budget"), "thinking.budget_tokens", False,
-                                 enable_thinking, add_generation_prompt)
+                                 enable_thinking, add_generation_prompt, tools=bool(tools))
         extension = {"think_budget": budget} if budget else {}
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
