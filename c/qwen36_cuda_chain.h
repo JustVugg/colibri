@@ -127,6 +127,9 @@ typedef struct {
     int promo_rate, pr_n, pr_busy[Q36CC_PROMO_SLOTS]; size_t pr_stride; CcBuf *pr_buf;
     struct { int ci, vi, slot; unsigned tk; } pr_pend[Q36CC_PROMO_SLOTS]; int pr_npend;
     unsigned long long dm_promoted, dm_landed, dm_rebuilds, dm_patches; double promo_ms, patch_ms;
+#ifdef COLI_SYCL
+    unsigned long long pr_copies;
+#endif
     /* the brake (q36cc_promote): the decode steps of the last Q36CC_PROMO_WIN, their routes and
      * misses; above promo_hits percent hits nothing moves (the baselines: the counters at the
      * last step that was looked at) */
@@ -170,7 +173,7 @@ typedef struct {
     double dm_host_ms, dm_spin_ms;
 #ifdef COLI_SYCL
     Q36RouteDecode eval;
-    unsigned long long eval_calls, eval_hits, poll_calls, poll_hits;
+    unsigned long long eval_calls, eval_hits, poll_calls, poll_hits, guard_skips;
 #endif
     unsigned long long forwards, frames, fault_at, dec_n;   /* dec_n: one-row forwards (decode tokens) */
     CcStats stats_base;   /* exclude an earlier resident placement probe */
@@ -2167,6 +2170,9 @@ static void q36cc_promote(Q36CChain *ch, Model *m, int rows) {
     /* the step's copies in one call (cc_host_up_many), its pending pairs from p0 on one ticket */
     void *ud[6 * Q36CC_PROMO_SLOTS]; const void *us[6 * Q36CC_PROMO_SLOTS]; size_t ub[6 * Q36CC_PROMO_SLOTS];
     int nu = 0, p0 = ch->pr_npend;
+#ifdef COLI_SYCL
+    const void *last_arena = NULL;
+#endif
     for (int k = 0; k < n; k++) {
         QtPromo *q = &pr[k];
         int slot = -1;
@@ -2182,14 +2188,21 @@ static void q36cc_promote(Q36CChain *ch, Model *m, int rows) {
         const void *ss[6] = {st, st + q->mb, st + 2 * q->mb, sc, sc + q->sb_gu, sc + 2 * q->sb_gu};
         const size_t bb[6] = {q->mb, q->mb, q->mb, q->sb_gu, q->sb_gu, q->sb_d};
         for (int j = 0; j < 6; j++) { ud[nu] = dd[j]; us[nu] = ss[j]; ub[nu++] = bb[j]; }
+#ifdef COLI_SYCL
+        nu = q36_upload_coalesce(nu, ud, us, ub, q->upload, st, ch->pr_stride, &last_arena);
+#endif
         ch->pr_busy[slot] = 1;
         ch->pr_pend[ch->pr_npend].ci = q->ci; ch->pr_pend[ch->pr_npend].vi = q->vi; ch->pr_pend[ch->pr_npend].slot = slot;
         ch->pr_pend[ch->pr_npend].tk = 0; ch->pr_npend++;
         ch->dm_promoted++;
     }
     unsigned tk = 0;
-    if (nu && cc_host_up_many(ud, us, ub, nu, &tk)) for (int p = p0; p < ch->pr_npend; p++) ch->pr_pend[p].tk = tk;
-    else if (nu) {   /* refused, maybe after some copies went (cc_host_up_many): the victims' buffers hold neither now,
+    if (nu && cc_host_up_many(ud, us, ub, nu, &tk)) {
+        for (int p = p0; p < ch->pr_npend; p++) ch->pr_pend[p].tk = tk;
+#ifdef COLI_SYCL
+        ch->pr_copies += (unsigned)nu;
+#endif
+    } else if (nu) {   /* refused, maybe after some copies went (cc_host_up_many): the victims' buffers hold neither now,
                       * and a late copy may still land in them, so the tier leaves their slots out of use (-1) */
         for (int p = p0; p < ch->pr_npend; p++) { qt_chain_promote_done(ch->pr_pend[p].ci, ch->pr_pend[p].vi, -1); ch->pr_busy[ch->pr_pend[p].slot] = 0; ch->dm_promoted--; }
         ch->pr_npend = p0;
@@ -2626,6 +2639,8 @@ static void q36cc_eval_begin(Q36CChain *ch, Model *m, int n) {
     a.mode = xf_run_mode(m);
     a.ids = cc_ptr(ch->dm_idsd); a.w = cc_ptr(ch->dm_wd); a.x = cc_ptr(ch->h2d);
     a.out = cc_ptr(ch->dm_hy);
+    const char *guard = getenv("Q36_SYCL_ROUTE_GUARD");
+    a.guard = cc_eval_misses_ready() && (!guard || *guard != '0');
     if (!a.ids || !a.w || !a.x || !a.out) return;
     a.experts = calloc((size_t)c->n_layers * a.E, sizeof(XfExpert));
     a.scratch = malloc(xf_moe_scratch_bytes(1, a.K, a.D, a.I));
@@ -2653,8 +2668,9 @@ static int q36cc_eval_end(Q36CChain *ch) {
     Q36RouteDecode *a = &ch->eval;
     if (!a->experts) return 1;
     int ok = !a->invalid;
-    ch->eval_calls += a->calls; ch->eval_hits += a->hits;
-    ch->dm_hyb += a->calls; ch->dm_pairs += a->pairs;
+    ch->eval_calls += a->calls + a->skipped; ch->eval_hits += a->hits + a->skipped;
+    ch->guard_skips += a->skipped;
+    ch->dm_hyb += a->calls + a->skipped; ch->dm_pairs += a->pairs;
     ch->dm_host_ms += a->ms; ch->host_ms += a->ms;
     free(a->experts); free(a->scratch);
     memset(a, 0, sizeof *a);
@@ -2780,11 +2796,14 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
     /* a layer whose experts are all on the device needs no weights on the host, and its route ids
      * only after the frame (one copy for the chunk before cc_submit); a hybrid layer copies both
      * and the input rows before signalling the host */
-    int ordered = 0;
+    int ordered = 0, guard = 0;
 #ifdef COLI_SYCL
     ordered = part && ch->eval.experts != NULL;
+    /* No guard for a fully resident layer or a layer with no residents.
+     * The ordered path is single-row, with a stable full RAM snapshot. */
+    guard = ordered && ch->eval.guard && ch->dm_nres[i] < E;
 #endif
-    if (ok && part) {
+    if (ok && part && !guard) {
         if (!ordered) *v = ++ch->dm_seq;
         ok = cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) &&
              cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K) &&
@@ -2798,7 +2817,11 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
     if (mp.parts == 1) {
         if (ok && *v) ok = cc_wait_host(ch->dm_hfl, 0, *v);
 #ifdef COLI_SYCL
-        if (ok && ordered) ok = cc_host_eval(q36_route_eval, &ch->eval, i);
+        if (ok && guard) {
+            CcHostRoute hr = {tab, ch->dm_ids, ch->dm_w, ch->h2, ch->dm_idsd, ch->dm_wd,
+                              ch->h2d, ch->dm_hy, ch->dm_dfl, i, E, K, D};
+            ok = cc_eval_misses(&hr, q36_route_eval, &ch->eval, &ch->eval.skipped);
+        } else if (ok && ordered) ok = cc_host_eval(q36_route_eval, &ch->eval, i);
 #endif
         mp.parts = 2; mp.h_off = part ? 0 : -1;
         ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
@@ -3528,6 +3551,10 @@ static void q36cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen36: the conversations' places opened again %llu time%s after a mirror that did not fit closed them\n",
                 ch->pool_reopens, ch->pool_reopens == 1 ? "" : "s");
 #ifdef COLI_SYCL
+    if (ch->dm_promoted)
+        fprintf(stderr, "[qwen36] promotion uploads: pieces=%llu copies=%llu\n", 6 * ch->dm_promoted, ch->pr_copies);
+    if (ch->guard_skips)
+        fprintf(stderr, "[qwen36] device route guard: %llu host expert callbacks skipped\n", ch->guard_skips);
     if (ch->eval_calls || ch->poll_calls)
         fprintf(stderr, "[qwen36] route sync: polled=%llu polled_hits=%llu ordered=%llu ordered_hits=%llu\n",
                 ch->poll_calls, ch->poll_hits, ch->eval_calls, ch->eval_hits);

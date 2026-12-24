@@ -2053,7 +2053,7 @@ endif
 # compile, so qwen36.c's headers would drop out of qwen36.d whenever the tier
 # is built in (#1741). Same $(CFLAGS) the one-command build gave it: in this
 # configuration QWEN36_CFLAGS is $(CFLAGS).
-qwen36_tier.o: qwen36_tier.c .build-config qwen36_route_policy.h
+qwen36_tier.o: qwen36_tier.c .build-config qwen36_route_policy.h qwen36_int4_signed.h qwen36_expert_upload.h
 	$(CC) $(CFLAGS) -c qwen36_tier.c -o $@
 # On Windows, EXE=.exe.  Keep a bare qwen36 target so GNU make does not
 # fall through to its implicit %: %.c rule and compile qwen36.c alone.
@@ -2080,7 +2080,7 @@ qpack.o: qpack.c .build-config
 # METAL=1 also builds the Qwen3.6 Metal graph (QWEN36_GRAPH_CFLAGS, qwen36_metal.o,
 # Accelerate for the CPU's share of a prompt): the forward pass on the GPU,
 # docs/qwen36-metal.md. Tests that include qwen36.c keep the CPU engine.
-qwen36$(EXE): qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config qwen36_route_policy.h qwen36_sycl_route.h expert_ffn_amx.h qwen36_route_decode.h
+qwen36$(EXE): qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config qwen36_route_policy.h qwen36_sycl_route.h expert_ffn_amx.h qwen36_route_decode.h qwen36_expert_upload.h
 	$(CC) $(QWEN36_CFLAGS) $(QWEN36_GRAPH_CFLAGS) qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) -o qwen36$(EXE) $(QWEN36_LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
 
 # Qwen-Image-2.1 text-to-image (docs/qwen-image.md). It reads the diffusers
@@ -3474,6 +3474,12 @@ tests/test_index_topk$(EXE): tests/test_index_topk.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_qwen36_expert_amx$(EXE): tests/test_qwen36_expert_amx.c expert_ffn.h expert_ffn_amx.h idot.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_expert_upload$(EXE): tests/test_qwen36_expert_upload.c qwen36_expert_upload.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_int4_signed$(EXE): tests/test_qwen36_int4_signed.c qwen36_int4_signed.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_qwen36_route$(EXE): tests/test_qwen36_route.c qwen36_route_policy.h qwen36_route_decode.h qwen36_sycl_route.h

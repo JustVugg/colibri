@@ -34,6 +34,9 @@ profile also pre-allocates 1.3 GB of device scratch.
   first token, promotions follow the conversation (`COLI_SYCL_CHAIN_PROMOTE`, on). On a B60 the experts' native int4 sit in one
   device arena a card (`COLI_SYCL_EXPERT_ARENA`), staged through page-locked buffers, so a restart costs 1.25 s of expert warm start
   where a Max without the arena took 9.5 to 11.5 s (November).
+- **Decode promotions** preserve fully resident layers in the native INT4 arena. When all slots belong to complete
+  layers, further requests for missing experts use the RAM copies. Memory pressure from a growing KV cache can still
+  reduce the expert budget. See [promotion controls and transfer layout](sycl.md#qwen36-decode-promotions).
 - **One card holds the model.** All 10,240 experts are 16.9 GB; with the trunk they fit one B60 in a 20.4 GB allowance. Loading on the
   B60 machine: 4.5 s for the resident weights and 11.2 to 11.5 s to put the experts on the card in the first runs, 3 s with the experts
   loaded in parallel on the rebased branch (`20261218-bm-*`, `20261219-arcdev-*`). A second card therefore adds bandwidth, not room.

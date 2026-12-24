@@ -218,14 +218,50 @@ small groups and single-token decode. Use `AMX=0` to disable tiles.
 
 For single-card, single-token decode with stable planar weights, the four
 opt-in modes replace a pair of queue signals and runner polling with one
-ordered host task per partial layer. It checks downloaded IDs, clears the
-host contribution, and runs experts only on a miss. Readbacks and the queue
-dependency remain. Other layouts keep the existing dispatch path. The SYCL
-flag loop sleeps after a short spin. The `route sync` line separates polls
-from ordered checks and counts checks needing no host computation. The
+ordered host task per partial layer. On a mixed layer the device checks
+the selected IDs against the current expert table. It returns IDs for the
+heat counters. Only a miss returns weights and the activation row and calls
+the CPU evaluator. On a hit the device clears the previous host contribution
+and the host task only checks the flag and counts the skip. The queue still
+waits for that task. A fully resident layer needs no host task. Set
+`Q36_SYCL_ROUTE_GUARD=0` to restore unconditional readback and evaluation.
+Other layouts keep their existing dispatch path.
+
+The `device route guard` line counts skipped evaluator calls. The `route sync`
+line includes those skips in both ordered checks and ordered hits. The
 `route batches` line reports prompt placements, actual staged and fallback
 rows, and CPU AMX batches. A zero polling time does not measure total queue
 latency.
+
+### Qwen3.6 decode promotions
+
+With the native SYCL INT4 arena, a hot expert in RAM can replace a colder
+expert in VRAM. A promotion cannot take a slot from a fully resident layer.
+If no suitable slot remains, the expert stays in RAM. Shrinking the arena
+to make room for the KV cache can still evict experts. The layer stays
+on its assigned device.
+
+`QT_ADAPTIVE=1` groups initial placement by layer. On one GPU with pinned
+staging, set `Q36_SYCL_GROUP_PROMOTE=1 COLI_SYCL_CHAIN_PROMOTE=4` to allow
+up to four decode promotions per step from eligible partial layers. This
+uses the existing upload slots and suspends background prefetch while the
+chain holds the tier. Leave `Q36_SYCL_GROUP_PROMOTE` unset to keep the
+previous adaptive policy. The single-card switch does not enable cross-card
+migration.
+
+Uploads combine adjacent matrices and scales only when both the staging
+range and the destination range are contiguous within their respective
+allocations. The `promotion uploads` line compares the original piece
+count with submitted copies. On supported x86 hosts the signed INT4
+converter uses AVX-512F and AVX-512BW for two 32-byte blocks at a time,
+AVX2 for a remaining block, and a scalar fallback on older hosts.
+Conversion changes the byte layout without requantizing the weights.
+
+From `c/`, build and run `tests/test_qwen36_int4_signed`,
+`tests/test_qwen36_expert_upload` and `tests/test_qwen36_tier_adaptive`
+for the host checks. With a SYCL build, run
+`sycl/tests/test_sycl_route_guard --device N` on an idle selected GPU.
+It checks both readback and reuse of the host buffers after a miss.
 
 ## The device chain and the Battlemage profile
 

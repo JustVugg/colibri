@@ -3625,6 +3625,53 @@ static int cc_host_eval(void (*run)(void *, int), void *ctx, int layer) {
     })) return 0;
     return launched(c, "host eval");
 }
+/* A partial layer needs a queue dependency even on a hit. Decide on the
+ * device which payload is useful. On hits the GPU supplies zero directly,
+ * so the host worker only tests the flag, never reads a row or calls the
+ * evaluator. All three commands (probe, host task, sum) are in order. */
+static int cc_eval_misses(const CcHostRoute *p, void (*run)(void *, int), void *ctx, unsigned long long *skipped) {
+    CcCtx *c = live();
+    if (!c || !p || !run || !ctx || !skipped || p->layer < 0 || p->E < 1 || p->E > CC_ROUTE_EMAX ||
+        p->K < 1 || p->K > 32 || p->K > p->E || p->D < 1) return 0;
+    const auto state = coli_sycl_host_state(c->device);
+    if (!state || state->lost()) return 0;
+    const int layer = p->layer, K = p->K, E = p->E, D = p->D;
+    const size_t j = (size_t)layer*K, t = (size_t)layer*E;
+    auto fits = [=](const CcBuf *b, int kind, size_t n) {
+        return b && b->d && b->dev == c->device && b->kind == kind && b->bytes >= n;
+    };
+    if (!fits(p->tab, CC_DEV, (t+E)*sizeof(CcExpert)) || !fits(p->ids, CC_DEV, (j+K)*sizeof(int)) ||
+        !fits(p->w, CC_DEV, (j+K)*sizeof(float)) || !fits(p->x, CC_DEV, D*sizeof(float)) ||
+        !fits(p->ids_host, CC_DOWN, (j+K)*sizeof(int)) || !fits(p->w_host, CC_DOWN, (j+K)*sizeof(float)) ||
+        !fits(p->x_host, CC_DOWN, D*sizeof(float)) || !fits(p->out_host, CC_UP, D*sizeof(float)) ||
+        !fits(p->flag, CC_DOWN, 2*sizeof(unsigned))) return 0;
+    const auto *tab = reinterpret_cast<const CcExpert *>(p->tab->d) + t;
+    const int *ids = reinterpret_cast<const int *>(p->ids->d) + j;
+    const float *weights = fp(p->w) + j, *x = fp(p->x);
+    int *host_ids = reinterpret_cast<int *>(p->ids_host->d) + j;
+    float *host_weights = fpw(p->w_host) + j, *host_x = fpw(p->x_host), *out = fpw(p->out_host);
+    unsigned *miss = reinterpret_cast<unsigned *>(p->flag->d) + 1; // word zero is the legacy signal
+    if (!cc_try(c, "route handoff", [&] {
+        coli_sycl_fprof_ev(c->stream->parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+            const int lane = (int)it.get_local_linear_id();
+            const int e = lane < K ? ids[lane] : -1;
+            const bool need = sycl::any_of_group(it.get_group(), e >= 0 && (e >= E || !tab[e].g));
+            if (!lane) *miss = need;
+            if (lane < K) {
+                host_ids[lane] = e;
+                if (need) host_weights[lane] = weights[lane];
+            }
+            for (size_t d = lane; d < (size_t)D; d += 256) {
+                if (need) host_x[d] = x[d];
+                else out[d] = 0.f; // erase a previous miss before the unconditional sum
+            }
+        }));
+        coli_sycl_fprof_ev(c->stream->submit([=](sycl::handler &h) {
+            h.host_task([=] { state->eval(run, ctx, layer, miss, skipped); });
+        }));
+    })) return 0;
+    return launched(c, "route handoff");
+}
 static int cc_wait_host(CcBuf *flag, size_t word, unsigned v) {
     CcCtx *c = live();
     if (!c || !flag || flag->kind != CC_UP || (word + 1) * 4 > flag->bytes) return 0;
@@ -4708,6 +4755,7 @@ static constexpr ColiCudaChainOps sycl_chain_ops() {
     ops.moe_put = cc_moe_put;
     ops.moe_join = cc_moe_join;
     ops.host_eval = cc_host_eval;
+    ops.eval_misses = cc_eval_misses;
     return ops;
 }
 static constexpr ColiCudaChainOps g_cc_ops = sycl_chain_ops();

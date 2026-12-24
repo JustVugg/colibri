@@ -133,6 +133,48 @@ static void partial(void) {
     qt_shutdown();
 }
 
+/* A hot miss must never open a hole in a whole layer. Also exercise the
+ * last partial slot, which a random sample of all experts can easily miss. */
+static void grouped_promotion(int extra) {
+    capacity(NE+extra);
+    setenv("Q36_SYCL_GROUP_PROMOTE","1",1);
+    if (!up("grouped promotion")) return;
+    check(G.group_promote && G.layer_live, "direct promotion selected");
+    int l[NL*NE], e[NL*NE], n=qt_plan_fill(l,e,NL*NE);
+    for(int i=0;i<n;i++){
+        int a=l[i], b=e[i];
+        qt_note_planned(a,b,g4[a][b],u4[a][b],d4[a][b],sg[a][b],su[a][b],sd[a][b]);
+    }
+    qt_fill_wait();
+    check(G.layer_live[0]==NE && G.layer_live[1]==extra, "live count after grouped fill");
+    qt_note(3,8,g4[3][8],u4[3][8],d4[3][8],sg[3][8],su[3][8],sd[3][8]);
+    qt_chain_hold(1);
+    int id=8;
+    for(int i=0;i<32;i++) qt_chain_count(3,&id,1);
+    QtPromo pr[4]={{0}};
+    int swaps=qt_chain_promote(4,pr);
+    check(swaps==extra && !G.forecasts, "only incomplete layers may donate slots");
+    if(swaps){
+        check(pr[0].vi==NE && pr[0].ci==3*NE+8, "one eligible victim");
+        check(G.layer_live[1]==0 && G.layer_live[3]==0, "queued upload not yet resident");
+        qt_chain_promote_stage((void *)pr[0].upload.slot,pr);
+        qt_chain_promote_done(pr[0].ci,pr[0].vi,1);
+        check(G.layer_live[3]==1, "publish only after completion");
+    }
+    /* A delayed replan must re-check the victim at drain time. */
+    G.rp_c=malloc(sizeof *G.rp_c); G.rp_v=malloc(sizeof *G.rp_v);
+    G.rp_c[0]=extra ? NE : 3*NE+8; G.rp_v[0]=0; G.rp_n=1;
+    pthread_mutex_lock(&G.mx);
+    replan_drain_locked(1);
+    pthread_mutex_unlock(&G.mx);
+    qt_chain_hold(0);
+    qt_fill_wait();
+    check(G.layer_live[0]==NE && !G.rp_done, "stale plan cannot break a complete layer");
+    check_bytes();
+    qt_shutdown();
+    unsetenv("Q36_SYCL_GROUP_PROMOTE");
+}
+
 int main(void) {
     setenv("COLI_CUDA","1",1); setenv("COLI_GPUS","0",1);
     setenv("QT_NO_WARMSTART","1",1); unsetenv("HEAT_FILE"); unsetenv("QT_UPLOAD_SYNC");
@@ -157,6 +199,8 @@ int main(void) {
     check_bytes();
     qt_shutdown();
     partial();
+    grouped_promotion(0);
+    grouped_promotion(1);
     capacity(NE+1);
     if(!up("cancel")) return 1;
     check(!G.spare && G.budget[0]/G_aslot==NE+1,"a single partial slot stays available");

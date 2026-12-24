@@ -21,9 +21,16 @@ public:
         std::lock_guard<std::mutex> lock(access_);
         canceled_.store(true, std::memory_order_release);
     }
-    bool eval(void (*run)(void *, int), void *ctx, int layer) {
+    bool eval(void (*run)(void *, int), void *ctx, int layer,
+              const unsigned *miss = nullptr, unsigned long long *skipped = nullptr) {
         std::lock_guard<std::mutex> lock(access_);
         if (lost() || !run || !ctx || layer < 0) return false;
+        // Both the host flag and counters belong to the frame. Never touch
+        // either after cancellation. The in-order kernel wrote miss first.
+        if (miss && !*miss) {
+            if (skipped) ++*skipped;
+            return true;
+        }
         run(ctx, layer);  // CPU only. Do not wait on the chain or reenter this lock.
         return true;
     }

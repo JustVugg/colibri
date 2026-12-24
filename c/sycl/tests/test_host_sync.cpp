@@ -33,6 +33,15 @@ static void test_host_eval() {
           !cc_host_eval(record_layer, &total, -1), "invalid callback inputs rejected");
     check(cc_host_eval_ready() && cc_host_eval(record_layer, &total, 7) && total == 7, "dispatch delivers the layer once");
 
+    CcHostRoute r{};
+    unsigned long long skipped = 0;
+    table.eval_misses = [](const CcHostRoute *, void (*)(void *, int), void *, unsigned long long *) { return 1; };
+    table.size = offsetof(ColiCudaChainOps, eval_misses);
+    check(!cc_eval_misses_ready() && !cc_eval_misses(&r,record_layer,&total,&skipped), "old backend uses ordered eval");
+    table.size = sizeof(table);
+    check(cc_eval_misses_ready() && !cc_eval_misses(nullptr,record_layer,&total,&skipped) &&
+          cc_eval_misses(&r,record_layer,&total,&skipped), "optional guarded handoff");
+
     struct Probe {
         std::promise<void> entered, release;
         int layer = -1;
@@ -46,6 +55,13 @@ static void test_host_eval() {
     auto owner = std::make_shared<coli_sycl_host_sync>();
     auto captured = owner;
     bool ran = false;
+    unsigned miss = 0;
+    check(captured->eval(record_layer,&total,3,&miss,&skipped) && total==7 && skipped==1,
+          "all resident avoids the expert callback");
+    miss = 1;
+    check(captured->eval(record_layer,&total,3,&miss,&skipped) && total==10 && skipped==1,
+          "a miss executes the callback exactly once");
+    total = 7;
     std::thread task([&] { ran = captured->eval(run, &probe, 5); });
     check(probe.entered.get_future().wait_for(2s) == std::future_status::ready, "callback entered");
     std::promise<void> started, finished;
@@ -61,6 +77,9 @@ static void test_host_eval() {
     cancel.join();
     owner.reset();
     check(ran && probe.layer == 5 && captured->lost(), "active callback completes before retirement");
+    miss = 0;
+    check(!captured->eval(record_layer,&total,9,&miss,&skipped) && skipped==1,
+          "cancellation never touches the miss flag or result");
     check(!captured->eval(record_layer, &total, 9) && total == 7, "queued callback skips retired data");
 }
 

@@ -10,7 +10,8 @@ typedef struct {
     float *out;
     XfExpert *experts;   /* missing gate pointer means device-resident */
     void *scratch;
-    unsigned long long calls, hits, pairs;
+    unsigned long long calls, hits, pairs, skipped;
+    int guard;
     double ms;
 } Q36RouteDecode;
 

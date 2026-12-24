@@ -20,6 +20,9 @@
 #ifndef QWEN36_TIER_H
 #define QWEN36_TIER_H
 #include <stdint.h>
+#ifdef COLI_SYCL
+#include "qwen36_expert_upload.h"
+#endif
 #define QT_VIS_MATS 12   /* qt_vision_blocks: a tower block's arrays */
 
 /* The tier's running counters (qt_counters): hits = routed experts computed on the card, miss =
@@ -381,6 +384,9 @@ typedef struct {
     const uint8_t *g, *u, *d; const float *gs, *us, *ds;   /* the newcomer's RAM copy */
     struct ColiCudaTensor *tg, *tu, *td;          /* the victim's device tensors */
     size_t mb, sb_gu, sb_d;                       /* a matrix's bytes; the gate/up and down scales' bytes */
+#ifdef COLI_SYCL
+    Q36UploadSlot upload;
+#endif
 } QtPromo;
 int  qt_chain_promote(int max, QtPromo *out);
 void qt_chain_promote_stage(void *dst, const QtPromo *p);

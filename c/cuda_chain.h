@@ -56,6 +56,13 @@ extern "C" {
 #endif
 
 typedef struct CcBuf CcBuf;
+/* One decode row. IDs always return for heat accounting. The backend may
+ * suppress the ordered expert call on an all-device route, in which case
+ * it must supply a fresh zero contribution before the sum. */
+typedef struct {
+    CcBuf *tab, *ids, *w, *x, *ids_host, *w_host, *x_host, *out_host, *flag;
+    int layer, E, K, D;
+} CcHostRoute;
 #define CC_DEV  0
 #define CC_UP   1
 #define CC_DOWN 2
@@ -915,6 +922,8 @@ typedef struct ColiCudaChainOps {
      * the GPU runtime. Keep ctx and its data live until completion or until
      * cancellation has drained any running callback. 1 queued, 0 otherwise. */
     int  (*host_eval)(void (*run)(void *, int), void *ctx, int layer);
+    /* Optional tail. Same lifetime and cancellation contract as host_eval. */
+    int (*eval_misses)(const CcHostRoute *, void (*)(void *, int), void *, unsigned long long *skipped);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1103,6 +1112,13 @@ static inline size_t cc_moe_scratch_trim(void) {
 }
 static inline int cc_signal(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->signal(flag, word, v) : 0; }
 static inline int cc_wait_host(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->wait_host(flag, word, v) : 0; }
+static inline int cc_eval_misses_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, eval_misses) + sizeof t->eval_misses && t->eval_misses;
+}
+static inline int cc_eval_misses(const CcHostRoute *p, void (*run)(void *, int), void *ctx, unsigned long long *skipped) {
+    return p && run && ctx && skipped && cc_eval_misses_ready() ? cc_ops()->eval_misses(p, run, ctx, skipped) : 0;
+}
 static inline int cc_host_eval_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, host_eval) + sizeof t->host_eval && t->host_eval;

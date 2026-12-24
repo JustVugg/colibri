@@ -71,7 +71,8 @@ static struct {
     int th_stop, waiters;
     /* upload ring with staging copies */
     QtUpload q[QT_QCAP];
-    int packed, adaptive, spare;
+    int packed, adaptive, spare, group_promote;
+    int *layer_live; /* SYCL native INT4. Counts published entries only, under G.mx. */
 #ifdef COLI_SYCL
     uint8_t *batch_scratch;       /* one pageable expert, serialized by issue_open */
     int batch_slot[QT_MAX_DEV];   /* transient expert, arena slot plus one, outside the free list */
@@ -129,6 +130,7 @@ static QSlot *qs(int layer, int eid){ return &G.slot[(size_t)layer*G.ne + eid]; 
 static void res_set(QSlot *s, int r){
     if(s->resident==r) return;
     s->resident=(uint8_t)r; G.epoch++; G.nres += r ? 1 : -1;
+    if(G.layer_live) G.layer_live[(s-G.slot)/G.ne] += r ? 1 : -1;
     if(G.chg_on){ if(G.chg_n<QT_CHG_CAP) G.chg[G.chg_n++]=(int)(s-G.slot); else G.chg_over=1; }
 }
 /* Expert homes. Default: expert eid lives on device index eid % ndev in every
@@ -281,7 +283,14 @@ static void qt_slot_give(int l, size_t off){
  * which a dense chain's hybrid layer (the device waiting for the host's word, the host's next
  * launch waiting for the free) turns into a deadlock. So without the arena (whose slots take
  * any layer's types in place) a GGUF's swaps pair same-typed layers. */
+/* A single eviction from a complete layer adds a host dependency to
+ * every subsequent step. Protect it even if its coldest expert is idle.
+ * Capacity reductions for KV have a separate, unconditional path. */
+static int protected_layer(int layer){
+    return G.layer_live && G.layer_live[layer]==G.ne;
+}
 static int swap_ok(int cand_layer, int victim_layer){
+    if(protected_layer(victim_layer)) return 0;
     if(G_exact) return G_lsl[cand_layer]==G_lsl[victim_layer];   /* the victim's slot holds the newcomer's matrices */
     return G.wfmt!=QT_GGUF || G_arena_on || (G_gtg[cand_layer]==G_gtg[victim_layer] && G_gtd[cand_layer]==G_gtd[victim_layer]);
 }
@@ -317,6 +326,9 @@ static void planar_to_pairs(uint8_t *dst, const uint8_t *src, size_t bytes){
     }
 }
 
+#ifdef COLI_SYCL
+#include "qwen36_int4_signed.h"
+#else
 /* The same 32-byte planar blocks as the device's signed pairs: XOR 0x88 is the
  * offset-to-signed step the upload otherwise runs on the device after its copy
  * (offset_to_signed_s4), done here because the chain copies straight into the
@@ -344,6 +356,7 @@ static void planar_to_pairs_signed(uint8_t *dst, const uint8_t *src, size_t byte
         memcpy(dst+b, tmp, 32);
     }
 }
+#endif
 
 /* Staging: packed int4 (g|u|d) two's-complement -> offset-binary (XOR 0x88,
  * the upload format of backend_cuda fmt=2), or planar -> pairs, + copy the
@@ -502,7 +515,7 @@ static void upload_packed(void){
         int ok=landed[i] && !G.th_stop;
         /* A decode group can start while the worker copies. The old slot is
          * still reachable there, so defer this replacement to another tick. */
-        if(old && G.issue_open) ok=0;   /* a new chain_hold waits for G.uploading */
+        if(old && (G.issue_open || protected_layer((int)(old-G.slot)/G.ne))) ok=0;   /* a new chain_hold waits for G.uploading */
         if(ok){
             s->tg=views[i][0]; s->tu=views[i][1]; s->td=views[i][2];
             s->aslot=first+i+1; res_set(s,1); G.uploads++;
@@ -1752,6 +1765,13 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     const char *adapt=getenv("QT_ADAPTIVE");
     G.packed=adapt && !strcmp(adapt,"1") && ne>0 && G.wfmt==4 && G_nat_arena && G_arena_on && !G_stream;
     G.adaptive=G.packed && G.ndev==1 && G_stg && !G_stg_closing;
+    if(ne>0 && G.wfmt==4 && G_nat_arena && G_arena_on && !G_stream){
+        G.layer_live=calloc((size_t)nl,sizeof *G.layer_live);
+        if(!G.layer_live) goto fail_storage;
+    }
+    const char *promote=getenv("Q36_SYCL_GROUP_PROMOTE");
+    G.group_promote=G.adaptive && promote && !strcmp(promote,"1");
+    if(G.group_promote) fprintf(stderr,"[qtier] layer-preserving decode promotions enabled\n");
     /* Keep a physical spare within the existing allocation only if a partial
      * layer has at least two slots. Never sacrifice a whole layer. */
     if(G.adaptive && G_aslots[0]%ne>1){
@@ -1825,6 +1845,7 @@ fail_mutex:
 fail_storage:
     free(G.is_x); G.is_x=NULL; G.is_x_floats=0;
     free(G.heat0); G.heat0=NULL;
+    free(G.layer_live); G.layer_live=NULL;
     free(G.slot); G.slot=NULL;
     G_lmh.dev_ok=0;
     /* the arenas and the staging pool this call made: nothing resident points into them yet; without this
@@ -2301,7 +2322,7 @@ static void qt_chain_count_rows_mode(int layer,const int *eids,int rows,int K,in
             if(s->resident){ if(s->heat<0xFFFFFFFFu) s->heat++; G.hits[home2(layer,eid)]++; }
             else {
                 G.miss++;
-                if(G.adaptive) continue;
+                if(G.adaptive && !G.group_promote) continue;
                 if(!G.pm){ G.pm=malloc(QT_PM_CAP*sizeof(int)); G.pm_cap=G.pm?QT_PM_CAP:0; }
                 if(G.pm_n<G.pm_cap && !s->queued && s->g4) G.pm[G.pm_n++]=(int)(s-G.slot);
             }
@@ -2345,7 +2366,7 @@ static int cmp_pm(const void *a,const void *b){          /* score desc, conv des
 static int G_promo_min=-1;   /* COLI_CUDA_CHAIN_PROMOTE_MIN: routes in this conversation a miss needs before it is promoted (a one-off is not worth a swap) */
 int qt_chain_promote(int max,QtPromo *out){
     if(!G.on) return 0;
-    if(G.adaptive || max<=0 || !out){ pthread_mutex_lock(&G.mx); G.pm_n=0; pthread_mutex_unlock(&G.mx); return 0; }
+    if((G.adaptive && !G.group_promote) || max<=0 || !out){ pthread_mutex_lock(&G.mx); G.pm_n=0; pthread_mutex_unlock(&G.mx); return 0; }
     if(G_chain_own || G_trunk_only || G_stream) return 0;
     if(G_promo_min<0){ const char *e=getenv("COLI_CUDA_CHAIN_PROMOTE_MIN"); G_promo_min = e && *e ? atoi(e) : 2; if(G_promo_min<1) G_promo_min=1; }
     if(G.wfmt==QT_GGUF) { G.pm_n=0; return 0; }
@@ -2367,7 +2388,18 @@ int qt_chain_promote(int max,QtPromo *out){
             if(cs->tg||cs->tu||cs->td||cs->aslot) continue;
             int cl=ci/G.ne, di=home2(cl,ci%G.ne);
             int v=-1, found=0; uint64_t vsc=0;
-            for(int t=0;t<1024 && found<64;t++){
+            /* A packed cache can have only one or two eligible slots.
+             * Sampling the full table would usually miss them. */
+            if(G.packed){
+                for(int l=0;l<G.nl;l++){
+                    if(!G.layer_live[l] || !swap_ok(cl,l)) continue;
+                    for(int e=0;e<G.ne;e++){
+                        QSlot *s=qs(l,e);
+                        if(!s->resident || s->queued || !s->tg || !s->tu || !s->td || home2(l,e)!=di) continue;
+                        if(v<0 || pm_score(s)<vsc){ v=l*G.ne+e; vsc=pm_score(s); }
+                    }
+                }
+            } else for(int t=0;t<1024 && found<64;t++){
                 G.rng=G.rng*1664525u+1013904223u;
                 int r=(int)((G.rng>>8)%(unsigned)n);
                 QSlot *s=&G.slot[r];
@@ -2384,6 +2416,14 @@ int qt_chain_promote(int max,QtPromo *out){
             o->ci=ci; o->vi=v; o->g=cs->g4; o->u=cs->u4; o->d=cs->d4; o->gs=cs->gs; o->us=cs->us; o->ds=cs->ds;
             o->tg=vs->tg; o->tu=vs->tu; o->td=vs->td;
             o->mb=mb; o->sb_gu=G.sc_gu*sizeof(float); o->sb_d=G.sc_d*sizeof(float);
+#ifdef COLI_SYCL
+            o->upload=(Q36UploadSlot){0};
+            if(G.wfmt==4 && G_nat_arena && G_arena_on && G_arena[di] && vs->aslot>0 && vs->aslot<=G_aslots[di]){
+                o->upload.arena=G_arena[di];
+                o->upload.slot=(const char *)G_arena[di]+(size_t)(vs->aslot-1)*G_aslot;
+                o->upload.bytes=G_aslot;
+            }
+#endif
             G.swaps++; G.promos++;
         }
     }
@@ -3118,7 +3158,8 @@ static void replan_drain_locked(int max){
         int ci=G.rp_c[G.rp_i], vi=G.rp_v[G.rp_i]; G.rp_i++;
         QSlot *cs=&G.slot[ci], *vs=&G.slot[vi];
         if(cs->resident||cs->queued||!cs->g4) continue;
-        if(!vs->resident||vs->queued) continue;
+        /* A pending plan can outlive a promotion into the last hole. */
+        if(!vs->resident||vs->queued||!swap_ok(ci/G.ne,vi/G.ne)) continue;
         res_set(vs,0);                                    /* CPU fallback from now on */
         if(enqueue_locked(ci/G.ne,ci%G.ne,vi/G.ne,vi%G.ne,0)){ G.swaps++; G.rp_done++; evict_note_locked(vi); }
         else { res_set(vs,1); G.rp_i--; break; }          /* no staging memory: retry later */
@@ -3164,7 +3205,9 @@ int qt_replan(int layer,const uint32_t *counts,int max_swaps){
         for(size_t i=lo;i<hi;i++){
             QSlot *s=&G.slot[i]; int e=(int)(i%G.ne);
             if(home2((int)(i/G.ne),e)!=di || s->queued) continue;
-            if(s->resident) vict[nv++]=(int)i;
+            if(s->resident){
+                if(!protected_layer((int)(i/G.ne))) vict[nv++]=(int)i;
+            }
             else if(s->g4 && counts[i-lo]>0) cand[nc++]=(int)i;
         }
         seen+=nc;
@@ -3261,7 +3304,9 @@ static void qt_lfru_tick_locked(int skip_full_scan){
     if(!(G.tick%QT_CONV_DECAY))
         for(size_t i=0;i<n;i++) G.slot[i].conv>>=1;
     if(G.adaptive){
-        if(!(G.tick%16)) adaptive_prefetch_locked();
+        /* The chain owns swaps during its hold. The asynchronous prefetcher
+         * still serves other forwards, with no overlapping replacement. */
+        if(!(G.tick%16) && !(G.group_promote && G.chain_hold)) adaptive_prefetch_locked();
         return;
     }
     replan_drain_locked(QT_REPLAN_PER_TICK);              /* pending re-plan pairs, a few per token */
@@ -3519,6 +3564,7 @@ void qt_shutdown(void){
     free(G_cfree); G_cfree=NULL; free(G_cnfree); G_cnfree=NULL; free(G_ccap); G_ccap=NULL;
     free(G_lsl); G_lsl=NULL; free(G_lou); G_lou=NULL; free(G_lod); G_lod=NULL; free(G_lcls); G_lcls=NULL;
     G_exact=0; G_ncls=0; G_abump=0;
+    free(G.layer_live); G.layer_live=NULL;
     free(G.slot); G.slot=NULL;
     free(G.is_x); G.is_x=NULL; G.is_x_floats=0;
     free(G.fill_order); G.fill_order=NULL;
