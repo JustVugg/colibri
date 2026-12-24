@@ -658,6 +658,20 @@ static void ncm_state(NcModel *m, int op) {
         }
     }
 }
+/* a block's caches for the prefix store, in the buffers' shared memory; every step waits for its last command */
+static int ncm_cache(NcModel *m, int bi, NcCache out[4]) {
+    const Block *B = &m->b[bi]; GB *G = &g_b[bi];
+    if (B->mixer == 'M') {
+        id<MTLBuffer> a[4] = {G->st, G->hq, G->hk, G->hv};
+        for (int j = 0; j < 4; j++) out[j] = (NcCache){a[j].contents, a[j].length};
+        return 4;
+    }
+    out[0] = (NcCache){G->kc.contents, (size_t)B->wk.O * 4}; out[1] = (NcCache){G->vc.contents, (size_t)B->wv.O * 4};
+    if (!G->ik8) return 2;
+    out[2] = (NcCache){G->ik8.contents, (size_t)m->dsa_hd * 4}; out[3] = (NcCache){G->iks.contents, 4};
+    return 4;
+}
+static void ncm_cache_copy(void *host, void *cache, size_t n, int out) { memcpy(out ? host : cache, out ? cache : host, n); }
 static id<MTLBuffer> __strong *const g_cbufs[] = {&cS, &cx, &csc, &cU, &cq, &ck, &cv, &cgt, &cdec, &cbeta, &cy, &cao, &cp, &cxn, &cdq,
     &cdk, &cdw, &cdwq, &cdlg, &csel, &ccnt, &cglog, &clat, &csh, &ch, &cout, &cpr, &cpi, &cwt, &cacc};
 /* the chunks' buffers for C rows (0: freed, out of the residency set) */
@@ -926,6 +940,7 @@ __attribute__((visibility("default"))) int nc_gpu_open(int abi, const NcHost *ho
     if (abi != NC_GPU_ABI || !host || !gpu) return 0;
     g_host = *host;
     *gpu = (NcGpu){ncm_init, ncm_forward, ncm_stats, ncm_forward_t, ncm_keep, ncm_mtp, ncm_state, ncm_prefill,
-                   ncm_warm, ncm_save_usage, ncm_vis_mm, ncm_vis_attn, ncm_vis_free};
+                   ncm_warm, ncm_save_usage, ncm_vis_mm, ncm_vis_attn, ncm_vis_free,
+                   ncm_cache, ncm_cache_copy};
     return 1;
 }

@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "hypothesis": "a request whose system prompt was already read takes its state from RAM instead of reading it again, so its first token comes sooner",
+  "commit": "3db3e5e4fe72ba46d484a9bc2468666365c0c75a",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk CUDA=1; COLI_PREFIX_STORE=<0|1> SERVE=1 CTX=16384 NC_GPU_SHARE=0.55 NC_NO_USAGE_SAVE=1 SNAP=<container> ./c/nemochonk 1, five requests; tok_s is request b1's 4203 prompt tokens over the time to its first token",
+  "prompt_hash": "f3ba1aae3a2161fdcb966686316d25e7a8322861628ce3fedbcaac61bedaa584",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 7600, 6 cores",
+    "ram": "32 GB DDR5-6000, 27 GB for WSL2",
+    "storage": "Crucial P5 500 GB NVMe, ext4 (rw,noatime) in a VHD",
+    "os": "Debian 13.7 on WSL2, kernel 6.18.58.1, gcc 14.2.0, CUDA 13.4, NVIDIA driver 621.47, RTX 4070 12 GB, PCIe gen4 x16"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "COLI_PREFIX_STORE"
+  ],
+  "baseline": {
+    "config": {
+      "COLI_PREFIX_STORE": 0,
+      "NC_ADVISE": 1,
+      "NC_GPU_SHARE": 0.55,
+      "read_ahead_kb": 128,
+      "page_cache": "dropped before every run"
+    },
+    "samples": {
+      "tok_s": [
+        218.79,
+        179.55,
+        195.41
+      ]
+    },
+    "median_tok_s": 195.41,
+    "quality": {
+      "method": "a conversation taken back from the store gives the same top-5 logits over 64 steps as the same one that never left the slot; tests/test_nemochonk_prefix_store.py on the CPU and on the card",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-prefix-store-2026-12-23-raw.txt",
+      "sha256": "6bf401d9e01750a5939a87880a3186814d421df98890215984fabd4a7cb44a41"
+    }
+  },
+  "trial": {
+    "config": {
+      "COLI_PREFIX_STORE": 1,
+      "NC_ADVISE": 1,
+      "NC_GPU_SHARE": 0.55,
+      "read_ahead_kb": 128,
+      "page_cache": "dropped before every run"
+    },
+    "samples": {
+      "tok_s": [
+        2029.45,
+        1652.12,
+        1596.28
+      ]
+    },
+    "median_tok_s": 1652.12,
+    "quality": {
+      "method": "a conversation taken back from the store gives the same top-5 logits over 64 steps as the same one that never left the slot; tests/test_nemochonk_prefix_store.py on the CPU and on the card",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-prefix-store-2026-12-23-raw.txt",
+      "sha256": "6bf401d9e01750a5939a87880a3186814d421df98890215984fabd4a7cb44a41"
+    }
+  },
+  "outcome": "improvement"
+}
