@@ -6062,9 +6062,9 @@ __global__ static void gemv_i8_sk_sum(float *__restrict__ y, const float *__rest
     for (int z = 1; z < ks; z++) a += part[(size_t)z * S * O + i];
     y[i] = a * sc[i % O];
 }
-/* the splits of an int8 matrix's inputs (gemv_i8_w4): until its blocks (of 32 outputs) fill the
- * multiprocessors twice, whole steps of 512, from 2048 inputs (Qwen3.8's hyper-connection read:
- * 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
+/* the splits of an int8 matrix's inputs (gemv_i8_w4): when its blocks (of 32 outputs) are fewer than
+ * the multiprocessors, enough splits to fill them twice, whole steps of 512, from 2048 inputs (Qwen3.8's
+ * hyper-connection read: 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
 static int gemv_i8_sk_splits(const DeviceContext *ctx, int I, unsigned bx) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_GEMV_SK"); on = !(e && *e == '0'); }
