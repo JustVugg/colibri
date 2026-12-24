@@ -50,6 +50,15 @@ class RegistryScannerTest(unittest.TestCase):
         (self.root / "tests" / "fixture.c").write_text('getenv("FIXTURE_ONLY");')
         self.assertEqual(registry.scan_sources(), {})
 
+    def test_included_sources_are_scanned(self):
+        """#3246: V4_MTP_CONF, V4_MTP_GPU and V4_MTP_MISS are read only in
+        deepseek_v4_dspark.inc, and the chain's DSV4, KDA and MLA switches only in
+        .cuh headers, so the table went without them."""
+        (self.root / "engine_part.inc").write_text('getenv("V4_INC");\n')
+        (self.root / "kernels.cuh").write_text('getenv("COLI_CUH");\n')
+        self.assertEqual(registry.scan_sources(), {
+            "V4_INC": ["engine_part.inc:1"], "COLI_CUH": ["kernels.cuh:1"]})
+
     def test_objective_c_sources_are_scanned(self):
         (self.root / "glue.m").write_text('getenv("COLI_OBJC");\n')
         self.assertEqual(registry.scan_sources(), {"COLI_OBJC": ["glue.m:1"]})

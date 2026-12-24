@@ -136,6 +136,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_init cut_init
 #define vkt_issue cut_issue
 #define vkt_issue_w cut_issue_w
+#define vkt_map_tier cut_map_tier
 #define vkt_takes cut_takes
 #define vkt_join cut_join
 #define vkt_join_sum cut_join_sum
