@@ -1787,7 +1787,8 @@ def server_status(cfg):
         pid = started.pid
     alive = _pid_alive(pid)
     other = None
-    if alive and not ours and serving and not same_path(serving, served_model(cfg)):
+    mine = served_model(cfg)   # a setup that names no model cannot tell another's server from its own
+    if alive and not ours and serving and mine and not same_path(serving, mine):
         other = {"pid": pid, "model": serving}
         alive = False
     shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
