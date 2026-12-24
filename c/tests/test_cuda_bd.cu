@@ -228,12 +228,16 @@ static void check(int t, int I, int O, int bench) {
     /* a SwiGLU's gate and up in one pass (bd_glu_launch: a decode step's shared expert), 1 to 4
      * rows: the bits of the two GEMVs and CC_EW_SWIGLU's product */
     if (ok && bdi_has(t)) {
+        /* Q1_0 took the float form before the checks after it were written: its up rows' draws put back, so those
+         * checks keep the draws they had */
+        const auto rng0 = g_rng;
         uint8_t *wu = (uint8_t *)calloc((size_t)O, (size_t)rw * 4);
         for (int o = 0; o < O; o++) {
             uint8_t *r = wu + (size_t)o * rw * 4;
             for (long i = 0; i < rb; i++) r[i] = (uint8_t)rnd();
             for (long k = 0; k + bb <= rb; k += bb) bd_fix(t, r + k);
         }
+        if (t == 41) g_rng = rng0;
         bd_u32 *ud; float *gd, *vd;
         cudaMalloc(&ud, (size_t)O * rw * 4); cudaMalloc(&gd, (size_t)SM * O * 4); cudaMalloc(&vd, (size_t)SM * O * 4);
         cudaMemcpy(ud, wu, (size_t)O * rw * 4, cudaMemcpyHostToDevice);
@@ -950,6 +954,14 @@ int main(void) {
         check_moe(pairs[i][0], pairs[i][1], 1, 8, 16, 2048, 512);
         check_moe(pairs[i][0], pairs[i][1], 3, 8, 16, 1024, 768);
         check_moe(pairs[i][0], pairs[i][1], 40, 8, 16, 1024, 768);
+    }
+    {   /* Q1_0's, the layers of a 1.25-bit DeepSeek V4.1 file, the generator's state put back after them (the checks below
+         * keep their draws) */
+        const auto rng0 = g_rng;
+        check_moe(41, 41, 1, 8, 16, 2048, 512);
+        check_moe(41, 41, 3, 8, 16, 1024, 768);
+        check_moe(41, 41, 40, 8, 16, 1024, 768);
+        g_rng = rng0;
     }
     for (int g : {22, 16, 29}) for (int S : {2, 4}) check_moe(g, 42, S, 10, 24, 2560, 640);   /* Qwen3.8-Flash-Next IQ2_XS's experts, a verify's rows */
     /* the i-quants of a prompt chunk on the int8 tensor cores (hcm_moe's i8 path): Qwen4-35B's pairs at its 2048 x 512,
