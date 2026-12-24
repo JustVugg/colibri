@@ -20,6 +20,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
   Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
   tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano on NVIDIA cards under Windows (#3558).** The CUDA package for Windows
+  (`windows-x86_64-cuda.zip`) carries `nemochonk.exe` and `nemochonk_cuda.dll`: the engine's own kernels, built
+  by nvcc with MSVC (`make nemochonk-cuda-dll`), which `nemochonk.exe` built with `CUDA_DLL=1` loads at start,
+  as the other engines load `coli_cuda.dll`. Before, Windows had only the HIP library for AMD cards, and Mistral 5
+  Nano ran on the CPU with an NVIDIA card.
+  - `coli setup` and `coli doctor` know the library, `colibri launch` fetches the engine's own package, which
+    carries it (and no Vulkan, which the engine does not have), and runs it on CUDA without measuring Vulkan first.
+  - The engine packages of `colibri launch` carry `nemochonk` on every system, as the release archives do.
+  - A library that is there but does not load (the CUDA runtime missing beside it) is named with what it needs.
+  - Every commit's Windows CUDA check builds the library and the engine.
 - **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,

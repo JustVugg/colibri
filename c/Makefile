@@ -1104,7 +1104,8 @@ colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ
 # prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). HIP=1 (Linux)
 # builds the same kernels with hipcc (nemochonk_mma.cuh's shuffles where there are no tensor cores).
 # Windows with HIP_DLL=1: the engine loads them from nemochonk_hip.dll (make nemochonk-hip-dll), as
-# it cannot link hipcc's objects; NC_GPU_DLL=1 builds the same loader on Linux, over
+# it cannot link hipcc's objects; with CUDA_DLL=1 from nemochonk_cuda.dll (make nemochonk-cuda-dll),
+# as it cannot link nvcc's either. NC_GPU_DLL=1 builds the same loader on Linux, over
 # libnemochonk_gpu.so (make libnemochonk_gpu.so), to check it with CUDA.
 NC_CUDA_OBJ =
 NC_CUDA_CFLAGS =
@@ -1122,6 +1123,11 @@ NC_GPUCC = "$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas
 endif
 ifeq ($(HIP_DLL),1)
 NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+endif
+ifneq ($(IS_WIN),)
+ifeq ($(CUDA_DLL),1)
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+endif
 endif
 ifeq ($(NC_GPU_DLL),1)
 NC_CUDA_OBJ =
@@ -1152,6 +1158,15 @@ nemochonk-hip-dll: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_c
 		--rocm-device-lib-path="$(HIP_DEVICE_LIB_PATH)" \
 		-L"$(HIP_LIB_DIR)" -lamdhip64 \
 		nemochonk_cuda.cu -o nemochonk_hip.dll
+# Windows, NVIDIA: the kernels as nemochonk_cuda.dll beside nemochonk.exe (built with CUDA_DLL=1), nvcc with MSVC
+# as for cuda-dll (a shell with vcvars64), linking the CUDA runtime that goes beside it (cudart64_12.dll). No OpenMP
+# there, as in coli_cuda.dll: the experts' staging on one thread.
+#   make nemochonk.exe CUDA_DLL=1 && make nemochonk-cuda-dll CUDA_ARCH=portable
+.PHONY: nemochonk-cuda-dll
+nemochonk-cuda-dll: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h cuda_bd.cuh
+	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
+	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH: run vcvars64.bat first" >&2; exit 1; }
+	"$(NVCC)" $(NVCCFLAGS) -Xcompiler=-wd4068 -shared -DNC_GPU_LIB -L"$(CUDA_HOME)/lib/x64" -lcudart nemochonk_cuda.cu -o nemochonk_cuda.dll
 # nemochonk_mma.cuh's tensor-core instructions and their shuffle versions (NC_EMU_MMA, AMD's) against a CPU product
 .PHONY: nc-mma-check
 nc-mma-check:

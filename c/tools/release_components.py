@@ -36,7 +36,9 @@ C_DIR = os.path.dirname(HERE)
 
 #: The engines a release carries (release.yml's list): each package takes those built.
 ENGINES = ("colibri", "glm53", "inkling", "kimi_k3", "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash",
-           "ergo", "mimo", "qwenimage", "laya", "gliner_decide", "deepseek_v4")
+           "ergo", "mimo", "nemochonk", "qwenimage", "laya", "gliner_decide", "deepseek_v4")
+#: The engines with no Vulkan path (setup_flow.NO_VULKAN_ENGINES): a package of theirs alone does not list Vulkan
+NO_VULKAN = ("nemochonk",)
 SCHEMA_VERSION = 1
 
 
@@ -108,6 +110,21 @@ def cmd_engine(a):
         engine_package(a, group, exe, suffix=f"-{group[0]}" if a.split else "")
 
 
+def backend_dll(name, engines):
+    """Whether a Windows package of `engines` carries the backend library `name` built beside them: nemochonk's
+    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll."""
+    if not name.endswith(".dll"):
+        return False
+    if name.startswith("nemochonk_cuda"):
+        return "nemochonk" in engines
+    return name.startswith("coli_cuda") and any(e != "nemochonk" for e in engines)
+
+
+def package_backends(backends, engines):
+    """The backends a package of `engines` lists: Vulkan only where one of them has a Vulkan path."""
+    return [b for b in backends.split(",") if b != "vulkan" or any(e not in NO_VULKAN for e in engines)]
+
+
 def engine_package(a, engines, exe, suffix=""):
     package = f"{a.version}-{a.platform}-{a.flavor}{suffix}"
     name = f"colibri-engine-{package}"
@@ -116,8 +133,9 @@ def engine_package(a, engines, exe, suffix=""):
     os.makedirs(top)
     for e in engines:
         copy_exec(os.path.join(a.bin_dir, e + exe), os.path.join(top, e + exe))
+    backends = package_backends(a.backends, engines)
     shaders = os.path.join(a.bin_dir, "shaders")
-    if "vulkan" in a.backends.split(","):
+    if "vulkan" in backends:
         spv = [f for f in os.listdir(shaders) if f.endswith(".spv")] if os.path.isdir(shaders) else []
         if not spv:
             sys.exit(f"a Vulkan package with no shaders in {shaders}")
@@ -125,7 +143,7 @@ def engine_package(a, engines, exe, suffix=""):
         for f in sorted(spv):
             shutil.copy2(os.path.join(shaders, f), os.path.join(top, "shaders", f))
     for f in sorted(os.listdir(a.bin_dir)):
-        if is_windows(a.platform) and f.startswith("coli_cuda") and f.endswith(".dll"):
+        if is_windows(a.platform) and backend_dll(f, engines):
             shutil.copy2(os.path.join(a.bin_dir, f), os.path.join(top, f))
     for extra in a.extra or ():   # beside the engines: a Windows CUDA build's cudart64_*.dll
         if not os.path.isfile(extra):
@@ -136,7 +154,6 @@ def engine_package(a, engines, exe, suffix=""):
     for f in ("LICENSE", "THIRD_PARTY_NOTICES.md", "NOTICE"):
         if os.path.isfile(os.path.join(repo, f)):
             shutil.copy2(os.path.join(repo, f), os.path.join(top, "licenses", f))
-    backends = a.backends.split(",")
     with open(os.path.join(top, "README.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(f"colibri engines {a.version} ({a.platform}, {a.flavor})\n\n"
                 f"Backends: {', '.join(backends)}. Engines: {', '.join(engines)}.\n")

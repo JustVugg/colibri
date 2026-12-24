@@ -30,11 +30,18 @@
 #include "nemochonk.h"
 #include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
 #ifdef NC_GPU_DLL
-/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): nemochonk_hip.dll beside the program on Windows,
+/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): on Windows nemochonk_cuda.dll beside the program
+ * (CUDA_DLL=1, make nemochonk-cuda-dll) or nemochonk_hip.dll (HIP_DLL=1, make nemochonk-hip-dll), one name a build,
  * libnemochonk_gpu.so on Linux; NC_GPU_LIB names another. Not there: the CPU */
 #ifdef _WIN32
 #include <windows.h>
+#ifdef COLI_HIP_DLL
 #define NC_GPU_LIBNAME "nemochonk_hip.dll"
+#define NC_GPU_NEEDS "the HIP runtime it links, amdhip64_7.dll, on PATH or in COLI_HIP_RUNTIME_DIR"
+#else
+#define NC_GPU_LIBNAME "nemochonk_cuda.dll"
+#define NC_GPU_NEEDS "the CUDA runtime it links, cudart64_12.dll, goes beside it, with an NVIDIA driver for CUDA 12"
+#endif
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -66,6 +73,7 @@ static int nc_gpu_load(void) {
         strncat(path, NC_GPU_LIBNAME, sizeof path - strlen(path) - 1);
     }
 #ifdef _WIN32
+#ifdef COLI_HIP_DLL
     {   /* the HIP runtime from COLI_HIP_RUNTIME_DIR first, by its exact path (backend_loader.c's contract): the library
          * then binds that one, not whichever amdhip64_7.dll PATH finds */
         const char *rd = getenv("COLI_HIP_RUNTIME_DIR");
@@ -74,7 +82,13 @@ static int nc_gpu_load(void) {
             if (!LoadLibraryExA(rp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)) fprintf(stderr, "nemochonk: no HIP runtime at %s\n", rp);
         }
     }
+#endif
     HMODULE h = LoadLibraryA(path);
+    const unsigned long why = h ? 0 : (unsigned long)GetLastError();
+    if (!h && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {   /* there, but a library it links is not */
+        fprintf(stderr, "nemochonk: %s is there but did not load (Windows error %lu): %s\n", path, why, NC_GPU_NEEDS);
+        return 0;
+    }
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)(void (*)(void))GetProcAddress(h, "nc_gpu_open") : NULL;
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
