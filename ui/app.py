@@ -25,7 +25,9 @@ measured against each other, the server, the access. Standard library only.
     POST /app/connect/write {app}     that app's settings written (the file it replaces kept beside it)
     GET  /app/logs?name=serve         the last lines of a log
     GET  /app/system                  the version, the engine packages, the models on disk
-    POST /app/update/check            whether a newer release is out
+    POST /app/update/check            whether a newer release is out, and its installer for this app
+    POST /app/update/install          that installer fetched and checked; then the window closes and installs it
+    GET  /app/update                  how far the update is
     POST /app/models/remove {folder}  a model on disk deleted (not the one serving)
     POST /app/settings {keep_serving} what closing the window does to the model it started
 
@@ -550,6 +552,14 @@ def state():
            "tools": {"lan": launch.lan_address(), "cloudflared": bool(shutil.which("cloudflared")),
                      "tailscale": bool(shutil.which("tailscale"))}}
     machine()   # the Model screen's rows, read in the background from the first look on
+    # the app's own update: how far one is, what the last check found, and once, after one, the versions
+    import setup_components as sc
+    st = settings()
+    kind, _ = _installed()
+    out["update"] = dict(update_view(), kind=kind, checked=st.get("update_checked") or 0, release=st.get("update_release"),
+                         newer=bool(st.get("update_release")) and sc.version_tuple(st.get("update_release"))
+                         > sc.version_tuple(_version()))
+    out["updated"] = after_update()
     ext = _external(cfg)
     if ext:
         name = ext["model_id"] or "colibri"
@@ -735,6 +745,192 @@ def remove_model(folder):
     return {"removed": folder, "gb": round(size / GB, 1)}
 
 
+# ---------------------------------------------------------------- the app's own update
+# The window says what installed it (COLIBRI_DESKTOP_INSTALL: nsis, dmg, appimage or deb; COLIBRI_DESKTOP_INSTALL_PATH:
+# the install folder, the .app, the AppImage) and where an update waits for it (COLIBRI_DESKTOP_UPDATE, a folder of its
+# own). The release's installer for this platform and kind comes from the signed index (setup_components.load_index,
+# where the engine packages come from), its size and SHA-256 checked as it lands. Then a script for this system goes
+# beside it, and ready.json last: the window, which watches for that file, closes, stops what it started and runs the
+# script, which waits for it to be gone, installs the new version over this one and opens it again. The models, the
+# settings and the engine packages stay where they are; the new version's first start takes the engine package of
+# its own version (`coli update`, which tries it before it uses it, and starts the model on it).
+
+INSTALLER_KINDS = ("nsis", "dmg", "appimage", "deb")
+UPDATE = {"state": None, "version": None, "done": 0, "total": 0, "error": None, "log": ""}
+_update_lock = threading.Lock()
+
+
+def _installed():
+    """(kind, path) of the installer this app came from; (None, None) for a source tree or a release archive."""
+    kind = os.environ.get("COLIBRI_DESKTOP_INSTALL") or ""
+    path = os.environ.get("COLIBRI_DESKTOP_INSTALL_PATH") or ""
+    return (kind, path) if kind in INSTALLER_KINDS and path else (None, None)
+
+
+def _release_installer(index, kind):
+    import setup_components as sc
+    plat = sc.platform_name()
+    return next((i for i in index.get("installers") or []
+                 if isinstance(i, dict) and i.get("platform") == plat and i.get("kind") == kind), None)
+
+
+def update_check():
+    """This app's version, the release's, and whether the release has an installer this app can update itself with."""
+    import setup_components as sc
+    mine = _version()
+    kind, _ = _installed()
+    out = {"version": mine, "release": None, "newer": False, "installer": None, "kind": kind}
+    try:
+        index, _base = sc.load_index("latest", out=lambda *_: None)
+    except sc.ComponentError as error:
+        return dict(out, error=str(error))
+    newest = index.get("version")
+    out.update(release=newest, newer=sc.version_tuple(newest) > sc.version_tuple(mine))
+    inst = _release_installer(index, kind) if kind else None
+    if inst:
+        out["installer"] = {"archive": inst.get("archive"), "bytes": inst.get("bytes")}
+    save_settings(update_checked=int(time.time()), update_release=newest)
+    return out
+
+
+def update_view():
+    return {k: UPDATE[k] for k in ("state", "version", "done", "total", "error")}
+
+
+def update_install():
+    """The newer release's installer fetched and checked in the background (GET /app/update follows it); then the
+    window closes, the script installs it and opens the new version."""
+    kind, target = _installed()
+    folder = os.environ.get("COLIBRI_DESKTOP_UPDATE")
+    if not kind or not folder:
+        raise ValueError("this colibri did not come from an installer: download the new one from the site")
+    with _update_lock:
+        if UPDATE["state"] in ("downloading", "stopping", "ready"):
+            return update_view()
+        UPDATE.update(state="downloading", version=None, done=0, total=0, error=None)
+    threading.Thread(target=_update_run, args=(kind, target, folder), daemon=True).start()
+    return update_view()
+
+
+def _update_run(kind, target, folder):
+    import setup_components as sc
+    import setup_download
+    try:
+        index, base = sc.load_index("latest", out=lambda *_: None)
+        newest = index.get("version")
+        if sc.version_tuple(newest) <= sc.version_tuple(_version()):
+            raise RuntimeError(f"colibri {_version()} is the newest")
+        inst = _release_installer(index, kind)
+        if not inst:
+            raise RuntimeError(f"colibri {newest} has no {kind} installer for this computer")
+        name = inst.get("archive") or ""
+        if not sc.plain_name(name):
+            raise RuntimeError(f"{name!r}: not a plain file name")
+        spec = {"size": int(inst["bytes"]), "sha256": inst["sha256"]}
+        UPDATE.update(version=newest, total=spec["size"])
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, name)
+        source = base.rstrip("/") + "/" + name
+        if source.startswith(("http://", "https://")):
+            setup_download.download_file(source, dest, spec, progress=lambda done, total, fresh: UPDATE.update(done=done))
+        else:   # a feed of one's own (COLIBRI_FEED): a folder
+            with open(os.path.join(base, name), "rb") as src, open(dest, "wb") as out:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    UPDATE["done"] += len(chunk)
+        if not setup_download.verify_file(dest, spec):
+            os.remove(dest)
+            raise RuntimeError(f"{name}: its size or SHA-256 is not the signed index's")
+        UPDATE["state"] = "stopping"
+        # the model this install serves stops (on Windows its files could not be replaced under it); the new
+        # version starts the set-up model again when it opens
+        cfg = setup_flow.load_config()
+        if cfg and cfg.get("port") and setup_flow.server_status(cfg)["state"] in ("ready", "loading"):
+            setup_flow.stop_server(cfg, out=lambda *_: None)
+            launch.stop_tunnel()
+        script = update_script(kind, target, dest, folder, newest)
+        save_settings(updated_from=_version())
+        with open(os.path.join(folder, "ready.json.part"), "w", encoding="utf-8") as f:
+            json.dump({"script": script, "version": newest}, f)
+        os.replace(os.path.join(folder, "ready.json.part"), os.path.join(folder, "ready.json"))
+        UPDATE["state"] = "ready"
+    except Exception as error:   # noqa: BLE001 -- the page says what stopped it
+        UPDATE.update(state="error", error=str(error))
+
+
+def _ps(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def update_script(kind, target, installer, folder, version):
+    """The script the window runs once it has closed (its process id as the first argument): it waits for the
+    window to be gone, installs `installer` over `target` and opens the new version. Its path."""
+    import shlex
+    q = shlex.quote
+    if kind == "nsis":
+        exe = os.path.join(target, "colibri-desktop.exe")
+        body = "\r\n".join([
+            f"# colibri's update to {version}: the window gone, the installer over this one, the window again",
+            "param([int]$Window = 0)",
+            "if ($Window) { Wait-Process -Id $Window -Timeout 120 -ErrorAction SilentlyContinue }",
+            f"Start-Process -FilePath {_ps(installer)} -ArgumentList '/P', {_ps('/D=' + target)} -Wait",
+            "Start-Sleep -Seconds 2",
+            # the installer may open it itself: one window, not two
+            "if (-not (Get-Process -Name 'colibri-desktop' -ErrorAction SilentlyContinue)) {",
+            f"  Start-Process -FilePath {_ps(exe)}",
+            "}",
+            f"Remove-Item -LiteralPath {_ps(folder)} -Recurse -Force -ErrorAction SilentlyContinue", ""])
+        path = os.path.join(folder, "update.ps1")
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(body)
+        return path
+    wait = 'if [ -n "$1" ]; then n=0; while kill -0 "$1" 2>/dev/null && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; fi'
+    if kind == "dmg":
+        lines = [wait, 'm=$(mktemp -d)', f"hdiutil attach -nobrowse -readonly -mountpoint \"$m\" {q(installer)} || exit 1",
+                 'app=$(ls -d "$m"/*.app | head -n 1)',
+                 f"rm -rf {q(target + '.new')} && ditto \"$app\" {q(target + '.new')} && rm -rf {q(target)} && "
+                 f"mv {q(target + '.new')} {q(target)}",
+                 'hdiutil detach "$m" -quiet', f"open {q(target)}"]
+    elif kind == "appimage":
+        lines = [wait, f"chmod +x {q(installer)} && mv -f {q(installer)} {q(target)} || exit 1",
+                 f"nohup {q(target)} >/dev/null 2>&1 &"]
+    else:   # deb: the package manager asks for the password in a window of its own
+        lines = [wait, f"if command -v pkexec >/dev/null 2>&1; then pkexec apt-get install -y {q(installer)} || exit 1; "
+                       f"else xdg-open {q(installer)}; exit 0; fi",
+                 "nohup colibri-desktop >/dev/null 2>&1 &"]
+    path = os.path.join(folder, "update.sh")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"#!/bin/sh\n# colibri's update to {version}: the window gone, the new version in place, the window again\n"
+                + "\n".join(lines + [f"rm -rf {q(folder)}"]) + "\n")
+    return path
+
+
+def after_update():
+    """The first look of a version the app updated itself to: once, the engine package of this version through
+    `coli update` (tried before it is used, the model started again on it), in the background."""
+    old = settings().get("updated_from")
+    if not old or old == _version():
+        return None
+    save_settings(updated_from=None)
+    with _update_lock:
+        UPDATE.update(state="engine", version=_version(), done=0, total=0, error=None, log="")
+
+    def run():
+        try:
+            r = subprocess.run([sys.executable, COLI, "update", "--restart"], capture_output=True, encoding="utf-8",
+                               errors="replace", timeout=3600, stdin=subprocess.DEVNULL, env=dict(os.environ, COLI_COLOR="0"),
+                               creationflags=0x08000000 if os.name == "nt" else 0)
+            UPDATE.update(state="engine-done" if r.returncode == 0 else "error", log=(r.stdout or "")[-2000:],
+                          error=None if r.returncode == 0 else ((r.stderr or r.stdout).strip()[-600:] or "coli update failed"))
+        except (OSError, subprocess.SubprocessError) as error:
+            UPDATE.update(state="error", error=str(error))
+    threading.Thread(target=run, daemon=True).start()
+    return {"from": old, "to": _version()}
+
+
 # ---------------------------------------------------------------- the API
 
 def get(path, q):
@@ -755,6 +951,8 @@ def get(path, q):
         return 200, hub_search(q.get("q", ""))
     if path == "/app/job":
         return 200, {"job": job_view()}
+    if path == "/app/update":
+        return 200, update_view()
     if path == "/app/presets":
         return 200, {"presets": [{"name": p["name"], "line": launch.plan_line(p["choice"], HUB),
                                   "choice": {k: v for k, v in p["choice"].items() if k != "api_key"}}
@@ -789,7 +987,9 @@ def post(path, b):
     if path == "/app/connect/write":
         return 200, connect_write(b["app"])
     if path == "/app/update/check":
-        return 200, _coli_json("update", "--check")
+        return 200, update_check()
+    if path == "/app/update/install":
+        return 200, update_install()
     if path == "/app/models/remove":
         return 200, remove_model(b["folder"])
     if path == "/app/settings":

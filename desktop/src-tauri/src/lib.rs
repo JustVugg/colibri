@@ -76,6 +76,80 @@ fn owned_file() -> PathBuf {
     env::temp_dir().join(format!("colibri-desktop-owned-{}.json", std::process::id()))
 }
 
+/// The folder an update waits in (ui/app.py's update_install): the installer, the
+/// script that puts it in place, and ready.json last, which this program watches for.
+fn update_dir() -> PathBuf {
+    env::temp_dir().join(format!("colibri-desktop-update-{}", std::process::id()))
+}
+
+/// What installed this program, for the page's update: the kind of installer and
+/// what a new one replaces (the install folder, the .app, the AppImage). None for
+/// a release archive or a source tree.
+fn installed() -> Option<(&'static str, PathBuf)> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if cfg!(windows) {
+        return dir.join("uninstall.exe").is_file().then_some(("nsis", dir));
+    }
+    if cfg!(target_os = "macos") {
+        // colibri.app/Contents/MacOS/colibri-desktop
+        let app = dir.parent()?.parent()?.to_path_buf();
+        return app
+            .extension()
+            .is_some_and(|e| e == "app")
+            .then_some(("dmg", app));
+    }
+    if let Some(image) = env::var_os("APPIMAGE") {
+        return Some(("appimage", PathBuf::from(image)));
+    }
+    (exe == Path::new("/usr/bin/colibri-desktop")).then_some(("deb", exe))
+}
+
+/// An update the page made ready: its script, from the update's own folder only,
+/// runs once this program has closed, with this program's id to wait for.
+fn run_update() {
+    let dir = update_dir();
+    let Ok(text) = fs::read_to_string(dir.join("ready.json")) else {
+        return;
+    };
+    let _ = fs::remove_file(dir.join("ready.json"));
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let Some(script) = v["script"].as_str().map(PathBuf::from) else {
+        return;
+    };
+    if script.parent() != Some(dir.as_path()) || !script.is_file() {
+        return;
+    }
+    let pid = std::process::id().to_string();
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ]);
+        c
+    } else {
+        Command::new("/bin/sh")
+    };
+    cmd.arg(&script)
+        .arg(&pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = hidden(&mut cmd).spawn();
+}
+
 /// The port to stop when the window closes, and whether to stop it.
 fn owned() -> Option<(u16, bool)> {
     let v: Value = serde_json::from_str(&fs::read_to_string(owned_file()).ok()?).ok()?;
@@ -459,9 +533,14 @@ fn spawn_ui(py: &Path, server: &Path, port: u16, backend: &str) -> std::io::Resu
         ])
         .env("PYTHONUNBUFFERED", "1")
         .env("COLIBRI_DESKTOP_OWNED", owned_file())
+        .env("COLIBRI_DESKTOP_UPDATE", update_dir())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    if let Some((kind, path)) = installed() {
+        cmd.env("COLIBRI_DESKTOP_INSTALL", kind)
+            .env("COLIBRI_DESKTOP_INSTALL_PATH", path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -721,6 +800,17 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = app.state::<State>().inner().clone();
             thread::spawn(move || start(handle, state));
+            // an update the page made ready closes the window, which then runs it (run_update)
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    if update_dir().join("ready.json").is_file() {
+                        handle.exit(0);
+                        return;
+                    }
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -728,6 +818,7 @@ pub fn run() {
     app.run(move |_, event| {
         if let RunEvent::Exit = event {
             shut_down(&state);
+            run_update();
         }
     });
 }

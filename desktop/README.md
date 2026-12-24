@@ -84,6 +84,23 @@ time: *More info*, then *Run anyway*. macOS says the app is from an
 unidentified developer: System Settings, Privacy & Security, *Open Anyway*.
 `SHA256SUMS.txt` in the release has each file's checksum.
 
+### Updates
+
+The app checks the release's index once a day (Settings, *Check for updates*, any time). When a newer release
+is out, a bar above *Start* says so, and *Update now*:
+
+1. downloads that release's installer for this system and checks its size and SHA-256 against the signed index
+   (`colibri-components.json`, signed on the maintainer's machine; the installers are listed there with the engine
+   packages and the terminal bundles);
+2. stops the model this install serves, closes the window and installs the new version over this one: the NSIS
+   installer in passive mode on Windows, the new `colibri.app` in place of the old one on macOS, the new AppImage
+   in place of this one, or the `.deb` through the package manager (it asks for the password);
+3. opens the new version, which takes the engine package of its own version (`coli update`: tried before it is
+   used, the model started again on it).
+
+The models, the presets and the settings stay where they are. The window runs the update's script only from the
+folder it gave the page for it (`COLIBRI_DESKTOP_UPDATE`), once it has closed.
+
 The release workflow builds them (`.github/workflows/release.yml`, after the
 terminal bundle) with the Tauri CLI and `src-tauri/bundle.json`, then installs
 or unpacks each one and runs the terminal inside it. By hand, with the

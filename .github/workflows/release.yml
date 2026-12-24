@@ -584,6 +584,9 @@ jobs:
           $help = cmd /c "`"$dir\terminal\bin\colibri.cmd`" --help" 2>&1 | Out-String
           if ($help -notmatch "launch") { $help; throw "FAIL: the installed terminal's colibri does not run" }
           Get-Item $out | Format-Table Name, Length
+          # its entry in the index (the app's update takes it from there, its SHA-256 checked)
+          python c/tools/release_components.py installer --platform windows-x86_64 --kind nsis --file $out
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: no sidecar for the installer" }
           "OK: the installer puts the window and a terminal that runs"
       - name: Verify the desktop installer
         if: matrix.os != 'windows-latest'
@@ -616,6 +619,16 @@ jobs:
                 runs averify/squashfs-root
               fi ;;
           esac
+          # their entries in the index (the app's update takes the one for its platform from there)
+          py=python3; command -v python3 > /dev/null || py=python
+          for f in $out/colibri-*; do
+            case "$f" in
+              *.json) ;;
+              *.dmg) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind dmg --file "$f" ;;
+              *.deb) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind deb --file "$f" ;;
+              *.AppImage) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind appimage --file "$f" ;;
+            esac
+          done
           ls -l $out
           echo "OK: the installers hold the window and a terminal that runs"
 
@@ -906,7 +919,8 @@ jobs:
           # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
           test ! -e artifacts/colibri-components.json.sig
-          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json
+          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json artifacts/colibri-*-setup.exe.json \
+            artifacts/colibri-*.dmg.json artifacts/colibri-*.deb.json artifacts/colibri-*.AppImage.json
           # the install scripts, as this release's own files (releases/latest/download/install.sh)
           cp install.sh install.ps1 artifacts/
           # SHA256SUMS: lets anyone verify a download against what CI built. Named in

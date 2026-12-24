@@ -162,6 +162,120 @@ class AppModule(unittest.TestCase):
         self.assertEqual(self.app._origin(free_port()), {}, "no pidfile: nothing said")
 
 
+class AppUpdate(unittest.TestCase):
+    """The app's own update: the release's installer for this platform and kind, from a signed feed, checked as it
+    lands; the script for the window to run once it has closed; the engine package of the new version at its first
+    look. The feed is a folder (COLIBRI_FEED) signed with a test key, its installer a few bytes."""
+
+    def setUp(self):
+        import setup_components as sc
+        import sig_ed25519
+        self.plat = sc.platform_name()
+        if not self.plat:
+            self.skipTest("no release platform here")
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        bins, self.dist = os.path.join(self.tmp, "bins"), os.path.join(self.tmp, "feed")
+        os.makedirs(bins)
+        with open(os.path.join(bins, "qwen36"), "wb") as f:
+            f.write(b"fake engine")
+        tool = str(HERE.parent / "tools" / "release_components.py")
+        run = lambda *args: subprocess.run([sys.executable, tool] + list(args), check=True, capture_output=True)
+        run("engine", "--platform", self.plat, "--flavor", "cpu", "--backends", "cpu", "--version", "9.9.9",
+            "--bin-dir", bins, "--out", self.dist)
+        self.installer = os.path.join(self.dist, f"colibri-9.9.9-{self.plat}-setup.exe")
+        with open(self.installer, "wb") as f:
+            f.write(b"MZ a new colibri " * 1000)
+        run("installer", "--platform", self.plat, "--kind", "nsis", "--file", self.installer)
+        key = os.path.join(self.tmp, "test.key")
+        with open(key, "w") as f:
+            f.write("11" * 32)
+        run("index", "--version", "9.9.9", "--dir", self.dist, "--sign-key", key)
+        self.target, self.folder = os.path.join(self.tmp, "installed"), os.path.join(self.tmp, "update")
+        env = mock.patch.dict(os.environ, {
+            "COLI_SETUP_HOME": os.path.join(self.tmp, "home"), "COLIBRI_FEED": self.dist,
+            "COLIBRI_FEED_KEY": sig_ed25519.public_key(bytes.fromhex("11" * 32)).hex(),
+            "COLIBRI_DESKTOP_INSTALL": "nsis", "COLIBRI_DESKTOP_INSTALL_PATH": self.target,
+            "COLIBRI_DESKTOP_UPDATE": self.folder})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("COLIBRI_FEED_UNSIGNED", None)
+        import app
+        self.app = app
+        app.UPDATE.update(state=None, version=None, done=0, total=0, error=None)
+
+    def wait(self):
+        for _ in range(200):
+            if self.app.UPDATE["state"] not in ("downloading", "stopping"):
+                return self.app.update_view()
+            time.sleep(0.05)
+        self.fail("the update did not end")
+
+    def test_the_release_and_its_installer_are_seen(self):
+        d = self.app.update_check()
+        self.assertTrue(d["newer"], d)
+        self.assertEqual((d["release"], d["kind"]), ("9.9.9", "nsis"))
+        self.assertEqual(d["installer"]["archive"], os.path.basename(self.installer))
+        self.assertTrue(self.app.state()["update"]["newer"], "the page's bar says so from the last check on")
+        with mock.patch.dict(os.environ, {"COLIBRI_DESKTOP_INSTALL": "dmg"}):
+            self.assertIsNone(self.app.update_check()["installer"], "no installer of that kind in the release")
+
+    def test_the_installer_is_checked_then_the_window_is_told(self):
+        self.app.update_install()
+        v = self.wait()
+        self.assertEqual((v["state"], v["version"]), ("ready", "9.9.9"), v)
+        with open(os.path.join(self.folder, "ready.json"), encoding="utf-8") as f:
+            ready = json.load(f)
+        self.assertEqual(os.path.dirname(ready["script"]), self.folder, "the window runs scripts from there only")
+        with open(ready["script"], encoding="utf-8-sig") as f:
+            script = f.read()
+        self.assertIn(os.path.join(self.folder, os.path.basename(self.installer)), script)
+        self.assertIn("'/D=" + self.target + "'", script)
+        self.assertIn("Wait-Process -Id $Window", script)
+        self.assertEqual(self.app.settings()["updated_from"], self.app._version())
+
+    def test_an_installer_that_is_not_the_index_s_is_refused(self):
+        with open(self.installer, "ab") as f:
+            f.write(b"!")
+        self.app.update_install()
+        v = self.wait()
+        self.assertEqual(v["state"], "error")
+        self.assertIn("SHA-256", v["error"])
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "ready.json")), "nothing for the window to run")
+        self.assertEqual(os.listdir(self.folder), [], "and the download is not kept")
+
+    def test_no_update_without_an_installer_behind_the_app(self):
+        with mock.patch.dict(os.environ, {"COLIBRI_DESKTOP_INSTALL": ""}):
+            with self.assertRaises(ValueError):
+                self.app.update_install()
+
+    def test_the_scripts_of_the_other_systems(self):
+        os.makedirs(self.folder)
+        for kind, target in (("dmg", "/Applications/colibri.app"), ("appimage", "/home/u/My Apps/colibri.AppImage"),
+                             ("deb", "/usr/bin/colibri-desktop")):
+            path = self.app.update_script(kind, target, os.path.join(self.folder, "new file"), self.folder, "9.9.9")
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn('kill -0 "$1"', text, kind)
+            self.assertIn("'" + os.path.join(self.folder, "new file") + "'", text, f"{kind}: paths quoted")
+            if shutil.which("sh"):
+                self.assertEqual(subprocess.run(["sh", "-n", path]).returncode, 0, kind)
+
+    def test_the_new_version_takes_its_engine_once(self):
+        self.app.save_settings(updated_from="0.0.1")
+        done = subprocess.CompletedProcess([], 0, stdout="  now using colibri-engine-9.9.9\n", stderr="")
+        with mock.patch.object(self.app.subprocess, "run", return_value=done) as ran:
+            first = self.app.after_update()
+            for _ in range(100):
+                if self.app.UPDATE["state"] != "engine":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(first, {"from": "0.0.1", "to": self.app._version()})
+        self.assertEqual(ran.call_args[0][0][-2:], ["update", "--restart"])
+        self.assertEqual(self.app.UPDATE["state"], "engine-done")
+        self.assertIsNone(self.app.after_update(), "once")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

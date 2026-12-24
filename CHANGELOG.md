@@ -23,6 +23,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   nothing else needs installing: an NSIS `setup.exe` for Windows (the user's own account), a `.dmg` for macOS on
   Apple silicon, and a `.deb` for Linux x86-64 and aarch64, plus an AppImage on x86-64. The release workflow
   installs or unpacks each one and runs the terminal inside it. They are not signed yet (desktop/README.md).
+- **The desktop app updates itself.** Once a day it checks the release's index; a newer release shows a bar above
+  *Start*. *Update now* downloads that release's installer for this system, checks its size and SHA-256 against
+  the signed index (the installers are in it beside the engine packages), stops the model it serves, closes the
+  window, installs the new version over this one and opens it again. The models, presets and settings stay; the
+  new version's first start takes its own engine package (`coli update`: tried before it is used, the model
+  started again on it). Windows runs the NSIS installer in its passive mode, macOS puts the new `colibri.app` in
+  place of the old one, an AppImage replaces itself, and a `.deb` asks the package manager for the password.
 - **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
   (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
   residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
