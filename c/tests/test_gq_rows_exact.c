@@ -51,7 +51,48 @@ __attribute__((noipa))
 #endif
 static int act_set(gq_act *a, const float *x, int S, int I) { return gq_act_set(a, x, S, I); }
 
+/* Q2_0 unpacked (vector code on x86 and AArch64) against the block's float decoder: every
+ * byte value in every one of the 16 code positions */
+static int q2_0_unpack(void) {
+    enum { N = 256 };
+    static uint8_t blk[N * 18]; static int8_t w8[N * 64]; static float sw[N * 4], mw[N * 4];
+    for (int b = 0; b < N; b++) {
+        const uint16_t d = f16_of(1e-3f + (float)b * 1e-5f);
+        memcpy(blk + b * 18, &d, 2);
+        for (int k = 0; k < 16; k++) blk[b * 18 + 2 + k] = (uint8_t)(b + k * 17);
+    }
+    if (gq_unpack_row(GQ_Q2_0, blk, N * 64, w8, sw, mw)) return 1;
+    for (int b = 0; b < N; b++) {
+        float ref[64]; gq_blk_q2_0(blk + b * 18, ref);
+        for (int j = 0; j < 64; j++)
+            if ((float)w8[b * 64 + j] * sw[b * 4 + j / 16] != ref[j] || mw[b * 4 + j / 16] != 0.f) {
+                fprintf(stderr, "Q2_0 unpack: block %d element %d differs\n", b, j); return 1; }
+    }
+    return 0;
+}
+
+/* the Q2_0 row kernels (fused vector code) against the unpacked row's dot: the same bits */
+static int q2_0_dot(void) {
+    enum { SM = 4, IM = 9216 };
+    static uint8_t row[IM / 64 * 18]; static int8_t w8[IM]; static float sw[IM / 16], mw[IM / 16], x[SM * IM], y[SM];
+    static const int widths[] = { 64, 128, 512, 2560, IM };
+    for (int k = 0; k < 5; k++) for (int rep = 0; rep < 8; rep++) for (int S = 1; S <= SM; S++) {
+        const int I = widths[k]; gq_act a; memset(&a, 0, sizeof a);
+        fill(GQ_Q2_0, row, 1, I);
+        for (int i = 0; i < S * I; i++) x[i] = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+        if (act_set(&a, x, S, I) || gq_unpack_row(GQ_Q2_0, row, I, w8, sw, mw)) return 1;
+        gq_row_all(y, 1, &a, row, GQ_Q2_0, I);
+        for (int s = 0; s < S; s++) {
+            const float ref = gq_dot_i8(w8, sw, mw, 0, a.q + (int64_t)s * I, a.d + (int64_t)s * (I / 32), a.s + (int64_t)s * (I / 16), I);
+            if (memcmp(&ref, &y[s], sizeof ref)) { fprintf(stderr, "Q2_0 dot: I %d S %d row %d: %a, expected %a\n", I, S, s, y[s], ref); return 1; }
+        }
+        gq_act_free(&a);
+    }
+    return 0;
+}
+
 int main(void) {
+    if (q2_0_unpack() || q2_0_dot()) return 1;
     static const int types[] = { GQ_Q4_0, GQ_Q4_1, GQ_Q5_0, GQ_Q5_1, GQ_Q8_0, GQ_IQ4_NL, GQ_MXFP4, GQ_Q2_K, GQ_Q3_K,
                                  GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_IQ4_XS, GQ_IQ2_XXS, GQ_IQ2_XS, GQ_IQ2_S, GQ_IQ3_XXS,
                                  GQ_IQ3_S, GQ_IQ1_S, GQ_IQ1_M, GQ_Q2_0, GQ_Q1_0 };
