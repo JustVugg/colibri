@@ -73,7 +73,7 @@ button{font:inherit;color:inherit}
 .badge--plain::before{display:none}
 
 /* shell */
-.app{display:grid;grid-template-columns:var(--rail) 0 minmax(0,1fr) 0;height:100vh;transition:grid-template-columns 240ms cubic-bezier(.4,0,.2,1)}
+.app{display:grid;grid-template-columns:var(--rail) 0 minmax(0,1fr) 0;height:100vh;height:100dvh;transition:grid-template-columns 240ms cubic-bezier(.4,0,.2,1)}
 .app[data-nav="open"]{grid-template-columns:var(--rail) var(--nav-w) minmax(0,1fr) 0}
 .app[data-preview="open"]{grid-template-columns:var(--rail) 0 minmax(0,1fr) minmax(420px,46%)}
 .app[data-nav="open"][data-preview="open"]{grid-template-columns:var(--rail) var(--nav-w) minmax(0,1fr) minmax(420px,42%)}
@@ -577,6 +577,52 @@ a.cite{display:inline-grid;place-items:center;min-width:17px;height:17px;padding
 .agent.is-off:hover{transform:none;border-color:var(--line)}
 .agent.is-busy{box-shadow:0 0 0 2px var(--accent) inset}
 
+/* ---------------- phones: the conversation list and the side panel open over the page
+   instead of squeezing it, and nothing is wider than the screen */
+@media (max-width:620px){
+:root{--rail:50px}
+.app,.app[data-nav="open"],.app[data-preview="open"],.app[data-nav="open"][data-preview="open"]{grid-template-columns:var(--rail) minmax(0,1fr)}
+.nav{position:fixed;top:0;bottom:0;left:var(--rail);width:min(var(--nav-w),calc(100vw - var(--rail)));z-index:40;box-shadow:var(--sh-pop)}
+.nav__scroll,.nav__foot{min-width:0}
+.app:not([data-nav="open"]) .nav{display:none}
+.artifact-panel{position:fixed;inset:0;z-index:45;border-left:0}
+.artifact-panel__head,.artifact-content{min-width:0}
+#panelMap .legend{flex-wrap:wrap}
+.top{gap:6px;padding:0 10px}
+.app[data-chat="on"][data-view="chat"] .top :is(.top__brand,.top__sep,.top__title,.top__meta){display:none}
+.top>span:has(>.chip){min-width:0;flex:0 1 auto}
+.top .chip{max-width:100%}
+#chipModelName{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.app:not([data-preview="open"]) .artifact-panel{display:none}
+.rail__logo canvas{width:34px;height:34px}
+.picker__btn{width:calc(100vw - var(--rail) - 32px);max-width:none}
+.menu{width:calc(100vw - var(--rail) - 16px);max-width:none}
+.menu--top{position:fixed;top:62px!important;left:calc(var(--rail) + 8px);right:8px;width:auto}
+.row2,.charts,.grid2,.s1,.settings-layout{grid-template-columns:minmax(0,1fr)}
+.kv{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.kv div{display:flex;flex-direction:row-reverse;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px}
+.kv b{font-size:18px;line-height:1.2}
+.field>label,.field>span{flex-wrap:wrap;column-gap:10px}
+.hint{display:none}
+.input,.area,.navsearch input,select{font-size:16px}   /* iOS zooms the page into a smaller field */
+}
+
+/* ---------------- a phone on its side: the rail scrolls instead of setting the page's height,
+   and the composer leaves room for the conversation */
+@media (max-height:520px) and (pointer:coarse){
+.app{grid-template-rows:minmax(0,1fr)}
+.rail{min-height:0;overflow-y:auto;gap:2px;padding:6px 0;scrollbar-width:none}
+.rail>*{flex:none}
+.rail>.rail__spacer{flex:1}
+.rail__logo{margin-bottom:2px}
+.top{height:46px}
+.empty{padding-bottom:0}
+.dock{padding:0 16px 8px}
+.composer{min-height:50px;padding-top:6px;padding-bottom:6px}
+.composer textarea{max-height:28dvh}
+#hintText{display:none}
+.hint{margin-top:4px}
+}
 </style>
 </head>
 <body>
@@ -1011,6 +1057,8 @@ function setShown(v){shown=v;el.hidden=!v;$('#mascotToggle').setAttribute('aria-
 function setTheme(t){root.dataset.theme=t;$('#themeIcon').setAttribute('href',t==='dark'?'#i-sun':'#i-moon');$('#themeText').textContent=t==='dark'?'Tema chiaro':'Tema scuro';try{localStorage.setItem('colibri.mascot.theme',t)}catch(e){}}
 setTheme(root.dataset.theme||'dark');
 $('#themeBtn').onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
+const phone=matchMedia('(max-width:620px)');
+document.addEventListener('click',e=>{if(phone.matches&&app.dataset.nav==='open'&&!e.target.closest('#navToggle')&&(!e.target.closest('.nav')||e.target.closest('.navsession,.nav-new')))app.dataset.nav='closed'});
 function navToggle(){app.dataset.nav=app.dataset.nav==='open'?'closed':'open';setTimeout(()=>{if(M.mode==='idle')M.x=home();else M.x=clampX(M.x)},260)}
 $('#navToggle').onclick=navToggle;$('#navClose').onclick=navToggle;
 
@@ -1114,7 +1162,7 @@ let LANG=(()=>{const q=new URLSearchParams(location.search).get('lang');if(q&&LA
   const n=(navigator.language||'en').toLowerCase();return Object.keys(LANGS).find(k=>k.toLowerCase()===n)||Object.keys(LANGS).find(k=>k.split('-')[0]===n.split('-')[0])||'en'})();
 let LOC=LOCS[LANG]||'en-US',DEC=(1.5).toLocaleString(LOC).replace(/\d/g,'')||'.';
 const I18N_MISS=new Set();window.__i18nMiss=I18N_MISS;
-const I18N_NUM=/\d+(?:[.,]\d+)*/g;
+const I18N_NUM=/\d+(?:[.,]\d+|[\u00a0\u202f]\d{3}(?!\d))*/g;   /* a no-break space groups the digits in French (1 234) */
 function tr(s){
   if(LANG==='it'||!s)return s;const D=I18N[LANG];if(!D)return s;
   const t=s.trim();if(!t||!/\p{L}/u.test(t))return s;

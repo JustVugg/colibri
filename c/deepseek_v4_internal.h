@@ -835,8 +835,8 @@ extern const ColiV4VkTier *coli_v4_vk_tier;
  * .coli_usage history), its history as [layers][experts] counts, whether an
  * expert sits in the RAM cache now, and one expert read from disk into `buffer`
  * (record_bytes + 8192 bytes, 4096-aligned), outside the cache and its books,
- * row-major. device_tier, when set, marks an expert the device holds as tier 2
- * in EMAP. */
+ * row-major. device_tier, when set, is the EMAP tier of an expert the device
+ * tier holds: 2 in the device's memory, 1 in its host pool (RAM), 0 not held. */
 void coli_v4_expert_store_note_routed(ColiExpertStore *store, ColiExpertKey key);
 uint32_t *const *coli_v4_expert_store_history(ColiExpertStore *store);
 int coli_v4_expert_store_in_ram(ColiExpertStore *store, ColiExpertKey key);

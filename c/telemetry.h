@@ -190,13 +190,14 @@ static void tiers_emit(Model *m){
     int total=(nsp+(m->has_mtp?1:0))*c->n_experts;
     int pinned=0,lru=0;
     for(int i=0;i<=c->n_layers;i++){ pinned+=m->npin?m->npin[i]:0; lru+=m->ecn?m->ecn[i]:0; }
-    int vram=0; double vram_gb=0;
+    int vram=0, pool=0; double vram_gb=0, pool_b=0;   /* pool: the tier's experts in its host pool, RAM the device reads */
 #ifdef COLI_CUDA
     vram=m->gpu_expert_count; vram_gb=m->gpu_expert_bytes/1e9;
 #elif defined(COLI_VULKAN)
-    int vk_tier_n=vk_tier_resident_count(m);       /* the shared tier's residents, then dev2's */
+    int vk_tier_n=vk_tier_resident_count(m,&pool);       /* the shared tier's residents, then dev2's */
     vram=vk_tier_n+g_vk_reg_n2;
-    int64_t bytes=(int64_t)vk_tier_n*(int64_t)g_vkt.exp_bytes;
+    int64_t bytes=(int64_t)(vk_tier_n-pool)*(int64_t)g_vkt.exp_bytes;
+    pool_b=(double)pool*(double)g_vkt.exp_bytes;
     if(g_vk_reg) for(int i=0;i<g_vk_reg_NL;i++) for(int e=0;e<g_vk_reg_E;e++){
         ColiVkTensor **slot=vk_reg_at(i,e);
         for(int j=0;j<3;j++) if(slot[j]) bytes+=(int64_t)coli_vk_tensor_bytes(slot[j]);
@@ -218,7 +219,7 @@ static void tiers_emit(Model *m){
         double avg = ram+vram>0 ? ram_b/(double)(ram+vram) : 0.0;
         ram_b -= avg*(double)vram; if(ram_b<0) ram_b=0;
     }
-    printf("TIERS %d %d %d %.2f %.2f\n",vram,ram,disk,vram_gb,ram_b/1e9);
+    printf("TIERS %d %d %d %.2f %.2f\n",vram-pool,ram+pool,disk,vram_gb,(ram_b+pool_b)/1e9);
     fflush(stdout);
 }
 
@@ -236,7 +237,7 @@ static void emap_emit(Model *m){
         for(int e=0;e<cols;e++){
             int tier=0;
 #ifdef COLI_VULKAN
-            if(vkt_resident(i,e) || vk_reg_served(i,e)) tier=2;   /* on a Vulkan device */
+            tier = vk_reg_served(i,e) ? 2 : vkt_map_tier(i,e);   /* 2 on a Vulkan device, 1 in the host pool (RAM) */
 #endif
             ESlot *P=m->pin[i];
             for(int z=0;!tier&&z<m->npin[i];z++) if(P[z].eid==e){

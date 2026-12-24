@@ -300,6 +300,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **The web page in French left a text in Italian when it held a number of four digits or more.** French groups the digits
+  with a no-break space ("1 234"), which the translation read as two numbers, so "1 234 caratteri" matched no entry. The
+  other languages group with a point or a comma and were right.
 - **NemoChonk: a served session's expert usage reaches the next start's warm start.** `coli serve` and `coli web`
   wrote `.nc_usage` only when the gateway closed the engine's stdin. Ctrl-C in the terminal and a service's stop
   signal the engine directly, so it ended before that and the history of the session was lost. It is now written

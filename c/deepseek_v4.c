@@ -11894,9 +11894,8 @@ static int v4_store_tier(V4ExpertStoreState *state, int layer, int expert) {
     V4ExpertSlot *slot = indexed_expert_slot(state, (ColiExpertKey){layer, expert});
     int tier = slot && slot->slab && slot->expert == expert;
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (coli_v4_expert_store_device_tier &&
-        coli_v4_expert_store_device_tier(layer, expert))
-        tier = 2;   /* on the device */
+    int held = coli_v4_expert_store_device_tier ? coli_v4_expert_store_device_tier(layer, expert) : 0;
+    if (held) tier = held;   /* 2 on the device, 1 in its host pool (RAM) */
 #endif
     return tier;
 }
@@ -17225,7 +17224,7 @@ static void v4_vkt_routed(ColiExpertKey key) { coli_v4_expert_store_note_routed(
 static int v4_vkt_in_ram(void *ctx, int layer, int expert) {
     return coli_v4_expert_store_in_ram((ColiExpertStore *)ctx, (ColiExpertKey){layer, expert});
 }
-static int v4_vkt_device_tier(int layer, int expert) { return XT(resident)(layer, expert); }
+static int v4_vkt_device_tier(int layer, int expert) { return XT(map_tier)(layer, expert); }
 
 /* rows16 (coli_fp4_pack_rows16_v10) back to rows: byte `column` of row `row` sits
  * at ((row / 16) * stride + column) * 16 + row % 16. */

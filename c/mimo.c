@@ -2777,7 +2777,8 @@ static void serve_emap(Model *m) {
     for (int li = 0; li < c->n_layers; li++) {
         if (!c->moe[li]) continue;
         for (int e = 0; e < cols; e++) {
-            int byte = (XT(resident)(li, e) ? 2 : m->cache[li].by_expert[e] >= 0) << 6;   /* 2 = on the Vulkan device */
+            int held = XT(map_tier)(li, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            int byte = (held ? held : m->cache[li].by_expert[e] >= 0) << 6;
             hex[w++] = "0123456789abcdef"[byte >> 4];
             hex[w++] = "0123456789abcdef"[byte & 15];
         }
