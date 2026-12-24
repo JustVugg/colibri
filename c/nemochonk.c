@@ -115,6 +115,8 @@ static int nc_gpu_load(void) {
 #define nc_cuda_vis_mm(...) g_gpu.vis_mm(__VA_ARGS__)
 #define nc_cuda_vis_attn g_gpu.vis_attn
 #define nc_cuda_vis_free(...) g_gpu.vis_free(__VA_ARGS__)
+#define nc_cuda_cache(...) g_gpu.cache(__VA_ARGS__)
+#define nc_cuda_cache_copy(...) g_gpu.cache_copy(__VA_ARGS__)
 #endif
 
 static NcModel M;
@@ -331,6 +333,10 @@ static void load(const char *dir) {
         if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
         g_base[f] = (uint8_t *)d;
     }
+    { size_t sb = 0; for (int f = 0; f < g_S.nfd; f++) sb += (size_t)g_S.sizes[f];
+      M.advise = nc_advise_pick(sb);
+      if (getenv("NC_ADVISE") == NULL && M.advise)
+          fprintf(stderr, "nemochonk: the shards (%.1f GB) are more than 85%% of the RAM: missing experts asked of the OS whole (NC_ADVISE=0 off)\n", sb / 1e9); }
     M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
         char c = pat[i];
@@ -601,6 +607,10 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
         ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
     }
     for (int k = 0; k < K; k++) { w[k] = w[k] / sum * M.rscale; g_routes[k] = ids[k]; }
+    if (nc_advise_on(&M)) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int k = 0; k < K; k++) nc_advise(&M, &B->ex[ids[k]]);
+    }
     float *lat = xm((size_t)L * 4), *acc = xz((size_t)L * 4), *h = xm((size_t)I * 4), *o = xm((size_t)L * 4);
     mm(lat, sc, &B->down);
     for (int k = 0; k < K; k++) {
@@ -852,7 +862,7 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
         const double t0 = now();
         int i0 = 0;
 #ifdef NC_CUDA
-        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { nc_cuda_prefill(&M, nw, k - 1); i0 = k - 1; } }
+        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { const int p0 = M.pos; nc_cuda_prefill(&M, nw, k - 1); i0 = M.pos - p0; } }   /* (what it read: nothing without room for its workspace) */
 #endif
         for (int i = i0; i < k; i++) step(cuda, nw[i], lg, 1, best, bv);
         n += k;
@@ -903,6 +913,96 @@ static void state_op(int cuda, int op) {
     if (cuda) { nc_cuda_state(&M, op); return; }
 #endif
     (void)cuda; state_cpu(op);
+}
+/* ---- the prefix store (prefix_store.h): the prompts read, kept by content for any later request. The slot goes on
+ * from what it holds or from the last prompt's end; a new conversation on the same system prompt, or one that comes
+ * back after another took the slot, read its whole prompt again. The attention blocks' rows (K, V, the indexer's
+ * keys) are kept in blocks of tokens every prompt that starts with them shares; a checkpoint holds the GDP blocks'
+ * states and conv histories, which cannot be wound back: where a prompt's messages start, and where a conversation
+ * stood when another takes the slot. The rows go between the store and where the backend keeps them, in its own
+ * format. Text only: a picture's rows are not its ids'. ---- */
+static int g_ps_cuda;
+static void nc_ps_copy(void *buf, void *a, size_t n, int out) {
+#ifdef NC_CUDA
+    if (g_ps_cuda) { nc_cuda_cache_copy(buf, a, n, out); return; }
+#endif
+    memcpy(out ? buf : a, out ? a : buf, n);
+}
+#define COLI_PS_COPY(buf, a, len, out) nc_ps_copy(buf, a, len, out)
+#include "prefix_store.h"
+static ColiPrefixStore g_ps;
+static int nc_ps_cache(int bi, NcCache out[4]) {   /* as nc_cuda_cache, for the CPU's blocks */
+#ifdef NC_CUDA
+    if (g_ps_cuda) return nc_cuda_cache(&M, bi, out);
+#endif
+    const Block *B = &M.b[bi];
+    if (B->mixer == 'M') {
+        out[0] = (NcCache){B->st, (size_t)M.gH * M.gdv * M.gdk * 4}; out[1] = (NcCache){B->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = (NcCache){B->hk, (size_t)B->wk.O * 3 * 4}; out[3] = (NcCache){B->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    out[0] = (NcCache){B->kc, (size_t)B->wk.O * 4}; out[1] = (NcCache){B->vc, (size_t)B->wv.O * 4};
+    if (!B->ik8) return 2;
+    out[2] = (NcCache){B->ik8, (size_t)M.dsa_hd * 4}; out[3] = (NcCache){B->iks, 4};
+    return 4;
+}
+static int nc_ps_parts(ColiPsPart *parts) {   /* the attention blocks' rows; parts[4 * M.nb] */
+    int n = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer == 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) parts[n++] = (ColiPsPart){c[j].base, c[j].row, M.ctx, 1, 0, 1};
+    }
+    return n;
+}
+static size_t nc_ps_state(char *st, int out) {   /* the GDP blocks' states one after the other to st (out) or back; their bytes */
+    size_t b = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer != 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) { if (st) nc_ps_copy(st + b, c[j].base, c[j].row, out); b += c[j].row; }
+    }
+    return b;
+}
+static int nc_ps_save(const int *ids, int P) {   /* ids[0, P) as the state holds them now; 1 when kept */
+    if (!g_ps.on || P < g_ps.B) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    const size_t sb = nc_ps_state(NULL, 1);
+    char *st = malloc(sb); int ok = 0;
+    if (st) { nc_ps_state(st, 1); ok = coli_ps_save(&g_ps, ids, P, parts, np, st, sb, free, compat_mem_available_gb() * 1024.0); }
+    free(parts);
+    return ok;
+}
+/* another conversation takes the slot: this one kept where its last prompt ended and where it stands (a client that sends
+ * the reply back without its reasoning parts at the first), each when a block past what the store has of it */
+static void nc_ps_leave(const int *fed, int nfed, const int *ck, int nck, int kept) {
+    const int mid = nck - kept >= g_ps.B, end = nfed - (mid ? nck : kept) >= g_ps.B;
+    if (!g_ps.on) return;
+    if (end) nc_ps_save(fed, nfed);
+    if (mid) { state_op(g_ps_cuda, 2); nc_ps_save(ck, nck); }
+}
+/* the deepest prefix of ids[0, n) the store holds, when it reaches past the `held` positions the slot goes on from: its
+ * rows (those below `same` are in place) and its state put back. The positions now held; 0 when nothing */
+static int nc_ps_take(const int *ids, int n, int held, int same) {
+    if (!g_ps.on || n < 2) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    ColiPsHit h; int P = 0;
+    if (coli_ps_layout(&g_ps, parts, np)) {
+        P = coli_ps_lookup(&g_ps, ids, n, n - 1, 1, &h);
+        if (P <= held + coli_ps_min_gain(&g_ps)) P = 0;
+        if (P) {
+            state_op(g_ps_cuda, 0);
+            nc_ps_state((char *)coli_ps_load_from(&g_ps, &h, parts, np, same), 0);
+            if (getenv("COLI_PREFIX_LOG"))
+                fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                        P, n, h.depth, g_ps.B, held);
+        }
+        coli_ps_hit_free(&h);
+    }
+    free(parts);
+    return P;
 }
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static double rand01(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (double)(g_rng >> 11) / 9007199254740992.0; }
@@ -1003,9 +1103,40 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
     return NULL;
 }
 
-static int run_serve(Tok *T, int cuda) {
+/* ids[i, to) read into the state, in chunks on the card, a CANCEL polled between; else, or without room for the chunks'
+ * workspace, a token at a time. The position reached */
+static int serve_read(int cuda, const int *ids, int i, int to, float *lg, int K, int *best, float *bv,
+                      ColiServeWireProfile *prof, const char *id, int *cancelled) {
+#ifdef NC_CUDA
+    const char *e = getenv("NC_PREFILL");
+    if (cuda && to - i > 8 && (!e || atoi(e))) {
+        const int CH = 8192;
+        while (i < to && !(*cancelled = serve_poll_cancel(prof, id))) {
+            nc_cuda_prefill(&M, ids + i, to - i < CH ? to - i : CH);
+            if (M.pos == i) break;
+            i = M.pos;
+        }
+    }
+#endif
+    for (int k = 0; i < to && !*cancelled; i++, k++) {
+        if (!(k & 255) && (*cancelled = serve_poll_cancel(prof, id))) break;
+        step(cuda, ids[i], lg, K, best, bv);
+    }
+    return i;
+}
+
+static void serve_logits(const int *best, const float *bv) {   /* COLI_LOGIT_DUMP: coli_logit_dump's line, from the step's best 5 */
+    fprintf(stderr, "[LOGITS]");
+    for (int k = 0; k < 5; k++) fprintf(stderr, " %d:%.6f", best[k], bv[k]);
+    fprintf(stderr, "\n");
+}
+
+static int run_serve(Tok *T, int cuda, const char *usage) {
     coli_serve_stdio_init();
-    g_cuda = cuda;
+    g_cuda = g_ps_cuda = cuda;
+    const char *pe = getenv("COLI_KV_PREFIX");
+    const int reuse = !(pe && *pe == '0'), plog = getenv("COLI_PREFIX_LOG") != NULL, ldump = getenv("COLI_LOGIT_DUMP") != NULL;
+    int ps_ready = 0, kept = 0;   /* the store set up; the positions of the slot's conversation it holds */
     const int vision = nc_has_tower();
     if (!coli_serve_write_ready_caps(stdout, rss_gb(), vision ? "vision=1" : "vision=0")) return 1;
     ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);
@@ -1056,37 +1187,44 @@ static int run_serve(Tok *T, int cuda) {
         int lim = n;
         if (at != pic_at || dg != pic_dg) { if (at >= 0) lim = at; if (pic_at >= 0 && pic_at < lim) lim = pic_at; }
         int from = 0;
-        if (nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
-        else if (nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
-        else state_op(cuda, 0);
+        if (!ps_ready) { ps_ready = 1; coli_ps_init_env(&g_ps, !reuse, compat_mem_available_gb() * 1024.0); }
+        if (reuse && nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
+        else if (reuse && nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
+        else {
+            if (pic_at < 0) nc_ps_leave(fed, nfed, ck, nck, kept);
+            state_op(cuda, 0); kept = 0;
+        }
+        if (at < 0) {   /* the store's, when it reaches further */
+            int same = 0; while (same < nfed && same < lim && fed[same] == ids[same]) same++;
+            const int got = nc_ps_take(ids, n, from, same);
+            if (got) from = kept = got;
+        }
+        if (plog) fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", from ? "reusing" : "no reuse,", from, n);
         pic_at = at; pic_dg = dg;
         if (at >= 0) { M.vis_rows = g_rows.rows; M.vis_map = vmap; M.vis_len = n; }
         M.pos = from;
         coli_serve_write_accept(stdout, cmd.id, n);
-        int best[16], K = cmd.temperature > 1e-6f ? 16 : 1; float bv[16];
+        int best[16], K = cmd.temperature > 1e-6f ? 16 : ldump ? 5 : 1; float bv[16];
         const double t0 = now();
-        int cancelled = 0, i = from;
-#ifdef NC_CUDA
-        { const char *e = getenv("NC_PREFILL"); if (cuda && n - 1 - from > 8 && (!e || atoi(e))) {   /* the prompt but its last token in chunks, a CANCEL between */
-            const int CH = 8192;
-            for (; i < n - 1 && !cancelled; i += (n - 1 - i < CH ? n - 1 - i : CH)) {
-                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-                nc_cuda_prefill(&M, ids + i, n - 1 - i < CH ? n - 1 - i : CH);
-            }
-        } }
-#endif
-        for (; i < n && !cancelled; i++) {
-            if (!((i - from) & 255) && (cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-            step(cuda, ids[i], lg, K, best, bv);
+        /* the prompt but its last token, in pieces where its messages start ([INST]; [/INST] opens the reply), each kept */
+        static const int opens[2] = {3, 4};
+        int cancelled = 0, i = from, marks[2];
+        const int nm = g_ps.on && at < 0 ? coli_ps_marks(ids, n, from, g_ps.B, opens, 2, marks) : 0;
+        for (int k = 0; k < nm && !cancelled; k++) {
+            i = serve_read(cuda, ids, i, marks[k], lg, K, best, bv, &prof, cmd.id, &cancelled);
+            if (!cancelled && nc_ps_save(ids, i)) kept = i;
         }
+        if (!cancelled) i = serve_read(cuda, ids, i, n - 1, lg, K, best, bv, &prof, cmd.id, &cancelled);
+        if (!cancelled) serve_read(cuda, ids, i, n, lg, K, best, bv, &prof, cmd.id, &cancelled);
         M.vis_rows = NULL; M.vis_map = NULL; M.vis_len = 0;   /* the answer's tokens are text */
         nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
         if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
-        else { nck = -1; state_op(cuda, 0); M.pos = 0; }
+        else { nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
         const double t1 = now();
         int gen = 0, eos = 0;
         for (int s = 0; s < budget && !cancelled; s++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            if (ldump) serve_logits(best, bv);
             const int tk = pick(best, bv, K, cmd.temperature, cmd.top_p);
             if (tk == 2) { eos = 1; break; }   /* </s> */
             const int nb = tok_decode(T, &tk, 1, out, (int)sizeof out);
@@ -1094,7 +1232,7 @@ static int run_serve(Tok *T, int cuda) {
             gen++;
             if (s + 1 < budget && M.pos < M.ctx) { step(cuda, tk, lg, K, best, bv); fed[nfed++] = tk; }
         }
-        if (cancelled) { nfed = 0; nck = -1; state_op(cuda, 0); M.pos = 0; }
+        if (cancelled) { nfed = 0; nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
         const double el = now() - t1;
         ColiServeDone done; memset(&done, 0, sizeof done);
         done.completion_tokens = gen; done.tokens_per_second = gen > 0 && el > 0 ? gen / el : 0.0;
@@ -1103,9 +1241,13 @@ static int run_serve(Tok *T, int cuda) {
         coli_serve_write_done(stdout, cmd.id, &done);
         fprintf(stderr, "nemochonk serve: %d prompt tokens (%d read again from %d) in %.2f s, %d answer tokens %.2f tok/s\n",
                 n, n - from, from, t1 - t0, gen, done.tokens_per_second);
+#ifdef NC_CUDA
+        if (cuda && usage) nc_cuda_save_usage(&M, usage);   /* after the answer went out: Ctrl-C and a service's stop reach this process before the gateway closes its stdin */
+#endif
         coli_serve_command_dispose(&cmd);
         if (cancelled == 2) break;
     }
+    coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
     free(ids); free(fed); free(ck); free(lg); free(vmap);
     return 0;
 }
@@ -1148,8 +1290,8 @@ int main(int argc, char **argv) {
     load(dir); g_dir = dir;
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
+    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);   /* run_serve's too, on the CPU build */
 #ifdef NC_CUDA
-    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
 #ifdef NC_GPU_DLL
@@ -1176,13 +1318,7 @@ int main(int argc, char **argv) {
         if (mtp_depth > 8) mtp_depth = 8;
         g_hf = xm((size_t)M.dim * 4);
     }
-    if (serve) {
-        const int rc = run_serve(&T, cuda);
-#ifdef NC_CUDA
-        if (cuda && !getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage);
-#endif
-        return rc;
-    }
+    if (serve) return run_serve(&T, cuda, getenv("NC_NO_USAGE_SAVE") ? NULL : usage);
     if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
     if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
@@ -1198,7 +1334,7 @@ int main(int argc, char **argv) {
     int best[16]; float bv[16]; const int K = top;
     int i0 = 0;
 #ifdef NC_CUDA
-    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
+    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = M.pos; } }   /* (what it read: nothing without room for its workspace) */
 #endif
     int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
     float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;
