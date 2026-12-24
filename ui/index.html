@@ -73,7 +73,7 @@ button{font:inherit;color:inherit}
 .badge--plain::before{display:none}
 
 /* shell */
-.app{display:grid;grid-template-columns:var(--rail) 0 minmax(0,1fr) 0;height:100vh;transition:grid-template-columns 240ms cubic-bezier(.4,0,.2,1)}
+.app{display:grid;grid-template-columns:var(--rail) 0 minmax(0,1fr) 0;height:100vh;height:100dvh;transition:grid-template-columns 240ms cubic-bezier(.4,0,.2,1)}
 .app[data-nav="open"]{grid-template-columns:var(--rail) var(--nav-w) minmax(0,1fr) 0}
 .app[data-preview="open"]{grid-template-columns:var(--rail) 0 minmax(0,1fr) minmax(420px,46%)}
 .app[data-nav="open"][data-preview="open"]{grid-template-columns:var(--rail) var(--nav-w) minmax(0,1fr) minmax(420px,42%)}
@@ -125,7 +125,7 @@ button{font:inherit;color:inherit}
 .picker__btn span{flex:1;text-align:left}
 .picker__btn.nudge{animation:nudge .9s var(--ease) 2}
 @keyframes nudge{30%{box-shadow:0 0 0 6px var(--accent-tint);border-color:var(--accent)}}
-.menu{position:absolute;z-index:30;top:calc(100% + 8px);left:50%;transform:translateX(-50%);width:520px;max-height:calc(100vh - 230px);overflow-y:auto;max-width:calc(100vw - 32px);padding:8px;border:1px solid var(--line);border-radius:16px;background:var(--surface);box-shadow:var(--sh-pop);display:none}
+.menu{position:absolute;z-index:30;top:calc(100% + 8px);left:50%;transform:translateX(-50%);width:520px;max-height:calc(100vh - 230px);max-height:calc(100dvh - 230px);overflow-y:auto;max-width:calc(100vw - 32px);padding:8px;border:1px solid var(--line);border-radius:16px;background:var(--surface);box-shadow:var(--sh-pop);display:none}
 .menu.open{display:block;animation:pop .16s var(--ease)}
 @keyframes pop{from{opacity:0;transform:translate(-50%,-4px)}}
 .menu__item{display:flex;align-items:center;gap:12px;width:100%;padding:10px 12px;border:0;border-radius:11px;background:transparent;text-align:left;cursor:pointer}
@@ -214,7 +214,7 @@ code.inl{font-family:var(--mono);font-size:.86em;padding:2px 6px;border-radius:6
 /* gallery */
 .modal{position:fixed;inset:0;z-index:50;display:none;place-items:center;background:rgba(0,0,0,.55);padding:24px}
 .modal.open{display:grid}
-.sheet{width:min(1040px,100%);max-height:calc(100vh - 48px);overflow:auto;border:1px solid var(--line);border-radius:20px;background:var(--surface);box-shadow:var(--sh-pop)}
+.sheet{width:min(1040px,100%);max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow:auto;border:1px solid var(--line);border-radius:20px;background:var(--surface);box-shadow:var(--sh-pop)}
 .sheet__head{display:flex;align-items:center;gap:12px;padding:18px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--surface);z-index:2}
 .sheet__head h2{margin:0;font-size:18px;font-weight:800;flex:1}
 .sheet__body{padding:20px 22px 24px;display:flex;flex-direction:column;gap:18px}
@@ -576,6 +576,22 @@ a.cite{display:inline-grid;place-items:center;min-width:17px;height:17px;padding
 .agent.is-off{cursor:not-allowed;opacity:.38;filter:grayscale(1)}
 .agent.is-off:hover{transform:none;border-color:var(--line)}
 .agent.is-busy{box-shadow:0 0 0 2px var(--accent) inset}
+
+
+/* ---------- phones & small tablets: fluid shell, drawer nav, no horizontal scroll ---------- */
+@media (max-width:700px){
+  html,body{overflow-y:auto;overflow-x:hidden}
+  .app,.app[data-nav="open"],.app[data-preview="open"],.app[data-nav="open"][data-preview="open"]{grid-template-columns:var(--rail) minmax(0,1fr) 0}
+  .nav{position:fixed;top:0;bottom:0;left:var(--rail);width:min(var(--nav-w),88vw);z-index:40;transform:translateX(calc(-100% - var(--rail)));transition:transform 240ms cubic-bezier(.4,0,.2,1)}
+  .app[data-nav="open"] .nav{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.45)}
+  .artifact-panel{display:none}
+  .app[data-preview="open"] .artifact-panel{display:flex;position:fixed;inset:0;z-index:41;width:auto;min-width:0;border-left:0}
+  .artifact-panel__head{min-width:0}
+  .picker__btn,.menu{max-width:calc(100vw - var(--rail) - 24px)}
+  .composer-wrap,.hint{width:100%;max-width:100%;margin-left:0;margin-right:0}
+  .thread{padding:14px 14px 30px}
+  .msg-user{max-width:92%}
+}
 
 </style>
 </head>
