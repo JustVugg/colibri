@@ -1212,6 +1212,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 |---|---|---|
 | `NC_CACHE_GB` | the card's free memory | Card memory, in GB, for the expert slots (`--cache-gb`); the rest of the experts are read from RAM or the SSD as they are picked. |
 | `NC_GPU_SHARE` | measured | The share of a step's missing experts computed on the card (the rest on the CPU while it waits). Unset: from the host-to-card link measured at start (0.29-0.35 on PCIe gen4 x8). |
+| `NC_GG_HOSTMX` | 0 | GGUF experts already in the card's form: 1 reorders them on the host at load instead of on the card. |
 | `NC_FREE_ALL` | 1 | Every missing expert to the card while a slot is still free (before the pool fills); 0: NC_GPU_SHARE from the first step. |
 | `NC_HIT_FIRST` | 1 | Decode: the experts already on the card run first, the missing ones while they arrive. 0: in the routing's order. |
 | `NC_EARLY` | 1 | Decode: a MoE block's picks are made before its mixer (the shortcut expert reads the block's input), so the missing experts load during the mixer. 0: after it. |
@@ -1243,6 +1244,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PREFILL` | 1 | The prompt on the card in chunks (its experts streamed through a ring). 0: token by token, as the decode. |
 | `NC_PCHUNK` | 512 | Prompt: tokens a chunk. |
 | `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
+| `NC_PROMOTE` | 8 | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
 | `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
 | `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
 | `NC_PF_CPU_ROWS` | 12 | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). |
