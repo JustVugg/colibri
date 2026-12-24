@@ -79,3 +79,22 @@ samples per arm, medians derived from those samples, hashed raw evidence, a
 passing correctness gate, and exactly one changed configuration variable.
 Negative and no-change results use the same record and remain first-class
 evidence.
+
+For a local comparison, record a digest of the files that define the run.
+
+```sh
+python3 c/experiment_manifest.py --input-digest \
+    source=c/qwen36.c executable=c/qwen36 config=run.json \
+    fixture=prompt.txt environment=runtime.json header=c/quant.h
+```
+
+Supply the five required names `source`, `executable`, `config`, `fixture` and
+`environment`. Add unique names for other dependencies such as headers or a
+verified weights manifest. Use a sanitized environment record. Include build
+flags and runtime versions in the inputs and keep the commit separately.
+
+The command prints the SHA-256 of a compact, sorted JSON object with schema
+`colibri.experiment-inputs/v1` and a `files` map from names to SHA-256 digests.
+Names and file contents matter. Input order, path names and undeclared files
+do not. Check dependency coverage and the original evidence before reusing a
+result. This command only identifies the files you supply.
