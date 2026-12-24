@@ -9,11 +9,11 @@
  *     group dx * (sw * sum(w8 * xq) - mw * xs). The same integers and scales as the CPU's:
  *     the two differ only in the order of the float sums. Types 6 Q5_0, 7 Q5_1, 8 Q8_0,
  *     10 Q2_K, 11 Q3_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS,
- *     19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 42 Q2_0 (bdi_has); 40 NVFP4 for the
+ *     19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 41 Q1_0, 42 Q2_0 (bdi_has); 40 NVFP4 for the
  *     routed experts' GEMVs only (bdi_moe_has).
  *   - bdf_decode: shaders/blockdec.glsl's general path, every block type, a 32-weight unit
  *     as int weights with a scale and a min per 16, in floats (the other types: Q4_0, Q4_1,
- *     TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0).
+ *     TQ1_0, TQ2_0, MXFP4, NVFP4).
  *   - F16 (101) and BF16 (130): units of 32 values (64 bytes) read as floats by the float
  *     GEMV, bd_dec16h and bd_dec16 (blockdec_host.h's blocks of 32).
  * A row's words: W (32-bit, 16-byte aligned rows for Q4_K and Q5_K, whose 144- and 176-byte
@@ -73,7 +73,7 @@ __device__ __forceinline__ int bd_dp4a(int a, int b, int c) {
 /* 1 for the types with an integer step (bdi_step) */
 __host__ __device__ constexpr bool bdi_has(int t) {
     return t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 ||
-           t == 21 || t == 22 || t == 23 || t == 29 || t == 42;
+           t == 21 || t == 22 || t == 23 || t == 29 || t == 41 || t == 42;
 }
 /* bdi_has's types and NVFP4 (40): the routed experts' GEMVs (backend_cuda.cu's moe_bd_*) take its step;
  * the dense matrices' kernels keep its float form */
@@ -519,6 +519,13 @@ __device__ __forceinline__ void bdi_step(const bd_u32 *__restrict__ W, bd_u32 q,
                 w[4 * k + j] = (int)((by & 3u) | ((by << 6) & 0x300u) | ((by << 12) & 0x30000u) | ((by << 18) & 0x3000000u));
             }
         }
+        dq = bd_f16at(W, base); sub = 1;
+    } else if (T == 41) {   /* Q1_0: 128 sign bits a block (1: +d, 0: -d), LSB first; a step is one word of them.
+                             * A weight 2b - 1 for its bit b: the dot of the bytes 2b (four bits a lane, spread by one
+                             * product: the four shifted copies do not overlap) less the sum of x, the same integer */
+        bd_u32 b = q >> 2, ib = q & 3u, base = b * 18u, c = bd_ldu(W, base + 2u + 4u * ib);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) w[k] = (int)((((c >> (4u * k)) & 15u) * 0x00408102u) & 0x02020202u);
         dq = bd_f16at(W, base); sub = 1;
     }
     #pragma unroll
@@ -2232,7 +2239,7 @@ static inline int bd_gemv_rows_launch(float *y, const float *x, const bd_u32 *W,
     switch (fmt - 100) {
 #define BD_R8_CASE(t) case t: return bd_gemv_rows_i8_launch<t>(y, x, W, tab, ids, I, O, rowWords, n, smem_max, st);
         BD_R8_CASE(6) BD_R8_CASE(7) BD_R8_CASE(8) BD_R8_CASE(10) BD_R8_CASE(11) BD_R8_CASE(12) BD_R8_CASE(13) BD_R8_CASE(14) BD_R8_CASE(16) BD_R8_CASE(17)
-        BD_R8_CASE(18) BD_R8_CASE(19) BD_R8_CASE(20) BD_R8_CASE(21) BD_R8_CASE(22) BD_R8_CASE(23) BD_R8_CASE(29) BD_R8_CASE(42)
+        BD_R8_CASE(18) BD_R8_CASE(19) BD_R8_CASE(20) BD_R8_CASE(21) BD_R8_CASE(22) BD_R8_CASE(23) BD_R8_CASE(29) BD_R8_CASE(41) BD_R8_CASE(42)
 #undef BD_R8_CASE
         default: return 0;
     }
@@ -2245,7 +2252,7 @@ static inline int bd_glu_launch(float *y, const float *x, const bd_u32 *Wg, cons
     switch (fmt - 100) {
 #define BD_G8_CASE(t) case t: return bd_gemv_i8_launch<t>(y, x, Wg, tab, I, O, rowWords, S, smem_max, st, Wu);
         BD_G8_CASE(6) BD_G8_CASE(7) BD_G8_CASE(8) BD_G8_CASE(10) BD_G8_CASE(11) BD_G8_CASE(12) BD_G8_CASE(13) BD_G8_CASE(14) BD_G8_CASE(16) BD_G8_CASE(17)
-        BD_G8_CASE(18) BD_G8_CASE(19) BD_G8_CASE(20) BD_G8_CASE(21) BD_G8_CASE(22) BD_G8_CASE(23) BD_G8_CASE(29) BD_G8_CASE(42)
+        BD_G8_CASE(18) BD_G8_CASE(19) BD_G8_CASE(20) BD_G8_CASE(21) BD_G8_CASE(22) BD_G8_CASE(23) BD_G8_CASE(29) BD_G8_CASE(41) BD_G8_CASE(42)
 #undef BD_G8_CASE
         default: return 0;
     }
@@ -2256,7 +2263,7 @@ static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u3
     if (!force_float) switch (fmt - 100) {
 #define BD_I8_CASE(t) case t: return bd_gemv_i8_launch<t>(y, x, W, tab, I, O, rowWords, S, smem_max, st);
         BD_I8_CASE(6) BD_I8_CASE(7) BD_I8_CASE(8) BD_I8_CASE(10) BD_I8_CASE(11) BD_I8_CASE(12) BD_I8_CASE(13) BD_I8_CASE(14) BD_I8_CASE(16) BD_I8_CASE(17)
-        BD_I8_CASE(18) BD_I8_CASE(19) BD_I8_CASE(20) BD_I8_CASE(21) BD_I8_CASE(22) BD_I8_CASE(23) BD_I8_CASE(29) BD_I8_CASE(42)
+        BD_I8_CASE(18) BD_I8_CASE(19) BD_I8_CASE(20) BD_I8_CASE(21) BD_I8_CASE(22) BD_I8_CASE(23) BD_I8_CASE(29) BD_I8_CASE(41) BD_I8_CASE(42)
 #undef BD_I8_CASE
         default: break;
     }
@@ -2323,7 +2330,7 @@ static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *
     switch (fmt - 100) {
 #define BD_BK_CASE(t) case t: return bd_gemv_batch_t<t>(P, n, tab, I, O, rowWords, gq, Stot, smem_max, st);
         BD_BK_CASE(6) BD_BK_CASE(7) BD_BK_CASE(8) BD_BK_CASE(10) BD_BK_CASE(11) BD_BK_CASE(12) BD_BK_CASE(13) BD_BK_CASE(14) BD_BK_CASE(16) BD_BK_CASE(17)
-        BD_BK_CASE(18) BD_BK_CASE(19) BD_BK_CASE(20) BD_BK_CASE(21) BD_BK_CASE(22) BD_BK_CASE(23) BD_BK_CASE(29) BD_BK_CASE(42)
+        BD_BK_CASE(18) BD_BK_CASE(19) BD_BK_CASE(20) BD_BK_CASE(21) BD_BK_CASE(22) BD_BK_CASE(23) BD_BK_CASE(29) BD_BK_CASE(41) BD_BK_CASE(42)
 #undef BD_BK_CASE
         default: return 0;
     }
@@ -2605,7 +2612,7 @@ static int bd_gemv_multi_launch(const BdMulti &P, int fmt, const bd_u32 *tab, co
     switch (fmt - 100) {
 #define BD_MK_CASE(t) case t: return bd_gemv_multi_t<t>(P, tab, x, I, rowWords, S, smem_max, st);
         BD_MK_CASE(6) BD_MK_CASE(7) BD_MK_CASE(8) BD_MK_CASE(10) BD_MK_CASE(11) BD_MK_CASE(12) BD_MK_CASE(13) BD_MK_CASE(14) BD_MK_CASE(16) BD_MK_CASE(17)
-        BD_MK_CASE(18) BD_MK_CASE(19) BD_MK_CASE(20) BD_MK_CASE(21) BD_MK_CASE(22) BD_MK_CASE(23) BD_MK_CASE(29) BD_MK_CASE(42)
+        BD_MK_CASE(18) BD_MK_CASE(19) BD_MK_CASE(20) BD_MK_CASE(21) BD_MK_CASE(22) BD_MK_CASE(23) BD_MK_CASE(29) BD_MK_CASE(41) BD_MK_CASE(42)
 #undef BD_MK_CASE
         default: return 0;
     }

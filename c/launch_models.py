@@ -37,6 +37,7 @@ ARCH_FAMILY = {
     "inkling": "inkling", "inkling2": "inkling", "inkling2_loop": "inkling",
     "glm5-next": "glm53", "glm-dsa": "glm", "mistral-large4": "glm",
     "mimo2": "mimo", "ergo": "ergo", "hy_v4_flash": "hy4_flash", "kimi-k3": "kimi", "olmoe": "olmoe",
+    "nemochonk": "nemochonk",
 }
 #: The model cost tables model_fit knows by family
 COST = {"inkling": "inkling2"}

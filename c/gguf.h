@@ -275,6 +275,7 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
             if (v == 0 || v > (1ull << 40) || (numel > 0 && (int64_t)v > INT64_MAX / numel)) { r.bad = 1; snprintf(g->err, sizeof g->err, "%s: tensor %s dimension %u = %llu", path, t->name, d, (unsigned long long)v); break; }
             t->ne[d] = (int64_t)v; numel *= (int64_t)v;
         }
+        while (t->n_dims > 1 && t->ne[t->n_dims - 1] == 1) t->n_dims--;   /* trailing dims of 1 dropped: some files write every tensor with 4 */
         t->type = (int)gguf_rd_u32(&r);
         uint64_t rel = gguf_rd_u64(&r);
         if (r.bad) { free(t->name); break; }
