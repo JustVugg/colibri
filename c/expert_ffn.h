@@ -1194,8 +1194,13 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
     T = omp_get_max_threads();
 #endif
     /* chunking as xf_moe_compute's, rows in multiples of 16 */
+#ifdef COLI_SYCL
     /* a decode token has a few big items: eight a thread, so the last one of a thread is a small share */
     const int per_thr = S == 1 ? 8 : 4;
+#else
+    const int per_thr = 4;
+    (void)add_out; (void)add_val;
+#endif
     int cF = (per_thr * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
     int cH = (per_thr * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
     int rowsF = (F + cF - 1) / cF; rowsF = (rowsF + 15) & ~15; cF = (F + rowsF - 1) / rowsF;
@@ -1205,11 +1210,15 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
     const int amx_min = planar && S > 1 && xf_layout_ok(H) && xf_layout_ok(F) ? xf_amx_min_rows() : 0;
 #endif
 #define XF16_PAIRS 64
+#ifdef COLI_SYCL
     /* one region for the phases (a fork a layer, not four): phase 1 gate+up for every (expert, chunk),
      * all rows routed to that expert; the hidden rows; phase 2 down; the rank-order sum if asked */
     #pragma omp parallel
     {
     #pragma omp for schedule(dynamic, 1)
+#else
+    #pragma omp parallel for schedule(dynamic, 1)
+#endif
     for (int it = 0; it < nu * cF; it++) {
         int e = it / cF, c = it % cF;
         int r0 = c * rowsF, r1 = r0 + rowsF; if (r1 > F) r1 = F;
@@ -1244,14 +1253,22 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
         }
     }
     /* hidden rows, quantized once per pair */
+#ifdef COLI_SYCL
     #pragma omp for schedule(static)
+#else
+    #pragma omp parallel for schedule(static)
+#endif
     for (int i = 0; i < (int)n; i++) {
         if (idx[i] < 0 || !experts[i]) continue;
         xf_swiglu(h + (size_t)i * F, g + (size_t)i * F, u + (size_t)i * F, F);
         xf_act32(h + (size_t)i * F, F, hq + (size_t)i * F, hdx + (size_t)i * (F / 32), hxs + (size_t)i * (F / 16));
     }
     /* phase 2: down for every (expert, chunk) */
+#ifdef COLI_SYCL
     #pragma omp for schedule(dynamic, 1)
+#else
+    #pragma omp parallel for schedule(dynamic, 1)
+#endif
     for (int it = 0; it < nu * cH; it++) {
         int e = it / cH, c = it % cH;
         int r0 = c * rowsH, r1 = r0 + rowsH; if (r1 > H) r1 = H;
@@ -1278,6 +1295,7 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
                 for (int o = r0; o < r1; o += 16) xf16_rows(yd, o, ex->d4 + (size_t)(o / 16) * gbF, xp, dp, sp, F, m);
         }
     }
+#ifdef COLI_SYCL
     if (add_out) {   /* out[s] += sum_k val[s][k] * ctb[s][k], k in rank order, each output alone */
         const int nb = (H + 255) / 256;
         #pragma omp for schedule(static)
@@ -1292,6 +1310,7 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
         }
     }
     }
+#endif
 #undef XF16_PAIRS
     return ctb;
 }
@@ -1385,7 +1404,7 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
 static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
                               const int *idx, const float *val, const XfExpert *const *experts,
                               int mode, void *scratch) {
-#ifdef XF16_ON
+#if defined(COLI_SYCL) && defined(XF16_ON)
     if (mode == XF_MODE_R16 || mode == XF_MODE_A32) {   /* the sum inside the compute's region */
         xf_moe_compute_r16(NULL, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32, out, val);
         return;

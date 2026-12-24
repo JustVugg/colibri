@@ -2381,6 +2381,7 @@ static float *q36_hd_copy(const QW *w, const float *x, int S, int I) {
     for (int s = 0; s < S; s++) q36_hd_row(xr + (int64_t)s * I, I, w->hd, 0);
     return xr;
 }
+#ifdef COLI_SYCL
 /* One row of x against n (2 or 3) trunk matrices at once, the matrices that read the same x (a layer's
  * qkv and z, q k v, a shared expert's gate and up): the row quantized once and one parallel region over
  * all their 16-row groups, where matmul_d forks a region and quantizes for each. For int8 matrices
@@ -2422,6 +2423,7 @@ static int matmul_d_multi(int n, float *const *y, const QW *const *w, const floa
     return 0;
 #endif
 }
+#endif
 /* a rotated matrix (prism.hadamard) reads A(x): the rows rotated into a copy, the product as for any matrix */
 static void matmul_d(float *y, const float *x, const QW *w, int S, int I, int O) {
     float *xr = q36_hd_copy(w, x, S, I);
@@ -3581,8 +3583,10 @@ static void qwen_dense_file_open_(Model *m, const char *snap, int full) {
     int usable = full && dense_i8_on() && dense_bits() == 8 && !getenv("COLI_KEEP_F32") && !q36_waligned();
 #ifdef COLI_CUDA
     { const char *cu = getenv("COLI_CUDA"), *dc = getenv("COLI_CUDA_DENSE_CACHE");
+#ifdef COLI_SYCL
       /* unset: the platform's measured default (the file used on Data Center GPU Max cards, where there is one) */
       if (cu && *cu == '1' && !(dc && *dc) && coli_cuda_tuned_default("COLI_CUDA_DENSE_CACHE", 0) == 1) dc = "1";
+#endif
       if (cu && *cu == '1' && !(dc && *dc == '1')) usable = 0;
       else if (cu && *cu == '1') g_dense_release = 1; }
 #endif
@@ -5671,7 +5675,7 @@ static int q36_expert_drop(void) {
     if (drop < 0) {
         const char *e = getenv("COLI_EXPERT_PAGECACHE");
         int keep = e && *e == '1';
-#ifdef COLI_CUDA
+#if defined(COLI_SYCL) && defined(COLI_CUDA)
         /* unset, on the card: the platform's measured default (kept on Data Center GPU Max cards); a CPU run never
          * asks the backend (it would start the device runtime for nothing) */
         { const char *cu = getenv("COLI_CUDA");
@@ -7133,12 +7137,15 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     float *vv= falloc((int64_t)S*kv_out);
     /* The projections the tier placed answer from VRAM for the whole batch,
      * with one backend call per matrix; unavailable handles use CPU matmul. */
+#ifdef COLI_SYCL
     float *const my[3] = { q, k, vv }; const QW *const mw[3] = { &l->q, &l->k, &l->v };
     if (S == 1 && l->qth_q <= 0 && l->qth_k <= 0 && l->qth_v <= 0 && matmul_d_multi(3, my, mw, x, D, 0, NULL, NULL, NULL)) { /* one region */ }
-    else {
-    if (!qtd_batch(l->qth_q, q, x, S, D, q_out))   matmul_d(q, x, &l->q, S, D, q_out);
-    if (!qtd_batch(l->qth_k, k, x, S, D, kv_out))  matmul_d(k, x, &l->k, S, D, kv_out);
-    if (!qtd_batch(l->qth_v, vv, x, S, D, kv_out)) matmul_d(vv, x, &l->v, S, D, kv_out);
+    else
+#endif
+    {
+        if (!qtd_batch(l->qth_q, q, x, S, D, q_out))   matmul_d(q, x, &l->q, S, D, q_out);
+        if (!qtd_batch(l->qth_k, k, x, S, D, kv_out))  matmul_d(k, x, &l->k, S, D, kv_out);
+        if (!qtd_batch(l->qth_v, vv, x, S, D, kv_out)) matmul_d(vv, x, &l->v, S, D, kv_out);
     }
     /* split q into query (first hd) and gate (next gate_dim), both per head */
     float *query = falloc((int64_t)S*H*hd);
@@ -7281,11 +7288,14 @@ static void qwen_shared_experts_cpu(Model *m, Layer *l, const float *x, int S,
     if (B == 1) {
         for (int s=0;s<S;s++) {
             const float *xs=x+(int64_t)s*D;
+#ifdef COLI_SYCL
             float *const my[2] = { g, u }; const QW *const mw[2] = { &l->sh_g, &l->sh_u };
             if (l->qth_shg <= 0 && l->qth_shu <= 0 && matmul_d_multi(2, my, mw, xs, D, 0, NULL, NULL, NULL)) { /* one region */ }
-            else {
-            if(!qtd(l->qth_shg,g,xs,D,I)) matmul_d(g,xs,&l->sh_g,1,D,I);
-            if(!qtd(l->qth_shu,u,xs,D,I)) matmul_d(u,xs,&l->sh_u,1,D,I);
+            else
+#endif
+            {
+                if(!qtd(l->qth_shg,g,xs,D,I)) matmul_d(g,xs,&l->sh_g,1,D,I);
+                if(!qtd(l->qth_shu,u,xs,D,I)) matmul_d(u,xs,&l->sh_u,1,D,I);
             }
             for(int i=0;i<I;i++){float sv=g[i];g[i]=(sv/(1.f+expf(-sv)))*u[i];}
             if(!qtd(l->qth_shd,hh,g,I,D)) matmul_d(hh,g,&l->sh_d,1,I,D);
@@ -8484,9 +8494,12 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             gpu_block = qt_dnproj_matmul_batch(layer, qkvz, xr ? xr : xb, rows, H, proj_dim);
             free(xr);
         }
+#ifdef COLI_SYCL
         float *const my[2] = { qkvb, zb }; const QW *const mw[2] = { &l->dn_qkv, &l->dn_z };
         float *const fy[2] = { bb, ab }; const float *const fw[2] = { l->dn_b, l->dn_a }; const int fO[2] = { vh, vh };
-        if (gpu_block || rows != 1 || !matmul_d_multi(2, my, mw, xb, H, 2, fy, fw, fO)) {
+        if (gpu_block || rows != 1 || !matmul_d_multi(2, my, mw, xb, H, 2, fy, fw, fO))
+#endif
+        {
             if (!gpu_block) {
                 matmul_d(qkvb, xb, &l->dn_qkv, rows, H, conv_dim);
                 matmul_d(zb,   xb, &l->dn_z,   rows, H, value_dim);
@@ -8571,6 +8584,7 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             beta[h] = 1.f / (1.f + expf(-b[h]));
             gg[h] = (g_ssm_a_direct ? l->dn_alog[h] : -expf(l->dn_alog[h])) * softplus_f(a[h] + l->dn_dtbias[h]);
         }
+#ifdef COLI_SYCL
         /* A one-row step with no snapshot to take: the conv + ring advance by channel, then the
          * l2norm, the recurrence and the gated norm by head, in one parallel region (two loops).
          * Every channel and every head is computed alone with the operations in the order of the
@@ -8633,6 +8647,7 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             if (tm_on() && S==1){ double t=tm_now(); g_dn_sub[1]+=t-_d0; _d0=t; }
             goto dn_row_done;
         }
+#endif
         /* causal depthwise conv1d (groups=conv_dim, kernel=convk) with carried ring
          * (serial: ~33k FLOP, an OpenMP fork/join would cost more) */
         for (int cc = 0; cc < conv_dim; cc++) {
@@ -8729,7 +8744,9 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
                 outr[(int64_t)h * vdim + d] = val * zr[d] / (1.f + expf(-zr[d]));
             }
         }
+#ifdef COLI_SYCL
         dn_row_done:;
+#endif
         if (dbg && base + r == 0) {   /* DN_DBG: the first token of layer 0 */
             fwrite(conv_out, sizeof(float), conv_dim, dbg);
             fwrite(q, sizeof(float), (int64_t)vh * kdim, dbg);
@@ -8928,7 +8945,7 @@ done:
 static int trunk_probe_gpu_wins(Model *m){
     const char *e = getenv("COLI_TRUNK_PROBE");
     if (e && *e == '0') return 1;
-#ifdef COLI_CUDA
+#if defined(COLI_SYCL) && defined(COLI_CUDA)
     if (!(e && *e) && coli_cuda_tuned_default("COLI_TRUNK_PROBE", 1) == 0) return 1;
 #endif
     if (!qt_place_is_auto()) return 1;
@@ -13885,7 +13902,7 @@ int main(int argc, char **argv) {
      * them so, and no experts of the mixed layout (one format per expert): the
      * dense trunk goes to the devices all the same (-1). Not a GGUF. */
     if (m.c.n_experts > 0 && !g_gguf) qt_source_planar(xf_mode(&m));
-#ifdef COLI_CUDA
+#if defined(COLI_SYCL) && defined(COLI_CUDA)
     /* two cards for the chain's experts split between them: one context for both (qt_init opens the cards) */
     if (m.c.n_experts > 0 && !g_gguf) qt_peer_context_want(q36cc_split_wanted());
 #endif

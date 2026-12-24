@@ -152,6 +152,7 @@ typedef struct {
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_idsd, *dm_wd, *dm_hid, *dm_y, *dm_hy, *dm_dfl, *dm_hfl;
     float *dm_g, *dm_u, *dm_hh;
     unsigned long long dm_steps, dm_hyb, dm_pairs;   /* layer steps in the frame, the hybrid ones, slots the host computed */
+#ifdef COLI_SYCL
     /* two cards, a step's routed experts split between them (q36cc_split_*): the second card (dev2, -1 none),
      * its table of the residents there (dm_tab2; the host's copy dm_host2, dm_res2 who is in it), the first card's
      * table for the sums (dm_tabs: an entry wherever either card holds the expert), the rows the second card reads
@@ -170,13 +171,16 @@ typedef struct {
     ColiCudaTensor *t_lm0, *t_lm1; int head_v0;
     CcBuf *finb, *out2, *outd2;
     unsigned long long head_steps, head_rows;
+#endif
     double dm_host_ms, dm_spin_ms;
 #ifdef COLI_SYCL
     Q36RouteDecode eval;
     unsigned long long eval_calls, eval_hits, poll_calls, poll_hits, guard_skips;
 #endif
     unsigned long long forwards, frames, fault_at, dec_n;   /* dec_n: one-row forwards (decode tokens) */
+#ifdef COLI_SYCL
     CcStats stats_base;   /* exclude an earlier resident placement probe */
+#endif
     double wait_ms, host_ms, dec_wait_ms, dec_host_ms;      /* and their shares of the waits and the host's experts */
     /* KV_SLOTS > 1: the conversations' states, and a multiplexed step's rows while it runs */
     Q36ccConv *conv; int nconv, conv_cur, conv_full;
@@ -189,7 +193,9 @@ typedef struct {
 static int g_cuda_chain = 0;     /* COLI_CUDA_CHAIN asked for it and the chain is up */
 static Q36CChain *q36cc_of(Model *m) { return (Q36CChain *)m->cchain; }
 static int q36cc_dm_able(Q36CChain *ch, Model *m);
+#ifdef COLI_SYCL
 static void q36cc_head_setup(Q36CChain *ch, Model *m);
+#endif
 static void q36cc_set_permissions(Q36CChain *ch, unsigned mask) {
     if (ch->active_permissions == mask) return;
     ch->active_permissions = mask;
@@ -500,9 +506,14 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
     }
     Q36CChain *ch = (Q36CChain *)calloc(1, sizeof *ch);
     if (!ch) return NULL;
+#ifdef COLI_SYCL
     cc_stats(&ch->stats_base);
+#endif
     m->cchain = ch;
-    ch->dev = -1; ch->dev2 = -1;
+    ch->dev = -1;
+#ifdef COLI_SYCL
+    ch->dev2 = -1;
+#endif
     ch->o_in = calloc(L, sizeof(size_t)); ch->o_post = calloc(L, sizeof(size_t)); ch->o_qn = calloc(L, sizeof(size_t));
     ch->o_kn = calloc(L, sizeof(size_t)); ch->o_conv = calloc(L, sizeof(size_t)); ch->o_dn = calloc(L, sizeof(size_t));
     ch->o_snk = calloc(L, sizeof(size_t));
@@ -677,7 +688,9 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
     { const char *e = getenv("COLI_CUDA_CHAIN_FAULT"); ch->fault_at = e && *e ? strtoull(e, NULL, 10) : 0; }
     ch->ok = 1;
     ch->dm_on = q36cc_dm_able(ch, m);
+#ifdef COLI_SYCL
     if (ch->split) q36cc_head_setup(ch, m);
+#endif
     if (ch->dm_on) fprintf(stderr, "[chain] qwen36: a decode step's routed experts in the frame (the tier's residents by address, "
                                    "format %d%s, group %d; " COLI_GPU_SW "_CHAIN_MOE=0: the host's step)\n", ch->dm_fmt,
                                    ch->dm_fmt >= 100 ? " (a GGUF's blocks, by layer)" : "", ch->dm_gs);
@@ -1628,8 +1641,10 @@ static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns)
     }
     return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
+#ifdef COLI_SYCL
 static int q36cc_mux_batch(void);
 static int q36cc_mux_batch_min(void);
+#endif
 /* A multiplexed step's rows (ch->mx_rows from c0): q36c_attention_mx's twin */
 static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
     Cfg *c = &m->c;
@@ -1641,6 +1656,7 @@ static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, i
     CcRegion *rg = malloc(sizeof *rg * (size_t)KV);
     int ok = rg && cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
              cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
+#ifdef COLI_SYCL
     /* COLI_CUDA_MUX_BATCH's 8 and 4 (q36cc_mux_batch): on a full layer (no window, no sinks, no ring) over
      * float16 mirrors, the conversations' K and V rows into their mirrors as one launch a cache
      * (cc_copy_regions_h_mx) and their attention as one call (cc_attn_h_mx; CC_MX_ATTN_N rows a call).
@@ -1682,6 +1698,7 @@ static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, i
         free(rm); free(rg);
         return ok && q36cc_attn_out(ch, m, i, n);
     }
+#endif
     for (int s = 0; s < n && ok; s++) {
         Q36ccConv *v = ch->mx_conv[c0 + s];
         int pos = ch->mx_rows[c0 + s].pos, rows = v->kv_rows[i];
@@ -1698,6 +1715,7 @@ static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, i
     free(rg);
     return ok && q36cc_attn_out(ch, m, i, n);
 }
+#ifdef COLI_SYCL
 /* COLI_CUDA_MUX_BATCH (a mask, the code's default 0: a launch a conversation, as before; unset, the
  * platform's measured default -- 15 on a Data Center GPU Max, coli_cuda_tuned_default): a step of several
  * conversations gives the backend their DeltaNet convolutions (1) and recurrences (2) as one launch a
@@ -1721,6 +1739,7 @@ static int q36cc_mux_batch_min(void) {
     if (v < 0) { const char *e = getenv("COLI_CUDA_MUX_BATCH_MIN"); v = e && *e ? atoi(e) : 3; if (v < 2) v = 2; }
     return v;
 }
+#endif
 static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
     Cfg *c = &m->c; (void)l;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim, PD = CD + vd;
@@ -1729,6 +1748,7 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
     int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
              (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
+#ifdef COLI_SYCL
     const int mb = n >= q36cc_mux_batch_min() && n <= CC_MX_N ? q36cc_mux_batch() & 3 : 0;
     if (mb && ok) {   /* every conversation's convolution, then every recurrence: the rows are independent */
         CcBuf *ring[CC_MX_N], *rec[CC_MX_N];
@@ -1760,6 +1780,7 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
         }
         return ok && cc_matmul(ch->t_dno[i], ch->dny, 0, ch->tmp, 0, n);
     }
+#endif
     for (int s = 0; s < n && ok; s++) {
         Q36ccConv *v = ch->mx_conv[c0 + s];
         /* a verify's row: the state after it copied to its snapshot slot (q36cc_mux_rollback) */
@@ -1897,15 +1918,12 @@ static int q36cc_dm_wanted(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_MOE"); on = !(e && *e == '0'); }
     return on;
 }
+#ifdef COLI_SYCL
 /* A two-B60 prefill exhausted the peer wait even with oneDNN off. Keep the
  * bounded wait intact and require opt-in before opening a shared context. */
 static int q36cc_split_wanted(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_SPLIT");
-#ifdef COLI_SYCL
     return e && !strcmp(e, "1") && q36cc_env_on() && q36cc_dm_wanted();
-#else
-    return q36cc_env_on() && q36cc_dm_wanted() && !(e && *e == '0');
-#endif
 }
 /* Two cards (the tier's), the chain on the first: a decode step's routed experts in the frame, each expert on the card
  * the tier holds it on; a prompt chunk's on the first card, its kernels reading the second card's experts over the
@@ -1965,9 +1983,14 @@ static void q36cc_head_setup(Q36CChain *ch, Model *m) {
     fprintf(stderr, "[SYCL] qwen36: two cards: lm_head split by vocabulary, rows 0..%d on card %d and %d..%d on card %d, each card's "
                     "logits to the host by its own copy\n", v0 - 1, ch->dev, v0, V - 1, ch->dev2);
 }
+#endif
 static int q36cc_dm_able(Q36CChain *ch, Model *m) {
     Cfg *c = &m->c; int E = c->n_experts, K = c->topk, ng = c->n_group > 1 && c->n_group <= E ? c->n_group : 1;
+#ifdef COLI_SYCL
     const int two = qt_chain_devices() == 2 && q36cc_split_wanted();
+#else
+    const int two = 0;
+#endif
     if (!q36cc_dm_wanted() || !cc_moe_ready() || E <= 0 || E > CC_ROUTE_EMAX || K < 1 || K > 32 || g_cache_route || g_route_agree ||
         c->has_bias || !qt_experts_on() || (qt_chain_devices() != 1 && !two)) return 0;
     if (ng > 1 && (ng > 64 || E % ng || c->topk_group < 1 || c->topk_group > ng)) return 0;
@@ -1978,7 +2001,11 @@ static int q36cc_dm_able(Q36CChain *ch, Model *m) {
         int fg, fd;
         if (!qt_chain_layer_format(i, &fg, &fd) || !cc_moe_block_type(fg - 100) || !cc_moe_block_type(fd - 100)) return 0;
     }
+#ifdef COLI_SYCL
     return two ? q36cc_split_setup(ch) : 1;
+#else
+    return 1;
+#endif
 }
 static void q36cc_kv_down_slot(Q36CChain *ch, Model *m, int i, int n, int pb, int slot, int ordered_books) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->k_head_dim;
@@ -2424,6 +2451,7 @@ static void q36cc_follow(Q36CChain *ch, int n) {
     if (qt_chain_host_follow(&hj, &hl)) { ch->hp_follows++; ch->hp_joined += (unsigned)hj; ch->hp_left += (unsigned)hl; ch->dm_stage_dirty = 1; }
     ch->hp_ms += tm_now() - th;
 }
+#ifdef COLI_SYCL
 /* two cards: the second card's buffers (its table, the rows and routes the first stores there, its experts' rows,
  * its flag) and the first card's (the sums' table, its flag); the words where a wait that ran out says so */
 static int q36cc_split_bufs(Q36CChain *ch, Model *m) {
@@ -2468,6 +2496,7 @@ static int q36cc_split_tables(Q36CChain *ch, Model *m) {
     ch->dm_rebuilds++;
     return ok;
 }
+#endif
 /* the step's buffers, and the table when the tier's residents moved (the tier held) */
 static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
     Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts, K = c->topk, D = c->hidden, I = c->inter;
@@ -2491,7 +2520,11 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
         (!ch->device_profile && !cc_reserve(&ch->dm_hid, cc_moe_hid_floats((int)r, K, D, I, E) * F, CC_DEV)) ||
         !cc_reserve(&ch->dm_y, r * D * F, CC_DEV) ||
         !cc_reserve(&ch->dm_hy, r * D * F, CC_UP) || !cc_reserve(&ch->dm_dfl, 64, CC_DOWN) || !cc_reserve(&ch->dm_hfl, 64, CC_UP) ||
-        !cc_reserve(&ch->dm_tab, ne * sizeof(CcExpert), CC_DEV) || (ch->split && !q36cc_split_bufs(ch, m))) return 0;
+        !cc_reserve(&ch->dm_tab, ne * sizeof(CcExpert), CC_DEV)
+#ifdef COLI_SYCL
+        || (ch->split && !q36cc_split_bufs(ch, m))
+#endif
+       ) return 0;
     if (!ch->dm_held) { qt_chain_hold(1); ch->dm_held = 1; }
     unsigned ep = qt_chain_epoch();
     if (!ch->dm_read || ep != ch->dm_epoch) {
@@ -2500,9 +2533,12 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
         double tp = tm_now();
         int chg[QT_CHG_LIST], nchg, over;
         nchg = qt_chain_changes(chg, QT_CHG_LIST, &over);
+#ifdef COLI_SYCL
         if (ch->split) {   /* two cards: three tables, read whole */
             if (!q36cc_split_tables(ch, m)) return 0;
-        } else if (over || !ch->dm_read) {
+        } else
+#endif
+        if (over || !ch->dm_read) {
             for (int i = 0; i < L; i++) {
                 int miss = 0;
                 for (int e = 0; e < E; e++) { int on = q36cc_dm_entry(ch, E, i, e); ch->dm_res[(size_t)i * E + e] = (uint8_t)on; miss += !on; }
@@ -2563,9 +2599,11 @@ static int q36cc_staged_chunk(const Q36CChain *ch, int n) {
     return n > (ch->dm_stage_cap > 0 ? Q36CC_PART_STAGE_ROWS : Q36CC_STAGE_ROWS) && !ch->dm_stage_off && ch->dm_stage && ch->dm_tabb;
 }
 static CcBuf *q36cc_dm_tab(Q36CChain *ch, int i, int n, int *part) {
+#ifdef COLI_SYCL
     /* two cards, a prompt chunk's rows on the first: the table of both cards' experts, the second card's read
      * over the bus by the first card's kernels (one context), the one card's kernels and bits */
     if (ch->split) { *part = ch->dm_part[i]; return ch->dm_tabs; }
+#endif
     if (q36cc_staged_chunk(ch, n)) { *part = ch->dm_partb[i]; return ch->dm_tabb; }
     *part = ch->dm_part[i];
     return ch->dm_tab;
@@ -2678,6 +2716,7 @@ static int q36cc_eval_end(Q36CChain *ch) {
 }
 #endif
 static void q36cc_dm_end(Q36CChain *ch) { if (ch->dm_held) { qt_chain_hold(0); ch->dm_held = 0; } }
+#ifdef COLI_SYCL
 /* Layer i of a decode step on two cards. The first card: the router, then its normalised rows and routes stored into
  * the second card's memory and the second card's flag raised (one launch). The second card, recorded next on its own
  * queue: the wait for that flag, its experts for those routes (cc_moe's first part, its table), their rows of down's
@@ -2766,6 +2805,7 @@ static int q36cc_head_split(Q36CChain *ch, Model *m, int dst, int n, int rows) {
     ch->head_steps++; ch->head_rows += (unsigned long long)n;
     return ok;
 }
+#endif
 /* layer i's router, routing, shared expert and the device's experts; *v: the host's word
  * a hybrid layer waits for (0: none) */
 static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v) {
@@ -2777,9 +2817,11 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
     CcMoe mp = {n, K, D, I, ch->dm_fmt, ch->dm_gs, 0, 1, i * E, 0, D, io, K, io, K, 0, D, -1, E,
                 tab == ch->dm_tabb && ch->dm_fmt < 100 && qt_chain_host_planar(), 0, 0, 0, 0, 0.f, 0.f};
     if (ch->dm_fmt >= 100) qt_chain_layer_format(i, &mp.fmt, &mp.fmt_d);   /* a GGUF's types change from layer to layer */
+#ifdef COLI_SYCL
     if (ch->split && n <= Q36CC_DM_ROWS) { *v = 0; return q36cc_split_layer(ch, m, l, i, n, &rp, &mp); }   /* two cards, a decode step's rows */
     if (ch->split && ch->split_chunk) { *v = 0; return q36cc_split_chunk(ch, m, l, i, n, &rp, &mp); }   /* and a prompt chunk's */
     if (ch->split) ch->split_bus_steps++;   /* two cards, a prompt chunk's rows: on the first card (q36cc_dm_tab) */
+#endif
     int stg = q36cc_stages(ch, tab, i);
     int ok = cc_matmul(ch->t_gate[i], ch->h2, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp);
     /* A short chunk: its routes down, the frame drained, then only their experts. The wait cannot block on
@@ -3231,10 +3273,12 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             q36cc_dm_end(ch); ch->dm_on = dm = 0;
         }
         if (ch->dm_partial) { can_2slot = 0; ch->kv_slot = 0; }
+#ifdef COLI_SYCL
         if (dm && ch->split && ch->dm_partial) {   /* two cards, an expert on neither: this step through the host as before */
             ch->split_off++;
             q36cc_dm_end(ch); dm = 0;
         }
+#endif
         if (dm) memset(ch->dm_ran, 0, (size_t)L);
 #ifdef COLI_SYCL
         if (dm) q36cc_eval_begin(ch, m, n);
@@ -3377,13 +3421,17 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         /* the final norm and lm_head on this chunk's share of the last nlogits rows. The head writes its
          * logits on the card and one copy takes them to outd: written into outd itself, one float per
          * warp over the bus, the head took 7.4 ms of a 13.5 ms step on an RTX PRO 4000, 0.9 ms this way */
-        int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = nlogits ? n - lo0 : 0, head2 = 0;
+        int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = nlogits ? n - lo0 : 0;
+#ifdef COLI_SYCL
+        int head2 = 0;
         if (ok && lo_n > 0 && ch->t_lm1) {   /* two cards: each its rows of the vocabulary (q36cc_head_setup) */
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
                  q36cc_head_split(ch, m, dst, lo_n, nlogits > 1 ? nlogits : 1);
             head2 = 1;
-        } else if (ok && lo_n > 0) {
+        } else
+#endif
+        if (ok && lo_n > 0) {
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
                  q36cc_mm(ch, ch->t_lm, &m->lm_head, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
@@ -3409,7 +3457,11 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 x_staged = 1;
             }
         }
+#ifdef COLI_SYCL
         ok = ok && cc_finish() && (!(dm || head2) || !ch->split || q36cc_split_end(ch));
+#else
+        ok = ok && cc_finish();
+#endif
         ch->wait_ms += tm_now() - t0;
         if (!ok) goto lost;
 #ifdef COLI_SYCL
@@ -3440,6 +3492,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             for (int i = 0; i < L; i++) if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             ch->dn_where = Q36CC_DEV; ch->host_zero = 0;
         }
+#ifdef COLI_SYCL
         if (last && ch->t_lm1) {   /* two cards: each row's two parts */
             const int V = c->vocab, v0 = ch->head_v0, v1 = V - v0;
             const float *o0 = (const float *)cc_ptr(ch->outd), *o1 = (const float *)cc_ptr(ch->outd2);
@@ -3447,7 +3500,9 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 memcpy(logit + (size_t)r * V, o0 + (size_t)r * v0, (size_t)v0 * sizeof(float));
                 memcpy(logit + (size_t)r * V + v0, o1 + (size_t)r * v1, (size_t)v1 * sizeof(float));
             }
-        } else if (last) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
+        } else
+#endif
+        if (last) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
     }
     ch->kv_slot = 0;
     q36cc_dm_end(ch);
@@ -3460,8 +3515,8 @@ lost:   /* a frame failed: the device is gone (or would not take a command); the
     ch->pend_books = 0; ch->kv_slot = 0;
     fprintf(stderr, "[chain] qwen36: a frame of a %d-row step at position %d failed; the CPU runs from here on\n", S, pos_base);
     if (!cc_lost()) cc_finish();
-    if (ch->split) { cc_device(ch->dev2); if (!cc_lost()) cc_finish(); cc_device(ch->dev); }   /* the second card's waits end too */
 #ifdef COLI_SYCL
+    if (ch->split) { cc_device(ch->dev2); if (!cc_lost()) cc_finish(); cc_device(ch->dev); }   /* the second card's waits end too */
     q36cc_eval_end(ch);
 #endif
     q36cc_dm_end(ch);
@@ -3535,9 +3590,11 @@ static void q36cc_report(Model *m) {
     q36cc_dm_flush_books(ch, m);
     if (!ch || !ch->ok || !ch->forwards) return;
     CcStats st; cc_stats(&st);
+#ifdef COLI_SYCL
     st.frames -= ch->stats_base.frames;
     st.ops -= ch->stats_base.ops;
     st.matmuls -= ch->stats_base.matmuls;
+#endif
     fprintf(stderr, "[chain] qwen36: %llu forwards, %llu frames (%llu ops, %llu matmuls), %.1f ms waiting for the device, "
                     "%.1f ms of routed experts on the host, %.1f MiB on the device; per decode token %.2f ms waiting, %.2f ms of experts (%llu tokens)\n",
             ch->forwards, st.frames, st.ops, st.matmuls, ch->wait_ms, ch->host_ms, st.dev_bytes / 1048576.0,
@@ -3569,6 +3626,7 @@ static void q36cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen36: %llu layer steps with the routed experts in the frame, %llu of them hybrid "
                         "(%llu slots on the host in %.1f ms, %.1f ms waiting for the device's routes)\n",
                 ch->dm_steps, ch->dm_hyb, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms);
+#ifdef COLI_SYCL
     if (ch->t_lm1)
         fprintf(stderr, "[SYCL] qwen36: two cards: lm_head split by vocabulary in %llu steps (%llu rows), cards %d and %d\n",
                 ch->head_steps, ch->head_rows, ch->dev, ch->dev2);
@@ -3577,6 +3635,7 @@ static void q36cc_report(Model *m) {
                         "%llu of prompt chunks split, %llu of prompt chunks on card %d reading card %d's experts, %llu steps through "
                         "the host (an expert on neither card)\n", ch->split_steps, ch->dev, ch->dev2, ch->split_chunk_steps,
                 ch->split_bus_steps, ch->dev, ch->dev2, ch->split_off);
+#endif
     if (ch->dm_promoted || ch->pr_braked || ch->dm_rebuilds > 1)
         fprintf(stderr, "[chain] qwen36: %llu experts promoted into the card by this conversation's routes (%llu landed), %llu steps braked; "
                         "the table read whole %llu times, %llu entries patched; %.1f ms choosing and staging, %.1f ms patching\n",

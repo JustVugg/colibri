@@ -49,7 +49,9 @@ typedef struct {
     int layer, eid;
     uint8_t *w; float *s;
     int v_layer, v_eid;
+#ifdef COLI_SYCL
     int replace;   /* adaptive promotion: old slot index + 1, kept live until completion */
+#endif
 } QtUpload;
 
 static struct {
@@ -71,14 +73,14 @@ static struct {
     int th_stop, waiters;
     /* upload ring with staging copies */
     QtUpload q[QT_QCAP];
+#ifdef COLI_SYCL
     int packed, adaptive, spare, group_promote;
     int *layer_live; /* SYCL native INT4. Counts published entries only, under G.mx. */
-#ifdef COLI_SYCL
     uint8_t *batch_scratch;       /* one pageable expert, serialized by issue_open */
     int batch_slot[QT_MAX_DEV];   /* transient expert, arena slot plus one, outside the free list */
     int batch_rows[QT_MAX_DEV];   /* high water of the backend's reusable group scratch */
-#endif
     uint64_t batches, batch_slots, forecasts, landed;
+#endif
     int qh, qt_, qn;
     int inflight;   /* enqueued and not yet resident. qn frees the ring slot at
                      * dequeue, BEFORE the backend copies anything, so "queue
@@ -130,7 +132,9 @@ static QSlot *qs(int layer, int eid){ return &G.slot[(size_t)layer*G.ne + eid]; 
 static void res_set(QSlot *s, int r){
     if(s->resident==r) return;
     s->resident=(uint8_t)r; G.epoch++; G.nres += r ? 1 : -1;
+#ifdef COLI_SYCL
     if(G.layer_live) G.layer_live[(s-G.slot)/G.ne] += r ? 1 : -1;
+#endif
     if(G.chg_on){ if(G.chg_n<QT_CHG_CAP) G.chg[G.chg_n++]=(int)(s-G.slot); else G.chg_over=1; }
 }
 /* Expert homes. Default: expert eid lives on device index eid % ndev in every
@@ -189,6 +193,17 @@ static int G_int4_arena;
  * G_aoff_s. One copy for the weights and one for the scales where an upload a matrix made two device
  * allocations and two waited copies each (coli_cuda_slot_fill_s4, coli_cuda_tensor_at_g). */
 static int G_nat_arena;
+/* Only SYCL uses adaptive placement. CUDA/HIP retain the original
+ * promotion policy unless the new COLI_CUDA_EXPERT_ARENA was selected. */
+#ifdef COLI_SYCL
+#define QT_TRACK_SLOTS 1
+#define QT_DIRECT_PROMOTION_OFF (G.adaptive && !G.group_promote)
+#define QT_ADAPTIVE_ON (G.adaptive)
+#else
+#define QT_TRACK_SLOTS (G_nat_arena)
+#define QT_DIRECT_PROMOTION_OFF 0
+#define QT_ADAPTIVE_ON 0
+#endif
 static size_t G_aoff_s;
 /* The fp8-e4m3 experts (Qwen3.8; always copy mode) in the same arena, under the same switch. A slot is the
  * staging's own layout: gate | up | down, a byte an element, then the three block-scale tables (gate, up,
@@ -283,12 +298,16 @@ static void qt_slot_give(int l, size_t off){
  * which a dense chain's hybrid layer (the device waiting for the host's word, the host's next
  * launch waiting for the free) turns into a deadlock. So without the arena (whose slots take
  * any layer's types in place) a GGUF's swaps pair same-typed layers. */
+#ifdef COLI_SYCL
 /* A single eviction from a complete layer adds a host dependency to
  * every subsequent step. Protect it even if its coldest expert is idle.
  * Capacity reductions for KV have a separate, unconditional path. */
 static int protected_layer(int layer){
     return G.layer_live && G.layer_live[layer]==G.ne;
 }
+#else
+static int protected_layer(int layer){ (void)layer; return 0; }
+#endif
 static int swap_ok(int cand_layer, int victim_layer){
     if(protected_layer(victim_layer)) return 0;
     if(G_exact) return G_lsl[cand_layer]==G_lsl[victim_layer];   /* the victim's slot holds the newcomer's matrices */
@@ -439,6 +458,7 @@ static int  qt_aff_count_self(void){ return 0; }
 #endif
 static int G_uploader_cpus;   /* CPUs the uploader thread may run on (0 = unknown) */
 
+#ifdef COLI_SYCL
 /* The pinned native INT4 staging layout already matches a whole device slot.
  * Write signed pairs directly (the regular slot_fill_s4 converts on device).
  * The only padding is after the scales. */
@@ -541,6 +561,7 @@ static void upload_packed(void){
     G.inflight-=n; G.uploading=0;
     pthread_cond_broadcast(&G.cv_take);
 }
+#endif
 
 static void *uploader(void *arg){
     (void)arg;
@@ -549,11 +570,13 @@ static void *uploader(void *arg){
         pthread_mutex_lock(&G.mx);
         while(G.qn==0 && !G.th_stop) pthread_cond_wait(&G.cv,&G.mx);
         if(G.th_stop && G.qn==0){ pthread_mutex_unlock(&G.mx); return NULL; }
+#ifdef COLI_SYCL
         if(G.adaptive && G.q[G.qh].v_eid<0 && qt_stg_owns(G.q[G.qh].w)){
             upload_packed();
             pthread_mutex_unlock(&G.mx);
             continue;
         }
+#endif
         int layer=G.q[G.qh].layer, eid=G.q[G.qh].eid;
         int vl=G.q[G.qh].v_layer, ve=G.q[G.qh].v_eid;
         uint8_t *w=G.q[G.qh].w; float *sc=G.q[G.qh].s;
@@ -715,9 +738,17 @@ static void *uploader(void *arg){
  * The dense-i8 quantization (engine-side) provides q/sc with the same
  * per-row semantics quant_matmul's fmt=1 applies (y[o] = acc * sc[o]),
  * so CPU and GPU compute the same numbers up to accumulation order. */
-static struct { ColiCudaTensor *t; int dev, dev_ok, on, fmt, I, O; } G_lmh;   /* fmt: 1 int8 rows, 100 + t a GGUF's blocks */
+static struct {
+    ColiCudaTensor *t;
+    int dev, dev_ok, on, fmt;   /* fmt: 1 int8 rows, 100 + t a GGUF's blocks */
+#ifdef COLI_SYCL
+    int I, O;
+#endif
+} G_lmh;
+#ifdef COLI_SYCL
 #define QT_LMH_PARTS 4
 static ColiCudaTensor *G_lmh_part[QT_LMH_PARTS];   /* row ranges of it on the chain's cards (qt_lmhead_part) */
+#endif
 
 /* ---- placement table (COLI_PLACE) --------------------------------------- */
 /* Parsed lazily on first query and cached: qt_place_of runs per layer during
@@ -790,7 +821,9 @@ static int qt_place_named(const char *component){
 static struct { ColiCudaTensor *t; int dev, on, fmt, O; } G_dnp[QT_DN_MAX_LAYERS],
     G_dnz[QT_DN_MAX_LAYERS];   /* z's rows when a GGUF gives them another type than qkv's (qt_dnproj_z_init_fmt) */
 static int G_home_layer;                          /* QT_HOME=layer */
+#ifdef COLI_SYCL
 static int G_peer_want;                           /* qt_peer_context_want: one context for two cards (SYCL) */
+#endif
 static uint8_t G_layer_dev[QT_DN_MAX_LAYERS];     /* device INDEX per layer in that mode */
 static int home(int eid){ return eid % G.ndev; }   /* the expert-index mapping (tests read it too) */
 static int home2(int layer, int eid){ return G_home_layer ? G_layer_dev[layer] : home(eid); }
@@ -1291,7 +1324,12 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
                 if(d==QT_PLACE_CPU) continue;
                 int seen=0; for(int i=0;i<G.ndev;i++) if(G.dev[i]==d) seen=1;
                 if(!seen){ G.dev[G.ndev++]=d;
-                    fprintf(stderr,"[place] dev %d added from COLI_PLACE to the " COLI_GPU_NAME " initialisation\n",d); }
+#ifdef COLI_SYCL
+                    fprintf(stderr,"[place] dev %d added from COLI_PLACE to the " COLI_GPU_NAME " initialisation\n",d);
+#else
+                    fprintf(stderr,"[place] dev %d aus COLI_PLACE zur CUDA-Init ergaenzt\n",d);
+#endif
+                }
             }
     }
     if(G.ndev<1){ fprintf(stderr,"[qtier] no visible " COLI_GPU_DEVS " -> CPU path\n"); return 0; }
@@ -1365,16 +1403,16 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
          * slot at the offsets the device allocator gave them one by one */
         const int int4_ok = G.wfmt==4 && G.egs>0 && !G_int4_arena && !G_trunk_only && mat_bytes%256==0 && (G.sc_gu*sizeof(float))%64==0;
         const char *ae = getenv("COLI_CUDA_EXPERT_ARENA");
+#ifdef COLI_SYCL
         char ae_t[2] = {0, 0};
         if(int4_ok && !(ae && *ae)){   /* native int4 only; qwen38's FP8 tier has its own defaults */
             int t = coli_cuda_tuned_default("COLI_CUDA_EXPERT_ARENA", 0);
-#ifdef COLI_SYCL
             /* B60's value was measured on the full-resident Qwen3.6 35B model. */
             if(!t && nl==40 && ne==256 && D==2048 && Ih==512 && topk==8 && expert_gs==64 && !G_stream)
                 t = coli_cuda_tuned_default("Q36_SYCL_EXPERT_ARENA", 0);
-#endif
             if(t == 1 || t == 2){ ae_t[0] = (char)('0' + t); ae = ae_t; }
         }
+#endif
         G_stg_want = 0; G_stg_used = 0; G_slots_lost = 0;
         if(int4_ok && ae && (*ae=='1' || *ae=='2')){
             G_stg_want = *ae=='2';
@@ -1845,7 +1883,9 @@ fail_mutex:
 fail_storage:
     free(G.is_x); G.is_x=NULL; G.is_x_floats=0;
     free(G.heat0); G.heat0=NULL;
+#ifdef COLI_SYCL
     free(G.layer_live); G.layer_live=NULL;
+#endif
     free(G.slot); G.slot=NULL;
     G_lmh.dev_ok=0;
     /* the arenas and the staging pool this call made: nothing resident points into them yet; without this
@@ -1907,7 +1947,10 @@ int qt_lmhead_init_fmt(const void *w, const QtRows *rows, const float *sc, int f
         fprintf(stderr,"[lmh] lm_head upload failed -> stays on CPU\n");
         return 0;
     }
-    G_lmh.dev=dev; G_lmh.on=1; G_lmh.fmt=fmt; G_lmh.I=I; G_lmh.O=O;
+    G_lmh.dev=dev; G_lmh.on=1; G_lmh.fmt=fmt;
+#ifdef COLI_SYCL
+    G_lmh.I=I; G_lmh.O=O;
+#endif
     fprintf(stderr,"[lmh] lm_head [%d x %d] %s resident on " COLI_GPU_DEV " %d (%.2f GB)\n",
             O,I,fmt>=100?"the GGUF's blocks":"int8",dev,coli_cuda_tensor_bytes(G_lmh.t)/1073741824.0);
     return 1;
@@ -1998,6 +2041,7 @@ ColiCudaTensor *qt_lmhead_tensor(int *dev){
     if(dev) *dev = G_lmh.dev;
     return G_lmh.t;
 }
+#ifdef COLI_SYCL
 /* Rows [row0, row0 + n) of the lm_head as a tensor of their own on device dev, one of the tier's cards: a chain
  * that splits the head by vocabulary between two cards (qwen36_cuda_chain.h). Only where the whole head is int8
  * rows on a card (fmt 1, placed as COLI_PLACE / the automatic placement put it); q and sc are its every row as the
@@ -2020,6 +2064,7 @@ ColiCudaTensor *qt_lmhead_part(const int8_t *q, const float *sc, int I, int O, i
             coli_cuda_tensor_bytes(G_lmh_part[k])/1073741824.0);
     return G_lmh_part[k];
 }
+#endif
 int qt_dense_count(void){ return G_dense_n; }
 
 int qt_dnproj_ready(int layer){
@@ -2285,8 +2330,10 @@ unsigned qt_chain_epoch(void){
     return e;
 }
 int qt_chain_devices(void){ return G.on ? G.ndev : 0; }
+#ifdef COLI_SYCL
 int qt_chain_device(int k){ return G.on && k>=0 && k<G.ndev ? G.dev[k] : -1; }
 void qt_peer_context_want(int on){ G_peer_want = on; }
+#endif
 int qt_chain_history(void){ return G.on && G.heat0; }
 int qt_chain_resident(int layer,int eid,int device,ColiCudaTensor **g,ColiCudaTensor **u,ColiCudaTensor **d){
     if(!G.on || G_trunk_only || G_chain_own || layer<0 || layer>=G.nl || eid<0 || eid>=G.ne) return 0;
@@ -2322,7 +2369,7 @@ static void qt_chain_count_rows_mode(int layer,const int *eids,int rows,int K,in
             if(s->resident){ if(s->heat<0xFFFFFFFFu) s->heat++; G.hits[home2(layer,eid)]++; }
             else {
                 G.miss++;
-                if(G.adaptive && !G.group_promote) continue;
+                if(QT_DIRECT_PROMOTION_OFF) continue;
                 if(!G.pm){ G.pm=malloc(QT_PM_CAP*sizeof(int)); G.pm_cap=G.pm?QT_PM_CAP:0; }
                 if(G.pm_n<G.pm_cap && !s->queued && s->g4) G.pm[G.pm_n++]=(int)(s-G.slot);
             }
@@ -2366,7 +2413,7 @@ static int cmp_pm(const void *a,const void *b){          /* score desc, conv des
 static int G_promo_min=-1;   /* COLI_CUDA_CHAIN_PROMOTE_MIN: routes in this conversation a miss needs before it is promoted (a one-off is not worth a swap) */
 int qt_chain_promote(int max,QtPromo *out){
     if(!G.on) return 0;
-    if((G.adaptive && !G.group_promote) || max<=0 || !out){ pthread_mutex_lock(&G.mx); G.pm_n=0; pthread_mutex_unlock(&G.mx); return 0; }
+    if(QT_DIRECT_PROMOTION_OFF || max<=0 || !out){ pthread_mutex_lock(&G.mx); G.pm_n=0; pthread_mutex_unlock(&G.mx); return 0; }
     if(G_chain_own || G_trunk_only || G_stream) return 0;
     if(G_promo_min<0){ const char *e=getenv("COLI_CUDA_CHAIN_PROMOTE_MIN"); G_promo_min = e && *e ? atoi(e) : 2; if(G_promo_min<1) G_promo_min=1; }
     if(G.wfmt==QT_GGUF) { G.pm_n=0; return 0; }
@@ -2385,9 +2432,10 @@ int qt_chain_promote(int max,QtPromo *out){
              * keeps its tensors and its slot until the uploader takes them. Promoted now, it would take another
              * victim's tensors over its own, and the uploader would then write the swap's newcomer into the slot
              * this expert computes from (the chain's table still pointing there) */
-            if(cs->tg||cs->tu||cs->td||cs->aslot) continue;
+            if(QT_TRACK_SLOTS && (cs->tg||cs->tu||cs->td||cs->aslot)) continue;
             int cl=ci/G.ne, di=home2(cl,ci%G.ne);
             int v=-1, found=0; uint64_t vsc=0;
+#ifdef COLI_SYCL
             /* A packed cache can have only one or two eligible slots.
              * Sampling the full table would usually miss them. */
             if(G.packed){
@@ -2399,7 +2447,9 @@ int qt_chain_promote(int max,QtPromo *out){
                         if(v<0 || pm_score(s)<vsc){ v=l*G.ne+e; vsc=pm_score(s); }
                     }
                 }
-            } else for(int t=0;t<1024 && found<64;t++){
+            } else
+#endif
+            for(int t=0;t<1024 && found<64;t++){
                 G.rng=G.rng*1664525u+1013904223u;
                 int r=(int)((G.rng>>8)%(unsigned)n);
                 QSlot *s=&G.slot[r];
@@ -2471,11 +2521,11 @@ void qt_chain_promote_done(int ci,int vi,int ok){
     QSlot *cs=&G.slot[ci], *vs=&G.slot[vi];
     if(ok>0){
         cs->tg=vs->tg; cs->tu=vs->tu; cs->td=vs->td; vs->tg=vs->tu=vs->td=NULL;
-        cs->aslot=vs->aslot; vs->aslot=0;
+        if(QT_TRACK_SLOTS){ cs->aslot=vs->aslot; vs->aslot=0; }
         res_set(cs,1); G.uploads++; G.inplace++; G.promo_done++;
     } else {
         vs->tg=vs->tu=vs->td=NULL;
-        if(G_arena_on && vs->aslot>0){
+        if(QT_TRACK_SLOTS && G_arena_on && vs->aslot>0){
             const int a=vs->aslot-1, vl=vi/G.ne, ve=vi%G.ne, hi=home2(vl,ve);
             if(ok==0){
                 if(G_exact) qt_slot_give(vl,(size_t)a*256u);
@@ -2484,7 +2534,7 @@ void qt_chain_promote_done(int ci,int vi,int ok){
                 G.used[hi] = G.used[hi]>=eb ? G.used[hi]-eb : 0;
             } else G_slots_lost++;
         }
-        vs->aslot=0;
+        if(QT_TRACK_SLOTS) vs->aslot=0;
     }
     cs->queued=0; vs->queued=0;
     pthread_cond_broadcast(&G.cv_take);
@@ -2813,7 +2863,10 @@ static int enqueue_locked(int layer,int eid,int v_layer,int v_eid,int reserved){
     s->queued=1;
     stage(w,sc,layer,s->g4,s->u4,s->d4,s->gs,s->us,s->ds);
     G.q[G.qt_].layer=layer; G.q[G.qt_].eid=eid; G.q[G.qt_].w=w; G.q[G.qt_].s=sc;
-    G.q[G.qt_].v_layer=v_layer; G.q[G.qt_].v_eid=v_eid; G.q[G.qt_].replace=0;
+    G.q[G.qt_].v_layer=v_layer; G.q[G.qt_].v_eid=v_eid;
+#ifdef COLI_SYCL
+    G.q[G.qt_].replace=0;
+#endif
     G.qt_=(G.qt_+1)%QT_QCAP; G.qn++; G.inflight++;
     pthread_cond_signal(&G.cv);
     return 1;
@@ -2839,10 +2892,13 @@ static int enqueue_staged(int layer,int eid,int reserved){
      * lock and the pool (an exit() from another loader thread runs it while this one repacks) */
     G.waiters++;
     pthread_mutex_unlock(&G.mx);
+#ifdef COLI_SYCL
     if(G.adaptive){
         QSlot src={.g4=g4,.u4=u4,.d4=d4,.gs=gs,.us=us,.ds=ds};
         stage_signed(w,&src);
-    } else stage(w,sc,layer,g4,u4,d4,gs,us,ds);
+    } else
+#endif
+        stage(w,sc,layer,g4,u4,d4,gs,us,ds);
     pthread_mutex_lock(&G.mx);
     if(--G.waiters==0 && G.th_stop) pthread_cond_broadcast(&G.cv_take);
     while(G.qn>=QT_QCAP && !G.th_stop) wait_take_locked();
@@ -2854,7 +2910,10 @@ static int enqueue_staged(int layer,int eid,int reserved){
         return 0;
     }
     G.q[G.qt_].layer=layer; G.q[G.qt_].eid=eid; G.q[G.qt_].w=w; G.q[G.qt_].s=sc;
-    G.q[G.qt_].v_layer=-1; G.q[G.qt_].v_eid=-1; G.q[G.qt_].replace=0;
+    G.q[G.qt_].v_layer=-1; G.q[G.qt_].v_eid=-1;
+#ifdef COLI_SYCL
+    G.q[G.qt_].replace=0;
+#endif
     G.qt_=(G.qt_+1)%QT_QCAP; G.qn++;
     pthread_cond_signal(&G.cv);
     return 1;
@@ -2984,6 +3043,7 @@ static int cmp_heat_desc(const void *a,const void *b){
     uint32_t ha=g_sort_heat[*(const int*)a], hb=g_sort_heat[*(const int*)b];
     return ha<hb ? 1 : ha>hb ? -1 : 0;
 }
+#ifdef COLI_SYCL
 /* Spend the available slots on complete layers first. A full layer stays
  * inside the chain even on a large prompt. Rank layers by total past demand,
  * then the final partial layer by individual heat. Equal counts use IDs. */
@@ -2997,10 +3057,12 @@ static int expert_order(const void *a,const void *b){
     int h=cmp_heat_desc(a,b);
     return h?h:*(const int*)a-*(const int*)b;
 }
+#endif
 static int fill_order_make(void){
     size_t n=(size_t)G.nl*G.ne;
     G.fill_order=malloc(n*sizeof(int));
     if(!G.fill_order) return 0;
+#ifdef COLI_SYCL
     if(G.packed){
         QtLayer *rank=calloc((size_t)G.nl,sizeof *rank);
         if(rank){
@@ -3019,6 +3081,7 @@ static int fill_order_make(void){
             return 1;
         }
     }
+#endif
     /* no heat: the i-th pick is layer i%nl, expert i/nl; with heat: index order, sorted below */
     for(size_t i=0;i<n;i++) G.fill_order[i]=G.heat0 ? (int)i : (int)((i%G.nl)*G.ne+i/G.nl);
     if(G.heat0){ g_sort_heat=G.heat0; qsort(G.fill_order,n,sizeof(int),cmp_heat_desc); }
@@ -3158,8 +3221,11 @@ static void replan_drain_locked(int max){
         int ci=G.rp_c[G.rp_i], vi=G.rp_v[G.rp_i]; G.rp_i++;
         QSlot *cs=&G.slot[ci], *vs=&G.slot[vi];
         if(cs->resident||cs->queued||!cs->g4) continue;
+        if(!vs->resident||vs->queued) continue;
+#ifdef COLI_SYCL
         /* A pending plan can outlive a promotion into the last hole. */
-        if(!vs->resident||vs->queued||!swap_ok(ci/G.ne,vi/G.ne)) continue;
+        if(!swap_ok(ci/G.ne,vi/G.ne)) continue;
+#endif
         res_set(vs,0);                                    /* CPU fallback from now on */
         if(enqueue_locked(ci/G.ne,ci%G.ne,vi/G.ne,vi%G.ne,0)){ G.swaps++; G.rp_done++; evict_note_locked(vi); }
         else { res_set(vs,1); G.rp_i--; break; }          /* no staging memory: retry later */
@@ -3188,7 +3254,7 @@ static int cmp_rp_vict(const void *a,const void *b){          /* count asc, heat
     return ia<ib ? -1 : ia>ib ? 1 : 0;
 }
 int qt_replan(int layer,const uint32_t *counts,int max_swaps){
-    if(!G.on||!counts||G_stream||G.adaptive||max_swaps<=0||layer>=G.nl) return 0;
+    if(!G.on||!counts||G_stream||QT_ADAPTIVE_ON||max_swaps<=0||layer>=G.nl) return 0;
     size_t lo = layer>=0 ? (size_t)layer*G.ne : 0, hi = layer>=0 ? lo+G.ne : (size_t)G.nl*G.ne;
     size_t n=hi-lo;
     int *cand=malloc(n*sizeof(int)), *vict=malloc(n*sizeof(int));
@@ -3255,6 +3321,7 @@ int qt_counters(QtCounters *out){
     return 1;
 }
 
+#ifdef COLI_SYCL
 /* Forecast the most valuable missing expert from decayed demand. The
  * coldest resident of an incomplete layer can donate its slot only after
  * the upload succeeds. No driver interaction on the issuing thread. */
@@ -3284,6 +3351,7 @@ static void adaptive_prefetch_locked(void){
     next->queued=old->queued=1;
     pthread_cond_signal(&G.cv);
 }
+#endif
 
 /* qt_chain_count_rows' rows but the last: the coldest resident's heat is read after the call, so the scan
  * that finds it runs at the last row's tick alone (a 12564-row prompt scanned 10240 slots at each row's
@@ -3303,12 +3371,14 @@ static void qt_lfru_tick_locked(int skip_full_scan){
         for(size_t i=0;i<n;i++) G.slot[i].heat=tier_decay_value(G.slot[i].heat);
     if(!(G.tick%QT_CONV_DECAY))
         for(size_t i=0;i<n;i++) G.slot[i].conv>>=1;
+#ifdef COLI_SYCL
     if(G.adaptive){
         /* The chain owns swaps during its hold. The asynchronous prefetcher
          * still serves other forwards, with no overlapping replacement. */
         if(!(G.tick%16) && !(G.group_promote && G.chain_hold)) adaptive_prefetch_locked();
         return;
     }
+#endif
     replan_drain_locked(QT_REPLAN_PER_TICK);              /* pending re-plan pairs, a few per token */
     if(G.tick%16 || (skip_full_scan && (size_t)G.nres >= n)) return;
     for(int di=0;di<G.ndev;di++){
@@ -3465,11 +3535,13 @@ void qt_stats(void){
     pthread_mutex_lock(&G.mx);
     size_t res=G.nres;
     uint64_t uploads=G.uploads, swaps=G.swaps, inplace=G.inplace;
+#ifdef COLI_SYCL
     if(G.adaptive){
         fprintf(stderr,"[qtier] adaptive: %llu slots in %llu transfers, %llu/%llu prefetches installed\n",
                 (unsigned long long)G.batch_slots,(unsigned long long)G.batches,
                 (unsigned long long)G.landed,(unsigned long long)G.forecasts);
     }
+#endif
     pthread_mutex_unlock(&G.mx);
     uint64_t hits=0;
     fprintf(stderr,"[qtier] resident %zu/%d experts | uploads %llu | miss(CPU) %llu | q_skips %llu\n",
@@ -3507,7 +3579,9 @@ static void dense_free_all(void){
     G_dense_n = 0;
     if(G_lmh.t) coli_cuda_tensor_free(G_lmh.t);
     memset(&G_lmh,0,sizeof G_lmh);
+#ifdef COLI_SYCL
     for(int k=0;k<QT_LMH_PARTS;k++){ if(G_lmh_part[k]) coli_cuda_tensor_free(G_lmh_part[k]); G_lmh_part[k]=NULL; }
+#endif
     for(int l=0;l<QT_DN_MAX_LAYERS;l++)
         if(G_dnp[l].t) coli_cuda_tensor_free(G_dnp[l].t);
     memset(G_dnp,0,sizeof G_dnp);
@@ -3564,7 +3638,9 @@ void qt_shutdown(void){
     free(G_cfree); G_cfree=NULL; free(G_cnfree); G_cnfree=NULL; free(G_ccap); G_ccap=NULL;
     free(G_lsl); G_lsl=NULL; free(G_lou); G_lou=NULL; free(G_lod); G_lod=NULL; free(G_lcls); G_lcls=NULL;
     G_exact=0; G_ncls=0; G_abump=0;
+#ifdef COLI_SYCL
     free(G.layer_live); G.layer_live=NULL;
+#endif
     free(G.slot); G.slot=NULL;
     free(G.is_x); G.is_x=NULL; G.is_x_floats=0;
     free(G.fill_order); G.fill_order=NULL;

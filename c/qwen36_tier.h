@@ -193,9 +193,11 @@ struct ColiCudaTensor *qt_dnproj_tensor(int layer, int *dev);
 /* z's tensor of a layer whose in_proj is two (qt_dnproj_z_init_fmt); NULL when it is one */
 struct ColiCudaTensor *qt_dnproj_z_tensor(int layer, int *dev);
 struct ColiCudaTensor *qt_lmhead_tensor(int *dev);
+#ifdef COLI_SYCL
 /* rows [row0, row0 + n) of the int8 lm_head (O rows of I; q, sc: every row, the engine's) on device dev too, a
  * tensor of their own the tier frees: a chain splitting the head by vocabulary; NULL where not so placed */
 struct ColiCudaTensor *qt_lmhead_part(const int8_t *q, const float *sc, int I, int O, int row0, int n, int dev);
+#endif
 
 /* fp8 streaming mode (Qwen3.8): experts arrive as e4m3 bytes with 128x128
  * block scales and do NOT all fit in RAM. cap may be smaller than n_experts;
@@ -318,7 +320,6 @@ void qt_stats(void);
  *                      4 int4 per gs inputs, 8 fp8-e4m3, 100 a GGUF's types by layer) and gs
  *   qt_chain_layer_format  layer's gate/up and down formats (100 + ggml type for a GGUF)
  *   qt_chain_devices   the tier's device count
- *   qt_chain_device    the CUDA ordinal of the tier's device k (-1 past them)
  *   qt_chain_history   1 when the warm start's set came from a history (HEAT_FILE, or an
  *                      engine's qt_heat_order); 0: the experts in index order */
 unsigned qt_chain_epoch(void);
@@ -366,12 +367,13 @@ int  qt_prefill_group(int layer, const int *eids, const int *rows, int n, const 
  * 1 on success, 0 to use the CPU, -1 on backend failure (abort the pass). */
 #define QT_SYCL_BATCH_ROWS 4096
 int  qt_sycl_batch(int layer, const int *eids, const int *rows, int n, const float *x, float *y, int allow_stage);
-#endif
-int  qt_chain_devices(void);
+/* Physical device ordinal for a split chain, -1 past the last device. */
 int  qt_chain_device(int k);
 /* before qt_init: 1 asks for one device context for the tier's two cards where the backend has the
  * choice (SYCL: COLI_SYCL_PEER_CONTEXT, when unset), so that a chain's kernels store card to card */
 void qt_peer_context_want(int on);
+#endif
+int  qt_chain_devices(void);
 int  qt_chain_history(void);
 /* The chain's promotions (qwen36_tier.c's comment): after a decode-sized step, up to max of its
  * misses into the buffers of the coldest residents by this conversation's routes -- the pairs,
@@ -460,7 +462,6 @@ static inline void *qt_dense_tensor(int a,int*b){(void)a;(void)b;return NULL;}
 static inline void *qt_dnproj_tensor(int a,int*b){(void)a;(void)b;return NULL;}
 static inline void *qt_dnproj_z_tensor(int a,int*b){(void)a;(void)b;return NULL;}
 static inline void *qt_lmhead_tensor(int*b){(void)b;return NULL;}
-static inline void *qt_lmhead_part(const int8_t*q,const float*s,int i,int o,int r,int n,int d){(void)q;(void)s;(void)i;(void)o;(void)r;(void)n;(void)d;return NULL;}
 static inline int  qt_ready(void){return 0;}
 static inline int  qt_vision_matmul(float *y,const float *x,const float *w,int r,int i,int o){(void)y;(void)x;(void)w;(void)r;(void)i;(void)o;return 0;}
 static inline int  qt_vision_attention(float *o,const float *q,int n,int h,int d,float s){(void)o;(void)q;(void)n;(void)h;(void)d;(void)s;return 0;}
@@ -487,8 +488,6 @@ static inline void qt_note_heat_pass(int a,int b){(void)a;(void)b;}
 static inline int  qt_resident_home(int a,int b){(void)a;(void)b;return -1;}
 static inline int  qt_prefill_group(int a,const int *b,const int *c,int d,const float *e,float *f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
 static inline int  qt_chain_devices(void){return 0;}
-static inline int  qt_chain_device(int k){(void)k;return -1;}
-static inline void qt_peer_context_want(int on){(void)on;}
 static inline int  qt_chain_history(void){return 0;}
 typedef struct { int ci, vi; const uint8_t *g, *u, *d; const float *gs, *us, *ds; struct ColiCudaTensor *tg, *tu, *td; size_t mb, sb_gu, sb_d; } QtPromo;
 static inline int  qt_chain_promote(int a,QtPromo*b){(void)a;(void)b;return 0;}
