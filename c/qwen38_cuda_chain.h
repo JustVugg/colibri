@@ -303,7 +303,10 @@ typedef struct {
     uint32_t *pk_seen; uint32_t pk_stamp; int pk_once;
     int hp_rows;                         /* a prompt's rows since the last decode step (q38cc_heat_prompt) */
     int spec_pre;                        /* the deepest verify's copies were asked for (q38cc_forward) */
-    int lm_mshyb;                        /* this layer-major prompt's staging: the hybrid layers' misses (q38cc_stage_table) */
+    /* park: the positions a forward asked for when the card refused its memory (q38cc_forward): the steps of that
+     * conversation on the per-matrix path, a forward from the start or of fewer positions on the card again. 0: none */
+    int park;
+    int lm_mshyb;                       /* this layer-major prompt's staging: the hybrid layers' misses (q38cc_stage_table) */
     struct Q38CCPend { int k, slot; unsigned ticket; int ring, place; } *pend; int npend, cpend;   /* ring -2: a resident on its way to pool place `place` (q38cc_swap_init) */
     /* the swaps (q38cc_swap_init): pool_cap places with the spare ones, each place's bytes, the places and the
      * card's slots nobody holds */
@@ -1804,14 +1807,18 @@ static int q38cc_scratch(Q38CChain *ch, Model *m, int rows) {
     int Ep = c->ngram_heads * c->ngram_head_dim; if (Ep < 1) Ep = 1;
     size_t r = (size_t)rows;
     int need_rows = ch->rows < rows;
+    const int was = ch->rows;
     if (need_rows) ch->rows = rows;   /* kvd's stride follows */
-    if (!q38cc_bufs(ch, m, rows)) return 0;
+    /* A refusal leaves the rows as they were: the host's rows below are sized for them, and a later forward of fewer
+     * rows asks for no growth and writes there. An overcommitted card refused the 1024 rows reserved before the first
+     * request, and the first prompt's 35 wrote their n-gram rows into a host_emb never allocated (SIGSEGV, #3553). */
+    if (!q38cc_bufs(ch, m, rows)) { ch->rows = was; return 0; }
     if (need_rows) {
         float *hr = realloc(ch->host_routed, r * H * sizeof(float)), *he;
-        if (!hr) return 0;
+        if (!hr) { ch->rows = was; return 0; }
         ch->host_routed = hr;
         he = realloc(ch->host_emb, r * Ep * sizeof(float));
-        if (!he) return 0;
+        if (!he) { ch->rows = was; return 0; }
         ch->host_emb = he;
     }
     return 1;
@@ -1975,7 +1982,7 @@ static int q38cc_snap_take(Model *m, float **rec, float **conv, float *ple) {
  * at all (q38cc_forward checks it between chunks), so its state needs no copy to come back to */
 static int q38cc_one_chunk(Model *m, int n) {
     const Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
-    return ch && ch->ok && !ch->failed && n <= q38cc_rows_for_card(ch->dev);
+    return ch && ch->ok && !ch->failed && !ch->park && n <= q38cc_rows_for_card(ch->dev);
 }
 /* a served prompt longer than a call (q38_serve_prefill's segments): the K/V mirrors grown for all of it before its first
  * call, so the call that crosses their capacity does not read every row before it up from the host again (Qwen4-35B-A3B,
@@ -1985,7 +1992,7 @@ static void q38cc_kv_hint(Model *m, int need) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_KV_HINT"); on = !(e && *e == '0'); }
     Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
-    if (!on || !ch || !ch->ok || ch->failed || ch->conv || g_q38_mux_slots > 1 || cc_lost() || need <= ch->cap) return;
+    if (!on || !ch || !ch->ok || ch->failed || ch->park || ch->conv || g_q38_mux_slots > 1 || cc_lost() || need <= ch->cap) return;
     /* the capacity the calls' growths would end at (q38cc_mirror's steps), not the prompt's own: its answer's tokens
      * would grow them again at once (8 GB: 87936 positions, then 131072 at the first token, every row up again) */
     long long w = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);
@@ -7988,7 +7995,7 @@ static int q38cc_greedy_ok(Model *m, int S, int nlogits) {
     const int on = !(e && *e == '0');
     const Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
     const int max_s = m->mux_rows ? 16 : Q38_SPEC_ROWS;
-    return on && m->greedy_out && ch && ch->ok && !ch->failed && S <= max_s && nlogits >= 1 && nlogits <= S &&
+    return on && m->greedy_out && ch && ch->ok && !ch->failed && !ch->park && S <= max_s && nlogits >= 1 && nlogits <= S &&
            S <= q38cc_rows_for_card(ch->dev) && cc_pick_rows_ready();
 }
 /* A server's first long prompt grew the chain's buffers to a chunk's rows on its way: page-locked
@@ -8003,16 +8010,30 @@ static void q38cc_prewarm(Model *m) {
     if (!ch || !ch->ok || ch->failed || cc_lost()) return;
     Cfg *c = &m->c; const int CH = q38cc_rows_for_card(ch->dev), W = c->hc_width, H = c->hidden, C = c->hc_count;
     const double t0 = now_s();
-    int ok = q38cc_mirror(ch, m, 0) && q38cc_kvq_bufs(ch, m, CH, CH) && q38cc_scratch(ch, m, CH);
-    if (ok && m->mtp) ok = cc_reserve(&ch->hypd, (size_t)CH * W * 4, CC_DOWN);   /* q38cc_forward's want_streams */
-    if (ok && ch->dm_on && c->experts > 0) ok = q38cc_dm_bufs(ch, m);
-    if (ok && ch->mtp_on && m->mtp) ok = cc_reserve(&ch->fin, (size_t)CH * H * 4, CC_UP) && cc_reserve(&ch->ones, (size_t)CH * C * 4, CC_DEV);
-    if (ok) ok = cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN);
+    /* each asked for in turn, so that a refusal names it (#3553: an overcommitted 8 GB card said only that "a chunk's
+     * buffers" were not reserved, and its first request then found the card's memory refused) */
+    const char *what = NULL;
+    if (!q38cc_mirror(ch, m, 0)) what = "the K/V mirrors";
+    else if (!q38cc_kvq_bufs(ch, m, CH, CH)) what = "the 4-bit K/V's float16 reads";
+    else if (!q38cc_scratch(ch, m, CH)) what = "a chunk's buffers";
+    else if (m->mtp && !cc_reserve(&ch->hypd, (size_t)CH * W * 4, CC_DOWN)) what = "the streams' rows";   /* q38cc_forward's want_streams */
+    else if (ch->dm_on && c->experts > 0 && !q38cc_dm_bufs(ch, m)) what = "the routed experts' frame buffers";
+    else if (ch->mtp_on && m->mtp && !(cc_reserve(&ch->fin, (size_t)CH * H * 4, CC_UP) && cc_reserve(&ch->ones, (size_t)CH * C * 4, CC_DEV)))
+        what = "the MTP head's rows";
+    else if (!cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) what = "a prompt's end snapshot";
+    const int ok = !what;
     /* a pool that holds a part of the experts: a long prompt's layers will be hybrid, and its missed experts' bounce
      * (the staging's size in page-locked RAM) took 0.2 s of the first such prompt */
     if (ok && ch->promo_partial && ch->dm_stage && q38cc_lmh_on() && q38cc_ms_on() && cc_fetch_ready()) (void)q38cc_ms_ready(ch, m);
     const int loaded = ok && cc_preload();
-    if (!ok) { fprintf(stderr, "[chain] qwen38: a chunk's buffers not reserved before the first request; its prompt grows them\n"); return; }
+    if (!ok) {
+        size_t fr = 0, tot = 0;
+        if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
+        fprintf(stderr, "[chain] qwen38: memory for %s refused before the first request (a %d-row chunk, %.0f MiB free on the "
+                        "card); the first prompt asks again, and a card this full may leave the chain's requests to the "
+                        "per-matrix path (a lower --vram or --ctx leaves it room)\n", what, CH, fr / 1048576.0);
+        return;
+    }
     fprintf(stderr, "[chain] qwen38: a %d-row chunk's buffers reserved%s before the first request (%.0f ms)\n", CH,
             loaded ? " and the backend's kernels loaded" : "", (now_s() - t0) * 1e3);
 }
@@ -8625,6 +8646,14 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     /* a multiplexed step only through q38cc_mux_step (its rows' places in ch->mx_conv) */
     if (!g_cuda_chain || (m->mux_rows && !(ch && ch->mx_rows))) return 0;
     if (!ch || !ch->ok || ch->failed) return 0;
+    /* the card refused this conversation's memory (below): its steps on the per-matrix path, until a forward from the
+     * start or of fewer positions than were refused (another conversation, or a prefix of this one) */
+    if (ch->park) {
+        if (pos_base > 0 && pos_base + S >= ch->park) return 0;
+        fprintf(stderr, "[chain] qwen38: a forward at position %d after %d positions were refused: the chain tries the card again\n",
+                pos_base, ch->park);
+        ch->park = 0;
+    }
     ch->lz_h = NULL;   /* hyper_all is this forward's from here on */
     q38cc_lend_back(ch, m);   /* and the arena's end the last prompt borrowed the experts' again */
     if (S > Q38CC_DM_ROWS) { if (ch->hp_rows < (1 << 30)) ch->hp_rows += S; }
@@ -8656,13 +8685,36 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         fprintf(stderr, "[chain] qwen38: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
     }
-    if ((!mx && !q38cc_mirror(ch, m, pos_base + S)) || !q38cc_kvq_bufs(ch, m, S, rows) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
-        (nlogits > 2 && !cc_reserve(&ch->outd, (size_t)nlogits * V * 4, CC_DOWN)) ||
-        (mixed_h && !cc_reserve(&ch->find, (size_t)rows * H * 4, CC_DOWN))) {
-        fprintf(stderr, "[chain] qwen38: device memory for %d rows refused; the per-matrix path\n", rows);
-        q38cc_mirror_free(ch, c);   /* the chain stays off (failed): its mirrors would hold the card until the process ends */
-        ch->failed = 1;
-        return 0;
+    /* What the forward needs on the card and in page-locked memory, asked for one at a time: a refusal names its
+     * buffer, its size where it is known here and the card's free memory. One line for all of them ("device memory
+     * for 16 rows refused") left an 8 GB card's cause unsaid (#3553). The mirrors then go back to the card's free
+     * memory, and the chain sits this conversation out (park): its steps on the per-matrix path, the next one's on the
+     * card again. It was off for the rest of the process, every later request on the per-matrix path. Several
+     * conversations on the card (KV_SLOTS) leave it off, as before: their states are not this one's to rebuild. */
+    {
+        const char *what = NULL; size_t asked = 0; int pinned = 0;
+        if (!mx && !q38cc_mirror(ch, m, pos_base + S)) what = "the K/V mirrors";
+        else if (!q38cc_kvq_bufs(ch, m, S, rows)) what = "the 4-bit K/V's float16 reads";
+        else if (!q38cc_scratch(ch, m, rows)) what = "a chunk's buffers";
+        else if (want_streams && !cc_reserve(&ch->hypd, asked = (size_t)rows * W * 4, CC_DOWN)) { what = "the streams' rows"; pinned = 1; }
+        else if (nlogits > 2 && !cc_reserve(&ch->outd, asked = (size_t)nlogits * V * 4, CC_DOWN)) { what = "the rows' logits"; pinned = 1; }
+        else if (mixed_h && !cc_reserve(&ch->find, asked = (size_t)rows * H * 4, CC_DOWN)) { what = "the mixed rows"; pinned = 1; }
+        if (what) {
+            size_t fr = 0, tot = 0;
+            if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
+            const int all = (mx || ch->conv) != 0;
+            char sz[48] = "";
+            if (asked) snprintf(sz, sizeof sz, ", %.1f MiB", asked / 1048576.0);
+            fprintf(stderr, "[chain] qwen38: %s memory for %s refused (%d rows at %d positions%s; %.0f MiB free on the card); %s\n",
+                    pinned ? "page-locked" : "device", what, rows, pos_base + S, sz, fr / 1048576.0,
+                    all ? "the chain off, every step on the per-matrix path"
+                        : "this conversation on the per-matrix path, the next one on the card again (a lower --vram or --ctx "
+                          "leaves the chain room)");
+            q38cc_mirror_free(ch, c);   /* off or parked: its mirrors would hold the card the per-matrix path reads beside */
+            if (all) ch->failed = 1;
+            else ch->park = pos_base + S;
+            return 0;
+        }
     }
     Q38CCSrv *sv = NULL;   /* a decode step's pooled slots on the server's threads (q38cc_srv_of) */
     int pd = -1; double pd_t0 = 0;   /* a decode step's path for its pooled experts (q38cc_pd_begin) and its start */
@@ -8922,7 +8974,7 @@ static void q38cc_mtp_host(Model *m, int pos) {
 static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S, int pos_base, float *logit,
                           float *hidden, int settle, int *pick, float *pick_p) {
     Q38CChain *ch = q38cc_of(m);
-    if (!g_cuda_chain || !ch || !ch->ok || ch->failed || !ch->mtp_on || S < 1 || cc_lost()) return 0;
+    if (!g_cuda_chain || !ch || !ch->ok || ch->failed || ch->park || !ch->mtp_on || S < 1 || cc_lost()) return 0;
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, E = c->experts, V = c->vocab, L = c->layers;
     int half = c->rotary_dim / 2, R = c->idx_ratio > 0 ? c->idx_ratio : 1;
     Layer *l = &m->L[L];
