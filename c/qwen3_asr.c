@@ -671,6 +671,84 @@ static int load_text_model(Qwen3Asr *m) {
     return 0;
 }
 
+/* ---- the tokenizer.json a release without one implies (vocab.json + merges.txt) ---- */
+typedef struct { char *p; size_t n, cap; } Q3Buf;
+static void q3b_put(Q3Buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 1 << 16;
+        while (b->n + n + 1 > cap) cap *= 2;
+        b->p = (char *)realloc(b->p, cap);
+        if (!b->p) { fprintf(stderr, "qwen3_asr: out of memory building the tokenizer\n"); exit(1); }
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void q3b_cstr(Q3Buf *b, const char *s) { q3b_put(b, s, strlen(s)); }
+static void q3b_jstr(Q3Buf *b, const char *s, size_t n) {   /* a JSON string literal */
+    q3b_put(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { char e[2] = {'\\', (char)c}; q3b_put(b, e, 2); }
+        else if (c < 0x20) { char e[8]; snprintf(e, sizeof(e), "\\u%04x", c); q3b_put(b, e, 6); }
+        else q3b_put(b, (const char *)&s[i], 1);
+    }
+    q3b_put(b, "\"", 1);
+}
+/* {"model":{"type":"BPE","vocab":<vocab.json>,"merges":[...]},"added_tokens":[...]}: the
+ * vocabulary as the file holds it, the merges one a line (a "#version" first line skipped),
+ * the added tokens from tokenizer_config.json's added_tokens_decoder. NULL when vocab.json
+ * or merges.txt is missing. */
+static char *q3asr_tokenizer_json(const char *dir, long *out_n) {
+    char path[1200];
+    size_t vn = 0, mn = 0, cn = 0;
+    snprintf(path, sizeof(path), "%s/vocab.json", dir);
+    char *vocab = read_file(path, &vn);
+    snprintf(path, sizeof(path), "%s/merges.txt", dir);
+    char *merges = read_file(path, &mn);
+    if (!vocab || !merges) { free(vocab); free(merges); return NULL; }
+    Q3Buf b = {0};
+    q3b_cstr(&b, "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":");
+    q3b_put(&b, vocab, vn);
+    q3b_cstr(&b, ",\"merges\":[");
+    int first = 1;
+    for (char *line = merges, *stop = merges + mn; line < stop; ) {
+        char *nl = memchr(line, '\n', (size_t)(stop - line));
+        size_t len = nl ? (size_t)(nl - line) : (size_t)(stop - line);
+        size_t l = len;
+        if (l && line[l - 1] == '\r') l--;
+        if (l && !(line == merges && line[0] == '#')) {
+            if (!first) q3b_put(&b, ",", 1);
+            q3b_jstr(&b, line, l); first = 0;
+        }
+        line += len + 1;
+    }
+    q3b_cstr(&b, "]},\"added_tokens\":[");
+    snprintf(path, sizeof(path), "%s/tokenizer_config.json", dir);
+    char *cfg = read_file(path, &cn);
+    jval *root = cfg ? json_parse_checked(cfg) : NULL;
+    jval *dec = json_get(root, "added_tokens_decoder");
+    first = 1;
+    if (dec && dec->t == J_OBJ) for (int i = 0; i < dec->len; i++) {
+        jval *e = dec->kids[i], *c = json_get(e, "content");
+        char *idend = NULL;
+        long id = strtol(dec->keys[i], &idend, 10);
+        if (!c || c->t != J_STR || !c->str || !idend || *idend || id < 0) continue;
+        jval *sp = json_get(e, "special"), *nm = json_get(e, "normalized");
+        char head[64];
+        snprintf(head, sizeof(head), "%s{\"id\":%ld,\"content\":", first ? "" : ",", id);
+        q3b_cstr(&b, head);
+        q3b_jstr(&b, c->str, strlen(c->str));
+        q3b_cstr(&b, sp && sp->t == J_BOOL && sp->boolean ? ",\"special\":true" : ",\"special\":false");
+        q3b_cstr(&b, nm && nm->t == J_BOOL && nm->boolean ? ",\"normalized\":true}" : ",\"normalized\":false}");
+        first = 0;
+    }
+    q3b_cstr(&b, "]}");
+    if (root) json_free(root);
+    free(cfg); free(vocab); free(merges);
+    *out_n = (long)b.n;
+    return b.p;
+}
+
 static int load_model(Qwen3Asr *m) {
     int has_dir = m->model_dir[0] != 0;
     if (has_dir && load_config(m) < 0) return -1;
@@ -691,42 +769,25 @@ static int load_model(Qwen3Asr *m) {
         m->has_mmproj = 1;
     }
     if (has_dir) st_init(&m->S, m->model_dir); /* opens safetensors in dir */
-    char tok_path[1200];
-    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", m->model_dir);
-    FILE *tf = fopen(tok_path, "rb");
-    if (!tf) {
-        /* Fallback: generate tokenizer.json from vocab.json + merges.txt */
-        char vocab_path[1200], merges_path[1200], gen_path[1200];
-        snprintf(vocab_path, sizeof(vocab_path), "%s/vocab.json", m->model_dir);
-        snprintf(merges_path, sizeof(merges_path), "%s/merges.txt", m->model_dir);
-        snprintf(gen_path, sizeof(gen_path), "/tmp/opencode/qwen3_asr_tokenizer.json");
-        FILE *vf=fopen(vocab_path,"rb"), *mf=fopen(merges_path,"rb");
-        if (vf && mf) {
-            fclose(vf); fclose(mf);
-            char cmd[4096];
-            snprintf(cmd, sizeof(cmd),
-                "python3 -c \"import json,os\n"
-                "v=json.load(open('%s'))\n"
-                "m=[]\n"
-                "for i,l in enumerate(open('%s')):\n"
-                " l=l.rstrip('\\n')\n"
-                " if i==0 and l.startswith('#'): continue\n"
-                " if l: m.append(l)\n"
-                "tc=json.load(open('%s/tokenizer_config.json')) if os.path.exists('%s/tokenizer_config.json') else {}\n"
-                "at=tc.get('added_tokens_decoder',{})\n"
-                "added=[{'id':int(k),'content':v['content'],'single_word':v.get('single_word',False),'lstrip':v.get('lstrip',False),'rstrip':v.get('rstrip',False),'normalized':v.get('normalized',False),'special':v.get('special',False)} for k,v in sorted(at.items(),key=lambda x:int(x[0]))]\n"
-                "json.dump({'version':'1.0','model':{'type':'BPE','vocab':v,'merges':m},'added_tokens':added}, open('%s','w'))\n\" >/dev/null 2>&1",
-                vocab_path, merges_path, m->model_dir, m->model_dir, gen_path);
-            int rc = system(cmd);
-            (void)rc;
-            tf = fopen(gen_path, "rb");
-            if (tf) { fclose(tf); strncpy(tok_path, gen_path, sizeof(tok_path)-1); tf = fopen(tok_path, "rb"); }
-        } else {
-            if (vf) fclose(vf);
-            if (mf) fclose(mf);
+    if (has_dir) {
+        char tok_path[1200];
+        snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", m->model_dir);
+        FILE *tf = fopen(tok_path, "rb");
+        if (tf) { fclose(tf); tok_load(&m->tok, tok_path); m->tok_loaded = 1; }
+        else {
+            /* Qwen3-ASR's release has no tokenizer.json: the same document from its
+             * vocab.json, merges.txt and tokenizer_config.json, built here in memory */
+            long n = 0;
+            char *doc = q3asr_tokenizer_json(m->model_dir, &n);
+            if (doc) { tok_load_text(&m->tok, doc, n); m->tok_loaded = 1; }
         }
     }
-    if (tf) { fclose(tf); tok_load(&m->tok, tok_path); m->tok_loaded = 1; }
+    if (!m->tok_loaded) {
+        /* without it every token would come out as empty text */
+        fprintf(stderr, "qwen3_asr: no tokenizer: the model folder needs tokenizer.json, "
+                        "or vocab.json and merges.txt (--model DIR)\n");
+        return -1;
+    }
     if (m->has_mmproj) {
         if (load_audio_tower_gguf(m) < 0) return -1;
     } else {
