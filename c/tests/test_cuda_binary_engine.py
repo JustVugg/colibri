@@ -130,7 +130,7 @@ class CudaBinaryEngineTest(unittest.TestCase):
                 env = self.m.env_for_engine(a, "kimi")
             self.assertEqual(env["COLI_SYCL"], "1")
             self.assertEqual(env["SYCL_EXPERT_GB"], "12")
-            self.assertEqual(env["SYCL_DENSE"], "1")
+            self.assertNotIn("SYCL_DENSE", env)   # as CUDA_DENSE: only colibri.c reads it (#3246)
             self.assertEqual(env["COLI_SYCL_CHAIN"], "0")
             self.assertEqual(env["COLI_GPUS"], "0,1")
             self.assertEqual([k for k in env if k.startswith(("COLI_CUDA", "CUDA_")) and k != "CUDA_DEVICE_ORDER"], [])
