@@ -31,7 +31,19 @@ from family_registry import family_by_id  # noqa: E402
 from openai_server import APIServer, Engine, READY  # noqa: E402
 from test_openai_server import BlockingStream, FakeProcess  # noqa: E402
 
-AUDIO = b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(range(64))
+def pcm16_wav(rate=16000, channels=1, frames=64, width=2):
+    import io
+    import wave
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(bytes((i * 7) % 256 for i in range(frames * channels * width)))
+    return out.getvalue()
+
+
+AUDIO = pcm16_wav()
 
 
 def asr_process(on_write):
@@ -193,6 +205,23 @@ class TranscribeGateway(unittest.TestCase):
         code, err = self.error("/v1/audio/transcriptions", data, ctype)
         self.assertEqual(code, 400)
         self.assertEqual(self.engine.calls[-1][2]["response_format"], "verbose_json")
+
+    def test_only_16_bit_pcm_wav_reaches_the_engine(self):
+        self.serve(FakeAsrEngine())
+        body, _ = self.upload({}, pcm16_wav(rate=44100, channels=2))   # resampled by the engine
+        self.assertEqual(json.loads(body)["text"], "hello world")
+        for name, data in (("mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00" + bytes(64)),
+                           ("8-bit wav", pcm16_wav(width=1)),
+                           ("float wav", pcm16_wav()[:20] + (3).to_bytes(2, "little") +
+                            pcm16_wav()[22:34] + (32).to_bytes(2, "little") + pcm16_wav()[36:]),
+                           ("riff without fmt", b"RIFF\x04\x00\x00\x00WAVE")):
+            with self.subTest(audio=name):
+                data_, ctype = multipart({}, data)
+                code, err = self.error("/v1/audio/transcriptions", data_, ctype)
+                self.assertEqual(code, 400)
+                self.assertEqual(err["error"]["code"], "unsupported_audio_format")
+                self.assertIn("pcm_s16le", err["error"]["message"])
+        self.assertEqual(len(self.engine.calls), 1)
 
     def test_an_upload_without_a_file_is_the_callers_400(self):
         self.serve(FakeAsrEngine())

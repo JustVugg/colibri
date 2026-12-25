@@ -9042,6 +9042,26 @@ def engine_scores(engine):
 _PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
 
 
+def wav_pcm16_problem(audio):
+    """None for a RIFF/WAVE file of 16-bit PCM, what the speech engine reads (qwen3_asr_audio.h);
+    otherwise why not, for the caller's 400. Only the header: the engine reads the samples."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return "not a WAV file"
+    pos = 12
+    while pos + 8 <= len(audio):
+        name, size = audio[pos:pos + 4], int.from_bytes(audio[pos + 4:pos + 8], "little")
+        if name == b"fmt ":
+            if size < 16 or pos + 24 > len(audio):
+                return "a WAV file with a short fmt chunk"
+            fmt = int.from_bytes(audio[pos + 8:pos + 10], "little")
+            bits = int.from_bytes(audio[pos + 22:pos + 24], "little")
+            if fmt != 1 or bits != 16:
+                return f"a WAV file of format {fmt} with {bits}-bit samples, not 16-bit PCM"
+            return None
+        pos += 8 + size + (size & 1)
+    return "a WAV file without a fmt chunk"
+
+
 def engine_transcribes(engine):
     """True when the engine announced transcribe=1 and can serve audio transcription."""
     return getattr(engine, "transcribes", False) is True
@@ -11773,6 +11793,13 @@ class APIHandler(BaseHTTPRequestHandler):
         audio = bytes(upload["data"])
         if not audio:
             raise APIError(400, "Empty audio file.", "file")
+        problem = wav_pcm16_problem(audio)
+        if problem:
+            # the engine reads 16-bit PCM WAV, any rate and channel count (it resamples to
+            # 16 kHz mono); anything else is the caller's to convert, not the engine's failure
+            raise APIError(400, f"The audio is {problem}: send 16-bit PCM WAV, for example "
+                                "ffmpeg -i input.mp3 -ac 1 -ar 16000 -c:a pcm_s16le output.wav",
+                           "file", "unsupported_audio_format")
         filename = str(upload.get("filename") or "audio.wav")
         response_format = str(body.get("response_format") or "json").lower()
         if response_format not in ("json", "text", "verbose_json"):
