@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "hypothesis": "Where the layer cache lacks part of a step's experts, reading each once, beside the compute, makes a prompt come sooner than reading them in token order, with the same logits.",
+  "commit": "ed1a9ff53063df47dc1a01aba5eda7ba3c859ee6",
+  "model": "Qwen3.6-35B-A3B, int4 experts in groups of 64 and an int8 trunk, its first 8 layers of 40",
+  "command": "SNAP=<model> N_NEW=33 COLI_LOOKUP=0 COLI_TEMP=0 OMP_NUM_THREADS=8 [Q36_EXPERT_JOBS=0] ./qwen36 64 4 prompt-ram.txt",
+  "prompt_hash": "b166801f1300eec7c1da7234c2fee9d6b7f25d6556bdc0d0c5c5dd367c361ce2",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 7940HX with Radeon Graphics, 8 CPUs in the container",
+    "ram": "15.2 GiB in the virtual machine",
+    "storage": "tmpfs: the model in RAM, as fast as a disk can be",
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "Q36_EXPERT_JOBS"
+  ],
+  "baseline": {
+    "config": {
+      "case": "a prompt of 494 tokens, then 33 tokens",
+      "cache_slots_per_layer": 64,
+      "storage": "tmpfs: the model in RAM, as fast as a disk can be",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "N_NEW": "33",
+      "COLI_LOOKUP": "0",
+      "COLI_TEMP": "0",
+      "OMP_NUM_THREADS": "8",
+      "Q36_EXPERT_JOBS": "0"
+    },
+    "samples": {
+      "tok_s": [
+        109.73,
+        110.44,
+        111.21
+      ],
+      "decode_tok_s": [
+        30.92,
+        30.08,
+        29.23
+      ],
+      "ttft_s": [
+        4.502,
+        4.473,
+        4.442
+      ],
+      "request_s": [
+        5.537,
+        5.537,
+        5.537
+      ],
+      "expert_reads": [
+        10871,
+        10871,
+        10871
+      ]
+    },
+    "median_tok_s": 110.44,
+    "quality": {
+      "method": "the text of every counted run and its logits (DUMP) are the same bytes in both arms",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-expert-jobs-2026-12-23/session-1/ram.txt",
+      "sha256": "a7833bceeee9608f751b3cf1fef975886f784e93705c001679d243920b89f560"
+    }
+  },
+  "trial": {
+    "config": {
+      "case": "a prompt of 494 tokens, then 33 tokens",
+      "cache_slots_per_layer": 64,
+      "storage": "tmpfs: the model in RAM, as fast as a disk can be",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "N_NEW": "33",
+      "COLI_LOOKUP": "0",
+      "COLI_TEMP": "0",
+      "OMP_NUM_THREADS": "8",
+      "Q36_EXPERT_JOBS": "unset (on)"
+    },
+    "samples": {
+      "tok_s": [
+        575.76,
+        553.19,
+        524.97
+      ],
+      "decode_tok_s": [
+        29.48,
+        29.68,
+        28.43
+      ],
+      "ttft_s": [
+        0.858,
+        0.893,
+        0.941
+      ],
+      "request_s": [
+        1.943,
+        1.971,
+        2.066
+      ],
+      "expert_reads": [
+        2231,
+        2231,
+        2231
+      ]
+    },
+    "median_tok_s": 553.19,
+    "quality": {
+      "method": "the text of every counted run and its logits (DUMP) are the same bytes in both arms",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-expert-jobs-2026-12-23/session-1/ram.txt",
+      "sha256": "a7833bceeee9608f751b3cf1fef975886f784e93705c001679d243920b89f560"
+    }
+  },
+  "outcome": "improvement"
+}

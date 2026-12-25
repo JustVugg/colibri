@@ -1323,6 +1323,17 @@ GQ_EXACT_FN static void gq_ublk(int t, const uint8_t *b, int8_t *w, float *sw, f
             vst1q_s8(w + 128 * c + 96 + 16 * h, vreinterpretq_s8_u8(vshrq_n_u8(q, 6)));
         }
         return; }
+    case GQ_Q2_0: {
+        /* element 4k+r is in bits 2r of code byte k: the four pairs of 16 bytes, stored
+         * interleaved by vst4q, are the 64 elements in order */
+        const uint8x16_t v = vld1q_u8(b + 2), m3 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+        uint8x16x4_t e;
+        e.val[0] = vsubq_u8(vandq_u8(v, m3), one);
+        e.val[1] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 2), m3), one);
+        e.val[2] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 4), m3), one);
+        e.val[3] = vsubq_u8(vshrq_n_u8(v, 6), one);
+        vst4q_u8((uint8_t *)w, e);
+        gq_set_g(sw, mw, 0, 4, gq_f16(gq_rd16(b)), 0.f); return; }
     default: break;
     }
 #endif
@@ -2663,7 +2674,44 @@ GQ_EXACT_FN static int gq_row_512(float *y, int ystride, const gq_act *a, const 
     }
 }
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+/* Q2_0 times S activation rows, each block unpacked straight into the product: code byte k
+ * holds elements 4k..4k+3, the four of int32 lane k of a sdot, so the lanes, the scales and
+ * the order of the float sums are gq_dot_i8's on the unpacked row, and so are the bits. */
+static void gq_dot_q2_0_neon(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) {
+    static const uint8_t pick[64] = {  0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3,  4, 4, 4, 4,  5, 5, 5, 5,  6, 6, 6, 6,  7, 7, 7, 7,
+                                       8, 8, 8, 8,  9, 9, 9, 9, 10,10,10,10, 11,11,11,11, 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15 };
+    static const int8_t shift[16] = { 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6 };
+    const uint8x16_t i0 = vld1q_u8(pick), i1 = vld1q_u8(pick + 16), i2 = vld1q_u8(pick + 32), i3 = vld1q_u8(pick + 48);
+    const int8x16_t sh = vld1q_s8(shift); const uint8x16_t m3 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+    for (int s0 = 0; s0 < S; s0 += 4) {
+        const int n = S - s0 < 4 ? S - s0 : 4;
+        float32x4_t vacc[4]; for (int s = 0; s < n; s++) vacc[s] = vdupq_n_f32(0.f);
+        for (int64_t b = 0; b < I / 64; b++) {
+            const uint8_t *blk = row + b * 18; const float d = gq_f16(gq_rd16(blk));
+            const uint8x16_t c = vld1q_u8(blk + 2);
+            #define GQ_Q2W(IDX) vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshlq_u8(vqtbl1q_u8(c, IDX), sh), m3), one))
+            const int8x16_t w0 = GQ_Q2W(i0), w1 = GQ_Q2W(i1), w2 = GQ_Q2W(i2), w3 = GQ_Q2W(i3);
+            #undef GQ_Q2W
+            for (int s = 0; s < n; s++) {
+                const int8_t *x = xq + (int64_t)(s0 + s) * I + b * 64;
+                const float *dv = dx + (int64_t)(s0 + s) * (I / 32) + 2 * b;
+                const int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(x)), p1 = vdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(x + 16));
+                const int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w2, vld1q_s8(x + 32)), p3 = vdotq_s32(vdupq_n_s32(0), w3, vld1q_s8(x + 48));
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p0), d * dv[0]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p1), d * dv[0]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p2), d * dv[1]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p3), d * dv[1]);
+            }
+        }
+        for (int s = 0; s < n; s++) y[(int64_t)(s0 + s) * ystride] = vaddvq_f32(vacc[s]);
+    }
+}
+#endif
 static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint8_t *row, int t, int I) {
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (t == GQ_Q2_0 && I % 64 == 0) { gq_dot_q2_0_neon(y, ystride, row, a->q, a->d, I, a->S); return; }
+#endif
 #ifdef GQ_VNNI512
     if (t == GQ_Q2_0 && I % 64 == 0 && a->l4) { gq_dot_q2_0_512(y, ystride, row, a, I); return; }
     if (gq_row_512(y, ystride, a, row, t, I)) return;

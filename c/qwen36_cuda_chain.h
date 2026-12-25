@@ -111,6 +111,8 @@ typedef struct {
     int kv_slot, pend_books, pend_n, pend_pb, pend_slot;
     CcBuf *csd;   /* cs on the device: every RoPE of a step reads it there, not over the bus */
     CcBuf *kg, *vg;   /* a long step's window over a ring: its rows before the step and the step's (q36cc_attention) */
+    CcBuf *gpick;     /* Q36_GREEDY_CARD: each logit row's argmax and its probability, two words a row */
+    unsigned long long greedy_rows;
     CcBuf *agb, *lat, *latd;   /* Muse Spark: the attention gate's rows, the experts' input rows */
     float *host_routed;
     /* the routed experts in the frame (q36cc_dm_*): the tier's residents on this device by
@@ -240,6 +242,23 @@ static void q36cc_end_request(Q36CChain *ch) {
 }
 
 static void q36cc_dm_flush_books(Q36CChain *ch, Model *m);
+
+/* Q36_GREEDY_CARD (default on; 0 = the logits down as before): a greedy step's rows leave only their
+ * argmax on the card (cc_pick_rows, the lowest index on a tie, as argmax_first), not their logits:
+ * Qwen3.6's 248,320 floats a row over the bus and the host's scan. The caller asks with m->greedy_out;
+ * Muse Spark's logits are scaled and capped on the host (q36_logits_out), so it keeps them. */
+static int q36cc_greedy_ok(Model *m, int S, int nlogits) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q36_GREEDY_CARD"); on = !(e && *e == '0'); }
+    const Q36CChain *ch = g_cuda_chain ? q36cc_of(m) : NULL;
+#ifdef COLI_SYCL
+    /* The caller and the chain must agree to allocate host logits. Neither
+     * half of a split vocabulary can pick the global winner on its own. */
+    if (ch && ch->t_lm1) return 0;
+#endif
+    return on && m->greedy_out && !m->c.muse && ch && ch->ok && !ch->failed && ch->gpick &&
+           S <= Q36_SPEC_ROWS && nlogits >= 1 && nlogits <= S && cc_pick_rows_ready();
+}
 
 /* on unless COLI_CUDA_CHAIN=0: the chain took 34 -> 59 tok/s of decode on Qwen3.6-35B int4-g64, 85 with its
  * routed experts in the frame (an RTX PRO 4000); q36cc_setup declines where it cannot run */
@@ -753,6 +772,8 @@ static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
     }
     if (ok && m->kv_ring && cc_attn_wr_ready())   /* the device's rings: a long step's window, linear */
         ok = cc_reserve(&ch->kg, (r + c->window) * kvo * q36cc_kves(), CC_DEV) && cc_reserve(&ch->vg, (r + c->window) * kvo * q36cc_kves(), CC_DEV);
+    if (ok && cc_pick_rows_ready())
+        ok = cc_reserve(&ch->gpick, (size_t)Q36_SPEC_ROWS * 8, CC_DOWN);
     return ok;
 }
 /* n of the host's K or V elements from idx (q36_kv_es() bytes each, q36_kv16) into a mirror at
@@ -1959,6 +1980,19 @@ static int q36cc_split_setup(Q36CChain *ch) {
                 ch->dev, other, ch->dev, other);
     return 1;
 }
+static int q36cc_head_split_wanted(void) {
+    const char *e = getenv("Q36_SYCL_HEAD_SPLIT");
+    return !e || strcmp(e, "0") != 0;
+}
+
+static void q36cc_join_head(float *out, int rows, int vocab, int v0, const float *left, const float *right) {
+    const int v1 = vocab - v0;
+    for (int r = 0; r < rows; r++) {
+        memcpy(out + (size_t)r * vocab, left + (size_t)r * v0, (size_t)v0 * sizeof(float));
+        memcpy(out + (size_t)r * vocab + v0, right + (size_t)r * v1, (size_t)v1 * sizeof(float));
+    }
+}
+
 /* Two cards (the experts split, q36cc_split_setup): lm_head split by vocabulary. Rows [0, v0) on the first card (a
  * tensor of their own beside the whole head the tier placed there, which the paths outside the chain keep), the rest
  * on the second; v0 a multiple of 1024 near half, so that each card's blocks and tiles of outputs fall where the whole
@@ -1969,7 +2003,8 @@ static void q36cc_head_setup(Q36CChain *ch, Model *m) {
     const QW *w = &m->lm_head;
     const int V = m->c.vocab, I = m->c.hidden, v0 = (V / 2 + 1023) / 1024 * 1024;
     const char *why = NULL;
-    if (!ch->t_lm) why = "it is not on the card";
+    if (!q36cc_head_split_wanted()) why = "Q36_SYCL_HEAD_SPLIT=0";
+    else if (!ch->t_lm) why = "it is not on the card";
     else if (!w->q || !w->sc || w->q8r16 || w->q4 || w->h || w->gq || w->hd || w->I != I || w->O != V) why = "not the int8 rows the card's head was made from";
     else if (v0 < 1024 || v0 >= V) why = "too few rows";
     else if (!(ch->t_lm0 = (ColiCudaTensor *)qt_lmhead_part(w->q, w->sc, I, V, 0, v0, ch->dev)) ||
@@ -3186,11 +3221,12 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
      * buffers (LFM3-VL-2B on CUDA: 48 ms such a prompt of 484 tokens, 34 one of 483 after) */
     int srows = rows;
     if (srows > ch->rows) { srows = 64; while (srows < rows) srows *= 2; if (srows > CH) srows = CH; if (srows < rows) srows = rows; }
+    const int greedy = !logit && !lf && !ch->mx_rows && q36cc_greedy_ok(m, S, nlogits);
     if (!mirror_ok || !q36cc_scratch(ch, m, srows) || (lf && !cc_reserve(&ch->lfd, (size_t)L * 3 * D * sizeof(float), CC_DOWN)) ||
         (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN)) ||
         (nlogits > 1 && (!cc_reserve(&ch->fin, (size_t)nlogits * D * sizeof(float), CC_DEV) ||
                          !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
-                         !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN)))) {
+                         (!greedy && !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN))))) {
         q36cc_dm_flush_books(ch, m);
         size_t fr = 0, tot = 0;
         coli_cuda_mem_info(ch->dev, &fr, &tot);
@@ -3435,7 +3471,8 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
                  q36cc_mm(ch, ch->t_lm, &m->lm_head, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
-                 cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab);
+                 (greedy ? cc_pick_rows(ch->out, (size_t)dst * c->vocab, ch->gpick, c->vocab, lo_n)
+                         : cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab));
         }
         double t0 = tm_now();
         ok = ok && cc_submit(0);
@@ -3494,15 +3531,16 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         }
 #ifdef COLI_SYCL
         if (last && ch->t_lm1) {   /* two cards: each row's two parts */
-            const int V = c->vocab, v0 = ch->head_v0, v1 = V - v0;
-            const float *o0 = (const float *)cc_ptr(ch->outd), *o1 = (const float *)cc_ptr(ch->outd2);
-            for (int r = 0; r < nlogits; r++) {
-                memcpy(logit + (size_t)r * V, o0 + (size_t)r * v0, (size_t)v0 * sizeof(float));
-                memcpy(logit + (size_t)r * V + v0, o1 + (size_t)r * v1, (size_t)v1 * sizeof(float));
-            }
+            q36cc_join_head(logit, nlogits, c->vocab, ch->head_v0,
+                            (const float *)cc_ptr(ch->outd), (const float *)cc_ptr(ch->outd2));
         } else
 #endif
-        if (last) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
+        if (last && greedy) {
+            const int *pk = (const int *)cc_ptr(ch->gpick);
+            for (int r = 0; r < nlogits; r++) m->greedy_out[r] = pk[2 * r];
+            m->greedy_done = 1;
+            ch->greedy_rows += (unsigned long long)nlogits;
+        } else if (last) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
     }
     ch->kv_slot = 0;
     q36cc_dm_end(ch);
@@ -3647,4 +3685,7 @@ static void q36cc_report(Model *m) {
     if (ch->hp_follows)
         fprintf(stderr, "[chain] qwen36: the host pool followed the residents before %llu prompt chunks: %llu experts joined it, "
                         "%llu left it, %.1f ms\n", ch->hp_follows, ch->hp_joined, ch->hp_left, ch->hp_ms);
+    if (ch->greedy_rows)
+        fprintf(stderr, "[chain] qwen36: %llu greedy rows picked on the card, no logits down (Q36_GREEDY_CARD=0: the logits)\n",
+                ch->greedy_rows);
 }

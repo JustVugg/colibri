@@ -131,8 +131,9 @@ void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int
 /* a GGUF expert of another ggml type as the card's MXFP4 slot (w1's codes, its scales, w2's codes, its scales) */
 void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst);
 
-/* The GPU path as a library the engine loads at run time (Windows: nemochonk_hip.dll, built by hipcc, which a MinGW
- * engine cannot link; Linux: libnemochonk_gpu.so, to check the same loader with CUDA). Its one export, nc_gpu_open,
+/* The GPU path as a library the engine loads at run time (Windows: nemochonk_cuda.dll built by nvcc with MSVC, or
+ * nemochonk_hip.dll built by hipcc, neither of which a MinGW engine can link; Linux: libnemochonk_gpu.so, to check the
+ * same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
 #define NC_GPU_ABI 4

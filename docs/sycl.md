@@ -368,6 +368,13 @@ context, an expert on neither card, or a GGUF's experts keep the host path, said
 one and 68.49, 68.60, 68.58 through the host, the 1,000-token text identical in all twelve runs; the device waits 4.1 ms a token on
 two cards against 6.8 on one. Two cards were faster than one for the first time: +3.2% on 1,000 tokens.
 
+With `COLI_SYCL_CHAIN_SPLIT=1`, Qwen3.6 can split experts independently of the output head.
+Set `Q36_SYCL_HEAD_SPLIT=0` to keep the whole vocabulary on the first card. Eligible greedy
+steps then use the GPU token picker by default. Set `Q36_GREEDY_CARD=0` for host selection.
+With `Q36_SYCL_HEAD_SPLIT=1` (the default), a supported split head sends both halves of each
+row to the host in vocabulary order. Selection sees all scores and ties go to the lowest
+token ID. An ineligible head stays whole. These settings do not enable the two-card chain.
+
 **Stage 2a, the prompt chunk and the head** (`20261219-chk22`). A prompt chunk's routed experts split the same way (`moe_join`:
 card 1 runs the grouped GEMMs of its experts' slots and stores its rows into card 0's buffer in slot order, a put of more than 32,768 words
 spread over several work-groups; card 0 sums in rank order), and `lm_head` is split by vocabulary (`qt_lmhead_part`: rows

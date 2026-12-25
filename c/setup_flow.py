@@ -427,7 +427,8 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
+                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage; "
+                           "nemochonk_cuda.dll and nemochonk)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -751,7 +752,7 @@ def choose_backend(hw, family, tc, requested="auto", exclude=(), gpus="auto"):
             sm = setup_hw.compute_cap_sm(card.get("compute_cap"))
             if requested == "cuda" or (sm is not None and sm >= WINDOWS_CUDA_FLOOR):
                 detail = f" (compute {card['compute_cap']})" if card.get("compute_cap") else ""
-                where = "coli_cuda.dll beside the engine" if here else \
+                where = f"{windows_cuda_dll(family.id)} beside the engine" if here else \
                     f"the release's CUDA backend ({RELEASE_CUDA_WIN32})"
                 decision.update(backend="cuda", gpu=card["name"],
                                 reason=f"{nvidia_name(card)}{detail} with {where}")
@@ -943,10 +944,10 @@ def binary_links(path, needles):
 
 def binary_backends(path):
     """The GPU backends the binary was built with: none for a CPU build; a Windows
-    release engine can have both (CUDA through coli_cuda.dll, Vulkan)."""
+    release engine can have both (CUDA through coli_cuda.dll, or nemochonk_cuda.dll for nemochonk, Vulkan)."""
     found = set()
     # libcuda.so.1: the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package) opens the driver by name
-    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"libamdhip64", b"libcuda.so.1")):
+    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"nemochonk_cuda.dll", b"libamdhip64", b"libcuda.so.1")):
         found.add("cuda")
     if binary_links(path, (b"libsycl.so",)):
         found.add("sycl")       # SYCL=1: the Intel GPU build (it links the oneAPI runtime)
@@ -971,7 +972,7 @@ def prebuilt_runs(family, backend, directory=None):
     if backend == "vulkan":
         return os.path.isfile(os.path.join(os.path.dirname(path), "shaders", "qmatmul.spv"))
     if backend == "cuda" and host_os() == "win32":   # the engine loads its backend at run time
-        return os.path.isfile(os.path.join(os.path.dirname(path), "coli_cuda.dll"))
+        return os.path.isfile(os.path.join(os.path.dirname(path), windows_cuda_dll(family.id)))
     return True
 
 
@@ -979,20 +980,28 @@ def prebuilt_runs(family, backend, directory=None):
 RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
-#: deepseek_v4, whose DLLs are their own, and nemochonk, whose kernels have no DLL yet (Linux only) (inkling's bf16 matrices come through the DLL's
-#: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
-#: and newer plus compute_120 PTX.
+#: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
+#: ink_ops table); nemochonk's kernels are a DLL of their own too, nemochonk_cuda.dll
+#: (windows_cuda_dll), in the same package. And the oldest card the DLLs run on:
+#: CUDA_ARCH=portable is SASS for sm_80 and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide", "qwen_image")
+                        "olmoe", "laya", "gliner_decide", "qwen_image", "nemochonk")
 WINDOWS_CUDA_FLOOR = 80
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
 #: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, v2.2.0's no
-#: qwenimage.exe and v2.4.0's no ergo.exe. With such a release the engine stays on Vulkan.
+#: qwenimage.exe, v2.4.0's no ergo.exe and none up to v2.4.0 nemochonk.exe. With such a release the engine
+#: stays on Vulkan (nemochonk, which has no Vulkan path, on the CPU).
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
                       "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
-                      "qwen_image": "2.2.0", "ergo": "2.4.0"}
+                      "qwen_image": "2.2.0", "ergo": "2.4.0", "nemochonk": "2.4.0"}
+
+
+def windows_cuda_dll(family_id):
+    """The library a Windows CUDA engine loads beside it at run time: coli_cuda.dll (backend_loader.c), but
+    nemochonk's own kernels from nemochonk_cuda.dll (nemochonk.c's nc_gpu_load)."""
+    return "nemochonk_cuda.dll" if family_id == "nemochonk" else "coli_cuda.dll"
 
 
 def prebuilt_vulkan(family, tc):
@@ -2551,7 +2560,7 @@ def cuda_unused(cfg):
     if host_os() == "win32":
         if family.id not in WINDOWS_CUDA_ENGINES or sms[0] is None or sms[0] < WINDOWS_CUDA_FLOOR:
             return None
-        where = "coli_cuda.dll beside the engine"
+        where = f"{windows_cuda_dll(family.id)} beside the engine"
     else:
         floor = CUDA_ENGINES.get(family.id, {}).get("min_compute")
         if family.id not in CUDA_ENGINES or any(floor and sm is not None and sm < floor for sm in sms):

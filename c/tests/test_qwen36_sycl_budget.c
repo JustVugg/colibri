@@ -161,7 +161,66 @@ static int split_policy(void) {
     return 1;
 }
 
+/* A split expert tier can still have the entire vocabulary on one card.
+ * With a split head, step_ex must allocate logits for both halves instead. */
+static int greedy_head_policy(void) {
+    Model m = model();
+    CcBuf pick = {0};
+    ColiCudaTensor half = {0};
+    Q36CChain ch = {.ok=1, .split=1, .gpick=&pick};
+    int ids[3], saved = g_cuda_chain;
+    m.cchain = &ch;
+    m.greedy_out = ids;
+    setenv("Q36_GREEDY_CARD", "1", 1);
+    g_cuda_chain = 1;
+    int ok = q36cc_greedy_ok(&m, 1, 1) && q36cc_greedy_ok(&m, 3, 3);
+    ch.t_lm1 = &half;
+    ok = ok && !q36cc_greedy_ok(&m, 1, 1) && !q36cc_greedy_ok(&m, 3, 3);
+    g_cuda_chain = saved;
+
+    unsetenv("Q36_SYCL_HEAD_SPLIT");
+    ok = ok && q36cc_head_split_wanted();
+    setenv("Q36_SYCL_HEAD_SPLIT", "0", 1);
+    ok = ok && !q36cc_head_split_wanted();
+    setenv("Q36_SYCL_HEAD_SPLIT", "1", 1);
+    ok = ok && q36cc_head_split_wanted();
+    unsetenv("Q36_SYCL_HEAD_SPLIT");
+
+    /* Unequal halves, winners on each card, then a tie across cards. */
+    const float left[]  = {1, 9,  3, 2,  -1, 0};
+    const float right[] = {7, 2, 1,  1, 2, 8,  0, -2, -3};
+    const float whole[] = {1, 9, 7, 2, 1,  3, 2, 1, 2, 8,  -1, 0, 0, -2, -3};
+    const int expected[] = {1, 4, 1};
+    float joined[15];
+    q36cc_join_head(joined, 3, 5, 2, left, right);
+    if (memcmp(joined, whole, sizeof(whole))) return 0;
+    /* Compare the split host result to the fake backend's whole-head picker. */
+    const int ops0 = fake_chain_ops, picks0 = fake_pick_rows;
+    if (!cc_init(0)) return 0;
+    CcBuf *full = cc_buf(sizeof(whole), CC_DEV);
+    CcBuf *picks = cc_buf(3 * 8, CC_DOWN);
+    if (full && picks) {
+        memcpy(full->d, whole, sizeof(whole));
+        ok = ok && cc_pick_rows(full, 0, picks, 5, 3);
+        for (int i = 0; ok && i < 3; i++)
+            ok = argmax_first(joined + 5 * i, 5) == expected[i] &&
+                 ((const int *)cc_ptr(picks))[2 * i] == expected[i];
+    } else ok = 0;
+    cc_free(full);
+    cc_free(picks);
+    cc_shutdown();
+    ok = ok && fake_chain_ops == ops0 + 1 && fake_pick_rows == picks0 + 3;
+    /* The admission test independently checks that it submitted no work. */
+    fake_chain_ops = ops0;
+    fake_pick_rows = picks0;
+    return ok;
+}
+
 int main(void) {
+    if (!greedy_head_policy()) {
+        puts("FAIL qwen36_sycl_budget: greedy selection with a split vocabulary");
+        return 1;
+    }
     if (!split_policy()) {
         puts("FAIL qwen36_sycl_budget: SYCL split default or opt-in");
         return 1;

@@ -30,6 +30,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
   Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
   tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano on NVIDIA cards under Windows (#3558).** The CUDA package for Windows
+  (`windows-x86_64-cuda.zip`) carries `nemochonk.exe` and `nemochonk_cuda.dll`: the engine's own kernels, built
+  by nvcc with MSVC (`make nemochonk-cuda-dll`), which `nemochonk.exe` built with `CUDA_DLL=1` loads at start,
+  as the other engines load `coli_cuda.dll`. Before, Windows had only the HIP library for AMD cards, and Mistral 5
+  Nano ran on the CPU with an NVIDIA card.
+  - `coli setup` and `coli doctor` know the library, `colibri launch` fetches the engine's own package, which
+    carries it (and no Vulkan, which the engine does not have), and runs it on CUDA without measuring Vulkan first.
+  - The engine packages of `colibri launch` carry `nemochonk` on every system, as the release archives do.
+  - A library that is there but does not load (the CUDA runtime missing beside it) is named with what it needs.
+  - Every commit's Windows CUDA check builds the library and the engine.
 - **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
@@ -330,6 +340,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `q_head_dim` and `o_in` now have to agree with `head_dim` the way the attention uses them; a container whose
   numbers disagree stops at load and names the field, where before it showed up later as a weight shape error or
   as wrong output. Containers from `tools/convert_qwen36.py` and GGUF files already agree.
+- **`make cuda-test` on cards of 33 to 64 multiprocessors (an RTX 4070 has 46).** `gemv_sk_part_test` still expected an int8
+  matrix's inputs to split until its blocks fill the multiprocessors twice; since the split-K threshold was tightened they
+  split when the blocks are fewer than the multiprocessors. `ENVIRONMENT.md` says so too, and that `COLI_CUDA_SK_PART` is
+  on by default.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
