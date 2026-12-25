@@ -193,6 +193,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **qwen38 on an integrated GPU whose memory holds the whole model.** With a GGUF model that fits, the dense chain is
+  on and the expert tier takes every routed expert, whatever the number of compute units. On a Radeon 780M,
+  Qwen4-35B-A3B IQ3_XXS reads a 3.5K-token prompt at 171 tok/s instead of 71 and decodes at 21.7 instead of 16.2.
 - **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
   tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
   shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
