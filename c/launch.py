@@ -992,8 +992,9 @@ class StageUI:
         pass
 
 
-def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_sources=None, out=print):
-    """Set up what `choice` says, serve it, open the access; then the monitor when `tui`."""
+def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_sources=None, out=print, make_view=None):
+    """Set up what `choice` says, serve it, open the access; then the monitor when `tui`. make_view(title, stages):
+    another view of the stages than the terminal's (the desktop app's page: ui/app.py)."""
     import setup_flow
     hub_sources = hub_sources if hub_sources is not None else {}
     if choice.get("access") == "cloudflare" and not choice.get("api_key"):
@@ -1024,7 +1025,8 @@ def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_
         free = next_free_port(port + 1)
         out(f"port {port} is taken by another program: using {free}")
         choice["port"] = port = free
-    view = screens.Stages(model_words(choice, hub_sources), STAGES, live=tui and screens.interactive())
+    view = (make_view(model_words(choice, hub_sources), STAGES) if make_view else
+            screens.Stages(model_words(choice, hub_sources), STAGES, live=tui and screens.interactive()))
     try:
         view.stage("engine", "looking at this computer")
         model_id = entry_of(choice, hub_sources)

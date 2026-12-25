@@ -59,6 +59,25 @@ turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 to
 DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
 accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
 
+Measured on machine E of the README (an i5-10500H laptop, 32 GB DDR4, a GTX 1650 with 4 GB), UD-Q4_K_XL
+through `coli serve`, temperature 0, thinking off per request, 200-token answers, warm page cache,
+decode tok/s:
+
+| | UD-Q4_K_XL |
+|---|---|
+| CPU | 9.1-11.1 |
+| Vulkan, the dense chain on the card | 10.2-11.7 |
+
+On the CPU the server was answering 35.5 s after launch, 4.38 GB resident as loaded and a 22.6 GB peak
+with the expert cache full. With Vulkan the card held the whole dense chain (2.01 GiB) and a tier of
+175 experts (489 MiB), 3,568 MiB of its 4 GiB in all, with 4,780 more experts in a 9.5 GiB host pool the
+device reads over PCIe; the peak was 21.3 GB. The card did not raise the warm speed; it removed the
+dips: on the CPU two answers fell to 3.6 and 4.4 tok/s when their experts missed the cache and came
+from the disk, and no measured answer with the card fell below 7.97. Thinking was turned off per
+request (`chat_template_kwargs: {"enable_thinking": false}`): served with `--no-think` alone the model
+still reasoned through the API, the 200 tokens went to `reasoning_content` and `content` came back
+empty. It answers in Spanish correctly and fluently, which the checkpoint's card does not claim.
+
 **The official FP8 with our int4-g64 experts.** `tools/convert_qwen38_experts_int4.py` converts Qwen4's FP8
 checkpoint as it does Qwen3.8's ([below](#routed-experts-as-int4-g64)): on machine D it wrote the 10,240
 experts in 232 s, 16.9 GiB (1.69 MiB an expert against 3.00 MiB in FP8), with a relative L2 error of 11-13%
