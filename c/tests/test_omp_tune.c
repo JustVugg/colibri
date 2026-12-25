@@ -71,26 +71,68 @@ static int test_windows_hybrid_records(void)
 #endif
 
 #ifdef _OPENMP
+typedef struct {
+    char base[256];
+    char proc_path[512];
+    char max_path[512];
+} CgroupFixture;
+
+static int cgroup_fixture_setup(CgroupFixture *f, const char *cpu_max_content)
+{
+    snprintf(f->base, sizeof(f->base), "test_omp_cg_XXXXXX");
+    if (!mkdtemp(f->base)) {
+        perror("cgroup fixture: mkdtemp");
+        return 1;
+    }
+    snprintf(f->proc_path, sizeof(f->proc_path), "%s/proc", f->base);
+    snprintf(f->max_path, sizeof(f->max_path), "%s/cpu.max", f->base);
+    FILE *fp = fopen(f->proc_path, "w");
+    if (!fp) {
+        perror("cgroup fixture: fopen proc");
+        rmdir(f->base);
+        return 1;
+    }
+    int err = (fputs("0::/\n", fp) == EOF);
+    if (fclose(fp) != 0 || err) {
+        perror("cgroup fixture: write proc");
+        remove(f->proc_path);
+        rmdir(f->base);
+        return 1;
+    }
+    fp = fopen(f->max_path, "w");
+    if (!fp) {
+        perror("cgroup fixture: fopen cpu.max");
+        remove(f->proc_path);
+        rmdir(f->base);
+        return 1;
+    }
+    err = (fputs(cpu_max_content, fp) == EOF);
+    if (fclose(fp) != 0 || err) {
+        perror("cgroup fixture: write cpu.max");
+        remove(f->max_path);
+        remove(f->proc_path);
+        rmdir(f->base);
+        return 1;
+    }
+    setenv("COLIBRI_CGROUP_ROOT", f->base, 1);
+    setenv("COLIBRI_PROC_CGROUP", f->proc_path, 1);
+    return 0;
+}
+
+static void cgroup_fixture_teardown(const CgroupFixture *f)
+{
+    unsetenv("COLIBRI_CGROUP_ROOT");
+    unsetenv("COLIBRI_PROC_CGROUP");
+    remove(f->max_path);
+    remove(f->proc_path);
+    rmdir(f->base);
+}
+
 static int test_cgroup_cpu_quota_bound(void)
 {
-    char base[256];
-    snprintf(base, sizeof(base), "test_omp_cg_XXXXXX");
-    if (!mkdtemp(base)) return 0;
-    char proc_path[512], max_path[512];
-    snprintf(proc_path, sizeof(proc_path), "%s/proc", base);
-    snprintf(max_path, sizeof(max_path), "%s/cpu.max", base);
-    FILE *fp = fopen(proc_path, "w");
-    if (!fp) { rmdir(base); return 0; }
-    fputs("0::/\n", fp);
-    fclose(fp);
-    fp = fopen(max_path, "w");
-    if (!fp) { remove(proc_path); rmdir(base); return 0; }
+    CgroupFixture cg;
     /* 1.0 core quota: 100000 us / 100000 us */
-    fputs("100000 100000\n", fp);
-    fclose(fp);
-
-    setenv("COLIBRI_CGROUP_ROOT", base, 1);
-    setenv("COLIBRI_PROC_CGROUP", proc_path, 1);
+    if (cgroup_fixture_setup(&cg, "100000 100000\n")) return 1;
     unsetenv("OMP_NUM_THREADS");
     unsetenv("COLI_NO_OMP_TUNE");
 
@@ -105,11 +147,7 @@ static int test_cgroup_cpu_quota_bound(void)
         fail = 1;
     }
 
-    unsetenv("COLIBRI_CGROUP_ROOT");
-    unsetenv("COLIBRI_PROC_CGROUP");
-    remove(max_path);
-    remove(proc_path);
-    rmdir(base);
+    cgroup_fixture_teardown(&cg);
     return fail;
 }
 #else
@@ -232,18 +270,24 @@ int main(void)
     fail |= test_probe_pick();
     fail |= test_team_from();
 
-    unsetenv("OMP_NUM_THREADS");
-    unsetenv("COLI_NO_OMP_TUNE");
-    omp_set_num_threads(logical);
-    coli_omp_tune_threads("test");
-    int got = omp_get_max_threads();
-    int perf = coli_performance_cores();   /* a hybrid CPU's P-cores, else 0 */
-    int team = perf > 0 && perf < physical ? perf : physical;
-    int want = team > 0 && team < logical ? team : logical;
-    if (got != want) {
-        fprintf(stderr, "default sizing: got %d threads, want %d (physical=%d performance=%d logical=%d)\n",
-                got, want, physical, perf, logical);
+    CgroupFixture unlimited_cg;
+    if (cgroup_fixture_setup(&unlimited_cg, "max 100000\n")) {
         fail = 1;
+    } else {
+        unsetenv("OMP_NUM_THREADS");
+        unsetenv("COLI_NO_OMP_TUNE");
+        omp_set_num_threads(logical);
+        coli_omp_tune_threads("test");
+        int got = omp_get_max_threads();
+        int perf = coli_performance_cores();   /* a hybrid CPU's P-cores, else 0 */
+        int team = perf > 0 && perf < physical ? perf : physical;
+        int want = team > 0 && team < logical ? team : logical;
+        if (got != want) {
+            fprintf(stderr, "default sizing: got %d threads, want %d (physical=%d performance=%d logical=%d)\n",
+                    got, want, physical, perf, logical);
+            fail = 1;
+        }
+        cgroup_fixture_teardown(&unlimited_cg);
     }
 
     int sentinel = logical > 1 ? logical - 1 : 1;
