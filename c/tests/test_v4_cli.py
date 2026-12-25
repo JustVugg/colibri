@@ -508,6 +508,10 @@ class V4CliTest(unittest.TestCase):
         --vram / --auto-tier resolve COLI_CUDA, skipped when COLI_VK_TIER_HOST=0
         disables the host pool, and never overwrite an explicit user value."""
         directory, root = self.make_model()
+        # the cap is a GGUF import's (#3394): the model here counts as one
+        gguf = mock.patch.object(self.cli, "v4_gguf_checkpoint", return_value=True)
+        gguf.start()
+        self.addCleanup(gguf.stop)
         base = dict(
             model=str(root), ngen=8, temp=None, ram=0, ctx=0,
             gpu=None, vram=0, auto_tier=False, no_tune_profile=True,
