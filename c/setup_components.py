@@ -9,7 +9,7 @@ packages of their own, one per system and GPU backend:
     colibri-engine-<version>-linux-x86_64-vulkan.tar.gz            Vulkan and the CPU
     colibri-engine-<version>-linux-aarch64-cuda13-<engine>.tar.gz  CUDA for GB10 (DGX Spark), Vulkan, the CPU
     colibri-engine-<version>-windows-x86_64-vulkan.zip             Vulkan and the CPU
-    colibri-engine-<version>-windows-x86_64-cuda-<engine>.zip      CUDA through coli_cuda.dll, Vulkan, the CPU
+    colibri-engine-<version>-windows-x86_64-cuda-<engine>.zip      CUDA through coli_cuda.dll (nemochonk: nemochonk_cuda.dll), Vulkan, the CPU
     colibri-engine-<version>-macos-arm64-metal.tar.gz              Metal and the CPU
 
 (a CUDA engine carries the backend for every architecture it was built for, about 100 MB compressed: those come one
@@ -308,7 +308,8 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
     integrated GPU against the CPU, Vulkan against CUDA on Windows); the entry runs each of them.
 
     Linux: an NVIDIA card the CUDA package was built for, with a driver at least its minimum, takes CUDA where the
-    engine has a CUDA path; else a Vulkan GPU takes Vulkan; else the CPU. Windows takes Vulkan unless CUDA is asked for:
+    engine has a CUDA path; else a Vulkan GPU takes Vulkan; else the CPU. Windows takes Vulkan unless CUDA is asked for
+    or the engine's package has no Vulkan (nemochonk's):
     under the WDDM driver every kernel launch went through the driver and CUDA ran a decode step in 84 ms where Vulkan,
     which submits a step's work at once, took 15 (Qwen4 Q8 on an RTX PRO 4500). macOS: the Metal package; the engines
     use the Apple GPU where they have a Metal path."""
@@ -353,8 +354,9 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
                 out["reason"] = (f"the CUDA package needs NVIDIA driver {minimum} or newer, and this one is "
                                  f"{card.get('driver') or 'unknown'}: update the driver for CUDA")
                 continue
-            if windows and requested == "auto":
-                if vk and "vulkan" in (entry.get("backends") or []):   # the same package runs both: measured
+            # (a package with no Vulkan, nemochonk's, has nothing to measure CUDA against: CUDA)
+            if windows and requested == "auto" and "vulkan" in (entry.get("backends") or []):
+                if vk:   # the same package runs both: measured
                     out.update(entry=entry, backend="vulkan", gpu=vk.get("name"), candidates=["vulkan", "cuda"],
                                reason=f"{card.get('name')}: Vulkan and CUDA, the faster measured here")
                     return out

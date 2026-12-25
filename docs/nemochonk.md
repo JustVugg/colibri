@@ -138,9 +138,27 @@ make -C c nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031   (a s
 (16 GB of RAM, so the experts come from the SSD) the first tokens are the CPU's, and `coli serve`
 answers pictures there as well (the tower's products on the card).
 
+## NVIDIA on Windows
+
+The release's `colibri-<version>-windows-x86_64-cuda.zip` has `nemochonk.exe` with
+`nemochonk_cuda.dll`, the same kernels built by nvcc with MSVC as a library the engine loads at
+start (a MinGW engine cannot link nvcc's objects, as for the other engines' `coli_cuda.dll`), and
+the CUDA runtime beside them; `coli.cmd setup` then picks CUDA for an NVIDIA card of compute
+capability 8.0 and newer. To build them, with the CUDA toolkit and MSVC as in
+[windows.md](windows.md#nvidia-gpu-optional-via-runtime-dll):
+
+```
+make -C c nemochonk.exe CUDA_DLL=1
+make -C c nemochonk-cuda-dll CUDA_ARCH=portable   (a shell with vcvars64)
+```
+
+and copy `cudart64_12.dll` from the toolkit's `bin` folder beside them. The library has no
+OpenMP, as `coli_cuda.dll`: the experts it stages for the card are copied on one thread. A
+library that is there but does not load is named with what it needs.
+
 ## Not yet
 
-- No Vulkan or Metal path, and no CUDA build for Windows.
+- No Vulkan or Metal path.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 

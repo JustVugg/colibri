@@ -645,7 +645,8 @@ jobs:
   # cudart64_12.dll is all they need). Unpacked next to windows-x86_64.zip's engines
   # it replaces those eleven, and coli setup / coli chat turn CUDA on for an NVIDIA card
   # it runs on. A separate archive because the DLL is large and only an NVIDIA card
-  # can use it.
+  # can use it. nemochonk.exe comes with nemochonk_cuda.dll, its own kernels, which it
+  # loads the same way (#3558).
   # windows-2022 and CUDA 12.8.1: the pins of ci.yml's windows-cuda-build, which builds
   # the same files on every commit (the toolkit refuses windows-latest's MSVC).
   cuda-windows:
@@ -676,16 +677,18 @@ jobs:
         run: |
           cd c
           make cuda-dll CUDA_ARCH=portable
+          # nemochonk's kernels, its own library (nemochonk.exe loads it as the others load coli_cuda.dll)
+          make nemochonk-cuda-dll CUDA_ARCH=portable
           # the real <engine>.exe targets of c/Makefile (as ci.yml's windows-cuda-build)
-          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
+          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
           make cuda-dsv4-dll CUDA_ARCH=portable DSV4_TC=0
           make cuda-dsv4-dg-dll DSV4_TC=0
-          ls -l coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe
+          ls -l coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe
       - name: Package
         shell: bash
         run: |
           mkdir -p dist/pkg
-          cp c/coli_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/hy4_flash.exe c/ergo.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe c/qwenimage.exe dist/pkg/
+          cp c/coli_cuda.dll c/nemochonk_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/hy4_flash.exe c/ergo.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe c/qwenimage.exe c/nemochonk.exe dist/pkg/
           cp "$CUDA_PATH"/bin/cudart64_*.dll dist/pkg/
           printf '%s\r\n' \
             "colibri ${TAG}: the CUDA backend for Windows" \
@@ -693,10 +696,11 @@ jobs:
             "Unpack these files into the folder of colibri-${TAG}-windows-x86_64.zip, next to" \
             "coli.cmd, replacing colibri.exe, glm53.exe, qwen36.exe, qwen38.exe," \
             "kimi_k3.exe, deepseek_v41.exe, hy4_flash.exe, ergo.exe, mimo.exe, inkling.exe, olmoe.exe, laya.exe," \
-            "gliner_decide.exe and qwenimage.exe. They are the same engines with CUDA added; coli setup then" \
-            "picks CUDA for an NVIDIA card." \
+            "gliner_decide.exe, qwenimage.exe and nemochonk.exe. They are the same engines with CUDA added; coli" \
+            "setup then picks CUDA for an NVIDIA card. nemochonk.exe (Mistral 5 Nano) loads its own kernels," \
+            "nemochonk_cuda.dll, the others coli_cuda.dll." \
             "" \
-            "coli_cuda.dll runs on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
+            "coli_cuda.dll and nemochonk_cuda.dll run on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
             "A100, H100 and later) with an NVIDIA driver for CUDA 12. Older cards keep" \
             "Vulkan. cudart64_12.dll is NVIDIA's CUDA runtime, redistributed with it." \
             "" \
@@ -712,13 +716,13 @@ jobs:
           mkdir -p verify && cd verify
           7z x ../dist/colibri-${TAG}-windows-x86_64-cuda.zip > /dev/null
           ls -l
-          for f in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe README-CUDA.txt; do
+          for f in coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe README-CUDA.txt; do
             test -f $f || { echo "FAIL: $f missing from the CUDA package"; exit 1; }
           done
           # the DLL links the runtime that is beside it, and the engines neither CUDA
           # nor Vulkan: they load coli_cuda.dll (backend_loader.c) and the Vulkan loader
           # at run time
-          for d in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll; do
+          for d in coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll; do
             rt=$(objdump -p $d | sed -n 's/.*DLL Name: \(cudart64_[0-9]*\.dll\).*/\1/p')
             test -n "$rt" && test -f "$rt" || { echo "FAIL: $d's runtime ($rt) is not in the package"; exit 1; }
           done
@@ -728,7 +732,9 @@ jobs:
           fi
           # inkling.exe's bf16 matrices go through the DLL's ink_ops table (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q coli_cuda_ink_ops || { echo "FAIL: coli_cuda.dll does not export coli_cuda_ink_ops"; exit 1; }
-          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 hy4_flash ergo mimo inkling olmoe laya gliner_decide qwenimage; do
+          # nemochonk.exe's kernels go through the one function its library exports (nemochonk.h's NcGpu)
+          objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open || { echo "FAIL: nemochonk_cuda.dll does not export nc_gpu_open"; exit 1; }
+          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 hy4_flash ergo mimo inkling olmoe laya gliner_decide qwenimage nemochonk; do
             deps=$(objdump -p $e.exe | grep 'DLL Name')
             if echo "$deps" | grep -qiE 'cudart|vulkan|coli_cuda'; then echo "FAIL: $e.exe links $deps"; exit 1; fi
           done
@@ -737,11 +743,13 @@ jobs:
           sys.path.insert(0, "../c")
           from doctor import windows_backend_dll
           from setup_flow import binary_backends
-          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage"):
+          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage", "nemochonk"):
               image = open(e + ".exe", "rb").read()
-              if windows_backend_dll(image) != "coli_cuda.dll" or binary_backends(e + ".exe") != {"cuda", "vulkan"}:
-                  sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL + Vulkan build")
-          print("OK: colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide load coli_cuda.dll and carry Vulkan")
+              # nemochonk: its own library and no Vulkan path
+              dll, backends = ("nemochonk_cuda.dll", {"cuda"}) if e == "nemochonk" else ("coli_cuda.dll", {"cuda", "vulkan"})
+              if windows_backend_dll(image) != dll or binary_backends(e + ".exe") != backends:
+                  sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL build that loads {dll} ({', '.join(sorted(backends))})")
+          print("OK: the engines load coli_cuda.dll and carry Vulkan, nemochonk loads nemochonk_cuda.dll")
           PYCHK
       - name: Engine package
         shell: bash

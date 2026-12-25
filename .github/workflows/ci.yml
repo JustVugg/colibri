@@ -2404,8 +2404,14 @@ jobs:
           # plus PTX, one file for the 30xx, 40xx and 50xx cards (#1405). The
           # runner cannot execute it; the artifact below is for the people who
           # can, until the release ships it.
-          # --threads 0: nvcc compiles the portable fatbin's five architectures at once
-          NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable
+          # --threads 0: nvcc compiles the portable fatbin's five architectures at once. Its device link then
+          # fails now and then with "nvlink fatal: Could not read file ...tmpxft..._dlink.reg.c" (#3551 on
+          # 2026-12-24, as the DeepSeek V4 DLLs below): once more one target at a time
+          NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable || {
+            echo "cuda-dll failed with --threads 0; building it again one target at a time"
+            rm -f coli_cuda.dll coli_cuda.lib coli_cuda.exp
+            make cuda-dll CUDA_ARCH=portable
+          }
           test -f coli_cuda.dll || { echo "cuda-dll reported success but produced no DLL" >&2; exit 1; }
           ls -l coli_cuda.dll
           echo "coli_cuda.dll built (MSVC host, portable gencode)"
@@ -2462,8 +2468,35 @@ jobs:
           make qwenimage.exe CUDA_DLL=1
           test -f qwenimage.exe || { echo "qwenimage CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "qwenimage.exe built against the DLL loader"
+          # nemochonk's kernels are its own: nemochonk.exe loads them from nemochonk_cuda.dll (the next step)
+          make nemochonk.exe CUDA_DLL=1
+          test -f nemochonk.exe || { echo "nemochonk CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          grep -aq nemochonk_cuda.dll nemochonk.exe || { echo "nemochonk.exe does not look for nemochonk_cuda.dll" >&2; exit 1; }
+          echo "nemochonk.exe built against its library's loader"
           # the table inkling.exe's ink_cuda_* forward through (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q "coli_cuda_ink_ops" || { echo "coli_cuda.dll does not export coli_cuda_ink_ops" >&2; exit 1; }
+      - name: make nemochonk-cuda-dll (nemochonk's kernels, nvcc + MSVC host, as the release ships it)
+        shell: msys2 {0}
+        run: |
+          cd c
+          # the same nemochonk_cuda.cu that Linux links into nemochonk (CUDA=1) or loads as libnemochonk_gpu.so,
+          # with MSVC as nvcc's host compiler; nemochonk.exe takes its one export, nc_gpu_open (#3558)
+          # (the same nvlink failure as cuda-dll's now and then with --threads 0: once more one target at a time)
+          NVCC_APPEND_FLAGS="--threads 0" make nemochonk-cuda-dll CUDA_ARCH=portable || {
+            echo "nemochonk-cuda-dll failed with --threads 0; building it again one target at a time"
+            rm -f nemochonk_cuda.dll nemochonk_cuda.lib nemochonk_cuda.exp
+            make nemochonk-cuda-dll CUDA_ARCH=portable
+          }
+          test -f nemochonk_cuda.dll || { echo "nemochonk-cuda-dll reported success but produced no DLL" >&2; exit 1; }
+          objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open || { echo "nemochonk_cuda.dll does not export nc_gpu_open" >&2; exit 1; }
+          deps=$(objdump -p nemochonk_cuda.dll | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u | tr '\n' ' ')
+          echo "nemochonk_cuda.dll imports: $deps"
+          for x in $deps; do
+            case "$x" in
+              cudart64_12.dll|nvcuda.dll|kernel32.dll|ucrtbase.dll|user32.dll|advapi32.dll|ws2_32.dll|shell32.dll|ole32.dll|vcruntime140*.dll|msvcp140*.dll|api-ms-win-*) ;;
+              *) echo "nemochonk_cuda.dll needs $x, which the Windows CUDA package does not carry" >&2; exit 1 ;;
+            esac
+          done
       - name: make cuda-dsv4-dll and cuda-dsv4-dg-dll (DeepSeek V4, as the release ships them)
         shell: msys2 {0}
         run: |
@@ -2509,6 +2542,7 @@ jobs:
           retention-days: 30
           path: |
             c/coli_cuda.dll
+            c/nemochonk_cuda.dll
             c/coli_cuda_dsv4.dll
             c/coli_cuda_dsv4_dg.dll
             c/cudart64_*.dll
@@ -2526,6 +2560,7 @@ jobs:
             c/laya.exe
             c/gliner_decide.exe
             c/qwenimage.exe
+            c/nemochonk.exe
 
   python:
     name: Python tests
