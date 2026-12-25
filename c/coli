@@ -3951,6 +3951,145 @@ def cmd_serve(a):
             elif ours: os.unlink(pidfile)
         except OSError: pass
 
+GATEWAY_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _install_gateway_stop_signals(stop_event):
+    """Install SIGTERM/SIGBREAK/SIGINT handlers that set stop_event."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    previous = {}
+
+    def _handler(signum, frame):
+        stop_event.set()
+
+    for sig_name in ("SIGTERM", "SIGBREAK", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.signal(sig, _handler)
+        except (OSError, ValueError):
+            pass
+
+    def restore():
+        for sig, previous_handler in previous.items():
+            try:
+                signal.signal(sig, previous_handler)
+            except (OSError, ValueError):
+                pass
+
+    return restore
+
+
+def _gateway_preflight(registry):
+    """Cheap pre-switch model validation for ModelSupervisor.preflight."""
+    import model_registry
+
+    def preflight(spec):
+        def engine_exists(_artifact):
+            engine_path = engine_for(spec.path)
+            return bool(engine_path) and os.path.exists(engine_path)
+
+        model_registry.preflight_spec(
+            spec, roots=registry.roots, engine_exists=engine_exists)
+
+    return preflight
+
+
+def _serve_gateway(server, stop_event):
+    """Run serve_forever until stop_event; always stop supervisor/children."""
+    def _watch():
+        stop_event.wait()
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+
+    watcher = threading.Thread(target=_watch, name="coli-gateway-stop", daemon=True)
+    watcher.start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        watcher.join(timeout=5.0)
+
+
+def cmd_gateway(a):
+    """opt-in multi-model OpenAI-compatible gateway (explicit registry, not serve)."""
+    import model_backend, model_gateway, model_manager, model_registry
+    config_path = os.path.abspath(os.path.expanduser(a.config))
+    if not os.path.isfile(config_path):
+        sys.exit(f"{C.yel}gateway config not found:{C.r} {config_path}")
+    if a.port < 0 or a.port > 65535:
+        sys.exit(f"{C.yel}invalid --port:{C.r} {a.port} (must be 0-65535)")
+    if a.max_queue < 1:
+        sys.exit(f"{C.yel}invalid --max-queue:{C.r} must be at least 1")
+    if a.queue_timeout <= 0:
+        sys.exit(f"{C.yel}invalid --queue-timeout:{C.r} must be positive")
+    if a.load_timeout <= 0:
+        sys.exit(f"{C.yel}invalid --load-timeout:{C.r} must be positive")
+    if a.drain_timeout < 0:
+        sys.exit(f"{C.yel}invalid --drain-timeout:{C.r} must not be negative")
+    if a.idle_timeout < 0:
+        sys.exit(f"{C.yel}invalid --idle-timeout:{C.r} must not be negative (0 disables)")
+    api_key = a.api_key or None
+    if a.host not in GATEWAY_LOOPBACK_HOSTS and not api_key:
+        sys.exit(f"{C.yel}refusing to bind {a.host} beyond localhost without an API key{C.r}\n"
+                 "  pass --api-key or set COLI_API_KEY")
+    roots = tuple(a.models_dir) if a.models_dir else (os.getcwd(),)
+    try:
+        registry = model_registry.load_config(config_path, roots=roots)
+    except ValueError as error:
+        sys.exit(f"{C.yel}invalid model manager config:{C.r} {error}")
+    enabled = registry.list()
+    if not enabled:
+        sys.exit(f"{C.yel}gateway config has no enabled models:{C.r} {config_path}")
+    factory = model_backend.ServeBackendFactory(log_dir=a.log_dir)
+    supervisor = model_manager.ModelSupervisor(
+        registry, factory, preflight=_gateway_preflight(registry),
+        idle_timeout=a.idle_timeout, max_queue=a.max_queue,
+        queue_timeout=a.queue_timeout, load_timeout=a.load_timeout,
+        drain_timeout=a.drain_timeout)
+    allowed_hosts = tuple(getattr(a, "allowed_host", ()) or ())
+    cors_origins = (model_gateway.cors_origin_list(a.cors_origin)
+                    if getattr(a, "cors_origin", None) else None)
+    try:
+        server = model_gateway.create_gateway_server(
+            registry, supervisor, host=a.host, port=a.port, api_key=api_key,
+            allowed_hosts=allowed_hosts, cors_origins=cors_origins)
+    except (ValueError, OSError) as error:
+        try:
+            supervisor.shutdown()
+        except Exception:
+            pass
+        sys.exit(f"{C.yel}gateway cannot start:{C.r} {error}")
+    actual_port = server.server_address[1]
+    shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
+    if ":" in shown and not shown.startswith("["):
+        shown = f"[{shown}]"
+    ids = ", ".join(spec.id for spec in enabled)
+    print(f"  gateway: http://{shown}:{actual_port}/v1  models: {ids}", flush=True)
+    print(f"  health: http://{shown}:{actual_port}/health  config: {config_path}", flush=True)
+    stop_event = threading.Event()
+    restore = _install_gateway_stop_signals(stop_event)
+    try:
+        _serve_gateway(server, stop_event)
+    finally:
+        restore()
+    return 0
+
+
 def _proc_state(pid):
     """The state letter of `pid` (R, S, Z, ...), None when it cannot be read.
     Linux: /proc/<pid>/stat, after the command name. Elsewhere (macOS, the BSDs:
@@ -4784,6 +4923,34 @@ def _build_parser():
     ps.add_argument("--allowed-host",action="append",
         default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS","").split(",") if h.strip()],
         help="additional Host header accepted by the DNS-rebinding guard; repeat as needed")
+    pg=sub.add_parser("gateway",
+                      help="opt-in multi-model OpenAI-compatible gateway from an explicit JSON registry")
+    pg.add_argument("--config", required=True, metavar="FILE",
+                    help="JSON model registry config (explicit enabled entries; not all-on-disk discovery)")
+    pg.add_argument("--models-dir", action="append", default=[], metavar="DIR",
+                    help="root directory containing configured model paths; repeatable (default: current directory)")
+    pg.add_argument("--host", default="127.0.0.1",
+                    help="bind address (a non-loopback bind requires --api-key or COLI_API_KEY)")
+    pg.add_argument("--port", type=int, default=8000)
+    pg.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"),
+                    help="require this Bearer/x-api-key from clients (default: COLI_API_KEY)")
+    pg.add_argument("--idle-timeout", type=float, default=None,
+                    help="unload an idle model after N seconds; 0 disables (default: 600, env COLI_IDLE_TIMEOUT)")
+    pg.add_argument("--max-queue", type=int, default=None,
+                    help="bounded transition queue length (default: 8, env COLI_MAX_QUEUE)")
+    pg.add_argument("--queue-timeout", type=float, default=None,
+                    help="seconds a request may wait for a transition (default: 300, env COLI_QUEUE_TIMEOUT)")
+    pg.add_argument("--load-timeout", type=float, default=None,
+                    help="seconds to wait for a child model load (default: 900, env COLI_LOAD_TIMEOUT)")
+    pg.add_argument("--drain-timeout", type=float, default=None,
+                    help="seconds to drain disconnected backend turns before hard-stop (default: 45, env COLI_DRAIN_TIMEOUT)")
+    pg.add_argument("--log-dir", default=None, metavar="DIR",
+                    help="directory for per-model child log files (default: system temp/colibri-model-manager-logs)")
+    pg.add_argument("--allowed-host", action="append",
+                    default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS", "").split(",") if h.strip()],
+                    help="additional Host header accepted by the DNS-rebinding guard; repeatable (or '*' to accept any)")
+    pg.add_argument("--cors-origin", action="append", default=None,
+                    help="allowed browser origin for the CSRF/CORS guard; repeatable; plain values replace the default list, +ORIGIN adds to it")
     pcluster=sub.add_parser("cluster", help="run the local-cluster control plane or an expert worker")
     cluster_sub=pcluster.add_subparsers(dest="cluster_cmd")
     pcoord=cluster_sub.add_parser("coordinator", help="serve worker registration and discovery")
@@ -4941,11 +5108,22 @@ def parse_cli_args(argv=None, ap=None):
             a.queue_timeout = _parse_env_float("COLI_QUEUE_TIMEOUT", 300.0, "--queue-timeout", ap)
         if a.kv_slots is None:
             a.kv_slots = _parse_env_int("COLI_KV_SLOTS", 1, "--kv-slots", ap)
+    if a.cmd == "gateway":
+        if a.max_queue is None:
+            a.max_queue = _parse_env_int("COLI_MAX_QUEUE", 8, "--max-queue", ap)
+        if a.queue_timeout is None:
+            a.queue_timeout = _parse_env_float("COLI_QUEUE_TIMEOUT", 300.0, "--queue-timeout", ap)
+        if a.idle_timeout is None:
+            a.idle_timeout = _parse_env_float("COLI_IDLE_TIMEOUT", 600.0, "--idle-timeout", ap)
+        if a.load_timeout is None:
+            a.load_timeout = _parse_env_float("COLI_LOAD_TIMEOUT", 900.0, "--load-timeout", ap)
+        if a.drain_timeout is None:
+            a.drain_timeout = _parse_env_float("COLI_DRAIN_TIMEOUT", 45.0, "--drain-timeout", ap)
     if a.cmd == "cluster" and getattr(a, "cluster_cmd", None) == "worker":
         if a.port is None:
             a.port = _parse_env_int("CLUSTER_WORKER_PORT", 9100, "--port", ap)
     if hasattr(a, "policy") and a.policy is None:
-        if a.cmd is not None and a.cmd not in ("setup", "start", "status", "logs", "ui", "mcp") and not (
+        if a.cmd is not None and a.cmd not in ("setup", "start", "status", "logs", "ui", "mcp", "gateway") and not (
             a.cmd == "cluster" and getattr(a, "cluster_cmd", None) != "worker"
         ):
             a.policy = _parse_env_policy("COLI_POLICY", "quality", ap)
@@ -4963,7 +5141,8 @@ def main():
     a = parse_cli_args(argv, ap)
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"gateway":cmd_gateway,
+             "stop":cmd_stop_all,"bench":cmd_bench,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
     if a.cmd in ("launch","key","presets"):
         sys.exit(launch.run(a))

@@ -27,6 +27,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `run "<prompt>"` | One-shot generation for the given prompt (positional, may be multi-word). |
 | `chat` | Interactive REPL chat. |
 | `serve` | Start the OpenAI-compatible HTTP server. |
+| `gateway --config FILE` | Opt-in multi-model OpenAI-compatible gateway: explicit enabled registry, on-demand loading/switching, idle unloading. See [model-manager.md](model-manager.md). |
 | `web` | `serve`, and the chat UI in front of it (`ui/server.py`, on the API's port + 790), opened in the browser. |
 | `ui` | The chat UI alone, against a `coli serve` that is already running (`--backend`, default `$COLIBRI_BACKEND` or `http://127.0.0.1:8000`; `--port`, default `8790`). See [ui/README.md](../ui/README.md). |
 | `tui` | The chat in the terminal (`colibri-tui`), on a running `coli serve` (`--attach URL`) or on one it starts for `--model`. See [tui.md](tui.md). |
@@ -80,6 +81,24 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `--max-queue` | `$COLI_MAX_QUEUE` or `8` | Max queued requests. |
 | `--queue-timeout` | `$COLI_QUEUE_TIMEOUT` or `300` | Seconds a request may wait. |
 | `--kv-slots` | `$COLI_KV_SLOTS` or `1` | Independent KV conversation slots (→ `KV_SLOTS`). |
+
+**`gateway`** (no common flags: models come from the JSON registry config)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config FILE` | required | JSON model registry of explicit enabled entries. |
+| `--models-dir DIR` | current directory (repeatable) | Root directory containing configured model paths. |
+| `--host` | `127.0.0.1` | Bind address; a non-loopback bind requires an API key. |
+| `--port` | `8000` | Listen port (`0` picks an ephemeral port). |
+| `--api-key` | `$COLI_API_KEY` | Require this Bearer / `x-api-key` token from clients. |
+| `--idle-timeout` | `$COLI_IDLE_TIMEOUT` or `600` | Unload an idle resident model after N seconds; `0` disables. |
+| `--max-queue` | `$COLI_MAX_QUEUE` or `8` | Bounded transition queue length. |
+| `--queue-timeout` | `$COLI_QUEUE_TIMEOUT` or `300` | Seconds a queued request may wait before its transition commits. |
+| `--load-timeout` | `$COLI_LOAD_TIMEOUT` or `900` | Seconds to wait for a child model load. |
+| `--drain-timeout` | `$COLI_DRAIN_TIMEOUT` or `45` | Seconds to drain disconnected backend turns before hard-stop. |
+| `--log-dir DIR` | system temp `colibri-model-manager-logs` | Directory for per-model child log files. |
+| `--allowed-host` | `$COLI_ALLOWED_HOSTS` or none (repeatable) | Additional Host header accepted by the DNS-rebinding guard. |
+| `--cors-origin` | built-in loopback/desktop origins (repeatable) | Allowed browser Origin for the CSRF/CORS guard; `+ORIGIN` adds to the defaults. |
 
 **`setup`** (no common flags: `--model` here is a catalog id, not a directory)
 

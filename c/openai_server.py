@@ -29,6 +29,7 @@ import v4_dsml                      # vendored DeepSeek V4 DSML reference primit
 import v41_dsml                     # ...and V4.1's, whose tag names differ by a space
 import image_engine                 # the qwenimage serve protocol, PNG and request rules
 import power                        # the machine's watts and each turn's joules, when joules is installed
+from idle_engine import IdleEngineLifecycle, IdleEngineError
 from family_registry import (FamilyConfigError, UnknownFamilyError, family_by_id,
                              display_for, family_ids, resolve_model)
 from family_registry import default_model_id as registry_default_model_id
@@ -8455,6 +8456,45 @@ def windows_policy_block(error, path=None):
             "once it is off. A policy your organization sets: ask its administrator to allow the colibri folder.")
 
 
+def read_engine_ready(process, on_bytes, caps, timeout=None, stopping=None):
+    """Bound opt-in lazy loads without leaving a constructor running in the background."""
+    if timeout is None and stopping is None:
+        return read_engine_turn(process.stdout, READY, on_bytes, caps)
+    finished = threading.Event()
+    interrupted = []
+    deadline = time.monotonic() + timeout if timeout is not None else math.inf
+
+    def monitor():
+        while not finished.wait(0.1):
+            reason = ("shutdown" if stopping is not None and stopping.is_set()
+                      else "timeout" if time.monotonic() >= deadline else None)
+            if reason:
+                interrupted.append(reason)
+                if process.poll() is None:
+                    try:
+                        process.kill()       # unblocks the synchronous stdout reader
+                    except OSError:
+                        pass
+                return
+
+    watcher = threading.Thread(target=monitor, name="colibri-load-deadline", daemon=True)
+    watcher.start()
+    try:
+        try:
+            return read_engine_turn(process.stdout, READY, on_bytes, caps)
+        except RuntimeError:
+            if interrupted:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise EngineLoadError("timeout", "engine did not exit after interrupted load")
+                raise EngineLoadError(interrupted[0], "engine load interrupted") from None
+            raise
+    finally:
+        finished.set()
+        watcher.join(timeout=1)
+
+
 class EngineLoadError(RuntimeError):
     """The engine said why it could not load, and exited before READY.
 
@@ -9066,6 +9106,16 @@ class _Pending:
         self.failed = None
 
 
+def engine_spawn_flags(env, idle_enabled=False, platform=None):
+    """Optional console-free Windows engine launch for the idle-reload experiment."""
+    if (sys.platform if platform is None else platform) != "win32":
+        return 0
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    if idle_enabled and env.get("COLI_ENGINE_NO_WINDOW") == "1":
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return flags
+
+
 class Engine:
     # cap=None = "not explicitly set": a glm-arch model's engine resolves the
     # 0 sentinel (8 historically, 1 on Metal+darwin+fast SSD -- colibri.c
@@ -9074,7 +9124,7 @@ class Engine:
     # main() below, so programmatic callers that never pass cap get the same
     # auto behavior as the CLI; an explicit int (0 included) is verbatim.
     def __init__(self, executable, model, cap=None, max_tokens=1024, env=None, kv_slots=1,
-                 family=None):
+                 family=None, load_timeout=None, load_stopping=None):
         if family is None:
             # Protocol unit tests and embedders may use a synthetic model name.
             # Real launcher/server entry points resolve strictly before this
@@ -9144,7 +9194,7 @@ class Engine:
         # process group (the graceful stop, handled as SIGBREAK above) must
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
-        spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        spawn_flags = engine_spawn_flags(child_env, idle_enabled=load_stopping is not None)
         try:
             self.process = subprocess.Popen(
                 [str(executable), str(resolved_cap)], env=child_env,
@@ -9194,7 +9244,9 @@ class Engine:
             boot.extend(data)
             del boot[:-4096]
         try:
-            read_engine_turn(self.process.stdout, READY, keep, self.caps)
+            read_engine_ready(self.process, keep, self.caps, load_timeout, load_stopping)
+        except EngineLoadError:
+            raise
         except RuntimeError as error:
             failure = parse_load_fail(bytes(boot))
             if failure is not None:
@@ -10317,6 +10369,37 @@ class APIServer(ThreadingHTTPServer):
         self.keeps_engine = False
         self.engine_restarts = 0
         self.engine_swap = threading.Lock()   # a restart's swap against serve()'s teardown
+        self.idle_lifecycle = None
+
+    @contextlib.contextmanager
+    def engine_request(self):
+        try:
+            with (self.idle_lifecycle.request() if self.idle_lifecycle
+                  else contextlib.nullcontext()):
+                yield
+        except IdleEngineError as error:
+            raise APIError(503, str(error), None, "engine_unavailable", "server_error",
+                           {"Retry-After": "5"}) from error
+
+    def engine_busy(self, engine):
+        with self.scheduler.condition:
+            if self.scheduler.active or self.scheduler.queue:
+                return True
+        pending_lock = getattr(engine, "pending_lock", None)
+        if pending_lock is not None:
+            with pending_lock:
+                return bool(engine.pending)
+        return False
+
+    def install_idle_engine(self, engine):
+        self.engine = engine
+        self.context_limit = getattr(engine, "context_limit", None)
+        self.max_tokens = getattr(engine, "max_tokens", None) or self.max_tokens
+        self.pinned_prefixes.clear()
+        with self.scheduler.condition:
+            self.scheduler.slot_keys.clear()
+            self.scheduler.slot_last_used.clear()
+        self.scheduler.set_concurrency(engine_concurrency(engine, self.kv_slots))
 
     def model_entry(self):
         """The /v1/models object. An image model says so, and carries the size
@@ -10919,6 +11002,19 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
             if path == "/health":
+                idle = self.server.idle_lifecycle
+                if idle and idle.state == "unloaded":
+                    payload = {"status": "ok", "engine_loaded": False,
+                               "engine_state": "unloaded"}
+                    if self._is_authed():
+                        payload.update(arch=ARCH, context_tokens=self.server.context_limit,
+                                       max_tokens=self.server.max_tokens,
+                                       scheduler=self.server.scheduler.snapshot(),
+                                       capabilities=self.server.capabilities(),
+                                       input_modalities=self.server.input_modalities(),
+                                       idle_timeout_seconds=idle.timeout)
+                    self.send_json(200, payload, request_id)
+                    return
                 if not engine_alive(self.server.engine) or self.server.scheduler.paused:
                     # The HTTP side answering is not the service answering (#2290): a
                     # supervisor or a load balancer sees the engine gone while it is.
@@ -10930,6 +11026,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 # request is authed (or no key set), so a configured key isn't leaked
                 # past a bare 200 to an unauthenticated probe. (#SEC-8)
                 payload = {"status": "ok"}
+                if idle:
+                    payload.update(engine_loaded=True, engine_state=idle.state)
                 if self._is_authed():
                     payload["arch"] = ARCH            # which family answers: coli chat reads it
                     payload["scheduler"] = self.server.scheduler.snapshot()
@@ -11048,36 +11146,16 @@ class APIHandler(BaseHTTPRequestHandler):
                 return
             path = urlsplit(self.path).path
             self.check_model(body)
-            if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
-                raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
-                                    "does not chat: POST /v1/images/generations instead.",
-                               "model", "unsupported_endpoint")
-            if not engine_chats(self.server.engine) and path in GENERATING_ENDPOINTS:
-                raise APIError(400, f"`{self.server.model_id}` is a decision model: it answers typed "
-                                    "questions with calibrated probabilities and does not generate "
-                                    "text. POST /v1/systemone instead.",
-                               "model", "unsupported_endpoint")
-            if (path == "/v1/systemone" and not engine_decides(self.server.engine)
-                    and not engine_scores(self.server.engine)):
-                raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
-                                    "cannot score the options of POST /v1/systemone.",
-                               "model", "unsupported_endpoint")
-            if path == "/v1/images/generations":
-                self.image_generation(body, request_id)
-            elif path == "/v1/images/edits":
-                self.image_generation(body, request_id, edit=True)
-            elif path == "/v1/chat/completions":
-                self.chat_completion(body, request_id)
-            elif path == "/v1/completions":
-                self.completion(body, request_id)
-            elif path == "/v1/systemone":
-                self.systemone(body, request_id)
-            elif path == "/v1/messages":
-                self.anthropic_messages(body, request_id)
-            elif path == "/v1/messages/count_tokens":
-                self.anthropic_count_tokens(body, request_id)
-            else:
+            if (self.server.idle_lifecycle is not None
+                    and path not in (*TEXT_ENDPOINTS, "/v1/images/generations",
+                                     "/v1/images/edits")):
+                # Only the opt-in idle path needs this pre-lease rejection so an
+                # unknown endpoint never wakes a lazily unloaded engine. With idle
+                # disabled keep origin/dev ordering: dispatch_post runs the model
+                # capability checks before its unknown-path 404.
                 raise APIError(404, "Not found.", None, "not_found")
+            with self.server.engine_request():
+                self.dispatch_post(path, body, request_id)
         except APIError as error:
             self._fail(error, request_id)
         except ClientCancelled:
@@ -11091,6 +11169,39 @@ class APIHandler(BaseHTTPRequestHandler):
                                     None, "engine_error", "server_error"), request_id)
             except OSError:
                 pass
+
+    def dispatch_post(self, path, body, request_id):
+        # The caller holds an engine lease before any engine-dependent validation.
+        if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
+            raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
+                                "does not chat: POST /v1/images/generations instead.",
+                           "model", "unsupported_endpoint")
+        if not engine_chats(self.server.engine) and path in GENERATING_ENDPOINTS:
+            raise APIError(400, f"`{self.server.model_id}` is a decision model: it answers typed "
+                                "questions with calibrated probabilities and does not generate "
+                                "text. POST /v1/systemone instead.",
+                           "model", "unsupported_endpoint")
+        if (path == "/v1/systemone" and not engine_decides(self.server.engine)
+                and not engine_scores(self.server.engine)):
+            raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
+                                "cannot score the options of POST /v1/systemone.",
+                           "model", "unsupported_endpoint")
+        if path == "/v1/images/generations":
+            self.image_generation(body, request_id)
+        elif path == "/v1/images/edits":
+            self.image_generation(body, request_id, edit=True)
+        elif path == "/v1/chat/completions":
+            self.chat_completion(body, request_id)
+        elif path == "/v1/completions":
+            self.completion(body, request_id)
+        elif path == "/v1/systemone":
+            self.systemone(body, request_id)
+        elif path == "/v1/messages":
+            self.anthropic_messages(body, request_id)
+        elif path == "/v1/messages/count_tokens":
+            self.anthropic_count_tokens(body, request_id)
+        else:
+            raise APIError(404, "Not found.", None, "not_found")
 
 
     # ---------------------------------------------------------------- il canale di scoring
@@ -13030,6 +13141,14 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
     the memory the dead engine held may take a moment to come back. Runs until `stopping`
     is set; serve() runs it on its own thread."""
     while not stopping.wait(watch):
+        idle = getattr(server, "idle_lifecycle", None)
+        if idle is not None:
+            try:
+                if not idle.watch(engine_alive):
+                    continue
+            except Exception as error:
+                print(f"[gateway] idle unload failed: {error}", file=sys.stderr)
+                continue
         dead = server.engine
         stalled = getattr(dead, "stalled_reason", lambda: None)()
         if not stalled and engine_alive(dead):
@@ -13096,6 +13215,9 @@ def chat_location(host_header, port):
 def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
           cap=None, max_tokens=1024, engine=None, env=None, cors_origins=None,
           max_queue=8, queue_timeout=300, kv_slots=1, allowed_hosts=(), family=None, chat_port=None):
+    idle_timeout = float((env or os.environ).get("COLI_IDLE_TIMEOUT", "0") or "0")
+    if not math.isfinite(idle_timeout) or idle_timeout < 0:
+        raise ValueError("COLI_IDLE_TIMEOUT must be a finite, non-negative number of seconds")
     if not 0 <= max_tokens:
         raise ValueError("max_tokens cannot be negative (0: the context the engine holds)")
     if not 1 <= port <= 65535:
@@ -13165,7 +13287,14 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                 return image
             # COLI_ENGINE_SUPERVISED: keep_engine starts this engine again when it ends, so an engine whose GPU was
             # lost for real may exit to come back on a fresh device (vkc_restart_if_lost); one run without it stays
-            return Engine(engine,model,cap,max_tokens,dict(env or os.environ, COLI_ENGINE_SUPERVISED="1"),kv_slots,family)
+            child_env = dict(env or os.environ, COLI_ENGINE_SUPERVISED="1")
+            if idle_timeout:
+                load_timeout = float(child_env.get("COLI_ENGINE_LOAD_TIMEOUT", "900"))
+                if not math.isfinite(load_timeout) or load_timeout <= 0:
+                    raise ValueError("COLI_ENGINE_LOAD_TIMEOUT must be finite and positive")
+                return Engine(engine, model, cap, max_tokens, child_env, kv_slots, family,
+                              load_timeout=load_timeout, load_stopping=stopping)
+            return Engine(engine,model,cap,max_tokens,child_env,kv_slots,family)
 
         if family.modality == "image":
             runtime = start_engine()
@@ -13194,6 +13323,13 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                      if family.capabilities.image and runtime.vision is False else ""),
                   file=sys.stderr)
         server.keeps_engine = True
+        if idle_timeout:
+            server.idle_lifecycle = IdleEngineLifecycle(
+                idle_timeout, start_engine, server.install_idle_engine,
+                lambda: server.engine, server.engine_busy, server.engine_swap, stopping,
+                log=lambda message: print(f"[gateway] idle: {message}", file=sys.stderr))
+            print(f"[gateway] unload after {idle_timeout:g} seconds idle; reload on demand",
+                  file=sys.stderr)
         watchdog = threading.Thread(target=keep_engine, args=(server, start_engine, stopping),
                                     name="colibri-engine-watchdog", daemon=True)
         watchdog.start()
@@ -13214,8 +13350,9 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
         except KeyboardInterrupt:
             pass
     finally:
+        stopping.set()
         with server.engine_swap:
-            stopping.set()
+            pass
         signal.signal(signal.SIGTERM, previous_sigterm)
         server.scheduler.close()
         server.server_close()
