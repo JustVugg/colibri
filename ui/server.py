@@ -13,6 +13,9 @@ the Responses API over the gateway's chat API, for agents that speak only that).
 /models/ is the Models page (ui/models.py): in this process when the gateway is on
 this machine, else a models service on the engine's machine (--models-backend);
 with neither it answers 404 and the page says the feature is not available.
+/app/ is what `colibri launch` does, for the page (ui/app.py): a model chosen, set up,
+served and shared on this machine, without a terminal (the desktop app's screens). It
+answers only this page on this machine, and only when the gateway is on this machine.
 
 Streams (chat in SSE) are passed through chunk by chunk. A confirmed client reset
 or failed response write closes upstream. A client that only closes its request
@@ -26,6 +29,7 @@ import agents, docs, responses_shim, web   # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROXIED = ("/v1/", "/health", "/profile", "/experts", "/power")
 MODELS = "/models/"   # the Models page: what fits this machine, search, download and switch models
+APP = "/app/"         # the launch, the access and the apps, as `colibri launch` and `colibri connect` do them
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"}
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 SESSION_COOKIE = "coli_ui_session"
@@ -48,6 +52,7 @@ class Handler(BaseHTTPRequestHandler):
     backend = None
     models_backend = None   # a models service elsewhere (--models-backend)
     models = None           # ui/models.py in this process (the gateway is on this machine)
+    app = None              # ui/app.py in this process (the gateway is on this machine)
     port = 8790
     bind_host = "127.0.0.1"  # what this server listens on (--host)
     allowed_hosts = ()       # more Host names the API paths accept (--allowed-host)
@@ -265,12 +270,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._session_cookie()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _session_cookie(self):
+        """the page's session cookie (see _session_auth_header), when the gateway takes a key"""
         if (self._caller_local() and host_name(self.headers.get("Host")) in LOOPBACK
                 and self.session_token and self._gateway_key()):
             self.send_header("Set-Cookie",
                              "%s=%s; HttpOnly; SameSite=Strict; Path=/" % (SESSION_COOKIE, self.session_token))
-        self.end_headers()
-        self.wfile.write(body)
 
     def _proxy(self, u=None):
         is_gateway = u is None
@@ -367,6 +376,28 @@ class Handler(BaseHTTPRequestHandler):
         code, obj = self.models.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
         return self._json(code, obj)
 
+    def _app(self):
+        """what `colibri launch` does (ui/app.py): only for this page on this machine, like /models"""
+        post = self.command == "POST"
+        if not self._local_ok(post):
+            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+        if self.app is None:
+            return self._json(404, {"error": "no launch control on this server (the gateway is on another machine)"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 65536:
+            return self._json(413, {"error": "richiesta troppo grande"})
+        u = urllib.parse.urlparse(self.path)
+        code, obj = self.app.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        if u.path == "/app/state":   # a launch may have set a key since the page loaded
+            self._session_cookie()
+        self.end_headers()
+        self.wfile.write(b)
+
     def _doc(self):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
@@ -406,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy()
         elif path.startswith(MODELS):
             self._models()
+        elif path.startswith(APP):
+            self._app()
         elif self.command == "GET":
             self._static()
         else:
@@ -417,6 +450,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+
+def _server_moved(base, key):
+    """ui/app.py launched a model: the page's API goes to it now, with its key"""
+    Handler.backend = urllib.parse.urlparse(base)
+    Handler.api_key = key or ""
+    if Handler.models is not None:
+        u = Handler.backend
+        Handler.models.CFG.gateway = "%s://%s" % (u.scheme or "http", u.netloc)
+        Handler.models.CFG.host, Handler.models.CFG.port = u.hostname or "127.0.0.1", u.port or 80
 
 
 def _alive(pid):
@@ -568,6 +611,14 @@ def main():
             Handler.models = models
         except Exception as e:   # noqa: BLE001 - a tree without colibri's setup modules: no Models page
             print("colibri UI: no Models page (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
+        try:   # and the launch: a model set up, served and shared from the page
+            import app
+            app.start(_server_moved, lambda: Handler.backend)
+            Handler.app = app
+            if not Handler.api_key:
+                Handler.api_key = app.configured_key()
+        except Exception as e:   # noqa: BLE001 - a tree without colibri's launch modules: no launch control
+            print("colibri UI: no launch control (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
     print("colibri UI: http://%s:%d  (the gateway: %s)" % (a.host, a.port, a.backend), flush=True)

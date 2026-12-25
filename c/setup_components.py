@@ -249,7 +249,7 @@ def load_index(version, fetch=None, out=None, allow_older=False):
         if tag and where == f"{RELEASE_DOWNLOAD}/download/{tag}/{INDEX_NAME}" and data.get("version") != tag[1:]:
             errors.append(f"{where}: the index there is version {data.get('version')}, not {tag[1:]}")
             continue
-        entries = data["engines"] + list(data.get("terminals") or [])
+        entries = data["engines"] + list(data.get("terminals") or []) + list(data.get("installers") or [])
         if not all(isinstance(e, dict) and plain_name(e.get("archive")) and plain_name(e.get("package") or e.get("archive"))
                    for e in entries):
             errors.append(f"{where}: an archive or package name in the index is not a plain file name")
