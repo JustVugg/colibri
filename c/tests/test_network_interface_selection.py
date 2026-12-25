@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-C_DIR = os.path.join(os.path.dirname(HERE), "c")
+C_DIR = os.path.dirname(HERE)
 if C_DIR not in sys.path:
     sys.path.insert(0, C_DIR)
 

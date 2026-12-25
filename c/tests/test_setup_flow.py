@@ -1473,6 +1473,10 @@ class WholeSetup(HomeTestCase):
                 mock.patch.object(setup_hw, "detect",
                                   return_value=hw_report(vulkan=IGPU, icd="/home/u/dzn.json")),
                 mock.patch.object(setup_hw, "is_wsl", return_value=False),
+                # the fixture machine has only its loopback: no question about the interface to
+                # listen on, whatever network the test host has (choose_host)
+                mock.patch.object(setup_hw, "detect_interfaces",
+                                  return_value=[{"name": "lo", "ip": "127.0.0.1", "loopback": True}]),
                 # Recommendation and the real download preflight describe this
                 # same fixture machine, independently of the test host's disk.
                 mock.patch.object(setup_hw, "disk_free", return_value=10 * 10**9),
