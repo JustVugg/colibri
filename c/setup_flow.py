@@ -1560,8 +1560,10 @@ def measure_backends(ui, cfg, candidates, family, hw, ctx=0):
            "(once, a short answer each)")
     speeds, best = {}, None
     for backend in candidates:
-        trial = dict(cfg, backend=backend, env=run_environment(backend, cfg["engine"], family, hw),
-                     args=launcher_args(backend, cfg["model_dir"], cfg["host"], cfg["port"], ctx, family))
+        # on this machine only: the timing is local, and a server for the network would refuse to start before the
+        # launch gives it its key (COLI_API_KEY comes after the setup)
+        trial = dict(cfg, host="127.0.0.1", backend=backend, env=run_environment(backend, cfg["engine"], family, hw),
+                     args=launcher_args(backend, cfg["model_dir"], "127.0.0.1", cfg["port"], ctx, family))
         if backend == "cpu":
             trial["env"]["COLI_CUDA"] = "0"   # a CUDA engine would put its tier on the card by itself
         speed, why = None, ""
@@ -1973,22 +1975,52 @@ def last_turn_speed(profile):
 _BACKGROUND_STARTS = {}
 
 
-def server_status(cfg):
-    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
-    pid = None
+def serve_pidfile_entry(port):
+    """(pid, model) from the pidfile `coli serve` writes for `port` ("<pid> <its --model>"); None for what it lacks."""
     try:
         with open(serve_pidfile(port), encoding="utf-8") as handle:
-            pid = int(handle.read().split()[0])
+            parts = handle.read().split(None, 1)
+        return int(parts[0]), (parts[1].strip() or None) if len(parts) > 1 else None
     except (OSError, ValueError, IndexError):
-        pid = None
+        return None, None
+
+
+def served_model(cfg):
+    """The model this setup's server is started with: the --model of its arguments, else its model folder."""
+    args = list(cfg.get("args") or [])
+    if "--model" in args and args.index("--model") + 1 < len(args):
+        return args[args.index("--model") + 1]
+    return cfg.get("model_dir")
+
+
+def same_path(a, b):
+    if not a or not b:
+        return False
+    def norm(p):
+        return os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    return norm(a) == norm(b)
+
+
+def server_status(cfg):
+    """This setup's server: "ready", "loading" or "stopped". A colibri that another setup started on the same port
+    (another folder's, a terminal's with another model: the pidfile names the model it serves) is not this one's:
+    this setup then counts as stopped, a start moves to another port, and "other" says what holds the port."""
+    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
+    pid, serving = serve_pidfile_entry(port)
     if pid is not None and pidfile_outlived_its_serve(serve_pidfile(port), pid):
-        pid = None
+        pid = serving = None
     started = _BACKGROUND_STARTS.get(port)
-    if pid is None and started is not None and started.poll() is None:
+    ours = started is not None and started.poll() is None
+    if pid is None and ours:
         pid = started.pid
     alive = _pid_alive(pid)
+    other = None
+    mine = served_model(cfg)   # a setup that names no model cannot tell another's server from its own
+    if alive and not ours and serving and mine and not same_path(serving, mine):
+        other = {"pid": pid, "model": serving}
+        alive = False
     shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    code, health = _get_json(f"http://{shown}:{port}/health", require_colibri=True)
+    code, health = (None, None) if other else _get_json(f"http://{shown}:{port}/health", require_colibri=True)
     if code == 200 and isinstance(health, dict) and health.get("status") == "ok":
         state = "ready"
     elif alive:
@@ -1999,6 +2031,8 @@ def server_status(cfg):
            "model": (cfg.get("model") or {}).get("name"), "model_dir": cfg.get("model_dir"),
            "backend": cfg.get("backend"), "model_id": None, "tokens_per_second": None,
            "last_turn": None}
+    if other:
+        out["other"] = other
     if state == "ready":
         _, profile = _get_json(f"http://{shown}:{port}/profile")
         turns = (profile or {}).get("turns") or []
@@ -3130,6 +3164,9 @@ def cmd_status(a):
     server = report.get("server") or {}
     print(f"{'server':<10}{server.get('state', 'not configured')}"
           + (f" (pid {server['pid']})" if server.get("pid") else ""))
+    if server.get("other"):
+        print(f"{'':<10}another colibri serves on this port (pid {server['other']['pid']}, "
+              f"{server['other']['model']}): a start here moves to the next free port")
     if server:
         for key, label in (("browser", "browser"), ("openai_base_url", "openai"),
                            ("anthropic_base_url", "anthropic")):

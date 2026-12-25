@@ -199,7 +199,8 @@ def check_release(release, raw_index, terminals_text):
         raise SignError(f"the index is version {index.get('version')}, the release is {tag}")
     if not index.get("engines"):
         raise SignError("the index names no engine package")
-    rows = [("engine", e) for e in index["engines"]] + [("terminal", t) for t in index.get("terminals") or []]
+    rows = ([("engine", e) for e in index["engines"]] + [("terminal", t) for t in index.get("terminals") or []]
+            + [("installer", i) for i in index.get("installers") or []])
     problems, total = [], 0
     for kind, entry in rows:
         name = entry.get("archive") or ""
@@ -227,6 +228,7 @@ def check_release(release, raw_index, terminals_text):
     named = {e.get("archive") for _, e in rows} | {INDEX_NAME, INDEX_NAME + ".sig", TERMINALS_NAME}
     others = sorted(n for n in assets if n not in named)
     return [f"  {len(index['engines'])} engine packages, {len(index.get('terminals') or [])} terminal bundles, "
+            f"{len(index.get('installers') or [])} installers, "
             f"{total / 1e9:.2f} GB, each one the file GitHub holds",
             f"  index SHA-256 {hashlib.sha256(raw_index).hexdigest()}",
             f"  other files of the release (the signature does not cover them): {', '.join(others) or 'none'}"]

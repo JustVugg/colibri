@@ -142,8 +142,9 @@ jobs:
       # server by itself. Rust is on every runner; Linux needs WebKitGTK to build it. pwsh on
       # Windows: the MSVC linker, not the link.exe of a POSIX shell's PATH. It needs a display
       # to run, so the verify step checks that it is in the archive.
+      # (librsvg2-dev, patchelf and file: the installers' step below, its AppImage)
       - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
-        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
+        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev librsvg2-dev patchelf file
       - name: Build the desktop window
         if: matrix.os != 'windows-latest'
         shell: bash
@@ -529,6 +530,108 @@ jobs:
           grep -q "launch" help.txt || { echo "FAIL: the terminal bundle's colibri does not run"; cat help.txt; exit 1; }
           echo "OK: the terminal bundle runs on its own Python"
 
+      # The desktop installers: the window with this platform's terminal bundle inside it (its resources,
+      # desktop/src-tauri/bundle.json), so the app does everything the terminal does with nothing else to install;
+      # the engine package for the machine comes at the first launch, as the terminal's does. Windows: an NSIS
+      # setup.exe for the user's own account; macOS: a .dmg; Linux: a .deb, and an AppImage on x86-64. Not signed
+      # yet. Their version is the tag's without a pre-release part (NSIS takes numbers only; 0.0.0 on a pull request).
+      - name: The terminal bundle for the desktop installer
+        shell: bash
+        run: |
+          V=${TAG#v}
+          rm -rf desktop/terminal tinst && mkdir tinst
+          if [ "${{ matrix.ext }}" = ".exe" ]; then
+            7z x -otinst dist/components/colibri-terminal-$V-${{ matrix.name }}.zip > /dev/null
+          else
+            tar xzf dist/components/colibri-terminal-$V-${{ matrix.name }}.tar.gz -C tinst
+          fi
+          mv tinst/colibri-terminal-$V-${{ matrix.name }} desktop/terminal
+          printf '{"version": "%s"}\n' "${V%%-*}" > desktop/src-tauri/version.json
+      - name: Build the desktop installer
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        working-directory: desktop/src-tauri
+        env:
+          # linuxdeploy is an AppImage itself: unpacked to run, as the runners have no FUSE 2; its strip
+          # cannot read every section of 24.04's libraries
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          case "${{ matrix.name }}" in
+            macos-arm64) bundles=dmg ;;
+            linux-x86_64) bundles=deb,appimage ;;
+            *) bundles=deb ;;
+          esac
+          npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles $bundles
+      - name: Build the desktop installer (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        working-directory: desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles nsis
+
+      # Each installer as a user meets it: installed (or unpacked), the window is there and the terminal inside it runs
+      - name: Verify the desktop installer (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $V = "$env:TAG".Substring(1)
+          New-Item -ItemType Directory -Force dist/installers | Out-Null
+          $out = "dist/installers/colibri-$V-windows-x86_64-setup.exe"
+          Copy-Item (Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName $out
+          $dir = Join-Path $PWD "iverify"
+          Start-Process -Wait -FilePath (Resolve-Path $out).Path -ArgumentList "/S", "/D=$dir"
+          if (-not (Test-Path "$dir\colibri-desktop.exe")) { Get-ChildItem $dir; throw "FAIL: the installer put no colibri-desktop.exe" }
+          $help = cmd /c "`"$dir\terminal\bin\colibri.cmd`" --help" 2>&1 | Out-String
+          if ($help -notmatch "launch") { $help; throw "FAIL: the installed terminal's colibri does not run" }
+          Get-Item $out | Format-Table Name, Length
+          # its entry in the index (the app's update takes it from there, its SHA-256 checked)
+          python c/tools/release_components.py installer --platform windows-x86_64 --kind nsis --file $out
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: no sidecar for the installer" }
+          "OK: the installer puts the window and a terminal that runs"
+      - name: Verify the desktop installer
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          V=${TAG#v}; B=desktop/src-tauri/target/release/bundle; out=dist/installers
+          mkdir -p $out
+          runs() {   # runs DIR: the terminal bundle under DIR runs on its own Python
+            local c; c=$(find "$1" -path '*/terminal/bin/colibri' -type f | head -1)
+            [ -n "$c" ] || { echo "FAIL: no terminal bundle in $1"; exit 1; }
+            env -i HOME="$PWD" PATH=/usr/bin:/bin "$c" --help | grep -q launch || { echo "FAIL: $c does not run"; exit 1; }
+          }
+          case "${{ matrix.name }}" in
+            macos-arm64)
+              cp $B/dmg/*.dmg $out/colibri-$V-macos-arm64.dmg
+              mkdir -p dverify && hdiutil attach -nobrowse -readonly -mountpoint "$PWD/dverify" $out/colibri-$V-macos-arm64.dmg
+              test -x dverify/colibri.app/Contents/MacOS/colibri-desktop || { echo "FAIL: no window in the .dmg"; ls -R dverify | head -20; exit 1; }
+              runs dverify/colibri.app
+              hdiutil detach "$PWD/dverify" ;;
+            *)
+              cp $B/deb/*.deb $out/colibri-$V-${{ matrix.name }}.deb
+              dpkg-deb -x $out/colibri-$V-${{ matrix.name }}.deb dverify
+              test -x dverify/usr/bin/colibri-desktop || { echo "FAIL: no window in the .deb"; exit 1; }
+              runs dverify
+              if [ "${{ matrix.name }}" = linux-x86_64 ]; then
+                cp $B/appimage/*.AppImage $out/colibri-$V-linux-x86_64.AppImage
+                chmod +x $out/colibri-$V-linux-x86_64.AppImage
+                mkdir -p averify && (cd averify && "../$out/colibri-$V-linux-x86_64.AppImage" --appimage-extract > /dev/null)
+                test -x averify/squashfs-root/usr/bin/colibri-desktop || { echo "FAIL: no window in the AppImage"; exit 1; }
+                runs averify/squashfs-root
+              fi ;;
+          esac
+          # their entries in the index (the app's update takes the one for its platform from there)
+          py=python3; command -v python3 > /dev/null || py=python
+          for f in $out/colibri-*; do
+            case "$f" in
+              *.json) ;;
+              *.dmg) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind dmg --file "$f" ;;
+              *.deb) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind deb --file "$f" ;;
+              *.AppImage) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind appimage --file "$f" ;;
+            esac
+          done
+          ls -l $out
+          echo "OK: the installers hold the window and a terminal that runs"
+
       # Only the archives -- never the loose files. `dist/colibri-*.*` used to work by accident
       # (the engine was versioned, so it did not match); now that the engine is plainly named,
       # be explicit about what gets published.
@@ -541,6 +644,7 @@ jobs:
             dist/components/colibri-*.zip
             dist/components/colibri-*.tar.gz
             dist/components/colibri-*.json
+            dist/installers/colibri-*
 
   # Linux's CUDA engine packages (colibri-engine-<version>-linux-x86_64-cuda13-<engine>, one per engine): CUDA and Vulkan,
   # CUDA_ARCH=portable (SASS for sm_80 to sm_121 and compute_120 PTX for newer cards) and the CUDA runtime linked in
@@ -823,7 +927,8 @@ jobs:
           # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
           test ! -e artifacts/colibri-components.json.sig
-          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json
+          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json artifacts/colibri-*-setup.exe.json \
+            artifacts/colibri-*.dmg.json artifacts/colibri-*.deb.json artifacts/colibri-*.AppImage.json
           # the install scripts, as this release's own files (releases/latest/download/install.sh)
           cp install.sh install.ps1 artifacts/
           # SHA256SUMS: lets anyone verify a download against what CI built. Named in
