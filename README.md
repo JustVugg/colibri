@@ -73,14 +73,203 @@ It asks which model, where to put it, the context and who may use it, then downl
 
 ## Models
 
-| | Models |
-| --- | --- |
-| **On one graphics card or in RAM** | Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Inkling-2-Mini, Flint, Qwen3.8-27B, Ternary-Bonsai-2.5, LFM3-VL, OLMoE, Qwen3.5 and Qwen3 |
-| **Larger than your memory, the experts read from the disk** | GLM-5.2/5.3, GLM-5.3-Flash, Kimi K3 and K3.1 Pro, DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6 Flash and Pro, Qwen3.8-Flash-Next, Inkling and Inkling-2-Small, Mistral-Large-4, Muse Spark Open, NemoChonk-Nano, Hy4-Flash, Ergo |
-| **Pictures** | Qwen-Image-2.1 |
-| **Decisions with a probability** | Laya, GLiNER2.5-Decide, Clef ([System One](docs/systemone.md)) |
+Choose a model in the app or with `colibri launch`: it downloads the files and says whether your computer is big enough.
+**Memory** is your RAM and your graphics card's memory added together. The first number starts the model, the second runs
+it at full speed. A model larger than your memory still runs: the parts it does not hold are read from the disk, so a
+fast SSD matters.
 
-They run from the GGUF files already published, read as they are ([GGUF](docs/gguf.md)), or from colibri's own int4.
+**Fits a normal computer**
+
+<details>
+<summary><b>Qwen4-35B-A3B</b> · chat, pictures and tools · from 8 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-Q4_K_XL (Unsloth) | 37.1 GB | 10 GB · 28 GB |
+| GSQ-RCO IQ3_XXS (ISTA-DASLab) | 38.2 GB | 8 GB · 18 GB |
+
+The download includes the n-gram table, read a few rows at a time from the disk. [Guide](docs/qwen38.md#qwen4-35b-a3b)
+
+</details>
+
+<details>
+<summary><b>Qwen3.6-35B-A3B</b> · chat and tools · from 10 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| colibri int4 | 23.1 GB | 10 GB · 20 GB |
+
+Unsloth's GGUF files run too, also the one with the MTP head (faster answers). [Guide](docs/qwen36.md)
+
+</details>
+
+<details>
+<summary><b>Qwen3-Coder-30B-A3B</b> · code and tools · from 7 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-Q4_K_XL (Unsloth) | 17.7 GB | 8 GB · 18 GB |
+| UD-Q3_K_XL (Unsloth) | 13.8 GB | 7 GB · 15 GB |
+| colibri int4 | 19.4 GB | 8 GB · 18 GB |
+
+</details>
+
+<details>
+<summary><b>Inkling-2-Mini</b> · chat and pictures · from 4 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-Q4_K_XL (Unsloth) | 18.3 GB | 6 GB · 21 GB |
+| UD-IQ2_XXS (Unsloth) | 9.1 GB | 4 GB · 12 GB |
+
+[Guide](docs/inkling.md)
+
+</details>
+
+<details>
+<summary><b>Qwen3.8-27B</b> · a dense model: chat and tools · from 10 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-Q4_K_XL (Unsloth) | 17.7 GB | 20 GB · 24 GB |
+| UD-IQ2_XXS (Unsloth) | 8.6 GB | 10 GB · 12 GB |
+
+</details>
+
+<details>
+<summary><b>Flint</b> · chat · from 7 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-Q4_K_XL (Unsloth) | 25.1 GB | 8 GB · 28 GB |
+| UD-Q3_K_XL (Unsloth) | 18.5 GB | 7 GB · 21 GB |
+
+</details>
+
+<details>
+<summary><b>Small models</b> · Ternary-Bonsai-2.5, Qwen3.5, Qwen3, LFM3-VL, OLMoE · from 2 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| Ternary-Bonsai-2.5-27B Q2_0 | 7.9 GB | 10 GB · 12 GB |
+| Ternary-Bonsai-2 9B · 4B, Q2_0 | 2.6 GB · 1.2 GB | 4 GB · 3 GB to start |
+| Qwen3.5 9B · 4B · 2B · 0.8B, Q4_K_M | 5.7 · 2.7 · 1.3 · 0.5 GB | 7 · 5 · 3 · 2 GB to start |
+| Qwen3 4B · 1.7B · 0.6B, Q4_K_M | 2.5 · 1.1 · 0.4 GB | 4 · 3 · 2 GB to start |
+
+LFM3-VL-2B (Liquid AI, pictures) and OLMoE-1B-7B (AllenAI) run from their published GGUF files.
+
+</details>
+
+**Larger than your memory**
+
+<details>
+<summary><b>Qwen3.8-Flash-Next</b> · chat and tools · from 16 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| UD-IQ2_XS (Unsloth) | 80 GB | 16 GB · 54 GB |
+| UD-IQ3_XXS (Unsloth) | 88 GB | 16 GB · 62 GB |
+| FP8, the original | 186 GB | 24 GB · 32 GB |
+
+[Guide](docs/qwen38.md)
+
+</details>
+
+<details>
+<summary><b>DeepSeek V4 Flash and DeepSeek V4.1 Flash</b> · chat with a context of up to 1M tokens · from 16 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| V4 Flash REAP 150B (fewer experts) | 85 GB | 16 GB · 32 GB |
+| V4 Flash UD-Q2_K_XL (Unsloth) | 97 GB | 16 GB · 32 GB |
+| V4 Flash, the original | 167 GB | 16 GB · 32 GB |
+
+V4.1 Flash runs from Unsloth's or ISTA-DASLab's GGUF files, the engram table in the same files or in one of its own. [V4 guide](docs/deepseek-v4.md) · [V4.1 guide](docs/deepseek-v41.md)
+
+</details>
+
+<details>
+<summary><b>GLM-5.2/5.3 and GLM-5.3-Flash</b> · chat and tools · from 16 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| GLM-5.3-Flash UD-IQ2_XXS (Unsloth) | 102 GB | 16 GB · 32 GB |
+| GLM-5.3, colibri int4 | 419 GB | 16 GB · 24 GB |
+| GLM-5.2, colibri int4 with its MTP head | 429 GB | 16 GB · 24 GB |
+
+Unsloth's GLM-5.2 and GLM-5.3 GGUF files run too. [GLM-5.3-Flash guide](docs/glm53-flash.md)
+
+</details>
+
+<details>
+<summary><b>MiMo-V2.6 Flash and Pro</b> · chat · from 16 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| Flash IQ2_XXS | 112 GB | 16 GB · 32 GB |
+| Flash, the original | 172 GB | 32 GB · 52 GB |
+| Pro, the original | 564 GB | 54 GB · 64 GB |
+
+[Guide](docs/mimo.md)
+
+</details>
+
+<details>
+<summary><b>Kimi K3 and K3.1 Pro</b> · chat and tools · from 32 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| K3, the original | 1561 GB | 32 GB · 64 GB |
+| K3.1 Pro, the original | 1561 GB | 32 GB · 64 GB |
+
+Unsloth's GGUF files run too. [Guide](docs/kimi_k3.md)
+
+</details>
+
+<details>
+<summary><b>Inkling and Inkling-2-Small</b> · chat and pictures · from 120 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| Inkling, colibri int4 | 514 GB | 120 GB · 128 GB |
+
+Inkling-2-Small and Inkling-Small run from Unsloth's GGUF files. [Guide](docs/inkling.md)
+
+</details>
+
+<details>
+<summary><b>More large models</b> · Mistral-Large-4, Muse Spark Open, NemoChonk-Nano, Hy4-Flash, Ergo</summary>
+
+- **Mistral-Large-4** (1T, pictures), from Unsloth's GGUF files · [guide](docs/mistral-large4.md)
+- **Muse Spark Open** (816B), from Unsloth's GGUF files
+- **NemoChonk-Nano** (95B, pictures), from Unsloth's GGUF files or Mistral's release · [guide](docs/nemochonk.md)
+- **Hy4-Flash** (Tencent, pictures), from AngelSlim's GGUF files
+- **Ergo** (1.1T), from its GGUF file · [guide](docs/ergo.md)
+
+</details>
+
+**Pictures and decisions**
+
+<details>
+<summary><b>Qwen-Image-2.1</b> · makes pictures from text · from 12 GB</summary>
+
+| Version | Download | Memory: to start · best |
+| --- | --- | --- |
+| Qwen-Image-2.1 | 33.1 GB | 12 GB · 18 GB |
+| Qwen-Image-2.1-Turbo (fewer steps) | 32.5 GB | 12 GB · 18 GB |
+
+[Guide](docs/qwen-image.md)
+
+</details>
+
+<details>
+<summary><b>Laya, GLiNER2.5-Decide, Clef</b> · answer a question with a probability</summary>
+
+Small models that classify, extract or decide, through [System One](docs/systemone.md).
+
+</details>
+
+colibri reads the published GGUF files as they are ([GGUF](docs/gguf.md)), or its own int4.
 Not sure what fits? [Choose a model for your computer](docs/guide.md#which-model-for-my-machine).
 
 <a id="gpus"></a>
