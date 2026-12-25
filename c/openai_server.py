@@ -10766,7 +10766,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         origin = self.headers.get("Origin")
-        if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
+        if not origin or not self._origin_allowed(origin):
             return
         self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -10803,20 +10803,29 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
+    def _origin_allowed(self, origin):
+        if not origin:
+            return False
+        cors = self.server.cors_origins
+        if "*" in cors or origin in cors:
+            return True
+        parsed = urlsplit(origin)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
+            return True
+        origin_host = (parsed.hostname or "").lower()
+        allowed = self.server.allowed_hosts
+        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is allowed
+        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
         origin = self.headers.get("Origin")
-        if origin is None:
-            return                                  # a script or an SDK: no browser, no Origin
-        cors = self.server.cors_origins
-        if "*" in cors or origin in cors:
-            return
-        netloc = urlsplit(origin).netloc.lower()
-        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
-            return                                  # a page this server serves, calling itself
+        if origin is None or self._origin_allowed(origin):
+            return                                  # a script or an SDK, or an explicitly allowed origin
         raise APIError(403, "Origin %r not allowed. Add it with --cors-origin %s if a page there should "
                             "call this server." % (origin, origin), None, "forbidden")
 
