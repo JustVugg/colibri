@@ -3,6 +3,7 @@
 #ifndef QWEN36_CUDA_CHECKPOINT_H
 #define QWEN36_CUDA_CHECKPOINT_H
 
+#include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include "evidence_digest.h"
 #include <inttypes.h>
 #include <time.h>
@@ -300,7 +301,7 @@ static int q36_checkpoint_matches(const shards *s, const Q36Checkpoint *checkpoi
         int stamp = q36_checkpoint_stamp(fresh[i], file, fds[i], &before[i]);
         if (stamp && !strcmp(old[i], fresh[i])) { cacheable = 1; continue; }
         if (i < nshards && !announced) {
-            fprintf(stderr, "[chain] qwen36: verifying the CUDA profile's checkpoint weights\n");
+            fprintf(stderr, "[chain] qwen36: verifying the " COLI_GPU_W " profile's checkpoint weights\n");
             announced = 1;
         }
         if (!q36_checkpoint_digest(fds[i], file)) goto done;

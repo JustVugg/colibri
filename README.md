@@ -453,6 +453,20 @@ Unpack it over the main archive and the setup picks CUDA.
 
 All of it: [docs/cuda.md](docs/cuda.md).
 
+### Intel GPUs (SYCL)
+
+An Intel card on Linux (Arc Pro B-series, Arc B-series, Data Center GPU Max) runs the same engines through a SYCL backend built with oneAPI's compiler:
+`coli setup --backend sycl` installs what is missing after asking, builds the engine and checks the card with Level Zero tests. Qwen3.6-35B-A3B is qualified on the Arc Pro B60,
+one to four cards. Performance depends on expert placement and prompt length. What is measured, what is not ported and the switches: [docs/sycl.md](docs/sycl.md),
+[docs/qwen36-sycl-tier.md](docs/qwen36-sycl-tier.md); the install flow: [docs/quickstart.md](docs/quickstart.md#intel-gpus-the-sycl-backend).
+
+[Optional oneDNN attention](docs/sycl.md#optional-onednn-attention) handles eligible
+FP16 KV prompt chunks on SYCL. Both the build and runtime switches default to off.
+[Adaptive expert routing](docs/sycl.md#grouped-qwen36-experts) is opt-in for Qwen3.6.
+It uses grouped CPU or GPU computation when some experts remain in host RAM.
+The experimental 4× YaRN option covers direct Qwen3.6-35B-A3B text requests only.
+The context limit includes generated tokens. Available memory and quality depend on the workload.
+
 ### Apple Silicon
 
 A Metal backend does the expert math on the unified-memory GPU for several
@@ -842,6 +856,7 @@ well-controlled failure is worth more here than an unexplained fast number.
 | The terminal UI (`coli tui`) | [tui.md](docs/tui.md) |
 | Vulkan: the expert tier, the dense chain, cards without Resizable BAR | [vulkan.md](docs/vulkan.md) |
 | CUDA, and Qwen3.6's CUDA tier | [cuda.md](docs/cuda.md), [qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md) |
+| Intel GPUs (SYCL), and Qwen3.6's tier on them | [sycl.md](docs/sycl.md), [qwen36-sycl-tier.md](docs/qwen36-sycl-tier.md) |
 | Apple Silicon, Windows | [metal.md](docs/metal.md), [windows.md](docs/windows.md) |
 | NPUs: Intel (OpenVINO), AMD Ryzen AI (XDNA2) | [intel-npu.md](docs/intel-npu.md), [xdna.md](docs/xdna.md) |
 | Tuning, the learning cache, prefetch | [tuning.md](docs/tuning.md) |

@@ -279,6 +279,16 @@ int main(void) {
     check_device(6, 1, "Tesla P40", GIB(24), Q36_GPU_PASCAL);
     check_device(6, 1, "Quadro P4000", GIB(8), Q36_GPU_PASCAL);
 
+    /* Intel Battlemage: the SYCL build selects it by architecture; no CUDA device name reaches it */
+    unsigned battlemage = Q36_SHARED_SWIGLU | Q36_EXPERT_ROUTE | Q36_FUSED_NORM;
+    check_value(q36_device_features(Q36_GPU_BATTLEMAGE), battlemage, "Battlemage available features");
+    check_value(q36_has_request_rules(Q36_GPU_BATTLEMAGE), 0, "Battlemage has no request rules");
+    check_value(q36_default_features(Q36_GPU_BATTLEMAGE), battlemage, "Battlemage default features");
+    for (int generation = 0; generation <= 1; generation++) {
+        check_mask(Q36_GPU_BATTLEMAGE, 0, 64, 1, generation, 0, battlemage);
+        check_mask(Q36_GPU_BATTLEMAGE, 720, 1234, 0, generation, 1, battlemage);
+    }
+
     /* Pre-1000 Maxwell stays unsupported */
     check_device(5, 2, "NVIDIA GeForce GTX 980 Ti", GIB(6), Q36_GPU_NONE);
     check_device(5, 2, "Tesla M40", GIB(12), Q36_GPU_NONE);

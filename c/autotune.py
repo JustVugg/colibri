@@ -197,9 +197,14 @@ def candidate_steps(plan: dict, base_env: dict, arch: str = "glm") -> list[tuple
             if threads != current_threads:
                 steps.append((f"omp-{threads}", {"OMP_NUM_THREADS": str(threads)}))
     sockets = int(plan.get("cpu", {}).get("sockets", 1))
+    has_gpu = bool(plan.get("tiers", {}).get("vram", {}).get("devices"))
     if sockets > 1 and arch == "glm" and base_env.get("COLI_NUMA") != "1":
         steps.append(("numa-on", {"COLI_NUMA": "1"}))
-    has_gpu = bool(plan.get("tiers", {}).get("vram", {}).get("devices"))
+    # qwen36 spreads a CPU run's memory over the nodes it finds (not the sockets:
+    # one socket may carry two); with a card the engine ignores the knob
+    nodes = int(plan.get("cpu", {}).get("memory_nodes", 1))
+    if nodes > 1 and arch == "qwen36" and not has_gpu and base_env.get("COLI_NUMA") != "1":
+        steps.append(("numa-on", {"COLI_NUMA": "1"}))
     # Same rule for the CUDA knobs: COLI_CUDA_PIPE is read in colibri.c only,
     # and COLI_CUDA_ASYNC only on the grouped-expert call colibri.c makes.
     if has_gpu and arch == "glm":

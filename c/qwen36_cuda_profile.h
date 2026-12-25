@@ -22,6 +22,9 @@ enum {
     Q36_GPU_TURING_GTX,
     Q36_GPU_VOLTA,
     Q36_GPU_PASCAL,
+    /* Intel Xe2 discrete GPUs (Battlemage: the Arc B-series, Arc Pro B60 and B70), the SYCL build's
+     * chain table (sycl/chain_sycl.cpp) keys it on the device's architecture, not its name */
+    Q36_GPU_BATTLEMAGE,
 };
 
 enum {
@@ -374,6 +377,10 @@ static inline unsigned q36_device_features(int profile) {
     case Q36_GPU_PASCAL:
         return Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
                Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
+    case Q36_GPU_BATTLEMAGE:
+        /* bits whose operations the SYCL table has, each with the bits of the path without a profile,
+         * and no slower; measured on an Arc Pro B60 only (sycl/README.md) */
+        return Q36_SHARED_SWIGLU | Q36_EXPERT_ROUTE | Q36_FUSED_NORM;
     case Q36_GPU_4090:
     case Q36_GPU_5090:
     case Q36_GPU_PRO6000:

@@ -28,6 +28,7 @@
  * df_note after the forward, df_draft before a verify. */
 #ifndef DFLASH_CUDA_H
 #define DFLASH_CUDA_H
+#include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include "kv16.h"   /* float16 bits (a Q8_0 block's scale) */
 
 #define DF_MAX_L 16
@@ -161,7 +162,7 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
                    void (*embed)(void *ctx, int id, float *out), void *ectx, int layers, int qwen4_layers) {
     memset(d, 0, sizeof *d);
     d->failed = 1;
-    if (!cc_dflash_ready() || !cc_pick_rows_ready()) { fprintf(stderr, "[dflash] the CUDA module has no drafter ops (an older backend): off\n"); return 0; }
+    if (!cc_dflash_ready() || !cc_pick_rows_ready()) { fprintf(stderr, "[dflash] the " COLI_GPU_W " module has no drafter ops (an older backend): off\n"); return 0; }
     char path[4200]; snprintf(path, sizeof path, "%s/config.json", dir);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "[dflash] %s: cannot open\n", path); return 0; }
