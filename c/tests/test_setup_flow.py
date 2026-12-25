@@ -264,6 +264,24 @@ class BackendChoice(unittest.TestCase):
         if dll:
             Path(here, "coli_cuda.dll").write_bytes(b"MZ")
 
+    def test_windows_nemochonk_takes_its_own_library(self):
+        """nemochonk's kernels are a library of their own on Windows (nemochonk_cuda.dll, #3558): coli_cuda.dll
+        beside the engine is not its CUDA, and with its own it takes CUDA, though it has no Vulkan path"""
+        tc = dict(TC_ALL, source_checkout=False, make=None, cc=None, can_build=False,
+                  can_build_vulkan=False, can_build_cuda=False)
+        rtx_vk = {"name": RTX["name"], "type": "discrete", "api_version": "1.3.289",
+                  "api_version_raw": (1 << 22) | (3 << 12) | 289}
+        hw = hw_report(vulkan=rtx_vk, nvidia=[dict(RTX, compute_cap="8.9")])
+        with tempfile.TemporaryDirectory() as here:
+            Path(here, "nemochonk.exe").write_bytes(b"MZ nemochonk_cuda.dll")
+            Path(here, "coli_cuda.dll").write_bytes(b"MZ")
+            decision = self.choose(hw, family="nemochonk", tc=tc, platform="win32", here=here)
+            self.assertNotEqual(decision["backend"], "cuda")
+            Path(here, "nemochonk_cuda.dll").write_bytes(b"MZ")
+            decision = self.choose(hw, family="nemochonk", tc=tc, platform="win32", here=here)
+            self.assertEqual(decision["backend"], "cuda")
+            self.assertIn("nemochonk_cuda.dll beside the engine", decision["reason"])
+
     def test_windows_cuda_package_takes_cuda_on_an_ampere_card(self):
         tc = dict(TC_ALL, source_checkout=False, make=None, cc=None, can_build=False,
                   can_build_vulkan=False, can_build_cuda=False)
@@ -759,12 +777,15 @@ class WindowsCudaPackage(unittest.TestCase):
         self.assertIn("glm53", expected)
         self.assertIn("qwen38", expected)       # #2846
         self.assertIn("inkling", expected)
+        self.assertIn("nemochonk", expected)    # #3558
         # what coli_cuda.dll's loader serves: the tier (backend_cuda.o) and inkling's bf16
-        # matrices (backend_cuda_ink.o, its ink_ops table); every engine of CUDA_ENGINES but
-        # deepseek_v4, whose DLLs are their own, and nemochonk, whose kernels have no DLL yet
+        # matrices (backend_cuda_ink.o, its ink_ops table), and nemochonk's kernels from a
+        # library of their own; every engine of CUDA_ENGINES but deepseek_v4, whose DLLs are its own
         for fid in setup_flow.WINDOWS_CUDA_ENGINES:
-            self.assertIn(setup_flow.CUDA_ENGINES[fid]["object"], ("backend_cuda.o", "backend_cuda_ink.o"), fid)
-        self.assertEqual(set(setup_flow.WINDOWS_CUDA_ENGINES), set(setup_flow.CUDA_ENGINES) - {"deepseek_v4", "nemochonk"})
+            own = setup_flow.windows_cuda_dll(fid) == "nemochonk_cuda.dll"
+            self.assertIn(setup_flow.CUDA_ENGINES[fid]["object"],
+                          ("nemochonk_cuda.o",) if own else ("backend_cuda.o", "backend_cuda_ink.o"), fid)
+        self.assertEqual(set(setup_flow.WINDOWS_CUDA_ENGINES), set(setup_flow.CUDA_ENGINES) - {"deepseek_v4"})
         def exes(text):
             return {name[:-len(".exe")] for name in re.findall(r"[a-z0-9_]+\.exe", text)}
 
@@ -795,13 +816,45 @@ class WindowsCudaPackage(unittest.TestCase):
                 self.assertIn(artifact, uploaded)
                 self.assertIn(artifact, setup_flow.TEXT_HINTS["cuda-win32-release"])
 
+    def test_nemochonk_loads_its_own_library(self):
+        """nemochonk.exe's kernels on Windows: nemochonk_cuda.dll, built by make nemochonk-cuda-dll (nvcc with MSVC),
+        found by the name a CUDA_DLL build carries (a HIP_DLL build carries nemochonk_hip.dll alone), built, packed and
+        checked by the release, built by every commit's CI, and told apart by doctor and the setup (#3558)."""
+        make = (C_DIR / "Makefile").read_text(encoding="utf-8")
+        target = re.search(r"(?m)^nemochonk-cuda-dll:.*\n((?:\t.*\n)+)", make)
+        self.assertIsNotNone(target, "Makefile: no nemochonk-cuda-dll")
+        self.assertIn("-DNC_GPU_LIB", target.group(1))
+        self.assertIn("-o nemochonk_cuda.dll", target.group(1))
+        self.assertRegex(make, r"ifeq \(\$\(CUDA_DLL\),1\)\nNC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL\n")
+        src = (C_DIR / "nemochonk.c").read_text(encoding="utf-8")
+        self.assertRegex(src, r'#ifdef COLI_HIP_DLL\n#define NC_GPU_LIBNAME "nemochonk_hip\.dll"\n[^#]*'
+                              r'(?:#define [^\n]*\n)*#else\n#define NC_GPU_LIBNAME "nemochonk_cuda\.dll"\n')
+        for name in ("nemochonk_hip.dll", "nemochonk_cuda.dll"):
+            self.assertEqual(len(re.findall(rf'"{re.escape(name)}"', src)), 1, name)
+        release = self.job("release.yml", "cuda-windows")
+        self.assertRegex(release, r"(?m)^\s*make nemochonk-cuda-dll CUDA_ARCH=portable\s*$")
+        for pattern in (r"ls -l coli_cuda\.dll[^\n]*", r"cp c/coli_cuda\.dll[^\n]*dist/pkg/",
+                        r"for f in coli_cuda\.dll[^\n]*; do", r"for d in coli_cuda\.dll[^\n]*; do"):
+            self.assertIn("nemochonk_cuda.dll", re.search(pattern, release).group(0), pattern)
+        self.assertIn("objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open", release)
+        ci = self.job("ci.yml", "windows-cuda-build")
+        self.assertRegex(ci, r"make nemochonk-cuda-dll CUDA_ARCH=portable")
+        self.assertRegex(ci, r"(?m)^\s*c/nemochonk_cuda\.dll\s*$")
+        from doctor import windows_backend_dll
+        self.assertEqual(windows_backend_dll(b"MZ nemochonk_cuda.dll"), "nemochonk_cuda.dll")
+        self.assertIsNone(windows_backend_dll(b"MZ nemochonk_hip.dll"))
+        self.assertEqual(setup_flow.windows_cuda_dll("nemochonk"), "nemochonk_cuda.dll")
+        self.assertEqual(setup_flow.windows_cuda_dll("qwen38"), "coli_cuda.dll")
+        self.assertTrue(setup_flow.release_cuda_lacks("nemochonk", "v2.4.0"))
+        self.assertFalse(setup_flow.release_cuda_lacks("nemochonk", "v2.4.1"))
+
     def test_a_backend_library_is_named_only_by_the_build_that_loads_it(self):
         """coli setup and doctor tell a CUDA, HIP and CPU engine apart by the library names
         in its image (binary_backends, doctor.windows_backend_dll). A string naming both
         DLLs in qwen38.c made the Vulkan qwen38.exe read as CUDA and the CUDA one as HIP:
         an engine source names a library only inside the #if of the build that loads it.
         backend_loader.c links into the GPU hosts only (CUDA_OBJ)."""
-        guards = {"coli_hip.dll": "COLI_HIP_DLL", "coli_cuda.dll": "COLI_CUDA",
+        guards = {"coli_hip.dll": "COLI_HIP_DLL", "coli_cuda.dll": "COLI_CUDA", "nemochonk_hip.dll": "COLI_HIP_DLL",
                   "libcudart": "COLI_CUDA", "libamdhip64": "COLI_CUDA"}
         token = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'', re.S)
 
@@ -966,6 +1019,7 @@ class EngineResolution(HomeTestCase):
     def test_binary_backend(self):
         for content, expected in ((b"\0libvulkan.so.1\0", "vulkan"), (b"VULKAN-1.DLL", "vulkan"),
                                   (b"libcudart.so.12", "cuda"), (b"plain", "cpu"),
+                                  (b"nemochonk_cuda.dll", "cuda"), (b"nemochonk_hip.dll", "cpu"),
                                   (b"coli_cuda.dll vulkan-1.dll", "cuda")):
             path = Path(self.tmp.name, "engine")
             path.write_bytes(b"\x7fELF" + content)
@@ -2296,6 +2350,27 @@ class ServerControl(HomeTestCase):
             result = setup_flow.server_status(self.cfg)
             self.assertEqual(result["state"], "loading")
             self.assertEqual(result["pid"], process.pid)
+        finally:
+            pidfile.unlink(missing_ok=True)
+            process.terminate()
+            process.wait(timeout=5)
+
+    def test_another_setup_s_server_on_the_port_is_not_this_one(self):
+        """A colibri another folder started on this setup's port (its pidfile names another model): this setup
+        counts as stopped, so a start moves to another port and a stop never reaches it."""
+        pidfile = Path(setup_flow.serve_pidfile(self.port))
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            other = os.path.join(self.tmp.name, "elsewhere", "Bonsai-4B")
+            pidfile.write_text(f"{process.pid} {other}\n")
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual(result["state"], "stopped")
+            self.assertIsNone(result["pid"])
+            self.assertEqual(result["other"], {"pid": process.pid, "model": other})
+            pidfile.write_text(f"{process.pid} {self.tmp.name}\n")   # this setup's own model: its server
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual((result["state"], result["pid"]), ("loading", process.pid))
+            self.assertNotIn("other", result)
         finally:
             pidfile.unlink(missing_ok=True)
             process.terminate()

@@ -7,6 +7,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **The desktop app does what the terminal does.** The window (`desktop/`) opens on two new screens of the
+  chat page (`ui/app.py`):
+  - *Start*: every model `colibri launch` knows, a search of Hugging Face's GGUFs (each file's header read before
+    anything is downloaded) or a GGUF of one's own. Then the version, the models folder, the context, the requests
+    at once, pictures, who may use it (this computer, the network, a Cloudflare address, Tailscale) and a preset.
+    It runs `colibri launch`'s stages with their bars: the engine package for the machine, the download, the
+    backends measured against each other, the access and its key.
+  - *Share*: the addresses, the API key (shown, copied, made anew), who may use it, a curl and a Python
+    example, and the settings each coding app needs, written into its own file with the old one kept.
+
+  A server another colibri started (a terminal, an older install) shows which folder it runs from, and a setup
+  whose engine is gone shows as out of date. The settings can keep the model serving when the window closes.
+- **Desktop installers.** Each release builds the app as an installer with the terminal bundle inside it, so
+  nothing else needs installing: an NSIS `setup.exe` for Windows (the user's own account), a `.dmg` for macOS on
+  Apple silicon, and a `.deb` for Linux x86-64 and aarch64, plus an AppImage on x86-64. The release workflow
+  installs or unpacks each one and runs the terminal inside it. They are not signed yet (desktop/README.md).
+- **The desktop app updates itself.** Once a day it checks the release's index; a newer release shows a bar above
+  *Start*. *Update now* downloads that release's installer for this system, checks its size and SHA-256 against
+  the signed index (the installers are in it beside the engine packages), stops the model it serves, closes the
+  window, installs the new version over this one and opens it again. The models, presets and settings stay; the
+  new version's first start takes its own engine package (`coli update`: tried before it is used, the model
+  started again on it). Windows runs the NSIS installer in its passive mode, macOS puts the new `colibri.app` in
+  place of the old one, an AppImage replaces itself, and a `.deb` asks the package manager for the password.
 - **NemoChonk: the missing experts read whole, side by side.** The shards are mapped, so an expert the page cache did not
   hold was read a fault at a time by the thread that copied or multiplied it. The engine now asks the OS for a step's
   missing experts (`MADV_WILLNEED`) as soon as the router has picked them, in decode and in the prompt, on the card's
@@ -30,6 +53,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
   Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
   tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano on NVIDIA cards under Windows (#3558).** The CUDA package for Windows
+  (`windows-x86_64-cuda.zip`) carries `nemochonk.exe` and `nemochonk_cuda.dll`: the engine's own kernels, built
+  by nvcc with MSVC (`make nemochonk-cuda-dll`), which `nemochonk.exe` built with `CUDA_DLL=1` loads at start,
+  as the other engines load `coli_cuda.dll`. Before, Windows had only the HIP library for AMD cards, and Mistral 5
+  Nano ran on the CPU with an NVIDIA card.
+  - `coli setup` and `coli doctor` know the library, `colibri launch` fetches the engine's own package, which
+    carries it (and no Vulkan, which the engine does not have), and runs it on CUDA without measuring Vulkan first.
+  - The engine packages of `colibri launch` carry `nemochonk` on every system, as the release archives do.
+  - A library that is there but does not load (the CUDA runtime missing beside it) is named with what it needs.
+  - Every commit's Windows CUDA check builds the library and the engine.
 - **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
@@ -160,6 +193,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **qwen38 on an integrated GPU whose memory holds the whole model.** With a GGUF model that fits, the dense chain is
+  on and the expert tier takes every routed expert, whatever the number of compute units. On a Radeon 780M,
+  Qwen4-35B-A3B IQ3_XXS reads a 3.5K-token prompt at 171 tok/s instead of 71 and decodes at 21.7 instead of 16.2.
 - **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
   tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
   shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
@@ -300,6 +336,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
+  own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
+  the launch kept the first one. The trials now run on 127.0.0.1.
+- **A server another colibri started on the same port is not taken for this setup's.** `coli serve`'s pidfile names
+  the model it serves; a live server with another model counts as another program's, so `coli start` moves to the
+  next port instead of reporting the other model as this one ready.
 - **The web page in French left a text in Italian when it held a number of four digits or more.** French groups the digits
   with a no-break space ("1 234"), which the translation read as two numbers, so "1 234 caratteri" matched no entry. The
   other languages group with a point or a comma and were right.
@@ -330,6 +372,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `q_head_dim` and `o_in` now have to agree with `head_dim` the way the attention uses them; a container whose
   numbers disagree stops at load and names the field, where before it showed up later as a weight shape error or
   as wrong output. Containers from `tools/convert_qwen36.py` and GGUF files already agree.
+- **`make cuda-test` on cards of 33 to 64 multiprocessors (an RTX 4070 has 46).** `gemv_sk_part_test` still expected an int8
+  matrix's inputs to split until its blocks fill the multiprocessors twice; since the split-K threshold was tightened they
+  split when the blocks are fewer than the multiprocessors. `ENVIRONMENT.md` says so too, and that `COLI_CUDA_SK_PART` is
+  on by default.
 - **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
   (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
   rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.

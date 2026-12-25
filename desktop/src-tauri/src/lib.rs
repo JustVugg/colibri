@@ -1,11 +1,13 @@
 //! colibrì desktop: the chat page (`ui/`) in a window of its own.
 //!
-//! It finds `coli` next to itself (a release archive) or above it (a source
-//! tree), makes sure a colibri server answers (the one `coli setup` configured,
-//! started with `coli start` when it is not running), serves the chat page with
-//! `ui/server.py` on a fixed local port and shows it. Closing the window stops
-//! the page's server, and the colibri server when it was this window that
-//! started it.
+//! It finds colibri: the terminal bundle the installer put beside it (its own
+//! Python and `coli`, as `bin/colibri` runs them), else `coli` next to itself (a
+//! release archive) or above it (a source tree). It starts the colibri server
+//! `coli setup` configured when one is set up and not running, serves the chat
+//! page with `ui/server.py` on a fixed local port and shows it. With nothing set
+//! up the page opens where a model is chosen and launched (ui/app.py). Closing
+//! the window stops the page's server, and the colibri server this window or
+//! its page started, unless the page's settings keep it serving.
 
 use std::env;
 use std::fs::{self, File};
@@ -13,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,110 @@ struct Shell {
 }
 
 type State = Arc<Mutex<Shell>>;
+
+/// Set when the Python is a terminal bundle's: its children get the environment
+/// `bin/colibri` gives them (COLIBRI_TERMINAL=1: the engine comes as a release
+/// package, nothing is built), and none of the system Python's settings.
+static BUNDLED: OnceLock<bool> = OnceLock::new();
+
+fn py_command(py: &Path) -> Command {
+    let mut cmd = Command::new(py);
+    if BUNDLED.get().copied().unwrap_or(false) {
+        cmd.env("COLIBRI_TERMINAL", "1")
+            .env("PYTHONNOUSERSITE", "1")
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONSTARTUP");
+    }
+    cmd
+}
+
+/// The file the page's server writes the port of a model it launched to, and
+/// whether closing the window stops it (ui/app.py, COLIBRI_DESKTOP_OWNED).
+fn owned_file() -> PathBuf {
+    env::temp_dir().join(format!("colibri-desktop-owned-{}.json", std::process::id()))
+}
+
+/// The folder an update waits in (ui/app.py's update_install): the installer, the
+/// script that puts it in place, and ready.json last, which this program watches for.
+fn update_dir() -> PathBuf {
+    env::temp_dir().join(format!("colibri-desktop-update-{}", std::process::id()))
+}
+
+/// What installed this program, for the page's update: the kind of installer and
+/// what a new one replaces (the install folder, the .app, the AppImage). None for
+/// a release archive or a source tree.
+fn installed() -> Option<(&'static str, PathBuf)> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if cfg!(windows) {
+        return dir.join("uninstall.exe").is_file().then_some(("nsis", dir));
+    }
+    if cfg!(target_os = "macos") {
+        // colibri.app/Contents/MacOS/colibri-desktop
+        let app = dir.parent()?.parent()?.to_path_buf();
+        return app
+            .extension()
+            .is_some_and(|e| e == "app")
+            .then_some(("dmg", app));
+    }
+    if let Some(image) = env::var_os("APPIMAGE") {
+        return Some(("appimage", PathBuf::from(image)));
+    }
+    (exe == Path::new("/usr/bin/colibri-desktop")).then_some(("deb", exe))
+}
+
+/// An update the page made ready: its script, from the update's own folder only,
+/// runs once this program has closed, with this program's id to wait for.
+fn run_update() {
+    let dir = update_dir();
+    let Ok(text) = fs::read_to_string(dir.join("ready.json")) else {
+        return;
+    };
+    let _ = fs::remove_file(dir.join("ready.json"));
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let Some(script) = v["script"].as_str().map(PathBuf::from) else {
+        return;
+    };
+    if script.parent() != Some(dir.as_path()) || !script.is_file() {
+        return;
+    }
+    let pid = std::process::id().to_string();
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ]);
+        c
+    } else {
+        Command::new("/bin/sh")
+    };
+    cmd.arg(&script)
+        .arg(&pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = hidden(&mut cmd).spawn();
+}
+
+/// The port to stop when the window closes, and whether to stop it.
+fn owned() -> Option<(u16, bool)> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(owned_file()).ok()?).ok()?;
+    let port = u16::try_from(v["port"].as_u64()?).ok()?;
+    Some((port, v["stop"].as_bool().unwrap_or(true)))
+}
 type Failure = (&'static str, String);
 
 fn set(state: &State, key: &str, detail: impl Into<String>, bad: bool) {
@@ -153,6 +259,34 @@ fn known_pythons() -> Vec<PathBuf> {
     out
 }
 
+/// A terminal bundle (tools/release_components.py: `app/coli`, `python/`) where
+/// the installer put it: the app's resources, or a `terminal` folder beside
+/// this program (COLIBRI_TERMINAL_DIR names one by hand). Its Python and its coli.
+fn find_terminal(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
+    let mut tops: Vec<PathBuf> = Vec::new();
+    if let Some(d) = env::var_os("COLIBRI_TERMINAL_DIR") {
+        tops.push(PathBuf::from(d));
+    }
+    if let Ok(r) = app.path().resource_dir() {
+        tops.push(r.join("terminal"));
+    }
+    if let Some(d) = env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        tops.push(d.join("terminal"));
+    }
+    tops.into_iter().find_map(|top| {
+        let coli = top.join("app").join("coli");
+        let py = if cfg!(windows) {
+            top.join("python").join("python.exe")
+        } else {
+            top.join("python").join("bin").join("python3")
+        };
+        (coli.is_file() && py.is_file()).then_some((py, coli))
+    })
+}
+
 /// `coli` next to this program (a release archive) or above it (a source tree:
 /// desktop/src-tauri/target/release), or where COLIBRI_COLI says.
 fn find_coli() -> Option<PathBuf> {
@@ -231,7 +365,7 @@ fn coli_run(state: &State, py: &Path, coli: &Path, args: &[&str]) -> Option<(boo
     let out_path = env::temp_dir().join(format!("colibri-desktop-coli-{}.txt", std::process::id()));
     let out = File::create(&out_path).ok()?;
     let err = out.try_clone().ok()?;
-    let mut cmd = Command::new(py);
+    let mut cmd = py_command(py);
     cmd.arg(coli)
         .args(args)
         .env("PYTHONUNBUFFERED", "1")
@@ -306,10 +440,11 @@ fn explicit_backend() -> Option<String> {
 
 /// Which colibri server the page talks to, and whether it was given by hand.
 /// A server that answers already is used as it is: a second engine next to it
-/// would only run the machine out of memory.
-fn backend(state: &State, py: &Path, coli: &Path) -> Result<(String, bool), Failure> {
+/// would only run the machine out of memory. None: nothing is set up, and the
+/// page opens where a model is chosen.
+fn backend(state: &State, py: &Path, coli: &Path) -> Result<Option<(String, bool)>, Failure> {
     if let Some(url) = explicit_backend() {
-        return Ok((url.trim_end_matches('/').to_string(), true));
+        return Ok(Some((url.trim_end_matches('/').to_string(), true)));
     }
     set(state, "checking", "", false);
     let status = coli_run(state, py, coli, &["status", "--json"])
@@ -325,14 +460,14 @@ fn backend(state: &State, py: &Path, coli: &Path) -> Result<(String, bool), Fail
             status["server"]["state"].as_str(),
             Some("ready" | "loading")
         ) {
-            return Ok((base.clone(), false));
+            return Ok(Some((base.clone(), false)));
         }
     }
     if health(DEFAULT_BACKEND, false).is_some() {
-        return Ok((DEFAULT_BACKEND.to_string(), false));
+        return Ok(Some((DEFAULT_BACKEND.to_string(), false)));
     }
     let (Some(base), Some(true)) = (configured, status["setup"]["ready"].as_bool()) else {
-        return Err(("not_set_up", String::new()));
+        return Ok(None);
     };
     set(
         state,
@@ -345,16 +480,27 @@ fn backend(state: &State, py: &Path, coli: &Path) -> Result<(String, bool), Fail
     // the API alone: this window shows its own UI. A coli from before --no-ui refuses the
     // flag (argparse: "unrecognized arguments: --no-ui"), and starts as it did then, its own
     // chat UI beside this one; any other failure is the start's own.
-    let mut run = coli_run(state, py, coli, &["start", "--json", "--no-browser", "--no-ui"]);
-    if matches!(&run, Some((false, out)) if out.contains("unrecognized arguments") && out.contains("--no-ui")) {
+    let mut run = coli_run(
+        state,
+        py,
+        coli,
+        &["start", "--json", "--no-browser", "--no-ui"],
+    );
+    if matches!(&run, Some((false, out)) if out.contains("unrecognized arguments") && out.contains("--no-ui"))
+    {
         run = coli_run(state, py, coli, &["start", "--json", "--no-browser"]);
     }
     let (ok, text) = run.ok_or(("start_failed", String::new()))?;
     match json_in(&text).as_ref().and_then(base_of) {
         Some(base) if ok => {
             // `coli start` moves to the next port when another program holds this one
-            state.lock().unwrap().started = port_of(&base);
-            Ok((base, false))
+            let port = port_of(&base);
+            state.lock().unwrap().started = port;
+            // the page's settings may keep it serving after the window closes: ui/app.py reads this
+            if let Some(p) = port {
+                let _ = fs::write(owned_file(), format!("{{\"port\": {p}, \"stop\": true}}"));
+            }
+            Ok(Some((base, false)))
         }
         _ => Err(("start_failed", last_lines(&text, 12))),
     }
@@ -375,7 +521,7 @@ fn ui_log() -> PathBuf {
 fn spawn_ui(py: &Path, server: &Path, port: u16, backend: &str) -> std::io::Result<Child> {
     let out = File::create(ui_log())?;
     let err = out.try_clone()?;
-    let mut cmd = Command::new(py);
+    let mut cmd = py_command(py);
     cmd.arg(server)
         .args([
             "--host",
@@ -386,9 +532,15 @@ fn spawn_ui(py: &Path, server: &Path, port: u16, backend: &str) -> std::io::Resu
             backend,
         ])
         .env("PYTHONUNBUFFERED", "1")
+        .env("COLIBRI_DESKTOP_OWNED", owned_file())
+        .env("COLIBRI_DESKTOP_UPDATE", update_dir())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    if let Some((kind, path)) = installed() {
+        cmd.env("COLIBRI_DESKTOP_INSTALL", kind)
+            .env("COLIBRI_DESKTOP_INSTALL_PATH", path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -444,11 +596,21 @@ fn start(app: AppHandle, state: State) {
 
 fn bring_up(app: &AppHandle, state: &State) -> Result<(), Failure> {
     set(state, "python", "", false);
-    let py = find_python().ok_or(("no_python", String::new()))?;
-    let coli = find_coli().ok_or(("no_coli", String::new()))?;
+    let (py, coli) = match find_terminal(app) {
+        Some(found) => {
+            let _ = BUNDLED.set(true);
+            found
+        }
+        None => (
+            find_python().ok_or(("no_python", String::new()))?,
+            find_coli().ok_or(("no_coli", String::new()))?,
+        ),
+    };
     let server = find_ui_server(&coli).ok_or(("no_ui", coli.display().to_string()))?;
     state.lock().unwrap().tools = Some((py.clone(), coli.clone()));
-    let (base, explicit) = backend(state, &py, &coli)?;
+    let found = backend(state, &py, &coli)?;
+    let nothing = found.is_none();
+    let (base, explicit) = found.unwrap_or_else(|| (DEFAULT_BACKEND.to_string(), false));
 
     // the page's server; a retry replaces the one before
     let old = state.lock().unwrap().ui.take();
@@ -459,41 +621,45 @@ fn bring_up(app: &AppHandle, state: &State) -> Result<(), Failure> {
     let child = spawn_ui(&py, &server, port, &base).map_err(|e| ("ui_failed", e.to_string()))?;
     state.lock().unwrap().ui = Some(child);
 
-    // the model: the page works with a server that loads too, but it says little
+    // the model: the page works with a server that loads too, but it says little;
+    // with nothing set up there is no model to wait for, the page starts one
     let t0 = Instant::now();
     let mut checked = Instant::now();
-    loop {
-        if quitting(state) {
-            return Ok(());
-        }
-        let secs = t0.elapsed().as_secs().to_string();
-        match health(&base, explicit) {
-            Some(true) => break,
-            Some(false) => set(state, "loading", secs, false),
-            None if explicit => set(
-                state,
-                "waiting",
-                base.clone(),
-                t0.elapsed() > Duration::from_secs(20),
-            ),
-            None => {
-                // the server of `coli setup` binds its port once the engine runs:
-                // until then only `coli status` tells a load from a crash
-                if checked.elapsed() > Duration::from_secs(10) {
-                    checked = Instant::now();
-                    let status = coli_run(state, &py, &coli, &["status", "--json"])
-                        .and_then(|(_, t)| json_in(&t));
-                    if status.is_some_and(|s| s["server"]["state"].as_str() == Some("stopped")) {
-                        let log = coli_run(state, &py, &coli, &["logs", "-n", "15"])
-                            .map(|(_, t)| t)
-                            .unwrap_or_default();
-                        return Err(("start_failed", last_lines(&log, 12)));
-                    }
-                }
-                set(state, "loading", secs, false)
+    if !nothing {
+        loop {
+            if quitting(state) {
+                return Ok(());
             }
+            let secs = t0.elapsed().as_secs().to_string();
+            match health(&base, explicit) {
+                Some(true) => break,
+                Some(false) => set(state, "loading", secs, false),
+                None if explicit => set(
+                    state,
+                    "waiting",
+                    base.clone(),
+                    t0.elapsed() > Duration::from_secs(20),
+                ),
+                None => {
+                    // the server of `coli setup` binds its port once the engine runs:
+                    // until then only `coli status` tells a load from a crash
+                    if checked.elapsed() > Duration::from_secs(10) {
+                        checked = Instant::now();
+                        let status = coli_run(state, &py, &coli, &["status", "--json"])
+                            .and_then(|(_, t)| json_in(&t));
+                        if status.is_some_and(|s| s["server"]["state"].as_str() == Some("stopped"))
+                        {
+                            let log = coli_run(state, &py, &coli, &["logs", "-n", "15"])
+                                .map(|(_, t)| t)
+                                .unwrap_or_default();
+                            return Err(("start_failed", last_lines(&log, 12)));
+                        }
+                    }
+                    set(state, "loading", secs, false)
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
         }
-        thread::sleep(Duration::from_millis(500));
     }
 
     set(state, "page", "", false);
@@ -521,7 +687,10 @@ fn bring_up(app: &AppHandle, state: &State) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The window closed: what this program started stops with it.
+/// The window closed: what this program started stops with it. The model this
+/// window or its page started stops first, through `coli stop` (it drains the
+/// engine), unless the page's settings keep it serving: then only the page's
+/// server ends, not the tree under it, where on Windows that model runs.
 fn shut_down(state: &State) {
     let (pending, ui, started, tools) = {
         let mut s = state.lock().unwrap();
@@ -533,12 +702,17 @@ fn shut_down(state: &State) {
             s.tools.clone(),
         )
     };
-    for mut child in [pending, ui].into_iter().flatten() {
+    if let Some(mut child) = pending {
         kill_tree(&mut child);
     }
-    if let (Some(port), Some((py, coli))) = (started, tools) {
+    let (stop, keep) = match owned() {
+        Some((port, true)) => (Some(port), false),
+        Some((_, false)) => (None, true),
+        None => (started, false),
+    };
+    if let (Some(port), Some((py, coli))) = (stop, tools) {
         let _ = hidden(
-            Command::new(py)
+            py_command(&py)
                 .arg(coli)
                 .args(["stop", "--port", &port.to_string()]),
         )
@@ -547,6 +721,15 @@ fn shut_down(state: &State) {
         .stderr(Stdio::null())
         .status();
     }
+    if let Some(mut child) = ui {
+        if keep {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else {
+            kill_tree(&mut child);
+        }
+    }
+    let _ = fs::remove_file(owned_file());
 }
 
 #[tauri::command]
@@ -594,6 +777,8 @@ pub fn run() {
         .setup(|app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("colibrì")
+                // the loader's own dark, from the first frame: no white flash while the webview starts
+                .background_color(tauri::window::Color(15, 17, 20, 255))
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(860.0, 600.0)
                 .center()
@@ -615,6 +800,17 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = app.state::<State>().inner().clone();
             thread::spawn(move || start(handle, state));
+            // an update the page made ready closes the window, which then runs it (run_update)
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    if update_dir().join("ready.json").is_file() {
+                        handle.exit(0);
+                        return;
+                    }
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -622,6 +818,7 @@ pub fn run() {
     app.run(move |_, event| {
         if let RunEvent::Exit = event {
             shut_down(&state);
+            run_update();
         }
     });
 }

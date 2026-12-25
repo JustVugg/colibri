@@ -2458,7 +2458,12 @@ static int q38_ps_on(const Model *m){
     if(!g_q38_ps_init){
         const char *e=getenv("COLI_KV_PREFIX");
         g_q38_ps_init=1;
-        coli_ps_init_env(&g_q38_ps,e&&*e=='0',compat_mem_available_gb()*1024.0);
+        double avail=compat_mem_available_gb()*1024.0;
+#ifdef COLI_VULKAN
+        /* the tier holds every expert in this same RAM: what it has still to load is not free */
+        if(g_q38c_whole){avail-=(double)vkt_budget_unfilled()/1048576.0;if(avail<1.0)avail=1.0;}
+#endif
+        coli_ps_init_env(&g_q38_ps,e&&*e=='0',avail);
     }
     return g_q38_ps.on&&!(m->vis_map&&m->vis_rows_n>0);
 }
@@ -4016,6 +4021,7 @@ static int q38_reference_mode(const char *path,int serve_mode){
 static void q38_expert_report(Model *m, int cap);   /* below, beside the expert layout accounting */
 #ifdef COLI_VULKAN
 static void q38_vk_tier_start(Model *m, int cap);   /* below: the Vulkan routed-expert tier */
+static size_t q38_vk_dense_all(Model *m);
 #endif
 
 #ifdef COLI_VULKAN
@@ -4305,9 +4311,13 @@ int main(int argc, char **argv) {
      * tier keeps its priority */
     /* measured on a Radeon 780M: prefill faster, decode slower in either mode, so opt-in on an
      * integrated GPU, and on by default from many compute units (docs/vulkan.md, "The dense chain") */
-    if(g_vk_ready&&!qt_ready())
+    if(g_vk_ready&&!qt_ready()){
+        /* or from any number where the device's memory holds the whole model (q38c_whole_fits) */
+        g_q38c_whole=vkt_wanted()&&m.c.experts>0&&q38c_whole_fits(&m,q38_vk_dense_all(&m),q38_state_later(&m));
+        if(g_q38c_whole)fprintf(stderr,"[VK] qwen38: the memory this integrated GPU shares holds the whole model: every routed expert and the dense chain on it\n");
         g_vk_chain=coli_vk_chain_decide("qwen38",vkt_wanted()&&m.c.experts>0,
-                                        coli_vk_device_igpu_many_cu()?COLI_VK_CHAIN_ON:COLI_VK_CHAIN_OFF);
+                                        g_q38c_whole||coli_vk_device_igpu_many_cu()?COLI_VK_CHAIN_ON:COLI_VK_CHAIN_OFF);
+    }
     /* KV_SLOTS > 1: the chain takes places (each conversation's state on the device) or turns off at serve_mux's
      * start (q38c_mux_init), as it did here before */
     q38c_start(&m);      /* the layers that fit the device, before anything of the chain goes up (a partial chain placed now; qwen38_chain.h) */
@@ -4754,11 +4764,9 @@ static void q38_vk_dense_add(const Q38Weight *w,size_t *bytes){
     if(!w||!q38_vk_eligible(w))return;
     *bytes+=w->q8?(size_t)w->rows*w->cols+(size_t)w->rows*sizeof(float):(size_t)q38_weight_bytes(w);
 }
-static size_t q38_vk_dense_bytes(Model *m){
+/* the dense matrices' bytes on the device, whether or not they go there */
+static size_t q38_vk_dense_all(Model *m){
     size_t b=0;
-    if(!g_vk_dense&&!g_vk_chain)return 0;
-    if(coli_vk_dense_device_only())return 0;   /* placed already (q38_dho_start): the free memory the tier reads counts them */
-    if(g_q38_vk_noup)return 0;   /* a partial chain placed its layers already, and nothing else goes up */
     q38_vk_dense_add(&m->lm_head,&b);
     const GatedResidual *f=&m->final_gr;
     q38_vk_dense_add(&f->down,&b);q38_vk_dense_add(&f->up,&b);q38_vk_dense_add(&f->inject,&b);
@@ -4775,6 +4783,12 @@ static size_t q38_vk_dense_bytes(Model *m){
         q38_vk_dense_add(&m->mtp_mixer.down,&b);q38_vk_dense_add(&m->mtp_mixer.up,&b);
     }
     return b;
+}
+static size_t q38_vk_dense_bytes(Model *m){
+    if(!g_vk_dense&&!g_vk_chain)return 0;
+    if(coli_vk_dense_device_only())return 0;   /* placed already (q38_dho_start): the free memory the tier reads counts them */
+    if(g_q38_vk_noup)return 0;   /* a partial chain placed its layers already, and nothing else goes up */
+    return q38_vk_dense_all(m);
 }
 /* One planned expert read without the LRU: the int4 record, or the native FP8
  * ranges with the layer's scale bank. buf holds the bytes; 0 when this layout has
@@ -4982,7 +4996,7 @@ static void q38_vk_tier_start(Model *m,int cap){
     /* the chain's own mirrors, and every expert's room: the planned places come out of what is past them (#3325) */
     const size_t every_expert=ram_expert*(size_t)c->experts*(size_t)c->layers;
     const size_t chain_own=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m),q38_vk_dense_bytes(m)+every_expert):0;
-    int igpu=q38_mtp_igpu_wanted(m,coli_vk_device_igpu_many_cu(),g_vk_chain==COLI_VK_CHAIN_ON);
+    int igpu=q38_mtp_igpu_wanted(m,g_q38c_whole||coli_vk_device_igpu_many_cu(),g_vk_chain==COLI_VK_CHAIN_ON);
     VktConfig vc={.engine="qwen38",.layers=c->layers,.experts=c->experts,.hidden=H,.inter=F,.topk=c->topk,
                   .gate_up=f,.down=fd,.act=VKT_ACT_SWIGLU,
                   .extra_layers=fm.kind!=VKT_SRC_NONE,.extra_gate_up=fm,.extra_down=fmd,
@@ -4990,7 +5004,8 @@ static void q38_vk_tier_start(Model *m,int cap){
                   .max_rows=q38_moe_prefill_rows(c,q38_prefill_batch_rows())*c->topk,
                   .ram_reserve=q38_vk_tier_ram_reserve(m,cap,ram_expert,igpu),
                   .ram_floor=q38_vk_tier_ram_reserve(m,c->topk,ram_expert,igpu),.ram_given=q38_vk_ram_given,
-                  .ram_later=q38_state_later(m)+q38_ps_plan(m),
+                  .ram_later=q38_state_later(m)+(g_q38c_whole?0:q38_ps_plan(m)),   /* whole: the prefix store sizes itself later, from the RAM the experts left */
+                  .whole=g_q38c_whole&&g_vk_chain==COLI_VK_CHAIN_ON,   /* every expert: the RAM cache then stays empty */
                   .dense_bytes=q38_vk_dense_bytes(m),
                   .chain_bytes=g_vk_chain?chain_own+q38c_places_bytes(m,chain_own+q38_vk_dense_bytes(m)+every_expert):0,
                   .stage=g_vk_chain,   /* the chain stages a prompt chunk's host pool experts */
@@ -5005,6 +5020,9 @@ static void q38_vk_tier_start(Model *m,int cap){
     free(lgu);free(ldn);   /* read during vkt_init only */
     if(!tier_on)return;
     atexit(vkt_shutdown);
+    /* whole: a prompt chunk's rows take half of what is free less this: the prefix store at its full size, and
+     * 1 GiB for the head's experts in RAM and the rest of the machine. Both fill as requests come */
+    if(g_q38c_whole)vkc_set_places_room(q38_ps_plan(m)+((size_t)1<<30));
     if(igpu)q38_mtp_igpu_defaults(m);   /* the tier is up and has left room for the cache of the head */
     /* the warm start: the history's hottest experts, read in parallel */
     int all=(c->layers+(m->mtp?1:0))*c->experts,*pl=(int*)malloc((size_t)all*sizeof(int)),*pe=(int*)malloc((size_t)all*sizeof(int));

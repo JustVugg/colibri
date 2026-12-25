@@ -142,8 +142,9 @@ jobs:
       # server by itself. Rust is on every runner; Linux needs WebKitGTK to build it. pwsh on
       # Windows: the MSVC linker, not the link.exe of a POSIX shell's PATH. It needs a display
       # to run, so the verify step checks that it is in the archive.
+      # (librsvg2-dev, patchelf and file: the installers' step below, its AppImage)
       - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
-        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
+        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev librsvg2-dev patchelf file
       - name: Build the desktop window
         if: matrix.os != 'windows-latest'
         shell: bash
@@ -529,6 +530,108 @@ jobs:
           grep -q "launch" help.txt || { echo "FAIL: the terminal bundle's colibri does not run"; cat help.txt; exit 1; }
           echo "OK: the terminal bundle runs on its own Python"
 
+      # The desktop installers: the window with this platform's terminal bundle inside it (its resources,
+      # desktop/src-tauri/bundle.json), so the app does everything the terminal does with nothing else to install;
+      # the engine package for the machine comes at the first launch, as the terminal's does. Windows: an NSIS
+      # setup.exe for the user's own account; macOS: a .dmg; Linux: a .deb, and an AppImage on x86-64. Not signed
+      # yet. Their version is the tag's without a pre-release part (NSIS takes numbers only; 0.0.0 on a pull request).
+      - name: The terminal bundle for the desktop installer
+        shell: bash
+        run: |
+          V=${TAG#v}
+          rm -rf desktop/terminal tinst && mkdir tinst
+          if [ "${{ matrix.ext }}" = ".exe" ]; then
+            7z x -otinst dist/components/colibri-terminal-$V-${{ matrix.name }}.zip > /dev/null
+          else
+            tar xzf dist/components/colibri-terminal-$V-${{ matrix.name }}.tar.gz -C tinst
+          fi
+          mv tinst/colibri-terminal-$V-${{ matrix.name }} desktop/terminal
+          printf '{"version": "%s"}\n' "${V%%-*}" > desktop/src-tauri/version.json
+      - name: Build the desktop installer
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        working-directory: desktop/src-tauri
+        env:
+          # linuxdeploy is an AppImage itself: unpacked to run, as the runners have no FUSE 2; its strip
+          # cannot read every section of 24.04's libraries
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          case "${{ matrix.name }}" in
+            macos-arm64) bundles=dmg ;;
+            linux-x86_64) bundles=deb,appimage ;;
+            *) bundles=deb ;;
+          esac
+          npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles $bundles
+      - name: Build the desktop installer (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        working-directory: desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles nsis
+
+      # Each installer as a user meets it: installed (or unpacked), the window is there and the terminal inside it runs
+      - name: Verify the desktop installer (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $V = "$env:TAG".Substring(1)
+          New-Item -ItemType Directory -Force dist/installers | Out-Null
+          $out = "dist/installers/colibri-$V-windows-x86_64-setup.exe"
+          Copy-Item (Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName $out
+          $dir = Join-Path $PWD "iverify"
+          Start-Process -Wait -FilePath (Resolve-Path $out).Path -ArgumentList "/S", "/D=$dir"
+          if (-not (Test-Path "$dir\colibri-desktop.exe")) { Get-ChildItem $dir; throw "FAIL: the installer put no colibri-desktop.exe" }
+          $help = cmd /c "`"$dir\terminal\bin\colibri.cmd`" --help" 2>&1 | Out-String
+          if ($help -notmatch "launch") { $help; throw "FAIL: the installed terminal's colibri does not run" }
+          Get-Item $out | Format-Table Name, Length
+          # its entry in the index (the app's update takes it from there, its SHA-256 checked)
+          python c/tools/release_components.py installer --platform windows-x86_64 --kind nsis --file $out
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: no sidecar for the installer" }
+          "OK: the installer puts the window and a terminal that runs"
+      - name: Verify the desktop installer
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          V=${TAG#v}; B=desktop/src-tauri/target/release/bundle; out=dist/installers
+          mkdir -p $out
+          runs() {   # runs DIR: the terminal bundle under DIR runs on its own Python
+            local c; c=$(find "$1" -path '*/terminal/bin/colibri' -type f | head -1)
+            [ -n "$c" ] || { echo "FAIL: no terminal bundle in $1"; exit 1; }
+            env -i HOME="$PWD" PATH=/usr/bin:/bin "$c" --help | grep -q launch || { echo "FAIL: $c does not run"; exit 1; }
+          }
+          case "${{ matrix.name }}" in
+            macos-arm64)
+              cp $B/dmg/*.dmg $out/colibri-$V-macos-arm64.dmg
+              mkdir -p dverify && hdiutil attach -nobrowse -readonly -mountpoint "$PWD/dverify" $out/colibri-$V-macos-arm64.dmg
+              test -x dverify/colibri.app/Contents/MacOS/colibri-desktop || { echo "FAIL: no window in the .dmg"; ls -R dverify | head -20; exit 1; }
+              runs dverify/colibri.app
+              hdiutil detach "$PWD/dverify" ;;
+            *)
+              cp $B/deb/*.deb $out/colibri-$V-${{ matrix.name }}.deb
+              dpkg-deb -x $out/colibri-$V-${{ matrix.name }}.deb dverify
+              test -x dverify/usr/bin/colibri-desktop || { echo "FAIL: no window in the .deb"; exit 1; }
+              runs dverify
+              if [ "${{ matrix.name }}" = linux-x86_64 ]; then
+                cp $B/appimage/*.AppImage $out/colibri-$V-linux-x86_64.AppImage
+                chmod +x $out/colibri-$V-linux-x86_64.AppImage
+                mkdir -p averify && (cd averify && "../$out/colibri-$V-linux-x86_64.AppImage" --appimage-extract > /dev/null)
+                test -x averify/squashfs-root/usr/bin/colibri-desktop || { echo "FAIL: no window in the AppImage"; exit 1; }
+                runs averify/squashfs-root
+              fi ;;
+          esac
+          # their entries in the index (the app's update takes the one for its platform from there)
+          py=python3; command -v python3 > /dev/null || py=python
+          for f in $out/colibri-*; do
+            case "$f" in
+              *.json) ;;
+              *.dmg) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind dmg --file "$f" ;;
+              *.deb) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind deb --file "$f" ;;
+              *.AppImage) $py c/tools/release_components.py installer --platform ${{ matrix.name }} --kind appimage --file "$f" ;;
+            esac
+          done
+          ls -l $out
+          echo "OK: the installers hold the window and a terminal that runs"
+
       # Only the archives -- never the loose files. `dist/colibri-*.*` used to work by accident
       # (the engine was versioned, so it did not match); now that the engine is plainly named,
       # be explicit about what gets published.
@@ -541,6 +644,7 @@ jobs:
             dist/components/colibri-*.zip
             dist/components/colibri-*.tar.gz
             dist/components/colibri-*.json
+            dist/installers/colibri-*
 
   # Linux's CUDA engine packages (colibri-engine-<version>-linux-x86_64-cuda13-<engine>, one per engine): CUDA and Vulkan,
   # CUDA_ARCH=portable (SASS for sm_80 to sm_121 and compute_120 PTX for newer cards) and the CUDA runtime linked in
@@ -645,7 +749,8 @@ jobs:
   # cudart64_12.dll is all they need). Unpacked next to windows-x86_64.zip's engines
   # it replaces those eleven, and coli setup / coli chat turn CUDA on for an NVIDIA card
   # it runs on. A separate archive because the DLL is large and only an NVIDIA card
-  # can use it.
+  # can use it. nemochonk.exe comes with nemochonk_cuda.dll, its own kernels, which it
+  # loads the same way (#3558).
   # windows-2022 and CUDA 12.8.1: the pins of ci.yml's windows-cuda-build, which builds
   # the same files on every commit (the toolkit refuses windows-latest's MSVC).
   cuda-windows:
@@ -676,16 +781,18 @@ jobs:
         run: |
           cd c
           make cuda-dll CUDA_ARCH=portable
+          # nemochonk's kernels, its own library (nemochonk.exe loads it as the others load coli_cuda.dll)
+          make nemochonk-cuda-dll CUDA_ARCH=portable
           # the real <engine>.exe targets of c/Makefile (as ci.yml's windows-cuda-build)
-          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
+          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
           make cuda-dsv4-dll CUDA_ARCH=portable DSV4_TC=0
           make cuda-dsv4-dg-dll DSV4_TC=0
-          ls -l coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe
+          ls -l coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe
       - name: Package
         shell: bash
         run: |
           mkdir -p dist/pkg
-          cp c/coli_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/hy4_flash.exe c/ergo.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe c/qwenimage.exe dist/pkg/
+          cp c/coli_cuda.dll c/nemochonk_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/hy4_flash.exe c/ergo.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe c/qwenimage.exe c/nemochonk.exe dist/pkg/
           cp "$CUDA_PATH"/bin/cudart64_*.dll dist/pkg/
           printf '%s\r\n' \
             "colibri ${TAG}: the CUDA backend for Windows" \
@@ -693,10 +800,11 @@ jobs:
             "Unpack these files into the folder of colibri-${TAG}-windows-x86_64.zip, next to" \
             "coli.cmd, replacing colibri.exe, glm53.exe, qwen36.exe, qwen38.exe," \
             "kimi_k3.exe, deepseek_v41.exe, hy4_flash.exe, ergo.exe, mimo.exe, inkling.exe, olmoe.exe, laya.exe," \
-            "gliner_decide.exe and qwenimage.exe. They are the same engines with CUDA added; coli setup then" \
-            "picks CUDA for an NVIDIA card." \
+            "gliner_decide.exe, qwenimage.exe and nemochonk.exe. They are the same engines with CUDA added; coli" \
+            "setup then picks CUDA for an NVIDIA card. nemochonk.exe (Mistral 5 Nano) loads its own kernels," \
+            "nemochonk_cuda.dll, the others coli_cuda.dll." \
             "" \
-            "coli_cuda.dll runs on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
+            "coli_cuda.dll and nemochonk_cuda.dll run on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
             "A100, H100 and later) with an NVIDIA driver for CUDA 12. Older cards keep" \
             "Vulkan. cudart64_12.dll is NVIDIA's CUDA runtime, redistributed with it." \
             "" \
@@ -712,13 +820,13 @@ jobs:
           mkdir -p verify && cd verify
           7z x ../dist/colibri-${TAG}-windows-x86_64-cuda.zip > /dev/null
           ls -l
-          for f in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe README-CUDA.txt; do
+          for f in coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe nemochonk.exe README-CUDA.txt; do
             test -f $f || { echo "FAIL: $f missing from the CUDA package"; exit 1; }
           done
           # the DLL links the runtime that is beside it, and the engines neither CUDA
           # nor Vulkan: they load coli_cuda.dll (backend_loader.c) and the Vulkan loader
           # at run time
-          for d in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll; do
+          for d in coli_cuda.dll nemochonk_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll; do
             rt=$(objdump -p $d | sed -n 's/.*DLL Name: \(cudart64_[0-9]*\.dll\).*/\1/p')
             test -n "$rt" && test -f "$rt" || { echo "FAIL: $d's runtime ($rt) is not in the package"; exit 1; }
           done
@@ -728,7 +836,9 @@ jobs:
           fi
           # inkling.exe's bf16 matrices go through the DLL's ink_ops table (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q coli_cuda_ink_ops || { echo "FAIL: coli_cuda.dll does not export coli_cuda_ink_ops"; exit 1; }
-          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 hy4_flash ergo mimo inkling olmoe laya gliner_decide qwenimage; do
+          # nemochonk.exe's kernels go through the one function its library exports (nemochonk.h's NcGpu)
+          objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open || { echo "FAIL: nemochonk_cuda.dll does not export nc_gpu_open"; exit 1; }
+          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 hy4_flash ergo mimo inkling olmoe laya gliner_decide qwenimage nemochonk; do
             deps=$(objdump -p $e.exe | grep 'DLL Name')
             if echo "$deps" | grep -qiE 'cudart|vulkan|coli_cuda'; then echo "FAIL: $e.exe links $deps"; exit 1; fi
           done
@@ -737,11 +847,13 @@ jobs:
           sys.path.insert(0, "../c")
           from doctor import windows_backend_dll
           from setup_flow import binary_backends
-          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage"):
+          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage", "nemochonk"):
               image = open(e + ".exe", "rb").read()
-              if windows_backend_dll(image) != "coli_cuda.dll" or binary_backends(e + ".exe") != {"cuda", "vulkan"}:
-                  sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL + Vulkan build")
-          print("OK: colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide load coli_cuda.dll and carry Vulkan")
+              # nemochonk: its own library and no Vulkan path
+              dll, backends = ("nemochonk_cuda.dll", {"cuda"}) if e == "nemochonk" else ("coli_cuda.dll", {"cuda", "vulkan"})
+              if windows_backend_dll(image) != dll or binary_backends(e + ".exe") != backends:
+                  sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL build that loads {dll} ({', '.join(sorted(backends))})")
+          print("OK: the engines load coli_cuda.dll and carry Vulkan, nemochonk loads nemochonk_cuda.dll")
           PYCHK
       - name: Engine package
         shell: bash
@@ -815,7 +927,8 @@ jobs:
           # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
           test ! -e artifacts/colibri-components.json.sig
-          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json
+          rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json artifacts/colibri-*-setup.exe.json \
+            artifacts/colibri-*.dmg.json artifacts/colibri-*.deb.json artifacts/colibri-*.AppImage.json
           # the install scripts, as this release's own files (releases/latest/download/install.sh)
           cp install.sh install.ps1 artifacts/
           # SHA256SUMS: lets anyone verify a download against what CI built. Named in

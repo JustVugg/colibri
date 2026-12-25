@@ -412,7 +412,8 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
+                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage; "
+                           "nemochonk_cuda.dll and nemochonk)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -620,7 +621,7 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
             sm = setup_hw.compute_cap_sm(card.get("compute_cap"))
             if requested == "cuda" or (sm is not None and sm >= WINDOWS_CUDA_FLOOR):
                 detail = f" (compute {card['compute_cap']})" if card.get("compute_cap") else ""
-                where = "coli_cuda.dll beside the engine" if here else \
+                where = f"{windows_cuda_dll(family.id)} beside the engine" if here else \
                     f"the release's CUDA backend ({RELEASE_CUDA_WIN32})"
                 decision.update(backend="cuda", gpu=card["name"],
                                 reason=f"{nvidia_name(card)}{detail} with {where}")
@@ -762,10 +763,10 @@ def binary_links(path, needles):
 
 def binary_backends(path):
     """The GPU backends the binary was built with: none for a CPU build; a Windows
-    release engine can have both (CUDA through coli_cuda.dll, Vulkan)."""
+    release engine can have both (CUDA through coli_cuda.dll, or nemochonk_cuda.dll for nemochonk, Vulkan)."""
     found = set()
     # libcuda.so.1: the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package) opens the driver by name
-    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"libamdhip64", b"libcuda.so.1")):
+    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"nemochonk_cuda.dll", b"libamdhip64", b"libcuda.so.1")):
         found.add("cuda")
     if binary_links(path, (b"libvulkan.so", b"vulkan-1.dll", b"libvulkan.1.dylib")):
         found.add("vulkan")
@@ -788,7 +789,7 @@ def prebuilt_runs(family, backend, directory=None):
     if backend == "vulkan":
         return os.path.isfile(os.path.join(os.path.dirname(path), "shaders", "qmatmul.spv"))
     if backend == "cuda" and host_os() == "win32":   # the engine loads its backend at run time
-        return os.path.isfile(os.path.join(os.path.dirname(path), "coli_cuda.dll"))
+        return os.path.isfile(os.path.join(os.path.dirname(path), windows_cuda_dll(family.id)))
     return True
 
 
@@ -796,20 +797,28 @@ def prebuilt_runs(family, backend, directory=None):
 RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
-#: deepseek_v4, whose DLLs are their own, and nemochonk, whose kernels have no DLL yet (Linux only) (inkling's bf16 matrices come through the DLL's
-#: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
-#: and newer plus compute_120 PTX.
+#: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
+#: ink_ops table); nemochonk's kernels are a DLL of their own too, nemochonk_cuda.dll
+#: (windows_cuda_dll), in the same package. And the oldest card the DLLs run on:
+#: CUDA_ARCH=portable is SASS for sm_80 and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide", "qwen_image")
+                        "olmoe", "laya", "gliner_decide", "qwen_image", "nemochonk")
 WINDOWS_CUDA_FLOOR = 80
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
 #: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, v2.2.0's no
-#: qwenimage.exe and v2.4.0's no ergo.exe. With such a release the engine stays on Vulkan.
+#: qwenimage.exe, v2.4.0's no ergo.exe and none up to v2.4.0 nemochonk.exe. With such a release the engine
+#: stays on Vulkan (nemochonk, which has no Vulkan path, on the CPU).
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
                       "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
-                      "qwen_image": "2.2.0", "ergo": "2.4.0"}
+                      "qwen_image": "2.2.0", "ergo": "2.4.0", "nemochonk": "2.4.0"}
+
+
+def windows_cuda_dll(family_id):
+    """The library a Windows CUDA engine loads beside it at run time: coli_cuda.dll (backend_loader.c), but
+    nemochonk's own kernels from nemochonk_cuda.dll (nemochonk.c's nc_gpu_load)."""
+    return "nemochonk_cuda.dll" if family_id == "nemochonk" else "coli_cuda.dll"
 
 
 def prebuilt_vulkan(family, tc):
@@ -1352,8 +1361,10 @@ def measure_backends(ui, cfg, candidates, family, hw, ctx=0):
            "(once, a short answer each)")
     speeds, best = {}, None
     for backend in candidates:
-        trial = dict(cfg, backend=backend, env=run_environment(backend, cfg["engine"], family, hw),
-                     args=launcher_args(backend, cfg["model_dir"], cfg["host"], cfg["port"], ctx, family))
+        # on this machine only: the timing is local, and a server for the network would refuse to start before the
+        # launch gives it its key (COLI_API_KEY comes after the setup)
+        trial = dict(cfg, host="127.0.0.1", backend=backend, env=run_environment(backend, cfg["engine"], family, hw),
+                     args=launcher_args(backend, cfg["model_dir"], "127.0.0.1", cfg["port"], ctx, family))
         if backend == "cpu":
             trial["env"]["COLI_CUDA"] = "0"   # a CUDA engine would put its tier on the card by itself
         speed, why = None, ""
@@ -1745,22 +1756,52 @@ def last_turn_speed(profile):
 _BACKGROUND_STARTS = {}
 
 
-def server_status(cfg):
-    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
-    pid = None
+def serve_pidfile_entry(port):
+    """(pid, model) from the pidfile `coli serve` writes for `port` ("<pid> <its --model>"); None for what it lacks."""
     try:
         with open(serve_pidfile(port), encoding="utf-8") as handle:
-            pid = int(handle.read().split()[0])
+            parts = handle.read().split(None, 1)
+        return int(parts[0]), (parts[1].strip() or None) if len(parts) > 1 else None
     except (OSError, ValueError, IndexError):
-        pid = None
+        return None, None
+
+
+def served_model(cfg):
+    """The model this setup's server is started with: the --model of its arguments, else its model folder."""
+    args = list(cfg.get("args") or [])
+    if "--model" in args and args.index("--model") + 1 < len(args):
+        return args[args.index("--model") + 1]
+    return cfg.get("model_dir")
+
+
+def same_path(a, b):
+    if not a or not b:
+        return False
+    def norm(p):
+        return os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    return norm(a) == norm(b)
+
+
+def server_status(cfg):
+    """This setup's server: "ready", "loading" or "stopped". A colibri that another setup started on the same port
+    (another folder's, a terminal's with another model: the pidfile names the model it serves) is not this one's:
+    this setup then counts as stopped, a start moves to another port, and "other" says what holds the port."""
+    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
+    pid, serving = serve_pidfile_entry(port)
     if pid is not None and pidfile_outlived_its_serve(serve_pidfile(port), pid):
-        pid = None
+        pid = serving = None
     started = _BACKGROUND_STARTS.get(port)
-    if pid is None and started is not None and started.poll() is None:
+    ours = started is not None and started.poll() is None
+    if pid is None and ours:
         pid = started.pid
     alive = _pid_alive(pid)
+    other = None
+    mine = served_model(cfg)   # a setup that names no model cannot tell another's server from its own
+    if alive and not ours and serving and mine and not same_path(serving, mine):
+        other = {"pid": pid, "model": serving}
+        alive = False
     shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    code, health = _get_json(f"http://{shown}:{port}/health", require_colibri=True)
+    code, health = (None, None) if other else _get_json(f"http://{shown}:{port}/health", require_colibri=True)
     if code == 200 and isinstance(health, dict) and health.get("status") == "ok":
         state = "ready"
     elif alive:
@@ -1771,6 +1812,8 @@ def server_status(cfg):
            "model": (cfg.get("model") or {}).get("name"), "model_dir": cfg.get("model_dir"),
            "backend": cfg.get("backend"), "model_id": None, "tokens_per_second": None,
            "last_turn": None}
+    if other:
+        out["other"] = other
     if state == "ready":
         _, profile = _get_json(f"http://{shown}:{port}/profile")
         turns = (profile or {}).get("turns") or []
@@ -2279,7 +2322,7 @@ def cuda_unused(cfg):
     if host_os() == "win32":
         if family.id not in WINDOWS_CUDA_ENGINES or sms[0] is None or sms[0] < WINDOWS_CUDA_FLOOR:
             return None
-        where = "coli_cuda.dll beside the engine"
+        where = f"{windows_cuda_dll(family.id)} beside the engine"
     else:
         floor = CUDA_ENGINES.get(family.id, {}).get("min_compute")
         if family.id not in CUDA_ENGINES or any(floor and sm is not None and sm < floor for sm in sms):
@@ -2750,6 +2793,9 @@ def cmd_status(a):
     server = report.get("server") or {}
     print(f"{'server':<10}{server.get('state', 'not configured')}"
           + (f" (pid {server['pid']})" if server.get("pid") else ""))
+    if server.get("other"):
+        print(f"{'':<10}another colibri serves on this port (pid {server['other']['pid']}, "
+              f"{server['other']['model']}): a start here moves to the next free port")
     if server:
         for key, label in (("browser", "browser"), ("openai_base_url", "openai"),
                            ("anthropic_base_url", "anthropic")):

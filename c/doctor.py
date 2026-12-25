@@ -464,10 +464,14 @@ def windows_backend_dll(image):
     and coli_cuda.dll otherwise. That string is the build marker. The GLM/Qwen
     banner "[CUDA] mode: routed experts" is only printed by those two engines;
     a Kimi K3 CUDA_DLL host links the same loader and prints [K3-CUDA] instead.
-    DeepSeek V4 has its own pair and is not this function's job.
+    nemochonk's CUDA_DLL build loads kernels of its own, nemochonk_cuda.dll
+    (nemochonk.c's nc_gpu_load). DeepSeek V4 has its own pair and is not this
+    function's job.
     """
     if not image or b"[DSV4 CUDA]" in image:
         return None
+    if b"nemochonk_cuda.dll" in image:
+        return "nemochonk_cuda.dll"
     if b"coli_hip.dll" in image:
         return "coli_hip.dll"
     if b"coli_cuda.dll" in image:
