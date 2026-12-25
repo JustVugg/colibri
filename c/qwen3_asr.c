@@ -21,6 +21,72 @@
 #include "serve_codec.h"
 #include "qwen3_asr_audio.h"
 #include "matmul_f16.h"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+/* The bf16 rows' dot product, eight or four lanes at a time (AVX2 or NEON), for this engine only:
+ * matmul_f16.h's dot_bf16w_lanes keeps matmul's lane order, whose bits Hy4-Flash and OLMoE hold. */
+#if defined(__AVX2__)
+static inline float q3asr_dot_bf16(const float *x, const uint16_t *w, int I){
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= I; i += 32) {
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(w + i));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(w + i + 8));
+        __m128i h2 = _mm_loadu_si128((const __m128i *)(w + i + 16));
+        __m128i h3 = _mm_loadu_si128((const __m128i *)(w + i + 24));
+        __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h0), 16));
+        __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h1), 16));
+        __m256 w2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h2), 16));
+        __m256 w3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h3), 16));
+#if defined(__FMA__)
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i),      w0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 8),  w1, acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 16), w2, acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 24), w3, acc3);
+#else
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(x + i),      w0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(x + i + 8),  w1));
+        acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), w2));
+        acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), w3));
+#endif
+    }
+    __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s); s = _mm_hadd_ps(s, s);
+    float sum = _mm_cvtss_f32(s);
+    for (; i < I; i++) sum += x[i] * bf16w_to_f32(w[i]);
+    return sum;
+}
+#elif defined(__ARM_NEON)
+static inline float q3asr_dot_bf16(const float *x, const uint16_t *w, int I){
+    float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
+    float32x4_t acc2 = vdupq_n_f32(0), acc3 = vdupq_n_f32(0);
+    int i = 0;
+    for (; i + 16 <= I; i += 16) {
+        uint16x8_t h0 = vld1q_u16(w + i);
+        uint16x8_t h1 = vld1q_u16(w + i + 8);
+        float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h0), 16));
+        float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h0), 16));
+        float32x4_t w2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h1), 16));
+        float32x4_t w3 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h1), 16));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(x + i),      w0);
+        acc1 = vfmaq_f32(acc1, vld1q_f32(x + i + 4),  w1);
+        acc2 = vfmaq_f32(acc2, vld1q_f32(x + i + 8),  w2);
+        acc3 = vfmaq_f32(acc3, vld1q_f32(x + i + 12), w3);
+    }
+    float32x4_t acc = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    float sum = vaddvq_f32(acc);
+    for (; i < I; i++) sum += x[i] * bf16w_to_f32(w[i]);
+    return sum;
+}
+#else
+#define q3asr_dot_bf16 dot_bf16w_lanes
+#endif
 #include "ggml_view.h"
 #include "gguf.h"
 
@@ -720,7 +786,7 @@ static void linear_f32(float *out, const float *x, const Linear *L) {
     for (int o=0;o<L->out;o++) {
         float acc = L->b ? L->b[o] : 0.0f;
         const uint16_t *rw = L->w + (size_t)o*L->in;
-        acc += dot_bf16w_lanes(x, rw, L->in);
+        acc += q3asr_dot_bf16(x, rw, L->in);
         out[o] = acc;
     }
 }
@@ -1144,7 +1210,7 @@ static int text_forward(Qwen3Asr *m, const int *tokens, const float *audio_emb, 
         #pragma omp parallel for schedule(static)
         for (int vix=0; vix<t->vocab; vix++) {
             const uint16_t *rw = t->lm_head + (size_t)vix*D;
-            logits_out[vix] = dot_bf16w_lanes(xb, rw, D);
+            logits_out[vix] = q3asr_dot_bf16(xb, rw, D);
         }
     }
     free(x); free(xb); free(q); free(k); free(v); free(xb2); free(ff1); free(ff2); free(att);
