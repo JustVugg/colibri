@@ -15,11 +15,11 @@
 
 **작은 엔진, 거대한 모델.** colibri는 매우 큰 오픈 모델을 여러분이 이미 가지고 있는 컴퓨터에서 돌립니다. 수천억 개의 파라미터를 가진 Mixture-of-Experts 모델은 토큰 하나를 생성할 때 자신의 극히 일부만 사용합니다. 그래서 colibri는 그 부분을 RAM에 유지하고, 나머지 부분, 즉 엑스퍼트는 모델이 필요로 할 때 디스크에서 읽어옵니다. C 언어로만 작성됐고, 모델 계열마다 파일이 하나이고, GPU가 필요 없습니다.
 
-현재 13개의 엔진을 지원합니다. 언어 모델용 10개: **GLM-5.2/5.3**(**Mistral-Large-4**도 지원), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**(K3.1 Pro 포함), **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash**(Pro 포함), **Qwen3.8-Flash-Next**, **Qwen3.6**(Qwen3-Coder, dense 모델인 Qwen3.8-27B, **Flint**, **Muse Spark Open**, **LFM3-VL**도 지원), **OLMoE**. 이미지 생성 엔진이 1개: **Qwen-Image-2.1**. 판단에 답하는 엔진이 2개: **Laya**와 **GLiNER2.5-Decide**, 세 번째 판단 모델인 **Clef**가 Qwen3.6 엔진 위에서 동작합니다. 언어 모델들은 이미 공개된 GGUF 파일도 변환 없이 그대로 읽어서([GGUF](docs/gguf.md)) CPU, Vulkan을 통한 모든 GPU, CUDA를 통한 NVIDIA 카드에서 실행됩니다. [내 컴퓨터에는 어떤 모델이 맞나](#which-model-for-my-machine)
+현재 13개의 엔진을 지원합니다. 언어 모델용 10개: **GLM-5.2/5.3**(**Mistral-Large-4**도 지원), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**(K3.1 Pro 포함), **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash**(Pro 포함), **Qwen3.8-Flash-Next**, **Qwen3.6**(Qwen3-Coder, dense 모델인 Qwen3.8-27B, **Flint**, **Muse Spark Open**, **LFM3-VL**도 지원), **OLMoE**. 이미지 생성 엔진이 1개: **Qwen-Image-2.1**. 판단에 답하는 엔진이 2개: **Laya**와 **GLiNER2.5-Decide**, 세 번째 판단 모델인 **Clef**가 Qwen3.6 엔진 위에서 동작합니다. 언어 모델들은 이미 공개된 GGUF 파일도 변환 없이 그대로 읽어서([GGUF](docs/gguf.md)) CPU, Vulkan을 통한 모든 GPU, CUDA를 통한 NVIDIA 카드에서 실행됩니다. **Hy4-Flash**, **Ergo**, **NemoChonk-Nano**도 지원합니다. [내 컴퓨터에는 어떤 모델이 맞나](#which-model-for-my-machine)
 
 ```
 $ ./coli chat
-  colibri v2.1.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.4.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
