@@ -18244,6 +18244,7 @@ static int has_sentence_end(const char *text, int length) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_DSV4, "deepseek-v4");
     coli_env_dump(CE_DSV4, "deepseek-v4");
     if (argc < 3 || argc > 6) {
@@ -21532,6 +21533,7 @@ static int v4_gguf_check(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     if (getenv("GGUF_CHECK") && argc >= 2) return v4_gguf_check(argv[1]);
     coli_env_check(CE_DSV4, "deepseek-v4");
     coli_env_dump(CE_DSV4, "deepseek-v4");

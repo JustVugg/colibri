@@ -3262,6 +3262,7 @@ static int run_serve(Model *m, Tok *tok) {
 /* ------------------------------------------------------------------- main ---- */
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_HY4, "hy4_flash");
 
     const char *snap = getenv("SNAP");

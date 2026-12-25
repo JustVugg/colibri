@@ -116,7 +116,7 @@ static int q36_mc_init(Model *m) {
     free(tab);
     const char *dmp = getenv("Q36_MTP_DUMP");
     if (p->voc && !(cc_matmul_rows_ready() && cc_pick_ready())) {   /* an older backend: the whole vocabulary */
-        fprintf(stderr, "[mtp] the CUDA backend cannot score a row list (no matmul_rows): the head scores the whole "
+        fprintf(stderr, "[mtp] the " COLI_GPU_BACKEND " cannot score a row list (no matmul_rows): the head scores the whole "
                         "vocabulary\n");
         draft_vocab_free(p->voc); p->voc = NULL;
     }
@@ -131,15 +131,15 @@ static int q36_mc_init(Model *m) {
          q36_mc_res(&g->outd, p->nvoc ? p->nvoc : c->vocab, g->pick_dev ? CC_DEV : CC_DOWN) &&
          (!g->pick_dev || q36_mc_res(&g->pick, 2, CC_DOWN));
     if (!ok) {
-        fprintf(stderr, "[mtp] the head does not fit the CUDA chain's device (an expert format, the f16 dense form or "
+        fprintf(stderr, "[mtp] the head does not fit the " COLI_GPU_W " chain's device (an expert format, the f16 dense form or "
                         "device memory): it stays off\n");
         return 0;
     }
     g->vids_n = 0; g->vids_gen = 0;
     g->failed = 0; g->on = 1;
-    if (E) fprintf(stderr, "[mtp] the head runs on the CUDA chain's device, its experts in the frame (format %d)%s\n", g->fmt,
+    if (E) fprintf(stderr, "[mtp] the head runs on the " COLI_GPU_W " chain's device, its experts in the frame (format %d)%s\n", g->fmt,
                    p->voc ? ", drafts score an adaptive vocabulary" : p->vid ? ", drafts score a listed vocabulary" : "");
-    else fprintf(stderr, "[mtp] the head runs on the CUDA chain's device, its dense MLP beside the trunk's%s\n",
+    else fprintf(stderr, "[mtp] the head runs on the " COLI_GPU_W " chain's device, its dense MLP beside the trunk's%s\n",
                  p->voc ? ", drafts score an adaptive vocabulary" : p->vid ? ", drafts score a listed vocabulary" : "");
     return 1;
 }

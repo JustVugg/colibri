@@ -75,16 +75,19 @@ TOOLS = [
      "inputSchema": _schema({"target_dir": {"type": "string"},
                              "include_unfit": {"type": "boolean", "default": False}})},
     {"name": "install", "title": "Install a model",
-     "description": ("Build or fetch the engine (Vulkan/CUDA when a GPU is usable), download the "
-                     "model with resume, write the run configuration, and by default start the "
-                     "server in the background. Runs as a background job; returns at once unless "
-                     "wait_seconds is set. Calling it again resumes an interrupted install."),
+     "description": ("Build or fetch the engine (CUDA, the SYCL backend for an Intel card, or "
+                     "Vulkan when a GPU is usable), download the model with resume, write the run "
+                     "configuration, and by default start the server in the background. Runs as a "
+                     "background job; returns at once unless wait_seconds is set. Calling it again "
+                     "resumes an interrupted install. It installs no system packages: what the SYCL "
+                     "backend still needs is listed in the install log, and `coli setup` in a "
+                     "terminal installs it after asking."),
      "inputSchema": _schema({
          "model": {"type": "string", "description": "catalog id from recommend_models "
                                                     "(default: the recommendation)"},
          "target_dir": {"type": "string", "description": "folder for models"},
          "model_dir": {"type": "string", "description": "use a model already on disk"},
-         "backend": {"type": "string", "enum": ["auto", "cpu", "vulkan", "cuda"]},
+         "backend": {"type": "string", "enum": ["auto", "cpu", "vulkan", "cuda", "sycl"]},
          "port": {"type": "integer", "minimum": 1, "maximum": 65535},
          "start": {"type": "boolean", "default": True},
          "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 86400, "default": 0}})},

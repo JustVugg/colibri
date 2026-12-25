@@ -21,7 +21,7 @@ is safe on any machine. See also [SETTINGS.md](SETTINGS.md) and
 | `URING=1` | Linux-only batched expert I/O (implies `PIPE=1`) |
 | `PIPE=0` | disable the async expert-load pool (default ON — overlaps `pread` with matmul, −18% disk service) |
 | `DIRECT=1` | O_DIRECT expert reads (measured **+65%** alone on a Strix Halo, [#200](https://github.com/JustVugg/colibri/issues/200)) |
-| `COLI_NUMA=1` | interleave resident weights across NUMA nodes on multi-socket hosts ([#82](https://github.com/JustVugg/colibri/issues/82)) |
+| `COLI_NUMA=1` | interleave resident weights across NUMA nodes on multi-socket hosts ([#82](https://github.com/JustVugg/colibri/issues/82)); for `qwen36` on a CPU run, spread the whole process's memory over every memory node (a plan sets it where there is more than one, and then sizes the thread team to one node's worth of cores: 60 cores in two nodes, 30 threads 47 tok/s against 41 with 60; the sweep offers the whole count). A `qwen36` plan with a card sets `OMP_PROC_BIND=close` for the CPU team instead: unbound, two Arc Pro B60 decoded at 84 or 14 tok/s from one run to the next; bound, 83 every time |
 | `CACHE_ROUTE=1` | cache-aware max-rank routing (opt-in, [#199](https://github.com/JustVugg/colibri/issues/199)) |
 | `AUTOPIN=0` | disable the learning cache's auto-pin |
 | `CAP_RAISE=0` | don't auto-grow the expert cache |

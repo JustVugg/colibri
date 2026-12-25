@@ -6042,6 +6042,7 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 
 #ifndef INKLING_NO_MAIN
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     /* OpenMP hot-thread tuning, same trick (and rationale) as glm.c: the
      * per-expert matmul regions are tiny and back-to-back; the default passive
      * wait policy parks the team between regions and re-wake latency dominates.

@@ -619,9 +619,10 @@ def _runtime_linkage(engine):
             return {"linked": False, "missing": False}
         # A HIP/ROCm build links libamdhip64 (never libcudart), so match both
         # vendors here or a working AMD engine is reported CPU-only (#663). Mirrors
-        # the vendor-aware probe cuda_binary() already uses in c/coli.
+        # the vendor-aware probe cuda_binary() already uses in c/coli. A SYCL=1 build
+        # (an Intel card) links libsycl, as sycl_binary() in c/coli reads it.
         lines = [line for line in result.stdout.splitlines()
-                 if "libcudart" in line or "libamdhip64" in line]
+                 if "libcudart" in line or "libamdhip64" in line or "libsycl" in line]
         return {"linked": any("not found" not in line for line in lines),
                 "missing": any("not found" in line for line in lines)}
     if sys.platform == "win32":

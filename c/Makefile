@@ -798,6 +798,95 @@ endif
 endif
 endif
 
+# SYCL=1 builds the SAME backend for Intel GPUs (Data Center GPU Max, the Arc B-series and
+# the Xe2 / Xe3 integrated parts) with oneAPI's icpx: the units in sycl/ are the dpct
+# migration of backend_cuda.cu, cuda_chain.cu and cu_xb.cu (sycl/MIGRATION.md) plus the
+# profile, device and matrix-engine layer of sycl/coli_sycl.h, exporting the coli_cuda_*
+# ABI, so the engines build with -DCOLI_CUDA exactly as the CUDA=1 / HIP=1 arms. Every
+# device decision is made at run time from the device (sycl/README.md); the AOT list only
+# decides which GPUs carry native code in the binary (any other JITs from the SPIR-V).
+#   make -C c qwen36 colibri SYCL=1 ARCH=x86-64-v4    (intel/oneapi-basekit, setvars sourced)
+#   SYCL_DEVICES=pvc,bmg   ocloc's -device list (SYCL_DEVICES=pvc for one card)
+#   SYCL_TARGETS=spir64    JIT only, no ocloc (the default spir64_gen is AOT for SYCL_DEVICES)
+# The C engine stays gcc's: icpx compiles only the SYCL units (fat objects: host code plus
+# the device IR), and one -fsycl-link step turns their device parts into a plain object
+# holding the AOT images and the runtime's registration (sycl/coli_sycl_dev.o), so the
+# existing gcc link lines take the SYCL objects like any other (checked: the gcc-linked
+# binary carries the pvc and bmg images and their registration; -fPIE on that step keeps
+# the PIE link free of text relocations). No icpx-driven final link is needed.
+SYCL         ?= 0
+ICPX         ?= icpx
+SYCL_DEVICES ?= pvc,bmg
+SYCL_TARGETS ?= spir64_gen
+# AOT precision experiment: both division and sqrt correctly rounded by IGC.
+# Default preserves the qualified OpenCL-precision kernels. Explicitly reject JIT
+# mode here: that needs runtime build-option plumbing, not an ignored setting.
+SYCL_IEEE_DIV_SQRT ?= 0
+ifneq ($(SYCL_IEEE_DIV_SQRT),0)
+ifneq ($(SYCL_IEEE_DIV_SQRT),1)
+$(error SYCL_IEEE_DIV_SQRT must be 0 or 1)
+endif
+endif
+ifeq ($(SYCL_IEEE_DIV_SQRT),1)
+ifneq ($(SYCL_TARGETS),spir64_gen)
+$(error SYCL_IEEE_DIV_SQRT=1 requires SYCL_TARGETS=spir64_gen)
+endif
+SYCL_AOT_MATH = -options -cl-fp32-correctly-rounded-divide-sqrt
+endif
+ifeq ($(SYCL_TARGETS),spir64_gen)
+SYCL_TARGET_FLAGS = -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device $(SYCL_DEVICES) $(SYCL_AOT_MATH)"
+else
+SYCL_TARGET_FLAGS = -fsycl -fsycl-targets=$(SYCL_TARGETS)
+endif
+# -fp-model=precise: icpx defaults to fast math, which the migrated backend refuses by design
+# (its fmt=8 guard, sycl/MIGRATION.md). COLI_GPU_PORTABLE_ONLY keeps the NVIDIA-only arms
+# out, as the migration's input had them. The migrated units' own copies of
+# backend_gpu_compat.h and sycl_blocks.hpp sit beside them in sycl/, found first by their
+# quoted includes; the ABI headers come from -I. and dpct's helpers from -Isycl/include.
+ICPXFLAGS ?= -O3 -std=c++17 $(SYCL_TARGET_FLAGS) -fp-model=precise -fPIE -Wall -Wextra \
+             -Wno-unused-parameter -Wno-unused-function -I. -Isycl -Isycl/include -DCOLI_GPU_PORTABLE_ONLY=1
+# every unit in sycl/: the migrated .cpp and the hand-written .cpp (the profile, its
+# rules, the stubs, the XMX family when it lands), so a new unit needs no Makefile line
+SYCL_DNNL ?= 0
+SYCL_SRC = $(filter-out sycl/coli_sycl_dnnl.cpp,$(sort $(wildcard sycl/*.cpp)))
+SYCL_PROFILE_OBJ = sycl/coli_sycl_profile.o sycl/coli_sycl_profile_rules.o sycl/coli_sycl_stubs.o
+ifeq ($(SYCL_DNNL),1)
+ifneq ($(SYCL),1)
+$(error SYCL_DNNL=1 requires SYCL=1)
+endif
+ifeq (,$(strip $(DNNLROOT)))
+$(error SYCL_DNNL=1 requires DNNLROOT pointing to the tested oneDNN installation)
+endif
+SYCL_SRC += sycl/coli_sycl_dnnl.cpp
+SYCL_PROFILE_OBJ += sycl/coli_sycl_dnnl.o
+sycl/coli_sycl_dnnl.o: private DNNL_INC = -I"$(DNNLROOT)/include"
+SYCL_DNNL_LIBS = -L"$(DNNLROOT)/lib" -Wl,--push-state,--no-as-needed -ldnnl -Wl,--pop-state
+else ifneq ($(SYCL_DNNL),0)
+$(error SYCL_DNNL must be 0 or 1)
+endif
+SYCL_FAT_OBJ = $(SYCL_SRC:.cpp=.o)
+SYCL_DEV_OBJ = sycl/coli_sycl_dev.o
+SYCL_OBJ     = $(SYCL_FAT_OBJ) $(SYCL_DEV_OBJ)
+ifeq ($(SYCL),1)
+ifeq (,$(LINUX))
+$(error SYCL=1 is supported only on Linux)
+endif
+ifneq (,$(filter 1,$(CUDA) $(HIP) $(CUDA_DLL) $(HIP_DLL)))
+$(error choose SYCL=1 or CUDA=1 / HIP=1, not both: each builds the one backend_cuda.h ABI)
+endif
+# VK=1 stays independent, as it is of CUDA=1 (a build for a box with both kinds of card).
+# The gcc link also needs icpx's own runtime behind the fat objects' host code: libintlc
+# (the optimizer emits _intel_fast_memcpy / _intel_fast_memset at -O3) and the math
+# libraries an icpx-driven link would add (libimf, libsvml, libirng); all four are in the
+# basekit's LIBRARY_PATH (setvars) and in the runtime image's /opt/intel/oneapi/redist/lib.
+CFLAGS     += -DCOLI_CUDA -DCOLI_SYCL
+LDFLAGS    += -lsycl -lstdc++ -lintlc -limf -lsvml -lirng $(SYCL_DNNL_LIBS)
+CUDA_OBJ    = $(SYCL_OBJ) cu_tier.o
+GPUCC       = $(ICPX)
+GPUFLAGS    = $(ICPXFLAGS)
+GPUCC_NAME  = icpx (source /opt/intel/oneapi/setvars.sh or set ICPX)
+endif
+
 # METAL=1 adds an opt-in Apple-GPU backend (macOS only). The shader is compiled at
 # runtime, so no Xcode / offline metal compiler is required. Default build unchanged.
 METAL     ?= 0
@@ -1088,7 +1177,7 @@ glm: colibri$(EXE)
 # rewrite it ONLY when they change (evaluated here at parse time, so the file's
 # timestamp moves exactly when the config moves). The binary and CUDA/loader objects depend
 # on it, so they relink on a config change and stay put otherwise. (#306)
-BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|CUDA_STATIC=$(CUDA_STATIC)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)|NC_GPU_DLL=$(NC_GPU_DLL)|NPU=$(NPU)
+BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|CUDA_STATIC=$(CUDA_STATIC)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)|NC_GPU_DLL=$(NC_GPU_DLL)|NPU=$(NPU)|SYCL=$(SYCL)|SYCL_TARGETS=$(SYCL_TARGETS)|SYCL_DEVICES=$(SYCL_DEVICES)|SYCL_IEEE_DIV_SQRT=$(SYCL_IEEE_DIV_SQRT)
 BUILD_CONFIG_OLD := $(shell cat .build-config 2>/dev/null)
 ifneq "$(BUILD_CONFIG)" "$(BUILD_CONFIG_OLD)"
 # $(file ...) writes via make's own primitive (GNU Make >= 4.0, 2013), NOT by
@@ -1377,6 +1466,38 @@ cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_uma.h cuda_chain.h vk_alloc.h b
 	"$(GPUCC)" $(GPUFLAGS) -c cu_xb.cu -o $@
 cu_tier.o: cu_tier.c vk_tier.c vk_tier.h cu_tier.h cu_tier_ops.h .build-config
 	$(CC) $(CFLAGS) -c cu_tier.c -o $@
+
+# The SYCL units (SYCL=1): each a fat object (host code and device IR), then the one device
+# link that AOT-compiles every kernel for SYCL_DEVICES and wraps the images, with their
+# registration, into a plain object the gcc link takes. Pattern rule: a new unit in sycl/
+# builds with no line here.
+# The headers a unit may include, named so a reader can check them; the compile also writes
+# sycl/<unit>.d (-MMD -MP: the host compile's includes, dpct's helpers and this directory's
+# among them), read back below, so an edit to any header a unit really includes rebuilds it.
+SYCL_HDR = sycl/coli_sycl_kv.h sycl/chain_buffer.hpp sycl/coli_sycl.h sycl/coli_sycl_profile.h sycl/backend_sycl.h sycl/backend_gpu_compat.h sycl/sycl_blocks.hpp \
+           backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h vk_alloc.h
+sycl/%.o: sycl/%.cpp $(SYCL_HDR) .build-config
+	@command -v "$(ICPX)" >/dev/null 2>&1 || { echo "icpx not found: source /opt/intel/oneapi/setvars.sh or set ICPX (SYCL=1)" >&2; exit 1; }
+	"$(ICPX)" $(ICPXFLAGS) $(DNNL_INC) -MMD -MP -c $< -o $@
+ifeq ($(SYCL),1)
+-include $(SYCL_FAT_OBJ:.o=.d)
+endif
+$(SYCL_DEV_OBJ): $(SYCL_FAT_OBJ)
+	"$(ICPX)" $(SYCL_TARGET_FLAGS) -fPIE -fsycl-link $(SYCL_FAT_OBJ) -o $@
+# coli-sycl-list: the GPUs this backend would use, as text or (--json) for the launcher's
+# planner. Include the same optional hooks as the engine. A small link, built in
+# seconds; an order-only prerequisite of the device object, so every SYCL engine build leaves
+# it beside the engine.
+SYCL_LIST = coli-sycl-list$(EXE)
+$(SYCL_LIST): sycl/tools/coli_sycl_list.cpp $(SYCL_PROFILE_OBJ) $(SYCL_HDR)
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_PROFILE_OBJ) $(SYCL_DNNL_LIBS) -o $@
+$(SYCL_DEV_OBJ): | $(SYCL_LIST)
+# test_sycl_hello: the first kernel on each card, bit-checked against the host (the Level Zero
+# check `coli setup` ends a SYCL setup with, and `coli doctor --gpu`). The same host units as
+# coli-sycl-list and one small kernel, so this rule, not the pattern rule's link of every fat
+# object, builds it in seconds; `coli setup` builds it beside the engine.
+sycl/tests/test_sycl_hello$(EXE): sycl/tests/test_sycl_hello.cpp $(SYCL_PROFILE_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_PROFILE_OBJ) $(SYCL_DNNL_LIBS) -o $@
 
 
 backend_cuda_dsv4.o: backend_cuda_dsv4.cu backend_cuda_dsv4.h cuda_uma.h backend_cuda_dsv4_quant.cuh ledger_map.h .build-config $(DSV4_DEEPGEMM_DEP)
@@ -1844,6 +1965,69 @@ fp8-tc-test: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h te
 	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./fp8_tc_test$(EXE)
 
+# SYCL=1 (sycl/README.md). sycl-compile: every SYCL object, no link (CI without a GPU, or
+# a check of one unit: make sycl/coli_sycl_profile.o SYCL=1). sycl-profile-test: the
+# host-only test of the profile's decisions (plain C++, no SYCL runtime: it runs anywhere).
+# sycl-test: that, plus the GPU tests built, not run (they need a card; sycl-chain-check
+# runs the chain's): the two migrated ones under their cuda-test names, and every other
+# sycl/tests/*.cpp as sycl/tests/<name> (the dispatch test, the XMX test, the next one
+# with no line here). The tests link the fat objects through icpx, which does their
+# device link itself.
+sycl-compile: $(SYCL_OBJ)
+sycl/tests/test_sycl_profile$(EXE): sycl/tests/test_sycl_profile.cpp sycl/coli_sycl_profile_rules.cpp sycl/coli_sycl_profile.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Isycl sycl/tests/test_sycl_profile.cpp sycl/coli_sycl_profile_rules.cpp -o $@
+sycl-profile-test: sycl/tests/test_sycl_profile$(EXE)
+	./sycl/tests/test_sycl_profile$(EXE)
+sycl/tests/test_host_sync$(EXE): sycl/tests/test_host_sync.cpp sycl/coli_sycl_host_sync.h cuda_chain.h backend_cuda.h backend_names.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $< -o $@
+sycl-host-sync-test: sycl/tests/test_host_sync$(EXE)
+	./sycl/tests/test_host_sync$(EXE)
+sycl/tests/test_matmul_plan$(EXE): sycl/tests/test_matmul_plan.cpp sycl/coli_sycl_matmul_plan.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra $< -o $@
+sycl-matmul-plan-test: sycl/tests/test_matmul_plan$(EXE)
+	./sycl/tests/test_matmul_plan$(EXE)
+SYCL_GPU_TEST_SRC = $(filter-out sycl/tests/test_chain_sycl.cpp sycl/tests/test_backend_sycl.cpp sycl/tests/test_sycl_profile.cpp sycl/tests/test_host_sync.cpp sycl/tests/test_matmul_plan.cpp,$(sort $(wildcard sycl/tests/*.cpp)))
+ifeq ($(SYCL_DNNL),1)
+ATTN_TEST_PROFILE = $(filter-out sycl/coli_sycl_dnnl.o,$(SYCL_FAT_OBJ))
+sycl/tests/test_sycl_dnnl_attn$(EXE): sycl/tests/test_sycl_dnnl_attn.cpp sycl/coli_sycl_dnnl.cpp $(SYCL_HDR) .build-config $(ATTN_TEST_PROFILE)
+	"$(ICPX)" $(ICPXFLAGS) -I"$(DNNLROOT)/include" $< $(ATTN_TEST_PROFILE) $(SYCL_DNNL_LIBS) \
+	    -Wl,--wrap=dnnl_graph_sycl_interop_compiled_partition_execute_v2 \
+	    -Wl,--wrap=dnnl_graph_partition_compile -Wl,--wrap=dnnl_graph_compiled_partition_destroy \
+	    -Wl,--wrap=dnnl_engine_destroy -Wl,--wrap=dnnl_stream_destroy -Wl,--wrap=_Z17coli_sycl_is_openi -o $@
+else
+SYCL_GPU_TEST_SRC := $(filter-out sycl/tests/test_sycl_dnnl_attn.cpp,$(SYCL_GPU_TEST_SRC))
+endif
+SYCL_GPU_TEST_BIN = $(SYCL_GPU_TEST_SRC:.cpp=$(EXE))
+sycl/tests/test_qwen38_fp8_stages$(EXE): tests/qwen38_fp8_fixture.h
+ifeq ($(SYCL),1)
+# The Qwen engine's GCC final link resolves host expf through glibc, whereas an
+# icpx final link may embed Intel libm. Use this runner for bit-exact host SiLU
+# comparisons; the GPU test source and device registration are unchanged.
+sycl/tests/test_qwen38_fp8_stages_hostlink.o: sycl/tests/test_qwen38_fp8_stages.cpp tests/qwen38_fp8_fixture.h $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) -c $< -o $@
+sycl/tests/test_qwen38_fp8_stages_hostlink$(EXE): sycl/tests/test_qwen38_fp8_stages_hostlink.o $(SYCL_OBJ)
+	$(CC) $(CFLAGS) $< $(SYCL_OBJ) -o $@ $(LDFLAGS)
+endif
+sycl/tests/%$(EXE): sycl/tests/%.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+# The test supplies the profile translation unit, including its private CPU fixture.
+sycl-loss-cpu-test: tests/test_sycl_loss_cpu.cpp sycl/coli_sycl_profile.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR)
+	"$(ICPX)" $(ICPXFLAGS) $< $(filter-out sycl/coli_sycl_profile.o,$(SYCL_FAT_OBJ)) $(SYCL_DNNL_LIBS) -o tests/test_sycl_loss_cpu
+	ONEAPI_DEVICE_SELECTOR=opencl:cpu ./tests/test_sycl_loss_cpu
+.PHONY: sycl-loss-cpu-test
+sycl_chain_test$(EXE): sycl/tests/test_chain_sycl.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+sycl_backend_test$(EXE): sycl/tests/test_backend_sycl.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+# the old target names, kept for one release as aliases: they build the new name and say so
+cuda_chain_test$(EXE): sycl_chain_test$(EXE)
+	@echo "cuda_chain_test is now sycl_chain_test (built; the old name is a copy)"; cp -f sycl_chain_test$(EXE) $@
+backend_cuda_test$(EXE): sycl_backend_test$(EXE)
+	@echo "backend_cuda_test is now sycl_backend_test (built; the old name is a copy)"; cp -f sycl_backend_test$(EXE) $@
+sycl-test: sycl-profile-test sycl-host-sync-test sycl-matmul-plan-test sycl_chain_test$(EXE) sycl_backend_test$(EXE) $(SYCL_GPU_TEST_BIN)
+sycl-chain-check: sycl-test
+	./sycl_chain_test$(EXE)
+
 cuda-bench: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/bench_tensor_core.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/bench_tensor_core.cu -o backend_cuda_bench$(EXE) $(ANS_NVCC_LIBS)
@@ -1887,7 +2071,7 @@ olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .b
 # the tier compiles in through the runtime loader exactly as it does through
 # the direct link, or `make qwen36.exe CUDA_DLL=1` silently produced a CPU-only
 # engine (#1533).
-ifneq (,$(filter 1,$(CUDA) $(CUDA_DLL) $(HIP) $(HIP_DLL)))
+ifneq (,$(filter 1,$(CUDA) $(CUDA_DLL) $(HIP) $(HIP_DLL) $(SYCL)))
 QWEN36_TIER_OBJ = qwen36_tier.o
 QWEN36_CFLAGS   = $(CFLAGS)
 QWEN36_LDFLAGS  = $(LDFLAGS)
@@ -2466,6 +2650,12 @@ spec-drafts-run: qwen38$(EXE) qwen36$(EXE) tests/test_spec_draft$(EXE) tests/tes
 # Same tier objects as the engine: the test includes qwen36.c, so with CUDA=1
 # it links qwen36_tier.o and the backend object too (without CUDA, the header's
 # inline stubs cover it and both are empty).
+tests/test_qwen36_kv_layout$(EXE): tests/test_qwen36_kv_layout.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_yarn$(EXE): tests/test_qwen36_yarn.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
 tests/test_qwen36_ctx$(EXE): tests/test_qwen36_ctx.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 
@@ -2590,7 +2780,7 @@ inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(NPU_
 # flags for these targets and say so once, loudly.
 comma := ,
 NOCUDA_CFLAGS  = $(filter-out -DCOLI_CUDA -DCOLI_ANS,$(CFLAGS))
-NOCUDA_LDFLAGS = $(filter-out -lcudart -lcublasLt -lcublas -lstdc++ -lcuda -L$(CUDA_HOME)/lib64 \
+NOCUDA_LDFLAGS = $(filter-out -lcudart -lcublasLt -lcublas -lstdc++ -lcuda -lsycl -lintlc -limf -lsvml -lirng -L$(CUDA_HOME)/lib64 \
                    -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64,$(LDFLAGS))
 
 # GLM-5.3-Flash: routed experts stream from the int4-gs64 container.
@@ -2812,6 +3002,13 @@ tests/test_dsv41_vision$(EXE): tests/test_dsv41_vision.c deepseek_v41.c $(VK_OBJ
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_idot$(EXE): tests/test_qwen38_idot.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Model-free stage fixtures from the actual GCC/AVX CPU functions. No GPU init.
+tests/export_qwen38_fp8_stages$(EXE): tests/export_qwen38_fp8_stages.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/export_qwen38_fp8_native$(EXE): tests/export_qwen38_fp8_native.c tests/export_qwen38_fp8_stages.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 # The token list of qwen38's MTP head (draft_vocab.h), with no model.
@@ -3336,6 +3533,24 @@ tests/test_sparse_attn$(EXE): tests/test_sparse_attn.c
 
 tests/test_index_topk$(EXE): tests/test_index_topk.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_expert_amx$(EXE): tests/test_qwen36_expert_amx.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_expert_upload$(EXE): tests/test_qwen36_expert_upload.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_int4_signed$(EXE): tests/test_qwen36_int4_signed.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_route$(EXE): tests/test_qwen36_route.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_route_policy$(EXE): tests/test_qwen36_route_policy.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_tier_batch$(EXE): tests/test_qwen36_tier_batch.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
 tests/test_expert_ffn$(EXE): tests/test_expert_ffn.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -3938,11 +4153,29 @@ tests/test_qwen36_tier_invariants$(EXE): tests/test_qwen36_tier_invariants.c qwe
 tests/test_qwen36_tier_take_error$(EXE): tests/test_qwen36_tier_take_error.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
+# Raw ranked collection preserves caller ownership and rejects partial rows.
+tests/test_qwen36_tier_take_rows$(EXE): tests/test_qwen36_tier_take_rows.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
 # Same fake backend, with uploads that take time: qt_fill_wait must not return
 # until the last enqueued expert is RESIDENT, not merely dequeued -- the engine
 # frees the RAM int8 copies right after it (#1360 saw the gap one run in
 # fifteen; here the slow upload hook makes it every run without the fix).
 tests/test_qwen36_tier_fill_wait$(EXE): tests/test_qwen36_tier_fill_wait.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# Same fake backend: the native int4 format's slot arena (COLI_CUDA_EXPERT_ARENA=1) -- an expert one copy
+# of its matrices and one of its scales into a slot, where an upload a matrix allocated twice each.
+# (test_qwen36_tier_int4_arena above is the arena of a backend with coli_cuda_tensor_upload_g_at.)
+tests/test_qwen36_tier_slot_arena$(EXE): tests/test_qwen36_tier_slot_arena.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_tier_adaptive$(EXE): tests/test_qwen36_tier_adaptive.c qwen36_tier.c tests/test_qwen36_tier_slot_arena.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
+
+# Same fake backend: the fp8 experts' arena (COLI_CUDA_EXPERT_ARENA=1|2 in the tier's copy mode, Qwen3.8) --
+# an expert ONE copy of its slot (gate | up | down | scales) and three views, a swap into the victim's slot.
+tests/test_qwen36_tier_fp8_arena$(EXE): tests/test_qwen36_tier_fp8_arena.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
 # Same fake backend: the automatic placement (COLI_PLACE unset/"auto") puts
@@ -3952,6 +4185,12 @@ tests/test_qwen36_tier_fill_wait$(EXE): tests/test_qwen36_tier_fill_wait.c qwen3
 # the expert budget -- on one and on two devices.
 tests/test_qwen36_tier_autoplace$(EXE): tests/test_qwen36_tier_autoplace.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_sycl_budget$(EXE): tests/test_qwen36_sycl_budget.c qwen36.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+tests/test_qwen36_b60_place$(EXE): tests/test_qwen36_b60_place.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
 # Failed tier startup must release host storage and initialized synchronization.
 tests/test_qwen36_tier_init_failure$(EXE): tests/test_qwen36_tier_init_failure.c qwen36_tier.c
@@ -4002,6 +4241,14 @@ tests/test_qwen36_tier_replan$(EXE): tests/test_qwen36_tier_replan.c qwen36_tier
 # qt_chain_promote: the resident set follows the conversation while the chain runs the experts in its frame (fake backend).
 tests/test_qwen36_tier_promote$(EXE): tests/test_qwen36_tier_promote.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# the int4 arena's slots under the chain's promotions, a failed qt_init, a staging buffer out at shutdown (fake backend).
+tests/test_qwen36_tier_arena_promote$(EXE): tests/test_qwen36_tier_arena_promote.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# platform_defaults.h: an engine's measured configuration for the variables left unset (qwen38's SYCL table).
+tests/test_platform_defaults$(EXE): tests/test_platform_defaults.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # qt_chain_host_follow: after the promotions the host pool is the non-residents again, or every expert when the warm start pooled them all (qt_chain_host_all; fake backend).
 tests/test_qwen36_tier_host_pool$(EXE): tests/test_qwen36_tier_host_pool.c qwen36_tier.c
@@ -4228,6 +4475,10 @@ tests/test_omp_tune$(EXE): tests/test_omp_tune.c
 tests/test_env_registry$(EXE): tests/test_env_registry.c
 	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
 
+# the SYCL build's COLI_SYCL<x> names (coli_env_sycl_aliases): the header alone with -DCOLI_SYCL
+tests/test_env_sycl_alias$(EXE): tests/test_env_sycl_alias.c
+	$(CC) $(NOCUDA_CFLAGS) -DCOLI_SYCL $< -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_compat_env$(EXE): tests/test_compat_env.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -4432,7 +4683,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 644 family_registry.py resource_plan.py doctor.py autotune.py \
 		openai_server.py cluster.py v4_dsml.py v41_dsml.py version.py \
 		image_engine.py audio_dmel.py compaction.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
-		setup_download.py mcp_server.py power.py model_fit.py setup_components.py sig_ed25519.py \
+		setup_download.py setup_sycl.py mcp_server.py power.py model_fit.py setup_components.py sig_ed25519.py \
 		launch.py launch_models.py screens.py connect.py commands.py monitor.py $(DESTDIR)$(LIBEXECDIR)/
 	$(INSTALL) -m 644 tools/*.py tools/iq3xxs_grid.json $(DESTDIR)$(LIBEXECDIR)/tools/
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui
@@ -4451,6 +4702,7 @@ bench: iobench$(EXE)
 	deepseek-v4-tiny-generate deepseek-v4-tiny-check \
 	qwen38-tiny-generate qwen38-tiny-check \
 	iq3 rans fuzz-rans cuda-test hip-test gpu-compile cuda-bench fp8-bench cuda-dll hip-dll portable \
+	sycl-compile sycl-test sycl-profile-test sycl-host-sync-test sycl-chain-check \
 	test-c test-python test check clean install uninstall bench
 
 # Own line: see the TEST_RULES note above on shared .PHONY lines.

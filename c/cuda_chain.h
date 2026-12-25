@@ -42,6 +42,7 @@
  * tests. */
 #ifndef COLI_CUDA_CHAIN_H
 #define COLI_CUDA_CHAIN_H
+#include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -55,6 +56,13 @@ extern "C" {
 #endif
 
 typedef struct CcBuf CcBuf;
+/* One decode row. IDs always return for heat accounting. The backend may
+ * suppress the ordered expert call on an all-device route, in which case
+ * it must supply a fresh zero contribution before the sum. */
+typedef struct {
+    CcBuf *tab, *ids, *w, *x, *ids_host, *w_host, *x_host, *out_host, *flag;
+    int layer, E, K, D;
+} CcHostRoute;
 #define CC_DEV  0
 #define CC_UP   1
 #define CC_DOWN 2
@@ -260,6 +268,10 @@ static inline int cc_moe_tiled_hid_fits(int rows, const CcMoe *p, size_t floats)
 typedef struct { size_t dst, src, n; } CcRegion;
 /* a fetch's region: bytes of page-locked host memory at src into a DEV buffer at byte dst */
 typedef struct { const void *src; size_t dst, bytes; } CcFetch;
+/* a peer store's segment (peer_put): n words of src from soff into dst from doff (offsets and counts in
+ * 4-byte words, copied as bits); src on the calling card, dst on any card that shares its context */
+typedef struct { CcBuf *dst; size_t doff; CcBuf *src; size_t soff, n; } CcPeerSeg;
+#define CC_PEER_SEGS 4   /* a peer_put's segments at most */
 /* chain_enc.comp: the decision engines' encoders (decide_cuda.h), every row of a request at
  * once with no cache and no state. Field for field vk_chain.h's VkcEnc* (its comment has each
  * op's arithmetic): enc_norm a LayerNorm (+ b with CC_ENC_ADD, the sum written back to a with
@@ -863,6 +875,55 @@ typedef struct ColiCudaChainOps {
      * H*128. Both: 1 done, 0 failed, -1 not taken (nothing queued). */
     int  (*qi_qkvpost)(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh, int N, int L, int H, float eps);
     int  (*qi_attn)(CcBuf *qkvh, CcBuf *xh, int N, int L, int H);
+    /* Append the SYCL operations here to preserve the offsets of existing backends. */
+    /* dnconv_mx, dnrec_mx: the decode row of each of n conversations (2..CC_MX_N) in one launch. p is
+     * conversation 0's: S 1, no snapshot; conversation j's input and output are j rows on (in_off + j
+     * in_row, ..., y_off + j y_row), its ring or state its own buffer ring[j], st[j] (all different).
+     * The arithmetic is dnconv's and dnrec's for one row, so n calls' bits. 1 done, -1 not taken (the
+     * caller's n calls), 0 a failure */
+    int  (*dnconv_mx)(CcBuf *in, CcBuf *w, CcBuf *const *ring, int n, CcBuf *out, const CcDnConv *p);
+    int  (*dnrec_mx)(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *const *st, int n, CcBuf *prm, CcBuf *y, const CcDnRec *p);
+    /* attn_h_mx: attn_h's decode row of each of n conversations (2..CC_MX_ATTN_N) in one call, where attn_h
+     * splits a row over its positions (its default: two launches, the blocks and the join). p is
+     * conversation 0's: S 1, no selection list, pos_base and cap not read; conversation j's query, gate
+     * and output rows are j rows on (q_off + j q_row, g_off + j g_row, o_off + j o_row), its float16
+     * caches its own kc[j] and vc[j] of cap[j] rows a KV head, its row at position pos[j] (it attends to
+     * 0..pos[j], in the caches already). A row's arithmetic is attn_h's for that row alone, so n calls'
+     * bits. copy_regions_h_mx: copy_regions_h's regions r[j per .. j per + per) into dst[j], for each of
+     * n float16 caches (2..CC_MX_N, all different) in one launch, where a conversation's regions are one
+     * grid (a decode row: a region a KV head) of the same shape for all. 1 done, -1 not taken (the
+     * caller's n calls), 0 a failure */
+    int  (*attn_h_mx)(CcBuf *q, CcBuf *const *kc, CcBuf *const *vc, const int *pos, const int *cap, int n, CcBuf *o, CcBuf *gate, const CcAttn *p);
+    int  (*copy_regions_h_mx)(CcBuf *const *dst, int n, CcBuf *src, const CcRegion *r, int per);
+    /* Two cards, a join on the devices (2026-12-19): cards that share one context (COLI_SYCL_PEER_CONTEXT) store into
+     * each other's memory from a kernel. peer_ok: 1 when the current context's card and card `other` share one, so that
+     * a DEV buffer of either may be the destination of peer_put and moe_put. peer_put: n segments (CC_PEER_SEGS at
+     * most), then word `word` of the DEV buffer flag (on any card of the context) := v, the segments' stores visible
+     * there before it (a release at system scope; the reader's acquire in peer_wait); one launch. peer_wait: the
+     * frame's later ops wait until word `word` of the DEV buffer flag (on this card) is at least v (acquire); a wait
+     * that runs out (about half a second of spinning) adds 1 to word 0 of err (a DOWN buffer) and lets the frame go on,
+     * so the caller reads err after the frame and drops its results. moe_put: p's slots (cc_moe's layout, parts 1
+     * done on this card with tab) whose expert this card's tab holds: their rows of down's output in hid into dst at
+     * the same places (another card's hid of the same layout), then flag as peer_put; one launch. A prompt chunk's
+     * rows (S > CC_MOE_FRAME_ROWS, which cc_moe may have sorted by expert): into dst in slot order instead, slot j's
+     * at float j*D (S*K rows of D), for moe_join. 1 done, 0 a failure. Monotonic values: a flag is never reset. */
+    int  (*peer_ok)(int other);
+    int  (*peer_put)(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, unsigned v);
+    int  (*peer_wait)(CcBuf *flag, size_t word, unsigned v, CcBuf *err);
+    int  (*moe_put)(CcBuf *tab, CcBuf *ids, CcBuf *hid, CcBuf *dst, const CcMoe *p, CcBuf *flag, size_t word, unsigned v);
+    /* moe_join (2026-12-19): parts 2's sum (y = each slot's w * down's output in rank order; no host rows, h_off < 0)
+     * where this card's parts 1 ran with tab and the other card's rows came by moe_put in slot order into rem (a
+     * prompt chunk's: rem of S*K rows of D): a slot whose expert tab holds is read from hid, one tab lacks and tabs
+     * (both cards' experts) holds from rem, others add nothing. One card's sum of the same rows: its bits. 1 done, 0 a
+     * failure (nothing launched). */
+    int  (*moe_join)(CcBuf *tab, CcBuf *tabs, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *rem, CcBuf *y, const CcMoe *p);
+    /* Optional ordered CPU work. Run after prior commands complete and before
+     * later commands execute. The callback must not reenter the chain or use
+     * the GPU runtime. Keep ctx and its data live until completion or until
+     * cancellation has drained any running callback. 1 queued, 0 otherwise. */
+    int  (*host_eval)(void (*run)(void *, int), void *ctx, int layer);
+    /* Optional tail. Same lifetime and cancellation contract as host_eval. */
+    int (*eval_misses)(const CcHostRoute *, void (*)(void *, int), void *, unsigned long long *skipped);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -870,6 +931,8 @@ typedef struct ColiCudaChainOps {
 #define CC_INK2_MOE_ROWS_I4 8   /* and the tier's int4 experts (any group a multiple of 16; nibbles v + 8 read as the GEMV's) */
 #define CC_MOE_CLAMP 16   /* cc_moe's act 2, the clamped SwiGLU (GLM-5.3's), in a decode step's rows and a GGUF's prompt rows */
 #define CC_ROUTE_GIVEN 32   /* cc_route with n_group -1: the picks given (ints in bias at b_off + s*K), the weights computed: a hash-routed layer's */
+#define CC_MX_N 16   /* conversations a dnconv_mx / dnrec_mx launch takes (KV_SLOTS' limit) */
+#define CC_MX_ATTN_N 8   /* conversations an attn_h_mx call takes: a decode step's rows in the backend's attention */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
@@ -1049,6 +1112,20 @@ static inline size_t cc_moe_scratch_trim(void) {
 }
 static inline int cc_signal(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->signal(flag, word, v) : 0; }
 static inline int cc_wait_host(CcBuf *flag, size_t word, unsigned v) { return cc_moe_ready() ? cc_ops()->wait_host(flag, word, v) : 0; }
+static inline int cc_eval_misses_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, eval_misses) + sizeof t->eval_misses && t->eval_misses;
+}
+static inline int cc_eval_misses(const CcHostRoute *p, void (*run)(void *, int), void *ctx, unsigned long long *skipped) {
+    return p && run && ctx && skipped && cc_eval_misses_ready() ? cc_ops()->eval_misses(p, run, ctx, skipped) : 0;
+}
+static inline int cc_host_eval_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, host_eval) + sizeof t->host_eval && t->host_eval;
+}
+static inline int cc_host_eval(void (*run)(void *, int), void *ctx, int layer) {
+    return run && ctx && layer >= 0 && cc_host_eval_ready() ? cc_ops()->host_eval(run, ctx, layer) : 0;
+}
 /* A hybrid step's wait (cc_wait_host on word 0) has a bound: the device that stopped waiting
  * wrote the step into word 1. A frame zeroes it before it records (cc_host_wait_arm) and,
  * done, is lost when it is set (cc_host_wait_gave_up: the device went on without the host's
@@ -1060,8 +1137,8 @@ static inline int cc_host_wait_gave_up(CcBuf *flag, const char *engine) {
     if (!step) return 0;
     const char *ws = getenv("COLI_CUDA_HOST_WAIT_S");
     fprintf(stderr, "[chain] %s: the device waited %s s for the host's share of hybrid step %u and went on without it: "
-                    "the chain stops and the CPU computes from here (COLI_CUDA_HOST_WAIT_S sets the wait; "
-                    "COLI_CUDA_CHAIN_MOE=0 runs those layers on the host's step instead)\n",
+                    "the chain stops and the CPU computes from here (" COLI_GPU_SW "_HOST_WAIT_S sets the wait; "
+                    COLI_GPU_SW "_CHAIN_MOE=0 runs those layers on the host's step instead)\n",
             engine, ws && *ws ? ws : "30", step);
     return 1;
 }
@@ -1069,7 +1146,7 @@ static inline int cc_host_word_skip(unsigned long long step, const char *engine)
     static long fault = -1;
     if (fault < 0) { const char *e = getenv("COLI_CUDA_HOST_WAIT_FAULT"); fault = e && *e ? atol(e) : 0; }
     if (fault <= 0 || step != (unsigned long long)fault) return 0;
-    fprintf(stderr, "[chain] %s: COLI_CUDA_HOST_WAIT_FAULT: hybrid step %ld's word not written\n", engine, fault);
+    fprintf(stderr, "[chain] %s: " COLI_GPU_SW "_HOST_WAIT_FAULT: hybrid step %ld's word not written\n", engine, fault);
     return 1;
 }
 static inline int cc_tensor_dev(const ColiCudaTensor *w, const void **p, const float **sc, int *gs) { return cc_moe_ready() ? cc_ops()->tensor_dev(w, p, sc, gs) : 0; }
@@ -1326,6 +1403,50 @@ static inline int cc_dftap(CcBuf *x, CcBuf *y, const CcDfTap *p) { return cc_dfl
 static inline int cc_dftopk(CcBuf *x, CcBuf *sc, CcBuf *out, const CcDfTopk *p) { return cc_dflash_ready() ? cc_ops()->dftopk(x, sc, out, p) : 0; }
 static inline int cc_dfconv(CcBuf *x, CcBuf *kp, CcBuf *prm, CcBuf *y, const CcDfConv *p) {
     return cc_dflash_ready() ? cc_ops()->dfconv(x, kp, prm, y, p) : 0;
+}
+static inline int cc_dnconv_mx(CcBuf *in, CcBuf *w, CcBuf *const *ring, int n, CcBuf *out, const CcDnConv *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, dnconv_mx) + sizeof o->dnconv_mx && o->dnconv_mx
+           ? o->dnconv_mx(in, w, ring, n, out, p) : -1;
+}
+static inline int cc_dnrec_mx(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *const *st, int n, CcBuf *prm, CcBuf *y, const CcDnRec *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, dnrec_mx) + sizeof o->dnrec_mx && o->dnrec_mx
+           ? o->dnrec_mx(KD, cv, ab, z, st, n, prm, y, p) : -1;
+}
+static inline int cc_attn_h_mx(CcBuf *q, CcBuf *const *kc, CcBuf *const *vc, const int *pos, const int *cap, int n, CcBuf *o, CcBuf *gate, const CcAttn *p) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, attn_h_mx) + sizeof t->attn_h_mx && t->attn_h_mx
+           ? t->attn_h_mx(q, kc, vc, pos, cap, n, o, gate, p) : -1;
+}
+static inline int cc_copy_regions_h_mx(CcBuf *const *dst, int n, CcBuf *src, const CcRegion *r, int per) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, copy_regions_h_mx) + sizeof t->copy_regions_h_mx && t->copy_regions_h_mx
+           ? t->copy_regions_h_mx(dst, n, src, r, per) : -1;
+}
+/* two cards' join on the devices (peer_ok .. moe_put): 0 from a backend without it (CUDA, HIP, an older DLL) */
+static inline int cc_peer_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, moe_put) + sizeof t->moe_put && t->peer_ok && t->peer_put &&
+           t->peer_wait && t->moe_put && cc_moe_ready();
+}
+static inline int cc_peer_ok(int other) { return cc_peer_ready() ? cc_ops()->peer_ok(other) : 0; }
+static inline int cc_peer_put(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, unsigned v) {
+    return cc_peer_ready() ? cc_ops()->peer_put(seg, n, flag, word, v) : 0;
+}
+static inline int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err) {
+    return cc_peer_ready() ? cc_ops()->peer_wait(flag, word, v, err) : 0;
+}
+static inline int cc_moe_put(CcBuf *tab, CcBuf *ids, CcBuf *hid, CcBuf *dst, const CcMoe *p, CcBuf *flag, size_t word, unsigned v) {
+    return cc_peer_ready() ? cc_ops()->moe_put(tab, ids, hid, dst, p, flag, word, v) : 0;
+}
+/* a prompt chunk's experts split too (moe_put's slot order, moe_join): 0 from a backend without moe_join */
+static inline int cc_moe_join_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_peer_ready() && t->size >= offsetof(ColiCudaChainOps, moe_join) + sizeof t->moe_join && t->moe_join;
+}
+static inline int cc_moe_join(CcBuf *tab, CcBuf *tabs, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *rem, CcBuf *y, const CcMoe *p) {
+    return cc_moe_join_ready() ? cc_ops()->moe_join(tab, tabs, ids, w, hid, rem, y, p) : 0;
 }
 /* the chain's and the backend's kernels loaded now where the backend can (an older one loads them
  * at their first launch) */
