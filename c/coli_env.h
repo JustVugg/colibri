@@ -1222,6 +1222,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_PREFIX_DISK_MB", CE_FLOAT, CE_QWEN38, 0, NULL},
     {"Q38_PREFIX_LOG",                   CE_BOOL  , CE_QWEN38                                       , 0             , NULL},
     {"Q38_PROMPT_PROMOTE", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_QSA_CACHE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_QSC_CARVE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_READ_SPLIT", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_ROUTER_AVX2", CE_BOOL, CE_QWEN38, 0, NULL},
