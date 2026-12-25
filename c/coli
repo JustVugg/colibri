@@ -623,7 +623,13 @@ def cuda_device_order(env):
     return env
 
 
-def apply_backend_recipes(env, arch):
+def v4_gguf_checkpoint(model):
+    """A model directory tools/gguf_import.py made (its gguf.json names the GGUF), not a
+    safetensors checkpoint."""
+    return bool(model) and os.path.isfile(os.path.join(os.path.expanduser(str(model)), "gguf.json"))
+
+
+def apply_backend_recipes(env, arch, model=None):
     """The measured defaults of the DeepSeek V4, V4.1 and GLM-5.3 expert tiers, for the
     backend the launch ends up on. env_for_engine calls this once --gpu, --vram and
     --auto-tier have set COLI_CUDA and COLI_VULKAN, and before a measured profile: before
@@ -661,9 +667,12 @@ def apply_backend_recipes(env, arch):
     # tok/s; decode the first answer 5.90-6.08 -> 5.12-5.14, the fourth 6.38-6.69 -> 7.07-7.08 (the
     # promotions place the hot experts as a conversation goes; on average over the four 6.26-6.59 against
     # 6.27-6.29). On Vulkan the same lost (prompt 15.4-19.3 -> 13.8-16.1, decode 6.14-6.31 -> 5.27-5.79), so
-    # the cache keeps its size there.
+    # the cache keeps its size there. A safetensors checkpoint keeps it too: its routed experts go
+    # through the RAM cache to the prompt's expert bank and the decode mirrors, with no host pool to
+    # leave the RAM to, so the cap only shrank the cache (an RTX 5080 with 94 GB, --ram 80, five
+    # 3.3k-token turns: 133 slots a layer -> 22, hit 77% -> 37%, a warm turn 18.4 -> 23.3 s).
     if tier and arch == "deepseek_v4" and env.get("COLI_CUDA") == "1":
-        if pool:
+        if pool and v4_gguf_checkpoint(model):
             env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
         env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
         env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
@@ -893,7 +902,7 @@ def env_for_engine(a, arch, plan=None):
             env.pop("COLI_OMP_TEAM_AUTO",None)
         # the recipes before the measured profile: it overrides what it measured, and the
         # hybrid schedule still sees the default team it is a default for
-        apply_backend_recipes(env, arch)
+        apply_backend_recipes(env, arch, getattr(a, "model", None))
         recipes_applied = True
         if not getattr(a, "no_tune_profile", False):
             from autotune import load_profile
@@ -905,7 +914,7 @@ def env_for_engine(a, arch, plan=None):
                 print(f"  {C.dim}[TUNE] applied measured profile · +{gain:.1f}% "
                       f"calibration throughput{C.r}",file=sys.stderr)
     if not recipes_applied:
-        apply_backend_recipes(env, arch)
+        apply_backend_recipes(env, arch, getattr(a, "model", None))
     # Kimi's CUDA path is gated on K3_CUDA, not COLI_CUDA. --gpu / --vram /
     # auto-tier write COLI_CUDA=1 after proving the build; without this copy
     # the flag was accepted and the experts still stayed on the CPU.
