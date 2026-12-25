@@ -73,90 +73,101 @@ It asks which model, where to put it, the context and who may use it, then downl
 
 ## Models
 
-Choose a model in the app or with `colibri launch`: it downloads the files and says whether your computer is big enough.
-**Memory** is your RAM and your graphics card's memory added together. The first number starts the model, the second runs
-it at full speed. A model larger than your memory still runs: the parts it does not hold are read from the disk, so a
-fast SSD matters.
+Every version below runs as it is published: colibri reads the GGUF files' blocks as they are, from 1 bit to BF16, or
+its own int4. Choose one in the app or with `colibri launch`, which says whether your computer is big enough. **From N GB**
+is the memory to start the model, RAM and graphics card together; more memory makes it faster. A model larger than your
+memory still runs: the parts it does not hold are read from the disk, so a fast SSD matters.
 
 **Fits a normal computer**
 
 <details>
 <summary><b>Qwen4-35B-A3B</b> · chat, pictures and tools · from 8 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-Q4_K_XL (Unsloth) | 37.1 GB | 10 GB · 28 GB |
-| GSQ-RCO IQ3_XXS (ISTA-DASLab) | 38.2 GB | 8 GB · 18 GB |
+| **Unsloth** | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_XS, UD-IQ2_S, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_S, UD-Q4_K_M, UD-Q4_K_XL, UD-Q5_K_S, UD-Q5_K_M, UD-Q5_K_XL, UD-Q6_K, UD-Q6_K_XL, Q8_0, UD-Q8_K_XL, BF16 | 21-113 GB |
+| **ISTA-DASLab** GSQ-RCO | IQ2_S, Q2_K_XL, Q3_K_XXS, IQ3_XXS, IQ3_S, Q3_K, Q3_K_XL, Q4_K_S | 13-21 GB, and the n-gram table (22 or 41 GB) |
+| **Faster answers** | its MTP head (in the files), the DFlash2 drafter (RadixArk) |  |
 
-The download includes the n-gram table, read a few rows at a time from the disk. [Guide](docs/qwen38.md#qwen4-35b-a3b)
+[Guide](docs/qwen38.md#qwen4-35b-a3b)
 
 </details>
 
 <details>
 <summary><b>Qwen3.6-35B-A3B</b> · chat and tools · from 10 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| colibri int4 | 23.1 GB | 10 GB · 20 GB |
+| **Unsloth** | UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_S, UD-Q3_K_M, UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-IQ4_NL_XL, UD-Q4_K_S, MXFP4_MOE, UD-Q4_K_M, UD-Q4_K_XL, UD-Q5_K_S, UD-Q5_K_M, UD-Q5_K_XL, UD-Q6_K, UD-Q6_K_XL, Q8_0, UD-Q8_K_XL, BF16 | 10-69 GB |
+| **Unsloth** with the MTP head | the same versions, for faster answers | 11-71 GB |
+| **colibri** | int4 in groups of 64 | 23 GB |
 
-Unsloth's GGUF files run too, also the one with the MTP head (faster answers). [Guide](docs/qwen36.md)
+[Guide](docs/qwen36.md)
 
 </details>
 
 <details>
 <summary><b>Qwen3-Coder-30B-A3B</b> · code and tools · from 7 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-Q4_K_XL (Unsloth) | 17.7 GB | 8 GB · 18 GB |
-| UD-Q3_K_XL (Unsloth) | 13.8 GB | 7 GB · 15 GB |
-| colibri int4 | 19.4 GB | 8 GB · 18 GB |
+| **Unsloth** | UD-TQ1_0, UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_M, Q2_K, Q2_K_L, UD-Q2_K_XL, UD-IQ3_XXS, Q3_K_S, UD-Q3_K_XL, Q3_K_M, IQ4_XS, IQ4_NL, Q4_0, Q4_K_S, UD-Q4_K_XL, Q4_K_M, Q4_1, Q5_K_S, Q5_K_M, UD-Q5_K_XL, Q6_K, UD-Q6_K_XL, Q8_0, UD-Q8_K_XL, BF16 | 8-61 GB |
+| **colibri** | int4 | 19 GB |
+
+[Guide](docs/qwen36.md#unsloths-ggufs-the-setups-qwen3-coder)
 
 </details>
 
 <details>
-<summary><b>Inkling-2-Mini</b> · chat and pictures · from 4 GB</summary>
+<summary><b>Inkling-2-Mini</b> · chat, pictures and tools · from 4 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-Q4_K_XL (Unsloth) | 18.3 GB | 6 GB · 21 GB |
-| UD-IQ2_XXS (Unsloth) | 9.1 GB | 4 GB · 12 GB |
+| **Unsloth** | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL | 8-23 GB |
+| **ISTA-DASLab** GSQ-RCO | IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S | 9-11 GB |
+| **colibri** | int4 in groups of 64, from the NVFP4 release |  |
 
-[Guide](docs/inkling.md)
+[Guide](docs/inkling.md#inkling-2-mini)
 
 </details>
 
 <details>
 <summary><b>Qwen3.8-27B</b> · a dense model: chat and tools · from 10 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-Q4_K_XL (Unsloth) | 17.7 GB | 20 GB · 24 GB |
-| UD-IQ2_XXS (Unsloth) | 8.6 GB | 10 GB · 12 GB |
+| **Unsloth** | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_XS, UD-IQ2_S, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_S, Q4_0, UD-Q4_K_M, Q4_1, UD-Q4_K_XL, UD-Q5_K_S, UD-Q5_K_M, UD-Q5_K_XL, UD-Q6_K, UD-Q6_K_M, UD-Q6_K_L, UD-Q6_K_XL, UD-Q8_K_L, Q8_0, UD-Q8_K_XL, BF16 | 6-55 GB |
+| **ISTA-DASLab** GSQ-RCO | IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, each also with its MTP head | 8-12 GB |
+| **Faster answers** | its MTP head, the DFlash2 drafter (z-lab) |  |
+| **Ternary-Bonsai-2.5-27B** (Prism ML) | the same model with every weight -1, 0 or +1: Q2_0, PQ2_0, TQ1_0, PTQ1_0, with its MTP head | 6-8 GB |
+
+[Guide](docs/qwen36.md#the-dense-27b)
 
 </details>
 
 <details>
-<summary><b>Flint</b> · chat · from 7 GB</summary>
+<summary><b>Flint</b> · chat and tools · from 7 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-Q4_K_XL (Unsloth) | 25.1 GB | 8 GB · 28 GB |
-| UD-Q3_K_XL (Unsloth) | 18.5 GB | 7 GB · 21 GB |
+| **Unsloth** | UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 11-80 GB |
+
+[Guide](docs/qwen36.md#flint)
 
 </details>
 
 <details>
-<summary><b>Small models</b> · Ternary-Bonsai-2.5, Qwen3.5, Qwen3, LFM3-VL, OLMoE · from 2 GB</summary>
+<summary><b>Small models</b> · Ternary-Bonsai-2, Qwen3.5, Qwen3, LFM3-VL, OLMoE · from 2 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| Ternary-Bonsai-2.5-27B Q2_0 | 7.9 GB | 10 GB · 12 GB |
-| Ternary-Bonsai-2 9B · 4B, Q2_0 | 2.6 GB · 1.2 GB | 4 GB · 3 GB to start |
-| Qwen3.5 9B · 4B · 2B · 0.8B, Q4_K_M | 5.7 · 2.7 · 1.3 · 0.5 GB | 7 · 5 · 3 · 2 GB to start |
-| Qwen3 4B · 1.7B · 0.6B, Q4_K_M | 2.5 · 1.1 · 0.4 GB | 4 · 3 · 2 GB to start |
+| **Ternary-Bonsai-2** 27B, 9B, 4B (Prism ML) | Q2_0, TQ1_0, Q8_0, BF16 | 1-15 GB |
+| **Qwen3.5** 9B, 4B, 2B, 0.8B (Unsloth) | UD-IQ2_XXS to BF16, 22 versions each | 0.3-18 GB |
+| **Qwen3** 4B, 1.7B, 0.6B (Unsloth) | UD-IQ1_S to BF16, 26 versions each | 0.2-8 GB |
+| **LFM3-VL-2B** (Liquid AI, pictures) | Q4_0, Q4_K_M, Q5_K_M, NVFP4, Q6_K, Q8_0, BF16, F16 | 1-3.5 GB |
+| **OLMoE-1B-7B** (AllenAI) | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q4_0, Q4_K_S, Q4_K_M, Q5_0, Q5_K_S, Q5_K_M, Q6_K, Q8_0, F16 | 3-14 GB |
 
-LFM3-VL-2B (Liquid AI, pictures) and OLMoE-1B-7B (AllenAI) run from their published GGUF files.
+[GGUF guide](docs/gguf.md)
 
 </details>
 
@@ -165,98 +176,131 @@ LFM3-VL-2B (Liquid AI, pictures) and OLMoE-1B-7B (AllenAI) run from their publis
 <details>
 <summary><b>Qwen3.8-Flash-Next</b> · chat and tools · from 16 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| UD-IQ2_XS (Unsloth) | 80 GB | 16 GB · 54 GB |
-| UD-IQ3_XXS (Unsloth) | 88 GB | 16 GB · 62 GB |
-| FP8, the original | 186 GB | 24 GB · 32 GB |
+| **Unsloth** | UD-IQ1_S, UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 66-354 GB |
+| **ISTA-DASLab** GSQ-RCO | Q2_0, IQ2_XS, IQ3_XXS, IQ3_S; for code, the Coder IQ1_M | 58-84 GB |
+| **Qwen** | FP8, the original | 186 GB |
+| **Faster answers** | its MTP head, the DFlash2 drafter (incoai) |  |
 
 [Guide](docs/qwen38.md)
 
 </details>
 
 <details>
-<summary><b>DeepSeek V4 Flash and DeepSeek V4.1 Flash</b> · chat with a context of up to 1M tokens · from 16 GB</summary>
+<summary><b>DeepSeek V4 Flash</b> · chat and tools, a context of up to 1M tokens · from 16 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| V4 Flash REAP 150B (fewer experts) | 85 GB | 16 GB · 32 GB |
-| V4 Flash UD-Q2_K_XL (Unsloth) | 97 GB | 16 GB · 32 GB |
-| V4 Flash, the original | 167 GB | 16 GB · 32 GB |
+| **Unsloth** | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_M, UD-Q3_K_XL, UD-IQ4_NL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q8_K_XL | 83-162 GB |
+| **REAP 150B** (puwaer, fewer experts) | Q2_K, IQ3_XXS, Q3_K_M, MXFP4_MOE; or its FP4 and FP8 checkpoint | 62-85 GB |
+| **DeepSeek** | FP4 and FP8, the original | 167 GB |
 
-V4.1 Flash runs from Unsloth's or ISTA-DASLab's GGUF files, the engram table in the same files or in one of its own. [V4 guide](docs/deepseek-v4.md) · [V4.1 guide](docs/deepseek-v41.md)
+[Guide](docs/deepseek-v4.md)
+
+</details>
+
+<details>
+<summary><b>DeepSeek V4.1 Flash</b> · chat, pictures and tools, 552B</summary>
+
+| From | Versions | Download |
+| --- | --- | --- |
+| **Unsloth** (1214 and 1017) | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q3_K_XL, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 | 233-699 GB with the engram table |
+| **ISTA-DASLab** GSQ-RCO (1214) | IQ1_S, IQ1_M, IQ2_XXS | 104-139 GB, and the engram table (111 GB, read from the disk) |
+| **ISTA-DASLab** GSQ-RCO (1017) | IQ1_M, IQ2_XXS, IQ2_XS; for code, the Coder IQ2_XXS | 72-155 GB |
+
+[Guide](docs/deepseek-v41.md)
 
 </details>
 
 <details>
 <summary><b>GLM-5.2/5.3 and GLM-5.3-Flash</b> · chat and tools · from 16 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| GLM-5.3-Flash UD-IQ2_XXS (Unsloth) | 102 GB | 16 GB · 32 GB |
-| GLM-5.3, colibri int4 | 419 GB | 16 GB · 24 GB |
-| GLM-5.2, colibri int4 with its MTP head | 429 GB | 16 GB · 24 GB |
+| **Unsloth**: GLM-5.3-Flash | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 93-642 GB |
+| **Unsloth**: GLM-5.3 | UD-IQ1_S, UD-IQ1_M, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 217-1508 GB |
+| **Unsloth**: GLM-5.2 | UD-IQ1_S to BF16, 22 versions | 217-1508 GB |
+| **colibri** | GLM-5.3 and GLM-5.2 in int4, GLM-5.2 with its MTP head | 419-429 GB |
 
-Unsloth's GLM-5.2 and GLM-5.3 GGUF files run too. [GLM-5.3-Flash guide](docs/glm53-flash.md)
+[GLM-5.3-Flash guide](docs/glm53-flash.md)
 
 </details>
 
 <details>
-<summary><b>MiMo-V2.6 Flash and Pro</b> · chat · from 16 GB</summary>
+<summary><b>MiMo-V2.6 Flash and Pro</b> · chat, pictures and tools · from 16 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| Flash IQ2_XXS | 112 GB | 16 GB · 32 GB |
-| Flash, the original | 172 GB | 32 GB · 52 GB |
-| Pro, the original | 564 GB | 54 GB · 64 GB |
+| **ggml-org** | Flash: Q2_K_S, Q2_K, MXFP4. Pro: Q2_K, MXFP4 | 106-554 GB |
+| **Blaze-Workshop** | Flash: IQ2_XXS, IQ2_S, MXFP4 | 109-170 GB |
+| **Xiaomi** | Flash and Pro, the originals | 172 GB, 564 GB |
 
 [Guide](docs/mimo.md)
 
 </details>
 
 <details>
-<summary><b>Kimi K3 and K3.1 Pro</b> · chat and tools · from 32 GB</summary>
+<summary><b>Kimi K3 and K3.1 Pro</b> · chat and tools, 2.8T parameters · from 32 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| K3, the original | 1561 GB | 32 GB · 64 GB |
-| K3.1 Pro, the original | 1561 GB | 32 GB · 64 GB |
+| **Unsloth**: Kimi K3 | UD-Q1_0, UD-TQ1_0, UD-TQ2_0, UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-Q4_K_XL, UD-Q8_K_XL | 466-1561 GB |
+| **Moonshot** | K3 and K3.1 Pro, the originals | 1561 GB |
 
-Unsloth's GGUF files run too. [Guide](docs/kimi_k3.md)
+[Guide](docs/kimi_k3.md)
 
 </details>
 
 <details>
-<summary><b>Inkling and Inkling-2-Small</b> · chat and pictures · from 120 GB</summary>
+<summary><b>Inkling, Inkling-Small and Inkling-2-Small</b> · chat, pictures and tools</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| Inkling, colibri int4 | 514 GB | 120 GB · 128 GB |
+| **Unsloth**: Inkling-2-Small | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-Q4_K_XL, Q8_0, UD-Q8_K_XL | 172-484 GB |
+| **Unsloth**: Inkling-Small | UD-IQ1_S to BF16, 23 versions | 75-527 GB |
+| **colibri** | Inkling in int4; Inkling-2-Small in int4 from the NVFP4 release | 514 GB |
 
-Inkling-2-Small and Inkling-Small run from Unsloth's GGUF files. [Guide](docs/inkling.md)
+[Guide](docs/inkling.md)
 
 </details>
 
 <details>
-<summary><b>More large models</b> · Mistral-Large-4, Muse Spark Open, NemoChonk-Nano, Hy4-Flash, Ergo</summary>
+<summary><b>NemoChonk-Nano</b> · chat and pictures, 95B</summary>
 
-- **Mistral-Large-4** (1T, pictures), from Unsloth's GGUF files · [guide](docs/mistral-large4.md)
-- **Muse Spark Open** (816B), from Unsloth's GGUF files
-- **NemoChonk-Nano** (95B, pictures), from Unsloth's GGUF files or Mistral's release · [guide](docs/nemochonk.md)
-- **Hy4-Flash** (Tencent, pictures), from AngelSlim's GGUF files
-- **Ergo** (1.1T), from its GGUF file · [guide](docs/ergo.md)
+| From | Versions | Download |
+| --- | --- | --- |
+| **Unsloth** | UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-Q4_K_XL, UD-Q8_K_XL | 27-58 GB |
+| **ISTA-DASLab** GSQ-RCO | IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | 28-40 GB |
+| **Mistral** | the release, converted once to int4 | 51 GB |
+
+[Guide](docs/nemochonk.md)
+
+</details>
+
+<details>
+<summary><b>Mistral-Large-4, Muse Spark Open, Hy4-Flash, Ergo</b> · the largest</summary>
+
+| From | Versions | Download |
+| --- | --- | --- |
+| **Unsloth**: Mistral-Large-4 (1T, pictures) | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 233-2099 GB |
+| **Unsloth**: Muse Spark Open (816B) | UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ2_S, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-Q4_K_XL | 176-506 GB |
+| **AngelSlim**: Hy4-Flash (220B, pictures) | IQ2_AH, Q3_K, Q4_K_M, Q8_0, the SPARK 4-bit builds | 135-168 GB |
+| **antirez**: Ergo (1.1T) | IQ2_XXS with Q2_K | 368 GB |
+
+[Mistral-Large-4 guide](docs/mistral-large4.md) · [Ergo guide](docs/ergo.md)
 
 </details>
 
 **Pictures and decisions**
 
 <details>
-<summary><b>Qwen-Image-2.1</b> · makes pictures from text · from 12 GB</summary>
+<summary><b>Qwen-Image-2.1 and its Turbo</b> · pictures from text · from 12 GB</summary>
 
-| Version | Download | Memory: to start · best |
+| From | Versions | Download |
 | --- | --- | --- |
-| Qwen-Image-2.1 | 33.1 GB | 12 GB · 18 GB |
-| Qwen-Image-2.1-Turbo (fewer steps) | 32.5 GB | 12 GB · 18 GB |
+| **Unsloth** | Q2_K, Q3_K_S, Q3_K_M, Q3_K_XL, Q4_K_S, Q4_K_M, Q5_K_S, Q5_K_M, Q6_K, Q6_K_XL, Q8_0, F16, both models | 2.5-14 GB, and a text encoder |
+| **Qwen** | the originals | 33 GB |
 
 [Guide](docs/qwen-image.md)
 
@@ -269,7 +313,6 @@ Small models that classify, extract or decide, through [System One](docs/systemo
 
 </details>
 
-colibri reads the published GGUF files as they are ([GGUF](docs/gguf.md)), or its own int4.
 Not sure what fits? [Choose a model for your computer](docs/guide.md#which-model-for-my-machine).
 
 <a id="gpus"></a>
