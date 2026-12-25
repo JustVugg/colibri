@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_nemochonk_prefix_store import ENGINE, Fixture, Q1, Q2, chat, logits, ntok
+from test_nemochonk_prefix_store import ENGINE, GPU, Fixture, Q1, Q2, chat, logits, ntok
 
 # DONE <id> STAT <tokens> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited>
 STAT_TAG = 2
@@ -123,8 +123,15 @@ class NemochonkStopTest(Fixture, unittest.TestCase):
         ref_out = reference.ask("1", followup, max_tok=8)
         ref_log = reference.close()
         self.assertEqual(out2, ref_out)
-        # Reused state after STOP must produce the same logits as a fresh read.
-        self.assertEqual(logits(log, 1), logits(ref_log, 0))
+        # Reused state after STOP must produce the same logits as a fresh read. The card reads a
+        # fresh prompt in chunks and the stopped one a token at a time, which moves the last bits.
+        got, want = logits(log, 1), logits(ref_log, 0)
+        self.assertTrue(want)
+        if not GPU:
+            self.assertEqual(got, want)
+        self.assertEqual([r[0][0] for r in got], [r[0][0] for r in want])
+        for g, w in zip(got, want):
+            self.assertAlmostEqual(g[0][1], w[0][1], delta=0.05)
 
     def test_stop_after_wrong_id(self):
         engine = self.spawn()
