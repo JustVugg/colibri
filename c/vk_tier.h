@@ -198,6 +198,10 @@ typedef struct {
      * room of GLM-5.3's KV cache at 131072 tokens, and the cache's allocation then failed at
      * start (#2314). */
     size_t ram_later;
+    /* Optional, a device that shares the RAM: 1 = the engine found room for every expert beside all it
+     * places, so the budget is all of them and not a quarter of what the RAM caches leave (those caches
+     * stay empty: no expert is left for them). Taken only while the free RAM still holds them and 2 GiB. */
+    int whole;
     size_t dense_bytes;            /* dense weights the engine puts on the device after vkt_init */
     size_t chain_bytes;            /* what the dense chain allocates at its first forward, after the
                                       tier has filled the device (its KV mirror, a prompt chunk): left free */

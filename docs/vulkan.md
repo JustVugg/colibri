@@ -1363,6 +1363,16 @@ matmuls, tiled GEMM), the time spent waiting for the device, the routed experts'
 time, the layer steps whose routed experts ran in the frame and the device memory the
 chain holds`.
 
+### A model that fits an integrated GPU
+
+qwen38 with a GGUF model, on an integrated GPU of any number of compute units: when the free
+device memory and `MemAvailable` both hold every routed expert, the dense weights and twice the
+state, with 2 GiB (the device) and 3 GiB (the RAM) to spare, the chain is on and the tier's budget is
+every routed expert, not a quarter of what the expert cache leaves. That cache then stays empty: no
+expert is left for it. The prompt chunks leave the prefix store its full size and 1 GiB more. Setting
+any of `COLI_VK_CHAIN`, `COLI_VK_DENSE`, `COLI_VK_TIER_GB` or `COLI_VK_TIER` turns the rule off; a
+model that does not fit keeps the defaults measured below.
+
 ### The chain on a Radeon 780M
 
 The box and the method of [the tier's measurements](#measured-on-a-radeon-780m): Ryzen
