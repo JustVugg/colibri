@@ -3006,7 +3006,7 @@ class CompletionTokenIdsTest(unittest.TestCase):
     def test_malformed_token_ids_are_refused_before_generation(self):
         engine = ScriptedEngine()
         base = _spawn_test_server(self, engine)
-        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2]]):
+        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2], []]):
             with self.subTest(prompt=prompt):
                 status, error = _error_body(self, lambda: _post_completions(base, {
                     "model": "test-model", "prompt": prompt}))

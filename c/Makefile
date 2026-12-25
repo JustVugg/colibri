@@ -3048,6 +3048,9 @@ tests/test_prefix_store$(EXE): tests/test_prefix_store.c
 tests/test_serve_codec$(EXE): tests/test_serve_codec.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_seed_rng$(EXE): tests/test_seed_rng.c
+	$(CC) $(CFLAGS) -I. $< -o $@ $(LDFLAGS)
+
 tests/test_serve_budget$(EXE): tests/test_serve_budget.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
