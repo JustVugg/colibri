@@ -42,6 +42,37 @@ def args(**over):
     return types.SimpleNamespace(**base)
 
 
+class V4GgufCheckpointTest(unittest.TestCase):
+    """The DeepSeek V4 CUDA recipe's 22-slot RAM-cache cap is for a GGUF checkpoint's tier
+    (a directory tools/gguf_import.py made, with its gguf.json), not for safetensors."""
+
+    def test_gguf_import_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(coli.v4_gguf_checkpoint(d))
+            (Path(d) / "gguf.json").write_text('{"gguf": "x.gguf"}', encoding="utf-8")
+            self.assertTrue(coli.v4_gguf_checkpoint(d))
+
+    def test_no_model(self):
+        self.assertFalse(coli.v4_gguf_checkpoint(None))
+        self.assertFalse(coli.v4_gguf_checkpoint(""))
+
+    def _slots(self, gguf, environ=None):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}), encoding="utf-8")
+            if gguf:
+                (Path(d) / "gguf.json").write_text('{"gguf": "x.gguf"}', encoding="utf-8")
+            env = dict({"COLI_CUDA": "1", "COLI_NO_OMP_TUNE": "1"}, **(environ or {}))
+            with mock.patch.dict(os.environ, env, clear=True):
+                return coli.env_for_engine(args(model=d), "deepseek_v4").get("COLI_V4_EXPERT_SLOTS")
+
+    def test_the_cap_follows_the_checkpoint(self):
+        self.assertEqual(self._slots(gguf=True), "22")
+        self.assertIsNone(self._slots(gguf=False))
+
+    def test_a_value_the_user_set_wins(self):
+        self.assertEqual(self._slots(gguf=True, environ={"COLI_V4_EXPERT_SLOTS": "64"}), "64")
+
+
 class EnvDefaultsTest(unittest.TestCase):
     def env_for_with(self, environ, platform, cuda=False):
         """Run env_for on a bare-chat args() under a faked env + platform.

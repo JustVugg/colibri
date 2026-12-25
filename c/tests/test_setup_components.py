@@ -167,6 +167,28 @@ class Measure(unittest.TestCase):
         cfg, _ = self.run_measure({"cpu": 6.0, "vulkan": 9.9}, start_fails=("vulkan",))
         self.assertEqual((cfg["backend"], cfg["measured"]), ("cpu", {"cpu": 6.0, "vulkan": None}))
 
+    def test_a_server_for_the_network_is_measured_on_this_machine(self):
+        """A launch for the network sets the setup up on 0.0.0.0, and its key only after: a trial there refused to
+        start (no COLI_API_KEY), and no backend was ever measured. The trials listen on loopback; the run keeps the
+        launch's host."""
+        import setup_flow as sf
+        hosts = []
+        saved = {k: getattr(sf, k) for k in ("start_server", "server_status", "stop_server", "_measure_answer")}
+        sf.start_server = lambda cfg, **_k: hosts.append((cfg["host"], cfg["args"][cfg["args"].index("--host") + 1]))
+        sf.server_status = lambda cfg: {"state": "ready", "model_id": "m"}
+        sf.stop_server = lambda cfg, out=None: {"stopped": True}
+        sf._measure_answer = lambda base, model, prompt, timeout=600: 5.0
+        try:
+            cfg = {"engine": "/x/qwen36", "model_dir": "/m", "host": "0.0.0.0", "port": 18000, "backend": "cpu",
+                   "env": {}, "args": [], "gpu": None}
+            out = sf.measure_backends(sf.UI(False, quiet=True), cfg, ["cpu", "vulkan"], sf.family_by_id("qwen36"),
+                                      {"gpu": {"vulkan": {"name": "Intel Iris Xe", "type": "integrated"}}, "cpu": {}})
+        finally:
+            for k, v in saved.items():
+                setattr(sf, k, v)
+        self.assertEqual(hosts, [("127.0.0.1", "127.0.0.1")] * 2)
+        self.assertEqual((out["host"], out["args"][out["args"].index("--host") + 1]), ("0.0.0.0", "0.0.0.0"))
+
 
 class MeasureAnswer(unittest.TestCase):
     """setup_flow._measure_answer against a local server that streams a token every 20 ms: the rate, and an answer
