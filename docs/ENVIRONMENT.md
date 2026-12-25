@@ -1329,6 +1329,22 @@ Read **only** by `c/gliner_decide.c`, the decision engine ([gliner_decide.md](gl
 
 With a `VK=1` build, `COLI_VULKAN=1` runs the forward on a Vulkan device (`COLI_VK_CHAIN`, `COLI_VK_DENSE` above; [vulkan.md](vulkan.md#the-decision-engines)).
 
+## Qwen3-ASR engine (`qwen3_asr`)
+
+Read **only** by `c/qwen3_asr.c`, the speech-to-text engine behind `POST /v1/audio/transcriptions`. All of them are
+for checking the port against the original model; none changes a transcription unless it says so.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `QWEN3_ASR_AUDIO_EMB` | unset | A file of float32 audio embeddings (the encoder's output) used instead of the encoder's own; for comparing the decoder alone. |
+| `QWEN3_ASR_DEBUG_LAYER0` | unset | A file: the first decoder layer's intermediate values (normed input, Q, K, V, ...) at the prompt's last position are appended to it. |
+| `QWEN3_ASR_DEBUG_TIMING` | unset | Set: prints the audio encoder's time by stage (convolutions, layers, projector). |
+| `QWEN3_ASR_DEBUG_TOPK` | `0` | Prints the top tokens of the first N decode steps. |
+| `QWEN3_ASR_DUMP` | unset | A folder: the mel features and the audio embeddings are written there as float32. |
+| `QWEN3_ASR_DUMP_LAST_HIDDEN` | unset | A file: each forward's last hidden state, after the final norm, is appended to it. |
+| `QWEN3_ASR_DUMP_LAYERS` | unset | A file: the last position's hidden state after each decoder layer is appended to it. |
+| `QWEN3_ASR_ROPE_THETA` | the checkpoint's | Overrides the text decoder's RoPE base (changes the output). |
+
 ---
 
 ## Server / CLI (`openai_server.py`, `coli`)

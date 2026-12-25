@@ -1397,7 +1397,9 @@ static void serve_loop(Qwen3Asr *m) {
     ColiServeWireProfile profile;
     memset(&profile, 0, sizeof(profile));
     profile.max_header_bytes = 4096;
-    profile.max_payload_bytes = 64ULL << 20;
+    /* the gateway takes uploads to 64 MiB (read_transcription_request) and sends them
+     * in base64, 4/3 as large, inside a small JSON object */
+    profile.max_payload_bytes = 96ULL << 20;
     profile.max_extension_bytes = 64ULL << 20;
     profile.allow_extension_bytes = 1;
     profile.allow_prefix_hint = 1;

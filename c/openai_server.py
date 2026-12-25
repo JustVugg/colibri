@@ -10463,12 +10463,21 @@ class APIServer(ThreadingHTTPServer):
             name = getattr(self, "display_name", None) or family_by_id(ARCH).display_name
         except Exception:
             name = self.model_id
+        route = ("POST /v1/audio/transcriptions writes down audio" if self.speech_only()
+                 else "POST /v1/systemone answers typed questions")
         return {"name": self.model_id,
-                "description": f"{name}, served by colibri; POST /v1/systemone answers typed questions.",
+                "description": f"{name}, served by colibri; {route}.",
                 "release_date": time.strftime("%Y-%m-%d", time.gmtime(self.created))}
+
+    def speech_only(self):
+        """A speech-to-text engine alone (CAPS transcribe=1 chat=0): audio in, no chat."""
+        return (engine_transcribes(self.engine) and not engine_chats(self.engine)
+                and not engine_decides(self.engine))
 
     def input_modalities(self):
         """What a request to this server may carry."""
+        if self.speech_only():
+            return ["audio"]
         modalities = ["text"]
         if is_image_engine(self.engine):
             if self.image_edits_available():
@@ -11228,6 +11237,13 @@ class APIHandler(BaseHTTPRequestHandler):
             if is_image_engine(self.server.engine) and path in (*TEXT_ENDPOINTS, *AUDIO_TRANSCRIPTION_ENDPOINTS):
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
                                     "does not chat/transcribe: POST /v1/images/generations instead.",
+                               "model", "unsupported_endpoint")
+            if (engine_transcribes(self.server.engine) and not engine_chats(self.server.engine)
+                    and not engine_decides(self.server.engine) and path in TEXT_ENDPOINTS):
+                # a speech-to-text engine alone (CAPS transcribe=1 chat=0): no text in, so
+                # neither the chat routes nor /v1/systemone's logprob channel reach it
+                raise APIError(400, f"`{self.server.model_id}` is a speech-to-text model and does not "
+                                    "chat: POST /v1/audio/transcriptions instead.",
                                "model", "unsupported_endpoint")
             if not engine_chats(self.server.engine) and path in GENERATING_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is a decision model: it answers typed "

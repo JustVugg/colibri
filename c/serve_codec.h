@@ -302,7 +302,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             free(line);
             return coli_serve_reject_framed(input, has_len, pbytes, 0);
         }
-        if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
+        if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+            command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
             uint64_t pbytes = 0;
             int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &pbytes));
             free(line);
@@ -368,10 +369,11 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         }
         return COLI_SERVE_READ_OK;
     }
-    if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
-        /* DECIDE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the payload
-         * is consumed whenever the header parses, so an engine that cannot decide
-         * answers with an ERROR and the next frame still starts on a header. */
+    if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+        command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
+        /* DECIDE or TRANSCRIBE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the
+         * payload is consumed whenever the header parses, so an engine that cannot decide
+         * (or transcribe) answers with an ERROR and the next frame still starts on a header. */
         uint64_t skip_bytes = 0;
         int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &skip_bytes));
         if (nfields != 4 ||
@@ -381,33 +383,6 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             command->slot < 0) {
             free(line);
             return coli_serve_reject_framed(input, has_len, skip_bytes, 0);
-        }
-        free(line);
-        command->payload = (unsigned char *)allocate((size_t)command->payload_bytes + 1);
-        if (!command->payload) return COLI_SERVE_READ_NOMEM;
-        if (command->payload_bytes &&
-            fread(command->payload, 1, (size_t)command->payload_bytes, input)
-                != (size_t)command->payload_bytes) {
-            coli_serve_command_dispose(command);
-            return COLI_SERVE_READ_BAD_FRAME;
-        }
-        command->payload[command->payload_bytes] = 0;
-        int terminator = fgetc(input);
-        if (terminator != '\n' && !(terminator == '\r' && fgetc(input) == '\n')) {
-            coli_serve_command_dispose(command);
-            return COLI_SERVE_READ_BAD_FRAME;
-        }
-        return COLI_SERVE_READ_OK;
-    }
-    if (command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
-        /* TRANSCRIBE <id> <slot> <bytes>\n<payload>\n. Payload is JSON. */
-        if (nfields != 4 ||
-            !coli_serve_parse_i32(fields[2], &command->slot) ||
-            !coli_serve_parse_u64(fields[3], &command->payload_bytes) ||
-            command->payload_bytes > profile->max_payload_bytes ||
-            command->slot < 0) {
-            free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
         }
         free(line);
         command->payload = (unsigned char *)allocate((size_t)command->payload_bytes + 1);

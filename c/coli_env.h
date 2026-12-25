@@ -78,6 +78,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 #define CE_HY4      0x2000
 #define CE_ERGO     0x4000
 #define CE_NEMOCHONK 0x8000
+#define CE_QWEN3ASR  0x10000
 /* CE_ALL is retained for declarations shared by the original four engines.
  * New rows use explicit engine masks derived from their actual call sites. */
 #define CE_ALL      (CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE)
@@ -1274,6 +1275,14 @@ static const ColiEnvVar coli_env_table[] = {
     {"QWEN36_PROMPT_ROWS", CE_INT, CE_QWEN, 0, NULL},
     {"QWEN36_QPACK", CE_PATH, CE_QWEN, 0, NULL},
     {"QWEN36_QPACK_SLOTS", CE_INT, CE_QWEN, 0, NULL},
+    {"QWEN3_ASR_AUDIO_EMB", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_LAYER0", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_TIMING", CE_BOOL, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_TOPK", CE_INT, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP_LAST_HIDDEN", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP_LAYERS", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_ROPE_THETA", CE_STR, CE_QWEN3ASR, 0, NULL},
     {"QWENIMAGE_ORACLE_TAG", CE_STR, CE_QWENIMAGE, 0, NULL},
     {"QWENIMAGE_PRINT_TOKENS", CE_STR, CE_QWENIMAGE, 0, NULL},
     {"QWENIMAGE_PROF", CE_STR, CE_QWENIMAGE, 0, NULL},

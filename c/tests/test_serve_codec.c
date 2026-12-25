@@ -360,6 +360,45 @@ static void test_decide_and_decision(void)
     fclose(output);
 }
 
+/* TRANSCRIBE carries an upload to a speech-to-text engine, framed as DECIDE: a
+ * frame that parses is read whole, and a refused header still consumes its
+ * payload, so the base64 audio is never read as the next command. */
+static void test_transcribe(void)
+{
+    static const char frame[] = "TRANSCRIBE t-1 0 5\n{\"a\"}\nSTOP t-1\n";
+    FILE *input = bytes_input(frame, sizeof(frame) - 1);
+    ColiServeCommand command;
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_TRANSCRIBE);
+    assert(strcmp(command.id, "t-1") == 0);
+    assert(command.slot == 0 && command.payload_bytes == 5);
+    assert(memcmp(command.payload, "{\"a\"}", 5) == 0 && command.payload[5] == 0);
+    coli_serve_command_dispose(&command);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_STOP);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    static const char *const bad[] = {
+        "TRANSCRIBE t-2 -1 4\nSTOP\nSTOP t-9\n",       /* negative slot */
+        "TRANSCRIBE t-2 0 4 7\nSTOP\nSTOP t-9\n",      /* a field too many */
+        "TRANSCRIBE t-2 0 9\n123456789\nSTOP t-9\n",   /* over the profile's payload limit */
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        input = bytes_input(bad[i], strlen(bad[i]));
+        assert(coli_serve_read_command(input, &profile, &command) ==
+               COLI_SERVE_READ_BAD_REQUEST);
+        assert(command.kind == COLI_SERVE_COMMAND_TRANSCRIBE);
+        coli_serve_command_dispose(&command);
+        /* the payload is gone: the next frame is the STOP after it */
+        assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+        assert(command.kind == COLI_SERVE_COMMAND_STOP);
+        assert(strcmp(command.id, "t-9") == 0);
+        coli_serve_command_dispose(&command);
+        fclose(input);
+    }
+}
+
 static void test_allocation_failures_are_fatal_to_the_caller(void)
 {
     static const char frame[] = "SUBMIT req 0 1 1 0.7 0.95\nx\n";
@@ -427,6 +466,7 @@ int main(void)
     test_writer_golden_bytes();
     test_ready_caps_golden_bytes();
     test_decide_and_decision();
+    test_transcribe();
     test_allocation_failures_are_fatal_to_the_caller();
     test_load_fail_kinds_and_line();
     puts("serve codec tests: ok");
