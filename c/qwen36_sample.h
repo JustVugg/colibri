@@ -28,7 +28,7 @@ static int sample_prob_desc(const void *a, const void *b){
     return (x->id>y->id)-(x->id<y->id);
 }
 /* The whole vocabulary sorted. */
-static int serve_sample_sorted(const float *lo, int V, float temp, float top_p){
+static int serve_sample_sorted_rng(const float *lo, int V, float temp, float top_p, uint64_t *rng){
     SampleProb *rank=malloc((size_t)V*sizeof(SampleProb)); float mx=lo[0];
     if(!rank){ fprintf(stderr,"OOM sampling\n"); exit(1); }
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
@@ -37,14 +37,14 @@ static int serve_sample_sorted(const float *lo, int V, float temp, float top_p){
     qsort(rank,(size_t)V,sizeof(SampleProb),sample_prob_desc);
     double cut=(top_p>0.f&&top_p<1.f)?top_p*sum:sum, kept=0; int n=0;
     while(n<V&&kept<cut) kept+=rank[n++].p;
-    double r=((double)rand()/RAND_MAX)*kept, acc=0; int pick=rank[0].id;
+    double r=(rng ? coli_rng_u01(rng) : (double)rand()/RAND_MAX)*kept, acc=0; int pick=rank[0].id;
     for(int i=0;i<n;i++){ acc+=rank[i].p; if(acc>=r){ pick=rank[i].id; break; } }
     free(rank); return pick;
 }
-static int serve_sample(const float *lo, int V, float temp, float top_p){
+static int serve_sample_rng(const float *lo, int V, float temp, float top_p, uint64_t *rng){
     coli_logit_dump(lo, V);
     if(temp<=0.f) return argmax_first(lo, V);
-    if(!(top_p>0.f&&top_p<1.f)) return serve_sample_sorted(lo,V,temp,top_p);   /* every token is in the nucleus */
+    if(!(top_p>0.f&&top_p<1.f)) return serve_sample_sorted_rng(lo,V,temp,top_p,rng);   /* every token is in the nucleus */
     float *prob=malloc((size_t)V*sizeof(float)), mx=lo[0];
     if(!prob){ fprintf(stderr,"OOM sampling\n"); exit(1); }
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
@@ -66,10 +66,13 @@ static int serve_sample(const float *lo, int V, float temp, float top_p){
     qsort(rank,(size_t)m,sizeof(SampleProb),sample_prob_desc);
     int n=0;
     while(n<m&&kept<cut) kept+=rank[n++].p;
-    if(kept<cut && m<V){ free(rank); return serve_sample_sorted(lo,V,temp,top_p); }   /* cut not reached */
-    double r=((double)rand()/RAND_MAX)*kept, acc=0; int pick=rank[0].id;
+    if(kept<cut && m<V){ free(rank); return serve_sample_sorted_rng(lo,V,temp,top_p,rng); }   /* cut not reached */
+    double r=(rng ? coli_rng_u01(rng) : (double)rand()/RAND_MAX)*kept, acc=0; int pick=rank[0].id;
     for(int i=0;i<n;i++){ acc+=rank[i].p; if(acc>=r){ pick=rank[i].id; break; } }
     free(rank); return pick;
+}
+static int serve_sample(const float *lo, int V, float temp, float top_p){
+    return serve_sample_rng(lo, V, temp, top_p, NULL);
 }
 
 #endif
