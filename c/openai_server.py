@@ -10237,6 +10237,19 @@ class _QueueHeartbeat:
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
 
 
+def _timeout_env(name, default):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "none", "off", "inf", "infinite"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
+
+
 class APIServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -10531,13 +10544,17 @@ class _DeadlineReader:
 
     def __init__(self, raw, sock, per_read, budget):
         self._raw, self._sock, self._per_read = raw, sock, per_read
-        self._expires = time.monotonic() + budget
+        self._expires = None if budget is None else time.monotonic() + budget
 
     def _arm(self):
+        if self._expires is None:
+            self._sock.settimeout(self._per_read)
+            return
         left = self._expires - time.monotonic()
         if left <= 0:
             raise TimeoutError("request read deadline exceeded")
-        self._sock.settimeout(min(self._per_read, left))
+        timeout = left if self._per_read is None else min(self._per_read, left)
+        self._sock.settimeout(timeout)
 
     def readline(self, size=-1):
         chunks = []
@@ -10592,7 +10609,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # Not through disable_nagle_algorithm: macOS refuses the option with EINVAL on
     # a socket the client has already reset, and a hangup is not a server error.
     disable_nagle_algorithm = False
-    timeout = 30   # per socket OPERATION. On its own this does not stop a slowloris:
+    timeout = _timeout_env("COLI_SOCKET_TIMEOUT", 30)   # per socket OPERATION (0/none disables). On its own this does not stop a slowloris:
                    # it restarts on every byte received, so a drip renews it forever.
                    # READ_DEADLINE below is the cumulative bound that actually does.
     READ_DEADLINE = _positive_env("COLI_READ_DEADLINE", 30)  # accept -> request read

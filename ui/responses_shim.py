@@ -335,7 +335,7 @@ def _cancel_on_disconnect(h, conn):
                     # reading its response; do not cancel that valid request.
                     return
                 continue
-            except ConnectionResetError:
+            except ConnectionError:
                 disconnected.set()
             except (OSError, ValueError):
                 return
@@ -358,7 +358,7 @@ def _cancel_on_disconnect(h, conn):
         watcher.join()
 
 
-def gateway_connection(backend, timeout=3600):
+def gateway_connection(backend, timeout=None):
     """A connection to the gateway at `backend` (a parsed URL): TLS for an https:// one (a TLS
     front for the gateway), with the scheme's own port when the URL names none."""
     if backend.scheme == "https":
