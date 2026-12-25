@@ -177,7 +177,8 @@ class AppUpdate(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         bins, self.dist = os.path.join(self.tmp, "bins"), os.path.join(self.tmp, "feed")
         os.makedirs(bins)
-        with open(os.path.join(bins, "qwen36"), "wb") as f:
+        # release_components.py packs the engines as the platform names them: qwen36.exe on Windows
+        with open(os.path.join(bins, "qwen36" + (".exe" if self.plat.startswith("windows") else "")), "wb") as f:
             f.write(b"fake engine")
         tool = str(HERE.parent / "tools" / "release_components.py")
         run = lambda *args: subprocess.run([sys.executable, tool] + list(args), check=True, capture_output=True)
