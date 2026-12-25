@@ -4477,3 +4477,9 @@ tests/qwen4_moe_layers$(EXE): tests/qwen4_moe_layers.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 tests/test_qwen4_fused_rows$(EXE): tests/test_qwen4_fused_rows.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+.PHONY: qwen38-router-check
+qwen38-router-check: tests/test_qwen38_router$(EXE)
+	OMP_NUM_THREADS=4 ./tests/test_qwen38_router$(EXE) --all
+tests/test_qwen38_router$(EXE): tests/test_qwen38_router.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
