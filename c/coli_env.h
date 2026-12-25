@@ -1106,6 +1106,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q36_CODES_GB", CE_FLOAT, CE_QWEN, 0, NULL},
     {"Q36_DN_GPU", CE_STR, CE_QWEN, 0, NULL},
     {"Q36_EOS",                          CE_STR   , CE_QWEN                                         , 0             , NULL},
+    {"Q36_EXPERT_JOBS", CE_BOOL, CE_QWEN, 0, NULL},
     {"Q36_GGUF_ROPE_PERM", CE_INT, CE_QWEN, 0, NULL},
     {"Q36_GGUF_STAGE_KB", CE_INT, CE_QWEN, 0, NULL},
     {"Q36_ILV16", CE_STR, CE_QWEN, 0, NULL},

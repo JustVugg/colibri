@@ -92,6 +92,7 @@ static int qwen36_max_ctx(void) {
 #include "route_trace.h"   /* the tier's expert history (.coli_usage), kept only while the tier is on */
 #include "draft_vocab.h"   /* the tokens the MTP head scores for a draft (Q36_MTP_VOCAB) */
 #include "expert_ffn.h"    /* routed experts: planar int4 kernel + layer runner */
+#include "expert_jobs.h"   /* a step's experts, each read and computed by a thread of the team */
 #include "expert_store.h"  /* leases on the GGUF experts the CPU MoE reads */
 #include "idot.h"          /* integer dot kernels for the dense trunk (COLI_DENSE_IDOT, COLI_DENSE_BITS) */
 #include "qwen38_vision.h" /* the ViT: the same tower in Qwen3.5/3.6/3.8 (#1757) */
@@ -6342,7 +6343,8 @@ static void ehit_mark(Model *m, int layer, int eid){
     if(layer>=0&&layer<c->n_layers&&eid>=0&&eid<c->n_experts) ehit[layer][eid]=1;
 }
 /* hold=1 marks the slot busy before the lock drops, so nothing can evict it
- * between this lookup and the caller's slot_release. */
+ * between this lookup and the caller's slot_release. hold=2: also, the caller
+ * counts the time its read takes (moe_xf_jobs, whose reads overlap). */
 /* ---- Background preload (Q36_PRELOAD=1) -----------------------------------
  * A cache with a slot for every expert still fills on demand: an expert's
  * first use reads and unpacks it on the engine's thread, in the middle of a
@@ -6386,9 +6388,10 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
         int lru = slot_victim(lc, layer, 0);
         if (lru < 0) lru = slot_victim(lc, layer, 1);
         while (lru < 0) {
-            /* Every slot is held or being loaded. Only this thread holds (the
-             * PILOT worker never does) and a moe run holds fewer slots than
-             * cap, so with nothing loading a hold leaked: say so, don't hang. */
+            /* Every slot is held or being loaded. Only the threads of the
+             * engine's step hold (the PILOT worker never does), fewer slots
+             * than cap between them before each load (expert_jobs_run), so
+             * with nothing loading a hold leaked: say so, don't hang. */
             int loading = 0;
             for (int i = 0; i < lc->n; i++) if (lc->slots[i].eid < 0) loading = 1;
             if (!loading) { fprintf(stderr, "qwen36: layer %d: all %d expert slots held, none loading\n", layer, lc->n); exit(1); }
@@ -6420,7 +6423,7 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
     load_expert_merged(m, layer, eid, s);
     double t_read = now_s() - t_read0;
     pthread_mutex_lock(&g_pilot_mx);
-    m->t_disk += t_read;        /* sotto lock: qui arrivano anche i thread del PILOT */
+    if (hold < 2) m->t_disk += t_read;   /* sotto lock: qui arrivano anche i thread del PILOT */
     cache_publish(m, layer, s, eid); s->pinned = m->is_pinned[layer * c->n_experts + eid]; s->used = ++m->clock;
     g_pl_engine.layer = -1; g_pl_engine.eid = -1;
     if (hold) slot_hold(s);
@@ -7120,7 +7123,7 @@ static XfExpert xf_slot_expert(Model *m, const Slot *e) {
  * one per pair, so a prompt longer than cap/K rows went one token at a time
  * and read its K experts from DRAM for every row; the rows of a run that share
  * an expert read it once per chunk. out starts at zero (moe) and every cut adds
- * into it through the one xf_moe_add call below, val*expert in rank order, so
+ * into it through the one statement of xf_moe_sum, val*expert in rank order, so
  * every cut produces the same bits. A pair run used to go through a zeroed
  * buffer and a second add: two roundings where the fused multiply-add of an
  * FMA build does one, and cap=1 moved the logits in their last bits.
@@ -7128,10 +7131,110 @@ static XfExpert xf_slot_expert(Model *m, const Slot *e) {
  * taken, whether or not the run routes to it), so the experts it holds are the
  * most recently used ones and the next load evicts what a token-at-a-time pass
  * would have evicted: the same loads, the same evictions, no pinned expert
- * given up for a run. */
+ * given up for a run. A step two of whose pairs or more ask for an expert the cache
+ * lacks goes by moe_xf_jobs instead. */
 #define QWEN_XF_ROWS 256   /* rows per run at most: about 31 MB of scratch on the 35B */
+
+#define QWEN_XF_JOB 64     /* rows a thread computes of one expert before it looks for more work */
+
+/* Q36_EXPERT_JOBS=0: a step's experts in token order, one read after the other */
+static int expert_jobs_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("Q36_EXPERT_JOBS"); on = !(e && *e == '0'); } return on; }
+/* How many of the pairs idx[0 .. n) ask for an expert the layer's cache lacks. The ones it holds are dated
+ * on the way, from the last pair to the first: a read then evicts none of them before the one needed last. */
+static int xf_lacking(Model *m, int layer, const int *idx, int n) {
+    int lacking = 0;
+    pthread_mutex_lock(&g_pilot_mx);
+    for (int i = n - 1; i >= 0; i--) {
+        Slot *s = idx[i] < 0 ? NULL : slot_indexed(m, layer, idx[i]);
+        if (s) s->used = ++m->clock;
+        else lacking += idx[i] >= 0;
+    }
+    pthread_mutex_unlock(&g_pilot_mx);
+    return lacking;
+}
+
+/* A block of a step's rows on its way through expert_jobs_run. */
+typedef struct {
+    Model *m; int layer, D, F, K, rows, mode;
+    const float *x; void *act;     /* [rows * D], and as the kernels take them */
+    float *ctb; int *at;           /* the pairs' outputs, and where each pair's is */
+    char *scratch; size_t each;    /* a thread's part of it */
+    uint64_t clock;                /* the LRU date of the block's heat 0 */
+} XfStep;
+static void *xf_step_hold(void *ctx, int eid) { XfStep *b = ctx; Slot *s; expert_fetch(b->m, b->layer, eid, &s, 2); return s; }
+static void xf_step_release(void *ctx, void *slot, int heat) {
+    pthread_mutex_lock(&g_pilot_mx);
+    ((Slot *)slot)->used = ((XfStep *)ctx)->clock + (uint64_t)heat;
+    pthread_mutex_unlock(&g_pilot_mx);
+    slot_release(slot);
+}
+static void xf_step_compute(void *ctx, void *slot, const ExpertJobs *w, int at, int n, int thread) {
+    XfStep *b = ctx;
+    const XfExpert ex = xf_slot_expert(b->m, slot), *exp[QWEN_XF_JOB];
+    int row[QWEN_XF_JOB], id[QWEN_XF_JOB];
+    for (int i = 0; i < n; i++) {
+        const int pair = w->pair[at + i];
+        row[i] = pair / b->K; id[i] = 0; exp[i] = &ex; b->at[pair] = at + i;
+    }
+    xf_pairs_compute(b->ctb + (int64_t)at * b->D, b->x, b->act, b->rows, row, (size_t)n, 1, b->D, b->F, id, exp, b->mode, b->scratch + (size_t)thread * b->each);
+}
+
+/* A step that asks more than once for experts the layer's cache lacks. In token order they are read one
+ * after the other, each before anything computes, and a prompt whose experts the cache has no room for
+ * evicts and reads them again for as long as the step runs. Here each is read once a block of rows, and
+ * the team's threads take an expert each: read, unpack, compute (expert_jobs.h; PF_CHUNK reads at a time
+ * where it is set, one with PAR_LOAD=0). The outputs wait in ctb, a row a pair, and join
+ * out in rank order through the statement every cut goes through (xf_moe_sum): the same bits. */
+static void moe_xf_jobs(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
+    Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, F = c->inter, E = c->n_experts, T = expert_jobs_team();
+    const int B = S <= QWEN_XF_ROWS ? S : expert_jobs_rows(S, QWEN_XF_ROWS, (double)K * D * sizeof(float), mem_available_gb() * 1e9);
+    const int most = S < QWEN_XF_JOB ? S : QWEN_XF_JOB;   /* a row asks for an expert once */
+    /* the preload's loaders skip the one expert the engine says it is reading (g_pl_engine) */
+    const int loaders = g_pl_on && __atomic_load_n(&g_pl_done, __ATOMIC_ACQUIRE) < g_pl_threads;
+    const int reads = !par_load_on() || loaders ? 1 : getenv("PF_CHUNK") ? pf_chunk() : T;
+    XfStep b = { .m = m, .layer = layer, .D = D, .F = F, .K = K, .mode = xf_run_mode(m), .each = xf_pairs_scratch_bytes((size_t)most, F) };
+    uint8_t *resident = malloc((size_t)E);
+    b.ctb = falloc((int64_t)B * K * D); b.at = malloc(sizeof(int) * (size_t)B * K);
+    b.act = malloc(xf_rows_bytes(B, D)); b.scratch = malloc(b.each * (size_t)T);
+    int ok = resident && b.at && b.act && b.scratch;
+    const ExpertJobsOps ops = { &b, xf_step_hold, xf_step_release, xf_step_compute, now_s };
+    ExpertJobsTime spent = { 0, 0 };
+    for (int s0 = 0; s0 < S && ok; s0 += B) {
+        const int *want = idx + (int64_t)s0 * K;
+        b.rows = S - s0 < B ? S - s0 : B; b.x = x + (int64_t)s0 * D;
+        xf_rows_act(b.act, b.x, b.rows, D, b.mode);
+        LCache *lc = &m->cache[layer];
+        int room = lc->cap;                    /* the slots the block's reads take in turn: not the pinned ones */
+        pthread_mutex_lock(&g_pilot_mx);
+        for (int i = 0; i < lc->n; i++) room -= lc->slots[i].pinned != 0;
+        for (int e = 0; e < E; e++) resident[e] = slot_indexed(m, layer, e) != NULL;
+        /* what PILOT still has queued for the layer: the block reads it now, and it would be read twice */
+        if (m->is_queued) memset(m->is_queued + (size_t)layer * E, 0, (size_t)E);
+        b.clock = m->clock + 1; m->clock += (uint64_t)E;
+        pthread_mutex_unlock(&g_pilot_mx);
+        ExpertJobs w;
+        ok = expert_jobs_plan(&w, want, b.rows * K, E, resident);
+        for (int j = w.resident; j < w.n; j++) room -= m->is_pinned[(size_t)layer * E + w.expert[j]] != 0;   /* read once, theirs from then on */
+        /* the free slots its reads fill get their buffers here: buffers from the loaders' own malloc
+         * arenas made every later token slower (q36_preload_start) */
+        pthread_mutex_lock(&g_pilot_mx);
+        for (int i = lc->n; i < lc->cap && i < lc->n + w.n - w.resident; i++) slot_ensure_allocated(m, &lc->slots[i]);
+        if (ok) m->hits += (uint64_t)(w.first[w.n] - w.n);   /* the experts' other pairs find them in RAM */
+        pthread_mutex_unlock(&g_pilot_mx);
+        ok = ok && expert_jobs_run(&w, &ops, room < 1 ? 1 : room, most, reads, &spent);
+        if (ok) xf_moe_sum(out + (int64_t)s0 * D, b.rows, K, D, want, val + (int64_t)s0 * K, NULL, b.ctb, b.at);
+        expert_jobs_free(&w);
+    }
+    if (!ok) { fprintf(stderr, "OOM moe_xf_jobs\n"); exit(1); }
+    /* the disk's part of the step is what it took beyond its compute: the threads' reads overlap */
+    pthread_mutex_lock(&g_pilot_mx); m->t_disk += spent.waited; pthread_mutex_unlock(&g_pilot_mx);
+    if (tm_on() && S == 1) { g_xf_load += spent.waited * 1e3; g_xf_run += spent.compute * 1e3; }
+    free(resident); free(b.ctb); free(b.at); free(b.act); free(b.scratch);
+}
+
 static void moe_xf_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; int D = q36_eh(c), K = c->topk, F = c->inter;
+    if (expert_jobs_on() && xf_lacking(m, layer, idx, S * K) > 1) { moe_xf_jobs(m, layer, x, S, out, idx, val); return; }
     int cap = m->cache[layer].cap;
     int kper = cap >= K ? K : 1;              /* experts per run */
     int room = cap;                           /* slots a run may fill */

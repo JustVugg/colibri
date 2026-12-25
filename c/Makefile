@@ -3145,6 +3145,10 @@ tests/test_qwen36_gguf_hold$(EXE): tests/test_qwen36_gguf_hold.c qwen36.c $(QWEN
 tests/test_gguf_packed_container$(EXE): tests/test_gguf_packed_container.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
+# the dates a step taken by expert leaves on the layer cache's slots
+tests/test_qwen36_jobs_lru$(EXE): tests/test_qwen36_jobs_lru.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+
 # The qwen36 embedding read in place (qwen36_embedding.h): rows, errors and the
 # mapping's lifetime, on synthetic files.
 tests/test_qwen36_embedding$(EXE): tests/test_qwen36_embedding.c
@@ -3292,6 +3296,9 @@ tests/test_index_topk$(EXE): tests/test_index_topk.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_expert_ffn$(EXE): tests/test_expert_ffn.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# a step's experts over the threads, each read once (expert_jobs.h), on a made-up cache
+tests/test_expert_jobs$(EXE): tests/test_expert_jobs.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # int4-g64 rows interleaved by 16 (expert_ffn.h xf16_*) against their reference.
 tests/test_xf16$(EXE): tests/test_xf16.c
