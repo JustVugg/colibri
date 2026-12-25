@@ -9,7 +9,7 @@
     release_components.py index    --version 2.5.0 --dir dist
 
 engine: the engines built in --bin-dir (the release's list, those present), their Vulkan shaders, a Windows CUDA
-build's coli_cuda*.dll, the licences and engine-component.json (the SHA-256 and size of every file), packed as
+build's coli_cuda*.dll, a macOS build's libomp.dylib (the engines load it from there), the licences and engine-component.json (the SHA-256 and size of every file), packed as
 colibri-engine-<version>-<platform>-<flavor>.tar.gz (.zip on Windows) with a sidecar <archive>.json: its entry in
 the index.
 
@@ -130,6 +130,39 @@ def package_backends(backends, engines):
     return [b for b in backends.split(",") if b != "vulkan" or any(e not in NO_VULKAN for e in engines)]
 
 
+def macos_libs(path):
+    """The libraries a Mach-O file loads, as otool -L names them (a dylib's own name is among them)."""
+    out = subprocess.run(["otool", "-L", path], check=True, capture_output=True, text=True).stdout
+    return [line.strip().split(" (compatibility")[0] for line in out.splitlines() if line.startswith("\t")]
+
+
+def bundle_libomp(top, engines):
+    """A Mac has no OpenMP runtime of its own, and the engines are linked to the build machine's libomp.dylib by its
+    absolute path (Homebrew's): that library goes into the package and the engines load it from their own folder.
+    Any other library that is not the system's stops the release."""
+    bundled = os.path.join(top, "libomp.dylib")
+    for e in engines:
+        path = os.path.join(top, e)
+        changes = []
+        for lib in macos_libs(path):
+            if lib.startswith(("/usr/lib/", "/System/", "@loader_path/")):
+                continue
+            if os.path.basename(lib) != "libomp.dylib" or not os.path.isfile(lib):
+                sys.exit(f"{e}: loads {lib}, which a user's Mac may not have")
+            if not os.path.isfile(bundled):
+                shutil.copy2(lib, bundled)
+                os.chmod(bundled, 0o755)
+                subprocess.run(["install_name_tool", "-id", "@loader_path/libomp.dylib", bundled], check=True)
+                subprocess.run(["codesign", "--force", "--sign", "-", bundled], check=True)
+                licence = os.path.join(os.path.dirname(os.path.realpath(lib)), os.pardir, "LICENSE.TXT")
+                if os.path.isfile(licence):
+                    shutil.copy2(licence, os.path.join(top, "licenses", "libomp-LICENSE.TXT"))
+            changes += ["-change", lib, "@loader_path/libomp.dylib"]
+        if changes:   # the edit voids the signature, and arm64 macOS kills a binary without a valid one
+            subprocess.run(["install_name_tool", *changes, path], check=True)
+            subprocess.run(["codesign", "--force", "--sign", "-", path], check=True)
+
+
 def engine_package(a, engines, exe, suffix=""):
     package = f"{a.version}-{a.platform}-{a.flavor}{suffix}"
     name = f"colibri-engine-{package}"
@@ -159,6 +192,8 @@ def engine_package(a, engines, exe, suffix=""):
     for f in ("LICENSE", "THIRD_PARTY_NOTICES.md", "NOTICE"):
         if os.path.isfile(os.path.join(repo, f)):
             shutil.copy2(os.path.join(repo, f), os.path.join(top, "licenses", f))
+    if a.platform.startswith("macos"):
+        bundle_libomp(top, engines)
     with open(os.path.join(top, "README.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(f"colibri engines {a.version} ({a.platform}, {a.flavor})\n\n"
                 f"Backends: {', '.join(backends)}. Engines: {', '.join(engines)}.\n")
