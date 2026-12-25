@@ -75,8 +75,8 @@ It asks which model, where to put it, the context and who may use it, then downl
 
 | | Models |
 | --- | --- |
-| **On one graphics card or in RAM** | Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Inkling-2-Mini, Flint, Qwen3.8-27B, Ternary-Bonsai-2.5, LFM3-VL, Qwen3.5 and Qwen3 |
-| **Larger than your memory, the experts read from the disk** | GLM-5.2 and 5.3, GLM-5.3-Flash, Kimi K3 and K3.1 Pro, DeepSeek V4 Flash and V4.1 Flash, MiMo-V2.6 Flash and Pro, Qwen3.8-Flash-Next, Inkling and Inkling-2-Small, Mistral-Large-4, Muse Spark Open, NemoChonk-Nano, Hy4-Flash, Ergo |
+| **On one graphics card or in RAM** | Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Inkling-2-Mini, Flint, Qwen3.8-27B, Ternary-Bonsai-2.5, LFM3-VL, OLMoE, Qwen3.5 and Qwen3 |
+| **Larger than your memory, the experts read from the disk** | GLM-5.2/5.3, GLM-5.3-Flash, Kimi K3 and K3.1 Pro, DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6 Flash and Pro, Qwen3.8-Flash-Next, Inkling and Inkling-2-Small, Mistral-Large-4, Muse Spark Open, NemoChonk-Nano, Hy4-Flash, Ergo |
 | **Pictures** | Qwen-Image-2.1 |
 | **Decisions with a probability** | Laya, GLiNER2.5-Decide, Clef ([System One](docs/systemone.md)) |
 
