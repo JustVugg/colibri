@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 C_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, C_DIR)
@@ -72,6 +73,15 @@ class Choose(unittest.TestCase):
         self.assertEqual((pick["entry"]["flavor"], pick["candidates"]), ("cuda", ["vulkan", "cuda"]))
         pick = choose(hw([CARD], VK), "windows-x86_64", requested="cuda")
         self.assertEqual((pick["entry"]["flavor"], pick["backend"]), ("cuda", "cuda"))
+
+    def test_windows_package_without_vulkan_takes_cuda(self):
+        # nemochonk's package: CUDA through its own library and no Vulkan path, nothing to measure against (#3558)
+        nc = dict(WIN_CUDA, package="1-windows-x86_64-cuda-nemochonk", backends=["cuda", "cpu"], engines=["nemochonk"],
+                  archive="nc.zip")
+        index = dict(INDEX, engines=[nc, dict(WIN_VK, engines=["qwen38", "nemochonk"])])
+        pick = sc.choose(index, hw([CARD], VK), Family("nemochonk"), platform="windows-x86_64",
+                         cuda_engines=("nemochonk",), engine="nemochonk")
+        self.assertEqual((pick["entry"]["archive"], pick["backend"], pick["candidates"]), ("nc.zip", "cuda", []))
 
     def test_cpu_only_machine(self):
         pick = choose(hw(), "linux-x86_64")
@@ -156,6 +166,28 @@ class Measure(unittest.TestCase):
     def test_one_that_does_not_start_is_passed_over(self):
         cfg, _ = self.run_measure({"cpu": 6.0, "vulkan": 9.9}, start_fails=("vulkan",))
         self.assertEqual((cfg["backend"], cfg["measured"]), ("cpu", {"cpu": 6.0, "vulkan": None}))
+
+    def test_a_server_for_the_network_is_measured_on_this_machine(self):
+        """A launch for the network sets the setup up on 0.0.0.0, and its key only after: a trial there refused to
+        start (no COLI_API_KEY), and no backend was ever measured. The trials listen on loopback; the run keeps the
+        launch's host."""
+        import setup_flow as sf
+        hosts = []
+        saved = {k: getattr(sf, k) for k in ("start_server", "server_status", "stop_server", "_measure_answer")}
+        sf.start_server = lambda cfg, **_k: hosts.append((cfg["host"], cfg["args"][cfg["args"].index("--host") + 1]))
+        sf.server_status = lambda cfg: {"state": "ready", "model_id": "m"}
+        sf.stop_server = lambda cfg, out=None: {"stopped": True}
+        sf._measure_answer = lambda base, model, prompt, timeout=600: 5.0
+        try:
+            cfg = {"engine": "/x/qwen36", "model_dir": "/m", "host": "0.0.0.0", "port": 18000, "backend": "cpu",
+                   "env": {}, "args": [], "gpu": None}
+            out = sf.measure_backends(sf.UI(False, quiet=True), cfg, ["cpu", "vulkan"], sf.family_by_id("qwen36"),
+                                      {"gpu": {"vulkan": {"name": "Intel Iris Xe", "type": "integrated"}}, "cpu": {}})
+        finally:
+            for k, v in saved.items():
+                setattr(sf, k, v)
+        self.assertEqual(hosts, [("127.0.0.1", "127.0.0.1")] * 2)
+        self.assertEqual((out["host"], out["args"][out["args"].index("--host") + 1]), ("0.0.0.0", "0.0.0.0"))
 
 
 class MeasureAnswer(unittest.TestCase):
@@ -352,6 +384,37 @@ class Install(unittest.TestCase):
         finally:
             sc.platform_name = orig
         self.assertEqual(found, os.path.join(sc.components_root(self.home), "9.9.9-linux-x86_64-cuda13-qwen36", "qwen36"))
+
+    def test_windows_split_packages_carry_their_engines_library(self):
+        """coli_cuda*.dll beside every engine that loads it, nemochonk_cuda.dll beside nemochonk alone, whose package
+        lists no Vulkan (#3558)"""
+        sys.path.insert(0, os.path.join(C_DIR, "tools"))
+        try:
+            import release_components as rc
+            import setup_flow
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(set(rc.NO_VULKAN), set(setup_flow.NO_VULKAN_ENGINES))
+        self.assertIn("nemochonk", rc.ENGINES)
+        bins = os.path.join(self.tmp.name, "winbins")
+        os.makedirs(os.path.join(bins, "shaders"))
+        for f in ("qwen38.exe", "nemochonk.exe", "coli_cuda.dll", "coli_cuda_dsv4.dll", "nemochonk_cuda.dll",
+                  "shaders/qmatmul.spv"):
+            with open(os.path.join(bins, f), "wb") as out:
+                out.write(b"MZ " + f.encode())
+        dist = os.path.join(self.tmp.name, "windist")
+        subprocess.run([sys.executable, os.path.join(C_DIR, "tools", "release_components.py"), "engine",
+                        "--platform", "windows-x86_64", "--flavor", "cuda", "--backends", "cuda,vulkan,cpu",
+                        "--version", "9.9.9", "--bin-dir", bins, "--out", dist, "--split"], check=True, capture_output=True)
+        seen = {}
+        for e in ("qwen38", "nemochonk"):
+            with open(os.path.join(dist, f"colibri-engine-9.9.9-windows-x86_64-cuda-{e}.zip.json"), encoding="utf-8") as f:
+                entry = json.load(f)["entry"]
+            with zipfile.ZipFile(os.path.join(dist, entry["archive"])) as z:
+                seen[e] = (entry["backends"], sorted(os.path.basename(n) for n in z.namelist() if n.endswith(".dll")),
+                           any("/shaders/" in n for n in z.namelist()))
+        self.assertEqual(seen["qwen38"], (["cuda", "vulkan", "cpu"], ["coli_cuda.dll", "coli_cuda_dsv4.dll"], True))
+        self.assertEqual(seen["nemochonk"], (["cuda", "cpu"], ["nemochonk_cuda.dll"], False))
 
     def test_manifest_lists_every_file(self):
         archive = os.path.join(self.dist, "colibri-engine-9.9.9-linux-x86_64-vulkan.tar.gz")

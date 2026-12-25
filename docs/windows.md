@@ -51,7 +51,9 @@ run; an older card keeps Vulkan. `glm53.exe` (GLM-5.3-Flash) and `qwen38.exe`
 (Qwen3.8) are in the package from the release after v2.1.0, and so are
 `deepseek_v41.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`, `laya.exe` and
 `gliner_decide.exe`, and `ergo.exe` from the release after v2.4.0; with an older release, build them as
-below with `make <engine>.exe CUDA_DLL=1`. `inkling.exe` has both backends, as
+below with `make <engine>.exe CUDA_DLL=1`. `nemochonk.exe` (Mistral 5 Nano) is in it from the release
+after v2.4.0 too, with `nemochonk_cuda.dll`, its own kernels, which it loads the same way
+([nemochonk.md](nemochonk.md#nvidia-on-windows)). `inkling.exe` has both backends, as
 on Linux: Inkling-2 runs on Vulkan unless `COLI_VULKAN=0` asks for CUDA (the
 same card; Inkling-2-Mini measured within a few percent on either, [inkling.md](inkling.md#inkling-2-mini)). To build the DLL yourself, for a card the package
 does not cover, see below.
@@ -69,6 +71,7 @@ does not cover, see below.
 | `inkling.exe` | Inkling, Inkling-2 | the CUDA package, from the release after v2.1.0 (Vulkan unless `COLI_VULKAN=0`) |
 | `olmoe.exe` | OLMoE | the CUDA package, from the release after v2.1.0 |
 | `laya.exe`, `gliner_decide.exe` | Laya, GLiNER2.5-Decide | the CUDA package, from the release after v2.1.0 |
+| `nemochonk.exe` | Mistral 5 Nano | the CUDA package, from the release after v2.4.0, with its own `nemochonk_cuda.dll` |
 | `deepseek_v4.exe` | DeepSeek V4 Flash | its own DLLs, in the CUDA package |
 | `qwenimage.exe` | Qwen-Image-2.1 | none: Vulkan or the CPU |
 
@@ -342,6 +345,15 @@ available.
 **Measured on a single RTX 5070 Ti + Core Ultra 9 (32 GB RAM):** CPU-only 0.63
 → CUDA attention+dense 0.72 → **1.07 tok/s** with the GPU-resident pipeline at
 decode ([#273](https://github.com/JustVugg/colibri/issues/273), merged in #274).
+
+## Intel NPU (optional, via runtime DLL)
+
+The same split for Intel's NPU: OpenVINO's C++ API is MSVC-ABI, so it lives in
+an optional helper, `coli_npu.dll`, built with MSVC by
+`c\tools\build_npu_helper.cmd`, and loaded at run time by an engine built with
+`make -C c inkling NPU=1`. Experimental, Inkling-2 GGUF prompt chunks only,
+opt-in with `--npu`. Prerequisites, build steps and measurements:
+[intel-npu.md](intel-npu.md).
 
 ## AMD GPU
 

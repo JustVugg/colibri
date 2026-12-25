@@ -11935,7 +11935,7 @@ static int mux_submit(Model *m, Tok *T, ServeCtx *ctx, ServeReq *req, GrDraft *g
 static void run_serve_mux(Model *m, const char *snap){
     char tkp[2048]; snprintf(tkp,sizeof(tkp),"%s/tokenizer.json",snap);
     Tok T; tok_load(&T,tkp); int eos=tok_id_of(&T,"<|endoftext|>"); stops_arm_tok(&m->c,eos,&T);
-    int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096;
+    int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096; if(maxctx<1) maxctx=4096;
     int nctx=getenv("KV_SLOTS")?atoi(getenv("KV_SLOTS")):1;
     if(nctx<1||nctx>512){fprintf(stderr,"KV_SLOTS must be between 1 and 512\n");exit(2);}
     /* MTP/n-gram speculation is not ragged-safe across KV slots, so multi-slot
@@ -12125,7 +12125,7 @@ static void run_serve(Model *m, const char *snap){
     if(g_temp<0) g_temp=0.7f;            /* auto: 0.7, NON l'1.0 ufficiale — la coda della
                                           * distribuzione int4 e' rumore di quantizzazione */
     int ngen=getenv("NGEN")?atoi(getenv("NGEN")):256;
-    int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096;
+    int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096; if(maxctx<1) maxctx=4096;
     int templ=getenv("CHAT_TEMPLATE")?atoi(getenv("CHAT_TEMPLATE")):1;
     g_kvsave = getenv("KVSAVE")?atoi(getenv("KVSAVE")):1;
     int nctx=getenv("KV_SLOTS")?atoi(getenv("KV_SLOTS")):1;
@@ -13173,6 +13173,7 @@ static void pin_load(Model *m, const char *statspath, double gb, int trusted){
         ram_env=coli_clamp_ram_gb(ram_env,g_mem_avail_boot,
             getenv("COLI_RAM_OVERCOMMIT")?atoi(getenv("COLI_RAM_OVERCOMMIT")):0);
         int est_ctx=getenv("CTX")?atoi(getenv("CTX")):4096;   /* stesso default del call site */
+        if(est_ctx<1) est_ctx=4096;
         double avail=expert_avail(m,ram_env,m->ebits,est_ctx);
         pin_budget_b=avail>0?avail:0.0;
     } else pin_budget_b=gb*1e9;
@@ -15112,6 +15113,7 @@ int main(int argc, char **argv){
      * conosce la TUA storia, la LRU si adatta alla sessione). AUTOPIN=0 disattiva. */
     { double ram_env = getenv("RAM_GB")?atof(getenv("RAM_GB")):0.0;
       int est_ctx = getenv("CTX")?atoi(getenv("CTX")):4096;   /* stesso default di run_serve */
+      if(est_ctx<1) est_ctx=4096;
       /* An integrated GPU's expert tier is RAM too. It is not reserved here: the shared
        * tier (vk_tier_start, at the end of init) sizes itself from what MemAvailable has
        * left once this LRU has grown to its cap (VktConfig.ram_reserve). */

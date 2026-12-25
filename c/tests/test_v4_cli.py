@@ -221,9 +221,10 @@ class V4CliTest(unittest.TestCase):
         finally:
             directory.cleanup()
 
-    def backend_env(self, arch, environ=None, hybrid_cpu=False, profile=None, **flags):
+    def backend_env(self, arch, environ=None, hybrid_cpu=False, profile=None, gguf=True, **flags):
         """env_for_engine on a CUDA build, with the flags that pick the backend.
-        hybrid_cpu: 6 performance cores of 14; profile: a saved measured profile."""
+        hybrid_cpu: 6 performance cores of 14; profile: a saved measured profile;
+        gguf: the model is a GGUF import (its gguf.json), not a safetensors checkpoint."""
         values = dict(model="/models/m", ngen=8, temp=0.0, ram=0, ctx=0, gpu=None,
                       vram=0, auto_tier=False, no_tune_profile=profile is None,
                       policy="quality", kv_slots=1)
@@ -240,6 +241,7 @@ class V4CliTest(unittest.TestCase):
              mock.patch.object(self.cli, "cuda_binary", return_value=True), \
              mock.patch.object(self.cli, "vulkan_binary", return_value=False), \
              mock.patch.object(self.cli, "engine_for", return_value="/engines/x"), \
+             mock.patch.object(self.cli, "v4_gguf_checkpoint", return_value=gguf), \
              mock.patch("resource_plan.environment_for_plan", side_effect=plan_env), \
              mock.patch("resource_plan.performance_core_count",
                         return_value=6 if hybrid_cpu else 0), \
@@ -268,6 +270,11 @@ class V4CliTest(unittest.TestCase):
             self.assertNotIn(name, env)
         env = self.backend_env("deepseek_v4", {"COLI_V4_EXPERT_SLOTS": "64"}, gpu="auto")
         self.assertEqual(env["COLI_V4_EXPERT_SLOTS"], "64")
+        # the 22-slot cap is the GGUF's (#3394): a safetensors checkpoint keeps its cache, the rest of the recipe applies
+        env = self.backend_env("deepseek_v4", gguf=False, gpu="auto")
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+        self.assertEqual(env["COLI_VK_TIER_PROMOTE_PARTIAL"], "4")
+        self.assertEqual(env["COLI_VK_HYBRID_SPLIT"], "512")
         env = self.backend_env("deepseek_v4")
         self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
 

@@ -30,11 +30,18 @@
 #include "nemochonk.h"
 #include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
 #ifdef NC_GPU_DLL
-/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): nemochonk_hip.dll beside the program on Windows,
+/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): on Windows nemochonk_cuda.dll beside the program
+ * (CUDA_DLL=1, make nemochonk-cuda-dll) or nemochonk_hip.dll (HIP_DLL=1, make nemochonk-hip-dll), one name a build,
  * libnemochonk_gpu.so on Linux; NC_GPU_LIB names another. Not there: the CPU */
 #ifdef _WIN32
 #include <windows.h>
+#ifdef COLI_HIP_DLL
 #define NC_GPU_LIBNAME "nemochonk_hip.dll"
+#define NC_GPU_NEEDS "the HIP runtime it links, amdhip64_7.dll, on PATH or in COLI_HIP_RUNTIME_DIR"
+#else
+#define NC_GPU_LIBNAME "nemochonk_cuda.dll"
+#define NC_GPU_NEEDS "the CUDA runtime it links, cudart64_12.dll, goes beside it, with an NVIDIA driver for CUDA 12"
+#endif
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -66,6 +73,7 @@ static int nc_gpu_load(void) {
         strncat(path, NC_GPU_LIBNAME, sizeof path - strlen(path) - 1);
     }
 #ifdef _WIN32
+#ifdef COLI_HIP_DLL
     {   /* the HIP runtime from COLI_HIP_RUNTIME_DIR first, by its exact path (backend_loader.c's contract): the library
          * then binds that one, not whichever amdhip64_7.dll PATH finds */
         const char *rd = getenv("COLI_HIP_RUNTIME_DIR");
@@ -74,7 +82,13 @@ static int nc_gpu_load(void) {
             if (!LoadLibraryExA(rp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)) fprintf(stderr, "nemochonk: no HIP runtime at %s\n", rp);
         }
     }
+#endif
     HMODULE h = LoadLibraryA(path);
+    const unsigned long why = h ? 0 : (unsigned long)GetLastError();
+    if (!h && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {   /* there, but a library it links is not */
+        fprintf(stderr, "nemochonk: %s is there but did not load (Windows error %lu): %s\n", path, why, NC_GPU_NEEDS);
+        return 0;
+    }
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)(void (*)(void))GetProcAddress(h, "nc_gpu_open") : NULL;
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -407,8 +421,10 @@ static void load(const char *dir) {
         tp(nm, &t); M.einter = (int)t->shape[0]; break;
     }
     { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t);
-      if (t->dtype >= ST_GGML_BASE) {   /* a GGUF's quantized table as the bf16 rows nc_embed_row reads (round to nearest even) */
-          const int gt = t->dtype - ST_GGML_BASE; const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+      if (t->dtype != 0) {   /* F16, F32 or quantized rows to bf16 for nc_embed_row and mtp_step (round to nearest even) */
+          const int gt = st_ggml_type_any(t->dtype);
+          const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+          if (rb < 0) { fprintf(stderr, "nemochonk: unsupported tok_embeddings.weight dtype %d or row width %lld\n", t->dtype, (long long)D); exit(1); }
           uint16_t *e = xm((size_t)V * D * 2);
           #pragma omp parallel
           { float *row = xm((size_t)D * 4);
@@ -1005,13 +1021,20 @@ static int pick(const int *best, const float *bv, int K, float temp, float top_p
 }
 static double rss_gb(void) { return compat_rss_gb(); }
 static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
-    if (!coli_serve_stdin_ready()) return 0;
-    ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
     int r = 0;
-    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
-        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
-        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
-        coli_serve_command_dispose(&ctl);
+    while (!r && coli_serve_stdin_ready()) {
+        ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
+        ColiServeReadResult rr = coli_serve_read_command(stdin, prof, &ctl);
+        if (rr == COLI_SERVE_READ_OK) {
+            if (strcmp(ctl.id, id) == 0) {
+                if (ctl.kind == COLI_SERVE_COMMAND_CANCEL) r = 1;
+                else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
+            }
+            coli_serve_command_dispose(&ctl);
+        } else {
+            coli_serve_command_dispose(&ctl);
+            if (rr == COLI_SERVE_READ_EOF || rr == COLI_SERVE_READ_BAD_FRAME) break;
+        }
     }
     return r;
 }
@@ -1139,8 +1162,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         if (rr == COLI_SERVE_READ_EOF) break;
         if (rr == COLI_SERVE_READ_IGNORED) continue;
         if (rr != COLI_SERVE_READ_OK) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
-        if (cmd.kind == COLI_SERVE_COMMAND_STOP) { coli_serve_command_dispose(&cmd); break; }
-        if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
         if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {   /* the picture waits for its SUBMIT */
             if (!vision) coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported");
             else {
@@ -1205,7 +1227,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         M.vis_rows = NULL; M.vis_map = NULL; M.vis_len = 0;   /* the answer's tokens are text */
         nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
         if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
-        else { nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
+        else { nck = -1; kept = 0; pic_at = -1; pic_dg = 0; state_op(cuda, 0); M.pos = 0; }
         const double t1 = now();
         int gen = 0, eos = 0;
         for (int s = 0; s < budget && !cancelled; s++) {
@@ -1218,7 +1240,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
             gen++;
             if (s + 1 < budget && M.pos < M.ctx) { step(cuda, tk, lg, K, best, bv); fed[nfed++] = tk; }
         }
-        if (cancelled) { nfed = 0; nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
+        if (cancelled == 1) { nfed = 0; nck = -1; kept = 0; pic_at = -1; pic_dg = 0; state_op(cuda, 0); M.pos = 0; }
         const double el = now() - t1;
         ColiServeDone done; memset(&done, 0, sizeof done);
         done.completion_tokens = gen; done.tokens_per_second = gen > 0 && el > 0 ? gen / el : 0.0;
@@ -1231,7 +1253,6 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         if (cuda && usage) nc_cuda_save_usage(&M, usage);   /* after the answer went out: Ctrl-C and a service's stop reach this process before the gateway closes its stdin */
 #endif
         coli_serve_command_dispose(&cmd);
-        if (cancelled == 2) break;
     }
     coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
     free(ids); free(fed); free(ck); free(lg); free(vmap);

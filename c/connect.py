@@ -273,6 +273,48 @@ def add_parser(sub):
     return c
 
 
+def write_files(app, spec, out=print, dry_run=False, ask=None):
+    """`spec`'s files written (an app's settings), each file it replaces kept beside it as
+    NAME.colibri-backup-TIME; ask(path) -> False skips one. The paths written."""
+    files = spec.get("files") or {}
+    written = []
+    if not files:
+        out("  nothing to write for this app: the settings above are entered in it")
+        return written
+    for path, body in files.items():
+        old = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except FileNotFoundError:
+            pass
+        if old == body:
+            out(f"  {path}: unchanged")
+            continue
+        if dry_run:
+            out(f"  would write {path}" + (" (the old one kept as a backup)" if old is not None else ""))
+            continue
+        if ask is not None and not ask(path):
+            out("  not written")
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if old is not None:
+            backup = f"{path}.colibri-backup-{time.strftime('%Y%m%d-%H%M%S')}"
+            with open(backup, "w", encoding="utf-8") as f:
+                f.write(old)
+            out(f"  kept the old one: {backup}")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(body)
+        if path.endswith("claude-colibri"):
+            os.chmod(path, 0o700)
+        out(f"  wrote {path}")
+        written.append(path)
+    if app == "claude-code" and _bin_dir() not in os.environ.get("PATH", "").split(os.pathsep):
+        out(f"  ({_bin_dir()} is not on your PATH: run it by its full name, or add the folder)")
+    return written
+
+
 def run(a):
     try:
         return main(a)
@@ -314,41 +356,11 @@ def main(a):
             print(f"  file: {path}")
         print(f"  then: {spec.get('run')}    ({spec.get('note')})")
     if a.write:
-        files = spec.get("files") or {}
-        if not files:
-            print("  nothing to write for this app: the settings above are entered in it")
-        else:
-            for path, body in files.items():
-                old = None
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        old = f.read()
-                except FileNotFoundError:
-                    pass
-                if old == body:
-                    print(f"  {path}: unchanged")
-                    continue
-                if a.dry_run:
-                    print(f"  would write {path}" + (" (the old one kept as a backup)" if old is not None else ""))
-                    continue
-                if not a.yes and sys.stdin.isatty():
-                    if input(f"  write {path}? [y/N] ").strip().lower() not in ("y", "yes"):
-                        print("  not written")
-                        continue
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                if old is not None:
-                    backup = f"{path}.colibri-backup-{time.strftime('%Y%m%d-%H%M%S')}"
-                    with open(backup, "w", encoding="utf-8") as f:
-                        f.write(old)
-                    print(f"  kept the old one: {backup}")
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                    f.write(body)
-                if path.endswith("claude-colibri"):
-                    os.chmod(path, 0o700)
-                print(f"  wrote {path}")
-            if a.app == "claude-code" and _bin_dir() not in os.environ.get("PATH", "").split(os.pathsep):
-                print(f"  ({_bin_dir()} is not on your PATH: run it by its full name, or add the folder)")
+        ask = None
+        if not a.yes and sys.stdin.isatty():
+            def ask(path):
+                return input(f"  write {path}? [y/N] ").strip().lower() in ("y", "yes")
+        write_files(a.app, spec, dry_run=a.dry_run, ask=ask)
     if a.check:
         print(f"\nchecking the way {a.app} talks to colibri:")
         return 0 if check(a.app, url, key, model) else 1

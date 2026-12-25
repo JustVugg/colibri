@@ -1,0 +1,38 @@
+Five 3.3k-token turns per service: `coli serve --ram 80 --ctx 20000` (DSV4_CUDA_PIN_CAP_GB=80), prompt3k.txt
+prefixed with "Request N. ", max_tokens 36, temperature 0, a fresh service per line. The engine binary is
+the same in the three services: upstream dev 5e609dfb with my opt-in pieces that are not in dev yet
+(#2905, #2906, #3078 and the ones stacked on them), all switched on by the serve script; the gateway is
+dev's. The one difference is COLI_V4_EXPERT_SLOTS: unset in the first service, so the gateway's default
+22 applied; set to 256 by the serve script in the other two (the planner then keeps its own 133). Each
+service line: the five requests' wall times in seconds (curl time_total), the engine's decode seconds and
+RAM-cache hit rate per turn (v4_serve_turn, V4_SERVE_STATS_LOG=1) and the md5 of each reply's content.
+Below, each service's ram_tiers and v4_serve_turn lines as the engine printed them.
+
+COLI_V4_EXPERT_SLOTS=22 (the gateway default this changes)
+new_12503: 24.072621 23.336574 23.331204 23.518906 23.268024 decode_s: 7.88 7.86 7.84 7.94 7.77  hit: 37.6 36.8 37.3 37.0 36.8  replies=4bde9ac6 4bde9ac6 7350cbc3 9b552609 ac7686b0 
+COLI_V4_EXPERT_SLOTS=256 (no cap)
+new2_28151: 20.286601 18.480992 18.575633 18.473613 18.554825 decode_s: 5.43 5.06 5.12 5.09 5.12  hit: 73.3 77.4 77.4 77.5 76.6  replies=4bde9ac6 4bde9ac6 7350cbc3 9b552609 ac7686b0 
+COLI_V4_EXPERT_SLOTS=256 (no cap)
+new3_16702: 20.147455 18.544963 18.577157 18.556490 18.562405 decode_s: 5.51 5.08 5.15 5.12 5.16  hit: 73.3 77.4 77.4 77.5 76.5  replies=4bde9ac6 4bde9ac6 7350cbc3 9b552609 ac7686b0 
+
+== new_12503
+ram_tiers available=80.00GiB dense=resident(6.27GiB) target_slots=22 target_cache=11.78GiB head=resident-bf16 projected=20.13GiB
+v4_serve_turn prompt=3282 completion=36 decode_s=7.88 tok_s=4.569 hit=37.6% expert_disk_s=43.44 expert_wait_s=4.72 expert_matmul_s=0.00 attention_s=18.93 rss_gb=20.2 vram_first_hits_total=0 store_fetches_total=8550
+v4_serve_turn prompt=3282 completion=36 decode_s=7.86 tok_s=4.582 hit=36.8% expert_disk_s=43.28 expert_wait_s=4.71 expert_matmul_s=0.00 attention_s=18.36 rss_gb=20.2 vram_first_hits_total=0 store_fetches_total=17016
+v4_serve_turn prompt=3282 completion=35 decode_s=7.84 tok_s=4.464 hit=37.3% expert_disk_s=43.32 expert_wait_s=4.70 expert_matmul_s=0.00 attention_s=18.37 rss_gb=20.3 vram_first_hits_total=0 store_fetches_total=25494
+v4_serve_turn prompt=3282 completion=35 decode_s=7.94 tok_s=4.408 hit=37.0% expert_disk_s=43.61 expert_wait_s=4.78 expert_matmul_s=0.00 attention_s=18.46 rss_gb=20.4 vram_first_hits_total=0 store_fetches_total=34020
+v4_serve_turn prompt=3282 completion=36 decode_s=7.77 tok_s=4.633 hit=36.8% expert_disk_s=43.45 expert_wait_s=4.65 expert_matmul_s=0.00 attention_s=18.38 rss_gb=20.4 vram_first_hits_total=0 store_fetches_total=42504
+== new2_28151
+ram_tiers available=80.00GiB dense=resident(6.27GiB) target_slots=133 target_cache=71.21GiB head=resident-bf16 projected=79.56GiB
+v4_serve_turn prompt=3282 completion=36 decode_s=5.43 tok_s=6.626 hit=73.3% expert_disk_s=19.21 expert_wait_s=1.31 expert_matmul_s=0.00 attention_s=18.53 rss_gb=79.7 vram_first_hits_total=0 store_fetches_total=8760
+v4_serve_turn prompt=3282 completion=36 decode_s=5.06 tok_s=7.120 hit=77.4% expert_disk_s=13.10 expert_wait_s=0.67 expert_matmul_s=0.00 attention_s=17.54 rss_gb=79.8 vram_first_hits_total=0 store_fetches_total=17568
+v4_serve_turn prompt=3282 completion=35 decode_s=5.12 tok_s=6.837 hit=77.4% expert_disk_s=12.83 expert_wait_s=0.68 expert_matmul_s=0.00 attention_s=17.63 rss_gb=79.8 vram_first_hits_total=0 store_fetches_total=26394
+v4_serve_turn prompt=3282 completion=35 decode_s=5.09 tok_s=6.874 hit=77.5% expert_disk_s=12.79 expert_wait_s=0.69 expert_matmul_s=0.00 attention_s=17.51 rss_gb=79.9 vram_first_hits_total=0 store_fetches_total=35226
+v4_serve_turn prompt=3282 completion=36 decode_s=5.12 tok_s=7.034 hit=76.6% expert_disk_s=13.96 expert_wait_s=0.79 expert_matmul_s=0.00 attention_s=17.51 rss_gb=79.9 vram_first_hits_total=0 store_fetches_total=44076
+== new3_16702
+ram_tiers available=80.00GiB dense=resident(6.27GiB) target_slots=133 target_cache=71.21GiB head=resident-bf16 projected=79.56GiB
+v4_serve_turn prompt=3282 completion=36 decode_s=5.51 tok_s=6.538 hit=73.3% expert_disk_s=17.37 expert_wait_s=1.38 expert_matmul_s=0.00 attention_s=18.33 rss_gb=79.7 vram_first_hits_total=0 store_fetches_total=8766
+v4_serve_turn prompt=3282 completion=36 decode_s=5.08 tok_s=7.092 hit=77.4% expert_disk_s=12.99 expert_wait_s=0.69 expert_matmul_s=0.00 attention_s=17.58 rss_gb=79.8 vram_first_hits_total=0 store_fetches_total=17574
+v4_serve_turn prompt=3282 completion=35 decode_s=5.15 tok_s=6.798 hit=77.4% expert_disk_s=12.85 expert_wait_s=0.69 expert_matmul_s=0.00 attention_s=17.62 rss_gb=79.8 vram_first_hits_total=0 store_fetches_total=26400
+v4_serve_turn prompt=3282 completion=35 decode_s=5.12 tok_s=6.830 hit=77.5% expert_disk_s=12.73 expert_wait_s=0.68 expert_matmul_s=0.00 attention_s=17.61 rss_gb=79.9 vram_first_hits_total=0 store_fetches_total=35232
+v4_serve_turn prompt=3282 completion=36 decode_s=5.16 tok_s=6.983 hit=76.5% expert_disk_s=13.23 expert_wait_s=0.82 expert_matmul_s=0.00 attention_s=17.50 rss_gb=79.9 vram_first_hits_total=0 store_fetches_total=44088
