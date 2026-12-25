@@ -24,6 +24,31 @@ resolved relative to the current working directory; every enabled path must
 resolve inside one of the `--models-dir` roots (default root: the current
 working directory). No local absolute paths are shipped in the example.
 
+## CUDA placement
+
+The gateway does not implicitly change a model's backend. To use CUDA, build the
+engine with CUDA loader support and make the matching `coli_cuda.dll` and CUDA
+runtime available to the child. On Windows, for example:
+
+```bash
+make -C c qwen38 qwen36 CUDA_DLL=1
+```
+
+Then opt in per model with `COLI_CUDA=1` and `--auto-tier`. Auto-tier sizes the
+placement from the model, configured context, and available VRAM; it does not
+coordinate other servers such as Ollama:
+
+```json
+"env": {
+  "COLI_CUDA": "1"
+},
+"args": ["--auto-tier"]
+```
+
+Without those per-model settings, an engine built only for CPU continues to use
+CPU. Use matching engine and CUDA runtime builds rather than mixing incompatible
+versions.
+
 ## CLI options
 
 | Option | Default | Use |
@@ -98,11 +123,34 @@ timeout (60 s by default).
 | `GET /v1/models` | required | OpenAI list shape with all enabled entries; each carries `context_length` and `max_model_len` |
 | `GET /v1/models/<id>` | required | one enabled entry, or `404 model_not_found` |
 | `POST /v1/chat/completions` | required | proxied to the resident child; streaming SSE is passed through chunk by chunk |
+
 | `POST /v1/completions` | required | same proxy path |
 
 Only those two POST endpoints are allowlisted. `POST /v1/messages`,
 `/v1/systemone`, image endpoints and everything else return `404 not_found`
 for now.
+
+## OpenCode
+
+Add only this provider block to OpenCode's `provider` configuration, replacing
+`<HOST_IP>` with the gateway host:
+
+```jsonc
+"colibri": {
+  "npm": "@ai-sdk/openai-compatible",
+  "name": "Colibri",
+  "options": {
+    "baseURL": "http://<HOST_IP>:8123/v1"
+  },
+  "models": {
+    "qwen4": { "name": "Qwen4 (Colibri)" },
+    "qwen38": { "name": "Qwen3.8 Turbo Coder (Colibri)" }
+  }
+}
+```
+
+Select `colibri/qwen4` or `colibri/qwen38` in OpenCode. The model IDs must match
+the enabled IDs in the gateway registry.
 
 `/health` always shows residency and coarse state so local acceptance works
 without a key; potentially sensitive `last_error` detail (which can include

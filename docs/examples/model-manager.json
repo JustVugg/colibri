@@ -4,13 +4,21 @@
       "id": "qwen3.8-turbo-coder",
       "path": "models/qwen3.8-turbo-coder",
       "enabled": true,
-      "context": 8192
+      "context": 8192,
+      "env": {
+        "COLI_CUDA": "1"
+      },
+      "args": ["--auto-tier"]
     },
     {
       "id": "qwen4-uncensored",
       "path": "models/qwen4-uncensored",
       "enabled": true,
-      "context": 8192
+      "context": 8192,
+      "env": {
+        "COLI_CUDA": "1"
+      },
+      "args": ["--auto-tier"]
     },
     {
       "id": "experimental",
