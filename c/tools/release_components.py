@@ -5,6 +5,7 @@
                                    --archs sm_80,sm_86,sm_89,sm_90,sm_120,sm_121,compute_120 --min-nvidia 580.65 \\
                                    --version 2.5.0 --bin-dir c --out dist
     release_components.py terminal --platform linux-x86_64 --version 2.5.0 --repo . --python-dir <python> --out dist
+    release_components.py installer --platform windows-x86_64 --kind nsis --file dist/colibri-2.5.0-windows-x86_64-setup.exe
     release_components.py index    --version 2.5.0 --dir dist
 
 engine: the engines built in --bin-dir (the release's list, those present), their Vulkan shaders, a Windows CUDA
@@ -17,6 +18,10 @@ terminal: what the engines are driven by, with its own Python: --python-dir is a
 the launcher and every Python file it reaches (tools/pack_python.py), the chat UI, the expert profiles and
 bin/colibri (bin\\colibri.cmd), which runs `coli` on that Python with COLIBRI_TERMINAL=1: its setup fetches the
 engine package for the machine instead of building. Packed as colibri-terminal-<version>-<platform>.tar.gz (.zip).
+
+installer: the sidecar of a desktop installer built beside them (release.yml, desktop/src-tauri/bundle.json), so the
+index names it: the desktop app's update takes the installer for its platform and kind from the signed index and
+checks its SHA-256 and size before it runs it.
 
 index: colibri-components.json from the sidecars in --dir.
 """
@@ -237,7 +242,8 @@ def cmd_terminal(a):
         shutil.copytree(os.path.join(c_dir, "profiles"), os.path.join(app, "profiles"))
     ui = os.path.join(a.repo, "ui")
     os.makedirs(os.path.join(app, "ui"))
-    for f in ("index.html", "server.py", "agents.py", "responses_shim.py", "web.py", "models.py", "docs.py", "README.md"):
+    for f in ("index.html", "server.py", "agents.py", "responses_shim.py", "web.py", "models.py", "docs.py", "app.py",
+              "README.md"):
         if os.path.isfile(os.path.join(ui, f)):
             shutil.copy2(os.path.join(ui, f), os.path.join(app, "ui", f))
     tui = os.path.join(c_dir, "colibri-tui" + (".exe" if win else ""))
@@ -313,23 +319,44 @@ def cmd_python(a):
     print(target)
 
 
+# ---------------------------------------------------------------- the desktop installers
+
+#: what each kind of installer is, by the file name release.yml gives it
+INSTALLER_KINDS = {"nsis": "-setup.exe", "dmg": ".dmg", "appimage": ".AppImage", "deb": ".deb"}
+
+
+def cmd_installer(a):
+    if a.kind not in INSTALLER_KINDS:
+        sys.exit(f"--kind: one of {', '.join(INSTALLER_KINDS)}")
+    if not a.file.endswith(INSTALLER_KINDS[a.kind]) or not os.path.isfile(a.file):
+        sys.exit(f"{a.file}: not a {a.kind} installer file")
+    entry = {"platform": a.platform, "kind": a.kind, "archive": os.path.basename(a.file), "sha256": sha256_file(a.file),
+             "bytes": os.path.getsize(a.file)}
+    with open(a.file + ".json", "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"kind": "installer", "entry": entry}, f, indent=1)
+    print(f"{a.file}: {entry['bytes'] / 1e6:.1f} MB, {a.kind}")
+
+
 # ---------------------------------------------------------------- the index
 
 
 def cmd_index(a):
-    engines, terminals = [], []
+    engines, terminals, installers = [], [], []
     for f in sorted(os.listdir(a.dir)):
-        if not f.endswith(".json") or not f.startswith(("colibri-engine-", "colibri-terminal-")):
+        if not f.endswith(".json") or not f.startswith("colibri-") or f == "colibri-components.json":
             continue
         with open(os.path.join(a.dir, f), encoding="utf-8") as fh:
             side = json.load(fh)
+        if not isinstance(side, dict) or side.get("kind") not in ("engine", "terminal", "installer"):
+            continue
         archive = os.path.join(a.dir, side["entry"]["archive"])
         if not os.path.isfile(archive) or sha256_file(archive) != side["entry"]["sha256"]:
             sys.exit(f"{archive}: missing or not the sidecar's")
-        (engines if side["kind"] == "engine" else terminals).append(side["entry"])
+        {"engine": engines, "terminal": terminals, "installer": installers}[side["kind"]].append(side["entry"])
     if not engines:
         sys.exit(f"no engine package in {a.dir}")
-    index = {"schema_version": SCHEMA_VERSION, "version": a.version, "engines": engines, "terminals": terminals}
+    index = {"schema_version": SCHEMA_VERSION, "version": a.version, "engines": engines, "terminals": terminals,
+             "installers": installers}
     path = os.path.join(a.dir, "colibri-components.json")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(index, f, indent=1)
@@ -340,7 +367,7 @@ def cmd_index(a):
             f.write(f"{t['platform']} {t['archive']} {t['sha256']}\n")
     if getattr(a, "sign_key", None):   # a feed tried before it is published; a release is signed by release_sign.py release
         subprocess.run([sys.executable, os.path.join(HERE, "release_sign.py"), "sign", path, "--key", a.sign_key], check=True)
-    print(f"{path}: {len(engines)} engine packages, {len(terminals)} terminal bundles")
+    print(f"{path}: {len(engines)} engine packages, {len(terminals)} terminal bundles, {len(installers)} installers")
 
 
 def main(argv=None):
@@ -371,14 +398,20 @@ def main(argv=None):
     y.add_argument("--platform", required=True)
     y.add_argument("--out", required=True)
     y.add_argument("--no-packages", action="store_true", help="the Python alone (a cross build installs them on the target)")
+    n = sub.add_parser("installer")
+    n.add_argument("--platform", required=True)
+    n.add_argument("--kind", required=True, help=", ".join(INSTALLER_KINDS))
+    n.add_argument("--file", required=True)
     i = sub.add_parser("index")
     i.add_argument("--version", required=True)
     i.add_argument("--dir", required=True)
     i.add_argument("--sign-key", help="sign the index with this key file here (a feed to try; a release's index is "
                                        "signed on the maintainer's machine: release_sign.py release TAG)")
     a = p.parse_args(argv)
-    os.makedirs(getattr(a, "out", None) or a.dir, exist_ok=True)
-    {"engine": cmd_engine, "terminal": cmd_terminal, "python": cmd_python, "index": cmd_index}[a.cmd](a)
+    if a.cmd != "installer":
+        os.makedirs(getattr(a, "out", None) or a.dir, exist_ok=True)
+    {"engine": cmd_engine, "terminal": cmd_terminal, "python": cmd_python, "installer": cmd_installer,
+     "index": cmd_index}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -2359,6 +2359,27 @@ class ServerControl(HomeTestCase):
             process.terminate()
             process.wait(timeout=5)
 
+    def test_another_setup_s_server_on_the_port_is_not_this_one(self):
+        """A colibri another folder started on this setup's port (its pidfile names another model): this setup
+        counts as stopped, so a start moves to another port and a stop never reaches it."""
+        pidfile = Path(setup_flow.serve_pidfile(self.port))
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            other = os.path.join(self.tmp.name, "elsewhere", "Bonsai-4B")
+            pidfile.write_text(f"{process.pid} {other}\n")
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual(result["state"], "stopped")
+            self.assertIsNone(result["pid"])
+            self.assertEqual(result["other"], {"pid": process.pid, "model": other})
+            pidfile.write_text(f"{process.pid} {self.tmp.name}\n")   # this setup's own model: its server
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual((result["state"], result["pid"]), ("loading", process.pid))
+            self.assertNotIn("other", result)
+        finally:
+            pidfile.unlink(missing_ok=True)
+            process.terminate()
+            process.wait(timeout=5)
+
     def test_actual_protected_colibri_health_remains_ready_without_a_pidfile(self):
         from openai_server import APIServer
         server = APIServer(("127.0.0.1", 0), None, "health-control", api_key="fixture-key")

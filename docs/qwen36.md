@@ -411,7 +411,9 @@ text): 12.8 -> 15.7 tok/s, MoE per token 34 -> 20 ms on average and 30 -> 17
 ms in the last windows, peak RSS 29 -> 17 GB. Of the 20 ms, 11 are the kernel
 (the DRAM floor for the int4 bytes is 9) and 6 are the residual misses of a
 97.6% hit rate, fetched one at a time; that fetch is the next thing to
-overlap, not this kernel. `tests/test_expert_ffn` holds the numerics.
+overlap, not this kernel. (Since then a step that lacks two experts or more
+reads them side by side, a thread an expert: `c/expert_jobs.h`,
+`Q36_EXPERT_JOBS`.) `tests/test_expert_ffn` holds the numerics.
 `QWEN_EXPERT_KERNEL=0` restores the int8 path for A/Bs. The CUDA expert tier
 uses this kernel too for the experts it leaves to the CPU, and converts the
 planar bytes to its own pair layout when it uploads one (#2090).
