@@ -116,6 +116,7 @@ choose by hand.
 | ctrl+e | the expert map |
 | ctrl+r | shows or hides the reasoning |
 | ctrl+b | hides the conversations |
+| ctrl+t | turns the model's thinking on and off (`/think`) |
 | esc | stops the answer |
 | ctrl+x | drops the files the next message would take |
 | ctrl+y | copies the last answer, whole (a picture's: its file's path) |
@@ -129,10 +130,15 @@ choose by hand.
 | ctrl+q | quits |
 
 The commands by name: `/new`, `/chats`, `/delete`, `/retry`, `/model`, `/monitor`,
-`/experts`, `/reasoning`, `/copy`, `/code`, `/sidebar`, `/moves`, `/bird`, `/lang`,
+`/experts`, `/reasoning`, `/think`, `/copy`, `/code`, `/sidebar`, `/moves`, `/bird`, `/lang`,
 `/quit`. A message of one word starting with `/` that names none says so and is
 not sent; a path (`/tmp/report.pdf`, `/v1/chat/completions`) is a message, or an
 attached file, as before.
+
+`/think` (or ctrl+t) turns the model's thinking on and off. It starts as the server has it for that model
+(`thinking_default` in `/health`); once `/think` is used each request says so (`enable_thinking`). GLM-5.3 has
+no way not to think: off asks it for its lowest effort. `/reasoning` only shows or hides the thinking that came
+back.
 
 F1 to F12 come as xterm, tmux, rxvt, PuTTY and the Linux console send them; enter
 with a modifier as CSI u (kitty, WezTerm, Ghostty, foot, iTerm2) and xterm's

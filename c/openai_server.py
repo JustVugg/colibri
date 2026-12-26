@@ -6818,6 +6818,14 @@ def template_thinks():
     return not (ARCH == "olmoe" or chat_flavor() == "qwen3_coder")
 
 
+def default_thinking():
+    """Whether a chat request that names neither reasoning_effort nor enable_thinking thinks;
+    None for a template with no thinking mode. /health says it, so a client can show it."""
+    if not template_thinks():
+        return None
+    return default_reasoning_effort() not in (None, "none")
+
+
 def tune_chat_prompt(model, text):
     """TEXT as one user message, rendered as this gateway renders a chat request for MODEL
     that sets nothing else: the checkpoint's own template (detect_chat_flavor) and its
@@ -10981,6 +10989,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     payload["scheduler"] = self.server.scheduler.snapshot()
                     payload["engine_restarts"] = self.server.engine_restarts
                     payload["kv_slots"] = self.server.kv_slots
+                    payload["thinking_default"] = default_thinking()
                     payload["input_modalities"] = self.server.input_modalities()
                     payload["continue_assistant"] = os.environ.get("COLI_CONTINUE_ASSISTANT", "1") != "0" and ARCH in CONTINUATION_FAMILIES
                     # chat requests may send context_compaction; the context they fit in

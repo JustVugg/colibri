@@ -178,6 +178,7 @@ class FakeServer(BaseHTTPRequestHandler):
     """A coli serve as far as the TUI looks: /health, /v1/models, /profile, /experts, and a chat
     completion streamed in SSE. Every request lands in `seen`."""
     seen = []
+    health = {}      # what a test adds to /health
 
     def log_message(self, *args):
         pass
@@ -200,7 +201,8 @@ class FakeServer(BaseHTTPRequestHandler):
                                    "engine_rss_gb": 1.5, "engine_cpu_pct": 50.0,
                                    "gpus": [{"name": "Test GPU", "util": 42.0, "mem_used_gb": 3.0,
                                              "mem_total_gb": 8.0, "temp": 50.0, "power_w": 30.0,
-                                             "power_max_w": 70.0}]}})
+                                             "power_max_w": 70.0}]},
+                        **self.health})
         elif self.path == "/v1/models":
             self.reply({"object": "list", "data": [{"id": "tiny-model"}]})
         elif self.path == "/profile":
@@ -556,6 +558,18 @@ def messages(seen):
     return [json.loads(x[3])["messages"] for x in seen if x[0] == "POST"]
 
 
+class ThinksServer(FakeServer):
+    health = {"thinking_default": True}
+
+
+class ThinksNotServer(FakeServer):
+    health = {"thinking_default": False}
+
+
+class NoThinkingModeServer(FakeServer):
+    health = {"thinking_default": None}
+
+
 @unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
 class TuiInteractionTest(unittest.TestCase):
     """The keys terminals send (F keys, enter with a modifier, alt), the input's words and lines, /commands, the
@@ -741,6 +755,39 @@ class TuiInteractionTest(unittest.TestCase):
         s.pump(0.3)
         self.assertNotIn(b"\x1b]0;", s.out)                   # the window's title did not change: the same conversation
         self.quit(s)
+
+    def thinking_turns(self, handler, steps):
+        """Each step: the keys typed, what the TUI says then, and the enable_thinking of the next request
+        (None: not in it)."""
+        s, _ = self.serve(handler)
+        s.pump(2.5)                                          # /health read
+        for n, (keys, says, sent) in enumerate(steps, 1):
+            s.type(keys)
+            if says:
+                self.assertTrue(s.wait_shows(says), s.screen())
+            s.type("hi\r")
+            self.assertTrue(wait_until(lambda: sum(x[0] == "POST" for x in handler.seen) == n, s), s.out[-400:])
+            body = json.loads([x[3] for x in handler.seen if x[0] == "POST"][-1])
+            self.assertIs(body.get("enable_thinking"), sent)
+            self.assertEqual("enable_thinking" in body, sent is not None)
+            s.pump(0.8)                                      # the answer ends
+        self.quit(s)
+
+    def test_thinking_starts_as_the_server_has_it_and_the_command_and_key_turn_it(self):
+        self.thinking_turns(ThinksServer, [
+            ("", None, None),
+            ("/think\r", "Model thinking off", False),
+            ("\x14", "Model thinking on", True)])
+        self.thinking_turns(ThinksNotServer, [
+            ("", None, None),
+            ("\x14", "Model thinking on", True)])
+
+    def test_thinking_on_a_model_without_it_and_on_a_server_that_does_not_say(self):
+        self.thinking_turns(NoThinkingModeServer, [
+            ("\x14", "This model has no thinking mode", None)])
+        self.thinking_turns(FakeServer, [
+            ("", None, None),
+            ("\x14", "Model thinking on", True)])
 
     def test_the_palette_and_the_monitor_take_clicks(self):
         s = self.demo()
