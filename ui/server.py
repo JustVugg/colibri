@@ -382,6 +382,14 @@ class Handler(BaseHTTPRequestHandler):
         stream of progress lines, then the report and its issue link. Only this page, and only a
         gateway on this machine: the report describes the hardware the test runs on. Closing the
         page ends the test at its next step (the stream's write fails)."""
+        # The request's body is read first, whatever the answer: a connection closed with bytes still unread is
+        # reset by the system, and the client loses the answer it was reading (macOS CI, ConnectionResetError).
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1 << 20:
+            self.close_connection = True
+            return self._json(413, {"error": "richiesta troppo grande"})
+        if n:
+            self.rfile.read(n)
         if not self._local_ok(True) or self.headers.get("X-Colibri-UI") != "1":
             return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
         if (self.backend.hostname or "").lower() not in LOOPBACK:
