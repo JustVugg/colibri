@@ -11,10 +11,12 @@ pre-filled issue and submits it themselves.
 
 `coli speedtest` and the chat page's /benchmark both call run() against a server on
 this machine, then render() and issue_url()."""
+import ipaddress
 import json
 import os
 import random
 import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -235,8 +237,33 @@ def _time_split(turns):
     return split
 
 
+class NotThisMachine(ValueError):
+    """run() refused before any request: the server runs on another machine."""
+
+
+def on_this_machine(base):
+    """True when the server at `base` runs on this machine, so the report's hardware is its own: every
+    address the host resolves to is loopback, or one this machine can bind (one of its network
+    addresses, or 0.0.0.0), as for a serve that coli setup put on one interface. A name that does not
+    resolve raises the resolver's OSError."""
+    host = urllib.parse.urlparse(base).hostname or ""
+    found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    for family, kind, proto, _, address in found:
+        if ipaddress.ip_address(address[0].split("%")[0]).is_loopback:
+            continue
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                probe.bind((address[0], 0, *address[2:]))
+        except OSError:
+            return False
+    return bool(found)
+
+
 def run(base, api_key=None, full=False, load_s=None, progress=print):
     """Run the test against a coli serve on this machine and return the report (plain data)."""
+    if not on_this_machine(base):
+        raise NotThisMachine(f"{base} is not on this machine, and the report describes this machine's "
+                             "hardware: run coli speedtest, or /benchmark in coli chat, on the machine the server runs on")
     server = Server(base, api_key)
     health, models = server.get("/health"), server.get("/v1/models")
     model = (models.get("data") or [{}])[0].get("id")
