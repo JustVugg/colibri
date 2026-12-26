@@ -85,6 +85,7 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
         (const void *)hcm_sum_grp_k,
         (const void *)ink2_pf_act_k, (const void *)ink2_pf_act_mixed_1152_k, (const void *)ink2_pf_act_mixed_k,
         (const void *)ink2_pf_scatter_sum_k<false>, (const void *)ink2_pf_scatter_sum_k<true>,
+        (const void *)ink2_pf_route_128_k, (const void *)ink2_pf_cnt_ofs_k, (const void *)ink2_pf_place_k,
         (const void *)ink2_discard_l2_lines_k, (const void *)ink2_repack_nvfp4_16x128_k, (const void *)ink2_repack_q8_16x128_k,
         (const void *)ink2_nvfp4_simt8_gu_k<true>, (const void *)ink2_nvfp4_simt8_gu_k<false>, (const void *)ink2_nvfp4_simt8_dn_k,
         (const void *)ink2_q8_simt8_gu_k, (const void *)ink2_q8_simt8_dn_k,
@@ -171,6 +172,7 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
         (void)ink2_pf_reserve_meta(ctx, mcap_warm, st);
         if (ink2_prefill_super_batch_on())
             (void)ink2_pf_reserve_meta_slot(&ctx->ink2_pf_dmeta2, &ctx->ink2_pf_hmeta2, &ctx->ink2_pf_meta_cap2, mcap_warm, st);
+        (void)ink2_pf_reserve_droute(ctx, ink2_pf_droute_layout(nullptr, warm_rows).bytes, st);
     }
     /* COLI_CUDA_INK2_PERSIST_SCR=0: the dense GEMMs do not keep this partials buffer for the whole run;
      * COLI_CUDA_INK2_DECODE=0: the one-row decode without its fast paths (Q8 rows quantized once, cp.async MoE) */

@@ -13,6 +13,8 @@
 
 extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, float *y,
                                                 const CcInk2PrefillMoe *p, void *stream);
+extern "C" int coli_cuda_ink2_pf_route_dev_async(int device, const float *lg, const float *rbias, int *cnt_out,
+                                                 const CcInk2PfRouteDev *p, void *stream);
 
 extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
                                               ColiCudaTensor *tr, ColiCudaTensor *tag,

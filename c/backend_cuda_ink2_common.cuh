@@ -101,6 +101,26 @@ __global__ static void __launch_bounds__(256) ink2_discard_l2_lines_k(void *ptr_
     }
 }
 
+static int ink2_pf_reserve_droute(DeviceContext *ctx, size_t need, cudaStream_t st) {
+    if (ctx->ink2_pf_droute_cap >= need) return 1;
+    if (ctx->ink2_pf_droute) {
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        cudaFree(ctx->ink2_pf_droute);
+        ctx->ink2_pf_droute = nullptr; ctx->ink2_pf_droute_cap = 0;
+    }
+    size_t want = (need + 4095u) & ~(size_t)4095u;
+    if (want < (256u << 10)) want = 256u << 10;
+    if (cudaMalloc(&ctx->ink2_pf_droute, want) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (cudaMemsetAsync(ctx->ink2_pf_droute, 0, 256u * sizeof(int), st) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaFree(ctx->ink2_pf_droute);
+        ctx->ink2_pf_droute = nullptr;
+        return 0;
+    }
+    ctx->ink2_pf_droute_cap = want;
+    return 1;
+}
+
 static int ink2_pf_reserve_dev(float **p, size_t *cap, size_t need, cudaStream_t st) {
     if (*cap >= need) return 1;
     if (*p) {

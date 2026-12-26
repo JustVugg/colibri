@@ -151,3 +151,37 @@ static int ink2cc_pf_moe_step(Ink2CuChain *ch, Model *m, const Layer *l, int i, 
     ch->dm_layers++;
     return 1;
 }
+/* the host's light dispatch, after the device's ink2_pf_route_dev has written cnt[0..127] to CC_DOWN */
+static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int i, int n, const int *cnt) {
+    Cfg *c = &m->c;
+    const int E = c->n_experts, K = c->topk;
+    int ofs[128];
+    int tot = 0;
+    m->ereq += (uint64_t)n * (uint64_t)K;
+    m->euse += (uint64_t)n * (uint64_t)K;
+    for (int e = 0; e < E; e++) {
+        const int ne = cnt[e];
+        ofs[e] = tot;
+        tot += ne;
+        if (ne > 0) {
+            if (m->eusage && m->eusage[i]) m->eusage[i][e] += (uint32_t)ne;
+            ehit_mark(m, i, e);
+        }
+    }
+    cut_dev_count_hist(i, n, E, cnt);
+    CcInk2PrefillMoe pm;
+    memset(&pm, 0, sizeof pm);
+    pm.S = n; pm.E = E; pm.K = K; pm.D = c->hidden; pm.I = c->moe_inter;
+    pm.fmt = ch->dm_fmt[i]; pm.fmt_d = ch->dm_fmtd[i]; pm.tot = tot;
+    pm.xscaled = l->xgsc != NULL; pm.host_fma = 1;
+    pm.act_a = c->gate_cap; pm.act_b = c->up_cap;
+    pm.tabh = ch->dm_tabh + (size_t)i * E;
+    pm.xgsc = pm.xscaled ? l->xgsc : NULL;
+    pm.xdsc = pm.xscaled ? l->xdsc : NULL;
+    pm.ofs = ofs; pm.cnt = cnt;
+    pm.dev_routed = 1;
+    pm.moe_rows = 1;
+    if (!cc_ink2_prefill_moe(ch->nq, ch->mo, &pm)) return 0;
+    ch->dm_layers++;
+    return 1;
+}
