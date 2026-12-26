@@ -2400,11 +2400,11 @@ jobs:
           cd c
           # CUDA_ARCH is explicit: the default is `native`, which asks the driver
           # what card is present, and there is none here. `portable` is the DLL
-          # a Windows user can download and run: SASS for sm_80/86/89/90/120
-          # plus PTX, one file for the 30xx, 40xx and 50xx cards (#1405). The
+          # a Windows user can download and run: SASS for sm_75/80/86/89/90/120
+          # plus PTX, one file for the 16xx, 20xx, 30xx, 40xx and 50xx cards (#1405). The
           # runner cannot execute it; the artifact below is for the people who
           # can, until the release ships it.
-          # --threads 0: nvcc compiles the portable fatbin's five architectures at once. Its device link then
+          # --threads 0: nvcc compiles the portable fatbin's six architectures at once. Its device link then
           # fails now and then with "nvlink fatal: Could not read file ...tmpxft..._dlink.reg.c" (#3551 on
           # 2026-12-24, as the DeepSeek V4 DLLs below): once more one target at a time
           NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable || {
@@ -2503,7 +2503,7 @@ jobs:
           cd c
           # deepseek_v4.exe resolves its backend at run time (backend_loader_dsv4.c):
           # coli_cuda_dsv4_dg.dll (DeepGEMM, sm_120a: RTX 50) first, else
-          # coli_cuda_dsv4.dll (portable: sm_80/86/89/90/120 + PTX). DSV4_TC=0
+          # coli_cuda_dsv4.dll (portable: sm_75/80/86/89/90/120 + PTX). DSV4_TC=0
           # leaves out the opt-in cuBLASLt path, so neither needs more than the
           # cudart64_12.dll beside it and the driver (#2047).
           # nvcc's --threads 0 builds the five targets at once; its device link then fails now and
