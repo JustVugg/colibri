@@ -19,14 +19,16 @@ if (-not [Environment]::Is64BitOperatingSystem) { Fail "colibri needs 64-bit Win
 if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { Fail "no colibri terminal for Windows on ARM yet" }
 $platform = "windows-x86_64"
 $home_ = if ($env:COLI_SETUP_HOME) { $env:COLI_SETUP_HOME } else { Join-Path $env:LOCALAPPDATA "colibri" }
+$customFeed = [bool]$Feed
 if (-not $Feed) { $Feed = "https://github.com/JustVugg/colibri/releases/latest/download" }
 $local = -not ($Feed -match "^https?://")
+if ($local) { $Feed = (Resolve-Path -LiteralPath $Feed).ProviderPath }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("colibri-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work | Out-Null
 
 function Fetch($name, $dest) {
-  if ($local) { Copy-Item (Join-Path $Feed $name) $dest }
+  if ($local) { Copy-Item -LiteralPath (Join-Path $Feed $name) $dest }
   else { Invoke-WebRequest -UseBasicParsing -Uri "$Feed/$name" -OutFile $dest -Headers @{ "User-Agent" = "colibri-install" } }
 }
 
@@ -90,7 +92,12 @@ call "%~f0" launch --again
 exit /b %ERRORLEVEL%
 "@
   Set-Content -Path (Join-Path $bin "colibri.cmd") -Value $shim -Encoding ASCII
-  if ($env:COLIBRI_FEED -or $local -or $PSBoundParameters.ContainsKey("Feed")) { Set-Content -Path (Join-Path $home_ "feed") -Value $Feed -Encoding ASCII }
+  $feedFile = Join-Path (Resolve-Path -LiteralPath $home_).ProviderPath "feed"
+  if ($customFeed) {
+    [IO.File]::WriteAllText($feedFile, $Feed)
+  } elseif (Test-Path -LiteralPath $feedFile -PathType Leaf) {
+    Remove-Item -LiteralPath $feedFile
+  }
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not $NoShortcuts -and -not (($userPath -split ";") -contains $bin)) {
