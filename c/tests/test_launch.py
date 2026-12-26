@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 C_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, C_DIR)
@@ -187,6 +188,33 @@ class LaunchWords(unittest.TestCase):
         launch.delete_preset("WORK BOX")
         with self.assertRaises(launch.LaunchError):
             launch.load_preset("work box")
+
+    def test_tuning_is_asked_once_and_not_kept(self):
+        # the Tuning screen comes before Save, No first; a preset does not tune at every start
+        self.assertEqual(launch.flow_for({"model": "olmoe"})[-2:], ["tune", "save"])
+        launch.save_preset("t", {"model": "olmoe", "tune": True})
+        self.assertNotIn("tune", launch.load_preset("t")["choice"])
+        self.assertIn("tune", [k for k, _ in launch.STAGES])
+        cuda = launch.tune_args({"model_dir": "/m", "backend": "cuda", "ctx": 32768})
+        self.assertEqual(cuda, ["tune", "--model", "/m", "--gpu", "auto", "--ctx", "32768"])
+        self.assertEqual(launch.tune_args({"model_dir": "/m", "backend": "vulkan", "ctx": 0}), ["tune", "--model", "/m"])
+
+    def test_tune_here_reads_the_verdict(self):
+        fake = os.path.join(self.tmp.name, "coli")
+        with open(fake, "w") as f:
+            f.write("import sys\nprint('  · omp-4: 10.0 tok/s')\n"
+                    "print('\\x1b[32m✓ accepted\\x1b[0m omp-4: 9.00 → 10.00 tok/s (+11.1%)')\n"
+                    "print('  profile: /p.json')\nsys.exit(int(sys.argv[-1] == 'fail'))\n")
+        seen = []
+        cfg = {"launcher": fake, "model_dir": "/m", "backend": "cpu", "env": {"COLI_X": "1"}}
+        ok, words = launch.tune_here(cfg, seen.append)
+        self.assertTrue(ok)
+        self.assertEqual(words, "tuned for this computer: accepted omp-4: 9.00 → 10.00 tok/s (+11.1%)")
+        self.assertIn("  · omp-4: 10.0 tok/s".strip(), seen)
+        with mock.patch.object(launch, "tune_args", return_value=["tune", "fail"]):
+            ok, words = launch.tune_here(cfg)
+        self.assertFalse(ok)
+        self.assertEqual(words, "profile: /p.json")
 
     def test_a_tunnel_always_takes_a_key(self):
         with self.assertRaises(launch.LaunchError) as caught:
