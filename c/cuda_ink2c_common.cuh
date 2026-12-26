@@ -16,6 +16,17 @@ extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, floa
 extern "C" int coli_cuda_ink2_pf_route_dev_async(int device, const float *lg, const float *rbias, int *cnt_out,
                                                  const CcInk2PfRouteDev *p, void *stream);
 
+extern "C" int coli_cuda_ink2_qkrvag_s1_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                              ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                              const float *xq, const float *xk, const float *xv,
+                                              float *yq, float *yk, float *yv, float *yr, float *ygt, void *stream);
+extern "C" int coli_cuda_ink2_q8_s1_preq_async(ColiCudaTensor *t, const void *xq8, float *y, void *stream);
+extern "C" int coli_cuda_ink2_qkrvag_s1_preq_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                                   ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                                   const void *xq8, int nmat,
+                                                   float *yq, float *yk, float *yv, float *yr, float *ygt, void *stream);
+extern "C" int coli_cuda_ink2_moe_s1_preq_async(int device, const CcExpert *tab, const void *xq8, const int *ids,
+                                                const float *w, float *hid, float *y, const CcMoe *p, void *stream);
 extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
                                               ColiCudaTensor *tr, ColiCudaTensor *tag,
                                               const float *xq, const float *xk, const float *xv,

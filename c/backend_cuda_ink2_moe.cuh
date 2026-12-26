@@ -1766,6 +1766,512 @@ struct Ink2PfHostScratch {
     }
 };
 
+/* ---- a decode row's experts ---------------------------------------------------------------------- */
+
+/* The one-row MoE GEMVs, NVFP4 and Q8_0: 128 threads, each warp with its own cp.async.cg stages and X in shared
+ * memory, no __syncthreads() in the K loops, branchless bdi_ue4m3h_pair/bdi_km4_fast, the hidden row quantized to
+ * Q8_0 on the way (into gq_d), DN's odd rows staged without reading out of bounds; bit-identical to moe_bd_gu_k and
+ * moe_bd_dn_k.
+ *
+ * GU copies whole contiguous rows (NVFP4: two rows, 2,592 bytes, a sweep): requests of 288 bytes would make the
+ * L4's GDDR6, with its inline ECC, fetch more than they need. 12.1 KiB of shared memory gives five blocks an SM, one
+ * full wave; Q8_0 copies 1,088 bytes in two stages, also five blocks an SM. */
+template <int TG, bool WRITE_HID, int ALIGN = 16>
+__global__ static void __launch_bounds__(128, TG == 40 ? 7 : 5)
+moe_bd_gu_s1_cp_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+                  const uint4 *__restrict__ gq_in, const float *__restrict__ gdx_in,
+                  uint4 *__restrict__ gq_d, float *__restrict__ gdx_d,
+                  float *__restrict__ hid, CcMoe p) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    const CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    constexpr int D_NB = 72, D_QR = bd_xq_row(2304);
+    __shared__ __align__(16) uint4 sXq[D_QR];
+    __shared__ float               sXdx[D_NB];
+    __shared__ float               sHid[32];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int j = tid; j < D_QR; j += 128) sXq[j] = gq_in[j];
+    if (tid < D_NB) sXdx[tid] = gdx_in[tid];
+    __syncthreads();
+
+    const float kg = moe_esc(tab, p, e).x;
+    const int sub = lane >> 4, ql = lane & 15;
+    const BdX X = {sXq, sXdx, nullptr, D_QR, D_NB};
+    const int o_blk = (int)blockIdx.x * 32;
+
+    if constexpr (TG == 40) {
+        /* two whole contiguous NVFP4 rows: 2,592 B, 162 x 16 B, 648 u32 words (16-byte aligned, since o0 is even) */
+        __shared__ __align__(ALIGN) bd_u32 sStg[4][648];
+        if (ex.planar == 16) {
+            /* [O/16, I/128]: four contiguous micro-tiles, 4,608 B (36 cache lines of 128 B), double-buffered in 9,216 B, within the 10,368 B */
+            Ink2Nvfp4MicroTile16x128 *sm_mt = reinterpret_cast<Ink2Nvfp4MicroTile16x128 *>(&sStg[0][0]);
+            const int r16_lo = warp * 2 + sub, r16_hi = 8 + r16_lo;
+            for (int half16 = 0; half16 < 2; half16++) {
+                const size_t o16 = (size_t)((o_blk >> 4) + half16);
+                auto issue_nv = [&](int stp) {
+                    const int it = stp >> 1, is_u = stp & 1;
+                    const int n_mt = (it < 4) ? 4 : 2, c16 = n_mt * 72;
+                    const Ink2Nvfp4MicroTile16x128 *src_mt =
+                        (is_u ? (const Ink2Nvfp4MicroTile16x128 *)ex.u : (const Ink2Nvfp4MicroTile16x128 *)ex.g) + o16 * 18u + it * 4;
+                    bd_u32 *dst_w = reinterpret_cast<bd_u32 *>(sm_mt + (stp & 1) * 4);
+                    const char *src_b = reinterpret_cast<const char *>(src_mt);
+                    for (int c = tid; c < c16; c += 128)
+                        ink2_cp16_cg((unsigned)__cvta_generic_to_shared(dst_w + c * 4), src_b + c * 16);
+                    ink2_cp_commit();
+                };
+                issue_nv(0);
+                float g_lo = 0.f, u_lo = 0.f, g_hi = 0.f, u_hi = 0.f;
+                for (int stp = 0; stp < 10; stp++) {
+                    if (stp + 1 < 10) { issue_nv(stp + 1); ink2_cp_wait<1>(); }
+                    else ink2_cp_wait<0>();
+                    __syncthreads();
+                    const int it = stp >> 1, is_u = stp & 1, q = it * 16 + ql;
+                    if (q < D_NB) {
+                        const Ink2Nvfp4MicroTile16x128 *mt = sm_mt + (stp & 1) * 4 + (ql >> 2);
+                        if (!is_u) {
+                            bdi_nvfp4_step_mt16_smem(mt, r16_lo, (bd_u32)q, X, &g_lo);
+                            bdi_nvfp4_step_mt16_smem(mt, r16_hi, (bd_u32)q, X, &g_hi);
+                        } else {
+                            bdi_nvfp4_step_mt16_smem(mt, r16_lo, (bd_u32)q, X, &u_lo);
+                            bdi_nvfp4_step_mt16_smem(mt, r16_hi, (bd_u32)q, X, &u_hi);
+                        }
+                    }
+                    if (stp + 2 < 10) __syncthreads();
+                }
+                const float gv0 = mg_lanes_sum(g_lo, 16), uv0 = mg_lanes_sum(u_lo, 16);
+                const float gv1 = mg_lanes_sum(g_hi, 16), uv1 = mg_lanes_sum(u_hi, 16);
+                if (ql == 0) {
+                    sHid[half16 * 16 + r16_lo] = moe_glu(p, gv0 * kg, uv0 * kg);
+                    sHid[half16 * 16 + r16_hi] = moe_glu(p, gv1 * kg, uv1 * kg);
+                }
+                if (half16 == 0) __syncthreads();
+            }
+        } else {
+            bd_u32 *dst = sStg[warp];
+            const bd_u32 *Wrow = dst + sub * 324;
+#ifdef COLI_INK2_TEST_MOE_GU_FAULT
+            if constexpr (ALIGN == 32) Wrow = dst;
+#endif
+            for (int pass = 0; pass < 4; pass++) {
+                const int o0 = o_blk + pass * 8 + warp * 2;
+                const char *sg = (const char *)ex.g + (size_t)o0 * 1296u;
+                #pragma unroll
+                for (int c = lane; c < 162; c += 32)
+                    ink2_cp16_cg((unsigned)__cvta_generic_to_shared(dst + c * 4), sg + c * 16);
+                ink2_cp_commit();
+                ink2_cp_wait<0>();
+                __syncwarp();
+                float g_acc = 0.f;
+                #pragma unroll
+                for (int it = 0; it < 5; it++) {
+                    const int q = it * 16 + ql;
+                    if (q < D_NB) bdi_nvfp4_step_smem(Wrow, (bd_u32)q, (bd_u32)q, X, &g_acc);
+                }
+                __syncwarp();
+                const char *su = (const char *)ex.u + (size_t)o0 * 1296u;
+                #pragma unroll
+                for (int c = lane; c < 162; c += 32)
+                    ink2_cp16_cg((unsigned)__cvta_generic_to_shared(dst + c * 4), su + c * 16);
+                ink2_cp_commit();
+                ink2_cp_wait<0>();
+                __syncwarp();
+                float u_acc = 0.f;
+                #pragma unroll
+                for (int it = 0; it < 5; it++) {
+                    const int q = it * 16 + ql;
+                    if (q < D_NB) bdi_nvfp4_step_smem(Wrow, (bd_u32)q, (bd_u32)q, X, &u_acc);
+                }
+                __syncwarp();
+                const float gv = mg_lanes_sum(g_acc, 16);
+                const float uv = mg_lanes_sum(u_acc, 16);
+                if (ql == 0) sHid[pass * 8 + warp * 2 + sub] = moe_glu(p, gv * kg, uv * kg);
+            }
+        }
+    } else {
+        /* Q8_0: 2 rows x 1,088 B (32 Q8 blocks) double-buffered -> 17,408 B + 1,728 B = 19,136 B (+1,024 B = 20,160 B -> 5 blk/SM) */
+        constexpr int ROW_BYTES = 2448, STEP_BYTES = 1088, LAST_BYTES = 272;
+        constexpr int STEP_C16 = STEP_BYTES / 16, LAST_C16 = LAST_BYTES / 16;
+        __shared__ __align__(ALIGN) bd_u32 sStg[4][2][2][ALIGN == 32 ? 276 : 272];
+        if (ex.planar == 16) {
+            /* [O/16, I/128]: four contiguous micro-tiles, 8,704 B, double-buffered in 17,408 B, within sizeof(sStg) */
+            Ink2Q8MicroTile16x128 *sm_mt = reinterpret_cast<Ink2Q8MicroTile16x128 *>(&sStg[0][0][0][0]);
+            const int r16_lo = warp * 2 + sub, r16_hi = 8 + r16_lo;
+            for (int half16 = 0; half16 < 2; half16++) {
+                const size_t o16 = (size_t)((o_blk >> 4) + half16);
+                auto issue_q8 = [&](int stp) {
+                    const int it = stp >> 1, is_u = stp & 1;
+                    const int n_mt = (it < 4) ? 4 : 2, c16 = n_mt * 136;
+                    const Ink2Q8MicroTile16x128 *src_mt =
+                        (is_u ? (const Ink2Q8MicroTile16x128 *)ex.u : (const Ink2Q8MicroTile16x128 *)ex.g) + o16 * 18u + it * 4;
+                    bd_u32 *dst_w = reinterpret_cast<bd_u32 *>(sm_mt + (stp & 1) * 4);
+                    const char *src_b = reinterpret_cast<const char *>(src_mt);
+                    for (int c = tid; c < c16; c += 128)
+                        ink2_cp16_cg((unsigned)__cvta_generic_to_shared(dst_w + c * 4), src_b + c * 16);
+                    ink2_cp_commit();
+                };
+                issue_q8(0);
+                float g_lo = 0.f, u_lo = 0.f, g_hi = 0.f, u_hi = 0.f;
+                for (int stp = 0; stp < 10; stp++) {
+                    if (stp + 1 < 10) { issue_q8(stp + 1); ink2_cp_wait<1>(); }
+                    else ink2_cp_wait<0>();
+                    __syncthreads();
+                    const int it = stp >> 1, is_u = stp & 1, q = it * 16 + ql;
+                    if (q < D_NB) {
+                        const Ink2Q8MicroTile16x128 *mt = sm_mt + (stp & 1) * 4 + (ql >> 2);
+                        if (!is_u) {
+                            bdi_q8_step_mt16_smem(mt, r16_lo, (bd_u32)q, X, &g_lo);
+                            bdi_q8_step_mt16_smem(mt, r16_hi, (bd_u32)q, X, &g_hi);
+                        } else {
+                            bdi_q8_step_mt16_smem(mt, r16_lo, (bd_u32)q, X, &u_lo);
+                            bdi_q8_step_mt16_smem(mt, r16_hi, (bd_u32)q, X, &u_hi);
+                        }
+                    }
+                    if (stp + 2 < 10) __syncthreads();
+                }
+                const float gv0 = mg_lanes_sum(g_lo, 16), uv0 = mg_lanes_sum(u_lo, 16);
+                const float gv1 = mg_lanes_sum(g_hi, 16), uv1 = mg_lanes_sum(u_hi, 16);
+                if (ql == 0) {
+                    sHid[half16 * 16 + r16_lo] = moe_glu(p, gv0 * kg, uv0 * kg);
+                    sHid[half16 * 16 + r16_hi] = moe_glu(p, gv1 * kg, uv1 * kg);
+                }
+                if (half16 == 0) __syncthreads();
+            }
+        } else {
+            auto issue = [&](int stp) {
+                const int pass = stp / 6, rem = stp - pass * 6;
+                const int it = rem >> 1, is_u = rem & 1;
+                const int n16 = (it < 2) ? STEP_C16 : LAST_C16;
+                const int tot_c = 2 * n16;
+                const int o0 = o_blk + pass * 8 + warp * 2;
+                const char *bp = is_u ? (const char *)ex.u : (const char *)ex.g;
+                const char *src0 = bp + (size_t)o0 * ROW_BYTES + (size_t)it * STEP_BYTES;
+                const char *src1 = src0 + ROW_BYTES;
+                bd_u32 *dst0 = sStg[warp][stp & 1][0];
+                bd_u32 *dst1 = sStg[warp][stp & 1][1];
+                for (int c = lane; c < tot_c; c += 32) {
+                    const bool r1 = (c >= n16);
+                    const int lc = r1 ? (c - n16) : c;
+                    ink2_cp16_cg((unsigned)__cvta_generic_to_shared((r1 ? dst1 : dst0) + lc * 4),
+                                 (r1 ? src1 : src0) + lc * 16);
+                }
+                ink2_cp_commit();
+            };
+            issue(0);
+            float g_acc = 0.f, u_acc = 0.f;
+            for (int stp = 0; stp < 24; stp++) {
+                if (stp + 1 < 24) { issue(stp + 1); ink2_cp_wait<1>(); }
+                else ink2_cp_wait<0>();
+                __syncwarp();
+                const int rem = stp % 6;
+                const int it = rem >> 1, is_u = rem & 1;
+                const bd_u32 *Wsm = sStg[warp][stp & 1][sub];
+#ifdef COLI_INK2_TEST_MOE_GU_FAULT
+                if constexpr (ALIGN == 32) Wsm = sStg[warp][stp & 1][0];
+#endif
+                float acc = is_u ? u_acc : g_acc;
+                const int q0 = it * 32 + ql;
+                if (q0 < D_NB) bdi_q8_step_smem(Wsm, (bd_u32)ql, (bd_u32)q0, X, &acc);
+                if (it < 2) {
+                    const int q1 = it * 32 + 16 + ql;
+                    bdi_q8_step_smem(Wsm, (bd_u32)(16 + ql), (bd_u32)q1, X, &acc);
+                }
+                if (is_u) u_acc = acc; else g_acc = acc;
+                __syncwarp();
+                if (rem == 5) {
+                    const int pass = stp / 6;
+                    const float gv = mg_lanes_sum(g_acc, 16);
+                    const float uv = mg_lanes_sum(u_acc, 16);
+                    if (ql == 0) sHid[pass * 8 + warp * 2 + sub] = moe_glu(p, gv * kg, uv * kg);
+                    g_acc = 0.f; u_acc = 0.f;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float hv = sHid[lane];
+        if constexpr (WRITE_HID) hid[(size_t)k * p.I + (size_t)o_blk + lane] = hv;
+        if (gq_d) bdx_quant_q8_warp(hv, k, (int)blockIdx.x, p.I >> 5, bd_xq_row(p.I), gq_d, gdx_d);
+    }
+}
+/* the one-row MoE DN, four whole contiguous rows by cp.async.cg (NVFP4: 4 x 648 B, 162 x 16 B, eight blocks an SM;
+ * Q8_0: 4 x 1,224 B, 306 x 16 B, four blocks an SM; about 80 KiB in flight an SM either way): no 8-byte overlap
+ * between odd rows, no lanes split over nine fragments, a single cp.async.wait_group 0, and no bytes fetched for
+ * nothing by GDDR6's inline ECC */
+template <int TD, int NS, int ALIGN = 16>
+__global__ static void __launch_bounds__(128, TD == 40 ? 8 : 4)
+moe_bd_dn_s1_cp_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+                  const uint4 *__restrict__ gq_d, const float *__restrict__ gdx_d,
+                  float *__restrict__ hid, CcMoe p) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    const CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    constexpr int I_NB = 36, I_QR = bd_xq_row(1152);
+    constexpr int ROW_BYTES  = (TD == 40) ? 648  : 1224;
+    constexpr int ROW_WORDS  = ROW_BYTES / 4;          /* 162 for NVFP4, 306 for Q8_0 (every row 4-byte aligned) */
+    constexpr int QUAD_C16   = (4 * ROW_BYTES) / 16;   /* 162 NVFP4 (2,592 B), 306 Q8_0 (4,896 B) */
+    __shared__ __align__(16) uint4  sXq[I_QR];
+    __shared__ float                sXdx[I_NB];
+    __shared__ __align__(ALIGN) bd_u32 sStg[4][4 * ROW_WORDS];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint4 *xq_k = gq_d + (size_t)k * I_QR;
+    const float *xd_k = gdx_d + (size_t)k * I_NB;
+    if (tid < I_QR) sXq[tid] = xq_k[tid];
+    if (tid < I_NB) sXdx[tid] = xd_k[tid];
+    __syncthreads();
+
+    const int sub = lane >> 3, ql = lane & 7;
+    const int o_base = ((int)blockIdx.x * 4 + warp) * 4;
+    const BdX X = {sXq, sXdx, nullptr, I_QR, I_NB};
+
+    float v = 0.f;
+    if (ex.planar == 16) {
+        /* [O/16, I/128]: the nine micro-tiles of o16 = blockIdx.x are contiguous (10,368 B or 19,584 B, sizeof(sStg)) */
+        constexpr int TOT_C16 = 4 * QUAD_C16;
+        const char *src = (const char *)ex.d + (size_t)blockIdx.x * (size_t)(TOT_C16 * 16);
+        bd_u32 *sm_all = &sStg[0][0];
+        for (int c = tid; c < TOT_C16; c += 128)
+            ink2_cp16_cg((unsigned)__cvta_generic_to_shared(sm_all + c * 4), src + c * 16);
+        ink2_cp_commit();
+        ink2_cp_wait<0>();
+        __syncthreads();
+        const int r16 = warp * 4 + sub;
+        #pragma unroll
+        for (int it = 0; it < 5; it++) {
+            const int q = it * 8 + ql;
+            if (q < I_NB) {
+                if constexpr (TD == 40) {
+                    const Ink2Nvfp4MicroTile16x128 *mt = reinterpret_cast<const Ink2Nvfp4MicroTile16x128 *>(sm_all) + (q >> 2);
+                    bdi_nvfp4_step_mt16_smem(mt, r16, (bd_u32)q, X, &v);
+                } else {
+                    const Ink2Q8MicroTile16x128 *mt = reinterpret_cast<const Ink2Q8MicroTile16x128 *>(sm_all) + (q >> 2);
+                    bdi_q8_step_mt16_smem(mt, r16, (bd_u32)q, X, &v);
+                }
+            }
+        }
+    } else {
+        const char *src = (const char *)ex.d + (size_t)o_base * ROW_BYTES;
+        bd_u32 *dst = sStg[warp];
+        #pragma unroll
+        for (int c = lane; c < QUAD_C16; c += 32)
+            ink2_cp16_cg((unsigned)__cvta_generic_to_shared(dst + c * 4), src + c * 16);
+        ink2_cp_commit();
+        ink2_cp_wait<0>();
+        __syncwarp();
+
+        const bd_u32 *Wrow = dst + sub * ROW_WORDS;
+#ifdef COLI_INK2_TEST_MOE_DN_FAULT
+        if constexpr (ALIGN == 32) Wrow = dst;
+#endif
+        #pragma unroll
+        for (int it = 0; it < 5; it++) {
+            const int q = it * 8 + ql;
+            if (q < I_NB) {
+                if constexpr (TD == 40) bdi_nvfp4_step_smem(Wrow, (bd_u32)q, (bd_u32)q, X, &v);
+                else                    bdi_q8_step_smem(Wrow, (bd_u32)q, (bd_u32)q, X, &v);
+            }
+        }
+    }
+    v = mg_lanes_sum(v, 8);
+    if (ql == 0) hid[(size_t)p.K * p.I + (size_t)k * p.D + o_base + sub] = v;
+}
+
+static inline void ink2_moe_cp_carve_init(int device, bool l4) {
+    if (device >= 0 && device < 32 && !(g_ink2_moe_cp_carve & (1u << device))) {
+        cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<40, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<8,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<40, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<8,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_bd_dn_s1_cp_k<40, 3>,     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_bd_dn_s1_cp_k<8,  2>,     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (l4) {
+            cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<40, false, 32>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_bd_gu_s1_cp_k<8, false, 32>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(moe_bd_dn_s1_cp_k<8, 2, 32>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        }
+        (void)cudaGetLastError();
+        g_ink2_moe_cp_carve |= 1u << device;
+    }
+}
+/* Fallback generic 0-SMEM S=1 MoE kernels (for non-2304/1152 shapes or unit tests). */
+template <int TG, int LPR>
+__global__ static void __launch_bounds__(128, (TG == 8 ? 8 : 10))
+moe_bd_gu_s1_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+               const uint4 *__restrict__ gq, const float *__restrict__ gdx,
+               float *__restrict__ hid, CcMoe p, int rw) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    const CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const float kg = moe_esc(tab, p, e).x;
+    constexpr int RPS = 32 / LPR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int sub = lane / LPR, ql = lane & (LPR - 1);
+    const int o = ((int)blockIdx.x * 4 + warp) * RPS + sub;
+    const bool live = o < p.I;
+    const int nb = p.D >> 5, qr = bd_xq_row(p.D);
+    const BdX X = {gq, gdx, nullptr, qr, nb};
+    float g = 0.f, uu = 0.f;
+    if (live) {
+        if (ex.planar == 16) {
+            const int nk128 = p.D >> 7;
+            for (int q = ql; q < nb; q += LPR) {
+                if constexpr (TG == 40) {
+                    bdi_nvfp4_step_mt16((const Ink2Nvfp4MicroTile16x128 *)ex.g, nk128, o, (bd_u32)q, X, &g);
+                    bdi_nvfp4_step_mt16((const Ink2Nvfp4MicroTile16x128 *)ex.u, nk128, o, (bd_u32)q, X, &uu);
+                } else {
+                    bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)ex.g, nk128, o, (bd_u32)q, X, &g);
+                    bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)ex.u, nk128, o, (bd_u32)q, X, &uu);
+                }
+            }
+        } else {
+            const bd_u32 *wg = (const bd_u32 *)ex.g + (size_t)o * rw;
+            const bd_u32 *wu = (const bd_u32 *)ex.u + (size_t)o * rw;
+            for (int q = ql; q < nb; q += LPR) {
+                if constexpr (TG == 40) {
+                    bdi_nvfp4_step_s1(wg, (bd_u32)q, X, &g);
+                    bdi_nvfp4_step_s1(wu, (bd_u32)q, X, &uu);
+                } else {
+                    bdi_q8_step_9w<1>(wg, (bd_u32)q, X, 1, &g);
+                    bdi_q8_step_9w<1>(wu, (bd_u32)q, X, 1, &uu);
+                }
+            }
+        }
+    }
+    g = mg_lanes_sum(g, LPR);
+    uu = mg_lanes_sum(uu, LPR);
+    if (ql == 0 && live) hid[(size_t)k * p.I + o] = moe_glu(p, g * kg, uu * kg);
+}
+template <int TD, int LPR>
+__global__ static void __launch_bounds__(128, (TD == 8 ? 8 : 10))
+moe_bd_dn_s1_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+               const uint4 *__restrict__ gq, const float *__restrict__ gdx,
+               float *__restrict__ hid, CcMoe p, int rw) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    const CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    constexpr int RPS = 32 / LPR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int sub = lane / LPR, ql = lane & (LPR - 1);
+    const int o = ((int)blockIdx.x * 4 + warp) * RPS + sub;
+    const bool live = o < p.D;
+    const int nb = p.I >> 5, qr = bd_xq_row(p.I);
+    const BdX X = {gq + (size_t)k * qr, gdx + (size_t)k * nb, nullptr, qr, nb};
+    float v = 0.f;
+    if (live) {
+        if (ex.planar == 16) {
+            const int nk128 = p.I >> 7;
+            for (int q = ql; q < nb; q += LPR) {
+                if constexpr (TD == 40) bdi_nvfp4_step_mt16((const Ink2Nvfp4MicroTile16x128 *)ex.d, nk128, o, (bd_u32)q, X, &v);
+                else                    bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)ex.d, nk128, o, (bd_u32)q, X, &v);
+            }
+        } else {
+            const bd_u32 *wd = (const bd_u32 *)ex.d + (size_t)o * rw;
+            for (int q = ql; q < nb; q += LPR) {
+                if constexpr (TD == 40) bdi_nvfp4_step_s1(wd, (bd_u32)q, X, &v);
+                else                    bdi_q8_step_9w<1>(wd, (bd_u32)q, X, 1, &v);
+            }
+        }
+    }
+    v = mg_lanes_sum(v, LPR);
+    if (ql == 0 && live) hid[(size_t)p.K * p.I + (size_t)k * p.D + o] = v;
+}
+
+static int ink2_moe_bd_s1_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const uint4 *xq8_in,
+                                 const int *ids, float *hid, const CcMoe *p, int tg, int td, cudaStream_t st) {
+    const int lg = bd_lpr(p->D), ld = bd_lpr(p->I);
+    if ((lg != 8 && lg != 16 && lg != 32) || (ld != 8 && ld != 16 && ld != 32)) return 0;
+    const size_t need_g = (bd_xq_q8_bytes(p->D, 1) + 255u) & ~(size_t)255u;
+    const size_t need_d = bd_xq_q8_bytes(p->I, p->K);
+    uint4 *buf = ink2_dec_xq_buf(ctx, need_g + need_d, st);
+    if (!buf) return 0;
+    const uint4 *gq_g = xq8_in;
+    const float *gdx_g = nullptr;
+    const int nbg = p->D >> 5, qrg = bd_xq_row(p->D);
+    if (gq_g) {
+        gdx_g = reinterpret_cast<const float *>(gq_g + (size_t)qrg);
+    } else {
+        if (!x) return 0;
+        float *gdxg_w = reinterpret_cast<float *>(buf + (size_t)qrg);
+        coli_launch(moe_bd_quant_s1_k, (unsigned)((nbg + 255) / 256), 256, 0, st, x + p->x_off, 1, p->D, p->x_row, buf, gdxg_w);
+        gq_g = buf;
+        gdx_g = gdxg_w;
+    }
+    uint4 *gq_d = buf + (need_g >> 4);
+    const int qrd = bd_xq_row(p->I);
+    float *gdx_d = reinterpret_cast<float *>(gq_d + (size_t)p->K * qrd);
+    if (ink2_moe_cp_on() && p->D == 2304 && p->I == 1152 && (p->I % 32 == 0) && (p->D % 16 == 0)) {
+        const bool l4 = ctx->device_profile == Q36_GPU_L4;
+        ink2_moe_cp_carve_init(ctx->device, l4);
+        dim3 gg((unsigned)(p->I / 32), (unsigned)p->K);
+        if (l4 && tg == 40) coli_launch(moe_bd_gu_s1_cp_k<40, false, 32>, gg, 128, 0, st, tab, ids, gq_g, gdx_g, gq_d, gdx_d, hid, *p);
+        else if (l4)       coli_launch(moe_bd_gu_s1_cp_k<8, false, 32>, gg, 128, 0, st, tab, ids, gq_g, gdx_g, gq_d, gdx_d, hid, *p);
+        else if (tg == 40) coli_launch(moe_bd_gu_s1_cp_k<40, false>, gg, 128, 0, st, tab, ids, gq_g, gdx_g, gq_d, gdx_d, hid, *p);
+        else          coli_launch(moe_bd_gu_s1_cp_k<8,  false>, gg, 128, 0, st, tab, ids, gq_g, gdx_g, gq_d, gdx_d, hid, *p);
+        dim3 gd((unsigned)(p->D / 16), (unsigned)p->K);
+        if (td == 40) coli_launch(moe_bd_dn_s1_cp_k<40, 3>, gd, 128, 0, st, tab, ids, gq_d, gdx_d, hid, *p);
+        else if (l4)  coli_launch(moe_bd_dn_s1_cp_k<8, 2, 32>, gd, 128, 0, st, tab, ids, gq_d, gdx_d, hid, *p);
+        else          coli_launch(moe_bd_dn_s1_cp_k<8,  2>, gd, 128, 0, st, tab, ids, gq_d, gdx_d, hid, *p);
+        return 1;
+    }
+    const int rwg = (int)((size_t)p->D / BD_BLK[tg] * BD_BYTES[tg] + 3) / 4;
+    const int rbg = 4 * (32 / lg);
+    dim3 gg((unsigned)((p->I + rbg - 1) / rbg), (unsigned)p->K);
+    #define INK2_GU(T_, L_) coli_launch(moe_bd_gu_s1_k<T_, L_>, gg, 128, 0, st, tab, ids, gq_g, gdx_g, hid, *p, rwg)
+    if (tg == 40) {
+        if (lg == 16) INK2_GU(40, 16); else if (lg == 8) INK2_GU(40, 8); else INK2_GU(40, 32);
+    } else {
+        if (lg == 16) INK2_GU(8, 16); else if (lg == 8) INK2_GU(8, 8); else INK2_GU(8, 32);
+    }
+    #undef INK2_GU
+    const int nbd = p->I >> 5;
+    coli_launch(moe_bd_quant_s1_k, (unsigned)((p->K * nbd + 255) / 256), 256, 0, st, hid, p->K, p->I, p->I, gq_d, gdx_d);
+    const int rwd = (int)((size_t)p->I / BD_BLK[td] * BD_BYTES[td] + 3) / 4;
+    const int rbd = 4 * (32 / ld);
+    dim3 gd((unsigned)((p->D + rbd - 1) / rbd), (unsigned)p->K);
+    #define INK2_DN(T_, L_) coli_launch(moe_bd_dn_s1_k<T_, L_>, gd, 128, 0, st, tab, ids, gq_d, gdx_d, hid, *p, rwd)
+    if (td == 40) {
+        if (ld == 8) INK2_DN(40, 8); else if (ld == 16) INK2_DN(40, 16); else INK2_DN(40, 32);
+    } else {
+        if (ld == 8) INK2_DN(8, 8); else if (ld == 16) INK2_DN(8, 16); else INK2_DN(8, 32);
+    }
+    #undef INK2_DN
+    return 1;
+}
+extern "C" int coli_cuda_ink2_moe_s1_preq_async(int device, const CcExpert *tab, const void *xq8, const int *ids,
+                                                const float *w, float *hid, float *y, const CcMoe *p, void *stream) {
+    if (fault_injected()) return 0;
+    if (!tab || !xq8 || !ids || !hid || !p || p->S != 1 || p->K < 1 || p->D < 32 || p->I < 32 ||
+        p->D % 32 || p->I % 32 || p->act < 0 || p->act > 1 || p->esc_off < 0 || p->fmt < 100 || !moe_bd_ok(p)) return -1;
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !ctx->ink2_decode_fast || ctx->moe_stage || !select_ctx(ctx)) return -1;
+    const int tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;
+    if ((tg != 40 && tg != 8) || (td != 40 && td != 8)) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    if (p->parts & 1) {
+        if (!ink2_moe_bd_s1_launch(ctx, tab, nullptr, (const uint4 *)xq8, ids, hid, p, tg, td, st)) return -1;
+    }
+    if (p->parts & 2) {
+        if (!w || !y || p->h_off >= 0) return -1;
+        dim3 g((unsigned)((p->D + 255) / 256), 1u);
+        coli_launch(moe_sum_k, g, 256, 0, st, tab, ids, w, hid, (const float *)nullptr, y, *p);
+    }
+    return cuda_ok(cudaGetLastError(), "ink2 moe s1 preq launch") ? 1 : 0;
+}
+
 /* ---- the repack, from the host ------------------------------------------------------------------- */
 
 extern "C" int coli_cuda_ink2_expert_repack_async(int device, CcExpert *tabh, const int *fmts, const int *fmtds,

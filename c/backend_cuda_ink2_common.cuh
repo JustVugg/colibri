@@ -26,6 +26,18 @@ static inline int ink2_gq_exact_on(void) {
 static unsigned g_ink2_nvc64_g, g_ink2_nvc64_d, g_ink2_nvc128_64_g, g_ink2_nvc128_64_d, g_ink2_nvc128_ns1_g, g_ink2_nvc128_ns1_d;
 static unsigned g_ink2_q8ns64_g, g_ink2_q8ns64_d, g_ink2_q8ns128_g, g_ink2_q8ns128_d, g_ink2_q8ns1_128, g_ink2_q8ns1_256;
 
+static unsigned g_ink2_moe_cp_carve = 0;
+
+/* COLI_CUDA_INK2_MOE_CP=0: the one-row decode's experts without their cp.async kernels; g_ink2_moe_cp, which
+ * test_cuda_bd.cu sets, overrides it */
+static int g_ink2_moe_cp = -1;
+static inline int ink2_moe_cp_on(void) {
+    if (g_ink2_moe_cp >= 0) return g_ink2_moe_cp;
+    static int env = -1;
+    if (env < 0) { const char *e = std::getenv("COLI_CUDA_INK2_MOE_CP"); env = !(e && *e == '0'); }
+    return env;
+}
+
 static unsigned g_ink2_q8_5mat_64 = 0, g_ink2_q8_5mat_128 = 0, g_ink2_q8_5mat_256 = 0;
 static unsigned g_ink2_q8_5mat_p16_64 = 0, g_ink2_q8_5mat_p16_128 = 0, g_ink2_q8_5mat_p16_256 = 0;
 static unsigned g_ink2_f32t_carve = 0;
