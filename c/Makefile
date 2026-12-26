@@ -334,8 +334,8 @@ endif
 # CUDA target selection. Default `native` builds SASS for the build machine's GPU
 # only (fast local dev). A headless CI/Docker build has no GPU, so `-arch=native`
 # there detects nothing and the shipped coli_cuda.dll fails at first kernel dispatch.
-# For a portable/release DLL that runs on any Ampere..Blackwell card AND JITs on
-# newer archs, build with CUDA_ARCH=portable: it emits SASS for sm_80/86/89/90/120
+# For a portable/release DLL that runs on any Turing..Blackwell card AND JITs on
+# newer archs, build with CUDA_ARCH=portable: it emits SASS for sm_75/80/86/89/90/120
 # plus a compute_120 PTX fallback (sm_120 / RTX 50-series needs CUDA >= 12.8).
 # sm_121 (GB10 Spark) needs CUDA >= 12.9, so its gencode joins only when the
 # detected toolkit supports it — the portable floor stays 12.8. The version
@@ -343,7 +343,8 @@ endif
 # compute_120 PTX still JITs on sm_121).
 CUDA_ARCH ?= native
 ifeq ($(CUDA_ARCH),portable)
-CUDA_GENCODE = -gencode arch=compute_80,code=sm_80 \
+CUDA_GENCODE = -gencode arch=compute_75,code=sm_75 \
+               -gencode arch=compute_80,code=sm_80 \
                -gencode arch=compute_86,code=sm_86 \
                -gencode arch=compute_89,code=sm_89 \
                -gencode arch=compute_90,code=sm_90 \
@@ -857,7 +858,7 @@ endif
 # vk_tier.o: the routed-expert tier the MoE engines share (vk_tier.h); an engine
 # that does not call it links nothing from it.
 VK_OBJ    = backend_vulkan.o vk_tier.o
-VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/qmatmul_bd.spv shaders/qmatmul_gate_up_bd.spv shaders/attention_absorb.spv shaders/rmsnorm.spv \
+VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/qmatmul_bd.spv shaders/qmatmul_gate_up_bd.spv shaders/attention_absorb.spv shaders/rmsnorm.spv shaders/vk_idle.spv \
             shaders/qmatmul_gemm.spv shaders/qmatmul_coop.spv shaders/expert_act.spv \
             shaders/expert_act_v4.spv shaders/qmatmul_grp.spv shaders/qmatmul_grp_gate_up.spv shaders/expert_sum.spv shaders/qmatmul_grp_gemv.spv shaders/qmatmul_grp_gemv_gate_up.spv
 # vk_chain.o: a layer's dense chain recorded into one submission (vk_chain.h), and
@@ -1749,6 +1750,15 @@ dsv4-sparse-fast-test: tests/test_dsv4_sparse_fast_cuda.c backend_cuda_dsv4.h $(
 	V4_SPARSE_FAST=1 V4_SPARSE_VERIFY=1 ./dsv4_sparse_fast_cuda_test$(EXE) dsv4_sparse_fast_test_verify.bin
 	cmp dsv4_sparse_fast_test_old.bin dsv4_sparse_fast_test_verify.bin
 	@echo "dsv4 sparse fast: old and fast kernels bit-identical"
+
+# V4_PREFILL_CHAIN: the prompt chunk's attention chain against the separate calls it
+# replaces (the batched wq_b, the host's norm and RoPE, the cached sparse attention, plain
+# and indexed, the host's inverse RoPE, wo_a + wo_b), bit for bit. Needs a GPU. Windows:
+# coli_cuda_dsv4.dll of this tree beside the binary; elsewhere the backend objects.
+.PHONY: dsv4-prefill-chain-test
+dsv4-prefill-chain-test: tests/test_dsv4_prefill_chain_cuda.c backend_cuda_dsv4.h $(if $(IS_WIN),,$(DSV4_CUDA_OBJ))
+	$(CC) $(CFLAGS) tests/test_dsv4_prefill_chain_cuda.c $(if $(IS_WIN),backend_loader_dsv4.c,$(DSV4_CUDA_OBJ)) 		-o dsv4_prefill_chain_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_prefill_chain_cuda_test$(EXE)
 
 # V4_ATTN_BATCH_PROJ: dsv4_cuda_proj_batch against per-call matvec, bit for bit (needs a GPU).
 # Windows: the DLL is loaded at run time and must sit next to the test binary (make
@@ -3105,6 +3115,9 @@ tests/test_prefix_store$(EXE): tests/test_prefix_store.c
 tests/test_serve_codec$(EXE): tests/test_serve_codec.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_seed_rng$(EXE): tests/test_seed_rng.c
+	$(CC) $(CFLAGS) -I. $< -o $@ $(LDFLAGS)
+
 tests/test_serve_budget$(EXE): tests/test_serve_budget.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -3781,6 +3794,8 @@ V4_TEST_LINK_OBJS = \
 	COLI_V4_UNIT_MATH.o \
 	COLI_V4_UNIT_ROUTE_BF16.o \
 	COLI_V4_UNIT_SPARSE_ATTENTION.o \
+	COLI_V4_UNIT_COMPRESSOR.o \
+	COLI_V4_UNIT_INDEXER.o \
 	COLI_V4_UNIT_RESOURCE_PLAN.o \
 	COLI_V4_UNIT_PROMPT.o \
 	$(filter-out COLI_V4_UNIT_EXPERT_STORE.o COLI_V4_UNIT_EXPERT.o,$(addsuffix .o,$(V4_TEST_UNITS))) \
@@ -3803,7 +3818,7 @@ tests/test_deepseek_v4$(EXE): tests/test_deepseek_v4.c sse41_kernels.h deepseek_
 		Makefile.deepseek-v4.units Makefile.deepseek-v4
 	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) deepseek-v4-test-objs \
 		COLI_V4_UNIT_ST.o COLI_V4_UNIT_CONFIG.o COLI_V4_UNIT_MATH.o COLI_V4_UNIT_SPARSE_ATTENTION.o \
-		COLI_V4_UNIT_ROUTE_BF16.o \
+		COLI_V4_UNIT_ROUTE_BF16.o COLI_V4_UNIT_COMPRESSOR.o COLI_V4_UNIT_INDEXER.o \
 		COLI_V4_UNIT_RESOURCE_PLAN.o COLI_V4_UNIT_PROMPT.o COLI_V4_UNIT_NATIVE_QUANT.o \
 		COLI_V4_UNIT_NATIVE_QUANT_DUAL.o COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o \
 		COLI_V4_UNIT_EXPERT_ROWS16.o \
