@@ -29,6 +29,7 @@ import v4_dsml                      # vendored DeepSeek V4 DSML reference primit
 import v41_dsml                     # ...and V4.1's, whose tag names differ by a space
 import image_engine                 # the qwenimage serve protocol, PNG and request rules
 import power                        # the machine's watts and each turn's joules, when joules is installed
+import speedtest                    # what /health shares for coli speedtest: settings, the model
 from family_registry import (FamilyConfigError, UnknownFamilyError, family_by_id,
                              display_for, family_ids, resolve_model)
 from family_registry import default_model_id as registry_default_model_id
@@ -9169,6 +9170,10 @@ class Engine:
         # process group (the graceful stop, handled as SIGBREAK above) must
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
+        # for coli speedtest's report: the settings this server was given in its environment
+        # (not the ones coli worked out), numbers and switches only, and the model's name and size
+        self.knobs = speedtest.public_knobs({k: v for k, v in child_env.items() if os.environ.get(k) == v})
+        self.model_info = speedtest.model_summary(model)
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         try:
             self.process = subprocess.Popen(
@@ -10252,6 +10257,19 @@ class _QueueHeartbeat:
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
 
 
+def _timeout_env(name, default):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "none", "off", "inf", "infinite"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
+
+
 class APIServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -10546,13 +10564,17 @@ class _DeadlineReader:
 
     def __init__(self, raw, sock, per_read, budget):
         self._raw, self._sock, self._per_read = raw, sock, per_read
-        self._expires = time.monotonic() + budget
+        self._expires = None if budget is None else time.monotonic() + budget
 
     def _arm(self):
+        if self._expires is None:
+            self._sock.settimeout(self._per_read)
+            return
         left = self._expires - time.monotonic()
         if left <= 0:
             raise TimeoutError("request read deadline exceeded")
-        self._sock.settimeout(min(self._per_read, left))
+        timeout = left if self._per_read is None else min(self._per_read, left)
+        self._sock.settimeout(timeout)
 
     def readline(self, size=-1):
         chunks = []
@@ -10607,7 +10629,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # Not through disable_nagle_algorithm: macOS refuses the option with EINVAL on
     # a socket the client has already reset, and a hangup is not a server error.
     disable_nagle_algorithm = False
-    timeout = 30   # per socket OPERATION. On its own this does not stop a slowloris:
+    timeout = _timeout_env("COLI_SOCKET_TIMEOUT", 30)   # per socket OPERATION (0/none disables). On its own this does not stop a slowloris:
                    # it restarts on every byte received, so a drip renews it forever.
                    # READ_DEADLINE below is the cumulative bound that actually does.
     READ_DEADLINE = _positive_env("COLI_READ_DEADLINE", 30)  # accept -> request read
@@ -10764,7 +10786,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         origin = self.headers.get("Origin")
-        if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
+        if not origin or not self._origin_allowed(origin):
             return
         self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -10801,20 +10823,29 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
+    def _origin_allowed(self, origin):
+        if not origin:
+            return False
+        cors = self.server.cors_origins
+        if "*" in cors or origin in cors:
+            return True
+        parsed = urlsplit(origin)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
+            return True
+        origin_host = (parsed.hostname or "").lower()
+        allowed = self.server.allowed_hosts
+        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is allowed
+        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
         origin = self.headers.get("Origin")
-        if origin is None:
-            return                                  # a script or an SDK: no browser, no Origin
-        cors = self.server.cors_origins
-        if "*" in cors or origin in cors:
-            return
-        netloc = urlsplit(origin).netloc.lower()
-        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
-            return                                  # a page this server serves, calling itself
+        if origin is None or self._origin_allowed(origin):
+            return                                  # a script or an SDK, or an explicitly allowed origin
         raise APIError(403, "Origin %r not allowed. Add it with --cors-origin %s if a page there should "
                             "call this server." % (origin, origin), None, "forbidden")
 
@@ -10962,6 +10993,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if tiers: payload["tiers"] = tiers
                     hwinfo = getattr(self.server.engine, "hwinfo", None) if self.server.engine else None
                     if hwinfo: payload["hwinfo"] = hwinfo
+                    for key in ("knobs", "model_info"):
+                        value = getattr(self.server.engine, key, None) if self.server.engine else None
+                        if value: payload[key] = value
                     payload["capabilities"] = self.server.capabilities()
                     eng = self.server.engine
                     payload["live"] = eng.live_snapshot() if hasattr(eng, "live_snapshot") else []

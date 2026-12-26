@@ -34,7 +34,9 @@ body:
     id: results
     attributes:
       label: Results
-      description: Include warm-up policy, run count, median tok/s, and profile timings when available.
+      description: >-
+        `coli speedtest` (or /benchmark in the chat page) fills this in. Otherwise include the
+        warm-up policy, run count, median tok/s, and profile timings when available.
       render: text
     validations:
       required: true

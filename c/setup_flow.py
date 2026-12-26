@@ -1460,7 +1460,7 @@ def urls(host, port):
             "anthropic_base_url": base}
 
 
-def run_environment(backend, engine, family, hw):
+def run_environment(backend, engine, family, hw, host=None):
     """The environment `coli start` adds for the chosen backend; COLI_ENGINE_DIR where the engine is not beside the
     launcher (a terminal bundle's engine package)."""
     env = {}
@@ -1483,6 +1483,11 @@ def run_environment(backend, engine, family, hw):
             cores = (hw.get("cpu") or {}).get("physical_cores")
             if cores:
                 env["OMP_NUM_THREADS"] = str(cores)
+    if host == "0.0.0.0":
+        # Direct API clients connecting to a LAN IP while bound to 0.0.0.0 send
+        # that IP as Host, which openai_server.py's DNS-rebinding guard rejects
+        # unless COLI_ALLOWED_HOSTS allows it.
+        env.setdefault("COLI_ALLOWED_HOSTS", "*")
     return env
 
 
@@ -1545,7 +1550,7 @@ def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status
         "engine_source": engine_info.get("source"),
         "backend": backend,
         "gpu": engine_info.get("gpu"),
-        "env": run_environment(backend, engine_info["engine"], family, hw),
+        "env": run_environment(backend, engine_info["engine"], family, hw, host=host),
         "args": launcher_args(backend, model_dir, host, port, ctx, family),
         "ctx": ctx,
         "host": host,
@@ -2123,6 +2128,65 @@ def choose_model(ui, rows, wanted=None, show_all=False):
         ui.say(f"  type a number from 1 to {len(fitting)}")
 
 
+def choose_host(ui, interfaces=None, default=DEFAULT_HOST):
+    """Prompt the user to pick a listen address when multiple IPv4 interfaces
+    exist (at least one non-loopback address alongside 127.0.0.1). Includes an
+    explicit 0.0.0.0 option for all interfaces."""
+    if not ui.interactive:
+        return default
+    if interfaces is None:
+        interfaces = setup_hw.detect_interfaces()
+    if len(interfaces) < 2:
+        return default
+    options = []
+    for iface in interfaces:
+        ip = iface["ip"]
+        if iface.get("loopback"):
+            label = "loopback (this machine only)"
+        else:
+            label = iface.get("name") or ip
+        options.append((ip, label))
+    options.append(("0.0.0.0", "all interfaces (allow network traffic)"))
+    default_index = next((i for i, (ip, _) in enumerate(options, 1) if ip == default), 1)
+    ui.say("\nNetwork interface to listen on")
+    for number, (ip, label) in enumerate(options, 1):
+        tag = "  [default]" if number == default_index else ""
+        ui.say(f"  {number:>2}) {ip:<16} {label}{tag}")
+    while True:
+        answer = ui.ask(f"Choose an interface [Enter = {default_index}]:", str(default_index))
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1][0]
+        ui.say(f"  type a number from 1 to {len(options)}")
+
+
+def is_loopback_host(host):
+    return (host or "").strip("[]").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def choose_bind_auth(ui, host, env=None):
+    """When binding beyond localhost, openai_server.py (#SEC-6) refuses to start
+    unless COLI_API_KEY is set or COLI_ALLOW_INSECURE_BIND=1. Prompt interactively
+    for either an API key or explicit confirmation; returns (host, extra_env)."""
+    if is_loopback_host(host):
+        return host, {}
+    env = os.environ if env is None else env
+    if env.get("COLI_API_KEY") or env.get("COLI_ALLOW_INSECURE_BIND") == "1":
+        return host, {}
+    if not ui.interactive:
+        return host, {}
+    ui.say(f"\n  note: colibri requires authentication when listening beyond localhost ({host}).")
+    ui.say("  Enter an API key (recommended), or leave blank to choose unauthenticated access.")
+    while True:
+        key = ui.ask("  COLI_API_KEY [Enter = none]:", "")
+        if key:
+            return host, {"COLI_API_KEY": key}
+        if ui.confirm(f"  Allow unauthenticated access on {host}? (sets COLI_ALLOW_INSECURE_BIND=1)", False):
+            ui.say(f"  warning: anyone reachable via {host} can use colibri without a key.")
+            return host, {"COLI_ALLOW_INSECURE_BIND": "1"}
+        ui.say(f"  keeping localhost ({DEFAULT_HOST}) instead of {host}.")
+        return DEFAULT_HOST, {}
+
+
 def models_root_for(entry, explicit=None):
     """Where the model goes: --dir, else ~/colibri-models; on Windows a fixed
     drive with room when the home drive has none."""
@@ -2555,7 +2619,22 @@ def cmd_setup(a, ui=None):
         ui.say(f"\nModel: {entry.name} ({entry.repo}) -> {model_dir}")
 
     check_ctx(ctx, family)
-    host = a.host or (resume or {}).get("host") or DEFAULT_HOST
+    if a.host is not None:
+        host = a.host
+    elif resume and resume.get("host"):
+        host = resume["host"]
+    elif ui.interactive:
+        host = choose_host(ui, default=DEFAULT_HOST)
+    else:
+        host = DEFAULT_HOST
+    resume_env = (resume or {}).get("env") or {}
+    host_env = {}
+    if not is_loopback_host(host):
+        host, host_env = choose_bind_auth(ui, host, env={**resume_env, **os.environ})
+        if not host_env:
+            for k in ("COLI_API_KEY", "COLI_ALLOW_INSECURE_BIND"):
+                if k in resume_env:
+                    host_env[k] = resume_env[k]
     port = int(a.port or (resume or {}).get("port") or DEFAULT_PORT)
     requested = "cpu" if a.no_gpu else (a.backend or (resume or {}).get("requested_backend") or "auto")
     pending = {"status": "pending", "model": {"id": entry.id if entry else None,
@@ -2627,6 +2706,8 @@ def cmd_setup(a, ui=None):
 
     cfg = make_config(model_dir=model_dir, family=family, entry=entry, engine_info=engine_info,
                       hw=hw, host=host, port=port, ctx=ctx)
+    if host_env:
+        cfg["env"].update(host_env)
     cfg["requested_backend"] = requested
     # A GPU this setup found but could not build for: a rerun checks whether
     # the packages arrived and rebuilds (gpu_now_buildable).
