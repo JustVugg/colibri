@@ -215,24 +215,48 @@ def start_tunnel(port):
     return None, f"the tunnel did not come up (log: {log})"
 
 
+def _is_tunnel(pid):
+    """`pid` is the cloudflared start_tunnel() started, not another process that took its PID after a crash or a
+    reboot (#3572)."""
+    import setup_flow
+    if os.name != "nt":   # by its arguments: a wrapper script named cloudflared has them too
+        try:
+            if os.path.isdir("/proc/self"):
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = f.read().split(b"\0")
+            else:         # macOS, the BSDs
+                argv = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, timeout=5,
+                                      stdin=subprocess.DEVNULL).stdout.split()
+            return b"tunnel" in argv and any(os.path.basename(a) == b"cloudflared" for a in argv)
+        except FileNotFoundError:
+            if os.path.isdir("/proc/self"):
+                return False                                   # no such process
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return setup_flow._pid_alive(pid) and not setup_flow.pidfile_outlived_its_serve(tunnel_pidfile(), pid)
+
+
 def stop_tunnel():
+    """Stop the tunnel start_tunnel() left running and remove its pidfile: whether one was running."""
     try:
         with open(tunnel_pidfile()) as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        else:
-            os.kill(pid, 15)
-    except OSError:
-        pass
+    ours = _is_tunnel(pid)
+    if ours:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+            else:
+                os.kill(pid, 15)
+        except OSError:
+            pass
     try:
         os.remove(tunnel_pidfile())
     except OSError:
         pass
-    return True
+    return ours
 
 
 # ---------------------------------------------------------------- the machine and its models
