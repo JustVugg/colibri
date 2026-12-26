@@ -5448,7 +5448,7 @@ static int compare_by_probability(const void *a, const void *b) {
 }
 
 /* Temperatura piu' nucleus. Con temperatura nulla e' argmax e basta. */
-static int sample_token(const float *logits, int vocab) {
+static int sample_token_rng(const float *logits, int vocab, uint64_t *rng) {
     coli_logit_dump(logits, vocab);
     if (g_temp <= 1e-4f) return argmax(logits, vocab);
     static float *probability = NULL;
@@ -5487,13 +5487,16 @@ static int sample_token(const float *logits, int vocab) {
             if (cumulative >= g_topp) { keep = i + 1; break; }
         }
     }
-    double pick = ((double)rand() / ((double)RAND_MAX + 1.0)) * cumulative;
+    double pick = (rng ? coli_rng_u01(rng) : (double)rand() / ((double)RAND_MAX + 1.0)) * cumulative;
     double walk = 0.0;
     for (int i = 0; i < keep; i++) {
         walk += probability[order[i]];
         if (walk >= pick) return order[i];
     }
     return order[0];
+}
+static int sample_token(const float *logits, int vocab) {
+    return sample_token_rng(logits, vocab, NULL);
 }
 
 /* ---------- slot KV ----------
@@ -5799,6 +5802,7 @@ typedef struct {
     char *payload;
     int plen;
     int logprobs, pin;   /* SUBMIT logprobs=k / pin=1 */
+    int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
 } ServeReq;
 
 static int g_stop[16], g_nstop = 0;
@@ -5908,6 +5912,7 @@ static int serve_read_req(FILE *in, ServeReq *q, char *verb, size_t verb_size) {
     case COLI_SERVE_COMMAND_SUBMIT:
         q->slot = c.slot; q->max_tokens = c.max_tokens; q->temp = c.temperature; q->top_p = c.top_p;
         q->logprobs = c.logprobs; q->pin = c.pin;
+        q->has_seed = c.has_seed; q->rng = c.has_seed ? coli_rng_seed(c.seed) : 0;
         q->plen = (int)c.payload_bytes;
         q->payload = (char *)coli_serve_command_take_payload(&c);
         snprintf(verb, verb_size, "SUBMIT");
@@ -6503,7 +6508,7 @@ static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
     /* a verify's rows (draft >= 0): the first is this pick's; the second the next one's when the pick is the draft */
     const float *row = t->logits + (size_t)(t->ndraft > 0 ? t->cur : t->rows - 1) * m->c.vocab;
     double tk = g53p_on() && t->step ? now_s() : 0;   /* G53_PHASES: the pick, its text out */
-    int next = sample_token(row, m->c.vocab);
+    int next = sample_token_rng(row, m->c.vocab, q->has_seed ? &q->rng : NULL);
     char lptail[1024]; lptail[0] = 0;
     if (q->logprobs > 0)
         coli_logprob_tail(lptail, sizeof lptail, row, m->c.vocab, next, q->logprobs);
@@ -6671,10 +6676,10 @@ static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
                    m->t_attn - t->s_attn, m->t_head - t->s_head,
                    (unsigned long long)(m->forwards - t->s_fw));
     }
-    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d\n", q->id, t->emitted,
+    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d cached=%d\n", q->id, t->emitted,
                dec > 0 ? t->emitted / dec : 0.0,
                th + tm ? 100.0 * th / (double)(th + tm) : 0.0,
-               rss_gb(), t->prompt_tokens, t->limited);
+               rss_gb(), t->prompt_tokens, t->limited, t->reused);
     if (t->emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
         fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
                 1e3 * (m->t_disk - t->s_disk) / t->emitted, (double)(m->miss - t->s_miss) / t->emitted);
