@@ -1290,8 +1290,12 @@ static void test_qsa(void) {
         test_qsa_select(&QSA_MODEL, &sliced);
         unsetenv("COLI_VK_ATTN_SLICE");
         vkc_stats(&s1);
+#ifndef COLI_METAL   /* vk_metal.c runs the selection whole: the same rows, no slices to count */
         CHECK(s1.attn_slices >= s0.attn_slices + 2, "qsa sliced: %llu extra submissions", s1.attn_slices - s0.attn_slices);
         printf("  qsa selection in slices: %llu extra submissions\n", s1.attn_slices - s0.attn_slices);
+#else
+        (void)s0; (void)s1;
+#endif
     }
 }
 
