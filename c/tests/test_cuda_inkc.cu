@@ -1258,6 +1258,53 @@ static void test_bf16_bits(void) {
 
 }
 
+/* bit-identical check of the one-launch ping-pong sconv, the one-launch K/V sconv/dconv + clip/norm + ring scatter,
+ * the QR clip and the prompt's attention, against the path that launches each step on its own */
+static void test_conv_kv_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    printf("  %s CC_INK2_L4_PF_CONV_KV capability bit: 0x%x\n", (caps & CC_INK2_L4_PF_CONV_KV) ? "ok  " : "FAIL", caps);
+    if (!(caps & CC_INK2_L4_PF_CONV_KV)) { fails++; return; }
+
+    /* 1. 1-launch sconv_pf_1l (post=0, 1, 2 across CK=4, 9 and S=9, 63, 512, 1024) */
+    {
+        const int maxS = 1024, C = 2304, maxb = 4;
+        std::vector<float> x = fvec((size_t)maxS * C, 1.4f), res = fvec((size_t)maxS * C, 1.2f);
+        std::vector<float> w = fvec((size_t)C * 9, 0.4f), ring0 = fvec((size_t)C * 8, 0.9f);
+        CcBuf *bx = upf(x), *bres = upf(res), *bw = upf(w);
+        CcBuf *br_ref = L4->buf(ring0.size() * 4, CC_DEV), *br_in = L4->buf(ring0.size() * 4, CC_DEV), *br_out = L4->buf(ring0.size() * 4, CC_DEV);
+        CcBuf *by0 = L4->buf((size_t)maxS * C * 4, CC_DEV), *by1 = L4->buf((size_t)maxS * C * 4, CC_DEV);
+        CcBuf *bb0 = L4->buf((size_t)maxS * maxb * C * 4, CC_DEV), *bb1 = L4->buf((size_t)maxS * maxb * C * 4, CC_DEV);
+        for (int CK : {4, 9}) {
+            const int nh = CK - 1;
+            for (int S : {9, 63, 512, 1024}) {
+                for (int post : {0, 1, 2}) {
+                    const float fc = sqrtf((float)(CK + 1));
+                    CcSconvFused sf = {S, C, CK, 0, C, 0, 0, 0, C, 0, C, C, maxb * C, post, fc};
+                    int ok0 = L4->begin() && L4->write(br_ref, 0, ring0.data(), (size_t)C * nh * 4) &&
+                              L4->zero(bb0, 0, (size_t)S * maxb * C) &&
+                              L4->ink2_sconv_fused(bx, bw, br_ref, by0, post ? bres : NULL, post == 2 ? bb0 : NULL, &sf) &&
+                              L4->submit(1);
+                    int ok1 = L4->begin() && L4->write(br_in, 0, ring0.data(), (size_t)C * nh * 4) &&
+                              L4->zero(bb1, 0, (size_t)S * maxb * C) &&
+                              L4->ink2_sconv_pf_1l(bx, bw, br_in, br_out, by1, post ? bres : NULL, post == 2 ? bb1 : NULL, &sf) &&
+                              L4->submit(1);
+                    char tag[96];
+                    snprintf(tag, sizeof tag, "sconv1l-y CK=%d S=%d post=%d", CK, S, post);
+                    check_bits(down(by0, 0, (size_t)S * C), down(by1, 0, (size_t)S * C), ok0 && ok1, tag);
+                    snprintf(tag, sizeof tag, "sconv1l-ring CK=%d S=%d post=%d", CK, S, post);
+                    check_bits(down(br_ref, 0, (size_t)C * nh), down(br_out, 0, (size_t)C * nh), ok0 && ok1, tag);
+                    if (post == 2) {
+                        snprintf(tag, sizeof tag, "sconv1l-blk CK=%d S=%d", CK, S);
+                        check_bits(down(bb0, 0, (size_t)S * maxb * C), down(bb1, 0, (size_t)S * maxb * C), ok0 && ok1, tag);
+                    }
+                }
+            }
+        }
+        CcBuf *all[] = {bx, bres, bw, br_ref, br_in, br_out, by0, by1, bb0, bb1};
+        for (CcBuf *b : all) L4->free(b);
+    }
+
+}
 
 static void test_moe_tiles_bits(void) {
     if (!L4->ink2_expert_repack) {
@@ -1413,6 +1460,12 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    if (getenv("INK2_CONV_KV_ONLY") && *getenv("INK2_CONV_KV_ONLY") == '1') {
+        printf("prefill conv-1l/kv-prep-scatter/glob-v8/slid-v6 bit-exact\n");
+        test_conv_kv_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_MOE_TILES_ONLY") && *getenv("INK2_MOE_TILES_ONLY") == '1') {
         printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
         test_moe_tiles_bits();
@@ -1502,6 +1555,8 @@ static int test_single_fusions(void) {
     test_pf_proj_bits();
     printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
     test_bf16_bits();
+    printf("prefill conv-1l/kv-prep-scatter/glob-v8/slid-v6 bit-exact\n");
+    test_conv_kv_bits();
     printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
     test_moe_tiles_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);

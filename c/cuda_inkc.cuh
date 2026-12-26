@@ -657,6 +657,7 @@ __global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p)
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 #include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
 #include "cuda_ink2c_embed.cuh"     /* the embedding of Q8_0 rows */
+#include "cuda_ink2c_conv.cuh"      /* convolutions and the K/V preparation */
 #include "cuda_ink2c_proj.cuh"      /* projections and the loop gate */
 #include "cuda_ink2c_moe.cuh"       /* routing and experts */
 #endif
