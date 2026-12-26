@@ -1449,9 +1449,9 @@ static int ink2_pf_mm_single(DeviceContext *ctx, const bd_u32 *tab, const void *
         t.weights = const_cast<void *>(w); t.fmt = fmt; t.I = I_in; t.O = O_out;
         t.device = ctx->device; t.row_words = rw;
         t.weight_bytes = (size_t)rw * 4 * (size_t)O_out;
-        if (bd_tensor_gemm(ctx, &t, y, x, n, st)) return 1;
+        if (bd_tensor_gemm(ctx, &t, y, x, n, st, true)) return 1;
     }
-    if (!bd_gemv_launch(y, x, (const bd_u32 *)w, tab, fmt, I_in, O_out, rw, n, ctx->smem_optin, 0, st)) return 0;
+    if (!bd_gemv_launch(y, x, (const bd_u32 *)w, tab, fmt, I_in, O_out, rw, n, ctx->smem_optin, 0, st, true)) return 0;
     return cuda_ok(cudaGetLastError(), "ink2 prefill moe gemv launch");
 }
 
@@ -1697,3 +1697,1525 @@ extern "C" int coli_cuda_ink2_expert_repack_async(int, CcExpert *, const int *, 
                                                   int, int, int, int, int, void *) { return 1; }
 
 #endif
+
+/* ---- the prompt's experts ------------------------------------------------------------------------ */
+
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+struct Ink2PfTileOptions {
+    int nv_gu, q8_gu, nv_dn, big, tile, split, exact;
+};
+
+/* The packed path owns its scratch layout: keep the compact gate/up result in L2 while
+ * down and scatter consume it one slice at a time. No fallback is safe after the first enqueue. */
+static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk2PrefillMoe *p,
+        const float *x, float *y, Ink2PfHostScratch &tl_pf, Ink2PfTileOptions opt) {
+    const int device = ctx->device;
+    const int S = p->S, E = p->E, K = p->K, D = p->D, I = p->I, tot = p->tot;
+    size_t dg_bytes = 0;
+    int has_big_q8_gu = p->moe_rows ? 1 : 0;
+    for (int e = 0; e < E; e++) {
+        const int ne = p->cnt[e];
+        if (ne <= 0) continue;
+        dg_bytes += (!p->moe_rows && ne < 16) ? ((size_t)ne * I * sizeof(float)) : ((size_t)ne * I * sizeof(__half));
+        if ((p->moe_rows || ne >= 16) && opt.q8_gu) has_big_q8_gu = 1;
+    }
+    dg_bytes = (dg_bytes + 255u) & ~(size_t)255u;
+
+    static const int k_slices[6] = {2304, 1152, 768, 384, 256, 128};
+    const size_t pmax = ctx->ink2_l2_persist_max;
+    const size_t l2_tot = ctx->ink2_l2_total > pmax ? ctx->ink2_l2_total : pmax;
+    const size_t l2_cap_all = l2_tot > (4u << 20) ? (l2_tot - (4u << 20)) : l2_tot;
+    int D_slice = 2304;
+    if (pmax > 0u) {
+        D_slice = 0;
+        for (int k = 0; k < 6; k++) {
+            const size_t dy_try = (size_t)tot * (size_t)k_slices[k] * sizeof(float);
+            if (dy_try <= pmax && (dy_try + dg_bytes <= l2_cap_all || k == 5)) {
+                D_slice = k_slices[k];
+                break;
+            }
+        }
+        if (D_slice == 0) D_slice = 2304;
+    }
+    const size_t dy_bytes = (((size_t)tot * (size_t)D_slice * sizeof(float)) + 255u) & ~(size_t)255u;
+    const size_t xh_bytes = has_big_q8_gu ? ((((size_t)S * (size_t)D * sizeof(__half)) + 255u) & ~(size_t)255u) : 0u;
+    const size_t head_bytes = dy_bytes > xh_bytes ? dy_bytes : xh_bytes;
+    if (!ink2_pf_l2_reserve_and_bind(ctx, st, head_bytes + dg_bytes)) return 0;
+
+    char *arena = static_cast<char *>(ctx->ink2_pf_l2_arena);
+    /* dG first, in [0 .. dg_bytes) of the 33 MiB window kept in L2 (it outlives 445 MiB of gate, up and down weights
+     * without going to DRAM), then dY_slice / xh_visit in [dg_bytes .. dg_bytes + head_bytes), discarded slice by slice */
+    char *dG_base = arena;
+    float *dY_slice = reinterpret_cast<float *>(arena + dg_bytes);
+    __half *xh_visit = reinterpret_cast<__half *>(arena + dg_bytes);
+
+    auto &s8_gu = tl_pf.simt8_gu;
+    auto &s8_dn = tl_pf.simt8_dn;
+    auto &m_gu  = tl_pf.mixed_mt16_gu;
+    auto &m_dn  = tl_pf.mixed_mt16_dn;
+    auto push_tiles = [](Ink2NoscrPlan<Ink2MoETileTask> &pl, const void *wg, const void *wu,
+                       const void *xin, void *yout, float xgsc_v, int32_t pos0_v,
+                       int rows_v, int gx_v, int gy_v, int kc_v, int ystr_v, int ns_v,
+                       Ink2MoEShape sh, int ex_v) {
+        if (pl.cum_blk.empty()) pl.cum_blk.push_back(0);
+        pl.tasks.push_back({wg, wu, xin, yout, xgsc_v, pos0_v,
+                            (uint16_t)rows_v, (uint16_t)gx_v, (uint16_t)gy_v,
+                            (uint16_t)kc_v, 0u, (uint16_t)ystr_v,
+                            (uint8_t)ns_v, sh, (uint16_t)ex_v, 0u, {0, 0, 0, 0, 0, 0, 0}});
+        pl.cum_blk.push_back(pl.cum_blk.back() + gx_v * gy_v);
+    };
+
+    const int gx_gu = I / 64, gx_dn = D_slice / 128;
+    size_t cur_dg = 0;
+    for (int e = 0; e < E; e++) {
+        const int ne = p->cnt[e];
+        if (ne <= 0) continue;
+        const CcExpert &ex = p->tabh[e];
+        const int o0 = p->ofs[e];
+        const float xgsc_e = p->moe_rows
+            ? ((p->xscaled && p->xgsc) ? p->xgsc[e] : 0.f)
+            : ((p->xscaled && p->xgsc) ? p->xgsc[e] : 1.f);
+        const float xdsc_e = p->moe_rows
+            ? ((p->xscaled && p->xdsc) ? p->xdsc[e] : 0.f)
+            : 1.f;
+        const void *x_nv_in = p->moe_rows ? (const void *)xh_visit : (const void *)x;
+        if (!p->moe_rows && ne < 16) {
+            float *ge_f = reinterpret_cast<float *>(dG_base + cur_dg);
+            cur_dg += (size_t)ne * I * sizeof(float);
+            for (int ro = 0; ro < ne; ro += 8) {
+                const int nr = (ne - ro < 8) ? (ne - ro) : 8;
+                s8_gu.push_back({ex.g, ex.u, x, ge_f + (size_t)ro * I, xgsc_e, o0 + ro, (uint16_t)nr, (uint16_t)e, 0u});
+                s8_dn.push_back({ex.d, nullptr, ge_f + (size_t)ro * I, dY_slice + (size_t)(o0 + ro) * D_slice,
+                                 1.f, -1, (uint16_t)nr, (uint16_t)e, 0u});
+            }
+        } else {
+            __half *ge_h = reinterpret_cast<__half *>(dG_base + cur_dg);
+            cur_dg += (size_t)ne * I * sizeof(__half);
+            if (opt.nv_gu) {
+                int ns_gu = 1, kc_gu = D;
+                if (!p->moe_rows) {
+                    const int is_big = (opt.big && ne > TCG_BM);
+                    const int bm_d = is_big ? HCG2_BM : TCG_BM, bn_d = is_big ? HCG2_BN : TCG_BN, ps_d = is_big ? 1 : 2;
+                    ink2_pf_split_params(ctx, (long long)((I + bn_d - 1) / bn_d) * ((ne + bm_d - 1) / bm_d), ps_d, D, &ns_gu, &kc_gu);
+                }
+                if (ne <= 32) {
+                    push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, ne, gx_gu, 1, kc_gu, I, ns_gu, Ink2MoEShape::Rows32, e);
+                } else if (ne <= 48) {
+                    push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, ne, gx_gu, 1, kc_gu, I, ns_gu, Ink2MoEShape::Rows48, e);
+                } else if (ne <= 64) {
+                    push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, ne, gx_gu, 1, kc_gu, I, ns_gu, Ink2MoEShape::Rows64, e);
+                } else if (ns_gu == 1) {
+                    const int tail = ne % 128;
+                    if (ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = ne - tail;
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, head, gx_gu, head / 128, kc_gu, I, 1, Ink2MoEShape::Single128, e);
+                        const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_gu, I, 1, tsh, e);
+                    } else {
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, ne, gx_gu, (ne + 127) / 128, kc_gu, I, 1, Ink2MoEShape::Single128, e);
+                    }
+                } else {
+                    const int tail = ne % 64;
+                    if (tail > 0 && tail <= 48) {
+                        const int head = ne - tail;
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, head, gx_gu, head / 64, kc_gu, I, ns_gu, Ink2MoEShape::Rows64, e);
+                        const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : Ink2MoEShape::Rows48;
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_gu, I, ns_gu, tsh, e);
+                    } else {
+                        push_tiles(m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, ne, gx_gu, (ne + 63) / 64, kc_gu, I, ns_gu, Ink2MoEShape::Rows64, e);
+                    }
+                }
+            } else {
+                int ns_gu = 1, kc_gu = D;
+                if (!p->moe_rows) {
+                    int tile = opt.tile >= 1 && opt.tile <= 4 ? opt.tile : ne <= 64 ? 4 : ne > 128 ? 3 : 1;
+                    if (tile == 2) tile = 1;
+                    if (tile == 3 && ctx->smem_optin < (size_t)Ink2HcmTile<256, 128>::SMEM) tile = 1;
+                    const int bm_d = tile == 3 ? 256 : tile == 4 ? 64 : 128;
+                    const int ps_d = (tile == 1 || tile == 4) ? 2 : 1;
+                    ink2_pf_hcm_split_params(ctx, (long long)((I + 127) / 128) * ((ne + bm_d - 1) / bm_d), ps_d, D, opt.split, &ns_gu, &kc_gu);
+                }
+                if (ne > 64 && ns_gu == 1) {
+                    const int tail = ne % 128;
+                    if (ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = ne - tail;
+                        push_tiles(m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, head, gx_gu, head / 128, kc_gu, I, 1, Ink2MoEShape::Single128, e);
+                        push_tiles(m_gu, ex.g, ex.u, xh_visit, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_gu, I, 1, Ink2MoEShape::Rows64, e);
+                    } else {
+                        push_tiles(m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, ne, gx_gu, (ne + 127) / 128, kc_gu, I, 1, Ink2MoEShape::Single128, e);
+                    }
+                } else {
+                    push_tiles(m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, ne, gx_gu, (ne + 63) / 64, kc_gu, I, ns_gu, Ink2MoEShape::Rows64, e);
+                }
+            }
+
+            float *ye_s = dY_slice + (size_t)o0 * D_slice;
+            if (opt.nv_dn) {
+                int ns_dn = 1, kc_dn = I;
+                if (!p->moe_rows) {
+                    const int is_big = (opt.big && ne > TCG_BM);
+                    const int bm_d = is_big ? HCG2_BM : TCG_BM, bn_d = is_big ? HCG2_BN : TCG_BN, ps_d = is_big ? 1 : 2;
+                    ink2_pf_split_params(ctx, (long long)((D + bn_d - 1) / bn_d) * ((ne + bm_d - 1) / bm_d), ps_d, I, &ns_dn, &kc_dn);
+                }
+                if (ne <= 32) {
+                    push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, 1, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows32, e);
+                } else if (ne <= 48) {
+                    push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, 1, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows48, e);
+                } else if (ne <= 64) {
+                    push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, 1, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows64, e);
+                } else if (ns_dn == 1) {
+                    const int tail = ne % 128;
+                    if (ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = ne - tail;
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, head, gx_dn, head / 128, kc_dn, D_slice, 1, Ink2MoEShape::Single128, e);
+                        const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                        push_tiles(m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_s + (size_t)head * D_slice,
+                                 xdsc_e, -1, tail, gx_dn, 1, kc_dn, D_slice, 1, tsh, e);
+                    } else {
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, (ne + 127) / 128, kc_dn, D_slice, 1, Ink2MoEShape::Single128, e);
+                    }
+                } else {
+                    const int tail = ne % 64;
+                    if (tail > 0 && tail <= 48) {
+                        const int head = ne - tail;
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, head, gx_dn, head / 64, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows64, e);
+                        const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : Ink2MoEShape::Rows48;
+                        push_tiles(m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_s + (size_t)head * D_slice,
+                                 xdsc_e, -1, tail, gx_dn, 1, kc_dn, D_slice, ns_dn, tsh, e);
+                    } else {
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, (ne + 63) / 64, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows64, e);
+                    }
+                }
+            } else {
+                int ns_dn = 1, kc_dn = I;
+                if (!p->moe_rows) {
+                    int tile = opt.tile >= 1 && opt.tile <= 4 ? opt.tile : ne <= 64 ? 4 : ne > 128 ? 3 : 1;
+                    if (tile == 2) tile = 1;
+                    if (tile == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile = 1;
+                    const int bm_d = tile == 3 ? 256 : tile == 4 ? 64 : 128;
+                    const int ps_d = (tile == 1 || tile == 4) ? 2 : 1;
+                    ink2_pf_hcm_split_params(ctx, (long long)((D + 127) / 128) * ((ne + bm_d - 1) / bm_d), ps_d, I, opt.split, &ns_dn, &kc_dn);
+                }
+                if (ne > 64 && ns_dn == 1) {
+                    const int tail = ne % 128;
+                    if (ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = ne - tail;
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, head, gx_dn, head / 128, kc_dn, D_slice, 1, Ink2MoEShape::Single128, e);
+                        push_tiles(m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_s + (size_t)head * D_slice,
+                                 xdsc_e, -1, tail, gx_dn, 1, kc_dn, D_slice, 1, Ink2MoEShape::Rows64, e);
+                    } else {
+                        push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, (ne + 127) / 128, kc_dn, D_slice, 1, Ink2MoEShape::Single128, e);
+                    }
+                } else {
+                    push_tiles(m_dn, ex.d, nullptr, ge_h, ye_s, xdsc_e, -1, ne, gx_dn, (ne + 63) / 64, kc_dn, D_slice, ns_dn, Ink2MoEShape::Rows64, e);
+                }
+            }
+        }
+    }
+
+    size_t meta_sz = 0;
+    auto alloc_meta = [&](size_t bytes) -> size_t {
+        meta_sz = (meta_sz + 63u) & ~(size_t)63u;
+        size_t o = meta_sz;
+        meta_sz += bytes;
+        return o;
+    };
+    const int dev_rt = p->dev_routed != 0;
+    const size_t off_pos    = dev_rt ? 0 : alloc_meta((size_t)S * K * sizeof(int));
+    const size_t off_weff   = dev_rt ? 0 : alloc_meta((size_t)S * K * sizeof(float));
+    const size_t off_tok    = dev_rt ? 0 : alloc_meta((size_t)tot * sizeof(int));
+    const size_t off_xgsc   = (!dev_rt && p->xscaled) ? alloc_meta((size_t)E * sizeof(float)) : 0;
+    const size_t off_s8_gu  = s8_gu.empty() ? 0 : alloc_meta(s8_gu.size() * sizeof(Ink2Simt8Task));
+    const size_t off_s8_dn  = s8_dn.empty() ? 0 : alloc_meta(s8_dn.size() * sizeof(Ink2Simt8Task));
+    if (!m_gu.empty()) {
+        m_gu.off_tasks = alloc_meta(m_gu.tasks.size() * sizeof(Ink2MoETileTask));
+        m_gu.off_cum   = alloc_meta(m_gu.cum_blk.size() * sizeof(int));
+    }
+    if (!m_dn.empty()) {
+        m_dn.off_tasks = alloc_meta(m_dn.tasks.size() * sizeof(Ink2MoETileTask));
+        m_dn.off_cum   = alloc_meta(m_dn.cum_blk.size() * sizeof(int));
+    }
+
+    if (!ink2_pf_reserve_meta(ctx, meta_sz, st)) return 0;
+    if (ctx->ink2_pf_ev_set) {
+        cudaError_t qe = cudaEventQuery(ctx->ink2_pf_ev);
+        if (qe == cudaErrorNotReady) {
+            if (!cuda_ok(cudaEventSynchronize(ctx->ink2_pf_ev), "ink2 pf moe meta sync")) return 0;
+        } else if (qe != cudaSuccess) {
+            return cuda_ok(qe, "ink2 pf moe meta query");
+        }
+    }
+    char *hm = static_cast<char *>(ctx->ink2_pf_hmeta);
+    char *dm = static_cast<char *>(ctx->ink2_pf_dmeta);
+    if (!dev_rt) {
+        std::memcpy(hm + off_pos,  p->pos_of_rk,  (size_t)S * K * sizeof(int));
+        std::memcpy(hm + off_weff, p->w_eff,      (size_t)S * K * sizeof(float));
+        std::memcpy(hm + off_tok,  p->tok_of_pos, (size_t)tot * sizeof(int));
+        if (p->xscaled) std::memcpy(hm + off_xgsc, p->xgsc, (size_t)E * sizeof(float));
+    }
+    if (!s8_gu.empty()) std::memcpy(hm + off_s8_gu, s8_gu.data(), s8_gu.size() * sizeof(Ink2Simt8Task));
+    if (!s8_dn.empty()) std::memcpy(hm + off_s8_dn, s8_dn.data(), s8_dn.size() * sizeof(Ink2Simt8Task));
+    if (!m_gu.empty()) {
+        std::memcpy(hm + m_gu.off_tasks, m_gu.tasks.data(), m_gu.tasks.size() * sizeof(Ink2MoETileTask));
+        std::memcpy(hm + m_gu.off_cum,   m_gu.cum_blk.data(), m_gu.cum_blk.size() * sizeof(int));
+    }
+    if (!m_dn.empty()) {
+        std::memcpy(hm + m_dn.off_tasks, m_dn.tasks.data(), m_dn.tasks.size() * sizeof(Ink2MoETileTask));
+        std::memcpy(hm + m_dn.off_cum,   m_dn.cum_blk.data(), m_dn.cum_blk.size() * sizeof(int));
+    }
+    if (meta_sz > 0) {
+        if (!cuda_ok(cudaMemcpyAsync(dm, hm, meta_sz, cudaMemcpyHostToDevice, st), "ink2 pf moe meta h2d") ||
+            !cuda_ok(cudaEventRecord(ctx->ink2_pf_ev, st), "ink2 pf moe meta ev")) return 0;
+        ctx->ink2_pf_ev_set = 1;
+    }
+
+    const int   *d_pos  = reinterpret_cast<const int *>(dm + off_pos);
+    const float *d_weff = reinterpret_cast<const float *>(dm + off_weff);
+    const int   *d_tok  = reinterpret_cast<const int *>(dm + off_tok);
+    const float *d_xgsc = !p->moe_rows && p->xscaled ? reinterpret_cast<const float *>(dm + off_xgsc) : nullptr;
+
+    /* phase 1: gate, up and the exact SiTU-GLU into the compact dG kept in L2 (no ink2_pf_gather_k, no dX) */
+    const int cp_sw = ink2_prefill_moe_cpasync_on() && p->moe_rows != 0;
+    if (has_big_q8_gu) {
+            const long long nx4 = (long long)S * (D >> 2);
+            coli_launch(hcm_half_k, (unsigned)((nx4 + 255) / 256), 256, 0, st,
+                        reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xh_visit), nx4);
+    }
+    if (!s8_gu.empty()) {
+        if (opt.nv_gu) {
+            if (p->xscaled)
+                coli_launch(ink2_nvfp4_simt8_gu_k<true>, dim3((unsigned)(I / 16), (unsigned)s8_gu.size()), 256, 0, st,
+                            reinterpret_cast<const Ink2Simt8Task *>(dm + off_s8_gu), d_tok, d_xgsc, D, I, p->act_a, p->act_b);
+            else
+                coli_launch(ink2_nvfp4_simt8_gu_k<false>, dim3((unsigned)(I / 16), (unsigned)s8_gu.size()), 256, 0, st,
+                            reinterpret_cast<const Ink2Simt8Task *>(dm + off_s8_gu), d_tok, d_xgsc, D, I, p->act_a, p->act_b);
+        } else {
+            coli_launch(ink2_q8_simt8_gu_k, dim3((unsigned)(I / 16), (unsigned)s8_gu.size()), 256, 0, st,
+                        reinterpret_cast<const Ink2Simt8Task *>(dm + off_s8_gu), d_tok, D, I, p->act_a, p->act_b);
+        }
+    }
+    if (!m_gu.empty()) {
+        if (opt.nv_gu) {
+            if (p->moe_rows) {
+                if (cp_sw) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v1, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 1>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 0>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v0, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 0>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                }
+            } else if (p->xscaled) {
+                ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, true, false>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_xs, device);
+                coli_launch((ink2_nvfp4_mixed_mt16_k<true, true, false>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                            reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                            d_tok, d_xgsc, D, I, p->act_a, p->act_b, 0, 0u);
+            } else {
+                ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, false>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_nx, device);
+                coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, false>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                            reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                            d_tok, d_xgsc, D, I, p->act_a, p->act_b, 0, 0u);
+            }
+        } else {
+            if (p->moe_rows) {
+                if (cp_sw) {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows_v1, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<true, true, true>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, D, I, p->act_a, p->act_b, 0);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<true, true, false>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, D, I, p->act_a, p->act_b, 0);
+                }
+            } else {
+                ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu, device);
+                coli_launch((ink2_q8_mixed_mt16_k<true, false>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                            reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                            d_tok, D, I, p->act_a, p->act_b, 0);
+            }
+        }
+    }
+
+    /* Phase 3 & 4: Column-sliced Down + exact kk=0..K-1 scatter-sum + immediate coalesced L2 discard on dY_slice */
+    auto launch_scatter_slice = [&](int col0) {
+        #define INK2_SCATTER(DS_) do { \
+            if (p->host_fma || p->moe_rows) \
+                coli_launch((ink2_pf_scatter_sum_slice_k<true, DS_>), (unsigned)S, 256, 0, st, \
+                            y, dY_slice, d_pos, d_weff, S, K, D, col0); \
+            else \
+                coli_launch((ink2_pf_scatter_sum_slice_k<false, DS_>), (unsigned)S, 256, 0, st, \
+                            y, dY_slice, d_pos, d_weff, S, K, D, col0); \
+        } while (0)
+        switch (D_slice) {
+        case 2304: INK2_SCATTER(2304); break;
+        case 1152: INK2_SCATTER(1152); break;
+        case 768:  INK2_SCATTER(768);  break;
+        case 384:  INK2_SCATTER(384);  break;
+        case 256:  INK2_SCATTER(256);  break;
+        default:   INK2_SCATTER(128);  break;
+        }
+        #undef INK2_SCATTER
+    };
+    for (int col0 = 0; col0 < D; col0 += D_slice) {
+        if (!s8_dn.empty()) {
+            if (opt.nv_dn)
+                coli_launch(ink2_nvfp4_simt8_dn_k, dim3((unsigned)(D_slice / 16), (unsigned)s8_dn.size()), 256, 0, st,
+                            reinterpret_cast<const Ink2Simt8Task *>(dm + off_s8_dn), I, D, col0, D_slice);
+            else
+                coli_launch(ink2_q8_simt8_dn_k, dim3((unsigned)(D_slice / 16), (unsigned)s8_dn.size()), 128, 0, st,
+                            reinterpret_cast<const Ink2Simt8Task *>(dm + off_s8_dn), I, D, col0, D_slice);
+        }
+        if (!m_dn.empty()) {
+            if (opt.nv_dn) {
+                if (p->moe_rows) {
+                    if (cp_sw) {
+                        ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v1, device);
+                        coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 1>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, nullptr, I, D, 0.f, 0.f, col0, 0u);
+                    } else {
+                        ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 0>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v0, device);
+                        coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 0>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, nullptr, I, D, 0.f, 0.f, col0, 0u);
+                    }
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, false>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, false>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                nullptr, nullptr, I, D, 0.f, 0.f, col0, 0u);
+                }
+            } else {
+                if (p->moe_rows) {
+                    if (cp_sw) {
+                        ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows_v1, device);
+                        coli_launch((ink2_q8_mixed_mt16_k<false, true, true>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, I, D, 0.f, 0.f, col0);
+                    } else {
+                        ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows, device);
+                        coli_launch((ink2_q8_mixed_mt16_k<false, true, false>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, I, D, 0.f, 0.f, col0);
+                    }
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<false, false>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                nullptr, I, D, 0.f, 0.f, col0);
+                }
+            }
+        }
+        launch_scatter_slice(col0);
+    }
+
+    if (xh_bytes > dy_bytes && (xh_bytes - dy_bytes) >= 128u) {
+        const size_t n_xh_rem = (xh_bytes - dy_bytes) >> 7;
+        unsigned gx_x = (unsigned)((n_xh_rem + 255u) >> 8);
+        if (gx_x > 1024u) gx_x = 1024u;
+        coli_launch(ink2_discard_l2_lines_k, gx_x, 256, 0, st, arena + dg_bytes + dy_bytes, n_xh_rem);
+    }
+    if (dg_bytes >= 128u) {
+        const size_t n_lines = dg_bytes >> 7;
+        unsigned gx_d = (unsigned)((n_lines + 255u) >> 8);
+        if (gx_d > 1024u) gx_d = 1024u;
+        coli_launch(ink2_discard_l2_lines_k, gx_d, 256, 0, st, dG_base, n_lines);
+    }
+    if (ink2_prefill_super_batch_on()) ink2_pf_l2_unbind(ctx, st);
+    return cuda_ok(cudaGetLastError(), "ink2 prefill moe tiles launch");
+}
+
+/* If enough tiles can run side by side, no split-K scratch is needed. Otherwise
+ * pack the partials into bounded waves; HCG alone has a per-matrix fallback. */
+template<class Task>
+static void ink2_pf_plan_bucket(const std::vector<Task> &raw, Ink2NoscrPlan<Task> *no_scratch,
+        Ink2WavePool<Task> &waves, int O_out, long long xy_thresh, size_t &max_part_bytes,
+        std::vector<Ink2FallbackMm> *fallback = nullptr) {
+    constexpr size_t cap = 32u << 20;
+    if (raw.empty()) return;
+    if (no_scratch) {
+        long long total_xy = 0;
+        for (const auto &tk : raw) total_xy += (long long)tk.gx * tk.gy;
+        if (total_xy >= xy_thresh) {
+            no_scratch->tasks = raw;
+            no_scratch->cum_blk.resize(raw.size() + 1);
+            no_scratch->cum_blk[0] = 0;
+            for (size_t k = 0; k < raw.size(); k++)
+                no_scratch->cum_blk[k + 1] = no_scratch->cum_blk[k] + raw[k].gx * raw[k].gy;
+            return;
+        }
+    }
+    for (const auto &tk : raw) {
+        const size_t pb = tk.ns > 1 ? (((size_t)tk.ns * tk.S * O_out * sizeof(float) + 255u) & ~(size_t)255u) : 0;
+        if constexpr (std::is_same_v<Task, Ink2HcgTask>) {
+            if (pb > cap) { fallback->push_back({tk.w, tk.x, tk.y, tk.S}); continue; }
+        }
+        if (waves.empty() || (pb > 0 && waves.back().part_bytes + pb > cap && !waves.back().tasks.empty())) waves.push();
+        auto &wv = waves.back();
+        const size_t poff = wv.part_bytes;
+        wv.part_bytes += pb;
+        if (wv.part_bytes > max_part_bytes) max_part_bytes = wv.part_bytes;
+        wv.tasks.push_back(tk);
+        wv.part_off.push_back(poff);
+    }
+}
+
+template<class Task>
+static void ink2_pf_bind_partials(Ink2WavePool<Task> &waves, int O_out, char *dPart) {
+    for (size_t wi = 0; wi < waves.used; wi++) {
+        auto &wv = waves.pool[wi];
+        wv.cum_blk.resize(wv.tasks.size() + 1);
+        wv.cum_blk[0] = 0;
+        wv.cum_sum.push_back(0);
+        for (size_t k = 0; k < wv.tasks.size(); k++) {
+            auto &tk = wv.tasks[k];
+            if (tk.ns > 1) {
+                tk.yp = reinterpret_cast<float *>(dPart + wv.part_off[k]);
+                const int ny = tk.S * O_out;
+                wv.sum_tasks.push_back({tk.y, tk.yp, ny, tk.ns});
+                wv.cum_sum.push_back(wv.cum_sum.back() + (ny + 255) / 256);
+            }
+            wv.cum_blk[k + 1] = wv.cum_blk[k] + tk.gx * tk.gy * tk.ns;
+        }
+    }
+}
+#endif
+
+/* the prompt's MoE on the device (CC_INK2_L4_PREFILL_MOE), bit-identical to the host's: no round trip through the host
+ * (no D2H and H2D of the rows, no scaling and no scatter-sum on the CPU), and grouped NVFP4 launches in place of
+ * about 1.1M split-K drains one after the other; a GGUF layer that is not NVFP4 takes the per-expert
+ * bd_gemv_launch/bd_tensor_gemm path */
+extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, float *y,
+                                                const CcInk2PrefillMoe *p, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)device; (void)x; (void)y; (void)p; (void)stream; return 0;
+#else
+    if (fault_injected()) return 0;
+    if (!x || !y || !p || p->S < 1 || p->E < 1 || p->K < 1 || p->K > CC_ROUTE_KMAX ||
+        p->D < 32 || p->I < 32 || (p->D & 31) || (p->I & 31) || ((uintptr_t)x & 15) || ((uintptr_t)y & 15) ||
+        p->tot < 0 || p->tot > p->S * p->K || !bd_fmt_ok(p->fmt) || !bd_fmt_ok(p->fmt_d) ||
+        !p->tabh || !p->ofs || !p->cnt ||
+        (!p->dev_routed && (!p->pos_of_rk || !p->w_eff || (p->tot > 0 && (!p->tok_of_pos || !p->exp_of_pos)) || (p->xscaled && !p->xgsc)))) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    if (p->dev_routed) return 0;
+    const bd_u32 *tab = bd_table(ctx);
+    if (!tab) return 0;
+    const size_t rb_gu = bd_file_row_bytes(p->fmt, p->D), rb_dn = bd_file_row_bytes(p->fmt_d, p->I);
+    if (!rb_gu || !rb_dn) return 0;
+    const int rw_gu = (int)((rb_gu + 3) / 4), rw_dn = (int)((rb_dn + 3) / 4);
+    cudaStream_t st = (cudaStream_t)stream;
+    g_bd_x_same = 0;
+
+    if (!ctx->ink2_pf_ev) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&ctx->ink2_pf_ev, cudaEventDisableTiming), "ink2 pf event")) return 0;
+    }
+    const int S = p->S, E = p->E, K = p->K, D = p->D, I = p->I, tot = p->tot;
+
+    static int tiles = -1, big = -1, hcm_on = -1, ftile = 0, fsplit = 0, bd_exact = -1;
+    if (tiles < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0');
+        e = std::getenv("COLI_CUDA_BD_TILE2"); big = !(e && *e == '0');
+        e = std::getenv("COLI_CUDA_BD_HCM"); hcm_on = !(e && *e == '0');
+        e = std::getenv("COLI_CUDA_HCM_TILE"); ftile = e ? std::atoi(e) : 0;
+        e = std::getenv("COLI_CUDA_HCM_SPLIT"); fsplit = e ? std::atoi(e) : 0;
+        const char *ef = std::getenv("COLI_CUDA_BD_FLOAT"), *eq = std::getenv("GQ_EXACT");
+        bd_exact = (ef && *ef == '1') || (eq && *eq == '1');
+    }
+    const int q8_on = ink2_q8_grp_on(), glu_on = ink2_glu_fuse_on();
+    const int nv_fast = bd_nvfp4_fast_on(true);
+    const int gu_nv = tot > 0 && p->fmt == 140 && nv_fast && tiles && hcg_ok(ctx) && (D % 64 == 0) && (I % 64 == 0);
+    const int dn_nv = tot > 0 && p->fmt_d == 140 && nv_fast && tiles && hcg_ok(ctx) && (D % 64 == 0) && (I % 64 == 0);
+    const int nv_hcm_gu = gu_nv && ctx->compute_major >= 8 && hcm_on && !bd_exact;
+    const int nv_hcm_dn = dn_nv && ctx->compute_major >= 8 && hcm_on && !bd_exact;
+    const int gu_q8 = tot > 0 && p->fmt == 108 && q8_on && nv_fast && tiles && hcm_on && !bd_exact &&
+                      ctx->compute_major >= 8 && (D % 32 == 0) && (I % 32 == 0) &&
+                      bd_xq_q8_bytes(D, 15) <= ctx->smem_optin;
+    const int dn_q8 = tot > 0 && p->fmt_d == 108 && q8_on && nv_fast && tiles && hcm_on && !bd_exact &&
+                      ctx->compute_major >= 8 && (D % 32 == 0) && (I % 32 == 0) &&
+                      bd_xq_q8_bytes(I, 15) <= ctx->smem_optin;
+    const int nv_glu_fused = nv_hcm_gu && glu_on && (nv_hcm_dn || dn_q8) && (D % 128 == 0) && (I % 128 == 0);
+    const int nv_coal_dn   = nv_hcm_dn && glu_on && (D % 128 == 0) && (I % 128 == 0);
+    const int q8_glu_fused = gu_q8 && glu_on && (nv_hcm_dn || dn_q8) && (I % 64 == 0);
+    const int fused_no_act = nv_glu_fused || q8_glu_fused;
+    const int can_act_fused_dn = (nv_hcm_dn || dn_q8) && (I <= 2048);
+    const int dn_fp16_in_dg = fused_no_act || can_act_fused_dn;
+
+    static thread_local Ink2PfHostScratch tl_pf;
+    tl_pf.reset();
+
+    /* Choose before packing metadata: the tiles carry each expert's scales in their tasks.
+     * Any other layout or disabled tile path falls through to the grouped gather and scatter below. */
+    int tiles_ok = (tot > 0 && S <= 65535 && ctx->compute_major >= 8 && ink2_prefill_moe_tiles_on() &&
+                  D == 2304 && I == 1152 && (nv_glu_fused || q8_glu_fused) && (nv_coal_dn || dn_q8));
+    if (tiles_ok) {
+        for (int e = 0; e < E; e++) {
+            const int ne = p->cnt[e];
+            if (ne <= 0) continue;
+            const CcExpert &ex = p->tabh[e];
+            if (!ex.g || !ex.u || !ex.d || ex.planar != 16 || ne > 65535) { tiles_ok = 0; break; }
+        }
+    }
+    if (tiles_ok) return ink2_pf_window_tiles(ctx, st, p, x, y, tl_pf,
+        {nv_glu_fused, q8_glu_fused, nv_coal_dn, big, ftile, fsplit, bd_exact});
+
+    float *dX = nullptr, *dG = nullptr, *dU = nullptr;
+    if (tot > 0) {
+        if (!ink2_pf_reserve_dev(&ctx->ink2_pf_x, &ctx->ink2_pf_x_cap, (size_t)tot * D * sizeof(float), st) ||
+            !ink2_pf_reserve_dev(&ctx->ink2_pf_g, &ctx->ink2_pf_g_cap, (size_t)tot * I * sizeof(float), st))
+            return 0;
+        if (!fused_no_act) {
+            if (!ink2_pf_reserve_dev(&ctx->ink2_pf_u, &ctx->ink2_pf_u_cap, (size_t)tot * I * sizeof(float), st))
+                return 0;
+            dU = ctx->ink2_pf_u;
+        }
+        dX = ctx->ink2_pf_x; dG = ctx->ink2_pf_g;
+    }
+    float *dY = dX;   /* hazard-free alias on single in-order stream: Phase 3 writes dY after Phase 1 reads dX */
+
+    auto &s1_gu = tl_pf.s1_gu; auto &s1_dn = tl_pf.s1_dn;
+    auto &s1_gu_f = tl_pf.s1_gu_f; auto &sm4_gu_f = tl_pf.sm4_gu_f; auto &sm8_gu_f = tl_pf.sm8_gu_f; auto &sm15_gu_f = tl_pf.sm15_gu_f;
+    auto &sm2_gu = tl_pf.sm2_gu; auto &sm4_gu = tl_pf.sm4_gu; auto &sm8_gu = tl_pf.sm8_gu; auto &sm15_gu = tl_pf.sm15_gu;
+    auto &sm2_g = tl_pf.sm2_g; auto &sm2_u = tl_pf.sm2_u;
+    auto &sm2_dn = tl_pf.sm2_dn; auto &sm4_dn = tl_pf.sm4_dn; auto &sm8_dn = tl_pf.sm8_dn; auto &sm15_dn = tl_pf.sm15_dn;
+    auto &q8_s1_gu = tl_pf.q8_s1_gu; auto &q8_s4_gu = tl_pf.q8_s4_gu; auto &q8_s8_gu = tl_pf.q8_s8_gu; auto &q8_s15_gu = tl_pf.q8_s15_gu;
+    auto &q8_s1_g = tl_pf.q8_s1_g; auto &q8_s1_u = tl_pf.q8_s1_u;
+    auto &q8_s4_g = tl_pf.q8_s4_g; auto &q8_s4_u = tl_pf.q8_s4_u;
+    auto &q8_s8_g = tl_pf.q8_s8_g; auto &q8_s8_u = tl_pf.q8_s8_u;
+    auto &q8_s15_g = tl_pf.q8_s15_g; auto &q8_s15_u = tl_pf.q8_s15_u;
+    auto &q8_s1_dn = tl_pf.q8_s1_dn; auto &q8_s4_dn = tl_pf.q8_s4_dn; auto &q8_s8_dn = tl_pf.q8_s8_dn; auto &q8_s15_dn = tl_pf.q8_s15_dn;
+    auto &raw_hcg_gu = tl_pf.raw_hcg_gu; auto &raw_hcg2_gu = tl_pf.raw_hcg2_gu;
+    auto &raw_hcg_dn = tl_pf.raw_hcg_dn; auto &raw_hcg2_dn = tl_pf.raw_hcg2_dn;
+    auto &hcg_ns_gu = tl_pf.hcg_ns_gu; auto &hcg2_ns_gu = tl_pf.hcg2_ns_gu;
+    auto &hcg_ns_dn = tl_pf.hcg_ns_dn; auto &hcg2_ns_dn = tl_pf.hcg2_ns_dn;
+    auto &hcg_gu = tl_pf.hcg_gu; auto &hcg2_gu = tl_pf.hcg2_gu;
+    auto &hcg_dn = tl_pf.hcg_dn; auto &hcg2_dn = tl_pf.hcg2_dn;
+    auto &raw_nvhcm64_gu = tl_pf.raw_nvhcm64_gu; auto &raw_nvhcm128_gu = tl_pf.raw_nvhcm128_gu;
+    auto &raw_nvhcm64_dn = tl_pf.raw_nvhcm64_dn; auto &raw_nvhcm128_dn = tl_pf.raw_nvhcm128_dn;
+    auto &nvhcm64_ns_gu = tl_pf.nvhcm64_ns_gu; auto &nvhcm64_ns_dn = tl_pf.nvhcm64_ns_dn;
+    auto &nvhcm64_gu = tl_pf.nvhcm64_gu; auto &nvhcm128_gu = tl_pf.nvhcm128_gu;
+    auto &nvhcm64_dn = tl_pf.nvhcm64_dn; auto &nvhcm128_dn = tl_pf.nvhcm128_dn;
+    auto &nvc64_gu = tl_pf.nvc64_gu; auto &nvc128_64_gu = tl_pf.nvc128_64_gu; auto &nvc128_ns1_gu = tl_pf.nvc128_ns1_gu;
+    auto &nvc64_dn = tl_pf.nvc64_dn; auto &nvc128_64_dn = tl_pf.nvc128_64_dn; auto &nvc128_ns1_dn = tl_pf.nvc128_ns1_dn;
+    auto &q8_ns64_gu = tl_pf.q8_ns64_gu; auto &q8_ns128_64_gu = tl_pf.q8_ns128_64_gu;
+    auto &q8_ns1_128_gu = tl_pf.q8_ns1_128_gu; auto &q8_ns1_256_gu = tl_pf.q8_ns1_256_gu;
+    auto &q8_ns64_dn = tl_pf.q8_ns64_dn; auto &q8_ns128_64_dn = tl_pf.q8_ns128_64_dn;
+    auto &raw_hcm64_gu = tl_pf.raw_hcm64_gu; auto &raw_hcm64_d = tl_pf.raw_hcm64_d;
+    auto &raw_hcm128_gu = tl_pf.raw_hcm128_gu; auto &raw_hcm128_d = tl_pf.raw_hcm128_d;
+    auto &raw_hcm256_gu = tl_pf.raw_hcm256_gu; auto &raw_hcm256_d = tl_pf.raw_hcm256_d;
+    auto &hcm64_ns_gu = tl_pf.hcm64_ns_gu; auto &hcm64_ns_d = tl_pf.hcm64_ns_d;
+    auto &hcm64_gu = tl_pf.hcm64_gu; auto &hcm64_d = tl_pf.hcm64_d;
+    auto &hcm128_gu = tl_pf.hcm128_gu; auto &hcm128_d = tl_pf.hcm128_d;
+    auto &hcm256_gu = tl_pf.hcm256_gu; auto &hcm256_d = tl_pf.hcm256_d;
+    auto &big_e_gu = tl_pf.big_e_gu; auto &big_e_dn = tl_pf.big_e_dn;
+    auto &fb_gu = tl_pf.fb_gu; auto &fb_dn = tl_pf.fb_dn;
+
+    int max_sm2_gu = 0, max_sm4_gu = 0, max_sm8_gu = 0, max_sm15_gu = 0;
+    int max_sm2_dn = 0, max_sm4_dn = 0, max_sm8_dn = 0, max_sm15_dn = 0;
+    int max_q8_4_gu = 0, max_q8_8_gu = 0, max_q8_15_gu = 0;
+    int max_q8_4_dn = 0, max_q8_8_dn = 0, max_q8_15_dn = 0;
+    int has_big_gu = 0, has_big_dn = 0;
+    if (nv_hcm_gu || gu_q8) big_e_gu.assign((size_t)E, 0);
+    if (nv_hcm_dn || dn_q8) big_e_dn.assign((size_t)E, 0);
+
+    size_t max_part_bytes = 0;
+
+    auto push_glu_plan = [&](Ink2NoscrPlan<Ink2HcmGluTask> &pl, const void *wg, const void *wu,
+                             const __half *xhe, void *ye, int ne, int gx, int gy, int ns, int kc) {
+        if (pl.cum_blk.empty()) pl.cum_blk.push_back(0);
+        pl.tasks.push_back({(const bd_u32 *)wg, (const bd_u32 *)wu, xhe, ye, ne, gx, gy, ns, kc});
+        pl.cum_blk.push_back(pl.cum_blk.back() + gx * gy);
+    };
+    auto push_hcg_raw = [&](std::vector<Ink2HcgTask> &dst, const void *w, const float *xe, float *ye, int ne, int I_in, int O_out, int is_big) {
+        const int bm = is_big ? HCG2_BM : TCG_BM, bn = is_big ? HCG2_BN : TCG_BN, per_sm = is_big ? 1 : 2;
+        const int gx = (O_out + bn - 1) / bn, gy = (ne + bm - 1) / bm;
+        int ns = 1, kc = I_in;
+        ink2_pf_split_params(ctx, (long long)gx * gy, per_sm, I_in, &ns, &kc);
+        dst.push_back({(const uint8_t *)w, xe, ye, ye, ne, gx, gy, ns, kc});
+    };
+    auto push_nvhcm_raw = [&](std::vector<Ink2HcmTask> &dst64, std::vector<Ink2HcmTask> &dst128,
+                              const void *w, const __half *xhe, float *ye, int ne, int I_in, int O_out) {
+        const int is_big = (big && ne > TCG_BM);
+        const int bm_dev = is_big ? HCG2_BM : TCG_BM, bn_dev = is_big ? HCG2_BN : TCG_BN, per_sm_dev = is_big ? 1 : 2;
+        const long long blk_dev = (long long)((O_out + bn_dev - 1) / bn_dev) * ((ne + bm_dev - 1) / bm_dev);
+        int ns = 1, kc = I_in;
+        ink2_pf_split_params(ctx, blk_dev, per_sm_dev, I_in, &ns, &kc);
+        const int gx = (O_out + 127) / 128;
+        if (ns == 1 && ne > 64) {
+            const int gy = (ne + 127) / 128;
+            dst128.push_back({(const bd_u32 *)w, xhe, ye, ye, ne, gx, gy, 1, kc});
+        } else {
+            const int gy = (ne + 63) / 64;
+            dst64.push_back({(const bd_u32 *)w, xhe, ye, ye, ne, gx, gy, ns, kc});
+        }
+    };
+    auto push_nv_coal_gu = [&](const void *wg, const void *wu, const __half *xhe, float *ge, int ne, int I_in, int O_out) {
+        /* dev's (ns, kc) as they are, then coalesced Wraw with gate, up, SiTU-GLU and FP16 fused (two blocks an SM, no dPart,
+         * no act); ns == 1 && ne > 64 goes to 128x128 (half the CTAs and X loads, every thread decoding weights) */
+        const int is_big = (big && ne > TCG_BM);
+        const int bm_dev = is_big ? HCG2_BM : TCG_BM, bn_dev = is_big ? HCG2_BN : TCG_BN, per_sm_dev = is_big ? 1 : 2;
+        const long long blk_dev = (long long)((O_out + bn_dev - 1) / bn_dev) * ((ne + bm_dev - 1) / bm_dev);
+        int ns = 1, kc = I_in;
+        ink2_pf_split_params(ctx, blk_dev, per_sm_dev, I_in, &ns, &kc);
+        if (ne <= 64) {
+            push_glu_plan(nvc64_gu, wg, wu, xhe, ge, ne, (O_out + 63) / 64, 1, ns, kc);
+        } else if (ns == 1) {
+            push_glu_plan(nvc128_ns1_gu, wg, wu, xhe, ge, ne, (O_out + 63) / 64, (ne + 127) / 128, 1, kc);
+        } else {
+            push_glu_plan(nvc128_64_gu, wg, wu, xhe, ge, ne, (O_out + 31) / 32, (ne + 127) / 128, ns, kc);
+        }
+    };
+    auto push_nv_coal_dn = [&](const void *wd, const __half *ghe, float *ye, int ne, int I_in, int O_out) {
+        const int is_big = (big && ne > TCG_BM);
+        const int bm_dev = is_big ? HCG2_BM : TCG_BM, bn_dev = is_big ? HCG2_BN : TCG_BN, per_sm_dev = is_big ? 1 : 2;
+        const long long blk_dev = (long long)((O_out + bn_dev - 1) / bn_dev) * ((ne + bm_dev - 1) / bm_dev);
+        int ns = 1, kc = I_in;
+        ink2_pf_split_params(ctx, blk_dev, per_sm_dev, I_in, &ns, &kc);
+        if (ne <= 64) {
+            push_glu_plan(nvc64_dn, wd, nullptr, ghe, ye, ne, (O_out + 127) / 128, 1, ns, kc);
+        } else if (ns == 1) {
+            push_glu_plan(nvc128_ns1_dn, wd, nullptr, ghe, ye, ne, (O_out + 127) / 128, (ne + 127) / 128, 1, kc);
+        } else {
+            push_glu_plan(nvc128_64_dn, wd, nullptr, ghe, ye, ne, (O_out + 63) / 64, (ne + 127) / 128, ns, kc);
+        }
+    };
+    auto push_q8_glu = [&](const void *wg, const void *wu, const __half *xhe, float *ge, int ne, int I_in, int O_out) {
+        int tile = ftile >= 1 && ftile <= 4 ? ftile : ne <= 64 ? 4 : ne > 128 ? 3 : 1;
+        if (tile == 2) tile = 1;
+        if (tile == 3 && ctx->smem_optin < (size_t)Ink2HcmTile<256, 128>::SMEM) tile = 1;
+        const int bm = tile == 3 ? 256 : tile == 4 ? 64 : 128;
+        const int per_sm = (tile == 1 || tile == 4) ? 2 : 1;
+        const int gx_dev = (O_out + 127) / 128, gy_dev = (ne + bm - 1) / bm;
+        int ns = 1, kc = I_in;
+        ink2_pf_hcm_split_params(ctx, (long long)gx_dev * gy_dev, per_sm, I_in, fsplit, &ns, &kc);
+        if (ne <= 64) {
+            push_glu_plan(q8_ns64_gu, wg, wu, xhe, ge, ne, (O_out + 63) / 64, 1, ns, kc);
+        } else if (ns == 1 && tile == 3) {
+            push_glu_plan(q8_ns1_256_gu, wg, wu, xhe, ge, ne, (O_out + 63) / 64, (ne + 255) / 256, 1, kc);
+        } else if (ns == 1) {
+            push_glu_plan(q8_ns1_128_gu, wg, wu, xhe, ge, ne, (O_out + 63) / 64, (ne + 127) / 128, 1, kc);
+        } else {
+            push_glu_plan(q8_ns128_64_gu, wg, wu, xhe, ge, ne, (O_out + 31) / 32, (ne + 127) / 128, ns, kc);
+        }
+    };
+    auto push_q8_dn = [&](const void *wd, const __half *ghe, float *ye, int ne, int I_in, int O_out) {
+        int tile = ftile >= 1 && ftile <= 4 ? ftile : ne <= 64 ? 4 : ne > 128 ? 3 : 1;
+        if (tile == 2) tile = 1;
+        if (tile == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile = 1;
+        const int bm = tile == 3 ? 256 : tile == 4 ? 64 : 128;
+        const int per_sm = (tile == 1 || tile == 4) ? 2 : 1;
+        const int gx_dev = (O_out + 127) / 128, gy_dev = (ne + bm - 1) / bm;
+        int ns = 1, kc = I_in;
+        ink2_pf_hcm_split_params(ctx, (long long)gx_dev * gy_dev, per_sm, I_in, fsplit, &ns, &kc);
+        if (ne <= 64) {
+            push_glu_plan(q8_ns64_dn, wd, nullptr, ghe, ye, ne, (O_out + 127) / 128, 1, ns, kc);
+        } else if (ns == 1) {
+            Ink2HcmTask tk = {(const bd_u32 *)wd, ghe, ye, ye, ne, gx_dev, gy_dev, 1, kc};
+            if (tile == 3) raw_hcm256_d.push_back(tk);
+            else           raw_hcm128_d.push_back(tk);
+        } else {
+            push_glu_plan(q8_ns128_64_dn, wd, nullptr, ghe, ye, ne, (O_out + 63) / 64, (ne + 127) / 128, ns, kc);
+        }
+    };
+    auto push_hcm_raw = [&](std::vector<Ink2HcmTask> &dst64, std::vector<Ink2HcmTask> &dst128, std::vector<Ink2HcmTask> &dst256,
+                            const void *w, const __half *xhe, float *ye, int ne, int I_in, int O_out) {
+        int tile = ftile >= 1 && ftile <= 4 ? ftile : ne <= 64 ? 4 : ne > 128 ? 3 : 1;
+        if (tile == 2) tile = 1;
+        if (tile == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile = 1;
+        const int bm = tile == 3 ? 256 : tile == 4 ? 64 : 128;
+        const int per_sm = (tile == 1 || tile == 4) ? 2 : 1;
+        const int gx = (O_out + 127) / 128, gy = (ne + bm - 1) / bm;
+        int ns = 1, kc = I_in;
+        ink2_pf_hcm_split_params(ctx, (long long)gx * gy, per_sm, I_in, fsplit, &ns, &kc);
+        Ink2HcmTask tk = {(const bd_u32 *)w, xhe, ye, ye, ne, gx, gy, ns, kc};
+        if (tile == 4) dst64.push_back(tk);
+        else if (tile == 1) dst128.push_back(tk);
+        else dst256.push_back(tk);
+    };
+
+    if (tot > 0) {
+        for (int e = 0; e < E; e++) {
+            const int ne = p->cnt[e];
+            if (ne <= 0) continue;
+            const CcExpert &ex = p->tabh[e];
+            if (!ex.g || !ex.u || !ex.d) return 0;
+            const int o0 = p->ofs[e];
+            const float *xe = dX + (size_t)o0 * D;
+            float *ge = dG + (size_t)o0 * I;
+            float *ue = dU ? (dU + (size_t)o0 * I) : nullptr;
+            float *ye = dY + (size_t)o0 * D;
+            if (nv_glu_fused) {
+                if (ne == 1) {
+                    s1_gu_f.push_back({(const bd_u32 *)ex.g, (const bd_u32 *)ex.u, xe, ge});
+                } else if (ne == 2) {
+                    sm2_g.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    sm2_u.push_back({(const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_sm2_gu) max_sm2_gu = ne;
+                } else if (ne <= 4) {
+                    sm4_gu_f.push_back({(const bd_u32 *)ex.g, (const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_sm4_gu) max_sm4_gu = ne;
+                } else if (ne <= 8) {
+                    sm8_gu_f.push_back({(const bd_u32 *)ex.g, (const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_sm8_gu) max_sm8_gu = ne;
+                } else if (ne < 16) {
+                    sm15_gu_f.push_back({(const bd_u32 *)ex.g, (const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_sm15_gu) max_sm15_gu = ne;
+                } else {
+                    big_e_gu[e] = 1;
+                    has_big_gu = 1;
+                    const __half *xhe = reinterpret_cast<const __half *>(dX + (size_t)o0 * D);
+                    push_nv_coal_gu(ex.g, ex.u, xhe, ge, ne, D, I);
+                }
+            } else if (gu_nv) {
+                if (ne == 1) {
+                    s1_gu.push_back({(const bd_u32 *)ex.g, xe, ge});
+                    s1_gu.push_back({(const bd_u32 *)ex.u, xe, ue});
+                } else if (ne == 2) {
+                    sm2_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    sm2_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_sm2_gu) max_sm2_gu = ne;
+                } else if (ne <= 4) {
+                    sm4_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    sm4_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_sm4_gu) max_sm4_gu = ne;
+                } else if (ne <= 8) {
+                    sm8_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    sm8_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_sm8_gu) max_sm8_gu = ne;
+                } else if (ne < 16) {
+                    sm15_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    sm15_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_sm15_gu) max_sm15_gu = ne;
+                } else if (nv_hcm_gu) {
+                    big_e_gu[e] = 1;
+                    has_big_gu = 1;
+                    const __half *xhe = reinterpret_cast<const __half *>(dX + (size_t)o0 * D);
+                    push_nvhcm_raw(raw_nvhcm64_gu, raw_nvhcm128_gu, ex.g, xhe, ge, ne, D, I);
+                    push_nvhcm_raw(raw_nvhcm64_gu, raw_nvhcm128_gu, ex.u, xhe, ue, ne, D, I);
+                } else if (big && ne > TCG_BM) {
+                    push_hcg_raw(raw_hcg2_gu, ex.g, xe, ge, ne, D, I, 1);
+                    push_hcg_raw(raw_hcg2_gu, ex.u, xe, ue, ne, D, I, 1);
+                } else {
+                    push_hcg_raw(raw_hcg_gu, ex.g, xe, ge, ne, D, I, 0);
+                    push_hcg_raw(raw_hcg_gu, ex.u, xe, ue, ne, D, I, 0);
+                }
+            } else if (q8_glu_fused) {
+                if (ne == 1) {
+                    q8_s1_g.push_back({(const bd_u32 *)ex.g, xe, ge, 1});
+                    q8_s1_u.push_back({(const bd_u32 *)ex.u, xe, ge, 1});
+                } else if (ne <= 4) {
+                    q8_s4_g.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s4_u.push_back({(const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_q8_4_gu) max_q8_4_gu = ne;
+                } else if (ne <= 8) {
+                    q8_s8_g.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s8_u.push_back({(const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_q8_8_gu) max_q8_8_gu = ne;
+                } else if (ne < 16) {
+                    q8_s15_g.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s15_u.push_back({(const bd_u32 *)ex.u, xe, ge, ne});
+                    if (ne > max_q8_15_gu) max_q8_15_gu = ne;
+                } else {
+                    big_e_gu[e] = 1;
+                    has_big_gu = 1;
+                    const __half *xhe = reinterpret_cast<const __half *>(dX + (size_t)o0 * D);
+                    push_q8_glu(ex.g, ex.u, xhe, ge, ne, D, I);
+                }
+            } else if (gu_q8) {
+                if (ne == 1) {
+                    q8_s1_gu.push_back({(const bd_u32 *)ex.g, xe, ge, 1});
+                    q8_s1_gu.push_back({(const bd_u32 *)ex.u, xe, ue, 1});
+                } else if (ne <= 4) {
+                    q8_s4_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s4_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_q8_4_gu) max_q8_4_gu = ne;
+                } else if (ne <= 8) {
+                    q8_s8_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s8_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_q8_8_gu) max_q8_8_gu = ne;
+                } else if (ne < 16) {
+                    q8_s15_gu.push_back({(const bd_u32 *)ex.g, xe, ge, ne});
+                    q8_s15_gu.push_back({(const bd_u32 *)ex.u, xe, ue, ne});
+                    if (ne > max_q8_15_gu) max_q8_15_gu = ne;
+                } else {
+                    big_e_gu[e] = 1;
+                    has_big_gu = 1;
+                    const __half *xhe = reinterpret_cast<const __half *>(dX + (size_t)o0 * D);
+                    push_hcm_raw(raw_hcm64_gu, raw_hcm128_gu, raw_hcm256_gu, ex.g, xhe, ge, ne, D, I);
+                    push_hcm_raw(raw_hcm64_gu, raw_hcm128_gu, raw_hcm256_gu, ex.u, xhe, ue, ne, D, I);
+                }
+            }
+            if (dn_nv) {
+                if (ne == 1) {
+                    s1_dn.push_back({(const bd_u32 *)ex.d, ge, ye});
+                } else if (ne == 2) {
+                    sm2_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_sm2_dn) max_sm2_dn = ne;
+                } else if (ne <= 4) {
+                    sm4_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_sm4_dn) max_sm4_dn = ne;
+                } else if (ne <= 8) {
+                    sm8_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_sm8_dn) max_sm8_dn = ne;
+                } else if (ne < 16) {
+                    sm15_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_sm15_dn) max_sm15_dn = ne;
+                } else if (nv_coal_dn) {
+                    big_e_dn[e] = 1;
+                    has_big_dn = 1;
+                    const __half *ghe = dn_fp16_in_dg ? reinterpret_cast<const __half *>(dG + (size_t)o0 * I)
+                                                      : (reinterpret_cast<const __half *>(dU) + (size_t)o0 * I);
+                    push_nv_coal_dn(ex.d, ghe, ye, ne, I, D);
+                } else if (nv_hcm_dn) {
+                    big_e_dn[e] = 1;
+                    has_big_dn = 1;
+                    const __half *ghe = dn_fp16_in_dg ? reinterpret_cast<const __half *>(dG + (size_t)o0 * I)
+                                                      : (reinterpret_cast<const __half *>(dU) + (size_t)o0 * I);
+                    push_nvhcm_raw(raw_nvhcm64_dn, raw_nvhcm128_dn, ex.d, ghe, ye, ne, I, D);
+                } else if (big && ne > TCG_BM) {
+                    push_hcg_raw(raw_hcg2_dn, ex.d, ge, ye, ne, I, D, 1);
+                } else {
+                    push_hcg_raw(raw_hcg_dn, ex.d, ge, ye, ne, I, D, 0);
+                }
+            } else if (dn_q8) {
+                if (ne == 1) {
+                    q8_s1_dn.push_back({(const bd_u32 *)ex.d, ge, ye, 1});
+                } else if (ne <= 4) {
+                    q8_s4_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_q8_4_dn) max_q8_4_dn = ne;
+                } else if (ne <= 8) {
+                    q8_s8_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_q8_8_dn) max_q8_8_dn = ne;
+                } else if (ne < 16) {
+                    q8_s15_dn.push_back({(const bd_u32 *)ex.d, ge, ye, ne});
+                    if (ne > max_q8_15_dn) max_q8_15_dn = ne;
+                } else {
+                    big_e_dn[e] = 1;
+                    has_big_dn = 1;
+                    const __half *ghe = dn_fp16_in_dg ? reinterpret_cast<const __half *>(dG + (size_t)o0 * I)
+                                                      : (reinterpret_cast<const __half *>(dU) + (size_t)o0 * I);
+                    if (glu_on) push_q8_dn(ex.d, ghe, ye, ne, I, D);
+                    else        push_hcm_raw(raw_hcm64_d, raw_hcm128_d, raw_hcm256_d, ex.d, ghe, ye, ne, I, D);
+                }
+            }
+        }
+    }
+
+    ink2_pf_plan_bucket<Ink2HcgTask>(raw_hcg_gu, &hcg_ns_gu, hcg_gu, I, 2LL * ctx->sms, max_part_bytes, &fb_gu);
+    ink2_pf_plan_bucket<Ink2HcgTask>(raw_hcg2_gu, &hcg2_ns_gu, hcg2_gu, I, 1LL * ctx->sms, max_part_bytes, &fb_gu);
+    ink2_pf_plan_bucket<Ink2HcgTask>(raw_hcg_dn, &hcg_ns_dn, hcg_dn, D, 2LL * ctx->sms, max_part_bytes, &fb_dn);
+    ink2_pf_plan_bucket<Ink2HcgTask>(raw_hcg2_dn, &hcg2_ns_dn, hcg2_dn, D, 1LL * ctx->sms, max_part_bytes, &fb_dn);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_nvhcm64_gu, &nvhcm64_ns_gu, nvhcm64_gu, I, 2LL * ctx->sms, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_nvhcm128_gu, nullptr, nvhcm128_gu, I, 0, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_nvhcm64_dn, &nvhcm64_ns_dn, nvhcm64_dn, D, 2LL * ctx->sms, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_nvhcm128_dn, nullptr, nvhcm128_dn, D, 0, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm64_gu, &hcm64_ns_gu, hcm64_gu, I, 2LL * ctx->sms, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm64_d, &hcm64_ns_d, hcm64_d, D, 2LL * ctx->sms, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm128_gu, nullptr, hcm128_gu, I, 0, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm128_d, nullptr, hcm128_d, D, 0, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm256_gu, nullptr, hcm256_gu, I, 0, max_part_bytes);
+    ink2_pf_plan_bucket<Ink2HcmTask>(raw_hcm256_d, nullptr, hcm256_d, D, 0, max_part_bytes);
+
+    char *dPart = nullptr;
+    if (max_part_bytes > 0) {
+        dPart = (char *)hcg_part_buf(ctx, st, max_part_bytes);
+        if (!dPart) return 0;
+    }
+    ink2_pf_bind_partials(hcg_gu, I, dPart); ink2_pf_bind_partials(hcg2_gu, I, dPart);
+    ink2_pf_bind_partials(hcg_dn, D, dPart); ink2_pf_bind_partials(hcg2_dn, D, dPart);
+    ink2_pf_bind_partials(nvhcm64_gu, I, dPart); ink2_pf_bind_partials(nvhcm128_gu, I, dPart);
+    ink2_pf_bind_partials(nvhcm64_dn, D, dPart); ink2_pf_bind_partials(nvhcm128_dn, D, dPart);
+    ink2_pf_bind_partials(hcm64_gu, I, dPart); ink2_pf_bind_partials(hcm64_d, D, dPart);
+    ink2_pf_bind_partials(hcm128_gu, I, dPart); ink2_pf_bind_partials(hcm128_d, D, dPart);
+    ink2_pf_bind_partials(hcm256_gu, I, dPart); ink2_pf_bind_partials(hcm256_d, D, dPart);
+
+    /* Pack all per-layer metadata into one contiguous H2D upload (disjoint offsets). */
+    size_t meta_sz = 0;
+    auto alloc_off = [&](size_t bytes) -> size_t {
+        meta_sz = (meta_sz + 15u) & ~(size_t)15u;
+        size_t o = meta_sz;
+        meta_sz += bytes;
+        return o;
+    };
+    const int dev_rt = p->dev_routed != 0;
+    const size_t off_pos     = dev_rt ? 0 : alloc_off((size_t)S * K * sizeof(int));
+    const size_t off_weff    = dev_rt ? 0 : alloc_off((size_t)S * K * sizeof(float));
+    const size_t off_tok     = (!dev_rt && tot > 0) ? alloc_off((size_t)tot * sizeof(int)) : 0;
+    const size_t off_exp     = (!dev_rt && tot > 0) ? alloc_off((size_t)tot * sizeof(int)) : 0;
+    /* The layer owns the scales. Host routing already multiplied its weights by the down scales;
+     * device routing supplies bare weights and expert IDs instead. */
+    const bool scaled = tot > 0 && p->xscaled;
+    if (scaled && (!p->xgsc || (dev_rt && !p->xdsc))) return 0;
+    const size_t off_xgsc = scaled ? alloc_off((size_t)E * sizeof(float)) : 0;
+    const size_t off_xdsc = scaled && dev_rt ? alloc_off((size_t)E * sizeof(float)) : 0;
+    const size_t off_bige_gu = (!dev_rt && has_big_gu) ? alloc_off((size_t)E * sizeof(uint8_t)) : 0;
+    const size_t off_bige_dn = (!dev_rt && !fused_no_act && has_big_dn && can_act_fused_dn) ? alloc_off((size_t)E * sizeof(uint8_t)) : 0;
+    const size_t off_s1g   = s1_gu.empty()    ? 0 : alloc_off(s1_gu.size()    * sizeof(Ink2S1Task));
+    const size_t off_s1gf  = s1_gu_f.empty()  ? 0 : alloc_off(s1_gu_f.size()  * sizeof(Ink2S1GuTask));
+    const size_t off_sm4gf = sm4_gu_f.empty() ? 0 : alloc_off(sm4_gu_f.size() * sizeof(Ink2SmGuTask));
+    const size_t off_sm8gf = sm8_gu_f.empty() ? 0 : alloc_off(sm8_gu_f.size() * sizeof(Ink2SmGuTask));
+    const size_t off_sm15gf= sm15_gu_f.empty()? 0 : alloc_off(sm15_gu_f.size()* sizeof(Ink2SmGuTask));
+    const size_t off_s1d   = s1_dn.empty()    ? 0 : alloc_off(s1_dn.size()    * sizeof(Ink2S1Task));
+    const size_t off_sm2g  = sm2_gu.empty()   ? 0 : alloc_off(sm2_gu.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm4g  = sm4_gu.empty()   ? 0 : alloc_off(sm4_gu.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm8g  = sm8_gu.empty()   ? 0 : alloc_off(sm8_gu.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm15g = sm15_gu.empty()  ? 0 : alloc_off(sm15_gu.size()  * sizeof(Ink2SmTask));
+    const size_t off_sm2_g  = sm2_g.empty()   ? 0 : alloc_off(sm2_g.size()    * sizeof(Ink2SmTask));
+    const size_t off_sm2_u  = sm2_u.empty()   ? 0 : alloc_off(sm2_u.size()    * sizeof(Ink2SmTask));
+    const size_t off_sm2d  = sm2_dn.empty()   ? 0 : alloc_off(sm2_dn.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm4d  = sm4_dn.empty()   ? 0 : alloc_off(sm4_dn.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm8d  = sm8_dn.empty()   ? 0 : alloc_off(sm8_dn.size()   * sizeof(Ink2SmTask));
+    const size_t off_sm15d = sm15_dn.empty()  ? 0 : alloc_off(sm15_dn.size()  * sizeof(Ink2SmTask));
+    const size_t off_q1g   = q8_s1_gu.empty()  ? 0 : alloc_off(q8_s1_gu.size()  * sizeof(Ink2SmTask));
+    const size_t off_q4g   = q8_s4_gu.empty()  ? 0 : alloc_off(q8_s4_gu.size()  * sizeof(Ink2SmTask));
+    const size_t off_q8g   = q8_s8_gu.empty()  ? 0 : alloc_off(q8_s8_gu.size()  * sizeof(Ink2SmTask));
+    const size_t off_q15g  = q8_s15_gu.empty() ? 0 : alloc_off(q8_s15_gu.size() * sizeof(Ink2SmTask));
+    const size_t off_q1_g  = q8_s1_g.empty()   ? 0 : alloc_off(q8_s1_g.size()   * sizeof(Ink2SmTask));
+    const size_t off_q1_u  = q8_s1_u.empty()   ? 0 : alloc_off(q8_s1_u.size()   * sizeof(Ink2SmTask));
+    const size_t off_q4_g  = q8_s4_g.empty()   ? 0 : alloc_off(q8_s4_g.size()   * sizeof(Ink2SmTask));
+    const size_t off_q4_u  = q8_s4_u.empty()   ? 0 : alloc_off(q8_s4_u.size()   * sizeof(Ink2SmTask));
+    const size_t off_q8_g  = q8_s8_g.empty()   ? 0 : alloc_off(q8_s8_g.size()   * sizeof(Ink2SmTask));
+    const size_t off_q8_u  = q8_s8_u.empty()   ? 0 : alloc_off(q8_s8_u.size()   * sizeof(Ink2SmTask));
+    const size_t off_q15_g = q8_s15_g.empty()  ? 0 : alloc_off(q8_s15_g.size()  * sizeof(Ink2SmTask));
+    const size_t off_q15_u = q8_s15_u.empty()  ? 0 : alloc_off(q8_s15_u.size()  * sizeof(Ink2SmTask));
+    const size_t off_q1d   = q8_s1_dn.empty()  ? 0 : alloc_off(q8_s1_dn.size()  * sizeof(Ink2SmTask));
+    const size_t off_q4d   = q8_s4_dn.empty()  ? 0 : alloc_off(q8_s4_dn.size()  * sizeof(Ink2SmTask));
+    const size_t off_q8d   = q8_s8_dn.empty()  ? 0 : alloc_off(q8_s8_dn.size()  * sizeof(Ink2SmTask));
+    const size_t off_q15d  = q8_s15_dn.empty() ? 0 : alloc_off(q8_s15_dn.size() * sizeof(Ink2SmTask));
+    auto plan_ns_offs = [&](auto &ns_plan) {
+        if (ns_plan.empty()) return;
+        ns_plan.off_tasks = alloc_off(ns_plan.tasks.size() * sizeof(ns_plan.tasks[0]));
+        ns_plan.off_cum   = alloc_off(ns_plan.cum_blk.size() * sizeof(int));
+    };
+    auto plan_wave_offs = [&](auto &waves) {
+        for (size_t wi = 0; wi < waves.used; wi++) {
+            auto &wv = waves.pool[wi];
+            wv.off_tasks = alloc_off(wv.tasks.size() * sizeof(wv.tasks[0]));
+            wv.off_cum   = alloc_off(wv.cum_blk.size() * sizeof(int));
+            if (!wv.sum_tasks.empty()) {
+                wv.off_st = alloc_off(wv.sum_tasks.size() * sizeof(Ink2SumTask));
+                wv.off_cs = alloc_off(wv.cum_sum.size() * sizeof(int));
+            }
+        }
+    };
+    plan_ns_offs(hcg_ns_gu); plan_ns_offs(hcg2_ns_gu); plan_ns_offs(hcg_ns_dn); plan_ns_offs(hcg2_ns_dn);
+    plan_ns_offs(nvhcm64_ns_gu); plan_ns_offs(nvhcm64_ns_dn);
+    auto &mixed_gu = tl_pf.mixed_gu;
+    auto &mixed_dn = tl_pf.mixed_dn;
+    if (ctx->device_profile == Q36_GPU_L4 && nv_glu_fused && nv_coal_dn && p->dev_routed &&
+        D == 2304 && I == 1152 && S >= 256) {
+        ink2_mix_tiles(mixed_gu, nvc64_gu,      Ink2TileShape::Rows64,    2 * D, I, true);
+        ink2_mix_tiles(mixed_gu, nvc128_64_gu,  Ink2TileShape::Split128,  2 * D, I, true);
+        ink2_mix_tiles(mixed_gu, nvc128_ns1_gu, Ink2TileShape::Single128, 2 * D, I, true);
+        ink2_mix_tiles(mixed_dn, nvc64_dn,      Ink2TileShape::Rows64,    2 * I, D, false);
+        ink2_mix_tiles(mixed_dn, nvc128_64_dn,  Ink2TileShape::Split128,  2 * I, D, false);
+        ink2_mix_tiles(mixed_dn, nvc128_ns1_dn, Ink2TileShape::Single128, 2 * I, D, false);
+    }
+    plan_ns_offs(mixed_gu); plan_ns_offs(mixed_dn);
+    plan_ns_offs(nvc64_gu); plan_ns_offs(nvc128_64_gu); plan_ns_offs(nvc128_ns1_gu);
+    plan_ns_offs(nvc64_dn); plan_ns_offs(nvc128_64_dn); plan_ns_offs(nvc128_ns1_dn);
+    plan_ns_offs(q8_ns64_gu); plan_ns_offs(q8_ns128_64_gu); plan_ns_offs(q8_ns1_128_gu); plan_ns_offs(q8_ns1_256_gu);
+    plan_ns_offs(q8_ns64_dn); plan_ns_offs(q8_ns128_64_dn);
+    plan_ns_offs(hcm64_ns_gu); plan_ns_offs(hcm64_ns_d);
+    plan_wave_offs(hcg_gu); plan_wave_offs(hcg2_gu); plan_wave_offs(hcg_dn); plan_wave_offs(hcg2_dn);
+    plan_wave_offs(nvhcm64_gu); plan_wave_offs(nvhcm128_gu); plan_wave_offs(nvhcm64_dn); plan_wave_offs(nvhcm128_dn);
+    plan_wave_offs(hcm64_gu); plan_wave_offs(hcm64_d);
+    plan_wave_offs(hcm128_gu); plan_wave_offs(hcm128_d);
+    plan_wave_offs(hcm256_gu); plan_wave_offs(hcm256_d);
+
+    if (!ink2_pf_reserve_meta(ctx, meta_sz, st)) return 0;
+    if (ctx->ink2_pf_ev_set) {
+        cudaError_t qe = cudaEventQuery(ctx->ink2_pf_ev);
+        if (qe == cudaErrorNotReady) {
+            if (!cuda_ok(cudaEventSynchronize(ctx->ink2_pf_ev), "ink2 pf meta sync")) return 0;
+        } else if (qe != cudaSuccess) {
+            return cuda_ok(qe, "ink2 pf meta query");
+        }
+    }
+    char *hm = (char *)ctx->ink2_pf_hmeta, *dm = (char *)ctx->ink2_pf_dmeta;
+    if (!dev_rt) {
+        std::memcpy(hm + off_pos,  p->pos_of_rk, (size_t)S * K * sizeof(int));
+        std::memcpy(hm + off_weff, p->w_eff,     (size_t)S * K * sizeof(float));
+        if (tot > 0) {
+            std::memcpy(hm + off_tok, p->tok_of_pos, (size_t)tot * sizeof(int));
+            std::memcpy(hm + off_exp, p->exp_of_pos, (size_t)tot * sizeof(int));
+            if (has_big_gu) std::memcpy(hm + off_bige_gu, big_e_gu.data(), (size_t)E * sizeof(uint8_t));
+            if (!fused_no_act && has_big_dn && can_act_fused_dn)
+                std::memcpy(hm + off_bige_dn, big_e_dn.data(), (size_t)E * sizeof(uint8_t));
+        }
+    }
+    if (scaled) {
+        std::memcpy(hm + off_xgsc, p->xgsc, (size_t)E * sizeof(float));
+        if (dev_rt) std::memcpy(hm + off_xdsc, p->xdsc, (size_t)E * sizeof(float));
+    }
+    auto cp_vec = [&](size_t off, const auto &v) {
+        if (!v.empty()) std::memcpy(hm + off, v.data(), v.size() * sizeof(v[0]));
+    };
+    cp_vec(off_s1g, s1_gu); cp_vec(off_s1gf, s1_gu_f); cp_vec(off_sm4gf, sm4_gu_f);
+    cp_vec(off_sm8gf, sm8_gu_f); cp_vec(off_sm15gf, sm15_gu_f); cp_vec(off_s1d, s1_dn);
+    cp_vec(off_sm2g, sm2_gu); cp_vec(off_sm4g, sm4_gu); cp_vec(off_sm8g, sm8_gu); cp_vec(off_sm15g, sm15_gu);
+    cp_vec(off_sm2_g, sm2_g); cp_vec(off_sm2_u, sm2_u);
+    cp_vec(off_sm2d, sm2_dn); cp_vec(off_sm4d, sm4_dn); cp_vec(off_sm8d, sm8_dn); cp_vec(off_sm15d, sm15_dn);
+    cp_vec(off_q1g, q8_s1_gu); cp_vec(off_q4g, q8_s4_gu); cp_vec(off_q8g, q8_s8_gu); cp_vec(off_q15g, q8_s15_gu);
+    cp_vec(off_q1_g, q8_s1_g); cp_vec(off_q1_u, q8_s1_u); cp_vec(off_q4_g, q8_s4_g); cp_vec(off_q4_u, q8_s4_u);
+    cp_vec(off_q8_g, q8_s8_g); cp_vec(off_q8_u, q8_s8_u); cp_vec(off_q15_g, q8_s15_g); cp_vec(off_q15_u, q8_s15_u);
+    cp_vec(off_q1d, q8_s1_dn); cp_vec(off_q4d, q8_s4_dn); cp_vec(off_q8d, q8_s8_dn); cp_vec(off_q15d, q8_s15_dn);
+    auto copy_ns = [&](const auto &ns_plan) {
+        if (ns_plan.empty()) return;
+        std::memcpy(hm + ns_plan.off_tasks, ns_plan.tasks.data(), ns_plan.tasks.size() * sizeof(ns_plan.tasks[0]));
+        std::memcpy(hm + ns_plan.off_cum,   ns_plan.cum_blk.data(), ns_plan.cum_blk.size() * sizeof(int));
+    };
+    auto copy_waves = [&](const auto &waves) {
+        for (size_t wi = 0; wi < waves.used; wi++) {
+            const auto &wv = waves.pool[wi];
+            std::memcpy(hm + wv.off_tasks, wv.tasks.data(), wv.tasks.size() * sizeof(wv.tasks[0]));
+            std::memcpy(hm + wv.off_cum, wv.cum_blk.data(), wv.cum_blk.size() * sizeof(int));
+            if (!wv.sum_tasks.empty()) {
+                std::memcpy(hm + wv.off_st, wv.sum_tasks.data(), wv.sum_tasks.size() * sizeof(Ink2SumTask));
+                std::memcpy(hm + wv.off_cs, wv.cum_sum.data(), wv.cum_sum.size() * sizeof(int));
+            }
+        }
+    };
+    copy_ns(hcg_ns_gu); copy_ns(hcg2_ns_gu); copy_ns(hcg_ns_dn); copy_ns(hcg2_ns_dn);
+    copy_ns(nvhcm64_ns_gu); copy_ns(nvhcm64_ns_dn);
+    copy_ns(mixed_gu); copy_ns(mixed_dn);
+    copy_ns(nvc64_gu); copy_ns(nvc128_64_gu); copy_ns(nvc128_ns1_gu);
+    copy_ns(nvc64_dn); copy_ns(nvc128_64_dn); copy_ns(nvc128_ns1_dn);
+    copy_ns(q8_ns64_gu); copy_ns(q8_ns128_64_gu); copy_ns(q8_ns1_128_gu); copy_ns(q8_ns1_256_gu);
+    copy_ns(q8_ns64_dn); copy_ns(q8_ns128_64_dn);
+    copy_ns(hcm64_ns_gu); copy_ns(hcm64_ns_d);
+    copy_waves(hcg_gu); copy_waves(hcg2_gu); copy_waves(hcg_dn); copy_waves(hcg2_dn);
+    copy_waves(nvhcm64_gu); copy_waves(nvhcm128_gu); copy_waves(nvhcm64_dn); copy_waves(nvhcm128_dn);
+    copy_waves(hcm64_gu); copy_waves(hcm64_d);
+    copy_waves(hcm128_gu); copy_waves(hcm128_d);
+    copy_waves(hcm256_gu); copy_waves(hcm256_d);
+
+    if (meta_sz > 0) {
+        if (!cuda_ok(cudaMemcpyAsync(dm, hm, meta_sz, cudaMemcpyHostToDevice, st), "ink2 pf meta h2d") ||
+            !cuda_ok(cudaEventRecord(ctx->ink2_pf_ev, st), "ink2 pf meta ev")) return 0;
+        ctx->ink2_pf_ev_set = 1;
+    }
+
+    const int *d_pos  = reinterpret_cast<const int *>(dm + off_pos);
+    const float *d_weff = reinterpret_cast<const float *>(dm + off_weff);
+
+    if (tot > 0) {
+        const int *d_tok = reinterpret_cast<const int *>(dm + off_tok);
+        const int *d_exp = reinterpret_cast<const int *>(dm + off_exp);
+        const float *d_xgsc = scaled ? reinterpret_cast<const float *>(dm + off_xgsc) : nullptr;
+        const uint8_t *d_bige_gu = has_big_gu ? (reinterpret_cast<const uint8_t *>(dm + off_bige_gu)) : nullptr;
+        const uint8_t *d_bige_dn = (!fused_no_act && has_big_dn && can_act_fused_dn)
+                                   ? (reinterpret_cast<const uint8_t *>(dm + off_bige_dn)) : nullptr;
+
+        /* Phase 0: gather + optional xgsc prescale into dX (FP32 for ne<16; fused FP16 at stride 2*D for ne>=16) */
+        if (has_big_gu) {
+            if (p->xscaled) coli_launch(ink2_pf_gather_k<true,  true>,  (unsigned)tot, 256, 0, st, dX, x, d_tok, d_exp, d_xgsc, d_bige_gu, tot, D);
+            else            coli_launch(ink2_pf_gather_k<false, true>,  (unsigned)tot, 256, 0, st, dX, x, d_tok, d_exp, d_xgsc, d_bige_gu, tot, D);
+        } else {
+            if (p->xscaled) coli_launch(ink2_pf_gather_k<true,  false>, (unsigned)tot, 256, 0, st, dX, x, d_tok, d_exp, d_xgsc, nullptr, tot, D);
+            else            coli_launch(ink2_pf_gather_k<false, false>, (unsigned)tot, 256, 0, st, dX, x, d_tok, d_exp, d_xgsc, nullptr, tot, D);
+        }
+
+        auto launch_nv_sm = [&](const auto &v, size_t off, int max_nr, int I_in, int O_out, int rw, auto tag_nr) {
+            constexpr int NR = decltype(tag_nr)::value;
+            if (v.empty()) return;
+            const size_t sm = (size_t)max_nr * 128u * sizeof(float4);
+            if constexpr (NR == 8)  ink2_set_smem_carve((const void *)bd_gemv_nvfp4_grp_sm_k<8, false>,  (int)sm, &g_ink2_nv8, device);
+            if constexpr (NR == 15) ink2_set_smem_carve((const void *)bd_gemv_nvfp4_grp_sm_k<15, false>, (int)sm, &g_ink2_nv15, device);
+            coli_launch(bd_gemv_nvfp4_grp_sm_k<NR, false>, dim3((unsigned)((O_out + 15) / 16), (unsigned)v.size()), 256, sm, st,
+                        reinterpret_cast<const Ink2SmTask *>(dm + off), I_in, O_out, rw, 0.f, 0.f);
+        };
+        auto launch_q8_sm = [&](const auto &v, size_t off, int max_nr, int I_in, int O_out, int rw, auto tag_nr) {
+            constexpr int NR = decltype(tag_nr)::value;
+            if (v.empty()) return;
+            const int lpr = bd_lpr(I_in), rps = 32 / lpr;
+            const size_t sm = bd_xq_q8_bytes(I_in, max_nr);
+            if constexpr (NR == 8)  ink2_set_smem_carve((const void *)bd_gemv_i8_grp_q8_k<8, false>,  (int)sm, &g_ink2_q8_8, device);
+            if constexpr (NR == 15) ink2_set_smem_carve((const void *)bd_gemv_i8_grp_q8_k<15, false>, (int)sm, &g_ink2_q8_15, device);
+            coli_launch(bd_gemv_i8_grp_q8_k<NR, false>, dim3((unsigned)((O_out + 8 * rps - 1) / (8 * rps)), (unsigned)v.size()), 256, sm, st,
+                        reinterpret_cast<const Ink2SmTask *>(dm + off), I_in, O_out, rw, lpr, 0.f, 0.f);
+        };
+        auto launch_q8_sm_u = [&](const auto &v, size_t off, int max_nr, int I_in, int O_out, int rw, auto tag_nr) {
+            constexpr int NR = decltype(tag_nr)::value;
+            if (v.empty()) return;
+            const int lpr = bd_lpr(I_in), rps = 32 / lpr;
+            const size_t sm = bd_xq_q8_bytes(I_in, max_nr);
+            if constexpr (NR == 8)  ink2_set_smem_carve((const void *)bd_gemv_i8_grp_q8_k<8, true>,  (int)sm, &g_ink2_q8_8_u, device);
+            if constexpr (NR == 15) ink2_set_smem_carve((const void *)bd_gemv_i8_grp_q8_k<15, true>, (int)sm, &g_ink2_q8_15_u, device);
+            coli_launch(bd_gemv_i8_grp_q8_k<NR, true>, dim3((unsigned)((O_out + 8 * rps - 1) / (8 * rps)), (unsigned)v.size()), 256, sm, st,
+                        reinterpret_cast<const Ink2SmTask *>(dm + off), I_in, O_out, rw, lpr, p->act_a, p->act_b);
+        };
+        auto launch_hcm_waves = [&](const auto &waves, int rw, int I_in, int O_out, int ldx, auto tag_t, auto tag_bm) {
+            constexpr int T = decltype(tag_t)::value;
+            constexpr int BM = decltype(tag_bm)::value;
+            constexpr int SM = HcmTile<BM, 128>::SMEM;
+            if (waves.empty()) return;
+            if constexpr (T == 40 && BM == 64)  ink2_set_smem_carve((const void *)hcm_grp_k<40, 64, 128>,  SM, &g_ink2_nvhcm64, device);
+            if constexpr (T == 40 && BM == 128) ink2_set_smem_carve((const void *)hcm_grp_k<40, 128, 128>, SM, &g_ink2_nvhcm128, device);
+            if constexpr (T == 8  && BM == 64)  ink2_set_smem_carve((const void *)hcm_grp_k<8, 64, 128>,   SM, &g_ink2_hcm64, device);
+            if constexpr (T == 8  && BM == 128) ink2_set_smem_carve((const void *)hcm_grp_k<8, 128, 128>,  SM, &g_ink2_hcm128, device);
+            if constexpr (T == 8  && BM == 256) ink2_set_smem_carve((const void *)hcm_grp_k<8, 256, 128>,  SM, &g_ink2_hcm256, device);
+            for (size_t wi = 0; wi < waves.used; wi++) {
+                const auto &wv = waves.pool[wi];
+                coli_launch(hcm_grp_k<T, BM, 128>, (unsigned)wv.cum_blk.back(), 256, SM, st,
+                            reinterpret_cast<const Ink2HcmTask *>(dm + wv.off_tasks),
+                            reinterpret_cast<const int *>(dm + wv.off_cum), (int)wv.tasks.size(), rw, I_in, O_out, ldx, tab);
+                if (!wv.sum_tasks.empty())
+                    coli_launch(hcm_sum_grp_k, (unsigned)wv.cum_sum.back(), 256, 0, st,
+                                reinterpret_cast<const Ink2SumTask *>(dm + wv.off_st),
+                                reinterpret_cast<const int *>(dm + wv.off_cs), (int)wv.sum_tasks.size());
+            }
+        };
+
+        /* phase 1: gate and up, with the SiTU-GLU fused straight into dG (no dU, no ink2_pf_act launch) */
+        const float *bt = reinterpret_cast<const float *>(tab);
+        const int ldx_gu = 2 * D, ldy_h_gu = 2 * I;
+        constexpr int SM_NVC64     = 3 * (64 * HCM_BK * 2)  + 2 * (128 * HCM_BK * 2) + 2 * (128 * 18 * 4);
+        constexpr int SM_NVC128    = 3 * (128 * HCM_BK * 2) + 2 * (64 * HCM_BK * 2)  + 2 * (64 * 18 * 4);
+        constexpr int SM_NVC128_N1 = 2 * (128 * HCM_BK * 2) + 2 * (128 * HCM_BK * 2) + 2 * (128 * 9 * 4);
+        if (nv_glu_fused) {
+            if (!s1_gu_f.empty())
+                coli_launch(bd_gemv_nvfp4_grp_gu_s1_k, dim3((unsigned)((I + 7) / 8), (unsigned)s1_gu_f.size()), 128, 0, st,
+                            reinterpret_cast<const Ink2S1GuTask *>(dm + off_s1gf), D, I, rw_gu, p->act_a, p->act_b);
+            if (!sm4_gu_f.empty()) {
+                const size_t sm4 = (size_t)max_sm4_gu * 128u * sizeof(float4);
+                coli_launch(bd_gemv_nvfp4_grp_gu_z_k<4, 4, 4>, dim3((unsigned)((I + 15) / 16), (unsigned)sm4_gu_f.size()), 256, sm4, st,
+                            reinterpret_cast<const Ink2SmGuTask *>(dm + off_sm4gf), D, I, rw_gu, p->act_a, p->act_b);
+            }
+            if (!sm8_gu_f.empty()) {
+                const size_t sm8 = (size_t)max_sm8_gu * 128u * sizeof(float4);
+                ink2_set_smem_carve((const void *)bd_gemv_nvfp4_grp_gu_z_k<8, 2, 3>, (int)sm8, &g_ink2_nvz8_gu, device);
+                coli_launch(bd_gemv_nvfp4_grp_gu_z_k<8, 2, 3>, dim3((unsigned)((I + 15) / 16), (unsigned)sm8_gu_f.size()), 256, sm8, st,
+                            reinterpret_cast<const Ink2SmGuTask *>(dm + off_sm8gf), D, I, rw_gu, p->act_a, p->act_b);
+            }
+            if (!sm15_gu_f.empty()) {
+                const size_t sm15 = (size_t)max_sm15_gu * 128u * sizeof(float4);
+                const bool row_situ = ctx->device_profile == Q36_GPU_L4 && p->dev_routed && D == 2304 && I == 1152;
+                auto kernel = row_situ ? ink2_pf_gu15_situ_k : bd_gemv_nvfp4_grp_gu_z_k<15, 3, 2>;
+                ink2_set_smem_carve((const void *)kernel, (int)sm15, row_situ ? &g_ink2_gu15_situ : &g_ink2_nvz15_gu, device);
+                coli_launch(kernel, dim3((unsigned)((I + 15) / 16), (unsigned)sm15_gu_f.size()), 256, sm15, st,
+                            reinterpret_cast<const Ink2SmGuTask *>(dm + off_sm15gf), D, I, rw_gu, p->act_a, p->act_b);
+            }
+            launch_nv_sm(sm2_g, off_sm2_g, max_sm2_gu, D, I, rw_gu, std::integral_constant<int, 2>{});
+            if (!sm2_u.empty()) {
+                const size_t sm = (size_t)max_sm2_gu * 128u * sizeof(float4);
+                coli_launch(bd_gemv_nvfp4_grp_sm_k<2, true>, dim3((unsigned)((I + 15) / 16), (unsigned)sm2_u.size()), 256, sm, st,
+                            reinterpret_cast<const Ink2SmTask *>(dm + off_sm2_u), D, I, rw_gu, p->act_a, p->act_b);
+            }
+            if (!mixed_gu.empty()) {
+                ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_k<true>, SM_NVC64, &g_ink2_mixed_gu, device);
+                coli_launch(ink2_nvfp4_mixed_k<true>, (unsigned)mixed_gu.cum_blk.back(), 256, SM_NVC64, st,
+                            reinterpret_cast<const Ink2MixedTileTask *>(dm + mixed_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + mixed_gu.off_cum), (int)mixed_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b);
+            }
+            if (!nvc64_gu.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_k<64, 128, true>, SM_NVC64, &g_ink2_nvc64_g, device);
+                coli_launch(hcm_nvfp4_grp_coal_k<64, 128, true>, (unsigned)nvc64_gu.cum_blk.back(), 256, SM_NVC64, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc64_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc64_gu.off_cum), (int)nvc64_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b);
+            }
+            if (!nvc128_64_gu.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_k<128, 64, true>, SM_NVC128, &g_ink2_nvc128_64_g, device);
+                coli_launch(hcm_nvfp4_grp_coal_k<128, 64, true>, (unsigned)nvc128_64_gu.cum_blk.back(), 256, SM_NVC128, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc128_64_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc128_64_gu.off_cum), (int)nvc128_64_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b);
+            }
+            if (!nvc128_ns1_gu.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_ns1_128_k<true>, SM_NVC128_N1, &g_ink2_nvc128_ns1_g, device);
+                coli_launch(hcm_nvfp4_grp_coal_ns1_128_k<true>, (unsigned)nvc128_ns1_gu.cum_blk.back(), 256, SM_NVC128_N1, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc128_ns1_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc128_ns1_gu.off_cum), (int)nvc128_ns1_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b);
+            }
+        } else if (gu_nv) {
+            if (!s1_gu.empty())
+                coli_launch(bd_gemv_nvfp4_grp_s1_k, dim3((unsigned)((I + 15) / 16), (unsigned)s1_gu.size()), 128, 0, st,
+                            reinterpret_cast<const Ink2S1Task *>(dm + off_s1g), D, I, rw_gu);
+            launch_nv_sm(sm2_gu,  off_sm2g,  max_sm2_gu,  D, I, rw_gu, std::integral_constant<int, 2>{});
+            launch_nv_sm(sm4_gu,  off_sm4g,  max_sm4_gu,  D, I, rw_gu, std::integral_constant<int, 4>{});
+            launch_nv_sm(sm8_gu,  off_sm8g,  max_sm8_gu,  D, I, rw_gu, std::integral_constant<int, 8>{});
+            launch_nv_sm(sm15_gu, off_sm15g, max_sm15_gu, D, I, rw_gu, std::integral_constant<int, 15>{});
+            if (!nvhcm64_ns_gu.empty()) {
+                constexpr int SM64 = HcmTile<64, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_grp_noscr_k<40, 64, 128>, SM64, &g_ink2_nvhcm64_ns, device);
+                coli_launch(hcm_grp_noscr_k<40, 64, 128>, (unsigned)nvhcm64_ns_gu.cum_blk.back(), 256, SM64, st,
+                            reinterpret_cast<const Ink2HcmTask *>(dm + nvhcm64_ns_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvhcm64_ns_gu.off_cum), (int)nvhcm64_ns_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, tab);
+            }
+            launch_hcm_waves(nvhcm64_gu,  rw_gu, D, I, ldx_gu, std::integral_constant<int, 40>{}, std::integral_constant<int, 64>{});
+            launch_hcm_waves(nvhcm128_gu, rw_gu, D, I, ldx_gu, std::integral_constant<int, 40>{}, std::integral_constant<int, 128>{});
+            if (!hcg_ns_gu.empty())
+                coli_launch(hcg_grp_noscr_k<240>, (unsigned)hcg_ns_gu.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + hcg_ns_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + hcg_ns_gu.off_cum), (int)hcg_ns_gu.tasks.size(), bt, 140, D, I);
+            for (size_t wi = 0; wi < hcg_gu.used; wi++) {
+                const auto &wv = hcg_gu.pool[wi];
+                coli_launch(hcg_grp_k<240>, (unsigned)wv.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + wv.off_tasks),
+                            reinterpret_cast<const int *>(dm + wv.off_cum), (int)wv.tasks.size(), bt, 140, D, I);
+                if (!wv.sum_tasks.empty())
+                    coli_launch(hcm_sum_grp_k, (unsigned)wv.cum_sum.back(), 256, 0, st,
+                                reinterpret_cast<const Ink2SumTask *>(dm + wv.off_st),
+                                reinterpret_cast<const int *>(dm + wv.off_cs), (int)wv.sum_tasks.size());
+            }
+            if (!hcg2_ns_gu.empty())
+                coli_launch(hcg2_grp_noscr_k<240>, (unsigned)hcg2_ns_gu.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + hcg2_ns_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + hcg2_ns_gu.off_cum), (int)hcg2_ns_gu.tasks.size(), bt, 140, D, I);
+            for (size_t wi = 0; wi < hcg2_gu.used; wi++) {
+                const auto &wv = hcg2_gu.pool[wi];
+                coli_launch(hcg2_grp_k<240>, (unsigned)wv.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + wv.off_tasks),
+                            reinterpret_cast<const int *>(dm + wv.off_cum), (int)wv.tasks.size(), bt, 140, D, I);
+                if (!wv.sum_tasks.empty())
+                    coli_launch(hcm_sum_grp_k, (unsigned)wv.cum_sum.back(), 256, 0, st,
+                                reinterpret_cast<const Ink2SumTask *>(dm + wv.off_st),
+                                reinterpret_cast<const int *>(dm + wv.off_cs), (int)wv.sum_tasks.size());
+            }
+            for (const auto &fb : fb_gu)
+                if (!ink2_pf_mm_single(ctx, tab, fb.w, p->fmt, D, I, rw_gu, fb.x, fb.y, fb.n, st)) return 0;
+        } else if (q8_glu_fused) {
+            launch_q8_sm  (q8_s1_g,  off_q1_g,  1,            D, I, rw_gu, std::integral_constant<int, 1>{});
+            launch_q8_sm_u(q8_s1_u,  off_q1_u,  1,            D, I, rw_gu, std::integral_constant<int, 1>{});
+            launch_q8_sm  (q8_s4_g,  off_q4_g,  max_q8_4_gu,  D, I, rw_gu, std::integral_constant<int, 4>{});
+            launch_q8_sm_u(q8_s4_u,  off_q4_u,  max_q8_4_gu,  D, I, rw_gu, std::integral_constant<int, 4>{});
+            launch_q8_sm  (q8_s8_g,  off_q8_g,  max_q8_8_gu,  D, I, rw_gu, std::integral_constant<int, 8>{});
+            launch_q8_sm_u(q8_s8_u,  off_q8_u,  max_q8_8_gu,  D, I, rw_gu, std::integral_constant<int, 8>{});
+            launch_q8_sm  (q8_s15_g, off_q15_g, max_q8_15_gu, D, I, rw_gu, std::integral_constant<int, 15>{});
+            launch_q8_sm_u(q8_s15_u, off_q15_u, max_q8_15_gu, D, I, rw_gu, std::integral_constant<int, 15>{});
+            if (!q8_ns64_gu.empty()) {
+                constexpr int SM = Ink2HcmTile<64, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_q8_grp_noscr_k<64, 128, true>, SM, &g_ink2_q8ns64_g, device);
+                coli_launch(hcm_q8_grp_noscr_k<64, 128, true>, (unsigned)q8_ns64_gu.cum_blk.back(), 256, SM, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns64_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + q8_ns64_gu.off_cum), (int)q8_ns64_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b, tab);
+            }
+            if (!q8_ns128_64_gu.empty()) {
+                constexpr int SM = Ink2HcmTile<128, 64>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_q8_grp_noscr_k<128, 64, true>, SM, &g_ink2_q8ns128_g, device);
+                coli_launch(hcm_q8_grp_noscr_k<128, 64, true>, (unsigned)q8_ns128_64_gu.cum_blk.back(), 256, SM, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns128_64_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + q8_ns128_64_gu.off_cum), (int)q8_ns128_64_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b, tab);
+            }
+            if (!q8_ns1_128_gu.empty()) {
+                constexpr int SM = Ink2HcmTile<128, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_grp_ns1_glu_k<8, 128>, SM, &g_ink2_q8ns1_128, device);
+                coli_launch(hcm_grp_ns1_glu_k<8, 128>, (unsigned)q8_ns1_128_gu.cum_blk.back(), 256, SM, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns1_128_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + q8_ns1_128_gu.off_cum), (int)q8_ns1_128_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b, tab);
+            }
+            if (!q8_ns1_256_gu.empty()) {
+                constexpr int SM = Ink2HcmTile<256, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_grp_ns1_glu_k<8, 256>, SM, &g_ink2_q8ns1_256, device);
+                coli_launch(hcm_grp_ns1_glu_k<8, 256>, (unsigned)q8_ns1_256_gu.cum_blk.back(), 256, SM, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns1_256_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + q8_ns1_256_gu.off_cum), (int)q8_ns1_256_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, ldy_h_gu, p->act_a, p->act_b, tab);
+            }
+        } else if (gu_q8) {
+            /* Step 1: ne < 16 Gate+Up from FP32 dX -> dG, dU */
+            launch_q8_sm(q8_s1_gu,  off_q1g,  1,           D, I, rw_gu, std::integral_constant<int, 1>{});
+            launch_q8_sm(q8_s4_gu,  off_q4g,  max_q8_4_gu, D, I, rw_gu, std::integral_constant<int, 4>{});
+            launch_q8_sm(q8_s8_gu,  off_q8g,  max_q8_8_gu, D, I, rw_gu, std::integral_constant<int, 8>{});
+            launch_q8_sm(q8_s15_gu, off_q15g, max_q8_15_gu, D, I, rw_gu, std::integral_constant<int, 15>{});
+            /* Step 2: ne >= 16 unified Gate+Up reading FP16 directly from dX (ldx = 2*D, 0 copy) -> dG, dU */
+            if (!hcm64_ns_gu.empty()) {
+                constexpr int SM64 = HcmTile<64, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_grp_noscr_k<8, 64, 128>, SM64, &g_ink2_hcm64_ns, device);
+                coli_launch(hcm_grp_noscr_k<8, 64, 128>, (unsigned)hcm64_ns_gu.cum_blk.back(), 256, SM64, st,
+                            reinterpret_cast<const Ink2HcmTask *>(dm + hcm64_ns_gu.off_tasks),
+                            reinterpret_cast<const int *>(dm + hcm64_ns_gu.off_cum), (int)hcm64_ns_gu.tasks.size(),
+                            rw_gu, D, I, ldx_gu, tab);
+            }
+            launch_hcm_waves(hcm64_gu,  rw_gu, D, I, ldx_gu, std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{});
+            launch_hcm_waves(hcm128_gu, rw_gu, D, I, ldx_gu, std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
+            launch_hcm_waves(hcm256_gu, rw_gu, D, I, ldx_gu, std::integral_constant<int, 8>{}, std::integral_constant<int, 256>{});
+        } else {
+            for (int e = 0; e < E; e++) {
+                const int ne = p->cnt[e];
+                if (ne <= 0) continue;
+                const CcExpert &ex = p->tabh[e];
+                const int o0 = p->ofs[e];
+                if (!ink2_pf_mm_single(ctx, tab, ex.g, p->fmt, D, I, rw_gu, dX + (size_t)o0 * D, dG + (size_t)o0 * I, ne, st) ||
+                    !ink2_pf_mm_single(ctx, tab, ex.u, p->fmt, D, I, rw_gu, dX + (size_t)o0 * D, dU + (size_t)o0 * I, ne, st))
+                    return 0;
+            }
+        }
+
+        /* phase 2: the exact SiTU-GLU, skipped altogether when fused_no_act */
+        const int ldx_dn = dn_fp16_in_dg ? (2 * I) : I;
+        if (!fused_no_act) {
+            if (has_big_dn && can_act_fused_dn) {
+                if (I == 1152) {
+                    coli_launch(ink2_pf_act_mixed_1152_k, (unsigned)tot, 288, 0, st, dG, dU, d_exp, d_bige_dn, tot, p->act_a, p->act_b);
+                } else {
+                    coli_launch(ink2_pf_act_mixed_k, (unsigned)tot, 256, 0, st, dG, dU, d_exp, d_bige_dn, tot, I, p->act_a, p->act_b);
+                }
+            } else {
+                const long long nact = (long long)tot * I;
+                coli_launch(ink2_pf_act_k, (unsigned)((nact + 255) / 256), 256, 0, st, dG, dU, nact, p->act_a, p->act_b);
+                if (has_big_dn) {
+                    const long long ng4 = (long long)tot * (I >> 2);
+                    hcm_half_k<<<(unsigned)((ng4 + 255) / 256), 256, 0, st>>>(
+                        reinterpret_cast<const float4 *>(dG), reinterpret_cast<uint2 *>(dU), ng4);
+                }
+            }
+        }
+
+        /* Phase 3: Down into dY = dX */
+        if (dn_nv) {
+            if (!s1_dn.empty())
+                coli_launch(bd_gemv_nvfp4_grp_s1_k, dim3((unsigned)((D + 15) / 16), (unsigned)s1_dn.size()), 128, 0, st,
+                            reinterpret_cast<const Ink2S1Task *>(dm + off_s1d), I, D, rw_dn);
+            launch_nv_sm(sm2_dn,  off_sm2d,  max_sm2_dn,  I, D, rw_dn, std::integral_constant<int, 2>{});
+            launch_nv_sm(sm4_dn,  off_sm4d,  max_sm4_dn,  I, D, rw_dn, std::integral_constant<int, 4>{});
+            launch_nv_sm(sm8_dn,  off_sm8d,  max_sm8_dn,  I, D, rw_dn, std::integral_constant<int, 8>{});
+            launch_nv_sm(sm15_dn, off_sm15d, max_sm15_dn, I, D, rw_dn, std::integral_constant<int, 15>{});
+            if (!mixed_dn.empty()) {
+                ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_k<false>, SM_NVC64, &g_ink2_mixed_dn, device);
+                coli_launch(ink2_nvfp4_mixed_k<false>, (unsigned)mixed_dn.cum_blk.back(), 256, SM_NVC64, st,
+                            reinterpret_cast<const Ink2MixedTileTask *>(dm + mixed_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + mixed_dn.off_cum), (int)mixed_dn.tasks.size(),
+                            rw_dn, I, D, ldx_dn, 0, 0.f, 0.f);
+            }
+            if (!nvc64_dn.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_k<64, 128, false>, SM_NVC64, &g_ink2_nvc64_d, device);
+                coli_launch(hcm_nvfp4_grp_coal_k<64, 128, false>, (unsigned)nvc64_dn.cum_blk.back(), 256, SM_NVC64, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc64_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc64_dn.off_cum), (int)nvc64_dn.tasks.size(),
+                            rw_dn, I, D, ldx_dn, 0, 0.f, 0.f);
+            }
+            if (!nvc128_64_dn.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_k<128, 64, false>, SM_NVC128, &g_ink2_nvc128_64_d, device);
+                coli_launch(hcm_nvfp4_grp_coal_k<128, 64, false>, (unsigned)nvc128_64_dn.cum_blk.back(), 256, SM_NVC128, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc128_64_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc128_64_dn.off_cum), (int)nvc128_64_dn.tasks.size(),
+                            rw_dn, I, D, ldx_dn, 0, 0.f, 0.f);
+            }
+            if (!nvc128_ns1_dn.empty()) {
+                ink2_set_smem_carve((const void *)hcm_nvfp4_grp_coal_ns1_128_k<false>, SM_NVC128_N1, &g_ink2_nvc128_ns1_d, device);
+                coli_launch(hcm_nvfp4_grp_coal_ns1_128_k<false>, (unsigned)nvc128_ns1_dn.cum_blk.back(), 256, SM_NVC128_N1, st,
+                            reinterpret_cast<const Ink2HcmGluTask *>(dm + nvc128_ns1_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvc128_ns1_dn.off_cum), (int)nvc128_ns1_dn.tasks.size(),
+                            rw_dn, I, D, ldx_dn, 0, 0.f, 0.f);
+            }
+            if (!nvhcm64_ns_dn.empty()) {
+                constexpr int SM64 = HcmTile<64, 128>::SMEM;
+                ink2_set_smem_carve((const void *)hcm_grp_noscr_k<40, 64, 128>, SM64, &g_ink2_nvhcm64_ns, device);
+                coli_launch(hcm_grp_noscr_k<40, 64, 128>, (unsigned)nvhcm64_ns_dn.cum_blk.back(), 256, SM64, st,
+                            reinterpret_cast<const Ink2HcmTask *>(dm + nvhcm64_ns_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + nvhcm64_ns_dn.off_cum), (int)nvhcm64_ns_dn.tasks.size(),
+                            rw_dn, I, D, ldx_dn, tab);
+            }
+            launch_hcm_waves(nvhcm64_dn,  rw_dn, I, D, ldx_dn, std::integral_constant<int, 40>{}, std::integral_constant<int, 64>{});
+            launch_hcm_waves(nvhcm128_dn, rw_dn, I, D, ldx_dn, std::integral_constant<int, 40>{}, std::integral_constant<int, 128>{});
+            if (!hcg_ns_dn.empty())
+                coli_launch(hcg_grp_noscr_k<240>, (unsigned)hcg_ns_dn.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + hcg_ns_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + hcg_ns_dn.off_cum), (int)hcg_ns_dn.tasks.size(), bt, 140, I, D);
+            for (size_t wi = 0; wi < hcg_dn.used; wi++) {
+                const auto &wv = hcg_dn.pool[wi];
+                coli_launch(hcg_grp_k<240>, (unsigned)wv.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + wv.off_tasks),
+                            reinterpret_cast<const int *>(dm + wv.off_cum), (int)wv.tasks.size(), bt, 140, I, D);
+                if (!wv.sum_tasks.empty())
+                    coli_launch(hcm_sum_grp_k, (unsigned)wv.cum_sum.back(), 256, 0, st,
+                                reinterpret_cast<const Ink2SumTask *>(dm + wv.off_st),
+                                reinterpret_cast<const int *>(dm + wv.off_cs), (int)wv.sum_tasks.size());
+            }
+            if (!hcg2_ns_dn.empty())
+                coli_launch(hcg2_grp_noscr_k<240>, (unsigned)hcg2_ns_dn.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + hcg2_ns_dn.off_tasks),
+                            reinterpret_cast<const int *>(dm + hcg2_ns_dn.off_cum), (int)hcg2_ns_dn.tasks.size(), bt, 140, I, D);
+            for (size_t wi = 0; wi < hcg2_dn.used; wi++) {
+                const auto &wv = hcg2_dn.pool[wi];
+                coli_launch(hcg2_grp_k<240>, (unsigned)wv.cum_blk.back(), 256, 0, st,
+                            reinterpret_cast<const Ink2HcgTask *>(dm + wv.off_tasks),
+                            reinterpret_cast<const int *>(dm + wv.off_cum), (int)wv.tasks.size(), bt, 140, I, D);
+                if (!wv.sum_tasks.empty())
+                    coli_launch(hcm_sum_grp_k, (unsigned)wv.cum_sum.back(), 256, 0, st,
+                                reinterpret_cast<const Ink2SumTask *>(dm + wv.off_st),
+                                reinterpret_cast<const int *>(dm + wv.off_cs), (int)wv.sum_tasks.size());
+            }
+            for (const auto &fb : fb_dn)
+                if (!ink2_pf_mm_single(ctx, tab, fb.w, p->fmt_d, I, D, rw_dn, fb.x, fb.y, fb.n, st)) return 0;
+        } else if (dn_q8) {
+            launch_q8_sm(q8_s1_dn,  off_q1d,  1,           I, D, rw_dn, std::integral_constant<int, 1>{});
+            launch_q8_sm(q8_s4_dn,  off_q4d,  max_q8_4_dn, I, D, rw_dn, std::integral_constant<int, 4>{});
+            launch_q8_sm(q8_s8_dn,  off_q8d,  max_q8_8_dn, I, D, rw_dn, std::integral_constant<int, 8>{});
+            launch_q8_sm(q8_s15_dn, off_q15d, max_q8_15_dn, I, D, rw_dn, std::integral_constant<int, 15>{});
+            if (has_big_dn) {
+                if (!q8_ns64_dn.empty()) {
+                    constexpr int SM = Ink2HcmTile<64, 128>::SMEM;
+                    ink2_set_smem_carve((const void *)hcm_q8_grp_noscr_k<64, 128, false>, SM, &g_ink2_q8ns64_d, device);
+                    coli_launch(hcm_q8_grp_noscr_k<64, 128, false>, (unsigned)q8_ns64_dn.cum_blk.back(), 256, SM, st,
+                                reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns64_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + q8_ns64_dn.off_cum), (int)q8_ns64_dn.tasks.size(),
+                                rw_dn, I, D, ldx_dn, 0, 0.f, 0.f, tab);
+                }
+                if (!q8_ns128_64_dn.empty()) {
+                    constexpr int SM = Ink2HcmTile<128, 64>::SMEM;
+                    ink2_set_smem_carve((const void *)hcm_q8_grp_noscr_k<128, 64, false>, SM, &g_ink2_q8ns128_d, device);
+                    coli_launch(hcm_q8_grp_noscr_k<128, 64, false>, (unsigned)q8_ns128_64_dn.cum_blk.back(), 256, SM, st,
+                                reinterpret_cast<const Ink2HcmGluTask *>(dm + q8_ns128_64_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + q8_ns128_64_dn.off_cum), (int)q8_ns128_64_dn.tasks.size(),
+                                rw_dn, I, D, ldx_dn, 0, 0.f, 0.f, tab);
+                }
+                if (!hcm64_ns_d.empty()) {
+                    constexpr int SM64 = HcmTile<64, 128>::SMEM;
+                    ink2_set_smem_carve((const void *)hcm_grp_noscr_k<8, 64, 128>, SM64, &g_ink2_hcm64_ns, device);
+                    coli_launch(hcm_grp_noscr_k<8, 64, 128>, (unsigned)hcm64_ns_d.cum_blk.back(), 256, SM64, st,
+                                reinterpret_cast<const Ink2HcmTask *>(dm + hcm64_ns_d.off_tasks),
+                                reinterpret_cast<const int *>(dm + hcm64_ns_d.off_cum), (int)hcm64_ns_d.tasks.size(),
+                                rw_dn, I, D, ldx_dn, tab);
+                }
+                launch_hcm_waves(hcm64_d,  rw_dn, I, D, ldx_dn, std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{});
+                launch_hcm_waves(hcm128_d, rw_dn, I, D, ldx_dn, std::integral_constant<int, 8>{}, std::integral_constant<int, 128>{});
+                launch_hcm_waves(hcm256_d, rw_dn, I, D, ldx_dn, std::integral_constant<int, 8>{}, std::integral_constant<int, 256>{});
+            }
+        } else {
+            for (int e = 0; e < E; e++) {
+                const int ne = p->cnt[e];
+                if (ne <= 0) continue;
+                const CcExpert &ex = p->tabh[e];
+                const int o0 = p->ofs[e];
+                if (!ink2_pf_mm_single(ctx, tab, ex.d, p->fmt_d, I, D, rw_dn, dG + (size_t)o0 * I, dY + (size_t)o0 * D, ne, st))
+                    return 0;
+            }
+        }
+    }
+
+    /* Consume the gathered rows in rank order, with exactly one down scale per routed weight. */
+    const float *down_scale = scaled && dev_rt ? reinterpret_cast<const float *>(dm + off_xdsc) : nullptr;
+    if (p->host_fma)
+        coli_launch(ink2_pf_scatter_sum_k<true>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, nullptr, down_scale, S, K, D);
+    else
+        coli_launch(ink2_pf_scatter_sum_k<false>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, nullptr, down_scale, S, K, D);
+    return cuda_ok(cudaGetLastError(), "ink2 prefill moe launch");
+#endif
+}

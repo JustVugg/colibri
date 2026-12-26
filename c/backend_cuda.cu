@@ -12605,6 +12605,7 @@ extern "C" int coli_cuda_qwen36_moe_async(int device, const CcExpert *tab, const
 #include "backend_cuda_ink2_tiles.cuh"     /* the experts' tiles */
 #include "backend_cuda_ink2_proj.cuh"      /* dense projections */
 #include "backend_cuda_ink2_moe.cuh"       /* the experts */
+#include "backend_cuda_ink2_prewarm.cuh"   /* the warm-up at start */
 
 /* ==== resident-pipeline primitives (Inc.0, 2026-07-13) ====
  * Device-side building blocks so the residual stream can stay on the layer's
