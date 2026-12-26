@@ -731,6 +731,7 @@ __global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p)
 #include "cuda_ink2c_attn.cuh"      /* attention */
 #include "cuda_ink2c_norm.cuh"      /* mixes and norms */
 #include "cuda_ink2c_moe.cuh"       /* routing and experts */
+#include "cuda_ink2c_prewarm.cuh"   /* the warm-up at start */
 #endif
 
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
