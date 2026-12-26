@@ -924,6 +924,29 @@ class RunConfiguration(HomeTestCase):
         self.assertEqual(glm["OMP_NUM_THREADS"], "6")     # physical cores, not 12 threads
         self.assertEqual(setup_flow.run_environment("cpu", "x", family_by_id("qwen36"), hw), {})
 
+    def test_windows_hip_engine_gets_the_drivers_runtime(self):
+        """a Windows engine built with HIP_DLL=1 reads as CUDA and Vulkan, needs coli_hip.dll beside it, and runs with
+        COLI_HIP_RUNTIME_DIR naming the AMD driver's folder; a coli_cuda.dll engine gets no such variable"""
+        engine_dir = os.path.join(self.tmp.name, "hipengines")
+        os.makedirs(os.path.join(engine_dir, "shaders"))
+        hip = os.path.join(engine_dir, "qwen38.exe")
+        with open(hip, "wb") as f:
+            f.write(b"MZ coli_hip.dll vulkan-1.dll")
+        cuda = os.path.join(engine_dir, "qwen36.exe")
+        with open(cuda, "wb") as f:
+            f.write(b"MZ coli_cuda.dll vulkan-1.dll")
+        self.assertEqual(setup_flow.binary_backends(hip), {"cuda", "vulkan"})
+        self.assertEqual(setup_flow.windows_gpu_dll(hip, "qwen38"), "coli_hip.dll")
+        self.assertEqual(setup_flow.windows_gpu_dll(cuda, "qwen36"), "coli_cuda.dll")
+        hw = hw_report(vulkan=IGPU)
+        with mock.patch.object(setup_flow, "host_os", return_value="win32"), \
+                mock.patch.object(setup_flow.setup_components, "windows_hip_runtime_dir",
+                                  return_value=r"C:\Windows\System32"):
+            env = setup_flow.run_environment("cuda", hip, family_by_id("qwen38"), hw)
+            self.assertEqual(env["COLI_HIP_RUNTIME_DIR"], r"C:\Windows\System32")
+            self.assertNotIn("COLI_HIP_RUNTIME_DIR", setup_flow.run_environment("cuda", cuda, family_by_id("qwen36"), hw))
+            self.assertNotIn("COLI_HIP_RUNTIME_DIR", setup_flow.run_environment("vulkan", hip, family_by_id("qwen38"), hw))
+
     def test_cuda_arguments(self):
         args = setup_flow.launcher_args("cuda", "/m", "127.0.0.1", 8000)
         self.assertEqual(args[:2], ["web", "--model"])

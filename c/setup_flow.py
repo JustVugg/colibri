@@ -766,7 +766,9 @@ def binary_backends(path):
     release engine can have both (CUDA through coli_cuda.dll, or nemochonk_cuda.dll for nemochonk, Vulkan)."""
     found = set()
     # libcuda.so.1: the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package) opens the driver by name
-    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"nemochonk_cuda.dll", b"libamdhip64", b"libcuda.so.1")):
+    # coli_hip.dll: a Windows engine built with HIP_DLL=1, the CUDA path compiled for a Radeon (backend_loader.c)
+    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"nemochonk_cuda.dll", b"libamdhip64", b"libcuda.so.1",
+                           b"coli_hip.dll")):
         found.add("cuda")
     if binary_links(path, (b"libvulkan.so", b"vulkan-1.dll", b"libvulkan.1.dylib")):
         found.add("vulkan")
@@ -789,7 +791,7 @@ def prebuilt_runs(family, backend, directory=None):
     if backend == "vulkan":
         return os.path.isfile(os.path.join(os.path.dirname(path), "shaders", "qmatmul.spv"))
     if backend == "cuda" and host_os() == "win32":   # the engine loads its backend at run time
-        return os.path.isfile(os.path.join(os.path.dirname(path), windows_cuda_dll(family.id)))
+        return os.path.isfile(os.path.join(os.path.dirname(path), windows_gpu_dll(path, family.id)))
     return True
 
 
@@ -819,6 +821,17 @@ def windows_cuda_dll(family_id):
     """The library a Windows CUDA engine loads beside it at run time: coli_cuda.dll (backend_loader.c), but
     nemochonk's own kernels from nemochonk_cuda.dll (nemochonk.c's nc_gpu_load)."""
     return "nemochonk_cuda.dll" if family_id == "nemochonk" else "coli_cuda.dll"
+
+
+def windows_gpu_dll(engine, family_id):
+    """The library this Windows engine loads at run time, by the name compiled into it (doctor.windows_backend_dll):
+    coli_hip.dll for a HIP_DLL=1 build, else windows_cuda_dll's."""
+    try:
+        with open(engine, "rb") as handle:
+            image = handle.read()
+    except OSError:
+        image = b""
+    return "coli_hip.dll" if b"coli_hip.dll" in image else windows_cuda_dll(family_id)
 
 
 def prebuilt_vulkan(family, tc):
@@ -1466,6 +1479,12 @@ def run_environment(backend, engine, family, hw):
     env = {}
     if engine and os.path.dirname(os.path.abspath(engine)) != os.path.abspath(HERE):
         env["COLI_ENGINE_DIR"] = os.path.dirname(os.path.abspath(engine))
+    if backend == "cuda" and engine and host_os() == "win32" and \
+            windows_gpu_dll(engine, family.id if family else "") == "coli_hip.dll":
+        # backend_loader.c binds amdhip64_7.dll only from the folder COLI_HIP_RUNTIME_DIR names: the AMD driver's
+        runtime = setup_components.windows_hip_runtime_dir()
+        if runtime:
+            env["COLI_HIP_RUNTIME_DIR"] = runtime
     if backend == "vulkan":
         env["COLI_VULKAN"] = "1"
         shaders = os.path.join(os.path.dirname(engine), "shaders")

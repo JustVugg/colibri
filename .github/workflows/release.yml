@@ -901,8 +901,91 @@ jobs:
           path: |
             dist/components/colibri-*.tar.gz
             dist/components/colibri-*.json
+  # Windows' AMD engine packages (colibri-engine-<version>-windows-x86_64-rocm-<engine>): the CUDA backend compiled
+  # for ROCm into coli_hip.dll (make hip-dll, the sibling of coli_cuda.dll), one DLL for every Radeon it lists (RDNA3,
+  # Strix Halo, RDNA4), and the engines built with HIP_DLL=1 VK=1, which load it at run time and carry Vulkan beside it.
+  # The runtime is the AMD driver's amdhip64_7.dll (System32): the package carries none, and the setup measures HIP
+  # against Vulkan where it finds that runtime. The compiler is AMD's ROCm SDK for Windows from its Python index.
+  hip-windows:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: MSVC environment (hipcc links coli_hip.dll with the MSVC linker)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ROCm SDK for Windows (hipcc, the HIP headers with rocWMMA, the device libraries)
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/rocm"
+          "$RUNNER_TEMP/rocm/Scripts/python.exe" -m pip install -q --index-url https://repo.amd.com/rocm/whl/gfx1151/ \
+            "rocm[devel]==7.13.0"
+          root=$("$RUNNER_TEMP/rocm/Scripts/python.exe" -c "import pathlib, _rocm_sdk_devel; print(pathlib.Path(_rocm_sdk_devel.__file__).parent.as_posix())")
+          test -f "$root/include/hip/hip_runtime.h" && test -f "$root/include/rocwmma/rocwmma.hpp"
+          echo "HIP_SDK_ROOT=$root" >> "$GITHUB_ENV"
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-shaderc
+      - name: Build coli_hip.dll and the engines that load it
+        shell: msys2 {0}
+        run: |
+          cd c
+          # ROCM_PATH and HIP_PATH of the runner's image must not reach hipcc: --hip-path is the SDK above
+          unset ROCM_PATH HIP_PATH HIP_DEVICE_LIB_PATH
+          make hip-dll HIP_DLL=1 HIP_SDK_ROOT="$HIP_SDK_ROOT" HIP_ARCH="gfx1100 gfx1101 gfx1102 gfx1151 gfx1200 gfx1201"
+          for t in colibri.exe glm53.exe inkling.exe kimi_k3.exe olmoe.exe qwen36.exe qwen38.exe deepseek_v41.exe hy4_flash.exe ergo.exe mimo.exe laya.exe gliner_decide.exe; do
+            make $t HIP_DLL=1 VK=1 XDNA=1
+          done
+      - name: Verify the engines
+        shell: msys2 {0}
+        run: |
+          cd c
+          # the DLL links the HIP runtime by its name and nothing of the SDK; the engines link neither: they load
+          # coli_hip.dll (backend_loader.c, under COLI_HIP_RUNTIME_DIR) and the Vulkan loader at run time
+          deps=$(objdump -p coli_hip.dll | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')
+          echo "coli_hip.dll links: $deps"
+          for d in $deps; do
+            case $d in amdhip64_7.dll|kernel32.dll|api-ms-win-*|vcruntime*.dll|msvcp*.dll|ucrtbase.dll) ;;
+              *) echo "FAIL: coli_hip.dll links $d, which neither the driver nor Windows provides"; exit 1 ;; esac
+          done
+          objdump -p coli_hip.dll | grep -q coli_cuda_ink_ops || { echo "FAIL: coli_hip.dll does not export coli_cuda_ink_ops"; exit 1; }
+          for e in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo laya gliner_decide; do
+            deps=$(objdump -p $e.exe | grep 'DLL Name')
+            if echo "$deps" | grep -qiE 'amdhip|vulkan|coli_hip'; then echo "FAIL: $e.exe links $deps"; exit 1; fi
+          done
+          python3 - <<'PYCHK'
+          import sys
+          from doctor import windows_backend_dll
+          from setup_flow import binary_backends
+          for e in ("colibri", "glm53", "inkling", "kimi_k3", "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash", "ergo", "mimo", "laya", "gliner_decide"):
+              image = open(e + ".exe", "rb").read()
+              if windows_backend_dll(image) != "coli_hip.dll" or binary_backends(e + ".exe") != {"cuda", "vulkan"}:
+                  sys.exit(f"FAIL: {e}.exe is not a HIP_DLL build that loads coli_hip.dll and carries Vulkan")
+          print("OK: the engines load coli_hip.dll and carry Vulkan")
+          PYCHK
+      - name: Engine packages
+        shell: bash
+        run: |
+          python c/tools/release_components.py engine --platform windows-x86_64 --flavor rocm --backends hip,vulkan,cpu \
+            --archs gfx1100,gfx1101,gfx1102,gfx1151,gfx1200,gfx1201 --version ${TAG#v} \
+            --bin-dir c --out dist/components --split
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-windows-x86_64-rocm
+          path: |
+            dist/components/colibri-*.zip
+            dist/components/colibri-*.json
   release:
-    needs: [build, cuda-windows, cuda-linux, cuda-linux-arm, hip-linux]
+    needs: [build, cuda-windows, cuda-linux, cuda-linux-arm, hip-linux, hip-windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
