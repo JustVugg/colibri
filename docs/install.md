@@ -82,6 +82,7 @@ needs the model named and `--yes` before it downloads anything.
 | NVIDIA card, Linux x86-64 or aarch64 (DGX Spark) | CUDA with the runtime linked in (the driver is all it needs), Vulkan beside it |
 | NVIDIA card, Windows | Vulkan and CUDA in one package; the faster on this computer is measured |
 | AMD Radeon, Linux with ROCm | ROCm (HIP) for RDNA2, RDNA3, Strix Halo and RDNA4, Vulkan beside it; the faster is measured |
+| AMD Radeon, Windows with the AMD driver | HIP (coli_hip.dll, on the driver's own runtime) for RDNA3, Strix Halo and RDNA4, Vulkan beside it; the faster is measured |
 | AMD or Intel graphics anywhere else | Vulkan |
 | Apple silicon | Metal |
 | no graphics card | the CPU |

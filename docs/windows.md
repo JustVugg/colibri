@@ -363,6 +363,13 @@ built into a standalone `coli_hip.dll` rather than linked into the host. The
 same `c/backend_cuda.cu` and the same `coli_cuda_*` ABI the Linux HIP path
 already reuses are used unchanged — see [GPU_BACKENDS.md](../GPU_BACKENDS.md).
 
+**Nothing to build with a release.** Every release carries the Windows ROCm engine packages
+(`colibri-engine-<version>-windows-x86_64-rocm-<engine>`): `coli_hip.dll` for RDNA3, Strix Halo and RDNA4
+(gfx1100, gfx1101, gfx1102, gfx1151, gfx1200, gfx1201) and the engines that load it, with Vulkan beside them.
+They run on the HIP runtime the AMD driver installs (`amdhip64_7.dll` in System32), no SDK. `colibri launch` takes
+that package on a Radeon where the driver's runtime is there, sets `COLI_HIP_RUNTIME_DIR` to it, measures HIP
+against Vulkan and keeps the faster. The rest of this section is for building it yourself.
+
 > **Validated end to end on one configuration.** The host resolves and loads
 > `coli_hip.dll`, enforces which HIP runtime that DLL binds to, and has been
 > exercised on real hardware: an AMD Radeon(TM) 8060S Graphics reporting

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 C_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -115,6 +116,40 @@ class Choose(unittest.TestCase):
         pick = sc.choose(index, hw([CARD], VK), Family("qwen38"), platform="linux-x86_64",
                          cuda_engines=("qwen38",), engine="glm53")   # no package carries it
         self.assertIsNone(pick["entry"])
+
+    def test_radeon_measures_hip_against_vulkan(self):
+        # the ROCm package where the HIP runtime answers, Linux (libamdhip64) and Windows (the driver's
+        # amdhip64_7.dll) alike; without it the Vulkan package
+        radeon = {"name": "AMD Radeon(TM) 8060S Graphics", "type": "integrated"}
+        for platform, vk in (("linux-x86_64", VK_PKG), ("windows-x86_64", WIN_VK)):
+            rocm = dict(vk, flavor="rocm", backends=["hip", "vulkan", "cpu"], archive=f"{platform}-rocm")
+            index = dict(INDEX, engines=[rocm, vk])
+            with self.subTest(platform=platform):
+                with unittest.mock.patch.object(sc, "rocm_runtime", return_value=True):
+                    pick = sc.choose(index, hw(None, radeon), Family("qwen38"), platform=platform,
+                                     cuda_engines=("qwen38",))
+                self.assertEqual((pick["entry"]["archive"], pick["backend"], pick["candidates"]),
+                                 (f"{platform}-rocm", "cuda", ["cuda", "vulkan"]))
+                with unittest.mock.patch.object(sc, "rocm_runtime", return_value=False):
+                    pick = sc.choose(index, hw(None, radeon), Family("qwen38"), platform=platform,
+                                     cuda_engines=("qwen38",), igpu_measured=("qwen38",))
+                self.assertEqual((pick["entry"]["flavor"], pick["backend"]), ("vulkan", "vulkan"))
+
+    def test_windows_hip_runtime_is_the_drivers(self):
+        with tempfile.TemporaryDirectory() as root:
+            system = os.path.join(root, "System32")
+            os.makedirs(system)
+            env = {"SystemRoot": root}
+            with unittest.mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("COLI_HIP_RUNTIME_DIR", None)
+                self.assertIsNone(sc.windows_hip_runtime_dir())
+                open(os.path.join(system, "amdhip64_7.dll"), "wb").close()
+                self.assertEqual(sc.windows_hip_runtime_dir(), system)
+                named = os.path.join(root, "sdk")
+                os.makedirs(named)
+                open(os.path.join(named, "amdhip64_7.dll"), "wb").close()
+                os.environ["COLI_HIP_RUNTIME_DIR"] = named   # the one the person named comes first
+                self.assertEqual(sc.windows_hip_runtime_dir(), named)
 
     def test_cuda_asked_where_none_runs(self):
         with self.assertRaises(sc.ComponentError):
@@ -415,6 +450,26 @@ class Install(unittest.TestCase):
                            any("/shaders/" in n for n in z.namelist()))
         self.assertEqual(seen["qwen38"], (["cuda", "vulkan", "cpu"], ["coli_cuda.dll", "coli_cuda_dsv4.dll"], True))
         self.assertEqual(seen["nemochonk"], (["cuda", "cpu"], ["nemochonk_cuda.dll"], False))
+
+    def test_windows_rocm_package_carries_coli_hip(self):
+        """a Windows ROCm package: the engine, coli_hip.dll beside it (HIP_DLL=1), and Vulkan's shaders"""
+        bins = os.path.join(self.tmp.name, "hipbins")
+        os.makedirs(os.path.join(bins, "shaders"))
+        for f in ("qwen38.exe", "coli_hip.dll", "shaders/qmatmul.spv"):
+            with open(os.path.join(bins, f), "wb") as out:
+                out.write(b"MZ " + f.encode())
+        dist = os.path.join(self.tmp.name, "hipdist")
+        subprocess.run([sys.executable, os.path.join(C_DIR, "tools", "release_components.py"), "engine",
+                        "--platform", "windows-x86_64", "--flavor", "rocm", "--backends", "hip,vulkan,cpu",
+                        "--archs", "gfx1151,gfx1201", "--version", "9.9.9", "--bin-dir", bins, "--out", dist, "--split"],
+                       check=True, capture_output=True)
+        with open(os.path.join(dist, "colibri-engine-9.9.9-windows-x86_64-rocm-qwen38.zip.json"), encoding="utf-8") as f:
+            entry = json.load(f)["entry"]
+        with zipfile.ZipFile(os.path.join(dist, entry["archive"])) as z:
+            names = sorted(os.path.basename(n) for n in z.namelist())
+        self.assertEqual((entry["backends"], entry["archs"]), (["hip", "vulkan", "cpu"], ["gfx1151", "gfx1201"]))
+        self.assertIn("coli_hip.dll", names)
+        self.assertIn("qmatmul.spv", names)
 
     def test_manifest_lists_every_file(self):
         archive = os.path.join(self.dist, "colibri-engine-9.9.9-linux-x86_64-vulkan.tar.gz")
