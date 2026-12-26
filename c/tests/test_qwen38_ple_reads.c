@@ -146,6 +146,45 @@ static void run(int bf16) {
         float want = reference(PART0 - 1, d, bf16, m->ple_weight_scale);
         CHECK(!memcmp(&want, &one[d], 4));
     }
+    /* Cross-call reuse, partial-hit runs, boundaries, and concurrent collisions. */
+    size_t per=DIM*sizeof(float)+sizeof(int64_t);
+    q38_ple_hot_init(m,per-1); CHECK(!m->ple_hot.slots);
+    q38_ple_hot_init(m,ROWS*per); CHECK(m->ple_hot.bytes==ROWS*per);
+    m->ple_reads=m->ple_read_bytes=0;
+    CHECK(q38_ple_coalesced(m,pick,5,got));
+    CHECK(m->ple_reads==3 && m->ple_read_bytes==4*DIM*(bf16?2u:1u));
+    CHECK(q38_ple_coalesced(m,pick,5,got));
+    CHECK(m->ple_reads==3 && m->ple_hot.hits==4);
+    q38_ple_row(m,PART0,one); CHECK(m->ple_reads==3);
+    /* Only row 42 is missing from this three-row run. */
+    float adjacent[3*DIM];q38_ple_rows(m,1,0,3,adjacent);
+    CHECK(m->ple_reads==4);
+    if(!bf16){
+        Model *other=calloc(1,sizeof *other);CHECK(other);
+        other->c=m->c;st_init(&other->S,dir);
+        other->ple_part_count=2;other->ple_weight_scale=-m->ple_weight_scale;
+        memcpy(other->ple_part_start,m->ple_part_start,sizeof m->ple_part_start);
+        memcpy(other->ple_part_names,m->ple_part_names,sizeof m->ple_part_names);
+        for(int p=0;p<2;p++)other->ple_parts[p]=st_find(&other->S,other->ple_part_names[p]);
+        q38_ple_hot_init(other,ROWS*per);q38_ple_row(other,PART0,one);
+        CHECK(other->ple_reads==1&&other->ple_hot.hits==0);
+        for(int d=0;d<DIM;d++)CHECK(one[d]==reference(PART0,d,0,other->ple_weight_scale));
+        q38_ple_hot_free(other);st_destroy(&other->S);free(other);
+    }
+    q38_ple_hot_free(m);
+    q38_ple_hot_init(m,per*2+per-1);
+    CHECK(m->ple_hot.slots==2 && m->ple_hot.bytes==per*2);
+    int parallel_bad=0;
+    #pragma omp parallel for reduction(+:parallel_bad) schedule(static)
+    for(int i=0;i<10000;i++){
+        int row=i%ROWS;float out[DIM];q38_ple_row(m,row,out);
+        for(int d=0;d<DIM;d++){
+            float want=reference(row,d,bf16,m->ple_weight_scale);
+            if(memcmp(&want,&out[d],4))parallel_bad++;
+        }
+    }
+    CHECK(!parallel_bad);
+    q38_ple_hot_free(m);
     free(before); free(m->ple_pref); free(m->ple_history);
     st_destroy(&m->S);
     char path[1200]; snprintf(path, sizeof path, "%s/model.safetensors", dir);

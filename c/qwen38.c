@@ -2113,6 +2113,7 @@ static int q38_serve_budget(int np, int max_tok, int max_ctx, int read_only){
 typedef struct {
     double started; uint64_t hits, misses; Q38Timers timers; QtCounters qt;
     uint64_t prefill_hits, prefill_misses; Q38Timers prefill_timers; QtCounters prefill_qt;
+    int cached_tokens;
 } Q38ReqClock;
 
 static QtCounters q38_qt_delta(const QtCounters *after,const QtCounters *before){
@@ -2816,7 +2817,7 @@ static int q38_psd_on(Model *m){
         static const char *knobs[]={"COLI_CUDA","COLI_CUDA_CHAIN","COLI_VULKAN","COLI_VK_CHAIN","Q38_TRUNK_GPU","Q38_DN_GPU",
                                     "Q38_EXPERT_INT4","Q38_EXPERT_INT2","Q38_EXPERT_LOWBIT","Q38_TRUNK_CPU_INT8",
                                     "Q38_TRUNK_CPU_INT4","Q38_TRUNK_MIN_KB","Q38_FP8_KERNEL","Q38_NATIVE_FP8",
-                                    "Q38_NATIVE_BF16","Q38_PREFILL_BATCH","Q38_MTP","Q38_KV","GQ_EXACT","Q38_ILV16",
+                                    "Q38_NATIVE_BF16","Q38_PREFILL_BATCH","Q38_ROUTER_AVX2","Q38_MTP","Q38_KV","GQ_EXACT","Q38_ILV16",
                                     "Q38_MOE_GROUPED","Q38_TRUNK_INT4_HEAD"};
         for(size_t k=0;k<sizeof knobs/sizeof *knobs;k++){
             const char *v=getenv(knobs[k]);
@@ -3452,7 +3453,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         if(ctl.control==3)coli_serve_write_error(stdout,q->id,"CANCELLED");
         else{
             ColiServeDone done={0,0.0,0.0,rss_gb(),np,0};
-            coli_serve_write_done(stdout,q->id,&done);
+            coli_serve_write_done_cached(stdout,q->id,&done,reuse);
         }
         fflush(stdout);
         q38_vision_detach(m);   /* a picture's positions and rows must not reach the next request */
@@ -3483,6 +3484,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if(m->draft_vocab)draft_vocab_begin(m->draft_vocab,ids,np,reuse);
     /* the prompt has been read: what follows is the decode's share of the request */
     clk->prefill_hits=m->hits; clk->prefill_misses=m->miss; clk->prefill_timers=m->timers;
+    clk->cached_tokens=reuse;
     qt_counters(&clk->prefill_qt);
     q38_pf_mark("serve start done",np,0);
     *ids_out=ids; *np_out=np; *lo_out=lo;
@@ -3505,6 +3507,18 @@ static int serve_one_turn(Model *m, ServeReq *q){
     /* Q38_MTP=1: the head drafts and a verify forward checks it; every token
      * is still sampled from the exact logits below, greedy or not. */
     Q38Spec spec=q38_spec_begin(m,ids,np);
+    /* Device chains may update IK without visiting CPU attention. */
+    int cache_index=q38_env_bool("Q38_QSA_CACHE",0) && !spec.on;
+#ifdef COLI_VULKAN
+    if(g_vk_chain)cache_index=0;
+#endif
+#ifdef COLI_CUDA
+    if(g_cuda_chain)cache_index=0;
+#endif
+#ifdef Q38_METAL
+    cache_index=0;
+#endif
+    if(cache_index)q38_index_begin(m,np,q->max_tok);
     spec.greedy=q->temp<=0.f&&q->logprobs<=0;   /* every pick the argmax and nothing else read: a step's pick may come without its logits */
     int picked=-1;
     double first_token_at=0.0,last_token_at=0.0;
@@ -3556,6 +3570,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
         lo = q38_spec_step(m, &spec, tk, np+s, q->max_tok-1-s);
         picked = lo ? spec.next_tok : -1;
     }
+    q38_index_end(m);
     q38_spec_end(m, &spec);
     /* I vettori dell'immagine valgono per QUESTO turno soltanto: lasciarli
      * agganciati farebbe rispondere la richiesta successiva sulla foto
@@ -3576,7 +3591,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
     Q38Timers timers=q38_tm_delta(&m->timers,&timers_before);
     ColiServeDone done={gen,q38_decode_rate(gen,decode_s),
                         q38_cache_hit_percent(hits,misses),rss_gb(),np,limited};
-    coli_serve_write_done(stdout,q->id,&done);
+    coli_serve_write_done_cached(stdout,q->id,&done,clk.cached_tokens);
     /* Stable dashboard contract.  Disk service and synchronous miss wait
      * intentionally overlap; all finer Qwen phases remain available through
      * COLI_TIMERS=1 without widening the shared frame. */
@@ -3706,7 +3721,7 @@ static void q38_mux_finish(Model *m,Q38MuxReq *r){
     Q38Timers timers=q38_tm_delta(&m->timers,&r->clk.timers);
     ColiServeDone done={r->gen,q38_decode_rate(r->gen,decode_s),
                         q38_cache_hit_percent(hits,misses),rss_gb(),r->np,r->limited};
-    coli_serve_write_done(stdout,r->q.id,&done);
+    coli_serve_write_done_cached(stdout,r->q.id,&done,r->clk.cached_tokens);
     char profile[256];int profile_bytes=q38_format_prof(profile,sizeof profile,wall_s,r->np,r->gen,&timers);
     if(profile_bytes>0)fwrite(profile,1,(size_t)profile_bytes,stdout);
     else fprintf(stderr,"[qwen38] internal error: PROF frame overflow\n");
@@ -5194,6 +5209,8 @@ static int qwen38_segment_engine_open(
         return coli_segment_adapter_error(error,error_size,
             "Qwen3.8 Segment checkpoint has an unsupported expert layout");
     }
+    /* Keep the expert capacity promised by the Segment budget. PLE can use
+     * the remainder after reserving those slots and their fixed scales. */
     if(q38_segment_cache_capacity(bytes_per_capacity,fixed_scale_bytes,
                                   e->model.c.experts,
                                   options->memory_limit_bytes,&cap)){
@@ -5206,6 +5223,12 @@ static int qwen38_segment_engine_open(
         return coli_segment_adapter_error(error,error_size,
             "out of memory sizing Qwen3.8 Segment expert cache");
     }
+    uint64_t ple_available = SIZE_MAX;
+    if (options->memory_limit_bytes) {
+        ple_available = options->memory_limit_bytes - fixed_scale_bytes
+                      - (uint64_t)cap * bytes_per_capacity;
+    }
+    q38_ple_hot_configure(&e->model, ple_available);
     e->model.max_t=(int)e->context_tokens; e->model.kv_cap=(int)e->context_tokens;
     memset(capabilities,0,sizeof(*capabilities)); capabilities->struct_size=sizeof(*capabilities);
     capabilities->abi_version=COLI_SEGMENT_ABI_VERSION;
