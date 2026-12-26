@@ -336,6 +336,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **macOS engine packages start without Homebrew's libomp** (#3566). The engines loaded
+  `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
+  now puts that library in each engine package and points the engines at it, and stops the
+  release on any other library that is not the system's.
 - **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
   own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
   the launch kept the first one. The trials now run on 127.0.0.1.
