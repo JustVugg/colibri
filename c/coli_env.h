@@ -359,7 +359,9 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_QSA_TC", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL}, /* A prompt chunk's indexer scores on the tensor cores (3xTF32) where the indexer is 4 heads of 128; 0: FP32 tiles. */
     {"COLI_CUDA_QSA_TILES", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_QX_CACHE", CE_BOOL, CE_QWEN, 0, NULL}, /* Reuse quantized activations across eligible projections. Defaults to the active profile. */
+    {"COLI_CUDA_RELATTN_FAST", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_GQA", CE_BOOL, CE_INKLING, 0, NULL},
+    {"COLI_CUDA_RELATTN_GQA3_TILES", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_SPLIT", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},

@@ -2466,4 +2466,413 @@ ccg_relattn_pf_slid_h_k(const float *__restrict__ q, const __half *kc, const __h
         }
     }
 }
+
+/* ---- the launchers ------------------------------------------------------------------------------- */
+
+static unsigned g_cc_relattn_carve_set = 0;
+static unsigned g_cc_relattn_glob_long_ok = 0;
+static unsigned g_cc_relattn_glob_long_h_ok = 0;
+static inline void cc_relattn_carve_init(CcCtx *c) {
+    if (!c || c->major < 8) return;
+    if (c->device >= 0 && c->device < 32 && !(g_cc_relattn_carve_set & (1u << c->device))) {
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_h_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_h_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_h_k<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<16, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<8,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<4,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<16, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<8,  __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_ink2_relattn_pf_k<4,  __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_ring_k<8, true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_ring_k<4, true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_ring_k<8, false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_ring_k<4, false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<false, false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<true,  false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<false, true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<true,  true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<false, false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_glob_k<true,  false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true,  false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true,  true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true,  false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  false, false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  true,  false, float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  false, true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  true,  true,  float>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  false, false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(ccg_relattn_pf_slid_k<8,  128, 3, 138, 9,  true,  false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<false, float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)sizeof(CcRelAttnGlobalLongSmem)) == cudaSuccess &&
+            cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<false, float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess &&
+            cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<true, float>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)sizeof(CcRelAttnGlobalLongSmem)) == cudaSuccess &&
+            cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<true, float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess) {
+            g_cc_relattn_glob_long_ok |= 1u << c->device;
+        }
+        if (cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<false, __half>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)sizeof(CcRelAttnGlobalLongSmem)) == cudaSuccess &&
+            cudaFuncSetAttribute(ccg_relattn_pf_glob_long_k<false, __half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) == cudaSuccess) {
+            g_cc_relattn_glob_long_h_ok |= 1u << c->device;
+        }
+        (void)cudaGetLastError();
+        g_cc_relattn_carve_set |= 1u << c->device;
+    }
+}
 #endif
+
+static int cc_relattn_adec_ensure(CcCtx *c, size_t need) {
+    if (need <= c->adec_bytes) return 1;
+    if (c->adec) {
+        if (c->adec_n_old == 4) { if (!cc_ok(c, cudaStreamSynchronize(c->stream), "relattn scratch")) return 0; cc_adec_reap(c); }
+        c->adec_old[c->adec_n_old++] = c->adec;
+    }
+    c->adec = nullptr; c->adec_bytes = 0;
+    size_t want = need + need / 2;
+    if (cudaMalloc((void **)&c->adec, want) == cudaSuccess) { c->adec_bytes = want; return 1; }
+    c->adec = nullptr; (void)cudaGetLastError();
+    return 0;
+}
+
+static int cc_relattn_impl(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *q8_out, CcBuf *kvs, CcBuf *r, CcBuf *relp,
+                           CcBuf *tau, CcBuf *gate, CcBuf *pos_dev, const CcRelAttn *p, int force_split, int nc_grid) {
+    CcCtx *c = live();
+    if (!c || !p || p->hd > 256 || p->hd < 1 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
+    if (p->S <= 0) return 1;
+    const float *gp = gate ? fp(gate) : nullptr;
+    const int *pdp = pos_dev ? (const int *)fp(pos_dev) : nullptr;
+    const __half *kch = (const __half *)fp(kc), *vch = (const __half *)fp(vc);
+    uint4 *q8p = nullptr;
+    float *gdxp = nullptr;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (q8_out && p->S == 1 && p->hd == 128) {
+        const size_t q8_need = (size_t)ccg_bd_xq_row(p->H * 128) * 16 + (size_t)(p->H * 4) * 4;
+        if (q8_out->bytes >= q8_need) {
+            q8p = (uint4 *)fpw(q8_out);
+            gdxp = reinterpret_cast<float *>(q8p + (size_t)ccg_bd_xq_row(p->H * 128));
+        }
+    }
+#endif
+    const int split = cc_relattn_split();
+    const int nmax_dev = p->window > 0 ? p->window : p->pos_base + p->S;
+    const int nc_dev = (nmax_dev + 127) / 128;
+    const int do_split = force_split >= 0 ? force_split : (split && p->S <= 8 && nc_dev >= 2);
+    /* Tests can compare tiled GQA-3 attention with the plain GQA-3 kernels on the same card. */
+    static int fast_on = -1, tiled = 1;
+    if (fast_on < 0 || ink2_sw_test()) {
+        fast_on = ink2_sw_on(getenv("COLI_CUDA_RELATTN_FAST"));
+        tiled = ink2_sw_test() ? ink2_sw_on(getenv("COLI_CUDA_RELATTN_GQA3_TILES")) : 1;
+    }
+    int fast_gqa3 = 0;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    fast_gqa3 = fast_on && c->major == 8 && c->minor == 9 && p->hd == 128 && p->d_rel == 16 &&
+                p->H == p->KVH * 3 && p->ext > 0 &&
+                (((p->q_off | p->q_row | p->o_off | p->o_row | p->k_off | p->v_off | p->ks_off | p->vs_off | p->kv_row) & 3) == 0) &&
+                ((((uintptr_t)fp(q) | (uintptr_t)fp(kc) | (uintptr_t)fp(vc) | (uintptr_t)fp(kvs) | (uintptr_t)fpw(o) | (uintptr_t)gp) & 15) == 0);
+    if (fast_gqa3) cc_relattn_carve_init(c);
+#endif
+    if (q8_out && (!fast_gqa3 || !q8p)) return -1;
+    if (do_split) {
+        const int nact = p->window > 0 && p->window < p->pos_base + p->S ? p->window : p->pos_base + p->S;
+        const int nc = nc_grid > 0 ? nc_grid : (fast_on ? (nact > 0 ? (nact + 127) / 128 : 1) : nc_dev);
+        const size_t need = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
+        if (cc_relattn_adec_ensure(c, need) && c->adec) {
+            if (g_cc_rel16)
+                coli_launch(ccg_relattn_k<__half>, dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), 128, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p, c->adec);
+            else
+                coli_launch(ccg_relattn_k<float>, dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), 128, 0, c->stream,
+                            fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p, c->adec);
+            coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), p->hd <= 128 ? 128u : 256u, 0, c->stream,
+                        (const float *)c->adec, fp(tau), fpw(o), gp, *p, nc);
+            return launched(c, "relattn split");
+        }
+    }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (fast_gqa3) {
+        if (tiled && p->S > 64) {
+            const bool no_slide = (p->window <= 0) || (p->pos_base + p->S <= p->window);
+            const bool lpt_grid = (p->pos_base == 0);
+            if (no_slide) {
+                const bool long_ok = c->device >= 0 && c->device < 32 &&
+                                    ((g_cc_rel16 ? g_cc_relattn_glob_long_h_ok : g_cc_relattn_glob_long_ok) & (1u << c->device));
+                if (long_ok && p->S > 512 && p->pos_base >= 2048) {
+                    if (g_cc_rel16)
+                        coli_launch((ccg_relattn_pf_glob_long_k<false, __half>), dim3((unsigned)((p->S + 35) / 36), (unsigned)p->KVH), 384,
+                                    sizeof(CcRelAttnGlobalLongSmem), c->stream,
+                                    fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    else
+                        coli_launch((ccg_relattn_pf_glob_long_k<false, float>), dim3((unsigned)((p->S + 35) / 36), (unsigned)p->KVH), 384,
+                                    sizeof(CcRelAttnGlobalLongSmem), c->stream,
+                                    fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    return launched(c, "relattn pf glob long");
+                }
+                const unsigned nqt16 = (unsigned)((p->S + 15) / 16);
+                if (lpt_grid) {
+                    if (g_cc_rel16)
+                        coli_launch((ccg_relattn_pf_glob_k<true, false, __half>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                    fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    else
+                        coli_launch((ccg_relattn_pf_glob_k<true, false, float>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                    fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                } else {
+                    if (g_cc_rel16)
+                        coli_launch((ccg_relattn_pf_glob_k<false, false, __half>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                    fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    else
+                        coli_launch((ccg_relattn_pf_glob_k<false, false, float>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                    fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                }
+                return launched(c, "relattn pf glob");
+            }
+            if (p->S <= 200) {
+                const unsigned nqt8 = (unsigned)((p->S + 7) / 8);
+                if (lpt_grid) {
+                    if (g_cc_rel16)
+                        coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, true, false, __half>), dim3((unsigned)p->KVH, nqt8), 128, 0, c->stream,
+                                    fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    else
+                        coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, true, false, float>), dim3((unsigned)p->KVH, nqt8), 128, 0, c->stream,
+                                    fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                } else {
+                    if (g_cc_rel16)
+                        coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, false, false, __half>), dim3(nqt8, (unsigned)p->KVH), 128, 0, c->stream,
+                                    fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                    else
+                        coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, false, false, float>), dim3(nqt8, (unsigned)p->KVH), 128, 0, c->stream,
+                                    fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                }
+                return launched(c, "relattn pf slid mt8");
+            }
+            const unsigned nqt16 = (unsigned)((p->S + 15) / 16);
+            if (lpt_grid) {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true, false, __half>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true, false, float>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+            } else {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, false, __half>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, false, float>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+            }
+            return launched(c, "relattn pf slid mt16");
+        }
+        if (p->S > 512) {
+            if (g_cc_rel16) coli_launch((ccg_ink2_relattn_pf_k<16, __half>), dim3((unsigned)((p->S + 15) / 16), (unsigned)p->KVH), 512, 0, c->stream, fp(q), kch, vch, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+            else            coli_launch((ccg_ink2_relattn_pf_k<16, float>),  dim3((unsigned)((p->S + 15) / 16), (unsigned)p->KVH), 512, 0, c->stream, fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+        } else if (p->S > 64) {
+            if (g_cc_rel16) coli_launch((ccg_ink2_relattn_pf_k<8, __half>), dim3((unsigned)((p->S + 7) / 8), (unsigned)p->KVH), 256, 0, c->stream, fp(q), kch, vch, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+            else            coli_launch((ccg_ink2_relattn_pf_k<8, float>),  dim3((unsigned)((p->S + 7) / 8), (unsigned)p->KVH), 256, 0, c->stream, fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+        } else {
+            if (g_cc_rel16) coli_launch((ccg_ink2_relattn_pf_k<4, __half>), dim3((unsigned)((p->S + 3) / 4), (unsigned)p->KVH), 128, 0, c->stream, fp(q), kch, vch, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+            else            coli_launch((ccg_ink2_relattn_pf_k<4, float>),  dim3((unsigned)((p->S + 3) / 4), (unsigned)p->KVH), 128, 0, c->stream, fp(q), fp(kc), fp(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), gp, *p);
+        }
+        return launched(c, "relattn pf gqa3");
+    }
+#endif
+    if (g_cc_rel16)
+        coli_launch(ccg_relattn_k<__half>, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream, fp(q), kch, vch, fpw(o), fp(kvs),
+                    fp(r), fp(relp), fp(tau), gp, *p, (float *)nullptr);
+    else
+        coli_launch(ccg_relattn_k<float>, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream, fp(q), fp(kc), fp(vc), fpw(o), fp(kvs),
+                    fp(r), fp(relp), fp(tau), gp, *p, (float *)nullptr);
+    return launched(c, "relattn");
+}
+
+static int cc_relattn_gated(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau, CcBuf *gate, const CcRelAttn *p) {
+    return cc_relattn_impl(q, kc, vc, o, nullptr, kvs, r, relp, tau, gate, nullptr, p, -1, 0);
+}
+
+static int cc_ink2_relattn_pf(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kc_new, CcBuf *vc_new, CcBuf *o,
+                              CcBuf *r, CcBuf *relp, CcBuf *tau, CcBuf *gate, const CcRelAttn *p) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = live();
+    if (!c || !p || !q || !kc || !vc || !kc_new || !vc_new || !o || !r || !relp || !tau ||
+        p->hd != 128 || p->d_rel != 16 || p->KVH < 1 || p->H != p->KVH * 3 || p->ext <= 0 || p->cap < 1) return 0;
+    if (p->S <= 0) return 1;
+    const float *gp = gate ? fp(gate) : nullptr;
+    if ((((p->q_off | p->q_row | p->o_off | p->o_row | p->k_off | p->v_off) & 3) != 0) ||
+        (g_cc_rel16 && (((p->ks_off | p->vs_off | p->kv_row) & 3) != 0)) ||
+        ((((uintptr_t)fp(q) | (uintptr_t)fp(kc) | (uintptr_t)fp(vc) | (uintptr_t)fp(kc_new) |
+           (uintptr_t)fp(vc_new) | (uintptr_t)fpw(o) | (uintptr_t)gp) & 15) != 0)) return 0;
+    if (c->major >= 8) cc_relattn_carve_init(c);
+    const bool no_slide = (p->window <= 0) || (p->pos_base + p->S <= p->window);
+    const bool lpt_grid = (p->pos_base == 0);
+    const bool use_tc = ink2_prefill_conv_kv_on();
+    const __half *kch = (const __half *)fp(kc), *vch = (const __half *)fp(vc);
+    auto maybe_disc4 = [&]() {
+        const int d_on = 0;
+        if (!d_on || !ink2_prefill_super_batch_on() || p->S < 1024 || c->major < 8) return;
+        auto align_r = [](void *ptr, size_t bytes, char **po, size_t *no) {
+            const uintptr_t a0 = ((uintptr_t)ptr + 127u) & ~(uintptr_t)127u;
+            const uintptr_t a1 = ((uintptr_t)ptr + bytes) & ~(uintptr_t)127u;
+            *po = reinterpret_cast<char *>(a0);
+            *no = (a1 > a0) ? (size_t)((a1 - a0) >> 7) : 0u;
+        };
+        char *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
+        size_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+        const size_t q_b = (size_t)p->S * (size_t)(p->H * p->hd) * sizeof(float);
+        const size_t r_b = (size_t)p->S * (size_t)(p->H * p->d_rel) * sizeof(float);
+        align_r((void *)(fp(q) + p->q_off), q_b, &p0, &n0);
+        if (gate) align_r((void *)(fp(gate) + p->o_off), q_b, &p1, &n1);
+        align_r((void *)(fp(r) + p->r_off), r_b, &p2, &n2);
+        if (g_cc_rel16 && kc_new == vc_new) {
+            const size_t kvs_b = ((size_t)p->vs_off + (size_t)p->S * (size_t)p->kv_row) * sizeof(float);
+            align_r((void *)fp(kc_new), kvs_b, &p3, &n3);
+        }
+        const size_t tot = n0 + n1 + n2 + n3;
+        if (tot > 0) {
+            unsigned gx = (unsigned)((tot + 255u) >> 8);
+            if (gx > 1024u) gx = 1024u;
+            coli_launch(ccg_ink2_discard_l2_4_k, gx, 256, 0, c->stream, p0, n0, p1, n1, p2, n2, p3, n3);
+        }
+    };
+    if (use_tc && p->S > 64 && c->major >= 8 && c->device >= 0 && c->device < 32) {
+        const bool kv_stage = g_cc_rel16 && (((p->k_off | p->v_off) & 7) == 0) && ink2_prefill_fp16_stage_on();
+        if (no_slide) {
+            if (kv_stage && !lpt_grid) {
+                const unsigned nqt16 = (unsigned)((p->S + 15) / 16);
+                coli_launch(ccg_relattn_pf_glob_h_k<false>, dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                maybe_disc4();
+                return launched(c, "ink2 relattn pf glob h");
+            }
+            const bool long_ok = ((g_cc_rel16 ? g_cc_relattn_glob_long_h_ok : g_cc_relattn_glob_long_ok) & (1u << c->device)) != 0;
+            if (long_ok && p->S > 512 && p->pos_base >= 2048) {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_glob_long_k<false, __half>), dim3((unsigned)((p->S + 35) / 36), (unsigned)p->KVH), 384,
+                                sizeof(CcRelAttnGlobalLongSmem), c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_glob_long_k<true, float>), dim3((unsigned)((p->S + 35) / 36), (unsigned)p->KVH), 384,
+                                sizeof(CcRelAttnGlobalLongSmem), c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                maybe_disc4();
+                return launched(c, "ink2 relattn pf glob long");
+            }
+            const unsigned nqt16 = (unsigned)((p->S + 15) / 16);
+            if (lpt_grid) {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_glob_k<true, false, __half>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_glob_k<true, true, float>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            } else {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_glob_k<false, false, __half>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_glob_k<false, true, float>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            }
+            maybe_disc4();
+            return launched(c, "ink2 relattn pf glob");
+        }
+        if (p->S <= 200) {
+            const unsigned nqt8 = (unsigned)((p->S + 7) / 8);
+            if (lpt_grid) {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, true, false, __half>), dim3((unsigned)p->KVH, nqt8), 128, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, true, true, float>), dim3((unsigned)p->KVH, nqt8), 128, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            } else {
+                if (g_cc_rel16)
+                    coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, false, false, __half>), dim3(nqt8, (unsigned)p->KVH), 128, 0, c->stream,
+                                fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+                else
+                    coli_launch((ccg_relattn_pf_slid_k<8, 128, 3, 138, 9, false, true, float>), dim3(nqt8, (unsigned)p->KVH), 128, 0, c->stream,
+                                fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            }
+            maybe_disc4();
+            return launched(c, "ink2 relattn pf slid mt8");
+        }
+        const unsigned nqt16 = (unsigned)((p->S + 15) / 16);
+        if (kv_stage) {
+            if (lpt_grid)
+                coli_launch(ccg_relattn_pf_slid_h_k<true>, dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            else
+                coli_launch(ccg_relattn_pf_slid_h_k<false>, dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            maybe_disc4();
+            return launched(c, "ink2 relattn pf slid h");
+        }
+        if (lpt_grid) {
+            if (g_cc_rel16)
+                coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true, false, __half>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            else
+                coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, true, true, float>), dim3((unsigned)p->KVH, nqt16), 256, 0, c->stream,
+                            fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+        } else {
+            if (g_cc_rel16)
+                coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, false, __half>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                            fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+            else
+                coli_launch((ccg_relattn_pf_slid_k<16, 256, 2, 146, 17, false, true, float>), dim3(nqt16, (unsigned)p->KVH), 256, 0, c->stream,
+                            fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+        }
+        maybe_disc4();
+        return launched(c, "ink2 relattn pf slid mt16");
+    }
+    if (p->S > 64) {
+        if (g_cc_rel16)
+            coli_launch((ccg_relattn_pf_ring_k<8, false, __half>), dim3((unsigned)((p->S + 7) / 8), (unsigned)p->KVH), 256, 0, c->stream,
+                        fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+        else
+            coli_launch((ccg_relattn_pf_ring_k<8, true, float>), dim3((unsigned)((p->S + 7) / 8), (unsigned)p->KVH), 256, 0, c->stream,
+                        fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+    } else {
+        if (g_cc_rel16)
+            coli_launch((ccg_relattn_pf_ring_k<4, false, __half>), dim3((unsigned)((p->S + 3) / 4), (unsigned)p->KVH), 128, 0, c->stream,
+                        fp(q), kch, vch, fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+        else
+            coli_launch((ccg_relattn_pf_ring_k<4, true, float>), dim3((unsigned)((p->S + 3) / 4), (unsigned)p->KVH), 128, 0, c->stream,
+                        fp(q), fp(kc), fp(vc), fpw(o), fp(kc_new), fp(vc_new), fp(r), fp(relp), fp(tau), gp, *p);
+    }
+    return launched(c, "ink2 relattn pf ring");
+#else
+    (void)q; (void)kc; (void)vc; (void)kc_new; (void)vc_new; (void)o; (void)r; (void)relp; (void)tau; (void)gate; (void)p; return 0;
+#endif
+}
+
+static int cc_ink2_relattn_qr_f16o_pf(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kc_new, CcBuf *vc_new, CcBuf *o,
+                                      CcBuf *r, CcBuf *relp, CcBuf *tau, CcBuf *gate, const CcRelAttn *p,
+                                      int qc_off, int rc_off, float qk_thr, float rel_thr, int o_is_f16) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = live();
+    if (!c || !p || !q || !kc || !vc || !kc_new || !vc_new || !o || !r || !relp || !tau ||
+        qc_off < 0 || rc_off < 0 ||
+        p->hd != 128 || p->d_rel != 16 || p->KVH < 1 || p->H != p->KVH * 3 || p->ext <= 0 || p->cap < 1) return 0;
+    if (p->S <= 0) return 1;
+    const float *gp = gate ? fp(gate) : nullptr;
+    const bool align_ok = (((p->q_off | p->q_row | p->o_off | p->o_row | p->k_off | p->v_off) & 3) == 0) &&
+                          (!g_cc_rel16 || (((p->ks_off | p->vs_off | p->kv_row) & 3) == 0)) &&
+                          ((((uintptr_t)fp(q) | (uintptr_t)fp(kc) | (uintptr_t)fp(vc) | (uintptr_t)fp(kc_new) |
+                             (uintptr_t)fp(vc_new) | (uintptr_t)fpw(o) | (uintptr_t)gp) & 15) == 0);
+    if (!align_ok) return 0;
+    return cc_ink2_qr_clip_pf(q, r, relp, p->S, p->H, qc_off, rc_off, qk_thr, rel_thr) &&
+           cc_ink2_relattn_pf(q, kc, vc, kc_new, vc_new, o, r, relp, tau, gate, p);
+#else
+    (void)q; (void)kc; (void)vc; (void)kc_new; (void)vc_new; (void)o; (void)r; (void)relp; (void)tau; (void)gate; (void)p;
+    (void)qc_off; (void)rc_off; (void)qk_thr; (void)rel_thr; (void)o_is_f16; return 0;
+#endif
+}
+
+static int cc_ink2_relattn_qr_pf(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kc_new, CcBuf *vc_new, CcBuf *o,
+                                 CcBuf *r, CcBuf *relp, CcBuf *tau, CcBuf *gate, const CcRelAttn *p,
+                                 int qc_off, int rc_off, float qk_thr, float rel_thr) {
+    return cc_ink2_relattn_qr_f16o_pf(q, kc, vc, kc_new, vc_new, o, r, relp, tau, gate, p, qc_off, rc_off, qk_thr, rel_thr, 0);
+}
