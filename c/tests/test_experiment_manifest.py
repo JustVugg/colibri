@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from experiment_manifest import main, validate
+from experiment_manifest import input_digest, main, validate
 
 
 def run(config, speeds):
@@ -38,6 +38,49 @@ def manifest():
         "trial": run({"PIPE_WORKERS": "2", "DIRECT": "1"}, [1.2, 1.3, 1.4]),
         "outcome": "improvement",
     }
+
+
+class InputDigestTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.roles = ("source", "executable", "config", "fixture", "environment", "header")
+        self.inputs = [f"{name}={self.root / name}" for name in self.roles]
+        for name in self.roles:
+            (self.root / name).write_bytes(name.encode())
+
+    def test_digest_ignores_location_order_and_unrelated_edits(self):
+        expected = input_digest(self.inputs)
+        (self.root / "README.md").write_text("unrelated", encoding="utf-8")
+        moved = self.root / "other=checkout"
+        moved.mkdir()
+        bindings = []
+        for name in reversed(self.roles):
+            (self.root / name).rename(moved / name)
+            bindings.append(f"{name}={moved / name}")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["--input-digest", *bindings]), 0)
+        self.assertEqual(out.getvalue(), expected + "\n")
+
+    def test_digest_binds_each_file_and_its_role(self):
+        before = input_digest(self.inputs)
+        self.assertRegex(before, r"^[0-9a-f]{64}$")
+        for name in self.roles:
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\x00")
+                self.assertNotEqual(input_digest(self.inputs), before)
+                path.write_bytes(original)
+        self.assertNotEqual(input_digest(self.inputs[:-1] + [f"other={self.root / 'header'}"]), before)
+
+    def test_incomplete_or_ambiguous_inputs_do_not_produce_a_digest(self):
+        for inputs in (self.inputs[1:], self.inputs + self.inputs[:1],
+                       self.inputs + ["broken"], self.inputs + [f"dir={self.root}"],
+                       self.inputs + [f"extra={self.root / 'absent'}"]):
+            with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                input_digest(inputs)
 
 
 class ExperimentManifestTest(unittest.TestCase):
