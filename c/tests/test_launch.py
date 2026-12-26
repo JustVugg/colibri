@@ -5,10 +5,12 @@ import argparse
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 C_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, C_DIR)
@@ -250,6 +252,75 @@ class LaunchWords(unittest.TestCase):
         self.assertEqual([c[0] for c in v.calls], ["engine", "model", "model", "settings", "measure"])
         self.assertEqual(v.calls[2][1], 25.0)
         self.assertTrue(v.calls[0][2])
+
+
+class Tunnel(unittest.TestCase):
+    """stop_tunnel() stops the cloudflared start_tunnel() started, and nothing else (#3572)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        env = mock.patch.dict(os.environ, {"COLI_SETUP_HOME": self.dir})
+        env.start()
+        self.addCleanup(env.stop)
+        os.makedirs(launch.presets_dir())
+
+    def other_process(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def write_pid(self, pid, written=None):
+        with open(launch.tunnel_pidfile(), "w") as f:
+            f.write(str(pid))
+        if written is not None:
+            os.utime(launch.tunnel_pidfile(), (written, written))
+
+    def test_a_reused_pid_is_left_alone(self):
+        proc = self.other_process()
+        self.write_pid(proc.pid, time.time() - 3600)   # the tunnel's, an hour before this process started
+        self.assertFalse(launch.stop_tunnel())
+        self.assertIsNone(proc.poll())
+        self.assertFalse(os.path.exists(launch.tunnel_pidfile()))
+
+    @unittest.skipIf(os.name == "nt", "Windows goes by the process's start time")
+    def test_a_process_that_is_not_cloudflared_is_left_alone(self):
+        proc = self.other_process()
+        self.write_pid(proc.pid)
+        self.assertFalse(launch.stop_tunnel())
+        self.assertIsNone(proc.poll())
+
+    def test_a_tunnel_that_is_gone(self):
+        proc = self.other_process()
+        proc.kill()
+        proc.wait()
+        self.write_pid(proc.pid)
+        self.assertFalse(launch.stop_tunnel())
+        self.assertFalse(os.path.exists(launch.tunnel_pidfile()))
+
+    @unittest.skipIf(os.name == "nt", "the stand-in is a script with a #! line")
+    def test_the_running_tunnel_is_stopped(self):
+        exe = os.path.join(self.dir, "cloudflared")
+        with open(exe, "w") as f:
+            f.write(f"#!{sys.executable}\nimport time\n"
+                    "print('https://a-b.trycloudflare.com', flush=True)\ntime.sleep(60)\n")
+        os.chmod(exe, 0o755)
+        started = []
+        popen = subprocess.Popen
+
+        def record(*args, **kw):
+            started.append(popen(*args, **kw))
+            self.addCleanup(started[-1].wait)
+            self.addCleanup(started[-1].kill)
+            return started[-1]
+        with mock.patch.object(launch.shutil, "which", lambda name: exe), \
+                mock.patch.object(launch.subprocess, "Popen", record):
+            self.assertEqual(launch.start_tunnel(8000), ("https://a-b.trycloudflare.com", None))
+        self.assertTrue(launch.stop_tunnel())
+        self.assertEqual(started[0].wait(10), -15)
+        self.assertFalse(os.path.exists(launch.tunnel_pidfile()))
 
 
 class Connect(unittest.TestCase):
