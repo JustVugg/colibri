@@ -44,6 +44,16 @@ static inline int ink2_prefill_dev_route_on(void) {
     return v;
 }
 
+/* Shared prefill and decode must agree on the expert layout for the life of the table. */
+static inline int ink2_shared_tiles_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) {
+        const char *e = getenv("COLI_CUDA_INK2_SHARED_TILES"), *legacy = getenv("COLI_CUDA_INK2_LEGACY");
+        v = ink2_sw_on(e) && !(legacy && *legacy == '1') && ink2_sw_on(getenv("COLI_CUDA_MOE_NV4"));
+    }
+    return v;
+}
+
 /* ---- the projections and the convolutions -------------------------------------------------------- */
 
 /* COLI_CUDA_INK2_PREFILL_BF16=0: the chain's f32 matrices (router, sinks, dynamic taps, loop gates) without

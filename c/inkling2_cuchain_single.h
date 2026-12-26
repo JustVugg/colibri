@@ -128,6 +128,33 @@ static int ink2cc_dconv_oop(Ink2CuChain *ch, Model *m, int i, int v, int bank, C
     int ok = (rwp == 1) ? 1 : cc_matmul(ch->t_wp[bank][i], xin, 0, ch->dyn, 0, n);
     return ok && cc_ink2_dconv_pf(xbuf, ch->dyn, ch->prm, ch->rings, ybuf, &p);
 }
+/* The projected K and V are in ctx until attention consumes the convolved
+ * rows in kvs. No change of the attention weights, cache format or stride. */
+static int ink2cc_kv_oop(Ink2CuChain *ch, Model *m, int i, int v, int n) {
+    const Cfg *c = &m->c;
+    const int kvo = L_KV(c, i) * L_HD(c, i);
+    const size_t vs = ch->vs_off;
+    if (c->local[i])
+        return ink2cc_sconv_oop(ch, ch->ctx, 0, ch->kvs, 0, NULL, NULL, 0, 0, 0, n, kvo, 0, i, v, c) &&
+               ink2cc_sconv_oop(ch, ch->ctx, vs, ch->kvs, vs, NULL, NULL, 0, 0, 0, n, kvo, 1, i, v, c);
+    return ink2cc_dconv_oop(ch, m, i, v, 0, ch->nk, ch->ctx, ch->kvs, n) &&
+           ink2cc_dconv_oop(ch, m, i, v, 1, ch->nv, ch->ctx, ch->kvs, n);
+}
+static int ink2cc_prepare_qkrv(Ink2CuChain *ch, const Cfg *c, int i, int n, int fused) {
+    const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel;
+    const size_t vs = ch->vs_off;
+    if (fused && hd == 128 && dr == 16) {
+        CcInk2QkrvPrep qp = {n, H, KV, hd, dr, 0, H * hd, 0, H * dr, 0, (int)vs, kvo,
+                             (int)ch->o_qc[i], (int)ch->o_rc[i], c->qk_clip, c->rel_clip, c->eps};
+        return cc_ink2_qkrv_prep(ch->q, ch->r, ch->kvs, ch->prm, &qp);
+    }
+    CcInk2Clip qc = {n * H, hd, H, 0, H * hd, 1, (int)ch->o_qc[i], c->qk_clip};
+    CcInk2Clip rc = {n * H, dr, H, 0, H * dr, 1, (int)ch->o_rc[i], c->rel_clip};
+    CcInk2Clip kc = {n * KV, hd, KV, 0, kvo, 0, 0, c->qk_clip};
+    CcNorm vn = {n * KV, hd, KV, (int)vs, kvo, hd, (int)vs, kvo, hd, 0, 0, 2, c->eps, 1.f};
+    return cc_ink2_clip(ch->q, ch->prm, &qc) && cc_ink2_clip(ch->r, ch->prm, &rc) &&
+           cc_ink2_clip(ch->kvs, NULL, &kc) && cc_norm(ch->kvs, ch->prm, ch->kvs, &vn);
+}
 /* the attention from nq (and nk, nv on a global layer, or with a loop pass's messages: sep): o_proj's
  * rows into a, the step's K/V rows into state layer v's cache on the device and into kvdst (K at ko,
  * V vstride floats on) */
@@ -323,27 +350,11 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
         else ok = ok && cc_ink2_conv_qkrv_s1(ch->q, ch->r, ch->kvs, local ? NULL : ch->lg, ch->prm, ch->rings, &p);
     } else {
         if (ok && sink_conv) ok = cc_matmul(ch->t_sink[i], nq_in, 0, ch->ts, (size_t)sink_off, n);   /* the sink on its own */
-        if (local) {
-            if (oop_kv) ok = ok && ink2cc_sconv_oop(ch, ch->ctx, 0, ch->kvs, 0, NULL, NULL, 0, 0, 0, n, kvo, 0, i, v, c) &&
-                                   ink2cc_sconv_oop(ch, ch->ctx, vs, ch->kvs, vs, NULL, NULL, 0, 0, 0, n, kvo, 1, i, v, c);
-            else ok = ok && ink2cc_single_sconv(ch, ch->kvs, 0, n, kvo, 0, i, v, c) && ink2cc_single_sconv(ch, ch->kvs, vs, n, kvo, 1, i, v, c);
-        } else {
-            if (oop_kv) ok = ok && ink2cc_dconv_oop(ch, m, i, v, 0, ch->nk, ch->ctx, ch->kvs, n) &&
-                                   ink2cc_dconv_oop(ch, m, i, v, 1, ch->nv, ch->ctx, ch->kvs, n);
-            else ok = ok && ink2cc_dconv(ch, m, i, v, 0, ch->nk, n) && ink2cc_dconv(ch, m, i, v, 1, ch->nv, n);
-        }
-        if (fus && hd == 128 && dr == 16) {
-            CcInk2QkrvPrep qp = {n, H, KV, hd, dr, 0, H * hd, 0, H * dr, 0, (int)vs, kvo,
-                                 (int)ch->o_qc[i], (int)ch->o_rc[i], c->qk_clip, c->rel_clip, c->eps};
-            ok = ok && cc_ink2_qkrv_prep(ch->q, ch->r, ch->kvs, ch->prm, &qp);
-        } else {
-            CcInk2Clip qc = {n * H, hd, H, 0, H * hd, 1, (int)ch->o_qc[i], c->qk_clip};
-            CcInk2Clip rc = {n * H, dr, H, 0, H * dr, 1, (int)ch->o_rc[i], c->rel_clip};
-            CcInk2Clip kc = {n * KV, hd, KV, 0, kvo, 0, 0, c->qk_clip};
-            CcNorm vn = {n * KV, hd, KV, (int)vs, kvo, hd, (int)vs, kvo, hd, 0, 0, 2, c->eps, 1.f};
-            ok = ok && cc_ink2_clip(ch->q, ch->prm, &qc) && cc_ink2_clip(ch->r, ch->prm, &rc) &&
-                 cc_ink2_clip(ch->kvs, NULL, &kc) && cc_norm(ch->kvs, ch->prm, ch->kvs, &vn);
-        }
+        if (oop_kv) ok = ok && ink2cc_kv_oop(ch, m, i, v, n);
+        else if (local) ok = ok && ink2cc_single_sconv(ch, ch->kvs, 0, n, kvo, 0, i, v, c) &&
+                                   ink2cc_single_sconv(ch, ch->kvs, vs, n, kvo, 1, i, v, c);
+        else ok = ok && ink2cc_dconv(ch, m, i, v, 0, ch->nk, n) && ink2cc_dconv(ch, m, i, v, 1, ch->nv, n);
+        ok = ok && ink2cc_prepare_qkrv(ch, c, i, n, fus);
     }
     CcRelAttn a = {n, H, KV, hd, pb, cap, local ? c->window : 0, L_EXT(c, i), dr,
                     0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i],
@@ -665,6 +676,93 @@ static void ink2cc_flush_books(Model *m) {
         ink2cc_single_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], 1, 0, 1);
 }
 
+/* The shared chain uses one layout for its whole resident table. Check every
+ * entry before the first in-place repack, including the backend's alignment. */
+static int ink2cc_shared_table_ok(const Ink2CuChain *ch, const Cfg *c) {
+    if (c->n_layers != 24 || c->n_experts != 128 || c->topk != 8 || c->hidden != 2304 || c->moe_inter != 1152 ||
+        !ch->dm_read || !ch->dm_ids_dev || ch->dm_rows <= CC_MOE_FRAME_ROWS || ch->dm_rows > 2048) return 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (!ch->dm_on[i] || (ch->dm_fmt[i] != 140 && ch->dm_fmt[i] != 108) ||
+            (ch->dm_fmtd[i] != 140 && ch->dm_fmtd[i] != 108)) return 0;
+        for (int e = 0; e < c->n_experts; e++) {
+            const CcExpert *x = &ch->dm_tabh[(size_t)i * c->n_experts + e];
+            if (x->host || x->planar || !x->g || !x->u || !x->d ||
+                (((uintptr_t)x->g | (uintptr_t)x->u | (uintptr_t)x->d) & 127u)) return 0;
+        }
+    }
+    return 1;
+}
+static int ink2cc_shared_tiles_wanted(const Ink2CuChain *ch) {
+    const int caps = CC_INK2_L4_SHARED_TILES | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_DEV_ROUTE;
+    const char *exact = getenv("COLI_CUDA_BD_FLOAT");
+    return ch->single && !ch->legacy && g_ink2_profile == INK2_GPU_L4 && g_cu_chain == 1 && ch->kv8 &&
+           ink2_shared_tiles_on() && (cc_ink2_l4_caps() & caps) == caps && !ink2_gq_exact() && !(exact && *exact == '1') &&
+           ink2cc_fusions_wanted() && ink2_prefill_moe_on() && ink2_prefill_dev_route_on() && ink2_prefill_moe_tiles_on() &&
+           ink2_glu_fuse_on() && ink2_q8_grp_on() && ink2_sw_on(getenv("COLI_CUDA_NVFP4_FAST")) &&
+           ink2_sw_on(getenv("COLI_CUDA_BD_TILES")) && ink2_sw_on(getenv("COLI_CUDA_BD_HCM")) &&
+           ink2_sw_on(getenv("COLI_CUDA_TC_F16")) && ink2_sw_on(getenv("COLI_CUDA_TC_GEMM"));
+}
+static void ink2cc_prepare_shared_tiles(Ink2CuChain *ch, Model *m) {
+    if (!ink2cc_shared_tiles_wanted(ch) || !ink2cc_shared_table_ok(ch, &m->c)) return;
+    const size_t nt = (size_t)m->c.n_layers * m->c.n_experts;
+    if (!cc_reserve(&ch->pf_cntd, m->c.n_experts * sizeof(int), CC_DOWN)) return;
+    ch->dm_rep_g = calloc(nt, sizeof(*ch->dm_rep_g));
+    if (!ch->dm_rep_g) return;
+    if (!cc_ink2_shared_table(ch->dm_tab, ch->dm_hid)) {
+        free(ch->dm_rep_g); ch->dm_rep_g = NULL;
+        return;
+    }
+    ch->shared_tiles = 1;
+    if (!ink2cc_sync_expert_layout(ch, m, 1)) {
+        ink2cc_release_shared_tiles(ch, m);
+        return;
+    }
+    for (size_t k = 0; k < nt; k++) if (!ch->dm_rep_g[k]) {
+        ink2cc_release_shared_tiles(ch, m);
+        return;
+    }
+    fprintf(stderr, "[CUDA] inkling2 chain: grouped prompt and shared decode on 16x128 expert tiles\n");
+}
+
+/* Only the verified L4 profile with one fully resident table is eligible.
+ * A declined allocation leaves the normal prompt or controller path live. */
+static void ink2cc_prime_shared(Ink2CuChain *ch, Model *m) {
+    const Cfg *c = &m->c;
+    int rows = ch->dm_rows;
+    if (m->max_t > 0 && rows > m->max_t) rows = m->max_t;
+    if (rows <= CC_MOE_FRAME_ROWS || !ink2cc_bufs(ch, m, rows, 1)) return;
+    /* Prepare the tiled projections, routing arena and launches before
+     * the first visit. The bound table keeps the shared decoder selected. */
+    (void)cc_ink2_prewarm(rows, c->topk, c->hidden, c->moe_inter, c->n_experts,
+                          ch->hmax, L_HD(c, 0), m->max_t);
+    if (!cc_finish()) return;
+    if (ch->t8[0] && ink2cc_f8mm_on() && ch->dm_rows >= 64 && cc_begin()) {
+        const int rc = cc_ink2_prime_f8mm(ch->t8[0], ch->dm_y, ch->dm_hid, ch->dm_w, ch->lt_ws);
+        if (!cc_submit(1) || !rc) return;
+    }
+    /* The shared path still uses the original Q8_0 matrices when an
+     * unpadded output cannot hold the FP8 projection. Repack only after
+     * uploading the FP8 copies and fixing the chunk size. */
+    const ColiCudaInk2ChainOps *ops = cc_ink2_gate_pf_ops();
+    if (ops && ops->ink2_dense_q8_repack && (cc_ink2_l4_caps() & CC_INK2_L4_PF_PROJ) &&
+        !ink2cc_sync_dense_q8_layout(ch, m, 1)) {
+        ch->dense_p16 = 16;   /* even a partially submitted pack needs undoing */
+        ink2cc_release_shared_tiles(ch, m);
+        return;
+    }
+    if (ops && c->loop_p > 1 && c->loop_r == 64 && ink2cc_lg_on() && ink2_prefill_norm_fuse_on()) {
+        const int count = 4 * (c->loop_e - c->loop_s);
+        if (count < 1 || count > 128) return;
+        const size_t bytes = (size_t)count * 4 * c->hidden * c->loop_r * sizeof(uint16_t);
+        CcBuf *pack = cc_buf(bytes, CC_DEV);
+        if (pack && cc_begin()) {
+            int rc = ops->ink2_gate_pack(ch->t_lg + (size_t)12 * c->loop_s, count, pack);
+            if (cc_submit(1) && rc == 1) ch->lg_half = pack;
+        }
+        if (!ch->lg_half) cc_free(pack);
+    }
+}
+
 /* Pre-warm the CUDA chain before READY: the one-time setup, the mirror, the scratch, dm_ensure, the kernels'
  * attributes and modules and the first memsets move to startup. A scratch OOM is not fatal, so that smaller cards
  * stay functional. */
@@ -680,9 +778,10 @@ static void ink2cc_prewarm(Model *m) {
          * cc_ink2_f8mm only accepts outputs that fit S rounded up to 32 rows.
          * Reserving CTX_MAX here can silently pick a different projection. */
         ink2cc_chunk_pick();
-        (void)ink2cc_dmoe(ch, m, ink2cc_chunk_rows());
+        if (ink2cc_dmoe(ch, m, ink2cc_chunk_rows())) ink2cc_prepare_shared_tiles(ch, m);
         ink2cc_prepare_side_projections(ch, m);
         ink2cc_upload_embedding(ch, m);
+        if (ch->shared_tiles) ink2cc_prime_shared(ch, m);
         return;
     }
     int CH = ink2cc_chunk_rows();
@@ -1160,7 +1259,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 ndq = 0;
                 if (!lazy) ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
                 double t1 = now_s();
-                if (dev_rt_ok) ok = cc_begin() && ink2cc_pf_moe_dev_step(ch, m, l, i, n, (const int *)cc_ptr(ch->pf_cntd));
+                if (dev_rt_ok) ok = cc_begin() && ink2cc_pf_moe_dev_step(ch, m, l, i, n, (const int *)cc_ptr(ch->pf_cntd), ch->mo);
                 else            ok = cc_begin() && ink2cc_pf_moe_step(ch, m, l, i, n, (const float *)cc_ptr(ch->lgd));
                 ch->host_ms += (now_s() - t1) * 1e3;
                 if (!ok) break;

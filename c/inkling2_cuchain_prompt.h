@@ -151,17 +151,16 @@ static int ink2cc_pf_moe_step(Ink2CuChain *ch, Model *m, const Layer *l, int i, 
     ch->dm_layers++;
     return 1;
 }
-/* the host's light dispatch, after the device's ink2_pf_route_dev has written cnt[0..127] to CC_DOWN */
-static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int i, int n, const int *cnt) {
-    Cfg *c = &m->c;
-    const int E = c->n_experts, K = c->topk;
-    int ofs[128];
+/* Both grouped plans publish the same histogram. Only the longer
+ * prompts still need the host's prefix sum to build their tiles. */
+static int ink2cc_pf_count(Model *m, int i, int n, const int *cnt, int *ofs) {
+    const int E = m->c.n_experts, K = m->c.topk;
     int tot = 0;
     m->ereq += (uint64_t)n * (uint64_t)K;
     m->euse += (uint64_t)n * (uint64_t)K;
     for (int e = 0; e < E; e++) {
         const int ne = cnt[e];
-        ofs[e] = tot;
+        if (ofs) ofs[e] = tot;
         tot += ne;
         if (ne > 0) {
             if (m->eusage && m->eusage[i]) m->eusage[i][e] += (uint32_t)ne;
@@ -169,6 +168,14 @@ static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int
         }
     }
     cut_dev_count_hist(i, n, E, cnt);
+    return tot;
+}
+/* the host's light dispatch, after the device's ink2_pf_route_dev has written cnt[0..127] to CC_DOWN */
+static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int i, int n, const int *cnt, CcBuf *out) {
+    Cfg *c = &m->c;
+    const int E = c->n_experts, K = c->topk;
+    int ofs[128];
+    const int tot = ink2cc_pf_count(m, i, n, cnt, ofs);
     CcInk2PrefillMoe pm;
     memset(&pm, 0, sizeof pm);
     pm.S = n; pm.E = E; pm.K = K; pm.D = c->hidden; pm.I = c->moe_inter;
@@ -181,7 +188,7 @@ static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int
     pm.ofs = ofs; pm.cnt = cnt;
     pm.dev_routed = 1;
     pm.moe_rows = 1;
-    if (!cc_ink2_prefill_moe(ch->nq, ch->mo, &pm)) return 0;
+    if (!cc_ink2_prefill_moe(ch->nq, out, &pm)) return 0;
     ch->dm_layers++;
     return 1;
 }

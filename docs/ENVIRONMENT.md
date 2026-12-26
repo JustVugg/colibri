@@ -748,10 +748,42 @@ Read **only** by `c/kimi_k3.c`. The K3 engine has its own loader, cache and quan
 
 ## Inkling engine (`inkling`)
 
-The private GGUF/FP16 forward requires `COLI_CUDA_INK2_LEGACY=1`, one
-conversation, a physical NVIDIA L4 and the verified Inkling-2 Mini
-UD-Q4_K_XL checkpoint. It can change logits and greedy output. The
-default remains the shared chain.
+Inkling-2 selects its single-conversation CUDA implementation when the backend
+supports it, the device is an NVIDIA L4, `KV_SLOTS=1`, and the opened weights
+match the verified `Inkling-2-Mini-UD-Q4_K_XL.gguf` in
+[`inkling2_cuda_profile.h`](../c/inkling2_cuda_profile.h). A dense int4 sidecar
+or a different checkpoint keeps the public implementation. Look for
+`one conversation's forward` at startup to confirm selection.
+
+The L4 profile keeps the public chain's arithmetic for FP8 attention
+projections, loop gates, K/V, residual mixes, NVFP4 products and logits.
+Look for `shared arithmetic` in the startup log. The profile keeps expert
+IDs on the device until the end of the frame. It also supports Q8 token
+embeddings and the sink, dynamic filter and router projections on the GPU.
+
+When the entire expert table is resident and aligned, the line
+`grouped prompt and shared decode on 16x128 expert tiles` confirms that
+prompt and decode kernels share the same packed weights. Set
+`COLI_CUDA_INK2_SHARED_TILES=0` to disable this layout. Out-of-place
+convolutions and fused residual updates have a separate switch,
+`COLI_CUDA_INK2_PREFILL_CONV_KV`.
+
+Prewarm can reserve scratch space before READY. The logical size of the
+projection outputs still follows the actual prompt lengths. FP8 products
+need room for rows rounded up to a multiple of 32. If that path declines,
+the Q8_0 projections only need room for the unpadded rows. Short tails
+use readers that understand the current weight layout.
+
+The shared chain chooses 1,024 or 2,048 rows per prompt chunk based on
+available memory and slot count. For a bitwise comparison, use the same
+`COLI_CUDA_CHAIN_ROWS` value on both builds. A different chunk size can
+change the logits even when the prompt and the model are identical.
+
+`COLI_CUDA_INK2_LEGACY=1` selects the original L4 arithmetic. It uses GGUF
+attention weights, FP32 loop gate weights, FP16 K/V by default and a host
+softcap. This changes logits and can change greedy output. The private FP16
+attention, fused FP16 K/V writes, cross-window scheduling and device parking
+controls below apply to this mode.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -775,14 +807,15 @@ default remains the shared chain.
 | `COLI_CUDA_INK2_MIX_PAIR` | `1` (on) | Inkling-2 CUDA decode on an L4: a looped layer's message mix and the attention's input mix share one launch; the same results bit for bit. `0` launches them apart. |
 | `COLI_CUDA_INK2_SCONV_KVS` | `1` (on) | Inkling-2 CUDA decode on an L4: the step's new keys and values go into the fp16 cache inside the launch of the short convolution that follows the attention, instead of a launch of their own; the same results bit for bit. `0` keeps the separate copy. |
 | `COLI_CUDA_INK2_SINK_FUSE` | `1` (on) | Inkling-2 CUDA decode on an L4: the attention sink's projection runs inside the launch of the K/V convolution, and a global layer's two dynamic-tap projections share one launch; the same results bit for bit. `0` keeps the separate launches. |
-| `COLI_CUDA_INK2_DECODE` | `1` (on) | Inkling-2 CUDA decode: the backend's one-row paths, where a step's matrices and experts read its Q8_0 rows quantized once; `0` keeps the general ones. |
+| `COLI_CUDA_INK2_DECODE` | `1` (on) | Enable the one-row CUDA paths. On the shared L4 chain only the Q8_0 experts quantize a row once and share it across their products. NVFP4 experts keep the half-input dot product. Set to `0` for the general Q8_0 reader. |
 | `COLI_CUDA_INK2_MOE_CP` | `1` (on) | Inkling-2 CUDA decode: a step's experts (2304x1152) in the kernels that stream their weights through shared memory with cp.async, instead of the ones without shared memory; the same results bit for bit. |
 | `COLI_CUDA_INK2_MIX_FAST` | `1` (on) | Inkling-2 CUDA: a mix of 2304-wide rows in one launch of its own kernel (`cc_ink2_mix_2304_go`), in the decode and in the prompt; the same results bit for bit. `0` takes the general mix. |
 | `COLI_CUDA_INK2_FUSIONS` | `1` (on) | Inkling-2 CUDA: the chain's fused kernels for a layer's pieces (the loop gate, the convolutions, K/V, the norms, the projections, the mixes, the gated attention), when the backend has them; `0` runs the layer one op at a time. |
 | `COLI_CUDA_INK2_LAZY_SYNC` | `1` (on) | Inkling-2 CUDA: after a forward the host's copy of the K/V cache and of the states is brought up to date only when the host needs it (see `COLI_CUDA_INK2_SYNC_FAST`); `0` copies it after every forward. |
 | `COLI_CUDA_INK2_DEFER_BOOKS` | on, on an L4 | Inkling-2 CUDA decode on an L4, serving: the books of the experts a step ran on the device (which ones it used, for the expert tier) wait for the step that cannot do without them, instead of being written after every step; `0` writes them every step. |
 | `COLI_CUDA_INK2_LEGACY` | off | Use the original GGUF and FP16 implementation on the verified single-slot L4 profile. Other devices and checkpoints keep the public chain. |
-| `COLI_CUDA_INK2_PREWARM` | on | Prepare the L4 chain, KV mirror, expert table and optional embedding before READY. The legacy implementation also prepares its scratch and kernels. |
+| `COLI_CUDA_INK2_SHARED_TILES` | on for the verified single-slot L4 profile | Store fully resident Q8_0 and NVFP4 experts in 16×128 tiles for grouped prompts and shared-arithmetic decode. The same layout accelerates Q8_0 attention projections when the FP8 output needs padding. The shared chain restores file order before returning the tensors. Requires prewarm, an aligned table, FP8 K/V, the CUDA tile kernels and a chunk size from 9 to 2,048 rows. The legacy and exact float modes bypass this path. Set to `0` to keep the shared chain’s original expert layout and disable the dependent prompt kernels. |
+| `COLI_CUDA_INK2_PREWARM` | on | Prepare the L4 chain, K/V mirror, expert table and optional embedding before READY. The shared tile path also prepares the controller weights, kernel scratch and one zero-input FP8 product. The first request still determines the logical size of the attention outputs and the choice of projection for unaligned rows. |
 | `COLI_CUDA_INK2_PERSIST_SCR` | `1` (on) | Inkling-2 CUDA: the dense GEMMs' split-K partials go to a 32 MiB buffer allocated at startup and kept for the run; `0` gives up the GEMM paths that need it. |
 | `COLI_CUDA_INK2_PREFILL_MOE` | `1` (on) | Inkling-2 CUDA prompt: a layer whose routed experts the device holds runs them there, grouped, bit for bit as the host computes them; `0` runs every prompt layer's experts on the host. |
 | `COLI_CUDA_INK2_PREFILL_DEV_ROUTE` | `1` (on) | Inkling-2 CUDA prompt: the routing (the top 8 of 128 experts) of a chunk's rows on the device, with the card's own `expf` (so only where `COLI_CUDA_CHAIN_MOE_ROWS` is on); `0` reads the router's logits back and routes on the host. |
