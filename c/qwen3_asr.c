@@ -5,7 +5,7 @@
  * projector -> audio token injection -> Qwen3 dense decoder -> text.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
