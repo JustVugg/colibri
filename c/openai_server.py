@@ -12689,6 +12689,30 @@ class APIHandler(BaseHTTPRequestHandler):
         return messages, images[0] if images else None
 
     # ---- Anthropic /v1/messages (#343) ----------------------------------------------------
+    # output_config.effort -> the reasoning_effort the renderers take; max is their xhigh
+    ANTHROPIC_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+                        "max": "xhigh"}
+
+    @classmethod
+    def anthropic_effort(cls, body):
+        """The reasoning_effort `output_config.effort` asks for, or None when it names none.
+        Claude Code sends it with every request (its /effort setting)."""
+        config = body.get("output_config")
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise APIError(400, "`output_config` must be an object.", "output_config")
+        effort = config.get("effort")
+        if effort is None:
+            return None
+        if effort not in cls.ANTHROPIC_EFFORT:
+            raise APIError(400, "`output_config.effort` must be low, medium, high, xhigh or max.",
+                           "output_config.effort", "invalid_value")
+        effort = cls.ANTHROPIC_EFFORT[effort]
+        if effort == "xhigh" and chat_flavor() == "mistral_large4":
+            effort = "high"   # its highest level
+        return effort
+
     ANTHROPIC_STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
 
     def anthropic_messages(self, body, request_id):
@@ -12741,6 +12765,9 @@ class APIHandler(BaseHTTPRequestHandler):
             effort = default_reasoning_effort()
             if effort is not None:
                 enable_thinking, default_effort = True, effort
+        requested = self.anthropic_effort(body)
+        if requested is not None and enable_thinking:
+            default_effort = requested
         if not template_thinks():
             enable_thinking = False   # #984: OLMoE has no thinking mode (see the OpenAI path)
         budget = thinking.get("budget_tokens") if kind == "enabled" else None
