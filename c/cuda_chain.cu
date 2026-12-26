@@ -77,7 +77,7 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; };   /* view: memory the caller owns */
+struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view, is_slice; };   /* view: memory the caller owns */
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -97,6 +97,7 @@ struct CcCtx {
     /* side_begin .. side_end: the ops in between on side_st (forked off the frames' stream at side_f), the frames'
      * stream back after them; side_join: the frames' stream waits for them (side_j) */
     cudaStream_t side_st, side_main; cudaEvent_t side_f, side_j; int side_made, side_on, side_pend;
+    int ink2_one_device;   /* single-device shortcut enabled only by private prewarm */
     cudaEvent_t ev; int ev_ok, ev_pending;
     cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
     /* staging (cc_fetch): the copy stream, and for each of its two banks the copies' event and the
@@ -145,6 +146,9 @@ static thread_local unsigned long long t_cc_seq = 0;   /* this thread's last cou
 /* the input of the chain's last matmul on this thread (cc_matmul: its quantization and f16 copy stay for the next) */
 struct CcMmLast { const float *x; int S, I; unsigned long long seq; cudaStream_t st; };
 static thread_local CcMmLast g_mm_last = {nullptr, 0, 0, 0, nullptr};
+static std::atomic<unsigned> g_cc_gen{0};
+static thread_local int t_cc_dev = -1;
+static thread_local unsigned t_cc_gen = 0;
 CcCtx *cur(void) { t_cc_seq = ++g_cc_seq; return g_cur >= 0 ? &g_cc[g_cur] : nullptr; }
 CcCtx *ctx_of(int device) { t_cc_seq = ++g_cc_seq; for (int i = 0; i < g_ncc; i++) if (g_cc[i].device == device) return &g_cc[i]; return nullptr; }
 /* every call: the context's device current (the backend's other calls switch it) */
@@ -156,7 +160,11 @@ enum CcOrdering { CC_ORDERED, CC_OVERLAP_DOWN, CC_FUSE_ROPE };
  * previous readbacks: a host that sees their completion can consume the downloaded data. */
 CcCtx *live(CcCtx *c, CcOrdering order) {
     if (!c || !c->up || c->lost) return nullptr;
-    if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+    const unsigned gen = c->ink2_one_device ? g_cc_gen.load(std::memory_order_relaxed) : 0;
+    if (!c->ink2_one_device || t_cc_dev != c->device || t_cc_gen != gen) {
+        if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+        if (c->ink2_one_device) { t_cc_dev = c->device; t_cc_gen = gen; }
+    }
     if (order == CC_ORDERED && c->down_seq != c->down_joined && !cc_join_down(c)) return nullptr;
     if (c->pend_norm && order != CC_FUSE_ROPE && !cc_flush_norm(c)) return nullptr;
     return c;
@@ -6247,6 +6255,7 @@ static void cc_shutdown(void) {
         c->up = 0; c->ev_ok = 0; c->cs_ok = 0; c->ds_ok = 0;
     }
     g_ncc = 0; g_cur = -1;
+    g_cc_gen.fetch_add(1, std::memory_order_relaxed);
 }
 static int cc_device(int d) {
     int was = g_cur >= 0 ? g_cc[g_cur].device : -1;
@@ -6259,15 +6268,18 @@ static int cc_device_now(void) { return g_cur >= 0 ? g_cc[g_cur].device : -1; }
 /* ---- buffers ---------------------------------------------------------------------- */
 static CcBuf *cc_buf(size_t bytes, int kind) {
     CcCtx *c = live();
-    if (!c || kind < 0 || kind > 2) return nullptr;
+    if (!c || kind < 0 || kind > 3) return nullptr;
     if (!bytes) bytes = 4;
     CcBuf *b = (CcBuf *)std::calloc(1, sizeof *b);
     if (!b) return nullptr;
-    b->kind = kind; b->dev = c->device; b->bytes = bytes;
-    if (kind == CC_DEV) {
+    const bool nozero = (kind == CC_DEV_NOZERO);
+    const int base_kind = nozero ? CC_DEV : kind;
+    b->kind = base_kind; b->dev = c->device; b->bytes = bytes;
+    if (base_kind == CC_DEV) {
         /* zeroed on the chain's stream: a cudaMemset runs on the legacy default stream, which
          * a non-blocking stream does not wait for, and landed after a first write now and then */
-        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess || cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess) {
+        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess ||
+            (!nozero && cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess)) {
             (void)cudaGetLastError();
             if (b->d) cudaFree(b->d);
             std::free(b);
@@ -6298,6 +6310,7 @@ static CcBuf *cc_buf(size_t bytes, int kind) {
 }
 static void cc_free(CcBuf *b) {
     if (!b) return;
+    if (b->is_slice) { std::free(b); return; }
     CcCtx *c = ctx_of(b->dev);
     if (c && c->up && cudaSetDevice(c->device) == cudaSuccess) {
         if (c->device_profile) {
@@ -6330,7 +6343,8 @@ static CcBuf *cc_buf_view(void *dev, size_t bytes) {
     return b;
 }
 static int cc_reserve(CcBuf **b, size_t bytes, int kind) {
-    if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
+    const int base_kind = (kind == CC_DEV_NOZERO) ? CC_DEV : kind;
+    if (*b && (*b)->bytes >= bytes && (*b)->kind == base_kind) return 1;
     CcBuf *n = cc_buf(bytes, kind);
     if (!n) return 0;
     cc_free(*b);
@@ -10506,7 +10520,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     nullptr /* ink2_kv_ring_merge */,
     nullptr /* ink2_expert_repack */,
     nullptr /* ink2_discard_l2 */,
-    nullptr /* buf_view */,
+    cc_buf_view_,
     nullptr /* ink2_pf_route_win */,
     nullptr /* ink2_prefill_moe_vm_prep */,
     nullptr /* ink2_prefill_moe_vm_scatter */,

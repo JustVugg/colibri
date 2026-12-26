@@ -15,3 +15,21 @@ static int cc_ink2_device_profile_(int device) {
     if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void)cudaGetLastError(); return Q36_GPU_NONE; }
     return ink2_cuda_card_kind(prop.major, prop.minor, prop.name);
 }
+
+static CcBuf *cc_buf_view_(CcBuf *view, CcBuf *base, size_t byte_off, size_t bytes) {
+    if (!base || !base->d || byte_off > base->bytes || bytes > base->bytes - byte_off || (byte_off & 3u)) return nullptr;
+    if (!view) {
+        view = (CcBuf *)std::calloc(1, sizeof *view);
+        if (!view) return nullptr;
+        view->is_slice = 1;
+    } else if (!view->is_slice) {
+        return nullptr;
+    }
+    view->kind = base->kind;
+    view->dev = base->dev;
+    view->bytes = bytes;
+    view->d = (float *)((char *)base->d + byte_off);
+    view->h = base->h ? (void *)((char *)base->h + byte_off) : nullptr;
+    view->down_seq = 0;
+    return view;
+}
