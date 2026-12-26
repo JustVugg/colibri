@@ -179,8 +179,10 @@ class ChatPageBenchTest(unittest.TestCase):
         host = "127.0.0.1:%d" % page.server_port
         try:
             def post(headers):
+                # a body the handler must read before it answers: left unread, the closed connection is reset and
+                # the answer lost (it was 2 bytes, and only macOS lost it now and then)
                 conn = http.client.HTTPConnection(host, timeout=60)
-                conn.request("POST", "/bench", body=b"{}", headers={"Host": host, **headers})
+                conn.request("POST", "/bench", body=b"{}" + b" " * 262144, headers={"Host": host, **headers})
                 r = conn.getresponse()
                 return r.status, r.read().decode()
             self.assertEqual(post({"Origin": "http://evil.example"})[0], 403)
