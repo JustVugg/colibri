@@ -188,6 +188,27 @@ class LaunchWords(unittest.TestCase):
         with self.assertRaises(launch.LaunchError):
             launch.load_preset("work box")
 
+    def test_presets_whose_names_slug_alike_stay_apart(self):
+        names = ["\u6a21\u578b", "\u6d4b\u8bd5", "Mod\u00e8le", "Mod-le", "Work Box", "work-box"]
+        for i, n in enumerate(names):
+            launch.save_preset(n, {"model": "m%d" % i})
+        self.assertEqual(sorted(p["name"] for p in launch.list_presets()), sorted(names))
+        for i, n in enumerate(names):
+            self.assertEqual(launch.load_preset(n)["choice"]["model"], "m%d" % i)
+        launch.delete_preset("\u6a21\u578b")
+        self.assertEqual(sorted(p["name"] for p in launch.list_presets()), sorted(names[1:]))
+        launch.touch_preset("Work Box")
+        self.assertEqual(len(launch.list_presets()), len(names) - 1)
+
+    def test_a_preset_file_saved_by_an_older_version_is_still_found(self):
+        os.makedirs(launch.presets_dir())
+        with open(os.path.join(launch.presets_dir(), "Work-Box.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "Work Box", "choice": {"model": "olmoe"}}, f)
+        launch.save_preset("Work Box", {"model": "qwen4"})
+        self.assertEqual(os.listdir(launch.presets_dir()), ["Work-Box.json"])
+        launch.delete_preset("Work Box")
+        self.assertEqual(os.listdir(launch.presets_dir()), [])
+
     def test_a_tunnel_always_takes_a_key(self):
         with self.assertRaises(launch.LaunchError) as caught:
             launch.launch({"access": "cloudflare", "api_key": None, "model": "olmoe"}, tui=False, out=lambda *_: None)
