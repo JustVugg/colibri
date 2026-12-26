@@ -2898,6 +2898,9 @@ qwen4-vl-tiny-check: qwen38$(EXE)
 	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
 	SNAP=./qwen4_vl_tiny_nv Q38_MMPROJ=./qwen4_vl_tiny/mmproj-tiny-F32.gguf ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
 
+tests/test_qwen38_qsa$(EXE): tests/test_qwen38_qsa.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_qwen38_prefix$(EXE): tests/test_qwen38_prefix.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 tests/test_qwen38_metal_kv_policy$(EXE): tests/test_qwen38_metal_kv_policy.c qwen38.c $(VK_OBJ)
@@ -4543,4 +4546,14 @@ qwen4-moe-oracle-check: qwen38$(EXE) tests/qwen4_moe_layers$(EXE)
 tests/qwen4_moe_layers$(EXE): tests/qwen4_moe_layers.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 tests/test_qwen4_fused_rows$(EXE): tests/test_qwen4_fused_rows.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+.PHONY: qwen38-router-check
+qwen38-router-check: tests/test_qwen38_router$(EXE)
+	OMP_NUM_THREADS=4 ./tests/test_qwen38_router$(EXE) --all
+tests/test_qwen38_router$(EXE): tests/test_qwen38_router.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Optional generated-fixture PLE cache A/B (not part of make check).
+tests/qwen38_ple_cache_bench$(EXE): tests/qwen38_ple_cache_bench.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
