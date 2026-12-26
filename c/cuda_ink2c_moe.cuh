@@ -82,7 +82,7 @@ static int cc_ink2_moe_s1_preq(CcBuf *tab, CcBuf *xq8, CcBuf *ids, CcBuf *w, CcB
                                                    (const int *)fp(ids), w ? fp(w) : nullptr, fpw(hid),
                                                    y ? fpw(y) : nullptr, p, (void *)c->stream);
     if (r < 0) return -1;
-    if (!r) { c->lost = 1; return 0; }
+    if (!r) return cc_backend_failed(c);
     g_st.matmuls += 3; g_st.ops++;
     return 1;
 }

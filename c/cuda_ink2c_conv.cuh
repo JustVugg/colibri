@@ -341,10 +341,10 @@ static int cc_ink2_kv_scatter(CcBuf *kc, CcBuf *vc, CcBuf *kvs, const CcInk2KvSc
     const int s0 = p->S > p->cap ? p->S - p->cap : 0, m = p->S - s0;
     if (g_cc_rel16)
         coli_launch(ccg_ink2_kv_scatter_k<__half>, dim3((unsigned)p->KV, (unsigned)m), 32, 0, c->stream,
-                    (__half *)fpw(kc), (__half *)fpw(vc), fp(kvs), *p, s0, nullptr);
+                    (__half *)fpw(kc), (__half *)fpw(vc), fp(kvs), *p, s0, c->ink2_graph_pos);
     else
         coli_launch(ccg_ink2_kv_scatter_k<float>, dim3((unsigned)p->KV, (unsigned)m), 32, 0, c->stream,
-                    fpw(kc), fpw(vc), fp(kvs), *p, s0, nullptr);
+                    fpw(kc), fpw(vc), fp(kvs), *p, s0, c->ink2_graph_pos);
     return launched(c, "ink2 kv scatter");
 }
 /* cc_ink2_sconv_fused (one row) with the pending cc_ink2_kv_scatter (one row, fp16 cache) in its launch;
@@ -359,7 +359,7 @@ static int cc_ink2_sconv_fused_kvs(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *y, Cc
     if (nsc + q->KV > 65535) return -1;
     coli_launch(ccg_sconv_fused_kvs_k, (unsigned)(nsc + q->KV), 64, 0, c->stream, fp(x), fp(w), fpw(ring), fpw(y),
                 res ? fp(res) : nullptr, blk ? fpw(blk) : nullptr, *p, (__half *)fpw(kc), (__half *)fpw(vc), fp(kvs), *q,
-                nullptr, (int)nsc);
+                c->ink2_graph_pos, (int)nsc);
     return launched(c, "ink2 sconv fused + kv scatter");
 }
 

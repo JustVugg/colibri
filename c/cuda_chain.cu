@@ -99,6 +99,7 @@ struct CcCtx {
     cudaStream_t side_st, side_main; cudaEvent_t side_f, side_j; int side_made, side_on, side_pend;
     CcBuf *ink2_shared_scratch;  /* the bound table lends its idle expert scratch to prompt attention */
     int ink2_one_device;   /* single-device shortcut enabled only by private prewarm */
+    const int *ink2_graph_pos;  /* non-null while recording a single-token decode */
     cudaEvent_t ev; int ev_ok, ev_pending;
     cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
     /* staging (cc_fetch): the copy stream, and for each of its two banks the copies' event and the
@@ -222,8 +223,22 @@ static void cc_trace(CcCtx *c, const char *what) {
     cc_trace_k<<<1, 1, 0, c->stream>>>(g_tr_wd, s);
     (void)cudaGetLastError();
 }
+/* A backend that only returns success/failure cannot tell us why capture failed. Retry
+ * eagerly before marking the chain lost; outside capture the failure is definitive. */
+int cc_backend_failed(CcCtx *c) {
+    if (c->capturing || c->ink2_graph_pos) c->cap_broke = 1;
+    else c->lost = 1;
+    return 0;
+}
 int cc_ok(CcCtx *c, cudaError_t e, const char *what) {
     if (e == cudaSuccess) { cc_trace(c, what); return 1; }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (c && c->ink2_graph_pos && (e == cudaErrorStreamCaptureUnsupported || e == cudaErrorStreamCaptureInvalidated)) {
+        c->cap_broke = 1;
+        (void)cudaGetLastError();
+        return 0;
+    }
+#endif
     if (c && c->capturing) {   /* graph_end reports it; the caller runs the ops again without a graph */
         std::fprintf(stderr, "[CUDA] chain: %s: %s -- during a graph capture\n", what, cudaGetErrorString(e));
         (void)cudaGetLastError();
@@ -6729,8 +6744,7 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
             const uint64_t seq = c->in_frame && x->kind == CC_DEV && x != y ? t_cc_seq : 0;
             ok = coli_cuda_qwen36_gemm_seq_async(t, y->d + yo, x->d + xo, S, (void *)c->stream, seq);
         }
-        if (!ok) { c->lost = 1; return 0; }
-        return 1;
+        return ok ? 1 : cc_backend_failed(c);
     }
     /* the input of the last matmul, with no call to the chain between (q, k and v; gate and up): its
      * quantization stays (norm_half's output too: its f16 copy is the GEMM's) */
@@ -6740,7 +6754,7 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
     const int ok = coli_cuda_tensor_gemm_async(t, y->d + yo, xp, S, (void *)c->stream);
     coli_cuda_bd_x_same(0);
     last = {xp, S, I, t_cc_seq, c->stream};
-    if (!ok) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; last.x = nullptr; return 0; }
+    if (!ok) { last.x = nullptr; return cc_backend_failed(c); }
     return 1;
 }
 /* cc_norm's warp form with y's f16 copy written beside it into the scratch the backend's next f16 GEMM of y reads
@@ -8457,15 +8471,13 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
     g_st.ops++;
     if (tiled_experts) {
         if (!coli_cuda_qwen36_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid),
-                                       fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) {
-            c->lost = 1; return 0;
-        }
+                                       fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) return cc_backend_failed(c);
         return 1;
     }
     if (!(xq && (p->parts & 1) ? coli_cuda_moe_xq_async(c->device, (const CcExpert *)fp(tab), fp(x), (const void *)fp(xq), (const int *)fp(ids), fp(w),
                                                         fpw(hid), fpw(y), fp(hy), p, (void *)c->stream)
                                : coli_cuda_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid), fpw(y), fp(hy), p,
-                                                     (void *)c->stream))) { c->lost = 1; return 0; }
+                                                     (void *)c->stream))) return cc_backend_failed(c);
     return 1;
 }
 /* the backend's scratch of the routed experts and the mixes back to the card (it grows again as a call needs); the bytes */
@@ -9898,7 +9910,7 @@ static int g_cc_rel8;        /* Inkling's rings in fp8 (cuda_inkc.cuh, relattn_k
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
 static int cc_graph_begin(void) {
     CcCtx *c = live();
-    if (!c || c->capturing) return 0;
+    if (!c || c->capturing || c->ink2_graph_pos) return 0;
     if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
         (void)cudaGetLastError();
         return 0;
@@ -9928,7 +9940,7 @@ static void *cc_graph_end(int *broke) {
 }
 static int cc_graph_launch(void *g) {
     CcCtx *c = live();
-    if (!c || !g || c->capturing) return 0;
+    if (!c || !g || c->capturing || c->ink2_graph_pos) return 0;
     if (!cc_ok(c, cudaGraphLaunch((cudaGraphExec_t)g, c->stream), "graph launch")) return 0;
     /* a frame's graph may hold a signal the host spins on (cc_signal's, the routes'): under a driver that batches
      * launches (cc_flush_on) it waits in the driver until a call flushes it, as an eager signal does */
@@ -10553,7 +10565,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_f32_gemm_norm3_pf,
     cc_ink2_vm_arena_view_,
     nullptr /* ink2_relattn_batch_pf */,
-    nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
+    cc_ink2_graph_begin_, cc_ink2_graph_end_, cc_ink2_graph_launch_, cc_ink2_graph_free_,
     cc_ink2_loopgate3, cc_ink2_sconv_fused_kvs, cc_ink2_mix_pair, cc_ink2_conv_qkrv_sink_s1, cc_ink2_f32_gemv_pair,
     cc_ink2_device_profile_,
     cc_ink2_shared_table_, cc_ink2_prime_f8mm_, cc_ink2_gate_pack_, cc_ink2_gate_pf_, cc_ink2_short_moe_,

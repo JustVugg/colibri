@@ -91,6 +91,11 @@ typedef struct {
     uint16_t *sync_stage; size_t sync_stage_n; /* ink2cc_sync_host's halves on their way to the host's floats */
     int *dq;                                  /* [2*NS] decode steps, another [2*NS] for deferred books on L4 */
     int dm_defer, dm_pending;                 /* prior successful S=1 frame in dm_ids, with queue at dq + 2*NS */
+    const ColiCudaInk2ChainOps *graph_ops;
+    void *graph;
+    int graph_next;
+    unsigned graph_epoch;
+    unsigned long long graph_frame, graph_captures, graph_replays, graph_declines;
     CcBuf *x, *res, *blk, *hq, *hk, *hv, *nq, *nk, *nv, *q, *kvs, *r, *gt, *ctx, *a, *mo, *dyn, *ts, *lg, *fin;
     int kvs_defer, kvs_pend, kvs_pend_v;        /* the attention's K/V scatter, launched with the next sconv */
     CcInk2KvScatter kvs_pend_ks;
@@ -328,9 +333,17 @@ static Ink2CuChain *ink2cc_new(Model *m) {
         !INK2CC_ARS(pk_vc, void *) || !INK2CC_ARS(pk_lo, int) || !INK2CC_ARS(pk_hi, int)) return NULL;
 #undef INK2CC_ARR
 #undef INK2CC_ARS
-    /* An L4 decode step may defer its expert accounting until the next consumer. */
+    /* COLI_CUDA_INK2_DEFER_BOOKS=0: on an L4, a decode step's expert books written after every step, not when a step
+     * needs them; COLI_CUDA_INK2_GRAPH: the decode step replayed as a CUDA graph, on an L4 unless 0, elsewhere if 1 */
     const char *defer = getenv("COLI_CUDA_INK2_DEFER_BOOKS");
     ch->dm_defer = ch->single && g_ink2_profile == INK2_GPU_L4 && !(defer && !strcmp(defer, "0"));
+    const char *graph = getenv("COLI_CUDA_INK2_GRAPH");
+    const ColiCudaInk2ChainOps *ops = ch->legacy ? cc_ink2_ops() : NULL;
+    const int graph_want = (graph && *graph) ? !strcmp(graph, "1") : (g_ink2_profile == INK2_GPU_L4);
+    if (ch->legacy && ink2cc_graph_wanted() && graph_want && (cc_ink2_l4_caps() & CC_INK2_L4_S1_FUSIONS) &&
+        ops && ops->size >= offsetof(ColiCudaInk2ChainOps, ink2_graph_free) + sizeof ops->ink2_graph_free &&
+        ops->ink2_graph_begin && ops->ink2_graph_end && ops->ink2_graph_launch && ops->ink2_graph_free)
+        ch->graph_ops = ops;
     if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->ring_sel = calloc((size_t)4 * NS, 1)) ||
         !(ch->t_lg = calloc((size_t)L * 12, sizeof(void *))) ||
         !(ch->t8 = calloc((size_t)L * 6, sizeof(void *))) ||
@@ -358,6 +371,11 @@ static void ink2cc_vm_buffers_free(Ink2CuChain *ch) {
     ch->vm_rows = ch->vm_wins = 0;
 }
 
+static void ink2cc_drop_graph(Ink2CuChain *ch) {
+    if (ch->graph) ch->graph_ops->ink2_graph_free(ch->graph);
+    ch->graph = NULL;
+    ch->graph_frame = 0;
+}
 
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
 static void ink2cc_free_graphs(Ink2CuChain *ch) {
@@ -403,6 +421,7 @@ static void ink2cc_return_dense(Ink2CuChain *ch, Model *m) {
 static void ink2cc_release_shared_tiles(Ink2CuChain *ch, Model *m) {
     if (!ch->shared_tiles) return;
     ch->shared_tiles = 0;
+    ink2cc_drop_graph(ch);
     ink2cc_free_graphs(ch);
     ink2cc_return_dense(ch, m);
     if (!cc_ready() || cc_lost() || ch->dm_epoch != cut_epoch() || !ink2cc_sync_expert_layout(ch, m, 0)) {
@@ -420,6 +439,7 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     ink2cc_kvw_join(ch);
     ink2cc_release_shared_tiles(ch, m);
     free(ch->kvw_dq); ch->kvw_dq = NULL;
+    ink2cc_drop_graph(ch);
     ink2cc_free_graphs(ch);
     free(ch->gr); ch->gr = NULL;
     free(ch->gr_full); ch->gr_full = NULL;
@@ -895,7 +915,8 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     }
     ch->cs_where = INK2CC_HOST; ch->host_zero = (m->kv_len == 0 && !m->kvp.tainted);
     if (!ch->legacy) {
-        const int g_want = ink2cc_graph_wanted();
+        const char *e = ch->single ? getenv("COLI_CUDA_INK2_GRAPH") : NULL;
+        const int g_want = ink2cc_graph_wanted() && !(e && *e == '0');
         const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L;
         ch->g_steps = L + (lp ? (c->loop_p - 1) * (le - ls) : 0);
         if (g_want && cc_graph_ready() && cc_dev_addr_ready()) {
@@ -999,6 +1020,7 @@ static void ink2cc_chunk_pick(void) {
 static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
     Cfg *c = &m->c;
     if (ch->max_t == m->max_t && ch->hostK == m->K) return 1;
+    ink2cc_drop_graph(ch);
     ink2cc_free_graphs(ch);
     ch->mirror_gen++;
     if (!ch->kvh_set) {
@@ -1088,6 +1110,7 @@ static void ink2cc_host_wrote(Model *m, int zero) {
     ink2cc_flush_books(m);
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->ok) return;
+    ink2cc_drop_graph(ch);
     ch->cs_where = INK2CC_HOST; ch->host_zero = zero;
     if (ch->ring_sel) memset(ch->ring_sel, 0, (size_t)4 * ch->NS);
     if (ch->single && zero) for (int i = 0; i < ch->NS; i++) ch->dlo[i] = ch->dhi[i] = ch->dev_lo[i] = ch->dev_hi[i] = 0;
@@ -1096,6 +1119,7 @@ static void ink2cc_cpu_step(Model *m, int pos_base, int S) {
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->ok) return;
     ink2cc_release_shared_tiles(ch, m);
+    ink2cc_drop_graph(ch);
     ch->cs_where = INK2CC_HOST; ch->host_zero = 0;
     for (int i = 0; i < ch->NS; i++) {
         ch->dev_lo[i] = ch->dev_hi[i] = 0;
@@ -1278,6 +1302,7 @@ static void ink2cc_recover(Model *m, int upto) {
     g_cu_chain = 0;
     if (ch) {
         ink2cc_release_shared_tiles(ch, m);
+        ink2cc_drop_graph(ch);
         ch->failed = 1;
         ch->mirror_gen++;
         ch->cs_where = INK2CC_HOST; ch->host_zero = 0;
@@ -2842,6 +2867,9 @@ static void ink2cc_report(Model *m) {
                     "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps' experts in the frame, "
                     "%.1f MiB on the device\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
+    if (ch->graph_ops || ch->graph_declines)
+        fprintf(stderr, "[CUDA] inkling2 decode graph: %llu captures, %llu replays, %llu declines\n",
+                ch->graph_captures, ch->graph_replays, ch->graph_declines);
     if (ch->g_full_capture || ch->g_full_launch || ch->g_capture || ch->g_launch)
         fprintf(stderr, "[CUDA] inkling2 chain: INK2_CC_GRAPH: full %llu captured, %llu replayed | seg %llu captured, %llu replayed, %llu eager\n",
                 ch->g_full_capture, ch->g_full_launch, ch->g_capture, ch->g_launch, ch->g_eager);
