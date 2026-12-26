@@ -1266,6 +1266,11 @@ shaders/chain_gemm.spv: shaders/chain_gemm.comp
 	$(GLSLC) --target-env=vulkan1.2 $< -o $@ || { [ -f $@ ] && touch $@ && \
 	  echo "warning: $(GLSLC) cannot compile $<, keeping the committed $@" >&2; }
 
+# Both static backends and the two DLLs compile the same included CUDA sources.
+CUDA_CHAIN_ABI = cuda_chain.h cuda_chain_prefix.inc cuda_ink2_chain.h
+INK2_BACKEND_HEADERS = inkling2_switches.h cuda_ink2_device.cuh $(wildcard backend_cuda_ink2_*.cuh)
+INK2_CHAIN_HEADERS = inkling2_cuda_device.h inkling2_switches.h cuda_ink2_device.cuh cuda_inkc.cuh $(wildcard cuda_ink2c_*.cuh)
+
 # Windows runtime loader object: resolves coli_cuda_* from coli_cuda.dll.
 backend_loader.o: backend_loader.c .build-config
 	$(CC) $(CFLAGS) -c backend_loader.c -o $@
@@ -1306,7 +1311,7 @@ libcoli_xdna.so: backend_xdna_helper.cpp
 # shell that has the MSVC environment set (e.g. after vcvars64.bat, or from a
 # "x64 Native Tools Command Prompt"). COLI_CUDA_BUILDING_DLL enables
 # __declspec(dllexport) so the 15 API symbols are exported.
-cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_cuda_ink.h ledger_map.h qwen36_cuda_profile.h
+cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h $(CUDA_CHAIN_ABI) $(INK2_BACKEND_HEADERS) $(INK2_CHAIN_HEADERS) cuda_lt.cuh cuda_route.cuh cuda_uma.h cuda_fp4.h cuda_hy4c.cuh cuda_bd.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_hadamard.cuh cuda_dflash.cuh cu_tier_ops.h fp8_format.h backend_cuda_ink.h ledger_map.h qwen36_cuda_profile.h
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH — run vcvars64.bat first" >&2; exit 1; }
 	# The banner is localized ("for x64" / "per x64" / "pour x64"): match the arch token only (#1531).
@@ -1336,7 +1341,7 @@ cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cud
 # survives. No path is hardcoded — see the HIP SDK contract above.
 #
 #   make hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1151
-hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_gpu_compat.h backend_cuda_ink.h qwen36_cuda_profile.h
+hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda_ink.h backend_cuda.h $(CUDA_CHAIN_ABI) $(INK2_BACKEND_HEADERS) $(INK2_CHAIN_HEADERS) cuda_lt.cuh cuda_route.cuh cuda_uma.h cuda_fp4.h cuda_hy4c.cuh cuda_bd.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_hadamard.cuh cuda_dflash.cuh cu_tier_ops.h fp8_format.h backend_gpu_compat.h qwen36_cuda_profile.h
 	@test -x "$(HIPCC)" || command -v "$(HIPCC)" >/dev/null 2>&1 || { echo "hipcc not found at \"$(HIPCC)\": set HIP_SDK_ROOT=<path>, HIP_BIN_DIR=<path> or HIPCC=<path>" >&2; exit 1; }
 	@test -d "$(HIP_INCLUDE_DIR)" || { echo "HIP include dir not found: \"$(HIP_INCLUDE_DIR)\" — set HIP_INCLUDE_DIR=<path>" >&2; exit 1; }
 	@test -f "$(HIP_INCLUDE_DIR)/hip/hip_runtime.h" || { echo "hip/hip_runtime.h missing under \"$(HIP_INCLUDE_DIR)\" — set HIP_INCLUDE_DIR=<path>" >&2; exit 1; }
@@ -1355,25 +1360,25 @@ backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h backend_gpu_compat.h 
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda_ink.cu -o $@
 
-backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_uma.h cuda_route.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
+backend_cuda.o: backend_cuda.cu $(INK2_BACKEND_HEADERS) backend_cuda.h cuda_bd.cuh cuda_uma.h cuda_route.cuh cuda_fp4.h $(CUDA_CHAIN_ABI) fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda.cu -o $@
 
 # The dense chain on a CUDA device (cuda_chain.h): the backend's twin of vk_chain.c,
-# built into the same backend (one table export, coli_cuda_chain_ops).
-cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_lt.cuh cuda_route.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_inkc.cuh cuda_dflash.cuh cuda_hy4c.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
+# built into the same backend (public table plus the optional Inkling-2 extension).
+cuda_chain.o: cuda_chain.cu $(CUDA_CHAIN_ABI) $(INK2_CHAIN_HEADERS) cuda_lt.cuh cuda_route.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_hadamard.cuh cuda_dflash.cuh cuda_hy4c.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cuda_chain.cu -o $@
 
 # Blackwell's FP4 prompt experts (cuda_fp4.h): CUDA_FP4_GENCODE's targets in place of the build's, or the
 # build's (kernels of nothing, the table refusing every call) where it has none.
-cuda_fp4.o: cuda_fp4.cu cuda_fp4.h cuda_chain.h .build-config
+cuda_fp4.o: cuda_fp4.cu cuda_fp4.h cuda_chain.h cuda_chain_prefix.inc .build-config
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(if $(strip $(CUDA_FP4_GENCODE)),$(filter-out $(CUDA_GENCODE),$(GPUFLAGS)) $(CUDA_FP4_GENCODE) -DCOLI_FP4_SM120A,$(GPUFLAGS)) -c cuda_fp4.cu -o $@
 
 # The routed-expert tier on a CUDA device: vk_tier.c's logic (cu_tier.c compiles it again,
 # cu_tier.h) over the device side in cu_xb.cu (cu_tier_ops.h).
-cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_uma.h cuda_chain.h vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
+cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_uma.h cuda_chain.h cuda_chain_prefix.inc vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cu_xb.cu -o $@
 cu_tier.o: cu_tier.c vk_tier.c vk_tier.h cu_tier.h cu_tier_ops.h .build-config
@@ -3148,6 +3153,12 @@ tests/test_inkling_sample$(EXE): tests/test_inkling_sample.c inkling.c $(INK_CUD
 
 tests/test_inkling_shared_batch$(EXE): tests/test_inkling_shared_batch.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
+tests/test_inkling2_chain_abi$(EXE): tests/test_inkling2_chain_abi.c $(CUDA_CHAIN_ABI)
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_inkling2_cuda_profile$(EXE): tests/test_inkling2_cuda_profile.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_inkling2_kernels$(EXE): tests/test_inkling2_kernels.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
