@@ -685,6 +685,11 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     for (int v = 0; v < ch->NS; v++)
         for (int b = 0; b < 4; b++) { ch->o_csd[(size_t)b * ch->NS + v] = ch->csd_n; ch->csd_n += (size_t)ink_cs_cells(c, b, v); }
     if (!(ch->rings = cc_buf((ch->csd_n ? ch->csd_n : 1) * sizeof(float), CC_DEV))) { ink2cc_free_own(m, ch); return NULL; }
+    if (ch->legacy && ink2_prefill_conv_kv_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_CONV_KV) && ch->csd_n > 0) {
+        size_t free_b = 0, tot_b = 0;
+        if (coli_cuda_mem_info(g_ink_cuda_dev, &free_b, &tot_b) && free_b > ch->csd_n * 4 + (64ULL << 20))
+            ch->rings_alt = cc_buf(ch->csd_n * sizeof(float), CC_DEV);
+    }
     ch->cs_where = INK2CC_HOST; ch->host_zero = (m->kv_len == 0 && !m->kvp.tainted);
     if (!ch->single) {
         const int g_want = ink2cc_graph_wanted();
@@ -794,6 +799,7 @@ static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
     cc_relattn_kv8(ch->kv8);
     cc_free(ch->kv_ring_k); ch->kv_ring_k = NULL;
     cc_free(ch->kv_ring_v); ch->kv_ring_v = NULL;
+    size_t sl_bytes = 0;
     for (int i = 0; i < ch->NS; i++) {
         cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
@@ -805,6 +811,18 @@ static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
         ch->kc[i] = cc_buf(nb, CC_DEV);
         ch->vc[i] = cc_buf(nb, CC_DEV);
         if (!ch->kc[i] || !ch->vc[i]) { ch->max_t = 0; ch->hostK = NULL; return 0; }
+        if (c->local[i] && cap < m->max_t && sl_bytes == 0) sl_bytes = nb;
+    }
+    if (ch->legacy && sl_bytes > 0 && ink2_prefill_conv_kv_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_CONV_KV)) {
+        size_t free_b = 0, tot_b = 0;
+        if (coli_cuda_mem_info(g_ink_cuda_dev, &free_b, &tot_b) && free_b > 2 * sl_bytes + (64ULL << 20)) {
+            ch->kv_ring_k = cc_buf(sl_bytes, CC_DEV);
+            ch->kv_ring_v = cc_buf(sl_bytes, CC_DEV);
+            if (!ch->kv_ring_k || !ch->kv_ring_v) {
+                cc_free(ch->kv_ring_k); cc_free(ch->kv_ring_v);
+                ch->kv_ring_k = ch->kv_ring_v = NULL;
+            }
+        }
     }
     ch->max_t = m->max_t; ch->hostK = m->K;
     return 1;
@@ -1367,7 +1385,7 @@ static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *ro
  * with query q (at qo in prm) */
 static int ink2cc_mix_of(Ink2CuChain *ch, CcBuf *blk, CcBuf *part, int nb, size_t qo, CcBuf *y, int n, int D) {
     CcInk2Mix p = {n, D, nb, 0, D, 0, ch->maxb * D, (int)qo, 0, D, 1e-6f, (float)(1.0 / sqrt((double)D))};
-    return cc_ink2_mix(part, blk, ch->prm, y, &p);
+    return ch->legacy ? cc_ink2_l4_mix(part, blk, ch->prm, y, &p) : cc_ink2_mix(part, blk, ch->prm, y, &p);
 }
 static int ink2cc_mix(Ink2CuChain *ch, CcBuf *part, int nb, size_t qo, CcBuf *y, int n, int D) {
     return ink2cc_mix_of(ch, ch->blk, part, nb, qo, y, n, D);

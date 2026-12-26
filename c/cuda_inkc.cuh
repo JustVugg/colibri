@@ -659,6 +659,7 @@ __global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p)
 #include "cuda_ink2c_embed.cuh"     /* the embedding of Q8_0 rows */
 #include "cuda_ink2c_conv.cuh"      /* convolutions and the K/V preparation */
 #include "cuda_ink2c_proj.cuh"      /* projections and the loop gate */
+#include "cuda_ink2c_norm.cuh"      /* mixes and norms */
 #include "cuda_ink2c_moe.cuh"       /* routing and experts */
 #endif
 
@@ -2734,6 +2735,23 @@ static int cc_ink2_ctrl(ColiCudaTensor *const *t, int G, CcBuf *cat, int z0, CcB
     }
     return launched(c, "ink2 loop gates");
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_ink2_l4_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2Mix *p) {
+    CcCtx *c = live();
+    if (!c || !p || !x || !prm || !y || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) || y == x || y == blk) return 0;
+    if (p->S == 0) return 1;
+    if (cc_ink2_mix_fast_on() && p->D == 2304 && p->nb >= 1 && p->nb <= 4 && p->S <= 65535) {
+        cc_ink2_mix_2304_go<false, false>(c, p->S, 1, p->nb, fp(x), fp(blk), fp(prm), fpw(y), nullptr, nullptr, nullptr, nullptr,
+                                          p->x_off, p->x_row, p->b_off, p->b_row, p->w_off, p->y_off, p->y_row,
+                                          p->eps, p->scale, 0, 0, 0, 0.f, 1.f);
+        return launched(c, "ink2 mix 2304");
+    }
+    dim3 g; cg_grid(p->S, &g);
+    CcMixY ys = {}; ys.y[0] = fpw(y);
+    coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p);
+    return launched(c, "ink2 mix");
+}
+#endif
 static int cc_ink2_clip(CcBuf *x, CcBuf *prm, const CcInk2Clip *p) {
     CcCtx *c = live();
     if (!c || !p || !x || p->nseg < 0 || p->n < 1 || p->per_row < 1 || (p->has_w && !prm)) return 0;
