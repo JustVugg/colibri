@@ -2226,6 +2226,29 @@ __device__ __forceinline__ void ink2_q8_mt16_tile(
 
 static constexpr int SM_INK2_MIXED_MT16 = 49152; /* 48 KiB (+128B static + 1024B drv = 50,304 B <= 51,200 B -> true 2 CTAs/SM) */
 
+/* A dense grid has one descriptor per expert, including empty ones.
+ * The general plan uses the prefix sum of the variable block counts. */
+__device__ static __forceinline__ bool ink2_mt16_task(Ink2MoETileTask &item, int &local_block,
+        const Ink2MoETileTask *tasks, const int *cum_blk, int count) {
+    if (threadIdx.x == 0) {
+        int idx = (int)blockIdx.y, block = (int)blockIdx.x;
+        if (cum_blk) {
+            int hi = count - 1;
+            idx = 0;
+            while (idx < hi) {
+                const int mid = (idx + hi + 1) >> 1;
+                if (cum_blk[mid] <= block) idx = mid;
+                else hi = mid - 1;
+            }
+            block -= cum_blk[idx];
+        }
+        item = tasks[idx];
+        local_block = block;
+    }
+    __syncthreads();
+    return item.S != 0;
+}
+
 template<bool GLU, bool XSCALED, bool MROWS = false, int VARIANT = 0>
 __global__ static void __launch_bounds__(256, 2) ink2_nvfp4_mixed_mt16_k(
         const Ink2MoETileTask *__restrict__ tasks, const int *__restrict__ cum_blk, int count,
@@ -2235,18 +2258,7 @@ __global__ static void __launch_bounds__(256, 2) ink2_nvfp4_mixed_mt16_k(
 #if HCM_BODY
     __shared__ Ink2MoETileTask item;
     __shared__ int local_block;
-    if (threadIdx.x == 0) {
-        int lo = 0, hi = count - 1;
-        const int block = (int)blockIdx.x;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) >> 1;
-            if (cum_blk[mid] <= block) lo = mid;
-            else hi = mid - 1;
-        }
-        item = tasks[lo];
-        local_block = block - cum_blk[lo];
-    }
-    __syncthreads();
+    if (!ink2_mt16_task(item, local_block, tasks, cum_blk, count)) return;
     if (item.shape == Ink2MoEShape::Rows32) {
         ink2_nvfp4_short_mt16_tile<32, GLU, XSCALED, MROWS, VARIANT>(item, local_block, d_tok, d_xgsc, I, O, act_a, act_b, col0_base, tile_flags);
     } else if ((VARIANT == 3 || VARIANT == 4) && item.shape == Ink2MoEShape::Rows48) {
@@ -2269,18 +2281,7 @@ __global__ static void __launch_bounds__(256, 2) ink2_q8_mixed_mt16_k(
 #if HCM_BODY
     __shared__ Ink2MoETileTask item;
     __shared__ int local_block;
-    if (threadIdx.x == 0) {
-        int lo = 0, hi = count - 1;
-        const int block = (int)blockIdx.x;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) >> 1;
-            if (cum_blk[mid] <= block) lo = mid;
-            else hi = mid - 1;
-        }
-        item = tasks[lo];
-        local_block = block - cum_blk[lo];
-    }
-    __syncthreads();
+    if (!ink2_mt16_task(item, local_block, tasks, cum_blk, count)) return;
     if (item.shape == Ink2MoEShape::Single128) {
         ink2_q8_mt16_tile<128, GLU, MROWS, VARIANT>(item, local_block, d_tok, I, O, act_a, act_b, col0_base);
     } else {

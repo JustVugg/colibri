@@ -2,6 +2,35 @@
  * attributes of the kernels of the other backend_cuda_ink2_*.cuh files and sets up their scratch, so that a
  * prompt's first layer pays for none of it. */
 
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Bind only after the owner checked every table entry. A mixed layout,
+ * a host staging pool and the legacy decoder keep their own readers. */
+extern "C" int coli_cuda_ink2_shared_table(int device, const void *table) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    if (table && (ctx->ink2_shared_tab || ctx->ink2_repacked || ctx->ink2_decode_fast ||
+                  ctx->moe_stage || !hcg_ok(ctx) || !bd_nvfp4_fast_on(true))) return 0;
+    if (table) {
+        /* PTX built below sm_80 has no HMMA tile body, even if the driver
+         * later compiles it on a newer device. */
+        cudaFuncAttributes attr = {};
+        if (cudaFuncGetAttributes(&attr, ink2_nvfp4_mixed_mt16_k<true, false, true, 1>) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        if (attr.binaryVersion < 80 || (attr.ptxVersion && attr.ptxVersion < 80)) return 0;
+    }
+    ctx->ink2_shared_tab = table;
+    ctx->ink2_shared_q8 = 0;
+    if (table && ink2_sw_on(std::getenv("COLI_CUDA_INK2_DECODE")) && ink2_moe_cp_on() &&
+        ink2_dec_xq_buf(ctx, 32768u, nullptr)) {
+        ink2_moe_cp_carve_init(device, ctx->device_profile == Q36_GPU_L4);
+        ctx->ink2_shared_q8 = 1;
+    }
+    return 1;
+}
+#endif
+
 extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D, int I, int E, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
     (void)device; (void)warm_rows; (void)K; (void)D; (void)I; (void)E; (void)stream; return 1;
@@ -195,7 +224,7 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
         const char *ep = std::getenv("COLI_CUDA_INK2_PERSIST_SCR");
         ctx->ink2_persist_scr = !(ep && *ep == '0');
     }
-    if (ink2_dec_xq_buf(ctx, 32768u, st)) {
+    if (!ctx->ink2_shared_tab && ink2_dec_xq_buf(ctx, 32768u, st)) {
         const char *ed = std::getenv("COLI_CUDA_INK2_DECODE");
         ctx->ink2_decode_fast = !(ed && *ed == '0');
     }

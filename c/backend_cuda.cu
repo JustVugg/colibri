@@ -196,6 +196,8 @@ typedef struct {
     void *ink2_pf_droute; size_t ink2_pf_droute_cap;           /* the prompt's routing on the device */
     cudaEvent_t ink2_pf_ev, ink2_pf_ev2;
     int ink2_pf_ev_set, ink2_pf_ev2_set, ink2_pf_meta_slot;
+    const void *ink2_shared_tab;  /* only this table lends all its experts to the shared 16x128 reader */
+    int ink2_shared_q8;          /* the one-row Q8 kernels have scratch outside capture */
     int ink2_repacked;   /* the private table can contain mixed original and 16x128 expert layouts */
     int ink2_persist_scr;                                      /* opt-in persistent hcg_part_buf for Inkling-2 dense hcm_gemm/f32t_gemm (0 for Qwen3.6) */
     int ink2_decode_fast;                                      /* opt-in Inkling-2 one-row decode fast paths (0 for Qwen3.6) */
@@ -2140,6 +2142,7 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->ink2_persist_scr = 0;
         if (ctx->ink2_dec_xq) cudaFree(ctx->ink2_dec_xq);
         ctx->ink2_dec_xq = nullptr; ctx->ink2_dec_xq_cap = 0;
+        ctx->ink2_shared_tab = nullptr; ctx->ink2_shared_q8 = 0;
         ctx->ink2_decode_fast = ctx->ink2_repacked = 0;
         if (ctx->ink2_sem) cudaFree(ctx->ink2_sem);
         ctx->ink2_sem = nullptr; ctx->ink2_sem_cap = ctx->ink2_sem_cur = 0;
@@ -2470,6 +2473,8 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
         return cuda_ok(cudaGetLastError(), "block mmq launch");
 #endif
     if (!exact && S > BD_GEMV_MAX_S && bd_tensor_gemm(ctx, t, y, x, S, st)) return 1;
+    /* A declined packed reader must never fall through to a file-order GEMV. */
+    if (t->fmt == 108 && t->planar == 16) return 0;
     if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
 }
@@ -6308,6 +6313,7 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     t_hcd_nomem = 0;
     if (hcm_gemm(ctx, t, y, x, S, st)) return 1;   /* Q8_0 and the K-quants: f16 mma.sync, loads apart from decoding */
     if (t_hcd_nomem) { t_hcd_nomem = 0; return 0; }   /* no memory for x's f16 copy: the GEMV (hcm_gemm) */
+    if (t->fmt == 108 && t->planar == 16) return 0;
     if (!hcg_ok(ctx) || t->I % HCG_BK) return 0;
     dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
     const float *bt = reinterpret_cast<const float *>(tab);
@@ -9317,17 +9323,20 @@ __device__ __forceinline__ float nv4_sc(unsigned b) {   /* the group's scale: UE
     const unsigned e = (b >> 3) & 15u, m = b & 7u;
     return e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
 }
+__device__ __forceinline__ float nv4_unit_dot(unsigned s, unsigned a0, unsigned a1, unsigned a2, unsigned a3, const __half2 *xh) {
+    __half2 w[8];
+    nv4_dec8(a0, w); nv4_dec8(a1, w + 4);
+    const float d0 = nv4_dot16(w, xh);
+    nv4_dec8(a2, w); nv4_dec8(a3, w + 4);
+    return fmaf(nv4_dot16(w, xh + 8), nv4_sc(s >> 8), d0 * nv4_sc(s));
+}
 /* half u of a row's blocks of 64 (32 weights: two groups of 16, their scales): its dot with xh, x's 16 half2 of
  * it in the groups' order (nv4_x) */
 __device__ __forceinline__ float nv4_unit(const unsigned char *row, int u, const __half2 *xh) {
     const unsigned *q = reinterpret_cast<const unsigned *>(row + (size_t)(u >> 1) * 36);
     const int j = u & 1;
     const unsigned s = __ldg(q) >> (16 * j), a0 = __ldg(q + 1 + 4 * j), a1 = __ldg(q + 2 + 4 * j), a2 = __ldg(q + 3 + 4 * j), a3 = __ldg(q + 4 + 4 * j);
-    __half2 w[8];
-    nv4_dec8(a0, w); nv4_dec8(a1, w + 4);
-    const float d0 = nv4_dot16(w, xh);
-    nv4_dec8(a2, w); nv4_dec8(a3, w + 4);
-    return fmaf(nv4_dot16(w, xh + 8), nv4_sc(s >> 8), d0 * nv4_sc(s));
+    return nv4_unit_dot(s, a0, a1, a2, a3, xh);
 }
 /* x's n floats to half2 in a block's shared memory in the groups' order: half2 8 g + j = (x 16 g + j, x 16 g + 8 + j) */
 __device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
@@ -9390,6 +9399,9 @@ __global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__res
         if (two) out[r0 + 1] = y1;
     }
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "backend_cuda_ink2_nv4.cuh"
+#endif
 /* COLI_CUDA_MOE_NV4 (on): a decode step's single row of NVFP4 experts on moe_nv4_gu_k / moe_nv4_dn_k, with SiTU-GLU
  * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range); hid's gate and up part holds the
  * hidden rows in half (K * I / 2 floats) */
@@ -9424,6 +9436,23 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
     if (ctx->ink2_decode_fast && p->S == 1 && !stg && (tg == 40 || tg == 8) && (td == 40 || td == 8) &&
         ink2_moe_bd_s1_launch(ctx, tab, x, nullptr, ids, hid, p, tg, td, st))
         return cuda_ok(cudaGetLastError(), "ink2 moe s1 launch");
+    /* The Q8-only experts can quantize each activation row once. The
+     * packed path has the same 16/8 lanes and dp4a sums as the block
+     * decoder. NVFP4 must still consume the unquantized half inputs. */
+    if (ctx->ink2_shared_q8 && ctx->ink2_shared_tab == tab && ctx->ink2_repacked &&
+        !stg && !gxq && tg == 8 && td == 8 && p->S == 1 && p->act == 1 &&
+        p->D == 2304 && p->I == 1152 && p->K == 8 &&
+        ink2_moe_bd_s1_launch(ctx, tab, x, nullptr, ids, hid, p, tg, td, st))
+        return cuda_ok(cudaGetLastError(), "ink2 shared q8 launch");
+    /* The shared chain packs only an entirely resident, aligned table. Its
+     * one-row decoder still uses the public half2 dot and reduction. */
+    if (ctx->ink2_shared_tab == tab && ctx->ink2_repacked && !stg && tg == 40 && td == 40 &&
+        p->S == 1 && p->act == 1 && p->D == 2304 && p->I == 1152 && p->K == 8) {
+        const dim3 grid(72, (unsigned)p->K);
+        coli_launch(ink2_nv4_p16_k<true>,  grid, 256, 0, st, tab, x, ids, hid, *p);
+        coli_launch(ink2_nv4_p16_k<false>, grid, 256, 0, st, tab, x, ids, hid, *p);
+        return cuda_ok(cudaGetLastError(), "ink2 shared nvfp4 launch");
+    }
 #endif
     /* The public NVFP4 decoder assumes file-order rows. On a private S1
      * decline, let the generic kernel inspect each expert's actual layout. */
@@ -12626,6 +12655,7 @@ extern "C" int coli_cuda_qwen36_moe_async(int device, const CcExpert *tab, const
 #include "backend_cuda_ink2_proj.cuh"      /* dense projections */
 #include "backend_cuda_ink2_route.cuh"     /* the prompt's routing */
 #include "backend_cuda_ink2_moe.cuh"       /* the experts */
+#include "backend_cuda_ink2_short.cuh"     /* the device plan for short prompts */
 #include "backend_cuda_ink2_prewarm.cuh"   /* the warm-up at start */
 
 /* ==== resident-pipeline primitives (Inc.0, 2026-07-13) ====
