@@ -589,11 +589,19 @@ __global__ static void __launch_bounds__(256) ccg_ink2_mix_pre_k(const float *pr
     p.w_off += c * a.yb.qs;
     ccg_ink2_mix4_row(a.xb, a.bb, prm, ccg_mix_one(a.yb, c), p, 1, s);
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "inkling2_switches.h"
+#include "cuda_ink2c_shared_mix.cuh"
+#endif
 /* the mix's launch in the reference engine's form where it applies (COLI_INK2_MIX4=0: a block a query, scalar) */
 static int cc_ink2_mix4_go(CcCtx *c, CcBuf *x, CcBuf *blk, CcBuf *prm, const CcMixY &ys, const CcInk2Mix *p, int nq) {
     if (!cc_ink2_mix4_on() || p->nb > 15 || (p->D | p->x_off | p->x_row | p->b_off | p->b_row | p->w_off | p->y_off | p->y_row | ys.qs) % 4) return 0;
     for (int q = 0; q < nq; q++) if ((ys.nw && ys.nw_off[q] % 4) || ((uintptr_t)ys.y[q] & 15)) return 0;
     if (ys.cat && (((uintptr_t)ys.cat & 15) || p->D % 4)) return 0;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (c->ink2_shared_scratch && p->S > CC_MOE_FRAME_ROWS && ink2_prefill_norm_fuse_on() &&
+        cc_ink2_mix_shared(c, x, blk, prm, ys, p, nq)) return 1;
+#endif
     dim3 g; cg_grid(p->S, &g);
     coli_launch(ccg_ink2_mix4_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), ys, *p, nq);
     return 1;
@@ -731,6 +739,7 @@ __global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p)
 #include "cuda_ink2c_attn.cuh"      /* attention */
 #include "cuda_ink2c_norm.cuh"      /* mixes and norms */
 #include "cuda_ink2c_moe.cuh"       /* routing and experts */
+#include "cuda_ink2c_shared.cuh"    /* shared-arithmetic FP8 loop gates */
 #include "cuda_ink2c_prewarm.cuh"   /* the warm-up at start */
 #endif
 
@@ -1558,11 +1567,25 @@ static void cc_relattn_tile_launch(int nd, dim3 g, cudaStream_t st, CcBuf *q, Cc
         if (g_cc_rel8) coli_launch(ccg_relattn_pb_k<CcKv8>, grid, 128, 0, c->stream, fp(q), CC_K8(kc), CC_K8(vc), __VA_ARGS__); \
         else if (g_cc_rel16) coli_launch(ccg_relattn_pb_k<__half>, grid, 128, 0, c->stream, fp(q), CC_KH(kc), CC_KH(vc), __VA_ARGS__); \
         else coli_launch(ccg_relattn_pb_k<float>, grid, 128, 0, c->stream, fp(q), CC_KF(kc), CC_KF(vc), __VA_ARGS__); } while (0)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "cuda_ink2c_shared_attn.cuh"
+#endif
 /* a prompt chunk's rows on the tiles: 0 when they do not apply (more than 4 heads a KV head) */
 static int cc_relattn_tile(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                            const CcRelAttn *p) {
     const int G = p->H / p->KVH, rows = cc_relattn_tile_rows();
     if (rows <= 0 || p->S < rows || G < 1 || G > 4) return 0;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (c->ink2_shared_scratch && p->S > CC_MOE_FRAME_ROWS && p->S < 128 && p->pos_base == 0 &&
+        (!p->window || p->window >= p->S) && G == 3 && p->hd == 128 && p->d_rel == 16 &&
+        p->has_sink && tau && kvs && r && relp && p->KVH == 8 &&
+        !((p->q_off | p->q_row | p->ks_off | p->vs_off | p->kv_row | p->o_off | p->o_row) & 3)) {
+        const dim3 grid(p->KVH, (p->S + 3) / 4);
+        coli_launch(ccg_ink2_short_attn_k, grid, 128, 0, c->stream, fp(q), fpw(o), fp(kvs),
+                    fp(r), fp(relp), fp(tau), *p);
+        return 1;
+    }
+#endif
     int rb = 24 / G;
     while (rb > 1 && 4096 / p->hd - rb + 1 < 4) rb--;
     int jc = 4096 / p->hd - rb + 1;
@@ -1809,13 +1832,18 @@ static int cc_relattn_pf(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
     if (!cc_ink2_pf_attn() || !g_cc_rel8 || c->major < 8 || p->S < 128 || p->hd != 128 || p->d_rel != 16 || p->ext < 1 || p->H % p->KVH ||
         (p->k_off | p->v_off) & 127 || (p->q_off | p->q_row | p->kv_row | p->ks_off | p->vs_off) & 3 || (p->o_off | p->o_row) & 1 ||
         !kc || !vc || !kvs || !r || !relp || !tau) return 0;
-    __half2 *rT = nullptr;
-    if (cudaMallocAsync((void **)&rT, (size_t)p->ext * 8 * sizeof(__half2), c->stream) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    /* On the shared single-slot chain the previous expert sum has already
+     * joined the residual on this stream. Reuse its scratch until attention
+     * finishes, before the next router. */
+    const size_t bytes = (size_t)p->ext * 8 * sizeof(__half2);
+    const bool borrow = c->ink2_shared_scratch && bytes <= c->ink2_shared_scratch->bytes;
+    __half2 *rT = borrow ? reinterpret_cast<__half2 *>(fpw(c->ink2_shared_scratch)) : nullptr;
+    if (!borrow && cudaMallocAsync((void **)&rT, bytes, c->stream) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
     coli_launch(ccg_pf_relT_k, dim3((unsigned)((p->ext + 255) / 256)), 256, 0, c->stream, fp(relp) + p->relp_off, rT, p->ext);
     const dim3 g((unsigned)p->H, (unsigned)((p->S + 63) / 64));
     if (p->window > 0) coli_launch(ccg_relattn_pf_k<32>, g, 128, 0, c->stream, fp(q), (const unsigned char *)fp(kc), (const unsigned char *)fp(vc), fpw(o), fp(kvs), fp(r), (const __half2 *)rT, fp(tau), *p);
     else coli_launch(ccg_relattn_pf_k<64>, g, 128, 0, c->stream, fp(q), (const unsigned char *)fp(kc), (const unsigned char *)fp(vc), fpw(o), fp(kvs), fp(r), (const __half2 *)rT, fp(tau), *p);
-    (void)cudaFreeAsync(rT, c->stream);
+    if (!borrow) (void)cudaFreeAsync(rT, c->stream);
     return 1;
 #endif
 }
@@ -2297,11 +2325,20 @@ __global__ static void __launch_bounds__(256) ccg_f8_quant_k(const float *__rest
 static CcLtPlan g_f8p[128];   /* ink2_f8mm's plans (cc_lt_plan); cuBLASLt itself is cuda_lt.cuh's g_lt */
 static int g_f8n;
 /* the plan of W [N x K] (transposed) times M rows of K codes into f32 [M x N]: one a shape, as theirs (get_plan) */
-static const CcLtPlan *cc_lt_plan(int M, int N, int K, const float *dummy_a, const float *dummy_b, size_t wsb) {
-    for (int i = 0; i < g_f8n; i++)
-        if (g_f8p[i].M == M && g_f8p[i].N == N && g_f8p[i].K == K) return g_f8p[i].ok ? &g_f8p[i] : nullptr;
-    if (g_f8n == 128) return nullptr;
-    CcLtPlan *p = &g_f8p[g_f8n++];
+static const CcLtPlan *cc_lt_plan(int M, int N, int K, const float *dummy_a, const float *dummy_b, size_t wsb, bool priming) {
+    /* Startup must not consume one of the public chain's 128 shapes.
+     * Otherwise the last shape in a long-lived server could fall back. */
+    static CcLtPlan warm = {};
+    CcLtPlan *p = nullptr;
+    if (priming) {
+        if (warm.M) return warm.ok && warm.M == M && warm.N == N && warm.K == K ? &warm : nullptr;
+        p = &warm;
+    } else {
+        for (int i = 0; i < g_f8n; i++)
+            if (g_f8p[i].M == M && g_f8p[i].N == N && g_f8p[i].K == K) return g_f8p[i].ok ? &g_f8p[i] : nullptr;
+        if (g_f8n == 128) return nullptr;
+        p = &g_f8p[g_f8n++];
+    }
     *p = CcLtPlan{M, N, K, 0, nullptr, nullptr, nullptr, nullptr, {}};
     const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
     const int8_t fast = 1;
@@ -2330,8 +2367,8 @@ static const CcLtPlan *cc_lt_plan(int M, int N, int K, const float *dummy_a, con
 #endif
 /* n 0: load the library and nothing else (before any frame: its handle is not made inside a capture). scr: 256 bytes
  * then the rows' codes (32-padded rows x K); ws: cuBLASLt's workspace. -1: not taken (nothing launched) */
-static int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y,
-                        const size_t *yo, CcBuf *scr, CcBuf *ws) {
+static int cc_ink2_f8mm_impl(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y,
+                             const size_t *yo, CcBuf *scr, CcBuf *ws, bool priming) {
 #ifdef CC_LT
     CcCtx *c = live();
     if (!c) return 0;
@@ -2349,7 +2386,7 @@ static int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const 
         if (!t[i] || !coli_cuda_tensor_shape(t[i], &f, &I, &O) || f != 8 || !coli_cuda_tensor_dev(t[i], &W[i], &wsc[i], nullptr) || !wsc[i] ||
             I % 16 || O % 16 || !x[i] || !y[i] || (xo[i] + (size_t)S * I) * 4 > x[i]->bytes || (yo[i] + (size_t)Mp * O) * 4 > y[i]->bytes ||
             ((uintptr_t)(fp(x[i]) + xo[i]) & 15) || 256 + (size_t)Mp * I > scr->bytes ||
-            !(pl[i] = cc_lt_plan(Mp, O, I, wsc[i], xsc, ws->bytes)))
+            !(pl[i] = cc_lt_plan(Mp, O, I, wsc[i], xsc, ws->bytes, priming)))
             return -1;
     }
     const float one = 1.f, zero = 0.f;
@@ -2377,10 +2414,27 @@ static int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const 
     }
     return launched(c, "ink2 f8mm");
 #else
-    (void)t; (void)n; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)scr; (void)ws;
+    (void)t; (void)n; (void)x; (void)xo; (void)S; (void)y; (void)yo; (void)scr; (void)ws; (void)priming;
     return -1;
 #endif
 }
+static int cc_ink2_f8mm(ColiCudaTensor *const *t, int n, CcBuf *const *x, const size_t *xo, int S, CcBuf *const *y,
+                        const size_t *yo, CcBuf *scr, CcBuf *ws) {
+    return cc_ink2_f8mm_impl(t, n, x, xo, S, y, yo, scr, ws, false);
+}
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* The first FP8 product loads the cuBLASLt kernels. Use a single small tile
+ * of zero rows and the frame's buffers, without growing any prompt output. */
+static int cc_ink2_prime_f8mm_(ColiCudaTensor *q, CcBuf *x, CcBuf *y, CcBuf *scr, CcBuf *ws) {
+    constexpr int rows = 64;
+    const size_t z[1] = {0};
+    int fmt, I, O;
+    if (!q || !x || !y || !scr || !ws || !coli_cuda_tensor_shape(q, &fmt, &I, &O) ||
+        fmt != 8 || I != 2304 || O != 3072 || x->bytes < rows * 2304 * sizeof(float)) return -1;
+    if (!cc_zero(x, 0, rows * 2304)) return 0;
+    return cc_ink2_f8mm_impl(&q, 1, &x, z, rows, &y, z, scr, ws, true);
+}
+#endif
 /* ink2_topk: the exact top CC_TOPK_K of n floats (a row of logits) as the reference engine's head gives its sampler its
  * candidates (k_ink_hs_threshold, k_ink_hs_cand, k_ink_hs_sort): the floats' order as unsigned keys, a histogram of the
  * top 12 bits and of the next 12 in the bin the K-th falls in, the floats at or past that threshold gathered, then sorted

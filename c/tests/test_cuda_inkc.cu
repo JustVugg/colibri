@@ -26,6 +26,7 @@
 #include "../backend_cuda.h"
 #include "../cuda_ink2_chain.h"
 #include "../kv16.h"
+#include "../inkling2_cuda_device.h"
 
 
 static const ColiCudaChainOps *T;
@@ -1113,6 +1114,49 @@ static void check_bits(const std::vector<float> &a, const std::vector<float> &b,
     if (diffs && a.size() == b.size()) printf(" (first idx=%zu ref=%08x cand=%08x)", first, b0, b1);
     printf("\n");
     if (!ok) fails++;
+}
+
+/* Compare the two shared arithmetic paths on the same buffers. The table
+ * binding lends temporary storage only, no expert is read by this test. */
+static void test_shared_prompt_attention(void) {
+    if (!L4->ink2_device_profile || L4->ink2_device_profile(0) != INK2_GPU_L4) return;
+    if (!L4->ink2_shared_table) { puts("FAIL missing L4 shared table op"); fails++; return; }
+    const unsigned seed = g_rng;
+    const int before = fails;
+    const int H = 24, KV = 8, D = 128, RD = 16, R = 128, stride = R * KV * D;
+    const int prev = T->relattn_kv8(1);
+    CcBuf *table = T->buf(24 * 128 * sizeof(CcExpert), CC_DEV);
+    CcBuf *scratch = T->buf(1024 * RD * sizeof(uint16_t), CC_DEV);
+    CcBuf *q = upf(fvec(R * H * D, 1.5f)), *kv = upf(fvec(2 * stride, 1.f));
+    CcBuf *k = T->buf(stride * 4, CC_DEV), *v = T->buf(stride * 4, CC_DEV);
+    CcBuf *rel = upf(fvec(R * H * RD, 0.5f)), *bias = upf(fvec(1024 * RD, 0.5f));
+    CcBuf *tau = upf(fvec(R * (H + 2), 3.f));
+    CcBuf *a = T->buf(R * H * D * 4, CC_DEV), *b = T->buf(R * H * D * 4, CC_DEV);
+    int ok = table && scratch && q && kv && k && v && rel && bias && tau && a && b;
+    for (int rows = CC_MOE_FRAME_ROWS + 1; ok && rows <= R; rows++) {
+        const int ext = (rows % 3) ? 1024 : 16;
+        CcRelAttn p = {rows, H, KV, D, 0, R, (rows & 1) ? R : 0, ext, RD,
+                       0, H * D, 0, H * D, 0, 0, 0, stride, KV * D, 0, H * RD,
+                       0, R, 1.f / sqrtf((float)D), 1, 2 * R};
+        auto run = [&](CcBuf *out) {
+            return T->begin() && T->relattn(q, k, v, out, kv, rel, bias, tau, &p) && T->submit(1);
+        };
+        ok = run(a) && L4->ink2_shared_table(table, scratch) && run(b);
+        ok = L4->ink2_shared_table(nullptr, nullptr) && ok;
+        const size_t n = (size_t)rows * H * D;
+        const auto ref = down(a, 0, n), got = down(b, 0, n);
+        if (!ok || memcmp(ref.data(), got.data(), n * sizeof(float))) {
+            printf("shared prompt attention S=%d\n", rows);
+            check_bits(ref, got, ok, "shared prompt attention");
+            break;
+        }
+    }
+    if (!ok && fails == before) { puts("FAIL shared attention setup or launch"); fails++; }
+    if (fails == before) puts("  ok   L4 shared prompt attention S=9..128: 0 diffs");
+    CcBuf *all[] = {q, k, v, kv, rel, bias, tau, a, b, scratch, table};
+    for (CcBuf *x : all) if (x) T->free(x);
+    T->relattn_kv8(prev);
+    g_rng = seed;
 }
 
 static void test_l4_s1_fusions(void) {
@@ -3256,6 +3300,7 @@ int main(void) {
     }
     /* Keep the public tests on the same random inputs as the public chain's
      * standalone suite. The private attention cases also consume g_rng. */
+    test_shared_prompt_attention();
     test_public_attention();
     test_public_rows();
     test_single_attention();

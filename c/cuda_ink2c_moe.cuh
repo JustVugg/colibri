@@ -221,6 +221,32 @@ static int cc_ink2_pf_router_fused_(ColiCudaTensor *t_rt, CcBuf *x, size_t xo, C
     return 1;
 }
 
+extern "C" int coli_cuda_ink2_shared_table(int device, const void *table);
+static int cc_ink2_shared_table_(CcBuf *table, CcBuf *scratch) {
+    CcCtx *c = live();
+    if (!c || (table && (table->kind != CC_DEV || table->dev != c->device ||
+                         !cc_ink2_l4_s1() || table->bytes < 24u * 128u * sizeof(CcExpert) ||
+                         !scratch || scratch == table ||
+                         scratch->kind != CC_DEV || scratch->dev != c->device))) return 0;
+    if (!coli_cuda_ink2_shared_table(c->device, table ? table->d : nullptr)) return 0;
+    c->ink2_shared_scratch = table ? scratch : nullptr;
+    return 1;
+}
+extern "C" int coli_cuda_ink2_short_moe_async(int device, const CcExpert *tab, const float *x, float *y,
+                                               const CcMoe *p, void *stream);
+static int cc_ink2_short_moe_(CcBuf *table, CcBuf *x, CcBuf *y, const CcMoe *p) {
+    CcCtx *c = live();
+    if (!c || !c->ink2_shared_scratch || !table || !x || !y || !p || p->S < 1 || p->S > 128 ||
+        p->D != 2304 || (size_t)p->S * 2304 * sizeof(float) > x->bytes ||
+        (size_t)p->S * 2304 * sizeof(float) > y->bytes ||
+        (p->esc_off && (p->esc_off < 0 || p->esc_off % 8 ||
+                        (size_t)p->esc_off + 24u * 128u * sizeof(float2) > table->bytes))) return -1;
+    const int r = coli_cuda_ink2_short_moe_async(c->device, (const CcExpert *)fp(table),
+                                                 fp(x), fpw(y), p, (void *)c->stream);
+    if (!r) c->lost = 1;
+    if (r > 0) g_st.ops++;
+    return r;
+}
 static int cc_ink2_expert_repack_(CcExpert *tabh, const int *fmts, const int *fmtds, const char *dm_on,
                                   int n_layers, int E, int D, int I, int target_planar) {
     CcCtx *c = live();

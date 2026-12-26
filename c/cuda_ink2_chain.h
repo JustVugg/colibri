@@ -252,9 +252,17 @@ typedef struct ColiCudaInk2ChainOps {
     /* a card's Q36_GPU_* before the chain has a context on it: the engine plans the device's memory, and with
      * it which forward runs (inkling2_cuda_profile.h), at the tier's start */
     int   (*ink2_device_profile)(int device);
+    /* Shared-arithmetic prompt extensions. Optional even with a matched profile. */
+    int   (*ink2_shared_table)(CcBuf *table, CcBuf *scratch);
+    int   (*ink2_prime_f8mm)(ColiCudaTensor *q, CcBuf *x, CcBuf *y, CcBuf *scr, CcBuf *ws);
+    int   (*ink2_gate_pack)(ColiCudaTensor *const *matrices, int count, CcBuf *packed);
+    int   (*ink2_gate_pf)(CcBuf *packed, int index, CcBuf *h, CcBuf *msg, CcBuf *y, CcBuf *xh, CcBuf *part,
+                          CcBuf *z, int rows, float eps);
+    int   (*ink2_short_moe)(CcBuf *table, CcBuf *x, CcBuf *y, const CcMoe *p);
 } ColiCudaInk2ChainOps;
 #define CC_INK2_L4_S1_FUSIONS 4096
 #define CC_INK2_L4_MOE_ROWS    8192
+#define CC_INK2_L4_SHARED_TILES 16384 /* shared NVFP4 decoder reads the grouped prefill layout */
 #define CC_INK2_L4_MOE         1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_L4_LOOPGATE    2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_L4_PREFILL_MOE 4   /* ink2_prefill_moe: bit-exact on-device prefill MoE (CPU routing, grouped GPU experts) */
@@ -291,6 +299,26 @@ static inline int cc_ink2_single_ready(int slots) {
     const ColiCudaInk2ChainOps *t = cc_ink2_ops();
     return t && t->size >= offsetof(ColiCudaInk2ChainOps, ink2_device_profile) + sizeof t->ink2_device_profile &&
            t->relattn && t->ink2_mix && t->ink2_prefill_moe && (cc_ink2_l4_caps() & CC_INK2_L4_PREFILL_MOE);
+}
+static inline int cc_ink2_shared_table(CcBuf *table, CcBuf *scratch) {
+    const ColiCudaInk2ChainOps *t = cc_ink2_ops();
+    return t && t->size >= offsetof(ColiCudaInk2ChainOps, ink2_shared_table) + sizeof t->ink2_shared_table &&
+           t->ink2_shared_table && t->ink2_shared_table(table, scratch);
+}
+static inline int cc_ink2_prime_f8mm(ColiCudaTensor *q, CcBuf *x, CcBuf *y, CcBuf *scr, CcBuf *ws) {
+    const ColiCudaInk2ChainOps *t = cc_ink2_ops();
+    return t && t->size >= offsetof(ColiCudaInk2ChainOps, ink2_prime_f8mm) + sizeof t->ink2_prime_f8mm &&
+           t->ink2_prime_f8mm ? t->ink2_prime_f8mm(q, x, y, scr, ws) : -1;
+}
+static inline const ColiCudaInk2ChainOps *cc_ink2_gate_pf_ops(void) {
+    const ColiCudaInk2ChainOps *t = cc_ink2_ops();
+    return t && t->size >= offsetof(ColiCudaInk2ChainOps, ink2_gate_pf) + sizeof t->ink2_gate_pf &&
+           t->ink2_gate_pack && t->ink2_gate_pf ? t : NULL;
+}
+static inline int cc_ink2_short_moe(CcBuf *table, CcBuf *x, CcBuf *y, const CcMoe *p) {
+    const ColiCudaInk2ChainOps *t = cc_ink2_ops();
+    return t && t->size >= offsetof(ColiCudaInk2ChainOps, ink2_short_moe) + sizeof t->ink2_short_moe &&
+           t->ink2_short_moe ? t->ink2_short_moe(table, x, y, p) : -1;
 }
 static inline int cc_ink2_device_profile(int device) {
     const ColiCudaInk2ChainOps *t = cc_ink2_ops();

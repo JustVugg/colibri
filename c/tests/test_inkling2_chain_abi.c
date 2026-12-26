@@ -40,8 +40,11 @@ int main(void) {
     assert(!cc_ink2_single_ready(2) && !cc_ink2_single_ready(16));
     single.size = offsetof(ColiCudaInk2ChainOps, ink2_prefill_moe);
     assert(!cc_ink2_single_ready(1) && !cc_ink2_prefill_moe(NULL, NULL, NULL) && prefill_calls == 0);
-    single.size = sizeof single - 1;
+    single.size = offsetof(ColiCudaInk2ChainOps, ink2_device_profile) + sizeof single.ink2_device_profile - 1;
     assert(!cc_ink2_single_ready(1));
+    single.size++;
+    assert(cc_ink2_single_ready(1) && !cc_ink2_shared_table(NULL, NULL) && !cc_ink2_gate_pf_ops());
+    assert(cc_ink2_short_moe(NULL, NULL, NULL, NULL) == -1);
     single.size = sizeof single;
     single.relattn = NULL; assert(!cc_ink2_single_ready(1)); single.relattn = attention;
     single.ink2_mix = NULL; assert(!cc_ink2_single_ready(1)); single.ink2_mix = mix;

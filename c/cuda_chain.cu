@@ -97,6 +97,7 @@ struct CcCtx {
     /* side_begin .. side_end: the ops in between on side_st (forked off the frames' stream at side_f), the frames'
      * stream back after them; side_join: the frames' stream waits for them (side_j) */
     cudaStream_t side_st, side_main; cudaEvent_t side_f, side_j; int side_made, side_on, side_pend;
+    CcBuf *ink2_shared_scratch;  /* the bound table lends its idle expert scratch to prompt attention */
     int ink2_one_device;   /* single-device shortcut enabled only by private prewarm */
     cudaEvent_t ev; int ev_ok, ev_pending;
     cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
@@ -6521,7 +6522,11 @@ static int cc_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) {
     cc_down_access(dst);
     (void)fp(src);
     if (c->lost) return 0;
-    if (!ordered_copies && n * 4 <= CC_COPY_K_MAX && cc_copy_k_on()) {
+    /* The resident Inkling table issues no expert promotions. Its prompt
+     * side stream can send even the short K/V rows by DMA while the main
+     * stream uses the SMs for the output projection. */
+    const bool ink_kv = c->ink2_shared_scratch && c->side_on && dst->kind == CC_DOWN && src->kind == CC_DEV;
+    if (!ordered_copies && !ink_kv && n * 4 <= CC_COPY_K_MAX && cc_copy_k_on()) {
         size_t blocks = (n / 4 + 255) / 256;
         if (blocks < 1) blocks = 1;
         if (blocks > 256) blocks = 256;
@@ -10364,7 +10369,7 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 static int cc_ink2_l4_caps_(void) {
     return CC_INK2_L4_MOE | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_FUSIONS | CC_INK2_L4_DEC_ROW |
            CC_INK2_L4_PF_DEV_ROUTE | CC_INK2_L4_PF_PROJ | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_PF_VISIT_MAJOR |
-           CC_INK2_L4_MOE_ROWS | (cc_ink2_l4_s1() ? CC_INK2_L4_S1_FUSIONS : 0);
+           CC_INK2_L4_MOE_ROWS | CC_INK2_L4_SHARED_TILES | (cc_ink2_l4_s1() ? CC_INK2_L4_S1_FUSIONS : 0);
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -10551,6 +10556,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
     cc_ink2_loopgate3, cc_ink2_sconv_fused_kvs, cc_ink2_mix_pair, cc_ink2_conv_qkrv_sink_s1, cc_ink2_f32_gemv_pair,
     cc_ink2_device_profile_,
+    cc_ink2_shared_table_, cc_ink2_prime_f8mm_, cc_ink2_gate_pack_, cc_ink2_gate_pf_, cc_ink2_short_moe_,
 };
 extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version) {
     return version == CC_INK2_CHAIN_VERSION ? &g_ink2_ops : nullptr;
