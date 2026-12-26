@@ -2178,7 +2178,7 @@ static void gen_finish(Conv *c, Msg *m, double t, int stopped) {
     m->toks = gen.toks;
     m->tps = t > gen.t2 && gen.phase == 2 ? gen.toks / (t - gen.t2) : 0;
     m->secs = t - gen.t0;
-    if (gen.phase < 2) m->reason_s = 0;
+    if (gen.phase < 2 && !g_live) m->reason_s = 0;   /* a server's reply that only reasoned keeps its time */
     c->used += gen.toks;
     c->upd = time(NULL);
     gen.on = 0;
@@ -3555,7 +3555,9 @@ static int msg_draw(const Conv *c, int mi, int x, int y, int w, int draw, double
             }
             h += th + 1;
         }
-        if (show_reason && m->reason && m->reason_s > 0) {
+        /* a server's reasoning as it arrives (and what a stopped turn had), not only once the answer starts:
+           reason_s is set then. The demo has its text from the start and keeps waiting for it. */
+        if (show_reason && m->reason && (m->reason_s > 0 || (g_live && *m->reason))) {
             md_layout(m->reason, w - 2, ST_DIM);
             if (draw)
                 for (int i = 0; i < vln; i++) {
