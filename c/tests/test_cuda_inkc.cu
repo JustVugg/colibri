@@ -1115,6 +1115,93 @@ static void check_bits(const std::vector<float> &a, const std::vector<float> &b,
     if (!ok) fails++;
 }
 
+static void test_l4_s1_fusions(void) {
+    if (!(L4->ink2_caps() & CC_INK2_L4_S1_FUSIONS)) return;
+    test_relattn_mini_bits(1, 126, 0, 256, 96, 1, true);
+    test_relattn_mini_bits(1, 170, 65, 65, 32, 0, true);
+    test_relattn_mini_bits(1, 512, 0, 640, 256, 1, true);
+    test_relattn_mini_bits(1, 1500, 1024, 1024, 1024, 1, true);
+    {
+        const int D = 2304, R = 64;
+        auto weights = fvec(2 * D * R, .25f);
+        ColiCudaTensor *matrix = nullptr;
+        int uploaded = coli_cuda_tensor_upload(&matrix, weights.data(), nullptr, 0, 2 * D, R, 0);
+        CcBuf *state = upf(fvec(D, .25f)), *msg = upf(fvec(D, 1.5f)), *norm = L4->buf(2 * D * 4, CC_DEV);
+        CcBuf *ref = L4->buf(R * 4, CC_DEV), *out = L4->buf(R * 4, CC_DEV);
+        CcInk2NormMulti nm = {1, D, 2, CC_NORM_NOW, 0, 2 * D, {0,0,0}, 1e-6f, 1.f};
+        int ok = uploaded && L4->begin() && L4->ink2_norm_multi(state, msg, nullptr, state, norm, nullptr, nullptr, &nm) &&
+                 L4->matmul(matrix, norm, 0, ref, 0, 1) && L4->ink2_norm_gate_s1(matrix, state, msg, out, nm.eps) == 1 && L4->submit(1);
+        check_bits(down(ref,0,R), down(out,0,R), ok, "norm gate 4608x64");
+        coli_cuda_tensor_free(matrix);
+        CcBuf *all[] = {state,msg,norm,ref,out};
+        for (CcBuf *b : all) L4->free(b);
+    }
+    for (int dyn = 0; dyn <= 1; ++dyn) {
+        const int H = 24, KV = 8, C = KV * 128, CK = 4, vs = C + 32, rc = H * 128 + 16;
+        const int cw0 = rc + H * 16 + 8, cw1 = cw0 + C * CK + 4, rv = 3 + C * (CK - 1);
+        auto q = fvec(H * 128, 2.f), r = fvec(H * 16, 2.f), kv = fvec(vs + C, 2.f);
+        auto history = fvec(rv + C * (CK - 1), 1.f);
+        CcBuf *q0 = upf(q), *q1 = upf(q), *r0 = upf(r), *r1 = upf(r), *kv0 = upf(kv), *kv1 = upf(kv);
+        CcBuf *h0 = upf(history), *h1 = upf(history), *prm = upf(fvec(cw1 + C * CK, 1.f));
+        CcBuf *wp = upf(fvec(2 * KV * CK, 1.f));
+        const float fc = sqrtf((float)((dyn ? 2 * CK : CK) + 1));
+        CcInk2KvConvQkrvS1 p = {H,KV,CK,0,0,0,vs,0,rc,cw0,cw1,3,rv,0,KV*CK,fc,5.f,2.f,1e-6f};
+        CcInk2QkrvPrep qp = {1,H,KV,128,16,0,H*128,0,H*16,0,vs,C,0,rc,5.f,2.f,1e-6f};
+        int ok = 1;
+        for (int step = 0; step < 2 && ok; ++step) {
+            ok = L4->begin();
+            for (int b = 0; b < 2 && ok; ++b) {
+                CcInk2Dconv d = {1,C,CK,128,b*vs,C,b*KV*CK,KV*CK,b?cw1:cw0,b?rv:3,fc};
+                CcSconvFused sf = {1,C,CK,b*vs,C,b?cw1:cw0,b?rv:3,b*vs,C,0,0,0,0,0,fc};
+                ok = dyn ? L4->ink2_dconv(kv0,wp,prm,h0,&d) : L4->ink2_sconv_fused(kv0,prm,h0,kv0,nullptr,nullptr,&sf);
+            }
+            ok = ok && L4->ink2_qkrv_prep(q0,r0,kv0,prm,&qp) &&
+                 L4->ink2_conv_qkrv_s1(q1,r1,kv1,dyn?wp:nullptr,prm,h1,&p) && L4->submit(1);
+            char what[80];
+            snprintf(what, sizeof what, "B1 KV %s step %d", dyn ? "dynamic" : "static", step);
+            check_bits(down(kv0,0,kv.size()), down(kv1,0,kv.size()), ok, what);
+            check_bits(down(q0,0,q.size()), down(q1,0,q.size()), ok, "B1 Q");
+            check_bits(down(r0,0,r.size()), down(r1,0,r.size()), ok, "B1 R");
+            check_bits(down(h0,0,history.size()), down(h1,0,history.size()), ok, "B1 ring");
+        }
+        CcBuf *all[] = {q0,q1,r0,r1,kv0,kv1,h0,h1,prm,wp};
+        for (CcBuf *b : all) L4->free(b);
+    }
+    for (int esc = 0; esc <= 1; ++esc) {
+        const int D = 2304, K = 8, I = 1152, E = 12, t_off = 2, CK = 4;
+        const int esc_off = (E + t_off) * sizeof(CcExpert);
+        std::vector<CcExpert> entries(t_off + E);
+        std::vector<float> table((esc_off + (E + t_off) * 8) / 4);
+        for (int e = 0; e < E; ++e) {
+            if (e != 5) entries[t_off + e].g = (const void *)(uintptr_t)1;
+            table[esc_off / 4 + (t_off + e) * 2 + 1] = 0.6f + 0.01f * e;
+        }
+        memcpy(table.data(), entries.data(), esc_off);
+        int ids[] = {-1, 7, 1, -1, 5, 8, 0, 6, 3};
+        std::vector<float> ids_raw(9);
+        memcpy(ids_raw.data(), ids, sizeof ids);
+        CcBuf *tab = upf(table), *id = upf(ids_raw), *w = upf(fvec(2 + K, 1.f));
+        CcBuf *hid = upf(fvec(cc_moe_hid_floats(1, K, D, I, E), 1.f)), *res = upf(fvec(D, 1.f));
+        CcBuf *prm = upf(fvec(3 + D * CK, 0.5f)), *sum = L4->buf(D * 4, CC_DEV);
+        auto history = fvec(2 + D * (CK - 1), 1.f);
+        CcBuf *ring0 = upf(history), *ring1 = upf(history), *ref = L4->buf(D * 4, CC_DEV), *out = L4->buf(D * 4, CC_DEV);
+        CcMoe p = {};
+        p.parts = 2; p.S = 1; p.K = K; p.D = D; p.I = I; p.E = E; p.t_off = t_off;
+        p.i_off = 1; p.w_off = 2; p.i_row = p.w_row = K; p.x_row = p.y_row = D; p.h_off = -1;
+        p.fmt = p.fmt_d = esc ? 140 : 108; p.esc_off = esc ? esc_off : 0;
+        CcSconvFused sf = {1,D,CK,0,D,3,2,0,D,0,D,0,0,1,sqrtf(5.f)};
+        int ok = L4->begin() && L4->moe(tab, nullptr, id, w, hid, sum, nullptr, &p) &&
+                 L4->ink2_sconv_fused(sum, prm, ring0, ref, res, nullptr, &sf) &&
+                 L4->ink2_moe_sum_join_s1(tab, id, w, hid, prm, ring1, res, out, &p, &sf) && L4->submit(1);
+        char what[80];
+        snprintf(what, sizeof what, "B2 sum+join esc=%d", esc);
+        check_bits(down(ref, 0, D), down(out, 0, D), ok, what);
+        snprintf(what, sizeof what, "B2 ring esc=%d", esc);
+        check_bits(down(ring0, 0, history.size()), down(ring1, 0, history.size()), ok, what);
+        CcBuf *all[] = {tab,id,w,hid,res,prm,sum,ring0,ring1,ref,out};
+        for (CcBuf *b : all) L4->free(b);
+    }
+}
 
 static void test_fusions_bits(void) {
     if (!(L4->ink2_caps() & CC_INK2_L4_FUSIONS)) { printf("  FAIL CC_INK2_L4_FUSIONS not set\n"); fails++; return; }
@@ -3074,6 +3161,11 @@ int main(void) {
     if (!L4 || L4->size < sizeof *L4 || T->relattn == L4->relattn) {
         printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
     }
+    if (getenv("INK2_L4_FUSIONS_ONLY")) {
+        if (!(L4->ink2_caps() & CC_INK2_L4_S1_FUSIONS)) return 1;
+        test_l4_s1_fusions();
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_DEC_ROW_ONLY") && *getenv("INK2_DEC_ROW_ONLY") == '1') {
         printf("dec-v2 relattn/q8-preq bit-exact\n");
         test_dec_row_bits();
@@ -3266,6 +3358,8 @@ static void test_public_rows(void) {
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
 }
 static int test_single_fusions(void) {
+    printf("fusions bit-exact\n");
+    test_l4_s1_fusions();
     test_fusions_bits();
     printf("mix/route bit-exact\n");
     test_mix_route_bits();
