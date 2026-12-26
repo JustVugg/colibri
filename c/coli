@@ -326,6 +326,14 @@ def is_decision_model(model):
     except (FamilyConfigError, UnknownFamilyError, OSError, TypeError, ValueError):
         return False
 
+def is_speech_model(model):
+    """A speech-to-text checkpoint (Qwen3-ASR): served by coli serve on
+    POST /v1/audio/transcriptions, never chatted with."""
+    try:
+        return resolve_model(model).descriptor.modality == "speech"
+    except (FamilyConfigError, UnknownFamilyError, OSError, TypeError, ValueError):
+        return False
+
 # What bounds the tokens a decision engine reads, and the variable that moves it.
 DECISION_LENGTH = {
     "laya": ("at most its checkpoint's max_len per question", "COLI_LAYA_MAX_LEN"),
@@ -362,6 +370,14 @@ def decision_refusal(family):
             f"(choice, score, noul) with {answers} and does not chat.\n"
             f"  Start it with: coli serve --model <dir>   (or coli web for the chat, its System One page)\n"
             f"  then POST /v1/systemone (docs/systemone.md, \"Decision engines\")")
+
+
+def speech_refusal(family):
+    """What every chatting command says about a speech-to-text model, and where to go."""
+    return (f"{C.yel}{family.display_name} is a speech-to-text model:{C.r} it writes down audio "
+            f"and does not chat.\n"
+            f"  Start it with: coli serve --model <dir>\n"
+            f"  then POST /v1/audio/transcriptions with the audio as `file` (multipart/form-data)")
 
 def image_banner_line(model):
     """Banner line of an image model: name, what it does, bytes on disk. Sizes
@@ -534,8 +550,8 @@ def need_model(model, engine=None):
     # import may keep in a separate checkpoint.
     require_model(model, file=None)
     tokenizer = "tokenizer.json"
-    if is_image_model(model) or is_decision_model(model):
-        # a decision checkpoint keeps it in tokenizer/ (Laya)
+    if is_image_model(model) or is_decision_model(model) or is_speech_model(model):
+        # a decision checkpoint keeps it in tokenizer/ (Laya); Qwen3-ASR's is vocab.json
         try:
             resolved = resolve_model(model)
             tokenizer = resolved.descriptor.tokenizer_file
@@ -861,7 +877,7 @@ def env_for_engine(a, arch, plan=None):
         env["COLI_CUDA"] = "1"
         env["CUDA_EXPERT_GB"] = str(vram)
     recipes_applied = False
-    if getattr(a, "auto_tier", False) and family.modality in ("image", "decision"):
+    if getattr(a, "auto_tier", False) and family.modality in ("image", "decision", "speech"):
         # The tier plan places experts and KV state; an image or decision model
         # has neither, and build_plan would stop on "no safetensors shards".
         print(f"  {C.dim}[PLAN] --auto-tier has nothing to place for "
@@ -1972,7 +1988,7 @@ def cmd_tune(a):
     # family it then mis-dispatched.
     family=resolve_model(a.model).descriptor
     arch=family.id
-    if family.modality in ("image","decision"):
+    if family.modality in ("image","decision","speech"):
         sys.exit(f"{C.yel}coli tune measures text engines;{C.r} {family.display_name} has no "
                  f"expert cache or decode loop to tune")
     if not family.has_gateway_adapter:
@@ -2101,6 +2117,8 @@ def run_via_gateway(a, family, engine, prompt):
             except subprocess.TimeoutExpired: p.kill()
 
 def cmd_run(a):
+    if is_speech_model(a.model):   # before the engine check: building it would not make it chat
+        sys.exit(speech_refusal(resolve_model(a.model).descriptor))
     need_model(a.model)
     family=resolve_model(a.model).descriptor
     if getattr(a, "image", None) and family.modality != "image":
@@ -3552,6 +3570,8 @@ def cmd_chat(a):
                   f"{'image' if wants_images else 'text'} model: starting a private engine{C.r}")
         elif getattr(a,"attach",None):
             sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
+    if is_speech_model(a.model):   # before the engine check: building it would not make it chat
+        sys.exit(speech_refusal(resolve_model(a.model).descriptor))
     need_model(a.model)
     resolved=resolve_model(a.model); family=resolved.descriptor
     arch=family.id

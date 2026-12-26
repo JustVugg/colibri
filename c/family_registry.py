@@ -40,6 +40,9 @@ class FamilyCapabilities:
     # command) and generates nothing. The engine confirms it at start-up with
     # `CAPS decide=1 chat=0`, which is what the gateway routes on.
     decision: bool = False
+    # Audio transcription / speech-to-text: the engine announces transcribe=1
+    # and serves POST /v1/audio/transcriptions through the gateway.
+    transcribe: bool = False
     # The numeric logprobs/echo channel (the SUBMIT `logprobs=` key): the engine
     # emits one ECHO frame per prompt position it read out, position 0 included
     # (" nan 0"), so the gateway can serve a run that starts at 0 -- which is what
@@ -193,12 +196,13 @@ class FamilyDescriptor:
     # banner stampa display_scale come sempre.
     reference_experts: int = 0
     # "text" for the chat engines, "image" for a text-to-image pipeline,
-    # "decision" for a decision model. An image family has no KV cache, no
+    # "decision" for a decision model, "speech" for speech to text. An image family has no KV cache, no
     # experts and no chat template: coli routes it to the image REPL, the image
     # planner and POST /v1/images/generations, and every text-only invariant
     # (context variable, segment conformance, tuning) is scoped to modality
     # "text". A decision family has none of them either: it is served by
-    # `coli serve` / `coli web` and answers POST /v1/systemone only.
+    # `coli serve` / `coli web` and answers POST /v1/systemone only. A speech family
+    # (qwen3_asr) answers POST /v1/audio/transcriptions only: no chat, no tuning.
     modality: str = "text"
     # Where the tokenizer lives, relative to the model directory. A diffusers
     # pipeline keeps it in processor/, not at the root.
@@ -1500,6 +1504,29 @@ def _qwen38_resident_inventory(name, size, _config, dtype=None):
     return elements * 4
 
 
+def _qwen3_asr_geometry(config, context, _model_dir):
+    """Dense audio encoder + dense Qwen3 decoder; no routed experts."""
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    ac = config.get("audio_config") or config.get("thinker_config", {}).get("audio_config") or {}
+    layers = _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    hidden = _required_int(tc, "hidden_size", "qwen3_asr")
+    kv_heads = _required_int(tc, "num_key_value_heads", "qwen3_asr")
+    head_dim = _required_int(tc, "head_dim", "qwen3_asr")
+    # KV cache for text decoder: 2 (K,V) * layers * kv_heads * head_dim * fp16
+    kv = layers * kv_heads * head_dim * 2 * 2 * max(1, int(context))
+    # Audio encoder activations/workspace are rough placeholders until engine lands.
+    enc_layers = int(ac.get("encoder_layers", ac.get("num_hidden_layers", 24)) or 24)
+    enc_d = int(ac.get("d_model", 1024) or 1024)
+    workspace = enc_layers * enc_d * 4096 * 4
+    return PlannerGeometry(kv, 0, workspace, 0, dense=True)
+
+
+def _qwen3_asr_expert_inventory(_name, _size, config, _dtype=None):
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    return 0
+
+
 COMMON_CAP = FamilyCapabilities(False, False, False, True)
 
 FAMILIES = (
@@ -2225,6 +2252,42 @@ FAMILIES = (
         tokenizer_file="tokenizer.json",
         checkpoint_files=("config.json", "encoder_config/config.json"),
     ),
+    FamilyDescriptor(
+        id="qwen3_asr",
+        model_types=("qwen3_asr",),
+        display_name="Qwen3-ASR-1.7B",
+        display_scale="1.7B",
+        display_variants=(
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 2048)),
+                           "Qwen3-ASR-1.7B", "1.7B"),
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 1024)),
+                           "Qwen3-ASR-0.6B", "0.6B", model_id="qwen3-asr-0.6b-colibri"),
+        ),
+        engine_artifact="qwen3_asr",
+        engine_aliases=(),
+        engine_group="qwen3_asr",
+        internal_arch="qwen3_asr",
+        build_target="qwen3_asr",
+        process_names=("qwen3_asr",),
+        default_model_id="qwen3-asr-1.7b-colibri",
+        cli_adapter="qwen3_asr",
+        gateway_adapter="qwen3_asr",
+        planner_id="qwen3_asr_dense",
+        planner_geometry=_qwen3_asr_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=_qwen3_asr_expert_inventory,
+        config_section="thinker_config",
+        # no context variable: the engine sizes its decoder from the audio, and reads no
+        # Q3ASR_MAXT (an empty name: coli sets none)
+        limits=FamilyLimits(8192, 65536, 256, 1024, 1, 0, ""),
+        capabilities=FamilyCapabilities(False, False, True, False, transcribe=True),
+        supports_accelerator=False,   # CPU only: its build rule links no backend object
+        has_gateway_adapter=True,
+        has_cli_adapter=False,
+        modality="speech",
+        tokenizer_file="vocab.json",
+        checkpoint_files=("config.json",),
+    ),
 )
 
 
@@ -2248,7 +2311,7 @@ def _build_registry(families):
                 not isinstance(family.has_cli_adapter, bool) or
                 not isinstance(family.tune_prompt_template, str) or
                 "{prompt}" not in family.tune_prompt_template or
-                family.modality not in ("text", "image", "decision") or
+                family.modality not in ("text", "image", "decision", "speech") or
                 family.capabilities.decision != (family.modality == "decision") or
                 not isinstance(family.tokenizer_file, str) or not family.tokenizer_file or
                 not isinstance(family.tokenizer_fallbacks, tuple) or
