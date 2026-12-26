@@ -142,8 +142,15 @@ TOPK <id> 5 <logprob> <hextext> ... ×5     # candidates for the sampled token (
 HITS <rows> <cols> <hex>                   # ~every 6 tokens: routed-expert bitmap since last HITS
 REPIN <layer> <eid> <old_tier> <gpu>       # live re-pin swap events, as they happen
 ...
-DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited>
+DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited> [cached=<n>]
 ```
+
+An engine that tracks prompt-prefix reuse appends `cached=<n>` (the exact number
+of prompt tokens skipped via live prefix reuse, pinned snapshots, prefix-store
+blocks, or cross-slot adoption, `0 <= n <= prompt_tokens`; DeepSeek V4 carries
+the same count as a bare integer in that position). The gateway exposes it as
+`usage.prompt_tokens_details.cached_tokens` on OpenAI completion routes and
+`usage.input_tokens_details.cached_tokens` on the Responses shim.
 
 and for `DECIDE`:
 

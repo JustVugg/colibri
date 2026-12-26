@@ -193,6 +193,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **qwen38 on an integrated GPU whose memory holds the whole model.** With a GGUF model that fits, the dense chain is
+  on and the expert tier takes every routed expert, whatever the number of compute units. On a Radeon 780M,
+  Qwen4-35B-A3B IQ3_XXS reads a 3.5K-token prompt at 171 tok/s instead of 71 and decodes at 21.7 instead of 16.2.
 - **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
   tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
   shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
@@ -503,6 +506,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Qwen4's GGUF rows checked against the official model.** Anionex's #3264 compares the fused GGUF's
   layers, attention mixes and logits with transformers' `Qwen4MoeForCausalLM` and requires four wrong-row
   mutations to fail it (`make qwen4-moe-oracle-check`, optional).
+- **`coli speedtest`, and `/benchmark` in the chat page and in `coli chat`: one speed test, the same on
+  every machine, and a report to paste.** It measures the running model (or `--model` on a server of its
+  own, timing the load) with fixed prompts, thinking off and a warm-up first: writing speed on a short
+  prompt (median of 3), reading and writing on a ~4k-token prompt (median of 2), and with `--full` 16k and
+  32k tokens deep. The report gives CPU, RAM and its speed, GPU and driver, OS, colibri's version, the
+  model's id, format and size, the context, where the experts sit, the engine settings changed from their
+  defaults, where the writing time went (from `/profile`), and the peak VRAM, GPU temperature and lowest
+  free RAM. It holds no host or user name, path, address or serial number, and no chat text: settings are
+  reported only when their value is a number or a switch. Nothing is sent: the report is printed to copy,
+  and a link opens a pre-filled Performance report issue to read before submitting. The gateway's
+  `/health` (with the key) also says the engine's settings and the size of its weights, for the report.
+- **Windows 11 is named Windows 11** in `coli setup` and the Models page: `platform.release()` says 10 on
+  both, so the build number decides.
 
 ## [2.3.0] - 2026-12-02
 

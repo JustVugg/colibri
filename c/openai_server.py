@@ -29,6 +29,7 @@ import v4_dsml                      # vendored DeepSeek V4 DSML reference primit
 import v41_dsml                     # ...and V4.1's, whose tag names differ by a space
 import image_engine                 # the qwenimage serve protocol, PNG and request rules
 import power                        # the machine's watts and each turn's joules, when joules is installed
+import speedtest                    # what /health shares for coli speedtest: settings, the model
 from family_registry import (FamilyConfigError, UnknownFamilyError, family_by_id,
                              display_for, family_ids, resolve_model)
 from family_registry import default_model_id as registry_default_model_id
@@ -8496,6 +8497,41 @@ def _cluster_stats(fields):
     return out
 
 
+def _cached_tokens(fields, prompt_tokens):
+    """Cached prompt-token count from a STAT/DONE tail: either a `cached=<n>`
+    key=value token (shared serve protocol extension) or a bare non-negative
+    integer right after `length_limited` (DeepSeek V4's positional prefix_reused).
+    Returns None when the engine did not report a cached-token count."""
+    for entry in fields[7:]:
+        key, sep, value = entry.partition("=")
+        if sep and key == "cached" and value.isascii() and value.isdigit():
+            count = int(value)
+            return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    if len(fields) > 7 and fields[7].isascii() and fields[7].isdigit():
+        count = int(fields[7])
+        return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    return None
+
+
+def _parse_stat_fields(fields):
+    if len(fields) < 5 or fields[0] != "STAT":
+        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
+    prompt_tokens = int(fields[5]) if len(fields) > 5 else 0
+    stats = {
+        "completion_tokens": int(fields[1]),
+        "tokens_per_second": float(fields[2]),
+        "cache_hit_percent": float(fields[3]),
+        "rss_gb": float(fields[4]),
+        "prompt_tokens": prompt_tokens,
+        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
+        **_cluster_stats(fields),
+    }
+    cached = _cached_tokens(fields, prompt_tokens)
+    if cached is not None:
+        stats["cached_tokens"] = cached
+    return stats
+
+
 def read_engine_turn(stream, sentinel, on_bytes, caps=None):
     pending = b""
     while True:
@@ -8527,17 +8563,7 @@ def read_engine_turn(stream, sentinel, on_bytes, caps=None):
             break
         if caps is not None:
             caps.update(entry.partition("=")[::2] for entry in fields[1:] if "=" in entry)
-    if len(fields) < 5 or fields[0] != "STAT":
-        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-    return {
-        "completion_tokens": int(fields[1]),
-        "tokens_per_second": float(fields[2]),
-        "cache_hit_percent": float(fields[3]),
-        "rss_gb": float(fields[4]),
-        "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-        **_cluster_stats(fields),
-    }
+    return _parse_stat_fields(fields)
 
 
 def model_arch(model):
@@ -9144,6 +9170,10 @@ class Engine:
         # process group (the graceful stop, handled as SIGBREAK above) must
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
+        # for coli speedtest's report: the settings this server was given in its environment
+        # (not the ones coli worked out), numbers and switches only, and the model's name and size
+        self.knobs = speedtest.public_knobs({k: v for k, v in child_env.items() if os.environ.get(k) == v})
+        self.model_info = speedtest.model_summary(model)
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         try:
             self.process = subprocess.Popen(
@@ -9281,17 +9311,7 @@ class Engine:
 
     @staticmethod
     def _stats(fields):
-        if len(fields) < 5 or fields[0] != "STAT":
-            raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-        return {
-            "completion_tokens": int(fields[1]),
-            "tokens_per_second": float(fields[2]),
-            "cache_hit_percent": float(fields[3]),
-            "rss_gb": float(fields[4]),
-            "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-            "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-            **_cluster_stats(fields),
-        }
+        return _parse_stat_fields(fields)
 
     def _fail_pending(self, error):
         with self.pending_lock:
@@ -10237,6 +10257,19 @@ class _QueueHeartbeat:
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
 
 
+def _timeout_env(name, default):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "none", "off", "inf", "infinite"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
+
+
 class APIServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -10531,13 +10564,17 @@ class _DeadlineReader:
 
     def __init__(self, raw, sock, per_read, budget):
         self._raw, self._sock, self._per_read = raw, sock, per_read
-        self._expires = time.monotonic() + budget
+        self._expires = None if budget is None else time.monotonic() + budget
 
     def _arm(self):
+        if self._expires is None:
+            self._sock.settimeout(self._per_read)
+            return
         left = self._expires - time.monotonic()
         if left <= 0:
             raise TimeoutError("request read deadline exceeded")
-        self._sock.settimeout(min(self._per_read, left))
+        timeout = left if self._per_read is None else min(self._per_read, left)
+        self._sock.settimeout(timeout)
 
     def readline(self, size=-1):
         chunks = []
@@ -10592,7 +10629,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # Not through disable_nagle_algorithm: macOS refuses the option with EINVAL on
     # a socket the client has already reset, and a hangup is not a server error.
     disable_nagle_algorithm = False
-    timeout = 30   # per socket OPERATION. On its own this does not stop a slowloris:
+    timeout = _timeout_env("COLI_SOCKET_TIMEOUT", 30)   # per socket OPERATION (0/none disables). On its own this does not stop a slowloris:
                    # it restarts on every byte received, so a drip renews it forever.
                    # READ_DEADLINE below is the cumulative bound that actually does.
     READ_DEADLINE = _positive_env("COLI_READ_DEADLINE", 30)  # accept -> request read
@@ -10749,7 +10786,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         origin = self.headers.get("Origin")
-        if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
+        if not origin or not self._origin_allowed(origin):
             return
         self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -10786,20 +10823,29 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
+    def _origin_allowed(self, origin):
+        if not origin:
+            return False
+        cors = self.server.cors_origins
+        if "*" in cors or origin in cors:
+            return True
+        parsed = urlsplit(origin)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
+            return True
+        origin_host = (parsed.hostname or "").lower()
+        allowed = self.server.allowed_hosts
+        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is allowed
+        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
         origin = self.headers.get("Origin")
-        if origin is None:
-            return                                  # a script or an SDK: no browser, no Origin
-        cors = self.server.cors_origins
-        if "*" in cors or origin in cors:
-            return
-        netloc = urlsplit(origin).netloc.lower()
-        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
-            return                                  # a page this server serves, calling itself
+        if origin is None or self._origin_allowed(origin):
+            return                                  # a script or an SDK, or an explicitly allowed origin
         raise APIError(403, "Origin %r not allowed. Add it with --cors-origin %s if a page there should "
                             "call this server." % (origin, origin), None, "forbidden")
 
@@ -10947,6 +10993,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if tiers: payload["tiers"] = tiers
                     hwinfo = getattr(self.server.engine, "hwinfo", None) if self.server.engine else None
                     if hwinfo: payload["hwinfo"] = hwinfo
+                    for key in ("knobs", "model_info"):
+                        value = getattr(self.server.engine, key, None) if self.server.engine else None
+                        if value: payload[key] = value
                     payload["capabilities"] = self.server.capabilities()
                     eng = self.server.engine
                     payload["live"] = eng.live_snapshot() if hasattr(eng, "live_snapshot") else []
@@ -12322,8 +12371,11 @@ class APIHandler(BaseHTTPRequestHandler):
     def usage(stats):
         prompt = stats["prompt_tokens"]
         completion = stats["completion_tokens"]
-        return {"prompt_tokens": prompt, "completion_tokens": completion,
-                "total_tokens": prompt + completion}
+        out = {"prompt_tokens": prompt, "completion_tokens": completion,
+               "total_tokens": prompt + completion}
+        if "cached_tokens" in stats:
+            out["prompt_tokens_details"] = {"cached_tokens": stats["cached_tokens"]}
+        return out
 
     def chat_completion(self, body, request_id):
         body = lift_chat_template_kwargs(body)
@@ -12991,23 +13043,199 @@ class APIHandler(BaseHTTPRequestHandler):
             send_event("message_stop", {"type": "message_stop"})
             # close_connection was already set when the 200 was committed (#597 item 3).
 
-    def completion(self, body, request_id):
-        prompt = body.get("prompt")
+    MAX_PROMPT_BATCH = 64
+
+    @classmethod
+    def _normalize_completion_prompts(cls, prompt, supports_tok_ids):
+        if isinstance(prompt, str):
+            if not prompt:
+                raise APIError(400, "`prompt` must not be empty.", "prompt")
+            return [prompt]
         if isinstance(prompt, list):
-            if not getattr(self.server.engine, "supports_tok_ids", False):
+            if not prompt:
+                raise APIError(400, "`prompt` must not be empty.", "prompt", "invalid_value")
+            if isinstance(prompt[0], str):
+                if len(prompt) > cls.MAX_PROMPT_BATCH:
+                    raise APIError(400, f"`prompt` array accepts at most {cls.MAX_PROMPT_BATCH} entries.",
+                                   "prompt", "invalid_value")
+                if any(not isinstance(item, str) or not item for item in prompt):
+                    raise APIError(400, "`prompt` array entries must be non-empty strings.",
+                                   "prompt", "invalid_value")
+                return prompt
+            if not supports_tok_ids:
                 raise APIError(400, "Token-ID `prompt` is not supported by this engine.",
                                "prompt", "unsupported_parameter")
-            if not prompt or any(isinstance(token, bool) or not isinstance(token, int) or
-                                 not 0 <= token <= 2147483647 for token in prompt):
+            if isinstance(prompt[0], list):
+                if len(prompt) > cls.MAX_PROMPT_BATCH:
+                    raise APIError(400, f"`prompt` array accepts at most {cls.MAX_PROMPT_BATCH} entries.",
+                                   "prompt", "invalid_value")
+                for item in prompt:
+                    if (not isinstance(item, list) or not item or
+                            any(isinstance(tok, bool) or not isinstance(tok, int) or
+                                not 0 <= tok <= 2147483647 for tok in item)):
+                        raise APIError(400, "`prompt` must be a non-empty array of non-negative "
+                                       "32-bit token IDs.", "prompt", "invalid_value")
+                return prompt
+            if any(isinstance(tok, bool) or not isinstance(tok, int) or
+                   not 0 <= tok <= 2147483647 for tok in prompt):
                 raise APIError(400, "`prompt` must be a non-empty array of non-negative "
                                "32-bit token IDs.", "prompt", "invalid_value")
-            self.generation(body, prompt, request_id, False)
+            return [prompt]
+        raise APIError(400, "`prompt` must be a string or an array of strings or token IDs.",
+                       "prompt", "invalid_value")
+
+    def batch_completion(self, body, prompts, request_id):
+        """Sequential /v1/completions over an array of prompts (#1698)."""
+        (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
+         stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
+            self._generation_request_options(body, False))
+        completion_id = "cmpl-" + uuid.uuid4().hex
+        created = int(time.time())
+        with self.server.scheduler.admit(self.client_disconnected, cache_slot, None, None) as admission, \
+                contextlib.ExitStack() as stream_cleanup:
+            queue_wait, cache_slot = admission
+            queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
+            if not stream:
+                choices = []
+                total_prompt = 0
+                total_completion = 0
+                for idx, item in enumerate(prompts):
+                    if idx > 0 and self.client_disconnected():
+                        raise ClientCancelled()
+                    output = []
+                    stop_filter = StopFilter(stop_sequences, output.append, ignore_leading_stop,
+                                             track_spans=bool(engine_k))
+                    prompt_echoes = []
+                    stats = self.server.generate(
+                        item, maximum, temperature, top_p, stop_filter.feed, cache_slot,
+                        self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                        **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
+                        **_engine_extension_args(engine_k, seed))
+                    stop_filter.finish()
+                    raw_text = "".join(output)
+                    text = ink_completion_text(raw_text) if ARCH == "inkling" else raw_text
+                    text, logprobs_obj, length_finish = _completion_choice_fields(
+                        stats, raw_text=raw_text, text=text, chat=False, engine_k=engine_k,
+                        echo=echo, display_k=display_k, prompt_echoes=prompt_echoes,
+                        stop_spans=stop_filter.spans, content_spans=None,
+                        cache_slot=cache_slot)
+                    if stop_filter.stopped():
+                        length_finish = "stop"
+                    choices.append({"index": idx, "text": text, "logprobs": logprobs_obj,
+                                    "finish_reason": length_finish})
+                    total_prompt += stats["prompt_tokens"]
+                    total_completion += stats["completion_tokens"]
+                reply = {
+                    "id": completion_id, "object": "text_completion", "created": created,
+                    "model": self.server.model_id, "choices": choices,
+                    "usage": self.usage({"prompt_tokens": total_prompt,
+                                         "completion_tokens": total_completion}),
+                }
+                self.send_json(200, reply, request_id, queue_headers)
+                return
+
+            connected = False
+            stream_started = [False]
+            ka_thread = [None]
+            ka_lock = threading.Lock()
+            last_write = [time.time()]
+            ka_stop = threading.Event()
+            KA_GAP = 10.0
+
+            def event(choices, usage_marker=False):
+                nonlocal connected
+                if not connected:
+                    return
+                event_body = {"id": completion_id, "object": "text_completion", "created": created,
+                              "model": self.server.model_id, "choices": choices}
+                if include_usage:
+                    event_body["usage"] = None if not usage_marker else usage_marker
+                data = json.dumps(event_body, ensure_ascii=False, separators=(",", ":"))
+                with ka_lock:
+                    try:
+                        self.wfile.write(f"data: {data}\n\n".encode())
+                        self.wfile.flush()
+                        last_write[0] = time.time()
+                    except OSError:
+                        connected = False
+
+            def _keepalive():
+                visible = os.environ.get("COLI_VISIBLE_KEEPALIVE") == "1"
+                ping = [_keepalive_choice(False, visible)]
+                while not ka_stop.wait(1.0):
+                    if not connected:
+                        return
+                    if time.time() - last_write[0] >= KA_GAP:
+                        event(ping)
+
+            def start_stream(_accept_info=None):
+                nonlocal connected
+                if stream_started[0]:
+                    return
+                stream_started[0] = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.send_header("x-request-id", request_id)
+                for name, value in queue_headers.items():
+                    self.send_header(name, value)
+                self.send_cors_headers()
+                self.end_headers()
+                connected = True
+                last_write[0] = time.time()
+                ka_thread[0] = threading.Thread(target=_keepalive, daemon=True)
+                ka_thread[0].start()
+                stream_cleanup.callback(ka_thread[0].join, timeout=2)
+                stream_cleanup.callback(ka_stop.set)
+
+            total_prompt = 0
+            total_completion = 0
+            for idx, item in enumerate(prompts):
+                if idx > 0 and (not connected or self.client_disconnected()):
+                    break
+
+                def emit(text, _idx=idx):
+                    event([{"index": _idx, "text": text, "logprobs": None, "finish_reason": None}])
+
+                splitter = InklingMarkerStrip(emit) if ARCH == "inkling" else None
+                stop_filter = StopFilter(stop_sequences, splitter.feed if splitter else emit,
+                                         ignore_leading_stop)
+                stats = self.server.generate(
+                    item, maximum, temperature, top_p, stop_filter.feed, cache_slot,
+                    self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                    on_accept=start_stream, **_engine_extension_args(engine_k, seed))
+                stop_filter.finish()
+                if splitter:
+                    splitter.close()
+                start_stream()
+                finish = "length" if stats["length_limited"] and not stop_filter.stopped() else "stop"
+                total_prompt += stats["prompt_tokens"]
+                total_completion += stats["completion_tokens"]
+                event([{"index": idx, "text": "", "logprobs": None, "finish_reason": finish}])
+            ka_stop.set()
+            if ka_thread[0] is not None:
+                ka_thread[0].join(timeout=2)
+            if include_usage:
+                event([], self.usage({"prompt_tokens": total_prompt,
+                                      "completion_tokens": total_completion}))
+            if connected:
+                with ka_lock:
+                    try:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+
+    def completion(self, body, request_id):
+        prompts = self._normalize_completion_prompts(
+            body.get("prompt"), getattr(self.server.engine, "supports_tok_ids", False))
+        if len(prompts) == 1:
+            self.generation(body, prompts[0], request_id, False)
             return
-        if not isinstance(prompt, str):
-            raise APIError(400, "Colibri currently requires `prompt` to be a string.", "prompt")
-        if not prompt:
-            raise APIError(400, "`prompt` must not be empty.", "prompt")
-        self.generation(body, prompt, request_id, False)
+        self.batch_completion(body, prompts, request_id)
 
 
 ENGINE_WATCH_S = 0.5            # how often keep_engine looks at the engine

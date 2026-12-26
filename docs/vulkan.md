@@ -1363,6 +1363,16 @@ matmuls, tiled GEMM), the time spent waiting for the device, the routed experts'
 time, the layer steps whose routed experts ran in the frame and the device memory the
 chain holds`.
 
+### A model that fits an integrated GPU
+
+qwen38 with a GGUF model, on an integrated GPU of any number of compute units: when the free
+device memory and `MemAvailable` both hold every routed expert, the dense weights and twice the
+state, with 2 GiB (the device) and 3 GiB (the RAM) to spare, the chain is on and the tier's budget is
+every routed expert, not a quarter of what the expert cache leaves. That cache then stays empty: no
+expert is left for it. The prompt chunks leave the prefix store its full size and 1 GiB more. Setting
+any of `COLI_VK_CHAIN`, `COLI_VK_DENSE`, `COLI_VK_TIER_GB` or `COLI_VK_TIER` turns the rule off; a
+model that does not fit keeps the defaults measured below.
+
 ### The chain on a Radeon 780M
 
 The box and the method of [the tier's measurements](#measured-on-a-radeon-780m): Ryzen
@@ -2684,6 +2694,20 @@ over 600 tokens or more, or with the clocks logged beside the run (`nvidia-smi
 lock were the ramp, not the shaders. An idle CUDA context beside the Vulkan process does
 not lift the clock, nor does the frame structure (one frame a forward is worse: the host
 records 5 ms before the device starts).
+
+`COLI_VK_KEEPALIVE=1` keeps the card from idling: a thread submits `shaders/vk_idle.spv` (one
+invocation spinning `COLI_VK_KEEPALIVE_N` rounds of an integer recurrence, 400000 by default,
+about 5 ms) again and again on a queue of a compute-capable family other than the chain's
+(`COLI_VK_KEEPALIVE_FAM=n` chooses; a spare queue of the chain's own family time-slices with
+it and halves the decode). The ramp is shorter and the clock stays up in the waits: on the
+3070 +5 % over 200 tokens (52 to 55 tok/s), +2 to 3 % over 600 (63 to 64.5; with the hybrid
+steps 67.7) in October 2026, for 10 to 15 W more; on dev of 2026-12-02 (driver 580.196.07)
+the same card decodes 600 tokens at 51.5 tok/s without it and 68.5 with it, 200 at 38 to 44
+and 54 to 55. Off by default; the run's lines say what it did. It spins only while the
+backend works: when nothing has been submitted for `COLI_VK_KEEPALIVE_IDLE_MS` (3000 by
+default, `0`: never) the thread rests and the card idles, so a server between two requests
+pays nothing, and the next request's first submit wakes it. A run that starts after a rest
+pays the ramp once: 67.0 tok/s over 600 tokens against 69.5 with `COLI_VK_KEEPALIVE_IDLE_MS=0`.
 
 A round trip of the two timelines measured 7 us on the card. The host pool is cached
 system RAM (it was write-combined, which made the CPU's reads 25 times slower; the

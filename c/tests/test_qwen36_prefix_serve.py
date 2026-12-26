@@ -111,7 +111,9 @@ class Qwen36PrefixServeTest(PrefixReuseContract, unittest.TestCase):
                     self.assertEqual(text, "ERROR cancel-prefill CANCELLED")
                 else:
                     self.assertTrue(text.startswith("DONE cancel-prefill STAT 0 "), text)
-                    self.assertEqual(text.split()[-1], "0", "STOP is not length-limited")
+                    # DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited>, then
+                    # key=value fields such as cached=<n>: the flag by its place, not the line's last word
+                    self.assertEqual(text.split()[8], "0", "STOP is not length-limited")
                 break
 
         # Cancellation must not poison the persistent process or its next turn.

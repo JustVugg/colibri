@@ -222,3 +222,7 @@ c/tests/qwen4_moe_layers
 c/tests/qwen4_moe_layers.exe
 desktop/terminal/
 desktop/src-tauri/version.json
+
+# Generated-fixture runner
+c/tests/qwen38_ple_cache_bench
+c/tests/qwen38_ple_cache_bench.exe

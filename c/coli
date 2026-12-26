@@ -14,6 +14,7 @@ Run GLM-5.2 (744B) locally on CPU with roughly 15-26 GB of RAM.
   coli mirror               Plan, stage, or verify a learned partial mirror
   coli doctor               installation and execution-plan diagnostics
   coli bench [task...]      quality benchmarks (MMLU/HellaSwag/...)
+  coli speedtest [--full]   speed test of the loaded model: a report to paste into an issue
   coli convert              convert GLM-5.2-FP8 to int4, one shard at a time
   coli build                build the engine
 
@@ -695,6 +696,9 @@ def apply_backend_recipes(env, arch, model=None):
 def env_for_engine(a, arch, plan=None):
     if arch == "glm":
         return env_for(a)
+    if getattr(a, "adapter", None):
+        sys.exit(f"{C.yel}--adapter:{C.r} LoRA adapters run on the GLM-5.2 family only for now, "
+                 f"not {family_by_id(arch).display_name}")
     explicit_env = set(os.environ)
     env = cuda_device_order(os.environ.copy())
     env.pop(_PROFILE_CAP_ENV,None)
@@ -1308,6 +1312,7 @@ def env_for(a):
                                                         # COLI_TEMP, non TEMP: ROCm e Windows leggono $TEMP come dir temporanea (#509)
     if a.repin: e["REPIN"]=str(a.repin)
     if a.ctx: e["CTX"]=str(a.ctx)
+    if getattr(a, "adapter", None): e["ADAPTER"]=os.path.abspath(os.path.expanduser(a.adapter))
     if a.auto_tier:
         from resource_plan import build_plan, environment_for_plan, format_bytes
         vulkan=vulkan_gpu(a,"glm")
@@ -2263,6 +2268,7 @@ CHAT_COMMANDS = {
     "file":   "PATH       a text file or a PDF, read here, its text sent with your next message",
     "decide": "a | b | c  System One mode: score the options instead of generating; no options returns to chat",
     "reset": "            start the conversation again",
+    "benchmark": "[full]     speed test of this model, fixed prompts: a report to paste into an issue",
     "help":  "            this list",
     "quit":  "            leave (also :q)",
 }
@@ -2463,6 +2469,10 @@ def chat_attached(a, base, model_id):
             if block is not None:
                 preload += ("\n\n" if preload else "") + block
                 print(f"  {C.dim}  it goes with your next message{C.r}\n")
+            continue
+        if name == "benchmark":
+            print_speedtest(base, getattr(a,"api_key",None), rest.strip()=="full", command="/benchmark in coli chat")
+            print(f"  {C.dim}the test used the engine's cache: your next message reads this conversation again{C.r}\n")
             continue
         if name == "reset":
             msgs=[]; brio_options=[]; compaction_seen=None; preload=""
@@ -4173,6 +4183,16 @@ def cmd_stop_all(a):
     return rc
 
 
+def cmd_gateway(a):
+    """`coli gateway`: the Ollama API (/api/chat, /api/tags, /api/pull, ...) on port 11434 in front
+    of `coli serve`, so Open WebUI and the other Ollama clients run on colibri unchanged. The
+    options are ollama_gateway.py's (`coli gateway --help`); `coli stop --port 11434` ends it
+    and the engine it started. main() hands the word over before parsing (see there); this
+    handler is for the subparser's listing in `coli --help` and a `coli gateway` typed through it."""
+    import ollama_gateway
+    ollama_gateway.main(getattr(a,"gateway_args",[]))
+
+
 def cmd_stop(a):
     """Shut down a running `coli serve` AND its engine — one command, no pkill.
     The engine re-execs itself for OMP tuning, so its process is named `exe`,
@@ -4193,14 +4213,17 @@ def cmd_stop(a):
     pf=serve_pidfile(a.port)
     stale=False
     try:
-        with open(pf) as f: pid=int(f.read().split()[0])
+        with open(pf) as f: words=f.read().split()
+        pid=int(words[0])
+        # `coli gateway` keeps the same pidfile under its port: it ends its engine child itself.
+        what="coli gateway" if words[1:2]==["gateway"] else "coli serve"
         if _pid_alive(pid):
             from setup_flow import pidfile_outlived_its_serve
             stale=pidfile_outlived_its_serve(pf,pid)
             if stale:
                 print(f"  {C.dim}the pidfile names {pid}, a process started after it: "
-                      f"not the serve that wrote it, left alone{C.r}")
-            else: targets[pid]=f"coli serve (pidfile, port {a.port})"
+                      f"not the {what} that wrote it, left alone{C.r}")
+            else: targets[pid]=f"{what} (pidfile, port {a.port})"
     except (OSError,ValueError,IndexError): pass
     process_names={"exe"}
     for family in all_families(): process_names.update(family.process_names)
@@ -4222,8 +4245,8 @@ def cmd_stop(a):
     # (stdin EOF -> atexit -> HEAT_FILE save). SIGTERM the launchers and
     # give them the drain window to exit on their own; engine pids left
     # behind (orphaned, no launcher) get the old treatment after.
-    launchers = [pid for pid, d in targets.items() if d.startswith("coli serve")]
-    strays   = [pid for pid, d in targets.items() if not d.startswith("coli serve")]
+    launchers = [pid for pid, d in targets.items() if d.startswith(("coli serve", "coli gateway"))]
+    strays   = [pid for pid, d in targets.items() if not d.startswith(("coli serve", "coli gateway"))]
     deadline = time.time() + 30.0
     # The serve's own stop first (_request_stop): it needs no rights on the process.
     # On Windows a SIGTERM is TerminateProcess, no drain, so it is sent only to a
@@ -4482,6 +4505,75 @@ def convert_output_refusal(out_dir):
                        f"      python3 tools/{family.converter} --indir {out_dir} --outdir <new dir>")
     return head + "\n  To convert into a fresh directory: coli convert --repo <hf repo> --model <new dir>"
 
+def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
+    """speedtest.run against the serve at `base`, then the report to copy and the issue link."""
+    import speedtest, webbrowser
+    print(f"  {C.dim}fixed prompts, thinking off{' · up to 32k tokens deep' if full else ''}; "
+          f"nothing leaves this machine unless you post it{C.r}")
+    try:
+        report=speedtest.run(base, api_key, full=full, load_s=load_s,
+                             progress=lambda m: print(f"  {C.dim}· {m}{C.r}", flush=True))
+    except (OSError, ValueError) as error:
+        print(f"  {C.yel}the speed test stopped:{C.r} {error}\n"); return
+    print(f"\n{C.dim}──── copy from here ────{C.r}\n\n{speedtest.render(report)}\n{C.dim}──── to here ────{C.r}\n")
+    url=speedtest.issue_url(report, command)
+    if TTY and sys.stdin.isatty():
+        try: answer=input("  open a pre-filled performance issue on GitHub in your browser? [y/N] ")
+        except EOFError: answer=""
+        if answer.strip().lower() in ("y","yes"): webbrowser.open(url)
+    else:
+        print(f"  a pre-filled performance issue (nothing is sent until you submit it):\n  {url}\n")
+
+def cmd_speedtest(a):
+    """The model a local coli serve has loaded, or --model on a server of its own for the
+    test: the same fixed prompts on every machine, and a report with nothing private in it."""
+    if a.port is None:
+        try:
+            from setup_flow import configured_port
+            a.port=configured_port(8000)
+        except Exception:
+            a.port=8000
+    base=f"http://127.0.0.1:{a.port}"
+    if server_probe(base, a.api_key):
+        banner(f"speedtest · the model on port {a.port}")
+        print_speedtest(base, a.api_key, a.full)
+        return
+    if not a.model:
+        sys.exit(f"{C.yel}no coli serve on port {a.port}.{C.r} Start your model first (coli start, or "
+                 f"coli web --model <dir>) and run this again, or pass --model <dir> to test it on "
+                 f"a server of its own")
+    need_model(a.model)
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0)); port=probe.getsockname()[1]
+    # the same `coli serve` a user runs, with this command's flags, on a free port
+    argv=sys.argv[sys.argv.index("speedtest")+1:]
+    argv=[x for i,x in enumerate(argv) if x!="--full" and not x.startswith("--port=")
+          and x!="--port" and (i==0 or argv[i-1]!="--port")]
+    banner("speedtest · a server of its own", model=a.model)
+    # the server's own lines go to a log, shown only when it fails
+    log=tempfile.NamedTemporaryFile(prefix="coli-speedtest-", suffix=".log", delete=False)
+    start=time.time()
+    p=subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", *argv, "--port", str(port)],
+                       stdout=log, stderr=subprocess.STDOUT)
+    try:
+        sp=Spinner("loading the model…"); sp.start()
+        base=f"http://127.0.0.1:{port}"
+        while not server_probe(base, a.api_key, timeout=1.0):
+            if p.poll() is not None:
+                sp.stop(); log.close()
+                with open(log.name, encoding="utf-8", errors="replace") as f: tail=f.read()[-4000:]
+                sys.exit(f"{tail}\n{C.yel}the server exited while loading{C.r} (its log: {log.name})")
+            time.sleep(1)
+        sp.stop()
+        print_speedtest(base, a.api_key, a.full, load_s=time.time()-start)
+    finally:
+        if p.poll() is None:
+            _request_stop(port)
+            try: p.wait(timeout=60)
+            except subprocess.TimeoutExpired: p.kill()
+        log.close()
+
 def cmd_import(a):
     """A GGUF already on disk -> a colibri model directory, no re-quantization.
 
@@ -4672,6 +4764,8 @@ def _make_common_parser(sub=False):
     p.add_argument("--no-tune-profile", action="store_true", default=S if sub else False,
                    help="ignore a saved measured tuning profile")
     p.add_argument("--ctx", type=int, default=S if sub else 0)
+    p.add_argument("--adapter", default=S if sub else None, metavar="DIR",
+                   help="LoRA adapter directory (Hugging Face PEFT or colibri-lora-v1); GLM-5.2 family, CPU builds")
     p.add_argument("--gpu", default=S if sub else None, help="auto, none, or a device list such as 0,1")
     p.add_argument("--vram", type=float, default=S if sub else 0, help="total VRAM budget in GB (0=auto)")
     p.add_argument("--policy", choices=POLICIES, default=S if sub else None,
@@ -4825,6 +4919,10 @@ def _build_parser():
     pworker.add_argument("--node-id",default=None); pworker.add_argument("--advertise-host",default=None)
     pworker.add_argument("--layers",default="all",help="topology label, e.g. 0-37")
     pworker.add_argument("--ebits",type=int,default=8); pworker.add_argument("--dbits",type=int,default=8)
+    pg=sub.add_parser("gateway", add_help=False,
+                      help="the Ollama API (port 11434) in front of coli serve: Open WebUI and other "
+                           "Ollama clients run on colibri unchanged (`coli gateway --help` for its options)")
+    pg.add_argument("gateway_args", nargs=argparse.REMAINDER)
     pst=sub.add_parser("stop", parents=[common], help="shut down a running coli serve and its engine")
     pst.add_argument("--port",type=int,default=None,
                      help="port of the server to stop (default 8000, or the one `coli setup` configured)")
@@ -4918,6 +5016,11 @@ def _build_parser():
         _cache_root = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
     _bench_cache = os.path.join(_cache_root, "colibri", "bench")
     pb.add_argument("--data",default=_bench_cache)
+    pspeed=sub.add_parser("speedtest", parents=[common],
+                          help="speed test of the loaded model (or --model): a report to paste into an issue")
+    pspeed.add_argument("--full",action="store_true",help="also read 16k- and 32k-token prompts (takes longer)")
+    pspeed.add_argument("--port",type=int,default=None,help="the serve to test (default: 8000, or the one coli setup configured)")
+    pspeed.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     pim=sub.add_parser("import", parents=[common],
                        help="use a GGUF you already have: make a colibri model directory from it")
     pim.add_argument("gguf", help="the .gguf file (first part of a split model)")
@@ -4982,6 +5085,12 @@ def parse_cli_args(argv=None, ap=None):
 
 
 def main():
+    # `coli gateway ...`: every option after the word is ollama_gateway.py's (--port, --model
+    # NAME=PATH, --help), so it does not go through this parser; argparse's REMAINDER would
+    # still read a leading --port as one of coli's own options.
+    if len(sys.argv)>1 and sys.argv[1]=="gateway":
+        import ollama_gateway
+        return ollama_gateway.main(sys.argv[2:])
     argv = sys.argv[1:]
     launch, connect, commands = _cli_modules()
     if launch and len(argv) > 1 and argv[0] == "plan" and not argv[1].startswith("-"):
@@ -4990,7 +5099,8 @@ def main():
     a = parse_cli_args(argv, ap)
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,"speedtest":cmd_speedtest,
+             "gateway":cmd_gateway,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
     if a.cmd in ("launch","key","presets"):
         sys.exit(launch.run(a))
