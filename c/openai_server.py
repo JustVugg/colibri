@@ -10833,16 +10833,17 @@ class APIHandler(BaseHTTPRequestHandler):
         netloc = parsed.netloc.lower()
         if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
             return True
+        # A "*" here is about the Host header only (_check_host). It names no site, so it must not
+        # let every page on the internet call this server: that takes --cors-origin '*'.
         origin_host = (parsed.hostname or "").lower()
-        allowed = self.server.allowed_hosts
-        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+        return bool(origin_host and origin_host != "*" and origin_host in self.server.allowed_hosts)
 
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, one whose host is allowed
-        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is named
+        with --allowed-host / COLI_ALLOWED_HOSTS ('*' does not count), or loopback's own page."""
         origin = self.headers.get("Origin")
         if origin is None or self._origin_allowed(origin):
             return                                  # a script or an SDK, or an explicitly allowed origin
