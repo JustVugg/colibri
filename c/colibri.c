@@ -4333,6 +4333,7 @@ static int cluster_worker_run(const char *snap,int port,int ebits,int dbits){
                                     miss,(int)layer,items[j].eid);
                             bad=1; free(y); break;
                         }
+                        slot->eid=-1;   /* a load that fails half-way has already overwritten the expert kept here */
                         if(expert_load(&m,(int)layer,items[j].eid,slot,0,0)){bad=1;free(y);break;}
                     }
                     float *g=falloc((int64_t)rows*I),*u=falloc((int64_t)rows*I);
