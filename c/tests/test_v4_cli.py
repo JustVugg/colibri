@@ -221,9 +221,10 @@ class V4CliTest(unittest.TestCase):
         finally:
             directory.cleanup()
 
-    def backend_env(self, arch, environ=None, hybrid_cpu=False, profile=None, **flags):
+    def backend_env(self, arch, environ=None, hybrid_cpu=False, profile=None, gguf=True, **flags):
         """env_for_engine on a CUDA build, with the flags that pick the backend.
-        hybrid_cpu: 6 performance cores of 14; profile: a saved measured profile."""
+        hybrid_cpu: 6 performance cores of 14; profile: a saved measured profile;
+        gguf: the model is a GGUF import (its gguf.json), not a safetensors checkpoint."""
         values = dict(model="/models/m", ngen=8, temp=0.0, ram=0, ctx=0, gpu=None,
                       vram=0, auto_tier=False, no_tune_profile=profile is None,
                       policy="quality", kv_slots=1)
@@ -240,6 +241,7 @@ class V4CliTest(unittest.TestCase):
              mock.patch.object(self.cli, "cuda_binary", return_value=True), \
              mock.patch.object(self.cli, "vulkan_binary", return_value=False), \
              mock.patch.object(self.cli, "engine_for", return_value="/engines/x"), \
+             mock.patch.object(self.cli, "v4_gguf_checkpoint", return_value=gguf), \
              mock.patch("resource_plan.environment_for_plan", side_effect=plan_env), \
              mock.patch("resource_plan.performance_core_count",
                         return_value=6 if hybrid_cpu else 0), \
@@ -268,6 +270,11 @@ class V4CliTest(unittest.TestCase):
             self.assertNotIn(name, env)
         env = self.backend_env("deepseek_v4", {"COLI_V4_EXPERT_SLOTS": "64"}, gpu="auto")
         self.assertEqual(env["COLI_V4_EXPERT_SLOTS"], "64")
+        # the 22-slot cap is the GGUF's (#3394): a safetensors checkpoint keeps its cache, the rest of the recipe applies
+        env = self.backend_env("deepseek_v4", gguf=False, gpu="auto")
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+        self.assertEqual(env["COLI_VK_TIER_PROMOTE_PARTIAL"], "4")
+        self.assertEqual(env["COLI_VK_HYBRID_SPLIT"], "512")
         env = self.backend_env("deepseek_v4")
         self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
 
@@ -495,6 +502,86 @@ class V4CliTest(unittest.TestCase):
             tool_choice="none",
         )
         self.assertNotIn("## Tools", no_tools)
+
+    def test_v4_cuda_expert_slots_default_follows_resolved_backend_and_host_pool(self):
+        """#3235 & #3244: COLI_V4_EXPERT_SLOTS=22 must be decided after --gpu /
+        --vram / --auto-tier resolve COLI_CUDA, skipped when COLI_VK_TIER_HOST=0
+        disables the host pool, and never overwrite an explicit user value."""
+        directory, root = self.make_model()
+        # the cap is a GGUF import's (#3394): the model here counts as one
+        gguf = mock.patch.object(self.cli, "v4_gguf_checkpoint", return_value=True)
+        gguf.start()
+        self.addCleanup(gguf.stop)
+        base = dict(
+            model=str(root), ngen=8, temp=None, ram=0, ctx=0,
+            gpu=None, vram=0, auto_tier=False, no_tune_profile=True,
+            policy="quality", kv_slots=1,
+        )
+        try:
+            # 1. --gpu auto (CUDA available) resolves COLI_CUDA=1 and injects 22.
+            args = argparse.Namespace(**{**base, "gpu": "auto"})
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(self.cli, "vulkan_gpu", return_value=False), \
+                 mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True):
+                env = self.cli.env_for_engine(args, "deepseek_v4")
+            self.assertEqual(env.get("COLI_CUDA"), "1")
+            self.assertEqual(env.get("COLI_V4_EXPERT_SLOTS"), "22")
+            self.assertEqual(env.get("COLI_VK_TIER_PROMOTE_PARTIAL"), "4")
+            self.assertEqual(env.get("COLI_VK_HYBRID_SPLIT"), "512")
+
+            # 2. --vram 4 (CUDA available) resolves COLI_CUDA=1 and injects 22.
+            args = argparse.Namespace(**{**base, "vram": 4})
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(self.cli, "vulkan_gpu", return_value=False), \
+                 mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True):
+                env = self.cli.env_for_engine(args, "deepseek_v4")
+            self.assertEqual(env.get("COLI_CUDA"), "1")
+            self.assertEqual(env.get("COLI_V4_EXPERT_SLOTS"), "22")
+
+            # 3. --auto-tier (CUDA available) resolves COLI_CUDA=1 via plan and injects 22.
+            args = argparse.Namespace(**{**base, "auto_tier": True})
+            def enable_cuda(_plan, cur_env, cuda_enabled):
+                out = dict(cur_env)
+                if cuda_enabled:
+                    out["COLI_CUDA"] = "1"
+                return out
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(self.cli, "vulkan_gpu", return_value=False), \
+                 mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True), \
+                 mock.patch("resource_plan.environment_for_plan", side_effect=enable_cuda):
+                env = self.cli.env_for_engine(args, "deepseek_v4", plan={"sentinel": True})
+            self.assertEqual(env.get("COLI_CUDA"), "1")
+            self.assertEqual(env.get("COLI_V4_EXPERT_SLOTS"), "22")
+
+            # 4. --gpu none overrides inherited COLI_CUDA=1 and does NOT inject 22.
+            args = argparse.Namespace(**{**base, "gpu": "none"})
+            with mock.patch.dict(os.environ, {"COLI_CUDA": "1"}, clear=True), \
+                 mock.patch.object(self.cli, "vulkan_gpu", return_value=False):
+                env = self.cli.env_for_engine(args, "deepseek_v4")
+            self.assertEqual(env.get("COLI_CUDA"), "0")
+            self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+            self.assertNotIn("COLI_VK_TIER_PROMOTE_PARTIAL", env)
+            self.assertNotIn("COLI_VK_HYBRID_SPLIT", env)
+
+            # 5a. COLI_VK_TIER_HOST=0 disables auto-injection of COLI_V4_EXPERT_SLOTS=22.
+            args = argparse.Namespace(**{**base, "gpu": "auto"})
+            with mock.patch.dict(os.environ, {"COLI_VK_TIER_HOST": "0"}, clear=True), \
+                 mock.patch.object(self.cli, "vulkan_gpu", return_value=False), \
+                 mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True):
+                env = self.cli.env_for_engine(args, "deepseek_v4")
+            self.assertEqual(env.get("COLI_CUDA"), "1")
+            self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+
+            # 5b. Explicit COLI_V4_EXPERT_SLOTS is always preserved.
+            for extra in ({}, {"COLI_VK_TIER_HOST": "0"}):
+                with self.subTest(extra=extra), \
+                     mock.patch.dict(os.environ, {"COLI_V4_EXPERT_SLOTS": "128", **extra}, clear=True), \
+                     mock.patch.object(self.cli, "vulkan_gpu", return_value=False), \
+                     mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True):
+                    env = self.cli.env_for_engine(args, "deepseek_v4")
+                self.assertEqual(env.get("COLI_V4_EXPERT_SLOTS"), "128")
+        finally:
+            directory.cleanup()
 
 
 if __name__ == "__main__":

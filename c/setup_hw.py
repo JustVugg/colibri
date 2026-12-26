@@ -28,6 +28,7 @@ import platform
 import posixpath
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -278,13 +279,18 @@ def os_release(text=None):
     return out
 
 
+def windows_name(release, build):
+    """platform.release() says "10" on Windows 11 too: build 22000 is where 11 starts."""
+    return f"Windows {'11' if release == '10' and build >= 22000 else release} (build {build})"
+
+
 def detect_os():
     info = {"platform": sys.platform, "machine": platform.machine().lower(),
             "wsl": sys.platform.startswith("linux") and is_wsl()}
     if sys.platform.startswith("linux"):
         info.update({k.lower(): v for k, v in os_release().items()})
     elif sys.platform == "win32":
-        info["pretty_name"] = f"Windows {platform.release()}"
+        info["pretty_name"] = windows_name(platform.release(), sys.getwindowsversion().build)
     elif sys.platform == "darwin":
         info["pretty_name"] = f"macOS {platform.mac_ver()[0]}"
     return info
@@ -1034,6 +1040,141 @@ def format_report(report):
         system = f"{system} under WSL2"
     lines.append(f"  System  {system}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- network interfaces
+
+
+def _normalize_interfaces(items):
+    """Deduplicate by IPv4 address, drop 0.0.0.0 and link-local 169.254.x.x,
+    and guarantee 127.0.0.1 (loopback) is first."""
+    seen = {"127.0.0.1"}
+    out = [{"name": "loopback", "ip": "127.0.0.1", "loopback": True}]
+    for item in items or ():
+        ip = (item.get("ip") or "").strip()
+        if not ip or ip in seen or ip == "0.0.0.0" or ip.startswith(("127.", "169.254.")):
+            continue
+        seen.add(ip)
+        out.append({"name": (item.get("name") or ip).strip(), "ip": ip, "loopback": False})
+    return out
+
+
+def interfaces_from_ip_json(text):
+    """Parse `ip -j -4 addr show` output into [{"name": ..., "ip": ...}]."""
+    try:
+        data = json.loads(text or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    items = []
+    for iface in data:
+        if not isinstance(iface, dict):
+            continue
+        ifname = iface.get("ifname") or ""
+        flags = iface.get("flags") or []
+        if "LOOPBACK" in flags:
+            continue
+        if iface.get("operstate") == "DOWN":
+            continue
+        for info in iface.get("addr_info") or ():
+            if not isinstance(info, dict) or info.get("family") != "inet":
+                continue
+            local = info.get("local")
+            if local:
+                items.append({"name": ifname or local, "ip": local})
+    return items
+
+
+def interfaces_from_ip_text(text):
+    """Parse `ip -4 addr show` text output into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    skip = False
+    for raw in (text or "").splitlines():
+        head = re.match(r"^\d+:\s+([^:@\s]+)[^:]*:\s+<([^>]*)>", raw)
+        if head:
+            current = head.group(1)
+            flags = head.group(2).split(",")
+            skip = "LOOPBACK" in flags or "state DOWN" in raw
+            continue
+        if skip or not current:
+            continue
+        addr = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", raw)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_ifconfig(text):
+    """Parse `ifconfig` output (macOS/BSD/Linux fallback) into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    skip = False
+    for raw in (text or "").splitlines():
+        head = re.match(r"^([A-Za-z0-9._-]+):\s+(?:flags=\d+<([^>]*)>)?", raw)
+        if head and not raw.startswith((" ", "\t")):
+            current = head.group(1)
+            flags = (head.group(2) or "").split(",")
+            skip = "LOOPBACK" in flags
+            continue
+        if skip or not current:
+            continue
+        addr = re.match(r"^\s+inet\s+(?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", raw)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_ipconfig(text):
+    """Parse Windows `ipconfig` output into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        if line and not line[0].isspace() and line.endswith(":"):
+            name = line[:-1].strip()
+            name = re.sub(r"^.*?adapter\s+", "", name, flags=re.I)
+            current = name or None
+            continue
+        if not current:
+            continue
+        addr = re.match(r"^\s*IPv4 Address[.\s]*:\s*(\d+\.\d+\.\d+\.\d+)\b", line, re.I)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_socket():
+    """Universal last-resort IPv4 lookup using the standard library socket module."""
+    items = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip:
+                items.append({"name": ip, "ip": ip})
+    except OSError:
+        pass
+    return items
+
+
+def detect_interfaces():
+    """Return available IPv4 listen addresses on this machine, loopback first.
+    Always contains at least 127.0.0.1."""
+    items = []
+    platform_name = host_os()
+    if platform_name == "win32":
+        items = interfaces_from_ipconfig(_run(["ipconfig"], timeout=10))
+    elif platform_name.startswith("linux"):
+        out = _run(["ip", "-j", "-4", "addr", "show"], timeout=10)
+        items = interfaces_from_ip_json(out) if out else []
+        if not items:
+            items = interfaces_from_ip_text(_run(["ip", "-4", "addr", "show"], timeout=10))
+    else:
+        items = interfaces_from_ifconfig(_run(["ifconfig"], timeout=10))
+    if not items:
+        items = interfaces_from_socket()
+    return _normalize_interfaces(items)
 
 
 def main(argv=None):

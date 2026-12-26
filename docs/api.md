@@ -3,7 +3,9 @@
 ## `coli serve`
 
 `coli serve` keeps one model process loaded and exposes a text-only
-OpenAI-compatible HTTP API. The gateway uses only the Python standard library;
+OpenAI-compatible HTTP API. (Clients that speak Ollama's API instead -- Open WebUI,
+the Ollama libraries -- get it from `coli gateway`, which sits in front of this
+server: [openwebui.md](openwebui.md).) The gateway uses only the Python standard library;
 inference still runs in the same dependency-free C engine.
 
 ```bash
@@ -165,6 +167,18 @@ result-shaping requests are refused explicitly: `best_of` values above 1, a
 non-empty `logit_bias`, and `suffix` infill. The optional `modalities` array
 accepts text output only; malformed values and requests for other output
 modalities receive a named 400 rather than silently returning text.
+
+### `prompt_tokens_details.cached_tokens`
+
+When the engine reports prompt-prefix reuse on its `DONE` frame (all generation
+engines), `usage` on `/v1/chat/completions`, `/v1/completions` (both JSON and
+streaming with `stream_options.include_usage: true`), and the Responses shim
+includes `prompt_tokens_details: {"cached_tokens": <n>}` (or
+`input_tokens_details.cached_tokens` on `/v1/responses`), giving the exact
+number of prompt tokens served from the engine's KV prefix cache, pinned
+snapshot, prefix store, or cross-slot adoption (`0` on a cold prefill). Older
+engines that omit the count from `DONE` omit `prompt_tokens_details` rather
+than fabricating `0`.
 
 ### `seed`
 

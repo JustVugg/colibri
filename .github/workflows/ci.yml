@@ -2400,11 +2400,11 @@ jobs:
           cd c
           # CUDA_ARCH is explicit: the default is `native`, which asks the driver
           # what card is present, and there is none here. `portable` is the DLL
-          # a Windows user can download and run: SASS for sm_80/86/89/90/120
-          # plus PTX, one file for the 30xx, 40xx and 50xx cards (#1405). The
+          # a Windows user can download and run: SASS for sm_75/80/86/89/90/120
+          # plus PTX, one file for the 16xx, 20xx, 30xx, 40xx and 50xx cards (#1405). The
           # runner cannot execute it; the artifact below is for the people who
           # can, until the release ships it.
-          # --threads 0: nvcc compiles the portable fatbin's five architectures at once. Its device link then
+          # --threads 0: nvcc compiles the portable fatbin's six architectures at once. Its device link then
           # fails now and then with "nvlink fatal: Could not read file ...tmpxft..._dlink.reg.c" (#3551 on
           # 2026-12-24, as the DeepSeek V4 DLLs below): once more one target at a time
           NVCC_APPEND_FLAGS="--threads 0" make cuda-dll CUDA_ARCH=portable || {

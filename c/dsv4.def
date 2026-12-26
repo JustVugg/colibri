@@ -56,6 +56,7 @@ EXPORTS
     dsv4_cuda_indexer_resident
     dsv4_cuda_indexer_keys_sync
     dsv4_cuda_attn_decode_chain
+    dsv4_cuda_attn_prefill_chain
     dsv4_cuda_proj_batch
     dsv4_cuda_proj_batch_release
     dsv4_cuda_wo_decode
@@ -72,6 +73,9 @@ EXPORTS
     dsv4_cuda_device_unified
     dsv4_cuda_stream_drain
     dsv4_cuda_upload_fence
+    dsv4_cuda_mirror_copy
+    dsv4_cuda_mirror_point
+    dsv4_cuda_host_pin
     dsv4_cuda_kv_comp_append
     dsv4_cuda_head_argmax
     dsv4_cuda_upload_head_exact

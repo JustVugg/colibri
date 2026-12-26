@@ -185,8 +185,8 @@ def main() -> int:
             print(f"FAIL: chiusura {done!r}")
             return 1
         fields = done.split()
-        if len(fields) != 9:
-            print(f"FAIL: DONE con {len(fields)} campi invece di 9: {done!r}")
+        if len(fields) < 9 or (len(fields) > 9 and not fields[9].startswith("cached=")):
+            print(f"FAIL: DONE con {len(fields)} campi non validi: {done!r}")
             return 1
         emitted = int(fields[3])
         if emitted != tokens:

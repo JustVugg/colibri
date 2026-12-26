@@ -130,6 +130,16 @@ int dsv4_cuda_attn_decode_chain(int device,int layer,const float *q,const float 
                                 float *out,float *att_out,float *oa_out,
                                 const float *qa,int q_rank,Dsv4CudaTensor *wqb,float eps,
                                 int norm_fma,float *q_out);
+/* V4_PREFILL_CHAIN: a prompt chunk's attention after the indexer on the card
+ * (wq_b, the query's norm and RoPE, the cached sparse attention, the inverse
+ * RoPE, wo_a + wo_b); out [tokens][hidden] before the host's bf16 round.
+ * 0 = refused. */
+int dsv4_cuda_attn_prefill_chain(int device,int layer,const float *qa,int q_rank,Dsv4CudaTensor *wqb,float eps,
+                                 int norm_fma,const float *icos,const float *isin,int rope_dim,int rope_fma,
+                                 const float *chunk,int chunk_start,const float *sinks,const int *meta,
+                                 const int *sel,int selstride,int abs_base,int comp_limit,int heads,int dim,
+                                 float scale,int tokens,Dsv4CudaTensor *wa,int groups,Dsv4CudaTensor *wb,
+                                 float *out);
 int dsv4_cuda_upload_fp8_ref(Dsv4CudaTensor **tensor,const uint8_t *w,
                             const float *scales,int rows,int cols,int packed_rows8,int device);
 int dsv4_cuda_fp8_ref_matmul_resident(Dsv4CudaTensor *tensor,const float *x,
@@ -159,6 +169,14 @@ int dsv4_cuda_stream_drain(int device);
  * the compute stream after the copies enqueued so far; drain=1 waits for them
  * on the host. Returns 1 on success. */
 int dsv4_cuda_upload_fence(int device,int drain);
+/* V4_UPLOAD_PIECES: a piece of a two-run mirror's scale run (run 0) or weight
+ * run (run 1) at off, enqueued on the device's second stream; the tensors'
+ * places in the runs once every piece is in; a host region page-locked now,
+ * before anything reads into it. Each returns 1 on success. */
+int dsv4_cuda_mirror_copy(Dsv4CudaTensor *gate,int run,long long off,const uint8_t *src,long long len);
+int dsv4_cuda_mirror_point(Dsv4CudaTensor *gate,Dsv4CudaTensor *up,Dsv4CudaTensor *down,
+                           long long S,const long long *soff,long long Wb,const long long *woff);
+int dsv4_cuda_host_pin(const void *p,long long len);
 int dsv4_cuda_kv_ring_append(int device,int layer,const float *rows,int start_pos,
                              int count,int window,int dim);
 int dsv4_cuda_kv_comp_append(int device,int layer,const float *rows,int start_idx,

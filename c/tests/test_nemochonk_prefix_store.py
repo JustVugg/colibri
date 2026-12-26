@@ -23,6 +23,7 @@ import random
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -76,10 +77,14 @@ class Container:
                 f.write(data)
 
 
-def write_model(out, seed=3):
+def write_model(out, seed=3, embedding_dtype="BF16"):
     c = Container(seed)
-    c.t.append(("tok_embeddings.weight", "BF16", [VOCAB, DIM], b"".join(
-        struct.pack("<f", c.r.gauss(0, 1))[2:] for _ in range(VOCAB * DIM))))
+    embeddings = b"".join(struct.pack("<f", c.r.gauss(0, 1))[2:] for _ in range(VOCAB * DIM))
+    if embedding_dtype != "BF16":
+        fmt = {"F16": "<e", "F32": "<f"}[embedding_dtype]
+        embeddings = b"".join(struct.pack(fmt, struct.unpack("<f", b"\0\0" + bits)[0])
+                              for bits, in struct.iter_unpack("2s", embeddings))
+    c.t.append(("tok_embeddings.weight", embedding_dtype, [VOCAB, DIM], embeddings))
     c.t.append(("output.weight", "I8", [VOCAB, DIM], c.r.randbytes(VOCAB * DIM)))
     c.f32("output.weight.qs", [VOCAB, 1], 0.004, 0.006)
     c.f32("norm.weight", [DIM], 0.8, 1.2)
@@ -189,6 +194,23 @@ def logits(log, k=0):
         elif line.startswith("[LOGITS]"):
             reqs[-1].append([(int(i), float(v)) for i, v in (t.split(":") for t in line.split()[1:])])
     return reqs[k]
+
+
+@unittest.skipUnless(ENGINE.exists(), "nemochonk is not built")
+class NemochonkEmbeddings(unittest.TestCase):
+    def test_embedding_dtypes(self):
+        def top(dtype):
+            with tempfile.TemporaryDirectory() as directory:
+                write_model(Path(directory), embedding_dtype=dtype)
+                result = subprocess.run([ENGINE, "--model", directory, "--ids", "1,50,60,70", "-n", "1", "--top", "3"],
+                                        env=dict(os.environ, OMP_NUM_THREADS="2", NC_NO_USAGE_SAVE="1"),
+                                        capture_output=True, text=True, check=True, timeout=120)
+                return next(line for line in result.stdout.splitlines() if "[0] top:" in line)
+
+        expected = top("BF16")
+        for dtype in ("F16", "F32"):
+            with self.subTest(dtype=dtype):
+                self.assertEqual(top(dtype), expected)
 
 
 class Fixture:

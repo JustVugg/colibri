@@ -5422,6 +5422,14 @@ static void forward_batch(Model *m, const int *ids, int n, float *logits) {
 #include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 #include "deepseek_v41_chain.h"   /* the layers as a dense chain on the device (COLI_VK_CHAIN) */
 #endif
+/* the Vulkan chain holds the trunk: a forward runs its layers there, never on the CUDA chain */
+static int v41_vk_trunk(void) {
+#ifdef COLI_VULKAN
+    return g_v41c && g_v41c->ok;
+#else
+    return 0;
+#endif
+}
 #ifdef COLI_CUDA
 #include "deepseek_v41_cuchain.h" /* a prompt's layers on the CUDA chain (COLI_CUDA_CHAIN) */
 #endif
@@ -6278,7 +6286,7 @@ typedef struct {
     double decode_started;   /* the prompt read: DONE's tok_s is the decode rate, prefill excluded */
     uint64_t forwards0, hits0, miss0, ebytes0;
     uint64_t mir_bytes0[V41_MIR_REPS], mir_reads0[V41_MIR_REPS];
-    int n_prompt, budget;
+    int n_prompt, cached_tokens, budget;
 } V41Req;
 
 /* A request's prompt into the state the Model holds: its tokens and image, the budget,
@@ -6747,7 +6755,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
         else {
             ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
+            coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
         }
         fflush(stdout);
         coli_serve_command_dispose(cmd);
@@ -6763,7 +6771,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
     rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
     rq->decode_started = now_s();
     rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
-    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->cached_tokens = reuse; rq->budget = budget;
     memcpy(rq->mir_bytes0, mir_bytes0, sizeof mir_bytes0); memcpy(rq->mir_reads0, mir_reads0, sizeof mir_reads0);
     return 1;
 }
@@ -6794,7 +6802,7 @@ static void v41_mux_finish(Model *m, V41MuxReq *r) {
         (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
         rss_gb(), r->rq.n_prompt, r->limited,
     };
-    coli_serve_write_done(stdout, r->id, &done);
+    coli_serve_write_done_cached(stdout, r->id, &done, r->rq.cached_tokens);
     ph_report(r->emitted);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0,
@@ -7167,7 +7175,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
             rss_gb(), n_prompt, limited,
         };
-        coli_serve_write_done(stdout, command.id, &done);
+        coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
         ph_report(emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0,
@@ -7309,7 +7317,7 @@ static size_t v41_cu_dense_bytes(const Model *m) {
  * declined then (the CPU reads a prompt's layers); a smaller --ctx keeps it */
 static size_t v41_tier_chain_bytes(Model *m) {
 #ifdef COLI_CUDA
-    if (xt_cuda() && v41u_wanted(m)) {
+    if (xt_cuda() && v41u_wanted(m) && !v41_vk_trunk()) {   /* the Vulkan chain holds the trunk: no CUDA chain to plan (#2955) */
         const size_t plan = v41u_plan_bytes(m, m->c.max_positions);
         const double GiB = 1073741824.0;
         size_t free_b = 0, total = 0;
@@ -7329,7 +7337,8 @@ static size_t v41_tier_chain_bytes(Model *m) {
     }
 #endif
 #ifdef COLI_VULKAN
-    if (!xt_cuda()) return v41c_places_plan_bytes(m);   /* KV_SLOTS > 1: the dense chain's places past its own */
+    /* KV_SLOTS > 1: the dense chain's places past its own, on the card whichever tier holds the experts */
+    if (!xt_cuda() || v41_vk_trunk()) return v41c_places_plan_bytes(m);
 #endif
     (void)m;
     return 0;
@@ -7596,6 +7605,41 @@ static int v41_gguf_report(Model *m, const char *snap) {
     return 0;
 }
 
+#ifdef COLI_CUDA
+/* The routed experts on the CUDA tier (cu_tier.h through xtier.h); a GGUF's dense matrices go
+ * there too as far as their budget goes (cu_dense.h), unless the Vulkan chain holds the trunk:
+ * then every forward runs there, so the CUDA side keeps no dense copies and the tier no room
+ * for the CUDA chain (v41_tier_chain_bytes). Returns 1 when the tier is on. */
+static int v41_cu_tier_open(Model *m, const char *snap, int cap) {
+    static int tried;
+    if (tried) return xt_cuda() && cut_ready();
+    tried = 1;
+    int dev = 0;
+    if (!coli_cuda_init(&dev, 1)) {
+        fprintf(stderr, "[CUDA] deepseek_v41: no CUDA device, the routed experts stay on the CPU\n");
+        return 0;
+    }
+    g_v41_cu = 1;
+    xt_use_cuda(1);
+    g_v41_cud = cud_open("deepseek_v41", coli_cuda_device_at(0), v41_vk_trunk() ? 0 : v41_cu_dense_bytes(m));
+    vk_tier_start(m, snap, cap);
+    if (!cut_ready()) { xt_use_cuda(0); g_v41_cu = 0; g_cud.on = 0; return 0; }
+    return 1;
+}
+#endif
+/* A build with both backends, CUDA asked for (COLI_CUDA=1), a GGUF: the Vulkan device runs the
+ * dense chain and the routed experts stay on Vulkan's tier. V41_TIER=cuda puts them on the CUDA
+ * tier on the same card instead; a CUDA tier that does not start leaves them on Vulkan's. */
+static int v41_experts_on_cuda(const Model *m) {
+#if defined(COLI_CUDA) && defined(COLI_VULKAN)
+    const char *cu = getenv("COLI_CUDA"), *t = getenv("V41_TIER");
+    return m->gguf && cu && atoi(cu) && t && !strcmp(t, "cuda") && cut_wanted() && m->c.n_routed > 0;
+#else
+    (void)m;
+    return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
@@ -7606,7 +7650,7 @@ int main(int argc, char **argv) {
         if (cu && atoi(cu) && !(vk && *vk)) {
             setenv("COLI_VULKAN", "1", 1);
             fprintf(stderr, "[CUDA] deepseek_v41: a build with Vulkan runs on it, the same card, its dense chain and expert tier "
-                            "(COLI_VULKAN=0 keeps the CUDA tier)\n");
+                            "(V41_TIER=cuda: a GGUF's routed experts on the CUDA tier; COLI_VULKAN=0 keeps the CUDA tier)\n");
         }
     }
 #endif
@@ -7721,27 +7765,20 @@ int main(int argc, char **argv) {
             : "the embedding, the head, the router, norms and mixers, DSpark's stages, the vision tower");
     v41c_start(&m);              /* COLI_VK_CHAIN: the trunk on the device, before the tier sizes itself */
     coli_vk_window_trunk_ask();  /* trunk-first: the mapped-weights window asked around the trunk, before the tier sizes itself */
+#ifdef COLI_CUDA
+    if (g_vk_ready && v41_experts_on_cuda(&m) && v41_cu_tier_open(&m, snap, cap))
+        atexit(coli_vk_shutdown);   /* vk_tier_start registers it with Vulkan's tier; before the chain's, which goes first */
+    else
+#endif
     vk_tier_start(&m, snap, cap);
     v41c_atexit();               /* after the tier's: the chain goes before the device */
     if (g_vk_ready && !vkt_ready() && !coli_vk_dense())
         coli_vk_dense_decide("deepseek_v41", 0, 1);   /* no tier after all: the trunk to the device */
 #endif
 #ifdef COLI_CUDA
-    {   /* COLI_CUDA=1 with no Vulkan tier: the CUDA device opens for the routed experts, the same
-         * tier (cu_tier.h) holds them, and a GGUF's dense matrices go there too as far as their
-         * budget goes (cu_dense.h), which the tier leaves them */
+    {   /* COLI_CUDA=1 with no Vulkan tier: the CUDA device opens for the routed experts (v41_cu_tier_open) */
         const char *cu = getenv("COLI_CUDA");
-        int dev = 0;
-        if (cu && atoi(cu) && !vkt_ready() && c->n_routed > 0 && cut_wanted()) {
-            if (!coli_cuda_init(&dev, 1)) fprintf(stderr, "[CUDA] deepseek_v41: no CUDA device, the routed experts stay on the CPU\n");
-            else {
-                g_v41_cu = 1;
-                xt_use_cuda(1);
-                g_v41_cud = cud_open("deepseek_v41", coli_cuda_device_at(0), v41_cu_dense_bytes(&m));
-                vk_tier_start(&m, snap, cap);
-                if (!cut_ready()) { xt_use_cuda(0); g_v41_cu = 0; g_cud.on = 0; }
-            }
-        }
+        if (cu && atoi(cu) && !vkt_ready() && c->n_routed > 0 && cut_wanted()) v41_cu_tier_open(&m, snap, cap);
     }
 #endif
 

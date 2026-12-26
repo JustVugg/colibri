@@ -11072,6 +11072,7 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 typedef struct { char id[64]; int slot, max_tok; float temp, top_p; char *payload; int plen;
                  int logprobs;   /* SUBMIT logprobs=k: 0 = canale spento (opt-in) */
                  int pin;        /* SUBMIT pin=1: fotografa lo stato dopo il prefill */
+                 int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
                } ServeReq;
 
 /* An image waiting for the SUBMIT that uses it (IMAGE <id> <bytes> <grid_h>
@@ -11142,6 +11143,7 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
         if(c.payload_bytes > Q36_MAX_PROMPT_BYTES){ coli_serve_command_dispose(&c); coli_serve_write_error(out, q->id, "bad submit header"); return 0; }
         q->slot = c.slot; q->max_tok = c.max_tokens; q->temp = c.temperature; q->top_p = c.top_p;
         q->logprobs = c.logprobs; q->pin = c.pin;
+        q->has_seed = c.has_seed; q->rng = c.has_seed ? coli_rng_seed(c.seed) : 0;
         q->plen = (int)c.payload_bytes;
         q->payload = (char *)coli_serve_command_take_payload(&c);
         return 2;
@@ -11403,7 +11405,7 @@ static int qwen36_serve_budget(int np, int max_tok, int max_ctx, int read_only){
 }
 
 /* The counters when a request's decoding began: PROF and DONE report its share. */
-typedef struct { double s_disk, s_attn, s_moe, s_head, t0; uint64_t hits, miss; } Q36ReqClock;
+typedef struct { double s_disk, s_attn, s_moe, s_head, t0; uint64_t hits, miss; int cached_tokens; } Q36ReqClock;
 /* the expert cache's hit rate over a request's decoding, for DONE (it said 0.0, and
  * tools/datapoint.py read a 0% hit rate for every qwen36 run, #2081) */
 static double q36_turn_hit(const Model *m, const Q36ReqClock *c) {
@@ -11734,7 +11736,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             fflush(stderr);
         }
         if(prefill_control == Q36_CONTROL_CANCEL) printf("ERROR %s CANCELLED\n",q->id);
-        else printf("DONE %s STAT 0 0.000 0.0 %.2f %d 0\n",q->id,rss_gb(),np);
+        else printf("DONE %s STAT 0 0.000 0.0 %.2f %d 0 cached=%d\n",q->id,rss_gb(),np,reuse);
         fflush(stdout);
 #ifdef COLI_CUDA
         q36cc_end_request(request_chain);
@@ -11753,6 +11755,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     clk->s_disk=m->t_disk; clk->s_attn=tm_sum(0)+tm_sum(1); clk->s_moe=tm_sum(2); clk->s_head=tm_sum(5);
     clk->hits=m->hits; clk->miss=m->miss;
     clk->t0=now_s();
+    clk->cached_tokens=reuse;
     g_echo_k = 0; g_echo_id = NULL;   /* la lettura riguarda il prefill, non la decodifica */
     g_q36_mtp.voc_reuse = reuse;
     *ids_out=ids; *np_out=np; *lo_out=lo;
@@ -11772,7 +11775,8 @@ static void serve_one_turn(Model *m, ServeReq *q){
     spec.greedy = q->temp <= 0.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
     for(int s=0;s<q->max_tok;s++){
         int tk;
-        if(lo){ dump_logits(lo, m->c.vocab); tk = serve_sample(lo, m->c.vocab, q->temp, q->top_p); }
+        if(lo){ dump_logits(lo, m->c.vocab);
+                tk = serve_sample_rng(lo, m->c.vocab, q->temp, q->top_p, q->has_seed ? &q->rng : NULL); }
         else tk = spec.next_tok;
         /* La coda si calcola PRIMA della free: dopo, lo non c'e piu. */
         char lptail[1024]; lptail[0]=0;
@@ -11832,8 +11836,8 @@ static void serve_one_turn(Model *m, ServeReq *q){
                (unsigned long long)forwards);   /* contati, non dedotti: l'ultimo token non ne fa uno */
         fflush(stdout);
     }
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",q->id,gen,
-           dt>0?gen/dt:0.0,q36_turn_hit(m,&clk),rss_gb(),np,limited);
+    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n",q->id,gen,
+           dt>0?gen/dt:0.0,q36_turn_hit(m,&clk),rss_gb(),np,limited,clk.cached_tokens);
     fflush(stdout);
     /* the conversation as the turn left it, for its next turn after another took the slot (one as
      * long as a parked one at least: COLI_PARK_MIN) */
@@ -12296,8 +12300,9 @@ static void q36_mux_finish(Model *m, Q36MuxReq *r){
                tm_sum(5) - r->clk.s_head, (unsigned long long)r->forwards);
         fflush(stdout);
     }
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n", r->q.id, r->gen,
-           dt > 0 ? r->gen / dt : 0.0, q36_turn_hit(m, &r->clk), rss_gb(), r->np, r->limited);
+    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", r->q.id, r->gen,
+           dt > 0 ? r->gen / dt : 0.0, q36_turn_hit(m, &r->clk), rss_gb(), r->np, r->limited,
+           r->clk.cached_tokens);
     fflush(stdout);
     /* the slot's conversation as the turn left it, for its next turn on another slot (one as long
      * as a parked one at least: COLI_PARK_MIN) */
@@ -12312,7 +12317,7 @@ static int q36_mux_pick(Model *m, Q36MuxReq *r, const int *eos_ids, int n_eos, i
     if (r->stop) r->limited = 0;
     if (r->cancel || r->stop || r->gen >= r->q.max_tok) { q36_mux_finish(m, r); return 0; }
     dump_logits(r->lo, m->c.vocab);
-    int tk = serve_sample(r->lo, m->c.vocab, r->q.temp, r->q.top_p);
+    int tk = serve_sample_rng(r->lo, m->c.vocab, r->q.temp, r->q.top_p, r->q.has_seed ? &r->q.rng : NULL);
     char lptail[1024]; lptail[0] = 0;
     if (r->q.logprobs > 0) coli_logprob_tail(lptail, sizeof lptail, r->lo, m->c.vocab, tk, r->q.logprobs);
     free(r->lo); r->lo = NULL;
@@ -12345,7 +12350,7 @@ static void q36_mux_settle(Model *m, Q36MuxReq *r, int slot, const float *hid, c
         const float *row = r->lo;
         while (acc < r->dn && !r->stop && !r->cancel && r->gen + acc + 1 < r->q.max_tok) {
             dump_logits(row, V);
-            const int t = serve_sample(row, V, r->q.temp, r->q.top_p);
+            const int t = serve_sample_rng(row, V, r->q.temp, r->q.top_p, r->q.has_seed ? &r->q.rng : NULL);
             int end = t != r->d[acc];
             for (int e = 0; e < n_eos && !end; e++) end = t == eos_ids[e];
             if (end) break;

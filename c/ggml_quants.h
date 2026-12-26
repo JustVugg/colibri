@@ -2969,6 +2969,22 @@ static inline void gq_levels_iq1(const int8_t *w8, uint8_t *l) {
     for (int e = 0; e < 256; e++) l[e] = (uint8_t)((w8[e] + 9) >> 3);
 #endif
 }
+/* Four IQ3_S codes in file byte order. The grid holds odd magnitudes 1..15.
+ * Shifting the word and masking each byte gives four levels. The multiply
+ * places sign bits 0..3 at bits 3, 11, 19 and 27 after masking. */
+static inline uint32_t gq_iq3s_codes4(const uint8_t *qs, unsigned high, const uint8_t *sg, int j) {
+    const unsigned idx = qs[j] | (((high >> j) & 1u) << 8);
+    const uint32_t levels = (gq_rd32(GGML_IQ3S_GRID + 4 * idx) >> 1) & 0x07070707u;
+    const uint32_t nibble = (sg[j / 2] >> (4 * (j & 1))) & 15u;
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const uint32_t mask = (nibble * 0x01020408u) & 0x08080808u;
+#else
+    uint8_t sign[4];
+    for (int i = 0; i < 4; i++) sign[i] = (uint8_t)(((nibble >> i) & 1) << 3);
+    const uint32_t mask = gq_rd32(sign);
+#endif
+    return levels | mask;
+}
 static void gq_r16_pack_blk(int t, uint8_t *o, const uint8_t *const *b) {
     if (t >= GQ_IQ2_XXS_R16 && t <= GQ_IQ2_S_R16) memset(o + gq_p2_lv(t) + 1024, 0, 512);   /* the sign words are or-ed in */
     if (t == GQ_IQ1_S_R16 || t == GQ_IQ1_M_R16) memset(o + gq_p1_lv(t) + 1024, 0, gq_p1_m(t) ? 64 : 16);   /* the delta words are or-ed in */
@@ -3041,16 +3057,13 @@ static void gq_r16_pack_blk(int t, uint8_t *o, const uint8_t *const *b) {
             memcpy(o + 2 * r, s, 2);
             for (int ib = 0; ib < 8; ib++) {
                 o[32 + 16 * ib + r] = (uint8_t)(1 + 2 * ((sc[ib >> 1] >> (4 * (ib & 1))) & 15));
-                uint8_t nb[16] = {0};   /* element k at byte k % 16, the low nibble for k < 16 */
-                for (int g4 = 0; g4 < 8; g4++) {   /* a grid row: four elements */
-                    const uint8_t *g = GGML_IQ3S_GRID + 4 * (qs[8 * ib + g4] | (((qh[ib] >> g4) & 1) << 8));
-                    const int sb = sg[4 * ib + g4 / 2] >> (4 * (g4 & 1));
-                    for (int j = 0; j < 4; j++) {
-                        const int k = 4 * g4 + j;
-                        nb[k & 15] |= (uint8_t)((((sb >> j) & 1) << 3 | (g[j] - 1) >> 1) << (k < 16 ? 0 : 4));
-                    }
+                const uint8_t *signs = sg + 4 * ib;
+                for (int q = 0; q < 4; q++) {
+                    const uint32_t lo = gq_iq3s_codes4(qs + 8 * ib, qh[ib], signs, q);
+                    const uint32_t hi = gq_iq3s_codes4(qs + 8 * ib, qh[ib], signs, q + 4);
+                    const uint32_t word = lo | (hi << 4);
+                    memcpy(o + 160 + (4 * ib + q) * 64 + 4 * r, &word, 4);
                 }
-                for (int q = 0; q < 4; q++) memcpy(o + 160 + (4 * ib + q) * 64 + 4 * r, nb + 4 * q, 4);
             }
             break; }
         case GQ_IQ3_XXS_R16: {   /* IQ3_S_R16's layout, the values as gq_ublk decodes them */

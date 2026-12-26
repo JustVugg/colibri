@@ -565,7 +565,7 @@ def check(frames, framing_problems, request_id, topk, vocab):
         if kind == b"DONE":
             dones.append(frame_index)
             done_seen = True
-            if len(fields) != 9 or fields[2] != b"STAT":
+            if len(fields) < 9 or len(fields) > 10 or fields[2] != b"STAT":
                 problems.append(
                     f"malformed DONE frame at byte {offset}: {fields!r}")
                 done_values.append(None)
@@ -579,6 +579,12 @@ def check(frames, framing_problems, request_id, topk, vocab):
                 flag=_uint(fields[8],"DONE length_limited",1)
                 if prompt<1:
                     raise ValueError("DONE prompt-token count is not positive")
+                if len(fields) == 10:
+                    if not fields[9].startswith(b"cached="):
+                        raise ValueError("unexpected DONE tail")
+                    cached = _uint(fields[9][len(b"cached="):], "DONE cached_tokens")
+                    if cached > prompt:
+                        raise ValueError("DONE cached_tokens exceeds prompt")
             except ValueError:
                 problems.append(
                     f"malformed DONE stats at byte {offset}: {fields!r}")

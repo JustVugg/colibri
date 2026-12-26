@@ -763,6 +763,41 @@ static void q38c_prewarm(Model *m, const Q38Chain *ch) {
     }
     vkc_prewarm(&pw);
 }
+/* The file's bytes of the model's routed experts (a GGUF's); 0 without one. */
+static uint64_t q38c_gguf_expert_bytes(const Model *m) {
+    static const char *const kn[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+    uint64_t b = 0;
+    if (!g_q38_gguf) return 0;
+    for (int i = 0; i < m->c.layers; i++) for (int k = 0; k < 3; k++) {
+        char nm[64]; snprintf(nm, sizeof nm, "blk.%d.%s.weight", i, kn[k]);
+        const gguf_tensor *t = gguf_find(&g_q38gg, nm);
+        if (t) b += (uint64_t)t->nbytes;
+    }
+    return b;
+}
+/* Whether a device with `dev` bytes free and a host with `ram` bytes free, the same memory, hold
+ * everything still to place: every routed expert (3% for the pool's blocks), the dense weights' copy on
+ * the device (the host's is resident already, and counted as used) and the state twice
+ * (the host's and the chain's mirror). The device keeps 2 GiB for its reserve and a prompt chunk, the
+ * RAM those 2 GiB and one more for the rest of the machine. */
+static int q38c_whole_room(double dev, double ram, double experts, double dense, double state) {
+    const double GiB = 1073741824.0, all = experts * 1.03 + dense + 2.0 * state;
+    return experts > 0 && dev >= all + 2.0 * GiB && ram >= all + 3.0 * GiB;
+}
+/* An integrated GPU whose memory holds the whole model: the chain on and the tier with every routed
+ * expert, whatever its compute units. Below COLI_VK_IGPU_MANY_CU the chain is off because it lost
+ * decode on a Radeon 780M with a model that does not fit (a 4.3 GB trunk beside a part of the
+ * experts); with every expert on the device no step waits for the host's. COLI_VK_CHAIN,
+ * COLI_VK_DENSE, COLI_VK_TIER_GB and COLI_VK_TIER keep deciding when set. */
+static int g_q38c_whole;
+static int q38c_whole_fits(const Model *m, size_t dense, size_t state) {
+    static const char *const set[] = {"COLI_VK_CHAIN", "COLI_VK_DENSE", "COLI_VK_TIER_GB", "COLI_VK_TIER"};
+    double used = 0, bud = 0;
+    for (size_t i = 0; i < sizeof set / sizeof *set; i++) { const char *e = getenv(set[i]); if (e && *e) return 0; }
+    if (!coli_vk_device_integrated() || coli_vk_device_metal() || !coli_vk_mem_budget(&used, &bud)) return 0;
+    return q38c_whole_room((bud - used) * 1e9, compat_mem_available_gb() * 1e9, (double)q38c_gguf_expert_bytes(m),
+                           (double)dense, (double)state);
+}
 static void q38c_start(Model *m) {
     if (!g_vk_chain || qt_ready()) return;
     Cfg *c = &m->c; int L = c->layers;
@@ -799,13 +834,7 @@ static void q38c_start(Model *m) {
      * device's room for three quarters of them beside the chain turns it on (16 GB: 15.6 of 16.1 GB asked; 12 GB not). */
     int mtp_one = 0;
     if (m->mtp && !(mtp_env && *mtp_env) && g_vk_chain == COLI_VK_CHAIN_ON && !partial && n0 == L && !coli_vk_device_metal() && g_q38_gguf) {
-        uint64_t exb = 0;
-        const char *kn[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
-        for (int i = 0; i < L; i++) for (int k = 0; k < 3; k++) {
-            char nm[64]; snprintf(nm, sizeof nm, "blk.%d.%s.weight", i, kn[k]);
-            const gguf_tensor *t = gguf_find(&g_q38gg, nm);
-            if (t) exb += (uint64_t)t->nbytes;
-        }
+        const uint64_t exb = q38c_gguf_expert_bytes(m);
         const VkcFit *f = &g_q38c_fit;
         const uint64_t need = (uint64_t)f->reserve + f->fixed + f->tail_b + f->used_b + exb / 4 * 3 + ((uint64_t)3 << 29);
         mtp_one = exb > 0 && (uint64_t)f->free_b >= need;
@@ -1200,8 +1229,10 @@ static int q38c_attention(Q38Chain *ch, Model *m, Layer *l, int i, int n, int pb
          vkc_copy_regions(ch->ik[i], ch->ip, ri, n) &&
          vkc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
          vkc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
-    for (int s = 0; s < n && ok; s++)   /* index keys back, compact */
-        ok = vkc_copy(ch->kvd, ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ch->ip, (size_t)s * ipw + (size_t)IQ * ID, ID);
+    if (ok) {   /* index keys back, compact */
+        for (int s = 0; s < n; s++) ri[s].dst = ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID;
+        ok = vkc_copy_regions(ch->kvd, ch->ip, ri, n);
+    }
     free(rg); free(ri);
     /* the pooled keys of the blocks this step completes (and any behind the watermark) */
     int nb = (pb + n) / R, b0 = ch->pk_valid[i];
