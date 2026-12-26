@@ -581,6 +581,18 @@ int coli_v4_compressor_advance(ColiDeepSeekV4CompressorState *state,
                                float *output, int *produced,
                                const float *kv_proj, const float *gate_proj,
                                int position, char *error, size_t error_size);
+/* V4_COMP_BATCH: a chunk's advances at once from the batched projections
+ * (ratio 4): the emits in order, the state as the walk leaves it; the count
+ * of emits, -1 (state untouched) when not handled. */
+int coli_v4_compressor_advance_batch(ColiDeepSeekV4CompressorState *state,
+                                     float *emitted, int emit_capacity,
+                                     const float *kv_proj,
+                                     const float *gate_proj, int proj_stride,
+                                     int start_position, int batch);
+ColiDeepSeekV4CompressorState *coli_v4_compressor_clone(
+    const ColiDeepSeekV4CompressorState *state);
+int coli_v4_compressor_state_equal(const ColiDeepSeekV4CompressorState *a,
+                                   const ColiDeepSeekV4CompressorState *b);
 
 #ifdef __cplusplus
 }
@@ -644,6 +656,14 @@ int coli_v4_indexer_advance(ColiDeepSeekV4Indexer *state, const float *input,
                             int position, const float *kv_proj,
                             const float *gate_proj, char *error,
                             size_t error_size);
+/* V4_COMP_BATCH: the indexer's compressor advanced over a chunk at once;
+ * counts[item] the candidates visible to each token. 0, or -1 (state
+ * untouched) when not handled. */
+int coli_v4_indexer_advance_batch(ColiDeepSeekV4Indexer *state,
+                                  const float *kv_proj, const float *gate_proj,
+                                  int proj_stride, int start_position,
+                                  int batch, int *counts, char *error,
+                                  size_t error_size);
 int coli_v4_indexer_select_batch(ColiDeepSeekV4Indexer *state, int *indices,
                                  int index_capacity, const float *query_ranks,
                                  const float *inputs, int start_position,
@@ -1139,6 +1159,17 @@ int coli_v4_gpu_attention_decode_chain(
     const float *sines, int rope_dim, const ColiTensorView *wo_a, int groups,
     const ColiTensorView *wo_b, float *output, float *attended_out, float *oa_out,
     const float *qa, int q_rank, const ColiTensorView *wq_b, float eps, float *q_out);
+/* V4_PREFILL_CHAIN: a prompt chunk's attention after the indexer on the card,
+ * from the normalized query ranks qa [batch][q_rank] to outputs
+ * [batch][hidden] (not yet bf16-rounded); the kv rows of the chunk (kv) are
+ * read, not appended. 0 = done, -1 = declined. */
+int coli_v4_gpu_attention_prefill_chain(
+    const ColiDeepSeekV4LayerWeights *weights, const float *qa, int q_rank,
+    const ColiTensorView *wq_b, float eps, const float *cosines, const float *sines,
+    int rope_dim, const float *kv, int start_position, const float *sinks,
+    const int *meta, const int *sel, int selstride, int first, int comp_total,
+    int heads, int head_dim, int batch, const ColiTensorView *wo_a, int groups,
+    const ColiTensorView *wo_b, float *outputs);
 int coli_v4_gpu_sparse_attention_batch_cached_idx(
     const ColiDeepSeekV4LayerWeights *weights, float *attended,
     const float *q, const float *chunk, int chunk_start, const float *sinks,
@@ -1262,6 +1293,27 @@ int coli_v4_upload_thread_on(void);
 int coli_v4_gpu_expert_attach_queued(ColiExpertStore *store, ColiExpertView *view);
 void coli_v4_gpu_expert_upload_join(void);
 void coli_v4_gpu_expert_upload_settle(void);
+/* V4_UPLOAD_PIECES: a checkpoint's expert record as a two-run mirror takes
+ * it. S and Wb are the scale run's and the weight run's bytes; soff and woff
+ * where gate, up and down start in each; dims gate's (and up's) rows and
+ * columns, then down's. Offsets handed to pieces_land count from the record's
+ * first byte: the scale run, then the weight run. */
+typedef struct {
+    long long S, Wb, soff[3], woff[3];
+    int dims[4];
+} V4PieceLayout;
+/* The decode step opens the window around its lane reads; only a read that
+ * starts inside it reserves a mirror. pieces_begin returns NULL when the read
+ * goes the usual way; otherwise every piece is reported with pieces_land as it
+ * lands, in any order, and pieces_end closes the job (read_ok 0, or anything
+ * short of the whole record landed, leaves the mirror empty). */
+void coli_v4_gpu_pieces_window(int on);
+void *coli_v4_gpu_pieces_begin(ColiExpertStore *store, ColiExpertKey key,
+                               const V4PieceLayout *layout, const void *slab,
+                               size_t slab_bytes);
+void coli_v4_gpu_pieces_land(void *job, unsigned long long record_offset, size_t length,
+                             const unsigned char *bytes);
+void coli_v4_gpu_pieces_end(void *job, int read_ok);
 extern double g_v4_hyb_fill_bw, g_v4_hyb_host_bw;
 extern unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;
 extern unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;
@@ -1426,6 +1478,11 @@ extern int coli_v4_test_fail_expert_store_open;
 extern int coli_v4_test_skip_expert_store_open;
 extern int coli_v4_test_closed_owned_index;
 extern void (*coli_v4_test_expert_read_hook)(ColiExpertKey key);
+/* Set, every direct read of a checkpoint's expert reports its pieces here
+ * (V4_UPLOAD_PIECES of them) instead of to the GPU tier: offsets count from
+ * the record's first byte, the scale run then the weight run. */
+extern void (*coli_v4_test_piece_hook)(void *context, unsigned long long record_offset,
+                                       size_t length, const unsigned char *bytes);
 extern void (*coli_v4_test_expert_wait_hook)(ColiExpertKey key);
 extern uint64_t coli_v4_test_fp4_batch_calls;
 extern uint64_t coli_v4_test_expert_victim_probes;
