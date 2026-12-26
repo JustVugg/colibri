@@ -4450,6 +4450,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 		openai_server.py cluster.py v4_dsml.py v41_dsml.py version.py \
 		image_engine.py audio_dmel.py compaction.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
 		setup_download.py mcp_server.py power.py model_fit.py setup_components.py sig_ed25519.py \
+		model_registry.py model_backend.py model_manager.py model_gateway.py idle_engine.py \
 		launch.py launch_models.py screens.py connect.py commands.py monitor.py $(DESTDIR)$(LIBEXECDIR)/
 	$(INSTALL) -m 644 tools/*.py tools/iq3xxs_grid.json $(DESTDIR)$(LIBEXECDIR)/tools/
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui
