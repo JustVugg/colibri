@@ -1269,7 +1269,7 @@ shaders/chain_gemm.spv: shaders/chain_gemm.comp
 # Both static backends and the two DLLs compile the same included CUDA sources.
 CUDA_CHAIN_ABI = cuda_chain.h cuda_chain_prefix.inc cuda_ink2_chain.h
 INK2_BACKEND_HEADERS = $(wildcard backend_cuda_ink2_*.cuh)
-INK2_CHAIN_HEADERS = cuda_inkc.cuh $(wildcard cuda_ink2c_*.cuh)
+INK2_CHAIN_HEADERS = inkling2_cuda_device.h cuda_inkc.cuh $(wildcard cuda_ink2c_*.cuh)
 
 # Windows runtime loader object: resolves coli_cuda_* from coli_cuda.dll.
 backend_loader.o: backend_loader.c .build-config
@@ -3156,6 +3156,9 @@ tests/test_inkling_shared_batch$(EXE): tests/test_inkling_shared_batch.c inkling
 
 tests/test_inkling2_chain_abi$(EXE): tests/test_inkling2_chain_abi.c $(CUDA_CHAIN_ABI)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_inkling2_cuda_profile$(EXE): tests/test_inkling2_cuda_profile.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_inkling2_kernels$(EXE): tests/test_inkling2_kernels.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
