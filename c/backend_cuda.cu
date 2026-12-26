@@ -1,9 +1,8 @@
 #include "backend_cuda.h"
 #include "qwen36_cuda_profile.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"
+#include "cuda_ink2_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "cuda_fp4.h"
-  /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "fp8_format.h"   /* FP8_BLOCK: the shared fmt=8 scale-block edge (see that header) */
 
 #include "backend_gpu_compat.h"
