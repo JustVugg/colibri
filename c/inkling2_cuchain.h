@@ -58,6 +58,7 @@ _Static_assert(COLI_VK_XB_ENTRY == INK2CC_ENT, "the tier's entry words");
 #define INK2G_WAYS 4
 #define INK2G_FULL_WAYS 16
 typedef struct { unsigned long long key, fp, tick; void *exec; } Ink2CcGraph;
+typedef struct { CcBuf *x, *blk, *nq, *xpre, *pblk, *lmeta; } Ink2VmViews;
 
 typedef struct {
     int ok, failed, tried;
@@ -92,6 +93,13 @@ typedef struct {
     CcBuf *lt_scr, *lt_ws;                   /* ink2_f8mm's rows as codes and cuBLASLt's workspace */   /* a decode row's logits on the card, ink2_topk's scratch and its candidates (Model.cand_*) */
     int tk_zeroed, cand_now;          /* tk_scr's counts zeroed; this forward hands its sampler the top 128 */
     CcBuf *xpre, *xprev, *pblk, *msg[4], *hn2, *lz, *lf, *lgv;   /* the loop's passes */
+    /* the visit-major super-batch: its buffers over several windows, and views bound again for each window */
+    int vm_rows, vm_wins;
+    CcBuf *vm_x, *vm_blk, *vm_nq, *vm_xpre, *vm_pblk, *vm_lmeta, *vm_cntd;
+    Ink2VmViews vm_views[32];                  /* owners: one set per window, or just set 0 rebound in turn */
+    CcBuf *vw_x, *vw_blk, *vw_nq, *vw_xpre, *vw_pblk, *vw_lmeta;  /* borrowed for the current window */
+    CcBuf *vw_mo;                              /* the scatter's own view of the expert arena */
+    float *vm_ts_h; size_t vm_ts_cap;
     /* the routed experts in the frame: the table ([L][E] CcExpert, then the scales' pairs at
      * dm_esc_off bytes), per layer whether it runs there and cc_moe's formats; the ids [NS][8][K]
      * (dm_ids_dev on device, copied once to CC_DOWN dm_ids for host books), weights, hidden rows, routed sum */
@@ -323,6 +331,21 @@ static int ink2cc_sync_expert_layout(Ink2CuChain *ch, Model *m, int want_p16);
 static int ink2cc_sync_dense_q8_layout(Ink2CuChain *ch, Model *m, int want_p16);
 
 
+static void ink2cc_vm_buffers_free(Ink2CuChain *ch) {
+    /* The current window borrows its descriptors; with FP16 rows its nq is the chain's scratch. */
+    ch->vw_x = ch->vw_blk = ch->vw_nq = ch->vw_xpre = ch->vw_pblk = ch->vw_lmeta = NULL;
+    for (size_t w = 0; w < sizeof ch->vm_views / sizeof ch->vm_views[0]; w++) {
+        Ink2VmViews *v = &ch->vm_views[w];
+        cc_free(v->x); cc_free(v->blk); cc_free(v->nq); cc_free(v->xpre); cc_free(v->pblk); cc_free(v->lmeta);
+        *v = (Ink2VmViews){0};
+    }
+    cc_free(ch->vw_mo); ch->vw_mo = NULL;
+    free(ch->vm_ts_h); ch->vm_ts_h = NULL; ch->vm_ts_cap = 0;
+    CcBuf **vms[] = {&ch->vm_x, &ch->vm_blk, &ch->vm_nq, &ch->vm_xpre, &ch->vm_pblk, &ch->vm_lmeta, &ch->vm_cntd};
+    for (size_t k = 0; k < sizeof vms / sizeof vms[0]; k++) { cc_free(*vms[k]); *vms[k] = NULL; }
+    ch->vm_rows = ch->vm_wins = 0;
+}
+
 
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
 static void ink2cc_free_graphs(Ink2CuChain *ch) {
@@ -372,6 +395,7 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     cc_free(ch->emb_q8); ch->emb_q8 = NULL; ch->emb_rows = 0; ch->lg_bf16_ok = 0;
     cc_free(ch->ids_up); ch->ids_up = NULL;
     ch->t_lm = NULL;
+    ink2cc_vm_buffers_free(ch);
     CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_ids_dev, &ch->pf_cntd, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh, &ch->lt_scr, &ch->lt_ws};
     ch->tk_zeroed = 0;
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
