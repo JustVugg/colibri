@@ -656,6 +656,7 @@ __global__ static void ccg_sconv_hist_k(const float *xs, float *ring, CcSconv p)
  * call cc_relattn_impl and cc_ink2_mix_2304_go; each file after the ones it uses */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 #include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
+#include "cuda_ink2c_moe.cuh"       /* routing and experts */
 #endif
 
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
