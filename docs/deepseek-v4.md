@@ -464,6 +464,54 @@ runs took 20.31 to 20.66 s and with the drain 20.19 to 20.61 s: these runs do
 not separate the two. Not measured: a second card, the peer pool, Linux. The
 record is in `docs/experiments/v4-upload-thread-2026-11-12/`.
 
+### A read copied to its mirror as it lands (`V4_UPLOAD_PIECES`, opt-in)
+
+With the uploader thread, a mirror's copies start when its expert's read is
+complete: the link to the card is idle under the read and busy after it.
+`V4_UPLOAD_PIECES=N` has a decode lane reserve the mirror before its read; the
+store reads the record in N pieces and reports each as it lands, and the piece
+is copied to its place in the mirror at once, on the device's second stream.
+When the last piece is in, the mirror is its expert's and the step finds it
+there: nothing is left to upload. `N=1` is the whole record once it is in.
+
+It needs the uploader thread with its copies fenced (`V4_UPLOAD_THREAD=1`,
+`V4_UPLOAD_FENCE` not `0`), two-run mirrors (`V4_MIRROR_BLOCK=1`), the record
+where its read lands (`V4_SLAB_SHIFT`, the default), and a mirror cache that
+recycles: while the cache still grows, and for any expert these do not hold
+for, the read goes the usual way and the uploader attaches it. A read that
+fails, or ends short of the whole record, leaves the reserved mirror empty and
+the expert takes the usual path. On Windows every piece's read is in flight at
+once; elsewhere the pieces are read one after the other.
+
+The exit line `v4_gpu pieces: reserved= mirrored= abandoned= copies=
+verified= mismatches=` counts them; `V4_MIRROR_BLOCK_VERIFY=1` reads every
+mirror filled this way back and compares it with the host bytes.
+
+Measured on an RTX 5080 (3,278-token prompt, 36 tokens, `--memory-gb 16`,
+`V4_BANK_MAKE_ROOM=1 V4_UPLOAD_THREAD=1 V4_MIRROR_BLOCK=1` in every cell,
+three interleaved runs per cell, medians: seconds for the 35 tokens after the
+first; the text is the same in every run of a system):
+
+| `V4_UPLOAD_PIECES` | Linux (Ryzen 9 3900X, 94 GiB) | Windows 11 (Ryzen 9 5950X, 32 GB) |
+|---|---|---|
+| unset | 12.54 | 17.25 |
+| `1` | 12.47 (+0.5 % tok/s) | 16.51 (+4.5 %) |
+| `2` | 12.28 (+2.1 %) | 15.84 (+8.9 %) |
+| `3` | 12.50 (+0.3 %) | 15.95 (+8.1 %) |
+| `4` | 12.99 (-3.5 %) | 16.54 (+7.0 %, an earlier set of runs) |
+
+Two pieces is the best on both, and it is worth much less on Linux, where an
+upload costs the thread that makes it far less to begin with. The Linux column
+was measured at this change; the Windows column on 2026-11-13 at a local merge
+of dev with this change, before it was rebased. On Linux with `--memory-gb 80`
+from a cold start, 13.96 s against 13.92 s: no difference. The verifier read
+4,231 mirrors back on Linux and 4,305 on Windows with no difference.
+Re-checked on dev b1f53353 after the rebase, with dev's other merged switches
+on (`V4_LAYER_FUSED`, `DSV4_CUDA_MOE_FUSED6`, `V4_IDX_FAST`), four alternated
+runs per arm: 9.37 s unset, 9.23 s with two pieces (+1.6 % tok/s), the same
+text; the verifier read 4,066 piece-filled mirrors back, no difference. The
+record is in `docs/experiments/v4-upload-pieces-2026-11-16/`.
+
 ### Expert-pruned checkpoints (REAP) and the generic kernels
 
 Expert-pruned checkpoints such as `puwaer/DeepSeek-V4-Flash-0731-reap-150b`
@@ -950,6 +998,64 @@ record is in `docs/experiments/v4-route-forced-only-2026-11-18/`.
   loaded lazily on the first request after a restart — a fresh serve no
   longer re-prefills the system prompt.
 
+### A prompt chunk's attention as one device chain (`V4_PREFILL_CHAIN`, opt-in)
+
+With the CUDA tier, a prompt chunk's attention made the query on the card
+(wq_b), brought it down for its bf16 round, per-head norm and RoPE on the host,
+sent it up again for the cached sparse attention, brought the attended down for
+its inverse RoPE and sent it up again for wo_a + wo_b. `V4_PREFILL_CHAIN=1`
+runs that stretch as one chain on the card (`dsv4_cuda_attn_prefill_chain`):
+the normalized query ranks go up once (with the chunk's kv rows, the RoPE
+tables, the sinks and the selection, as one copy from a page-locked block) and
+the outputs come down once. The query's projection takes the batched dense path
+the host's call took, the norm and the RoPE are the decode chain's kernels over
+the batch, the attention is the same cached kernel (plain or indexed), so the
+outputs are the same bits. A chunk the chain declines makes its query on the
+host and takes the usual paths.
+
+`V4_PREFILL_CHAIN=2` runs the chain beside the host's path on every chunk and
+layer and compares each output (`pfchain verify` lines); the host's outputs are
+kept. `DSV4_PF_KPROF=1` prints the chain's stage times (`pfkprof`).
+`make -C c dsv4-prefill-chain-test` (or the engine makefile's
+`dsv4-cuda-tests`) compares the chain with the separate calls on the same
+inputs, plain and indexed.
+
+Measured on an RTX 5080 (Linux, Ryzen 9 3900X, `--memory-gb 16`, the 3,278-token
+prompt, `V4_LAYER_FUSED=1` and the other merged decode switches): time to the
+first token 43.9 → 35.1 s (medians of three alternated runs), the same text in
+every run; the verify mode found no differing output over the prompt's 989
+chunk-layers. The profiled attention stage drops from 31.4 to 17.1 s (the
+query's stage 7.7 → 0.3 s, the RoPE 1.5 → 0.1 s, wo 2.3 → 0.2 s, the attention
+itself, now the chain, 6.2 → 2.9 s), and part of the gain goes back to the
+expert bank: with the attention faster, the next layer's bank upload is less
+hidden behind it (the MoE's bank switch 2.0 → 7.1 s). At this budget the
+prompt is now mostly bound by that upload.
+The record is in `docs/experiments/v4-prefill-chain-2026-11-17/`, with the two
+profiled runs (`DSV4_ATTN_PROF=1 V4_MOE_BATCH_PROF=1`, this change's parent and the
+chain) beside the timed ones.
+
+### A prompt chunk's compressor advances in one pass (`V4_COMP_BATCH`, opt-in)
+
+The batched attention advanced its two ratio-4 compressors (the attention's and
+the indexer's) token by token: per token the state rows, per fourth token the
+pooling of eight rows and the emit's norm, RoPE and quantization, serially.
+Every emit's rows are known before the chunk starts (the chunk's batched
+projections and the rows carried in the state), so with `V4_COMP_BATCH=1` the
+chunk's emits pool in one parallel pass over (emit, column), in the serial
+emit's expression order per column, their tails run in parallel, and the state
+rows are set as the walk leaves them; the indexer's keys are appended the same
+way. A chunk that starts in the middle of a group of four (a prefix-checkpoint
+resume, a `V4_PREFILL_CHUNK` that is not a multiple of 4) reads the open group's
+carried rows where the walk left them. Ratio-128 layers keep the walk.
+`V4_COMP_BATCH=2` runs the batch on a copy of the attention compressor and
+compares every emit and the final state with the walk (`compbatch` lines).
+
+Measured on the RTX 5080 box (`--memory-gb 16`, the 3,278-token prompt): with
+`V4_PREFILL_CHAIN=1 V4_BANK_READ_LANES=2` the time to the first token goes
+32.0 → 31.4 s, the same text; without them the prompt waits for its expert bank
+and the gain disappears into that wait. The verify found no difference over
+16,380 emits. The record is in `docs/experiments/v4-comp-batch-2026-11-17/`.
+
 ## Performance (RTX 5080 16 GB, 2× NVMe mirror, 32 GB RAM, i9-class CPU)
 
 | scenario | before this tier | now |
@@ -1193,6 +1299,8 @@ Defaults in parentheses; all read by `c/deepseek_v4.c` unless noted `.cu`.
 | `V4_MIRROR_BLOCK_VERIFY` (0) | `1` = read every two-run fill back and compare it with the host bytes (`verified= mismatches=` in the `v4_gpu mirror-block` exit line); slow |
 | `V4_UPLOAD_THREAD` (0) | `1` = a decode step hands each mirror upload to an uploader thread and starts its lane's next read at once; the copies go on the device's second stream and the expert group is ordered after them by an event (see [The decode mirror uploads on an uploader thread](#the-decode-mirror-uploads-on-an-uploader-thread-v4_upload_thread-opt-in)) |
 | `V4_UPLOAD_FENCE` (1) | with `V4_UPLOAD_THREAD=1`: `0` = the uploader drains the second stream after each mirror instead of the event |
+| `V4_UPLOAD_PIECES` (0) | `N` = a decode lane's read lands in N pieces, each copied to a mirror reserved before the read as it lands (`1`: the whole record once it is in; 16 at most); needs `V4_UPLOAD_THREAD=1`, `V4_MIRROR_BLOCK=1` and `V4_SLAB_SHIFT` (see [A read copied to its mirror as it lands](#a-read-copied-to-its-mirror-as-it-lands-v4_upload_pieces-opt-in)) |
+| `DSV4_UPLOAD_SUBMIT` (1, `.cu`) | `0` = an enqueued upload is not submitted to the driver at once (a stream status query after the copy); no difference measured on Windows |
 | `V4_GPU_RESIDENT_FIRST` (0) | `1` = decode computes VRAM-mirrored experts without an expert-store lookup, and the RAM pins skip them (VRAM adds to the RAM tier); off under `DSV4_HYBRID=1` |
 | `V4_HOT_SPLIT` (on for one HIP card below 10 GiB of `--vram`, else 0) | `1` = decode computes the experts mirrored in VRAM on the GPU while the CPU computes the others, and at most one expert per layer is uploaded, after it, by use count (see [Hot experts on the card, the rest on the CPU](#hot-experts-on-the-card-the-rest-on-the-cpu-v4_hot_split-on-below-10-gib-on-hip)); needs the shared experts in RAM |
 | `DSV4_CUDA_PEER_DEVICE` (unset) | second GPU for a decode mirror pool (peer access required; unused under `DSV4_HYBRID=1`) |
@@ -1205,6 +1313,9 @@ Defaults in parentheses; all read by `c/deepseek_v4.c` unless noted `.cu`.
 **Prefill / checkpoints**
 | var | meaning |
 |---|---|
+| `V4_PREFILL_CHAIN` (0) | `1` = a prompt chunk's attention after the indexer as one device chain (see above); `2` = run the chain beside the host's path and compare every output (`pfchain verify`) |
+| `DSV4_PF_KPROF` (0, `.cu`) | `1` = the prompt chain's stage times per call (`pfkprof`) |
+| `V4_COMP_BATCH` (0) | `1` = a prompt chunk's compressor advances in one parallel pass (see above); `2` = verify against the per-token walk (`compbatch`) |
 | `V4_PREFILL_CHUNK` (128) | chunk width, clamp [1,128] |
 | `V4_PREFILL_SEGMENT` (4096) | atomic segment length (cancel/resume granularity, expert re-sweeps) |
 | `V4_PREFIX_CKPT` (1) / `V4_PREFIX_CKPT_MIN` (512) / `V4_PREFIX_CKPT_SLOTS` (4) / `V4_PREFIX_CKPT_DISK` (1) | prefix checkpoints, see above |

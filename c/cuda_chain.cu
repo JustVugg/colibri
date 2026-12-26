@@ -1895,13 +1895,26 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2_pk(const float *__r
 template<int NW, int BC>
 static constexpr size_t cc_pk_smem_bytes() { return ((size_t)2 * BC * (256 + 8) + (size_t)16 * NW * 256) * 2; }
 #if CC_F2_BODY
-/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill) */
+/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill). cp.async is sm_80's:
+ * below it (sm_75, CC_F2_BODY's floor) the copy is made at once, so the groups' commit and wait have nothing to do. */
 __device__ __forceinline__ void cc_pkp_cp16(void *dst, const void *src, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(src), "r"(src_bytes));
+#else
+    *reinterpret_cast<uint4 *>(dst) = src_bytes ? *reinterpret_cast<const uint4 *>(src) : make_uint4(0, 0, 0, 0);
+#endif
 }
-__device__ __forceinline__ void cc_pkp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template<int N> __device__ __forceinline__ void cc_pkp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cc_pkp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template<int N> __device__ __forceinline__ void cc_pkp_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 #endif
 /* cc_attn_f2_pk on a float16 cache, the same tiles, keys and arithmetic (the same bits): each warp's Q fragments in its
  * registers, read once from q (the same float16 roundings as the staged Q's), and the tiles' keys and values copied as

@@ -20,7 +20,7 @@ answers only this page on this machine, and only when the gateway is on this mac
 Streams (chat in SSE) are passed through chunk by chunk. A confirmed client reset
 or failed response write closes upstream. A client that only closes its request
 write side can still read its response."""
-import argparse, hmac, ipaddress, json, os, secrets, sys, time, urllib.parse
+import argparse, hmac, ipaddress, json, os, secrets, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -61,6 +61,7 @@ class Handler(BaseHTTPRequestHandler):
     proxy_logged = False     # _caller_local's refusal is logged once
     api_key = ""             # gateway API key (COLI_API_KEY); never sent to the browser (#2063)
     session_token = secrets.token_urlsafe(32)   # per-process HttpOnly cookie token for local dashboard loads
+    bench_lock = threading.Lock()   # one speed test at a time: two would measure each other
 
     def _gateway_key(self):
         if self.api_key:
@@ -333,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 self.close_connection = True
             finally:
                 resp.close()
@@ -375,6 +376,47 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         code, obj = self.models.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
         return self._json(code, obj)
+
+    def _bench(self):
+        """/bench: the chat page's /benchmark, coli speedtest (speedtest.py) against the gateway. A
+        stream of progress lines, then the report and its issue link. Only this page, and only a
+        gateway on this machine: the report describes the hardware the test runs on. Closing the
+        page ends the test at its next step (the stream's write fails)."""
+        if not self._local_ok(True) or self.headers.get("X-Colibri-UI") != "1":
+            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+        if (self.backend.hostname or "").lower() not in LOOPBACK:
+            return self._json(400, {"error": "Il test misura questa macchina: il motore deve girare qui."})
+        try:
+            import models     # noqa: F401 - puts colibri's own modules on the path
+            import speedtest
+        except ImportError as e:
+            return self._json(404, {"error": "no speed test in this tree (%s)" % e})
+        if not Handler.bench_lock.acquire(blocking=False):
+            return self._json(409, {"error": "Un test di velocità è già in corso."})
+        try:
+            full = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("full") == ["1"]
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            def emit(obj):
+                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+                self.wfile.flush()
+            base = "%s://%s" % (self.backend.scheme, self.backend.netloc)
+            try:
+                report = speedtest.run(base, self._gateway_key() or None, full=full,
+                                       progress=lambda m: emit({"progress": m}))
+                emit({"text": speedtest.render(report),
+                      "url": speedtest.issue_url(report, "/benchmark in the chat page")})
+            except (OSError, ValueError) as e:
+                try:
+                    emit({"error": str(e) or type(e).__name__})
+                except OSError:
+                    pass   # the page is gone
+        finally:
+            Handler.bench_lock.release()
 
     def _app(self):
         """what `colibri launch` does (ui/app.py): only for this page on this machine, like /models"""
@@ -427,6 +469,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._origin_refused()
         if path == "/doc/extract" and self.command == "POST":
             self._doc()
+        elif path == "/bench" and self.command == "POST":
+            self._bench()
         elif path.startswith("/web/") and self.command == "GET":
             self._web(path)
         elif path == "/v1/responses" and self.command == "POST":
@@ -619,7 +663,9 @@ def main():
                 Handler.api_key = app.configured_key()
         except Exception as e:   # noqa: BLE001 - a tree without colibri's launch modules: no launch control
             print("colibri UI: no launch control (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    class UIServer(ThreadingHTTPServer):
+        request_queue_size = 64
+    srv = UIServer((a.host, a.port), Handler)
     srv.daemon_threads = True
     print("colibri UI: http://%s:%d  (the gateway: %s)" % (a.host, a.port, a.backend), flush=True)
     try:

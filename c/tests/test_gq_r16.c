@@ -77,9 +77,29 @@ static void ref(int t, float *y, int ys, const uint8_t *w, const gq_act *a, int 
         y[(int64_t)s * ys + r] = acc;
     }
 }
+/* Every grid index and sign nibble in each position of the 32-value group. */
+static int check_iq3s_codes(void) {
+    for (unsigned idx = 0; idx < 512; idx++) for (unsigned bits = 0; bits < 16; bits++) {
+        for (int j = 0; j < 8; j++) {
+            uint8_t qs[8] = {0}, sg[4] = {0}, got[4];
+            qs[j] = (uint8_t)idx;
+            sg[j / 2] = (uint8_t)(bits << (4 * (j & 1)));
+            const uint32_t codes = gq_iq3s_codes4(qs, (idx >> 8) << j, sg, j);
+            memcpy(got, &codes, 4);
+            for (int i = 0; i < 4; i++) {
+                int level = (GGML_IQ3S_GRID[4 * idx + i] - 1) / 2;
+                if (got[i] != level + 8 * ((bits >> i) & 1)) {
+                    fprintf(stderr, "IQ3_S pack mismatch at index %u, signs %u, group %d, lane %d\n", idx, bits, j, i);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "bench")) {
-        int fails = 0;
+        int fails = check_iq3s_codes();
         for (int t16 = GQ_Q2_0_R16; t16 < GQ_R16_END; t16++) {
             const int t = gq_r16_base(t16), bl = GQ_TYPES[t].blck; int bad = 0, n = 0, trip = 0; double worst = 0;
             for (int I = 256; I <= 2560; I += 768) for (int S = 1; S <= 19; S += S < 9 ? 1 : 5) {
