@@ -10495,7 +10495,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_mix_norm_q8,
     cc_ink2_mix_multi_norm_q8,
     cc_ink2_norm_multi_q8,
-    nullptr /* ink2_relattn_s1 */,
+    cc_ink2_relattn_s1,
     cc_ink2_q8_s1_preq,
     cc_ink2_qkrvag_s1_preq,
     cc_ink2_moe_s1_preq,

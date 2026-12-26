@@ -1427,6 +1427,207 @@ static void test_mix_route_bits(void) {
     }
 }
 
+static void test_dec_row_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    if (!(caps & CC_INK2_L4_DEC_ROW)) { printf("  FAIL CC_INK2_L4_DEC_ROW not set (caps=%d)\n", caps); fails++; return; }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(64, 8, 2304, 1152, 128, 24, 128, 4096);
+    const int D = 2304, H = 24, KV = 8, hd = 128, dr = 16, kvd = KV * hd, ext = 1024;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+
+    auto make_q8 = [&](int I, int O) -> ColiCudaTensor * {
+        const size_t rb = (size_t)(I / 32) * 34;
+        std::vector<uint8_t> w((size_t)O * rb);
+        for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)(rnd() & 255);
+        for (int o = 0; o < O; o++) for (size_t b = 0; b + 34 <= rb; b += 34) {
+            w[(size_t)o * rb + b] = 0x00;
+            w[(size_t)o * rb + b + 1] = (uint8_t)(0x24 + (rnd() % 3));
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 108, I, O, 0)) { printf("  FAIL q8 upload\n"); fails++; }
+        return t;
+    };
+
+    /* 1. cc_ink2_relattn_s1 (dec1_1head_k<true/false>, dec_gqa3_slab + join_warp, pos_dev, nc_grid > nc_live, ctx_q8 -> O_proj preq) */
+    ColiCudaTensor *to = make_q8(H * hd, D);
+    struct RCase { int pos, win, cap, sink, gate, use_pdev, nc_grid; const char *tag; };
+    const RCase rcases[] = {
+        {    0, 1024,  1024, 1, 1, 0,  0, "dec1-slide-pos0"},
+        {   63, 1024,  1024, 1, 1, 0,  0, "dec1-slide-pos63"},
+        {   64, 1024,  1024, 0, 0, 0,  0, "dec1-slide-nosink-nogate"},
+        {  127, 1024,  1024, 1, 1, 1,  1, "dec1-slide-pos127-pdev"},
+        {    0,    0,   256, 1, 1, 0,  0, "dec1-glob-pos0"},
+        {   63,    0,   256, 1, 1, 0,  0, "dec1-glob-pos63"},
+        {  127,    0,   256, 1, 1, 1,  1, "dec1-glob-pos127-pdev"},
+        {  128,    0,   256, 1, 1, 0,  0, "v2-glob-pos128"},
+        {  300,    0,  1024, 1, 1, 1,  8, "v2-glob-pos300-pdev-nc8"},
+        { 1500, 1024,  1024, 1, 1, 1,  8, "v2-slide-pos1500-wrap-pdev"},
+        { 1500,    0,  1600, 1, 1, 1, 32, "v2-glob-pos1500-pdev-nc32"},
+        { 4095,    0,  4100, 1, 1, 0,  0, "v2-glob-pos4095"},
+    };
+    for (const auto &rc : rcases) {
+        const int S = 1, soff = 8;
+        std::vector<float> q = fvec((size_t)H * hd, 1.f), r = fvec((size_t)H * dr, 0.5f);
+        std::vector<float> relp = fvec((size_t)dr * ext, 0.5f), gt = fvec((size_t)H * hd, 2.f);
+        std::vector<float> tb((size_t)soff + (size_t)H, 1.2f);
+        for (int h = 0; h < H; h++) tb[soff + h] = frnd() * 3.f;
+        tb[0] = 1.f + (rnd() % 1000) / 2000.f;
+        std::vector<float> kr((size_t)KV * rc.cap * hd), vr((size_t)KV * rc.cap * hd), scr((size_t)2 * kvd);
+        for (auto &v : kr) v = frnd();
+        for (auto &v : vr) v = frnd();
+        for (auto &v : scr) v = frnd();
+        CcBuf *bq = upf(q), *bk = upf(kr), *bv = upf(vr), *bs = upf(scr), *brr = upf(r), *bp = upf(relp), *bt = upf(tb), *bgt = upf(gt);
+        CcBuf *bo0 = L4->buf((size_t)H * hd * 4, CC_DEV), *bo1 = L4->buf((size_t)H * hd * 4, CC_DEV);
+        CcBuf *bq8 = L4->buf(8192, CC_DEV), *ba0 = L4->buf((size_t)D * 4, CC_DEV), *ba1 = L4->buf((size_t)D * 4, CC_DEV);
+        CcBuf *bpdev = NULL;
+        if (rc.use_pdev) {
+            bpdev = L4->buf(16, CC_DEV);
+            int pval = rc.pos;
+            L4->begin(); L4->write(bpdev, 0, &pval, 4); L4->submit(1);
+        }
+        CcRelAttn a = {S, H, KV, hd, rc.pos, rc.cap, rc.win, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, kvd, kvd,
+                       0, H * dr, 0, 0, 1.f / sqrtf((float)hd), rc.sink, rc.sink ? soff : 0};
+        CcRelAttn a_cand = a;
+        if (rc.use_pdev) a_cand.pos_base = 0;   /* show that the kernel reads *pos_dev, not p.pos_base */
+        setenv("COLI_CUDA_RELATTN_FAST", "0", 1);
+        CcEw sig = {CC_EW_SIGMUL, H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        int ok0 = L4->begin() && L4->relattn(bq, bk, bv, bo0, bs, brr, bp, bt, &a) &&
+                  (!rc.gate || L4->ew(bo0, bo0, bgt, NULL, NULL, &sig)) &&
+                  L4->matmul(to, bo0, 0, ba0, 0, 1) && L4->submit(1);
+        setenv("COLI_CUDA_RELATTN_FAST", "1", 1);
+        const int fsplit = rc.use_pdev ? (rc.nc_grid > 1 ? 1 : (rc.win > 0 ? 1 : 0)) : -1;
+        int ok1 = L4->begin() &&
+                  (L4->ink2_relattn_s1(bq, bk, bv, bo1, bq8, bs, brr, bp, bt, rc.gate ? bgt : NULL, bpdev, &a_cand, fsplit, rc.nc_grid) == 1) &&
+                  (L4->ink2_q8_s1_preq(to, bq8, ba1) == 1) && L4->submit(1);
+        char what[96];
+        snprintf(what, sizeof what, "%s-ctx", rc.tag);
+        check_bits(down(bo0, 0, (size_t)H * hd), down(bo1, 0, (size_t)H * hd), ok0 && ok1, what);
+        snprintf(what, sizeof what, "%s-oproj-preq", rc.tag);
+        check_bits(down(ba0, 0, (size_t)D), down(ba1, 0, (size_t)D), ok0 && ok1, what);
+        CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bgt, bo0, bo1, bq8, ba0, ba1, bpdev};
+        for (CcBuf *b : all) if (b) L4->free(b);
+    }
+
+    /* 2. cc_ink2_mix_norm_q8, cc_ink2_mix_multi_norm_q8, cc_ink2_norm_multi_q8 -> cc_ink2_q8_s1_preq & cc_ink2_qkrvag_s1_preq */
+    {
+        const int O5[5] = {3072, 1024, 1024, 384, 3072};
+        ColiCudaTensor *t5[5];
+        for (int j = 0; j < 5; j++) t5[j] = make_q8(D, O5[j]);
+        std::vector<float> x = fvec(D, 2.f), blk = fvec((size_t)4 * D, 2.f), prm = fvec((size_t)6 * D, 1.2f);
+        CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+        CcBuf *bq8 = L4->buf(12288, CC_DEV);
+        CcBuf *yn0[3], *yn1[3], *yref[5], *ycnd[5];
+        for (int q = 0; q < 3; q++) { yn0[q] = L4->buf((size_t)D * 4, CC_DEV); yn1[q] = L4->buf((size_t)D * 4, CC_DEV); }
+        for (int j = 0; j < 5; j++) { yref[j] = L4->buf((size_t)O5[j] * 4, CC_DEV); ycnd[j] = L4->buf((size_t)O5[j] * 4, CC_DEV); }
+        CcBuf *ykv0 = L4->buf((size_t)2048 * 4, CC_DEV), *ykv1 = L4->buf((size_t)2048 * 4, CC_DEV);
+
+        /* 2a. mix_norm_q8 (nb=4, div=1) -> 5-mat preq (nmat=1) & single q8 preq (div=18) */
+        for (float div_fc : {1.f, 18.f}) {
+            CcInk2Mix mp = {1, D, 4, 0, D, 0, 4 * D, 0, 0, D, mix_eps, scale};
+            int ok0 = L4->begin() && L4->ink2_mix_norm(bx, bb, bp, yn0[0], &mp, 3 * D, norm_eps, div_fc) &&
+                      L4->matmul(t5[0], yn0[0], 0, yref[0], 0, 1) && L4->matmul(t5[1], yn0[0], 0, ykv0, 0, 1) &&
+                      L4->matmul(t5[2], yn0[0], 0, ykv0, 1024, 1) && L4->matmul(t5[3], yn0[0], 0, yref[3], 0, 1) &&
+                      L4->matmul(t5[4], yn0[0], 0, yref[4], 0, 1) && L4->submit(1);
+            int ok1 = L4->begin() && L4->ink2_mix_norm_q8(bx, bb, bp, yn1[0], bq8, &mp, 3 * D, norm_eps, div_fc) &&
+                      (div_fc == 1.f ? (L4->ink2_qkrvag_s1_preq(t5[0], t5[1], t5[2], t5[3], t5[4], bq8, 1, ycnd[0], ykv1, 1024, ycnd[3], ycnd[4]) == 1)
+                                     : (L4->ink2_q8_s1_preq(t5[0], bq8, ycnd[0]) == 1)) && L4->submit(1);
+            char what[96]; snprintf(what, sizeof what, "mix-norm-q8-preq div=%g", div_fc);
+            check_bits(down(yref[0], 0, O5[0]), down(ycnd[0], 0, O5[0]), ok0 && ok1, what);
+            if (div_fc == 1.f) {
+                check_bits(down(ykv0, 0, 2048), down(ykv1, 0, 2048), ok0 && ok1, "mix-norm-q8-5mat-kv");
+                check_bits(down(yref[3], 0, O5[3]), down(ycnd[3], 0, O5[3]), ok0 && ok1, "mix-norm-q8-5mat-r");
+                check_bits(down(yref[4], 0, O5[4]), down(ycnd[4], 0, O5[4]), ok0 && ok1, "mix-norm-q8-5mat-ag");
+            }
+        }
+        /* 2b. mix_multi_norm_q8 (nq=3, nb=3) -> 5-mat preq (nmat=3) */
+        {
+            CcInk2MixMulti mm = {1, D, 3, 3, 0, D, 0, 4 * D, 0, D, mix_eps, scale};
+            int ok0 = L4->begin() && L4->ink2_mix_multi_norm(bx, bb, bp, yn0[0], yn0[1], yn0[2], &mm, 3 * D, 4 * D, 5 * D, norm_eps) &&
+                      L4->matmul(t5[0], yn0[0], 0, yref[0], 0, 1) && L4->matmul(t5[1], yn0[1], 0, ykv0, 0, 1) &&
+                      L4->matmul(t5[2], yn0[2], 0, ykv0, 1024, 1) && L4->matmul(t5[3], yn0[0], 0, yref[3], 0, 1) &&
+                      L4->matmul(t5[4], yn0[0], 0, yref[4], 0, 1) && L4->submit(1);
+            int ok1 = L4->begin() && L4->ink2_mix_multi_norm_q8(bx, bb, bp, yn1[0], yn1[1], yn1[2], bq8, &mm, 3 * D, 4 * D, 5 * D, norm_eps) &&
+                      (L4->ink2_qkrvag_s1_preq(t5[0], t5[1], t5[2], t5[3], t5[4], bq8, 3, ycnd[0], ykv1, 1024, ycnd[3], ycnd[4]) == 1) && L4->submit(1);
+            check_bits(down(yref[0], 0, O5[0]), down(ycnd[0], 0, O5[0]), ok0 && ok1, "mix3-norm-q8-5mat-q");
+            check_bits(down(ykv0, 0, 2048), down(ykv1, 0, 2048), ok0 && ok1, "mix3-norm-q8-5mat-kv");
+            check_bits(down(yref[4], 0, O5[4]), down(ycnd[4], 0, O5[4]), ok0 && ok1, "mix3-norm-q8-5mat-ag");
+        }
+        /* 2c. norm_multi_q8 (count=3 -> 5-mat nmat=3; count=1 div=18 -> q8_s1_preq) */
+        {
+            std::vector<float> x1 = fvec(D, 2.f), x2 = fvec(D, 2.f);
+            CcBuf *bx1 = upf(x1), *bx2 = upf(x2);
+            CcInk2NormMulti nm3 = {1, D, 3, 0, 0, 0, {3 * D, 4 * D, 5 * D}, norm_eps, 1.f};
+            int ok0 = L4->begin() && L4->ink2_norm_multi(bx, bx1, bx2, bp, yn0[0], yn0[1], yn0[2], &nm3) &&
+                      L4->matmul(t5[0], yn0[0], 0, yref[0], 0, 1) && L4->matmul(t5[1], yn0[1], 0, ykv0, 0, 1) &&
+                      L4->matmul(t5[2], yn0[2], 0, ykv0, 1024, 1) && L4->matmul(t5[3], yn0[0], 0, yref[3], 0, 1) &&
+                      L4->matmul(t5[4], yn0[0], 0, yref[4], 0, 1) && L4->submit(1);
+            int ok1 = L4->begin() && L4->ink2_norm_multi_q8(bx, bx1, bx2, bp, yn1[0], yn1[1], yn1[2], bq8, &nm3) &&
+                      (L4->ink2_qkrvag_s1_preq(t5[0], t5[1], t5[2], t5[3], t5[4], bq8, 3, ycnd[0], ykv1, 1024, ycnd[3], ycnd[4]) == 1) && L4->submit(1);
+            check_bits(down(yref[0], 0, O5[0]), down(ycnd[0], 0, O5[0]), ok0 && ok1, "norm3-q8-5mat-q");
+            check_bits(down(ykv0, 0, 2048), down(ykv1, 0, 2048), ok0 && ok1, "norm3-q8-5mat-kv");
+            CcInk2NormMulti nm1 = {1, D, 1, 0, 0, 0, {3 * D, 0, 0}, norm_eps, 18.f};
+            int ok2 = L4->begin() && L4->ink2_norm_multi(bx, NULL, NULL, bp, yn0[0], NULL, NULL, &nm1) &&
+                      L4->matmul(t5[0], yn0[0], 0, yref[0], 0, 1) && L4->submit(1);
+            int ok3 = L4->begin() && L4->ink2_norm_multi_q8(bx, NULL, NULL, bp, yn1[0], NULL, NULL, bq8, &nm1) &&
+                      (L4->ink2_q8_s1_preq(t5[0], bq8, ycnd[0]) == 1) && L4->submit(1);
+            check_bits(down(yref[0], 0, O5[0]), down(ycnd[0], 0, O5[0]), ok2 && ok3, "norm1-q8-div18-preq");
+            L4->free(bx1); L4->free(bx2);
+        }
+        for (int q = 0; q < 3; q++) { L4->free(yn0[q]); L4->free(yn1[q]); }
+        for (int j = 0; j < 5; j++) { coli_cuda_tensor_free(t5[j]); L4->free(yref[j]); L4->free(ycnd[j]); }
+        L4->free(bx); L4->free(bb); L4->free(bp); L4->free(bq8); L4->free(ykv0); L4->free(ykv1);
+    }
+    if (getenv("RELATTN_BENCH") && *getenv("RELATTN_BENCH") == '1') {
+        auto now_us = []() -> double { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e6 + ts.tv_nsec * 1e-3; };
+        printf("  --- relattn S=1 bench (dev vs fast vs fast+v2; cold-DRAM rotated >=192 MiB!) ---\n");
+        struct BCase { int pos, win, cap, nbuf, reps; const char *tag; };
+        const BCase bc[] = {
+            {   64, 1024,  1024, 24,  60, "slide-pos64 (dec1, cold)"},
+            { 1500, 1024,  1024, 24,  60, "slide-pos1500 (W=1024, cold)"},
+            { 2048,    0,  2176, 12,  40, "glob-pos2048 (cold)"},
+            {32767,    0, 32768,  1,  20, "glob-pos32767 (268 MiB cold)"},
+        };
+        for (const auto &b : bc) {
+            std::vector<float> q = fvec((size_t)H * hd, 1.f), r = fvec((size_t)H * dr, 0.5f);
+            std::vector<float> relp = fvec((size_t)dr * ext, 0.5f), gt = fvec((size_t)H * hd, 2.f);
+            std::vector<float> tb((size_t)8 + H, 1.2f), scr((size_t)2 * kvd, 0.25f);
+            CcBuf *bq = upf(q), *brr = upf(r), *bp = upf(relp), *bt = upf(tb), *bgt = upf(gt), *bs = upf(scr);
+            std::vector<float> kinit((size_t)KV * b.cap * hd, 0.02f);
+            std::vector<CcBuf *> bks(b.nbuf), bvs(b.nbuf);
+            for (int m = 0; m < b.nbuf; m++) { bks[m] = upf(kinit); bvs[m] = upf(kinit); }
+            CcBuf *bo = L4->buf((size_t)H * hd * 4, CC_DEV), *bq8 = L4->buf(8192, CC_DEV);
+            CcRelAttn a = {1, H, KV, hd, b.pos, b.cap, b.win, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, kvd, kvd,
+                           0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 8};
+            setenv("COLI_CUDA_RELATTN_FAST", "0", 1); setenv("COLI_CUDA_RELATTN_GQA3_TILES", "0", 1);
+            L4->begin(); L4->relattn_gated(bq, bks[0], bvs[0], bo, bs, brr, bp, bt, bgt, &a); L4->submit(1);
+            double t0 = now_us();
+            L4->begin();
+            for (int i = 0; i < b.reps; i++) L4->relattn_gated(bq, bks[i % b.nbuf], bvs[i % b.nbuf], bo, bs, brr, bp, bt, bgt, &a);
+            L4->submit(1);
+            double d0 = (now_us() - t0) / b.reps;
+            setenv("COLI_CUDA_RELATTN_FAST", "1", 1); setenv("COLI_CUDA_RELATTN_GQA3_TILES", "0", 1);
+            L4->begin(); L4->relattn_gated(bq, bks[0], bvs[0], bo, bs, brr, bp, bt, bgt, &a); L4->submit(1);
+            double tm = now_us();
+            L4->begin();
+            for (int i = 0; i < b.reps; i++) L4->relattn_gated(bq, bks[i % b.nbuf], bvs[i % b.nbuf], bo, bs, brr, bp, bt, bgt, &a);
+            L4->submit(1);
+            double dm = (now_us() - tm) / b.reps;
+            setenv("COLI_CUDA_RELATTN_FAST", "1", 1); setenv("COLI_CUDA_RELATTN_GQA3_TILES", "1", 1);
+            L4->begin(); L4->ink2_relattn_s1(bq, bks[0], bvs[0], bo, bq8, bs, brr, bp, bt, bgt, NULL, &a, -1, 0); L4->submit(1);
+            double t1 = now_us();
+            L4->begin();
+            for (int i = 0; i < b.reps; i++) L4->ink2_relattn_s1(bq, bks[i % b.nbuf], bvs[i % b.nbuf], bo, bq8, bs, brr, bp, bt, bgt, NULL, &a, -1, 0);
+            L4->submit(1);
+            double d1 = (now_us() - t1) / b.reps;
+            const double kv_mb = (double)KV * (double)(b.win ? (std::min)(b.win, b.pos + 1) : (b.pos + 1)) * hd * 4.0 * 2.0 / 1e6;
+            printf("  bench %-28s: dev=%7.1f | fast=%7.1f (%.1f GB/s) | tiled=%7.1f us (%.2fx vs fast, %.1f GB/s)\n",
+                   b.tag, d0, dm, kv_mb / (dm * 1e-3), d1, dm / d1, kv_mb / (d1 * 1e-3));
+            for (int m = 0; m < b.nbuf; m++) { L4->free(bks[m]); L4->free(bvs[m]); }
+            CcBuf *all[] = {bq, brr, bp, bt, bgt, bs, bo, bq8};
+            for (CcBuf *x : all) L4->free(x);
+        }
+    }
+    coli_cuda_tensor_free(to);
+}
 
 static void test_pf_proj_bits(void) {
     const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
@@ -2873,6 +3074,12 @@ int main(void) {
     if (!L4 || L4->size < sizeof *L4 || T->relattn == L4->relattn) {
         printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
     }
+    if (getenv("INK2_DEC_ROW_ONLY") && *getenv("INK2_DEC_ROW_ONLY") == '1') {
+        printf("dec-v2 relattn/q8-preq bit-exact\n");
+        test_dec_row_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_PF_PROJ_ONLY") && *getenv("INK2_PF_PROJ_ONLY") == '1') {
         printf("prefill projections/loopgate/mix3norm bit-exact\n");
         test_pf_proj_bits();
@@ -3062,6 +3269,8 @@ static int test_single_fusions(void) {
     test_fusions_bits();
     printf("mix/route bit-exact\n");
     test_mix_route_bits();
+    printf("dec-v2 relattn/q8-preq bit-exact\n");
+    test_dec_row_bits();
     printf("prefill projections/loopgate/mix3norm bit-exact\n");
     test_pf_proj_bits();
     printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
