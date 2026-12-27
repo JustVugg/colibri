@@ -213,11 +213,33 @@ typedef struct {
      * kv_a), SSMax on the queries, the indexer from the input's LayerNorm, a softmax router, YaRN
      * frequencies times the learned exp(alpha) (rope_inv), a final logit softcap */
     int ml4, softmax_router, rope_inv_on;
+    /* GLM-5.4 (glm_loop): prelude + loop block (run loop_cycles times) + coda.
+     * n_slots is the executed-layer count (106 for 26 + 28x2 + 24); loop slots
+     * past the first pass reuse a physical layer's weights with their own KV
+     * slot. 0/1 for every other checkpoint. */
+    int loop, loop_prelude, loop_layers, loop_cycles, loop_coda, loop_win, n_slots;
     int8_t rope_on[128]; int16_t kv_src[128];
     float softcap, ix_eps, rope_inv[128];
     float yarn_factor, yarn_beta_fast, yarn_beta_slow; int yarn_orig;
     char config_sha256[65];                      /* digest of the loaded config.json bytes */
 } Cfg;
+
+/* GLM-5.4's loop schedule: a slot is one executed layer; the weight layer is
+ * its physical index. Passes >= 1 of the loop block get their own KV slot but
+ * run the same weights, no indexer, and attend over the first pass's top-k
+ * choice plus their own last loop_win rows. */
+static inline int loop_later_pass(const Cfg *c, int slot){
+    return c->loop && slot >= c->loop_prelude + c->loop_layers &&
+           slot < c->loop_prelude + c->loop_cycles * c->loop_layers;
+}
+static inline int loop_phys_layer(const Cfg *c, int slot){
+    if(!c->loop) return slot;
+    int p = c->loop_prelude, ll = c->loop_layers, cyc = c->loop_cycles;
+    if(slot < p) return slot;
+    if(slot < p + cyc * ll) return p + (slot - p) % ll;
+    return p + ll + (slot - (p + cyc * ll));
+}
+#define KV_NR(c) ((c)->loop ? (c)->n_slots + 1 : (c)->n_layers + 1)
 
 /* tensore [O,I] in uno di tre formati:
  *   fmt=0 F32   -> qf
@@ -554,6 +576,10 @@ typedef struct {
     uint8_t **Lc8, **Rc8; float **Lsc, **Rsc;    /* alias KV8 (fp8 + scale) della KVState attiva */
     int *kv_start;                               /* prima pos valida nella KV del layer (MTP: parziale) */
     KVState *kv;
+    int cur_slot;                                /* GLM-5.4: current loop slot (0 = layer index) */
+    float *loop_gw[8], *loop_gb[8];              /* GLM-5.4 damp gates, one per loop pass */
+    int *loop_sel, *loop_nsel;                   /* GLM-5.4: first-pass top-k choice per loop layer and row */
+    int64_t loop_sel_cap;
     ESlot **ecache; int *ecn; int ecap;          /* LRU expert per-layer */
     int **ecache_slot_by_expert;                 /* eid -> LRU slot (resident or PILOT reservation) */
     float **kv_dev_L, **kv_dev_R; int *kv_dev_valid; /* ombra KV su device (decode) */
@@ -2000,6 +2026,23 @@ static void load_cfg(Cfg *c, const char *snap){
     jval *rs=json_get(r,"routed_scaling_factor"); c->routed_scale=rs?(float)rs->num:1.f;
     jval *rp=json_get(r,"rope_parameters"); jval *th=rp?json_get(rp,"rope_theta"):NULL;
     c->theta = th?(float)th->num:10000.f;
+    /* GLM-5.4 (glm_loop): prelude, looped region and coda; the looped region is
+     * run loop_cycles times (2 on GLM-5.4). */
+    c->loop=0; c->loop_prelude=c->loop_layers=c->loop_coda=c->loop_win=0;
+    c->loop_cycles=1; c->n_slots=c->n_layers;
+    { jval *mt0=json_get(r,"model_type");
+      int loop_type = mt0 && mt0->t==J_STR && mt0->str && !strncmp(mt0->str,"glm_loop",8);
+      int lp=gi(r,"loop_prelude_layers"), ll=gi(r,"loop_layers"), lcy=gi(r,"loop_cycles"),
+          lc=gi(r,"loop_coda_layers"), lw=gi(r,"loop_swa_window");
+      if(loop_type || (ll>0 && lcy>=2)){
+        if(ll<=0 || lcy<2 || lcy>8 || lp<0 || lc<0 || lw<=0 || lp+ll+lc!=c->n_layers){
+          fprintf(stderr,"config: invalid GLM loop (prelude %d, loops %d x %d, coda %d of %d layers, window %d)\n",
+                  lp, lcy, ll, lc, c->n_layers, lw); exit(1);
+        }
+        c->loop=1; c->loop_prelude=lp; c->loop_layers=ll; c->loop_cycles=lcy;
+        c->loop_coda=lc; c->loop_win=lw; c->n_slots=lp + lcy*ll + lc;
+      }
+    }
     /* token di stop: GLM-5.2 ne ha TRE (endoftext, user, observation). Fermarsi solo sul
      * primo = generare spazzatura invisibile dopo la fine del turno (5-10x token sprecati). */
     c->n_stop=0;
@@ -2091,6 +2134,8 @@ static void load_cfg(Cfg *c, const char *snap){
     if(c->topk>c->n_experts){
         fprintf(stderr,"config: num_experts_per_tok=%d exceeds n_routed_experts=%d\n",
                 c->topk,c->n_experts); exit(1); }
+    if(c->loop && c->kv_lora>512){
+        fprintf(stderr,"config: GLM-5.4 loop support requires kv_lora_rank <= 512 (got %d)\n",c->kv_lora); exit(1); }
     /* the DSA indexer ropes the first qk_rope_head_dim floats of each of its rows, which
      * are index_head_dim long (GLM-5.2: 64 of 128) */
     if(c->index_hd>0 && c->index_hd<c->qk_rope){
@@ -2918,12 +2963,13 @@ static void model_init_range(Model *m, const char *snap, int cap,
     }
     m->L=calloc(c->n_layers,sizeof(Layer));
     int NR=c->n_layers+1;                        /* +1: riga del layer MTP */
+    int KVR=KV_NR(c);                            /* KV rows: GLM-5.4 loop slots */
     m->ecap=cap; m->ecache=calloc(NR,sizeof(ESlot*)); m->ecn=calloc(NR,sizeof(int));
     m->ecache_slot_by_expert=calloc(NR,sizeof(int*));
-    m->kv_dev_L=calloc(NR,sizeof(float*)); m->kv_dev_R=calloc(NR,sizeof(float*));
-    m->kv_dev_valid=calloc(NR,sizeof(int));
+    m->kv_dev_L=calloc(KVR,sizeof(float*)); m->kv_dev_R=calloc(KVR,sizeof(float*));
+    m->kv_dev_valid=calloc(KVR,sizeof(int));
 #ifdef COLI_VULKAN
-    m->vk_kv_valid=calloc(NR,sizeof(int));
+    m->vk_kv_valid=calloc(KVR,sizeof(int));
 #endif
     m->eroute=calloc(NR,sizeof(int*)); m->enr=calloc(NR,sizeof(int));
     m->pin=calloc(NR,sizeof(ESlot*)); m->npin=calloc(NR,sizeof(int));
@@ -2950,7 +2996,7 @@ static void model_init_range(Model *m, const char *snap, int cap,
     m->elast=calloc(NR,sizeof(uint32_t*));
     m->elast_dc=calloc(NR,sizeof(uint32_t*)); m->elast_pre=calloc(NR,sizeof(uint32_t*));
     m->kv=calloc(1,sizeof(KVState));
-    m->kv_start=m->kv->kv_start=calloc(NR,sizeof(int));
+    m->kv_start=m->kv->kv_start=calloc(KVR,sizeof(int));
     for(int i=layer_begin;i<layer_end;i++){
         Layer *l=&m->L[i];
         /* TRUNK_RESIDENT_LAYERS: top-N residente. Le layer fuori dal top-N
@@ -3030,7 +3076,7 @@ static void model_init_range(Model *m, const char *snap, int cap,
     }
     metal_fmt_gate_notice(m);                     /* once per load, after all layer tensors resolved */
     /* testa MTP (layer n_layers): presente solo se convertita con --mtp */
-    if(load_mtp){
+    if(load_mtp && !c->loop){
         /* MTP attiva SOLO se il set e' COMPLETO (i tensori vivono su 3 shard: durante la
          * conversione parziale ne esiste solo una parte). MTP=0 la disabilita comunque. */
         const char *req[]={"eh_proj.weight","enorm.weight","hnorm.weight","shared_head.norm.weight",
@@ -3086,6 +3132,17 @@ static void model_init_range(Model *m, const char *snap, int cap,
             m->kv_start[i]=-1;                    /* KV MTP: parte dalla prima posizione di decode */
             #undef PM
         }
+    }
+    if(c->loop){
+        for(int cy=0; cy<c->loop_cycles; cy++){
+            char gn[64];
+            snprintf(gn,sizeof gn,"loop_region_gate_1_%d.weight",cy);
+            m->loop_gw[cy]=ld(m,gn,D);
+            snprintf(gn,sizeof gn,"loop_region_gate_1_%d.bias",cy);
+            m->loop_gb[cy]=ld(m,gn,1);
+        }
+        fprintf(stderr,"[GLM54] loop: %d prelude + %d layers x %d passes + %d coda = %d slots (window %d)\n",
+                c->loop_prelude,c->loop_layers,c->loop_cycles,c->loop_coda,c->n_slots,c->loop_win);
     }
     /* DSA lightning indexer: attivo SOLO se i pesi (conversione --indexer) ci sono per
      * TUTTI i layer full. Auto-rilevamento come per MTP: niente flag, niente passi extra. */
@@ -5488,13 +5545,18 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                            KVState *const *kvs, const int *positions, float *out){
     Cfg *c=&m->c; int H=c->n_heads, D=c->hidden, qh=c->qk_head, vh=c->v_head;
     if(c->ml4){ attention_rows_ml4(m,l,layer,x,S,pos_base,kvs,positions,out); return; }
+    /* GLM-5.4 loop: `layer` is the physical layer (weights, indexer, routing);
+     * the KV cache row is ks_slot, one slot per executed pass. */
+    int ks_slot = c->loop ? m->cur_slot : layer;
+    int later = loop_later_pass(c, ks_slot);
+    int phys = layer;
     int kvb_dim=H*(c->qk_nope+vh), Tk=pos_base+S;
     double ta0=now_s();
 #ifdef COLI_VULKAN
-    glmc_cpu_rows(m,layer,kvs,positions,pos_base,S);   /* the dense chain's KV mirror: these rows change here */
+    if(c->loop){ glmc_cpu_rows(m,phys,kvs,positions,pos_base,S); }   /* the dense chain's KV mirror: these rows change here */
 #endif
 #ifdef COLI_CUDA
-    glmu_cpu_rows(m,layer,kvs,positions,pos_base,S);   /* the CUDA chain's too */
+    if(c->loop){ glmu_cpu_rows(m,phys,kvs,positions,pos_base,S); }   /* the CUDA chain's too */
 #endif
 #ifdef COLI_METAL
     /* Fused decode attention on GPU: whole layer in one command buffer (keeps the GPU hot).
@@ -5528,7 +5590,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
      * (its absorb kernel is int4-only, grouped served only outside MOE-exact
      * mode); the four allowlist checks are the same discipline extended to
      * the tensors that flow through the shared per-fmt shader. */
-    if(g_metal_enabled && !kvs && !kv_coded() && g_absorb!=0 && (S<=4 || g_metal_prefill) && m->kv_start[layer]==0
+    if(!c->loop && g_metal_enabled && !kvs && !kv_coded() && g_absorb!=0 && (S<=4 || g_metal_prefill) && m->kv_start[layer]==0
        && D==6144 && H==64 && c->q_lora==2048 && c->kv_lora==512 && c->qk_nope==192
        && c->qk_rope==64 && vh==256
        && !(metal_fused_layer_fmt_miss(l) & METAL_FUSED_ATTN_TENSORS)){
@@ -5573,14 +5635,14 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
      * bit-identical to upstream; the kernel switch is not. */
     int pipe_done=0,prefix_done=0;
 #ifdef COLI_CUDA
-    if(g_cuda_pipe&&!kvs&&S>=8&&layer<c->n_layers&&g_cuda_enabled&&c->kv_lora<=512&&
+    if(!c->loop&&g_cuda_pipe&&!kvs&&S>=8&&layer<c->n_layers&&g_cuda_enabled&&c->kv_lora<=512&&
        !(m->has_dsa&&pos_base+S>c->index_topk)&&
        l->q_a.cuda_eligible&&l->q_b.cuda_eligible&&l->kv_a.cuda_eligible&&
        l->kv_b.cuda_eligible&&l->o.cuda_eligible&&
        qt_cuda_upload(&l->q_a)&&qt_cuda_upload(&l->q_b)&&qt_cuda_upload(&l->kv_a)&&
        qt_cuda_upload(&l->kv_b)&&qt_cuda_upload(&l->o))
         pipe_done=attn_pipe_prefill(m,l,layer,x,0,S,pos_base,out,NULL);
-    if(!pipe_done&&getenv("COLI_CUDA_ATTN_PREFIX")&&atoi(getenv("COLI_CUDA_ATTN_PREFIX"))&&
+    if(!c->loop&&!pipe_done&&getenv("COLI_CUDA_ATTN_PREFIX")&&atoi(getenv("COLI_CUDA_ATTN_PREFIX"))&&
        !kvs&&S<=4&&g_cuda_enabled&&
        (!m->has_dsa||pos_base+S<=c->index_topk)&&
        l->q_a.cuda_eligible&&l->q_b.cuda_eligible&&l->kv_a.cuda_eligible&&
@@ -5597,7 +5659,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
         if(g_vk_qprep<0) g_vk_qprep=getenv("COLI_VK_QPREP")?atoi(getenv("COLI_VK_QPREP")):1;
         float *dbgQ=NULL,*dbgC=NULL;
         if(g_vk_qprep==2){ dbgQ=falloc((int64_t)S*l->q_b.O); dbgC=falloc((int64_t)S*l->kv_a.O); }
-        if(g_vk_qprep && g_vk_dense && l->q_a.fmt==l->kv_a.fmt && l->q_a.fmt==l->q_b.fmt && VK_FMT_OK(&l->q_a)
+        if(!c->loop && g_vk_qprep && g_vk_dense && l->q_a.fmt==l->kv_a.fmt && l->q_a.fmt==l->q_b.fmt && VK_FMT_OK(&l->q_a)
            && l->q_a.gs==l->kv_a.gs && l->q_a.gs==l->q_b.gs && VK_MAY(&l->q_a) && VK_MAY(&l->kv_a) && VK_MAY(&l->q_b))
             vk_qp=coli_vk_attn_qprep(layer,
                 &l->q_a.vk, l->q_a.fmt==1?(const void*)l->q_a.q8:(const void*)l->q_a.q4, l->q_a.s, l->q_a.O,
@@ -5653,17 +5715,18 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
 #endif
     for(int s=0;s<S;s++){
         KVState *ks=kvs?kvs[s]:m->kv;
+        int kvslot=ks_slot;
         int pos=positions?positions[s]:pos_base+s;
         float *qfull=Q+(int64_t)s*H*qh;
         for(int h=0;h<H;h++) rope_interleave(qfull+(int64_t)h*qh+c->qk_nope, pos, c);
         const float *cs=comp+(int64_t)s*cw;
 #ifdef COLI_CUDA
-        if(ks==m->kv&&m->kv_dev_valid&&layer<=c->n_layers&&m->kv_dev_valid[layer]>pos)
-            m->kv_dev_valid[layer]=pos;              /* riga riscritta: l'ombra si accorcia */
+        if(ks==m->kv&&m->kv_dev_valid&&kvslot<KV_NR(c)&&m->kv_dev_valid[kvslot]>pos)
+            m->kv_dev_valid[kvslot]=pos;              /* riga riscritta: l'ombra si accorcia */
 #endif
 #ifdef COLI_VULKAN
-        if(ks==m->kv&&m->vk_kv_valid&&layer<=c->n_layers&&m->vk_kv_valid[layer]>pos)
-            m->vk_kv_valid[layer]=pos;               /* riga riscritta: la cache VK si accorcia */
+        if(ks==m->kv&&m->vk_kv_valid&&kvslot<KV_NR(c)&&m->vk_kv_valid[kvslot]>pos)
+            m->vk_kv_valid[kvslot]=pos;               /* riga riscritta: la cache VK si accorcia */
 #endif
         if(g_tq){
             /* KV_TQ: stessa norma+rope del produttore, poi PolarQuant. Il raggio
@@ -5671,29 +5734,29 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             float *Ls=comp+(int64_t)s*cw, *Rs=Ls+c->kv_lora;
             rmsnorm(Ls, Ls, l->kv_a_ln, c->kv_lora, c->eps);
             rope_interleave(Rs, pos, c);
-            ks->Lsc[layer][pos]=coli_kvq_quant_row(Ls, coli_kv_row8(ks->Lc8[layer],pos,coli_kvq_row_bytes(c->kv_lora,g_tq_bits,g_tq_codec)), c->kv_lora, g_tq_bits, g_tq_codec);
-            ks->Rsc[layer][pos]=coli_kvq_quant_row(Rs, coli_kv_row8(ks->Rc8[layer],pos,coli_kvq_row_bytes(c->qk_rope,g_tq_bits,g_tq_codec)), c->qk_rope, g_tq_bits, g_tq_codec);
+            ks->Lsc[kvslot][pos]=coli_kvq_quant_row(Ls, coli_kv_row8(ks->Lc8[kvslot],pos,coli_kvq_row_bytes(c->kv_lora,g_tq_bits,g_tq_codec)), c->kv_lora, g_tq_bits, g_tq_codec);
+            ks->Rsc[kvslot][pos]=coli_kvq_quant_row(Rs, coli_kv_row8(ks->Rc8[kvslot],pos,coli_kvq_row_bytes(c->qk_rope,g_tq_bits,g_tq_codec)), c->qk_rope, g_tq_bits, g_tq_codec);
         } else if(g_kv8){
             /* KV8: norma+rope sul residuo di comp (scratch, mai riletto), poi
              * quantizza riga+scala. E' IL produttore caldo: ogni token, ogni layer. */
             float *Ls=comp+(int64_t)s*cw, *Rs=Ls+c->kv_lora;
             rmsnorm(Ls, Ls, l->kv_a_ln, c->kv_lora, c->eps);      /* latente normato */
             rope_interleave(Rs, pos, c);                          /* k_rot roped */
-            coli_kv8_quant_row_gs(Ls, coli_kv_row8(ks->Lc8[layer],pos,c->kv_lora),
-                                  ks->Lsc[layer]+(int64_t)pos*coli_kv8_nscale(c->kv_lora,g_kv8_gs),
+            coli_kv8_quant_row_gs(Ls, coli_kv_row8(ks->Lc8[kvslot],pos,c->kv_lora),
+                                  ks->Lsc[kvslot]+(int64_t)pos*coli_kv8_nscale(c->kv_lora,g_kv8_gs),
                                   c->kv_lora, g_kv8_gs);
-            ks->Rsc[layer][pos]=coli_kv8_quant_row(Rs, coli_kv_row8(ks->Rc8[layer],pos,c->qk_rope), c->qk_rope);
+            ks->Rsc[kvslot][pos]=coli_kv8_quant_row(Rs, coli_kv_row8(ks->Rc8[kvslot],pos,c->qk_rope), c->qk_rope);
         } else if(g_kv16){
             /* KV16: the float32 path's norm and rope on comp's row (scratch, never read again),
              * then each value to the nearest float16 (kv16.h) */
             float *Ls=comp+(int64_t)s*cw, *Rs=Ls+c->kv_lora;
             rmsnorm(Ls, Ls, l->kv_a_ln, c->kv_lora, c->eps);
             rope_interleave(Rs, pos, c);
-            kv16_pack((uint16_t *)coli_kv_row8(ks->Lc8[layer],pos,2*c->kv_lora), Ls, c->kv_lora);
-            kv16_pack((uint16_t *)coli_kv_row8(ks->Rc8[layer],pos,2*c->qk_rope), Rs, c->qk_rope);
+            kv16_pack((uint16_t *)coli_kv_row8(ks->Lc8[kvslot],pos,2*c->kv_lora), Ls, c->kv_lora);
+            kv16_pack((uint16_t *)coli_kv_row8(ks->Rc8[kvslot],pos,2*c->qk_rope), Rs, c->qk_rope);
         } else {
-            float *Ldst=coli_kv_row(ks->Lc[layer],pos,c->kv_lora);
-            float *Rdst=coli_kv_row(ks->Rc[layer],pos,c->qk_rope);
+            float *Ldst=coli_kv_row(ks->Lc[kvslot],pos,c->kv_lora);
+            float *Rdst=coli_kv_row(ks->Rc[kvslot],pos,c->qk_rope);
             memcpy(Ldst, cs, c->kv_lora*sizeof(float));
             rmsnorm(Ldst, Ldst, l->kv_a_ln, c->kv_lora, c->eps);  /* latente normato */
             memcpy(Rdst, cs+c->kv_lora, c->qk_rope*sizeof(float));
@@ -5706,9 +5769,9 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
      * dai layer SHARED successivi). Selezione attiva solo con contesto > index_topk
      * (o DSA_FORCE=1 per il test: selezionare TUTTO deve dare l'output denso esatto). */
     const int *dsel=NULL, *dnsel=NULL; int dtopk=0;
-    if(m->has_dsa && layer<c->n_layers && ((!kvs && m->kv_start[layer]==0) || kvs)){
+    if(m->has_dsa && phys<c->n_layers && !later && ((!kvs && m->kv_start[ks_slot]==0) || kvs)){
         int nh=c->index_nh, hd=c->index_hd; dtopk=c->index_topk;
-        if(c->idx_type[layer]){
+        if(c->idx_type[phys]){
             /* BATCH-ROWS, come le proiezioni di attenzione sopra: ix_wk (D x index_hd) veniva
              * ri-letto per OGNI token. matmul_qt_ex(...,0) lo tiene sul kernel int4 ESATTO:
              * il batch da solo supererebbe il gate S>=g_i4s e cambierebbe la quantizzazione
@@ -5720,7 +5783,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             for(int s=0;s<S;s++){
                 KVState *ks=kvs?kvs[s]:m->kv;
                 int pos=positions?positions[s]:pos_base+s;
-                float *kd=coli_kv_row(ks->Ic[layer],pos,hd);
+                float *kd=coli_kv_row(ks->Ic[ks_slot],pos,hd);
                 memcpy(kd, KD+(int64_t)s*hd, (size_t)hd*sizeof(float));
                 layernorm(kd, m->ix_knw[layer], m->ix_knb[layer], hd, 1e-6f);
                 rope_interleave(kd, pos, c);                 /* primi qk_rope dim, interleaved */
@@ -5742,8 +5805,9 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             #pragma omp parallel for schedule(dynamic,1) if(S > 1)
             for(int s=0;s<S;s++){
                 KVState *ks=kvs?kvs[s]:m->kv;
+                int kvslot=ks_slot;
                 int pos=positions?positions[s]:pos_base+s, nk=pos+1;
-                if(ks->kv_start[layer]!=0){ m->dsa_nsel[s]=0; continue; }
+                if(ks->kv_start[kvslot]!=0){ m->dsa_nsel[s]=0; continue; }
                 if(nk<=dtopk && !g_dsa_force){ m->dsa_nsel[s]=0; continue; }
                 int keep = nk<dtopk ? nk : dtopk;
                 float *qi=falloc((int64_t)nh*hd);
@@ -5754,7 +5818,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                 float wsc=1.f/sqrtf((float)nh), rs=1.f/sqrtf((float)hd);
                 float *isc=falloc(nk);
                 for(int t=0;t<nk;t++){
-                    const float *kt=coli_kv_row(ks->Ic[layer],t,hd);
+                    const float *kt=coli_kv_row(ks->Ic[kvslot],t,hd);
                     float a=0;
                     for(int h=0;h<nh;h++){ const float *qhp=qi+(int64_t)h*hd;
                         float d0=0; for(int i=0;i<hd;i++) d0+=qhp[i]*kt[i];
@@ -5779,6 +5843,37 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
         }
         if(m->dsa_nsel){ dsel=m->dsa_sel; dnsel=m->dsa_nsel; }
     }
+    /* GLM-5.4: pass 0 of each loop layer saves the top-k list it used; pass >=1 of
+     * the same layer reads that list over the pass-0 cache plus its own last
+     * loop_win rows. */
+    int loop_row = -1;
+    if(c->loop && !later && ks_slot==phys && phys>=c->loop_prelude &&
+       phys<c->loop_prelude+c->loop_layers) loop_row = phys - c->loop_prelude;
+    if(loop_row>=0 && m->has_dsa){
+        int dk = dtopk ? dtopk : c->index_topk;
+        int64_t need=(int64_t)c->loop_layers*S*dk;
+        if(need>m->loop_sel_cap){
+            free(m->loop_sel); free(m->loop_nsel);
+            m->loop_sel=malloc((size_t)need*sizeof(int));
+            m->loop_nsel=malloc((size_t)c->loop_layers*S*sizeof(int));
+            m->loop_sel_cap=need;
+        }
+        for(int s=0;s<S;s++){
+            int ns=(dnsel && dnsel[s]>0)?dnsel[s]:0;
+            m->loop_nsel[(int64_t)loop_row*S+s]=ns;
+            if(ns>0 && m->loop_sel && dsel)
+                memcpy(m->loop_sel+((int64_t)loop_row*S+s)*dk, dsel+(int64_t)s*dk,
+                       (size_t)ns*sizeof(int));
+        }
+    }
+    if(later && m->has_dsa){
+        int lr=phys-c->loop_prelude;
+        dtopk=c->index_topk;
+        if(m->loop_sel && m->loop_nsel && lr>=0 && lr<c->loop_layers){
+            dsel=m->loop_sel+(int64_t)lr*S*c->index_topk;
+            dnsel=m->loop_nsel+(int64_t)lr*S;
+        }
+    }
     /* WEIGHT ABSORPTION (DeepSeek): per S piccoli (decode/verifica MTP) NON si ricostruisce
      * k/v per ogni token del contesto. Per linearita':
      *   q·k_nope_t = (W_K^hT q_nope)·L_t      ctx^h = W_V^h (Σ_t a_t L_t)
@@ -5793,7 +5888,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
     /* QUANT GUARD (!g_kv8&&!g_tq): the CUDA absorb kernels read f32 Lc/Rc rows, which are
      * not allocated under KV8/KV_TQ. Quantized KV takes the CPU consumer below (which decodes
      * the byte cache natively); the fp8/int4 CUDA kernels are the follow-up PR. */
-    cuda_absorb=layer<c->n_layers&&!kvs&&g_cuda_enabled&&getenv("COLI_CUDA_ATTN")&&
+    cuda_absorb=!c->loop&&layer<c->n_layers&&!kvs&&g_cuda_enabled&&getenv("COLI_CUDA_ATTN")&&
                 atoi(getenv("COLI_CUDA_ATTN"))&&c->kv_lora<=512&&!kv_coded();
     /* Non-silent: say so ONCE so a CUDA operator isn't puzzled by CPU-bound attention. */
     if(kv_coded() && g_cuda_enabled && getenv("COLI_CUDA_ATTN") && atoi(getenv("COLI_CUDA_ATTN"))){
@@ -5804,7 +5899,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                 g_tq?"KV_TQ":"KV8"); }
     }
 #endif
-    int absorb = kvs || g_absorb==1 || (g_absorb<0 && S<=4) || cuda_absorb;
+    int absorb = kvs || g_absorb==1 || (g_absorb<0 && S<=4) || cuda_absorb || c->loop;
     if(absorb && c->kv_lora<=512){
         m->t_aproj+=now_s()-ta0; double tac=now_s();
         int kvl=c->kv_lora, r0v=c->qk_nope;      /* offset righe V dentro il blocco di testa */
@@ -5817,9 +5912,16 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
         for(int s=0;s<S;s++){
             KVState *ks=kvs?kvs[s]:m->kv;
             int pos=positions?positions[s]:pos_base+s;
-            int st0=ks->kv_start[layer];
+            int st0=ks->kv_start[ks_slot];
             int ns=(dnsel && dnsel[s]>0)?dnsel[s]:0;      /* DSA: top-k, altrimenti range pieno */
-            int64_t nt = ns ? (int64_t)ns : (int64_t)pos+1-st0;
+            int64_t nt;
+            if(later && c->loop){
+                int stA=ks->kv_start[phys];
+                int nA = ns ? ns : pos+1-stA;
+                int b0 = pos - c->loop_win + 1; if(b0<st0) b0=st0; if(b0<0) b0=0;
+                int nB = b0<=pos ? pos-b0+1 : 0;
+                nt = (int64_t)nA + nB;
+            } else nt = ns ? (int64_t)ns : (int64_t)pos+1-st0;
             if(nt>sc_cap) sc_cap=nt;
         }
         float *sc_all = falloc((int64_t)omp_get_max_threads()*sc_cap);
@@ -5829,7 +5931,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
          * f32 rows this branch reads (kvs[s]->Lc/Rc) are not even allocated; quantized
          * ragged rows take the CPU ragged path instead, which decodes the byte cache
          * natively. A quantized ragged gather is follow-up-PR work. */
-        if(kvs&&!kv_coded()&&g_cuda_enabled&&getenv("COLI_CUDA_ATTN")&&atoi(getenv("COLI_CUDA_ATTN"))&&
+        if(!c->loop&&kvs&&!kv_coded()&&g_cuda_enabled&&getenv("COLI_CUDA_ATTN")&&atoi(getenv("COLI_CUDA_ATTN"))&&
            !dnsel&&l->kv_b.cuda_eligible&&l->o.cuda_eligible&&
            qt_cuda_upload(&l->kv_b)&&qt_cuda_upload(&l->o)){
             const float **rl=malloc((size_t)S*sizeof(*rl)),**rr=malloc((size_t)S*sizeof(*rr));
@@ -5869,12 +5971,12 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             cuda_core=cuda_projected=coli_cuda_attention_project_batch(l->kv_b.cuda,l->o.cuda,out,Q,
                 coli_kv_row(m->Lc[layer],st0,kvl),coli_kv_row(m->Rc[layer],st0,c->qk_rope),
                 S,H,c->qk_nope,c->qk_rope,vh,kvl,nt,c->attn_scale);
-        } else if(S<=4&&g_cuda_enabled&&!kv_coded()&&getenv("COLI_CUDA_ATTN")&&atoi(getenv("COLI_CUDA_ATTN"))&&
+        } else if(!c->loop&&S<=4&&g_cuda_enabled&&!kv_coded()&&getenv("COLI_CUDA_ATTN")&&atoi(getenv("COLI_CUDA_ATTN"))&&
            l->kv_b.cuda_eligible&&qt_cuda_upload(&l->kv_b)){   /* quant guard: absorb/kvdev read f32 Lc/Rc rows */
             cuda_core=1;
             for(int s=0;s<S&&cuda_core;s++){
-                KVState *ks=kvs?kvs[s]:m->kv;int pos=positions?positions[s]:pos_base+s;
-                int st0=ks->kv_start[layer],nt=pos+1-st0;
+                KVState *ks=kvs?kvs[s]:m->kv;int kvslot=ks_slot;int pos=positions?positions[s]:pos_base+s;
+                int st0=ks->kv_start[kvslot],nt=pos+1-st0;
                 if(dnsel&&dnsel[s]>0){
                     /* Sparse decode used to force the CPU path here: the CUDA
                      * absorb kernel only scans contiguous rows and cannot take
@@ -5895,8 +5997,8 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                     int ns=dnsel[s]; const int *tl=dsel+(int64_t)s*dtopk;
                     float *gl=falloc((int64_t)ns*kvl), *gr=falloc((int64_t)ns*c->qk_rope);
                     for(int jj=0;jj<ns;jj++){
-                        memcpy(gl+(int64_t)jj*kvl, coli_kv_row(ks->Lc[layer],tl[jj],kvl), (size_t)kvl*sizeof(float));
-                        memcpy(gr+(int64_t)jj*c->qk_rope, coli_kv_row(ks->Rc[layer],tl[jj],c->qk_rope), (size_t)c->qk_rope*sizeof(float));
+                        memcpy(gl+(int64_t)jj*kvl, coli_kv_row(ks->Lc[kvslot],tl[jj],kvl), (size_t)kvl*sizeof(float));
+                        memcpy(gr+(int64_t)jj*c->qk_rope, coli_kv_row(ks->Rc[kvslot],tl[jj],c->qk_rope), (size_t)c->qk_rope*sizeof(float));
                     }
                     cuda_core=coli_cuda_attention_absorb(l->kv_b.cuda,ctx+(int64_t)s*H*vh,
                         Q+(int64_t)s*H*qh,gl,gr,H,c->qk_nope,c->qk_rope,vh,kvl,ns,c->attn_scale);
@@ -5912,8 +6014,8 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                         vh,kvl,nt,c->attn_scale);
                 if(!cuda_core)
                     cuda_core=coli_cuda_attention_absorb(l->kv_b.cuda,ctx+(int64_t)s*H*vh,
-                        Q+(int64_t)s*H*qh,coli_kv_row(ks->Lc[layer],st0,kvl),
-                        coli_kv_row(ks->Rc[layer],st0,c->qk_rope),H,c->qk_nope,c->qk_rope,
+                        Q+(int64_t)s*H*qh,coli_kv_row(ks->Lc[kvslot],st0,kvl),
+                        coli_kv_row(ks->Rc[kvslot],st0,c->qk_rope),H,c->qk_nope,c->qk_rope,
                         vh,kvl,nt,c->attn_scale);
             }
         }
@@ -5925,7 +6027,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
          * appended incrementally; vk_kv_valid = watermark, invalidated like the CUDA shadow
          * on rewrite/rebind/resize). Falls back to CPU on DSA top-k selection, ragged KV,
          * the MTP layer, or any backend failure — output identical either way. */
-        if(!cuda_core&&g_vk_attn&&!kvs&&!positions&&S<=4&&layer<c->n_layers&&
+        if(!c->loop&&!cuda_core&&g_vk_attn&&!kvs&&!positions&&S<=4&&layer<c->n_layers&&
            VK_FMT_OK(&l->kv_b)&&VK_MAY(&l->kv_b)&&kvl<=512&&c->qk_nope<=256&&c->qk_rope<=64&&
            m->vk_kv_valid&&(g_kv16 ? m->Lc8&&m->Lc8[layer]&&m->Rc8[layer] : m->Lc[layer]&&m->Rc[layer])){
                                                /* f32 or float16 KV: a quantized-KV cache
@@ -5980,10 +6082,17 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             if(l->kv_b.fmt==QT_KVB) qt_kvb_absorb(&l->kv_b,h,qp,qabs);   /* a GGUF's k_b, as the file has it */
             else for(int d=0;d<c->qk_nope;d++) qt_addrow(&l->kv_b, rbase+d, qp[d], qabs);
             float *sc = sc_all + (int64_t)omp_get_thread_num()*sc_cap;
-            int st0=ks->kv_start[layer];
+            int st0=ks->kv_start[ks_slot];
             int ns = (dnsel && dnsel[s]>0) ? dnsel[s] : 0;    /* DSA: lista top-k o range pieno */
             const int *tlist = ns ? dsel+(int64_t)s*dtopk : NULL;
-            int nt = ns ? ns : pos+1-st0;
+            int first_slot=phys, nA=0, b0=0, nB=0;
+            if(later && c->loop){
+                int stA=ks->kv_start[first_slot];
+                nA = ns ? ns : pos+1-stA;
+                b0 = pos - c->loop_win + 1; if(b0<st0) b0=st0; if(b0<0) b0=0;
+                nB = b0<=pos ? pos-b0+1 : 0;
+            }
+            int nt = later ? nA+nB : (ns ? ns : pos+1-st0);
             /* codec-1 rotated-int4: rotate the query ONCE per head (q.x_hat == rotate(q).c, the
              * same orthogonality identity the Metal/CUDA native kernels use) and dot the packed
              * nibbles directly — instead of f32-dequantizing every shared latent row per head
@@ -5994,21 +6103,24 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             int lrb1=0, rrb1=0;
             if(tq1){ coli_tq_rotate(qabs,qtl,kvl,COLI_TQ_SEED); coli_tq_rotate(qr,qtr,c->qk_rope,COLI_TQ_SEED);
                      lrb1=coli_q4_row_bytes(kvl); rrb1=coli_q4_row_bytes(c->qk_rope); }
-            for(int jj=0;jj<nt;jj++){ int t = tlist ? tlist[jj] : st0+jj;
+            for(int jj=0;jj<nt;jj++){ int kvslot=ks_slot; int t;
+                if(later && jj>=nA){ kvslot=ks_slot; t=b0+(jj-nA); }
+                else if(later){ kvslot=first_slot; t=tlist ? tlist[jj] : ks->kv_start[first_slot]+jj; }
+                else t = tlist ? tlist[jj] : st0+jj;
                 float a=0;
                 if(tq1){
-                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[layer],t,lrb1);
-                    const uint8_t *Rt=coli_kv_row8(ks->Rc8[layer],t,rrb1);
+                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[kvslot],t,lrb1);
+                    const uint8_t *Rt=coli_kv_row8(ks->Rc8[kvslot],t,rrb1);
                     float al=0, ar=0;
                     for(int i=0;i<kvl;i++){ int cc=(Lt[i>>1]>>((i&1)*4))&0xF; al+=qtl[i]*coli_q4_lev[cc]; }
                     for(int d=0;d<c->qk_rope;d++){ int cc=(Rt[d>>1]>>((d&1)*4))&0xF; ar+=qtr[d]*coli_q4_lev[cc]; }
-                    a = al*ks->Lsc[layer][t]*invsnL + ar*ks->Rsc[layer][t]*invsnR;
+                    a = al*ks->Lsc[kvslot][t]*invsnL + ar*ks->Rsc[kvslot][t]*invsnR;
                 } else if(g_tq){
                     /* PolarQuant (codec 0): ricostruisci la riga latente + rope a f32, poi il
                      * dot diretto (il raggio e' gia' nel dequant, niente scala esterna). */
                     float Lf[512], Rf[512];
-                    coli_kvq_dequant_row(coli_kv_row8(ks->Lc8[layer],t,coli_kvq_row_bytes(kvl,g_tq_bits,g_tq_codec)), ks->Lsc[layer][t], Lf, kvl, g_tq_bits, g_tq_codec);
-                    coli_kvq_dequant_row(coli_kv_row8(ks->Rc8[layer],t,coli_kvq_row_bytes(c->qk_rope,g_tq_bits,g_tq_codec)), ks->Rsc[layer][t], Rf, c->qk_rope, g_tq_bits, g_tq_codec);
+                    coli_kvq_dequant_row(coli_kv_row8(ks->Lc8[kvslot],t,coli_kvq_row_bytes(kvl,g_tq_bits,g_tq_codec)), ks->Lsc[kvslot][t], Lf, kvl, g_tq_bits, g_tq_codec);
+                    coli_kvq_dequant_row(coli_kv_row8(ks->Rc8[kvslot],t,coli_kvq_row_bytes(c->qk_rope,g_tq_bits,g_tq_codec)), ks->Rsc[kvslot][t], Rf, c->qk_rope, g_tq_bits, g_tq_codec);
                     for(int i=0;i<kvl;i++) a+=qabs[i]*Lf[i];
                     for(int d=0;d<c->qk_rope;d++) a+=qr[d]*Rf[d];
                 } else if(g_kv8){
@@ -6016,10 +6128,10 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                      * somma: score = Lsc·Σ q·lut[b] + Rsc·Σ qr·lut[b].
                      * KV8_GS: per-group scales — partial dot per group, each
                      * scaled before the sum (same math, tighter grid). */
-                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[layer],t,kvl);
-                    const uint8_t *kr=coli_kv_row8(ks->Rc8[layer],t,c->qk_rope);
+                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[kvslot],t,kvl);
+                    const uint8_t *kr=coli_kv_row8(ks->Rc8[kvslot],t,c->qk_rope);
                     int nsl=coli_kv8_nscale(kvl,g_kv8_gs);
-                    const float *Ls_t=ks->Lsc[layer]+(int64_t)t*nsl;
+                    const float *Ls_t=ks->Lsc[kvslot]+(int64_t)t*nsl;
                     float ar=0; a=0;
                     if(g_kv8_gs){
                         for(int g=0,k2=0;g<kvl;g+=g_kv8_gs,k2++){
@@ -6033,11 +6145,11 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                         a=al*Ls_t[0];
                     }
                     for(int d=0;d<c->qk_rope;d++) ar+=qr[d]*coli_fp8_lut[kr[d]];
-                    a+=ar*ks->Rsc[layer][t];
+                    a+=ar*ks->Rsc[kvslot][t];
                 } else if(g_kv16){
                     /* float16 rows: the float32 path's dot over the floats they hold */
-                    const uint16_t *Lt=(const uint16_t *)coli_kv_row8(ks->Lc8[layer],t,2*kvl);
-                    const uint16_t *kr=(const uint16_t *)coli_kv_row8(ks->Rc8[layer],t,2*c->qk_rope);
+                    const uint16_t *Lt=(const uint16_t *)coli_kv_row8(ks->Lc8[kvslot],t,2*kvl);
+                    const uint16_t *kr=(const uint16_t *)coli_kv_row8(ks->Rc8[kvslot],t,2*c->qk_rope);
                     int i=0;
 #if defined(KV16_F16C)
                     __m256 acc=_mm256_setzero_ps();
@@ -6048,8 +6160,8 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                     for(;i<kvl;i++) a+=qabs[i]*kv16_to(Lt[i]);
                     for(int d=0;d<c->qk_rope;d++) a+=qr[d]*kv16_to(kr[d]);
                 } else {
-                const float *Lt=coli_kv_row(ks->Lc[layer],t,kvl);
-                const float *kr=coli_kv_row(ks->Rc[layer],t,c->qk_rope);
+                const float *Lt=coli_kv_row(ks->Lc[kvslot],t,kvl);
+                const float *kr=coli_kv_row(ks->Rc[kvslot],t,c->qk_rope);
                 if(exact_verify_on()&&g_spec_live){
                     /* #689 exact verify: one exact accumulator over BOTH partial dots, rounded once */
                     exd_acc ea; exd_init(&ea);
@@ -6084,32 +6196,35 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
             }
             softmax(sc,nt);
             float clat[512]; memset(clat,0,kvl*sizeof(float));
-            if(exact_verify_on()&&g_spec_live&&!tq1&&!kv_coded()){
+            if(!later&&exact_verify_on()&&g_spec_live&&!tq1&&!kv_coded()){
                 /* #689 exact verify: clat[i] = sum_t sc[t]*Lt[i] as an exact dot over t per column
                  * (transposed walk: cache-unfriendly, verify rows only). NOT taken on the quantised
                  * KV paths (tq1 / TQ / kv8): those keep the float context dot, so COLI_EXACT_VERIFY
                  * does not provide exactness for the context dot with a quantised cache (README). */
                 for(int i=0;i<kvl;i++){ exd_acc ea; exd_init(&ea);
-                    for(int jj=0;jj<nt;jj++){ int t = tlist ? tlist[jj] : st0+jj;
-                        exd_add_ff(&ea,sc[jj],coli_kv_row(ks->Lc[layer],t,kvl)[i]); }
+                    for(int jj=0;jj<nt;jj++){ int kvslot=ks_slot; int t = tlist ? tlist[jj] : st0+jj;
+                        exd_add_ff(&ea,sc[jj],coli_kv_row(ks->Lc[kvslot],t,kvl)[i]); }
                     clat[i]=exd_finish(&ea); }
             } else
-            for(int jj=0;jj<nt;jj++){ int t = tlist ? tlist[jj] : st0+jj;
+            for(int jj=0;jj<nt;jj++){ int kvslot=ks_slot; int t;
+                if(later && jj>=nA){ kvslot=ks_slot; t=b0+(jj-nA); }
+                else if(later){ kvslot=first_slot; t=tlist ? tlist[jj] : ks->kv_start[first_slot]+jj; }
+                else t = tlist ? tlist[jj] : st0+jj;
                 if(tq1){
                     /* accumulate acc = sum_t w_t*std_t*lev[L[t]] in the rotated basis; unrotate
                      * ONCE after the loop (context = unrotate(sum_t w_t c_t)). */
-                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[layer],t,lrb1);
-                    float a=sc[jj]*ks->Lsc[layer][t]*invsnL;
+                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[kvslot],t,lrb1);
+                    float a=sc[jj]*ks->Lsc[kvslot][t]*invsnL;
                     for(int i=0;i<kvl;i++){ int cc=(Lt[i>>1]>>((i&1)*4))&0xF; clat[i]+=a*coli_q4_lev[cc]; }
                 } else if(g_tq){
                     float Lf[512];
-                    coli_kvq_dequant_row(coli_kv_row8(ks->Lc8[layer],t,coli_kvq_row_bytes(kvl,g_tq_bits,g_tq_codec)), ks->Lsc[layer][t], Lf, kvl, g_tq_bits, g_tq_codec);
+                    coli_kvq_dequant_row(coli_kv_row8(ks->Lc8[kvslot],t,coli_kvq_row_bytes(kvl,g_tq_bits,g_tq_codec)), ks->Lsc[kvslot][t], Lf, kvl, g_tq_bits, g_tq_codec);
                     float a=sc[jj];                          /* raggio gia' nel dequant */
                     for(int i=0;i<kvl;i++) clat[i]+=a*Lf[i];
                 } else if(g_kv8){
-                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[layer],t,kvl);
+                    const uint8_t *Lt=coli_kv_row8(ks->Lc8[kvslot],t,kvl);
                     int nsl=coli_kv8_nscale(kvl,g_kv8_gs);
-                    const float *Ls_t=ks->Lsc[layer]+(int64_t)t*nsl;
+                    const float *Ls_t=ks->Lsc[kvslot]+(int64_t)t*nsl;
                     if(g_kv8_gs){
                         for(int g=0,k2=0;g<kvl;g+=g_kv8_gs,k2++){
                             int m=kvl-g<g_kv8_gs?kvl-g:g_kv8_gs;
@@ -6122,9 +6237,9 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
                     }
                 } else if(g_kv16){
                     /* clat += sc[jj] * Lt over the floats a float16 row holds (kv16_axpy: lane by lane) */
-                    kv16_axpy(clat, sc[jj], (const uint16_t *)coli_kv_row8(ks->Lc8[layer],t,2*kvl), kvl);
+                    kv16_axpy(clat, sc[jj], (const uint16_t *)coli_kv_row8(ks->Lc8[kvslot],t,2*kvl), kvl);
                 } else {
-                const float *Lt=coli_kv_row(ks->Lc[layer],t,kvl);
+                const float *Lt=coli_kv_row(ks->Lc[kvslot],t,kvl);
                 /* MLA-absorb value mix: clat += sc[jj] * Lt (AXPY over kvl).
                  * #442: SIMD-ified — each lane writes back independently so there
                  * is no reassociation here (strictly bit-identical to scalar). */
@@ -8530,7 +8645,7 @@ static void layer_forward_rows(Model *m, Layer *l, int li, float *x, int S, int 
      * matmul_qt_ex/matmul_fp8. Fixing WP_() and wiring fmt=8 through bind_gemv
      * is the same deferred follow-up noted in attention_rows, not done in this
      * round. */
-    if(g_metal_enabled && !kvs && !kv_coded() && S<=4 && li<c->n_layers && l->sparse
+    if(!c->loop && g_metal_enabled && !kvs && !kv_coded() && S<=4 && li<c->n_layers && l->sparse
        && (g_absorb==1||(g_absorb<0&&S<=4)) && m->kv_start[li]==0
        && D==6144 && c->n_heads==64 && c->q_lora==2048 && c->kv_lora==512
        && c->qk_nope==192 && c->qk_rope==64 && c->v_head==256
@@ -8619,7 +8734,7 @@ static void layers_forward_rows_range(Model *m, float *x, int S, int pos_base,
     /* a GGUF on the CUDA device: the whole forward on the CUDA chain (colibri_cuchain.h), for the
      * bound KV state's rows (a single-slot serve's decode batch of one row included); 0: the CPU
      * path below, as before */
-    if(layer_begin==0 && layer_end==c->n_layers && glmu_wanted(m)){
+    if(!c->loop && layer_begin==0 && layer_end==c->n_layers && glmu_wanted(m)){
         int done=0;
         if(!kvs && !positions) done=glmu_forward(m,x,S,pos_base);
         else if(kvs && S==1 && kvs[0]==m->kv) done=glmu_forward(m,x,1,positions?positions[0]:pos_base);
@@ -8632,7 +8747,7 @@ static void layers_forward_rows_range(Model *m, float *x, int S, int pos_base,
      * like any other; rows of several states (KV_SLOTS' batched decode) attend each over
      * its own state's mirror (glmc_forward_rows). A partial chain (the device holds the
      * first N layers) hands x back after layer N - 1: the CPU runs the rest from there. */
-    if(g_vk_chain && layer_begin==0 && layer_end==c->n_layers){
+    if(!c->loop && g_vk_chain && layer_begin==0 && layer_end==c->n_layers){
         int done=0;
         if(!kvs && !positions) done=glmc_forward(m,x,S,pos_base);
         else {
@@ -8664,16 +8779,42 @@ static void layers_forward_rows_range(Model *m, float *x, int S, int pos_base,
     size_t xb=(size_t)S*(size_t)D*4;
     int pipe_s_min = getenv("COLI_CUDA_PIPE_S_MIN") ? atoi(getenv("COLI_CUDA_PIPE_S_MIN"))
                                                      : (g_cuda_ndev<=1 ? 1 : 8);
-    int pipe2 = g_cuda_pipe>=2 && !kvs && S>=pipe_s_min && g_cuda_enabled && c->kv_lora<=512 &&
+    int pipe2 = !c->loop && g_cuda_pipe>=2 && !kvs && S>=pipe_s_min && g_cuda_enabled && c->kv_lora<=512 &&
                 !(m->has_dsa && pos_base+S>c->index_topk);
 #endif
+    if(c->loop && (layer_begin!=0 || layer_end!=c->n_layers)){
+        fprintf(stderr,"GLM-5.4: partial layer ranges are not supported\n"); exit(1);
+    }
+    int nslots = c->loop ? c->n_slots : layer_end;
+    float *lxin = c->loop ? falloc((int64_t)S*D) : NULL;   /* cycle input */
+    float *lbeta = c->loop ? falloc((int64_t)S) : NULL;    /* cycle damp gate */
     double tl0=now_s();
-    for(int i=layer_begin;i<layer_end;i++){
+    for(int si=layer_begin; si<nslots; si++){
+        int i = c->loop ? loop_phys_layer(c, si) : si;   /* weight layer */
+        int cycle_in=0, cycle_out=0, cyc=0;
+        if(c->loop && si>=c->loop_prelude && si<c->loop_prelude+c->loop_cycles*c->loop_layers){
+            int off=si-c->loop_prelude;
+            cycle_in = (off % c->loop_layers)==0;
+            cycle_out = (off % c->loop_layers)==c->loop_layers-1;
+            cyc = off / c->loop_layers;
+        }
         if(coli_prompt_break()) break;   /* a served prompt's STOP or CANCEL (mux_submit): step() leaves */
-        /* progresso su stderr per i batch grossi (prefill): il primo byte di risposta
-         * puo' arrivare dopo MINUTI di streaming — al buio sembra un blocco. */
-        if(S>=8 && (i%4==0 || i==layer_end-1))
-            fprintf(stderr,"[prefill] layer %d/%d · %d token · +%.2fs\n", i+1, c->n_layers, S, now_s()-tl0);
+        if(S>=8 && (si%4==0 || si==nslots-1))
+            fprintf(stderr,"[prefill] layer %d/%d · %d token · +%.2fs\n", si+1, nslots, S, now_s()-tl0);
+        if(cycle_in && lxin && lbeta){
+            /* beta = sigmoid(w_c . rmsnorm_no_weight(x) + b_c), bf16 eps 2^-7 */
+            memcpy(lxin, x, (size_t)S*D*sizeof(float));
+            const float *gw=m->loop_gw[cyc], *gb=m->loop_gb[cyc];
+            double leps=1.0/128.0;
+            for(int s=0;s<S;s++){
+                const float *xr=x+(int64_t)s*D;
+                double ss=0; for(int d=0;d<D;d++){ double v=xr[d]; ss+=v*v; }
+                double inv=1.0/sqrt(ss/(double)D + leps);
+                double z=(double)gb[0];
+                for(int d=0;d<D;d++) z += ((double)xr[d]*inv)*(double)gw[d];
+                lbeta[s]=1.f/(1.f+(float)exp(-z));
+            }
+        }
 #ifdef COLI_CUDA
         Layer *l=&m->L[i];
         if(pipe2 && l->sparse && i<c->n_layers &&
@@ -8720,12 +8861,20 @@ static void layers_forward_rows_range(Model *m, float *x, int S, int pos_base,
             x_dev_on=-1;
         }
 #endif
+        m->cur_slot = c->loop ? si : 0;
         layer_forward_rows(m,&m->L[i],i,x,S,pos_base,kvs,positions,nrm,tmp);
+        m->cur_slot = 0;
+        if(cycle_out && lxin && lbeta){
+            for(int s=0;s<S;s++){
+                float b=lbeta[s]; float *xr=x+(int64_t)s*D; const float *x0=lxin+(int64_t)s*D;
+                for(int d=0;d<D;d++) xr[d]=x0[d]+b*(xr[d]-x0[d]);
+            }
+        }
     }
 #ifdef COLI_CUDA
     if(x_dev_on>=0) coli_cuda_pipe_download(x_dev_on,x_dev,x,xb);
 #endif
-    free(nrm); free(tmp);
+    free(lxin); free(lbeta); free(nrm); free(tmp);
 }
 static void layers_forward_rows(Model *m, float *x, int S, int pos_base,
                                 KVState *const *kvs, const int *positions){
@@ -8746,10 +8895,10 @@ static void kv_alloc(Model *m, int max_t){
     {   /* planned (coli_kv_plan.h): a serve's whole context (CTX) at the first, where the RAM holds it (float32 rows
          * counted: an upper bound for the int8 and float16 caches) */
         int top=getenv("CTX")?atoi(getenv("CTX")):4096;
-        if(max_t<top && coli_kv_plan_host((double)top*(c->n_layers+1)*(c->kv_lora+c->qk_rope+c->index_hd)*4.0,compat_mem_available_gb()*1e9)) max_t=top;
+        if(max_t<top && coli_kv_plan_host((double)top*KV_NR(c)*(c->kv_lora+c->qk_rope+c->index_hd)*4.0,compat_mem_available_gb()*1e9)) max_t=top;
     }
 #ifdef COLI_CUDA
-    if(m->kv_dev_L) for(int i=0;i<c->n_layers+1;i++){    /* dimensioni cambiate: ombra da rifare */
+    if(m->kv_dev_L) for(int i=0;i<KV_NR(c);i++){    /* dimensioni cambiate: ombra da rifare */
         if(m->kv_dev_L[i]){ coli_cuda_pipe_free(m->L[i<c->n_layers?i:0].kv_b.cuda_device,m->kv_dev_L[i]); m->kv_dev_L[i]=NULL; }
         if(m->kv_dev_R[i]){ coli_cuda_pipe_free(m->L[i<c->n_layers?i:0].kv_b.cuda_device,m->kv_dev_R[i]); m->kv_dev_R[i]=NULL; }
         m->kv_dev_valid[i]=0;
@@ -8758,30 +8907,35 @@ static void kv_alloc(Model *m, int max_t){
 #ifdef COLI_VULKAN
     if(g_vulkan&&m->vk_kv_valid){                        /* dimensioni cambiate: cache VK da rifare */
         coli_vk_kv_reset();
-        for(int i=0;i<c->n_layers+1;i++) m->vk_kv_valid[i]=0;
+        for(int i=0;i<KV_NR(c);i++) m->vk_kv_valid[i]=0;
     }
     glmc_kv_reset(m);                                    /* the dense chain's mirror too */
 #endif
 #ifdef COLI_CUDA
     glmu_kv_reset(m);                                    /* the CUDA chain's */
 #endif
-    if(k->Lc){ for(int i=0;i<c->n_layers+1;i++){
+    int NIC = c->loop ? c->n_slots : c->n_layers;   /* index-key rows: GLM-5.4 loop slots */
+    if(k->Lc){ for(int i=0;i<KV_NR(c);i++){
 #ifdef COLI_METAL
         if(g_metal_enabled){ coli_metal_unregister(k->Lc[i]); coli_metal_unregister(k->Rc[i]); }
 #endif
         free(k->Lc[i]); free(k->Rc[i]); } free(k->Lc); free(k->Rc); }
-    if(k->Lc8){ for(int i=0;i<c->n_layers+1;i++){
+    if(k->Lc8){ for(int i=0;i<KV_NR(c);i++){
         free(k->Lc8[i]); free(k->Rc8[i]);
         if(k->Lsc) free(k->Lsc[i]); if(k->Rsc) free(k->Rsc[i]); }
         free(k->Lc8); free(k->Rc8); free(k->Lsc); free(k->Rsc);
         k->Lc8=k->Rc8=NULL; k->Lsc=k->Rsc=NULL; }
-    if(k->Ic){ for(int i=0;i<c->n_layers;i++) free(k->Ic[i]); free(k->Ic); k->Ic=NULL; }
+    if(k->Ic){ for(int i=0;i<NIC;i++) free(k->Ic[i]); free(k->Ic); k->Ic=NULL; }
     if(m->has_dsa){
-        k->Ic=calloc(c->n_layers,sizeof(float*));
-        for(int i=0;i<c->n_layers;i++) if(c->idx_type[i]) k->Ic[i]=falloc((int64_t)max_t*c->index_hd);
+        k->Ic=calloc(NIC,sizeof(float*));
+        for(int i=0;i<NIC;i++){
+            int phys = c->loop ? loop_phys_layer(c,i) : i;
+            if(c->loop && loop_later_pass(c,i)) continue;   /* later passes reuse pass 0's keys */
+            if(c->idx_type[phys]) k->Ic[i]=falloc((int64_t)max_t*c->index_hd);
+        }
     }
     k->max_t=max_t;
-    int NR=c->n_layers+1;                        /* riga extra: KV del layer MTP */
+    int NR=KV_NR(c);                             /* riga extra: KV del layer MTP / slot loop */
     k->Lc=calloc(NR,sizeof(float*)); k->Rc=calloc(NR,sizeof(float*));
     if(kv_coded()){
         /* KV8: byte fp8 + una scala f32 per riga. KV_TQ: byte polari impacchettati +
@@ -8824,10 +8978,10 @@ static void kv_alloc(Model *m, int max_t){
 
 static void kv_bind(Model *m, KVState *k){
     if(m->kv!=k && m->kv_dev_valid)                 /* ombra legata al KVState corrente */
-        for(int i=0;i<m->c.n_layers+1;i++) m->kv_dev_valid[i]=0;
+        for(int i=0;i<KV_NR(&m->c);i++) m->kv_dev_valid[i]=0;
 #ifdef COLI_VULKAN
     if(m->kv!=k && m->vk_kv_valid)                  /* la cache VK specchia la KV corrente */
-        for(int i=0;i<m->c.n_layers+1;i++) m->vk_kv_valid[i]=0;
+        for(int i=0;i<KV_NR(&m->c);i++) m->vk_kv_valid[i]=0;
 #endif
     m->kv=k; m->Lc=k->Lc; m->Rc=k->Rc; m->Ic=k->Ic;
     m->Lc8=k->Lc8; m->Rc8=k->Rc8; m->Lsc=k->Lsc; m->Rsc=k->Rsc;
@@ -8986,14 +9140,23 @@ static float *step_decode_batch(Model *m, const DecodeRow *rows, int S){
            rows[s].pos<0 || rows[s].pos>=rows[s].kv->max_t){
             free(x); return NULL;
         }
-        for(int l=0;l<c->n_layers;l++){
+        int nrows = c->loop ? c->n_layers : c->n_layers + 1;
+        for(int l=0;l<nrows;l++){
+            int phys = c->loop ? loop_phys_layer(c,l) : l;
+            int need_ic = m->has_dsa && c->idx_type[phys] && !(c->loop && loop_later_pass(c,l));
             if((kv_coded() ? (!rows[s].kv->Lc8 || !rows[s].kv->Rc8 ||
                          !rows[s].kv->Lc8[l] || !rows[s].kv->Rc8[l] ||
                          (!g_kv16 && (!rows[s].kv->Lsc[l] || !rows[s].kv->Rsc[l])))
                       : (!rows[s].kv->Lc[l] || !rows[s].kv->Rc[l])) ||
                rows[s].kv->kv_start[l]<0 || rows[s].kv->kv_start[l]>rows[s].pos ||
-               (m->has_dsa && c->idx_type[l] &&
-                (!rows[s].kv->Ic || !rows[s].kv->Ic[l]))){ free(x); return NULL; }
+               (need_ic && (!rows[s].kv->Ic || !rows[s].kv->Ic[l]))){ free(x); return NULL; }
+        }
+        if(c->loop) for(int l=c->n_layers;l<KV_NR(c);l++){
+            if(!rows[s].kv->Lc || !rows[s].kv->Lc[l] || !rows[s].kv->Rc[l] ||
+               rows[s].kv->kv_start[l]<0 || rows[s].kv->kv_start[l]>rows[s].pos){ free(x); return NULL; }
+            int phys=loop_phys_layer(c,l);
+            if(m->has_dsa && c->idx_type[phys] && !loop_later_pass(c,l) &&
+               (!rows[s].kv->Ic || !rows[s].kv->Ic[l])){ free(x); return NULL; }
         }
         for(int p=0;p<s;p++) if(rows[p].kv==rows[s].kv){ free(x); return NULL; }
         kvs[s]=rows[s].kv; positions[s]=rows[s].pos;
@@ -11184,7 +11347,7 @@ static double kv_pool_bytes(Model *m, int max_ctx);
 static double kvb_transient_bytes(Model *m, int max_ctx);
 
 static void serve_ctx_init(Model *m, ServeCtx *s, const char *snap, int slot, int maxctx){
-    s->kv.kv_start=calloc(m->c.n_layers+1,sizeof(int));
+    s->kv.kv_start=calloc(KV_NR(&m->c),sizeof(int));
     if(m->has_mtp) s->kv.kv_start[m->c.n_layers]=-1;
     kv_bind(m,&s->kv); kv_alloc(m,maxctx);
     s->hist=malloc(maxctx*sizeof(int));
@@ -11196,13 +11359,14 @@ static void serve_ctx_init(Model *m, ServeCtx *s, const char *snap, int slot, in
 }
 
 static void serve_ctx_free(Model *m, ServeCtx *s){
-    KVState *k=&s->kv; int NR=m->c.n_layers+1;
+    KVState *k=&s->kv; int NR=KV_NR(&m->c);
+    int NIC=m->c.loop ? m->c.n_slots : m->c.n_layers;
     if(k->disk_fp){ fclose(k->disk_fp); k->disk_fp=NULL; }
     free(k->disk_buf); k->disk_buf=NULL;
     if(k->Lc) for(int i=0;i<NR;i++){ free(k->Lc[i]); free(k->Rc[i]); }
     if(k->Lc8) for(int i=0;i<NR;i++){ free(k->Lc8[i]); free(k->Rc8[i]);
         if(k->Lsc) free(k->Lsc[i]); if(k->Rsc) free(k->Rsc[i]); }   /* KV16: no scales */
-    if(k->Ic) for(int i=0;i<m->c.n_layers;i++) free(k->Ic[i]);
+    if(k->Ic) for(int i=0;i<NIC;i++) free(k->Ic[i]);
     free(k->Lc); free(k->Rc); free(k->Lc8); free(k->Rc8); free(k->Lsc); free(k->Rsc);
     free(k->Ic); free(k->kv_start); free(s->hist);
     coli_pin_pool_clear(&s->pins, NULL);   /* questo motore non ha stato ricorrente */
@@ -11454,7 +11618,8 @@ static void mux_done(Model *m, ServeCtx *sc, ServeReq *r){
 static void coli_kv_share_adopt_rows(Cfg *cc, KVState *sc, KVState *dn,
                                      int *sc_hist, const int *dn_hist,
                                      int from, int n){
-    int NR=cc->n_layers+1;
+    int NR=KV_NR(cc);
+    int NIC=cc->loop ? cc->n_slots : cc->n_layers;
     for(int l=0;l<NR;l++){
         if(sc->Lc[l]&&dn->Lc[l])
             memcpy(coli_kv_row(sc->Lc[l],from,cc->kv_lora),
@@ -11464,7 +11629,7 @@ static void coli_kv_share_adopt_rows(Cfg *cc, KVState *sc, KVState *dn,
             memcpy(coli_kv_row(sc->Rc[l],from,cc->qk_rope),
                    coli_kv_row(dn->Rc[l],from,cc->qk_rope),
                    (size_t)n*cc->qk_rope*sizeof(float));
-        if(l<cc->n_layers&&sc->Ic&&dn->Ic&&sc->Ic[l]&&dn->Ic[l])   /* Ic has no MTP row (kv_alloc) */
+        if(l<NIC&&sc->Ic&&dn->Ic&&sc->Ic[l]&&dn->Ic[l])   /* Ic has no MTP row (kv_alloc) */
             memcpy(coli_kv_row(sc->Ic[l],from,cc->index_hd),
                    coli_kv_row(dn->Ic[l],from,cc->index_hd),
                    (size_t)n*cc->index_hd*sizeof(float));
@@ -11505,13 +11670,14 @@ static void coli_kv_share_adopt_rows(Cfg *cc, KVState *sc, KVState *dn,
 static ColiPark g_glm_park;
 static int g_glm_park_from;   /* the request's shared prefix: the KV file's rows past it are the request's */
 static ColiParkPart *glm_park_parts(Model *m, KVState *k, int *n_out){
-    Cfg *cc=&m->c; int NR=cc->n_layers+1, T=k->max_t, n=0;
+    Cfg *cc=&m->c; int NR=KV_NR(cc), T=k->max_t, n=0;
+    int NIC=cc->loop ? cc->n_slots : cc->n_layers;
     ColiParkPart *p=malloc(sizeof(ColiParkPart)*((size_t)NR*7+1));
     if(!p){ *n_out=0; return NULL; }
     for(int l=0;l<NR;l++){
         p[n++]=coli_park_rows(k->Lc?k->Lc[l]:NULL,(size_t)cc->kv_lora*sizeof(float),T);
         p[n++]=coli_park_rows(k->Rc?k->Rc[l]:NULL,(size_t)cc->qk_rope*sizeof(float),T);
-        p[n++]=coli_park_rows(k->Ic&&l<cc->n_layers?k->Ic[l]:NULL,(size_t)cc->index_hd*sizeof(float),T);   /* no MTP row: Ic has n_layers */
+        p[n++]=coli_park_rows(k->Ic&&l<NIC?k->Ic[l]:NULL,(size_t)cc->index_hd*sizeof(float),T);   /* no MTP row: Ic has NIC rows */
         if(kv_coded()){
             p[n++]=coli_park_rows(k->Lc8?k->Lc8[l]:NULL,(size_t)kv_lrow_bytes(cc->kv_lora),T);
             p[n++]=coli_park_rows(k->Rc8?k->Rc8[l]:NULL,(size_t)kv_rrow_bytes(cc->qk_rope),T);
@@ -11543,9 +11709,9 @@ static void glm_unpark(Model *m, ServeCtx *sc, int maxctx){
     if(coli_park_restore(&g_glm_park,&v,&len,sc->len,GLM_PARK_SPEC,p,np)){
         sc->len=len; sc->first=0;
         /* the host's rows from 0 are the conversation's again: every device copy goes up again */
-        if(m->kv==&sc->kv && m->kv_dev_valid) for(int i=0;i<m->c.n_layers+1;i++) m->kv_dev_valid[i]=0;
+        if(m->kv==&sc->kv && m->kv_dev_valid) for(int i=0;i<KV_NR(&m->c);i++) m->kv_dev_valid[i]=0;
 #ifdef COLI_VULKAN
-        if(m->kv==&sc->kv && m->vk_kv_valid) for(int i=0;i<m->c.n_layers+1;i++) m->vk_kv_valid[i]=0;
+        if(m->kv==&sc->kv && m->vk_kv_valid) for(int i=0;i<KV_NR(&m->c);i++) m->vk_kv_valid[i]=0;
         glmc_host_rows(m,&sc->kv,0);
 #endif
 #ifdef COLI_CUDA
@@ -13395,7 +13561,7 @@ static double kv_pool_bytes(Model *m, int max_ctx){
      * conto che governa expert_avail e cap_for_ram: con KV8 il clamp PIN recupera
      * ~35 GB/slot a 256k e KV_SLOTS=2 smette di demolire gli expert su disco. */
     Cfg *c=&m->c;
-    double one=(double)(c->n_layers+1)*max_ctx*
+    double one=(double)KV_NR(c)*max_ctx*
         (g_tq ? (double)(coli_kvq_row_bytes(c->kv_lora,g_tq_bits,g_tq_codec)+coli_kvq_row_bytes(c->qk_rope,g_tq_bits,g_tq_codec))+8.0
          : g_kv8 ? (double)(c->kv_lora+c->qk_rope)+8.0
          : g_kv16 ? (c->kv_lora+c->qk_rope)*2.0
@@ -14869,6 +15035,12 @@ int main(int argc, char **argv){
         if(g_kv8||g_tq){ fprintf(stderr,"[ML4] KV8 and KV_TQ are not this model's yet: the KV cache in float16\n"); g_kv8=g_tq=0; g_kv16=1; }
 #ifdef COLI_CUDA
         if(g_cuda_pipe){ fprintf(stderr,"[ML4] COLI_CUDA_PIPE runs GLM-5.2's attention: off for this model\n"); g_cuda_pipe=0; }
+#endif
+    }
+    if(m.c.loop){   /* GLM-5.4: loop schedule and slot KV run on the CPU f32 path */
+        if(g_kv8||g_tq||g_kv16){ fprintf(stderr,"[GLM54] KV8/KV_TQ/KV16 are off for loop models: KV stays float32\n"); g_kv8=g_tq=g_kv16=0; }
+#ifdef COLI_CUDA
+        if(g_cuda_pipe){ fprintf(stderr,"[GLM54] COLI_CUDA_PIPE is off for loop models\n"); g_cuda_pipe=0; }
 #endif
     }
     /* KV_TQ requires power-of-two row widths: both codecs rotate through a

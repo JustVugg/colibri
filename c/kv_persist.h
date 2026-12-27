@@ -106,6 +106,7 @@ static void kv_disk_reset(Model *m){ kv_disk_truncate(m,0); }
 
 static void kv_disk_append(Model *m, const int *hist, int len){
     KVState *k=m->kv;
+    if(m->c.loop) return;   /* GLM-5.4 loop slots: KV disk persistence not wired yet */
     if(!g_kvsave || len<=k->disk_nrec) return;
     Cfg *c=&m->c;
     if(!kv_disk_open(m)) return;
@@ -170,6 +171,7 @@ static inline void kv_tq_sanitize(float *radius){
 }
 
 static int kv_disk_load(Model *m, int *hist, int maxctx){
+    if(m->c.loop) return 0;   /* GLM-5.4 loop slots: KV disk persistence not wired yet */
     if(!g_kvsave) return 0;
     KVState *k=m->kv;
     Cfg *c=&m->c;

@@ -255,6 +255,7 @@ a fast NVMe drive helps most)
 | **OLMoE** (7B): small, to learn the tools on | 14 GB, 7 GB after conversion to int8 | 8 GB | Vulkan | 22-23 tok/s (A, CPU) |
 | Qwen3.8-27B (dense): text and images | 56 GB, 51 GB after conversion | 20 GB in int4, 30 GB in int8 | Vulkan | 3.45 tok/s in int4, 2.1 in int8 (16-thread CPU server) |
 | **GLM-5.3-Flash** (321B): vision and tools | 328 GB, converted shard by shard to 195 GB | 25 GB | CUDA, Vulkan | about 20 s per token warm, 44 s cold (6 cores, 25 GB, ordinary disk) |
+| **GLM-5.4** (744B): a looped middle block run twice | converted shard by shard with `convert_glm54.py` ([glm54.md](docs/glm54.md)) | 16 / 24 GB | CPU path | not measured yet |
 | **DeepSeek V4.1 Flash** (552B): vision and tools, no conversion but a one-off preparation | 510 GB | about 18 GB plus the expert cache (24.8 GB peak with 8 per layer) | Vulkan | 0.21-0.24 tok/s (16-thread CPU server holding 68% of the experts) |
 
 <a id="from-a-gguf"></a>
@@ -306,7 +307,7 @@ Each family has its page: [qwen36.md](docs/qwen36.md) (Qwen3.6, Qwen3-Coder,
 Qwen3.8-27B, Flint, Muse Spark Open, LFM3-VL), [mistral-large4.md](docs/mistral-large4.md),
 [gguf.md](docs/gguf.md), [qwen38.md](docs/qwen38.md) (Qwen3.8-Flash-Next, Qwen4-35B-A3B), [deepseek-v4.md](docs/deepseek-v4.md),
 [deepseek-v41.md](docs/deepseek-v41.md), [mimo.md](docs/mimo.md),
-[glm53-flash.md](docs/glm53-flash.md), [inkling.md](docs/inkling.md),
+[glm53-flash.md](docs/glm53-flash.md), [glm54.md](docs/glm54.md), [inkling.md](docs/inkling.md),
 [kimi_k3.md](docs/kimi_k3.md), [qwen-image.md](docs/qwen-image.md),
 [laya.md](docs/laya.md), [gliner_decide.md](docs/gliner_decide.md),
 [clef.md](docs/clef.md), and GLM-5.2 in the [Quick Start](docs/quickstart.md#3-get-the-model).

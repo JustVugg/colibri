@@ -132,6 +132,46 @@ def _qwen4_exp_text():
 
 
 class FamilyRegistryTest(unittest.TestCase):
+    def test_glm54_loop_geometry_counts_every_executed_slot(self):
+        # GLM-5.4 (glm_loop): 26 prelude + 28 loop layers run twice + 24 coda,
+        # so the KV state covers 106 slots (+ the MTP row) and the index-key state
+        # covers only the first-pass full indexer layers.
+        config = {
+            "model_type": "glm_loop",
+            "text_config": {
+                "model_type": "glm_loop_text",
+                "num_hidden_layers": 78, "n_routed_experts": 256,
+                "kv_lora_rank": 512, "qk_rope_head_dim": 64,
+                "num_attention_heads": 64, "qk_nope_head_dim": 192,
+                "v_head_dim": 256, "index_head_dim": 128,
+                "loop_prelude_layers": 26, "loop_layers": 28,
+                "loop_cycles": 2, "loop_coda_layers": 24,
+                "indexer_types": ["full", "full", "full"] + ["shared"] * 75,
+                "_colibri_indexer_present": True,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.json").write_text(json.dumps(config), encoding="utf-8")
+            resolved = resolve_model(tmp)
+        self.assertEqual(resolved.descriptor.id, "glm")
+        self.assertEqual(display_for(resolved), ("GLM-5.4", "744B"))
+        geometry = planner_geometry(resolved, 4096)
+        expected = (106 + 1) * 4096 * (512 + 64) * 4 + 3 * 4096 * 128 * 4
+        self.assertEqual(geometry.context_state_bytes, expected)
+        self.assertEqual(geometry.configured_experts, 256)
+
+    def test_glm54_rejects_a_loop_that_does_not_add_up(self):
+        config = {"model_type": "glm_loop_text", "num_hidden_layers": 78,
+                  "n_routed_experts": 256, "kv_lora_rank": 512, "qk_rope_head_dim": 64,
+                  "num_attention_heads": 64, "qk_nope_head_dim": 192, "v_head_dim": 256,
+                  "loop_prelude_layers": 26, "loop_layers": 28, "loop_cycles": 2,
+                  "loop_coda_layers": 23}
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "config.json").write_text(json.dumps(config), encoding="utf-8")
+            resolved = resolve_model(tmp)
+        with self.assertRaises(ValueError):
+            planner_geometry(resolved, 128)
+
     def test_qwen36_public_metadata_advertises_gateway_tool_support(self):
         family = next(family for family in FAMILIES if family.id == "qwen36")
         self.assertTrue(public_metadata(family)["capabilities"]["tools"])
