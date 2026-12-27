@@ -540,6 +540,29 @@ code.inl{overflow-wrap:anywhere;white-space:normal}
 .table.mdtable{min-width:0}
 .mdtable th,.mdtable td{white-space:normal;overflow-wrap:anywhere}
 
+/* SVG code blocks: preview + source, sanitized before rendering as an isolated image */
+.codeblock.svgblock{background:transparent;border:0;border-radius:0;overflow:visible;display:flex;flex-direction:column;gap:8px}
+.svgblock .codehead{background:var(--code-bg);border:1px solid var(--line-soft);border-radius:12px 12px 0 0}
+.svgblock .codehead .spacer{flex:1}
+.svgblock pre{border:1px solid var(--line-soft);border-top:0;border-radius:0 0 12px 12px}
+.svgprev{border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow:hidden;min-width:0}
+.svgprev>summary{list-style:none;display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink-muted);background:var(--surface-2)}
+.svgprev>summary::-webkit-details-marker{display:none}
+.svgprev>summary .chev{margin-left:auto;transition:transform var(--dur)}
+.svgprev[open]>summary .chev{transform:rotate(180deg)}
+.svgnote{font-weight:500;color:var(--warn-text)}
+.svgcanvas{display:flex;align-items:center;justify-content:center;padding:14px;background:var(--surface-2);overflow:auto;max-height:420px}
+.svgcanvas img{display:block;max-width:100%;max-height:360px;width:auto;height:auto;object-fit:contain;background:#fff;border-radius:6px;box-shadow:0 0 0 1px var(--line-soft)}
+.svgblock.is-expanded .svgcanvas{max-height:none}
+.svgblock.is-expanded .svgcanvas img{max-height:none;width:100%}
+.svginvalid{display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px dashed var(--line);border-radius:12px;font-size:12.5px;color:var(--ink-muted);overflow-wrap:anywhere}
+.svgcode{display:block}
+.svgcode .tok-comment{color:#7f8c95;font-style:italic}
+.svgcode .tok-tag{color:#7cc4ff}
+.svgcode .tok-attr{color:#f8c96a}
+.svgcode .tok-val{color:#8fd99f}
+.svgcode .tok-punct{color:#9aa3ab}
+
 /* web search: the steps in a message, the sources, the citations */
 .wsteps{display:flex;flex-direction:column;gap:6px}
 .wstep{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-muted);min-width:0}
@@ -1073,6 +1096,13 @@ Object.assign(I18N["zh-TW"], {
   "Allega di nuovo l’immagine per questo modello.": "切換模型後，請重新附上圖片。",
   "Impossibile leggere l’immagine.": "無法讀取圖片。"
 });
+Object.assign(I18N["en"], {
+  "Anteprima SVG": "SVG preview",
+  "SVG non valido": "Invalid SVG",
+  "contenuto non sicuro rimosso": "unsafe content removed",
+  "Espandi": "Expand",
+  "Riduci": "Shrink"
+});
 let LANG=(()=>{const q=new URLSearchParams(location.search).get('lang');if(q&&LANGS[q])return q;if(ST.lang&&LANGS[ST.lang])return ST.lang;
   const n=(navigator.language||'en').toLowerCase();return Object.keys(LANGS).find(k=>k.toLowerCase()===n)||Object.keys(LANGS).find(k=>k.split('-')[0]===n.split('-')[0])||'en'})();
 let LOC=LOCS[LANG]||'en-US',DEC=(1.5).toLocaleString(LOC).replace(/\d/g,'')||'.';
@@ -1538,6 +1568,161 @@ function mathCut(text){if(!/[$\\]/.test(text))return {s:text,list:[]};
   return {s:out,list}}
 const mathPut=(html,list)=>list.length?html.replace(/\u0002(\d+)\u0003/g,(m,k)=>list[+k]||''):html;
 
+/* ===== svg preview core (pure functions, tested by c/tests/test_ui_svg.py) ===== */
+const SVG_MAX_SOURCE=262144,SVG_MAX_NODES=5000,SVG_MAX_DEPTH=64;
+const SVG_ELEMENTS=(()=>{const m={};for(const n of ['svg','g','defs','symbol','use','switch','view','title','desc','metadata','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','textPath','linearGradient','radialGradient','stop','pattern','clipPath','mask','filter','feBlend','feColorMatrix','feComponentTransfer','feComposite','feConvolveMatrix','feDiffuseLighting','feDisplacementMap','feDistantLight','feDropShadow','feFlood','feFuncA','feFuncB','feFuncG','feFuncR','feGaussianBlur','feMerge','feMergeNode','feMorphology','feOffset','fePointLight','feSpecularLighting','feSpotLight','feTile','feTurbulence','marker'])m[n.toLowerCase()]=n;return m})();
+const SVG_ATTRS=(()=>{const m={};for(const n of ['id','class','style','xmlns','xmlns:xlink','version','viewBox','preserveAspectRatio','width','height','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry','fr','fx','fy','d','points','pathLength','fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dasharray','stroke-dashoffset','stroke-opacity','opacity','color','display','visibility','overflow','clip','clip-path','clip-rule','mask','maskUnits','maskContentUnits','mask-type','transform','transform-origin','gradientUnits','gradientTransform','spreadMethod','offset','stop-color','stop-opacity','patternUnits','patternContentUnits','patternTransform','clipPathUnits','filterUnits','primitiveUnits','filter','marker-start','marker-mid','marker-end','markerWidth','markerHeight','markerUnits','refX','refY','orient','font-family','font-size','font-weight','font-style','font-variant','font-stretch','text-anchor','dominant-baseline','alignment-baseline','baseline-shift','letter-spacing','word-spacing','kerning','text-decoration','textLength','lengthAdjust','dx','dy','rotate','writing-mode','direction','unicode-bidi','href','xlink:href','xlink:title','xlink:type','xlink:role','xlink:arcrole','xlink:show','xlink:actuate','result','in','in2','mode','type','values','tableValues','slope','intercept','amplitude','exponent','operator','k1','k2','k3','k4','radius','stdDeviation','flood-color','flood-opacity','lighting-color','surfaceScale','diffuseConstant','specularConstant','specularExponent','azimuth','elevation','pointsAtX','pointsAtY','pointsAtZ','limitingConeAngle','targetX','targetY','edgeMode','order','kernelMatrix','divisor','bias','preserveAlpha','baseFrequency','numOctaves','seed','stitchTiles','xChannelSelector','yChannelSelector','color-interpolation','color-interpolation-filters','color-rendering','enable-background','vector-effect','paint-order','shape-rendering','text-rendering','image-rendering','xml:space','xml:lang','data-name'])m[n.toLowerCase()]=n;return m})();
+const SVG_CSS_PROPS=new Set(['fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-opacity','stroke-dasharray','stroke-dashoffset','opacity','color','display','visibility','stop-color','stop-opacity','font-family','font-size','font-weight','font-style','text-anchor','dominant-baseline','letter-spacing','word-spacing','transform','clip-rule','paint-order','vector-effect','shape-rendering','text-rendering','image-rendering','overflow']);
+function svgEscText(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function svgEscAttr(s){return svgEscText(s).replace(/"/g,'&quot;')}
+function svgDecodeEntities(s){return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g,(m,e)=>{if(e==='amp')return '&';if(e==='lt')return '<';if(e==='gt')return '>';if(e==='quot')return '"';if(e==='apos')return "'";let n=e[1]==='x'?parseInt(e.slice(2),16):parseInt(e.slice(1),10);if(!isFinite(n)||n<0||n>0x10FFFF||(n>=0xD800&&n<=0xDFFF))return '\uFFFD';return String.fromCodePoint(n)})}
+function svgUnsafeValue(value){
+  const s=String(value==null?'':value),l=s.toLowerCase().replace(/\s+/g,'');
+  if(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(s))return true;
+  for(const bad of ['javascript:','vbscript:','data:','expression(','@import','behavior:','-moz-binding','binding:'])if(l.includes(bad))return true;
+  if(/\b(?:https?|ftp|file):\/\//i.test(s))return true;
+  if(/url\s*\(/i.test(s)){
+    const re=/url\s*\(\s*(['"]?)([^)]*?)\1\s*\)/gi;let m,count=0,ok=true;
+    while((m=re.exec(s))){count++;if(!/^#[^\s"'<>()\\;]+$/.test(m[2].trim()))ok=false}
+    if(!ok||count!==(s.match(/url\s*\(/gi)||[]).length)return true;
+  }
+  return false;
+}
+function svgCleanStyle(value){
+  const out=[];
+  for(const part of String(value||'').split(';')){
+    const t=part.trim();if(!t)continue;const idx=t.indexOf(':');if(idx<=0)return null;
+    const prop=t.slice(0,idx).trim().toLowerCase(),val=t.slice(idx+1).trim();
+    if(!SVG_CSS_PROPS.has(prop))continue;
+    if(!val||/[\\<>]/.test(val)||svgUnsafeValue(val))return null;
+    out.push(prop+':'+val);
+  }
+  return out.join(';');
+}
+function svgParseXml(src){
+  const root={tag:'#root',attrs:[],children:[]},stack=[root];let i=0,rootCount=0,nodes=0,n=src.length;
+  const fail=m=>{throw {svgError:m}};
+  const addText=t=>{if(!t)return;const parent=stack[stack.length-1];if(parent===root){if(t.trim())fail('text outside SVG');return}parent.children.push({text:t})};
+  while(i<n){
+    const lt=src.indexOf('<',i);
+    if(lt<0){addText(src.slice(i));break}
+    if(lt>i)addText(src.slice(i,lt));
+    if(src.startsWith('<!--',lt)){const end=src.indexOf('-->',lt+4);if(end<0)fail('unclosed comment');i=end+3;continue}
+    if(src.startsWith('<![CDATA[',lt)){const end=src.indexOf(']]>',lt+9);if(end<0)fail('unclosed CDATA');addText(src.slice(lt+9,end));i=end+3;continue}
+    if(src.startsWith('<?',lt)){const end=src.indexOf('?>',lt+2);if(end<0)fail('unclosed processing instruction');i=end+2;continue}
+    if(src.startsWith('<!',lt))fail('declaration not allowed');
+    if(src[lt+1]==='/'){
+      const m=/^<\/([A-Za-z][A-Za-z0-9:._-]*)\s*>/.exec(src.slice(lt));
+      if(!m)fail('invalid closing tag');
+      const top=stack[stack.length-1];
+      if(stack.length<=1||!top||top.tag!==m[1])fail('mismatched closing tag');
+      stack.pop();i=lt+m[0].length;continue;
+    }
+    const nm=/^<([A-Za-z][A-Za-z0-9:._-]*)/.exec(src.slice(lt));
+    if(!nm)fail('invalid tag');
+    const name=nm[1],attrs=[];let j=lt+nm[0].length,selfClose=false;
+    for(;;){
+      while(j<n&&/\s/.test(src[j]))j++;
+      if(j>=n)fail('unclosed tag');
+      if(src[j]==='/'){if(src[j+1]!=='>')fail('invalid tag');selfClose=true;j+=2;break}
+      if(src[j]==='>'){j++;break}
+      const am=/^([^\s=/>]+)/.exec(src.slice(j));
+      if(!am||!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(am[1]))fail('invalid attribute');
+      const an=am[1];j+=an.length;
+      while(j<n&&/\s/.test(src[j]))j++;
+      let av='';
+      if(src[j]==='='){
+        j++;while(j<n&&/\s/.test(src[j]))j++;
+        if(j>=n)fail('unclosed attribute value');
+        const q=src[j];
+        if(q==='"'||q==="'"){const end=src.indexOf(q,j+1);if(end<0)fail('unclosed attribute value');av=src.slice(j+1,end);j=end+1}
+        else{const vm=/^[^\s"'=<>`]+/.exec(src.slice(j));if(!vm)fail('invalid attribute value');av=vm[0];j+=av.length}
+      }
+      attrs.push([an,av]);
+    }
+    if(++nodes>SVG_MAX_NODES)fail('SVG too large');
+    const node={tag:name,attrs,children:[]},parent=stack[stack.length-1];
+    if(parent===root){rootCount++;if(rootCount>1)fail('multiple root elements')}
+    parent.children.push(node);if(!selfClose)stack.push(node);
+    i=j;
+  }
+  if(stack.length!==1)fail('unclosed element');
+  if(rootCount!==1)fail(rootCount===0?'no SVG element':'multiple root elements');
+  return root.children[0];
+}
+function svgSanitize(source){
+  const src=String(source==null?'':source);
+  if(src.length>SVG_MAX_SOURCE)return {ok:false,svg:'',removed:false,error:'SVG too large'};
+  if(/<!DOCTYPE|<!ENTITY/i.test(src))return {ok:false,svg:'',removed:false,error:'DOCTYPE or ENTITY not allowed'};
+  let root;try{root=svgParseXml(src)}catch(e){return {ok:false,svg:'',removed:false,error:(e&&e.svgError)||'invalid SVG'}}
+  if(String(root.tag||'').toLowerCase()!=='svg')return {ok:false,svg:'',removed:false,error:'root must be <svg>'};
+  let removed=false,count=0;
+  function walk(node,isRoot,depth){
+    if(++count>SVG_MAX_NODES)throw {svgError:'SVG too large'};
+    if(depth>SVG_MAX_DEPTH)throw {svgError:'SVG nested too deeply'};
+    if(node.text!==undefined)return svgEscText(svgDecodeEntities(node.text));
+    const low=String(node.tag||'').toLowerCase(),canon=SVG_ELEMENTS[low];
+    if(!canon){removed=true;return ''}
+    let attrs='';const seen={};
+    for(const pair of node.attrs||[]){
+      const alow=String(pair[0]||'').toLowerCase();
+      if(alow.startsWith('on')){removed=true;continue}
+      const aname=SVG_ATTRS[alow];
+      if(!aname||seen[aname]){removed=true;continue}
+      let val=svgDecodeEntities(String(pair[1]==null?'':pair[1]));
+      if(aname==='xmlns'){if(val.trim()!=='http://www.w3.org/2000/svg'){removed=true;continue}val='http://www.w3.org/2000/svg'}
+      else if(aname==='xmlns:xlink'){if(val.trim()!=='http://www.w3.org/1999/xlink'){removed=true;continue}val='http://www.w3.org/1999/xlink'}
+      else if(svgUnsafeValue(val)){removed=true;continue}
+      if(aname==='href'||aname==='xlink:href'){
+        val=val.trim();
+        if(!/^#[^\s"'<>()\\;]+$/.test(val)||val.length>300){removed=true;continue}
+      }
+      if(aname==='style'){const clean=svgCleanStyle(val);if(clean===null){removed=true;continue}val=clean}
+      seen[aname]=true;attrs+=' '+aname+'="'+svgEscAttr(val)+'"';
+    }
+    if(isRoot&&low==='svg'&&!seen['xmlns'])attrs+=' xmlns="http://www.w3.org/2000/svg"';
+    let inner='';for(const child of node.children||[])inner+=walk(child,false,depth+1);
+    const tag=SVG_ELEMENTS[low]||node.tag;
+    return '<'+tag+attrs+'>'+inner+'</'+tag+'>';
+  }
+  try{const out=walk(root,true,0);return {ok:true,svg:out,removed,error:''}}catch(e){return {ok:false,svg:'',removed,error:(e&&e.svgError)||'invalid SVG'}}
+}
+function svgTagEnd(s,start){let q=null;for(let i=start+1;i<s.length;i++){const c=s[i];if(q){if(c===q)q=null}else if(c==='"'||c==="'")q=c;else if(c==='>')return i+1}return s.length}
+function svgHighlightTag(tag){
+  let out='';const emit=(cls,txt)=>{if(!txt)return;out+=cls?'<span class="'+cls+'">'+esc(txt)+'</span>':esc(txt)};
+  const pm=/^(<\/?)([A-Za-z][A-Za-z0-9:._-]*)/.exec(tag);
+  if(!pm)return esc(tag);
+  emit('tok-punct',pm[1]);emit('tok-tag',pm[2]);
+  const rest=tag.slice(pm[0].length),re=/(\s+)|(\/?>)|([A-Za-z_:][A-Za-z0-9_.:-]*)(\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)?|(\S)/g;let m;
+  while((m=re.exec(rest))){
+    if(m[1])emit('',m[1]);
+    else if(m[2])emit('tok-punct',m[2]);
+    else if(m[3]){emit('tok-attr',m[3]);if(m[4]){emit('tok-punct',m[4]);emit('tok-val',m[5]||'')}}
+    else emit('tok-punct',m[6]||'');
+  }
+  return out;
+}
+function svgHighlight(code){
+  const s=String(code==null?'':code);let out='',i=0,n=s.length;
+  while(i<n){
+    if(s.startsWith('<!--',i)){const e=s.indexOf('-->',i+4),j=e<0?n:e+3;out+='<span class="tok-comment">'+esc(s.slice(i,j))+'</span>';i=j;continue}
+    if(s.startsWith('<![CDATA[',i)){const e=s.indexOf(']]>',i+9),j=e<0?n:e+3;out+='<span class="tok-comment">'+esc(s.slice(i,j))+'</span>';i=j;continue}
+    if(s[i]==='<'&&/^<\/?[A-Za-z]/.test(s.slice(i,i+3))){const end=svgTagEnd(s,i);out+=svgHighlightTag(s.slice(i,end));i=end;continue}
+    let j=s.indexOf('<',i+1);if(j<0)j=n;out+=esc(s.slice(i,j));i=j;
+  }
+  return out;
+}
+function svgPreviewHTML(code){
+  const res=svgSanitize(code);
+  if(!res.ok)return '<div class="svginvalid"><svg class="ic ic--sm"><use href="#i-bulb"/></svg><span>'+esc(tr('SVG non valido'))+': '+esc(res.error||'invalid SVG')+'</span></div>';
+  const url='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(res.svg);
+  return '<details class="svgprev" open><summary><span>'+esc(tr('Anteprima SVG'))+'</span>'+(res.removed?'<small class="svgnote">'+esc(tr('contenuto non sicuro rimosso'))+'</small>':'')+'<svg class="ic ic--sm chev"><use href="#i-chev"/></svg></summary><div class="svgcanvas"><img src="'+esc(url)+'" alt="'+esc(tr('Anteprima SVG'))+'" draggable="false" referrerpolicy="no-referrer" loading="lazy"></div></details>';
+}
+function svgBlockHTML(code){
+  return '<div class="codeblock svgblock" data-svgblock>'+svgPreviewHTML(code)+'<div class="codehead"><span>svg</span><span class="spacer"></span><button class="sbtn sbtn--xs" data-svgexpand>'+esc(tr('Espandi'))+'</button><button class="sbtn sbtn--xs" data-copycode>'+esc(tr('Copia'))+'</button></div><pre><code class="svgcode">'+svgHighlight(code)+'</code></pre></div>';
+}
+/* ===== end svg preview core ===== */
+
 /* ================================================= markdown (safe: everything escaped first) */
 function inline(s){return s.replace(/`([^`]+)`/g,(m,c)=>`<code class="inl">${c}</code>`).replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*)\*/g,'$1<em>$2</em>')
   .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0002\u0003]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
@@ -1558,7 +1743,7 @@ function md(text,artifacts){let out='',i=0;const re=/```([\w+-]*)[^\n]*\n([\s\S]
   while((m=re.exec(text))){out+=mdBlock(text.slice(i,m.index));const lang=(m[1]||'').toLowerCase(),code=m[2];
     const isHtml=lang==='html'||/^\s*<!doctype html|^\s*<html/i.test(code);
     if(isHtml&&m[3]&&artifacts)artifacts.push(code);
-    out+=`<div class="codeblock"><div class="codehead"><span>${esc(lang||tr('codice'))}</span><button class="sbtn sbtn--xs" data-copycode>${esc(tr('Copia'))}</button></div><pre><code>${esc(code)}</code></pre></div>`;i=re.lastIndex;if(!m[3])break}
+    out+=lang==='svg'?svgBlockHTML(code):`<div class="codeblock"><div class="codehead"><span>${esc(lang||tr('codice'))}</span><button class="sbtn sbtn--xs" data-copycode>${esc(tr('Copia'))}</button></div><pre><code>${esc(code)}</code></pre></div>`;i=re.lastIndex;if(!m[3])break}
   if(i<text.length)out+=mdBlock(text.slice(i));return out}
 function mdSegs(text){const out=[];let i=0,m;const re=/```([\w+-]*)[^\n]*\n([\s\S]*?)(```|$)/g;
   while((m=re.exec(text))){if(m.index>i)out.push({t:'md',v:text.slice(i,m.index)});out.push({t:'code',lang:(m[1]||'').toLowerCase(),v:m[2]});i=re.lastIndex;if(!m[3])break}
@@ -1571,15 +1756,17 @@ function liveMd(el){const segs=[],caret=document.createElement('span');caret.cla
     for(let k=0;k<parts.length;k++){const p=parts[k];let g=segs[k];
       if(g&&g.t!==p.t){segs.splice(k).forEach(x=>x.el.remove());g=null}
       if(!g){g={t:p.t,v:'',el:document.createElement('div')};
-        if(p.t==='code'){g.el.className='codeblock';g.el.innerHTML=`<div class="codehead"><span></span><button class="sbtn sbtn--xs" data-copycode>${esc(tr('Copia'))}</button></div><pre><code></code></pre>`;
-          g.lang=g.el.querySelector('.codehead span');g.pre=g.el.querySelector('pre');g.tn=document.createTextNode('');g.el.querySelector('code').appendChild(g.tn)}
+        if(p.t==='code'){const isSvg=p.lang==='svg';g.svg=isSvg;g.el.className=isSvg?'codeblock svgblock':'codeblock';
+          g.el.innerHTML=isSvg?`<div class="svgprev" data-svgprev></div><div class="codehead"><span></span><span class="spacer"></span><button class="sbtn sbtn--xs" data-svgexpand>${esc(tr('Espandi'))}</button><button class="sbtn sbtn--xs" data-copycode>${esc(tr('Copia'))}</button></div><pre><code class="svgcode"></code></pre>`:`<div class="codehead"><span></span><button class="sbtn sbtn--xs" data-copycode>${esc(tr('Copia'))}</button></div><pre><code></code></pre>`;
+          g.lang=g.el.querySelector('.codehead span');g.pre=g.el.querySelector('pre');g.tn=document.createTextNode('');g.el.querySelector('code').appendChild(g.tn);if(isSvg)g.prevEl=g.el.querySelector('[data-svgprev]')}
         else g.el.className='mdseg';
         el.insertBefore(g.el,caret.parentNode===el?caret:null);segs.push(g)}
       if(p.t==='code'){const l=p.lang||tr('codice');if(g.lang.textContent!==l)g.lang.textContent=l}
       if(p.v===g.v)continue;
       if(p.t==='code'){const pre=g.pre,follow=pre.scrollHeight-pre.scrollTop-pre.clientHeight<24;
         if(p.v.startsWith(g.v))g.tn.appendData(p.v.slice(g.v.length));else g.tn.data=p.v;
-        if(follow)pre.scrollTop=pre.scrollHeight}
+        if(follow)pre.scrollTop=pre.scrollHeight;
+        if(g.svg&&p.v.includes('</svg>')&&g.svgKey!==p.v){g.svgKey=p.v;g.prevEl.innerHTML=svgPreviewHTML(p.v)}}
       else g.el.innerHTML=mdBlock(p.v);
       g.v=p.v}
     segs.splice(parts.length).forEach(x=>x.el.remove());
@@ -1660,6 +1847,7 @@ function renderMeta(){const a=[...(cur?.messages||[])].reverse().find(m=>m.role=
   const pps=s?(s.pps!==undefined?s.pps:(s.prompt!=null&&s.ttft>0?s.prompt/s.ttft:null)):null;
   $('#topMeta').innerHTML=s?`<span><b>${nf((s.prompt||0)+(s.out||0))}</b> token</span>${pps?`<span><b>${fmt(pps)}</b> pp/s</span>`:''}<span><b>${s.tps?(s.approx?'~':'')+fmt(s.tps):'-'}</b> tg/s</span><span>slot <b>${ST.slot}</b></span>`:''}
 thread.addEventListener('click',e=>{const cc=e.target.closest('[data-copycode]');if(cc){try{navigator.clipboard.writeText(cc.closest('.codeblock').querySelector('code').textContent)}catch(_){}cc.textContent=tr('Copiato');setTimeout(()=>cc.textContent=tr('Copia'),1200);return}
+  const sx=e.target.closest('[data-svgexpand]');if(sx){const b=sx.closest('.svgblock');if(b){const on=b.classList.toggle('is-expanded');sx.textContent=tr(on?'Riduci':'Espandi')}return}
   const art=e.target.closest('[data-art]');if(art){openPanel('preview',art.closest('.msg-asst')._arts[+art.dataset.art]);return}
   const b=e.target.closest('[data-act]');if(!b||busy)return;const node=b.closest('.msg-asst'),i=+node.dataset.i,msg=cur.messages[i];
   if(b.dataset.act==='copy'){try{navigator.clipboard.writeText(msg.content||'')}catch(_){}b.innerHTML='<svg class="ic ic--sm"><use href="#i-check"/></svg>';setTimeout(()=>{b.innerHTML='<svg class="ic ic--sm"><use href="#i-copy"/></svg>'},1300)}
@@ -2234,6 +2422,8 @@ loadAgents();
 {const sl=$('#setLang');sl.innerHTML=Object.entries(LANGS).map(([k,v])=>`<option value="${k}" ${k===LANG?'selected':''}>${v}</option>`).join('');
   sl.onchange=e=>setLang(e.target.value)}
 I18N_RENDER.push(()=>{for(const f of [renderSettings,renderAgents,renderConvList,renderSystem,renderConn,renderModelMenus,renderModelsPage,renderPlus,renderMonitor,renderProfiling]){try{f()}catch(e){}}});
+/* SVG previews are re-rendered from their stored source when the language changes: the source
+   code itself is never translated (its <code> holds the original text). */
 $('#probeBtn').onclick=async()=>{const s=$('#probeStatus');s.lastChild.textContent='Sondo...';await refresh()};
 $('#mascotToggle2').onclick=()=>setShown(!shown);
 
