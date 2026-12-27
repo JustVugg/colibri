@@ -323,6 +323,40 @@ class GatewayAttached(unittest.TestCase):
         st, body = self._post("/api/chat", {"model": "other", "messages": [{"role": "user", "content": "hi"}], "stream": False})
         self.assertEqual(st, 404)
 
+    def _status(self, method, path, body=None, **headers):
+        req = Request(self.base + path, data=None if body is None else json.dumps(body).encode(), method=method,
+                      headers={"Content-Type": "application/json", **{k.replace("_", "-"): v for k, v in headers.items()}})
+        try:
+            with urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def test_a_key_is_needed_on_the_openai_routes(self):
+        self.gw.api_key = "secret"
+        chat = {"model": "test-model", "stream": False, "messages": [{"role": "user", "content": "hi"}]}
+        loaded = []
+        ensure = self.gw.manager.ensure
+        self.gw.manager.ensure = lambda entry: (loaded.append(entry["name"]), ensure(entry))[1]
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"x_api_key": "wrong"}):
+            for method, path, body in (("POST", "/v1/chat/completions", chat), ("POST", "/v1/messages", chat),
+                                       ("GET", "/v1/models", None), ("GET", "/v1/models/test-model", None)):
+                with self.subTest(path=path, headers=headers):
+                    status, reply = self._status(method, path, body, **headers)
+                    self.assertEqual(status, 401)
+                    self.assertEqual(reply["error"]["code"], "invalid_api_key")
+        self.assertEqual(loaded, [])
+        for headers in ({"Authorization": "Bearer secret"}, {"x_api_key": "secret"}):
+            with self.subTest(headers=headers):
+                status, reply = self._status("POST", "/v1/chat/completions", chat, **headers)
+                self.assertEqual((status, reply["choices"][0]["message"]["content"]), (200, "Hello"))
+                self.assertEqual(self._status("GET", "/v1/models", **headers)[0], 200)
+
+    def test_health_without_the_key_says_only_that_it_is_up(self):
+        self.gw.api_key = "secret"
+        self.assertEqual(self._status("GET", "/health"), (200, {"status": "ok"}))
+        self.assertIn("scheduler", self._status("GET", "/health", Authorization="Bearer secret")[1])
+
 
 FAKE_COLI = r"""
 import json, os, sys, time
