@@ -345,7 +345,7 @@ class GatewayAttached(unittest.TestCase):
         another site sends its Origin; neither runs. Scripts, pages on this machine and named ones do."""
         port = self.gw.server_port
         chat = {"model": "test-model", "stream": False, "messages": [{"role": "user", "content": "hi"}]}
-        rebound = {"Host": f"attacker.example:{port}", "Origin": f"http://attacker.example:{port}",
+        rebound = {"Host": f"other-site.example:{port}", "Origin": f"http://other-site.example:{port}",
                    "Content-Type": "text/plain"}
         for method, path in (("POST", "/api/chat"), ("POST", "/api/pull"), ("GET", "/api/tags"),
                              ("DELETE", "/api/delete"), ("POST", "/v1/chat/completions")):

@@ -336,6 +336,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **The desktop app keeps its run files in a folder of the user's own (#3616, #3620).** The file of the model the
+  window owns, the update's folder, the page server's log and coli's output were in the system's temp folder under
+  names any user could guess; on Linux that folder is shared, so a file or folder another user made first under one
+  of those names was taken as the window's, and an old log of another user's kept the page's server from starting.
+  They are now in one folder a run inside `$XDG_RUNTIME_DIR/colibri-desktop` on Linux (else the user's cache
+  folder's), mode 0700, `$TMPDIR`'s on macOS and `%TEMP%`'s on Windows. The window runs an update's script only
+  from a folder no other user may enter or write in, the page refuses an update folder that is not the user's
+  alone, and the page's server starts without its log where the log cannot be written.
+- **`coli gateway` answers requests to this machine only, and a model switch waits for the replies under way
+  (#3615, #3618).** On 127.0.0.1 a request must name a `Host` of loopback's or one `--allowed-host` names
+  (`COLI_ALLOWED_HOSTS`), and one from a web page (an `Origin`) runs for the gateway's own pages, pages on this
+  machine and those `--allowed-origin` names; others get 403 naming the option. A request for another model
+  waits for the requests generating on the loaded one, then switches (an unload too); before, the switch stopped
+  the engine under them and their replies ended as if finished. A stream the engine ends with an error, or
+  without its end, ends with an `error` line instead of `done_reason: "stop"`.
+- **nemochonk: `NC_DSA_TOPK`, the prompt's count past the context, and a refused request's picture (#3578,
+  #3568).** `NC_DSA_TOPK` must be a count (0 = full attention): a negative one read keys before the indexer's
+  cache. `CONTEXT_EXCEEDED` names the prompt's whole count, not where the encode stopped (ctx + 1). A picture
+  goes with the SUBMIT of its own id only, and is dropped when that request is refused or another comes, so the
+  next request no longer fails on a picture it never sent.
+- **A stream opened while its request waited in the queue gets no second status line (#3575).** The retry after
+  a context compaction waited in the queue again, and its heartbeat wrote the 200 and the headers a second time
+  inside the event stream; it now only beats there, and the compaction's summary runs with a heartbeat too.
+- **`coli tui`: a paste longer than 256 lines (#3576).** Every line past the 256th was drawn on that one and the
+  cursor and up/down went by the wrong lines; the input's lines are no longer capped.
+- **`install.ps1`: the `colibri` command for a user name with an accent or in another script (#3567).** The
+  command had its home folder written into it in ASCII, which turned such a name into `?`; it now finds its home
+  from its own place when it runs. The saved feed is UTF-8.
+- **`colibri` and `deepseek_v41` expert workers: a deadline, keepalive and a bind address (#3571).**
+  `CLUSTER_TIMEOUT` (default 120 s) bounds every message on both sides and TCP keepalive finds a peer gone without
+  closing; a connection that has sent nothing gives way to the next one, so a client that connects and says
+  nothing no longer keeps a worker from its coordinator; `CLUSTER_WORKER_BIND` sets the listening address, as
+  glm53's; a v2 request's items ask together for at most the batch's rows times top-k plus one.
+- **qwen3_asr's environment variables were read as no engine's.** The registry kept a variable's engines in 16
+  bits and qwen3_asr's bit is the 17th; the mask is 32 bits now.
 - **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
   own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
   the launch kept the first one. The trials now run on 127.0.0.1.
