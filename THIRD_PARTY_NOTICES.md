@@ -107,6 +107,15 @@ License 2.0 (Copyright contributors to the vLLM project); this repository's
 attribution in its header. The GGUF writer and the tests
 are new Python code.
 
+## Intel DPCT helper headers
+
+The files under `c/sycl/include/dpct/` are Intel Corporation's helper
+headers distributed with the Intel DPC++ Compatibility Tool. They carry
+the SPDX license identifier `Apache-2.0 WITH LLVM-exception`. See the
+[license and LLVM exception](https://llvm.org/LICENSE.txt) and the
+copyright and license notices in the individual headers. The
+[SYCL migration notes](c/sycl/MIGRATION.md) describe their generation.
+
 ## LLVM OpenMP runtime (`libomp.dylib`, macOS engine packages)
 
 The macOS engine packages carry the build machine's `libomp.dylib`, the LLVM

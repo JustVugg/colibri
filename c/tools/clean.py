@@ -23,6 +23,7 @@ FILES = [
     "qwen36", "qwen36.exe",
     "qwen38", "qwen38.exe",
     "tests/qwen4_moe_layers", "tests/qwen4_moe_layers.exe",
+    "tests/qwen38_ple_cache_bench", "tests/qwen38_ple_cache_bench.exe",
     "glm53", "glm53.exe",
     "glm", "glm.exe",                       # pre-rename name of the colibri engine
     "iobench", "iobench.exe",
@@ -53,6 +54,7 @@ FILES = [
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",
+    "qwen3_asr", "qwen3_asr.exe",
     "colibri-tui", "colibri-tui.exe",
     "native_quant.o", "native_quant_parallel.o", "native_quant_dual.o",
     "native_quant_batch_avx512.o", "native_quant_fp4_rows16.o",
@@ -89,7 +91,13 @@ ARTIFACT_GLOBS = ["tests/test_*", "tests/bench_*", "tests/fuzz_*",
                   "tests/*_probe*", "tests/xdna_fake_helper*", "tests/nc_mma_check_*", "tests/npu_fake_helper*", "COLI_V4_UNIT_*.o",
                   "*.d", "tests/*.d", "tools/*.d",
                   # helper objects the tests link (#1741), one unit per command
-                  "tests/*.o"]
+                  "tests/*.o",
+                  # SYCL=1: the fat objects and the device-link object in sycl/, the
+                  # host-only profile test and the dispatch test (sycl/README.md)
+                  "sycl/*.o", "sycl/*.d", "sycl/tests/test_*", "cuda_chain_test*", "sycl_chain_test*", "sycl_backend_test*", "coli-sycl-list*",
+                  # the Qwen3.8 FP8 stage exporters (tests/export_qwen38_fp8_*), built on demand like the
+                  # probe: one outliving its .d would be a built target whose headers are untracked
+                  "tests/export_*"]
 KEEP_EXT = (".c", ".h", ".cc", ".cpp", ".cu", ".mm", ".py", ".txt", ".json",
             ".md", ".bin", ".sh", ".toml", ".yml", ".yaml")
 # Directories to remove. build/segment/ holds only build output (the

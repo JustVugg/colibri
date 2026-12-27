@@ -167,6 +167,25 @@ class DoctorTest(unittest.TestCase):
         report = self.report(gpu_indices=None, linkage={"linked": False, "missing": True, "vulkan": True})
         self.assertEqual(self.checks_by_id(report)["accelerator.gpu"]["status"], "fail")
 
+    def test_sycl_engine_is_a_gpu_engine(self):
+        """A SYCL=1 engine (an Intel card) links libsycl: doctor called it CPU-only beside
+        the Level Zero checks that ran it on the card, and planned no card."""
+        self.engine.write_bytes(b"\x7fELF")
+        self.engine.chmod(0o755)
+        linked = "\tlibsycl.so.9 => /opt/intel/oneapi/compiler/2026.2/lib/libsycl.so.9 (0x7f)\n"
+        for out, want in ((linked, {"linked": True, "missing": False}),
+                          ("\tlibsycl.so.9 => not found\n", {"linked": False, "missing": True}),
+                          ("\tlibm.so.6 => /lib/libm.so.6 (0x7f)\n", {"linked": False, "missing": False})):
+            with mock.patch("doctor.os.name", "posix"), mock.patch("doctor.sys.platform", "linux"), \
+                    mock.patch("doctor.subprocess.run", return_value=mock.Mock(stdout=out)):
+                self.assertEqual(cuda_linkage(self.engine), want, out)
+        card = {"index": 1, "name": "Intel(R) Arc(TM) Pro B60 Graphics", "total_bytes": 24 * GB,
+                "free_bytes": 23 * GB, "backend": "sycl"}
+        report = self.report(gpu_indices=[1], gpus=[card], linkage={"linked": True, "missing": False})
+        check = self.checks_by_id(report)["accelerator.gpu"]
+        self.assertEqual((check["status"], check["summary"]), ("pass", "GPU engine and devices are available"))
+        self.assertNotIn("CPU-only", json.dumps(report))
+
     def test_metal_engine_is_a_gpu_engine(self):
         """#2921: a METAL=1 engine links Metal.framework and macOS has no ldd, so doctor
         found no GPU runtime and called a working Metal build "GPU detected but the

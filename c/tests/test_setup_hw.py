@@ -567,6 +567,143 @@ class VulkanParsing(unittest.TestCase):
         self.assertEqual(len(result["devices"]), 2)
 
 
+#: `lspci -D -nn -mm -d 8086:` on a host with two Arc Pro B60 cards (the Arc machine's form)
+LSPCI_B60 = """0000:00:00.0 "Host bridge [0600]" "Intel Corporation [8086]" "Device [09a2]" -r04 "Intel Corporation [8086]" "Device [0000]"
+0000:42:00.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "Battlemage G21 [Arc Pro B60] [e211]" -p00 "Zycoo Co., Ltd [6688]" "Device [8071]"
+0000:46:00.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "Battlemage G21 [Arc Pro B60] [e211]" -p00 "Zycoo Co., Ltd [6688]" "Device [8072]"
+"""
+
+
+def pci(address, vendor, device, klass, driver=None, drm=()):
+    return {"address": address, "vendor": vendor, "device": device, "class": klass,
+            "driver": driver, "drm": list(drm)}
+
+
+def can_open(node):
+    return {"access": True, "group": "render"}
+
+
+class IntelParsing(unittest.TestCase):
+    """The SYCL backend's cards from the PCI list, without oneAPI: sysfs records as the kernel writes
+    them (vendor, device, class, the driver bound, the DRM nodes)."""
+
+    B60 = [pci("0000:46:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card2", "renderD129")),
+           pci("0000:42:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card1", "renderD128")),
+           pci("0000:03:00.0", "0x1a03", "0x2000", "0x030000", "ast", ("card0",)),       # the BMC's
+           pci("0000:00:00.0", "0x8086", "0x09a2", "0x060000")]                           # a bridge
+
+    def test_two_b60_cards_in_pci_order(self):
+        cards = setup_hw.intel_gpus_from_pci(self.B60, setup_hw.parse_lspci_names(LSPCI_B60), access=can_open)
+        self.assertEqual([c["pci_address"] for c in cards], ["0000:42:00.0", "0000:46:00.0"])
+        self.assertEqual([c["index"] for c in cards], [0, 1])
+        first = cards[0]
+        self.assertEqual((first["name"], first["family"], first["driver"], first["device_id"]),
+                         ("Arc Pro B60", "bmg", "xe", "0xe211"))
+        self.assertEqual(first["render_node"], "/dev/dri/renderD128")
+        self.assertTrue(first["render_access"])
+        self.assertEqual(first["total_bytes"], 24480 * 2**20)
+        self.assertFalse(first["integrated"])
+
+    def test_without_lspci_the_id_names_the_card(self):
+        cards = setup_hw.intel_gpus_from_pci(self.B60, {}, access=can_open)
+        self.assertEqual(cards[0]["name"], "Arc Pro B60")
+
+    def test_families(self):
+        self.assertEqual(setup_hw.intel_family(0xe211), "bmg")       # Arc Pro B60
+        self.assertEqual(setup_hw.intel_family(0xe223), "bmg")       # Arc Pro B70
+        self.assertEqual(setup_hw.intel_family(0xe20b), "bmg")       # Arc B580
+        self.assertEqual(setup_hw.intel_family(0x0bda), "pvc")       # Data Center GPU Max 1100
+        self.assertEqual(setup_hw.intel_family(0x0bd5), "pvc")       # Max 1550
+        self.assertIsNone(setup_hw.intel_family(0x56a0))             # Arc A770: no AOT family here
+        self.assertIsNone(setup_hw.intel_family(0x64a0))             # Lunar Lake's iGPU
+        self.assertIsNone(setup_hw.intel_family(None))
+
+    def test_a_max_and_an_unknown_part(self):
+        devices = [pci("0000:29:00.0", "0x8086", "0x0bda", "0x038000", "i915", ("card0", "renderD128")),
+                   pci("0000:00:02.0", "0x8086", "0x64a0", "0x030000", "xe", ("card1", "renderD129"))]
+        cards = setup_hw.intel_gpus_from_pci(devices, {}, access=can_open)
+        self.assertEqual([(c["family"], c["driver"]) for c in cards], [(None, "xe"), ("pvc", "i915")])
+        self.assertTrue(cards[0]["integrated"])                       # bus 0, device 2
+        self.assertEqual(cards[0]["name"], "Intel GPU 0x64a0")
+        self.assertEqual(cards[1]["name"], "Data Center GPU Max 1100")   # class 0x0380 is a display too
+
+    def test_no_driver_and_no_render_access(self):
+        devices = [pci("0000:42:00.0", "0x8086", "0xe211", "0x030000", None, ()),
+                   pci("0000:46:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card2", "renderD129"))]
+        cards = setup_hw.intel_gpus_from_pci(devices, {}, access=lambda node: {"access": False, "group": "render"})
+        self.assertEqual((cards[0]["driver"], cards[0]["render_node"], cards[0]["render_access"]),
+                         (None, None, False))
+        self.assertFalse(cards[1]["render_access"])
+        self.assertEqual(cards[1]["render_group"], "render")
+
+    def test_the_lspci_names(self):
+        names = setup_hw.parse_lspci_names(LSPCI_B60)
+        self.assertEqual(names["0000:42:00.0"], "Arc Pro B60")
+        self.assertEqual(names["0000:00:00.0"], "Device")
+        self.assertEqual(setup_hw.parse_lspci_names('0000:03:00.0 "VGA" "Intel [8086]" "DG2 [e20b]"'),
+                         {"0000:03:00.0": "DG2"})
+        self.assertEqual(setup_hw.parse_lspci_names(""), {})
+
+    def test_sysfs_records(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Windows forbids colons in filenames and may disallow directory symlinks.
+            address = "0000-42-00.0" if sys.platform == "win32" else "0000:42:00.0"
+            dev = Path(root, "devices", address)
+            (dev / "drm" / "renderD128").mkdir(parents=True)
+            (dev / "drm" / "card1").mkdir()
+            for name, value in (("vendor", "0x8086\n"), ("device", "0xe211\n"), ("class", "0x030000\n")):
+                (dev / name).write_text(value)
+            drivers = Path(root, "drivers", "xe")
+            drivers.mkdir(parents=True)
+            devices = str(Path(root, "devices"))
+            if sys.platform == "win32":
+                (dev / "driver").mkdir()
+                with mock.patch.object(os.path, "realpath", return_value=str(drivers)) as resolve:
+                    records = setup_hw.read_pci_devices(devices)
+                resolve.assert_called_once_with(str(dev / "driver"))
+            else:
+                (dev / "driver").symlink_to(drivers)
+                records = setup_hw.read_pci_devices(devices)
+        self.assertEqual(records, [{"address": address, "vendor": "0x8086", "device": "0xe211",
+                                    "class": "0x030000", "driver": "xe", "drm": ["card1", "renderD128"]}])
+        self.assertEqual(setup_hw.read_pci_devices(os.path.join(root, "gone")), [])
+
+    def test_detect_reports_them_under_gpu_intel(self):
+        with mock.patch.object(setup_hw, "host_os", return_value="linux"), \
+                mock.patch.object(setup_hw, "read_pci_devices", return_value=self.B60), \
+                mock.patch.object(setup_hw.shutil, "which", return_value="/usr/bin/lspci"), \
+                mock.patch.object(setup_hw, "_run", return_value=LSPCI_B60), \
+                mock.patch.object(setup_hw, "render_access", side_effect=can_open), \
+                mock.patch.object(setup_hw, "detect_vulkan", return_value={"devices": [], "icd": None, "source": None}), \
+                mock.patch.object(setup_hw, "detect_nvidia", return_value=[]), \
+                mock.patch.object(setup_hw, "detect_windows_video", return_value=[]):
+            report = setup_hw.detect(probe_gpu=True)
+        self.assertEqual(len(report["gpu"]["intel"]), 2)
+        self.assertEqual(report["intel"], report["gpu"]["intel"])
+        self.assertTrue(report["gpu"]["has_gpu"])
+        text = setup_hw.format_report(dict(report, disk=None))
+        self.assertIn("  GPU     Intel Arc Pro B60 (Intel, Battlemage, 25.7 GB, driver xe, 0000:42:00.0)", text)
+
+    def test_no_intel_card_and_not_linux(self):
+        with mock.patch.object(setup_hw, "host_os", return_value="linux"), \
+                mock.patch.object(setup_hw, "read_pci_devices", return_value=self.B60[2:3]):
+            self.assertEqual(setup_hw.detect_intel(), [])
+        with mock.patch.object(setup_hw, "host_os", return_value="win32"), \
+                mock.patch.object(setup_hw, "read_pci_devices", side_effect=AssertionError("probed")):
+            self.assertEqual(setup_hw.detect_intel(), [])
+
+    def test_the_report_notes_a_render_node_this_user_cannot_open(self):
+        card = setup_hw.intel_gpus_from_pci(self.B60[1:2], {}, access=lambda n: {"access": False, "group": "render"})[0]
+        report = {"os": {"platform": "linux", "pretty_name": "Ubuntu 26.04.1 LTS"},
+                  "cpu": {"name": "Test CPU", "features": [], "logical_cores": 16},
+                  "memory": {"total": 31.6e9, "available": 24.1e9}, "disk": None,
+                  "vulkan": {"devices": []}, "nvidia": [], "windows_video": [],
+                  "gpu": setup_hw.gpu_summary({"devices": []}, [], [dict(card, driver=None)])}
+        text = setup_hw.format_report(report)
+        self.assertIn("no kernel driver bound", text)
+        self.assertIn("note: /dev/dri/renderD128 is not open to this user (group render)", text)
+
+
 class Report(unittest.TestCase):
     def test_format_report_names_the_pieces(self):
         report = {

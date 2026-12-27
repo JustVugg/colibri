@@ -34,6 +34,10 @@ typedef enum {
      * receives it: the gateway sends it only after the engine announced decide=1 in
      * its CAPS line. */
     COLI_SERVE_COMMAND_DECIDE,
+    /* TRANSCRIBE <id> <slot> <bytes>\n<payload>\n: audio transcription request.
+     * Payload is JSON: {"filename":"...","audio_b64":"...","language":..., ...}.
+     * The engine answers with a TRANSCRIPT frame followed by DONE. */
+    COLI_SERVE_COMMAND_TRANSCRIBE,
 } ColiServeCommandKind;
 
 typedef enum {
@@ -162,6 +166,8 @@ static inline void coli_serve_classify_line(
         command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (name_size == 6 && !memcmp(name, "DECIDE", 6))
         command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (name_size == 10 && !memcmp(name, "TRANSCRIBE", 10))
+        command->kind = COLI_SERVE_COMMAND_TRANSCRIBE;
     else
         return;
     while (*cursor == ' ' || *cursor == '\t') cursor++;
@@ -284,6 +290,7 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     else if (!strcmp(fields[0], "CANCEL")) command->kind = COLI_SERVE_COMMAND_CANCEL;
     else if (!strcmp(fields[0], "IMAGE")) command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (!strcmp(fields[0], "DECIDE")) command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (!strcmp(fields[0], "TRANSCRIBE")) command->kind = COLI_SERVE_COMMAND_TRANSCRIBE;
     else {
         free(line);
         return COLI_SERVE_READ_IGNORED;
@@ -295,7 +302,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             free(line);
             return coli_serve_reject_framed(input, has_len, pbytes, 0);
         }
-        if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
+        if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+            command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
             uint64_t pbytes = 0;
             int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &pbytes));
             free(line);
@@ -361,10 +369,11 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         }
         return COLI_SERVE_READ_OK;
     }
-    if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
-        /* DECIDE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the payload
-         * is consumed whenever the header parses, so an engine that cannot decide
-         * answers with an ERROR and the next frame still starts on a header. */
+    if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+        command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
+        /* DECIDE or TRANSCRIBE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the
+         * payload is consumed whenever the header parses, so an engine that cannot decide
+         * (or transcribe) answers with an ERROR and the next frame still starts on a header. */
         uint64_t skip_bytes = 0;
         int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &skip_bytes));
         if (nfields != 4 ||
@@ -612,6 +621,14 @@ static inline int coli_serve_write_error(FILE *output, const char *id, const cha
     return fputc('\n', output) != EOF && fflush(output) == 0;
 }
 
+static inline int coli_serve_clamp_cached_tokens(int cached_tokens, int prompt_tokens)
+{
+    int cached = cached_tokens < 0 ? 0 : cached_tokens;
+    if (prompt_tokens >= 0 && cached > prompt_tokens)
+        cached = prompt_tokens;
+    return cached;
+}
+
 static inline int coli_serve_write_done(
     FILE *output, const char *id, const ColiServeDone *done)
 {
@@ -619,6 +636,18 @@ static inline int coli_serve_write_done(
                 done->completion_tokens, done->tokens_per_second,
                 done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
                 done->length_limited) < 0)
+        return 0;
+    return fflush(output) == 0;
+}
+
+static inline int coli_serve_write_done_cached(
+    FILE *output, const char *id, const ColiServeDone *done, int cached_tokens)
+{
+    if (fprintf(output, "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                done->completion_tokens, done->tokens_per_second,
+                done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
+                done->length_limited,
+                coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens)) < 0)
         return 0;
     return fflush(output) == 0;
 }
@@ -645,6 +674,19 @@ static inline int coli_serve_format_done(
                          done->completion_tokens, done->tokens_per_second,
                          done->cache_hit_percent, done->rss_gb,
                          done->prompt_tokens, done->length_limited);
+    return count >= 0 && (size_t)count < capacity ? count : -1;
+}
+
+static inline int coli_serve_format_done_cached(
+    char *output, size_t capacity, const char *id, const ColiServeDone *done,
+    int cached_tokens)
+{
+    int count = snprintf(output, capacity,
+                         "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                         done->completion_tokens, done->tokens_per_second,
+                         done->cache_hit_percent, done->rss_gb,
+                         done->prompt_tokens, done->length_limited,
+                         coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens));
     return count >= 0 && (size_t)count < capacity ? count : -1;
 }
 

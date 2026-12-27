@@ -177,6 +177,30 @@ class ChatContextTest(unittest.TestCase):
         self.assertIsNone(context)
         self.assertIn("Q36_MAXT", why)
 
+    def test_a_card_run_sizes_the_context_to_the_card(self):
+        # the chain keeps the conversation state's mirrors on the card, out of the experts'
+        # allowance: on an Arc Pro B60 (22.7 GB free) the host's 455 GB allowed 262144 tokens,
+        # 5 GiB of mirrors in float16, and the experts 16.6 GB of the card; the card's own
+        # budget gives 65536 (2.7 GB, a quarter)
+        from resource_plan import card_budget
+        card = {"COLI_CUDA": "1", "COLI_GPUS": "0"}
+        context, why = chat_context(self.model, card, available=455 * GB, card_bytes=22.7 * GB)
+        self.assertEqual(context, 65536)
+        self.assertIn("free on the card", why)
+        # a CPU run, and a card with more room than the host, keep the host's budget
+        self.assertEqual(chat_context(self.model, {}, available=455 * GB, card_bytes=22.7 * GB)[0], 262144)
+        self.assertEqual(chat_context(self.model, card, available=64 * GB, card_bytes=80 * GB)[0], 131072)
+        # the budget is the smallest card the run uses; a card without a free figure, or one
+        # that shares the host's memory, is no budget; a CPU run has none
+        cards = [{"index": 0, "free_bytes": 24 * GB}, {"index": 1, "free_bytes": 12 * GB},
+                 {"index": 2, "free_bytes": None}, {"index": 3, "free_bytes": 8 * GB, "unified_memory": True}]
+        self.assertEqual(card_budget(card, gpus=cards), 24 * GB)
+        self.assertEqual(card_budget({"COLI_CUDA": "1", "COLI_GPUS": "0,1"}, gpus=cards), 12 * GB)
+        self.assertEqual(card_budget({"COLI_CUDA": "1"}, gpus=cards), 12 * GB)
+        self.assertIsNone(card_budget({"COLI_CUDA": "1", "COLI_GPUS": "2,3"}, gpus=cards))
+        self.assertIsNone(card_budget({"COLI_CUDA": "0"}, gpus=cards))
+        self.assertIsNone(card_budget({}, gpus=cards))
+
     def test_the_gateway_sets_it_for_the_engine(self):
         from family_registry import resolve_model
         family = resolve_model(self.model).descriptor

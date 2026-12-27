@@ -6,6 +6,9 @@ Run it with `make -C c check-env`. It fails when:
   - the code reads a variable the registry does not list (the check in
     coli_env_check() would then report a real variable as "unknown", which is
     worse than not checking at all);
+  - (a SYCL build reads every COLI_CUDA<suffix> row also as COLI_SYCL<suffix>, and every CUDA_<suffix> row as
+    SYCL_<suffix>: `coli_env_sycl_aliases()`. A code read of the SYCL name is covered by the CUDA row; a row of
+    its own with that name next to the CUDA row is an error: one name, one meaning);
   - the registry lists a variable no code reads (a stale row that will suggest
     a name that does nothing);
   - the table is not sorted by name, which silently breaks the binary search in
@@ -18,7 +21,9 @@ Run it with `make -C c check-env`. It fails when:
     described, or that no longer exists, has to leave it.
 
 c/tests/ is excluded: fixtures read their own variables (EXPERT_RAW, TMPDIR)
-which are not part of the engines' surface.
+which are not part of the engines' surface. SYCL backend C++ reads count when
+checking whether a registry entry is stale; missing backend-only entries are
+not yet checked, because the registry's engine masks cover engine call sites.
 """
 
 import os
@@ -45,6 +50,10 @@ ROW = re.compile(r'^\s*\{"([A-Z0-9_]+)"\s*,')
 # name in a `#define <NAME>_VAR L"COLI_..."` (backend_loader.c's
 # COLI_HIP_RUNTIME_DIR): such a define is a read too.
 WIDE_READ = re.compile(r'^\s*#\s*define\s+\w+_VAR\s+L"([A-Z0-9_]+)"', re.MULTILINE)
+
+# The OpenMP runtime reads this before entering the engine; it is not a C
+# getenv call, but the strict environment check must still accept it.
+RUNTIME_ENV = {"OMP_PROC_BIND"}
 
 
 def scan_sources():
@@ -90,6 +99,33 @@ def scan_registry():
                 if m:
                     rows.append(m.group(1))
     return rows
+
+
+# COLI_SYCL_PROFILE (the device profile, the backend's own) and COLI_CUDA_PROFILE (timing under the CUDA
+# backends) share a suffix with two meanings. The SYCL build does not alias the second (an alias is skipped
+# where its name is a row); a user of an Intel card sets the timing as COLI_CUDA_PROFILE.
+SYCL_OWN_MEANING = {"COLI_SYCL_PROFILE"}
+# ... so the timing has a SYCL name of its own, a row that is read as its CUDA row (coli_env_sycl_special in
+# coli_env.h): { SYCL name: CUDA row }.
+SYCL_SPECIAL = {"COLI_SYCL_TIMING": "COLI_CUDA_PROFILE"}
+
+
+def sycl_twin(name):
+    """The CUDA row's name a SYCL-build alias stands for, or None: COLI_SYCL -> COLI_CUDA, COLI_SYCL_X ->
+    COLI_CUDA_X, SYCL_X -> CUDA_X. (SYCL_DEVICES is a Makefile variable, never read by the code.)"""
+    if name == "COLI_SYCL" or name.startswith("COLI_SYCL_"):
+        return "COLI_CUDA" + name[len("COLI_SYCL"):]
+    if name.startswith("SYCL_"):
+        return "CUDA_" + name[len("SYCL_"):]
+    return None
+
+
+def sycl_alias_of(name, rows):
+    """The CUDA row a SYCL-build name is the alias of, or None (the name has a row of its own, or no twin)."""
+    if name in SYCL_SPECIAL:
+        return SYCL_SPECIAL[name] if SYCL_SPECIAL[name] in rows else None
+    twin = sycl_twin(name)
+    return twin if twin and name not in rows and twin in rows else None
 
 
 def doc_files():
@@ -144,6 +180,22 @@ def doc_problems(rows):
     return problems
 
 
+def scan_sycl_backend_reads():
+    """Backend C++ consumers make a registered variable non-stale."""
+    reads = set()
+    backend = os.path.join(C_DIR, "sycl")
+    if not os.path.isdir(backend):
+        return reads
+    for name in os.listdir(backend):
+        if not name.endswith((".cpp", ".hpp")):
+            continue
+        with open(os.path.join(backend, name), errors="replace") as fh:
+            for match in SOURCE_TOKEN.finditer(fh.read()):
+                if match.group(1) is not None:
+                    reads.add(match.group(1))
+    return reads
+
+
 def main():
     code = scan_sources()
     rows = scan_registry()
@@ -165,12 +217,19 @@ def main():
                     "to find valid names" % (a, b))
                 break
 
-    missing = sorted(set(code) - set(rows))
+    for n in sorted(set(rows) - SYCL_OWN_MEANING - set(SYCL_SPECIAL)):
+        if sycl_twin(n) in rows:
+            problems.append("%s and %s are both rows: the SYCL build reads %s as %s already (coli_env_sycl_aliases)"
+                            % (n, sycl_twin(n), sycl_twin(n), n))
+    missing = sorted(n for n in set(code) - set(rows) if not sycl_alias_of(n, set(rows)))
     for v in missing:
         problems.append("read by the code but missing from coli_env.h: %s (%s)"
                         % (v, code[v][0]))
 
-    stale = sorted(set(rows) - set(code))
+    read = set(code) | scan_sycl_backend_reads()
+    read |= {sycl_alias_of(n, set(rows)) for n in read} - {None}   # read under its SYCL name
+    read |= {k for k, v in SYCL_SPECIAL.items() if v in read}   # the special alias is read as its CUDA row
+    stale = sorted(set(rows) - read - RUNTIME_ENV)
     for v in stale:
         problems.append("in coli_env.h but no code reads it: %s" % v)
 

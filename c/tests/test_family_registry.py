@@ -164,12 +164,12 @@ class FamilyRegistryTest(unittest.TestCase):
         caps = FamilyCapabilities(True, False, False, True)
         self.assertFalse(caps.logprobs_echo)
         self.assertFalse(caps.submit_gbytes)
-        # `seed` is the engine's word that it seeds each request from the SUBMIT key;
-        # no engine does yet, so the gateway sends the key to none of them.
+        # `seed` is the engine's word that it seeds each request from the SUBMIT key.
         self.assertFalse(caps.seed)
+        seeded = {"qwen36", "glm53", "mimo"}
         for family in FAMILIES:
             with self.subTest(seeds=family.id):
-                self.assertFalse(family.capabilities.seed)
+                self.assertEqual(family.capabilities.seed, family.id in seeded)
 
     def test_capabilities_carry_the_image_bit_for_families_with_an_image_path(self):
         # The bit says the gateway has a placeholder expansion for the family. Whether
@@ -1165,8 +1165,8 @@ class FamilyRegistryTest(unittest.TestCase):
         source = cli_path.read_text(encoding="utf-8")
         self.assertNotRegex(source, r"family\.(?:cli|gateway)_adapter\s+not in")
         self.assertNotIn("K3CHAT1", source)
-        # tune, chat, serve and tui start the gateway: each checks the adapter first
-        self.assertEqual(source.count("if not family.has_gateway_adapter:"), 4)
+        # tune, chat, serve, tui and bench start the gateway: each checks the adapter first
+        self.assertEqual(source.count("if not family.has_gateway_adapter:"), 5)
         self.assertEqual(source.count("if not family.has_cli_adapter:"), 1)
         self.assertEqual(set(openai_server.family_ids()),
                          {family.id for family in FAMILIES})
@@ -1237,6 +1237,8 @@ class FamilyRegistryTest(unittest.TestCase):
             # A decision model answers questions; it has no prompt to replay.
             "laya": "hello {world}",
             "gliner_decide": "hello {world}",
+            # speech to text: no chat template, the bare text
+            "qwen3_asr": "hello {world}",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},

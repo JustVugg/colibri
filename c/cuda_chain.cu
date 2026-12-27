@@ -1062,7 +1062,7 @@ __global__ static void __launch_bounds__(128) cc_attn_gk(const float *__restrict
  * valid for row r iff t <= pos_base + token(r). Not bit-identical to cc_attn_k (f16 operands).
  * Grid: x = ceil(S / TPW) token groups, y = kv heads. */
 #define CC_FA_BC 64
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define CC_FA_BODY 1
 #else
 #define CC_FA_BODY 0
@@ -1252,7 +1252,7 @@ __global__ static void __launch_bounds__(128) cc_attn_fk(const float *__restrict
  * rows, twice. Not bit-identical to cc_attn_fk (one pass, the sums in another order).
  * Grid: x = ceil(S / (16 * NW / GQ)) token groups, y = kv heads; dynamic shared memory
  * cc_f2_smem_bytes. */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define CC_F2_BODY 1
 __device__ __forceinline__ void cc_f2_mma(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
 #if __CUDA_ARCH__ >= 800
@@ -1895,13 +1895,26 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2_pk(const float *__r
 template<int NW, int BC>
 static constexpr size_t cc_pk_smem_bytes() { return ((size_t)2 * BC * (256 + 8) + (size_t)16 * NW * 256) * 2; }
 #if CC_F2_BODY
-/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill) */
+/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill). cp.async is sm_80's:
+ * below it (sm_75, CC_F2_BODY's floor) the copy is made at once, so the groups' commit and wait have nothing to do. */
 __device__ __forceinline__ void cc_pkp_cp16(void *dst, const void *src, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(src), "r"(src_bytes));
+#else
+    *reinterpret_cast<uint4 *>(dst) = src_bytes ? *reinterpret_cast<const uint4 *>(src) : make_uint4(0, 0, 0, 0);
+#endif
 }
-__device__ __forceinline__ void cc_pkp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template<int N> __device__ __forceinline__ void cc_pkp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cc_pkp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template<int N> __device__ __forceinline__ void cc_pkp_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 #endif
 /* cc_attn_f2_pk on a float16 cache, the same tiles, keys and arithmetic (the same bits): each warp's Q fragments in its
  * registers, read once from q (the same float16 roundings as the staged Q's), and the tiles' keys and values copied as
@@ -2183,7 +2196,7 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_full_k(const float *__
     (void)qkv; (void)o; (void)p;
 #endif
 }
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)   /* the opt-in limit's attribute is CUDA's */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)   /* the opt-in limit's attribute is CUDA's */
 /* cc_attn_f2 at head dim 256 with blocks of BC keys (1: launched); ok says whether the card gives
  * its shared memory, asked once: 1 allowed, -1 refused, 0 not asked */
 template <int BC, typename KT, int NW = 4>
@@ -2548,7 +2561,7 @@ __global__ static void __launch_bounds__(32 * NW) cc_tiled_attn_f2(const float *
 template <typename KT>
 static int cc_tiled_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, const CcAttn *p, int G,
                          int win, const float *sk, int so, int ring, bool use_two_warps) {
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     static int on = -1, f2m = -1, bench = -1;
     if (bench < 0) bench = getenv("COLI_CUDA_CHAIN_BENCH") != nullptr || getenv("COLI_CUDA_CHAIN_TEST") != nullptr;
     if (on < 0 || bench) { const char *e = getenv("COLI_CUDA_CHAIN_FLASH2"); on = !(e && *e == '0'); }
@@ -2637,7 +2650,7 @@ static int cc_tiled_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *
 template <typename KT>
 static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, const CcAttn *p, int G,
                          int win, const float *sk, int so, int ring, const int *sel = nullptr, bool use_two_warps = false) {
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     if (cc_uses_feature(c, Q36_FLASH_ATTN) && !sel && !win && !sk && !ring && 64 % G == 0)
         return cc_tiled_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, win, sk, so, ring, use_two_warps);
     static int on = -1;
@@ -6119,7 +6132,7 @@ static int cc_init(int device) {
     if (!cc_ok(nullptr, cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking), "stream")) return 0;
     if (!cc_ok(nullptr, cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming), "event")) { cudaStreamDestroy(c->stream); return 0; }
     c->ev_ok = 1; c->up = 1; c->lost = 0; c->in_frame = 0; c->ev_pending = 0;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)   /* the flash attention's tensor cores (CUDA only) */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)   /* the flash attention's tensor cores (CUDA only) */
     if (cudaDeviceGetAttribute(&c->major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
         cudaDeviceGetAttribute(&c->minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
         c->major = c->minor = 0; (void)cudaGetLastError();
@@ -6131,17 +6144,24 @@ static int cc_init(int device) {
     g_cur = (int)(c - g_cc);
     return 1;
 }
-static int cc_probe_qwen36_profile_(void) {
-    CcCtx *c = cur();
-    if (!c || !c->up || c->lost) return Q36_GPU_NONE;
-    int profile = Q36_GPU_NONE;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_device_properties(CcCtx *c, cudaDeviceProp *prop) {
+    if (!c || !c->up || c->lost) return 0;
+    if (cudaGetDeviceProperties(prop, c->device) == cudaSuccess) return 1;
+    (void)cudaGetLastError();
+    return 0;
+}
+static int cc_device_named_(const char *name) {
     cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, c->device) == cudaSuccess)
-        profile = q36_cuda_device_profile(c->major, c->minor, prop.name, prop.totalGlobalMem);
-    else (void)cudaGetLastError();
+    return name && cc_device_properties(cur(), &prop) && !strcmp(prop.name, name);
+}
+static int cc_probe_qwen36_profile_(void) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = cur();
+    cudaDeviceProp prop;
+    if (cc_device_properties(c, &prop))
+        return q36_cuda_device_profile(c->major, c->minor, prop.name, prop.totalGlobalMem);
 #endif
-    return profile;
+    return Q36_GPU_NONE;
 }
 static int cc_select_qwen36_profile(int enable) {
     if (!enable) {
@@ -7556,7 +7576,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     const bool long_turn = cc_uses_feature(c, Q36_LONG_ATTN) && p->sel_row <= 0 && p->pos_base >= 2048;
     int G = p->H / p->KVH;
     bool ordered_long = false;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     const bool ordered_profile = c->device_profile == Q36_GPU_L4 ||
                                  c->device_profile == Q36_GPU_4090 ||
                                  c->device_profile == Q36_GPU_5090 ||
@@ -7583,7 +7603,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     if (dq && fl > 0 && p->S >= fl) return -1;
     const int max_dec_rows = long_turn && !ordered_long ? 64 : CC_ATTN_DEC_ROWS;
     const bool dec_long = dec && long_turn && !ordered_long && p->S <= max_dec_rows;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     const bool use_two_warps = c->device_profile == Q36_GPU_PRO6000 && skip_ordered;
     if (fl > 0 && p->S >= fl && !dec_long && p->sel_row <= 0 &&
         cc_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, 0, nullptr, 0, 0, nullptr, use_two_warps))
@@ -7607,7 +7627,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
      * bits do not depend on how a forward is cut into steps, and a prefix resumed answers as
      * the prompt recomputed does */
     int fk = 0;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     /* or cc_attn_f2 (Qwen3.8-27B's six query heads a kv head: its decode read every position a
      * block a head, cc_attn_k) */
     fk = fl > 0 && ((c->major >= 7 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 256)) || cc_attn_f2_fits(c, p, G));
@@ -7678,7 +7698,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
      * COLI_CUDA_ATTN_SEL_TC=0 keeps cc_attn_gk below. Not bit-identical to it (f16 operands, one pass) */
     int stc = 1;   /* read each call, as COLI_CUDA_ATTN_DEC_SEL */
     { const char *e = getenv("COLI_CUDA_ATTN_SEL_TC"); stc = !(e && *e == '0'); }
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     /* or a block per (row, kv head) over the row's own list (cc_attn_sg) from float16 copies: only with
      * COLI_CUDA_ATTN_SG=2 (read each call; the tests' bits of attn_q's). From float16 rows it reads 4x the bytes of a
      * 4-bit cache's codes and lost to cc_attn_f2's shared tiles (8.2 s against 7.4 of an 88K prompt) */
@@ -8782,7 +8802,7 @@ static int cc_host_xfer_n(void *const *dst, const void *const *src, const size_t
     if (!cc_ok(c, cudaEventRecord(c->up_after, c->stream), "host up after") ||
         !cc_ok(c, cudaStreamWaitEvent(c->cs, c->up_after, 0), "host up wait")) return 0;
     int sent = 0;
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && !defined(COLI_GPU_PORTABLE_ONLY)
     if (n > 1 && cc_up_batch_on()) {
         cudaMemcpyAttributes at;
         memset(&at, 0, sizeof at);
@@ -8840,7 +8860,7 @@ static int cc_attn_w2_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, C
     if (fl < 0) { const char *e = getenv("COLI_CUDA_CHAIN_FLASH"); fl = e && *e ? atoi(e) : 16; if (fl < 0) fl = 0; }
     if (dec < 0) { const char *e = getenv("COLI_CUDA_ATTN_DEC"); dec = !(e && *e == '0'); }
     int G = p->H / p->KVH, fk = 0;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     fk = fl > 0 && c->major >= 7 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 256);
     /* MiMo-V2.6's 192-wide heads: a prompt chunk's rows on cc_attn_fk too (a decode step's keep their kernels); its
      * 11K-token prompt on a GB10 spent 110 of 163 s of device time in cc_attn_k */
@@ -9798,7 +9818,7 @@ static int cc_enc_rel(CcBuf *x, CcBuf *pt, CcBuf *y, const CcEncRel *p) {
  * 4000), the backend's at the first tile (17 ms) */
 static int cc_preload(void) {
     if (!live()) return 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(COLI_GPU_PORTABLE_ONLY)
     return 1;
 #else
     cudaFuncAttributes fa;
@@ -10436,5 +10456,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_qi_swiglu,
     cc_qi_qkvpost,
     cc_qi_attn,
+    cc_device_named_,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

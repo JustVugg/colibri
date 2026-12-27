@@ -3006,7 +3006,7 @@ class CompletionTokenIdsTest(unittest.TestCase):
     def test_malformed_token_ids_are_refused_before_generation(self):
         engine = ScriptedEngine()
         base = _spawn_test_server(self, engine)
-        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2]]):
+        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2], []]):
             with self.subTest(prompt=prompt):
                 status, error = _error_body(self, lambda: _post_completions(base, {
                     "model": "test-model", "prompt": prompt}))
@@ -8296,6 +8296,52 @@ class ChatFlavorLogprobsGateTest(unittest.TestCase):
                     else:
                         self.assertEqual(engine.supports_logprobs_echo,
                                          family_id in declared)
+                    # a completion runs no flavor's parser: the family's wire decides alone
+                    self.assertEqual(engine.supports_completion_echo, family_id in declared)
+
+    def test_mistral_large4_rewrites_a_completion_so_its_echo_stays_closed(self):
+        # generate() turns Mistral-Large-4's [THINK] into <think> on every endpoint, so the
+        # generated records would no longer describe the text a completion returns.
+        engine = self._engine("glm", "mistral_large4")
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertFalse(engine.supports_completion_echo)
+
+    def test_a_completion_echo_passes_on_a_qwen36_engine_with_the_qwen38_template(self):
+        # What coli bench reads a Qwen3.8-27B (or Qwen3-Coder, Flint, Muse Spark, LFM3)
+        # checkpoint of the qwen36 engine through: the raw prompt, read out from 0.
+        submits = []
+
+        def respond(process, frame):
+            if not frame.startswith(b"SUBMIT "):
+                return
+            submits.append(frame.split(b"\n", 1)[0])
+            request_id = frame.split()[1]
+            process.stdout.feed(b"ACCEPT " + request_id + b" 3\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 3 0 nan 0\nThe\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 4 1 -2.5 1 11 -0.5\n sun\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 6 2 -0.25 1 12 -0.25\n rises\n")
+            process.stdout.feed(b"DATA " + request_id + b" 3 -0.1 1 13 -0.1\n in\n")
+            process.stdout.feed(b"DONE " + request_id + b" STAT 1 2.5 0 1.0 3 0\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("engine", "model", family=family_by_id("qwen36"))
+        self.addCleanup(engine.close)
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertTrue(engine.supports_completion_echo)
+        base = _spawn_test_server(self, engine)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"):
+            with _post_completions(base, {"model": "test-model", "prompt": "The sun rises",
+                                          "max_tokens": 1, "temperature": 0, "logprobs": 1,
+                                          "echo": True}) as response:
+                reply = json.load(response)
+        self.assertEqual(len(submits), 1)
+        self.assertIn(b" logprobs=1", submits[0])
+        logprobs = reply["choices"][0]["logprobs"]
+        self.assertEqual(logprobs["tokens"], ["The", " sun", " rises", " in"])
+        self.assertEqual(logprobs["token_logprobs"], [None, -2.5, -0.25, -0.1])
+        self.assertEqual(reply["usage"]["prompt_tokens"], 3)
 
     def test_logprobs_is_refused_on_a_qwen36_engine_with_the_qwen38_template(self):
         engine = self._engine("qwen36", "qwen38")
@@ -9238,6 +9284,125 @@ class ServedModalityTest(unittest.TestCase):
                     "messages": [{"role": "user", "content": "hello"}]}) as response:
                 self.assertEqual(response.status, 200)
             self.assertEqual(len(engine.calls), 1)
+
+
+class CachedTokensUsageTests(unittest.TestCase):
+    """Engine-reported cached prompt tokens on DONE surface as
+    usage.prompt_tokens_details.cached_tokens (#1698)."""
+
+    def test_stats_parses_cached_kv_and_positional_v4_tail(self):
+        legacy = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0"])
+        self.assertNotIn("cached_tokens", legacy)
+
+        cold = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=0"])
+        self.assertEqual(cold["cached_tokens"], 0)
+
+        warm = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=7"])
+        self.assertEqual(warm["cached_tokens"], 7)
+
+        clamped = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=25"])
+        self.assertEqual(clamped["cached_tokens"], 10)
+
+        with_cluster = openai_server.Engine._stats([
+            "STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=6", "cluster_g_ms=12.5",
+        ])
+        self.assertEqual(with_cluster["cached_tokens"], 6)
+        self.assertEqual(with_cluster["cluster_g_ms"], 12.5)
+
+        v4_positional = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "8"])
+        self.assertEqual(v4_positional["cached_tokens"], 8)
+
+        malformed = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=-1"])
+        self.assertNotIn("cached_tokens", malformed)
+
+    def test_usage_includes_prompt_tokens_details_only_when_reported(self):
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3}),
+            {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 0}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 7}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 7},
+            },
+        )
+
+    def test_http_chat_and_completions_report_cached_tokens(self):
+        class CachedFakeEngine(FakeEngine):
+            def __init__(self, cached_values):
+                super().__init__()
+                self._cached_values = iter(cached_values)
+
+            def generate(self, *args, **kwargs):
+                stats = super().generate(*args, **kwargs)
+                stats["cached_tokens"] = next(self._cached_values)
+                return stats
+
+        engine = CachedFakeEngine([0, 5, 4, 6])
+        server = openai_server.APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 4)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def post(path, body):
+            req = Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+            )
+            return urlopen(req, timeout=2)
+
+        # 1. Chat completion (non-streaming, cold)
+        with post("/v1/chat/completions", {
+            "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+        }) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+
+        # 2. Chat completion (streaming with include_usage, warm)
+        with post("/v1/chat/completions", {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi again"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+
+        # 3. Legacy completions (non-streaming)
+        with post("/v1/completions", {"model": "test-model", "prompt": "Hello"}) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+
+        # 4. Legacy completions (streaming with include_usage)
+        with post("/v1/completions", {
+            "model": "test-model", "prompt": "Hello", "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 6})
 
 
 if __name__ == "__main__":

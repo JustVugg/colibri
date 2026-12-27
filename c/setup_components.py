@@ -286,8 +286,22 @@ def _sm_runs(sm, archs):
     return False
 
 
+def windows_hip_runtime_dir():
+    """The folder whose amdhip64_7.dll a Windows HIP engine binds (COLI_HIP_RUNTIME_DIR, backend_loader.c):
+    the one COLI_HIP_RUNTIME_DIR names, else the AMD driver's, which every Adrenalin install puts in System32.
+    None where neither holds one."""
+    named = os.environ.get("COLI_HIP_RUNTIME_DIR", "").strip('"')
+    system = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    for folder in (named, system):
+        if folder and os.path.isfile(os.path.join(folder, "amdhip64_7.dll")):
+            return folder
+    return None
+
+
 def rocm_runtime():
     """Whether ROCm's HIP runtime can be loaded here (a ROCm package's engines need it)."""
+    if sys.platform == "win32":
+        return windows_hip_runtime_dir() is not None
     import ctypes.util
     if ctypes.util.find_library("amdhip64"):
         return True
@@ -367,7 +381,10 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
         if requested == "cuda":
             raise ComponentError(out["reason"] or "no CUDA package of this release runs on this machine")
     amd = vk and re.search(r"\b(AMD|Radeon)\b", vk.get("name") or "", re.I)
-    if amd and requested in ("auto", "cuda", "hip") and platform.startswith("linux") and family.id in cuda_engines:
+    # Linux with ROCm, or Windows with the AMD driver's HIP runtime (amdhip64_7.dll): the same choice, the faster of
+    # HIP and Vulkan measured here
+    if amd and requested in ("auto", "cuda", "hip") and (platform.startswith("linux") or windows) \
+            and family.id in cuda_engines:
         rocm = next((e for e in engines if "hip" in (e.get("backends") or [])), None)
         if rocm and rocm_runtime():
             # the engine's CUDA path, compiled for ROCm: where Vulkan runs too, the faster measured here
@@ -376,7 +393,8 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
                        reason=f"{vk.get('name')} through ROCm (HIP)" + ("; Vulkan too, the faster measured here" if both else ""))
             return out
         if requested == "hip":
-            raise ComponentError("no ROCm runtime (libamdhip64) on this machine, or no ROCm package in this release")
+            raise ComponentError("no HIP runtime on this machine (libamdhip64 with ROCm on Linux, the AMD driver's "
+                                 "amdhip64_7.dll on Windows), or no ROCm package in this release")
     if vk and requested in ("auto", "vulkan", "cuda"):
         integrated = vk.get("type") == "integrated"
         entry = first("vulkan")

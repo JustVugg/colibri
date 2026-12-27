@@ -29,6 +29,7 @@ import v4_dsml                      # vendored DeepSeek V4 DSML reference primit
 import v41_dsml                     # ...and V4.1's, whose tag names differ by a space
 import image_engine                 # the qwenimage serve protocol, PNG and request rules
 import power                        # the machine's watts and each turn's joules, when joules is installed
+import speedtest                    # what /health shares for coli speedtest: settings, the model
 from family_registry import (FamilyConfigError, UnknownFamilyError, family_by_id,
                              display_for, family_ids, resolve_model)
 from family_registry import default_model_id as registry_default_model_id
@@ -8496,6 +8497,41 @@ def _cluster_stats(fields):
     return out
 
 
+def _cached_tokens(fields, prompt_tokens):
+    """Cached prompt-token count from a STAT/DONE tail: either a `cached=<n>`
+    key=value token (shared serve protocol extension) or a bare non-negative
+    integer right after `length_limited` (DeepSeek V4's positional prefix_reused).
+    Returns None when the engine did not report a cached-token count."""
+    for entry in fields[7:]:
+        key, sep, value = entry.partition("=")
+        if sep and key == "cached" and value.isascii() and value.isdigit():
+            count = int(value)
+            return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    if len(fields) > 7 and fields[7].isascii() and fields[7].isdigit():
+        count = int(fields[7])
+        return min(count, prompt_tokens) if prompt_tokens >= 0 else count
+    return None
+
+
+def _parse_stat_fields(fields):
+    if len(fields) < 5 or fields[0] != "STAT":
+        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
+    prompt_tokens = int(fields[5]) if len(fields) > 5 else 0
+    stats = {
+        "completion_tokens": int(fields[1]),
+        "tokens_per_second": float(fields[2]),
+        "cache_hit_percent": float(fields[3]),
+        "rss_gb": float(fields[4]),
+        "prompt_tokens": prompt_tokens,
+        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
+        **_cluster_stats(fields),
+    }
+    cached = _cached_tokens(fields, prompt_tokens)
+    if cached is not None:
+        stats["cached_tokens"] = cached
+    return stats
+
+
 def read_engine_turn(stream, sentinel, on_bytes, caps=None):
     pending = b""
     while True:
@@ -8527,17 +8563,7 @@ def read_engine_turn(stream, sentinel, on_bytes, caps=None):
             break
         if caps is not None:
             caps.update(entry.partition("=")[::2] for entry in fields[1:] if "=" in entry)
-    if len(fields) < 5 or fields[0] != "STAT":
-        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-    return {
-        "completion_tokens": int(fields[1]),
-        "tokens_per_second": float(fields[2]),
-        "cache_hit_percent": float(fields[3]),
-        "rss_gb": float(fields[4]),
-        "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-        **_cluster_stats(fields),
-    }
+    return _parse_stat_fields(fields)
 
 
 def model_arch(model):
@@ -8615,10 +8641,17 @@ def cap_for_arch(arch, cap, env=None, model=None):
         settings = env if env is not None else os.environ
         ram = settings.get("RAM_GB", "0")
         limits = family_by_id(arch).limits
+        # the conversations' state the engine will hold: KV_SLOTS of its environment (the server sets it for every
+        # engine), so a server of eight slots does not size the cache for one; one slot plans as before
+        try:
+            kv_slots = max(1, int(settings.get("KV_SLOTS") or 1))
+        except (TypeError, ValueError):
+            kv_slots = 1
+        slot_kw = {"kv_slots": kv_slots} if kv_slots > 1 else {}
         try:
             plan = build_plan(model, ram_gb=0 if ram == "auto" else float(ram),
                               context=int(settings.get(limits.context_env, limits.default_context)),
-                              gpu_indices=[])
+                              gpu_indices=[], **slot_kw)
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
             if arch in ("deepseek_v41", "mimo"):
@@ -8883,6 +8916,7 @@ def _write_all(stream, data, frame):
 # gets back into the /v1/systemone reply, the same reply an LLM gives there.
 
 MAX_DECISION_BYTES = 16 << 20
+MAX_TRANSCRIPT_BYTES = 16 << 20
 
 
 def decision_text(value):
@@ -9041,6 +9075,31 @@ def engine_scores(engine):
 _PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
 
 
+def wav_pcm16_problem(audio):
+    """None for a RIFF/WAVE file of 16-bit PCM, what the speech engine reads (qwen3_asr_audio.h);
+    otherwise why not, for the caller's 400. Only the header: the engine reads the samples."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return "not a WAV file"
+    pos = 12
+    while pos + 8 <= len(audio):
+        name, size = audio[pos:pos + 4], int.from_bytes(audio[pos + 4:pos + 8], "little")
+        if name == b"fmt ":
+            if size < 16 or pos + 24 > len(audio):
+                return "a WAV file with a short fmt chunk"
+            fmt = int.from_bytes(audio[pos + 8:pos + 10], "little")
+            bits = int.from_bytes(audio[pos + 22:pos + 24], "little")
+            if fmt != 1 or bits != 16:
+                return f"a WAV file of format {fmt} with {bits}-bit samples, not 16-bit PCM"
+            return None
+        pos += 8 + size + (size & 1)
+    return "a WAV file without a fmt chunk"
+
+
+def engine_transcribes(engine):
+    """True when the engine announced transcribe=1 and can serve audio transcription."""
+    return getattr(engine, "transcribes", False) is True
+
+
 class _Pending:
     """One in-flight engine request: the queue its frames are delivered on, whether it asked
     for the per-token numeric channel, and any fault the dispatcher has recorded against it.
@@ -9107,6 +9166,15 @@ class Engine:
         # apart for every registry family.
         self.supports_logprobs_echo = (family.capabilities.logprobs_echo
                                        and CHAT_FLAVOR in (None, arch))
+        # /v1/completions renders nothing and parses no tool call: the prompt reaches the
+        # engine as the client wrote it and the text comes back through the stop filter
+        # alone, so the flavor's parser, the one thing the condition above guards against,
+        # never runs there. The one flavor that still rewrites a completion's text is
+        # Mistral-Large-4's ([THINK] to <think>, in generate()), which the records would no
+        # longer describe. This is what a scoring harness (coli bench) reads a Qwen3-Coder,
+        # Qwen3.8-27B, Flint, Muse Spark or LFM3 checkpoint of the qwen36 engine through.
+        self.supports_completion_echo = (family.capabilities.logprobs_echo
+                                         and CHAT_FLAVOR != "mistral_large4")
         self.supports_tok_ids = (arch == "glm")
         self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
@@ -9144,6 +9212,10 @@ class Engine:
         # process group (the graceful stop, handled as SIGBREAK above) must
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
+        # for coli speedtest's report: the settings this server was given in its environment
+        # (not the ones coli worked out), numbers and switches only, and the model's name and size
+        self.knobs = speedtest.public_knobs({k: v for k, v in child_env.items() if os.environ.get(k) == v})
+        self.model_info = speedtest.model_summary(model)
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         try:
             self.process = subprocess.Popen(
@@ -9226,6 +9298,7 @@ class Engine:
         # score=0: no log probabilities from this engine, so no /v1/systemone through the
         # logprob channel (hy4_flash, #3434).
         self.scores = self.caps.get("score") != "0"
+        self.transcribes = self.caps.get("transcribe") == "1"
         # decide_record=raw: the engine renders the request the way its own reference
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
@@ -9281,17 +9354,7 @@ class Engine:
 
     @staticmethod
     def _stats(fields):
-        if len(fields) < 5 or fields[0] != "STAT":
-            raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-        return {
-            "completion_tokens": int(fields[1]),
-            "tokens_per_second": float(fields[2]),
-            "cache_hit_percent": float(fields[3]),
-            "rss_gb": float(fields[4]),
-            "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-            "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-            **_cluster_stats(fields),
-        }
+        return _parse_stat_fields(fields)
 
     def _fail_pending(self, error):
         with self.pending_lock:
@@ -9540,6 +9603,18 @@ class Engine:
                         entry = self.pending.get(request_id)
                     if entry is not None and entry.failed is None:
                         entry.events.put(("decision", data))
+                elif kind == "TRANSCRIPT" and len(fields) == 3:
+                    request_id = fields[1]
+                    size = int(fields[2])
+                    if not 0 <= size <= MAX_TRANSCRIPT_BYTES:
+                        raise RuntimeError("invalid engine TRANSCRIPT size")
+                    data = self._read_exact(size)
+                    if self._read_exact(1) != b"\n":
+                        raise RuntimeError("invalid engine TRANSCRIPT terminator")
+                    with self.pending_lock:
+                        entry = self.pending.get(request_id)
+                    if entry is not None and entry.failed is None:
+                        entry.events.put(("transcript", data))
                 elif kind == "ACCEPT" and len(fields) >= 3:
                     # #597: the engine validated the submission (fits context) before prefill.
                     # Keep it pending — DATA/DONE still follow — and let generate() commit the
@@ -9726,6 +9801,71 @@ class Engine:
                 except (UnicodeDecodeError, ValueError) as error:
                     raise RuntimeError(f"the engine sent an unreadable DECISION ({error})") from error
                 return parsed, value
+            elif kind == "accept":
+                continue
+            else:
+                raise value
+
+    def transcribe(self, audio, filename, opts, cancelled=None, cache_slot=0):
+        """One TRANSCRIBE round trip: audio bytes in, transcript JSON back."""
+        import base64
+        if not self.transcribes:
+            raise APIError(400, "This engine does not support audio transcription.",
+                           "model", "unsupported_endpoint")
+        if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
+            raise APIError(400, "Invalid cache slot.", "cache_slot")
+        payload_obj = {
+            "filename": str(filename or "audio.wav"),
+            "audio_b64": base64.b64encode(bytes(audio)).decode("ascii"),
+        }
+        if isinstance(opts, dict):
+            for k in ("language", "prompt", "response_format"):
+                v = opts.get(k)
+                if v is not None:
+                    payload_obj[k] = v
+            if opts.get("temperature") is not None:
+                payload_obj["temperature"] = float(opts["temperature"])
+        payload = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        pending = _Pending(False)
+        with self.pending_lock:
+            if self.closed:
+                raise RuntimeError("colibri engine is shutting down")
+            if self.dispatcher_error is not None:
+                raise RuntimeError(f"colibri engine dispatcher stopped: {self.dispatcher_error}") \
+                    from self.dispatcher_error
+            if self.process.poll() is not None:
+                raise RuntimeError("colibri engine is not running")
+            request_id = str(self.next_request_id)
+            self.next_request_id += 1
+            self.pending[request_id] = pending
+        try:
+            with self.write_lock:
+                if self.process.poll() is not None:
+                    raise RuntimeError("colibri engine is not running")
+                try:
+                    _write_all(self.process.stdin,
+                               f"TRANSCRIBE {request_id} {cache_slot} {len(payload)}\n".encode()
+                               + payload + b"\n", "TRANSCRIBE")
+                    self.process.stdin.flush()
+                except OSError as error:
+                    raise RuntimeError(f"failed to write TRANSCRIBE to the engine ({error})") from error
+        except Exception:
+            with self.pending_lock:
+                self.pending.pop(request_id, None)
+            raise
+        transcript = None
+        while True:
+            kind, value = pending.events.get()
+            if kind == "transcript":
+                transcript = value
+            elif kind == "done":
+                if transcript is None:
+                    raise RuntimeError("the engine finished a TRANSCRIBE without a TRANSCRIPT")
+                try:
+                    parsed = json.loads(transcript.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise RuntimeError(f"the engine sent an unreadable TRANSCRIPT ({error})") from error
+                return parsed
             elif kind == "accept":
                 continue
             else:
@@ -10137,6 +10277,7 @@ ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_erro
 # pointer to /v1/systemone when the model is a decision engine (chat=0).
 GENERATING_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
                         "/v1/messages/count_tokens")
+AUDIO_TRANSCRIPTION_ENDPOINTS = ("/v1/audio/transcriptions",)
 IMAGE_OPTION_KEYS = ("default_width", "default_height", "default_steps", "min_side",
                      "max_side", "multiple")
 
@@ -10235,6 +10376,19 @@ class _QueueHeartbeat:
 
 # a picture travels as a base64 data: URI, 4/3 of its size: a few of them pass 4 MiB
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
+
+
+def _timeout_env(name, default):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "none", "off", "inf", "infinite"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
 
 
 class APIServer(ThreadingHTTPServer):
@@ -10354,18 +10508,22 @@ class APIServer(ThreadingHTTPServer):
                 and image_engine.edit_decoder_available())
 
     def capabilities(self):
-        """What the served model does, for /v1/models and /health: an image model
-        draws (image_generation); every text engine answers POST /v1/systemone
-        (systemone), and a decision engine does only that (decision)."""
+        """What the served model does, for /v1/models and /health."""
         if is_image_engine(self.engine):
             if self.image_edits_available():
                 return ["image_generation", "image_editing"]
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
-            return ["systemone", "decision"]
-        if not engine_decides(self.engine) and not engine_scores(self.engine):
-            return ["chat"]   # no log probabilities to score options with (#3434)
-        return ["chat", "systemone"]
+            caps = ["systemone", "decision"]
+        elif not engine_decides(self.engine) and not engine_scores(self.engine):
+            caps = ["chat"]   # no log probabilities to score options with (#3434)
+        else:
+            caps = ["chat", "systemone"]
+        if engine_transcribes(self.engine):
+            if not engine_chats(self.engine) and not engine_decides(self.engine):
+                caps = []   # a speech model alone: it transcribes, nothing else
+            caps.append("transcribe")
+        return caps
 
     def jev_model_card(self):
         """The served model as Jev's GET /v1/models lists it. colibri does not know a
@@ -10374,24 +10532,29 @@ class APIServer(ThreadingHTTPServer):
             name = getattr(self, "display_name", None) or family_by_id(ARCH).display_name
         except Exception:
             name = self.model_id
+        route = ("POST /v1/audio/transcriptions writes down audio" if self.speech_only()
+                 else "POST /v1/systemone answers typed questions")
         return {"name": self.model_id,
-                "description": f"{name}, served by colibri; POST /v1/systemone answers typed questions.",
+                "description": f"{name}, served by colibri; {route}.",
                 "release_date": time.strftime("%Y-%m-%d", time.gmtime(self.created))}
 
+    def speech_only(self):
+        """A speech-to-text engine alone (CAPS transcribe=1 chat=0): audio in, no chat."""
+        return (engine_transcribes(self.engine) and not engine_chats(self.engine)
+                and not engine_decides(self.engine))
+
     def input_modalities(self):
-        """What a request to this server may carry: text, plus image when BOTH the
-        family has a placeholder expansion and the engine said it loaded its tower.
-        The family alone is not the truth (a glm53 export can declare vision_config
-        and ship no model.visual.* tensors, and the engine then serves text), and
-        the engine alone is not either (a tower the gateway cannot feed is no
-        modality). An engine that announced nothing is text: the card under-claims
-        rather than promising a picture nobody checked."""
+        """What a request to this server may carry."""
+        if self.speech_only():
+            return ["audio"]
         modalities = ["text"]
         if is_image_engine(self.engine):
             if self.image_edits_available():
                 modalities.append("image")
         elif family_by_id(ARCH).capabilities.image and getattr(self.engine, "vision", None) is True:
             modalities.append("image")
+        if engine_transcribes(self.engine):
+            modalities.append("audio")
         return modalities
 
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs):
@@ -10531,13 +10694,17 @@ class _DeadlineReader:
 
     def __init__(self, raw, sock, per_read, budget):
         self._raw, self._sock, self._per_read = raw, sock, per_read
-        self._expires = time.monotonic() + budget
+        self._expires = None if budget is None else time.monotonic() + budget
 
     def _arm(self):
+        if self._expires is None:
+            self._sock.settimeout(self._per_read)
+            return
         left = self._expires - time.monotonic()
         if left <= 0:
             raise TimeoutError("request read deadline exceeded")
-        self._sock.settimeout(min(self._per_read, left))
+        timeout = left if self._per_read is None else min(self._per_read, left)
+        self._sock.settimeout(timeout)
 
     def readline(self, size=-1):
         chunks = []
@@ -10592,7 +10759,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # Not through disable_nagle_algorithm: macOS refuses the option with EINVAL on
     # a socket the client has already reset, and a hangup is not a server error.
     disable_nagle_algorithm = False
-    timeout = 30   # per socket OPERATION. On its own this does not stop a slowloris:
+    timeout = _timeout_env("COLI_SOCKET_TIMEOUT", 30)   # per socket OPERATION (0/none disables). On its own this does not stop a slowloris:
                    # it restarts on every byte received, so a drip renews it forever.
                    # READ_DEADLINE below is the cumulative bound that actually does.
     READ_DEADLINE = _positive_env("COLI_READ_DEADLINE", 30)  # accept -> request read
@@ -10749,7 +10916,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         origin = self.headers.get("Origin")
-        if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
+        if not origin or not self._origin_allowed(origin):
             return
         self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -10786,20 +10953,29 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
+    def _origin_allowed(self, origin):
+        if not origin:
+            return False
+        cors = self.server.cors_origins
+        if "*" in cors or origin in cors:
+            return True
+        parsed = urlsplit(origin)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
+            return True
+        origin_host = (parsed.hostname or "").lower()
+        allowed = self.server.allowed_hosts
+        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is allowed
+        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
         origin = self.headers.get("Origin")
-        if origin is None:
-            return                                  # a script or an SDK: no browser, no Origin
-        cors = self.server.cors_origins
-        if "*" in cors or origin in cors:
-            return
-        netloc = urlsplit(origin).netloc.lower()
-        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
-            return                                  # a page this server serves, calling itself
+        if origin is None or self._origin_allowed(origin):
+            return                                  # a script or an SDK, or an explicitly allowed origin
         raise APIError(403, "Origin %r not allowed. Add it with --cors-origin %s if a page there should "
                             "call this server." % (origin, origin), None, "forbidden")
 
@@ -10882,6 +11058,89 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "Request body must be a JSON object.")
         return body
 
+    def _read_raw_body(self, max_body=MAX_BODY):
+        if self.headers.get_all("Transfer-Encoding"):
+            self.close_connection = True
+            raise APIError(400, "Transfer-Encoding is not supported; send one Content-Length.")
+        if len(self.headers.get_all("Content-Length", [])) > 1:
+            self.close_connection = True
+            raise APIError(400, "Multiple Content-Length headers are not supported.")
+        try:
+            length = _content_length(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.close_connection = True
+            raise APIError(400, "Invalid Content-Length header.")
+        if length < 1 or length > max_body:
+            raise APIError(400, f"Request body must be between 1 and {max_body} bytes.")
+        raw = self.rfile.read(length)
+        self._body_read = len(raw) == length
+        return raw
+
+    def _parse_multipart_form(self, raw, content_type):
+        """Minimal multipart/form-data parser for audio transcription requests."""
+        m = _re.search(r'boundary="?([^";]+)"?', content_type or "")
+        if not m:
+            raise APIError(400, "Multipart request missing boundary.", "content-type")
+        boundary = m.group(1).encode("utf-8", "ignore")
+        delim = b"--" + boundary
+        parts = raw.split(delim)
+        fields = {}
+        files = {}
+        for part in parts:
+            if not part or part in (b"--\r\n", b"--", b"\r\n"):
+                continue
+            if part.startswith(b"\r\n"):
+                part = part[2:]
+            if part.endswith(b"--\r\n"):
+                part = part[:-4]
+            elif part.endswith(b"\r\n"):
+                part = part[:-2]
+            header_blob, sep, body = part.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            headers = {}
+            for line in header_blob.decode("utf-8", "ignore").split("\r\n"):
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            disp = headers.get("content-disposition", "")
+            name_m = _re.search(r'name="([^"]*)"', disp)
+            if not name_m:
+                continue
+            name = name_m.group(1)
+            filename_m = _re.search(r'filename="([^"]*)"', disp)
+            if filename_m:
+                files[name] = {
+                    "filename": filename_m.group(1),
+                    "content_type": headers.get("content-type", "application/octet-stream"),
+                    "data": body,
+                }
+            else:
+                fields[name] = body.decode("utf-8", "ignore")
+        return fields, files
+
+    def read_transcription_request(self):
+        ctype = self.headers.get("Content-Type", "")
+        max_body = 64 << 20  # audio uploads can be larger than JSON chat requests
+        raw = self._read_raw_body(max_body=max_body)
+        if "multipart/form-data" in ctype.lower():
+            fields, files = self._parse_multipart_form(raw, ctype)
+            body = dict(fields)
+            file = files.get("file")
+            if file is None:
+                raise APIError(400, "Missing `file` in multipart transcription request.", "file")
+            body["_file"] = file
+            return body
+        try:
+            body = json.loads(raw, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise APIError(400, "Request body must be valid JSON or multipart/form-data.")
+        except (ValueError, RecursionError):
+            raise APIError(400, "Request body exceeds the supported JSON parsing limits.")
+        if not isinstance(body, dict):
+            raise APIError(400, "Request body must be a JSON object.")
+        return body
+
     def check_model(self, body):
         """One gateway serves one model, so any name reaches it (#3436): the name the
         chat shows ("Qwen4-35b-A3b" for qwen4-35b-a3b-colibri), Claude Code's own
@@ -10947,6 +11206,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if tiers: payload["tiers"] = tiers
                     hwinfo = getattr(self.server.engine, "hwinfo", None) if self.server.engine else None
                     if hwinfo: payload["hwinfo"] = hwinfo
+                    for key in ("knobs", "model_info"):
+                        value = getattr(self.server.engine, key, None) if self.server.engine else None
+                        if value: payload[key] = value
                     payload["capabilities"] = self.server.capabilities()
                     eng = self.server.engine
                     payload["live"] = eng.live_snapshot() if hasattr(eng, "live_snapshot") else []
@@ -11038,19 +11300,35 @@ class APIHandler(BaseHTTPRequestHandler):
             self._check_host()
             self._check_origin()
             self.require_auth()
+            path = urlsplit(self.path).path
             try:
-                body = self.read_json()
+                if path in AUDIO_TRANSCRIPTION_ENDPOINTS:
+                    body = self.read_transcription_request()
+                else:
+                    body = self.read_json()
             except TimeoutError:
                 # Only request intake is on this deadline. A later timeout
                 # from the engine keeps the existing structured 500 response.
                 self.close_connection = True
                 self.log_error("request read deadline exceeded")
                 return
-            path = urlsplit(self.path).path
+            # Transcription clients (OpenAI's transcription API and others) often send
+            # model="asr"/"whisper-1": on that route the served model answers them.
+            if path in AUDIO_TRANSCRIPTION_ENDPOINTS:
+                m = body.get("model")
+                if m in (None, "", "asr", "whisper-1", "whisper"):
+                    body["model"] = self.server.model_id
             self.check_model(body)
-            if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
+            if is_image_engine(self.server.engine) and path in (*TEXT_ENDPOINTS, *AUDIO_TRANSCRIPTION_ENDPOINTS):
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
-                                    "does not chat: POST /v1/images/generations instead.",
+                                    "does not chat/transcribe: POST /v1/images/generations instead.",
+                               "model", "unsupported_endpoint")
+            if (engine_transcribes(self.server.engine) and not engine_chats(self.server.engine)
+                    and not engine_decides(self.server.engine) and path in TEXT_ENDPOINTS):
+                # a speech-to-text engine alone (CAPS transcribe=1 chat=0): no text in, so
+                # neither the chat routes nor /v1/systemone's logprob channel reach it
+                raise APIError(400, f"`{self.server.model_id}` is a speech-to-text model and does not "
+                                    "chat: POST /v1/audio/transcriptions instead.",
                                "model", "unsupported_endpoint")
             if not engine_chats(self.server.engine) and path in GENERATING_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is a decision model: it answers typed "
@@ -11061,6 +11339,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     and not engine_scores(self.server.engine)):
                 raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
                                     "cannot score the options of POST /v1/systemone.",
+                               "model", "unsupported_endpoint")
+            if path in AUDIO_TRANSCRIPTION_ENDPOINTS and not engine_transcribes(self.server.engine):
+                raise APIError(400, f"`{self.server.model_id}` does not support audio transcription.",
                                "model", "unsupported_endpoint")
             if path == "/v1/images/generations":
                 self.image_generation(body, request_id)
@@ -11074,6 +11355,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.systemone(body, request_id)
             elif path == "/v1/messages":
                 self.anthropic_messages(body, request_id)
+            elif path == "/v1/audio/transcriptions":
+                self.audio_transcription(body, request_id)
             elif path == "/v1/messages/count_tokens":
                 self.anthropic_count_tokens(body, request_id)
             else:
@@ -11559,6 +11842,65 @@ class APIHandler(BaseHTTPRequestHandler):
             headers["x-colibri-engine-ms"] = str(round(engine_ms, 1))
         self.send_json(200, reply, request_id, headers)
 
+    # ------------------------------------------------------------- audio
+    #
+    # POST /v1/audio/transcriptions (OpenAI-style). The engine must advertise
+    # transcribe=1 in CAPS and implement transcribe(audio_bytes, filename, opts).
+    # This is the compatibility surface for external local-voice projects.
+    def audio_transcription(self, body, request_id):
+        engine = self.server.engine
+        if not engine_transcribes(engine) or not hasattr(engine, "transcribe"):
+            raise APIError(400, f"`{self.server.model_id}` does not support audio transcription.",
+                           "model", "unsupported_endpoint")
+        upload = body.get("_file")
+        if not isinstance(upload, dict) or not isinstance(upload.get("data"), (bytes, bytearray)):
+            raise APIError(400, "Missing audio file.", "file")
+        audio = bytes(upload["data"])
+        if not audio:
+            raise APIError(400, "Empty audio file.", "file")
+        problem = wav_pcm16_problem(audio)
+        if problem:
+            # the engine reads 16-bit PCM WAV, any rate and channel count (it resamples to
+            # 16 kHz mono); anything else is the caller's to convert, not the engine's failure
+            raise APIError(400, f"The audio is {problem}: send 16-bit PCM WAV, for example "
+                                "ffmpeg -i input.mp3 -ac 1 -ar 16000 -c:a pcm_s16le output.wav",
+                           "file", "unsupported_audio_format")
+        filename = str(upload.get("filename") or "audio.wav")
+        response_format = str(body.get("response_format") or "json").lower()
+        if response_format not in ("json", "text", "verbose_json"):
+            raise APIError(400, "`response_format` must be json, text, or verbose_json.",
+                           "response_format")
+        opts = {
+            "language": body.get("language"),
+            "prompt": body.get("prompt"),
+            "temperature": body.get("temperature"),
+            "response_format": response_format,
+        }
+        started = time.time()
+        with self.server.scheduler.admit(self.client_disconnected, 0) as admission:
+            queue_wait, _slot = admission
+            result = engine.transcribe(audio, filename, opts, self.client_disconnected)
+        if not isinstance(result, dict):
+            text = "" if result is None else str(result)
+            result = {"text": text}
+        text = str(result.get("text", ""))
+        headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000)),
+                   "x-colibri-elapsed-ms": str(round((time.time() - started) * 1000))}
+        if response_format == "text":
+            data = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        payload = {"text": text}
+        if response_format == "verbose_json":
+            payload.update({k: v for k, v in result.items() if k in ("language", "duration", "segments", "words")})
+        self.send_json(200, payload, request_id, headers)
+
     # ------------------------------------------------------------- images
     #
     # POST /v1/images/generations, the OpenAI shape plus a `colibri` block with
@@ -11847,8 +12189,11 @@ class APIHandler(BaseHTTPRequestHandler):
             # grammar payload extension would desync its stdin framing.
             raise APIError(400, f"`response_format` grammars are not supported by the {ARCH} "
                                 "engine yet.", "response_format", "unsupported_parameter")
-        engine_k, echo, display_k = logprobs_options(
-            body, chat, getattr(self.server.engine, "supports_logprobs_echo", False))
+        engine = self.server.engine
+        gate = getattr(engine, "supports_logprobs_echo", False)
+        if not chat:   # a completion goes through no flavor's parser (Engine.supports_completion_echo)
+            gate = getattr(engine, "supports_completion_echo", gate)
+        engine_k, echo, display_k = logprobs_options(body, chat, gate)
         seed = seed_option(body, getattr(self.server.engine, "supports_seed", False))
         stop_sequences, ignore_leading_stop = stop_policy(body, chat)
         cache_slot = body.get("cache_slot")
@@ -12322,8 +12667,11 @@ class APIHandler(BaseHTTPRequestHandler):
     def usage(stats):
         prompt = stats["prompt_tokens"]
         completion = stats["completion_tokens"]
-        return {"prompt_tokens": prompt, "completion_tokens": completion,
-                "total_tokens": prompt + completion}
+        out = {"prompt_tokens": prompt, "completion_tokens": completion,
+               "total_tokens": prompt + completion}
+        if "cached_tokens" in stats:
+            out["prompt_tokens_details"] = {"cached_tokens": stats["cached_tokens"]}
+        return out
 
     def chat_completion(self, body, request_id):
         body = lift_chat_template_kwargs(body)
@@ -12991,23 +13339,199 @@ class APIHandler(BaseHTTPRequestHandler):
             send_event("message_stop", {"type": "message_stop"})
             # close_connection was already set when the 200 was committed (#597 item 3).
 
-    def completion(self, body, request_id):
-        prompt = body.get("prompt")
+    MAX_PROMPT_BATCH = 64
+
+    @classmethod
+    def _normalize_completion_prompts(cls, prompt, supports_tok_ids):
+        if isinstance(prompt, str):
+            if not prompt:
+                raise APIError(400, "`prompt` must not be empty.", "prompt")
+            return [prompt]
         if isinstance(prompt, list):
-            if not getattr(self.server.engine, "supports_tok_ids", False):
+            if not prompt:
+                raise APIError(400, "`prompt` must not be empty.", "prompt", "invalid_value")
+            if isinstance(prompt[0], str):
+                if len(prompt) > cls.MAX_PROMPT_BATCH:
+                    raise APIError(400, f"`prompt` array accepts at most {cls.MAX_PROMPT_BATCH} entries.",
+                                   "prompt", "invalid_value")
+                if any(not isinstance(item, str) or not item for item in prompt):
+                    raise APIError(400, "`prompt` array entries must be non-empty strings.",
+                                   "prompt", "invalid_value")
+                return prompt
+            if not supports_tok_ids:
                 raise APIError(400, "Token-ID `prompt` is not supported by this engine.",
                                "prompt", "unsupported_parameter")
-            if not prompt or any(isinstance(token, bool) or not isinstance(token, int) or
-                                 not 0 <= token <= 2147483647 for token in prompt):
+            if isinstance(prompt[0], list):
+                if len(prompt) > cls.MAX_PROMPT_BATCH:
+                    raise APIError(400, f"`prompt` array accepts at most {cls.MAX_PROMPT_BATCH} entries.",
+                                   "prompt", "invalid_value")
+                for item in prompt:
+                    if (not isinstance(item, list) or not item or
+                            any(isinstance(tok, bool) or not isinstance(tok, int) or
+                                not 0 <= tok <= 2147483647 for tok in item)):
+                        raise APIError(400, "`prompt` must be a non-empty array of non-negative "
+                                       "32-bit token IDs.", "prompt", "invalid_value")
+                return prompt
+            if any(isinstance(tok, bool) or not isinstance(tok, int) or
+                   not 0 <= tok <= 2147483647 for tok in prompt):
                 raise APIError(400, "`prompt` must be a non-empty array of non-negative "
                                "32-bit token IDs.", "prompt", "invalid_value")
-            self.generation(body, prompt, request_id, False)
+            return [prompt]
+        raise APIError(400, "`prompt` must be a string or an array of strings or token IDs.",
+                       "prompt", "invalid_value")
+
+    def batch_completion(self, body, prompts, request_id):
+        """Sequential /v1/completions over an array of prompts (#1698)."""
+        (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
+         stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
+            self._generation_request_options(body, False))
+        completion_id = "cmpl-" + uuid.uuid4().hex
+        created = int(time.time())
+        with self.server.scheduler.admit(self.client_disconnected, cache_slot, None, None) as admission, \
+                contextlib.ExitStack() as stream_cleanup:
+            queue_wait, cache_slot = admission
+            queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
+            if not stream:
+                choices = []
+                total_prompt = 0
+                total_completion = 0
+                for idx, item in enumerate(prompts):
+                    if idx > 0 and self.client_disconnected():
+                        raise ClientCancelled()
+                    output = []
+                    stop_filter = StopFilter(stop_sequences, output.append, ignore_leading_stop,
+                                             track_spans=bool(engine_k))
+                    prompt_echoes = []
+                    stats = self.server.generate(
+                        item, maximum, temperature, top_p, stop_filter.feed, cache_slot,
+                        self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                        **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
+                        **_engine_extension_args(engine_k, seed))
+                    stop_filter.finish()
+                    raw_text = "".join(output)
+                    text = ink_completion_text(raw_text) if ARCH == "inkling" else raw_text
+                    text, logprobs_obj, length_finish = _completion_choice_fields(
+                        stats, raw_text=raw_text, text=text, chat=False, engine_k=engine_k,
+                        echo=echo, display_k=display_k, prompt_echoes=prompt_echoes,
+                        stop_spans=stop_filter.spans, content_spans=None,
+                        cache_slot=cache_slot)
+                    if stop_filter.stopped():
+                        length_finish = "stop"
+                    choices.append({"index": idx, "text": text, "logprobs": logprobs_obj,
+                                    "finish_reason": length_finish})
+                    total_prompt += stats["prompt_tokens"]
+                    total_completion += stats["completion_tokens"]
+                reply = {
+                    "id": completion_id, "object": "text_completion", "created": created,
+                    "model": self.server.model_id, "choices": choices,
+                    "usage": self.usage({"prompt_tokens": total_prompt,
+                                         "completion_tokens": total_completion}),
+                }
+                self.send_json(200, reply, request_id, queue_headers)
+                return
+
+            connected = False
+            stream_started = [False]
+            ka_thread = [None]
+            ka_lock = threading.Lock()
+            last_write = [time.time()]
+            ka_stop = threading.Event()
+            KA_GAP = 10.0
+
+            def event(choices, usage_marker=False):
+                nonlocal connected
+                if not connected:
+                    return
+                event_body = {"id": completion_id, "object": "text_completion", "created": created,
+                              "model": self.server.model_id, "choices": choices}
+                if include_usage:
+                    event_body["usage"] = None if not usage_marker else usage_marker
+                data = json.dumps(event_body, ensure_ascii=False, separators=(",", ":"))
+                with ka_lock:
+                    try:
+                        self.wfile.write(f"data: {data}\n\n".encode())
+                        self.wfile.flush()
+                        last_write[0] = time.time()
+                    except OSError:
+                        connected = False
+
+            def _keepalive():
+                visible = os.environ.get("COLI_VISIBLE_KEEPALIVE") == "1"
+                ping = [_keepalive_choice(False, visible)]
+                while not ka_stop.wait(1.0):
+                    if not connected:
+                        return
+                    if time.time() - last_write[0] >= KA_GAP:
+                        event(ping)
+
+            def start_stream(_accept_info=None):
+                nonlocal connected
+                if stream_started[0]:
+                    return
+                stream_started[0] = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.send_header("x-request-id", request_id)
+                for name, value in queue_headers.items():
+                    self.send_header(name, value)
+                self.send_cors_headers()
+                self.end_headers()
+                connected = True
+                last_write[0] = time.time()
+                ka_thread[0] = threading.Thread(target=_keepalive, daemon=True)
+                ka_thread[0].start()
+                stream_cleanup.callback(ka_thread[0].join, timeout=2)
+                stream_cleanup.callback(ka_stop.set)
+
+            total_prompt = 0
+            total_completion = 0
+            for idx, item in enumerate(prompts):
+                if idx > 0 and (not connected or self.client_disconnected()):
+                    break
+
+                def emit(text, _idx=idx):
+                    event([{"index": _idx, "text": text, "logprobs": None, "finish_reason": None}])
+
+                splitter = InklingMarkerStrip(emit) if ARCH == "inkling" else None
+                stop_filter = StopFilter(stop_sequences, splitter.feed if splitter else emit,
+                                         ignore_leading_stop)
+                stats = self.server.generate(
+                    item, maximum, temperature, top_p, stop_filter.feed, cache_slot,
+                    self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                    on_accept=start_stream, **_engine_extension_args(engine_k, seed))
+                stop_filter.finish()
+                if splitter:
+                    splitter.close()
+                start_stream()
+                finish = "length" if stats["length_limited"] and not stop_filter.stopped() else "stop"
+                total_prompt += stats["prompt_tokens"]
+                total_completion += stats["completion_tokens"]
+                event([{"index": idx, "text": "", "logprobs": None, "finish_reason": finish}])
+            ka_stop.set()
+            if ka_thread[0] is not None:
+                ka_thread[0].join(timeout=2)
+            if include_usage:
+                event([], self.usage({"prompt_tokens": total_prompt,
+                                      "completion_tokens": total_completion}))
+            if connected:
+                with ka_lock:
+                    try:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+
+    def completion(self, body, request_id):
+        prompts = self._normalize_completion_prompts(
+            body.get("prompt"), getattr(self.server.engine, "supports_tok_ids", False))
+        if len(prompts) == 1:
+            self.generation(body, prompts[0], request_id, False)
             return
-        if not isinstance(prompt, str):
-            raise APIError(400, "Colibri currently requires `prompt` to be a string.", "prompt")
-        if not prompt:
-            raise APIError(400, "`prompt` must not be empty.", "prompt")
-        self.generation(body, prompt, request_id, False)
+        self.batch_completion(body, prompts, request_id)
 
 
 ENGINE_WATCH_S = 0.5            # how often keep_engine looks at the engine
