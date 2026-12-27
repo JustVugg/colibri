@@ -46,7 +46,7 @@ x-api-key: local-secret
 
 One engine process generates one sequence at a time. Concurrent HTTP requests enter a bounded FIFO queue instead of loading duplicate model copies. Configure it with `--max-queue` and `--queue-timeout`, or `COLI_MAX_QUEUE` and `COLI_QUEUE_TIMEOUT`.
 
-Saturated or expired requests receive HTTP `429`. Successful generation responses include `x-colibri-queue-wait-ms`.
+Saturated or expired requests receive HTTP `429`, except a streamed request that already waited `COLI_QUEUE_HEARTBEAT_S` seconds: its stream is open, and the error arrives as a `data:` chunk with the same error object. Successful generation responses include `x-colibri-queue-wait-ms`, except such a stream, which beats `: waiting in the queue` comments instead.
 
 ## Compatibility boundaries
 

@@ -340,6 +340,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
   now puts that library in each engine package and points the engines at it, and stops the
   release on any other library that is not the system's.
+
+- **The web page shows why a streamed answer failed after a wait in the queue (#3570).** A chat that waits behind
+  another conversation gets its stream opened early (`COLI_QUEUE_HEARTBEAT_S`), and a queue timeout or a prompt past
+  the context then arrives as a chunk with the error object. The page skipped that chunk and said "Il flusso si è
+  chiuso prima della fine."; it now shows the error. Such a stream has no `x-colibri-queue-wait-ms`, so the page
+  never said "In coda" for it either; the queue's `: waiting in the queue` comments now set it.
 - **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
   own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
   the launch kept the first one. The trials now run on 127.0.0.1.
