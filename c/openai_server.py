@@ -8649,10 +8649,17 @@ def cap_for_arch(arch, cap, env=None, model=None):
         settings = env if env is not None else os.environ
         ram = settings.get("RAM_GB", "0")
         limits = family_by_id(arch).limits
+        # the conversations' state the engine will hold: KV_SLOTS of its environment (the server sets it for every
+        # engine), so a server of eight slots does not size the cache for one; one slot plans as before
+        try:
+            kv_slots = max(1, int(settings.get("KV_SLOTS") or 1))
+        except (TypeError, ValueError):
+            kv_slots = 1
+        slot_kw = {"kv_slots": kv_slots} if kv_slots > 1 else {}
         try:
             plan = build_plan(model, ram_gb=0 if ram == "auto" else float(ram),
                               context=int(settings.get(limits.context_env, limits.default_context)),
-                              gpu_indices=[])
+                              gpu_indices=[], **slot_kw)
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
             if arch in ("deepseek_v41", "mimo"):
@@ -9167,6 +9174,15 @@ class Engine:
         # apart for every registry family.
         self.supports_logprobs_echo = (family.capabilities.logprobs_echo
                                        and CHAT_FLAVOR in (None, arch))
+        # /v1/completions renders nothing and parses no tool call: the prompt reaches the
+        # engine as the client wrote it and the text comes back through the stop filter
+        # alone, so the flavor's parser, the one thing the condition above guards against,
+        # never runs there. The one flavor that still rewrites a completion's text is
+        # Mistral-Large-4's ([THINK] to <think>, in generate()), which the records would no
+        # longer describe. This is what a scoring harness (coli bench) reads a Qwen3-Coder,
+        # Qwen3.8-27B, Flint, Muse Spark or LFM3 checkpoint of the qwen36 engine through.
+        self.supports_completion_echo = (family.capabilities.logprobs_echo
+                                         and CHAT_FLAVOR != "mistral_large4")
         self.supports_tok_ids = (arch == "glm")
         self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
@@ -10351,8 +10367,12 @@ class _QueueHeartbeat:
             if self.done.is_set():
                 return
             try:
-                self.handler._send_stream_headers(self.request_id)
-                self.handler._early_stream = True
+                # the 200 and the headers go out once: a request that waits again on a stream already open (the
+                # retry after a context compaction, the summary itself) only beats on it, or a second status line
+                # would land inside the event stream (#3575)
+                if not (getattr(self.handler, "_early_stream", False) or getattr(self.handler, "_sse", False)):
+                    self.handler._send_stream_headers(self.request_id)
+                    self.handler._early_stream = True
                 self._beat()
             except OSError:
                 return   # the client left: the queue's cancelled() sees it
@@ -12183,8 +12203,11 @@ class APIHandler(BaseHTTPRequestHandler):
             # grammar payload extension would desync its stdin framing.
             raise APIError(400, f"`response_format` grammars are not supported by the {ARCH} "
                                 "engine yet.", "response_format", "unsupported_parameter")
-        engine_k, echo, display_k = logprobs_options(
-            body, chat, getattr(self.server.engine, "supports_logprobs_echo", False))
+        engine = self.server.engine
+        gate = getattr(engine, "supports_logprobs_echo", False)
+        if not chat:   # a completion goes through no flavor's parser (Engine.supports_completion_echo)
+            gate = getattr(engine, "supports_completion_echo", gate)
+        engine_k, echo, display_k = logprobs_options(body, chat, gate)
         seed = seed_option(body, getattr(self.server.engine, "supports_seed", False))
         stop_sequences, ignore_leading_stop = stop_policy(body, chat)
         cache_slot = body.get("cache_slot")
@@ -12780,7 +12803,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if image is None and len(prompt) >= 256:
                         self.server.note_prompt_size(prompt, {"prompt_tokens": used})
                     exceeded = error
-            moved = self._compact(body, messages, lead, conversation, keys, done, summary, render)
+            # a stream already open (the first try waited in the queue) gets its comments through the summary too
+            with self._queue_heartbeat(request_id, bool(getattr(self, "_early_stream", False))):
+                moved = self._compact(body, messages, lead, conversation, keys, done, summary, render)
             if moved is None:
                 if isinstance(exceeded, APIError):
                     raise exceeded

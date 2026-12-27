@@ -1,5 +1,6 @@
 """coli gateway (ollama_gateway.py): the translators on their own, and the gateway attached to
 an openai_server.APIServer with a scripted engine -- no model weights, no child process."""
+import http.client
 import json
 import os
 import sys
@@ -111,6 +112,16 @@ class TranslateReplies(unittest.TestCase):
         if done:
             lines.append("data: [DONE]")
         return lines
+
+    def test_an_error_chunk_ends_the_reply_unfinished(self):
+        conv = gw.SseToOllama("m", 0.0)
+        out = []
+        for line in self._sse({"choices": [{"delta": {"content": "Hel"}}]},
+                              {"error": {"message": "queue timeout", "type": "server_error"}}, done=False):
+            out += conv.feed(line)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(conv.done)
+        self.assertEqual(conv.error, "queue timeout")
 
     def test_stream_content_thinking_and_counts(self):
         conv = gw.SseToOllama("m", started=1.0)
@@ -349,6 +360,65 @@ class GatewayAttached(unittest.TestCase):
                     mock.patch.object(gw.EngineManager, "ensure"), mock.patch.object(gw, "urlopen", return_value=response):
                 self.assertEqual(self._post(path, body)[0], 502)
 
+    def _raw(self, method, path, headers, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.gw.server_port, timeout=20)
+        try:
+            conn.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=headers)
+            r = conn.getresponse()
+            return r.status, r.read()
+        finally:
+            conn.close()
+
+    def test_a_page_of_another_site_does_not_run(self):
+        """#3615: a page whose name a DNS answer points at 127.0.0.1 sends that name as Host, and a page on
+        another site sends its Origin; neither runs. Scripts, pages on this machine and named ones do."""
+        port = self.gw.server_port
+        chat = {"model": "test-model", "stream": False, "messages": [{"role": "user", "content": "hi"}]}
+        rebound = {"Host": f"other-site.example:{port}", "Origin": f"http://other-site.example:{port}",
+                   "Content-Type": "text/plain"}
+        for method, path in (("POST", "/api/chat"), ("POST", "/api/pull"), ("GET", "/api/tags"),
+                             ("DELETE", "/api/delete"), ("POST", "/v1/chat/completions")):
+            with self.subTest(method=method, path=path):
+                status, body = self._raw(method, path, rebound, chat)
+                self.assertEqual(status, 403)
+                self.assertIn("--allowed-host", json.loads(body)["error"])
+        status, body = self._raw("POST", "/api/chat", {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example",
+                                                       "Content-Type": "text/plain"}, chat)
+        self.assertEqual(status, 403)
+        self.assertIn("--allowed-origin", json.loads(body)["error"])
+        self.assertEqual(self.engine.calls, [], "nothing refused reached the engine")
+        for origin in (None, "http://localhost:3000", f"http://127.0.0.1:{port}"):
+            with self.subTest(origin=origin):
+                headers = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
+                if origin:
+                    headers["Origin"] = origin
+                self.assertEqual(self._raw("POST", "/api/chat", headers, chat)[0], 200)
+        self.gw.allowed_hosts, self.gw.allowed_origins = ("chat.lan",), ("https://tool.example",)
+        self.assertEqual(self._raw("GET", "/api/tags", {"Host": f"chat.lan:{port}"})[0], 200)
+        self.assertEqual(self._raw("POST", "/api/chat", {"Host": f"127.0.0.1:{port}", "Origin": "https://tool.example"},
+                                   chat)[0], 200)
+
+    def test_a_reply_the_engine_cut_ends_with_an_error(self):
+        """#3618: a stream that ends with the server's error chunk, or with no [DONE], is not a finished answer"""
+        class Cut:
+            def __init__(self, lines):
+                self.lines = [l.encode() for l in lines]
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+            def close(self):
+                pass
+        first = 'data: {"choices": [{"delta": {"content": "Hel"}}]}\n'
+        for lines, said in (([first], "ended before the reply did"),
+                            ([first, 'data: {"error": {"message": "queue timeout"}}\n'], "queue timeout")):
+            with self.subTest(said=said), mock.patch.object(gw.GatewayHandler, "_child",
+                                                            lambda *a, **k: (200, {}, Cut(lines))):
+                status, rows = self._ndjson("/api/chat", {"model": "test-model", "stream": True,
+                                                          "messages": [{"role": "user", "content": "hi"}]})
+                self.assertEqual(status, 200)
+                self.assertEqual(rows[0]["message"]["content"], "Hel")
+                self.assertIn(said, rows[-1]["error"])
+                self.assertFalse(any(r.get("done") for r in rows), "no line says the reply is done")
+
     def test_unknown_model(self):
         st, body = self._post("/api/chat", {"model": "other", "messages": [{"role": "user", "content": "hi"}], "stream": False})
         self.assertEqual(st, 404)
@@ -367,7 +437,7 @@ class GatewayAttached(unittest.TestCase):
         chat = {"model": "test-model", "stream": False, "messages": [{"role": "user", "content": "hi"}]}
         loaded = []
         ensure = self.gw.manager.ensure
-        self.gw.manager.ensure = lambda entry: (loaded.append(entry["name"]), ensure(entry))[1]
+        self.gw.manager.ensure = lambda entry, **kw: (loaded.append(entry["name"]), ensure(entry, **kw))[1]
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"x_api_key": "wrong"}):
             for method, path, body in (("POST", "/v1/chat/completions", chat), ("POST", "/v1/messages", chat),
                                        ("GET", "/v1/models", None), ("GET", "/v1/models/test-model", None)):
@@ -563,6 +633,59 @@ class StopFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Switch(unittest.TestCase):
+    """#3618: a request for another model waits for the replies on the loaded one instead of stopping it."""
+
+    def _manager(self):
+        m = gw.EngineManager("coli", 0)
+        m.current, m.state, m.events = "a", "ready", []
+        m.is_ready = lambda: True
+
+        def stop():
+            m.events.append(("stop", m.current)); m.current, m.state = None, "stopped"
+
+        def start(entry):
+            m.events.append(("start", entry["name"])); m.current, m.state = entry["name"], "ready"
+        m._stop_locked, m._start_locked = stop, start
+        return m
+
+    def test_a_switch_waits_for_the_reply_under_way(self):
+        m = self._manager()
+        m.ensure({"name": "a"}, use=True)           # a reply on a, under way
+        switch = threading.Thread(target=m.ensure, args=({"name": "b"},), kwargs={"use": True}, daemon=True)
+        switch.start()
+        switch.join(0.3)
+        self.assertTrue(switch.is_alive())
+        self.assertEqual(m.events, [])
+        m.release()                                  # the reply on a ended
+        switch.join(5)
+        self.assertFalse(switch.is_alive())
+        self.assertEqual(m.events, [("stop", "a"), ("start", "b")])
+        self.assertEqual(m.users, 1)
+        unload = threading.Thread(target=m.unload, daemon=True)
+        unload.start()
+        unload.join(0.3)
+        self.assertTrue(unload.is_alive(), "an unload waits for the reply on b too")
+        m.release()
+        unload.join(5)
+        self.assertEqual(m.events[-1], ("stop", "b"))
+
+    def test_waiting_switches_do_not_hold_each_other(self):
+        m = self._manager()
+        m.ensure({"name": "a"}, use=True)
+        waiting = [threading.Thread(target=m.ensure, args=({"name": n},), kwargs={"use": True}, daemon=True)
+                   for n in ("b", "c")]
+        for t in waiting:
+            t.start()
+        m.release()
+        waiting[0].join(0.5); waiting[1].join(0.5)
+        self.assertEqual(sum(t.is_alive() for t in waiting), 1, "one switched, the other waits for its reply")
+        m.release()
+        for t in waiting:
+            t.join(5)
+            self.assertFalse(t.is_alive())
 
 
 class KeepAlive(unittest.TestCase):

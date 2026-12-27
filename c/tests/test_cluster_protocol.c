@@ -1008,11 +1008,69 @@ static void test_two_workers_sum_in_union_order(void)
     close(s1[1]);
 }
 
+/* #3571: a client that connects to a worker and says nothing no longer keeps it from the coordinator that connects
+ * next; a connection that has made a request keeps the worker however long it pauses. */
+static int tcp_listener(int *port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(fd, 4) == 0);
+    socklen_t n = sizeof(a);
+    assert(getsockname(fd, (struct sockaddr *)&a, &n) == 0);
+    *port = ntohs(a.sin_port);
+    return fd;
+}
+static int tcp_connect(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+    assert(fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    return fd;
+}
+static void test_a_silent_client_gives_way(void)
+{
+    int port, listener = tcp_listener(&port);
+    int silent = tcp_connect(port), cfd = accept(listener, NULL, NULL);
+    assert(cfd >= 0);
+    int coordinator = tcp_connect(port);
+    for (int i = 0; i < 200; i++) {                     /* the coordinator's connection is waiting to be accepted */
+        struct pollfd pf = {listener, POLLIN, 0};
+        if (poll(&pf, 1, 10) > 0) break;
+    }
+    assert(cluster_worker_wait(listener, cfd, 0) == 0); /* the silent one goes */
+    close(cfd);
+    cfd = accept(listener, NULL, NULL);
+    assert(cfd >= 0);
+    int extra = tcp_connect(port);                      /* another client waits, the coordinator has spoken */
+    char byte = 'x';
+    assert(write(coordinator, &byte, 1) == 1);
+    assert(cluster_worker_wait(listener, cfd, 1) == 1);
+    close(extra); close(coordinator); close(silent); close(cfd); close(listener);
+}
+static void test_socket_options_bound_a_message(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    cluster_socket_opts(sockets[0]);
+    struct timeval tv = {0}; socklen_t n = sizeof(tv);
+    assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &tv, &n) == 0 && tv.tv_sec == 2);
+    n = sizeof(tv); tv.tv_sec = 0;
+    assert(getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &tv, &n) == 0 && tv.tv_sec == 2);
+    /* a stalled message is an error after the deadline, not a wait without end */
+    char buf[4];
+    assert(cluster_io(sockets[0], buf, sizeof(buf), 0) == -1);
+    close(sockets[0]); close(sockets[1]);
+}
+
 #endif
 
 int main(void)
 {
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    setenv("CLUSTER_TIMEOUT", "2", 1);
     test_disconnected_peer_is_an_io_error();
     test_a_failed_load_does_not_leave_a_corrupt_expert();
     test_wire_round_trip();
@@ -1027,6 +1085,8 @@ int main(void)
     test_failed_link_refuses_later_exchanges_without_io();
     test_fanout_puts_every_request_on_the_wire_first();
     test_two_workers_sum_in_union_order();
+    test_a_silent_client_gives_way();
+    test_socket_options_bound_a_message();
     puts("cluster protocol tests: ok");
 #else
     puts("cluster protocol tests: skipped on Windows");

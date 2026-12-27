@@ -682,6 +682,23 @@ class TuiInteractionTest(unittest.TestCase):
         self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text)
         self.quit(s)
 
+    def test_a_paste_past_256_lines_keeps_its_lines(self):
+        # #3576: the input's layout kept 256 line starts: every later line was drawn on the 256th, run together,
+        # and the cursor and up/down went by the wrong lines
+        s, _ = self.serve(FakeServer)
+        text = "\n".join("row %05d" % i for i in range(300))
+        s.type("\x1b[200~" + text + "\x1b[201~")
+        s.pump(0.5)
+        screen = s.screen()
+        self.assertIn("row 00299", screen)
+        self.assertIn("row 00298", screen)
+        self.assertNotIn("row 00255row", screen)
+        s.type("\x1b[A!")                                    # up: the end of row 00298
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s, 20), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text.replace("row 00298", "row 00298!"))
+        self.quit(s)
+
     def test_words_and_lines_in_the_input(self):
         s, _ = self.serve(FakeServer)
         s.type("alpha beta gamma")

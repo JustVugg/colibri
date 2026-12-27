@@ -245,6 +245,23 @@ class AppUpdate(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.folder, "ready.json")), "nothing for the window to run")
         self.assertEqual(os.listdir(self.folder), [], "and the download is not kept")
 
+    @unittest.skipUnless(os.name == "posix", "folder modes")
+    def test_an_update_folder_others_may_write_in_is_refused(self):
+        """the window runs the update's script from that folder: one others may write in is not used (#3616)"""
+        os.makedirs(self.folder)
+        os.chmod(self.folder, 0o777)
+        self.app.update_install()
+        v = self.wait()
+        self.assertEqual(v["state"], "error")
+        self.assertIn("not a folder of this user's alone", v["error"])
+        self.assertEqual(os.listdir(self.folder), [], "nothing downloaded or written there")
+
+    @unittest.skipUnless(os.name == "posix", "folder modes")
+    def test_the_update_folder_is_this_user_s_alone(self):
+        self.app.update_install()
+        self.assertEqual(self.wait()["state"], "ready")
+        self.assertEqual(os.stat(self.folder).st_mode & 0o777, 0o700)
+
     def test_no_update_without_an_installer_behind_the_app(self):
         with mock.patch.dict(os.environ, {"COLIBRI_DESKTOP_INSTALL": ""}):
             with self.assertRaises(ValueError):

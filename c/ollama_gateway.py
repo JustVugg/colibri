@@ -345,6 +345,7 @@ class SseToOllama:
         self.thinking_open = False
         self.content_seen = False
         self.done = False
+        self.error = None         # the engine's error chunk, when it ended the reply with one
 
     def _line(self, content=None, thinking=None):
         if self.first_token_at is None:
@@ -394,6 +395,13 @@ class SseToOllama:
         try:
             chunk = json.loads(data)
         except ValueError:
+            return []
+        if not isinstance(chunk, dict):
+            return []
+        if chunk.get("error"):     # the server's `data: {"error": ...}`: the reply ends there, unfinished
+            err = chunk["error"]
+            self.error = str((err.get("message") if isinstance(err, dict) else err) or "the engine stopped the reply")
+            self.done = True
             return []
         if chunk.get("usage"):
             self.usage = chunk["usage"]
@@ -780,6 +788,7 @@ class EngineManager:
         self.keep_alive = keep_alive      # seconds a model stays loaded after its last request; < 0 forever
         self.expires_at = None            # when the loaded model goes, None while busy or kept forever
         self.busy = 0                     # requests under way (a model never unloads under one)
+        self.users = 0                    # requests generating on the loaded model (ensure(use=True) .. release)
         self.engine_port = engine_port
         self.api_key = api_key
         self.kv_slots = kv_slots
@@ -790,6 +799,7 @@ class EngineManager:
         self.state = "ready" if engine_url else "stopped"
         self.child = None
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)   # a switch or an unload waits on it for the users
         self.log_dir = log_dir
         self.extra_args = list(extra_args)
         self.loaded_at = None
@@ -822,20 +832,38 @@ class EngineManager:
             self.health = body
         return status == 200
 
-    def ensure(self, entry):
-        """The child serves `entry`; blocks through a switch. Raises GatewayError when it fails."""
+    def ensure(self, entry, use=False):
+        """The child serves `entry`; blocks through a switch. Raises GatewayError when it fails.
+        A switch waits for the requests generating on the loaded model to end, as Ollama does:
+        stopping it cut their replies short (#3618). With use, this request counts as one of
+        them until release()."""
         name = entry["name"]
-        with self.lock:
-            if self.current == name and self.state == "ready" and (self.attached or self.is_ready()):
-                return
-            if self.attached:
-                raise GatewayError(503, f"this gateway is attached to a running coli serve for {self.current!r}; "
-                                        f"it cannot load {name!r}")
+        with self.cond:
+            while True:
+                if self.current == name and self.state == "ready" and (self.attached or self.is_ready()):
+                    self.users += bool(use)
+                    return
+                if self.attached:
+                    raise GatewayError(503, f"this gateway is attached to a running coli serve for {self.current!r}; "
+                                            f"it cannot load {name!r}")
+                if not self.users:
+                    break
+                self.cond.wait()
             self._stop_locked()
             self._start_locked(entry)
+            self.users += bool(use)
+
+    def release(self):
+        """A request that ensure(use=True) counted ended: a switch waiting for it may go on."""
+        with self.cond:
+            self.users = max(0, self.users - 1)
+            self.cond.notify_all()
 
     def unload(self):
-        with self.lock:
+        """The model unloads (keep_alive 0, a delete) once the requests generating on it have ended."""
+        with self.cond:
+            while self.users:
+                self.cond.wait()
             if not self.attached:
                 self._stop_locked()
 
@@ -1055,7 +1083,7 @@ class Gateway(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, registry, manager, puller, default_model=None, api_key=None,
-                 think_in_content=False, allowed_hosts=None):
+                 think_in_content=False, allowed_hosts=None, allowed_origins=None):
         super().__init__(address, GatewayHandler)
         self.registry = registry
         self.manager = manager
@@ -1063,7 +1091,8 @@ class Gateway(ThreadingHTTPServer):
         self.default_model = default_model
         self.api_key = api_key
         self.think_in_content = think_in_content
-        self.allowed_hosts = allowed_hosts
+        self.allowed_hosts = tuple(h.strip().lower() for h in (allowed_hosts or ()) if h.strip())
+        self.allowed_origins = tuple(o.strip() for o in (allowed_origins or ()) if o.strip())
         self.started = time.time()
         self.stopfile = None      # `coli stop --port` leaves this file: taking it is the stop request
 
@@ -1115,6 +1144,59 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except ValueError:
             raise GatewayError(400, "invalid JSON body")
         return body
+
+    LOOPBACK = {"127.0.0.1", "localhost", "::1", ""}
+
+    def _host_name(self):
+        host = self.headers.get("Host", "")
+        if host.startswith("["):
+            name = host[1:].split("]", 1)[0]          # [ipv6]:port
+        elif host.count(":") == 1:
+            name = host.rsplit(":", 1)[0]             # host:port
+        else:
+            name = host
+        return name.strip().lower()
+
+    def _origin_allowed(self, origin):
+        """A web page's request: the gateway's own pages, a page on this machine (as Ollama's default
+        origins), and those --allowed-origin names ('*' any)."""
+        allowed = self.server.allowed_origins
+        if "*" in allowed or origin in allowed:
+            return True
+        parsed = urlsplit(origin)
+        if parsed.netloc and parsed.netloc.lower() == (self.headers.get("Host") or "").strip().lower():
+            return True
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and (host in ("localhost", "::1") or host.startswith("127."))
+
+    def _refused(self):
+        """Why this request may not run here, or None (#3615). Listening on loopback, the gateway answers
+        only a Host of loopback's or one --allowed-host names: a page whose own name a DNS answer points at
+        127.0.0.1 sends its name. A request with an Origin comes from a web page, which runs only for the
+        origins _origin_allowed takes; scripts, SDKs and other programs send none."""
+        bound = str(self.server.server_address[0]).strip("[]").lower()
+        if bound in self.LOOPBACK or bound.startswith("127."):
+            name = self._host_name()
+            allowed = self.LOOPBACK | set(self.server.allowed_hosts) | {bound}
+            if "*" not in allowed and name not in allowed and not name.startswith("127."):
+                return f"Host {name or '(empty)'!r} is not allowed; add it with --allowed-host {name or '<host>'}"
+        origin = self.headers.get("Origin")
+        if origin is not None and not self._origin_allowed(origin):
+            return f"Origin {origin!r} is not allowed; add it with --allowed-origin {origin}"
+        return None
+
+    def _guard(self):
+        """Answers 403 and returns True when the request may not run (_refused); its body is left unread."""
+        why = self._refused()
+        if why is None:
+            return False
+        self.close_connection = True
+        try:
+            self._send(403, {"error": why}, headers={"Connection": "close"})
+        except OSError:
+            pass
+        self._log("refused", time.time(), why)
+        return True
 
     def _authed(self):
         key = self.server.api_key
@@ -1179,6 +1261,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         started = time.time()
         path = urlsplit(self.path).path
+        if self._guard():
+            return
         try:
             if path == "/api/version":
                 return self._send(200, {"version": GATEWAY_VERSION})
@@ -1220,6 +1304,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         path = urlsplit(self.path).path
+        if self._guard():
+            return
         if path == "/" or path == "/api/version":
             self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
         else:
@@ -1228,6 +1314,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         started = time.time()
         path = urlsplit(self.path).path
+        if self._guard():
+            return
         try:
             if path != "/api/delete":
                 return self._error(404, f"{path} is not served by this gateway")
@@ -1255,6 +1343,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         extra = ""
         self._keep = None      # the request's keep_alive and model entry, for the idle timer
         self._entry = None
+        self._using = False    # counted among the loaded model's users (ensure(use=True)), released at the end
+        if self._guard():
+            return
         m = self.server.manager
         m.begin()
         try:
@@ -1286,6 +1377,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             extra = "client gone"
         finally:
+            if self._using:
+                m.release()
             m.end(self._entry, self._keep)
             self._log("", started, extra or "")
 
@@ -1341,7 +1434,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     "message": {"role": "assistant", "content": ""}, "done": True,
                                     "done_reason": "unload"})
         t_load = time.time()
-        m.ensure(entry)
+        m.ensure(entry, use=True)
+        self._using = True
         load_seconds = time.time() - t_load if time.time() - t_load > 0.5 else 0.0
         model_id = m.current
         body = apply_think_default(body, entry.get("think"))
@@ -1373,13 +1467,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
                            load_seconds=load_seconds)
         self._begin_ndjson()
         try:
-            for raw_line in resp:
+            broke = None
+            while not conv.done:
+                try:
+                    raw_line = resp.readline()
+                except (HTTPException, OSError) as error:   # the engine's side; the client's is _chunk's
+                    broke = f"the engine's stream broke: {error}"
+                    break
+                if not raw_line:
+                    break
                 for line in conv.feed(raw_line):
                     self._chunk(line)
-                if conv.done:
-                    break
-            for line in conv.finish():
-                self._chunk(line)
+            if conv.error or not conv.done:
+                # the engine ended the reply before its end: an error line, as Ollama's, not a
+                # last line with done_reason "stop" that reads as the whole answer (#3618)
+                self._chunk({"error": conv.error or broke or "the engine's stream ended before the reply did"})
+            else:
+                for line in conv.finish():
+                    self._chunk(line)
             self._end_chunks()
         finally:
             resp.close()
@@ -1432,7 +1537,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 try:
                     entry = self._model_entry(body)
                     self._keep, self._entry = body.pop("keep_alive", None), entry
-                    m.ensure(entry)
+                    m.ensure(entry, use=True)
+                    self._using = True
                 except GatewayError as error:
                     code = "model_not_found" if error.status == 404 else "model_not_loaded"
                     return self._openai_error(error.status, error.message, code)
@@ -1513,6 +1619,13 @@ def main(argv=None):
     ap.add_argument("--default", dest="default_model", help="the model loaded at start and used when a request names none")
     ap.add_argument("--kv-slots", type=int, default=2)
     ap.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"))
+    ap.add_argument("--allowed-host", action="append", dest="allowed_hosts", metavar="NAME",
+                    default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS", "").split(",") if h.strip()],
+                    help="a Host name requests may give besides loopback's, while the gateway listens on loopback "
+                         "(a reverse proxy's name; repeat; '*' any; COLI_ALLOWED_HOSTS, comma-separated, too)")
+    ap.add_argument("--allowed-origin", action="append", dest="allowed_origins", default=[], metavar="ORIGIN",
+                    help="a web page (scheme://host[:port]) that may call the gateway from a browser, besides "
+                         "the gateway's own pages and pages on this machine (repeat; '*' any)")
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--think-in-content", action="store_true", help="reasoning as <think>...</think> in content (clients before Ollama 0.9)")
     ap.add_argument("--serve-arg", action="append", default=[], help="an extra argument for every coli serve (repeat)")
@@ -1538,7 +1651,8 @@ def main(argv=None):
                             keep_alive=parse_keep_alive(a.keep_alive))
     puller = Puller(a.coli, a.models_dir, setup_home=None)
     server = Gateway((a.host, a.port), registry, manager, puller, default_model=default_model or a.engine_model,
-                     api_key=a.api_key, think_in_content=a.think_in_content)
+                     api_key=a.api_key, think_in_content=a.think_in_content, allowed_hosts=a.allowed_hosts,
+                     allowed_origins=a.allowed_origins)
     names = ", ".join(registry.names()) or "(none: --models-dir is empty; --model NAME=PATH adds one)"
     print(f"[gateway] the Ollama API on http://{a.host}:{a.port} -> coli serve on {manager.base}; models: {names}",
           file=sys.stderr, flush=True)

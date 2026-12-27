@@ -71,20 +71,22 @@ try {
   if (Test-Path $old) { Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue }
 
   # the colibri command on the PATH: it takes an update `colibri update` staged, then runs the terminal; when the
-  # update stopped a model to start it again on the new terminal (exit 75), it does so: colibri launch --again
+  # update stopped a model to start it again on the new terminal (exit 75), it does so: colibri launch --again.
+  # It finds the home folder from its own place (bin's parent) at run time: a path written into it would go
+  # through the ASCII file and cmd's code page, and a user name with an accent or in another script broke (#3567)
   $bin = Join-Path $home_ "bin"
   New-Item -ItemType Directory -Force -Path $bin | Out-Null
   $shim = @"
 @echo off
 setlocal
-set "COLI_SETUP_HOME=$home_"
+for %%I in ("%~dp0..") do set "COLI_SETUP_HOME=%%~fI"
 set "COLIBRI_SHIM=2"
-if exist "$home_\terminal.next\" (
-  if exist "$home_\terminal.old\" rmdir /s /q "$home_\terminal.old"
-  move "$home_\terminal" "$home_\terminal.old" > nul && move "$home_\terminal.next" "$home_\terminal" > nul
-  if exist "$home_\terminal.old\" rmdir /s /q "$home_\terminal.old"
+if exist "%COLI_SETUP_HOME%\terminal.next\" (
+  if exist "%COLI_SETUP_HOME%\terminal.old\" rmdir /s /q "%COLI_SETUP_HOME%\terminal.old"
+  move "%COLI_SETUP_HOME%\terminal" "%COLI_SETUP_HOME%\terminal.old" > nul && move "%COLI_SETUP_HOME%\terminal.next" "%COLI_SETUP_HOME%\terminal" > nul
+  if exist "%COLI_SETUP_HOME%\terminal.old\" rmdir /s /q "%COLI_SETUP_HOME%\terminal.old"
 )
-call "$home_\terminal\bin\colibri.cmd" %*
+call "%COLI_SETUP_HOME%\terminal\bin\colibri.cmd" %*
 if "%ERRORLEVEL%"=="75" goto again
 exit /b %ERRORLEVEL%
 :again
@@ -94,7 +96,8 @@ exit /b %ERRORLEVEL%
   Set-Content -Path (Join-Path $bin "colibri.cmd") -Value $shim -Encoding ASCII
   $feedFile = Join-Path (Resolve-Path -LiteralPath $home_).ProviderPath "feed"
   if ($customFeed) {
-    [IO.File]::WriteAllText($feedFile, $Feed)
+    # UTF-8 without a byte-order mark (what setup_components reads): a local feed's folder can have any name
+    [IO.File]::WriteAllText($feedFile, $Feed, (New-Object System.Text.UTF8Encoding($false)))
   } elseif (Test-Path -LiteralPath $feedFile -PathType Leaf) {
     Remove-Item -LiteralPath $feedFile
   }
