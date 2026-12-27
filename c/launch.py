@@ -4,8 +4,8 @@ The screens (screens.py), Esc going back one: Start (saved presets, set up from 
 already have), Model (every model colibri runs: type to search, the Hub too), Version (a GGUF repository's versions,
 with their size and the speed this computer should reach), Folder, Context, Pictures (a model with a vision tower),
 Parallel requests, Access (this computer, your network, a Cloudflare quick tunnel, Tailscale; the port and the API
-key), Save as a preset. Then the launch: the engine for this computer, the model's download with resume and its
-import, the settings, the backend measured, the server, the access, each a stage with its bar; then the monitor
+key), Tuning (No first: --tune), Save as a preset. Then the launch: the engine for this computer, the model's download
+with resume and its import, the settings, the backend measured, the tuning when asked for, the server, the access, each a stage with its bar; then the monitor
 (colibri-tui). q there leaves it and the model keeps serving: `colibri stop` stops it.
 
 Without screens (--no-tui, --yes, a preset, or no terminal) every choice is a flag; --plan says what would happen
@@ -35,7 +35,9 @@ ACCESS_WORDS = {"local": "this computer", "lan": "your network", "cloudflare": "
                 "tailscale": "Tailscale"}
 GB = 1_000_000_000
 STAGES = (("engine", "Engine"), ("model", "Model"), ("settings", "Settings"), ("measure", "Measure"),
-          ("start", "Starting"), ("access", "Access"))
+          ("tune", "Tuning"), ("start", "Starting"), ("access", "Access"))
+#: what a choice asks once and a preset does not keep: --tune measures this computer now, not at every start
+ONCE = ("save_preset", "preset", "tune")
 
 
 class LaunchError(RuntimeError):
@@ -85,7 +87,7 @@ def _write_preset(p):
 
 
 def save_preset(name, choice):
-    keep = {k: v for k, v in choice.items() if k not in ("save_preset", "preset") and not k.startswith("_")}
+    keep = {k: v for k, v in choice.items() if k not in ONCE and not k.startswith("_")}
     return _write_preset({"name": name, "choice": keep, "saved": time.time(), "last_used": time.time()})
 
 
@@ -501,6 +503,10 @@ HELP = {
               "Tailscale: the devices of your tailnet (Tailscale must be connected).\n"
               "Beyond this computer an API key is made for you: clients send it as Authorization: Bearer KEY.\n"
               "p: the port.  k: the key on or off.",
+    "tune": "Tuning measures a few engine settings on this computer (the CPU threads, the expert cache) and keeps\n"
+            "one only when it answers more than 3% faster with the same text. The result is kept for this computer\n"
+            "and model, and every later start uses it. The model loads again for each setting: several minutes,\n"
+            "and the computer is busy meanwhile. No starts sooner; colibri launch --tune measures it any time later.",
 }
 
 
@@ -539,7 +545,7 @@ def flow_for(choice):
         flow = ["start", "model"] + (["version"] if choice.get("source") else []) + ["folder", "context"]
     if choice.get("vision_available"):
         flow.append("pictures")
-    return flow + ["parallel", "access", "save"]
+    return flow + ["parallel", "access", "tune", "save"]
 
 
 def run_screens(m, choice, hub_sources):
@@ -736,6 +742,16 @@ def run_screens(m, choice, hub_sources):
             choice["access"] = r
             if not choice.get("api_key") and (r == "cloudflare" or (r != "local" and not choice.get("_key_set"))):
                 choice["api_key"] = new_key()   # a tunnel always takes one, even after k turned it off
+            step = go(1)
+        elif step == "tune":
+            rows = [{"label": "No: start now", "right": "colibri launch --tune any time later", "value": False},
+                    {"label": "Yes: tune colibri for this computer now", "right": "several minutes, the computer busy",
+                     "value": True}]
+            r = _pick("Tuning", rows, label, "tune", selected=1 if choice.get("tune") else 0)
+            if r == screens.BACK:
+                step = go(-1)
+                continue
+            choice["tune"] = r
             step = go(1)
         elif step == "save":
             default = choice.get("preset") or default_preset_name(choice, hub_sources)
@@ -1007,8 +1023,8 @@ def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_
     running = setup_flow.server_status(cfg) if cfg and cfg.get("port") else {"state": "stopped"}
     if running["state"] in ("ready", "loading"):
         now = {k: v for k, v in ((cfg or {}).get("launch") or {}).items() if k not in ("preset",)}
-        want = {k: v for k, v in choice.items() if k not in ("save_preset", "preset") and not k.startswith("_")}
-        if now == want and not restart:
+        want = {k: v for k, v in choice.items() if k not in ONCE and not k.startswith("_")}
+        if now == want and not restart and not choice.get("tune"):
             out(f"already serving: {plan_line(choice, hub_sources)}")
             for line in access_lines(cfg, choice, tunnel=False):
                 out(line)
@@ -1016,7 +1032,9 @@ def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_
                 run_monitor(cfg, choice)
             return 0
         if not restart:
-            raise LaunchError("a model is serving with other choices: add --restart, or `colibri stop` first")
+            raise LaunchError("a model is serving " + ("now: tuning loads it again, add --restart"
+                                                       if now == want else "with other choices: add --restart")
+                              + ", or `colibri stop` first")
         out("stopping the model that is serving ...")
         setup_flow.stop_server(cfg, out=lambda *_: None)
         stop_tunnel()
@@ -1038,6 +1056,13 @@ def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_
         cfg = setup_flow.save_config(apply_choice(cfg, choice, host))
         view.stage("settings", f"context {ctx_label(choice.get('context', 0))}, {choice.get('parallel', 1)} at a time, "
                                f"{setup_flow.BACKEND_NAME.get(cfg.get('backend'), cfg.get('backend'))}", done=True)
+        if choice.get("tune"):
+            view.stage("tune", "measuring a few settings on this computer (several minutes)")
+            ok, words = tune_here(cfg, lambda text: view.stage("tune", text))
+            view.stage("tune", words, done=ok, warn=not ok)
+            if not ok:
+                view.note(f"the tuning did not finish ({words}): the default settings stay; "
+                          f"`coli logs tune` shows why")
         view.stage("start", "starting the server")
         status = setup_flow.start_server(cfg, background=True, open_browser=open_page,
                                          out=view.say if view.live else (lambda *_: None), wait=8.0)
@@ -1075,6 +1100,51 @@ def launch(choice, *, gpu="auto", tui=True, open_page=False, restart=False, hub_
     if tui:
         run_monitor(cfg, choice)
     return 0
+
+
+def tune_args(cfg):
+    """`coli tune` for the configuration the setup wrote: its model, its context, its backend (--gpu auto for CUDA;
+    Vulkan and the CPU through the configuration's environment, as `coli start` runs it)."""
+    import setup_flow
+    args = ["tune", "--model", cfg["model_dir"]]
+    if cfg.get("backend") == "cuda":
+        args += ["--gpu", "auto"]
+    ctx = setup_flow.saved_ctx(cfg)
+    if ctx:
+        args += ["--ctx", str(int(ctx))]
+    return args
+
+
+def tune_here(cfg, progress=lambda text: None):
+    """Measure this computer with `coli tune` before the server starts (the model is not loaded twice at once). The
+    profile it accepts is kept for this computer, model and engine (autotune.py) and every later start applies it
+    (--auto-tier). (ok, words for the stage); a failure leaves the default settings, it never stops the launch."""
+    import setup_flow
+    env = dict(cfg.get("env") or {})
+    env.update(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    log = setup_flow.log_path("tune")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    last = verdict = ""
+    try:
+        with open(log, "w", encoding="utf-8", errors="replace") as f:
+            proc = subprocess.Popen([sys.executable, cfg["launcher"]] + tune_args(cfg), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            for line in proc.stdout:
+                f.write(line)
+                text = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+                if text:
+                    last = text
+                    if text.startswith(("✓ accepted", "✓ baseline retained")):
+                        verdict = text[2:]
+                    progress(text[:100])
+            code = proc.wait()
+    except OSError as error:
+        return False, str(error)
+    if code != 0:
+        return False, last or f"coli tune exited with {code}"
+    # "accepted <winner>: ..." or "baseline retained: no candidate cleared ...": the defaults are the fastest here
+    return True, "tuned for this computer: " + (verdict[:90] if verdict else "the profile is saved")
 
 
 def access_lines(cfg, choice, tunnel=True):
@@ -1188,6 +1258,8 @@ def _launch_args(p):
     o = p.add_argument_group("running")
     o.add_argument("--save-preset", metavar="NAME", help="save these choices under this name")
     o.add_argument("--restart", action="store_true", help="stop a model serving other choices first")
+    o.add_argument("--tune", action="store_true",
+                   help="tune colibri for this computer before it serves (several minutes; kept for later starts)")
     o.add_argument("--no-tui", action="store_true", help="no screens and no monitor: serve, print the address, return")
     o.add_argument("--open", action="store_true", help="open the chat page in the browser once it serves")
     o.add_argument("--yes", action="store_true", help="no questions")
@@ -1380,6 +1452,8 @@ def main(a):
         choice["parallel"] = a.parallel
     if a.no_pictures:
         choice["vision"] = False
+    if getattr(a, "tune", False):
+        choice["tune"] = True
     if a.access:
         choice["access"] = a.access
     if a.port:
