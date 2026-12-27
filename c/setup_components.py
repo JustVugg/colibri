@@ -114,7 +114,7 @@ def feed_location(version):
     explicit = os.environ.get("COLIBRI_FEED")
     if not explicit:   # the feed the install script was given (a build tried before it is published)
         try:
-            with open(os.path.join(default_setup_home(), "feed"), encoding="utf-8") as f:
+            with open(os.path.join(default_setup_home(), "feed"), encoding="utf-8-sig") as f:   # (a BOM is not the path's)
                 explicit = f.read().strip()
         except OSError:
             explicit = None
