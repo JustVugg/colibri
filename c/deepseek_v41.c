@@ -61,6 +61,8 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 #if defined(COLI_VULKAN) && !defined(_WIN32)
@@ -3876,6 +3878,48 @@ typedef struct { int fd; char host[128]; int port; } ClusterWorker;
 static ClusterWorker g_cluster_workers[V41_CLUSTER_MAX_WORKERS];
 static int g_cluster_n;
 
+/* CLUSTER_TIMEOUT: the seconds one of the cluster's messages may stall before that is an error (default 120, as
+ * colibri.c's); a peer gone without closing is found by TCP keepalive. A worker waits between two requests of its
+ * coordinator as long as it likes (#3571). */
+static int cluster_timeout_s(void) {
+    static int seconds = 0;
+    if (!seconds) { const char *e = getenv("CLUSTER_TIMEOUT"); const int g = e && *e ? atoi(e) : 0; seconds = g > 0 ? g : 120; }
+    return seconds;
+}
+static void cluster_socket_opts(int fd) {
+    int yes = 1; const int idle = cluster_timeout_s(), every = idle / 4 > 0 ? idle / 4 : 1, count = 3;
+    struct timeval tv = { idle, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));   /* macOS */
+#endif
+#ifdef TCP_KEEPINTVL
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+#endif
+#ifdef TCP_KEEPCNT
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+    (void)every; (void)count;
+}
+/* The worker between two requests: a connection that has sent nothing yet gives way to the next one waiting to be
+ * accepted (a client that connected and said nothing held the worker from the coordinator); one that has waits for
+ * its next request. 1: something to read; 0: drop the connection. */
+static int cluster_worker_wait(int listener, int cfd, int established) {
+    for (;;) {
+        struct pollfd pf[2] = { { cfd, POLLIN, 0 }, { listener, POLLIN, 0 } };
+        const int r = poll(pf, established ? 1 : 2, -1);
+        if (r < 0) { if (errno == EINTR) continue; return 0; }
+        if (pf[0].revents) return 1;
+        if (!established && (pf[1].revents & POLLIN)) {
+            fprintf(stderr, "[CLUSTER] dropping a client that sent nothing: another one is connecting\n");
+            return 0;
+        }
+    }
+}
 static int cluster_io(int fd, void *buf, size_t n, int write_mode) {
     int send_flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -3915,6 +3959,7 @@ static int cluster_connect_one(const char *spec, ClusterWorker *out) {
         close(fd); fd = -1;
     }
     freeaddrinfo(ai); if (fd < 0) return -1;
+    cluster_socket_opts(fd);
     out->fd = fd;
     size_t hostlen = strlen(copy); if (hostlen >= sizeof(out->host)) hostlen = sizeof(out->host) - 1;
     memcpy(out->host, copy, hostlen); out->host[hostlen] = 0;
@@ -4041,27 +4086,36 @@ static int cluster_worker_run(const char *snap, int port) {
     m.ecap = ecap;
     m.cache = xmalloc((size_t)nr_layers * sizeof(LCache), "expert caches");
     for (int i = 0; i < nr_layers; i++) cache_init(&m, &m.cache[i], ecap, 0);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { perror("cluster worker socket"); return 1; }
+    /* CLUSTER_WORKER_BIND: the address to listen on (a private network's, say); every interface by default */
+    const char *bind_host = getenv("CLUSTER_WORKER_BIND"); if (bind_host && !*bind_host) bind_host = NULL;
+    char service[16]; snprintf(service, sizeof(service), "%d", port);
+    struct addrinfo hint, *found = NULL; memset(&hint, 0, sizeof(hint));
+    hint.ai_family = bind_host ? AF_UNSPEC : AF_INET; hint.ai_socktype = SOCK_STREAM; hint.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(bind_host, service, &hint, &found) || !found) {
+        fprintf(stderr, "[CLUSTER] cannot resolve bind address %s\n", bind_host ? bind_host : "*"); return 1; }
+    int fd = socket(found->ai_family, found->ai_socktype, found->ai_protocol);
+    if (fd < 0) { perror("cluster worker socket"); freeaddrinfo(found); return 1; }
     int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_ANY); addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 4)) {
-        perror("cluster worker bind/listen"); return 1; }
-    fprintf(stderr, "[CLUSTER] expert worker listening on 0.0.0.0:%d (disk-backed, cache=%d/layer, "
-                    "%d layers x %d experts)\n", port, ecap, nr_layers, m.c.n_routed);
+    if (bind(fd, found->ai_addr, found->ai_addrlen) || listen(fd, 4)) {
+        perror("cluster worker bind/listen"); freeaddrinfo(found); return 1; }
+    freeaddrinfo(found);
+    fprintf(stderr, "[CLUSTER] expert worker listening on %s:%d (disk-backed, cache=%d/layer, "
+                    "%d layers x %d experts)\n", bind_host ? bind_host : "0.0.0.0", port, ecap, nr_layers, m.c.n_routed);
     for (;;) {
         int cfd = accept(fd, NULL, NULL);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
+        cluster_socket_opts(cfd);
+        int established = 0;   /* a request came on this connection */
         for (;;) {
             char magic[8]; uint32_t v, layer, D, I, n;
-            if (cluster_io(cfd, magic, 8, 0)) break;
+            if (!cluster_worker_wait(fd, cfd, established) || cluster_io(cfd, magic, 8, 0)) break;
             if (memcmp(magic, COLI_CLUSTER_MAGIC, 8) || cluster_u32(cfd, &v, 0) || v != COLI_CLUSTER_VERSION ||
                 cluster_u32(cfd, &layer, 0) || cluster_u32(cfd, &D, 0) || cluster_u32(cfd, &I, 0) ||
                 cluster_u32(cfd, &n, 0) || D != (uint32_t)m.c.dim || I != (uint32_t)m.c.moe_inter ||
                 layer >= (uint32_t)nr_layers || n < 1 || n > V41_CLUSTER_MAX_ITEMS) {
                 close(cfd); cfd = -1; break;
             }
+            established = 1;
             ClusterRequestItem *items = xcalloc(n, sizeof(*items), "worker request"); int bad = 0;
             for (uint32_t j = 0; j < n; j++) {
                 uint32_t eid, nr;
