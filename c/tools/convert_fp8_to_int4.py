@@ -188,6 +188,8 @@ OTHER_FAMILY_PATHS = {
                        "as downloaded; see docs/laya.md",
     "gliner2_span_deberta-v2": "GLiNER2.5-Decide is NOT converted: the decision engine reads "
                                "the release as downloaded; see docs/gliner_decide.md",
+    "qwen3_asr": "Qwen3-ASR is NOT converted: the speech-to-text engine reads the BF16 "
+                 "release as downloaded; see docs/plans/2026-11-22-qwen3-asr-port.md",
 }
 # A config.json whose model_type is not the registry's key for its family: a
 # GLiNER2 checkpoint says "extractor" (or "gliner2") for every architecture and

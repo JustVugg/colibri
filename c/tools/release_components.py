@@ -41,9 +41,9 @@ C_DIR = os.path.dirname(HERE)
 
 #: The engines a release carries (release.yml's list): each package takes those built.
 ENGINES = ("colibri", "glm53", "inkling", "kimi_k3", "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash",
-           "ergo", "mimo", "nemochonk", "qwenimage", "laya", "gliner_decide", "deepseek_v4")
+           "ergo", "mimo", "nemochonk", "qwenimage", "laya", "gliner_decide", "qwen3_asr", "deepseek_v4")
 #: The engines with no Vulkan path (setup_flow.NO_VULKAN_ENGINES): a package of theirs alone does not list Vulkan
-NO_VULKAN = ("nemochonk",)
+NO_VULKAN = ("nemochonk", "qwen3_asr")
 SCHEMA_VERSION = 1
 
 
@@ -117,12 +117,13 @@ def cmd_engine(a):
 
 def backend_dll(name, engines):
     """Whether a Windows package of `engines` carries the backend library `name` built beside them: nemochonk's
-    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll."""
+    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll, or coli_hip.dll in a Windows
+    ROCm package (HIP_DLL=1)."""
     if not name.endswith(".dll"):
         return False
     if name.startswith("nemochonk_cuda"):
         return "nemochonk" in engines
-    return name.startswith("coli_cuda") and any(e != "nemochonk" for e in engines)
+    return name.startswith(("coli_cuda", "coli_hip")) and any(e != "nemochonk" for e in engines)
 
 
 def package_backends(backends, engines):
