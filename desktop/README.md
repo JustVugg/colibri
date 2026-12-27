@@ -54,9 +54,11 @@ tunnel to a server on another machine works the same way.
 
 ## Logs
 
-The page's server writes to `colibri-desktop-ui.log` in the system's temporary
-directory. The colibri server it starts writes where `coli start` always does
-(`coli logs`).
+The page's server writes to `ui.log` in the window's folder for this run: on Linux
+`$XDG_RUNTIME_DIR/colibri-desktop/<process id>` (else `~/.cache/colibri-desktop/<process id>`),
+on macOS `$TMPDIR/colibri-desktop/<process id>`, on Windows `%TEMP%\colibri-desktop\<process id>`.
+The folder is the user's alone (mode 0700 on Linux and macOS); an update waits in it too. The
+colibri server it starts writes where `coli start` always does (`coli logs`).
 
 ## In the release archives
 

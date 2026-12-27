@@ -70,16 +70,129 @@ fn py_command(py: &Path) -> Command {
     cmd
 }
 
+static RUN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Whether `dir` is this user's alone: a folder (not a link) no one else may read, write or
+/// enter, in which this program can write, which another user's folder with that mode would
+/// not let it do.
+#[cfg(unix)]
+fn private(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return false;
+    }
+    let probe = dir.join(format!(".probe-{}", std::process::id()));
+    let ok = File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+#[cfg(not(unix))]
+fn private(dir: &Path) -> bool {
+    dir.is_dir()
+}
+
+/// The folder of this user's own where the window keeps its runs' files. A file of a fixed or
+/// guessable name in a temp folder every user shares (/tmp on Linux) could be made first by
+/// another user, and then read as this program's (#3616, #3620). On Linux $XDG_RUNTIME_DIR's
+/// colibri-desktop, else the user's cache folder's, mode 0700; on macOS $TMPDIR's, the user's
+/// own; on Windows %TEMP%'s, the user's own. Where none is, a folder of a new name in the temp
+/// folder, made here.
+fn user_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if let Some(run) = env::var_os("XDG_RUNTIME_DIR") {
+            bases.push(run.into());
+        }
+        if cfg!(target_os = "macos") {
+            bases.push(env::temp_dir());
+        }
+        match env::var_os("XDG_CACHE_HOME") {
+            Some(cache) if Path::new(&cache).is_absolute() => bases.push(cache.into()),
+            _ => {
+                if let Some(home) = env::var_os("HOME") {
+                    let sub = if cfg!(target_os = "macos") {
+                        "Library/Caches"
+                    } else {
+                        ".cache"
+                    };
+                    bases.push(PathBuf::from(home).join(sub));
+                }
+            }
+        }
+        for base in bases.into_iter().filter(|b| b.is_absolute()) {
+            let _ = fs::create_dir_all(&base);
+            let dir = base.join("colibri-desktop");
+            let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+            if private(&dir) {
+                return dir;
+            }
+        }
+        let tmp = env::temp_dir();
+        for i in 0..64u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let dir = tmp.join(format!(
+                "colibri-desktop-{}-{nanos:x}{i}",
+                std::process::id()
+            ));
+            if fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() && private(&dir) {
+                return dir;
+            }
+        }
+        tmp.join(format!("colibri-desktop-{}", std::process::id()))
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = env::temp_dir().join("colibri-desktop");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+}
+
+/// This run's folder in user_dir, by process id (one left by a run of an earlier boot with the
+/// same id is emptied); the folders of runs older than a week go.
+fn run_dir() -> &'static Path {
+    RUN_DIR.get_or_init(|| {
+        let base = user_dir();
+        let week = Duration::from_secs(7 * 24 * 3600);
+        if let Ok(entries) = fs::read_dir(&base) {
+            for e in entries.flatten() {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > week);
+                if old && e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        let dir = base.join(std::process::id().to_string());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+}
+
 /// The file the page's server writes the port of a model it launched to, and
 /// whether closing the window stops it (ui/app.py, COLIBRI_DESKTOP_OWNED).
 fn owned_file() -> PathBuf {
-    env::temp_dir().join(format!("colibri-desktop-owned-{}.json", std::process::id()))
+    run_dir().join("owned.json")
 }
 
 /// The folder an update waits in (ui/app.py's update_install): the installer, the
 /// script that puts it in place, and ready.json last, which this program watches for.
 fn update_dir() -> PathBuf {
-    env::temp_dir().join(format!("colibri-desktop-update-{}", std::process::id()))
+    run_dir().join("update")
 }
 
 /// What installed this program, for the page's update: the kind of installer and
@@ -109,6 +222,9 @@ fn installed() -> Option<(&'static str, PathBuf)> {
 /// runs once this program has closed, with this program's id to wait for.
 fn run_update() {
     let dir = update_dir();
+    if !private(&dir) {
+        return;
+    }
     let Ok(text) = fs::read_to_string(dir.join("ready.json")) else {
         return;
     };
@@ -362,7 +478,7 @@ fn health(base: &str, any_server: bool) -> Option<bool> {
 /// Runs `coli ARGS` to the end, its output in a file and the process in the
 /// shared state meanwhile, so that closing the window can kill it.
 fn coli_run(state: &State, py: &Path, coli: &Path, args: &[&str]) -> Option<(bool, String)> {
-    let out_path = env::temp_dir().join(format!("colibri-desktop-coli-{}.txt", std::process::id()));
+    let out_path = run_dir().join("coli.txt");
     let out = File::create(&out_path).ok()?;
     let err = out.try_clone().ok()?;
     let mut cmd = py_command(py);
@@ -515,12 +631,16 @@ fn ui_port() -> Option<u16> {
 }
 
 fn ui_log() -> PathBuf {
-    env::temp_dir().join("colibri-desktop-ui.log")
+    run_dir().join("ui.log")
 }
 
 fn spawn_ui(py: &Path, server: &Path, port: u16, backend: &str) -> std::io::Result<Child> {
-    let out = File::create(ui_log())?;
-    let err = out.try_clone()?;
+    // the page's server starts without its log where the log cannot be written
+    let log = File::create(ui_log()).and_then(|f| f.try_clone().map(|g| (f, g)));
+    let (out, err) = match log {
+        Ok((f, g)) => (Stdio::from(f), Stdio::from(g)),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     let mut cmd = py_command(py);
     cmd.arg(server)
         .args([

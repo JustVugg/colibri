@@ -10359,8 +10359,12 @@ class _QueueHeartbeat:
             if self.done.is_set():
                 return
             try:
-                self.handler._send_stream_headers(self.request_id)
-                self.handler._early_stream = True
+                # the 200 and the headers go out once: a request that waits again on a stream already open (the
+                # retry after a context compaction, the summary itself) only beats on it, or a second status line
+                # would land inside the event stream (#3575)
+                if not (getattr(self.handler, "_early_stream", False) or getattr(self.handler, "_sse", False)):
+                    self.handler._send_stream_headers(self.request_id)
+                    self.handler._early_stream = True
                 self._beat()
             except OSError:
                 return   # the client left: the queue's cancelled() sees it
@@ -12789,7 +12793,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if image is None and len(prompt) >= 256:
                         self.server.note_prompt_size(prompt, {"prompt_tokens": used})
                     exceeded = error
-            moved = self._compact(body, messages, lead, conversation, keys, done, summary, render)
+            # a stream already open (the first try waited in the queue) gets its comments through the summary too
+            with self._queue_heartbeat(request_id, bool(getattr(self, "_early_stream", False))):
+                moved = self._compact(body, messages, lead, conversation, keys, done, summary, render)
             if moved is None:
                 if isinstance(exceeded, APIError):
                     raise exceeded

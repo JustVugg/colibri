@@ -3806,6 +3806,8 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal, int de
 }
 
 #if !defined(_WIN32)
+#include <poll.h>
+#include <netinet/tcp.h>
 /* Expert-worker protocol. Headers use network-order u32 values; activation
  * bytes remain raw little-endian f32, matching the native engine ABI. One
  * request contains the routed batch-union for a layer.
@@ -3847,6 +3849,49 @@ static int cluster_shared_on(void){
  * shared expert, else v1 -- the default stays v1 bytes. */
 static uint32_t cluster_version_for(int shared){
     return (g_cluster_act!=COLI_ACT_F32||shared)?COLI_CLUSTER_VERSION_ACT:COLI_CLUSTER_VERSION;
+}
+/* CLUSTER_TIMEOUT: the seconds one of the cluster's messages (a request, a layer's reply) may stall before that is an
+ * error, on the coordinator and on a worker (default 120, as GLM53_CLUSTER_TIMEOUT). Nothing waits without one but a
+ * worker between two requests of its coordinator, a serve's wait for its next prompt being the coordinator's own; a
+ * peer gone without closing (power, cable) is found by TCP keepalive in about two of them (#3571). */
+static int cluster_timeout_s(void){
+    static int seconds=0;
+    if(!seconds){ const char *e=getenv("CLUSTER_TIMEOUT"); const int g=e&&*e?atoi(e):0; seconds=g>0?g:120; }
+    return seconds;
+}
+static void cluster_socket_opts(int fd){
+    int yes=1; const int idle=cluster_timeout_s(), every=idle/4>0?idle/4:1, count=3;
+    struct timeval tv={idle,0};
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&yes,sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&idle,sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    setsockopt(fd,IPPROTO_TCP,TCP_KEEPALIVE,&idle,sizeof(idle));   /* macOS */
+#endif
+#ifdef TCP_KEEPINTVL
+    setsockopt(fd,IPPROTO_TCP,TCP_KEEPINTVL,&every,sizeof(every));
+#endif
+#ifdef TCP_KEEPCNT
+    setsockopt(fd,IPPROTO_TCP,TCP_KEEPCNT,&count,sizeof(count));
+#endif
+    (void)every; (void)count;
+}
+/* The worker between two requests: a connection that has sent nothing yet gives way to the next one waiting to be
+ * accepted (a client that connected and said nothing held the worker from the real coordinator, #3571); one that
+ * has waits for its next request as long as it likes. 1: something to read; 0: drop the connection. */
+static int cluster_worker_wait(int listener,int cfd,int established){
+    for(;;){
+        struct pollfd pf[2]={{cfd,POLLIN,0},{listener,POLLIN,0}};
+        const int r=poll(pf,established?1:2,-1);
+        if(r<0){ if(errno==EINTR) continue; return 0; }
+        if(pf[0].revents) return 1;                 /* a request, or the peer gone: the read tells */
+        if(!established&&(pf[1].revents&POLLIN)){
+            fprintf(stderr,"[CLUSTER] dropping a client that sent nothing: another one is connecting\n");
+            return 0;
+        }
+    }
 }
 static int cluster_io(int fd, void *buf, size_t n, int write_mode){
     int send_flags=0;
@@ -3956,6 +4001,7 @@ static int cluster_connect_one(const char *spec, ClusterWorker *out){
         close(fd); fd=-1;
     }
     freeaddrinfo(ai); if(fd<0) return -1;
+    cluster_socket_opts(fd);
     out->fd=fd;
     size_t hostlen=strlen(copy); if(hostlen>=sizeof(out->host)) hostlen=sizeof(out->host)-1;
     memcpy(out->host,copy,hostlen); out->host[hostlen]=0;
@@ -4248,17 +4294,24 @@ static int cluster_worker_run(const char *snap,int port,int ebits,int dbits){
     int nr_layers=m.c.n_layers+1; ESlot *cache=calloc((size_t)nr_layers,sizeof(ESlot));
     for(int i=0;i<nr_layers;i++) cache[i].eid=-1;
     WorkerShared *shq=calloc((size_t)nr_layers,sizeof(*shq));
-    int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){perror("cluster worker socket");return 1;}
+    /* CLUSTER_WORKER_BIND: the address to listen on (a private network's, say); every interface by default */
+    const char *bind_host=getenv("CLUSTER_WORKER_BIND"); if(bind_host&&!*bind_host) bind_host=NULL;
+    char service[16]; snprintf(service,sizeof(service),"%d",port);
+    struct addrinfo hint={0},*found=NULL; hint.ai_family=bind_host?AF_UNSPEC:AF_INET; hint.ai_socktype=SOCK_STREAM; hint.ai_flags=AI_PASSIVE;
+    if(getaddrinfo(bind_host,service,&hint,&found)||!found){ fprintf(stderr,"[CLUSTER] cannot resolve bind address %s\n",bind_host?bind_host:"*"); return 1; }
+    int fd=socket(found->ai_family,found->ai_socktype,found->ai_protocol); if(fd<0){perror("cluster worker socket");freeaddrinfo(found);return 1;}
     int yes=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
-    struct sockaddr_in addr={0}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_ANY); addr.sin_port=htons((uint16_t)port);
-    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))||listen(fd,4)){perror("cluster worker bind/listen");return 1;}
-    fprintf(stderr,"[CLUSTER] expert worker listening on 0.0.0.0:%d (disk-backed, cache=%d/layer, protocol v%u/v%u)\n",
-            port,nr_layers,COLI_CLUSTER_VERSION,COLI_CLUSTER_VERSION_ACT);
+    if(bind(fd,found->ai_addr,found->ai_addrlen)||listen(fd,4)){perror("cluster worker bind/listen");freeaddrinfo(found);return 1;}
+    freeaddrinfo(found);
+    fprintf(stderr,"[CLUSTER] expert worker listening on %s:%d (disk-backed, cache=%d/layer, protocol v%u/v%u)\n",
+            bind_host?bind_host:"0.0.0.0",port,nr_layers,COLI_CLUSTER_VERSION,COLI_CLUSTER_VERSION_ACT);
     for(;;){
         int cfd=accept(fd,NULL,NULL); if(cfd<0){if(errno==EINTR)continue;break;}
+        cluster_socket_opts(cfd);
+        int established=0;                          /* a request (or a v2 hello) came on this connection */
         for(;;){
             char magic[8]; uint32_t v,ver,act=COLI_ACT_F32,layer,D,I,n;
-            if(cluster_io(cfd,magic,8,0)) break;
+            if(!cluster_worker_wait(fd,cfd,established)||cluster_io(cfd,magic,8,0)) break;
             if(memcmp(magic,COLI_CLUSTER_MAGIC,8)||cluster_u32(cfd,&ver,0)){ close(cfd); cfd=-1; break; }
             if(ver!=COLI_CLUSTER_VERSION&&ver!=COLI_CLUSTER_VERSION_ACT){
                 fprintf(stderr,"[CLUSTER] worker speaks protocol v%u and v%u; refusing a v%u request\n",
@@ -4280,12 +4333,14 @@ static int cluster_worker_run(const char *snap,int port,int ebits,int dbits){
                 if(cluster_io(cfd,(void*)COLI_CLUSTER_MAGIC,8,1)||cluster_u32(cfd,&v,1)) break;
                 v=act; if(cluster_u32(cfd,&v,1)) break;
                 v=0; if(cluster_u32(cfd,&v,1)||cluster_u32(cfd,&v,1)) break;
+                established=1;
                 continue;
             }
             uint32_t nmax=ver==COLI_CLUSTER_VERSION_ACT?COLI_CLUSTER_ITEMS_MAX:64;
             if(D!=(uint32_t)m.c.hidden||I!=(uint32_t)m.c.moe_inter||layer>=(uint32_t)nr_layers||n<1||n>nmax){
                 close(cfd); cfd=-1; break;
             }
+            established=1;
             /* v2: the batch rows once, then each item names its rows by index and
              * the worker gathers; v1: each item carries its rows. */
             uint32_t S=0; float *xb=NULL;
@@ -4295,9 +4350,14 @@ static int cluster_worker_run(const char *snap,int port,int ebits,int dbits){
                 if(cluster_act_recv(cfd,act,xb,S,D)){ free(xb); close(cfd); cfd=-1; break; }
             }
             ClusterRequestItem *items=calloc(n,sizeof(*items)); int bad=0;
+            /* v2's items name rows of the batch, and each gets its own copy: their rows together are bounded by
+             * what a batch routes, every row to topk experts and the shared one, or a header of 65 items of S rows
+             * each had the worker fill n x S x D floats from one batch (#3571). v1's items bring their own rows. */
+            const uint64_t most=(uint64_t)S*(uint64_t)((m.c.topk>0?m.c.topk:1)+1); uint64_t rows_in=0;
             for(uint32_t j=0;j<n;j++){
                 uint32_t eid,nr;
                 if(cluster_u32(cfd,&eid,0)||cluster_u32(cfd,&nr,0)||nr<1||nr>65536||(xb&&nr>S)||
+                   (xb&&(rows_in+=nr)>most)||
                    (eid==COLI_CLUSTER_EID_SHARED ? (ver!=COLI_CLUSTER_VERSION_ACT||m.c.n_shared<1)
                                                  : eid>=(uint32_t)m.c.n_experts)){bad=1;break;}
                 items[j].eid=eid==COLI_CLUSTER_EID_SHARED?-1:(int)eid; items[j].nr=(int)nr; items[j].inputs=falloc((int64_t)nr*D);

@@ -6804,6 +6804,28 @@ class QueueHeartbeatTest(unittest.TestCase):
             self.assertIn(b'"code": "queue_timeout"', got)
             self.assertNotIn(b"data: [DONE]", got)
 
+    def test_a_second_wait_on_an_open_stream_only_beats(self):
+        """#3575: the retry after a context compaction waits in the queue again on the stream its first wait opened
+        (and the summary runs on it): that heartbeat sends no second status line, only its comments."""
+        class Handler:
+            def __init__(self, open_already):
+                self.wfile, self.opened, self._early_stream = io.BytesIO(), 0, open_already
+
+            def _send_stream_headers(self, request_id):
+                self.opened += 1
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.02):
+            for open_already, status_lines in ((False, 1), (True, 0)):
+                with self.subTest(open_already=open_already):
+                    handler = Handler(open_already)
+                    with openai_server._QueueHeartbeat(handler, "r", 0.01):
+                        time.sleep(0.15)
+                    sent = handler.wfile.getvalue()
+                    self.assertEqual((handler.opened, sent.count(b"HTTP/1.1")), (status_lines, status_lines))
+                    self.assertIn(b": waiting in the queue", sent)
+                    self.assertTrue(handler._early_stream)
+
     def test_a_request_not_streamed_waits_as_before(self):
         with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
             server = self._server()

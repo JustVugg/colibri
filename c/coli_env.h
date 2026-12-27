@@ -94,7 +94,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 typedef struct {
     const char *name;
     unsigned char type;
-    unsigned short engines;
+    unsigned int engines;
     unsigned char flags;
     const char *replacement;   /* non-NULL only for CE_DEPRECATED */
 } ColiEnvVar;
@@ -118,8 +118,9 @@ static const ColiEnvVar coli_env_table[] = {
     {"CLEF_RECORDS", CE_STR, CE_QWEN, 0, NULL},
     {"CLEF_TOKENIZE", CE_STR, CE_QWEN, 0, NULL},
     {"CLUSTER_SHARED", CE_INT, CE_COLIBRI, 0, NULL},
+    {"CLUSTER_TIMEOUT", CE_INT, CE_COLIBRI | CE_DSV41, 0, NULL},
     {"CLUSTER_WORKERS", CE_STR, CE_COLIBRI | CE_GLM53 | CE_DSV41, CE_LAUNCHER, NULL},
-    {"CLUSTER_WORKER_BIND", CE_STR, CE_GLM53, 0, NULL},
+    {"CLUSTER_WORKER_BIND", CE_STR, CE_COLIBRI | CE_GLM53 | CE_DSV41, 0, NULL},
     {"CLUSTER_WORKER_CACHE", CE_INT, CE_DSV41, 0, NULL},
     {"CLUSTER_WORKER_PORT", CE_STR, CE_COLIBRI | CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLIBRI_CGROUP_ROOT", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
@@ -1634,13 +1635,13 @@ static int coli_env_is_ours(const char *n) {
 }
 
 /* Each engine bit's binary name, for the messages: every CE_* a row uses has one. */
-static const struct { unsigned short bit; const char *name; } coli_env_owners[] = {
+static const struct { unsigned int bit; const char *name; } coli_env_owners[] = {
     {CE_COLIBRI, "colibri"}, {CE_KIMI, "kimi_k3"}, {CE_INKLING, "inkling"},
     {CE_OLMOE, "olmoe"}, {CE_DSV4, "deepseek-v4"}, {CE_QWEN, "qwen36"},
     {CE_GLM53, "glm53"}, {CE_QWEN38, "qwen38"}, {CE_DSV41, "deepseek-v41"},
     {CE_QWENIMAGE, "qwenimage"}, {CE_MIMO, "mimo"}, {CE_LAYA, "laya"},
     {CE_GLINER, "gliner_decide"}, {CE_HY4, "hy4_flash"}, {CE_ERGO, "ergo"},
-    {CE_NEMOCHONK, "nemochonk"}};
+    {CE_NEMOCHONK, "nemochonk"}, {CE_QWEN3ASR, "qwen3_asr"}};
 
 /* A numeric variable's value is meant for it when it reads as a number: Windows sets TEMP to its
  * temporary folder in every process, which is not the old temperature knob (the engines ignore a
@@ -1661,7 +1662,7 @@ static int coli_env_meant(const ColiEnvVar *v, const char *value) {
  * and for anyone who wants the guarantee.
  *
  * Returns the number of problems found. */
-static int coli_env_check(unsigned short self, const char *name) {
+static int coli_env_check(unsigned int self, const char *name) {
     int bad = 0, strict = getenv("COLI_ENV_STRICT") && atoi(getenv("COLI_ENV_STRICT"));
     char **envp = COLI_ENVIRON;
     for (char **e = envp; e && *e; e++) {
@@ -1703,7 +1704,7 @@ static int coli_env_check(unsigned short self, const char *name) {
 
 /* Every variable this engine reads, its type, and whether it is set right now.
  * Answers "is my export actually reaching the engine" without a debugger. */
-static void coli_env_dump(unsigned short self, const char *name) {
+static void coli_env_dump(unsigned int self, const char *name) {
     const char *enabled = getenv("COLI_ENV_DUMP");
     if (!enabled || !atoi(enabled)) return;
     int n = 0;

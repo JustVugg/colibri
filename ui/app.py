@@ -39,6 +39,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -812,6 +813,16 @@ def update_install():
     return update_view()
 
 
+def _private_folder(folder):
+    """The update's folder, made this user's alone: the window runs a script from it once it has closed (#3616).
+    One that is not a folder, is another user's or that others may write in is refused."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise RuntimeError(f"{folder}: not a folder of this user's alone, so the update does not go there")
+
+
 def _update_run(kind, target, folder):
     import setup_components as sc
     import setup_download
@@ -828,7 +839,7 @@ def _update_run(kind, target, folder):
             raise RuntimeError(f"{name!r}: not a plain file name")
         spec = {"size": int(inst["bytes"]), "sha256": inst["sha256"]}
         UPDATE.update(version=newest, total=spec["size"])
-        os.makedirs(folder, exist_ok=True)
+        _private_folder(folder)
         dest = os.path.join(folder, name)
         source = base.rstrip("/") + "/" + name
         if source.startswith(("http://", "https://")):

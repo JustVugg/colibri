@@ -4142,11 +4142,26 @@ static int att_scan(int a, int b, int all) {
     return got;
 }
 
-/* the input's visual lines (their first bytes) and the cursor's line and column */
-static int in_layout(int w, int *starts, int maxl, int *crow, int *ccol) {
+/* the first bytes of the input's visual lines, as many as it has: a paste of a long log is wanted (#3484), and
+   a fixed 256 drew every line past the 256th on it and moved the cursor on the wrong ones (#3576) */
+static int *in_ls, in_lcap, in_l0;
+static int in_lpush(int n, int at) {   /* line n starts at byte at; 0 when there is no memory for it */
+    if (n >= in_lcap) {
+        int cap = in_lcap ? in_lcap * 2 : 256;
+        int *g = (int *)realloc(in_ls, (size_t)cap * sizeof *g);
+        if (!g) return 0;
+        in_ls = g;
+        in_lcap = cap;
+    }
+    in_ls[n] = at;
+    return 1;
+}
+
+/* the input's visual lines (*starts: their first bytes) and the cursor's line and column */
+static int in_layout(int w, const int **starts, int *crow, int *ccol) {
     int n = 1, col = 0;
-    starts[0] = 0;
     *crow = *ccol = 0;
+    if (!in_lpush(0, 0)) { *starts = &in_l0; return 1; }
     const char *s = inb;
     for (;;) {
         int i = (int)(s - inb);
@@ -4154,20 +4169,21 @@ static int in_layout(int w, int *starts, int maxl, int *crow, int *ccol) {
         if (!*s) break;
         if (*s == '\n') {
             s++;
-            if (n < maxl) starts[n++] = (int)(s - inb);
+            if (in_lpush(n, (int)(s - inb))) n++;
             col = 0;
             continue;
         }
         const char *p = s;
         int cw = wcw(u8next(&p));
         if (col + cw > w) {
-            if (n < maxl) starts[n++] = i;
+            if (in_lpush(n, i)) n++;
             col = 0;
             if (i == incur) { *crow = n - 1; *ccol = 0; }
         }
         col += cw;
         s = p;
     }
+    *starts = in_ls;
     return n;
 }
 
@@ -4203,7 +4219,8 @@ static int in_x, in_y, in_w = 1, in_top, in_rows;
 
 /* the input's byte at visual line r, column col (the character there, or the line's end) */
 static int in_at(int r, int col) {
-    int starts[256], crow, ccol, n = in_layout(in_w, starts, 256, &crow, &ccol);
+    const int *starts;
+    int crow, ccol, n = in_layout(in_w, &starts, &crow, &ccol);
     if (r < 0) return 0;
     if (r >= n) return inlen;
     int a = starts[r], b = r + 1 < n ? starts[r + 1] : inlen, i = a, c = 0;
@@ -4219,7 +4236,8 @@ static int in_at(int r, int col) {
 }
 /* the cursor a visual line up or down in the input, at its column: 0 on its first or last line */
 static int in_vmove(int d) {
-    int starts[256], crow, ccol, n = in_layout(in_w, starts, 256, &crow, &ccol);
+    const int *starts;
+    int crow, ccol, n = in_layout(in_w, &starts, &crow, &ccol);
     if (ccol >= in_w) { crow++; ccol = 0; }
     if (crow + d < 0 || crow + d >= n) return 0;
     incur = in_at(crow + d, ccol);
@@ -4712,8 +4730,9 @@ static void draw_main(int x0, double t) {
     }
 
     /* from the bottom: the status line, the input box, the activity line */
-    int starts[256], crow, ccol, iw = pr - px - 3;
-    int n = in_layout(iw, starts, 256, &crow, &ccol);
+    const int *starts;
+    int crow, ccol, iw = pr - px - 3;
+    int n = in_layout(iw, &starts, &crow, &ccol);
     if (ccol >= iw) { crow++; ccol = 0; }
     int lines = n > crow + 1 ? n : crow + 1, rows = lines < 6 ? lines : 6;
     int top = crow - rows + 1 > 0 ? crow - rows + 1 : 0;

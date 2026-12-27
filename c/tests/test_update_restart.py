@@ -263,5 +263,45 @@ class ShimHandOver(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(home, "terminal.next")))
 
 
+@unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "the Windows colibri command")
+class ShimHandOverWindows(unittest.TestCase):
+    def test_a_home_with_any_name_and_exit_75(self):
+        """install.ps1's colibri.cmd, written as the installer writes it (ASCII), under a folder whose name has an
+        accent and Chinese letters: it finds its home from its own place, so the name never goes through the ASCII
+        file or cmd's code page (#3567), and it still swaps a staged terminal in and launches again"""
+        with open(os.path.join(REPO, "install.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        start = text.index('$shim = @"\n') + len('$shim = @"\n')
+        shim = text[start:text.index('\n"@', start)]
+        self.assertNotIn("$", shim, "nothing of the installer's is written into it")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "Jos\u00e9 \u6d4b\u8bd5", "colibri")
+            bindir, log = os.path.join(home, "bin"), os.path.join(tmp, "log.txt")
+            for which, body in (("terminal", 'echo old %COLIBRI_SHIM% %*>> "%LOG%"\r\n'
+                                             'echo %COLI_SETUP_HOME%>> "%LOG%"\r\n'
+                                             'if "%1"=="update" (xcopy /e /i /q "%NEXT%" "%COLI_SETUP_HOME%\\terminal.next" > nul & exit /b 75)\r\n'
+                                             "exit /b 0\r\n"),
+                                ("next", 'echo new %*>> "%LOG%"\r\nexit /b 0\r\n')):
+                where = os.path.join(home if which == "terminal" else tmp, which, "bin")
+                os.makedirs(where)
+                with open(os.path.join(where, "colibri.cmd"), "w", encoding="ascii", newline="") as f:
+                    f.write("@echo off\r\n" + body)
+            os.makedirs(bindir)
+            ps = os.path.join(tmp, "write.ps1")
+            with open(ps, "w", encoding="utf-8-sig") as f:
+                f.write("$shim = @\"\n" + shim + "\n\"@\nSet-Content -Path $args[0] -Value $shim -Encoding ASCII\n")
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps,
+                            os.path.join(bindir, "colibri.cmd")], check=True)
+            env = dict(os.environ, LOG=log, NEXT=os.path.join(tmp, "next"))
+            rc = subprocess.run(["cmd", "/c", os.path.join(bindir, "colibri.cmd"), "update"], env=env).returncode
+            self.assertEqual(rc, 0)
+            with open(log, encoding="mbcs", errors="replace") as f:
+                lines = [l.strip() for l in f.read().splitlines() if l.strip()]
+            self.assertEqual(lines[0], "old 2 update")
+            self.assertEqual(lines[-1], "new launch --again")
+            self.assertFalse(os.path.exists(os.path.join(home, "terminal.next")))
+            self.assertTrue(os.path.isfile(os.path.join(home, "terminal", "bin", "colibri.cmd")))
+
+
 if __name__ == "__main__":
     unittest.main()
