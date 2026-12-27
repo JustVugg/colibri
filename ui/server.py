@@ -21,7 +21,7 @@ import argparse, hmac, ipaddress, json, os, secrets, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import agents, docs, responses_shim, web   # noqa: E402
+import agents, docs, mcp as remote_mcp, responses_shim, web   # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROXIED = ("/v1/", "/health", "/profile", "/experts", "/power")
@@ -52,6 +52,7 @@ class Handler(BaseHTTPRequestHandler):
     allow_remote = False     # let a peer on another machine use the page-only routes (--allow-remote-ui)
     api_key = ""             # gateway API key (COLI_API_KEY); never sent to the browser (#2063)
     session_token = secrets.token_urlsafe(32)   # per-process HttpOnly cookie token for local dashboard loads
+    mcp = None               # ui/mcp.py: remote MCP servers (tokens stay server-side)
 
     def _gateway_key(self):
         if self.api_key:
@@ -313,6 +314,68 @@ class Handler(BaseHTTPRequestHandler):
         code, obj = self.models.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
         return self._json(code, obj)
 
+    def _mcp(self, path):
+        """remote MCP servers (ui/mcp.py): only for this page on this machine; tokens never
+        leave the server. The browser sees statuses, tools and enabled toggles only."""
+        post = self.command == "POST"
+        if not self._local_ok(post):
+            self.close_connection = True   # a body may be unread
+            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+        if self.mcp is None:
+            return self._json(404, {"error": "MCP non disponibile"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > (1 << 20):
+            self.close_connection = True
+            return self._json(413, {"error": "richiesta troppo grande"})
+        raw = self.rfile.read(n) if n else b""
+
+        def payload():
+            if not raw:
+                return {}
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                raise ValueError("JSON non valido")
+            if not isinstance(obj, dict):
+                raise ValueError("richiesta non valida")
+            return obj
+
+        try:
+            if path == "/mcp/servers" and self.command == "GET":
+                return self._json(200, {"servers": self.mcp.list_servers()})
+            if path == "/mcp/chat-tools" and self.command == "GET":
+                return self._json(200, {"tools": self.mcp.chat_tools()})
+            if path == "/mcp/call" and self.command == "POST":
+                req = payload()
+                return self._json(200, self.mcp.call(req.get("name"), req.get("arguments")))
+            if path == "/mcp/servers" and self.command == "POST":
+                req = payload()
+                view = self.mcp.add_server(req.get("name"), req.get("url"), req.get("token") or "")
+                return self._json(201, {"server": view})
+            parts = path.strip("/").split("/")
+            if len(parts) >= 3 and parts[0] == "mcp" and parts[1] == "servers":
+                sid = urllib.parse.unquote(parts[2])
+                if len(parts) == 3 and self.command == "DELETE":
+                    return self._json(200, self.mcp.remove_server(sid))
+                if len(parts) == 4 and self.command == "POST":
+                    action = parts[3]
+                    if action == "connect":
+                        return self._json(200, {"server": self.mcp.connect(sid)})
+                    if action == "disconnect":
+                        return self._json(200, {"server": self.mcp.disconnect(sid)})
+                    if action == "tool":
+                        req = payload()
+                        view = self.mcp.set_tool(sid, req.get("name"), bool(req.get("enabled")))
+                        return self._json(200, {"server": view})
+            return self._json(404, {"error": "no such route"})
+        except KeyError:
+            return self._json(404, {"error": "server MCP non trovato"})
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except Exception as e:   # noqa: BLE001 - keep internals and tokens out of the reply
+            self.log_error("mcp route failed: %s", type(e).__name__)
+            return self._json(500, {"error": "errore del server MCP"})
+
     def _doc(self):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
@@ -340,6 +403,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._origin_refused()
         if path == "/doc/extract" and self.command == "POST":
             self._doc()
+        elif path == "/mcp" or path.startswith("/mcp/"):
+            self._mcp(path)
         elif path.startswith("/web/") and self.command == "GET":
             self._web(path)
         elif path == "/v1/responses" and self.command == "POST":
@@ -485,6 +550,11 @@ def main():
     Handler.allow_remote = a.allow_remote_ui
     Handler.api_key = os.environ.get("COLI_API_KEY") or ""
     Handler.session_token = secrets.token_urlsafe(32)
+    try:
+        Handler.mcp = remote_mcp.Manager()
+    except Exception as e:   # noqa: BLE001 - a UI without the MCP page still runs
+        print("colibri UI: no MCP servers (%s)" % type(e).__name__, file=sys.stderr)
+        Handler.mcp = None
     if a.allow_remote_ui and a.host.strip("[]").lower() not in LOOPBACK:
         print("WARNING: --allow-remote-ui: any machine that can reach %s:%d can download and switch models and "
               "open agents here, with no key" % (a.host, a.port), file=sys.stderr)

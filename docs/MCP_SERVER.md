@@ -6,7 +6,8 @@ it, and start, check and stop the server through tool calls instead of shell
 commands. It is the same code `coli setup` runs (`c/setup_flow.py`), written
 with the Python standard library only: nothing to install beyond Python 3.10.
 
-The shell path for assistants without MCP is [AI_SETUP.md](AI_SETUP.md).
+The shell path for assistants without MCP is [AI_SETUP.md](AI_SETUP.md). The other direction,
+connecting the chat UI to external remote MCP servers, is [MCP_CLIENT.md](MCP_CLIENT.md).
 
 ## Run it
 
