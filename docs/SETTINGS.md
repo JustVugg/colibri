@@ -42,6 +42,18 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `speedtest` | Speed test of the running model (or `--model` on a server of its own): a report with nothing private in it, to paste into a performance issue (`--full`, `--port`). Also `/benchmark` in the chat page and in `coli chat`. See [benchmarking.md](benchmarking.md). |
 | `import <gguf>` | Make a colibrì model directory from a GGUF you already have (`--out`, `--mode link\|copy`). See [gguf.md](gguf.md). |
 | `convert` | Convert an FP8 repo to a colibrì int4 snapshot. |
+| `launch [MODEL]` | Choose or start a model, set it up, and open the terminal monitor. |
+| `connect [APP]` | Print a client's settings for the running model. Use `--write` to configure a supported client. |
+| `monitor` | Open the terminal monitor for the running model. |
+| `presets [ACTION] [NAME]` | List saved launches, show one, or delete one (`list`, `show`, `delete`). |
+| `key [PRESET]` | Print the API key for the running model or a saved launch. |
+| `models [ACTION] [NAME]` | List, inspect, remove, or move locally stored models. |
+| `downloads` | Show the progress and speed of the model download in progress. |
+| `components [ACTION]` | List installed engine packages, verify their files, or plan which packages fit this machine (`list`, `verify`, `plan`). |
+| `update` | Update the installed terminal and engine packages. Use `--check` to check for updates only. |
+| `complete SHELL` | Print a completion script for `bash`, `zsh`, `fish`, or `powershell`. |
+
+The terminal commands from `launch` through `complete` are available in the full CLI. The slim Docker image omits them.
 
 ### Common flags (all subcommands)
 
