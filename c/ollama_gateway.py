@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -1142,16 +1143,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
               file=sys.stderr, flush=True)
 
     # ---- the child
-    def _child(self, method, path, body=None, stream=False, timeout=600.0):
-        """A request to the child; (status, headers, response) with the body unread when stream."""
+    def _child(self, method, path, body=None, stream=False):
+        """A request to the child; (status, headers, response) with the body unread when stream.
+        No read timeout: without stream the engine answers once the whole reply is generated, which
+        takes as long as it takes on a slow machine. An engine that dies closes the connection."""
         headers = dict(self.server.manager._headers())
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = Request(self.server.manager.base + path, data=data, method=method, headers=headers)
         try:
-            resp = urlopen(req, timeout=timeout)
+            resp = urlopen(req, timeout=None)
             return resp.status, resp.headers, resp
         except HTTPError as e:
             return e.code, e.headers, e
+        except (HTTPException, OSError) as error:
+            raise self._engine_failed(error)
+
+    @staticmethod
+    def _engine_failed(error):
+        """The engine's connection failed before the reply began. Not to be taken for the client's
+        (do_POST reads a ConnectionResetError as "client gone" and sends nothing)."""
+        timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+        return GatewayError(504 if timed_out else 502, f"the engine did not answer: {error}")
 
     def _model_entry(self, body):
         name = body.get("model") or body.get("name") or self.server.default_model or self.server.manager.current
@@ -1348,7 +1360,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             st, obj = openai_error_to_ollama(status, err_body)
             raise GatewayError(st, obj["error"])
         if not stream:
-            reply = json.loads(resp.read().decode("utf-8", "replace"))
+            try:
+                data = resp.read()
+            except (HTTPException, OSError) as error:
+                raise self._engine_failed(error)
+            reply = json.loads(data.decode("utf-8", "replace"))
             out = openai_reply_to_ollama(reply, entry["name"], started, generate=generate,
                                          think_in_content=self.server.think_in_content, load_seconds=load_seconds)
             self._send(200, out)
@@ -1429,7 +1445,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             headers["Authorization"] = f"Bearer {self.server.manager.api_key}"
         req = Request(m.base + self.path, data=data, method=self.command, headers=headers)
         try:
-            resp = urlopen(req, timeout=600)
+            # a POST generates: no read timeout, as in _child
+            resp = urlopen(req, timeout=None if self.command == "POST" else 600)
         except HTTPError as e:
             resp = e
         except (URLError, OSError) as error:

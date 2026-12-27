@@ -5,7 +5,9 @@ import os
 import sys
 import threading
 import unittest
-from urllib.error import HTTPError
+from http.client import IncompleteRead, RemoteDisconnected
+from unittest import mock
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -318,6 +320,34 @@ class GatewayAttached(unittest.TestCase):
         self.assertIs(gw.apply_think_default_openai(body, None), body)
         explicit = {"messages": [], "reasoning_effort": "none"}
         self.assertIs(gw.apply_think_default_openai(explicit, "low"), explicit)
+
+    def test_a_generation_has_no_read_timeout(self):
+        """Without stream nothing arrives until the reply is complete, however long that takes."""
+        messages = [{"role": "user", "content": "hi"}]
+        for path, body in (("/api/chat", {"messages": messages}), ("/api/generate", {"prompt": "hi"}),
+                           ("/v1/chat/completions", {"messages": messages})):
+            with self.subTest(path=path), mock.patch.object(gw, "urlopen", wraps=gw.urlopen) as opened:
+                st, _ = self._post(path, dict(body, model="test-model", stream=False))
+                self.assertEqual(st, 200)
+                sent = [c for c in opened.call_args_list if c.args[0].get_method() == "POST"]
+                self.assertEqual([c.kwargs["timeout"] for c in sent], [None])
+
+    def test_a_failed_engine_is_an_error_not_silence(self):
+        failures = ((TimeoutError("timed out"), 504), (URLError(TimeoutError("timed out")), 504),
+                    (RemoteDisconnected("closed"), 502), (URLError(ConnectionRefusedError("refused")), 502))
+        for path in ("/api/chat", "/api/generate"):
+            body = {"model": "test-model", "prompt": "hi", "messages": [{"role": "user", "content": "hi"}], "stream": False}
+            for error, status in failures:
+                with self.subTest(path=path, error=error), mock.patch.object(gw.GatewayHandler, "_log"), \
+                        mock.patch.object(gw.EngineManager, "ensure"), mock.patch.object(gw, "urlopen", side_effect=error):
+                    st, reply = self._post(path, body)
+                    self.assertEqual(st, status)
+                    self.assertIn("the engine did not answer", reply["error"])
+            response = mock.Mock(status=200, headers={})
+            response.read.side_effect = IncompleteRead(b"{")
+            with self.subTest(path=path, error="cut off"), mock.patch.object(gw.GatewayHandler, "_log"), \
+                    mock.patch.object(gw.EngineManager, "ensure"), mock.patch.object(gw, "urlopen", return_value=response):
+                self.assertEqual(self._post(path, body)[0], 502)
 
     def test_unknown_model(self):
         st, body = self._post("/api/chat", {"model": "other", "messages": [{"role": "user", "content": "hi"}], "stream": False})
