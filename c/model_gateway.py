@@ -199,48 +199,143 @@ def default_backend_provider(supervisor):
     return provider
 
 
-class _CancelHook:
-    """Run registered abort callbacks once cancellation is requested.
+class _InterruptibleSocket(socket.socket):
+    """Non-blocking socket whose reads/writes wake promptly on cancellation.
 
-    A blocked upstream read cannot observe the cancellation event by itself,
-    so the monitor fires this hook to shut the upstream socket down.
+    Windows does not interrupt a blocking recv() when another thread calls
+    shutdown(), so a stalled child could pin the proxy thread and its lease
+    until the upstream timeout. Every operation polls with select() and checks
+    the cancellation event, which behaves identically on POSIX and Windows.
     """
 
-    def __init__(self, cancel_event):
-        self._cancel = cancel_event
-        self._lock = threading.Lock()
-        self._callbacks = []
-        self._fired = False
+    def __init__(self, family, socktype, proto, cancel_event, poll_interval):
+        super().__init__(family, socktype, proto)
+        self._cancel_event = cancel_event
+        self._poll_interval = max(0.005, float(poll_interval or 0.05))
+        self._op_timeout = None
+        super().settimeout(0.0)
 
-    def register(self, callback):
-        with self._lock:
-            if not self._fired and not self._cancel.is_set():
-                self._callbacks.append(callback)
-                return
-        self._invoke(callback)
+    def settimeout(self, value):
+        self._op_timeout = value
 
-    def fire(self):
-        with self._lock:
-            self._fired = True
-            callbacks, self._callbacks = self._callbacks, []
-        for callback in callbacks:
-            self._invoke(callback)
+    def gettimeout(self):
+        return self._op_timeout
 
-    @staticmethod
-    def _invoke(callback):
+    def setblocking(self, flag):
+        self._op_timeout = None if flag else 0.0
+
+    def connect(self, address):
+        if self._cancel_event.is_set():
+            raise ConnectionAbortedError("request cancelled")
+        op_timeout = self._op_timeout
+        super().settimeout(op_timeout)
         try:
-            callback()
-        except Exception:
-            pass
+            super().connect(address)
+        finally:
+            super().settimeout(0.0)
+
+    def _deadline(self):
+        if self._op_timeout is None:
+            return None
+        return time.monotonic() + float(self._op_timeout)
+
+    def _wait(self, writable, deadline):
+        while True:
+            if self._cancel_event.is_set():
+                return False
+            if deadline is None:
+                wait = self._poll_interval
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                wait = min(self._poll_interval, remaining)
+            try:
+                if writable:
+                    _, ready, _ = select.select([], [self], [], wait)
+                else:
+                    ready, _, _ = select.select([self], [], [], wait)
+            except (OSError, ValueError):
+                if self._cancel_event.is_set():
+                    return False
+                raise
+            if ready:
+                return True
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        if self._cancel_event.is_set():
+            return 0
+        deadline = self._deadline()
+        while True:
+            if self._cancel_event.is_set():
+                return 0
+            try:
+                return super().recv_into(buffer, nbytes, flags)
+            except (BlockingIOError, InterruptedError):
+                pass
+            if not self._wait(False, deadline):
+                return 0
+
+    def send(self, data, flags=0):
+        if self._cancel_event.is_set():
+            raise ConnectionAbortedError("request cancelled")
+        deadline = self._deadline()
+        while True:
+            if self._cancel_event.is_set():
+                raise ConnectionAbortedError("request cancelled")
+            try:
+                return super().send(data, flags)
+            except (BlockingIOError, InterruptedError):
+                pass
+            if not self._wait(True, deadline):
+                raise ConnectionAbortedError("request cancelled")
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data)
+        if view.ndim != 1 or view.itemsize != 1:
+            view = memoryview(view.tobytes())
+        sent = 0
+        total = len(view)
+        while sent < total:
+            count = self.send(view[sent:], flags)
+            if count <= 0:
+                raise ConnectionResetError("upstream send made no progress")
+            sent += count
 
 
-def _shutdown_socket(sock):
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
+class _InterruptibleHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection over _InterruptibleSocket, cancelled by an Event."""
+
+    def __init__(self, host, port, *, timeout, cancel_event, poll_interval):
+        super().__init__(host, port, timeout=timeout)
+        self._cancel_event = cancel_event
+        self._poll_interval = poll_interval
+
+    def connect(self):
+        last_error = None
+        addresses = socket.getaddrinfo(
+            self.host, self.port, 0, socket.SOCK_STREAM)
+        for family, socktype, proto, _canonname, address in addresses:
+            sock = _InterruptibleSocket(
+                family, socktype, proto, self._cancel_event,
+                self._poll_interval)
+            try:
+                sock.settimeout(self.timeout)
+                sock.connect(address)
+            except OSError as exc:
+                last_error = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if self._cancel_event.is_set():
+                    raise
+                continue
+            self.sock = sock
+            return
+        if last_error is not None:
+            raise last_error
+        raise OSError(f"no upstream address for {self.host!r}")
 
 
 def _is_sse_done_line(line):
@@ -256,18 +351,12 @@ def _is_sse_done_line(line):
 class _DisconnectMonitor(threading.Thread):
     """Watch the downstream socket for EOF and set the cancellation event."""
 
-    def __init__(self, sock, cancel_event, interval=0.05, cancel_hook=None):
+    def __init__(self, sock, cancel_event, interval=0.05):
         super().__init__(name="gateway-disconnect-monitor", daemon=True)
         self._sock = sock
         self._cancel = cancel_event
-        self._hook = cancel_hook
         self._interval = max(0.01, float(interval or 0.05))
         self._stop_event = threading.Event()
-
-    def _trigger_cancel(self):
-        self._cancel.set()
-        if self._hook is not None:
-            self._hook.fire()
 
     def run(self):
         while not self._stop_event.is_set() and not self._cancel.is_set():
@@ -275,7 +364,7 @@ class _DisconnectMonitor(threading.Thread):
                 readable, _, _ = select.select(
                     [self._sock], [], [], self._interval)
             except (OSError, ValueError):
-                self._trigger_cancel()
+                self._cancel.set()
                 return
             if not readable:
                 continue
@@ -286,10 +375,10 @@ class _DisconnectMonitor(threading.Thread):
             except (BlockingIOError, InterruptedError):
                 continue
             except (OSError, ValueError):
-                self._trigger_cancel()
+                self._cancel.set()
                 return
             if data == b"":
-                self._trigger_cancel()
+                self._cancel.set()
                 return
             self._stop_event.wait(self._interval)
 
@@ -752,10 +841,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _proxy(self, path, model_id, raw_body):
         supervisor = self.server.supervisor
         cancel = threading.Event()
-        hook = _CancelHook(cancel)
         monitor = _DisconnectMonitor(
-            self.connection, cancel, self.server.disconnect_poll_interval,
-            cancel_hook=hook)
+            self.connection, cancel, self.server.disconnect_poll_interval)
         monitor.start()
         lease = None
         conn = None
@@ -826,16 +913,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                              self.server.retry_after_model_load})
                 return
 
-            conn = http.client.HTTPConnection(
+            conn = _InterruptibleHTTPConnection(
                 self.server.upstream_host, port,
-                timeout=self.server.upstream_timeout)
+                timeout=self.server.upstream_timeout,
+                cancel_event=cancel,
+                poll_interval=self.server.disconnect_poll_interval)
             headers = self._upstream_headers(child_key)
             try:
                 conn.request("POST", path, body=raw_body, headers=headers)
-                upstream_sock = conn.sock
-                # A blocked read or getresponse() must be interrupted when the
-                # downstream client leaves; shutdown wakes it on all platforms.
-                hook.register(lambda: _shutdown_socket(upstream_sock))
                 response = conn.getresponse()
             except (TimeoutError, socket.timeout):
                 if cancel.is_set():

@@ -899,9 +899,48 @@ class ProxyTest(GatewayTestBase):
                    message="terminal [DONE] did not release the lease")
         self.assertEqual(lease.release_calls, 1)
 
+    def test_disconnect_while_waiting_for_response_headers_releases_lease(self):
+        request_seen = threading.Event()
+        upstream_closed = threading.Event()
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+
+        def responder(handler, body):
+            request_seen.set()
+            # Never send response headers: the gateway blocks in getresponse()
+            # (the shape of a child queued behind a stalled engine turn).
+            try:
+                handler.connection.settimeout(5.0)
+                if handler.connection.recv(1) == b"":
+                    upstream_closed.set()
+            except OSError:
+                upstream_closed.set()
+            hold.wait(5.0)
+
+        self.add_upstream(responder)
+        self.start_gateway(upstream_timeout=10.0)
+        sock = raw_post(self.port, "/v1/chat/completions",
+                        b'{"model": "model-a"}',
+                        {"Authorization": "Bearer edge-secret",
+                         "Content-Type": "application/json"})
+        self.assertTrue(request_seen.wait(3.0))
+        lease = self.supervisor.leases[0]
+        cancel = self.supervisor.acquire_calls[0][1]
+        self.assertFalse(lease.released)
+        sock.close()
+        wait_until(lambda: cancel.is_set(), timeout=2.0,
+                   message="downstream disconnect did not set cancellation")
+        wait_until(lambda: lease.released, timeout=2.0,
+                   message="waiting for headers did not release the lease")
+        self.assertTrue(upstream_closed.wait(2.0),
+                        "upstream was not closed after disconnect")
+        self.assertEqual(lease.release_calls, 1)
+
     def test_disconnect_during_blocked_read_closes_upstream_and_releases_lease(self):
         first_sent = threading.Event()
         upstream_closed = threading.Event()
+        hold = threading.Event()
+        self.addCleanup(hold.set)
 
         def responder(handler, body):
             handler.close_connection = True
@@ -913,13 +952,17 @@ class ProxyTest(GatewayTestBase):
             handler.wfile.flush()
             first_sent.set()
             # Block with no further upstream data so the gateway is stuck in
-            # read1() until cancellation shuts the upstream socket down.
+            # read1() until cancellation interrupts it. Keep the child socket
+            # open after seeing the gateway close it: a Windows shutdown alone
+            # does not wake the blocked read, so the lease must release without
+            # waiting for this handler to finish.
             try:
                 handler.connection.settimeout(5.0)
                 if handler.connection.recv(1) == b"":
                     upstream_closed.set()
             except OSError:
                 upstream_closed.set()
+            hold.wait(5.0)
 
         self.add_upstream(responder)
         self.start_gateway(upstream_timeout=10.0)
