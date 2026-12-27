@@ -452,6 +452,13 @@ class Handler(BaseHTTPRequestHandler):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
         if not self._local_ok(False) or self.headers.get("X-Colibri-UI") != "1":
+            # a small body is read before the refusal, as _bench does: a connection closed with bytes unread is
+            # reset by the system and the client loses the 403 (Windows CI, ConnectionAbortedError)
+            size = (self.headers.get("Content-Length") or "0").strip()
+            if size.isdigit() and int(size) <= 1 << 20 and not self.headers.get("Transfer-Encoding"):
+                self.rfile.read(int(size))
+            else:
+                self.close_connection = True
             return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
         n = responses_shim.body_length(self)
         if n is None:

@@ -184,6 +184,9 @@ class ServerRouteTest(unittest.TestCase):
     def test_other_pages_and_hosts_are_refused(self):
         self.assertEqual(self.post(b"x", ui=False)[0], 403)
         self.assertEqual(self.post(b"x", host="evil.example:%d" % self.port)[0], 403)
+        # a body the refusal does not need is still read: unread bytes reset the connection under the answer
+        for _ in range(20):
+            self.assertEqual(self.post(b"x" * 262144, ui=False)[0], 403)
 
     def test_a_file_it_cannot_read_is_a_400(self):
         code, d = self.post(b"\xd0\xcf\x11\xe0", name="vecchio.doc")
