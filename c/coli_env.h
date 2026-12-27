@@ -78,6 +78,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 #define CE_HY4      0x2000
 #define CE_ERGO     0x4000
 #define CE_NEMOCHONK 0x8000
+#define CE_QWEN3ASR  0x10000
 /* CE_ALL is retained for declarations shared by the original four engines.
  * New rows use explicit engine masks derived from their actual call sites. */
 #define CE_ALL      (CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE)
@@ -631,6 +632,10 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_VK_IDX_WINDOW", CE_BOOL, CE_GLM53, 0, NULL},
     {"COLI_VK_IMPORT", CE_INT, CE_QWEN, 0, NULL},
     {"COLI_VK_KDA_ROWS", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_VK_KEEPALIVE", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_VK_KEEPALIVE_FAM", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_VK_KEEPALIVE_IDLE_MS", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_VK_KEEPALIVE_N", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_VK_KV16", CE_STR, CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_INKLING | CE_GLM53, 0, NULL},
     {"COLI_VK_KV_BLOCK", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO, 0, NULL},
     {"COLI_VK_KV_COLD", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO, 0, NULL},
@@ -1279,6 +1284,14 @@ static const ColiEnvVar coli_env_table[] = {
     {"QWEN36_PROMPT_ROWS", CE_INT, CE_QWEN, 0, NULL},
     {"QWEN36_QPACK", CE_PATH, CE_QWEN, 0, NULL},
     {"QWEN36_QPACK_SLOTS", CE_INT, CE_QWEN, 0, NULL},
+    {"QWEN3_ASR_AUDIO_EMB", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_LAYER0", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_TIMING", CE_BOOL, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DEBUG_TOPK", CE_INT, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP_LAST_HIDDEN", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_DUMP_LAYERS", CE_STR, CE_QWEN3ASR, 0, NULL},
+    {"QWEN3_ASR_ROPE_THETA", CE_STR, CE_QWEN3ASR, 0, NULL},
     {"QWENIMAGE_ORACLE_TAG", CE_STR, CE_QWENIMAGE, 0, NULL},
     {"QWENIMAGE_PRINT_TOKENS", CE_STR, CE_QWENIMAGE, 0, NULL},
     {"QWENIMAGE_PROF", CE_STR, CE_QWENIMAGE, 0, NULL},
@@ -1497,7 +1510,7 @@ static int coli_env_is_ours(const char *n) {
     static const char *const prefixes[] = {
         "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "INK2_", "GLM53_", "G53_",
         "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_",
-        "HY4_", "ML4_", "PILOT_", "NC_", "NCM_"
+        "HY4_", "ML4_", "PILOT_", "NC_", "NCM_", "QWEN3_ASR_"
     };
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
         if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return 1;

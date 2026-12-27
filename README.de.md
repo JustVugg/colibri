@@ -258,6 +258,7 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
 | **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
+| **Qwen3-ASR** | 1.7B, 0.6B | speech to text: Whisper-style audio encoder + Qwen3 decoder, served at `POST /v1/audio/transcriptions` (qwen3_asr, BF16 safetensors / Q8_0 GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 
@@ -401,7 +402,7 @@ Qwen3.8-Flash-Next, Qwen3.6 mit den Modellen, die es ausführt, OLMoE und die
 Entscheidungs-Engines (Laya, GLiNER2.5-Decide). Unter Windows ist die
 CUDA-Engine eine eigene DLL ([windows.md](docs/windows.md)), und jedes Release liefert
 sie bereits gebaut mit: `colibri-<version>-windows-x86_64-cuda.zip` enthält
-`coli_cuda.dll` (Karten mit Compute Capability 8.0 oder neuer) und die Engines colibri,
+`coli_cuda.dll` (Karten mit Compute Capability 7.5 oder neuer) und die Engines colibri,
 glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya und gliner_decide, die sie laden, mit den CUDA-DLLs von DeepSeek V4. Entpacke
 es über das Hauptarchiv, dann wählt die Einrichtung CUDA.
 
@@ -779,6 +780,7 @@ daher sind die Befehle für jedes Modell gleich:
 ./coli plan  --model /nvme/qwen36          # where the model will live: VRAM, RAM, disk
 ./coli doctor --model /nvme/qwen36         # read-only check: is everything ready?
 ./coli tune  --model /nvme/qwen36          # measure and save this machine's fastest safe settings
+./coli speedtest                           # speed test of the running model: a report to paste into an issue
 ./coli import /nvme/Flint-UD-Q4_K_XL.gguf  # a GGUF: writes Flint-UD-Q4_K_XL.colibri next to it
 ./coli ui                                  # the chat UI alone, next to a running coli serve
 ./coli tui                                 # the full-screen chat in the terminal, with the monitor and the expert map (on a running coli serve, or --model)

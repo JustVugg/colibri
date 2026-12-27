@@ -42,11 +42,12 @@ colibri launch
 | Pictures | a model with a vision tower: on, or text only (the tower is not downloaded) |
 | Parallel requests | how many requests are answered at once |
 | Access | this computer, your network, a Cloudflare quick tunnel or Tailscale; the port (p) and the API key (k) |
+| Tuning | No (the default) starts now; Yes first measures a few engine settings on this computer and keeps one only when it is more than 3% faster with the same text, for this computer and model and every later start (several minutes, the computer busy) |
 | Save | a name for the preset, then Enter launches |
 
 The launch shows its stages with their bars: the engine (the package for your computer, checked against the
 release's signed index), the model (downloaded with resume, a GGUF linked where it lies, nothing converted), the
-settings, the backend measured where two could run, the server, the access. Then the monitor opens on the running
+settings, the backend measured where two could run, the tuning when asked for, the server, the access. Then the monitor opens on the running
 model; leaving it keeps the model serving.
 
 ## The commands
@@ -59,6 +60,7 @@ model; leaving it keeps the model serving.
 | `colibri launch unsloth/Qwen3.6-35B-A3B-GGUF` | any GGUF repository on the Hub |
 | `colibri launch ~/models/my.gguf` | a GGUF you already have, linked where it is |
 | `colibri launch work` | the preset you saved as "work" |
+| `colibri launch qwen4 --tune` | tunes colibri for this computer and model before it serves (the Tuning screen's Yes); a preset does not keep it |
 | `colibri plan qwen4` | what `colibri launch qwen4` would do: the files, the download, the expected speed. Changes nothing |
 | `colibri status` | what is serving, its addresses, the last answer's speed |
 | `colibri stop` | stops the model (and its tunnel) |

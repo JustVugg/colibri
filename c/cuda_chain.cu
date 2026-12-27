@@ -1895,13 +1895,26 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2_pk(const float *__r
 template<int NW, int BC>
 static constexpr size_t cc_pk_smem_bytes() { return ((size_t)2 * BC * (256 + 8) + (size_t)16 * NW * 256) * 2; }
 #if CC_F2_BODY
-/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill) */
+/* 16 bytes global -> shared, asynchronously; src_bytes 0 writes zeros (cp.async's zero fill). cp.async is sm_80's:
+ * below it (sm_75, CC_F2_BODY's floor) the copy is made at once, so the groups' commit and wait have nothing to do. */
 __device__ __forceinline__ void cc_pkp_cp16(void *dst, const void *src, int src_bytes) {
+#if __CUDA_ARCH__ >= 800
     const unsigned s = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(src), "r"(src_bytes));
+#else
+    *reinterpret_cast<uint4 *>(dst) = src_bytes ? *reinterpret_cast<const uint4 *>(src) : make_uint4(0, 0, 0, 0);
+#endif
 }
-__device__ __forceinline__ void cc_pkp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template<int N> __device__ __forceinline__ void cc_pkp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cc_pkp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+template<int N> __device__ __forceinline__ void cc_pkp_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
 #endif
 /* cc_attn_f2_pk on a float16 cache, the same tiles, keys and arithmetic (the same bits): each warp's Q fragments in its
  * registers, read once from q (the same float16 roundings as the staged Q's), and the tiles' keys and values copied as
@@ -6131,17 +6144,24 @@ static int cc_init(int device) {
     g_cur = (int)(c - g_cc);
     return 1;
 }
-static int cc_probe_qwen36_profile_(void) {
-    CcCtx *c = cur();
-    if (!c || !c->up || c->lost) return Q36_GPU_NONE;
-    int profile = Q36_GPU_NONE;
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_device_properties(CcCtx *c, cudaDeviceProp *prop) {
+    if (!c || !c->up || c->lost) return 0;
+    if (cudaGetDeviceProperties(prop, c->device) == cudaSuccess) return 1;
+    (void)cudaGetLastError();
+    return 0;
+}
+static int cc_device_named_(const char *name) {
     cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, c->device) == cudaSuccess)
-        profile = q36_cuda_device_profile(c->major, c->minor, prop.name, prop.totalGlobalMem);
-    else (void)cudaGetLastError();
+    return name && cc_device_properties(cur(), &prop) && !strcmp(prop.name, name);
+}
+static int cc_probe_qwen36_profile_(void) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = cur();
+    cudaDeviceProp prop;
+    if (cc_device_properties(c, &prop))
+        return q36_cuda_device_profile(c->major, c->minor, prop.name, prop.totalGlobalMem);
 #endif
-    return profile;
+    return Q36_GPU_NONE;
 }
 static int cc_select_qwen36_profile(int enable) {
     if (!enable) {
@@ -10436,5 +10456,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_qi_swiglu,
     cc_qi_qkvpost,
     cc_qi_attn,
+    cc_device_named_,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

@@ -863,6 +863,8 @@ typedef struct ColiCudaChainOps {
      * H*128. Both: 1 done, 0 failed, -1 not taken (nothing queued). */
     int  (*qi_qkvpost)(CcBuf *qkv3, size_t qo, CcBuf *pk, CcBuf *pv, CcBuf *prm, int w_off, CcBuf *cs, CcBuf *qkvh, int N, int L, int H, float eps);
     int  (*qi_attn)(CcBuf *qkvh, CcBuf *xh, int N, int L, int H);
+    /* Match the current device's complete runtime name, including the edition. */
+    int (*device_named)(const char *name);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1526,6 +1528,11 @@ static inline int cc_probe_qwen36_profile(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, probe_qwen36_profile) + sizeof t->probe_qwen36_profile
         && t->probe_qwen36_profile ? t->probe_qwen36_profile() : 0;
+}
+static inline int cc_device_named(const char *name) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, device_named) + sizeof t->device_named &&
+           t->device_named && t->device_named(name);
 }
 static inline void cc_set_kernel_mask(unsigned mask) {
     const ColiCudaChainOps *t = cc_ops();

@@ -174,10 +174,12 @@ static int tk_checked_id(const jval *value){
     return (int)value->num;
 }
 
-static void tok_load(Tok *T, const char *path){
+/* A tokenizer.json already in memory (buf of fn bytes, NUL-terminated; tok_load_text frees
+ * it): for an engine whose checkpoint ships vocab.json + merges.txt and assembles the same
+ * document itself (qwen3_asr.c). tok_load below is this on the file's bytes. */
+static void tok_load_text(Tok *T, char *buf, long fn){
     memset(T,0,sizeof(*T));
     tk_build_bytemap(T);
-    long fn; char *buf=tk_read_file(path,&fn);
     jval *root=memchr(buf,0,(size_t)fn) ? NULL : json_parse_checked(buf);
     free(buf);
     if(!root){ fprintf(stderr,"tokenizer.json: malformed JSON\n"); exit(1); }
@@ -322,6 +324,10 @@ static void tok_load(Tok *T, const char *path){
         }
     }
     T->json_root=root;
+}
+static void tok_load(Tok *T, const char *path){
+    long fn; char *buf=tk_read_file(path,&fn);
+    tok_load_text(T, buf, fn);
 }
 
 /* ---------- BPE merges by a heap (bpe_piece, spm_word) ----------

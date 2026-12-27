@@ -144,7 +144,7 @@ The release's `colibri-<version>-windows-x86_64-cuda.zip` has `nemochonk.exe` wi
 `nemochonk_cuda.dll`, the same kernels built by nvcc with MSVC as a library the engine loads at
 start (a MinGW engine cannot link nvcc's objects, as for the other engines' `coli_cuda.dll`), and
 the CUDA runtime beside them; `coli.cmd setup` then picks CUDA for an NVIDIA card of compute
-capability 8.0 and newer. To build them, with the CUDA toolkit and MSVC as in
+capability 7.5 and newer. To build them, with the CUDA toolkit and MSVC as in
 [windows.md](windows.md#nvidia-gpu-optional-via-runtime-dll):
 
 ```
