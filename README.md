@@ -333,6 +333,7 @@ Not sure what fits? [Choose a model for your computer](docs/guide.md#which-model
 | **NVIDIA** GeForce RTX, RTX PRO and data-center cards (CUDA) | Windows, Linux | [CUDA](docs/cuda.md) · [Windows](docs/windows.md) |
 | **Any GPU with Vulkan 1.2**: AMD, Intel, NVIDIA, integrated or discrete | Windows, Linux | [Vulkan](docs/vulkan.md) |
 | **AMD** Radeon and Instinct with ROCm (HIP) | Linux, Windows | [HIP](GPU_BACKENDS.md) |
+| **Intel** Arc Pro B-series, Arc B-series, Data Center GPU Max (SYCL) | Linux | [SYCL](docs/sycl.md) |
 | **Apple Silicon** (Metal) | macOS | [Mac](docs/metal.md) |
 | **NVIDIA DGX Spark** | Linux ARM64 | [DGX Spark](docs/dgx-spark.md) |
 

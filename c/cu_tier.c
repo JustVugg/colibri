@@ -5,6 +5,7 @@
  * "[CUDA]" tag. backend_vulkan.h comes first, so its declarations keep their names, and
  * cu_tier.h before the definitions, so the compiler checks its declarations against them. */
 #ifdef COLI_CUDA
+#include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include <stddef.h>
 #include "backend_vulkan.h"
 #include "cu_tier_ops.h"
@@ -13,7 +14,7 @@
 /* Without the table (a CUDA DLL from before it), the sizes the engines ask before vkt_init
  * answer 0 and the tier stays off. */
 static int cut_none_available(void) { return 0; }
-static const char *cut_none_name(void) { return "no CUDA tier"; }
+static const char *cut_none_name(void) { return "no " COLI_GPU_W " tier"; }
 static size_t cut_none_align(void) { return 256; }
 static size_t cut_none_row_bytes(int fmt, int I) { (void)fmt; (void)I; return 0; }
 static size_t cut_none_scale_count(int fmt, int I, int O, int gs) { (void)fmt; (void)I; (void)O; (void)gs; return 0; }
@@ -166,7 +167,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_wants cut_wants
 #define vkt_warm_report cut_warm_report
 
-#define VKT_TAG "[CUDA]"
+#define VKT_TAG COLI_GPU_TAG
 #define VKT_SPLIT_OK 1   /* the host pool's experts split with the CPU (COLI_VK_HYBRID_SPLIT): xb_issue_split */
 #define VKT_PPART_OK 1   /* partial-pool promotions (COLI_VK_TIER_PROMOTE_PARTIAL): cu_tensor_copy copies down too */
 #ifndef COLI_VULKAN
