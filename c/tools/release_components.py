@@ -41,9 +41,9 @@ C_DIR = os.path.dirname(HERE)
 
 #: The engines a release carries (release.yml's list): each package takes those built.
 ENGINES = ("colibri", "glm53", "inkling", "kimi_k3", "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash",
-           "ergo", "mimo", "nemochonk", "qwenimage", "laya", "gliner_decide", "deepseek_v4")
+           "ergo", "mimo", "nemochonk", "qwenimage", "laya", "gliner_decide", "qwen3_asr", "deepseek_v4")
 #: The engines with no Vulkan path (setup_flow.NO_VULKAN_ENGINES): a package of theirs alone does not list Vulkan
-NO_VULKAN = ("nemochonk",)
+NO_VULKAN = ("nemochonk", "qwen3_asr")
 SCHEMA_VERSION = 1
 
 

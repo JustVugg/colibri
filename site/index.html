@@ -578,9 +578,10 @@ const MODELS=[
  ['Kimi K3 and K3.1 Pro','2.8T','huge',['tools','sparse attention'],'594 GB-1.56 TB','32 GB'],
  ['Laya','decision model','decisions',['System One'],'0.85 GB','1.7 GB'],
  ['GLiNER2.5-Decide','decision model','decisions',['System One'],'1.95 GB','1.9 GB'],
+ ['Qwen3-ASR','1.7B or 0.6B','speech',['speech to text'],'BF16 or Q8_0 GGUF','4.9 GB'],
  ['Clef','Qwen3.8-27B with a decision head','decisions',['System One','chat'],'55 GB','19 GB']];
 let mv='All';
-function showModels(){const V=[['All','All'],['chat','Chat and code'],['vision','Vision'],['pictures','Pictures'],['huge','Huge, from the SSD'],['decisions','Decisions']];
+function showModels(){const V=[['All','All'],['chat','Chat and code'],['vision','Vision'],['pictures','Pictures'],['huge','Huge, from the SSD'],['decisions','Decisions'],['speech','Speech']];
   const rows=MODELS.filter(m=>mv==='All'||m[2]===mv);
   $('mfilter').innerHTML=V.map(([k,l])=>`<button class="${k===mv?'on':''}" data-k="${k}">${l}</button>`).join('')+`<span class="cnt">${rows.length} models</span>`;
   $('mgrid').innerHTML=rows.map(m=>`<div class="mc${m[2]==='huge'?' huge':''}"><b>${m[0]}</b><span class="p">${m[1]}</span><div class="tg">${m[3].map(x=>`<span>${x}</span>`).join('')}</div><div class="z"><span>${m[4]}</span><span>${m[5].endsWith('*')?'measured with '+m[5].slice(0,-1):'RAM from '+m[5]}</span></div></div>`).join('');

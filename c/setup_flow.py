@@ -463,7 +463,7 @@ def package_hint(kinds, os_info=None, platform_name=None):
 VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
 #: The engines with no Vulkan path yet: CUDA on an NVIDIA card, else the CPU. Without this the
 #: setup would build them with VK=1 and announce a Vulkan GPU the engine never uses.
-NO_VULKAN_ENGINES = frozenset({"nemochonk"})
+NO_VULKAN_ENGINES = frozenset({"nemochonk", "qwen3_asr"})
 
 
 def _backend_label(decision):

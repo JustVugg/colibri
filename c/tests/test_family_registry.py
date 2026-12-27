@@ -1237,6 +1237,8 @@ class FamilyRegistryTest(unittest.TestCase):
             # A decision model answers questions; it has no prompt to replay.
             "laya": "hello {world}",
             "gliner_decide": "hello {world}",
+            # speech to text: no chat template, the bare text
+            "qwen3_asr": "hello {world}",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},
