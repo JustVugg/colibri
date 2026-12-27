@@ -324,6 +324,7 @@ int coli_cuda_dn_step(ColiCudaDn *d, ColiCudaTensor *proj, ColiCudaTensor *projz
 #include "../qwen36_cuda_profile.h"
 struct CcBuf { int kind; size_t bytes; float *d; };
 static int fake_chain_up, fake_chain_lost, fake_chain_dev = -1, fake_chain_frames, fake_chain_fail_at, fake_chain_ops, fake_chain_down_copies;
+static int fake_chain_soft_at;   /* the n-th cc_submit fails and the device stays (an op the card refused without an error) */
 static int fake_active_profile;
 static int fake_device_profile = Q36_GPU_L4;
 static unsigned fake_kernel_mask;
@@ -369,6 +370,7 @@ static int fcc_submit(int wait) {
     if (!fcc_ready()) return 0;
     fake_chain_frames++;
     if (fake_chain_fail_at && fake_chain_frames == fake_chain_fail_at) { fake_chain_lost = 1; return 0; }
+    if (fake_chain_soft_at && fake_chain_frames == fake_chain_soft_at) return 0;
     return 1;
 }
 static int fcc_finish(void) { return fcc_ready(); }

@@ -1841,12 +1841,23 @@ static void q38cc_dm_caps_back(Q38CChain *ch, Model *m) {
  * The host's K/V/index rows are canonical, those are not: rebuild them on the CPU by
  * running the `upto` positions the prefix record names (the PLE n-gram history replayed
  * with them), then leave the chain off. */
+/* the stops with the device alive (a frame that failed without a CUDA error: a buffer the card refused, a host share
+ * that never came) and the requests to wait before the next try, as vkc_frame_failed keeps them for the Vulkan chain:
+ * the next request, then 2, 4, ... 64 later (q38cc_retry). A lost device stays lost. */
+static int g_q38cc_soft, g_q38cc_wait;
 static void q38cc_recover(Model *m, int upto) {
     Q38CChain *ch = q38cc_of(m);
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, nl = c->layers;
     int ple = c->ple_layer >= 0 && c->ple_layer < nl;
+    const int was_on = g_cuda_chain;
     g_cuda_chain = 0;
     if (ch) { ch->failed = 1; ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0; q38cc_dm_caps_back(ch, m); }
+    if (ch && was_on && !ch->conv && g_q38_mux_slots <= 1 && !cc_lost() && cc_finish()) {
+        g_q38cc_soft++;
+        g_q38cc_wait = 1 << (g_q38cc_soft - 1 < 6 ? g_q38cc_soft - 1 : 6);
+        fprintf(stderr, "[chain] qwen38: the chain stopped with the device alive (%d so far): the per-matrix path from here, "
+                        "the chain again in %d request%s\n", g_q38cc_soft, g_q38cc_wait, g_q38cc_wait == 1 ? "" : "s");
+    }
     for (int i = 0; i < nl; i++) {
         if (c->is_attn[i]) continue;
         memset(m->DN_rec[i], 0, (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim * sizeof(float));
@@ -1857,8 +1868,8 @@ static void q38cc_recover(Model *m, int upto) {
     if (upto <= 0) return;
     if (m->kvp.tainted || m->kvp.len < upto || !m->kvp.fed)
         q38cc_fatal("the device was lost with a recurrent state its token ids do not describe (an image)");
-    fprintf(stderr, "[chain] qwen38: the device was lost; rebuilding the state of %d positions on the CPU, "
-                    "which runs from here on\n", upto);
+    fprintf(stderr, "[chain] qwen38: %s; rebuilding the state of %d positions on the CPU, which runs from here on\n",
+            cc_lost() ? "the device was lost" : "the chain stopped", upto);
     int *ids = (int *)malloc((size_t)upto * sizeof(int));
     float *hyper = falloc((int64_t)upto * W), *mixed = falloc((int64_t)upto * H);
     float *inject = falloc((int64_t)upto * C), *block = falloc((int64_t)upto * H);
@@ -8638,6 +8649,29 @@ static void q38cc_mux_report(Model *m) {
                     "%llu on the CPU's path; %d conversation%s state on the card, %llu handed over\n",
             g_q38_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
             ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
+}
+/* A request after the chain stopped with the device alive (q38cc_recover): the chain again where the wait is over.
+ * The chain was off for the rest of the process, every later request on the per-matrix path, as after a lost
+ * device; the Vulkan chain has come back since q38c_retry. q38cc_recover left the state on the host and the CPU ran
+ * from there: the rows only the pages' codes held are decoded into the host's (q38cc_host_kv), the mirrors go back to
+ * the card's free memory and the next forward makes them from the host's rows as a parked conversation's are, the
+ * DeltaNet and PLE state go up with it. One conversation; a lost device, or frames that will not finish, stay as
+ * they are. 1: the chain is on again. */
+static int q38cc_retry(Model *m) {
+    Q38CChain *ch = q38cc_of(m);
+    if (g_cuda_chain || !ch || !ch->ok || !ch->failed || !g_q38cc_soft || ch->conv || g_q38_mux_slots > 1 || m->mux_rows) return 0;
+    if (cc_lost()) return 0;
+    if (--g_q38cc_wait > 0) return 0;
+    if (!cc_finish()) return 0;
+    q38cc_host_kv(m);
+    q38cc_mirror_free(ch, &m->c);
+    ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0;
+    ch->park = 0; ch->lz_h = NULL;
+    ch->failed = 0; g_cuda_chain = 1;
+    /* the RAM caches' slots q38cc_recover took back (q38cc_dm_caps_back), where every expert is on the card */
+    if (ch->dm_on && !q38cc_dm_able(ch, m)) { ch->dm_on = 0; q38cc_dm_recheck(m); }
+    fprintf(stderr, "[chain] qwen38: back on the card after its stop (%d so far); the state goes up from the host's\n", g_q38cc_soft);
+    return 1;
 }
 static int q38cc_lost_at;   /* the source line of the step's last failed op (the lost message names it) */
 static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlogits, float *hyper_h,

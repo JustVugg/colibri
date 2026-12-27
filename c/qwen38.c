@@ -3304,6 +3304,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
 #ifdef COLI_VULKAN
     if(lone) q38c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
 #endif
+#ifdef COLI_CUDA
+    if(lone) (void)q38cc_retry(m);   /* the CUDA chain's, the same (q38cc_recover's stop with the device alive) */
+#endif
     q38_pf_mark(NULL,0,0);
     encode_text_n(q->payload,(size_t)q->plen,&ids,&np); /* byte-counted prompt; qwen38 adds no BOS */
     q38_pf_mark("encoded",np,0);

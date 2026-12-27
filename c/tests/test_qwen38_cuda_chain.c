@@ -446,6 +446,83 @@ static int t_mrope_forward(int mode, float *out, int *frames) {   /* the vocabul
     g_cuda_chain=0;
     return ok ? V : 0;
 }
+/* ---- the chain again after a stop with the device alive (q38cc_retry) -------------------------------
+ * A frame that fails without a device error (the fake's fake_chain_soft_at: a submit refused, the device
+ * up) left the chain off for the rest of the process, as a lost device does. q38cc_recover now counts
+ * such a stop and q38cc_retry, which a serve calls at a request's start, brings the chain back: at the
+ * next request after the first stop, two requests after the second. A prompt and seven single tokens:
+ * mode 0 on the CPU, 1 on the chain undisturbed, 2 with a stop in the first and in the third token's
+ * forward and a lost device in the seventh's. out: each forward's last row; where[f]: 1 when forward f
+ * ran through the chain's frames. */
+enum { T_RT_N = 12, T_RT_F = 8 };
+static int t_retry_run(int mode, float *out, int *where, int *notes) {
+    int ids[T_RT_N + T_RT_F];
+    Model m;
+    model_init(&m, "./qwen38_tiny_fp8", 4, 8);
+    m.max_t = 64;
+    ensure_kv(&m);
+    q38_tier_start(&m, 4);
+    q38_trunk_cpu_int8(&m);
+    if (mode && !q38cc_setup(&m, 1)) { q38_model_free(&m); qt_shutdown(); return 0; }
+    g_cuda_chain = mode != 0; g_q38cc_soft = g_q38cc_wait = 0;
+    fake_chain_soft_at = fake_chain_fail_at = 0;
+    for (int r = 0; r < T_RT_N + T_RT_F; r++) ids[r] = 1 + (r * 7) % 23;
+    Q38CChain *ch = q38cc_of(&m);
+    int ok = 1, V = m.c.vocab, nn = 0;
+    for (int f = 0; f < T_RT_F && ok; f++) {
+        const int pos = f ? T_RT_N + f - 1 : 0, S = f ? 1 : T_RT_N;
+        if (mode == 2) {
+            /* a request's start: what q38_serve_start does before its prompt */
+            const int back = q38cc_retry(&m);
+            if (f == 2) notes[nn++] = back == 1 && g_cuda_chain == 1 && !ch->failed;               /* the request after the first stop */
+            if (f == 4) notes[nn++] = back == 0 && g_cuda_chain == 0 && ch->failed;                /* the second stop waits two */
+            if (f == 5) notes[nn++] = back == 1 && g_cuda_chain == 1 && !ch->failed;
+            if (f == 7) notes[nn++] = back == 0 && g_cuda_chain == 0 && ch->failed && fcc_lost();   /* a lost device stays lost */
+            if (f == 1 || f == 3) fake_chain_soft_at = fake_chain_frames + 1;
+            if (f == 6) fake_chain_fail_at = fake_chain_frames + 1;
+        }
+        const int f0 = fake_chain_frames;
+        float *lg = q38_forward(&m, ids + (f ? T_RT_N + f - 1 : 0), S, pos, 1, NULL);
+        fake_chain_soft_at = 0;
+        where[f] = fake_chain_frames - f0 > 0 && g_cuda_chain;
+        if (mode == 2 && (f == 1 || f == 3)) notes[nn++] = !g_cuda_chain && ch->failed && !fcc_lost() && g_q38cc_soft == (f == 1 ? 1 : 2) &&
+                                                         g_q38cc_wait == (f == 1 ? 1 : 2);
+        ok = lg != NULL && V <= 4096;
+        for (int v = 0; ok && v < V; v++) { out[(size_t)f * 4096 + v] = lg[v]; if (!isfinite(lg[v])) ok = 0; }
+        free(lg);
+    }
+    fake_chain_fail_at = 0;
+    q38_model_free(&m); qt_shutdown();
+    g_cuda_chain = 0; g_q38cc_soft = g_q38cc_wait = 0;
+    fake_chain_lost = 0;
+    return ok ? V : 0;
+}
+static void t_retry(void) {
+    printf(" the chain again after a stop with the device alive\n");
+    static float cpu[T_RT_F * 4096], chn[T_RT_F * 4096], rty[T_RT_F * 4096];
+    int w0[T_RT_F] = {0}, w1[T_RT_F] = {0}, w2[T_RT_F] = {0}, notes[8] = {0};
+    const int V = t_retry_run(0, cpu, w0, notes), ok = V > 0 && t_retry_run(1, chn, w1, notes) == V && t_retry_run(2, rty, w2, notes) == V;
+    double dc = 0, dr = 0; int same = 1;
+    for (int f = 0; ok && f < T_RT_F; f++) {
+        int a = 0, b = 0;
+        for (int v = 0; v < V; v++) {
+            const size_t k = (size_t)f * 4096 + v;
+            dc = fmax(dc, fabs((double)chn[k] - cpu[k])); dr = fmax(dr, fabs((double)rty[k] - cpu[k]));
+            if (cpu[k] > cpu[(size_t)f * 4096 + a]) a = v;
+            if (rty[k] > rty[(size_t)f * 4096 + b]) b = v;
+        }
+        same &= a == b;
+    }
+    printf("  logits against the CPU's over %d forwards: the chain undisturbed %.3g, with two stops and a lost device %.3g\n", T_RT_F, dc, dr);
+    int all0 = 1, all1 = 1;
+    for (int f = 0; f < T_RT_F; f++) { all0 &= !w0[f]; all1 &= w1[f]; }
+    tk(ok && all0 && all1, "the CPU's run took no frame, the undisturbed chain's every forward did");
+    tk(ok && notes[0] && notes[2], "a frame refused with the device alive: the chain off, the stop counted, the wait 1 then 2 requests");
+    tk(ok && notes[1] && w2[2], "the request after the first stop: the chain back, its forward through the frames");
+    tk(ok && notes[3] && !w2[4] && notes[4] && w2[5], "after the second stop the next request stays on the CPU, the one after it is the chain's");
+    tk(ok && !w2[1] && !w2[3] && !w2[6] && !w2[7] && notes[5], "the stopped forwards and a lost device's ran on the CPU, and a lost device stays lost");
+    tk(ok && same && dr <= 4 * dc + 1e-5, "every forward's row as near the CPU's as the undisturbed chain's, the same token picked");
+}
 static void t_mrope(void) {
     printf(" a picture's 3D positions on the chain\n");
     static float cpu[4096], chn[4096], flat[4096], chf[4096];
@@ -669,6 +746,7 @@ int main(void) {
     setenv("COLI_CUDA_CHAIN", "1", 1);
     t_forward_captures();
     t_mrope();
+    t_retry();
     fake_chain_frames = 0; fake_chain_fail_at = 0;
     int rc = qwen38_main_unused(4, argv);
     tk(rc == 0, "engine with every layer on the chain stays within the oracle's limits");
