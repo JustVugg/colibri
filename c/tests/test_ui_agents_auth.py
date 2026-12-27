@@ -109,22 +109,30 @@ class KeyCharacters(unittest.TestCase):
                 self.assertIn("chiave API non valida", msg)
                 self.assertEqual(len(_Gateway.seen), before)   # never sent anywhere
 
-    def test_the_scripts_carry_the_key_unchanged(self):
-        env, argv = agents._plan("claude", "wsl", "q38", 65536, self.KEY, self.backend, "http://127.0.0.1:1")
+    def plan(self):
+        return agents._plan("claude", "wsl", "q38", 65536, self.KEY, self.backend, "http://127.0.0.1:1")
+
+    @unittest.skipIf(os.name == "nt", "WSL's home folder is a Linux path")
+    def test_the_wsl_script_carries_the_key_unchanged(self):
+        env, argv = self.plan()
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HOME": home}), mock.patch.object(agents, "ON_WIN", False), \
                     mock.patch.object(agents, "_start", lambda *a: (True, None)):
-                ok, _ = agents._open_wsl("claude", "/usr/bin/claude", argv, env, home, "t", "b", {}, {})
-            self.assertTrue(ok)
-            script = os.path.join(home, ".cache", "colibri-agents", "claude.sh")
-            exports = "".join(line for line in open(script, encoding="utf-8") if line.startswith("export "))
+                ok, msg = agents._open_wsl("claude", "/usr/bin/claude", argv, env, home, "t", "b", {}, {})
+            self.assertTrue(ok, msg)
+            with open(os.path.join(home, ".cache", "colibri-agents", "claude.sh"), encoding="utf-8") as f:
+                exports = "".join(line for line in f if line.startswith("export "))
             out = subprocess.run(["bash", "-c", exports + 'printf %s "$ANTHROPIC_AUTH_TOKEN"'],
                                  capture_output=True, text=True, check=True).stdout
             self.assertEqual(out, self.KEY)
+
+    def test_the_windows_script_carries_the_key_unchanged(self):
+        env, argv = self.plan()
+        with tempfile.TemporaryDirectory() as home:
             with mock.patch.object(agents, "_win_dir", lambda win: ("C:\\T", home)), \
                     mock.patch.object(agents, "_start", lambda *a: (True, None)):
-                ok, _ = agents._open_windows("claude", "C:\\bin\\claude.cmd", argv, env, "C:\\x", "t", "b", {})
-            self.assertTrue(ok)
+                ok, msg = agents._open_windows("claude", "C:\\bin\\claude.cmd", argv, env, "C:\\x", "t", "b", {})
+            self.assertTrue(ok, msg)
             with open(os.path.join(home, "claude.cmd"), encoding="utf-8") as f:
                 self.assertIn('set "ANTHROPIC_AUTH_TOKEN=%s"\n' % self.KEY, f.read())
 
