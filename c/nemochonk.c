@@ -318,7 +318,15 @@ static void load(const char *dir) {
     M.eps = (float)jnum(P, "norm_eps"); M.clamp = (float)jnum(P, "squared_relu_tanh_clamp_scale");
     { jval *ds = json_get(P, "dsa");   /* the sparse attention: NC_DSA_TOPK sets the keys a query keeps (a test at small contexts), 0 full attention */
       if (ds && ds->t == J_OBJ && json_get(ds, "topk")) { M.dsa_topk = jint(ds, "topk"); M.dsa_nh = jint(ds, "n_heads"); M.dsa_hd = jint(ds, "head_dim"); }
-      const char *e = getenv("NC_DSA_TOPK"); if (e) M.dsa_topk = atoi(e); }
+      const char *e = getenv("NC_DSA_TOPK");
+      if (e) {   /* a count of keys; 0 full attention. A negative one or no number read keys before the cache (#3578) */
+          char *end = NULL; const long v = strtol(e, &end, 10);
+          if (end == e || *end || v < 0 || v > INT32_MAX) {
+              fprintf(stderr, "nemochonk: NC_DSA_TOPK=%s: the keys a query keeps, a count (0 = full attention)\n", e); exit(2);
+          }
+          M.dsa_topk = (int)v;
+      }
+      if (M.dsa_topk < 0) { fprintf(stderr, "nemochonk: the container's dsa.topk is %d, not a count\n", M.dsa_topk); exit(2); } }
     jval *moe = json_get(P, "moe"), *g = json_get(P, "gdp");
     M.topk = jint(moe, "num_experts_per_tok"); M.nexp = jint(moe, "num_experts"); M.rscale = (float)jnum(moe, "routed_scale");
     M.gH = jint(g, "n_qk_heads"); M.gdk = jint(g, "qk_head_dim"); M.gdv = jint(g, "v_head_dim"); M.gnh = jint(g, "num_householder");
@@ -1047,7 +1055,9 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
 static const char *g_dir;
 static int g_cuda;   /* SERVE on the card */
 static MistralVision g_ncv; static int g_ncv_tried;
-static struct { float *pix; uint64_t bytes, digest; int gh, gw; } g_img;        /* the IMAGE frame waiting for its SUBMIT */
+static struct { float *pix; uint64_t bytes, digest; int gh, gw; char id[COLI_SERVE_ID_CAP]; } g_img;   /* the IMAGE frame waiting for its SUBMIT */
+/* the waiting picture goes: its request was refused, or another request came (#3568) */
+static void nc_img_drop(void) { free(g_img.pix); g_img.pix = NULL; g_img.id[0] = 0; }
 static struct { float *rows; uint64_t digest; int gh, gw, n; } g_rows;          /* the last picture's rows */
 static uint64_t nc_digest(const void *p, size_t n, int gh, int gw) {           /* FNV-1a over the patches and the grid */
     uint64_t h = 1469598103934665603ull ^ ((uint64_t)gh << 32 | (uint32_t)gw);
@@ -1161,7 +1171,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         ColiServeReadResult rr = coli_serve_read_command(stdin, &prof, &cmd);
         if (rr == COLI_SERVE_READ_EOF) break;
         if (rr == COLI_SERVE_READ_IGNORED) continue;
-        if (rr != COLI_SERVE_READ_OK) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
+        if (rr != COLI_SERVE_READ_OK) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
         if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
         if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {   /* the picture waits for its SUBMIT */
             if (!vision) coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported");
@@ -1171,14 +1181,24 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
                 g_img.bytes = cmd.payload_bytes; g_img.gh = cmd.grid_h; g_img.gw = cmd.grid_w;
                 g_img.pix = (float *)coli_serve_command_take_payload(&cmd);
                 g_img.digest = g_img.pix ? nc_digest(g_img.pix, (size_t)g_img.bytes, g_img.gh, g_img.gw) : 0;
+                snprintf(g_img.id, sizeof g_img.id, "%s", cmd.id);
             }
             coli_serve_command_dispose(&cmd);
             continue;
         }
-        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
-        const int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
-        if (n < 1) { coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
+        if (g_img.pix && strcmp(g_img.id, cmd.id)) {   /* a picture is its own request's only */
+            fprintf(stderr, "nemochonk: the picture of request %s dropped: request %s came instead\n", g_img.id, cmd.id);
+            nc_img_drop();
+        }
+        int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
+        if (n < 1) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
         if (n >= M.ctx) {
+            if (n > M.ctx) {   /* the encode stopped at ctx + 1: the prompt's whole count, for the client (#3578) */
+                int *all = (int *)malloc(((size_t)cmd.payload_bytes + 16) * sizeof(int));
+                if (all) { n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, all, (int)cmd.payload_bytes + 16); free(all); }
+            }
+            nc_img_drop();
             char msg[128]; snprintf(msg, sizeof msg, "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d", n, cmd.max_tokens, M.ctx);
             coli_serve_write_error(stdout, cmd.id, msg); coli_serve_command_dispose(&cmd); continue;
         }
@@ -1187,7 +1207,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         int at = -1; uint64_t dg = 0;   /* this prompt's picture */
         if (g_img.pix) {
             const char *why = nc_place_picture(ids, n, vmap, &at, &dg);
-            free(g_img.pix); g_img.pix = NULL;
+            nc_img_drop();
             if (why) { coli_serve_write_error(stdout, cmd.id, why); coli_serve_command_dispose(&cmd); continue; }
         }
         /* where the state starts: at least the prompt's last token is read again, for its logits. Past a picture
