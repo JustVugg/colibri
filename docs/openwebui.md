@@ -109,6 +109,18 @@ with `OLLAMA_BASE_URL=http://127.0.0.1:11434`, or a bridge network with
 interface (`--host 0.0.0.0` requires `--api-key`, which Open WebUI sends as the Ollama
 connection's key, or `COLI_ALLOW_INSECURE_BIND=1`).
 
+On 127.0.0.1 the gateway answers only requests addressed to this machine (a `Host` of
+`localhost`, `127.0.0.1` or `::1`): a reverse proxy that sends another name needs
+`--allowed-host NAME` (`COLI_ALLOWED_HOSTS`). A web page calling it from a browser sends its
+`Origin`; the gateway's own pages and pages on this machine (`http://localhost:3000`) are
+answered, a page on another site only once `--allowed-origin https://that.site` names it
+(`'*'` any). Programs and server-side clients, Open WebUI's backend among them, send no
+`Origin` and are not affected. A refused request gets 403 with the option to add.
+
+A request for another model waits for the replies the loaded one is generating, then the
+gateway switches; a reply the engine ends early (a timeout, an error) ends with an `error`
+line, not a last line with `done: true`.
+
 ## What is translated
 
 | Ollama | colibri |
