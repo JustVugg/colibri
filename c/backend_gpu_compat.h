@@ -189,6 +189,9 @@ template <typename T> static inline hipError_t coli_hip_host_alloc(T **p, size_t
 #define cudaHostAllocPortable    hipHostMallocPortable   /* cu_xb.cu: the tier's host pool and scratch */
 #define cudaHostAllocWriteCombined hipHostMallocWriteCombined
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaPointerAttributes    hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost       hipMemoryTypeHost
 #define cudaHostRegister         hipHostRegister      /* the qwen36 tier's host pool */
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister       hipHostUnregister
