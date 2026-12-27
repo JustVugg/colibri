@@ -107,6 +107,13 @@ License 2.0 (Copyright contributors to the vLLM project); this repository's
 attribution in its header. The GGUF writer and the tests
 are new Python code.
 
+## LLVM OpenMP runtime (`libomp.dylib`, macOS engine packages)
+
+The macOS engine packages carry the build machine's `libomp.dylib`, the LLVM
+project's OpenMP runtime (https://openmp.llvm.org), with its install name
+changed to load from the package. It is licensed under the Apache License 2.0
+with LLVM Exceptions (https://llvm.org/LICENSE.txt).
+
 ## Intel DPCT helper headers
 
 The files under `c/sycl/include/dpct/` are Intel Corporation's helper

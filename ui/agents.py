@@ -15,7 +15,7 @@ model added (the file copied aside first, nothing else in it touched).
 
 Safety: server.py answers on 127.0.0.1 only and checks Host, Origin and a header of its own
 before it calls launch(). launch() takes an agent from the list below, a model the colibri
-server lists, a folder that exists and an API key of plain characters; nothing from the
+server lists, a folder that exists and an API key of token characters; nothing from the
 request reaches a command line unchecked, and the scripts it writes go to directories of
 this user's own."""
 import json, os, re, shutil, subprocess, sys, threading, time, urllib.error, urllib.request
@@ -30,7 +30,9 @@ AGENTS = [
 ]
 WIRED = {"pi", "codex", "claude", "opencode", "openclaw", "hermes"}   # the ones launch() knows how to point at colibri
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
-KEY_RE = re.compile(r"^[A-Za-z0-9._-]{0,200}$")
+# a key of token characters: base64 (`openssl rand -base64 32`), base64url and hex keys pass (#3577);
+# no whitespace, quote or %: the cmd script's `set "NAME=value"` would read a quote or % as syntax
+KEY_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{0,200}$")
 WINDIR_RE = re.compile(r"^[A-Za-z]:\\[^\"%&|<>^!\r\n]*$")   # nothing cmd would read as syntax
 MACDIR_RE = re.compile(r"^(~|/)[^\x00-\x1f\x7f]*$")   # an absolute path (or ~): the script quotes it
 ON_WIN = os.name == "nt"   # the UI on Windows itself: WSL only through wsl.exe
@@ -344,7 +346,7 @@ def launch(agent, model, folder, key, backend, ui):
     if not isinstance(model, str) or not MODEL_RE.match(model):
         return False, "nome del modello non valido"
     if not isinstance(key, str) or not KEY_RE.match(key):
-        return False, "chiave API non valida (solo lettere, cifre, punto, trattino e trattino basso)"
+        return False, "chiave API non valida (solo lettere, cifre e i caratteri . _ - ~ + / =)"
     models = _models(backend, key)
     if models is None:
         return False, ("il server colibri rifiuta la chiave API: inserisci quella del server (--api-key / COLI_API_KEY)"

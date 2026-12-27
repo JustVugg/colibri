@@ -1956,6 +1956,7 @@ static int nconv, cur, next_id = 1, cur_model;
 
 enum { F_INPUT, F_SIDE };
 static int running = 1, focus = F_INPUT, show_side = 1, show_map = 0, show_reason = 0, scroll, chat_maxscroll;
+static int think = -1;   /* ctrl+t, /think: 1 on, 0 off, sent as enable_thinking; -1 not chosen, nothing sent, the server's default */
 static double t_start, toast_until;
 static char toast_s[200];
 static int del_pending; /* deleting asks first: the conversation's id waiting for enter, or 0 */
@@ -2178,7 +2179,7 @@ static void gen_finish(Conv *c, Msg *m, double t, int stopped) {
     m->toks = gen.toks;
     m->tps = t > gen.t2 && gen.phase == 2 ? gen.toks / (t - gen.t2) : 0;
     m->secs = t - gen.t0;
-    if (gen.phase < 2) m->reason_s = 0;
+    if (gen.phase < 2 && !g_live) m->reason_s = 0;   /* a server's reply that only reasoned keeps its time */
     c->used += gen.toks;
     c->upd = time(NULL);
     gen.on = 0;
@@ -2256,11 +2257,14 @@ static struct {
     char arch[32], gpu_short[48];
     /* the turn the engine is on (live): reading or writing, its rates and counts */
     int lv, lv_writing;
+    int think;   /* the server's default thinking: 1 on, 0 off, 2 the model has no thinking mode, -1 not said (an older server) */
     double lv_tok_now, lv_tok_avg, lv_elapsed, lv_read;
     long lv_prompt, lv_tokens, lv_forwards;
 } ST = {.ok = 1, .sys_ok = 1, .gpu_ok = 1, .tiers_ok = 1, .cores = 16, .kv_slots = 4, .capacity = 4, .max_queue = 8,
         .ctx = 262144, .t_vram = 3072, .t_ram = 2048, .ram_total = 62.6, .vram_total = 24.0, .gpu_power_max = 140,
-        .t_vram_gb = 7.0, .t_ram_gb = 4.7, .arch = "qwen38", .gpu_short = "RTX PRO 4000"};
+        .t_vram_gb = 7.0, .t_ram_gb = 4.7, .arch = "qwen38", .gpu_short = "RTX PRO 4000", .think = -1};
+/* what the next request does: 1 thinks, 0 does not, 2 the model cannot, -1 not known */
+static int think_now(void) { return ST.think == 2 ? 2 : think >= 0 ? think : ST.think; }
 
 static int show_mon, mon_tab, mon_scroll, mon_maxscroll;
 
@@ -2820,7 +2824,9 @@ static void live_send(Conv *c, double t) {
         }
         buf_add(&b, &n, &cap, "}");
     }
-    buf_add(&b, &n, &cap, "]}");
+    buf_add(&b, &n, &cap, "]");
+    if (think >= 0 && ST.think != 2) buf_add(&b, &n, &cap, think ? ",\"enable_thinking\":true" : ",\"enable_thinking\":false");
+    buf_add(&b, &n, &cap, "}");
     gen.on = 1;
     gen.cid = c->id;
     gen.mi = c->n - 1;
@@ -3016,6 +3022,8 @@ static void parse_health(void) {
     char tmp[96];
     ST.ok = 1;
     if (jstr(jget(0, "arch"), tmp, sizeof tmp)) snprintf(ST.arch, sizeof ST.arch, "%.31s", tmp);
+    int th = jget(0, "thinking_default");
+    ST.think = th < 0 || jt[th].type != 'p' ? -1 : js[jt[th].start] == 't' ? 1 : js[jt[th].start] == 'f' ? 0 : 2;
     int sc = jget(0, "scheduler");
     ST.active = (int)jnum(jget(sc, "active"), 0);
     ST.queued = (int)jnum(jget(sc, "queued"), 0);
@@ -3555,7 +3563,9 @@ static int msg_draw(const Conv *c, int mi, int x, int y, int w, int draw, double
             }
             h += th + 1;
         }
-        if (show_reason && m->reason && m->reason_s > 0) {
+        /* a server's reasoning as it arrives (and what a stopped turn had), not only once the answer starts:
+           reason_s is set then. The demo has its text from the start and keeps waiting for it. */
+        if (show_reason && m->reason && (m->reason_s > 0 || (g_live && *m->reason))) {
             md_layout(m->reason, w - 2, ST_DIM);
             if (draw)
                 for (int i = 0; i < vln; i++) {
@@ -4260,6 +4270,7 @@ static const Cmd CMDS[] = {
     {"Monitor: CPU, GPU, memoria, turni", "Monitor: CPU, GPU, memory, turns", "F2", "monitor", 10},
     {"Mappa degli esperti", "Expert map", "ctrl+e", "experts", 3},
     {"Mostra il ragionamento", "Show the reasoning", "ctrl+r", "reasoning", 4},
+    {"Fai ragionare il modello: sì o no", "Model thinking: on or off", "ctrl+t", "think", 16},
     {"Copia l'ultima risposta", "Copy the last answer", "ctrl+y", "copy", 12},
     {"Copia l'ultimo blocco di codice", "Copy the last code block", "ctrl+k", "code", 13},
     {"Conversazioni a lato", "Conversations sidebar", "ctrl+b", "sidebar", 5},
@@ -4374,6 +4385,11 @@ static void copy_last(int code) {
 
 static void retry_last(double t);
 static void switch_conv(int to);
+static void think_toggle(void) {
+    if (think_now() == 2) { toast(T("Questo modello non ha il ragionamento", "This model has no thinking mode")); return; }
+    think = think_now() != 1;
+    toast(think ? T("Ragionamento del modello acceso", "Model thinking on") : T("Ragionamento del modello spento", "Model thinking off"));
+}
 /* command i of CMDS, from the palette or from the input's /name */
 static void cmd_run(int i) {
     pal.open = 0;
@@ -4385,6 +4401,7 @@ static void cmd_run(int i) {
     case 2: pal_open(1); break;
     case 3: show_map = !show_map; break;
     case 4: show_reason = !show_reason; break;
+    case 16: think_toggle(); break;
     case 5: show_side = !show_side; break;
     case 6: IT = !IT; toast(T("Lingua: italiano", "Language: English")); break;
     case 7: running = 0; break;
@@ -5150,6 +5167,7 @@ static void on_key(const Key *k, double t) {
             show_reason = !show_reason;
             toast(show_reason ? T("Ragionamento visibile", "Reasoning shown") : T("Ragionamento nascosto", "Reasoning hidden"));
             break;
+        case 't': think_toggle(); break;
         case 'l': full_redraw = 1; break;
         case 'j': if (focus == F_INPUT) in_insert('\n'); break;
         case 'u': inlen = incur = 0; inb[0] = 0; break;
@@ -5286,7 +5304,7 @@ int main(int argc, char **argv) {
                    "                 (default: a picture when the terminal draws sixel)\n"
                    "  --version      the version\n\n"
                    "  enter send, ctrl+j (shift+enter, alt+enter) new line, ctrl+p commands, /name a command,\n"
-                   "  ctrl+n new conversation, ctrl+e expert map, ctrl+r reasoning, ctrl+b sidebar,\n"
+                   "  ctrl+n new conversation, ctrl+e expert map, ctrl+r reasoning, ctrl+t thinking, ctrl+b sidebar,\n"
                    "  tab conversations, F2 or ctrl+o monitor, esc stop, pgup/pgdn scroll, ctrl+q quit\n", COLI_VERSION);
             return strcmp(argv[i], "--help") && strcmp(argv[i], "-h") ? 2 : 0;
         }

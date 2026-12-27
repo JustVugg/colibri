@@ -37,7 +37,7 @@
             "description": "A JSON completion or an SSE stream when `stream` is true.",
             "headers": {
               "x-colibri-queue-wait-ms": {
-                "description": "Milliseconds spent waiting for the engine admission queue.",
+                "description": "Milliseconds spent waiting for the engine admission queue. Absent on a stream that opened while it waited (`COLI_QUEUE_HEARTBEAT_S`).",
                 "schema": { "type": "number" }
               }
             },

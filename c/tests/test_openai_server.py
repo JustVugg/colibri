@@ -3943,6 +3943,15 @@ class HTTPTest(unittest.TestCase):
         self.addCleanup(caught.exception.close)
         self.assertEqual(caught.exception.code, 401)
 
+    def test_health_says_whether_a_request_that_names_no_thinking_thinks(self):
+        for arch, flavor, env, expected in (("qwen36", None, "0", False), ("qwen36", None, "1", True),
+                                            ("mimo", None, "0", True), ("inkling", None, "0", False),
+                                            ("olmoe", None, "1", None), ("qwen36", "qwen3_coder", "1", None)):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                 patch.object(openai_server, "ARCH", arch), patch.object(openai_server, "CHAT_FLAVOR", flavor), \
+                 patch.dict(os.environ, {"COLI_THINK": env}), self.request("/health") as response:
+                self.assertIs(json.load(response)["thinking_default"], expected)
+
     def test_health_reports_scheduler_and_kv_slots(self):
         with self.request("/health") as response:
             health = json.load(response)

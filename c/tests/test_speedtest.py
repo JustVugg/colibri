@@ -1,7 +1,9 @@
 """coli speedtest against a stand-in server: the numbers it reports, and that the report and
 the issue link carry nothing that names the machine or its owner."""
+import importlib.util
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -9,6 +11,7 @@ import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
 
@@ -136,6 +139,31 @@ class SpeedtestTest(unittest.TestCase):
                                                 "output layer": 5, "other": 15})
         self.assertEqual(report["peak"]["vram_gb"], 5.5)
         self.assertEqual((report["model"]["id"], report["model"]["arch"]), ("qwen-test", "qwen38"))
+
+    def test_a_server_on_another_machine_is_refused(self):
+        # coli chat --attach http://gpu-box:8000, then /benchmark: the report would put this
+        # machine's CPU, RAM and GPU next to the other machine's speed
+        resolve, gpu_box = socket.getaddrinfo, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.10", 0))]
+        for base in ("http://192.0.2.10:8000", "http://[2001:db8::1]:8000", "http://gpu-box:8000"):
+            with mock.patch.object(speedtest.Server, "get", side_effect=AssertionError("asked " + base)), \
+                    mock.patch.object(socket, "getaddrinfo",
+                                      side_effect=lambda host, *a, **k: gpu_box if host == "gpu-box" else resolve(host, *a, **k)), \
+                    self.assertRaisesRegex(speedtest.NotThisMachine, "on this machine"):
+                speedtest.run(base, progress=lambda message: None)
+        # loopback, and the addresses a serve on one of this machine's interfaces listens on
+        for base in ("http://localhost:8000", "http://127.0.0.1:8000", "http://127.0.0.2:8000",
+                     "http://[::1]:8000", "http://LOCALHOST:8000/", "http://0.0.0.0:8000"):
+            self.assertTrue(speedtest.on_this_machine(base), base)
+
+    def test_chat_mentions_the_cache_unless_the_test_was_refused(self):
+        # /benchmark in coli chat says the engine's cache was used when print_speedtest returns True:
+        # not after a refusal, which sent nothing, but after a test that stopped partway
+        loader = SourceFileLoader("coli_speedtest", str(Path(__file__).resolve().parent.parent / "coli"))
+        coli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(coli)
+        for error, used_cache in ((speedtest.NotThisMachine("elsewhere"), False), (OSError("dropped"), True)):
+            with mock.patch.object(speedtest, "run", side_effect=error), mock.patch.object(coli, "print", create=True):
+                self.assertIs(coli.print_speedtest("http://127.0.0.1:8000", None, False), used_cache)
 
     def test_full_run_goes_as_deep_as_the_context(self):
         report = self.run_test(full=True)

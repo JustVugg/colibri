@@ -285,9 +285,13 @@ class TestOriginAllowed(unittest.TestCase):
         self.assertTrue(h._origin_allowed("https://proxy.example.com"))
         self.assertFalse(h._origin_allowed("https://other.example.com"))
 
-    def test_allows_any_origin_when_allowed_hosts_wildcard(self):
-        h = self._handler("https://proxy.example.com", allowed_hosts=("*",))
-        self.assertTrue(h._origin_allowed("https://proxy.example.com"))
+    def test_allowed_hosts_wildcard_does_not_allow_other_origins(self):
+        h = self._handler("https://evil.example", host="192.168.1.5:8000", allowed_hosts=("*",))
+        self.assertFalse(h._origin_allowed("https://evil.example"))
+        self.assertFalse(h._origin_allowed("http://*"))
+        self.assertFalse(h._origin_allowed("null"))
+        # the page this server serves, whatever address it was reached by
+        self.assertTrue(h._origin_allowed("http://192.168.1.5:8000"))
 
 
 if __name__ == "__main__":

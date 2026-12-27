@@ -12,6 +12,7 @@ Without screens (--no-tui, --yes, a preset, or no terminal) every choice is a fl
 and changes nothing. Presets are small files in <setup home>/launch-presets/.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -51,8 +52,28 @@ def presets_dir():
     return os.path.join(setup_flow.setup_home(), "launch-presets")
 
 
-def _slug(name):
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-") or "preset"
+def _slug(name, tag=False):
+    """A file name for a preset. A name that changes in the slug ("Modèle", "模型") gets a short hash of the name, so two
+    names that slug alike do not share a file; `tag` forces the hash (the plain slug is taken by another name)."""
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-")
+    if base and base == name.strip() and not tag:
+        return base
+    return (base or "preset") + "-" + hashlib.sha1(name.strip().lower().encode("utf-8")).hexdigest()[:8]
+
+
+def _preset_path(name):
+    """The file that holds the preset `name`: the one it was saved to (any version), else a free slug."""
+    d = presets_dir()
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".json"):
+            try:
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
+                    if json.load(fh).get("name", "").lower() == name.lower():
+                        return os.path.join(d, f)
+            except (OSError, ValueError, AttributeError):
+                pass
+    path = os.path.join(d, _slug(name) + ".json")
+    return path if not os.path.exists(path) else os.path.join(d, _slug(name, tag=True) + ".json")
 
 
 def list_presets():
@@ -78,7 +99,7 @@ def load_preset(name):
 
 def _write_preset(p):
     os.makedirs(presets_dir(), exist_ok=True)
-    path = os.path.join(presets_dir(), _slug(p["name"]) + ".json")
+    path = _preset_path(p["name"])
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(p, f, indent=1)
@@ -99,7 +120,7 @@ def touch_preset(name):
 
 def delete_preset(name):
     p = load_preset(name)
-    os.remove(os.path.join(presets_dir(), _slug(p["name"]) + ".json"))
+    os.remove(_preset_path(p["name"]))
 
 
 # ---------------------------------------------------------------- small helpers
@@ -217,24 +238,48 @@ def start_tunnel(port):
     return None, f"the tunnel did not come up (log: {log})"
 
 
+def _is_tunnel(pid):
+    """`pid` is the cloudflared start_tunnel() started, not another process that took its PID after a crash or a
+    reboot (#3572)."""
+    import setup_flow
+    if os.name != "nt":   # by its arguments: a wrapper script named cloudflared has them too
+        try:
+            if os.path.isdir("/proc/self"):
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = f.read().split(b"\0")
+            else:         # macOS, the BSDs
+                argv = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, timeout=5,
+                                      stdin=subprocess.DEVNULL).stdout.split()
+            return b"tunnel" in argv and any(os.path.basename(a) == b"cloudflared" for a in argv)
+        except FileNotFoundError:
+            if os.path.isdir("/proc/self"):
+                return False                                   # no such process
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return setup_flow._pid_alive(pid) and not setup_flow.pidfile_outlived_its_serve(tunnel_pidfile(), pid)
+
+
 def stop_tunnel():
+    """Stop the tunnel start_tunnel() left running and remove its pidfile: whether one was running."""
     try:
         with open(tunnel_pidfile()) as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        else:
-            os.kill(pid, 15)
-    except OSError:
-        pass
+    ours = _is_tunnel(pid)
+    if ours:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+            else:
+                os.kill(pid, 15)
+        except OSError:
+            pass
     try:
         os.remove(tunnel_pidfile())
     except OSError:
         pass
-    return True
+    return ours
 
 
 # ---------------------------------------------------------------- the machine and its models

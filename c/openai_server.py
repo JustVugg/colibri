@@ -6818,6 +6818,14 @@ def template_thinks():
     return not (ARCH == "olmoe" or chat_flavor() == "qwen3_coder")
 
 
+def default_thinking():
+    """Whether a chat request that names neither reasoning_effort nor enable_thinking thinks;
+    None for a template with no thinking mode. /health says it, so a client can show it."""
+    if not template_thinks():
+        return None
+    return default_reasoning_effort() not in (None, "none")
+
+
 def tune_chat_prompt(model, text):
     """TEXT as one user message, rendered as this gateway renders a chat request for MODEL
     that sets nothing else: the checkpoint's own template (detect_chat_flavor) and its
@@ -10967,16 +10975,17 @@ class APIHandler(BaseHTTPRequestHandler):
         netloc = parsed.netloc.lower()
         if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
             return True
+        # A "*" here is about the Host header only (_check_host). It names no site, so it must not
+        # let every page on the internet call this server: that takes --cors-origin '*'.
         origin_host = (parsed.hostname or "").lower()
-        allowed = self.server.allowed_hosts
-        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+        return bool(origin_host and origin_host != "*" and origin_host in self.server.allowed_hosts)
 
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, one whose host is allowed
-        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is named
+        with --allowed-host / COLI_ALLOWED_HOSTS ('*' does not count), or loopback's own page."""
         origin = self.headers.get("Origin")
         if origin is None or self._origin_allowed(origin):
             return                                  # a script or an SDK, or an explicitly allowed origin
@@ -11198,6 +11207,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     payload["scheduler"] = self.server.scheduler.snapshot()
                     payload["engine_restarts"] = self.server.engine_restarts
                     payload["kv_slots"] = self.server.kv_slots
+                    payload["thinking_default"] = default_thinking()
                     payload["input_modalities"] = self.server.input_modalities()
                     payload["continue_assistant"] = os.environ.get("COLI_CONTINUE_ASSISTANT", "1") != "0" and ARCH in CONTINUATION_FAMILIES
                     # chat requests may send context_compaction; the context they fit in
@@ -12991,6 +13001,30 @@ class APIHandler(BaseHTTPRequestHandler):
         return messages, images[0] if images else None
 
     # ---- Anthropic /v1/messages (#343) ----------------------------------------------------
+    # output_config.effort -> the reasoning_effort the renderers take; max is their xhigh
+    ANTHROPIC_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+                        "max": "xhigh"}
+
+    @classmethod
+    def anthropic_effort(cls, body):
+        """The reasoning_effort `output_config.effort` asks for, or None when it names none.
+        Claude Code sends it with every request (its /effort setting)."""
+        config = body.get("output_config")
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise APIError(400, "`output_config` must be an object.", "output_config")
+        effort = config.get("effort")
+        if effort is None:
+            return None
+        if effort not in cls.ANTHROPIC_EFFORT:
+            raise APIError(400, "`output_config.effort` must be low, medium, high, xhigh or max.",
+                           "output_config.effort", "invalid_value")
+        effort = cls.ANTHROPIC_EFFORT[effort]
+        if effort == "xhigh" and chat_flavor() == "mistral_large4":
+            effort = "high"   # its highest level
+        return effort
+
     ANTHROPIC_STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
 
     def anthropic_messages(self, body, request_id):
@@ -13043,6 +13077,9 @@ class APIHandler(BaseHTTPRequestHandler):
             effort = default_reasoning_effort()
             if effort is not None:
                 enable_thinking, default_effort = True, effort
+        requested = self.anthropic_effort(body)
+        if requested is not None and enable_thinking:
+            default_effort = requested
         if not template_thinks():
             enable_thinking = False   # #984: OLMoE has no thinking mode (see the OpenAI path)
         budget = thinking.get("budget_tokens") if kind == "enabled" else None

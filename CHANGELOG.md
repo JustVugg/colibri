@@ -336,6 +336,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **macOS engine packages start without Homebrew's libomp** (#3566). The engines loaded
+  `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
+  now puts that library in each engine package and points the engines at it, and stops the
+  release on any other library that is not the system's.
+- **The web page shows why a streamed answer failed after a wait in the queue (#3570).** A chat that waits behind
+  another conversation gets its stream opened early (`COLI_QUEUE_HEARTBEAT_S`), and a queue timeout or a prompt past
+  the context then arrives as a chunk with the error object. The page skipped that chunk and said "Il flusso si è
+  chiuso prima della fine."; it now shows the error. Such a stream has no `x-colibri-queue-wait-ms`, so the page
+  never said "In coda" for it either; the queue's `: waiting in the queue` comments now set it.
 - **The desktop app keeps its run files in a folder of the user's own (#3616, #3620).** The file of the model the
   window owns, the update's folder, the page server's log and coli's output were in the system's temp folder under
   names any user could guess; on Linux that folder is shared, so a file or folder another user made first under one

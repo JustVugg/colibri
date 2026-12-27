@@ -402,12 +402,15 @@ admission queue instead of pretending to run unsafe parallel sequences.
 Configure it with `--max-queue N` (default 8) and `--queue-timeout SECONDS`
 (default 300), or the `COLI_MAX_QUEUE` / `COLI_QUEUE_TIMEOUT` environment
 variables. Saturated and timed-out requests receive OpenAI-shaped HTTP 429
-errors before streaming headers are sent. With `--max-queue 0`, a request
+errors before streaming headers are sent, except a streamed request that already
+waited `COLI_QUEUE_HEARTBEAT_S` seconds: its stream is open, and the error arrives
+as a `data:` chunk with the same error object. With `--max-queue 0`, a request
 pinned to an occupied KV slot is rejected immediately even if another slot
 is free. Queue deadlines are checked before slot assignment: an expired
 waiter receives `queue_timeout` even if a slot is now available. `GET /health` exposes
 active/queued/completed/rejected counters, and successful generation responses
-include `x-colibri-queue-wait-ms`.
+include `x-colibri-queue-wait-ms` (not a stream that opened while it waited: its
+headers went out first, and it beats `: waiting in the queue` comments instead).
 Requests targeting any slot may use a free slot not reserved by earlier waiters.
 An earlier pinned request keeps priority for its target; an earlier any-slot
 request keeps priority across all slots. A full waiting queue does not reject
@@ -530,7 +533,10 @@ sends) leaves the choice to the model: the family's default, as with no
 GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
 `COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
 limits its reasoning like `thinking_budget` above; a model that does not support the
-limit runs without it.
+limit runs without it. When thinking is on, `output_config.effort` (Claude Code's
+`/effort`) sets the reasoning effort: `low`, `medium`, `high` and `xhigh` as
+`reasoning_effort` takes them, and `max` as `xhigh` (`high` on Mistral-Large-4, its
+highest level).
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another

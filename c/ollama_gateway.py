@@ -1225,16 +1225,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
               file=sys.stderr, flush=True)
 
     # ---- the child
-    def _child(self, method, path, body=None, stream=False, timeout=600.0):
-        """A request to the child; (status, headers, response) with the body unread when stream."""
+    def _child(self, method, path, body=None, stream=False):
+        """A request to the child; (status, headers, response) with the body unread when stream.
+        No read timeout: without stream the engine answers once the whole reply is generated, which
+        takes as long as it takes on a slow machine. An engine that dies closes the connection."""
         headers = dict(self.server.manager._headers())
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = Request(self.server.manager.base + path, data=data, method=method, headers=headers)
         try:
-            resp = urlopen(req, timeout=timeout)
+            resp = urlopen(req, timeout=None)
             return resp.status, resp.headers, resp
         except HTTPError as e:
             return e.code, e.headers, e
+        except (HTTPException, OSError) as error:
+            raise self._engine_failed(error)
+
+    @staticmethod
+    def _engine_failed(error):
+        """The engine's connection failed before the reply began. Not to be taken for the client's
+        (do_POST reads a ConnectionResetError as "client gone" and sends nothing)."""
+        timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+        return GatewayError(504 if timed_out else 502, f"the engine did not answer: {error}")
 
     def _model_entry(self, body):
         name = body.get("model") or body.get("name") or self.server.default_model or self.server.manager.current
@@ -1443,7 +1454,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             st, obj = openai_error_to_ollama(status, err_body)
             raise GatewayError(st, obj["error"])
         if not stream:
-            reply = json.loads(resp.read().decode("utf-8", "replace"))
+            try:
+                data = resp.read()
+            except (HTTPException, OSError) as error:
+                raise self._engine_failed(error)
+            reply = json.loads(data.decode("utf-8", "replace"))
             out = openai_reply_to_ollama(reply, entry["name"], started, generate=generate,
                                          think_in_content=self.server.think_in_content, load_seconds=load_seconds)
             self._send(200, out)
@@ -1495,9 +1510,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _proxy(self):
         """/v1/*, /health, the dashboard: to the child, streaming bodies as they come. The OpenAI
         routes name a model: it is resolved and loaded here, the way /api/chat does it, so an
-        OpenAI client switches models by the name too; /v1/models lists them all."""
+        OpenAI client switches models by the name too; /v1/models lists them all.
+        With a key, /v1/* and every POST need it here, before a model is loaded; the other GETs go
+        on as they came, and the engine answers them as it does without a gateway (a bare /health)."""
         m = self.server.manager
         path = urlsplit(self.path).path
+        if (self.command == "POST" or path.startswith("/v1/")) and not self._authed():
+            self.close_connection = True   # the body is left unread
+            return self._send(401, {"error": {"message": "Invalid or missing API key.", "type": "authentication_error",
+                                              "param": None, "code": "invalid_api_key"}}, headers={"Connection": "close"})
         if self.command == "GET" and path == "/v1/models":
             return self._send(200, self._openai_models())
         if self.command == "GET" and path.startswith("/v1/models/"):
@@ -1532,11 +1553,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return self._error(503, f"no model loaded (gateway state {m.state}); POST /api/chat loads one")
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in ("host", "content-length", "connection", "transfer-encoding", "accept-encoding")}
-        if self.server.manager.api_key and "Authorization" not in headers:
+        # the engine's own key, for a gateway that asks for none: never in place of a key the client owes
+        if self.server.manager.api_key and not self.server.api_key and "Authorization" not in headers:
             headers["Authorization"] = f"Bearer {self.server.manager.api_key}"
         req = Request(m.base + self.path, data=data, method=self.command, headers=headers)
         try:
-            resp = urlopen(req, timeout=600)
+            # a POST generates: no read timeout, as in _child
+            resp = urlopen(req, timeout=None if self.command == "POST" else 600)
         except HTTPError as e:
             resp = e
         except (URLError, OSError) as error:

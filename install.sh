@@ -100,7 +100,15 @@ if [ "\$rc" = 75 ]; then exec "$bindir/colibri" launch --again; fi
 exit "\$rc"
 SHIM
 chmod 755 "$bindir/colibri"
-[ -n "${COLIBRI_FEED:-}" ] && printf '%s\n' "$COLIBRI_FEED" > "$home/feed"
+if [ -n "${COLIBRI_FEED:-}" ]; then
+  case "$feed" in
+    http://*|https://*|/*) ;;
+    *) feed="$PWD/$feed" ;;
+  esac
+  printf '%s\n' "$feed" > "$home/feed"
+else
+  rm -f "$home/feed"
+fi
 
 say ""
 say "colibri is installed: $bindir/colibri"
