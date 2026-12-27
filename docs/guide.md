@@ -230,6 +230,7 @@ a fast NVMe drive helps most)
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 | **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
 | **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
+| **Qwen3-ASR** | 1.7B, 0.6B | speech to text: Whisper-style audio encoder + Qwen3 decoder, served at `POST /v1/audio/transcriptions` (qwen3_asr, BF16 safetensors / Q8_0 GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 
@@ -469,6 +470,11 @@ Who answers:
   (Cloudflare; it also chats). Their sizes and speeds are in
   [the decision models table](#which-model-for-my-machine).
 
+**Open WebUI and the Ollama clients.** `coli gateway` is Ollama's API (port 11434,
+`/api/chat`, `/api/tags`, `/api/pull`, ...) in front of `coli serve`: Open WebUI, the
+Ollama libraries and the editors that talk to Ollama run on colibri unchanged, with
+the model switched by the request's name. [openwebui.md](openwebui.md).
+
 **Switching from Jev.** The request and the reply are those of TypeSafe's Jev
 API, so a Jev client switches to colibri by changing its base URL and nothing
 else: `TYPESAFE_BASE_URL=http://127.0.0.1:8000` (the key it already sends is
@@ -701,8 +707,9 @@ answer, the decode of the later ones.
 Quality is measured, not assumed: the int4 container's cost and the
 quantization ablations are in
 [benchmarks.md](benchmarks.md#quality-benchmark). To add your machine,
-follow [the benchmark protocol](benchmarking.md) and open an issue with
-the numbers.
+run `coli speedtest` (or type `/benchmark` in the chat page) and post its report,
+which opens as a pre-filled issue; for numbers beyond it, follow
+[the benchmark protocol](benchmarking.md).
 
 ## Install by hand
 
@@ -755,6 +762,7 @@ template, so the commands are the same for every model:
 ./coli plan  --model /nvme/qwen36          # where the model will live: VRAM, RAM, disk
 ./coli doctor --model /nvme/qwen36         # read-only check: is everything ready?
 ./coli tune  --model /nvme/qwen36          # measure and save this machine's fastest safe settings
+./coli speedtest                           # speed test of the running model: a report to paste into an issue
 ./coli import /nvme/Flint-UD-Q4_K_XL.gguf  # a GGUF: writes Flint-UD-Q4_K_XL.colibri next to it
 ./coli ui                                  # the chat UI alone, next to a running coli serve
 ./coli tui                                 # the full-screen chat in the terminal, with the monitor and the expert map (on a running coli serve, or --model)

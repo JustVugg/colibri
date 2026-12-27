@@ -29,6 +29,7 @@ import v4_dsml                      # vendored DeepSeek V4 DSML reference primit
 import v41_dsml                     # ...and V4.1's, whose tag names differ by a space
 import image_engine                 # the qwenimage serve protocol, PNG and request rules
 import power                        # the machine's watts and each turn's joules, when joules is installed
+import speedtest                    # what /health shares for coli speedtest: settings, the model
 from family_registry import (FamilyConfigError, UnknownFamilyError, family_by_id,
                              display_for, family_ids, resolve_model)
 from family_registry import default_model_id as registry_default_model_id
@@ -8908,6 +8909,7 @@ def _write_all(stream, data, frame):
 # gets back into the /v1/systemone reply, the same reply an LLM gives there.
 
 MAX_DECISION_BYTES = 16 << 20
+MAX_TRANSCRIPT_BYTES = 16 << 20
 
 
 def decision_text(value):
@@ -9066,6 +9068,31 @@ def engine_scores(engine):
 _PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
 
 
+def wav_pcm16_problem(audio):
+    """None for a RIFF/WAVE file of 16-bit PCM, what the speech engine reads (qwen3_asr_audio.h);
+    otherwise why not, for the caller's 400. Only the header: the engine reads the samples."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return "not a WAV file"
+    pos = 12
+    while pos + 8 <= len(audio):
+        name, size = audio[pos:pos + 4], int.from_bytes(audio[pos + 4:pos + 8], "little")
+        if name == b"fmt ":
+            if size < 16 or pos + 24 > len(audio):
+                return "a WAV file with a short fmt chunk"
+            fmt = int.from_bytes(audio[pos + 8:pos + 10], "little")
+            bits = int.from_bytes(audio[pos + 22:pos + 24], "little")
+            if fmt != 1 or bits != 16:
+                return f"a WAV file of format {fmt} with {bits}-bit samples, not 16-bit PCM"
+            return None
+        pos += 8 + size + (size & 1)
+    return "a WAV file without a fmt chunk"
+
+
+def engine_transcribes(engine):
+    """True when the engine announced transcribe=1 and can serve audio transcription."""
+    return getattr(engine, "transcribes", False) is True
+
+
 class _Pending:
     """One in-flight engine request: the queue its frames are delivered on, whether it asked
     for the per-token numeric channel, and any fault the dispatcher has recorded against it.
@@ -9169,6 +9196,10 @@ class Engine:
         # process group (the graceful stop, handled as SIGBREAK above) must
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
+        # for coli speedtest's report: the settings this server was given in its environment
+        # (not the ones coli worked out), numbers and switches only, and the model's name and size
+        self.knobs = speedtest.public_knobs({k: v for k, v in child_env.items() if os.environ.get(k) == v})
+        self.model_info = speedtest.model_summary(model)
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         try:
             self.process = subprocess.Popen(
@@ -9251,6 +9282,7 @@ class Engine:
         # score=0: no log probabilities from this engine, so no /v1/systemone through the
         # logprob channel (hy4_flash, #3434).
         self.scores = self.caps.get("score") != "0"
+        self.transcribes = self.caps.get("transcribe") == "1"
         # decide_record=raw: the engine renders the request the way its own reference
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
@@ -9555,6 +9587,18 @@ class Engine:
                         entry = self.pending.get(request_id)
                     if entry is not None and entry.failed is None:
                         entry.events.put(("decision", data))
+                elif kind == "TRANSCRIPT" and len(fields) == 3:
+                    request_id = fields[1]
+                    size = int(fields[2])
+                    if not 0 <= size <= MAX_TRANSCRIPT_BYTES:
+                        raise RuntimeError("invalid engine TRANSCRIPT size")
+                    data = self._read_exact(size)
+                    if self._read_exact(1) != b"\n":
+                        raise RuntimeError("invalid engine TRANSCRIPT terminator")
+                    with self.pending_lock:
+                        entry = self.pending.get(request_id)
+                    if entry is not None and entry.failed is None:
+                        entry.events.put(("transcript", data))
                 elif kind == "ACCEPT" and len(fields) >= 3:
                     # #597: the engine validated the submission (fits context) before prefill.
                     # Keep it pending — DATA/DONE still follow — and let generate() commit the
@@ -9741,6 +9785,71 @@ class Engine:
                 except (UnicodeDecodeError, ValueError) as error:
                     raise RuntimeError(f"the engine sent an unreadable DECISION ({error})") from error
                 return parsed, value
+            elif kind == "accept":
+                continue
+            else:
+                raise value
+
+    def transcribe(self, audio, filename, opts, cancelled=None, cache_slot=0):
+        """One TRANSCRIBE round trip: audio bytes in, transcript JSON back."""
+        import base64
+        if not self.transcribes:
+            raise APIError(400, "This engine does not support audio transcription.",
+                           "model", "unsupported_endpoint")
+        if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
+            raise APIError(400, "Invalid cache slot.", "cache_slot")
+        payload_obj = {
+            "filename": str(filename or "audio.wav"),
+            "audio_b64": base64.b64encode(bytes(audio)).decode("ascii"),
+        }
+        if isinstance(opts, dict):
+            for k in ("language", "prompt", "response_format"):
+                v = opts.get(k)
+                if v is not None:
+                    payload_obj[k] = v
+            if opts.get("temperature") is not None:
+                payload_obj["temperature"] = float(opts["temperature"])
+        payload = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        pending = _Pending(False)
+        with self.pending_lock:
+            if self.closed:
+                raise RuntimeError("colibri engine is shutting down")
+            if self.dispatcher_error is not None:
+                raise RuntimeError(f"colibri engine dispatcher stopped: {self.dispatcher_error}") \
+                    from self.dispatcher_error
+            if self.process.poll() is not None:
+                raise RuntimeError("colibri engine is not running")
+            request_id = str(self.next_request_id)
+            self.next_request_id += 1
+            self.pending[request_id] = pending
+        try:
+            with self.write_lock:
+                if self.process.poll() is not None:
+                    raise RuntimeError("colibri engine is not running")
+                try:
+                    _write_all(self.process.stdin,
+                               f"TRANSCRIBE {request_id} {cache_slot} {len(payload)}\n".encode()
+                               + payload + b"\n", "TRANSCRIBE")
+                    self.process.stdin.flush()
+                except OSError as error:
+                    raise RuntimeError(f"failed to write TRANSCRIBE to the engine ({error})") from error
+        except Exception:
+            with self.pending_lock:
+                self.pending.pop(request_id, None)
+            raise
+        transcript = None
+        while True:
+            kind, value = pending.events.get()
+            if kind == "transcript":
+                transcript = value
+            elif kind == "done":
+                if transcript is None:
+                    raise RuntimeError("the engine finished a TRANSCRIBE without a TRANSCRIPT")
+                try:
+                    parsed = json.loads(transcript.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise RuntimeError(f"the engine sent an unreadable TRANSCRIPT ({error})") from error
+                return parsed
             elif kind == "accept":
                 continue
             else:
@@ -10152,6 +10261,7 @@ ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_erro
 # pointer to /v1/systemone when the model is a decision engine (chat=0).
 GENERATING_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
                         "/v1/messages/count_tokens")
+AUDIO_TRANSCRIPTION_ENDPOINTS = ("/v1/audio/transcriptions",)
 IMAGE_OPTION_KEYS = ("default_width", "default_height", "default_steps", "min_side",
                      "max_side", "multiple")
 
@@ -10250,6 +10360,19 @@ class _QueueHeartbeat:
 
 # a picture travels as a base64 data: URI, 4/3 of its size: a few of them pass 4 MiB
 MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
+
+
+def _timeout_env(name, default):
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "none", "off", "inf", "infinite"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
 
 
 class APIServer(ThreadingHTTPServer):
@@ -10369,18 +10492,22 @@ class APIServer(ThreadingHTTPServer):
                 and image_engine.edit_decoder_available())
 
     def capabilities(self):
-        """What the served model does, for /v1/models and /health: an image model
-        draws (image_generation); every text engine answers POST /v1/systemone
-        (systemone), and a decision engine does only that (decision)."""
+        """What the served model does, for /v1/models and /health."""
         if is_image_engine(self.engine):
             if self.image_edits_available():
                 return ["image_generation", "image_editing"]
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
-            return ["systemone", "decision"]
-        if not engine_decides(self.engine) and not engine_scores(self.engine):
-            return ["chat"]   # no log probabilities to score options with (#3434)
-        return ["chat", "systemone"]
+            caps = ["systemone", "decision"]
+        elif not engine_decides(self.engine) and not engine_scores(self.engine):
+            caps = ["chat"]   # no log probabilities to score options with (#3434)
+        else:
+            caps = ["chat", "systemone"]
+        if engine_transcribes(self.engine):
+            if not engine_chats(self.engine) and not engine_decides(self.engine):
+                caps = []   # a speech model alone: it transcribes, nothing else
+            caps.append("transcribe")
+        return caps
 
     def jev_model_card(self):
         """The served model as Jev's GET /v1/models lists it. colibri does not know a
@@ -10389,24 +10516,29 @@ class APIServer(ThreadingHTTPServer):
             name = getattr(self, "display_name", None) or family_by_id(ARCH).display_name
         except Exception:
             name = self.model_id
+        route = ("POST /v1/audio/transcriptions writes down audio" if self.speech_only()
+                 else "POST /v1/systemone answers typed questions")
         return {"name": self.model_id,
-                "description": f"{name}, served by colibri; POST /v1/systemone answers typed questions.",
+                "description": f"{name}, served by colibri; {route}.",
                 "release_date": time.strftime("%Y-%m-%d", time.gmtime(self.created))}
 
+    def speech_only(self):
+        """A speech-to-text engine alone (CAPS transcribe=1 chat=0): audio in, no chat."""
+        return (engine_transcribes(self.engine) and not engine_chats(self.engine)
+                and not engine_decides(self.engine))
+
     def input_modalities(self):
-        """What a request to this server may carry: text, plus image when BOTH the
-        family has a placeholder expansion and the engine said it loaded its tower.
-        The family alone is not the truth (a glm53 export can declare vision_config
-        and ship no model.visual.* tensors, and the engine then serves text), and
-        the engine alone is not either (a tower the gateway cannot feed is no
-        modality). An engine that announced nothing is text: the card under-claims
-        rather than promising a picture nobody checked."""
+        """What a request to this server may carry."""
+        if self.speech_only():
+            return ["audio"]
         modalities = ["text"]
         if is_image_engine(self.engine):
             if self.image_edits_available():
                 modalities.append("image")
         elif family_by_id(ARCH).capabilities.image and getattr(self.engine, "vision", None) is True:
             modalities.append("image")
+        if engine_transcribes(self.engine):
+            modalities.append("audio")
         return modalities
 
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs):
@@ -10546,13 +10678,17 @@ class _DeadlineReader:
 
     def __init__(self, raw, sock, per_read, budget):
         self._raw, self._sock, self._per_read = raw, sock, per_read
-        self._expires = time.monotonic() + budget
+        self._expires = None if budget is None else time.monotonic() + budget
 
     def _arm(self):
+        if self._expires is None:
+            self._sock.settimeout(self._per_read)
+            return
         left = self._expires - time.monotonic()
         if left <= 0:
             raise TimeoutError("request read deadline exceeded")
-        self._sock.settimeout(min(self._per_read, left))
+        timeout = left if self._per_read is None else min(self._per_read, left)
+        self._sock.settimeout(timeout)
 
     def readline(self, size=-1):
         chunks = []
@@ -10607,7 +10743,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # Not through disable_nagle_algorithm: macOS refuses the option with EINVAL on
     # a socket the client has already reset, and a hangup is not a server error.
     disable_nagle_algorithm = False
-    timeout = 30   # per socket OPERATION. On its own this does not stop a slowloris:
+    timeout = _timeout_env("COLI_SOCKET_TIMEOUT", 30)   # per socket OPERATION (0/none disables). On its own this does not stop a slowloris:
                    # it restarts on every byte received, so a drip renews it forever.
                    # READ_DEADLINE below is the cumulative bound that actually does.
     READ_DEADLINE = _positive_env("COLI_READ_DEADLINE", 30)  # accept -> request read
@@ -10764,7 +10900,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def send_cors_headers(self):
         origin = self.headers.get("Origin")
-        if not origin or ("*" not in self.server.cors_origins and origin not in self.server.cors_origins):
+        if not origin or not self._origin_allowed(origin):
             return
         self.send_header("Access-Control-Allow-Origin", "*" if "*" in self.server.cors_origins else origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -10801,20 +10937,29 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid or missing API key.", None, "invalid_api_key",
                            "authentication_error")
 
+    def _origin_allowed(self, origin):
+        if not origin:
+            return False
+        cors = self.server.cors_origins
+        if "*" in cors or origin in cors:
+            return True
+        parsed = urlsplit(origin)
+        netloc = parsed.netloc.lower()
+        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
+            return True
+        origin_host = (parsed.hostname or "").lower()
+        allowed = self.server.allowed_hosts
+        return bool(origin_host and ("*" in allowed or origin_host in allowed))
+
     def _check_origin(self):
         """A web page on another site can POST here without a preflight (a text/plain body is a
         "simple" request, and read_json does not look at the content type); CORS only decides whether
         it may read the reply, not whether the request runs. So a request that names an Origin runs
-        only for this server's own, one it allows with --cors-origin, or loopback's own page."""
+        only for this server's own, one it allows with --cors-origin, one whose host is allowed
+        with --allowed-host / COLI_ALLOWED_HOSTS (matching ui/server.py), or loopback's own page."""
         origin = self.headers.get("Origin")
-        if origin is None:
-            return                                  # a script or an SDK: no browser, no Origin
-        cors = self.server.cors_origins
-        if "*" in cors or origin in cors:
-            return
-        netloc = urlsplit(origin).netloc.lower()
-        if netloc and netloc == (self.headers.get("Host") or "").strip().lower():
-            return                                  # a page this server serves, calling itself
+        if origin is None or self._origin_allowed(origin):
+            return                                  # a script or an SDK, or an explicitly allowed origin
         raise APIError(403, "Origin %r not allowed. Add it with --cors-origin %s if a page there should "
                             "call this server." % (origin, origin), None, "forbidden")
 
@@ -10897,6 +11042,89 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "Request body must be a JSON object.")
         return body
 
+    def _read_raw_body(self, max_body=MAX_BODY):
+        if self.headers.get_all("Transfer-Encoding"):
+            self.close_connection = True
+            raise APIError(400, "Transfer-Encoding is not supported; send one Content-Length.")
+        if len(self.headers.get_all("Content-Length", [])) > 1:
+            self.close_connection = True
+            raise APIError(400, "Multiple Content-Length headers are not supported.")
+        try:
+            length = _content_length(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.close_connection = True
+            raise APIError(400, "Invalid Content-Length header.")
+        if length < 1 or length > max_body:
+            raise APIError(400, f"Request body must be between 1 and {max_body} bytes.")
+        raw = self.rfile.read(length)
+        self._body_read = len(raw) == length
+        return raw
+
+    def _parse_multipart_form(self, raw, content_type):
+        """Minimal multipart/form-data parser for audio transcription requests."""
+        m = _re.search(r'boundary="?([^";]+)"?', content_type or "")
+        if not m:
+            raise APIError(400, "Multipart request missing boundary.", "content-type")
+        boundary = m.group(1).encode("utf-8", "ignore")
+        delim = b"--" + boundary
+        parts = raw.split(delim)
+        fields = {}
+        files = {}
+        for part in parts:
+            if not part or part in (b"--\r\n", b"--", b"\r\n"):
+                continue
+            if part.startswith(b"\r\n"):
+                part = part[2:]
+            if part.endswith(b"--\r\n"):
+                part = part[:-4]
+            elif part.endswith(b"\r\n"):
+                part = part[:-2]
+            header_blob, sep, body = part.partition(b"\r\n\r\n")
+            if not sep:
+                continue
+            headers = {}
+            for line in header_blob.decode("utf-8", "ignore").split("\r\n"):
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            disp = headers.get("content-disposition", "")
+            name_m = _re.search(r'name="([^"]*)"', disp)
+            if not name_m:
+                continue
+            name = name_m.group(1)
+            filename_m = _re.search(r'filename="([^"]*)"', disp)
+            if filename_m:
+                files[name] = {
+                    "filename": filename_m.group(1),
+                    "content_type": headers.get("content-type", "application/octet-stream"),
+                    "data": body,
+                }
+            else:
+                fields[name] = body.decode("utf-8", "ignore")
+        return fields, files
+
+    def read_transcription_request(self):
+        ctype = self.headers.get("Content-Type", "")
+        max_body = 64 << 20  # audio uploads can be larger than JSON chat requests
+        raw = self._read_raw_body(max_body=max_body)
+        if "multipart/form-data" in ctype.lower():
+            fields, files = self._parse_multipart_form(raw, ctype)
+            body = dict(fields)
+            file = files.get("file")
+            if file is None:
+                raise APIError(400, "Missing `file` in multipart transcription request.", "file")
+            body["_file"] = file
+            return body
+        try:
+            body = json.loads(raw, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise APIError(400, "Request body must be valid JSON or multipart/form-data.")
+        except (ValueError, RecursionError):
+            raise APIError(400, "Request body exceeds the supported JSON parsing limits.")
+        if not isinstance(body, dict):
+            raise APIError(400, "Request body must be a JSON object.")
+        return body
+
     def check_model(self, body):
         """One gateway serves one model, so any name reaches it (#3436): the name the
         chat shows ("Qwen4-35b-A3b" for qwen4-35b-a3b-colibri), Claude Code's own
@@ -10962,6 +11190,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     if tiers: payload["tiers"] = tiers
                     hwinfo = getattr(self.server.engine, "hwinfo", None) if self.server.engine else None
                     if hwinfo: payload["hwinfo"] = hwinfo
+                    for key in ("knobs", "model_info"):
+                        value = getattr(self.server.engine, key, None) if self.server.engine else None
+                        if value: payload[key] = value
                     payload["capabilities"] = self.server.capabilities()
                     eng = self.server.engine
                     payload["live"] = eng.live_snapshot() if hasattr(eng, "live_snapshot") else []
@@ -11053,19 +11284,35 @@ class APIHandler(BaseHTTPRequestHandler):
             self._check_host()
             self._check_origin()
             self.require_auth()
+            path = urlsplit(self.path).path
             try:
-                body = self.read_json()
+                if path in AUDIO_TRANSCRIPTION_ENDPOINTS:
+                    body = self.read_transcription_request()
+                else:
+                    body = self.read_json()
             except TimeoutError:
                 # Only request intake is on this deadline. A later timeout
                 # from the engine keeps the existing structured 500 response.
                 self.close_connection = True
                 self.log_error("request read deadline exceeded")
                 return
-            path = urlsplit(self.path).path
+            # Transcription clients (OpenAI's transcription API and others) often send
+            # model="asr"/"whisper-1": on that route the served model answers them.
+            if path in AUDIO_TRANSCRIPTION_ENDPOINTS:
+                m = body.get("model")
+                if m in (None, "", "asr", "whisper-1", "whisper"):
+                    body["model"] = self.server.model_id
             self.check_model(body)
-            if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
+            if is_image_engine(self.server.engine) and path in (*TEXT_ENDPOINTS, *AUDIO_TRANSCRIPTION_ENDPOINTS):
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
-                                    "does not chat: POST /v1/images/generations instead.",
+                                    "does not chat/transcribe: POST /v1/images/generations instead.",
+                               "model", "unsupported_endpoint")
+            if (engine_transcribes(self.server.engine) and not engine_chats(self.server.engine)
+                    and not engine_decides(self.server.engine) and path in TEXT_ENDPOINTS):
+                # a speech-to-text engine alone (CAPS transcribe=1 chat=0): no text in, so
+                # neither the chat routes nor /v1/systemone's logprob channel reach it
+                raise APIError(400, f"`{self.server.model_id}` is a speech-to-text model and does not "
+                                    "chat: POST /v1/audio/transcriptions instead.",
                                "model", "unsupported_endpoint")
             if not engine_chats(self.server.engine) and path in GENERATING_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is a decision model: it answers typed "
@@ -11076,6 +11323,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     and not engine_scores(self.server.engine)):
                 raise APIError(501, f"`{self.server.model_id}` returns no log probabilities, so it "
                                     "cannot score the options of POST /v1/systemone.",
+                               "model", "unsupported_endpoint")
+            if path in AUDIO_TRANSCRIPTION_ENDPOINTS and not engine_transcribes(self.server.engine):
+                raise APIError(400, f"`{self.server.model_id}` does not support audio transcription.",
                                "model", "unsupported_endpoint")
             if path == "/v1/images/generations":
                 self.image_generation(body, request_id)
@@ -11089,6 +11339,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.systemone(body, request_id)
             elif path == "/v1/messages":
                 self.anthropic_messages(body, request_id)
+            elif path == "/v1/audio/transcriptions":
+                self.audio_transcription(body, request_id)
             elif path == "/v1/messages/count_tokens":
                 self.anthropic_count_tokens(body, request_id)
             else:
@@ -11573,6 +11825,65 @@ class APIHandler(BaseHTTPRequestHandler):
         if isinstance(engine_ms, (int, float)) and math.isfinite(engine_ms):
             headers["x-colibri-engine-ms"] = str(round(engine_ms, 1))
         self.send_json(200, reply, request_id, headers)
+
+    # ------------------------------------------------------------- audio
+    #
+    # POST /v1/audio/transcriptions (OpenAI-style). The engine must advertise
+    # transcribe=1 in CAPS and implement transcribe(audio_bytes, filename, opts).
+    # This is the compatibility surface for external local-voice projects.
+    def audio_transcription(self, body, request_id):
+        engine = self.server.engine
+        if not engine_transcribes(engine) or not hasattr(engine, "transcribe"):
+            raise APIError(400, f"`{self.server.model_id}` does not support audio transcription.",
+                           "model", "unsupported_endpoint")
+        upload = body.get("_file")
+        if not isinstance(upload, dict) or not isinstance(upload.get("data"), (bytes, bytearray)):
+            raise APIError(400, "Missing audio file.", "file")
+        audio = bytes(upload["data"])
+        if not audio:
+            raise APIError(400, "Empty audio file.", "file")
+        problem = wav_pcm16_problem(audio)
+        if problem:
+            # the engine reads 16-bit PCM WAV, any rate and channel count (it resamples to
+            # 16 kHz mono); anything else is the caller's to convert, not the engine's failure
+            raise APIError(400, f"The audio is {problem}: send 16-bit PCM WAV, for example "
+                                "ffmpeg -i input.mp3 -ac 1 -ar 16000 -c:a pcm_s16le output.wav",
+                           "file", "unsupported_audio_format")
+        filename = str(upload.get("filename") or "audio.wav")
+        response_format = str(body.get("response_format") or "json").lower()
+        if response_format not in ("json", "text", "verbose_json"):
+            raise APIError(400, "`response_format` must be json, text, or verbose_json.",
+                           "response_format")
+        opts = {
+            "language": body.get("language"),
+            "prompt": body.get("prompt"),
+            "temperature": body.get("temperature"),
+            "response_format": response_format,
+        }
+        started = time.time()
+        with self.server.scheduler.admit(self.client_disconnected, 0) as admission:
+            queue_wait, _slot = admission
+            result = engine.transcribe(audio, filename, opts, self.client_disconnected)
+        if not isinstance(result, dict):
+            text = "" if result is None else str(result)
+            result = {"text": text}
+        text = str(result.get("text", ""))
+        headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000)),
+                   "x-colibri-elapsed-ms": str(round((time.time() - started) * 1000))}
+        if response_format == "text":
+            data = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        payload = {"text": text}
+        if response_format == "verbose_json":
+            payload.update({k: v for k, v in result.items() if k in ("language", "duration", "segments", "words")})
+        self.send_json(200, payload, request_id, headers)
 
     # ------------------------------------------------------------- images
     #

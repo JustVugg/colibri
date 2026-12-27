@@ -292,7 +292,7 @@ memory still runs: the parts it does not hold are read from the disk, so a fast 
 
 </details>
 
-**Pictures and decisions**
+**Pictures, speech and decisions**
 
 <details>
 <summary><b>Qwen-Image-2.1 and its Turbo</b> · pictures from text · from 12 GB</summary>
@@ -310,6 +310,14 @@ memory still runs: the parts it does not hold are read from the disk, so a fast 
 <summary><b>Laya, GLiNER2.5-Decide, Clef</b> · answer a question with a probability</summary>
 
 Small models that classify, extract or decide, through [System One](docs/systemone.md).
+
+</details>
+
+<details>
+<summary><b>Qwen3-ASR</b> · speech to text, 1.7B and 0.6B</summary>
+
+A Whisper-style audio encoder with a Qwen3 decoder, on the CPU from the BF16 release or a Q8_0 GGUF, served at
+`POST /v1/audio/transcriptions`.
 
 </details>
 
@@ -338,6 +346,8 @@ A fast NVMe drive helps the large models most: for them the disk sets the speed.
 API.
 
 Run **`colibri connect`** to see the settings for your app. [API](docs/api.md) · [MCP server](docs/MCP_SERVER.md)
+
+**Open WebUI** runs on colibri through `coli gateway`: [Open WebUI](docs/openwebui.md).
 
 ## Help
 

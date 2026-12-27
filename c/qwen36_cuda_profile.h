@@ -42,6 +42,8 @@ enum {
 #define Q36_ALL_FEATURES ((1u << 13) - 1u)
 #define Q36_AVAILABLE_FEATURES ((1u << 13) - 1u)
 
+#define Q36_PRO4000_NAME "NVIDIA RTX PRO 4000 Blackwell"
+
 /* Match the complete device name and compute capability for each profile. */
 static inline int q36_cuda_device_profile(int major, int minor, const char *name,
                                           size_t total_global_mem) {
@@ -56,7 +58,7 @@ static inline int q36_cuda_device_profile(int major, int minor, const char *name
         {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 0, 0},
         {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 4500 Blackwell", 0, 0},
-        {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 4000 Blackwell", "NVIDIA RTX PRO 4000 Blackwell SFF Edition", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, Q36_PRO4000_NAME, "NVIDIA RTX PRO 4000 Blackwell SFF Edition", 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 2000 Blackwell", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5090 Laptop GPU", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 5080 Laptop GPU", 0, 0},
