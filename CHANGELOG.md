@@ -340,7 +340,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
   now puts that library in each engine package and points the engines at it, and stops the
   release on any other library that is not the system's.
-
 - **The web page shows why a streamed answer failed after a wait in the queue (#3570).** A chat that waits behind
   another conversation gets its stream opened early (`COLI_QUEUE_HEARTBEAT_S`), and a queue timeout or a prompt past
   the context then arrives as a chunk with the error object. The page skipped that chunk and said "Il flusso si è
