@@ -72,4 +72,7 @@ class InstallerFeed(unittest.TestCase):
                 install()
                 self.assertEqual(sc.feed_location("latest"),
                                  [f"{sc.RELEASE_DOWNLOAD}/latest/download/{sc.INDEX_NAME}"])
-                self.assertEqual(saved, [str(feed)])
+                # the folder as an absolute path: MSYS2's Python names it with "/", the installer saves it with "\\"
+                self.assertEqual(len(saved), 1)
+                self.assertTrue(Path(saved[0]).is_absolute(), saved)
+                self.assertTrue(Path(saved[0]).samefile(feed), saved)
