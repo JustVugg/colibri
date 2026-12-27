@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-28
+
 ### Added
 
 - **The desktop app does what the terminal does.** The window (`desktop/`) opens on two new screens of the
@@ -190,6 +192,61 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   With tools offered it ends the reasoning part and the model opens the next part, a call or text; one more
   reasoning part is ended at once, into the text part. A reasoning part the model ends by itself is left as it
   is. The first Inkling's checkpoints still refuse a budget.
+- **Intel GPUs with SYCL.** mrighini's #2922: Qwen3.6 on Arc Pro B-series, Arc B-series and Data Center GPU
+  Max cards, opt-in (`make -C c qwen36 SYCL=1 SYCL_DEVICES=bmg`, then `COLI_SYCL=1`), with an optional oneDNN
+  attention (`SYCL_DNNL=1`, `COLI_SYCL_DNNL_ATTN=1`) and a memory plan that counts the cache and the scratch
+  before the experts ([sycl.md](docs/sycl.md)).
+- **Qwen3-ASR, speech to text.** nirodg's #2977 (through #3601): `Qwen/Qwen3-ASR-1.7B` and 0.6B in their own C
+  engine (`qwen3_asr`), behind `/v1/audio/transcriptions` (Whisper-style clients' model names accepted). On the
+  check recording it gives the same 20 token ids as transformers.
+- **The chain engines on Apple's GPU (#3352).** A `METAL=1` build runs the chain engines' layers and the routed
+  expert tier on Metal (qwen38, inkling, olmoe, mimo, GLM-5.2 and the others the Vulkan chain runs), each checked
+  against its CPU run; the experts sit in buffers the CPU fills in place, since both share the memory. No
+  MoltenVK. With it, seb34000's #3353 (Qwen3.8 and Qwen4: a Metal layer with the i-quants, prompts that read the
+  next experts while the GPU computes, the web UI on macOS), Satoru-ita's #3419 and #3435 (Qwen3.6's multislot
+  decode on one Metal graph, Qwen3.8's keep-alive calibrated per Mac and model) and MichelePiperno's #3496 and
+  #3498 (prompt expert reads overlapped with a small cache, at most 4 lookup drafts by default).
+- **DGX Spark (GB10) (#3405).** One memory plan for the card and the CPU's shared 128 GB: every catalog model
+  fits, runs and drafts on the card, and those bigger than the memory stream from the NVMe
+  ([dgx-spark.md](docs/dgx-spark.md)).
+- **Release packages and `colibri launch` (#3466, #3609, #3608).** A release carries a terminal bundle per
+  system and prebuilt engine packages in a signed index: CUDA 13 (one package per engine) and ROCm on Linux
+  x86-64, CUDA 13 for GB10 on Linux aarch64, CUDA and now ROCm (`coli_hip.dll`, RDNA3, Strix Halo, RDNA4) on
+  Windows, Metal on macOS, Vulkan and the CPU for every other card. `colibri launch` takes the one this computer needs,
+  measures the backends where the faster is not plain (Vulkan against CUDA on Windows, ROCm against Vulkan on a
+  Radeon), and can tune colibri for the computer (a Tuning screen, No first, or `--tune`).
+- **`coli speedtest` and `/benchmark`.** GrahamIrwin's #3251: one speed test on every machine and a report to
+  paste into the performance form; `--model DIR` starts and stops its own server.
+- **colibri-tui (#3406).** `/commands` in the input, a conversation's menu on a right click, the terminal's keys
+  and the mouse, the conversations' list; IllusionFpv's #3622 (ctrl+r shows a server's reasoning before the answer
+  starts) and #3628 (`/think` turns the model's thinking on and off).
+- **Hugging Face PEFT adapters.** ZacharyZcR's #3364: GLM-5.2's LoRA runtime loads the adapters as published
+  (`adapter_config.json`, `adapter_model.safetensors`) on q_a, q_b and kv_a as well as o_proj; `coli --adapter`.
+- **The OpenAI and Anthropic APIs.** ZacharyZcR's #3191 (`n` up to 16), #3192 (string and token-ID prompt arrays
+  on `/v1/completions`), #3280 (a request's `seed` in qwen36, glm53 and mimo) and #3281 (temperature and top-p
+  for deepseek_v4); Matheussoranco's #3324 (`prompt_tokens_details.cached_tokens` from every engine); dongioia's
+  #3494 (`thinking_budget`, `budget_tokens`, `COLI_THINK_BUDGET`); dinhkarate's #3228 (`/v1/messages` thinks by
+  default where chat completions does) and #3595 (its effort from `output_config.effort`); tahazarif10's #3220
+  (a strict tool call that misses a required argument is refused).
+- **DeepSeek V4 and V4.1.** dcutugno's #2905, #2906 and #3078, all opt-in: a prompt chunk's attention after the
+  indexer as one device chain (`V4_PREFILL_CHAIN`), the compressor in one parallel pass (`V4_COMP_BATCH`), a
+  decode lane's read copied to its mirror as it lands (`V4_UPLOAD_PIECES`). lBroth's #2955: V4.1's routed experts
+  on the CUDA tier beside the Vulkan chain (`V41_TIER=cuda`). mbalser's #3473: V4.1's vision tower on every
+  thread, with the same bits.
+- **Inkling-2.** Andreas-FPV's #3201: an experimental lane for a prompt chunk's experts on an Intel Core Ultra NPU
+  through OpenVINO (`NPU=1` build, `coli --npu`), off unless asked. wenmiI's #3157: a prompt chunk's routing and
+  NVFP4 pairs over the threads. Golden007-prog's #3225: nucleus sampling over the useful prefix only.
+- **NVIDIA V100 and other Volta cards.** dongioia's #3448 (sm_70 in the `portable-pre-ampere` preset), #3449 (the
+  DeltaNet recurrence with its state in registers on sm_70), #3490 (a verify's kernels no longer read small host
+  tables over PCIe), #3517 and #3522 (nemochonk below sm_89, down to sm_70).
+- **Qwen3.6 on CUDA.** CoTi1938's #3075: the CUDA device profiles for the UD-Q4_K_XL GGUF, matched by the file's
+  size and SHA-256. #3584: a greedy step takes its argmax on the card and brings back one word, not the logits.
+- **Qwen3.8 on the CPU, opt-in.** riccardi-samuele's #3403 (AVX2 tiles for batched FP32 expert routing) and #3408
+  (completed QSA index keys reused in single-stream decode), Anionex's #3265 (a bounded PLE row cache), and riccardi-samuele's
+  #3416 (four IQ3_S levels and signs a word in the R16 converter).
+- **The guides.** The README is short, with the desktop app first; the long guide is
+  [docs/guide.md](docs/guide.md) (#3599). leegunwoooo's Korean README (#2803), a Persian one, and how to run
+  [Open WebUI](docs/openwebui.md) on `coli gateway`.
 
 ### Changed
 
@@ -336,6 +393,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`coli gateway` with `--api-key` asks for the key on every POST and on `/v1` too.** AyushRajSinghParihar's
+  #3627 (#3614): a request that goes through to the engine got the gateway's own key added when it sent none, so
+  anyone who reached the port could use `/v1/*` and make the gateway load another model. The 401 has OpenAI's
+  error form and comes before a model is loaded.
+- **`--allowed-host '*'` no longer lets every web page read the answers.** AyushRajSinghParihar's #3625 (#3617):
+  the `*` turns the Host check off and no longer counts for the Origin.
+- **`coli gateway` does not cut off a long reply, and says when the engine failed.** AyushRajSinghParihar's #3626
+  (#3619): with `stream: false` the gateway's 600 s read timeout dropped any generation that took longer; it sets
+  none on a generation now, and an engine that times out or closes answers 504 or 502 with the reason.
+- **A preset whose name the file name would change keeps its own file.** PratikDhanave's #3600 (#3573): "模型" and
+  "测试" were both `preset.json`, so saving the second overwrote the first; such a name gets a short hash, and the
+  files of earlier versions are still found.
+- **A cluster worker forgets the expert it failed to load over.** MaxUaLLM's #3602 (#3565): a load that failed half
+  way left the slot under the old expert's id, and the next request for it got wrong weights without an error.
+- **An agent starts with a gateway key in base64.** dinhkarate's #3604 (#3577): `+`, `/`, `=` and `~` pass, so a key
+  from `openssl rand -base64 32` no longer refuses every agent.
+- **`colibri stop` leaves a process that reused the tunnel's PID alone.** dinhkarate's #3605 (#3572): the process
+  must be a `cloudflared tunnel` before it is stopped.
+- **qwen38's CUDA chain comes back after a stop with the device alive.** kreuzzelg's #3606: a frame that failed
+  without a CUDA error kept the chain off for the rest of the process; it is tried again, as the Vulkan chain is.
+- **A default reinstall clears a saved trial feed.** Stamina9's #3610 (#3574): both installers kept the trial
+  folder as the feed; now they clear it, keep an explicit URL, and save a local folder as an absolute path.
+- **`/benchmark` refuses a server on another machine.** zaidazmi's #3624: the report put a remote server's speed
+  beside this machine's CPU and memory.
 - **macOS engine packages start without Homebrew's libomp** (#3566). The engines loaded
   `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
   now puts that library in each engine package and points the engines at it, and stops the
