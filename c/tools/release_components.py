@@ -117,12 +117,13 @@ def cmd_engine(a):
 
 def backend_dll(name, engines):
     """Whether a Windows package of `engines` carries the backend library `name` built beside them: nemochonk's
-    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll."""
+    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll, or coli_hip.dll in a Windows
+    ROCm package (HIP_DLL=1)."""
     if not name.endswith(".dll"):
         return False
     if name.startswith("nemochonk_cuda"):
         return "nemochonk" in engines
-    return name.startswith("coli_cuda") and any(e != "nemochonk" for e in engines)
+    return name.startswith(("coli_cuda", "coli_hip")) and any(e != "nemochonk" for e in engines)
 
 
 def package_backends(backends, engines):
