@@ -2489,8 +2489,8 @@ def chat_attached(a, base, model_id):
                 print(f"  {C.dim}  it goes with your next message{C.r}\n")
             continue
         if name == "benchmark":
-            print_speedtest(base, getattr(a,"api_key",None), rest.strip()=="full", command="/benchmark in coli chat")
-            print(f"  {C.dim}the test used the engine's cache: your next message reads this conversation again{C.r}\n")
+            if print_speedtest(base, getattr(a,"api_key",None), rest.strip()=="full", command="/benchmark in coli chat"):
+                print(f"  {C.dim}the test used the engine's cache: your next message reads this conversation again{C.r}\n")
             continue
         if name == "reset":
             msgs=[]; brio_options=[]; compaction_seen=None; preload=""
@@ -4526,7 +4526,8 @@ def convert_output_refusal(out_dir):
     return head + "\n  To convert into a fresh directory: coli convert --repo <hf repo> --model <new dir>"
 
 def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
-    """speedtest.run against the serve at `base`, then the report to copy and the issue link."""
+    """speedtest.run against the serve at `base`, then the report to copy and the issue link.
+    False when it refused a server on another machine before sending anything."""
     import speedtest, webbrowser
     print(f"  {C.dim}fixed prompts, thinking off{' · up to 32k tokens deep' if full else ''}; "
           f"nothing leaves this machine unless you post it{C.r}")
@@ -4534,7 +4535,8 @@ def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
         report=speedtest.run(base, api_key, full=full, load_s=load_s,
                              progress=lambda m: print(f"  {C.dim}· {m}{C.r}", flush=True))
     except (OSError, ValueError) as error:
-        print(f"  {C.yel}the speed test stopped:{C.r} {error}\n"); return
+        print(f"  {C.yel}the speed test stopped:{C.r} {error}\n")
+        return not isinstance(error, speedtest.NotThisMachine)
     print(f"\n{C.dim}──── copy from here ────{C.r}\n\n{speedtest.render(report)}\n{C.dim}──── to here ────{C.r}\n")
     url=speedtest.issue_url(report, command)
     if TTY and sys.stdin.isatty():
@@ -4543,6 +4545,7 @@ def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
         if answer.strip().lower() in ("y","yes"): webbrowser.open(url)
     else:
         print(f"  a pre-filled performance issue (nothing is sent until you submit it):\n  {url}\n")
+    return True
 
 def cmd_speedtest(a):
     """The model a local coli serve has loaded, or --model on a server of its own for the
