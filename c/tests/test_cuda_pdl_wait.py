@@ -20,8 +20,13 @@ COVERED_FILES = (
     "cuda_dsv4c.cuh",
     "cuda_glm53c.cuh",
     "cuda_inkc.cuh",
+    "cuda_ink2c_shared.cuh",
+    "cuda_ink2c_shared_mix.cuh",
     "cuda_k3c.cuh",
 )
+
+# The launch site for the short attention kernel is in cuda_inkc.cuh.
+DEFINITION_HEADERS = ("cuda_ink2c_shared_attn.cuh",)
 
 # Kernels that wait later by design: what they read before COLI_PDL_WAIT() no kernel in front writes.
 LATE_WAIT = {
@@ -30,7 +35,8 @@ LATE_WAIT = {
 }
 
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-_LAUNCH_RE = re.compile(r"\bcoli_launch\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)")
+# Template arguments with commas need parentheses, e.g. coli_launch((down_k<1, 2>), ...).
+_LAUNCH_RE = re.compile(r"\bcoli_launch\s*\(\s*(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)")
 _GLOBAL_RE = re.compile(r"\b__global__\b")
 _LAUNCH_BOUNDS_RE = re.compile(r"__launch_bounds__\s*\([^)]*\)")
 _NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -71,14 +77,15 @@ class CudaPdlWaitTest(unittest.TestCase):
         all_kernels: dict[str, tuple[str, str]] = {}
         launches_by_file: dict[str, set[str]] = {}
 
-        for fname in COVERED_FILES:
+        for fname in COVERED_FILES + DEFINITION_HEADERS:
             path = C_DIR / fname
             self.assertTrue(path.is_file(), f"missing {fname}")
             text = path.read_text(encoding="utf-8")
             kernels = _parse_kernels(text)
             launches = _parse_coli_launches(text)
             self.assertTrue(kernels, f"no __global__ kernels parsed in {fname}")
-            self.assertTrue(launches, f"no coli_launch sites parsed in {fname}")
+            if fname not in DEFINITION_HEADERS:
+                self.assertTrue(launches, f"no coli_launch sites parsed in {fname}")
             for name, body in kernels.items():
                 all_kernels[name] = (fname, body)
             launches_by_file[fname] = launches
