@@ -924,7 +924,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/rocm"
           "$RUNNER_TEMP/rocm/Scripts/python.exe" -m pip install -q --index-url https://repo.amd.com/rocm/whl/gfx1151/ \
             "rocm[devel]==7.13.0"
-          root=$("$RUNNER_TEMP/rocm/Scripts/python.exe" -c "import pathlib, _rocm_sdk_devel; print(pathlib.Path(_rocm_sdk_devel.__file__).parent.as_posix())")
+          # the devel wheel carries the SDK as a tarball: `rocm-sdk path --root` expands it on first use
+          root=$("$RUNNER_TEMP/rocm/Scripts/rocm-sdk.exe" path --root | tr -d '\r' | tr '\\' '/')
           test -f "$root/include/hip/hip_runtime.h" && test -f "$root/include/rocwmma/rocwmma.hpp"
           echo "HIP_SDK_ROOT=$root" >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
