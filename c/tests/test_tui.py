@@ -232,6 +232,37 @@ class FakeServer(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+class StillThinkingServer(FakeServer):
+    """Streams some reasoning and then neither an answer nor an end for a while."""
+
+    def stream_reply(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        delta = {"reasoning_content": "weighing the question"}
+        self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}).encode() + b"\n\n")
+        self.wfile.flush()
+        time.sleep(8)
+        self.close_connection = True
+
+
+class OnlyReasonedServer(FakeServer):
+    """Ends at max_tokens before any answer."""
+
+    def stream_reply(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for delta, end in (({"reasoning_content": "weighing "}, None), ({"reasoning_content": "the question"}, None), ({}, "length")):
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]}).encode() + b"\n\n")
+            self.wfile.flush()
+            time.sleep(0.2)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.close_connection = True
+
+
 @unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
 class TuiScreenTest(unittest.TestCase):
     @classmethod
@@ -682,6 +713,33 @@ class TuiInteractionTest(unittest.TestCase):
         s.out = b""
         s.type("\r")
         self.assertTrue(s.wait_shows("layers \u00b7"), s.screen())   # the expert map
+        self.quit(s)
+
+    def test_the_reasoning_shows_while_the_model_is_still_thinking(self):
+        s, _ = self.serve(StillThinkingServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("reasoning "), s.screen())
+        s.type("\x12")                                       # ctrl+r
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.quit(s)
+
+    def test_a_turn_stopped_while_reasoning_keeps_it(self):
+        s, _ = self.serve(StillThinkingServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("reasoning "), s.screen())
+        s.type("\x1b")
+        self.assertTrue(s.wait_shows("ctrl+p commands"), s.screen())   # stopped
+        s.type("\x12")
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.quit(s)
+
+    def test_a_reply_that_only_reasoned_shows_it_as_it_says(self):
+        s, _ = self.serve(OnlyReasonedServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("ctrl+r shows it"), s.screen())
+        s.type("\x12")
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.assertTrue(s.wait_shows("\u00b7 reasoning ", 4), s.screen())   # its time, to click
         self.quit(s)
 
     def test_an_unknown_command_is_not_sent_and_a_path_is(self):
