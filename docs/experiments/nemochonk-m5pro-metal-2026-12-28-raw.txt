@@ -1,0 +1,215 @@
+NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (54.1 GB on disk: 11 safetensors shards + mmproj.gguf, experts MXFP4, dense int4).
+Commit: db94e336f967309e16c40a5bfccea81757460bfb (colibri 2.5.0, dev).
+Build: make -C c nemochonk NC_GPU_DLL=1 && make -C c libnemochonk_metal.dylib (Apple clang 21.0.0, libomp via Homebrew).
+Hardware: Apple Mac mini (Mac17,16), Apple M5 Pro, 18 CPU cores (6 Super + 12 Performance), 20-core Apple GPU (Metal 4, 51.84 GiB recommended working set, 38.88 GiB maxBufferLength), 64 GB unified memory, internal Apple SSD (iobench 19 MB x 64, 8 threads: 6.96 GB/s F_NOCACHE cold, 7.52 GB/s buffered).
+OS: macOS 27.3 (Build 26C62, Darwin 27.3.0 arm64).
+Background memory state: a 2.5 GB local embedding service stayed loaded; all other large LLMs were unloaded before the suite (35 GB unused RAM before warmup; lowest free RAM 24.6 GB during coli speedtest --full).
+Unit test pre-check: make -C c nemochonk-metal-test passed 17/17.
+
+@@ prompts (SHA-256)
+  p200   chars=   763 sha256=9539811a39d408fc02f77185130db7fb50c6ca7d6c932a0fd0b74cbd178978c0
+  pcode  chars=   404 sha256=6b35b8c01cedadd7ff7f4d4a3d609a8b44f5ba0f3e57222c4c6f5299220d9fed
+  p4k    chars= 16646 sha256=e56c23601ffa4fc074107a9fb09ec2b0c256cd2ecb0b94a3421028940255a8e6
+  p16k   chars= 66428 sha256=d5b05d0d76b05a0090e7269a2190a3374fc5160a12eb698d1ea890acb02a9254
+  p32k   chars=132210 sha256=18d4a5584b4b961c57c16e6e9784c30cefd6be872887cdf15459989f647b69af
+
+@@ bare-metal runs (NC_INST=1 NC_NO_USAGE_SAVE=1, greedy decoding, /usr/bin/time -l + vm_stat deltas)
+Core A/B order: 1 Metal warmup (32 tok), then 3 alternating pairs (CPU, Metal) on p200 (136 prompt tok, -n 128, --ctx 8192); followed by pcode CPU vs Metal parity, Metal levers (3 runs each), 4K NCM_CHUNK sweep (2048/1024/512, 3 runs each), 16K & 32K scaling (2 runs each), and NCM_PROF=1 NCM_CHUNK=0 decode profile (-n 64).
+
+run=warmup_metal_p200 backend=metal env=default rc=0 prompt_tok=136 prompt_s=6.64 prefill_tok_s=20.48 decode_steps=31 decode_tok_s=28.33 load_s=0.1 gpu_ready_s=0.0 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=7.899 reply_sha256=f1d1949940e28014fd5f3f0ca6a0445ce1fe8b864837b2d7d56ca7f6d5d136a9 vm_pageins=1127679 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-2020
+  gpu_stats: experts: 8520 hits, 6968 misses (55.0% hit), 32 tokens, 7.64 s waiting for the GPU (2.00 s its work, 957 waits), 0.00 s loading experts
+run=ab_cpu_p200_r1 backend=cpu env=default rc=0 prompt_tok=136 prompt_s=26.86 prefill_tok_s=5.06 decode_steps=127 decode_tok_s=4.85 load_s=0.1 gpu_ready_s=None max_rss_gb=29.41 peak_footprint_gb=0.81 wall_s=53.245 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=138649 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1514
+run=ab_metal_p200_r1 backend=metal env=default rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=41.06 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.446 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=74 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-337
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=ab_cpu_p200_r2 backend=cpu env=default rc=0 prompt_tok=136 prompt_s=27.38 prefill_tok_s=4.97 decode_steps=127 decode_tok_s=5.03 load_s=0.1 gpu_ready_s=None max_rss_gb=29.41 peak_footprint_gb=0.81 wall_s=52.831 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=1205 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-3695
+run=ab_metal_p200_r2 backend=metal env=default rc=0 prompt_tok=136 prompt_s=1.16 prefill_tok_s=117.24 decode_steps=127 decode_tok_s=40.99 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.456 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=22 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-51
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=ab_cpu_p200_r3 backend=cpu env=default rc=0 prompt_tok=136 prompt_s=27.15 prefill_tok_s=5.01 decode_steps=127 decode_tok_s=5.05 load_s=0.1 gpu_ready_s=None max_rss_gb=29.41 peak_footprint_gb=0.81 wall_s=52.476 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=343 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-6805
+run=ab_metal_p200_r3 backend=metal env=default rc=0 prompt_tok=136 prompt_s=1.19 prefill_tok_s=114.29 decode_steps=127 decode_tok_s=41.28 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.464 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=8 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-81
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.14 s its work, 3741 waits), 0.00 s loading experts
+run=parity_cpu_pcode backend=cpu env=default rc=0 prompt_tok=107 prompt_s=23.38 prefill_tok_s=4.58 decode_steps=127 decode_tok_s=4.94 load_s=0.1 gpu_ready_s=None max_rss_gb=29.43 peak_footprint_gb=0.81 wall_s=49.273 reply_sha256=1fc0c76cad184d1a345ceb1df56306a4c662b2cdadb29c74520cb58cb2c2a45b vm_pageins=431270 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-11896
+run=parity_metal_pcode backend=metal env=default rc=0 prompt_tok=107 prompt_s=0.97 prefill_tok_s=110.31 decode_steps=127 decode_tok_s=41.42 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.94 peak_footprint_gb=0.88 wall_s=4.217 reply_sha256=1fc0c76cad184d1a345ceb1df56306a4c662b2cdadb29c74520cb58cb2c2a45b vm_pageins=26 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-44
+  gpu_stats: experts: 34450 hits, 7717 misses (81.7% hit), 128 tokens, 3.84 s waiting for the GPU (2.89 s its work, 3741 waits), 0.00 s loading experts
+run=lever_wide0_r1 backend=metal env=NCM_WIDE=0 rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=41.32 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.434 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=265 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1752
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.04 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_wide0_r2 backend=metal env=NCM_WIDE=0 rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=41.41 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.428 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=24 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-46
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.03 s waiting for the GPU (3.09 s its work, 3741 waits), 0.00 s loading experts
+run=lever_wide0_r3 backend=metal env=NCM_WIDE=0 rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=41.29 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.439 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=91 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-542
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.04 s waiting for the GPU (3.09 s its work, 3741 waits), 0.00 s loading experts
+run=lever_advise1_r1 backend=metal env=NC_ADVISE=1 rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=41.06 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.458 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=10 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-26
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_advise1_r2 backend=metal env=NC_ADVISE=1 rc=0 prompt_tok=136 prompt_s=1.16 prefill_tok_s=117.24 decode_steps=127 decode_tok_s=41.12 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.448 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=8 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-9
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.05 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_advise1_r3 backend=metal env=NC_ADVISE=1 rc=0 prompt_tok=136 prompt_s=1.17 prefill_tok_s=116.24 decode_steps=127 decode_tok_s=40.99 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.463 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=9 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-94
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_no_omp_tune_r1 backend=metal env=COLI_NO_OMP_TUNE=1 rc=0 prompt_tok=136 prompt_s=1.16 prefill_tok_s=117.24 decode_steps=127 decode_tok_s=41.12 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.447 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=10 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-21
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.05 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_no_omp_tune_r2 backend=metal env=COLI_NO_OMP_TUNE=1 rc=0 prompt_tok=136 prompt_s=1.16 prefill_tok_s=117.24 decode_steps=127 decode_tok_s=41.19 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.442 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=12 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-42
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.05 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_no_omp_tune_r3 backend=metal env=COLI_NO_OMP_TUNE=1 rc=0 prompt_tok=136 prompt_s=1.16 prefill_tok_s=117.24 decode_steps=127 decode_tok_s=41.03 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.97 peak_footprint_gb=0.90 wall_s=4.455 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=516 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1354
+  gpu_stats: experts: 34657 hits, 7711 misses (81.8% hit), 128 tokens, 4.06 s waiting for the GPU (3.10 s its work, 3741 waits), 0.00 s loading experts
+run=lever_exview0_r1 backend=metal env=NCM_EXVIEW=0 rc=0 prompt_tok=136 prompt_s=38.69 prefill_tok_s=3.52 decode_steps=127 decode_tok_s=8.89 load_s=0.1 gpu_ready_s=1.9 max_rss_gb=31.37 peak_footprint_gb=42.58 wall_s=55.090 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=1734330 vm_pageouts=256 vm_swapins=0 vm_swapouts=0 vm_comp_pages=173769
+  gpu_stats: experts: 65929 hits, 7711 misses (89.5% hit), 263 tokens, 12.51 s waiting for the GPU (7.83 s its work, 7627 waits), 40.11 s loading experts
+run=lever_exview0_r2 backend=metal env=NCM_EXVIEW=0 rc=0 prompt_tok=136 prompt_s=38.73 prefill_tok_s=3.51 decode_steps=127 decode_tok_s=8.87 load_s=0.2 gpu_ready_s=0.9 max_rss_gb=31.78 peak_footprint_gb=42.57 wall_s=54.406 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=1614616 vm_pageouts=105 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-14638
+  gpu_stats: experts: 65929 hits, 7711 misses (89.5% hit), 263 tokens, 12.48 s waiting for the GPU (7.86 s its work, 7627 waits), 40.21 s loading experts
+run=lever_exview0_r3 backend=metal env=NCM_EXVIEW=0 rc=0 prompt_tok=136 prompt_s=38.82 prefill_tok_s=3.50 decode_steps=127 decode_tok_s=8.93 load_s=0.2 gpu_ready_s=0.9 max_rss_gb=31.76 peak_footprint_gb=42.57 wall_s=54.342 reply_sha256=c2999241c85493e42e6065b8557290467118d13c23dbc3bd0825448513c8d60b vm_pageins=1623978 vm_pageouts=162 vm_swapins=4 vm_swapouts=0 vm_comp_pages=-12601
+  gpu_stats: experts: 65929 hits, 7711 misses (89.5% hit), 263 tokens, 12.41 s waiting for the GPU (7.83 s its work, 7627 waits), 40.26 s loading experts
+run=scale_4k_chunk2048_r1 backend=metal env=NCM_CHUNK=2048 rc=0 prompt_tok=3413 prompt_s=36.30 prefill_tok_s=94.02 decode_steps=127 decode_tok_s=28.90 load_s=0.2 gpu_ready_s=0.1 max_rss_gb=2.28 peak_footprint_gb=2.22 wall_s=41.094 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=1560692 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-42062
+  gpu_stats: experts: 41170 hits, 8784 misses (82.4% hit), 128 tokens, 39.85 s waiting for the GPU (31.43 s its work, 3778 waits), 0.00 s loading experts
+run=scale_4k_chunk2048_r2 backend=metal env=NCM_CHUNK=2048 rc=0 prompt_tok=3413 prompt_s=30.35 prefill_tok_s=112.45 decode_steps=127 decode_tok_s=33.87 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=2.28 peak_footprint_gb=2.22 wall_s=34.307 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=2334 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-23850
+  gpu_stats: experts: 41170 hits, 8784 misses (82.4% hit), 128 tokens, 33.27 s waiting for the GPU (31.39 s its work, 3778 waits), 0.00 s loading experts
+run=scale_4k_chunk2048_r3 backend=metal env=NCM_CHUNK=2048 rc=0 prompt_tok=3413 prompt_s=30.01 prefill_tok_s=113.73 decode_steps=127 decode_tok_s=33.98 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=2.28 peak_footprint_gb=2.22 wall_s=33.955 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=4936 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-17102
+  gpu_stats: experts: 41170 hits, 8784 misses (82.4% hit), 128 tokens, 32.93 s waiting for the GPU (31.08 s its work, 3778 waits), 0.00 s loading experts
+run=scale_4k_chunk1024_r1 backend=metal env=NCM_CHUNK=1024 rc=0 prompt_tok=3413 prompt_s=28.65 prefill_tok_s=119.13 decode_steps=127 decode_tok_s=33.88 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.58 peak_footprint_gb=1.51 wall_s=32.598 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=1350 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-7634
+  gpu_stats: experts: 51820 hits, 8784 misses (85.5% hit), 128 tokens, 31.59 s waiting for the GPU (29.78 s its work, 3844 waits), 0.00 s loading experts
+run=scale_4k_chunk1024_r2 backend=metal env=NCM_CHUNK=1024 rc=0 prompt_tok=3413 prompt_s=28.61 prefill_tok_s=119.29 decode_steps=127 decode_tok_s=33.97 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.58 peak_footprint_gb=1.51 wall_s=32.551 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=1997 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-4546
+  gpu_stats: experts: 51820 hits, 8784 misses (85.5% hit), 128 tokens, 31.54 s waiting for the GPU (29.74 s its work, 3844 waits), 0.00 s loading experts
+run=scale_4k_chunk1024_r3 backend=metal env=NCM_CHUNK=1024 rc=0 prompt_tok=3413 prompt_s=28.64 prefill_tok_s=119.17 decode_steps=127 decode_tok_s=33.88 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.58 peak_footprint_gb=1.51 wall_s=32.594 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=105 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-383
+  gpu_stats: experts: 51820 hits, 8784 misses (85.5% hit), 128 tokens, 31.56 s waiting for the GPU (29.75 s its work, 3844 waits), 0.00 s loading experts
+run=scale_4k_chunk512_r1 backend=metal env=NCM_CHUNK=512 rc=0 prompt_tok=3413 prompt_s=28.45 prefill_tok_s=119.96 decode_steps=127 decode_tok_s=33.95 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.22 peak_footprint_gb=1.16 wall_s=32.391 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=262 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1108
+  gpu_stats: experts: 66706 hits, 8784 misses (88.4% hit), 128 tokens, 31.39 s waiting for the GPU (29.38 s its work, 3939 waits), 0.00 s loading experts
+run=scale_4k_chunk512_r2 backend=metal env=NCM_CHUNK=512 rc=0 prompt_tok=3413 prompt_s=28.49 prefill_tok_s=119.80 decode_steps=127 decode_tok_s=33.89 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.22 peak_footprint_gb=1.16 wall_s=32.441 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=1939 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-6363
+  gpu_stats: experts: 66706 hits, 8784 misses (88.4% hit), 128 tokens, 31.43 s waiting for the GPU (29.39 s its work, 3939 waits), 0.00 s loading experts
+run=scale_4k_chunk512_r3 backend=metal env=NCM_CHUNK=512 rc=0 prompt_tok=3413 prompt_s=28.49 prefill_tok_s=119.80 decode_steps=127 decode_tok_s=33.96 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=1.22 peak_footprint_gb=1.16 wall_s=32.434 reply_sha256=bcfb883f0e11f92be8a1b7840cf258f59119bfed1813c2e01d16643979b2bc31 vm_pageins=236 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1577
+  gpu_stats: experts: 66706 hits, 8784 misses (88.4% hit), 128 tokens, 31.42 s waiting for the GPU (29.37 s its work, 3939 waits), 0.00 s loading experts
+run=scale_p16k_r1 backend=metal env=default rc=0 prompt_tok=13568 prompt_s=128.55 prefill_tok_s=105.55 decode_steps=127 decode_tok_s=32.64 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=2.64 peak_footprint_gb=2.57 wall_s=132.668 reply_sha256=07a59ba633df36f42c6357b20dd2923fc0a910f042134e5fe9f8ea9626e20b4d vm_pageins=177549 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-4380
+  gpu_stats: experts: 73590 hits, 9313 misses (88.8% hit), 128 tokens, 125.95 s waiting for the GPU (120.77 s its work, 3963 waits), 0.00 s loading experts
+run=scale_p16k_r2 backend=metal env=default rc=0 prompt_tok=13568 prompt_s=128.58 prefill_tok_s=105.52 decode_steps=127 decode_tok_s=33.63 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=2.64 peak_footprint_gb=2.57 wall_s=132.579 reply_sha256=07a59ba633df36f42c6357b20dd2923fc0a910f042134e5fe9f8ea9626e20b4d vm_pageins=790 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-3426
+  gpu_stats: experts: 73590 hits, 9313 misses (88.8% hit), 128 tokens, 125.83 s waiting for the GPU (120.86 s its work, 3963 waits), 0.00 s loading experts
+run=scale_p32k_r1 backend=metal env=default rc=0 prompt_tok=27111 prompt_s=268.11 prefill_tok_s=101.12 decode_steps=127 decode_tok_s=32.30 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=3.12 peak_footprint_gb=3.05 wall_s=272.294 reply_sha256=1ea9dec1f0d3557abd08dc926db1ab639a2c32be22e5b83a13cbb1dbd55c329b vm_pageins=108214 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-17065
+  gpu_stats: experts: 118188 hits, 9708 misses (92.4% hit), 128 tokens, 252.54 s waiting for the GPU (243.50 s its work, 4222 waits), 0.00 s loading experts
+run=scale_p32k_r2 backend=metal env=default rc=0 prompt_tok=27111 prompt_s=268.06 prefill_tok_s=101.14 decode_steps=127 decode_tok_s=32.96 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=3.12 peak_footprint_gb=3.05 wall_s=272.165 reply_sha256=1ea9dec1f0d3557abd08dc926db1ab639a2c32be22e5b83a13cbb1dbd55c329b vm_pageins=4313 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-12848
+  gpu_stats: experts: 118188 hits, 9708 misses (92.4% hit), 128 tokens, 252.28 s waiting for the GPU (243.38 s its work, 4222 waits), 0.00 s loading experts
+run=prof_decode_chunk0 backend=metal env=NCM_PROF=1 NCM_CHUNK=0 rc=0 prompt_tok=136 prompt_s=10.45 prefill_tok_s=13.01 decode_steps=63 decode_tok_s=13.16 load_s=0.1 gpu_ready_s=0.1 max_rss_gb=0.87 peak_footprint_gb=0.81 wall_s=15.442 reply_sha256=7a1ecb82edcea796ca6e22a35d87897c63cea9ee9f54b564069f6207dd59b3ae vm_pageins=134431 vm_pageouts=0 vm_swapins=0 vm_swapouts=0 vm_comp_pages=-1394
+  gpu_stats: experts: 48504 hits, 7216 misses (87.0% hit), 199 tokens, 0.01 s waiting for the GPU (0.00 s its work, 5771 waits), 0.00 s loading experts
+
+@@ parity checks (greedy tokens and printed 3-decimal top-1 logits)
+  ab_p200_cpu_vs_metal: compared_steps=127 matching_tokens=127 first_divergence_step=None step0_logit_diff=0.0 max_logit_diff=0.001 exact_reply_match=True
+  ab_p200_metal_r1_vs_r2: compared_steps=127 matching_tokens=127 first_divergence_step=None step0_logit_diff=0.0 max_logit_diff=0.0 exact_reply_match=True
+  parity_pcode_cpu_vs_metal: compared_steps=127 matching_tokens=127 first_divergence_step=None step0_logit_diff=0.0 max_logit_diff=0.001 exact_reply_match=True
+  prof_vs_cpu: compared_steps=64 matching_tokens=64 first_divergence_step=None step0_logit_diff=0.0 max_logit_diff=0.001 exact_reply_match=False
+  lever_wide0_r1_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_wide0_r2_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_wide0_r3_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_advise1_r1_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_advise1_r2_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_advise1_r3_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_no_omp_tune_r1_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_no_omp_tune_r2_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_no_omp_tune_r3_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_exview0_r1_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_exview0_r2_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+  lever_exview0_r3_vs_cpu: compared_steps=127 matching_tokens=127 max_logit_diff=0.001 exact_reply_match=True
+
+@@ sample step logits (ab_cpu_p200_r1 vs ab_metal_p200_r1)
+  step=  0 cpu=(34 '[THINK]' 28.307) metal=(34 '[THINK]' 28.307) diff=0.000
+  step=  1 cpu=(2599 'The' 18.311) metal=(2599 'The' 18.311) diff=0.000
+  step=  2 cpu=(3236 'user' 21.631) metal=(3236 'user' 21.631) diff=0.000
+  step=  3 cpu=(24381 'wants' 23.570) metal=(24381 'wants' 23.570) diff=0.000
+  step=  4 cpu=(1263 'a' 25.024) metal=(1263 'a' 25.024) diff=0.000
+  step=123 cpu=(1418 '"' 20.798) metal=(1418 '"' 20.798) diff=0.000
+  step=124 cpu=(48263 'single' 25.938) metal=(48263 'single' 25.938) diff=0.000
+  step=125 cpu=(45132 'metric' 27.033) metal=(45132 'metric' 27.033) diff=0.000
+  step=126 cpu=(1721 'that' 26.303) metal=(1721 'that' 26.303) diff=0.000
+  step=127 cpu=(4119 'best' 29.531) metal=(4119 'best' 29.531) diff=0.000
+
+@@ per-kernel GPU profile (NCM_PROF=1 NCM_CHUNK=0, p200, 136 prompt tok + 63 decode steps = 199 single-token forwards, 64 head dispatches)
+  nemochonk metal prof: rdrms       0.001 s      199 dispatches      4.5 us each
+  nemochonk metal prof: mvm         1.180 s    13532 dispatches     87.2 us each
+  nemochonk metal prof: gdpc        0.116 s     6368 dispatches     18.2 us each
+  nemochonk metal prof: mv4         0.508 s    20696 dispatches     24.5 us each
+  nemochonk metal prof: wrrd        0.078 s    14328 dispatches      5.4 us each
+  nemochonk metal prof: ln          0.007 s     1592 dispatches      4.3 us each
+  nemochonk metal prof: dkey        0.006 s     1592 dispatches      3.6 us each
+  nemochonk metal prof: score       0.011 s     1592 dispatches      6.6 us each
+  nemochonk metal prof: soft        0.004 s     1592 dispatches      2.7 us each
+  nemochonk metal prof: aout        0.049 s     1592 dispatches     30.6 us each
+  nemochonk metal prof: ex1v        0.430 s     5572 dispatches     77.2 us each
+  nemochonk metal prof: ex2v        0.523 s     5572 dispatches     93.9 us each
+  nemochonk metal prof: rms         0.020 s     5572 dispatches      3.6 us each
+  nemochonk metal prof: head        0.176 s       64 dispatches   2746.2 us each
+
+@@ coli speedtest --full (--ctx 36864, Metal)
+──── copy from here ────
+
+**colibri speedtest** (full) · colibri 2.5.0 (db94e336) · macOS 27.3 · arm64
+
+- CPU: Apple M5 Pro · 18 cores / 18 threads · asimd asimddp
+- RAM: 64 GB · lowest free during the test 24.6 GB
+- Model: NemoChonk-Nano (nemochonk-nano-colibri) on the nemochonk engine · safetensors 54.1 GB · context 36,864 · 1 KV slot
+- Settings set in the environment: none
+- Loaded in 1 s
+
+| test | runs | prompt | written | first token | read | write |
+|---|---|---|---|---|---|---|
+| short prompt | 3 | 63 tok | 128 tok | 0.61 s | – | 40.7 tok/s |
+| 4,008-token prompt | 2 | 4,008 tok | 64 tok | 36.14 s | 111 tok/s | 33.7 tok/s |
+| 15,799-token prompt | 1 | 15,799 tok | 64 tok | 150.53 s | 105 tok/s | 32.4 tok/s |
+| 31,553-token prompt | 1 | 31,553 tok | 64 tok | 316.47 s | 100 tok/s | 26.9 tok/s |
+
+Medians of the runs. Read = prompt tokens / time to the first token.
+
+──── to here ────
+
+@@ prefix store benchmark (coli serve --ctx 8192, Metal, two ~3530-token system prompts, 5 requests, max_tokens=32, temperature=0, reasoning_effort=low)
+--- COLI_PREFIX_STORE=0 ---
+  req=req1_sys1_first ttft_s=31.314 total_s=32.257
+  req=req2_sys1_new_q ttft_s=31.433 total_s=32.380
+  req=req3_sys2_first ttft_s=31.116 total_s=32.003
+  req=req4_sys1_turn2 ttft_s=31.299 total_s=32.229
+  req=req5_sys2_new_q ttft_s=31.179 total_s=32.111
+--- COLI_PREFIX_STORE=1 ---
+  req=req1_sys1_first ttft_s=31.163 total_s=32.028
+  req=req2_sys1_new_q ttft_s=0.318 total_s=1.179
+  req=req3_sys2_first ttft_s=31.162 total_s=32.032
+  req=req4_sys1_turn2 ttft_s=0.365 total_s=1.217
+  req=req5_sys2_new_q ttft_s=0.191 total_s=1.051
+
+@@ coli serve engine log (COLI_PREFIX_STORE=0)
+nemochonk: 40 blocks, 512 experts top 10, loaded in 0.1 s
+nemochonk: the GPU path from c/libnemochonk_metal.dylib
+nemochonk metal: Apple M5 Pro, 658 views (2.87 GB of weights), the experts read from the mapping, ready in 0.1 s
+[api] 127.0.0.1 - "GET /v1/models HTTP/1.1" 200 -
+[api] a request named the model 'default': this server runs nemochonk-nano-colibri, which answers it
+[PREFIX] no reuse, 0 of 3534 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3534 prompt tokens (3534 read again from 0) in 31.27 s, 32 answer tokens 32.66 tok/s
+[PREFIX] no reuse, 0 of 3533 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3533 prompt tokens (3533 read again from 0) in 31.39 s, 32 answer tokens 32.54 tok/s
+[PREFIX] no reuse, 0 of 3530 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3530 prompt tokens (3530 read again from 0) in 31.08 s, 32 answer tokens 34.80 tok/s
+[PREFIX] no reuse, 0 of 3554 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3554 prompt tokens (3554 read again from 0) in 31.26 s, 32 answer tokens 33.21 tok/s
+[PREFIX] no reuse, 0 of 3530 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3530 prompt tokens (3530 read again from 0) in 31.14 s, 32 answer tokens 33.15 tok/s
+
+@@ coli serve engine log (COLI_PREFIX_STORE=1)
+nemochonk: 40 blocks, 512 experts top 10, loaded in 0.1 s
+nemochonk: the GPU path from c/libnemochonk_metal.dylib
+nemochonk metal: Apple M5 Pro, 658 views (2.87 GB of weights), the experts read from the mapping, ready in 0.1 s
+[api] 127.0.0.1 - "GET /v1/models HTTP/1.1" 200 -
+[api] a request named the model 'default': this server runs nemochonk-nano-colibri, which answers it
+[PREFIX] store: up to 8192 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[PREFIX] no reuse, 0 of 3534 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3534 prompt tokens (3534 read again from 0) in 31.12 s, 32 answer tokens 35.65 tok/s
+[PREFIX] 3524 of 3533 prompt tokens from the store (13 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] reusing 3524 of 3533 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3533 prompt tokens (9 read again from 3524) in 0.28 s, 32 answer tokens 36.00 tok/s
+[PREFIX] no reuse, 0 of 3530 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3530 prompt tokens (3530 read again from 0) in 31.13 s, 32 answer tokens 35.50 tok/s
+[PREFIX] 3524 of 3554 prompt tokens from the store (13 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] reusing 3524 of 3554 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3554 prompt tokens (30 read again from 3524) in 0.33 s, 32 answer tokens 36.31 tok/s
+[PREFIX] 3520 of 3530 prompt tokens from the store (13 blocks of 256 and a checkpoint; the slot held 0)
+[PREFIX] reusing 3520 of 3530 prompt tokens
+[api] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+nemochonk serve: 3530 prompt tokens (10 read again from 3520) in 0.15 s, 32 answer tokens 36.07 tok/s
+[PREFIX] store: 5 lookups, 3 from the store (10568 prompt tokens not read again); 198.2 MiB in 26 blocks and 2 checkpoints, 0 evicted

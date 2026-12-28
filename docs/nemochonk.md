@@ -120,6 +120,8 @@ Measured, greedy:
 | RTX PRO 4000 Blackwell 24 GB, 62 GB RAM (42% of the experts on the card) | 61-70 tok/s in chat, about 60 after 16k tokens | 4k tokens in 3.1 s, 32k in 19 s |
 | GB10 (DGX Spark), every expert resident | 54-56 tok/s in chat, 52 after 64k tokens | 1,048,574 tokens in 1349 s |
 | i5-13500, CPU only | 8-9 tok/s | |
+| Apple M5 Pro (18c CPU, 20c GPU), 64 GB unified, Metal (`libnemochonk_metal.dylib`) | 41.1 tok/s short (40.7 in `coli speedtest`), 32.4-33.6 after 16k, 26.9-32.6 after 27k-32k; byte-identical to CPU ([measurements](experiments/nemochonk-m5pro-metal-2026-12-28.md)) | 4k tokens in 28.5-36.1 s (111-120 tok/s), 31.6k in 316 s (100 tok/s) |
+| Apple M5 Pro (18c CPU), 64 GB unified, CPU only | 5.0 tok/s | 136 tokens in 27.2 s (5.0 tok/s) |
 
 ## AMD (HIP)
 

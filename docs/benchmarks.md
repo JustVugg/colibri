@@ -139,6 +139,7 @@ executions with zero CPU fallback.
 This is a workload-specific result, not a universal cap recommendation. Shorter
 runs measured a different scaling curve, so the optimum can move with workload
 length, cache state, storage bandwidth, and available unified memory.
+
 Real numbers from real machines, stock build (`setup.sh`, gcc 13), greedy decoding, `--ngen 32`, MTP active:
 
 | machine | disk (iobench, 19 MB × 64, 8 threads) | config | measured |
@@ -187,6 +188,27 @@ Real numbers from real machines, stock build (`setup.sh`, gcc 13), greedy decodi
 | AMD EPYC 9V45 · Azure D128ads v7 (64 cores / 128 threads, 2 NUMA) · Ubuntu 24.04 · 504 GB · 4x NVMe RAID0 ([#1384](https://github.com/JustVugg/colibri/issues/1384)) | 17.9 GB/s O_DIRECT, flat from 8 to 64 threads | int4 gs64 + int8 MTP · cap 16 · CPU only · v1.10.2 | **2.83 tok/s** rotating median · hit 97% · cold TTFT 13 s; warmed (cap 256, `COLI_NUMA=1`, 100% hit, 512-token runs) **6.91 tok/s** · expert matmul 70 ms/tok + attention 54 ms/tok |
 | AMD EPYC 9V45 · Azure E64ads v7 (32 cores / 64 threads) · Ubuntu 24.04 · 504 GB · 4x NVMe RAID0 ([#1379](https://github.com/JustVugg/colibri/issues/1379)) | 9.0 GB/s O_DIRECT | int4 gs64 + int8 MTP · cap 16 · CPU only · v1.10.2 | **2.34 tok/s** rotating median · hit 97% · CPU-bound (matmul 4.8 s + attention 4.4 s per 32-token request) |
 | Azure E64pds v6 **Arm64** (32 cores) · Ubuntu 24.04 · 504 GB · 4x NVMe RAID0 ([#1380](https://github.com/JustVugg/colibri/issues/1380)) | 2.5 GB/s O_DIRECT at 8 threads, 10.2 GB/s at 64 | int4 gs64 + int8 MTP · cap 16 · CPU only · v1.10.2 | **1.23 tok/s** rotating median · hit 97% · matmul half 2.5x the x86 sibling at equal threads (i8mm status pending) |
+
+### NemoChonk-Nano-95B-A7B (Mistral 5 Nano) Metal vs CPU — Apple M5 Pro 64 GB
+
+Alternating greedy A/B (3+3 runs after 1 warmup, `colibri 2.5.0` `db94e336`,
+54.1 GB MXFP4/int4 container, `make -C c nemochonk NC_GPU_DLL=1 && make -C c libnemochonk_metal.dylib`)
+and `coli speedtest --full` on an Apple Mac mini with M5 Pro (18 CPU cores,
+20-core Metal 4 GPU, 64 GB unified memory, macOS 27.3; full report and raw logs:
+[nemochonk-m5pro-metal-2026-12-28.md](experiments/nemochonk-m5pro-metal-2026-12-28.md)).
+
+| workload / config | prefill | decode | peak footprint | correctness |
+|---|---:|---:|---:|---|
+| `p200` (136 tok) · CPU (18 cores) | 5.01 tok/s | 5.03 tok/s | 0.81 GB (29.4 GB RSS) | reference (`c2999241c854`) |
+| `p200` (136 tok) · **Metal (`NCM_EXVIEW=1`)** | **116.24 tok/s** | **41.06 tok/s** | **0.90 GB** | **127/127 exact** (max logit diff 0.001) |
+| `pcode` (107 tok) · **Metal vs CPU** | **110.31** vs 4.58 tok/s | **41.42** vs 4.94 tok/s | 0.88 GB | **127/127 exact** (`1fc0c76cad18`) |
+| `p200` · Metal `NCM_EXVIEW=0` (copy cache) | 3.51 tok/s | 8.89 tok/s | 42.57 GB | 127/127 exact (40.2 s expert copy) |
+| `coli speedtest --full` · Metal (63 → 31.6k tok) | 111 → 100 tok/s | 40.7 → 26.9 tok/s | lowest free RAM 24.6 GB | loaded in 1 s |
+| `COLI_PREFIX_STORE=1` vs `0` (~3.5k sys prompt) | TTFT **0.19–0.37 s** vs 31.2–31.4 s | 35.5–36.3 tok/s | 198.2 MiB store | 10,568 prompt tok skipped |
+
+Zero-copy mmap expert views (`NCM_EXVIEW=1`, default) are decisive on Apple
+Silicon unified memory: disabling them (`NCM_EXVIEW=0`) raises private memory
+footprint from 0.90 GB to 42.57 GB and slows decode 4.6x and prefill 33x.
 
 ### Two datapoints that are not rows
 

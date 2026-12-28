@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "hypothesis": "Running NemoChonk-Nano-95B-A7B on an Apple M5 Pro 64 GB via libnemochonk_metal.dylib with zero-copy mmap expert views (NCM_EXVIEW=1) substantially accelerates both decode and prompt prefill over the 18-core CPU path while preserving greedy token parity.",
+  "commit": "db94e336f967309e16c40a5bfccea81757460bfb",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (54.1 GB, experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk NC_GPU_DLL=1 && make -C c libnemochonk_metal.dylib; NC_INST=1 NC_NO_USAGE_SAVE=1 /usr/bin/time -l ./c/nemochonk --model <container> --prompt-file p200.txt -n 128 --ctx 8192 [--cuda] (1 Metal warmup, then 3 alternating CPU/Metal pairs)",
+  "prompt_hash": "9539811a39d408fc02f77185130db7fb50c6ca7d6c932a0fd0b74cbd178978c0",
+  "hardware": {
+    "cpu": "Apple M5 Pro (18 cores: 6 Super + 12 Performance) + 20-core Apple GPU (Metal 4)",
+    "ram": "64 GB unified memory",
+    "storage": "Internal Apple SSD (iobench 19 MB x 64, 8 threads: 6.96 GB/s F_NOCACHE cold, 7.52 GB/s buffered; model warm in OS page cache after warmup)",
+    "os": "macOS 27.3 (Build 26C62, Darwin 27.3.0 arm64), Apple clang 21.0.0"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "backend"
+  ],
+  "baseline": {
+    "config": {
+      "backend": "cpu",
+      "NC_INST": 1,
+      "NC_NO_USAGE_SAVE": 1,
+      "ctx": 8192,
+      "ngen": 128,
+      "prompt_tokens": 136,
+      "page_cache": "warm (after 1 Metal warmup run)"
+    },
+    "samples": {
+      "tok_s": [
+        4.85,
+        5.03,
+        5.05
+      ],
+      "prefill_tok_s": [
+        5.06,
+        4.97,
+        5.01
+      ],
+      "prompt_s": [
+        26.86,
+        27.38,
+        27.15
+      ]
+    },
+    "median_tok_s": 5.03,
+    "quality": {
+      "method": "make -C c nemochonk-metal-test passes 17/17; greedy decoding over 127 steps matches CPU byte-for-byte on both prose p200 (sha256 c2999241c854...) and coding pcode (sha256 1fc0c76cad18...) with max printed top-1 logit diff <= 0.001 vs CPU and 0.000 across Metal runs",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-m5pro-metal-2026-12-28-raw.txt",
+      "sha256": "b188d9530acfaf9ce84219684d9cd4ef3149382bb5d4453d709d99f39c98fc22"
+    }
+  },
+  "trial": {
+    "config": {
+      "backend": "metal",
+      "NC_INST": 1,
+      "NC_NO_USAGE_SAVE": 1,
+      "ctx": 8192,
+      "ngen": 128,
+      "prompt_tokens": 136,
+      "page_cache": "warm (after 1 Metal warmup run)"
+    },
+    "samples": {
+      "tok_s": [
+        41.06,
+        40.99,
+        41.28
+      ],
+      "prefill_tok_s": [
+        116.24,
+        117.24,
+        114.29
+      ],
+      "prompt_s": [
+        1.17,
+        1.16,
+        1.19
+      ]
+    },
+    "median_tok_s": 41.06,
+    "quality": {
+      "method": "make -C c nemochonk-metal-test passes 17/17; greedy decoding over 127 steps matches CPU byte-for-byte on both prose p200 (sha256 c2999241c854...) and coding pcode (sha256 1fc0c76cad18...) with max printed top-1 logit diff <= 0.001 vs CPU and 0.000 across Metal runs",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-m5pro-metal-2026-12-28-raw.txt",
+      "sha256": "b188d9530acfaf9ce84219684d9cd4ef3149382bb5d4453d709d99f39c98fc22"
+    }
+  },
+  "outcome": "improvement"
+}
