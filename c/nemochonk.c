@@ -1290,6 +1290,9 @@ int main(int argc, char **argv) {
         if (getenv("CTX") && atoi(getenv("CTX")) > 0) M.ctx = atoi(getenv("CTX"));
 #ifdef NC_CUDA
         cuda = !(getenv("COLI_CUDA") && !strcmp(getenv("COLI_CUDA"), "0"));
+#ifdef __APPLE__
+        if (getenv("COLI_METAL") && !strcmp(getenv("COLI_METAL"), "0")) cuda = 0;   /* the Apple GPU's switch, as the other engines' */
+#endif
 #endif
         if (getenv("NC_CACHE_GB")) cache_gb = atof(getenv("NC_CACHE_GB"));
     }
@@ -1322,6 +1325,13 @@ int main(int argc, char **argv) {
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
 #ifdef NC_GPU_DLL
+#ifdef __APPLE__
+    if (cuda && g_gg) {   /* libnemochonk_metal.dylib reads the engine's container: a GGUF's experts are ggml rows it does not take */
+        fprintf(stderr, "nemochonk: a GGUF runs on the CPU here (the Metal library reads the engine's own container)\n");
+        if (!serve) return 1;
+        cuda = 0;
+    }
+#endif
     if (cuda && !nc_gpu_load()) {
         if (!serve) return 1;
         cuda = 0;   /* the gateway's engine still serves, on the CPU */

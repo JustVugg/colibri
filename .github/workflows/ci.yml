@@ -712,6 +712,12 @@ jobs:
             make $t METAL=1 || { echo "FAILED: $t METAL=1"; rc=1; }
             echo "::endgroup::"
           done
+          # nemochonk's Apple GPU path is a library its loader opens (NC_GPU_DLL=1), as the release ships it
+          echo "::group::nemochonk NC_GPU_DLL=1 + libnemochonk_metal.dylib"
+          make clean >/dev/null 2>&1 || true
+          { make nemochonk NC_GPU_DLL=1 && make libnemochonk_metal.dylib \
+              && nm -gU libnemochonk_metal.dylib | grep -q '_nc_gpu_open$'; } || { echo "FAILED: nemochonk's Metal library"; rc=1; }
+          echo "::endgroup::"
           exit $rc
       - if: matrix.os == 'macos-latest'
         name: Metal backend tests
