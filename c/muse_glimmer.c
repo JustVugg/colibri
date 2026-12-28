@@ -1,0 +1,730 @@
+/* Muse Glimmer 1.5 30B inference engine in pure C — sibling of kimi_k3.c /
+ * mimo.c / qwen36.c, sharing st.h / json.h / tok.h / quant.h / gguf.h.
+ *
+ * Architecture (DENSE 29.6B, 52 layers, hidden 6656, intermediate 19968):
+ *   - No MoE, no experts, no DeltaNet: every layer is attention + SwiGLU FFN.
+ *   - GQA: 32 query heads, 2 KV heads, head_dim 128 (q/k/v rows 4096 wide,
+ *     kv rows 256 wide).
+ *   - Hybrid sliding window: layer_types[52] from the GGUF's
+ *     attention.sliding_window_pattern — [L,L,L,G] x 13, i.e. 39 SWA layers
+ *     (window 2048) and 13 global layers. RoPE runs on the SWA layers only,
+ *     with a per-layer theta (layer_rope_theta[52]; theta 0 on the global
+ *     layers, base 500000.0 elsewhere).
+ *   - Pre- AND post-norms: each layer is
+ *       x += post_attn_norm( attn( pre_norm(x) ) )
+ *       x += post_ffw_norm ( ffn(  ffn_norm(x) ) )
+ *     with an RMSNorm (eps 1e-5) after the token embeddings and a final
+ *     output_norm (eps 1e-8) before the head.
+ *   - Gated attention: sigmoid(W_gate x) multiplies the attention output
+ *     BEFORE o_proj (attn_gate is [hidden, heads*head_dim], not [hidden,hidden]).
+ *   - QK-norm: per-head RMSNorm on q and k (attn_q_norm/attn_k_norm, [head_dim])
+ *     with qk_scale_factor 3.87.
+ *   - Logits: logits * output_multiplier (0.19611613513818404), then
+ *     final_logit_softcapping: tanh(x/20)*20.
+ *
+ * Weights: the GGUF (Muse-Glimmer-1.5-30B-INT4-Q4_K, 731 tensors = 3 global +
+ * 52 blocks x 14) is read in place via gguf.h; the Q4_K matrices stay in the
+ * file's ggml type, the norms are F32. KV keys are namespaced muse-glimmer.*
+ * (never llama.*).
+ *
+ * Max-ctx policy: the model's context_length is 1048576, but KV for the 13
+ * global layers alone is ~3.4 GB at 1M tokens (f16), so the default stays
+ * conservative like qwen36's: MG_MAXT (default 8192) caps prompt+output; the
+ * hard ceiling MG_MAXT may not exceed is 131072 (1.5's gated budget).
+ *
+ * Env vars (planned; the rows land in coli_env.h BEFORE the first read —
+ * check-env refuses a getenv with no row, so the loader runs on the defaults
+ * until then):
+ *   MG_MAXT=N     KV/context capacity (default 8192, ceiling 131072)
+ *   MG_ILV16=0|1  interleave the Q4_K rows in groups of 16 for the AVX2
+ *                 kernels (default 0)
+ *   MG_THREADS=N  OpenMP team size (default omp_tune's choice)
+ *
+ * Include graph: st.h (ST_GGUF: a gguf_import folder reads as the checkpoint),
+ * gguf.h (SNAP=model.gguf), tok.h/json.h (tokenizer), quant.h (Q4_K kernels),
+ * kv_prefix.h (prefix reuse), serve_codec.h + decode_batch.h (SUBMIT frames),
+ * cli_args.h, omp_tune.h, sample.h, stop_ids.h (200001/200008, never <|eom|>),
+ * coli_env.h.
+ *
+ * Micro-slice 2b: the tensor map and the loader (mg_load) — every tensor
+ * marked and dimension-checked against the config, the KV allocated.
+ * Micro-slice 2d: the attention forward pass (mg_attn_block) — pre-norm,
+ * QKV projections, per-head QK-norm, per-layer RoPE (SWA layers only),
+ * sliding-window ring KV, windowed softmax scores, the sigmoid gate
+ * (sigmoid(W_gate h) * ctx, pre-o_proj) and the post-norm residual. The
+ * FFN and the serve loop come in the next slice.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <math.h>
+#include <time.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "cli_args.h"
+#include "compat.h" /* coli_falloc: sample.h's falloc() wrapper */
+#define ST_GGUF     /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
+#include "st.h"
+#include "gguf.h" /* SNAP=model.gguf: read a GGUF in place, ggml weight types natively */
+#include "tok.h"
+#include "quant.h"
+#include "json.h"
+#include "kv_prefix.h"
+#include "serve_codec.h"
+#include "decode_batch.h"
+#include "omp_tune.h"
+
+/* ---------- constants ---------- */
+
+#define MG_N_LAYERS 52
+#define MG_WINDOW 2048          /* the SWA layers' sliding window (itself included) */
+#define MG_DEFAULT_MAX_CTX 8192 /* conservative default, like qwen36's */
+#define MG_HARD_MAX_CTX 131072  /* MG_MAXT may never exceed this */
+
+/* ---------- config ---------- */
+
+typedef struct {
+    int n_layers;                        /* 52 (muse-glimmer.block_count) */
+    int hidden;                          /* 6656 (embedding_length) */
+    int inter;                           /* 19968 (feed_forward_length) */
+    int heads;                           /* 32 (attention.head_count) */
+    int kv_heads;                        /* 2 (attention.head_count_kv) */
+    int head_dim;                        /* 128 (attention.key_length == value_length) */
+    int vocab;                           /* 202048 */
+    int window;                          /* 2048 (attention.sliding_window) */
+    int max_positions;                   /* 1048576 (context_length) */
+    float eps;                           /* 1e-5 (attention.layer_norm_rms_epsilon) */
+    float post_eps;                      /* 1e-8: the post-norms' epsilon */
+    float rope_theta;                    /* 500000.0 (rope.freq_base) */
+    float softcap;                       /* 20.0 (final_logit_softcapping) */
+    float out_mult;                      /* 0.19611613513818404 (logit_scale) */
+    float qk_scale;                      /* 3.87 (qk_scale_factor) */
+    int bos, eos, eot, pad;              /* 200000, 200001, 200008, 200018 */
+    int stop_ids[8], n_stop;             /* the end-of-generation set (200001/200008, never <|eom|>) */
+    int swa[MG_N_LAYERS];                /* 1 = sliding window, 0 = global ([L,L,L,G] x 13) */
+    float layer_rope_theta[MG_N_LAYERS]; /* per-layer RoPE theta; 0 on the global layers */
+} mg_config;
+
+/* sample.h reads g_temp, g_nuc, falloc() and the stop set (`const Cfg *`,
+ * colibri.c's name for the config struct) from the main engine file, so they
+ * are declared before the include; the Cfg alias keeps that contract without
+ * renaming mg_config. */
+typedef mg_config Cfg;
+static float g_temp = 1.0f; /* COLI_TEMP: sampling temperature (model default 1.0) */
+static float g_nuc = 0.95f; /* top-p (model default 0.95) */
+static inline float *falloc(int64_t n) { return coli_falloc(n); }
+#include "sample.h"
+#include "stop_ids.h"
+#include "coli_env.h"
+
+/* ---------- weights ---------- */
+
+/* One matrix, read in place from the GGUF: fmt is the ggml type (GQ_*, e.g.
+ * GQ_Q4_K for the Q4_K projections), O x I rows x cols (O = ne[1], the output
+ * dim; I = ne[0], the contiguous one), gs the quantisation block size (0 for
+ * F32). gg == NULL: the blocks stay in the file, read through tidx (the
+ * tensor's index in ctx->g->t) by the forward pass's gguf_read. */
+typedef struct {
+    int fmt;
+    int O, I, gs;
+    uint8_t *gg;
+    int tidx;
+} mg_w;
+
+typedef struct {
+    mg_w attn_q;           /* [hidden, heads*head_dim] Q4_K */
+    mg_w attn_k;           /* [hidden, kv_heads*head_dim] Q4_K */
+    mg_w attn_v;           /* [hidden, kv_heads*head_dim] Q4_K */
+    mg_w attn_output;      /* [heads*head_dim, hidden] Q4_K */
+    mg_w attn_gate;        /* [hidden, heads*head_dim] Q4_K: sigmoid gate, pre-o_proj */
+    float *attn_norm;      /* pre-attention RMSNorm [hidden] F32 */
+    float *post_attn_norm; /* post-attention RMSNorm [hidden] F32 */
+    float *post_ffw_norm;  /* post-FFN RMSNorm [hidden] F32 */
+    float *ffn_norm;       /* pre-FFN RMSNorm [hidden] F32 */
+    float *attn_q_norm;    /* per-head QK-norm on q [head_dim] F32 */
+    float *attn_k_norm;    /* per-head QK-norm on k [head_dim] F32 */
+    mg_w ffn_up;           /* [hidden, inter] Q4_K */
+    mg_w ffn_gate;         /* [hidden, inter] Q4_K */
+    mg_w ffn_down;         /* [inter, hidden] Q4_K */
+} mg_layer;
+
+/* ---------- KV cache ---------- */
+
+/* Per layer: the SWA layers keep a ring of `window` rows (the oldest row is
+ * overwritten once the window is full); the 13 global layers keep the full
+ * cache up to max_t. K and V are [kv_heads * head_dim] f32 rows per position. */
+typedef struct {
+    float *k, *v; /* rows of kv_heads*head_dim; ring or full */
+    int ring;     /* 1 = sliding-window ring, 0 = full cache */
+    int cap;      /* rows allocated: window (ring) or max_t (full) */
+    int n;        /* rows written so far (ring: capped at cap) */
+    int head;     /* ring write position (ring layers only) */
+} mg_kv;
+
+/* ---------- context ---------- */
+
+typedef struct {
+    gguf_ctx *g; /* the open GGUF (SNAP=model.gguf) */
+    mg_config cfg;
+    mg_layer *L;       /* [n_layers] */
+    mg_kv *kv;         /* [n_layers] */
+    mg_w embed;        /* token_embd.weight [hidden, vocab] Q4_K */
+    mg_w output;       /* output.weight [hidden, vocab] Q4_K */
+    float *final_norm; /* output_norm.weight [hidden] F32 */
+    int current_layer; /* the layer the forward pass is on */
+    int max_t;         /* the context ceiling in force (MG_MAXT) */
+    float *xb;         /* the residual stream: [max_t, hidden] rows, one per position */
+    kv_prefix kvp;     /* prefix reuse (kv_prefix.h) */
+} mg_ctx;
+
+/* ---------- tensor map + loader (micro-slice 2b) ---------- */
+
+/* The 14 per-block tensors, in load order. The names are identical across all
+ * 52 blocks (verified against the full header dump); "blk.%d." is prefixed per
+ * layer. Dims are the file's [ne[0], ne[1]] = [in, out]: the projections are
+ *   attn_q / attn_gate  [hidden, heads*head_dim]   (4096 wide, NOT hidden)
+ *   attn_k / attn_v     [hidden, kv_heads*head_dim] (256 wide: 2 KV heads x 128)
+ *   attn_output         [heads*head_dim, hidden]
+ *   ffn_up / ffn_gate   [hidden, inter]
+ *   ffn_down            [inter, hidden]
+ * and the seven norms are [hidden] (the QK-norms [head_dim]), all F32. */
+static const char *const mg_blk_names[14] = {
+    "attn_norm.weight",     "post_attention_norm.weight",
+    "post_ffw_norm.weight", "ffn_norm.weight",
+    "attn_q.weight",        "attn_k.weight",
+    "attn_v.weight",        "attn_output.weight",
+    "attn_gate.weight",     "attn_q_norm.weight",
+    "attn_k_norm.weight",   "ffn_up.weight",
+    "ffn_gate.weight",      "ffn_down.weight",
+};
+
+/* GGUF_CHECK: the header was read alone (an HTTP range fetch), so there are no
+ * tensor bytes to read: vectors come back zeroed, matrices stay descriptors. */
+static int g_mg_dry;
+
+static void mg_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+static void mg_die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "muse_glimmer: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+static const char *mg_jstr(jval *o, const char *k) {
+    jval *v = json_get(o, k);
+    return (v && v->t == J_STR) ? v->str : NULL;
+}
+
+/* Mark and return a tensor, or refuse: every tensor the engine needs must be
+ * present — a missing one is a refusal, never a silent zero. */
+static const gguf_tensor *mg_need(gguf_ctx *g, const char *name) {
+    const gguf_tensor *t = gguf_mark(g, name);
+    if (!t) mg_die("GGUF: missing required tensor %s", name);
+    return t;
+}
+
+/* A 2-D tensor of the expected [I, O] (ne[0] = I contiguous, ne[1] = O). */
+static const gguf_tensor *mg_need2(gguf_ctx *g, const char *name, int64_t I, int64_t O) {
+    const gguf_tensor *t = mg_need(g, name);
+    if (t->n_dims != 2 || t->ne[0] != I || t->ne[1] != O)
+        mg_die("GGUF %s: expected [%lld, %lld], found [%lld, %lld] (%d dims)", name, (long long)I, (long long)O,
+               t->n_dims > 0 ? (long long)t->ne[0] : -1, t->n_dims > 1 ? (long long)t->ne[1] : -1, t->n_dims);
+    return t;
+}
+
+static void mg_type_ok(const gguf_tensor *t) {
+    if (t->type != GQ_F32 && t->type != GQ_F16 && t->type != GQ_BF16 && !gq_blk_decoder(t->type))
+        mg_die("GGUF %s: type %s is not supported", t->name, gq_type_name(t->type));
+}
+
+/* A matrix descriptor over an already-marked tensor: the blocks stay in the
+ * file (gg == NULL), read through tidx by the forward pass's gguf_read. */
+static mg_w mg_w_of(const gguf_ctx *g, const gguf_tensor *t) {
+    mg_w w;
+    w.fmt = t->type;
+    w.O = (int)t->ne[1];
+    w.I = (int)t->ne[0];
+    w.gs = GQ_TYPES[t->type].blck > 1 ? GQ_TYPES[t->type].blck : 0;
+    w.gg = NULL;
+    w.tidx = gguf_find_idx(g, t->name);
+    return w;
+}
+
+static mg_w mg_need_mat(gguf_ctx *g, const char *name, int64_t I, int64_t O) {
+    const gguf_tensor *t = mg_need2(g, name, I, O);
+    mg_type_ok(t);
+    return mg_w_of(g, t);
+}
+
+/* A 1-D vector of n values, read to f32 (the norms are F32; F16/BF16 files
+ * convert on the way in). */
+static float *mg_need_vec(gguf_ctx *g, const char *name, int64_t n) {
+    const gguf_tensor *t = mg_need(g, name);
+    if (t->n_dims != 1 || t->ne[0] != n)
+        mg_die("GGUF %s: expected [%lld], found [%lld] (%d dims)", name, (long long)n,
+               t->n_dims > 0 ? (long long)t->ne[0] : -1, t->n_dims);
+    if (g_mg_dry) return (float *)calloc((size_t)n, sizeof(float)); /* header check: no bytes to read */
+    float *v = coli_falloc(n);
+    if (gguf_read_f32(g, t, v)) mg_die("GGUF %s: read failed", name);
+    return v;
+}
+
+/* The config from the GGUF's own metadata (the authoritative source: the
+ * muse-glimmer.* namespace, never llama.*). */
+static void mg_cfg(gguf_ctx *g, mg_config *c) {
+    memset(c, 0, sizeof *c);
+    const char *arch = gguf_get_str(g, "general.architecture");
+    if (!arch || strcmp(arch, "muse-glimmer"))
+        mg_die("GGUF: architecture \"%s\" is not muse-glimmer", arch ? arch : "(none)");
+    int64_t nl = gguf_get_int(g, "muse-glimmer.block_count", 0);
+    if (nl != MG_N_LAYERS)
+        mg_die("GGUF: block_count %lld, this engine is built for %d layers", (long long)nl, MG_N_LAYERS);
+    c->n_layers = MG_N_LAYERS;
+    c->hidden = (int)gguf_get_int(g, "muse-glimmer.embedding_length", 0);
+    c->inter = (int)gguf_get_int(g, "muse-glimmer.feed_forward_length", 0);
+    c->heads = (int)gguf_get_int(g, "muse-glimmer.attention.head_count", 0);
+    c->kv_heads = (int)gguf_get_int(g, "muse-glimmer.attention.head_count_kv", 0);
+    c->head_dim = (int)gguf_get_int(g, "muse-glimmer.attention.key_length", 0);
+    if (c->hidden <= 0 || c->inter <= 0 || c->heads <= 0 || c->kv_heads <= 0 || c->head_dim <= 0)
+        mg_die("GGUF: muse-glimmer.* geometry keys are missing");
+    if (c->hidden % c->heads) mg_die("GGUF: hidden %d is not a multiple of head_count %d", c->hidden, c->heads);
+    if (gguf_get_int(g, "muse-glimmer.attention.value_length", c->head_dim) != c->head_dim)
+        mg_die("GGUF: attention.value_length differs from key_length");
+    c->window = (int)gguf_get_int(g, "muse-glimmer.attention.sliding_window", MG_WINDOW);
+    if (c->window <= 0 || c->window > MG_N_LAYERS * 0 + (1 << 24)) c->window = MG_WINDOW;
+    c->max_positions = (int)gguf_get_int(g, "muse-glimmer.context_length", 1048576);
+    c->eps = (float)gguf_get_float(g, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
+    c->post_eps = (float)gguf_get_float(g, "muse-glimmer.post_norm_eps", 1e-8);
+    c->rope_theta = (float)gguf_get_float(g, "muse-glimmer.rope.freq_base", 500000.0);
+    c->softcap = (float)gguf_get_float(g, "muse-glimmer.final_logit_softcapping", 20.0);
+    c->out_mult = (float)gguf_get_float(g, "muse-glimmer.logit_scale", 0.1961161345243454);
+    c->qk_scale = 3.87f; /* qk_scale_factor: not in the GGUF header; pinned by the oracle test */
+    c->bos = (int)gguf_get_int(g, "tokenizer.ggml.bos_token_id", 200000);
+    c->eos = (int)gguf_get_int(g, "tokenizer.ggml.eos_token_id", 200001);
+    c->eot = (int)gguf_get_int(g, "tokenizer.ggml.eot_token_id", 200008);
+    c->pad = (int)gguf_get_int(g, "tokenizer.ggml.padding_token_id", 200018);
+    /* The sliding-window pattern: [L,L,L,G] x 13. RoPE runs on the SWA layers
+     * only, with the model's theta; the global layers get theta 0. */
+    const gguf_kv *sw = gguf_get(g, "muse-glimmer.attention.sliding_window_pattern");
+    if (!sw || sw->type != GGUF_T_ARRAY || sw->n != (uint64_t)MG_N_LAYERS ||
+        (sw->atype != GGUF_T_BOOL && sw->atype != GGUF_T_U8) || !sw->arr)
+        mg_die("GGUF: muse-glimmer.attention.sliding_window_pattern missing or malformed");
+    const uint8_t *pat = (const uint8_t *)sw->arr;
+    for (int i = 0; i < MG_N_LAYERS; i++) {
+        c->swa[i] = pat[i] != 0;
+        c->layer_rope_theta[i] = c->swa[i] ? c->rope_theta : 0.0f;
+    }
+}
+
+/* config.json (the importer's, beside gguf.json) when present: its geometry
+ * must agree with the GGUF's — a mismatch means the wrong file was linked. */
+static void mg_cfg_json(const char *snap, const mg_config *c) {
+    char path[2048];
+    snprintf(path, sizeof path, "%s/config.json", snap);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > (16L << 20)) {
+        fclose(f);
+        return;
+    }
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return;
+    }
+    buf[n] = 0;
+    fclose(f);
+    char *arena = NULL;
+    jval *r = json_parse(buf, &arena);
+    if (r) {
+        jval *v;
+        v = json_get(r, "hidden_size");
+        if (v && v->t == J_NUM && (int)v->num != c->hidden)
+            mg_die("config.json: hidden_size %d, the GGUF says %d", (int)v->num, c->hidden);
+        v = json_get(r, "num_hidden_layers");
+        if (v && v->t == J_NUM && (int)v->num != c->n_layers)
+            mg_die("config.json: num_hidden_layers %d, the GGUF says %d", (int)v->num, c->n_layers);
+        v = json_get(r, "vocab_size");
+        if (v && v->t == J_NUM && (int)v->num != c->vocab)
+            mg_die("config.json: vocab_size %d, the GGUF says %d", (int)v->num, c->vocab);
+        json_free(r);
+    }
+    free(buf);
+    free(arena);
+}
+
+/* The end-of-generation set: config.json / generation_config.json when the
+ * model directory declares them, else the GGUF's eos/eot (200001/200008,
+ * never <|eom|>). */
+static void mg_stops(mg_config *c, const char *snap) {
+    const char *src = NULL;
+    int n = coli_load_stop_ids(snap, c->stop_ids, 8, &src);
+    if (n > 0) {
+        c->n_stop = n;
+        return;
+    }
+    c->n_stop = 0;
+    if (c->eos >= 0) c->stop_ids[c->n_stop++] = c->eos;
+    if (c->eot >= 0 && c->eot != c->eos) c->stop_ids[c->n_stop++] = c->eot;
+}
+
+/* Tensors the engine did not mark: a warning, not a refusal (a file may carry
+ * an mmproj or a head this engine does not read). */
+static int mg_report_unused(gguf_ctx *g) {
+    int n = 0;
+    for (int i = 0; i < g->n_tensors; i++)
+        if (!g->t[i].used) n++;
+    if (n) fprintf(stderr, "GGUF: %d tensor(s) of this file are not used by the muse_glimmer engine\n", n);
+    return n;
+}
+
+/* The KV: a ring of `window` rows on the 39 SWA layers, the full cache up to
+ * max_t on the 13 global ones; K and V are kv_heads*head_dim f32 rows. */
+static void mg_kv_alloc(mg_ctx *x) {
+    const int kv_dim = x->cfg.kv_heads * x->cfg.head_dim;
+    for (int i = 0; i < x->cfg.n_layers; i++) {
+        mg_kv *k = &x->kv[i];
+        k->ring = x->cfg.swa[i];
+        k->cap = k->ring ? x->cfg.window : x->max_t;
+        k->n = 0;
+        k->head = 0;
+        k->k = (float *)calloc((size_t)k->cap * (size_t)kv_dim, sizeof(float));
+        k->v = (float *)calloc((size_t)k->cap * (size_t)kv_dim, sizeof(float));
+        if (!k->k || !k->v) mg_die("out of memory allocating the KV of layer %d", i);
+    }
+    kv_prefix_alloc(&x->kvp, x->max_t);
+}
+
+/* Load a model: SNAP names a model directory (config.json + gguf.json, as
+ * tools/gguf_import.py writes) or the GGUF file itself. Every tensor is
+ * marked and dimension-checked against the config; the KV is allocated. The
+ * forward pass comes in the next slice. */
+static mg_ctx *mg_load(const char *snap) {
+    /* gguf.json names the GGUF beside config.json; SNAP may also name the file. */
+    char gguf_path[4096];
+    int have = 0;
+    char gj[2048];
+    snprintf(gj, sizeof gj, "%s/gguf.json", snap);
+    FILE *f = fopen(gj, "rb");
+    if (f) {
+        char buf[8192];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        char *arena = NULL;
+        jval *r = json_parse(buf, &arena);
+        const char *g = r ? mg_jstr(r, "gguf") : NULL;
+        if (!g || !*g) mg_die("%s: no \"gguf\" path", gj);
+        gguf_path_join(gguf_path, sizeof gguf_path, snap, g);
+        free(arena);
+        json_free(r);
+        have = 1;
+    }
+    if (!have && gguf_is_file(snap)) {
+        snprintf(gguf_path, sizeof gguf_path, "%s", snap);
+        have = 1;
+    }
+    if (!have) mg_die("SNAP=%s: no gguf.json \"gguf\" and not a GGUF file", snap);
+
+    if (getenv("GGUF_CHECK")) gguf_header_only = 1;
+    gguf_ctx *g = (gguf_ctx *)calloc(1, sizeof *g);
+    if (!g) mg_die("out of memory");
+    if (gguf_open(g, gguf_path)) mg_die("GGUF: %s", g->err);
+    g_mg_dry = gguf_header_only;
+
+    mg_ctx *x = (mg_ctx *)calloc(1, sizeof *x);
+    if (!x) mg_die("out of memory");
+    x->g = g;
+    mg_cfg(g, &x->cfg);
+
+    /* The embeddings: [hidden, vocab]. The head is output.weight; a tied file
+     * (no output.weight) reads the head from token_embd. */
+    const gguf_tensor *te = mg_need(g, "token_embd.weight");
+    if (te->n_dims != 2 || te->ne[0] != x->cfg.hidden)
+        mg_die("GGUF token_embd.weight: expected [%d, vocab], found [%lld, %lld]", x->cfg.hidden, (long long)te->ne[0],
+               (long long)(te->n_dims > 1 ? te->ne[1] : -1));
+    x->cfg.vocab = (int)te->ne[1];
+    mg_type_ok(te);
+    x->embed = mg_w_of(g, te);
+    const gguf_tensor *to = gguf_find(g, "output.weight");
+    if (to) {
+        if (to->n_dims != 2 || to->ne[0] != x->cfg.hidden || to->ne[1] != (int64_t)x->cfg.vocab)
+            mg_die("GGUF output.weight: expected [%d, %d], found [%lld, %lld]", x->cfg.hidden, x->cfg.vocab,
+                   (long long)to->ne[0], (long long)(to->n_dims > 1 ? to->ne[1] : -1));
+        mg_type_ok(to);
+        gguf_mark(g, "output.weight");
+        x->output = mg_w_of(g, to);
+    } else {
+        x->output = x->embed; /* tied embeddings */
+    }
+    mg_cfg_json(snap, &x->cfg);
+
+    /* The tensor map: 14 tensors per block, every one marked and checked. */
+    const int qd = x->cfg.heads * x->cfg.head_dim;    /* 4096: NOT hidden */
+    const int kd = x->cfg.kv_heads * x->cfg.head_dim; /* 256: 2 KV heads x 128 */
+    x->L = (mg_layer *)calloc((size_t)x->cfg.n_layers, sizeof(mg_layer));
+    if (!x->L) mg_die("out of memory");
+    for (int i = 0; i < x->cfg.n_layers; i++) {
+        char nm[128];
+        mg_layer *L = &x->L[i];
+#define MG_T(suf) (snprintf(nm, sizeof nm, "blk.%d." suf, i), nm)
+        L->attn_norm = mg_need_vec(g, MG_T("attn_norm.weight"), x->cfg.hidden);
+        L->post_attn_norm = mg_need_vec(g, MG_T("post_attention_norm.weight"), x->cfg.hidden);
+        L->post_ffw_norm = mg_need_vec(g, MG_T("post_ffw_norm.weight"), x->cfg.hidden);
+        L->ffn_norm = mg_need_vec(g, MG_T("ffn_norm.weight"), x->cfg.hidden);
+        L->attn_q = mg_need_mat(g, MG_T("attn_q.weight"), x->cfg.hidden, qd);
+        L->attn_k = mg_need_mat(g, MG_T("attn_k.weight"), x->cfg.hidden, kd);
+        L->attn_v = mg_need_mat(g, MG_T("attn_v.weight"), x->cfg.hidden, kd);
+        L->attn_output = mg_need_mat(g, MG_T("attn_output.weight"), qd, x->cfg.hidden);
+        L->attn_gate = mg_need_mat(g, MG_T("attn_gate.weight"), x->cfg.hidden, qd);
+        L->attn_q_norm = mg_need_vec(g, MG_T("attn_q_norm.weight"), x->cfg.head_dim);
+        L->attn_k_norm = mg_need_vec(g, MG_T("attn_k_norm.weight"), x->cfg.head_dim);
+        L->ffn_up = mg_need_mat(g, MG_T("ffn_up.weight"), x->cfg.hidden, x->cfg.inter);
+        L->ffn_gate = mg_need_mat(g, MG_T("ffn_gate.weight"), x->cfg.hidden, x->cfg.inter);
+        L->ffn_down = mg_need_mat(g, MG_T("ffn_down.weight"), x->cfg.inter, x->cfg.hidden);
+#undef MG_T
+    }
+    const gguf_tensor *tn = mg_need(g, "output_norm.weight");
+    if (tn->n_dims != 1 || tn->ne[0] != x->cfg.hidden)
+        mg_die("GGUF output_norm.weight: expected [%d], found [%lld]", x->cfg.hidden, (long long)tn->ne[0]);
+    x->final_norm = g_mg_dry ? (float *)calloc((size_t)x->cfg.hidden, sizeof(float)) : coli_falloc(x->cfg.hidden);
+    if (!g_mg_dry && gguf_read_f32(g, tn, x->final_norm)) mg_die("GGUF output_norm.weight: read failed");
+
+    /* The context ceiling: the conservative default until MG_MAXT's coli_env.h
+     * row lands (check-env refuses a getenv with no row); never above the hard
+     * ceiling. */
+    x->max_t = MG_DEFAULT_MAX_CTX;
+    if (x->max_t > MG_HARD_MAX_CTX) x->max_t = MG_HARD_MAX_CTX;
+    x->kv = (mg_kv *)calloc((size_t)x->cfg.n_layers, sizeof(mg_kv));
+    if (!x->kv) mg_die("out of memory");
+    if (!g_mg_dry) mg_kv_alloc(x);
+    x->xb = coli_falloc((int64_t)x->max_t * x->cfg.hidden);
+
+    mg_stops(&x->cfg, snap);
+    mg_report_unused(g);
+    int n_swa = 0;
+    for (int i = 0; i < x->cfg.n_layers; i++) n_swa += x->cfg.swa[i];
+    fprintf(stderr,
+            "[muse_glimmer] %s: %d layers (%d SWA + %d global), hidden %d, inter %d, "
+            "%d heads x %d (%d KV), vocab %d, max_t %d%s\n",
+            gguf_path, x->cfg.n_layers, n_swa, x->cfg.n_layers - n_swa, x->cfg.hidden, x->cfg.inter, x->cfg.heads,
+            x->cfg.head_dim, x->cfg.kv_heads, x->cfg.vocab, x->max_t,
+            g_mg_dry ? " (header check: no weights read)" : "");
+    return x;
+}
+
+/* ---------- forward pass: attention (micro-slice 2d) ---------- */
+
+/* softmax in place: exp(x - max), normalised. */
+static void mg_softmax(float *x, int n) {
+    float m = x[0];
+    for (int i = 1; i < n; i++)
+        if (x[i] > m) m = x[i];
+    float s = 0;
+    for (int i = 0; i < n; i++) {
+        x[i] = expf(x[i] - m);
+        s += x[i];
+    }
+    const float inv = 1.0f / s;
+    for (int i = 0; i < n; i++) x[i] *= inv;
+}
+
+/* RMSNorm: out[i] = in[i] * w[i] / sqrt(mean(in^2) + eps). The engine's one
+ * norm kernel: the pre/post norms, the QK-norms and the final norm all use it. */
+static void mg_rmsnorm(float *out, const float *in, const float *w, int D, float eps) {
+    float ss = 0;
+    for (int i = 0; i < D; i++) ss += in[i] * in[i];
+    const float r = 1.0f / sqrtf(ss / (float)D + eps);
+    for (int i = 0; i < D; i++) out[i] = in[i] * r * w[i];
+}
+
+/* y[S,O] = x[S,I] @ W^T for a matrix that lives in the GGUF: the rows are
+ * read into a scratch buffer and gq_matmul runs on them (the Q4_K blocks
+ * decode through ggml_quants.h's integer path). The read is the whole matrix
+ * per call — correct, if not yet the fastest: the row-cache / interleave
+ * optimisation (MG_ILV16) lands with the serve loop. */
+static void mg_wmat(mg_ctx *x, const mg_w *w, const float *in, int S, float *out) {
+    const gguf_tensor *t = &x->g->t[w->tidx];
+    uint8_t *buf = (uint8_t *)malloc((size_t)t->nbytes);
+    if (!buf) mg_die("out of memory reading %s", t->name);
+    if (gguf_read(x->g, t, buf, 0, t->nbytes)) mg_die("GGUF %s: read failed", t->name);
+    if (gq_matmul(out, in, buf, w->fmt, S, w->I, w->O)) mg_die("GGUF %s: matmul failed", t->name);
+    free(buf);
+}
+
+/* The pre-attention norm: h = attn_norm(x). The residual stream x is NOT
+ * touched here — the layer's residual add is the post-norm at the end of
+ * mg_attn_block (x += post_attn_norm(attn_out)), per the architecture note
+ * at the top of this file. */
+static void mg_attn_pre_norm(const mg_config *c, const mg_layer *L, const float *x, float *h) {
+    mg_rmsnorm(h, x, L->attn_norm, c->hidden, c->eps);
+}
+
+/* Q = h @ attn_q, K = h @ attn_k, V = h @ attn_v (GQA: q is heads*head_dim
+ * wide, k/v only kv_heads*head_dim). */
+static void mg_qkv_proj(mg_ctx *x, const mg_layer *L, const float *h, float *q, float *k, float *v) {
+    mg_wmat(x, &L->attn_q, h, 1, q);
+    mg_wmat(x, &L->attn_k, h, 1, k);
+    mg_wmat(x, &L->attn_v, h, 1, v);
+}
+
+/* QK-norm: a per-head RMSNorm (weights attn_q_norm / attn_k_norm, [head_dim])
+ * on every q and k head, then the qk_scale_factor (3.87) on both. The exact
+ * placement of the scale (both vs q only) is undocumented upstream and is
+ * pinned by the token-exact oracle test (slice 2 acceptance). */
+static void mg_qk_norm(const mg_config *c, float *q, float *k, const float *qw, const float *kw) {
+    for (int h = 0; h < c->heads; h++)
+        mg_rmsnorm(q + (size_t)h * c->head_dim, q + (size_t)h * c->head_dim, qw, c->head_dim, c->eps);
+    for (int h = 0; h < c->kv_heads; h++)
+        mg_rmsnorm(k + (size_t)h * c->head_dim, k + (size_t)h * c->head_dim, kw, c->head_dim, c->eps);
+    const float s = c->qk_scale;
+    for (int i = 0; i < c->heads * c->head_dim; i++) q[i] *= s;
+    for (int i = 0; i < c->kv_heads * c->head_dim; i++) k[i] *= s;
+}
+
+/* Rotary position embeddings, rotate-half style (pairs (i, i + head_dim/2)):
+ * angle = pos / theta^(2i/head_dim). theta 0 (the 13 global layers) means no
+ * rotary at all — the per-layer layer_rope_theta array carries that. */
+static void mg_rope(float *q, float *k, int pos, float theta, int hd, int nq, int nk) {
+    if (theta <= 0.0f) return;
+    const int half = hd / 2;
+    for (int i = 0; i < half; i++) {
+        const float inv = 1.0f / powf(theta, (float)(2 * i) / (float)hd);
+        const float a = (float)pos * inv;
+        const float cs = cosf(a), sn = sinf(a);
+        for (int h = 0; h < nq; h++) {
+            float *p = q + (size_t)h * hd + i;
+            const float x0 = p[0], x1 = p[half];
+            p[0] = x0 * cs - x1 * sn;
+            p[half] = x0 * sn + x1 * cs;
+        }
+        for (int h = 0; h < nk; h++) {
+            float *p = k + (size_t)h * hd + i;
+            const float x0 = p[0], x1 = p[half];
+            p[0] = x0 * cs - x1 * sn;
+            p[half] = x0 * sn + x1 * cs;
+        }
+    }
+}
+
+/* Sliding-window KV write: the row for absolute position `pos` goes to the
+ * layer's ring slot (pos % cap, overwriting the oldest once the window is
+ * full) on the 39 SWA layers, or straight to pos on the 13 global ones. */
+static void mg_kv_put(mg_kv *kv, int pos, const float *k, const float *v, int dim) {
+    const int slot = kv->ring ? pos % kv->cap : pos;
+    memcpy(kv->k + (size_t)slot * dim, k, (size_t)dim * sizeof(float));
+    memcpy(kv->v + (size_t)slot * dim, v, (size_t)dim * sizeof(float));
+    if (kv->n < kv->cap) kv->n++;
+}
+
+/* Attention scores over the visible window, softmax, and the weighted V sum:
+ * ctx[h] = softmax_j(q[h] . k[h/g] / sqrt(head_dim)) @ v[h/g], GQA group
+ * g = heads/kv_heads. A SWA (ring) layer sees only the last `window` rows;
+ * a global layer sees every cached row. */
+static void mg_attention_scores(const mg_config *c, const float *q, const mg_kv *kv, int pos, float *ctx) {
+    const int hd = c->head_dim, kd = c->kv_heads * hd;
+    const int grp = c->heads / c->kv_heads;
+    const float inv = 1.0f / sqrtf((float)hd);
+    const int first = kv->ring && pos + 1 > kv->cap ? pos + 1 - kv->cap : 0; /* the ring holds the last cap rows */
+    const int nvis = pos + 1 - first;
+    float *sc = coli_falloc(nvis);
+    for (int h = 0; h < c->heads; h++) {
+        const float *qh = q + (size_t)h * hd;
+        const float *kh = kv->k + (size_t)(h / grp) * hd;
+        const float *vh = kv->v + (size_t)(h / grp) * hd;
+        for (int j = 0; j < nvis; j++) {
+            const float *kj = kh + (size_t)((first + j) % kv->cap) * kd;
+            float s = 0;
+            for (int i = 0; i < hd; i++) s += qh[i] * kj[i];
+            sc[j] = s * inv;
+        }
+        mg_softmax(sc, nvis);
+        float *ch = ctx + (size_t)h * hd;
+        memset(ch, 0, (size_t)hd * sizeof(float));
+        for (int j = 0; j < nvis; j++) {
+            const float *vj = vh + (size_t)((first + j) % kv->cap) * kd;
+            for (int i = 0; i < hd; i++) ch[i] += sc[j] * vj[i];
+        }
+    }
+    free(sc);
+}
+
+/* Gated attention: sigmoid(W_gate h) multiplies the attention context
+ * elementwise, BEFORE o_proj. The gate reads the pre-norm layer input h
+ * (attn_gate is [hidden, heads*head_dim], so its input is h, not ctx). */
+static void mg_gated_attention(const float *gate, const float *ctx, float *out, int n) {
+    for (int i = 0; i < n; i++) out[i] = ctx[i] / (1.0f + expf(-gate[i]));
+}
+
+/* The post-attention residual: x += post_attn_norm(attn_out), with the
+ * post-norms' own epsilon (post_eps, 1e-8 — not the pre-norm's). nrm is a
+ * [hidden] scratch buffer. */
+static void mg_attention_post_norm(const mg_config *c, const mg_layer *L, float *x, const float *attn_out, float *nrm) {
+    mg_rmsnorm(nrm, attn_out, L->post_attn_norm, c->hidden, c->post_eps);
+    for (int i = 0; i < c->hidden; i++) x[i] += nrm[i];
+}
+
+/* One layer's attention block, for the single token at absolute position
+ * `pos` (decode step; prefill reuses it per token):
+ *   h    = attn_norm(x)                       (pre-norm)
+ *   q,k,v = h @ W_q, W_k, W_v                 (GQA projections)
+ *   q,k  = qk_norm(q), qk_norm(k)             (per-head RMS + 3.87)
+ *   q,k  = rope(q, k, pos, layer_rope_theta)  (SWA layers only; theta 0 = none)
+ *   kv   <- (k, v)                            (ring on SWA, full on global)
+ *   ctx  = softmax(q k^T / sqrt(hd)) v        (windowed on SWA layers)
+ *   g    = sigmoid(h @ W_gate) * ctx          (gate BEFORE o_proj)
+ *   x   += post_attn_norm(g @ W_o)            (post-norm residual)
+ * The FFN hangs off the same x in the next slice. */
+static void mg_attn_block(mg_ctx *x, int li, int pos) {
+    const mg_config *c = &x->cfg;
+    const mg_layer *L = &x->L[li];
+    const int hd = c->head_dim, qd = c->heads * hd, kd = c->kv_heads * hd;
+    float *h = coli_falloc(c->hidden);
+    float *q = coli_falloc(qd), *k = coli_falloc(kd), *v = coli_falloc(kd);
+    float *gate = coli_falloc(qd), *ctx = coli_falloc(qd);
+    float *o = coli_falloc(c->hidden), *nrm = coli_falloc(c->hidden);
+    float *xb = coli_falloc(c->hidden);
+    memcpy(xb, x->xb + (size_t)pos * c->hidden, (size_t)c->hidden * sizeof(float));
+
+    mg_attn_pre_norm(c, L, xb, h);
+    mg_qkv_proj(x, L, h, q, k, v);
+    mg_qk_norm(c, q, k, L->attn_q_norm, L->attn_k_norm);
+    mg_rope(q, k, pos, c->layer_rope_theta[li], hd, c->heads, c->kv_heads);
+    mg_kv_put(&x->kv[li], pos, k, v, kd);
+    mg_attention_scores(c, q, &x->kv[li], pos, ctx);
+    mg_wmat(x, &L->attn_gate, h, 1, gate);
+    mg_gated_attention(gate, ctx, ctx, qd);
+    mg_wmat(x, &L->attn_output, ctx, 1, o);
+    mg_attention_post_norm(c, L, xb, o, nrm);
+
+    memcpy(x->xb + (size_t)pos * c->hidden, xb, (size_t)c->hidden * sizeof(float));
+    free(h); free(q); free(k); free(v); free(gate); free(ctx); free(o); free(nrm); free(xb);
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    const char *snap = getenv("SNAP");
+    if (!snap || !*snap) snap = getenv("COLI_MODEL"); /* the launcher's name for it */
+    if ((!snap || !*snap) && argc > 1) snap = argv[1];
+    if (!snap || !*snap) {
+        fprintf(stderr, "usage: muse_glimmer [model dir | model.gguf]   (SNAP=<...>)\n"
+                        "       GGUF_CHECK=1 checks the header alone\n");
+        return 1;
+    }
+    mg_load(snap);
+    /* The forward pass and the serve loop land in the next slice: for now a
+     * successful load is the whole engine, and the check it passes. */
+    return 0;
+}
