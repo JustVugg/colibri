@@ -57,7 +57,11 @@
  * residual.
  * Micro-slice 2f: the final norm (mg_final_norm), the logits with softcap and
  * output multiplier (mg_logits) and the forward orchestrator (mg_forward).
- * The serve loop comes in the next slice.
+ * Micro-slice 2g: the serve loop (mg_serve) — the gateway's SUBMIT/DATA/DONE
+ * frames over serve_codec.h, prefix reuse over kv_prefix.h, sampling over
+ * sample.h (temperature 1.0, top-p 0.95, top-k 64) and the stop set
+ * (200001/200008, never <|eom|>); plus the one-shot generation path (mg_gen)
+ * and the CLI in main.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -81,6 +85,7 @@
 #include "json.h"
 #include "kv_prefix.h"
 #include "serve_codec.h"
+#include "serve_poll.h" /* coli_serve_stdin_ready: a CANCEL between two tokens */
 #include "decode_batch.h"
 #include "omp_tune.h"
 
@@ -821,18 +826,380 @@ static void mg_forward(mg_ctx *x, int pos) {
     }
 }
 
-int main(int argc, char **argv) {
-    (void)argc;
-    const char *snap = getenv("SNAP");
-    if (!snap || !*snap) snap = getenv("COLI_MODEL"); /* the launcher's name for it */
-    if ((!snap || !*snap) && argc > 1) snap = argv[1];
-    if (!snap || !*snap) {
-        fprintf(stderr, "usage: muse_glimmer [model dir | model.gguf]   (SNAP=<...>)\n"
-                        "       GGUF_CHECK=1 checks the header alone\n");
+/* ---------- serve loop (micro-slice 2g) ---------- */
+
+/* The gateway's wire profile: a text-only engine, so no grammar extension
+ * bytes and no prefix hint field; the logprobs=/pin=/seed= keys ride in the
+ * SUBMIT header's key=value tail (decode_batch.h's dialect). */
+static const ColiServeWireProfile mg_wire = {
+    .max_header_bytes = 511,
+    .max_payload_bytes = 1u << 26,
+    .max_extension_bytes = 0,
+    .max_tokens = 1 << 20,
+    .require_exact_lf = 1,
+    .require_finite_sampling = 1,
+    .allow_extension_bytes = 1,
+};
+
+/* The top-k of the sampling defaults (temperature 1.0, top-p 0.95): the k
+ * largest logits survive, the rest are zeroed before the softmax, so the
+ * nucleus then truncates an already-k-truncated row. */
+#define MG_TOP_K 64
+
+static double mg_now(void) { return compat_now_s(); }
+static double mg_rss(void) { return compat_rss_gb(); }
+
+/* The embedding row of one token, dequantised to f32: token_embd.weight is
+ * [hidden, vocab], so the row is one column — read the column's quantised
+ * blocks straight out of the file and decode them (the same exactness
+ * contract as gq_dequant_row, which mg_wmat's gq_matmul relies on). */
+static void mg_embed_row(mg_ctx *x, int token, float *out) {
+    const mg_config *c = &x->cfg;
+    const gguf_tensor *t = &x->g->t[x->embed.tidx];
+    if (token < 0 || token >= c->vocab) mg_die("token %d is outside the vocabulary (%d)", token, c->vocab);
+    const int64_t rb = gq_row_bytes(t->type, (int64_t)c->hidden); /* the row is the contiguous dim */
+    if (rb < 0) mg_die("GGUF token_embd.weight: row size unknown for type %s", gq_type_name(t->type));
+    uint8_t *blk = (uint8_t *)malloc((size_t)rb);
+    if (!blk) mg_die("out of memory reading the embedding row");
+    if (gguf_read(x->g, t, blk, (int64_t)token * rb, rb)) mg_die("GGUF token_embd.weight: read failed");
+    if (gq_dequant_row(t->type, blk, out, (int64_t)c->hidden)) mg_die("GGUF token_embd.weight: decode failed");
+    free(blk);
+}
+
+/* Forget the state: every KV row zeroed and the prefix record dropped, the
+ * two never disagreeing (kv_prefix.h's contract). */
+static void mg_reset(mg_ctx *x) {
+    const int kd = x->cfg.kv_heads * x->cfg.head_dim;
+    for (int i = 0; i < x->cfg.n_layers; i++) {
+        mg_kv *k = &x->kv[i];
+        memset(k->k, 0, (size_t)k->cap * (size_t)kd * sizeof(float));
+        memset(k->v, 0, (size_t)k->cap * (size_t)kd * sizeof(float));
+        k->n = 0;
+        k->head = 0;
+    }
+    kv_prefix_clear(&x->kvp);
+}
+
+/* Prefill ids[at, n): embed each token into its residual row, run the 52
+ * layers, record the position in the prefix record. The logits of the LAST
+ * position land in `logits` (the caller samples from them); NULL leaves them
+ * uncomputed. Returns 0 when a position ran past the context ceiling. */
+static int mg_prefill(mg_ctx *x, const int *ids, int at, int n, float *logits) {
+    const mg_config *c = &x->cfg;
+    for (int pos = at; pos < n; pos++) {
+        if (pos >= x->max_t) return 0;
+        mg_embed_row(x, ids[pos], x->xb + (size_t)pos * c->hidden);
+        mg_forward(x, pos);
+        kv_prefix_record(&x->kvp, ids, pos, 1);
+    }
+    if (logits && n > 0 && n - 1 < x->max_t) {
+        float h[c->hidden];
+        mg_final_norm(x, h, x->xb + (size_t)(n - 1) * c->hidden);
+        mg_logits(x, h, logits);
+    }
+    return 1;
+}
+
+/* The top-k truncation of the sampling defaults: keep the k largest logits,
+ * zero the rest, in place. Ties break towards the lower id (a strict > keeps
+ * the earlier slot), so the pick is deterministic. */
+static void mg_topk(float *lo, int V, int k) {
+    if (k <= 0 || k >= V) return;
+    int idx[MG_TOP_K];
+    float val[MG_TOP_K];
+    for (int i = 0; i < k; i++) {
+        idx[i] = -1;
+        val[i] = -INFINITY;
+    }
+    for (int i = 0; i < V; i++) {
+        int mn = 0;
+        for (int j = 1; j < k; j++)
+            if (val[j] < val[mn]) mn = j;
+        if (lo[i] > val[mn]) {
+            val[mn] = lo[i];
+            idx[mn] = i;
+        }
+    }
+    for (int i = 0; i < V; i++) lo[i] = 0.f;
+    for (int i = 0; i < k; i++)
+        if (idx[i] >= 0) lo[idx[i]] = val[i];
+}
+
+/* One generation step from the logits in hand: top-k, then sample.h's
+ * temperature + nucleus pick (g_temp/g_nuc are the engine's globals). */
+static int mg_sample(mg_ctx *x, float *logits) {
+    mg_topk(logits, x->cfg.vocab, MG_TOP_K);
+    return pick_tok(logits, x->cfg.vocab, -1);
+}
+
+/* The decode loop shared by the serve path and the one-shot path: sample,
+ * stop-check (the armed stop set — 200001/200008 and the tokenizer's special
+ * set, never <|eom|>), budget. `emit` writes one token's bytes (the serve
+ * path's DATA frame, the one-shot path's stdout); `poll` reads the control
+ * stream between two tokens and returns 1 CANCEL, 2 STOP, 0 keep going (the
+ * serve path's stdin; NULL for the one-shot path). Returns the number of
+ * tokens generated; *length_limited is set when the budget ran out. */
+typedef void (*mg_emit_fn)(void *ud, const char *bytes, int n);
+typedef int (*mg_poll_fn)(void *ud);
+static int mg_generate(mg_ctx *x, Tok *T, float *logits, int budget, mg_emit_fn emit, void *ud, mg_poll_fn poll) {
+    int n = 0;
+    for (; n < budget; n++) {
+        int tok = mg_sample(x, logits);
+        if (is_stop(tok)) break;
+        char text[512];
+        int tn = T ? tok_decode(T, &tok, 1, text, (int)sizeof text - 1) : 0;
+        text[tn] = 0;
+        if (emit) emit(ud, text, tn);
+        if (poll && poll(ud)) break;
+        /* Feed the token back: embed, forward, the next position's logits. */
+        const int pos = x->kvp.len;
+        if (pos >= x->max_t) break;
+        mg_embed_row(x, tok, x->xb + (size_t)pos * x->cfg.hidden);
+        mg_forward(x, pos);
+        kv_prefix_record(&x->kvp, &tok, pos, 1);
+        float h[x->cfg.hidden];
+        mg_final_norm(x, h, x->xb + (size_t)pos * x->cfg.hidden);
+        mg_logits(x, h, logits);
+    }
+    return n;
+}
+
+/* The one-shot path's emit: the token's bytes, straight to stdout. */
+static void mg_oneshot_emit(void *ud, const char *bytes, int n) {
+    (void)ud;
+    fwrite(bytes, 1, (size_t)n, stdout);
+    fflush(stdout);
+}
+
+/* One-shot generation (no SERVE): the prompt on the command line, the
+ * completion on stdout. The stop set is armed from the config and the
+ * tokenizer's special set, exactly as the serve path arms it. */
+static int mg_oneshot(mg_ctx *x, Tok *T, const char *prompt, int ngen) {
+    stops_arm_tok(&x->cfg, x->cfg.eos, T);
+    int *ids = (int *)calloc((size_t)x->max_t + 1, sizeof(int));
+    if (!ids) mg_die("out of memory");
+    int n_prompt = tok_encode(T, prompt, (int)strlen(prompt), ids, x->max_t);
+    if (n_prompt < 1) {
+        fprintf(stderr, "muse_glimmer: the prompt tokenised to nothing\n");
         return 1;
     }
-    mg_load(snap);
-    /* The serve loop lands in the next slice: for now a successful load is
-     * the whole engine, and the check it passes. */
+    float *logits = coli_falloc(x->cfg.vocab);
+    mg_reset(x);
+    if (!mg_prefill(x, ids, 0, n_prompt, logits)) {
+        fprintf(stderr, "muse_glimmer: prompt too long\n");
+        return 1;
+    }
+    mg_generate(x, T, logits, ngen, mg_oneshot_emit, NULL, NULL);
+    fputc('\n', stdout);
+    free(ids);
+    free(logits);
     return 0;
+}
+
+/* The serve path's poll: read the control stream between two tokens, the way
+ * mimo.c's prompt poll does — a CANCEL or STOP for THIS request ends it, a
+ * SUBMIT arriving mid-turn is refused (the engine holds one conversation).
+ * The struct is the decode loop's single `ud`: the emit half reads the id,
+ * the poll half the control flags. */
+typedef struct {
+    const char *id;
+    int control;
+    int eof;
+} mg_req;
+static int mg_serve_poll(void *ud) {
+    mg_req *p = (mg_req *)ud;
+    while (!p->control && !p->eof && coli_serve_stdin_ready()) {
+        ColiServeCommand control;
+        ColiServeReadResult inner = coli_serve_read_command(stdin, &mg_wire, &control);
+        if (inner == COLI_SERVE_READ_EOF) {
+            p->eof = 1;
+            break;
+        }
+        if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, p->id)) p->control = 1;
+        else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, p->id)) p->control = 2;
+        else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
+        coli_serve_command_dispose(&control);
+    }
+    return p->control;
+}
+
+/* The serve path's emit: one DATA frame per token (the logprobs channel is
+ * off for this engine — the wire profile carries no extension bytes). */
+static void mg_serve_emit(void *ud, const char *bytes, int n) {
+    coli_serve_write_data(stdout, ((const mg_req *)ud)->id, bytes, (size_t)n);
+}
+
+/* max_tokens is a ceiling; generation needs at least one free position. */
+static int mg_budget(int prompt, int requested, int context) {
+    if (prompt < 1 || prompt > context) return -1;
+    int budget = requested > 0 ? requested : 256;
+    int room = context - prompt;
+    if (budget > 0 && room == 0) return -1;
+    return budget < room ? budget : room;
+}
+
+/* One SUBMIT: tokenize, prefix-reuse or reset, ACCEPT, prefill, generate.
+ * Returns 0 when the request ended here (its ERROR or DONE written). */
+static int mg_serve_start(mg_ctx *x, Tok *T, ColiServeCommand *cmd) {
+    const mg_config *c = &x->cfg;
+    const double started = mg_now();
+    int *ids = (int *)calloc((size_t)x->max_t + 1, sizeof(int));
+    if (!ids) mg_die("out of memory");
+    int n_prompt = tok_encode(T, (const char *)cmd->payload, (int)cmd->payload_bytes, ids, x->max_t);
+    int budget = mg_budget(n_prompt, cmd->max_tokens, x->max_t);
+    if (budget < 0) {
+        char message[160];
+        snprintf(message, sizeof(message), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d", n_prompt,
+                 cmd->max_tokens, x->max_t);
+        coli_serve_write_error(stdout, cmd->id, n_prompt < 1 ? "EMPTY_PROMPT" : message);
+        free(ids);
+        coli_serve_command_dispose(cmd);
+        return 0;
+    }
+    /* A chat client resends the whole transcript every turn: when this prompt
+     * begins with the ids the state was built from, only the tail is fed
+     * (kv_prefix.h; COLI_KV_PREFIX=0 turns that off). */
+    const char *pe = getenv("COLI_KV_PREFIX");
+    int prefix_on = !pe || *pe != '0';
+    int reuse = prefix_on ? kv_prefix_reuse(&x->kvp, ids, n_prompt) : 0;
+    if (getenv("COLI_PREFIX_LOG"))
+        fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", reuse ? "reusing" : "no reuse,", reuse, n_prompt);
+    if (!reuse) mg_reset(x);
+    coli_serve_write_accept(stdout, cmd->id, n_prompt);
+
+    float *logits = coli_falloc(c->vocab);
+    if (!mg_prefill(x, ids, reuse, n_prompt, logits)) {
+        coli_serve_write_error(stdout, cmd->id, "CONTEXT_EXCEEDED");
+        free(ids);
+        free(logits);
+        coli_serve_command_dispose(cmd);
+        return 0;
+    }
+
+    /* The request's own sampling overrides: temperature and top-p from the
+     * SUBMIT header, the seed when it carries one. */
+    const float saved_temp = g_temp, saved_nuc = g_nuc;
+    if (isfinite(cmd->temperature) && cmd->temperature > 0) g_temp = cmd->temperature;
+    if (isfinite(cmd->top_p) && cmd->top_p > 0) g_nuc = cmd->top_p;
+    if (cmd->has_seed) g_rng = cmd->seed ? cmd->seed : 0x9E3779B97F4A7C15ULL;
+
+    mg_req req = {.id = cmd->id};
+    int n_gen = mg_generate(x, T, logits, budget, mg_serve_emit, &req, mg_serve_poll);
+    g_temp = saved_temp;
+    g_nuc = saved_nuc;
+
+    const double elapsed = mg_now() - started;
+    ColiServeDone done = {
+        n_gen,    elapsed > 0 ? n_gen / elapsed : 0.0, n_prompt > 0 ? 100.0 * reuse / n_prompt : 0.0, mg_rss(),
+        n_prompt, n_gen >= budget && budget > 0};
+    coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
+    fflush(stdout);
+    free(ids);
+    free(logits);
+    coli_serve_command_dispose(cmd);
+    return 0;
+}
+
+/* The serve loop: READY (with the CAPS line — text-only, no vision), then
+ * SUBMIT after SUBMIT until stdin closes. The stop set is armed once, from
+ * the config and the tokenizer's special set. */
+static void mg_serve(mg_ctx *x, Tok *T) {
+    coli_serve_stdio_init();
+    coli_serve_write_ready_caps(stdout, mg_rss(), "vision=0");
+    stops_arm_tok(&x->cfg, x->cfg.eos, T);
+    for (;;) {
+        ColiServeCommand cmd;
+        ColiServeReadResult r = coli_serve_read_command(stdin, &mg_wire, &cmd);
+        if (r == COLI_SERVE_READ_EOF) break;
+        if (r == COLI_SERVE_READ_BAD_FRAME) {
+            coli_serve_write_error(stdout, cmd.id, "BAD_FRAME");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (r == COLI_SERVE_READ_BAD_REQUEST) {
+            coli_serve_write_error(stdout, cmd.id, "BAD_REQUEST");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (r != COLI_SERVE_READ_OK) {
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) {
+            mg_serve_start(x, T, &cmd);
+        } else if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
+            coli_serve_command_dispose(&cmd); /* between requests there is nothing to stop */
+        } else {
+            coli_serve_write_error(stdout, cmd.id, "UNSUPPORTED");
+            coli_serve_command_dispose(&cmd);
+        }
+    }
+}
+
+/* The tokenizer beside the model: tokenizer.json in the snapshot directory
+ * (what tools/gguf_import.py writes). A GGUF file alone has no tokenizer. */
+static Tok *mg_tokenizer(const char *snap) {
+    char tp[2048];
+    snprintf(tp, sizeof tp, "%s/tokenizer.json", snap);
+    FILE *f = fopen(tp, "rb");
+    if (!f) return NULL;
+    fclose(f);
+    Tok *T = (Tok *)calloc(1, sizeof *T);
+    if (!T) return NULL;
+    tok_load(T, tp);
+    return T;
+}
+
+int main(int argc, char **argv) {
+    coli_omp_tune_threads("muse_glimmer");
+    const int serving = getenv("SERVE") && getenv("SERVE")[0] == '1';
+    const char *snap = serving ? getenv("SNAP") : NULL;
+    if (!snap || !*snap) snap = getenv("COLI_MODEL"); /* the launcher's name for it */
+    if ((!snap || !*snap) && argc > 1 && strcmp(argv[1], "--help") && strcmp(argv[1], "-h")) snap = argv[1];
+    if (!snap || !*snap || (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")))) {
+        fprintf(stderr, "usage: muse_glimmer [model dir | model.gguf] [prompt]   (SNAP=<...>)\n"
+                        "       SERVE=1 SNAP=<dir> serves the gateway's byte protocol\n"
+                        "       GGUF_CHECK=1 checks the header alone\n");
+        return argc > 1 ? 0 : 1;
+    }
+    mg_ctx *x = mg_load(snap);
+    if (getenv("GGUF_CHECK")) return 0; /* the header check is the whole run */
+
+    /* The sampling defaults: the model's own (temperature 1.0, top-p 0.95),
+     * COLI_TEMP overriding the temperature for probes. */
+    if (getenv("COLI_TEMP")) g_temp = (float)atof(getenv("COLI_TEMP"));
+
+    Tok *T = mg_tokenizer(snap);
+    if (!T) mg_die("%s: no tokenizer.json beside the model", snap);
+
+    if (serving) {
+        mg_serve(x, T);
+        return 0;
+    }
+
+    /* One-shot: the prompt is the remaining arguments, joined with spaces. */
+    int ngen = 256;
+    const char *prompt = NULL;
+    char prompt_buf[1 << 20];
+    size_t plen = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--ngen") && i + 1 < argc) {
+            ngen = coli_arg_int(argv[++i], "--ngen");
+        } else {
+            size_t al = strlen(argv[i]);
+            if (plen + al + 2 > sizeof prompt_buf) mg_die("prompt too long");
+            if (plen) prompt_buf[plen++] = ' ';
+            memcpy(prompt_buf + plen, argv[i], al);
+            plen += al;
+            prompt_buf[plen] = 0;
+        }
+    }
+    prompt = plen ? prompt_buf : "";
+    if (!plen) {
+        fprintf(stderr, "usage: muse_glimmer <model dir> <prompt> [--ngen N]\n");
+        return 1;
+    }
+    int rc = mg_oneshot(x, T, prompt, ngen);
+    tok_free(T);
+    return rc;
 }
