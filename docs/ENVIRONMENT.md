@@ -683,6 +683,68 @@ These backend settings are for kernel testing and tuning. A profile default foll
 | `COLI_CUDA_QX_CACHE` | profile | Reuse packed INT8 activations across eligible projections. Zero disables reuse. |
 | `COLI_CUDA_ROUTE_FAST` | profile | Select the specialized unbiased softmax router for 256 experts and at most 32 selected experts per token. Zero selects the general router. SYCL build: only under the Battlemage profile (`COLI_SYCL_QWEN36_PROFILE`), for at most the sub-group's lanes of selected experts (16 on an Arc Pro B60), with the general router's ids and weights; without a profile the general router. |
 
+### AMD gfx11 (HIP) and integrated-GPU controls
+
+Most of these act only under HIP (`coli_hip.dll` on Windows, a Radeon 8060S / gfx1151 is where they were measured); the
+Vulkan ones only on a device with 8 x 16 x 16 matrix units or on the host's RAM. On CUDA the defaults leave the text and
+the speed as they were (Qwen4-35B-A3B and Qwen3.6 on an RTX PRO 4000).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `COLI_ANSWER_SNAP_MIN` | 512 with `coli_hip.dll`, else 0 | A prompt shorter than this many tokens (512 with coli_hip.dll, else 0) read in one pass with its snapshot where it ends; 0: always the answer's opening apart. |
+| `COLI_CUDA_APPLY_NORM_RQ` | on | 0: a prompt chunk's hyper-connection read from the apply's f16 rows (int8 tiles and the inject's sums from them) instead of from that pass. |
+| `COLI_CUDA_ATTN_W11` | on | Attention on gfx11's matrix cores where the device has them; 0: never. |
+| `COLI_CUDA_ATTN_W4` | on | gfx11's selection-list prompt attention four rows a block over the union of their lists (a key read once for four rows); 0: a block a row. |
+| `COLI_CUDA_DNCONV_FUSE` | on | 0: a prompt chunk's DeltaNet convolution written by its own pass before the recurrence (the same bits). |
+| `COLI_CUDA_DNNORM_PUB` | on | DeltaNet's norm writing its rows' f16 copy for the next matmul as well; 0: the floats only. |
+| `COLI_CUDA_DNREC_DPP` | on | 0: the prompt's DeltaNet recurrence meets a column's four partials by shuffles (DPP broadcasts: the same sums). |
+| `COLI_CUDA_DNREC_GDN` | on | A prompt chunk's DeltaNet recurrence with its gated norm in one kernel (cc_dnrec_gdn_k); 0: four blocks a head and the norm after. |
+| `COLI_CUDA_DNREC_QUAD` | on | Under HIP a prompt chunk's DeltaNet rows four lanes a column, q and k prepared once; 0: the general kernel. |
+| `COLI_CUDA_DNREC_VSG` | 4 | Under HIP a decode step's or a verify's DeltaNet column of 128 rows over this many threads (4; 8, or 0 for one thread a column): other last bits. |
+| `COLI_CUDA_DNREC_VSPLIT` | on | Under HIP a decode step's or a verify's DeltaNet rows over VD / 32 blocks a head, the same bits; 0: a block a head. |
+| `COLI_CUDA_F32_FEW_R` | 2 | An f32 matrix of up to 4 outputs: its rows a block (2, 4 or 8; 2 by default). |
+| `COLI_CUDA_F32_FEW_TREES` | on | 0: a prompt chunk's float products of up to 4 outputs (the shared expert's gate) sum a row after another. |
+| `COLI_CUDA_GFM` | on | A prompt chunk's Q4_K/Q5_K gate-up and Q8_0/Q5_K/Q6_K down experts on gfx11 with the codes in registers; 0: the f16 tile kernel's float decoder. |
+| `COLI_CUDA_GFM_EPI` | on | The routed experts' f16 down GEMM storing its rows staged in f16 (Q8_0, Q5_K, Q6_K down); 0: the plain stores. |
+| `COLI_CUDA_HCG_PAIR` | on | Under HIP two matrices of the same input in one launch (coli_cuda_tensor_pair_async); 0: two launches. |
+| `COLI_CUDA_HCMIX_LO` | on | A hyper-connection read's up matmul with its mix's activation in one launch; 0: two. |
+| `COLI_CUDA_LM_PLE_DIRECT` | off | 1: the PLE rows read straight from the GGUF's table by their kernel; unset: the host's gather. |
+| `COLI_CUDA_LM_PLE_EARLY` | on | On Windows a prompt's PLE rows gathered on a thread as its forward starts; 0: when the forward needs them. |
+| `COLI_CUDA_MIX_PUB` | off | A hyper-connection up's mixed rows also written in f16 for the next matmul; unset or 0: off. |
+| `COLI_CUDA_NHMOE` | on | The routed experts' prompt GEMM on gfx11's matrix cores (nhm_moe_k) where the shapes fit; 0: never. |
+| `COLI_CUDA_NHM_COLSKIP` | on | The gfx11 expert GEMM skipping the tiles of an expert's empty columns; 0: every tile. |
+| `COLI_CUDA_NHM_DM16` | on | The gfx11 expert GEMM's down rows in f16 (half the bytes written and summed); 0: floats. |
+| `COLI_CUDA_NHM_H16` | on | The gfx11 expert GEMM decoding IQ3_XXS weights straight to f16; 0: through the float decoder. |
+| `COLI_CUDA_NHM_IQ2S` | on | IQ2_S experts on the native f16 GEMM; 0: the others. |
+| `COLI_CUDA_NHM_IQ4NL` | on | IQ4_NL experts on the native f16 GEMM; 0: the others. |
+| `COLI_CUDA_NORM_RB` | on | Under HIP a norm of 2049 to 4096 values a row in the wide kernel (cc_norm_rb_k); 0: not taken past 2048. |
+| `COLI_CUDA_ORT_FUSE` | on | 0: a 4-bit K/V cache's prompt attention output rotated back and gated by its own launch (the same bits). |
+| `COLI_CUDA_PFG` | on | A prompt chunk's Q8_0 matrices on the matrix cores' f16 GEMM of decoded weights; 0: the integer kernels. |
+| `COLI_CUDA_PFG_F32W` | on | A prompt chunk's float matrices (the router) on gfx11's f16 matrix cores as three f16 products (hi and lo halves); 0: the f32 GEMM. |
+| `COLI_CUDA_PFG_FEW_Q8` | on | A prompt chunk's Q8_0 matrices of up to 8 outputs (a hyper-connection's inject) from a norm's f16 rows on gfx11; 0: the read from the floats again. |
+| `COLI_CUDA_PFG_H` | on | A prompt chunk's GEMM from its input's published f16 rows; 0: from the floats. |
+| `COLI_CUDA_PFG_NARROW` | on | The f16 GEMM's narrow kernel for fewer than 64 rows (its own sums); 0: the wide tiles. |
+| `COLI_CUDA_PFG_UPMIX` | on | A hyper-connection up's matmul with its mix in the f16 GEMM's epilogue; 0: a launch of its own. |
+| `COLI_CUDA_PFG_UPMIX64` | on | A hyper-connection read's up projection and mix in blocks of 64 rows by 64 columns; 0: 256 by 16. |
+| `COLI_CUDA_PFG_UPMIX_H16` | on | The up projection and mix read f16 weights and inputs made once a call; 0: each block decodes them. |
+| `COLI_CUDA_PFG_UPW_CACHE` | on | A hyper-connection up's decoded f16 weights kept from one prompt chunk to the next; 0: decoded each chunk. |
+| `COLI_CUDA_PFG_WKEEP` | on | The f16 GEMM's decoded weights kept in device memory between prompt chunks where it has room; 0: decoded each time. |
+| `COLI_CUDA_PFG_XH_KEEP` | on | 0: a prompt chunk's f16 GEMM converts its rows every product (the same rows twice in a row: once). |
+| `COLI_CUDA_QROT_FUSE` | on | 0: a 4-bit K/V cache's queries rotated by their own launch after the norm and rope (the same bits). |
+| `COLI_CUDA_W8A8` | 1 | A prompt chunk's Q8_0 products on gfx11 in int8 (the rows quantized as Q8_0, int8 matrix cores): 1 a norm's f16 rows (default), 2 all, 0 none. |
+| `COLI_CUDA_WRITE_REP_PIN` | on | A prompt's first rows packed into a pinned buffer and copied in one piece (not the pageable 2D copy); 0: the 2D copy. |
+| `COLI_DBG_COPY` | off | A diagnostic: each chain copy's kinds and size to stderr. |
+| `COLI_KTIME` | off | A measurement: each HIP launch timed by an event on its stream, the sums by kernel to stderr every 8192 launches. |
+| `COLI_VK_CHAIN_GEMM_M8` | on | 0: a prompt's dense GEMM off the 8-row matrix units (Intel's Arc), the plain tiled GEMM. |
+| `COLI_VK_COOP_M8` | on | 0: no 8 x 16 x 16 matrix-unit prompt attention (chain_attn_flash_m8.spv) where the device offers only that shape (Intel Arc). |
+| `COLI_VK_HYBRID_COLD_UMA` | on | 0: an integrated GPU's chain leaves the experts outside the tier to the host's step. |
+| `COLI_VK_KV_GROW_SHARED` | on | 0: a GPU on the host's RAM reserves the KV mirrors' whole context at once. |
+| `Q38_HC_BF16` | on | Under HIP the hyper-connection streams in BF16 (an answer's words may change); 0: floats. |
+| `Q38_LM_ONE_MIN` | 1024 | A prompt of one chunk and this many rows or more (1024; 0 never) run layer by layer, its streams in BF16. |
+| `Q38_LM_SUMS_IN_PLACE` | on | The layer-major apply reading the group's sums where they are; 0: copied first. |
+| `Q38_MTP_KV_ONLY` | on | 0: a prompt's MTP head rows before its last 128 run their attention too (the CUDA chain). |
+| `Q38_SNAP_INPASS` | on with `coli_hip.dll`, else off | The answer's snapshot taken inside the forward that reads the prompt to its end (on with coli_hip.dll, else off); 0: a forward of the opening apart. |
+
 ## GLM-5.3-Flash engine (`glm53`)
 
 Read **only** by `c/glm53.c`. Like the other siblings it has its own loader,

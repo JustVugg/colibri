@@ -3291,10 +3291,14 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
     const int a=snap_ok&&np>=snap_min?q38_answer_start(ids,np):-1;
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
 #ifdef COLI_CUDA
-    /* Q38_SNAP_INPASS (on): the snapshot taken inside the forward that reads the prompt to its end (step(), the chain's
+    /* Q38_SNAP_INPASS (on with coli_hip.dll, else off): the snapshot taken inside the forward that reads the prompt to its end (step(), the chain's
      * DeltaNet layers splitting their rows there), not by a forward of the opening's tokens apart */
-    static int inpass=-1;
+    static int inpass=-1;   /* on with coli_hip.dll; off elsewhere: the chunk split at the snapshot changes the bits (RTX PRO 4000) */
+#ifdef COLI_HIP_DLL
     if(inpass<0){const char *e=getenv("Q38_SNAP_INPASS");inpass=!(e&&*e=='0');}
+#else
+    if(inpass<0){const char *e=getenv("Q38_SNAP_INPASS");inpass=e&&*e=='1';}
+#endif
     if(inpass&&g_cuda_chain&&np-a<=16&&a-from>=8){
         g_q38_snap_at=a;g_q38_snap_ok=0;
         float *lo=q38_serve_prefill(m,ids,from,np,ctl);
