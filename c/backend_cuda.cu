@@ -6024,6 +6024,9 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
             ra0 = ldA(k0 + BK, sr); ra1 = ldA(k0 + BK, sr + 64); rb0 = ldB(k0 + BK, sr); rb1 = ldB(k0 + BK, sr + 64);
             if constexpr (NB > 2) { rb2 = ldB(k0 + BK, sr + 128); rb3 = ldB(k0 + BK, sr + 192); }
         }
+        /* the next tile's loads kept above the WMMAs: scheduled freely, the compiler sinks them below and the store waits on
+         * the whole memory latency (the order of the instructions only, the same sums) */
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
             h16 a[4], bb[TN];
@@ -6110,6 +6113,7 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
     for (int k0 = 0; k0 < K; k0 += BK64) {
         const bool more = k0 + BK64 < K;
         if (more) load(k0 + BK64);
+        __builtin_amdgcn_sched_barrier(0);   /* the loads above the WMMAs (kernel's fence) */
 #pragma unroll
         for (int ks = 0; ks < BK64; ks += 16) {
             const h16 a0 = frag(&sA[ar][ks]), a1 = frag(&sA[ar + 16][ks]), a2 = frag(&sA[ar + 32][ks]),
@@ -6384,6 +6388,11 @@ __global__ static void __launch_bounds__(256) gemm_k(const uint8_t *__restrict__
                     for (int l = 0; l < 8; ++l) acc[i][j][l] = __fmaf_rn(__fmul_rn(dx, (float)c[l]), dw[i][l], acc[i][j][l]);
                 }
             }
+#if __clang_major__ >= 23
+            /* LLVM 23 hoists the next block's operands above this one's WMMAs and spills registers on gfx1151: a fence
+             * between the blocks (the order of the instructions only, the same sums) */
+            __builtin_amdgcn_sched_barrier(0);
+#endif
         }
         __syncthreads();
     }
