@@ -38,7 +38,7 @@
 #include <tlhelp32.h>
 
 #include "backend_cuda.h"
-#include "cuda_chain.h"   /* the dense chain's table (one optional export) */
+#include "cuda_ink2_chain.h"   /* the public chain and Inkling-2's optional, versioned extension */
 #include "cu_tier_ops.h"   /* the routed-expert tier's table (one optional export) */
 #include "backend_cuda_ink.h"   /* inkling's bf16 matrices (one optional export) */
 
@@ -120,6 +120,7 @@ typedef int            (*fn_slot_fill_s4)(int device, void *dev_w, const void *w
 typedef int            (*fn_tensor_at_g)(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device, int gs);
 typedef int            (*fn_tensor_at_f8)(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device);
 typedef const ColiCudaChainOps *(*fn_chain_ops)(void);
+typedef const ColiCudaInk2ChainOps *(*fn_ink2_chain_ops)(uint32_t);
 typedef const CuTierOps *(*fn_tier_ops)(void);
 typedef const ColiInkCudaOps *(*fn_ink_ops)(void);
 typedef int            (*fn_e8_set_grid)(const void *grid);
@@ -233,6 +234,7 @@ static struct {
     fn_tensor_at_f8 tensor_at_f8;   /* optional: an fp8 expert's matrix over an arena's slot */
     fn_host_alloc host_alloc; fn_host_free host_free;           /* optional: page-locked staging for the tier's uploads */
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
+    fn_ink2_chain_ops ink2_chain_ops;
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
     fn_ink_ops ink_ops;                     /* optional: inkling's bf16 matrices (backend_cuda_ink.h); NULL = none */
     fn_e8_set_grid     e8_set_grid;
@@ -1518,6 +1520,7 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(tensor_at_g, fn_tensor_at_g)
     RESOLVE_OPT(tensor_at_f8, fn_tensor_at_f8)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
+    RESOLVE_OPT(ink2_chain_ops, fn_ink2_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
     RESOLVE_OPT(ink_ops, fn_ink_ops)
     RESOLVE_OPT(e8_set_grid, fn_e8_set_grid)
@@ -1814,6 +1817,10 @@ const ColiCudaChainOps *coli_cuda_chain_ops(void){
     if(!coli_cuda_load()) return NULL;
     if(!g_cuda.available || !g_cuda.chain_ops) return NULL;   /* older DLL: no chain, the per-matrix path */
     return g_cuda.chain_ops();
+}
+const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version){
+    (void)version;
+    return NULL;   /* A separately installed DLL must implement the complete private contract. */
 }
 const CuTierOps *coli_cuda_tier_ops(void){
     if(!coli_cuda_load()) return NULL;   /* the same: the tier's table asked before any device */
