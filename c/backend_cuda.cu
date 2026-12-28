@@ -9008,6 +9008,10 @@ namespace qwen36_cuda {
 #else
 #define Q36_MMA 0
 #endif
+/* this namespace's f16 and int8 tiles (hcg_tile, hcg_quant_x_i8_k) have their bodies on sm_80 and later only (Q36_MMA):
+ * below it a launch writes nothing and reports no error. hcg_ok takes sm_70 and sm_75 for the general kernels' tiles,
+ * so a prompt chunk's rows there go to the general kernels (Turing and Volta: the prompt's products were never made) */
+static int q36_hcg_ok(const DeviceContext *ctx) { return hcg_ok(ctx) && ctx->compute_major >= 8; }
 #if Q36_MMA
 __device__ __forceinline__ bd_u32 hcg_lop3_6a(bd_u32 a, bd_u32 b, bd_u32 c) {
     bd_u32 d;
@@ -10392,7 +10396,7 @@ static inline int dense_i8_on(const DeviceContext *ctx) {
 }
 extern "C" int coli_cuda_qx_prepare(int device, const float *y_dev, int S, int I, int8_t **xq_out, float **xs_out, int s0 = 0, int only_i8 = 0) {
     DeviceContext *ctx = find_ctx(device);
-    if (!ctx || !ctx->qwen36_active || !y_dev || !xq_out || !xs_out || S < 1 || I < 1 || s0 < 0 || !qx_cache_on(ctx) || !dense_i8_on(ctx) || !hcg_ok(ctx) ||
+    if (!ctx || !ctx->qwen36_active || !y_dev || !xq_out || !xs_out || S < 1 || I < 1 || s0 < 0 || !qx_cache_on(ctx) || !dense_i8_on(ctx) || !q36_hcg_ok(ctx) ||
         (s0 + S < 64 && getenv("COLI_CUDA_CHAIN_BENCH") == nullptr && getenv("COLI_CUDA_CHAIN_TEST") == nullptr) ||
         (I & 63) != 0) return 0;
     int slot = (I == 2048) ? 0 : 1;
@@ -11142,6 +11146,8 @@ static int tensor_gemm_seq(ColiCudaTensor *t, float *y_dev, const float *x_dev, 
     qx_invalidate(ctx, y_dev, (size_t)S * t->O);
     if (!(t->fmt == 0 || t->fmt == 1 || (t->fmt == 4 && t->gs == 64)))
         return ::tensor_gemm_async(t, y_dev, x_dev, S, stream);
+    if (S > GEMV_I8_MAX_S && (t->fmt == 1 || t->fmt == 4) && hcg_ok(ctx) && !q36_hcg_ok(ctx))   /* sm_70, sm_75: the general f16 tiles */
+        return ::tensor_gemm_async(t, y_dev, x_dev, S, stream);
     const bool uses_short_projection_dispatch = t->fmt == 0 || (t->fmt == 1 && S <= GEMV_I8_MAX_S);
     if (uses_short_projection_dispatch && !(ctx->kernel_mask & Q36_SHORT_MATMUL)) {
         const char *mode = getenv(t->fmt == 0 ? "COLI_CUDA_F32G_FAST" : "COLI_CUDA_GEMV_I2F");
@@ -11174,8 +11180,8 @@ static int tensor_gemm_seq(ColiCudaTensor *t, float *y_dev, const float *x_dev, 
         }
         return cuda_ok(cudaGetLastError(), "chain gemv launch");
     }
-    /* a prompt chunk's rows: the tensor cores, f16 (sm_70 and later), int8 and int4 rows */
-    if (S > GEMV_I8_MAX_S && t->I % HCG_BK == 0 && ((uintptr_t)x_dev & 15) == 0 && hcg_ok(ctx) &&
+    /* a prompt chunk's rows: the tensor cores, f16 (sm_80 and later, q36_hcg_ok), int8 and int4 rows */
+    if (S > GEMV_I8_MAX_S && t->I % HCG_BK == 0 && ((uintptr_t)x_dev & 15) == 0 && q36_hcg_ok(ctx) &&
         (t->fmt == 1 || t->fmt == 4)) {
         const uint8_t *w = (const uint8_t *)t->weights;
         const bool launched = t->fmt == 1 ?
@@ -11287,6 +11293,8 @@ extern "C" int coli_cuda_tensor_swiglu_weights_async(ColiCudaTensor *tg, ColiCud
     if (tg->device != tu->device || tg->I != tu->I || tg->O != tu->O || !coli_cuda_swiglu_formats_supported(tg, tu)) return 0;
     DeviceContext *ctx = find_ctx(tg->device);
     if (!ctx || !ctx->qwen36_active || !select_ctx(ctx)) return 0;
+    /* sm_70, sm_75: not taken (nothing enqueued); the caller's two products, on the general f16 tiles, and their SwiGLU */
+    if (S > GEMV_I8_MAX_S && (tg->fmt == 1 || tg->fmt == 4) && hcg_ok(ctx) && !q36_hcg_ok(ctx)) return -1;
     qx_invalidate(ctx, y_dev, (size_t)S * tg->O);
     cudaStream_t st = (cudaStream_t)stream;
     if (tg->fmt == 1 && S <= GEMV_I8_MAX_S && tg->I % 16 == 0 && tg->I <= 12288 && ((uintptr_t)x_dev & 15) == 0) {
@@ -11320,7 +11328,7 @@ extern "C" int coli_cuda_tensor_swiglu_weights_async(ColiCudaTensor *tg, ColiCud
         }
         return cuda_ok(cudaGetLastError(), "chain swiglu gemv launch");
     }
-    if (S > GEMV_I8_MAX_S && tg->I % HCG_BK == 0 && ((uintptr_t)x_dev & 15) == 0 && hcg_ok(ctx) &&
+    if (S > GEMV_I8_MAX_S && tg->I % HCG_BK == 0 && ((uintptr_t)x_dev & 15) == 0 && q36_hcg_ok(ctx) &&
         (tg->fmt == 1 || tg->fmt == 4)) {
         const uint8_t *wg = (const uint8_t *)tg->weights, *wu = (const uint8_t *)tu->weights;
         if (tg->fmt == 1) return hcg_dense_swiglu_launch<1>(ctx, y_dev, x_dev, wg, tg->scales, wu, tu->scales, 0, S, tg->I, tg->O, st, pair_codes != 0);
@@ -11985,14 +11993,16 @@ extern "C" int coli_cuda_qwen36_moe_async(int device, const CcExpert *tab, const
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > layout_rows - p->S ||
         ((p->parts & 1) && (p->S != layout_rows || p->lay_s0))) return 0;
     DeviceContext *ctx = find_ctx(device);
-    if (!ctx || !ctx->qwen36_active || p->fmt != 4 || p->gs != 64)
+    const bool tiles = cc_moe_tiled_layout(layout_rows, p, x);
+    /* sm_70, sm_75: a prompt chunk's experts on the general kernels' f16 tiles, planar rows too (tiles is the test the
+     * choice below makes, so the parts of a call go the same way as before); a decode step's stay here */
+    if (!ctx || !ctx->qwen36_active || p->fmt != 4 || p->gs != 64 || (tiles && hcg_ok(ctx) && !q36_hcg_ok(ctx)))
         return hid_floats >= cc_moe_hid_floats(layout_rows, p->K, p->D, p->I, p->E) &&
                coli_cuda_moe_async(device, tab, x, ids, w, hid, y, hy, p, stream);
     if (!cc_moe_tiled_hid_fits(layout_rows, p, hid_floats)) return 0;
     if (!select_ctx(ctx)) return 0;
     cudaStream_t st = (cudaStream_t)stream;
-    const bool tiles = cc_moe_tiled_layout(layout_rows, p, x);
-    const bool f16 = tiles && hcg_ok(ctx) && p->D % HCG_BK == 0 && p->I % HCG_BK == 0;
+    const bool f16 = tiles && q36_hcg_ok(ctx) && p->D % HCG_BK == 0 && p->I % HCG_BK == 0;
     const bool rows = f16 || (tiles && tcg_ok(ctx));
     if (p->planar && !f16) return 0;
     size_t sort_floats = rows ? cc_moe_sort_floats(layout_rows, p->K, p->E) : 0;
