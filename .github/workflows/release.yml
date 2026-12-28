@@ -1001,6 +1001,24 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # One folder of every file. An artifact keeps the folders under the one its paths share: the build jobs'
+      # (dist/, dist/components/, dist/installers/) arrive as artifacts/components/ and artifacts/installers/, which
+      # the index and the upload below never read. v2.5.0's draft had no Vulkan, Metal or CPU engine package, no
+      # terminal bundle and no installer that way, and an empty colibri-terminals.txt that GitHub refused.
+      - name: One folder of every file
+        run: |
+          find artifacts -mindepth 2 -type f -print0 | while IFS= read -r -d '' f; do
+            b=$(basename "$f")
+            if [ -e "artifacts/$b" ]; then
+              cmp -s "$f" "artifacts/$b" || { echo "FAIL: two different files named $b"; exit 1; }
+              rm "$f"
+            else
+              mv "$f" artifacts/
+            fi
+          done
+          find artifacts -mindepth 1 -type d -empty -delete
+          ls artifacts | wc -l
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1013,6 +1031,19 @@ jobs:
           # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
           test ! -e artifacts/colibri-components.json.sig
+          # every system's terminal bundle and installers in the index, before anything goes up: an index without them
+          # is a release whose `colibri launch` and desktop app have nothing to fetch
+          python3 - <<'PY'
+          import json, sys
+          ix = json.load(open("artifacts/colibri-components.json"))
+          want = {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"}
+          for kind in ("terminals", "installers"):
+              have = {e["platform"] for e in ix[kind]}
+              if want - have:
+                  sys.exit(f"FAIL: the index has no {kind[:-1]} for {sorted(want - have)}")
+          print(f"OK: {len(ix['engines'])} engine packages, {len(ix['terminals'])} terminal bundles, {len(ix['installers'])} installers")
+          PY
+          test -s artifacts/colibri-terminals.txt
           rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json artifacts/colibri-*-setup.exe.json \
             artifacts/colibri-*.dmg.json artifacts/colibri-*.deb.json artifacts/colibri-*.AppImage.json
           # the install scripts, as this release's own files (releases/latest/download/install.sh)
