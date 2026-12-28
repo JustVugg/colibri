@@ -3277,11 +3277,17 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
             if(q38_ps_save(m,ids,from))q38_psd_mark(m,ids,from);
         }
     }
-    /* A prompt shorter than COLI_ANSWER_SNAP_MIN tokens (512) in one pass, its snapshot where it ends: the answer's
-     * opening read apart cost a forward of its own (a 36-token request on a Radeon 8060S 0.172 -> 0.148 s), and a client
-     * that renders the opening otherwise reads at most that many tokens again */
+    /* A prompt shorter than COLI_ANSWER_SNAP_MIN tokens in one pass, its snapshot where it ends: the answer's opening
+     * read apart cost a forward of its own (a 36-token request on a Radeon 8060S 0.172 -> 0.148 s), and a client that
+     * renders the opening otherwise reads at most that many tokens again. 512 on the host of coli_hip.dll; 0 elsewhere:
+     * on an RTX PRO 4000 Qwen4's short questions decoded 145/139 -> 136/132 tok/s with it, the text not the same */
+#ifdef COLI_HIP_DLL
+    enum{SNAP_MIN_DEF=512};
+#else
+    enum{SNAP_MIN_DEF=0};
+#endif
     static int snap_min=-1;
-    if(snap_min<0){const char *e=getenv("COLI_ANSWER_SNAP_MIN");snap_min=e&&*e?atoi(e):512;if(snap_min<0)snap_min=0;}
+    if(snap_min<0){const char *e=getenv("COLI_ANSWER_SNAP_MIN");snap_min=e&&*e?atoi(e):SNAP_MIN_DEF;if(snap_min<0)snap_min=0;}
     const int a=snap_ok&&np>=snap_min?q38_answer_start(ids,np):-1;
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
 #ifdef COLI_CUDA

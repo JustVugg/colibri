@@ -128,7 +128,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLIBRI_PROC_CGROUP", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"COLIBRI_QWEN_BATCH", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLIBRI_RESIDENT",                 CE_STR   , CE_QWEN                                         , 0             , NULL},
-    {"COLI_ANSWER_SNAP_MIN", CE_INT, CE_QWEN38, 0, NULL}, /* A prompt shorter than this many tokens (512) read in one pass with its snapshot where it ends; 0: always the answer's opening apart. */
+    {"COLI_ANSWER_SNAP_MIN", CE_INT, CE_QWEN38, 0, NULL}, /* A prompt shorter than this many tokens (512 with coli_hip.dll, else 0) read in one pass with its snapshot where it ends; 0: always the answer's opening apart. */
     {"COLI_ANS_DIRECT", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_ANS_PACK", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_ANS_PROFILE", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
