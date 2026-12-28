@@ -267,7 +267,9 @@ jobs:
     # OK at 25:00, the moment the job was cut off: 35 leaves the room again.
     # 2026-11-24 it took 31 minutes on #3042, and #3065 and #3066 were cut off at 35
     # inside the Python suite, nothing failed: 50.
-    timeout-minutes: 50
+    # 2026-12-28 it took 46-49 minutes on #2922, #3633 and #3634, and the 2.5.0 PR was cut off
+    # at 50 inside `make check`, nothing failed: 75.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - name: install libomp

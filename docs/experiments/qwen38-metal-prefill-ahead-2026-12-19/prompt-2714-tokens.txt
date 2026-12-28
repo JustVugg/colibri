@@ -1,0 +1,168 @@
+Riassumi in italiano, in dieci punti, il testo che segue.
+
+<p align="center">
+  <img src="assets/colibri-logo.svg" width="560" alt="colibrì: motore piccolo, modello immenso">
+</p>
+
+<p align="center">
+  <a href="https://justvugg.github.io/colibri"><img src="https://img.shields.io/badge/website-justvugg.github.io%2Fcolibri-1f6feb" alt="Sito web"></a>
+  <a href="https://github.com/JustVugg/colibri/releases"><img src="https://img.shields.io/github/v/release/JustVugg/colibri?color=2ea043" alt="Ultima release"></a>
+</p>
+
+<p align="center">
+  <a href="https://justvugg.github.io/colibri"><b>Sito web</b></a> ·
+  <a href="https://discord.gg/RXV83nSZdk"><b>Discord</b></a> ·
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · Italiano · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ru.md">Русский</a>
+</p>
+
+**Motore piccolo, modello immenso.** colibri fa girare modelli aperti molto
+grandi sulla macchina che hai già. Un modello mixture-of-experts da centinaia di
+miliardi di parametri usa solo una piccola parte di sé per ogni token: colibri
+tiene quella parte in RAM e legge il resto, gli expert, dal disco quando il
+modello li chiede. C puro, un file per famiglia di modelli, nessuna GPU
+necessaria.
+
+Oggi girano tredici motori. Dieci sono per modelli linguistici: **GLM-5.2/5.3** (che
+esegue anche **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3** (e K3.1 Pro),
+**DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (e Pro),
+**Qwen3.8-Flash-Next**, **Qwen3.6** (che esegue anche Qwen3-Coder, il denso
+Qwen3.8-27B, **Flint**, **Muse Spark Open** e **LFM3-VL**) e **OLMoE**. Uno disegna
+immagini: **Qwen-Image-2.1**. Due prendono decisioni: **Laya** e
+**GLiNER2.5-Decide**, con un terzo modello di decisione, **Clef**, sul motore
+Qwen3.6. I modelli linguistici girano anche dai file GGUF già pubblicati, letti così
+come sono ([GGUF](docs/gguf.md)), sulla CPU, su qualsiasi GPU con Vulkan e sulle
+schede NVIDIA con CUDA. [Quale scegliere per la mia macchina](#which-model-for-my-machine)
+
+```
+$ ./coli chat
+  colibri v2.4.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  ✓ ready in 32s · resident 9.9 GB
+  › ciao!
+  ◆ Ciao! Come posso aiutarti oggi?
+```
+
+<p align="center">
+  <a href="https://www.buymeacoffee.com/justvugg"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=&slug=justvugg&button_colour=FFDD00&font_colour=000000&font_family=Poppins&outline_colour=000000&coffee_colour=ffffff" alt="Buy me a coffee" height="40"></a>
+  <br>
+  <sub>colibri è gratuito e open source. Se si è guadagnato un posto sulla tua macchina, un caffè aiuta a pagare il prossimo motore e il prossimo salto di velocità.</sub>
+</p>
+
+<a id="get-started"></a>
+<a id="the-one-step-way"></a>
+
+## Inizia in un solo passo
+
+Ti serve un computer con **8 GB di RAM** come minimo assoluto (meglio 16 GB o
+più), **22 GB liberi sul disco** per il modello più piccolo e una connessione a
+internet. La scheda grafica è facoltativa.
+
+**Windows**
+
+1. In questa pagina fai clic su **Code**, poi su **Download ZIP**, ed estrai
+   l'archivio.
+2. Fai doppio clic su **`START-HERE.bat`** nella cartella estratta. Se manca
+   Python, si offre di installarlo per te.
+
+**Linux** (Ubuntu e Debian; le altre distribuzioni hanno gli stessi pacchetti
+con i loro nomi)
+
+```bash
+sudo apt install git python3 build-essential
+git clone https://github.com/JustVugg/colibri
+cd colibri
+./start-here.sh
+```
+
+**macOS** (con [Homebrew](https://brew.sh))
+
+```bash
+xcode-select --install
+brew install libomp git python
+git clone https://github.com/JustVugg/colibri
+cd colibri
+./start-here.sh
+```
+
+Rispondi a una sola domanda, quale modello, e Invio accetta il consiglio. Poi
+l'installazione:
+
+1. **esamina la tua macchina**: RAM, disco libero, CPU e GPU;
+2. **consiglia il modello che gira meglio lì**: misura la banda della tua RAM (due
+   secondi), legge memoria e banda di ogni scheda e il tipo di disco, e stima la
+   velocità di decode di ogni modello sul backend che userebbe (tutto sulla scheda,
+   metà sulla scheda e metà in RAM, in RAM, o in streaming dal disco). Il
+   predefinito è il più capace che fa il decode in modo fluido, e il menu mostra la
+   stima di ciascuno;
+3. **prepara il motore**: lo compila per la tua macchina se c'è un compilatore,
+   altrimenti scarica quello già compilato, che gira sulla CPU e, su Linux e
+   Windows, anche su una GPU Vulkan. Lo compila per
+   la tua GPU quando conviene: CUDA per una scheda NVIDIA su Linux se è
+   installato il CUDA toolkit, altrimenti Vulkan. Su una GPU dedicata lo fa
+   sempre; su una GPU integrata, che condivide la RAM della CPU, solo per i
+   modelli che lì sono risultati più veloci nelle misure (Qwen3.6, Qwen3-Coder
+   e Qwen3.8-Flash-Next). Se manca un pacchetto, stampa il comando esatto per
+   installarlo e prosegue con la CPU; rilancia poi l'installazione e il motore
+   viene ricompilato per la GPU;
+4. **scarica il modello** mostrando l'avanzamento e con la ripresa: interrompilo
+   quando vuoi, rilancialo e riparte da dove si era fermato;
+5. **avvia colibri e apre la chat** nel browser, e stampa gli indirizzi
+   che le altre app possono usare:
+
+```
+Starting colibri
+  Browser:             http://127.0.0.1:8000/
+  OpenAI base URL:     http://127.0.0.1:8000/v1
+  Anthropic base URL:  http://127.0.0.1:8000
+  stop: press Ctrl+C here (or close this window)
+```
+
+**La volta successiva**, rilancia `START-HERE.bat` o `./start-here.sh`: colibri
+parte subito, senza download e senza compilazione. `c/coli status` mostra cosa è
+installato e se è in esecuzione, `c/coli stop` lo ferma (`c\coli.cmd status` e
+`c\coli.cmd stop` su Windows).
+
+Le opzioni vanno dopo `./start-here.sh` o `START-HERE.bat`:
+
+| Opzione | Cosa fa |
+|---|---|
+| `--list` | ogni modello confrontato con questa macchina, e il motivo per cui uno non ci sta |
+| `--model ID` | installa quel modello (gli id sono nelle [tabelle qui sotto](#which-model-for-my-machine)) |
+| `--yes` | nessuna domanda: accetta il consiglio |
+| `--dir DIR` | mette i modelli su un altro disco (predefinito `~/colibri-models`) |
+| `--backend vulkan`, `cuda` o `cpu` | scegli tu la build del motore; `--no-gpu` equivale a `--backend cpu` |
+| `--model-dir DIR` | usa un modello che hai già scaricato |
+| `--reconfigure` | per scegliere un altro modello |
+
+Cosa fa ogni passo, nel dettaglio: [docs/quickstart.md](docs/quickstart.md#the-one-step-way).
+
+### Se qualcosa va storto
+
+| Cosa vedi | Cosa fare |
+|---|---|
+| si è fermato durante il download | rilancia lo stesso comando: riprende dai byte già presenti sul disco |
+| `to use the GPU through ..., first run: <command>` | esegui quel comando, poi di nuovo l'installazione: ricompila per la GPU e non riscarica nulla |
+| `the ... build failed`, per esempio `Unsupported gpu architecture` quando il CUDA toolkit installato non supporta più la scheda | l'installazione controlla prima il toolkit rispetto alla scheda e sceglie Vulkan da sé, spiegando perché; se una compilazione fallisce ancora, offre la prossima (Vulkan, poi la CPU). `./start-here.sh --backend vulkan` forza Vulkan; `--no-gpu` resta sulla CPU |
+| `needs N GB free for the download` | `--dir` con una cartella su un disco più grande |
+| su WSL, la cartella del modello è sotto `/mnt/c` | tienila sul disco Linux (il predefinito, `~/colibri-models`): `/mnt/c` è molte volte più lento |
+| hai aggiornato il checkout (`git pull`) | rilancia `./start-here.sh`: ricompila il motore se i sorgenti sono cambiati, poi lo avvia |
+| qualsiasi altra cosa | `c/coli logs -n 50` mostra il log del server avviato in background (quello avviato in primo piano scrive nel suo terminale) e `c/coli logs --install` quello dell'installazione; apri una [issue](https://github.com/JustVugg/colibri/issues) con le ultime righe stampate dall'installazione |
+
+### Lascia che sia il tuo assistente AI a installarlo
+
+Se usi un assistente AI per programmare, può fare tutto questo al posto tuo.
+Chiedigli:
+
+> Installa colibri su questa macchina seguendo docs/AI_SETUP.md da https://github.com/JustVugg/colibri
+
+[docs/AI_SETUP.md](docs/AI_SETUP.md) dà all'assistente ogni passo sotto forma di
+comando con un risultato leggibile da una macchina, e gli dice di chiederti
+conferma prima di scaricare un modello o di installare un pacchetto di sistema.
+Gli assistenti che parlano il Model Context Protocol possono invece usare il
+server MCP di colibri: `coli mcp` offre strumenti per rilevare l'hardware,
+consigliare un modello, installarlo, avviarlo, fermarlo e controllarlo
+([docs/MCP_SERVER.md](docs/MCP_SERVER.md)).
+
+### Oppure a mano
+
+Per scegliere tu ogni passo (una release già compilata o una build dai sorgenti,
+qualsiasi modello dalle tabelle qui sotto, poi `coli cha

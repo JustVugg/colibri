@@ -1,0 +1,819 @@
+{
+ "template_sha256": "e97f1384e4a5379843a16a329a5eb049e1ee51d4018525bd96685cfe389e871a",
+ "cases": {
+  "one user turn": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "ciao"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>ciao<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "one user turn / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "ciao"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>ciao<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "system and user": {
+   "case": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Sei conciso."
+     },
+     {
+      "role": "user",
+      "content": "capitale della Francia?"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Sei conciso.<ctrl100>\nUser<ctrl0>capitale della Francia?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "system and user / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Sei conciso."
+     },
+     {
+      "role": "user",
+      "content": "capitale della Francia?"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Sei conciso.<ctrl100>\nUser<ctrl0>capitale della Francia?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "developer is a system turn": {
+   "case": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Rispondi in inglese."
+     },
+     {
+      "role": "user",
+      "content": "ciao"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Rispondi in inglese.<ctrl100>\nUser<ctrl0>ciao<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "developer is a system turn / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Rispondi in inglese."
+     },
+     {
+      "role": "user",
+      "content": "ciao"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Rispondi in inglese.<ctrl100>\nUser<ctrl0>ciao<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "history with an answer": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "1+1?"
+     },
+     {
+      "role": "assistant",
+      "content": "2"
+     },
+     {
+      "role": "user",
+      "content": "e 2+2?"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>1+1?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>2<ctrl100>\nUser<ctrl0>e 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "history with an answer / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "1+1?"
+     },
+     {
+      "role": "assistant",
+      "content": "2"
+     },
+     {
+      "role": "user",
+      "content": "e 2+2?"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>1+1?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>2<ctrl100>\nUser<ctrl0>e 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "history with reasoning": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "1+1?"
+     },
+     {
+      "role": "assistant",
+      "content": "2",
+      "reasoning_content": "uno piu' uno"
+     },
+     {
+      "role": "user",
+      "content": "e 2+2?"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>1+1?<ctrl100>\nAssistant<ctrl0><ctrl1>uno piu' uno<ctrl2>2<ctrl100>\nUser<ctrl0>e 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "history with reasoning / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "1+1?"
+     },
+     {
+      "role": "assistant",
+      "content": "2",
+      "reasoning_content": "uno piu' uno"
+     },
+     {
+      "role": "user",
+      "content": "e 2+2?"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>1+1?<ctrl100>\nAssistant<ctrl0><ctrl1>uno piu' uno<ctrl2>2<ctrl100>\nUser<ctrl0>e 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "text parts": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "prima "
+       },
+       {
+        "type": "text",
+        "text": "seconda"
+       }
+      ]
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>prima seconda<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "text parts / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "prima "
+       },
+       {
+        "type": "text",
+        "text": "seconda"
+       }
+      ]
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>prima seconda<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "tools after a system turn": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "parameters": {
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "system",
+      "content": "Usa gli strumenti."
+     },
+     {
+      "role": "user",
+      "content": "meteo a Roma?"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Usa gli strumenti.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>meteo a Roma?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "tools after a system turn / thinking off": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "parameters": {
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "system",
+      "content": "Usa gli strumenti."
+     },
+     {
+      "role": "user",
+      "content": "meteo a Roma?"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>Usa gli strumenti.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>meteo a Roma?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "tools after the default system turn": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "now",
+       "description": "the time"
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "typed",
+       "parameters": {
+        "type": "object"
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "che ore sono?"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"now\",\"description\":\"the time\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"typed\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>che ore sono?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "tools after the default system turn / thinking off": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "now",
+       "description": "the time"
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "typed",
+       "parameters": {
+        "type": "object"
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "che ore sono?"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"now\",\"description\":\"the time\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"typed\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>che ore sono?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "calls and their results out of order": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "parameters": {
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "meteo e notizie di Roma"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "due strumenti",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Roma",
+          "days": 2
+         }
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": {
+          "query": "Roma"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "notizie"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "zz",
+      "content": "senza chiamata"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "sole"
+     },
+     {
+      "role": "user",
+      "content": "grazie"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>meteo e notizie di Roma<ctrl100>\nAssistant<ctrl0><ctrl1>due strumenti<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Roma\",\"days\":2}}<ctrl4><ctrl3>{\"name\":\"search\",\"arguments\":{\"query\":\"Roma\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>sole<ctrl100>\nCodeExecutor<ctrl0>notizie<ctrl100>\nCodeExecutor<ctrl0>senza chiamata<ctrl100>\nUser<ctrl0>grazie<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "calls and their results out of order / thinking off": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "parameters": {
+        "properties": {
+         "query": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "meteo e notizie di Roma"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "due strumenti",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Roma",
+          "days": 2
+         }
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": {
+          "query": "Roma"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "notizie"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "zz",
+      "content": "senza chiamata"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "sole"
+     },
+     {
+      "role": "user",
+      "content": "grazie"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}]\n```<ctrl100>\nUser<ctrl0>meteo e notizie di Roma<ctrl100>\nAssistant<ctrl0><ctrl1>due strumenti<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Roma\",\"days\":2}}<ctrl4><ctrl3>{\"name\":\"search\",\"arguments\":{\"query\":\"Roma\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>sole<ctrl100>\nCodeExecutor<ctrl0>notizie<ctrl100>\nCodeExecutor<ctrl0>senza chiamata<ctrl100>\nUser<ctrl0>grazie<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "a call with its arguments as a string": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "meteo?"
+     },
+     {
+      "role": "assistant",
+      "content": "vediamo",
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Milano\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "pioggia"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}}]\n```<ctrl100>\nUser<ctrl0>meteo?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>vediamo<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Milano\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>pioggia<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "a call with its arguments as a string / thinking off": {
+   "case": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Il meteo di una citta'",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "meteo?"
+     },
+     {
+      "role": "assistant",
+      "content": "vediamo",
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Milano\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "pioggia"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Il meteo di una citta'\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}}]\n```<ctrl100>\nUser<ctrl0>meteo?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>vediamo<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Milano\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>pioggia<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "a tool turn on its own": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "tool",
+      "content": "orfano"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>x<ctrl100>\nCodeExecutor<ctrl0>orfano<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "a tool turn on its own / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x"
+     },
+     {
+      "role": "tool",
+      "content": "orfano"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>x<ctrl100>\nCodeExecutor<ctrl0>orfano<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "multilingual": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "日本語 и русский, ñ ü 😀"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>日本語 и русский, ñ ü 😀<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  "multilingual / thinking off": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "日本語 и русский, ñ ü 😀"
+     }
+    ]
+   },
+   "enable_thinking": false,
+   "add_generation_prompt": true,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>日本語 и русский, ñ ü 😀<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  "open assistant turn": {
+   "case": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "scrivi"
+     },
+     {
+      "role": "assistant",
+      "content": "C'era una volta",
+      "reasoning_content": "una fiaba"
+     }
+    ]
+   },
+   "enable_thinking": null,
+   "add_generation_prompt": false,
+   "prompt": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>scrivi<ctrl100>\nAssistant<ctrl0><ctrl1>una fiaba<ctrl2>C'era una volta<ctrl100>"
+  }
+ }
+}

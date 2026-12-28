@@ -199,6 +199,14 @@ typedef int             (*fn_attn_decode_chain)(int device, int layer, const flo
                                                 float *out, float *att_out, float *oa_out,
                                                 const float *qa, int q_rank, Dsv4CudaTensor *wqb,
                                                 float eps, int norm_fma, float *q_out);
+typedef int             (*fn_attn_prefill_chain)(int device, int layer, const float *qa, int q_rank,
+                                                 Dsv4CudaTensor *wqb, float eps, int norm_fma,
+                                                 const float *icos, const float *isin, int rope_dim,
+                                                 int rope_fma, const float *chunk, int chunk_start,
+                                                 const float *sinks, const int *meta, const int *sel,
+                                                 int selstride, int abs_base, int comp_limit, int heads,
+                                                 int dim, float scale, int tokens, Dsv4CudaTensor *wa,
+                                                 int groups, Dsv4CudaTensor *wb, float *out);
 typedef int             (*fn_tensor_refill_fp4)(Dsv4CudaTensor *t, const uint8_t *w, const uint8_t *scale,
                                                 int O, int I, int sync);
 typedef int (*fn_head_scores_exact)(Dsv4CudaTensor*,const float*,float*);
@@ -215,6 +223,10 @@ typedef const char     *(*fn_backend_name)(void);
 typedef long long       (*fn_mem_free_mb)(int device);
 typedef int             (*fn_device_unified)(int device);
 typedef int             (*fn_stream_drain)(int device);
+typedef int             (*fn_mirror_copy)(Dsv4CudaTensor *gate, int run, long long off, const uint8_t *src, long long len);
+typedef int             (*fn_mirror_point)(Dsv4CudaTensor *gate, Dsv4CudaTensor *up, Dsv4CudaTensor *down,
+                                           long long S, const long long *soff, long long Wb, const long long *woff);
+typedef int             (*fn_host_pin)(const void *p, long long len);
 typedef int             (*fn_mirror_alloc)(Dsv4CudaTensor **gate, Dsv4CudaTensor **up, Dsv4CudaTensor **down,
                                            int Og, int Ig, int Od, int Id, int device);
 typedef int             (*fn_mirror_refill)(Dsv4CudaTensor *gate, Dsv4CudaTensor *up, Dsv4CudaTensor *down,
@@ -273,6 +285,9 @@ typedef int             (*fn_expert_bank_upload)(Dsv4CudaExpertSet *set, int exp
                                                  Dsv4CudaTensor **gate, Dsv4CudaTensor **up, Dsv4CudaTensor **down);
 typedef int             (*fn_expert_bank_set_shared)(Dsv4CudaExpertSet *set, Dsv4CudaTensor *sg,
                                                      Dsv4CudaTensor *su, Dsv4CudaTensor *sd);
+typedef int             (*fn_expert_bank_copy)(Dsv4CudaExpertSet *set, int expert, Dsv4CudaTensor *g, Dsv4CudaTensor *u,
+                                               Dsv4CudaTensor *d, Dsv4CudaTensor **gate, Dsv4CudaTensor **up,
+                                               Dsv4CudaTensor **down);
 typedef int             (*fn_expert_bank_upload_aux)(Dsv4CudaExpertSet *set, int expert,
                             const uint8_t *gw, const uint8_t *gs, const uint8_t *uw, const uint8_t *us,
                             const uint8_t *dw, const uint8_t *ds,
@@ -375,6 +390,7 @@ static struct {
     fn_indexer_resident indexer_resident;
     fn_indexer_keys_sync indexer_keys_sync;
     fn_attn_decode_chain attn_decode_chain;
+    fn_attn_prefill_chain attn_prefill_chain;   /* optional, V4_PREFILL_CHAIN */
     fn_attn_decode_fused attn_decode_fused;
     fn_matmul_bf16_multi matmul_bf16_multi;
     fn_decode_proj_multi decode_proj_multi;
@@ -395,6 +411,9 @@ static struct {
     fn_mem_free_mb mem_free_mb;
     fn_device_unified device_unified;     /* optional: older DLLs answer 0 (discrete) */
     fn_stream_drain stream_drain;                /* optional (older DLLs) */
+    fn_mirror_copy mirror_copy;                  /* optional: the piece uploads (V4_UPLOAD_PIECES) */
+    fn_mirror_point mirror_point;
+    fn_host_pin host_pin;
     fn_mirror_alloc mirror_alloc;                /* optional: block mirrors (V4_MIRROR_BLOCK) */
     fn_mirror_refill mirror_refill;
     fn_mirror_check mirror_check;
@@ -422,6 +441,7 @@ static struct {
     fn_expert_bank_set_shared expert_bank_set_shared;
     fn_expert_bank_upload_tp2 expert_bank_upload_tp2;
     fn_expert_bank_upload_aux expert_bank_upload_aux; /* optional (older DLLs) */
+    fn_expert_bank_copy expert_bank_copy; /* optional (older DLLs) */
     fn_expert_set_free expert_set_free;
     fn_expert_set_upload_hash expert_set_upload_hash;
     fn_resident_route_moe resident_route_moe;
@@ -543,7 +563,7 @@ static int dsv4_cuda_load(void){
         return 1;
     }
     fprintf(stderr, DSV4_VENDOR_TAG " no usable backend DLL (%s); GPU tier disabled (CPU path remains active). "
-                    "The DLLs need an sm_80+ GPU (Ampere or newer); Pascal and Turing take a build with "
+                    "The DLLs need an sm_80+ GPU (Ampere or newer); Pascal, Volta and Turing take a build with "
                     "CUDA_ARCH=portable-pre-ampere NO_TC=1 and CUDA <= 12.9 (docs/deepseek-v4.md).\n",
             wn ? why : DSV4_BACKEND_DLL_DG " / " DSV4_BACKEND_DLL);
     return 0;
@@ -615,6 +635,7 @@ static int dsv4_cuda_resolve(const char *dllname){
     g_dsv4.indexer_resident = (fn_indexer_resident)GetProcAddress(g_dsv4.dll, "dsv4_cuda_indexer_resident");
     g_dsv4.indexer_keys_sync = (fn_indexer_keys_sync)GetProcAddress(g_dsv4.dll, "dsv4_cuda_indexer_keys_sync");
     g_dsv4.attn_decode_chain = (fn_attn_decode_chain)GetProcAddress(g_dsv4.dll, "dsv4_cuda_attn_decode_chain");
+    g_dsv4.attn_prefill_chain = (fn_attn_prefill_chain)GetProcAddress(g_dsv4.dll, "dsv4_cuda_attn_prefill_chain");
     g_dsv4.attn_decode_fused = (fn_attn_decode_fused)GetProcAddress(g_dsv4.dll, "dsv4_cuda_attn_decode_fused");
     g_dsv4.matmul_bf16_multi = (fn_matmul_bf16_multi)GetProcAddress(g_dsv4.dll, "dsv4_cuda_matmul_bf16_multi");
     g_dsv4.decode_proj_multi = (fn_decode_proj_multi)GetProcAddress(g_dsv4.dll, "dsv4_cuda_decode_proj_multi");
@@ -667,6 +688,9 @@ static int dsv4_cuda_resolve(const char *dllname){
     /* optional: an older DLL without the export keeps the whole tier alive;
      * the engine probes this and simply stays on synchronous attaches. */
     g_dsv4.stream_drain = (fn_stream_drain)GetProcAddress(g_dsv4.dll, "dsv4_cuda_stream_drain");
+    g_dsv4.mirror_copy = (fn_mirror_copy)GetProcAddress(g_dsv4.dll, "dsv4_cuda_mirror_copy");
+    g_dsv4.mirror_point = (fn_mirror_point)GetProcAddress(g_dsv4.dll, "dsv4_cuda_mirror_point");
+    g_dsv4.host_pin = (fn_host_pin)GetProcAddress(g_dsv4.dll, "dsv4_cuda_host_pin");
     g_dsv4.mirror_alloc = (fn_mirror_alloc)GetProcAddress(g_dsv4.dll, "dsv4_cuda_mirror_alloc");
     g_dsv4.ledger_label = (fn_ledger_label)GetProcAddress(g_dsv4.dll, "dsv4_cuda_ledger_label");
     g_dsv4.ledger_step = (fn_ledger_step)GetProcAddress(g_dsv4.dll, "dsv4_cuda_ledger_step");
@@ -674,6 +698,7 @@ static int dsv4_cuda_resolve(const char *dllname){
     g_dsv4.mirror_check = (fn_mirror_check)GetProcAddress(g_dsv4.dll, "dsv4_cuda_mirror_check");
     g_dsv4.upload_fence = (fn_upload_fence)GetProcAddress(g_dsv4.dll, "dsv4_cuda_upload_fence");
     g_dsv4.expert_bank_upload_aux = (fn_expert_bank_upload_aux)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_upload_aux");
+    g_dsv4.expert_bank_copy = (fn_expert_bank_copy)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_copy");
     g_dsv4.expert_bank_slots = (fn_expert_bank_slots)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_slots");
     g_dsv4.expert_bank_slot_bytes = (fn_expert_bank_slot_bytes)GetProcAddress(g_dsv4.dll, "dsv4_cuda_expert_bank_slot_bytes");
     g_dsv4.peer_access = (fn_peer_access)GetProcAddress(g_dsv4.dll, "dsv4_cuda_peer_access");
@@ -1079,6 +1104,18 @@ int dsv4_cuda_attn_decode_chain(int device, int layer, const float *q, const flo
                                     eps, norm_fma, q_out);
 }
 
+int dsv4_cuda_attn_prefill_chain(int device, int layer, const float *qa, int q_rank, Dsv4CudaTensor *wqb,
+                                 float eps, int norm_fma, const float *icos, const float *isin, int rope_dim,
+                                 int rope_fma, const float *chunk, int chunk_start, const float *sinks,
+                                 const int *meta, const int *sel, int selstride, int abs_base, int comp_limit,
+                                 int heads, int dim, float scale, int tokens, Dsv4CudaTensor *wa, int groups,
+                                 Dsv4CudaTensor *wb, float *out){
+    if(!g_dsv4.available||!g_dsv4.attn_prefill_chain) return 0;   /* a DLL without it: the host's path */
+    return g_dsv4.attn_prefill_chain(device, layer, qa, q_rank, wqb, eps, norm_fma, icos, isin, rope_dim,
+                                     rope_fma, chunk, chunk_start, sinks, meta, sel, selstride, abs_base,
+                                     comp_limit, heads, dim, scale, tokens, wa, groups, wb, out);
+}
+
 int dsv4_cuda_upload_head_exact(Dsv4CudaTensor **t,const uint16_t *w,int rows,int cols,int device){
     return g_dsv4.available && g_dsv4.upload_head_exact && g_dsv4.head_scores_exact
         ? g_dsv4.upload_head_exact(t,w,rows,cols,device) : 0;
@@ -1176,6 +1213,22 @@ int dsv4_cuda_stream_drain(int device){
 int dsv4_cuda_upload_fence(int device, int drain){
     if(!g_dsv4.available || !g_dsv4.upload_fence) return 0;
     return g_dsv4.upload_fence(device, drain);
+}
+
+/* V4_UPLOAD_PIECES. A DLL without these answers 0: host_pin is asked before a
+ * mirror is reserved, so the engine never starts a piece upload it cannot do. */
+int dsv4_cuda_mirror_copy(Dsv4CudaTensor *gate, int run, long long off, const uint8_t *src, long long len){
+    if(!g_dsv4.available || !g_dsv4.mirror_copy) return 0;
+    return g_dsv4.mirror_copy(gate, run, off, src, len);
+}
+int dsv4_cuda_mirror_point(Dsv4CudaTensor *gate, Dsv4CudaTensor *up, Dsv4CudaTensor *down,
+                           long long S, const long long *soff, long long Wb, const long long *woff){
+    if(!g_dsv4.available || !g_dsv4.mirror_point) return 0;
+    return g_dsv4.mirror_point(gate, up, down, S, soff, Wb, woff);
+}
+int dsv4_cuda_host_pin(const void *p, long long len){
+    if(!g_dsv4.available || !g_dsv4.host_pin || !g_dsv4.mirror_copy || !g_dsv4.mirror_point) return 0;
+    return g_dsv4.host_pin(p, len);
 }
 
 int dsv4_cuda_kv_ring_append(int device, int layer, const float *rows, int start_pos,
@@ -1314,6 +1367,13 @@ int dsv4_cuda_expert_bank_upload(Dsv4CudaExpertSet *set, int expert,
     if(!g_dsv4.available) return 0;
     return g_dsv4.expert_bank_upload(set, expert, gate_weight, gate_scale, up_weight, up_scale,
                                      down_weight, down_scale, gate, up, down);
+}
+
+int dsv4_cuda_expert_bank_copy(Dsv4CudaExpertSet *set, int expert, Dsv4CudaTensor *g, Dsv4CudaTensor *u,
+                               Dsv4CudaTensor *d, Dsv4CudaTensor **gate, Dsv4CudaTensor **up, Dsv4CudaTensor **down){
+    /* Optional export: an older DLL refuses, and the resident layer's prompt keeps the token pipeline */
+    if(!g_dsv4.available || !g_dsv4.expert_bank_copy) return 0;
+    return g_dsv4.expert_bank_copy(set, expert, g, u, d, gate, up, down);
 }
 
 int dsv4_cuda_expert_bank_upload_aux(Dsv4CudaExpertSet *set, int expert,

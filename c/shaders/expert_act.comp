@@ -8,6 +8,7 @@
 //   1  SiTU-GLU a*tanh(g/a)*sigmoid(g) * b*tanh(u/b)
 //   2  DeepSeek V4: gate and up rounded to bf16, then 0's clamps and g * sigmoid(g) * u
 //      in its CPU's form (act_v4, as in qmatmul_gate_up.comp)
+//   3  relu(u)^2, an expert with no gate (Amazon Ergo): gate is not read
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer G { float gate[]; };
@@ -41,6 +42,7 @@ float situ_tanh(float x) { return abs(x) < 0.000244140625 ? x : tanh(x); }
 void main() {
     int i = int(gl_GlobalInvocationID.x) + int(gl_GlobalInvocationID.y) * int(gl_NumWorkGroups.x) * 256;
     if (i >= p.n) return;
+    if (p.act == 3) { float ut = up[i]; hid[i] = ut > 0.0 ? ut * ut : 0.0; return; }
     float gt = gate[i], ut = up[i], h;
     if (p.act == 1) {
         h = p.a * situ_tanh(gt / p.a) * (1.0 / (1.0 + exp(-gt))) * (p.b * situ_tanh(ut / p.b));

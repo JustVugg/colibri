@@ -137,8 +137,8 @@ starts with them, and checkpoints of the KDA layers' states and convolution wind
 messages start (`<|system|>`, `<|user|>`, `<|assistant|>`, `<|observation|>`) and where a turn ends.
 A request takes the deepest checkpoint its prompt starts with when it reaches further than its slot,
 in a fresh session the chains take from the host. A checkpoint's KDA state is about 149 MiB on the
-released checkpoint; the store's budget (`COLI_PREFIX_STORE_MB`, a quarter of the free RAM up to
-4 GiB) and its floor of free RAM decide how many stay. `COLI_PREFIX_STORE=0` turns it off.
+released checkpoint; the store's budget (`COLI_PREFIX_STORE_MB`, 40% of the RAM free above 2.5 GiB
+once the model is loaded, up to 8 GiB, off under 1 GiB) and its floor of free RAM decide how many stay. `COLI_PREFIX_STORE=0` turns it off.
 
 MEASURED
 

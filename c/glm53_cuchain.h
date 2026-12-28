@@ -48,6 +48,7 @@ typedef struct {
     int where;                                /* G53U_HOST / DEV / BOTH for owner's KDA state */
     CcBuf *prm;
     size_t *o_in, *o_post, *o_hca, *o_hcf, *o_qn, *o_kn, *o_ikw, *o_ikb, *o_ape, *o_conv, *o_kda;
+    size_t *o_rb;                             /* a MoE layer's router bias (the picks' e_score_correction_bias), the frame's routes */
     ColiCudaTensor **fna, **fnf;              /* the mHC mix matrices, f32 */
     ColiCudaTensor **rt;                      /* a MoE layer's router, f32 (G53_CUDA_GATE); NULL: the host's */
     CcBuf **kbt, **kbv;                       /* an MLA layer's k_b ([H*K x Q]) and v_b ([H*V x K]) as floats */
@@ -69,6 +70,27 @@ typedef struct {
     /* KV_SLOTS > 1 (glm53.c's serve_mux): a place a session on the card (g53u_place_*), as glm53_chain.h's */
     struct G53uPlace *pl; int npl, pl_cur, pl_full;
     unsigned long long pl_clock, pl_handed, pl_switches;
+    /* the routed experts in the frame (g53u_dmoe): a decode step's routes and experts on the card from the CUDA
+     * tier's table where it holds every expert of a layer, no wait for the host between layers */
+    int dm_state, dm_rows, dm_read, dm_reads;   /* dm_state 0 not tried, 1 on, -1 off */
+    unsigned dm_epoch;
+    unsigned char *dm_on; int *dm_fmt, *dm_gs, *dm_fmtd;
+    uint32_t *dm_ent; CcExpert *dm_tabh;
+    CcBuf *dm_tab, *dm_ids, *dm_w, *dm_hid, *dm_y;
+    unsigned long long dm_steps, dm_layers;
+    /* an MTP verify's rows (glm53.c's g53_mtp_*, 2 or 3): each KDA layer's state and window after every row but the last
+     * kept in kst[r] and kwin[r] (keep: the verify's rows), for g53u_rollback to the row a rejected draft leaves;
+     * keep_done: the last forward was such a verify, run here to its end */
+    int keep, keep_done;
+    CcBuf **kst[2], **kwin[2];
+    /* the MTP head on the card (g53u_mtp_*): layer n_layers of the per-layer arrays (its MLA mirror, parameters,
+     * router, k_b / v_b, its experts' table entries), its norms in the arena; mtp 1 on, -1 off; mtp_rows the rows of
+     * its mirror the current draft window holds (from the window's first row; a regrown mirror has none) */
+    int mtp, mtp_rows, mtp_last;   /* mtp_last: the rows of the last draft's frame (its block's output rows in mx) */
+    size_t o_men, o_mhn, o_mno;
+    CcBuf *me, *mh, *mcat, *mx, *mlog;
+    ColiCudaTensor **mtt;
+    double mtp_ms; unsigned long long mtp_drafts;
 } G53U;
 typedef struct G53uPlace {
     const GSession *s; unsigned long long used;
@@ -282,13 +304,14 @@ static int g53u_setup(GModel *m) {
     const char *why = NULL;
     if (!cc_init(g_cud.dev) || !cc_ready()) why = "the chain's context did not come up";
     size_t **offs[] = {&ch->o_in, &ch->o_post, &ch->o_hca, &ch->o_hcf, &ch->o_qn, &ch->o_kn, &ch->o_ikw, &ch->o_ikb,
-                       &ch->o_ape, &ch->o_conv, &ch->o_kda};
-    for (size_t k = 0; !why && k < sizeof offs / sizeof *offs; k++) if (!(*offs[k] = (size_t *)calloc((size_t)L, sizeof(size_t)))) why = "memory";
+                       &ch->o_ape, &ch->o_conv, &ch->o_kda, &ch->o_rb};
+    /* L + 1 entries: the MTP head's block is layer L (g53u_mtp_*) */
+    for (size_t k = 0; !why && k < sizeof offs / sizeof *offs; k++) if (!(*offs[k] = (size_t *)calloc((size_t)L + 1, sizeof(size_t)))) why = "memory";
     CcBuf ***bufs[] = {&ch->kbt, &ch->kbv, &ch->lat, &ch->ik, &ch->ig, &ch->pk, &ch->win, &ch->st};
-    for (size_t k = 0; !why && k < sizeof bufs / sizeof *bufs; k++) if (!(*bufs[k] = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)))) why = "memory";
-    if (!why && (!(ch->fna = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fna)) || !(ch->fnf = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fnf)) ||
-                 !(ch->rt = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->rt)) ||
-                 !(ch->kv_valid = (int *)calloc((size_t)L, sizeof(int))) || !(ch->pool_valid = (int *)calloc((size_t)L, sizeof(int)))))
+    for (size_t k = 0; !why && k < sizeof bufs / sizeof *bufs; k++) if (!(*bufs[k] = (CcBuf **)calloc((size_t)L + 1, sizeof(CcBuf *)))) why = "memory";
+    if (!why && (!(ch->fna = (ColiCudaTensor **)calloc((size_t)L + 1, sizeof *ch->fna)) || !(ch->fnf = (ColiCudaTensor **)calloc((size_t)L + 1, sizeof *ch->fnf)) ||
+                 !(ch->rt = (ColiCudaTensor **)calloc((size_t)L + 1, sizeof *ch->rt)) ||
+                 !(ch->kv_valid = (int *)calloc((size_t)L + 1, sizeof(int))) || !(ch->pool_valid = (int *)calloc((size_t)L + 1, sizeof(int)))))
         why = "memory";
     /* the parameter arena */
     size_t n = 0;
@@ -303,6 +326,15 @@ static int g53u_setup(GModel *m) {
             ch->o_conv[i] = n; n += (size_t)3 * P * c->conv_k;
             ch->o_kda[i] = n; n += (size_t)c->kda_heads + P + c->kda_hd;
         }
+        if (i >= c->first_dense && m->layer[i].rbias) { ch->o_rb[i] = n; n += (size_t)c->n_experts; }
+    }
+    if (!why && m->mtp.on) {   /* the MTP head's block (layer L): its norms, MLA, pick bias; the token's, hidden's and head's norms */
+        ch->o_in[L] = n; n += D; ch->o_post[L] = n; n += D;
+        ch->o_qn[L] = n; n += c->q_lora; ch->o_kn[L] = n; n += c->kv_lora;
+        ch->o_ikw[L] = n; n += c->index_hd; ch->o_ikb[L] = n; n += c->index_hd;
+        ch->o_ape[L] = n; n += (size_t)c->index_kpool * c->index_hd;
+        if (m->mtp.l.rbias) { ch->o_rb[L] = n; n += (size_t)c->n_experts; }
+        ch->o_men = n; n += D; ch->o_mhn = n; n += D; ch->o_mno = n; n += D;
     }
     float *a = why ? NULL : (float *)calloc(n ? n : 1, sizeof(float));
     if (!why && !a) why = "memory";
@@ -326,6 +358,21 @@ static int g53u_setup(GModel *m) {
             memcpy(a + ch->o_kda[i] + c->kda_heads, l->dt, P * sizeof(float));
             memcpy(a + ch->o_kda[i] + c->kda_heads + P, l->onorm, c->kda_hd * sizeof(float));
         }
+        if (i >= c->first_dense && l->rbias) memcpy(a + ch->o_rb[i], l->rbias, (size_t)c->n_experts * sizeof(float));
+    }
+    if (!why && m->mtp.on) {
+        const GLayer *l = &m->mtp.l;
+        memcpy(a + ch->o_in[L], l->in_ln, D * sizeof(float));
+        memcpy(a + ch->o_post[L], l->post_ln, D * sizeof(float));
+        memcpy(a + ch->o_qn[L], l->qa_ln, c->q_lora * sizeof(float));
+        memcpy(a + ch->o_kn[L], l->kva_ln, c->kv_lora * sizeof(float));
+        memcpy(a + ch->o_ikw[L], l->ik_nw, c->index_hd * sizeof(float));
+        if (l->ik_nb) memcpy(a + ch->o_ikb[L], l->ik_nb, c->index_hd * sizeof(float));
+        if (l->ikpa) memcpy(a + ch->o_ape[L], l->ikpa, (size_t)c->index_kpool * c->index_hd * sizeof(float));
+        if (l->rbias) memcpy(a + ch->o_rb[L], l->rbias, (size_t)c->n_experts * sizeof(float));
+        memcpy(a + ch->o_men, m->mtp.enorm, D * sizeof(float));
+        memcpy(a + ch->o_mhn, m->mtp.hnorm, D * sizeof(float));
+        memcpy(a + ch->o_mno, m->mtp.norm, D * sizeof(float));
     }
     if (!why && !(ch->prm = cc_buf(n * sizeof(float), CC_DEV))) why = "device memory for the parameters";
     if (!why && !(cc_begin() && cc_write(ch->prm, 0, a, n * sizeof(float)) && cc_submit(1))) why = "the parameters' upload";
@@ -380,7 +427,7 @@ static int g53u_scratch(G53U *ch, const GModel *m, int rows, int ctx) {
              g53u_res(&ch->nrm, r * D, CC_DEV) && g53u_res(&ch->br, r * D, CC_DEV) && g53u_res(&ch->mix, r * nm, CC_DEV) &&
              g53u_res(&ch->hp, r * (2 * H + H * H), CC_DEV) && g53u_res(&ch->gs, r * MI, CC_DEV) &&
              g53u_res(&ch->us, r * MI, CC_DEV) && g53u_res(&ch->hs, r * MI, CC_DEV) && g53u_res(&ch->ds, r * D, CC_DEV) &&
-             g53u_res(&ch->h2d, r * D, CC_DOWN) && g53u_res(&ch->kvd, (size_t)c->n_layers * ch->kvd_layer, CC_DOWN) &&
+             g53u_res(&ch->h2d, r * D, CC_DOWN) && g53u_res(&ch->kvd, (size_t)(c->n_layers + 1) * ch->kvd_layer, CC_DOWN) &&
              g53u_res(&ch->xd, r * HD, CC_DOWN) && g53u_res(&ch->routed, r * D, CC_UP) &&
              g53u_res(&ch->gsc, r * (size_t)c->n_experts, CC_DOWN) && g53u_res(&ch->gsc2, (size_t)c->n_experts, CC_DOWN);
     if (ok && P > 0)
@@ -409,16 +456,16 @@ static int g53u_mirror(G53U *ch, const GModel *m, int need, int limit) {
     if (coli_kv_plan()) cap = limit;   /* planned: the slot's whole context at the first, never grown (coli_kv_plan.h) */
     if (cap > limit) cap = limit;
     if (cap < need) return 0;
-    for (int i = 0; i < L; i++) {
-        if (!c->is_full[i]) continue;
+    for (int i = 0; i <= L; i++) {   /* layer L: the MTP head's, when it is on the card */
+        if (i < L ? !c->is_full[i] : ch->mtp <= 0) continue;
         cc_free(ch->lat[i]); cc_free(ch->ik[i]); cc_free(ch->ig[i]); cc_free(ch->pk[i]);
         ch->lat[i] = ch->ik[i] = ch->ig[i] = ch->pk[i] = NULL;
         ch->kv_valid[i] = ch->pool_valid[i] = 0;
     }
-    ch->cap = 0;
+    ch->cap = 0; ch->mtp_rows = 0;
     const int h = g53u_lat16_want(c);
-    for (int i = 0; i < L; i++) {
-        if (!c->is_full[i]) continue;
+    for (int i = 0; i <= L; i++) {
+        if (i < L ? !c->is_full[i] : ch->mtp <= 0) continue;
         if (!(ch->lat[i] = cc_buf((size_t)cap * c->kv_lora * (h ? 2 : sizeof(float)), CC_DEV)) ||
             !(ch->ik[i] = cc_buf((size_t)cap * ID * sizeof(float), CC_DEV)) || !(ch->ig[i] = cc_buf((size_t)cap * ID * sizeof(float), CC_DEV)) ||
             !(ch->pk[i] = cc_buf((size_t)(cap / pool + 1) * ID * sizeof(float), CC_DEV))) return 0;
@@ -731,15 +778,36 @@ static int g53u_kda(G53U *ch, const GModel *m, const GLayer *l, int i, int n) {
     const Cfg *c = &m->c; const int P = c->kda_proj, HK = c->kda_heads, KD = c->kda_hd, r = ch->rows;
     CcKdaConv cp = {n, 3 * P, c->conv_k, P, 0, P, r * P, 0, 3 * P, (int)ch->o_conv[i], 0};
     CcKdaRec rp = {n, HK, KD, P, 0, 3 * P, 0, P, 0, HK, 0, P, 0, P, 0, (int)ch->o_kda[i], c->gate_lb, 1e-6f, c->eps};
-    return cc_matmul(g53u_tensor(&l->kq), ch->nrm, 0, ch->qkv3, 0, n) &&
-           cc_matmul(g53u_tensor(&l->kk), ch->nrm, 0, ch->qkv3, (size_t)r * P, n) &&
-           cc_matmul(g53u_tensor(&l->kv), ch->nrm, 0, ch->qkv3, (size_t)2 * r * P, n) &&
-           cc_matmul(g53u_tensor(&l->kfa), ch->nrm, 0, ch->klow, 0, n) &&
-           cc_matmul(g53u_tensor(&l->kfb), ch->klow, 0, ch->kf, 0, n) &&
-           cc_matmul(g53u_tensor(&l->kb), ch->nrm, 0, ch->kb, 0, n) &&
-           cc_matmul(g53u_tensor(&l->kga), ch->nrm, 0, ch->klow, 0, n) &&
-           cc_matmul(g53u_tensor(&l->kgb), ch->klow, 0, ch->kg, 0, n) &&
-           cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &cp) &&
+    int ok = cc_matmul(g53u_tensor(&l->kq), ch->nrm, 0, ch->qkv3, 0, n) &&
+             cc_matmul(g53u_tensor(&l->kk), ch->nrm, 0, ch->qkv3, (size_t)r * P, n) &&
+             cc_matmul(g53u_tensor(&l->kv), ch->nrm, 0, ch->qkv3, (size_t)2 * r * P, n) &&
+             cc_matmul(g53u_tensor(&l->kfa), ch->nrm, 0, ch->klow, 0, n) &&
+             cc_matmul(g53u_tensor(&l->kfb), ch->klow, 0, ch->kf, 0, n) &&
+             cc_matmul(g53u_tensor(&l->kb), ch->nrm, 0, ch->kb, 0, n) &&
+             cc_matmul(g53u_tensor(&l->kga), ch->nrm, 0, ch->klow, 0, n) &&
+             cc_matmul(g53u_tensor(&l->kgb), ch->klow, 0, ch->kg, 0, n);
+    if (ch->keep && n == ch->keep && n >= 2 && n <= 3) {   /* an MTP verify: a row at a time (the same bits), the state and
+                                                          * window after each row but the last kept */
+        const size_t ns = (size_t)HK * KD * KD, nw = (size_t)3 * P * c->conv_k;
+        for (int r = 0; r + 1 < n; r++) {
+            if (!ch->kst[r] && (!(ch->kst[r] = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))) ||
+                                !(ch->kwin[r] = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))))) return 0;
+            if (!ch->kst[r][i] && !(ch->kst[r][i] = cc_buf(ns * sizeof(float), CC_DEV))) return 0;
+            if (!ch->kwin[r][i] && !(ch->kwin[r][i] = cc_buf(nw * sizeof(float), CC_DEV))) return 0;
+        }
+        for (int r = 0; r < n && ok; r++) {
+            CcKdaConv cr = cp; cr.S = 1; cr.in_off = r * P; cr.out_off = r * 3 * P;
+            ok = cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &cr) && (r + 1 == n || cc_copy(ch->kwin[r][i], 0, ch->win[i], 0, nw));
+        }
+        for (int r = 0; r < n && ok; r++) {
+            CcKdaRec rr = rp; rr.S = 1;
+            rr.m_off = r * 3 * P; rr.f_off = r * P; rr.b_off = r * HK; rr.g_off = r * P; rr.y_off = r * P;
+            ok = cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &rr, 0) &&
+                 (r + 1 == n || cc_copy(ch->kst[r][i], 0, ch->st[i], 0, ns));
+        }
+        return ok && cc_matmul(g53u_tensor(&l->ko), ch->ky, 0, ch->br, 0, n);
+    }
+    return ok && cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &cp) &&
            cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &rp, 0) &&
            cc_matmul(g53u_tensor(&l->ko), ch->ky, 0, ch->br, 0, n);
 }
@@ -786,6 +854,268 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
         cc_matmul(g53u_tensor(&l->o), ch->ctx, 0, ch->br, 0, n);
     if (ok && done > ch->pool_valid[i]) ch->pool_valid[i] = done;
     return ok;
+}
+
+/* ---- the routed experts in the frame (cc_route, cc_moe; the CUDA tier's table) ------------ */
+/* inkling2_cuchain.h's: a decode step's (or an MTP verify's) rows route on the card (cc_route: the sigmoids, the
+ * bias for the pick only, the K picks' sigmoids over their sum times routed_scale, ffn_layer_ex's) and run a
+ * layer's experts there (cc_moe, act 2 the clamped SwiGLU) when the tier holds every expert of the layer on the
+ * card, then go on to the next layer with no wait for the host: with every layer so, a step is one frame. The
+ * routes come back at the frame's end for the books (the usage counts, the tier's heat). COLI_CUDA_CHAIN_MOE=0
+ * keeps the host's step. GLM-5.3-Flash UD-IQ2_XXS on a GB10, every expert on the card: see g53u_report. */
+#define G53U_ENT 32   /* the words of a cut_dev_table entry (cu_xb.cu's) */
+static int g53u_dm_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_MOE"); on = !(e && *e == '0'); }
+    return on;
+}
+/* layer i's formats as cc_moe takes them, every expert of the layer on the card in one form; 0 the host's step */
+static int g53u_dm_layer(G53U *ch, const GModel *m, int i, const uint32_t *ent) {
+    const Cfg *c = &m->c; const int E = c->n_experts;
+    const uint32_t fg = ent[14], gs = ent[15], fd = ent[16], gd = ent[17];
+    for (int e = 0; e < E; e++) {
+        const uint32_t *w = ent + (size_t)e * G53U_ENT;
+        CcExpert x; memcpy(&x, w, sizeof x);
+        if (w[18] != 1u || w[14] != fg || w[15] != gs || w[16] != fd || w[17] != gd || !x.g || x.host) return 0;
+    }
+    int ok;
+    if (fg >= 100) ok = fd >= 100 && cc_moe_block_type((int)fg - 100) && cc_moe_block_type((int)fd - 100);
+    else ok = (fg == 1 || fg == 2 || (fg == 4 && gs >= 16 && gs % 16 == 0)) && fd == fg && gd == gs;
+    if (!ok || c->hidden % 32 || c->moe_inter % 32 || c->hidden > CC_MOE_DIM_MAX || c->moe_inter > CC_MOE_DIM_MAX) return 0;
+    ch->dm_fmt[i] = (int)fg; ch->dm_gs[i] = fg == 4 ? (int)gs : 0; ch->dm_fmtd[i] = fg >= 100 ? (int)fd : 0;
+    return 1;
+}
+/* the tier's table read again when its residents moved (cut_epoch), between frames; 0 = no layer in the frame */
+static int g53u_dm_table(G53U *ch, const GModel *m) {
+    const Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts;
+    if (ch->dm_read && ch->dm_epoch == cut_epoch()) {
+        for (int i = 0; i < L; i++) if (ch->dm_on[i]) return 1;
+        return 0;
+    }
+    int any = 0;
+    for (int i = 0; i < L; i++) {
+        ch->dm_on[i] = 0;
+        if (i < c->first_dense || !ch->rt[i] || (m->layer[i].rbias && !ch->o_rb[i])) continue;
+        const int nres = cut_dev_table(i, ch->dm_ent);
+        if (nres < 0) { ch->dm_state = -1; return 0; }
+        ch->dm_on[i] = nres == E && g53u_dm_layer(ch, m, i, ch->dm_ent);
+        any |= ch->dm_on[i];
+        for (int e = 0; e < E; e++) memcpy(&ch->dm_tabh[(size_t)i * E + e], ch->dm_ent + (size_t)e * G53U_ENT, sizeof(CcExpert));
+    }
+    if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, (size_t)(L + 1) * E * sizeof(CcExpert)) || !cc_submit(1)) {
+        ch->dm_state = -1; return 0;
+    }
+    ch->dm_epoch = cut_epoch(); ch->dm_read = 1; ch->dm_reads++;
+    if (ch->dm_reads == 1) {
+        int nl = 0, moe = 0;
+        for (int i = 0; i < L; i++) { nl += ch->dm_on[i]; moe += i >= c->first_dense; }
+        fprintf(stderr, "[CUDA] glm53 chain: the routed experts of %d of %d MoE layers in a decode step's frame "
+                        "(the tier holds them all on the card; COLI_CUDA_CHAIN_MOE=0: the host's step)\n", nl, moe);
+    }
+    return any;
+}
+/* the step's buffers and table, 1 when a layer of it may run its experts in the frame: a decode step's rows (up to
+ * CC_MOE_FRAME_ROWS), not with ROUTE_TRACE (the host writes it as it routes) or expert workers */
+static int g53u_dmoe(G53U *ch, const GModel *m, int rows) {
+    const Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts, K = c->topk;
+    if (ch->dm_state < 0 || rows > CC_MOE_FRAME_ROWS || rt_fp || g_glm53_cluster_n) return 0;
+    if (ch->dm_state == 0) {
+        ch->dm_state = -1;
+        if (!g53u_dm_wanted() || !g_xt_cuda || !cc_moe_ready() || !cut_ready() || cut_devices() > 1 || !g53u_gate_on() ||
+            (c->swiglu_limit > 0.f && !(cc_ink2_caps() & CC_MOE_CLAMP)) ||
+            E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
+        const size_t nt = (size_t)(L + 1) * E, R = CC_MOE_FRAME_ROWS;   /* layer L: the MTP head's experts (g53u_mtp_setup) */
+        ch->dm_on = (unsigned char *)calloc((size_t)L + 1, 1); ch->dm_fmt = (int *)calloc((size_t)L + 1, sizeof(int));
+        ch->dm_gs = (int *)calloc((size_t)L + 1, sizeof(int)); ch->dm_fmtd = (int *)calloc((size_t)L + 1, sizeof(int));
+        ch->dm_ent = (uint32_t *)malloc((size_t)E * G53U_ENT * sizeof(uint32_t));
+        ch->dm_tabh = (CcExpert *)calloc(nt, sizeof(CcExpert));
+        if (!ch->dm_on || !ch->dm_fmt || !ch->dm_gs || !ch->dm_fmtd || !ch->dm_ent || !ch->dm_tabh) return 0;
+        if (!(ch->dm_tab = cc_buf(nt * sizeof(CcExpert), CC_DEV)) ||
+            !(ch->dm_ids = cc_buf((size_t)(L + 1) * R * K * sizeof(int), CC_DOWN)) ||
+            !(ch->dm_w = cc_buf((size_t)(L + 1) * R * K * sizeof(float), CC_DOWN)) ||
+            !(ch->dm_hid = cc_buf(cc_moe_hid_floats((int)R, K, c->hidden, c->moe_inter, E) * sizeof(float), CC_DEV)) ||
+            !(ch->dm_y = cc_buf(R * c->hidden * sizeof(float), CC_DEV))) {
+            fprintf(stderr, "[CUDA] glm53 chain: no device memory for the routed experts' table and buffers; the host's step\n");
+            return 0;
+        }
+        ch->dm_rows = (int)R;
+        ch->dm_state = 1;
+    }
+    return g53u_dm_table(ch, m);
+}
+/* layer i's routes and experts in the frame: the router's logits, the picks, the shared expert and the routed ones,
+ * the branch and its mix */
+static int g53u_dm_ffn(G53U *ch, const GModel *m, const GLayer *l, int i, int n, int mix) {
+    const Cfg *c = &m->c; const int D = c->hidden, E = c->n_experts, K = c->topk, ko = i * ch->dm_rows * K;
+    CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], l->rbias != NULL, ko, K, ko, K, 1, 1, 1, 1.f, c->routed_scale, 1e-20f};
+    CcMoe mp; memset(&mp, 0, sizeof mp);
+    mp.S = n; mp.K = K; mp.D = D; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i];
+    mp.act = c->swiglu_limit > 0.f ? 2 : 0; mp.act_a = c->swiglu_limit; mp.parts = 3;
+    mp.t_off = i * E; mp.x_row = D; mp.i_off = ko; mp.i_row = K; mp.w_off = ko; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+    mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
+    CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    return cc_matmul(ch->rt[i], ch->nrm, 0, ch->gsc, 0, n) && cc_route(ch->gsc, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
+           cc_moe(ch->dm_tab, ch->nrm, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
+           g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, n) &&
+           cc_ew(ch->br, ch->ds, ch->dm_y, NULL, NULL, &add) && (!mix || g53u_post(ch, m, n));
+}
+/* ---- the MTP head on the card (glm53.c's g53_mtp_run, one frame) ------------------------------------------------ */
+/* Its block is layer L of the chain's arrays: the MLA mirror (the draft window's rows from 0), its parameters in the
+ * arena, k_b and v_b as floats, the router; its routed experts uploaded as the file has them (GLM-5.3-Flash UD-IQ2_XXS:
+ * Q2_K gate and up, Q3_K down, 2.6 GB), their table entries at layer L for cc_moe; the head's matrix the main one.
+ * On a GB10 a draft went from about 60 ms (the CPU's experts and attention) to a few. 1 on, 0 the CPU's head
+ * (GLM53_MTP_CUDA=0 too). */
+static int g53u_mtp_setup(G53U *ch, GModel *m) {
+    if (ch->mtp) return ch->mtp > 0;
+    ch->mtp = -1;
+    const Cfg *c = &m->c; const int L = c->n_layers, D = c->hidden, E = c->n_experts, I = c->moe_inter;
+    const char *env = getenv("GLM53_MTP_CUDA");
+    if ((env && *env == '0') || !m->mtp.on || !ch->o_men) return 0;
+    if (ch->dm_state == 0) g53u_dmoe(ch, m, 1);   /* the frame's MoE first: the head's experts are its table's */
+    if (ch->dm_state <= 0 || ch->cap < 1) {
+        fprintf(stderr, "[CUDA] glm53 chain: the MTP head stays on the CPU (no routed experts in the chain's frame)\n");
+        return 0;
+    }
+    GLayer *l = &m->mtp.l;
+    const char *why = NULL;
+    Mat *w[] = {&m->mtp.eh, &l->qa, &l->qb, &l->kva, &l->o, &l->iwq, &l->iwk, &l->iwp, &l->rg, &l->ru, &l->rd, &m->head, &l->ikpg};
+    for (size_t k = 0; k < sizeof w / sizeof *w && !why; k++)
+        if ((k + 1 < sizeof w / sizeof *w || c->index_kpool > 1) && !g53u_tensor(w[k])) why = "a matrix the device refused";
+    const Mat *hm[2] = {&l->kvb_kt, &l->kvb_v};
+    CcBuf **hb[2] = {&ch->kbt[L], &ch->kbv[L]};
+    for (int k = 0; k < 2 && !why; k++) {
+        float *fl = g53u_floats(hm[k]);
+        const size_t bytes = (size_t)hm[k]->rows * hm[k]->columns * sizeof(float);
+        if (!fl) { why = "memory"; break; }
+        if (!(*hb[k] = cc_buf(bytes, CC_DEV)) || !(cc_begin() && cc_write(*hb[k], 0, fl, bytes) && cc_submit(1)))
+            why = "k_b and v_b's floats the device refused";
+        free(fl);
+    }
+    if (!why && !coli_cuda_tensor_upload(&ch->rt[L], l->router, NULL, 0, D, E, g_cud.dev)) why = "the router";
+    if (!why && !(ch->mtt = (ColiCudaTensor **)calloc((size_t)3 * E, sizeof *ch->mtt))) why = "memory";
+    int ty[3] = {-1, -1, -1};
+    size_t cap = 0, bytes = 0; uint8_t *buf = NULL;
+    for (int x = 0; x < E && !why; x++) {
+        static const char *nm[3] = {"gate_proj", "up_proj", "down_proj"};
+        for (int k = 0; k < 3 && !why; k++) {
+            char name[512];
+            snprintf(name, sizeof name, "%slayers.%d.mlp.experts.%d.%s.weight", m->prefix, L, x, nm[k]);
+            st_tensor *t = st_find(&m->S, name);
+            if (!t || !st_is_ggml(t->dtype)) { why = "experts that are not a GGUF's blocks"; break; }
+            const int tt = st_ggml_type(t->dtype);
+            if (ty[k] < 0) ty[k] = tt;
+            if (ty[k] != tt || !cc_moe_block_type(tt)) { why = "experts in a form the chain's MoE does not take"; break; }
+            if ((size_t)t->nbytes > cap) {
+                free(buf); cap = (size_t)t->nbytes;
+                if (!(buf = (uint8_t *)malloc(cap))) { why = "memory"; break; }
+            }
+            st_pread_full(t->fd, buf, t->nbytes, t->off, name);
+            if (!coli_cuda_tensor_upload(&ch->mtt[3 * x + k], buf, NULL, 100 + tt, k == 2 ? I : D, k == 2 ? D : I, g_cud.dev))
+                { why = "device memory for its experts"; break; }
+            bytes += (size_t)t->nbytes;
+        }
+        CcExpert ex; memset(&ex, 0, sizeof ex);
+        const float *sc; int gs;
+        if (!why && !(coli_cuda_tensor_dev(ch->mtt[3 * x], &ex.g, &sc, &gs) && coli_cuda_tensor_dev(ch->mtt[3 * x + 1], &ex.u, &sc, &gs) &&
+                      coli_cuda_tensor_dev(ch->mtt[3 * x + 2], &ex.d, &sc, &gs))) why = "an expert's device copy";
+        if (!why) ch->dm_tabh[(size_t)L * E + x] = ex;
+    }
+    free(buf);
+    if (!why && ty[0] != ty[1]) why = "gate and up in two forms";
+    if (!why) {
+        ch->dm_fmt[L] = 100 + ty[0]; ch->dm_fmtd[L] = 100 + ty[2]; ch->dm_gs[L] = 0;
+        const size_t at = (size_t)L * E * sizeof(CcExpert);
+        if (!(cc_begin() && cc_write(ch->dm_tab, at / 4, ch->dm_tabh + (size_t)L * E, (size_t)E * sizeof(CcExpert)) && cc_submit(1)))
+            why = "its experts' table";
+    }
+    const int ID = c->index_hd, pool = c->index_kpool;
+    if (!why && !((ch->lat[L] = cc_buf((size_t)ch->cap * c->kv_lora * (ch->lat16 ? 2 : sizeof(float)), CC_DEV)) &&
+                  (ch->ik[L] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) &&
+                  (ch->ig[L] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) &&
+                  (ch->pk[L] = cc_buf((size_t)(ch->cap / pool + 1) * ID * sizeof(float), CC_DEV))))
+        why = "device memory for its mirror";
+    if (!why && !(g53u_res(&ch->me, 4 * (size_t)D, CC_DEV) && g53u_res(&ch->mh, 4 * (size_t)D, CC_DEV) &&
+                  g53u_res(&ch->mcat, 8 * (size_t)D, CC_DEV) && g53u_res(&ch->mx, 4 * (size_t)D, CC_DEV) &&
+                  g53u_res(&ch->mlog, (size_t)c->vocab, CC_DOWN)))
+        why = "device memory for its rows";
+    if (why) {
+        fprintf(stderr, "[CUDA] glm53 chain: the MTP head stays on the CPU: %s\n", why);
+        if (ch->mtt) for (int k = 0; k < 3 * E; k++) if (ch->mtt[k]) coli_cuda_tensor_free(ch->mtt[k]);
+        free(ch->mtt); ch->mtt = NULL;
+        CcBuf **fb[] = {&ch->kbt[L], &ch->kbv[L], &ch->lat[L], &ch->ik[L], &ch->ig[L], &ch->pk[L]};
+        for (size_t k = 0; k < sizeof fb / sizeof *fb; k++) { cc_free(*fb[k]); *fb[k] = NULL; }
+        return 0;
+    }
+    ch->mtp = 1; ch->mtp_rows = 0; ch->pool_valid[L] = 0;
+    fprintf(stderr, "[CUDA] glm53 chain: the MTP head on the card, its %d experts %.2f GiB (GLM53_MTP_CUDA=0: the CPU's)\n",
+            E, bytes / 1073741824.0);
+    return 1;
+}
+/* the pairs (h, tok) at the draft window's rows pb.. through the head; its draft (the last row's argmax), its probability
+ * under the head in *prob; -1 the CPU's head from now on, -2 rows the window lacks (a regrown mirror): the caller starts
+ * the window again. h NULL: one row after the last draft, its hidden that draft's block output (the head run again on
+ * its own draft, a second draft) */
+static int g53u_mtp_draft(GModel *m, const GSession *s, const float *h, const int *tok, int rows, int pb, float *prob) {
+    G53U *ch = g_g53u;
+    if (!ch || !ch->ok || ch->failed || ch->owner != s || ch->where != G53U_DEV || rows < 1 || rows > 4 || !g53u_mtp_setup(ch, m))
+        return -1;
+    if (pb > ch->mtp_rows || (!h && (rows != 1 || ch->mtp_last < 1))) return -2;
+    const Cfg *c = &m->c; const int L = c->n_layers, D = c->hidden, pool = c->index_kpool, V = c->vocab;
+    if (pb + rows > ch->cap) return -2;
+    if (ch->pool_valid[L] > pb / pool) ch->pool_valid[L] = pb / pool;   /* the rows from pb change */
+    const double t0 = now_s();
+    const GLayer *l = &m->mtp.l;
+    CcNorm ne = {rows, D, 1, 0, D, D, m->mtp.swap ? D : 0, 2 * D, D, (int)ch->o_men, 0, 0, c->eps, 1.f};
+    CcNorm nh = {rows, D, 1, 0, D, D, m->mtp.swap ? 0 : D, 2 * D, D, (int)ch->o_mhn, 0, 0, c->eps, 1.f};
+    CcNorm ni = {rows, D, 1, 0, D, D, 0, D, D, (int)ch->o_in[L], 0, 0, c->eps, 1.f};
+    CcNorm np = {rows, D, 1, 0, D, D, 0, D, D, (int)ch->o_post[L], 0, 0, c->eps, 1.f};
+    CcNorm nf = {1, D, 1, (rows - 1) * D, D, D, 0, D, D, (int)ch->o_mno, 0, 0, c->eps, 1.f};
+    CcEw add = {CC_EW_ADD, rows * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    int ok = cc_begin();
+    for (int r = 0; r < rows && ok; r++) ok = cc_write(ch->me, (size_t)r * D, m->embed + (size_t)tok[r] * D, (size_t)D * sizeof(float));
+    ok = ok && (h ? cc_write(ch->mh, 0, h, (size_t)rows * D * sizeof(float)) : cc_copy(ch->mh, 0, ch->mx, (size_t)(ch->mtp_last - 1) * D, (size_t)D)) &&
+         cc_norm(ch->me, ch->prm, ch->mcat, &ne) && cc_norm(ch->mh, ch->prm, ch->mcat, &nh) &&
+         cc_matmul(g53u_tensor(&m->mtp.eh), ch->mcat, 0, ch->mx, 0, rows) &&
+         cc_norm(ch->mx, ch->prm, ch->nrm, &ni) && g53u_mla(ch, m, l, L, rows, pb) &&
+         cc_ew(ch->mx, ch->mx, ch->br, NULL, NULL, &add) &&
+         cc_norm(ch->mx, ch->prm, ch->nrm, &np) && g53u_dm_ffn(ch, m, l, L, rows, 0) &&
+         cc_ew(ch->mx, ch->mx, ch->br, NULL, NULL, &add) &&
+         cc_norm(ch->mx, ch->prm, ch->nrm, &nf) &&
+         cc_matmul(g53u_tensor(&m->head), ch->nrm, 0, ch->mlog, 0, 1) && cc_submit(1);
+    if (!ok) {
+        cc_finish();
+        fprintf(stderr, "[CUDA] glm53 chain: the MTP head's frame failed; the CPU's head from here on\n");
+        ch->mtp = -1;
+        return -1;
+    }
+    ch->mtp_rows = pb + rows; ch->mtp_last = rows;
+    const float *lo = (const float *)cc_ptr(ch->mlog);
+    int best = 0;
+    for (int i = 1; i < V; i++) if (lo[i] > lo[best]) best = i;
+    if (prob) {   /* the draft's probability under the head: scores 20 below the best add under 2e-9 */
+        double z = 0;
+        for (int i = 0; i < V; i++) { const float d = lo[i] - lo[best]; if (d > -20.f) z += exp((double)d); }
+        *prob = z > 0 ? (float)(1.0 / z) : 0.f;
+    }
+    ch->mtp_ms += (now_s() - t0) * 1e3; ch->mtp_drafts++;
+    return best;
+}
+/* after the frame: the routes of the layers that ran in it, for the books (ffn_layer_ex's rt_route and usage, the
+ * tier's heat, the hits) */
+static void g53u_dm_books(G53U *ch, GModel *m, int n) {
+    const Cfg *c = &m->c; const int L = c->n_layers, K = c->topk;
+    int any = 0;
+    for (int i = 0; i < L; i++) {
+        if (!ch->dm_on[i]) continue;
+        const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)i * ch->dm_rows * K;
+        const float *w = (const float *)cc_ptr(ch->dm_w) + (size_t)i * ch->dm_rows * K;
+        for (int t = 0; t < n; t++) rt_route(i, t, ids + (size_t)t * K, w + (size_t)t * K, K);
+        for (int j = 0; j < n * K; j++) if (ids[j] >= 0) ehit_mark(m, i, ids[j]);
+        cut_dev_count(i, n, K, ids);
+        m->hits += (long)n * K;
+        ch->dm_layers++; any = 1;
+    }
+    if (any) { rt_trace_end(); ch->dm_steps++; }
 }
 
 /* ---- the forward ------------------------------------------------------------------------- */
@@ -939,6 +1269,7 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
     }
     for (int c0 = 0; c0 < n; c0 += rows) {
         const int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0;
+        const int dmoe = g53u_dmoe(ch, m, nr);   /* the table read (and uploaded) before the frame begins */
         if (!cc_begin() || !g53u_push(ch, m, s, pb) || !cc_write(ch->xs, 0, streams + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)))
             goto lost;
         int ok = 1, pending = 0, pulled = 0;
@@ -964,6 +1295,11 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
             if (!ok) break;
             if (i < c->first_dense) {
                 ok = g53u_mlp(ch, m, &l->dg, &l->du, &l->dd, ch->br, nr) && g53u_post(ch, m, nr);
+                m->t_attn += now_s() - ta;
+                continue;
+            }
+            if (dmoe && ch->dm_on[i]) {   /* its routes and experts in the frame: no wait */
+                ok = g53u_dm_ffn(ch, m, l, i, nr, 1);
                 m->t_attn += now_s() - ta;
                 continue;
             }
@@ -1004,6 +1340,7 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
         if (te) G53P_MARK(G53P_FRAME, te);
         if (!ok) goto lost;
         g53u_pull(ch, m, s, pulled, L, pb, nr);
+        if (dmoe) g53u_dm_books(ch, m, nr);
         memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
         for (int i = 0; i < L; i++) if (c->is_full[i]) ch->kv_valid[i] = pb + nr;
         ch->where = G53U_DEV;
@@ -1052,7 +1389,9 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
         }
     }
     int lost = 0;
+    ch->keep = s->keep == start + 1 && (n == 2 || n == 3) ? n : 0; ch->keep_done = 0;   /* an MTP verify's rows (g53_mtp_verify) */
     const int done = g53u_forward_seg(m, s, ch, streams, n, start, &lost);
+    ch->keep_done = done == L ? ch->keep : 0; ch->keep = 0;   /* the verify's rows, 0 none */
     if (done < 0) { g53u_cpu_one(m, ch, start); return -1; }   /* the chunk is the caller's to throw away */
     if (!done) {
         if (lost) { g53u_recover(m, s, start, dev); return 0; }
@@ -1061,6 +1400,24 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
         return 0;
     }
     return done;
+}
+/* a rejected MTP draft: the KDA state and windows as the verify's row r left them (the latent rows are by position, the
+ * next forward writes the drafts' again); 0 = not this chain's verify (the CPU's copies, run_layers) */
+static int g53u_rollback(const GModel *m, const GSession *s, int r) {
+    G53U *ch = g_g53u;
+    if (!ch || !ch->ok || ch->failed || ch->owner != s || ch->where != G53U_DEV || !ch->keep_done || r < 0 || r + 1 >= ch->keep_done)
+        return 0;
+    ch->keep_done = 0;
+    const Cfg *c = &m->c;
+    const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
+    int ok = cc_begin();
+    for (int i = 0; i < c->n_layers && ok; i++)
+        if (!c->is_full[i]) ok = cc_copy(ch->st[i], 0, ch->kst[r][i], 0, ns) && cc_copy(ch->win[i], 0, ch->kwin[r][i], 0, nw);
+    ok = ok && cc_submit(1);
+    /* a device lost here: the next forward finds it so and rebuilds the state from the recorded rows up to its start,
+     * the draft's row past it */
+    (void)ok;
+    return 1;
 }
 /* a served prompt's chunk with the chain on: its rows */
 static int g53u_prefill_rows(GModel *m) {   /* a segment's rows when the prompt goes layer by layer */
@@ -1071,6 +1428,7 @@ static int g53u_prefill_rows(GModel *m) {   /* a segment's rows when the prompt 
 static void g53u_report(void) {
     G53U *ch = g_g53u;
     if (!ch || !ch->forwards) return;
-    fprintf(stderr, "[CUDA] glm53 chain: %llu forwards, %.1f ms of routed experts on the host\n", ch->forwards, ch->host_ms);
+    fprintf(stderr, "[CUDA] glm53 chain: %llu forwards, %.1f ms of routed experts on the host, %llu steps with %llu layers' "
+                    "routed experts in the frame\n", ch->forwards, ch->host_ms, ch->dm_steps, ch->dm_layers);
 }
 #endif

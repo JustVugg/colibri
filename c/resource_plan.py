@@ -344,18 +344,34 @@ def _q36_dense_tensors(info, env):
     return dict(info, dense_bytes=total, embed_bytes=embedding, dense_tensors=adjusted)
 
 
-def _engine_state_bytes(family_id, state_bytes, env):
+def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     """The KV the engine allocates for the planner's float32 state of a context: qwen36.c keeps
-    K and V as float16 (kv16.h) unless Q36_KV=f32. Only the cache's sizing takes it; chat_context
-    keeps the float32 steps, so the default context stays what it was: a wider one would grow
-    the CUDA chain's mirrors on the card further at a request without max_tokens (#2900)."""
+    K and V as float16 (kv16.h) unless Q36_KV=f32, a served qwen38 its K and V (halved: their
+    float32 bytes, PlannerGeometry.halved_state_bytes; the index keys stay float32) unless
+    Q38_KV=f32. The cache's sizing takes it, and chat_context where CUDA does not run the model:
+    there the float32 steps stay, since a wider default context would grow the CUDA chain's mirrors
+    on the card further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
+    q38_kv = (env.get("Q38_KV") or "").strip()
+    # a Metal build keeps qwen38's caches float32 unless Q38_KV says otherwise (#3366); on by default
+    # there, so a Mac counts floats unless COLI_METAL=0 (a CPU-only Mac build is overcounted, not short)
+    if family_id == "qwen38" and not q38_kv and sys.platform == "darwin" and (env.get("COLI_METAL") or "").strip() != "0":
+        return state_bytes
+    if family_id == "qwen38" and q38_kv != "f32":
+        return state_bytes - min(halved, state_bytes) // 2
     return state_bytes
 
 
 def _q38_state_file(env, setting, default, model_dir):
     return os.path.realpath(env.get(setting) or os.path.join(model_dir, default))
+
+
+def _q38_usage_file(env, model_dir):
+    """The expert history qwen38 writes: COLI_USAGE, else <model>/.coli_usage.decode (the decode's rows), or
+    <model>/.coli_usage with Q38_HIST_PROMPT=1 (every row)."""
+    every = (env.get("Q38_HIST_PROMPT") or "")[:1] == "1"
+    return _q38_state_file(env, "COLI_USAGE", ".coli_usage" if every else ".coli_usage.decode", model_dir)
 
 
 def _q38_draft_list_on(env, model_dir):
@@ -366,7 +382,7 @@ def _q38_draft_list_on(env, model_dir):
     still a lower bound."""
     return ((env.get("Q38_MTP") or "").strip() != "0" and (env.get("Q38_MTP_VOCAB") or "").strip() != "0" and
             _q38_state_file(env, "COLI_VOCAB_USAGE", ".coli_vocab", model_dir) !=
-            _q38_state_file(env, "COLI_USAGE", ".coli_usage", model_dir))
+            _q38_usage_file(env, model_dir))
 
 
 def _vk_released_tensor_bytes(tensor, family, env, model_dir=""):
@@ -2050,7 +2066,7 @@ def qwen38_int4_sidecar(info):
                 expert_bytes=record * want["experts"] * len(per_layer),
                 typical_expert_bytes=record, max_expert_bytes=record,
                 expert_bytes_by_layer=per_layer, per_cap_bytes=record * len(per_layer),
-                expert_fixed_bytes=0, qwen38_int4_experts=True)
+                expert_fixed_bytes=0, qwen38_int4_experts=True, qwen38_sidecar=lowbit or "int4g64")
 
 
 def _q38_mtp_igpu_defaults(env, vulkan):
@@ -2059,6 +2075,83 @@ def _q38_mtp_igpu_defaults(env, vulkan):
     chain, _dense = _vk_chain_dense("qwen38", env, vulkan)
     return (_vk_igpu_many_units(vulkan) and _vk_flag(env, "COLI_VK_TIER") != 0 and chain and
             _vk_flag(env, "COLI_VK_CHAIN") != 2)
+
+
+def dflash_device_bytes(env, context, rows=8192):
+    """What a DFlash2 drafter (COLI_DFLASH=<dir>, dflash_cuda.h) holds on the device: its weights as the
+    directory has them, its context cache (K and V of every drafter layer, f32, for the whole window:
+    df_reserve's cap) and a segment's rows (the target layers' taps, the inputs, K and V: rows of the
+    prompt's layer-major segment). Qwen3.8-Flash-Next's drafter at 128K: 1.2 GB of weights, 5.4 GB of
+    context and 0.7 GB of rows. 0 without a drafter or with a directory the engine would refuse."""
+    path = str((env or {}).get("COLI_DFLASH") or "").strip()
+    if not path or path == "0":
+        return 0
+    try:
+        folder = Path(path).expanduser()
+        cfg = json.loads((folder / "config.json").read_text())
+        D, L = int(cfg["hidden_size"]), int(cfg["num_hidden_layers"])
+        kvo = int(cfg["num_key_value_heads"]) * int(cfg["head_dim"])
+        taps = len((cfg.get("dflash_config") or {}).get("target_layer_ids") or []) or 1
+        weights = sum(f.stat().st_size for f in folder.glob("*.safetensors"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    context_cache = 2 * L * kvo * max(1, int(context)) * 4
+    row_bytes = (taps * D + 2 * D + 2 * kvo + int(cfg["head_dim"])) * 4
+    return int(weights + context_cache + max(1, int(rows)) * row_bytes)
+
+
+def glm53_mtp_device_bytes(model_dir, family_id, env):
+    """What glm53's CUDA chain puts on the card for the MTP head's drafts (g53u_mtp_setup): its block as the GGUF holds it
+    (the layers past block_count less nextn_predict_layers: GLM-5.3-Flash UD-IQ2_XXS's 2.6 GB, its routed experts the most
+    of it) and a verify's copies of the KDA state (about 150 MiB). A GB10 kept 5 GB of its memory with the head on and
+    the tier sized without it. 0 for another family, GLM53_MTP=0 or GLM53_MTP_CUDA=0, or a checkpoint that is not a GGUF
+    (the head then stays on the CPU, and drafts only with GLM53_MTP=1)."""
+    env = env or {}
+    if family_id != "glm53" or str(env.get("GLM53_MTP", "")).strip() == "0" or str(env.get("GLM53_MTP_CUDA", "")).strip() == "0":
+        return 0
+    try:
+        src = _gguf_sources(model_dir) if model_dir else None
+    except (OSError, ValueError):
+        return 0
+    if not src:
+        return 0
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gguf_reader", Path(__file__).resolve().parent / "tools" / "gguf_reader.py")
+    gr = importlib.util.module_from_spec(spec); spec.loader.exec_module(gr)
+    last, total, block = None, 0, re.compile(r"^blk\.(\d+)\.")
+    for part in src[1]:
+        try:
+            reader = gr.GGUFReader(str(part), header_only=True)
+        except (OSError, ValueError):
+            return 0
+        try:
+            if last is None:
+                meta = reader.metadata
+                arch = meta.get("general.architecture", "")
+                blocks, nextn = meta.get(f"{arch}.block_count"), int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+                if not blocks or nextn <= 0:
+                    return 0
+                last = int(blocks) - nextn
+            for t in reader.tensors:
+                m = block.match(t["name"])
+                if m and int(m.group(1)) >= last:
+                    total += int(t["nbytes"])
+        finally:
+            reader.close()
+    return total + (150 << 20) if total else 0
+
+
+def prefix_store_bytes(env):
+    """The prefix store's budget (prefix_store.h coli_ps_init_env): COLI_PREFIX_STORE_MB, else at most 4096 MiB
+    (a quarter of what is free at the first request); 0 with COLI_PREFIX_STORE=0. It fills as prompts are read."""
+    env = env or {}
+    if str(env.get("COLI_PREFIX_STORE", "")).strip() == "0":
+        return 0
+    mb = str(env.get("COLI_PREFIX_STORE_MB", "")).strip()
+    try:
+        return max(0, int(mb)) << 20 if mb else 4096 << 20
+    except ValueError:
+        return 4096 << 20
 
 
 def _q38_mtp_head(info, env, vulkan):
@@ -2741,6 +2834,16 @@ def memory_limit(*, cgroup_root=Path("/sys/fs/cgroup"),
                                     proc_mountinfo_path=proc_mountinfo_path, whole=True)
 
 
+#: the expert slots a layer the RAM tier keeps on unified memory before the GPU's tier takes the rest of the shared
+#: pool (Qwen3.8-Flash-Next Q6 on a GB10 ran at 30 a layer)
+UNIFIED_RAM_SLOTS = 32
+#: ... and at least this many where that puts every expert on the card (the RAM cache then only stages them)
+UNIFIED_RAM_SLOTS_MIN = 8
+#: what automatic budgets leave the system on unified memory: this many GiB, or this share of the memory if more
+UNIFIED_SYSTEM_GB = 4
+UNIFIED_SYSTEM_FRACTION = 0.04
+
+
 def _host_unified_memory():
     """Whether the host itself exposes one CPU/GPU physical memory pool.
 
@@ -2844,7 +2947,13 @@ def discover_gpus():
     devices = _discover_nvidia_gpus()
     if devices:
         return devices
-    return _discover_amd_gpus()
+    devices = _discover_amd_gpus()
+    if devices:
+        return devices
+    # Intel GPUs last, and only from a SYCL=1 build's own lister: before this an Intel host
+    # with a SYCL engine was planned CPU-only ("no supported GPU detected"), four Arc Pro
+    # B60 cards included.
+    return _discover_intel_gpus()
 
 
 def _discover_metal_gpus():
@@ -2874,12 +2983,127 @@ def _discover_metal_gpus():
     return devices
 
 
+def _filter_cuda_visible_devices(devices, visible=None):
+    if visible is None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return devices
+    spec = visible.strip()
+    if not spec or spec.lower() == "nodevfiles":
+        return []
+    by_index = {d["index"]: d for d in devices}
+    selected = []
+    seen = set()
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            break
+        matched = None
+        if re.fullmatch(r"\d+", tok):
+            matched = by_index.get(int(tok))
+        elif re.fullmatch(r"-\d+", tok):
+            break
+        else:
+            low = tok.lower()
+            exact = [d for d in devices if (d.get("uuid") or "").lower() == low]
+            if len(exact) == 1:
+                matched = exact[0]
+            else:
+                pref = [d for d in devices if (d.get("uuid") or "").lower().startswith(low)]
+                if len(pref) == 1:
+                    matched = pref[0]
+        if matched is None:
+            break
+        phys = matched["index"]
+        if phys in seen:
+            continue
+        seen.add(phys)
+        copy = dict(matched)
+        copy["physical_index"] = phys
+        copy["index"] = len(selected)
+        selected.append(copy)
+    return selected
+
+
+def _sycl_list_executable():
+    """The SYCL backend's device lister, which a SYCL=1 build leaves beside the engines
+    (sycl/tools/coli_sycl_list.cpp); None in any other build."""
+    tool = Path(__file__).resolve().parent / "coli-sycl-list"
+    return tool if tool.is_file() and os.access(tool, os.X_OK) else None
+
+
+# why the last Intel discovery found nothing although the build has a lister: the plan
+# names it, so a "no supported GPU detected" on a machine with cards says what to fix
+_sycl_list_failure = None
+
+
+def sycl_list_failure():
+    """The SYCL lister's last failure in this process, in a line; None where it ran, or
+    where there is no lister (not a SYCL build)."""
+    return _sycl_list_failure
+
+
+def _discover_intel_gpus():
+    """Intel GPUs as the SYCL backend lists them: Level Zero's, in PCI order, under the
+    ordinals COLI_GPUS and --gpu name, with the runtime's own total and free bytes. The
+    lister opens no device and runs no kernel. Linux only, as SYCL=1 is, and only where
+    the build is a SYCL one: with no lister there is no engine here that could use the card.
+
+    A discrete card's free figure is its budget, as an NVIDIA card's. An integrated part
+    (the lister's "integrated": the device shares the host's memory) keeps its numbers and
+    is marked unified, as the GB10 is above. A device with no free-memory query (Level Zero
+    without sysman) is reported with free_bytes None: found, not a budget (plans_placement).
+    The integrated case is written from the runtime's documentation, not measured on one."""
+    if not sys.platform.startswith("linux"):
+        return []
+    tool = _sycl_list_executable()
+    if tool is None:
+        return []
+    global _sycl_list_failure
+    try:
+        result = subprocess.run([str(tool), "--json"], text=True, capture_output=True,
+                                check=True, timeout=30)
+        listed = json.loads(result.stdout)["devices"]
+    except subprocess.CalledProcessError as error:
+        # the usual case: the SYCL runtime's libraries are not on the path (the oneAPI
+        # environment was not sourced), and the loader says so on stderr
+        said = (error.stderr or "").strip().splitlines()
+        _sycl_list_failure = (f"{tool.name} exited {error.returncode}" +
+                              (f": {said[-1].strip()}" if said else ""))
+        return []
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        _sycl_list_failure = f"{tool.name}: {error}"
+        return []
+    _sycl_list_failure = None
+    devices = []
+    for entry in listed if isinstance(listed, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        index, name, total, free = (entry.get(key) for key in
+                                    ("index", "name", "total_bytes", "free_bytes"))
+        # bool is an int in Python: a true/false where a number belongs is not a number
+        if (not isinstance(index, int) or isinstance(index, bool) or index < 0
+                or not isinstance(name, str) or not name
+                or not isinstance(total, int) or isinstance(total, bool) or total <= 0):
+            continue
+        if not isinstance(free, int) or isinstance(free, bool) or free < 0:
+            free = None
+        device = {"index": index, "name": name, "total_bytes": total,
+                  "free_bytes": None if free is None else min(free, total),
+                  "unified_memory": entry.get("integrated") is True, "backend": "sycl"}
+        for key in ("pci_address", "pci_device_id", "arch"):
+            if isinstance(entry.get(key), str) and entry[key]:
+                device[key] = entry[key]
+        devices.append(device)
+    return devices
+
+
 def _discover_nvidia_gpus():
-    # compute_cap last: a driver that predates the field refuses the whole query,
-    # and then the same without it (setup_hw.py does the same)
+    # compute_cap last before uuid: a driver that predates compute_cap refuses
+    # the whole query, and then the same without it (setup_hw.py does the same)
     result = None
-    for fields_asked in ("index,name,memory.total,memory.free,compute_cap",
-                         "index,name,memory.total,memory.free"):
+    for fields_asked in ("index,name,memory.total,memory.free,compute_cap,uuid",
+                         "index,name,memory.total,memory.free,uuid"):
         command = ["nvidia-smi", f"--query-gpu={fields_asked}", "--format=csv,noheader,nounits"]
         try:
             result = subprocess.run(command, text=True, capture_output=True, check=True, timeout=5)
@@ -2894,12 +3118,21 @@ def _discover_nvidia_gpus():
     import csv
     for fields in csv.reader(result.stdout.splitlines()):
         fields = [f.strip() for f in fields]
-        if len(fields) not in (4, 5):
+        if len(fields) not in (4, 5, 6):
             continue
         cap = None
-        if len(fields) == 5:
+        uuid = None
+        if len(fields) == 6:
             m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
             cap = (int(m.group(1)), int(m.group(2))) if m else None
+            uuid = fields[5] or None
+            fields = fields[:4]
+        elif len(fields) == 5:
+            m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
+            if m:
+                cap = (int(m.group(1)), int(m.group(2)))
+            else:
+                uuid = fields[4] or None
             fields = fields[:4]
         try:
             index = int(fields[0])
@@ -2926,8 +3159,10 @@ def _discover_nvidia_gpus():
                   "unified_memory": unified}
         if cap:
             device["compute_cap"] = cap
+        if uuid:
+            device["uuid"] = uuid
         devices.append(device)
-    return devices
+    return _filter_cuda_visible_devices(devices)
 
 
 _HIPINFO_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2,
@@ -3102,7 +3337,7 @@ def _discover_amd_gpus():
 #: The oldest compute capability an engine's CUDA tier is built for by default, and
 #: what reaches older cards (docs/deepseek-v4.md).
 CUDA_TIER_FLOOR = {
-    "deepseek_v4": ((8, 0), "a build with CUDA_ARCH=portable-pre-ampere NO_TC=1 (CUDA <= 12.9) runs on Pascal and Turing"),
+    "deepseek_v4": ((8, 0), "a build with CUDA_ARCH=portable-pre-ampere NO_TC=1 (CUDA <= 12.9) runs on Pascal, Volta and Turing"),
 }
 
 
@@ -3326,23 +3561,99 @@ def performance_core_count():
     return None
 
 
-def _linux_performance_cores(sysfs):
-    """performance_core_count's Linux half: a hybrid Intel CPU registers two core PMUs,
-    cpu_core (P) and cpu_atom (E); the P-cores counted once per SMT sibling list."""
+def _linux_cores(sysfs):
+    """A Linux CPU's cores, each (first CPU, its SMT sibling list, performance core?), and
+    whether there are both kinds, as omp_tune.h's coli_linux_cores reads them. The kind from,
+    in order: Intel's hybrid PMU lists (cpu_core the P-cores; cpu_atom, and cpu_lowpower for the
+    LP E-cores of Meteor Lake and Arrow Lake-H, which are in neither of the others); else each
+    core's cpu_capacity (ARM's big.LITTLE); else its cpuinfo_max_freq (AMD's Zen 5c cores, whose
+    capacity reads the same): under 90% of the largest is an efficiency core, so a favoured core
+    a few percent faster does not split a CPU of one kind. None where /sys cannot be read."""
+    cpu_dir = sysfs / "devices/system/cpu"
+    cores, seen = [], set()
     try:
-        p = _cpulist((sysfs / "devices/cpu_core/cpus").read_text(encoding="ascii"))
-        e = _cpulist((sysfs / "devices/cpu_atom/cpus").read_text(encoding="ascii"))
+        cpus = sorted(int(d.name[3:]) for d in cpu_dir.iterdir() if re.fullmatch(r"cpu\d+", d.name))
     except OSError:
         return None
-    if not p or not e:
-        return None
-    cores = set()
-    for cpu in p:
+    for cpu in cpus:
         try:
-            cores.add((sysfs / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip())
+            sib = (cpu_dir / f"cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip()
+        except OSError:
+            continue   # offline
+        if sib and sib not in seen:
+            seen.add(sib)
+            cores.append([cpu, sib, True])
+    if not cores:
+        return None
+
+    def read(path):
+        try:
+            return path.read_text(encoding="ascii")
         except OSError:
             return None
-    return len(cores) or None
+    p = read(sysfs / "devices/cpu_core/cpus")
+    e = read(sysfs / "devices/cpu_atom/cpus")
+    lp = read(sysfs / "devices/cpu_lowpower/cpus")
+    known = False
+    if p is not None and (e is not None or lp is not None):
+        pc, other = _cpulist(p), _cpulist(e or "") | _cpulist(lp or "")
+        for c in cores:
+            c[2] = c[0] in pc and c[0] not in other
+        known = True
+    for what in ("cpu_capacity", "cpufreq/cpuinfo_max_freq"):
+        if known:
+            break
+        caps = []
+        for c in cores:
+            v = read(cpu_dir / f"cpu{c[0]}/{what}")
+            try:
+                caps.append(int(v))
+            except (TypeError, ValueError):
+                caps = None
+                break
+        if not caps or min(caps) <= 0 or min(caps) * 10 >= max(caps) * 9:
+            continue
+        for c, cap in zip(cores, caps):
+            c[2] = cap * 10 >= max(caps) * 9
+        known = True
+    perf = sum(c[2] for c in cores)
+    hybrid = known and 0 < perf < len(cores)
+    if not hybrid:
+        for c in cores:
+            c[2] = True
+    return [tuple(c) for c in cores], hybrid
+
+
+def _linux_performance_cores(sysfs):
+    """performance_core_count's Linux half: the performance cores of _linux_cores, None on a
+    CPU of one kind."""
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return None
+    return sum(1 for c in got[0] if c[2]) or None
+
+
+def omp_places(sysfs=None):
+    """OMP_PLACES for a team that must start on the performance cores, as omp_tune.h's
+    coli_omp_places writes it: every core a place, the performance ones first, so
+    OMP_PROC_BIND=close puts a team of their count on them (Intel numbers its P-cores first
+    anyway; an ARM board or an AMD part with Zen 5c cores may not). "cores" on a CPU of one
+    kind, or off Linux."""
+    if sysfs is None:
+        if not sys.platform.startswith("linux"):
+            return "cores"
+        sysfs = Path("/sys")
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return "cores"
+    order = [c for c in got[0] if c[2]] + [c for c in got[0] if not c[2]]
+    places = []
+    for c in order:
+        cpus = sorted(_cpulist(c[1]))
+        if not cpus:
+            return "cores"
+        places.append("{" + ",".join(map(str, cpus)) + "}")
+    return ",".join(places)
 
 
 def _windows_performance_cores(raw):
@@ -3557,12 +3868,66 @@ def cpu_socket_count():
     return 1
 
 
+def memory_node_count():
+    """The memory nodes the kernel reports (Linux); 1 elsewhere or when unknown.
+
+    Not the socket count: a Xeon Platinum 8580 is one socket with two nodes of
+    four memory channels each, and spreading a CPU run's weights over both is
+    what gains the bandwidth (qwen36's COLI_NUMA)."""
+    if not sys.platform.startswith("linux"):
+        return 1
+    try:
+        nodes = [name for name in os.listdir("/sys/devices/system/node")
+                 if name.startswith("node") and name[4:].isdigit()]
+    except OSError:
+        return 1
+    return max(1, len(nodes))
+
+
+def qwen36_cpu_team(team_threads, memory_nodes, has_gpu, engine_group):
+    """qwen36 on the CPU of a host with several memory nodes: a team of one node's worth of
+    cores, or None where the rule does not apply (another engine, one node, a card in the plan).
+
+    Measured on Qwen3.6 35B A3B int4, a one-socket Xeon of 60 cores in two memory nodes, the
+    memory spread over the nodes (COLI_NUMA=1), 1,000 new tokens, two runs each: 30 threads
+    46.9 and 47.7 tok/s, 40 threads 45.6 and 46.5, 45 threads 45.5 and 46.4, 60 threads 40.0
+    and 41.9; the same tokens and the same score at 30 as at 60. The decode is bound by the
+    memory channels, and more threads than a node's cores add contention, not bandwidth.
+    The tuning sweep keeps the whole count as a candidate (candidate_steps: the cores and
+    half of them), so a host where this does not hold can still measure its way back."""
+    if engine_group != "qwen36" or has_gpu or memory_nodes <= 1:
+        return None
+    return max(1, int(team_threads) // int(memory_nodes))
+
+
 def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_metal,
-               engine_group=None):
+               engine_group=None, unified=False, memory_nodes=1):
     """Derive tuning knobs from the bottleneck classification."""
     tune = {}
     has_gpu = bool(gpus)
     n_gpu = len(gpus)
+
+    # qwen36 reads one of the knobs below: COLI_NUMA=1 spreads a CPU run's pages
+    # over every memory node (set_mempolicy at start, before the weights are
+    # read). Worth it where there is more than one node and no device tier:
+    # Qwen3.6 35B int4 on a one-socket Xeon with two nodes, 60 threads, went
+    # from 34 to 36 tok/s to 43 with it. With a card the engine leaves it off.
+    if engine_group == "qwen36":
+        if memory_nodes > 1 and not has_gpu:
+            tune["COLI_NUMA"] = {"value": "1",
+                                 "reason": "CPU run, several memory nodes: spread the weights over all of them"}
+        # A card run keeps a CPU team for the router, the norms and the experts that did not
+        # fit the card; unbound, that team is unstable. Measured on two Arc Pro B60 (Qwen3.6 35B
+        # int4, 60 threads, 400 tokens): unbound 84.5, 82.4, 83.8, 13.9, 65.6, 65.6 tok/s, the
+        # slow runs spending their time fetching experts for the host (28.6 ms a token against
+        # 5.1 of compute); OMP_PROC_BIND=close 83.0 to 83.8 in seven runs; the wait policy
+        # (active or passive) made no difference. A card run does not re-exec through
+        # omp_tune.h, so the engine's own binding does not apply; the plan sets it. An explicit
+        # OMP_PROC_BIND in the environment wins (environment_for_plan uses setdefault).
+        if has_gpu:
+            tune["OMP_PROC_BIND"] = {"value": "close",
+                                     "reason": "card run: bind the CPU team; unbound it collapses at times (measured 84 or 14 tok/s)"}
+        return tune
 
     # glm53 has its own loader/cache controls and does not consume the generic
     # DRAFT/PIPE/PIN/NUMA knobs below. Recommending them is worse than leaving
@@ -3600,6 +3965,18 @@ def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_meta
     elif not has_gpu and bottleneck_class == "disk":
         tune["PIPE"] = {"value": "1",
                         "reason": "overlap disk reads with resident expert compute"}
+    # A GPU that shares the host's memory (a GB10) streaming from its NVMe: the expert reads
+    # O_DIRECT and queued (the Windows launcher's defaults, plus io_uring's queue). GLM-5.3
+    # int4-g64 (419 GB) on a DGX Spark: buffered reads 0.6 GB/s, ~20 s a token cold; these
+    # 2.2-3.8 GB/s, a 12-token prompt 44 -> 15 s, decode 0.3 -> 0.5 tok/s.
+    if has_gpu and unified and bottleneck_class == "disk":
+        for key, value, reason in (
+                ("DIRECT", "1", "unified-memory GPU streaming from NVMe: O_DIRECT expert reads"),
+                ("PIPE", "1", "overlap disk reads with expert compute"),
+                ("PILOT_REAL", "1", "real cross-layer prefetch loads"),
+                ("URING", "1", "queued expert reads (io_uring)"),
+                ("PIPE_WORKERS", "32", "queue depth for the NVMe")):
+            tune[key] = {"value": value, "reason": reason}
 
     # NUMA: selective interleave for GPU hosts, blanket hint for CPU-only
     if cpu_sockets > 1 and has_gpu:
@@ -3719,10 +4096,50 @@ CHAT_CONTEXT_AGENT_SHARE = 0.25
 CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo")
 
 
-def chat_context(model, env=None, kv_slots=1, available=None):
+def _chat_state_bytes(family_id, geometry, env):
+    """A step's conversation state as chat_context counts it: as the engine holds it (K and V as
+    float16 where it rounds them, _engine_state_bytes), and the planner's float32 bytes where CUDA
+    runs the model (COLI_CUDA=1), so a card's mirrors do not follow a wider default context
+    (#2900). Counted as float32 everywhere, Qwen4-35B-A3B's 65536 (3.0 GB, 1.7 as the engine holds
+    it) wanted 12.1 GB of free memory: a 29 GB box with a Radeon 780M and less than that free
+    started at 32768 and refused a coding agent's 48174-token prompt (#3436)."""
+    if (env.get("COLI_CUDA") or "").strip() == "1":
+        return geometry.context_state_bytes
+    return _engine_state_bytes(family_id, geometry.context_state_bytes, env,
+                               getattr(geometry, "halved_state_bytes", 0))
+
+
+def card_budget(env, gpus=None):
+    """On a card run (COLI_CUDA=1), the free bytes of the smallest card the run uses (COLI_GPUS,
+    else every card found); None on a CPU run, where no card's free figure is known, or for a
+    part that shares the host's memory. The chain keeps the conversation state's mirrors on the
+    card, out of the experts' allowance: the context a card run starts with is sized to it."""
+    if env.get("COLI_CUDA") != "1":
+        return None
+    if gpus is None:
+        gpus = discover_gpus()
+    wanted = None
+    raw = env.get("COLI_GPUS", "")
+    if raw:
+        try:
+            wanted = {int(x) for x in raw.split(",") if x.strip()}
+        except ValueError:
+            wanted = None
+    frees = [g["free_bytes"] for g in gpus
+             if g.get("free_bytes") and not g.get("unified_memory")
+             and (wanted is None or g.get("index") in wanted)]
+    return min(frees) if frees else None
+
+
+def chat_context(model, env=None, kv_slots=1, available=None, card_bytes=None):
     """(context, reason) for a text model whose context nobody set; (None, reason) leaves
     the engine its own default. `available`: bytes, measured when not given (RAM_GB, when
-    set, is the budget instead)."""
+    set, is the budget instead). On a card run the smaller of that and the card's free
+    bytes is the budget (`card_bytes`, found through card_budget when not given): the
+    chain's KV mirrors sit on the card. Measured on an Arc Pro B60 (22.7 GB free) with
+    Qwen3.6-35B-A3B: the host's 455 GB allowed 262144 tokens, whose mirrors took 5 GiB
+    of the card and left the experts 16.6 GB, part of them on the host at every token;
+    the card's budget gives 65536 (2.7 GB)."""
     from family_registry import checkpoint_decides, default_context
     env = os.environ if env is None else env
     resolved = resolve_model(model)
@@ -3730,7 +4147,8 @@ def chat_context(model, env=None, kv_slots=1, available=None):
     limits = family.limits
     if family.modality != "text" or checkpoint_decides(resolved) or not limits.context_env:
         return None, "not a chat model"
-    for name in (limits.context_env,) + (("MIMO_CTX",) if family.id == "mimo" else ()):
+    own = {"mimo": ("MIMO_CTX",), "ergo": ("ERGO_CTX",)}.get(family.id, ())
+    for name in (limits.context_env,) + own:
         if env.get(name):
             return None, f"{name} is set"
     ram = env.get("RAM_GB", "")
@@ -3745,6 +4163,12 @@ def chat_context(model, env=None, kv_slots=1, available=None):
             budget = None
     if not budget:
         return None, "available memory unknown"
+    where = f"{budget / GB:.1f} GB"
+    if env.get("COLI_CUDA") == "1":
+        card = card_bytes if card_bytes is not None else card_budget(env)
+        if card and card < budget:
+            budget = card
+            where = f"{budget / GB:.1f} GB free on the card"
     base = default_context(resolved)
     chosen = base
     for step in CHAT_CONTEXT_STEPS:
@@ -3756,23 +4180,23 @@ def chat_context(model, env=None, kv_slots=1, available=None):
             break
         workspace = geometry.workspace_bytes if family.id in CHAT_CONTEXT_WORKSPACE else 0
         share = CHAT_CONTEXT_AGENT_SHARE if step <= CHAT_CONTEXT_AGENT else CHAT_CONTEXT_SHARE
-        if geometry.context_state_bytes * kv_slots + workspace > share * budget:
+        if _chat_state_bytes(family.id, geometry, env) * kv_slots + workspace > share * budget:
             break
         chosen = step
     if chosen == base:
-        return None, f"{base} tokens is what {budget / GB:.1f} GB allows"
+        return None, f"{base} tokens is what {where} allows"
     geometry = planner_geometry(resolved, chosen)
-    state = geometry.context_state_bytes * kv_slots
+    state = _chat_state_bytes(family.id, geometry, env) * kv_slots
     workspace = (f" and {geometry.workspace_bytes / GB:.1f} GB of prompt workspace"
                  if family.id in CHAT_CONTEXT_WORKSPACE else "")
     return chosen, (f"{chosen} tokens of context ({state / GB:.1f} GB of conversation state"
-                    f"{workspace} of {budget / GB:.1f} GB); --ctx sets it")
+                    f"{workspace} of {where}); --ctx sets it")
 
 
 def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                available_memory=None, available_disk=None, gpus=None,
                policy="quality", physical_cpus=None, cpu_sockets=None,
-               kv_slots=1, env=None, vulkan=None):
+               kv_slots=1, env=None, vulkan=None, memory_nodes=None):
     if policy not in POLICIES:
         raise ValueError(f"unknown policy: {policy}")
     info = qwen38_int4_sidecar(analyze_model(model))
@@ -3828,14 +4252,17 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                   else (None, None))
     physical_cpus = physical_cpu_count() if physical_cpus is None else physical_cpus
     cpu_sockets = cpu_socket_count() if cpu_sockets is None else cpu_sockets
+    memory_nodes = memory_node_count() if memory_nodes is None else memory_nodes
     resolved = info["resolved_family"]
-    if info.get("qwen38_int4_experts"):
-        # qwen38's CUDA tier streams FP8 experts only and stays off when the
-        # int4-g64 sidecar is in use (trunk included): plan the CPU.
+    if info.get("qwen38_int4_experts") and info.get("qwen38_sidecar") != "int4g64":
+        # qwen38's CUDA tier takes native FP8 experts and a whole int4-g64 sidecar
+        # (its int4 mode, priced by the sidecar's records); with a low-bit sidecar
+        # it stays off (trunk included): plan the CPU.
+        name = info.get("qwen38_sidecar")
         if gpu_indices or vram_gb > 0:
             raise ValueError(
-                "Qwen3.8 int4-g64 experts (experts-int4g64/) run on the CPU; "
-                "Q38_EXPERT_INT4=0 gives the GPU tier the FP8 experts")
+                f"Qwen3.8 {name} experts (experts-{name}/) run on the CPU; the GPU tier "
+                "takes the FP8 experts and the int4-g64 sidecar")
         gpus = []
     if not resolved.descriptor.supports_accelerator:
         if gpu_indices:
@@ -3894,7 +4321,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     unified = placement_unified or _host_unified_memory() or bool(shared_dense_bytes)
     typical = info["typical_expert_bytes"]
     max_expert = info["max_expert_bytes"] or typical
-    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now)
+    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now,
+                                      getattr(geometry, "halved_state_bytes", 0))
     kv_bytes = (state_bytes + geometry.fixed_state_bytes) * kv_slots
     kv_buffer = geometry.workspace_bytes
     # expert_fixed_bytes is retained once per model (currently Qwen3.8's
@@ -3904,7 +4332,14 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     # The base is colibri.c's slack (expert_avail: 1.2 + 2.5 GB and 64 experts in
     # flight). olmoe.c sets aside 0.5 GB of activations beside its resident dense
     # (model_init_range, #2785).
-    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + 2.5 * GB + 64 * max_expert
+    # On macOS Qwen3.8's engine reads a GGUF's experts past the file cache (F_NOCACHE,
+    # Q38_DIRECT): the reads add nothing to the cache that slack was for, and half of it
+    # is enough. Qwen4 UD-Q4_K_XL on a 16 GB Mac: 54 slots a layer with the whole slack,
+    # 68 with half; 75 decoded fastest, 90 swapped.
+    slack = 2.5 * GB
+    if sys.platform == "darwin" and family_id == "qwen38" and str(env_now.get("Q38_DIRECT", "")).strip() != "0":
+        slack = 1.25 * GB
+    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + slack + 64 * max_expert
     runtime_bytes = int(base_reserve +
                         info["expert_fixed_bytes"] + kv_bytes + kv_buffer + shared_dense_bytes)
     per_cap = info["per_cap_bytes"]
@@ -3929,17 +4364,65 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     requested_vram = max(0, requested_vram - trunk_placed)
     safe_vram = max(0, safe_vram - trunk_placed)
     requested_vram_before_clamp = requested_vram
-    unified_pool = max(0, available_memory - info["dense_bytes"] - runtime_bytes)
+    # The shared pool keeps the system its share when the budgets are automatic (UNIFIED_SYSTEM_GB, at least
+    # UNIFIED_SYSTEM_FRACTION of the memory): without it the tier took what the RAM tier left and the two together all
+    # of it (Qwen3.8-Flash-Next Q6, 169 GB, on a GB10 with 121 GB: a 101.7 GB tier and an 18.6 GB RAM budget, 0 GB left
+    # to the system). 12% (the RAM budget's elsewhere) cost the same model 15-30% of its decode there against the memory
+    # filled (--ram 112: 24-25 tok/s against 21-23); this keeps about 5 GB. An explicit --ram or --vram keeps its number.
+    unified_keep = max(int(UNIFIED_SYSTEM_GB * GB), int(available_memory * UNIFIED_SYSTEM_FRACTION))
+    unified_avail = max(0, available_memory - unified_keep) if (placement_unified and automatic_ram and vram_gb <= 0) \
+        else available_memory
+    # a DFlash2 drafter's memory (dflash_device_bytes) and the prefix store's (prefix_store_bytes) are the shared
+    # pool's too: Qwen3.8-Flash-Next UD-Q6_K_XL with its drafter at 128K left a GB10 3 GB of its memory after a long
+    # prompt, the tier sized as if neither were there
+    # GLM-5.3's MTP head on the card likewise (glm53_mtp_device_bytes)
+    later_bytes = (dflash_device_bytes(env_now, context) + prefix_store_bytes(env_now) +
+                   glm53_mtp_device_bytes(info.get("path"), resolved.descriptor.id, env_now)) if placement_unified else 0
+    unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes - later_bytes)
+    # ... and the RAM tier keeps a cache of its own before the tier takes the rest: the experts read from the disk
+    # pass through it (the same model with the tier given the whole pool: 0 slots a layer, a plan the engine refuses)
+    ram_floor = 0
+    if placement_unified and automatic_ram and vram_gb <= 0 and per_cap and not geometry.dense:
+        ram_floor = per_cap * min(UNIFIED_RAM_SLOTS, configured_experts or UNIFIED_RAM_SLOTS)
+        # every expert on the card, with the arena's rounding, beats the RAM cache's full floor: down to
+        # UNIFIED_RAM_SLOTS_MIN slots a layer where that is what they need (DeepSeek V4 Flash UD-Q2_K_XL, 90 GB of
+        # experts, on a GB10: the 32-slot floor left 870 of its 11,008 off the card)
+        least = per_cap * min(UNIFIED_RAM_SLOTS_MIN, configured_experts or UNIFIED_RAM_SLOTS_MIN)
+        whole = info["expert_bytes"] + max(GB, info["expert_bytes"] * 3 // 100)
+        if info["expert_bytes"] > 0 and unified_pool - ram_floor < whole <= unified_pool - least:
+            ram_floor = unified_pool - whole
     if placement_unified:
         # Unified devices expose one physical pool to CUDA and the host. Do not
         # let an expert tier consume pages that the RAM tier also believes are
         # available. Dense/runtime reservations are shared exactly once below.
-        requested_vram = min(requested_vram, unified_pool)
-    vram_limit = unified_pool if placement_unified else safe_vram
+        requested_vram = min(requested_vram, max(0, unified_pool - ram_floor))
+    vram_limit = max(0, unified_pool - ram_floor) if placement_unified else safe_vram
     vram_budget = min(requested_vram, vram_limit, info["expert_bytes"])
     vram_experts = int(vram_budget // typical) if typical else 0
     hot_bytes = min(info["expert_bytes"], vram_experts * typical)
+    # A shared pool's tier number is the card's whole allowance (CUDA_EXPERT_GB, its trunk included). A budget cut at
+    # the model's experts left the engine's trunk there, the arena's rounding and a prompt chunk's slots out of it: 550
+    # of Qwen3-Coder-30B UD-Q3_K_XL's 6,144 experts stayed on the CPU of a GB10 (decode 16-29 tok/s, a 10k prompt at
+    # 58). With every expert on the card the room beside them goes with it, within what the pool still has.
+    # The engines on the shared CUDA tier (vk_tier.c as cu_tier.c: GLM-5.3-Flash, MiMo, Inkling, Kimi, DeepSeek V4) size
+    # their chain apart and take CUDA_EXPERT_GB for the experts alone: the arena's rounding is the room they need beside
+    # them (card_round_bytes). Cut at the experts' own bytes, 94 of GLM-5.3-Flash UD-IQ2_XXS's 12,096 stayed off a
+    # GB10's card, a few in nearly every layer, and no layer could run its experts in the chain's frame.
+    card_extra = card_round = 0
+    if placement_unified and info["expert_bytes"] > 0 and vram_budget >= info["expert_bytes"]:
+        room = max(0, min(requested_vram, vram_limit) - vram_budget)
+        rounding = max(GB, info["expert_bytes"] * 3 // 100)
+        beside = max(0, info["dense_bytes"] - trunk_placed) + rounding
+        card_extra = min(room, beside)
+        # the arena's rounding before the RAM cache's floor: with every expert on the card that cache only stages them
+        # (GLM-5.3-Flash with its MTP head on a GB10: the floor took the rounding and 94 experts left the card)
+        card_round = min(max(0, min(requested_vram_before_clamp, unified_pool) - vram_budget), rounding)
     warnings = []
+    if not gpus and sycl_list_failure():
+        # a SYCL build whose lister could not run: the cards are there and the plan does
+        # not see them; say why instead of a bare "no supported GPU detected"
+        warnings.append(f"no card planned: the SYCL device lister failed ({sycl_list_failure()}); "
+                        "for the cards run with the oneAPI environment (setvars.sh) on the path")
     for gpu in below:
         cc = gpu["compute_cap"]
         warnings.append(
@@ -4051,7 +4534,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
 
     tune = _auto_tune(bottleneck_class, projected_hit, planning_gpus, cpu_sockets,
                       plan_has_metal=False,
-                      engine_group=resolved.descriptor.engine_group)
+                      engine_group=resolved.descriptor.engine_group, unified=unified,
+                      memory_nodes=memory_nodes)
     # DRAFT/PIPE/PIN/NUMA stay colibri.c-only (#1585). These two are the
     # opposite leftover: the engines that size the expert LRU from their own
     # *EXPERT_GB variable, which RAM_GB does not set.
@@ -4073,6 +4557,15 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     limit_threads = bound_team(cpu["physical_cores"], *cpu_limits)
     if limit_threads < cpu["physical_cores"]:
         cpu["limit_threads"] = limit_threads
+    # the memory nodes, named only where there are several (qwen36's COLI_NUMA in
+    # the sweep): a one-node machine keeps its block, and its fingerprint
+    if memory_nodes > 1:
+        cpu["memory_nodes"] = int(memory_nodes)
+    team = qwen36_cpu_team(cpu["team_threads"], memory_nodes, bool(planning_gpus),
+                           resolved.descriptor.engine_group)
+    if team is not None:
+        cpu["team_threads"] = team
+        cpu["thread_policy"] = "one memory node's cores"
 
     return {
         "version": 2,
@@ -4109,7 +4602,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                     "warm_expert_bytes": warm_bytes, "cache_slots_per_layer": cap},
             "vram": {"role": "hot-experts", "devices": gpu_plan,
                      "budget_bytes": vram_budget, "hot_expert_bytes": hot_bytes,
-                     "trunk_bytes": trunk_placed,
+                     "trunk_bytes": trunk_placed, "card_extra_bytes": card_extra,
+                     "card_round_bytes": card_round,
                      "expert_capacity": vram_experts, "requires_host_backing": False},
         },
         "expected_bottleneck": bottleneck,
@@ -4136,6 +4630,118 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
         "ssd_probe_gbs": probe_gbs,
         "ssd_probe_state": probe_state,
     }
+
+
+def plan_has_cache_slot(plan):
+    """Whether a plan leaves the expert cache a slot a layer (what Qwen3.8 needs to start)."""
+    cap = plan["tiers"]["ram"].get("cache_slots_per_layer")
+    return isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
+
+
+def largest_context(build, context, low=4096, step=1024):
+    """The largest context below `context` (a multiple of `step`, `low` at least) whose plan,
+    build(c), leaves the expert cache a slot a layer; None when not even `low` does. The
+    conversation state comes out of the same RAM as the cache, so the slots only fall as the
+    context grows, and a bisection takes a few plans. For a launch the plan refused: Qwen4-35B-A3B
+    at --ctx 128000 on a 29 GB box left the cache no slot, and the refusal named no context that
+    would start (#3436)."""
+    if context <= low or not plan_has_cache_slot(build(low)):
+        return None
+    lo, hi = low // step, (context - 1) // step
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if plan_has_cache_slot(build(mid * step)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * step
+
+
+# --- the names on a SYCL build (docs/ai-engineering/arc/design/sycl-naming.md) --------------------------
+# The launcher thinks in the registry's CUDA names (COLI_CUDA=1, CUDA_EXPERT_GB, COLI_CUDA_PIPE ...). Where the
+# engine is a SYCL build it hands the engine, and prints, the same switches under their SYCL names: COLI_SYCL=1,
+# SYCL_EXPERT_GB, COLI_SYCL_PIPE. The engine reads either (coli_env_sycl_aliases in c/coli_env.h); this is
+# that rule for the launcher: COLI_CUDA<x> is COLI_SYCL<x>, CUDA_<x> is SYCL_<x>, for the registry's rows
+# that have no SYCL row of their own. The one special case: COLI_SYCL_PROFILE is the device profile, so the
+# timing COLI_CUDA_PROFILE is COLI_SYCL_TIMING (SYCL_SPECIAL, as coli_env_sycl_special in c/coli_env.h).
+SYCL_SPECIAL = {"COLI_CUDA_PROFILE": "COLI_SYCL_TIMING"}
+_ENV_ROWS = None
+
+
+def _registry_rows():
+    global _ENV_ROWS
+    if _ENV_ROWS is None:
+        try:
+            with open(Path(__file__).resolve().parent / "coli_env.h", encoding="utf-8", errors="replace") as handle:
+                _ENV_ROWS = frozenset(re.findall(r'^\s*\{"([A-Z0-9_]+)"', handle.read(), re.MULTILINE))
+        except OSError:
+            _ENV_ROWS = frozenset()
+    return _ENV_ROWS
+
+
+def sycl_env_name(name):
+    """`name` as a SYCL build reads it: COLI_CUDA_CHAIN -> COLI_SYCL_CHAIN; any other name as it is."""
+    rows = _registry_rows()
+    if name in SYCL_SPECIAL and SYCL_SPECIAL[name] in rows:
+        return SYCL_SPECIAL[name]
+    if name in rows:
+        if name == "COLI_CUDA" or name.startswith("COLI_CUDA_"):
+            alias = "COLI_SYCL" + name[len("COLI_CUDA"):]
+        elif name.startswith("CUDA_"):
+            alias = "SYCL_" + name[len("CUDA_"):]
+        else:
+            return name
+        if alias not in rows:
+            return alias
+    return name
+
+
+def cuda_env_name(name):
+    """The registry's name for a SYCL-build name: COLI_SYCL_CHAIN -> COLI_CUDA_CHAIN; any other name as it is."""
+    rows = _registry_rows()
+    for cuda, sycl in SYCL_SPECIAL.items():
+        if name == sycl and cuda in rows:
+            return cuda
+    if name in rows:
+        return name
+    if name == "COLI_SYCL" or name.startswith("COLI_SYCL_"):
+        twin = "COLI_CUDA" + name[len("COLI_SYCL"):]
+    elif name.startswith("SYCL_"):
+        twin = "CUDA_" + name[len("SYCL_"):]
+    else:
+        return name
+    return twin if twin in rows else name
+
+
+def env_to_sycl(env):
+    """A copy of `env` with every switch under its SYCL-build name (the CUDA name wins where both are set)."""
+    result = {}
+    for key, value in env.items():
+        result[sycl_env_name(key)] = value
+    for key, value in env.items():
+        if sycl_env_name(key) != key:
+            result[sycl_env_name(key)] = value
+    return result
+
+
+def env_from_sycl(env):
+    """A copy of `env` with the SYCL-build names put back to the registry's (the COLI_CUDA one wins where both are set)."""
+    result = dict(env)
+    for key in list(env):
+        twin = cuda_env_name(key)
+        if twin != key:
+            result.setdefault(twin, result.pop(key))
+            result.pop(key, None)
+    return result
+
+
+def plan_is_sycl(plan):
+    """Is every card the plan places on a SYCL device (the lister's, backend "sycl")?"""
+    try:
+        devices = [d for d in plan["tiers"]["vram"]["devices"] if plans_placement(d)]
+    except (KeyError, TypeError):
+        return False
+    return bool(devices) and all(d.get("backend") == "sycl" for d in devices)
 
 
 def environment_for_plan(plan, env=None, cuda_enabled=True):
@@ -4198,6 +4804,30 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
         return result
 
     result.setdefault("COLI_CUDA", "1")
+    # MiMo on CUDA: the dense matrices in int8 (MIMO_DENSE_BITS=8), the form the CUDA dense part and its chain multiply; the
+    # official checkpoint's FP8 left them and the chain on the CPU (MiMo-V2.6-Flash on a GB10: 1.6-1.9 -> 3.8-5.0 tok/s).
+    # A GGUF's blocks go up as they are whatever it says.
+    if plan.get("model", {}).get("family_id") == "mimo" and result.get("COLI_CUDA") == "1":
+        result.setdefault("MIMO_DENSE_BITS", "8")
+    # DeepSeek V4 on a shared pool that holds every routed expert: the engine preloads them onto the device (its
+    # resident mirrors), each read through its RAM cache, which then keeps its size beside them: 37.5 GB beside DeepSeek
+    # V4 Flash REAP's 76 GB on a GB10, 1.8 GB of the memory left. The cache at its least instead (the 16 pinned
+    # slots and the 6 routed a layer), as the CUDA tier's GGUF path below takes it.
+    model = plan.get("model", {})
+    if (model.get("family_id") == "deepseek_v4" and model.get("expert_bytes", 0) > 0 and
+            vram["budget_bytes"] >= model["expert_bytes"] and
+            any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device))):
+        result.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        # and a prompt's attention block and MoE batched on the card, the MoE's bank filled from the resident
+        # mirrors (V4_MOE_BANK_RESIDENT): a 128-row chunk-layer's MoE 170 -> 51 ms there
+        result.setdefault("COLI_CUDA_ATTN_BATCH", "1")
+        result.setdefault("COLI_CUDA_MOE_BATCH", "1")
+        # A checkpoint's own experts (not a GGUF's): the CUDA tier instead of the engine's FP4 tier, which takes them
+        # as MXFP4 blocks (the same values), and the dense chain runs every layer with its routed experts in the frame
+        # (deepseek_v4_cuchain.h): DeepSeek V4 Flash REAP on a GB10, decode 4.7 -> 10.1-10.4 tok/s, a 2.6K-token
+        # prompt 116 -> 7 s
+        if not (Path(model.get("path", "")) / "gguf.json").is_file():
+            result.setdefault("DSV4_CUDA", "0")
     if "COLI_GPU" not in result and "COLI_GPUS" not in result:
         key = "COLI_GPU" if len(devices) == 1 else "COLI_GPUS"
         result[key] = ",".join(map(str, devices))
@@ -4207,11 +4837,12 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
     # all the cards, with qwen38's trunk already out: every card would get the
     # total, and the trunk would go twice. So a card of its own gets no number.
     # A card that shares the host's memory keeps one, in the tier's unit: there
-    # the plan's budget is what keeps the tier off the RAM cache's pages.
+    # the plan's budget is what keeps the tier off the RAM cache's pages, with the
+    # room the engine needs beside the experts when they all fit (card_extra_bytes).
     if plan.get("model", {}).get("family_id") not in ("qwen36", "qwen38"):
-        result.setdefault("CUDA_EXPERT_GB", f"{vram['budget_bytes'] / GB:.3f}")
+        result.setdefault("CUDA_EXPERT_GB", f"{(vram['budget_bytes'] + vram.get('card_round_bytes', 0)) / GB:.3f}")
     elif any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device)):
-        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0)
+        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0) + vram.get("card_extra_bytes", 0)
         result.setdefault("CUDA_EXPERT_GB", f"{tier / (1 << 30):.3f}")
     if result.get("PIN"):
         result.setdefault("PIN_GB", f"{vram['budget_bytes'] / GB:.3f}")
@@ -4280,7 +4911,8 @@ def format_plan(plan):
         for key, entry in tune.items():
             if key.startswith("_"):
                 continue
-            lines.append(f"  {key}={entry['value']:12s} {entry['reason']}")
+            shown = sycl_env_name(key) if plan_is_sycl(plan) else key   # a SYCL build's names, as it reads them
+            lines.append(f"  {shown}={entry['value']:12s} {entry['reason']}")
         hint = tune.get("_numa_hint")
         if hint:
             lines.append(f"  hint: {hint}")

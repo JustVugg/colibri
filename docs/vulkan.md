@@ -475,7 +475,12 @@ of them on the device the way a GPU-equipped PC should use its card:
   greedy text is the same with and without (Qwen3.8 IQ2_XS, Qwen3.6 Q4_K_M with
   `COLI_VK_TIER_GB=8`, where the second took 8.6 s against 11.1 s for 400 tokens).
   Without the RAM for every expert, or beside a second device, the tier keeps the warm
-  start's set as before.
+  start's set as before. A pool short of the experts the card leaves is a steeper step: the
+  others come from the engine's RAM cache or the disk at every prompt chunk, so a start with a
+  little less free RAM can read a prompt at half the speed (a 64 GB laptop with a freshly
+  imported Qwen4-35B-A3B UD-Q5_K_M, 8,019 of the 8,563 experts its card left in the pool: 72
+  tok/s against 169 with all of them, #3325). The pool's line then says the size that holds
+  them all (`COLI_VK_TIER_HOST_GB`, or that much more free RAM at the start).
 - **The host pool and the engine's RAM cache share the RAM.** When the pool cannot hold
   every expert the device leaves (a model bigger than RAM and VRAM together), the CPU
   computes the others from the engine's own RAM cache, which the engine sized from the
@@ -610,7 +615,7 @@ the device, since no Vulkan tier runs.
 |---|---|---|
 | `COLI_VK_TIER` | on with `COLI_VULKAN=1` | `0`: no tier, the routed experts stay on the CPU (the dense trunk still uses the device). |
 | `COLI_VK_TIER_GB` | measured | The tier's budget in GiB, within what the device can hold. Unset: below. |
-| `COLI_VK_TIER_RESERVE_GB` | `1` | Device memory left to everything else (scratch, KV mirrors, the driver) on top of the dense weights the engine still has to place and, on qwen38, the chain's KV mirror and a prompt chunk. |
+| `COLI_VK_TIER_RESERVE_GB` | `1`; `0.5` on a discrete card of 8.5 GiB or less (`0.625` under Windows) | Device memory left to everything else (scratch, KV mirrors, the driver) on top of the dense weights the engine still has to place and, on qwen38, the chain's KV mirror and a prompt chunk. |
 | `COLI_VK_TIER_RATE` | `16` | Promotions per token at most (a prompt's forward gets this many per prompt token): each copies one expert on the engine thread. |
 | `COLI_VK_TIER_HOST` | on (a discrete GPU) | `0`: no host pool. The pool shares system RAM with the engine's RAM expert cache (below). |
 | `COLI_VK_TIER_HOST_GB` | from free RAM | The host pool's size in GiB; the engine's cache keeps its size then. |
@@ -1333,6 +1338,7 @@ f32 throughout, as the CPU's f32 path.
 | `COLI_VK_CHAIN_ROWS` | from the budget, up to 8192 | Prompt rows per chunk: a longer prompt runs every layer chunk by chunk (the device's scratch is sized for one chunk). Unset or `auto`: the most rows whose buffers fit half the free device memory, up to `COLI_VK_CHAIN_ROWS_MAX` (8192); see [big prompt chunks](#big-prompt-chunks-and-expert-streaming). It was 512 before. |
 | `COLI_VK_CHAIN_LAYERS` | what fits | The engines on [the partial chain](#a-partial-chain): the first N layers on the device, the CPU the rest and the head. Unset or `auto`: the most layers the device's free memory holds (every layer when they fit, the chain as before); `n`: n layers; `0`: the chain off. |
 | `COLI_VK_CHAIN_FLASH` | `16` | Rows from which a forward's causal attention runs on the matrix units (`chain_attn_flash.comp`: the query heads of one kv head folded into 64 rows a workgroup, four row tiles of 16, K/V staged once a block as f16 for all of them, every subgroup on matrix work, two passes); `0` never. Needs cooperative matrices at subgroup size 64 or 32 (at 32 the first four of the workgroup's eight subgroups take the matrix work, all of them stage and run the softmax); otherwise, and for a selection list, the blocked shader or `chain_attn.comp`. A sliding window, a ring and sinks run here too (Flint on an RTX PRO 4000: 100.2 of a 16K prompt's 106 s of device time had been `chain_attnb`'s; the prompt went from 133 to 1164 tok/s). Workgroups of 16 rows staged every K/V block four times as often: at 64 rows Flint's 16K prompt went from 1148 to 1440 tok/s on the same card, Qwen3.6's from 1119 to 1534 with `COLI_VK_ATTN_SLICE` counted in the shader's own units (below); the Radeon 780M runs the same shader at subgroups of 64. On a Radeon 8060S (Qwen3.6, 1011-token prompt) the attention went from 186 ms (`chain_attnb`) to 22 ms, the first token from 2.08 to 1.85 s, perplexity unchanged (7.65). On an RTX PRO 4000 (Qwen3.6 int4-g64, 467-token prompt) the prefill went from 1413-1477 to 1521-1580 tok/s. |
+| `COLI_VK_ATTN_SEL_FLASH` | `16` | A prompt chunk whose rows carry a selection list (qwen38's indexer, a long prompt at a large `--ctx`) runs on the matrix units too while the positions it reads are at most this many times a row's list: each thread builds one row's mask of a block of keys from the list, a block no row chose is skipped. Past that, and over a window, `chain_attnb.comp`. `0`: always `chain_attnb.comp`. Qwen4-35B-A3B IQ3_XXS, 24 GB, a 12564-token prompt at `--ctx 131072`: 25.5 -> 7.5 s. A decode step's rows with a list go through `chain_attn_dec.comp`, the list split into blocks, at any position (`0`: `chain_attn.comp`, a workgroup a head; after a 12564-token prompt 54 -> 77 tok/s on the same card). |
 | `COLI_VK_CHAIN_GEMV` | on | `0`: the decode matrices take `qmatmul.comp`'s GEMV instead of `chain_gemv.comp`'s. |
 | `COLI_VK_CHAIN_GEMV_NR` | on | `1`: a speculative verify's rows take `chain_gemv.comp` a workgroup a row, each reading every weight, instead of up to four sharing every weight load ([the dense chain](#the-dense-chain-vk_chainc)). |
 | `COLI_VK_DNREC_ROWS` | on | A prompt chunk's DeltaNet recurrence (from 8 rows) on `chain_dnrec_rows.comp`: per block of up to 16 rows the q and k norms, beta and decay in parallel, then the rows in order with no barrier (the column's parts joined by shuffles), then the outputs' gated norm in parallel: three barriers a block where `chain_dnrec.comp` takes four a row. On an RTX PRO 4000 (Qwen3.6 int4-g64, 467-token prompt) the prefill went from 1501-1579 to 1758-1873 tok/s, the decode unchanged (76.4-77.3); Qwen3.8 IQ2_S/Q2_0 with 19 GiB in the host pool 143.7-144.9 to 147.1-148.5. `0`: `chain_dnrec.comp` for every row count. |
@@ -1356,6 +1362,16 @@ Each run and serve turn prints `[VK] <engine> chain: N forwards, F frames (ops,
 matmuls, tiled GEMM), the time spent waiting for the device, the routed experts' host
 time, the layer steps whose routed experts ran in the frame and the device memory the
 chain holds`.
+
+### A model that fits an integrated GPU
+
+qwen38 with a GGUF model, on an integrated GPU of any number of compute units: when the free
+device memory and `MemAvailable` both hold every routed expert, the dense weights and twice the
+state, with 2 GiB (the device) and 3 GiB (the RAM) to spare, the chain is on and the tier's budget is
+every routed expert, not a quarter of what the expert cache leaves. That cache then stays empty: no
+expert is left for it. The prompt chunks leave the prefix store its full size and 1 GiB more. Setting
+any of `COLI_VK_CHAIN`, `COLI_VK_DENSE`, `COLI_VK_TIER_GB` or `COLI_VK_TIER` turns the rule off; a
+model that does not fit keeps the defaults measured below.
 
 ### The chain on a Radeon 780M
 
@@ -2374,6 +2390,35 @@ and the tests prove the tokens on the tiny fixture, on Lavapipe and on the 780M:
 [VK] kimi_k3: dense chain off (an integrated GPU with the expert tier: not measured; COLI_VK_CHAIN=0 off, 1 on, 2 prompts only)
 ```
 
+### Hy4-Flash on the chain
+
+`hy4_chain.h` (hy4_flash) is `hy4_cuchain.h`'s twin, frame for frame, on the chain's matmul, norm, elementwise and
+route ops and Hy4's own in `chain_hy4.comp` (`vkc_hy4_*`, the arithmetic of `cuda_hy4c.cuh`): the iHC mix (each
+row's streams in slices of 1536, then the slices added in order), the Engram gate, the interleaved 3D M-RoPE, a
+latent KV row's norm and RoPE into its slot, the compressed indexer's pooled groups and each row's choice, and the
+absorbed MLA with its sinks over a row's list, window or every position. What runs where, per layer:
+
+| | hy4_flash |
+|---|---|
+| device, frame A1 | the MoE layer before joining the streams (its routed sum from the host through the latent up projection, plus the shared expert, the sandwich norm, the iHC write back); an Engram layer's projection and gate (its table rows read by the host at the step's start, in parallel); the attention's iHC mix and norm, the gated MLA (q's latent and norm, the latent KV row into the device's cache, the indexer's keys, gates and pooled groups and each row's choice, the absorbed attention with the sinks, the sigmoid gate, o, the post norm), the write back; the FFN's mix and norm; a dense layer's MLP, or the router (sigmoid, the bias for the pick, the top 16, the norm and scale) and the latent rows |
+| host | the routes into the routing history, the routed experts in the latent: the tier's batch and the CPU's share (a decode step's CPU experts in two parallel regions, `hy4_cpu_experts_row`), summed in rank order; each step's new KV rows and index keys copied into the host's caches |
+| device, frame A2 (not waited for) | the shared expert |
+| after the last layer | the iHC head, the final RMSNorm and lm_head on the last row |
+
+The chain keeps its own caches (each layer's latent KV rows, its absorbed attention matrix in bf16, the indexer's
+keys, gates and pooled keys, every slot's RoPE positions); the host's stay canonical, so a frame that fails leaves
+the step to the CPU. The absorbed matrices are bf16, the GGUF's own bits for AngelSlim's: another format's are
+rounded (an f32 checkpoint's logits move by 2e-3 of the largest, as on CUDA). On by default on a discrete GPU beside
+the expert tier; on an integrated GPU not measured, so off there (`COLI_VK_CHAIN=1` turns it on). The DFly drafter
+keeps it off. `tests/vulkan_engines.sh hy4` runs Tencent's oracle on the tiny model on the CPU, on the tier and on
+the chain under Lavapipe.
+
+AngelSlim's IQ2_AH (135 GB) on an RTX PRO 4000 (NVIDIA's Vulkan driver) with 62 GB of RAM, three 200-token
+answers: 3.8-4.6 tok/s with the experts on the tier and the trunk on the device but the attention on the CPU
+(`COLI_VK_CHAIN=0`), 13.0-14.1 on the chain after the first answer after a start (7.7, the device's warm-up); a
+3,536-token prompt and its answer in 93 s. The Vulkan tier holds 5,927 experts there, so the CPU computes fewer of
+a decode step's experts than on CUDA's tier.
+
 ### The routed experts in the frame (`vk_dmoe.h`)
 
 A chain stops its frame at every MoE layer: the router's logits go down, the host routes,
@@ -2650,6 +2695,20 @@ lock were the ramp, not the shaders. An idle CUDA context beside the Vulkan proc
 not lift the clock, nor does the frame structure (one frame a forward is worse: the host
 records 5 ms before the device starts).
 
+`COLI_VK_KEEPALIVE=1` keeps the card from idling: a thread submits `shaders/vk_idle.spv` (one
+invocation spinning `COLI_VK_KEEPALIVE_N` rounds of an integer recurrence, 400000 by default,
+about 5 ms) again and again on a queue of a compute-capable family other than the chain's
+(`COLI_VK_KEEPALIVE_FAM=n` chooses; a spare queue of the chain's own family time-slices with
+it and halves the decode). The ramp is shorter and the clock stays up in the waits: on the
+3070 +5 % over 200 tokens (52 to 55 tok/s), +2 to 3 % over 600 (63 to 64.5; with the hybrid
+steps 67.7) in October 2026, for 10 to 15 W more; on dev of 2026-12-02 (driver 580.196.07)
+the same card decodes 600 tokens at 51.5 tok/s without it and 68.5 with it, 200 at 38 to 44
+and 54 to 55. Off by default; the run's lines say what it did. It spins only while the
+backend works: when nothing has been submitted for `COLI_VK_KEEPALIVE_IDLE_MS` (3000 by
+default, `0`: never) the thread rests and the card idles, so a server between two requests
+pays nothing, and the next request's first submit wakes it. A run that starts after a rest
+pays the ramp once: 67.0 tok/s over 600 tokens against 69.5 with `COLI_VK_KEEPALIVE_IDLE_MS=0`.
+
 A round trip of the two timelines measured 7 us on the card. The host pool is cached
 system RAM (it was write-combined, which made the CPU's reads 25 times slower; the
 device reads both at the same speed). A prompt chunk keeps the full table and reads the
@@ -2662,7 +2721,8 @@ keep the device's reads. `COLI_VK_HYBRID=0` turns it off, `COLI_VK_HYBRID_THREAD
 pairs' team (the engine thread's, OpenMP's, by default), `COLI_VK_HOST_POOL_IMPORT=0` keeps
 the host pool in the driver's memory (its blocks are the process's own pages, imported,
 where VK_EXT_external_memory_host is there: the driver's host-visible memory without
-HOST_CACHED is write-combined for the CPU), `COLI_VK_HYBRID_SCHED=dynamic`
+HOST_CACHED is write-combined for the CPU; on Linux's amdgpu drivers, RADV and AMD's open-source one, the
+driver's memory by default, see below), `COLI_VK_HYBRID_SCHED=dynamic`
 hands the rows out in chunks instead of equal shares (for cores that do not run at one
 speed; libgomp's dynamic handing cost a third of a step on 12 equal cores). colibri's int4
 pairs and int8 rows take kernels without the unpack and with four sums in flight
@@ -2703,6 +2763,30 @@ the device's roundings (`hy_act_v4`, as `shaders/expert_act_v4.comp`: gate and u
 the clamped SwiGLU, times the route weight and to bf16, E4M3 per 128, then down), the weight
 in the row as in the device's; the tier copies a CPU pair's input row at the issue, since
 that engine frees its rounded rows as the issue returns. Kimi K3's SiTU stays on the device.
+**A layer stays in the frame when the host pool is short** (`COLI_VK_HYBRID_COLD`, qwen38). A
+layer's routed experts ran in the chain's frame only when the card's memory and the host pool
+together held all of them. On an 8 GB card with little free RAM the pool is sized short of what
+the card leaves (the engine's caches and its KV plan keep the rest), so nearly every layer had
+an expert outside both and all forty went to the host's step: about 82 frames a forward
+instead of 31, the tier's own batch and a wait in each. Such an expert is now a pair of the
+hybrid step like the pool's: a zero entry in the hybrid table (`VKT_HX_COLD`), computed by the
+engine with its own kernel from its RAM cache or the disk (`VktConfig.cold_rows`,
+`q38_vk_cold_rows`) while the device computes the experts it holds, and offered to the tier once
+the frame is done, as the host's step offers the ones it computes. A prompt chunk's step of
+such a layer keeps the host's step and its streaming. Qwen4-35B-A3B IQ3_XXS (ISTA-DASLab) on an
+RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of free RAM and six E-cores, 300 tokens:
+
+| `--ctx` | host pool | decode, `COLI_VK_HYBRID_COLD=0` | decode, the default | frames a forward |
+|---|---|---|---|---|
+| default | 4.5 of 9.4 GiB | 28.2-31.0 tok/s | 36.8-41.2 tok/s | 82 -> 31 |
+| 131072 | 3.0 of 9.4 GiB | 22.3-23.0 tok/s | 29.1-30.2 tok/s | 82 -> 31 |
+
+Teacher-forced NLL on 258 tokens: 2.2621-2.2663 with it, 2.2636 with a host pool that holds
+every expert (`COLI_VK_TIER_HOST_GB=9.6`, the same steps without a cold pair), 2.2396 with
+`GQ_EXACT=1`, 2.2383 on the CPU. `COLI_VK_HYB_CHECK=1` leaves out a layer with cold experts:
+the full table it checks against has no entry for them. Not on an integrated device (its tier
+holds what the RAM holds), nor with a second device, nor where the hybrid steps are off.
+
 **Whether the hybrid pays is measured, not assumed** (`vk_hyb_gate.h`). On an RTX 3070 at
 PCIe 4.0 x16 with Qwen3.6 int4 (2756 of 10240 experts on the card, about 1.4 host pool pairs
 a decode step) the hybrid steps took a token from 18.5 ms to 33 to 50: the CPU's pair cost
@@ -3671,6 +3755,15 @@ straight from host memory` line says imports are on, and the exit report counts 
 imported bytes and copies and the refused ones. On Lavapipe the results are the same bits
 either way. On a discrete card it removes a host copy of every uploaded byte, which matters
 most for the tier's warm start and the trunk's placement; its speed there was not measured.
+
+On Linux's amdgpu drivers (RADV, AMD's open-source driver) neither the staged uploads nor the
+host pool import by default: the kernel keeps imported pages as user pointers and checks them
+again in every command submission, so every submit grows with the bytes imported. An RX 6650 XT
+(RADV, Mesa 26.3, PCIe 4.0 x16, an i5-8400) with Qwen3.8 IQ3_XXS and 6.5 GB of host pool
+imported decoded at 3.5 tok/s, two thirds of the engine's thread inside the submit's ioctl;
+with the driver's memory and staged copies, 18 to 28. `[VK] host pool: the driver's memory` and
+`[VK] staged uploads: every copy through the staging` say so at the start;
+`COLI_VK_HOST_POOL_IMPORT=1` and `COLI_VK_UP_IMPORT=1` import there anyway.
 
 **The rule** (`place_decide` in `backend_vulkan.c`). `COLI_VK_STAGED=1` stages,
 `COLI_VK_STAGED=0` keeps the mapped path. Unset: staged when the host-visible

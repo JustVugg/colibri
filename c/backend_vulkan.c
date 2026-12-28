@@ -576,9 +576,16 @@ typedef struct {
 } VkUp;
 static VkUp g_up[2] = {{.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}, {.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}};
 static pthread_mutex_t g_qmx[2] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+/* The keep-alive (COLI_VK_KEEPALIVE, below) spins only while the backend works: every submit
+ * leaves its time here once the keep-alive runs, and its thread rests when the last one is
+ * COLI_VK_KEEPALIVE_IDLE_MS old. */
+static int g_ka_watch;
+static unsigned long long g_ka_last_ms;
 /* Every submit of the backend and the chain: when the uploader shares the main queue
  * its thread submits there too, and vkQueueSubmit wants the queue externally synced. */
 static VkResult vk_submit(int dev, VkQueue q, const VkSubmitInfo *si, VkFence f) {
+    if (__atomic_load_n(&g_ka_watch, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
     if (!g_up[dev].shared || q != g_up[dev].q) return vkQueueSubmit(q, 1, si, f);
     pthread_mutex_lock(&g_qmx[dev]);
     VkResult r = vkQueueSubmit(q, 1, si, f);
@@ -725,6 +732,7 @@ static struct {
     /* the routed-expert tier's queue (coli_vk_xb_*): family, index, whether it is the
      * main queue after all, and its timestamp bits; device limits its batches respect */
     VkQueue tqueue; uint32_t tq_fam, tq_idx, tq_ts; int tq_shared;
+    VkQueue kqueue; uint32_t ka_fam, ka_idx; int ka_on;   /* the keep-alive's queue (COLI_VK_KEEPALIVE): a spare one of the main family, or COLI_VK_KEEPALIVE_FAM's */
     size_t ssbo_align, ssbo_range; float ts_period;
     size_t buf_align;            /* what a storage buffer's memory requirements align to */
     uint32_t memtype_dev;        /* DEVICE_LOCAL, for scratch only the device touches */
@@ -1179,13 +1187,41 @@ static void up_img_free(uint8_t *p, int aligned) {
 #endif
     free(p);
 }
+/* A driver on which imported host pages cost every submit: Linux's amdgpu driver (RADV, AMD's
+ * open-source driver) keeps imported pages as user pointers and checks them again in every
+ * command submission, so each submit grows with the bytes imported. An RX 6650 XT (RADV, Mesa
+ * 26.3) with Qwen3.8 IQ3_XXS and 6.5 GB of host pool imported: 3.5 tok/s, two thirds of the
+ * engine's thread in the submit's ioctl; the driver's own memory and staged copies, 18 to 28.
+ * On these drivers the host pool and the staged uploads take the driver's memory unless
+ * COLI_VK_HOST_POOL_IMPORT=1 or COLI_VK_UP_IMPORT=1. */
+static int vk_import_costly(VkPhysicalDevice phys) {
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(phys, &pp);
+    if (pp.apiVersion < VK_API_VERSION_1_2) return 0;
+    VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    return dp.driverID == VK_DRIVER_ID_MESA_RADV || dp.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+}
+/* An import's switch: "0" off, "1" on, unset on unless the driver pays for imports in every
+ * submit (vk_import_costly) */
+static int vk_import_wanted(const char *var, VkPhysicalDevice phys) {
+    const char *e = getenv(var);
+    if (e && *e) return *e != '0';
+    return !vk_import_costly(phys);
+}
 /* Copies straight from host memory on this device (up_import): VK_EXT_external_memory_host
- * enabled, staged uploads on, COLI_VK_UP_IMPORT not 0. After up_init. */
+ * enabled, staged uploads on, COLI_VK_UP_IMPORT (vk_import_wanted). After up_init. */
 static void up_import_init(VkUp *u, VkPhysicalDevice phys, int has_hostmem, const char *who) {
     u->imp_align = 0; u->imp_props = NULL;
 #ifdef VK_EXT_external_memory_host
-    const char *e = getenv("COLI_VK_UP_IMPORT");
-    if (!u->on || !u->dev || !has_hostmem || (e && *e == '0')) return;
+    if (!u->on || !u->dev || !has_hostmem) return;
+    if (!vk_import_wanted("COLI_VK_UP_IMPORT", phys)) {
+        if (!getenv("COLI_VK_UP_IMPORT"))
+            fprintf(stderr, "[VK] %sstaged uploads: every copy through the staging (this driver checks imported "
+                    "pages in every submit; COLI_VK_UP_IMPORT=1 imports them)\n", who);
+        return;
+    }
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
     vkGetPhysicalDeviceProperties2(phys, &p2);
@@ -1304,7 +1340,23 @@ static int alloc_buf_mt_q(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void
         .priority = G.prio};
     if (G.has_prio) ai.pNext = &pri;
 #endif
-    const VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    /* The host-visible device memory full: on a card without Resizable BAR a window of a few hundred MiB
+     * that another process can take whole (a browser, the compositor). The system memory the card reads
+     * over PCIe (the tier's host pool's type) instead: a scratch there costs a little speed, where the
+     * refusal stopped the expert batch for good and sent every expert to the CPU (#3330). */
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G.memtype &&
+        G.memtype_sys >= 0 && (uint32_t)G.memtype_sys != memtype) {
+        const int ms = vk_bind_type(0, G.phys, req.memoryTypeBits, (uint32_t)G.memtype_sys);
+        if (ms >= 0 && ms != mt) {
+            ai.memoryTypeIndex = (uint32_t)ms;
+            ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+            static int said;
+            if (ar == VK_SUCCESS && !said++)
+                fprintf(stderr, "[VK] the host-visible device memory refused %.1f MiB: that scratch and the next ones "
+                                "the window refuses go to system memory the device reads over PCIe\n", bytes / 1048576.0);
+        }
+    }
     if (ar != VK_SUCCESS) {
         if (!quiet || (ar != VK_ERROR_OUT_OF_DEVICE_MEMORY && ar != VK_ERROR_OUT_OF_HOST_MEMORY))
             fprintf(stderr, "[VK] vkAllocateMemory failed: %d\n", ar);
@@ -1503,6 +1555,7 @@ static void derive_sibling(const char *spv, const char *suffix, char *out, size_
         memcpy(out, spv, pre); strcpy(out + pre, suffix);
     } else snprintf(out, n, "%s", spv);
 }
+static void ka_start(const char *spv_path);   /* the keep-alive (COLI_VK_KEEPALIVE), below with coli_vk_shutdown */
 /* "…/qmatmul.spv" -> "…/attention_absorb.spv" (same directory). */
 static void derive_dir_file(const char *spv, const char *fname, char *out, size_t n) {
     const char *sl = strrchr(spv, '/');
@@ -1697,6 +1750,31 @@ int coli_vk_init(const char *spv_path) {
                 if (qf[qis[k].queueFamilyIndex].queueCount > qis[k].queueCount) {
                     up_fam = qis[k].queueFamilyIndex; up_idx = qis[k].queueCount++; up_shared = 0;
                 }
+    }
+    /* The keep-alive's queue (COLI_VK_KEEPALIVE, below): one more of the main family where it has one */
+    {
+        /* its queue: COLI_VK_KEEPALIVE_FAM, else a compute-capable family other than the main one (a
+         * spare queue of the main family time-slices the chain's: 52 -> 45 tok/s with it, 55 on the
+         * 3070's third family), else a spare queue of the main family anyway */
+        const char *ka = getenv("COLI_VK_KEEPALIVE"), *kf = getenv("COLI_VK_KEEPALIVE_FAM");
+        uint32_t fam = kf && *kf ? (uint32_t)atoi(kf) : G.qfam;
+        if (ka && *ka == '1' && !(kf && *kf))
+            for (uint32_t i = 0; i < nq; i++) {
+                int taken = 0;
+                for (uint32_t k = 0; k < nqi; k++) if (qis[k].queueFamilyIndex == i) taken = 1;
+                if (i != G.qfam && !taken && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].queueCount) { fam = i; break; }
+            }
+        if (ka && *ka == '1') {
+            if (fam != G.qfam && fam < nq && (qf[fam].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[fam].queueCount && nqi < 3) {
+                int taken = 0;
+                for (uint32_t k = 0; k < nqi; k++) if (qis[k].queueFamilyIndex == fam) taken = 1;
+                if (!taken) {
+                    qis[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                        .queueFamilyIndex = fam, .queueCount = 1, .pQueuePriorities = qprio};
+                    G.ka_fam = fam; G.ka_idx = 0; G.ka_on = 1;
+                }
+            } else if (qf[G.qfam].queueCount > qis[0].queueCount) { G.ka_fam = G.qfam; G.ka_idx = qis[0].queueCount++; G.ka_on = 1; }
+        }
     }
     /* Pressure-proofing extensions (both optional, detected at runtime):
      * memory_priority ranks allocations for the kernel's eviction order,
@@ -1939,6 +2017,7 @@ int coli_vk_init(const char *spv_path) {
     G.tq_shared = G.tqueue == G.queue;
     if (g_up[0].on || g_up[0].later)
         place_decide(G.phys, pick_memtype(G.phys, COLI_VK_MEM_CPU_WRITES, take), &g_up[0], take);
+    if (G.ka_on) vkGetDeviceQueue(G.dev, G.ka_fam, G.ka_idx, &G.kqueue);
     if (g_up[0].on || g_up[0].later) {
         VkUp *u = &g_up[0];
         u->dev = G.dev; u->fam = up_fam; u->shared = up_shared;
@@ -1997,6 +2076,7 @@ int coli_vk_init(const char *spv_path) {
     if (!G.shader) return 0;
     snprintf(G.spv_path, sizeof G.spv_path, "%s", spv_path);
     if (!build_pipeline(G.dev, 4, sizeof(struct PC), G.shader, &G.dsl, &G.plyt, &G.pipe, &G.dpool, &G.dset)) return 0;
+    ka_start(spv_path);
 
     /* Optional tiled GEMMs: an absent shader or a tile the device cannot hold leaves
      * that slot empty; without the fp32 one every S stays on the GEMV. The cooperative-
@@ -2246,10 +2326,26 @@ static int up_add(VkUp *u, int dev, VkBuffer dst, size_t dst_off, size_t bytes, 
  * holds them at *off. The import spans the whole pages around them; it lives until the
  * slot's fence (up_wait), so src must outlive up_finish. 0 = not here (no imports on this
  * device, the driver refused these pages, COLI_VK_STAGED_FAULT=import): the caller stages. */
+/* Host ranges imported once and kept for the process (coli_vk_host_keep): an upload whose source lies
+ * inside one copies from it with no import of its own. */
+#define UP_KEEP_MAX 256
+typedef struct { uintptr_t base; size_t sz; VkBuffer buf; VkDeviceMemory mem; } UpKeep;
+static UpKeep g_up_keep[2][UP_KEEP_MAX];
+static int g_up_nkeep[2];
+static int up_keep_find(VkUp *u, const void *src, size_t bytes, VkBuffer *buf, VkDeviceSize *off) {
+    const int k = u == &g_up[1];
+    const uintptr_t p = (uintptr_t)src;
+    for (int i = 0; i < g_up_nkeep[k]; i++) {
+        const UpKeep *e = &g_up_keep[k][i];
+        if (p >= e->base && p + bytes <= e->base + e->sz) { *buf = e->buf; *off = (VkDeviceSize)(p - e->base); return 1; }
+    }
+    return 0;
+}
 static int up_import(VkUp *u, const void *src, size_t bytes, VkBuffer *buf, VkDeviceSize *off) {
 #ifdef VK_EXT_external_memory_host
     if (!u->imp_align || !u->imp_props || !bytes || !up_open(u)) return 0;
     if (up_fault("import")) { u->imp_refused++; return 0; }
+    if (up_keep_find(u, src, bytes, buf, off)) return 1;
     size_t al = u->imp_align;
     uintptr_t p = (uintptr_t)src, base = p / al * al, end = (p + bytes + al - 1) / al * al;
     size_t sz = end - base;
@@ -2307,6 +2403,62 @@ static int up_add_host(VkUp *u, const void *src, size_t bytes, int n, const VkBu
         u->imp_bytes += len[i]; u->imp_copies++;
     }
     return 1;
+}
+/* `bytes` at ptr imported as a transfer source once and kept until the process ends, so the staged
+ * uploads that read from inside it (coli_vk_tensor_overwrite_n from an engine's RAM cache) copy with
+ * no import of their own. The range takes its whole pages. 0 = not imported: no imports on this device
+ * (mapped memory or no VK_EXT_external_memory_host), the table full, or the driver refused. */
+int coli_vk_host_keep(const void *ptr, size_t bytes) {
+#ifdef VK_EXT_external_memory_host
+    VkUp *u = &g_up[0];
+    if (!G.ready || !u->on || !ptr || !bytes) return 0;
+    pthread_mutex_lock(&u->mx);
+    int ok = 0;
+    if (u->imp_align && u->imp_props && g_up_nkeep[0] < UP_KEEP_MAX && up_open(u)) {
+        const size_t al = u->imp_align;
+        const uintptr_t p = (uintptr_t)ptr, base = p / al * al, end = (p + bytes + al - 1) / al * al;
+        const size_t sz = end - base;
+        VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = sz,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE;
+        const char *why = "the host pointer's properties";
+        VkResult r = ((PFN_vkGetMemoryHostPointerPropertiesEXT)u->imp_props)(u->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                                             (void *)base, &mp);
+        if (r == VK_SUCCESS && mp.memoryTypeBits && (why = "the buffer", r = vkCreateBuffer(u->dev, &bi, NULL, &b)) == VK_SUCCESS) {
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(u->dev, b, &req);
+            uint32_t bits = mp.memoryTypeBits & req.memoryTypeBits, mt = 0;
+            why = "no memory type";
+            if (bits && req.size <= sz) {
+                while (!(bits & (1u << mt))) mt++;
+                VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = (void *)base};
+                VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = sz,
+                    .memoryTypeIndex = mt};
+                why = "the import";
+                if ((r = vkAllocateMemory(u->dev, &ai, NULL, &m)) == VK_SUCCESS && (why = "the binding", r = vkBindBufferMemory(u->dev, b, m, 0)) == VK_SUCCESS) {
+                    g_up_keep[0][g_up_nkeep[0]++] = (UpKeep){base, sz, b, m};
+                    ok = 1;
+                }
+            }
+        }
+        if (!ok) {
+            static int said;
+            if (!said++) fprintf(stderr, "[VK] host range of %.1f MiB not kept: %s refused (%d); its uploads import their pages each time\n",
+                                 sz / 1048576.0, why, (int)r);
+            if (b) vkDestroyBuffer(u->dev, b, NULL);
+            if (m) vkFreeMemory(u->dev, m, NULL);
+        }
+    }
+    pthread_mutex_unlock(&u->mx);
+    return ok;
+#else
+    (void)ptr; (void)bytes;
+    return 0;
+#endif
 }
 /* Always called, also after a failed up_add: the slots sent are waited for. 1 = all on
  * the device; 0 = this upload failed (u->lost: and the device with it). */
@@ -2400,24 +2552,30 @@ static void pool_host_free(void *p) {
  * and the hybrid steps' CPU pairs read it at about 12 GB/s on twelve cores -- 133 us a
  * pair of Qwen3.6 int4 (1.57 MB) against 44 from cached memory (an RTX 3070 and a
  * Threadripper 3945WX). The device reads imported pages over PCIe at the same speed as its
- * own allocation (bench_hostmem). COLI_VK_HOST_POOL_IMPORT=0 keeps the driver's memory. */
+ * own allocation (bench_hostmem). COLI_VK_HOST_POOL_IMPORT=0 keeps the driver's memory, and so
+ * does a driver that checks imported pages in every submit (vk_import_costly) unless it is 1. */
 static int pool_import_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_VK_HOST_POOL_IMPORT"); on = !(e && *e == '0'); }
+    if (on < 0) {
+        on = vk_import_wanted("COLI_VK_HOST_POOL_IMPORT", G.phys);
+        if (!on && !getenv("COLI_VK_HOST_POOL_IMPORT") && G.has_hostmem)
+            fprintf(stderr, "[VK] host pool: the driver's memory (this driver checks imported pages in every submit; "
+                            "COLI_VK_HOST_POOL_IMPORT=1 imports the process's own)\n");
+    }
     return on && G.has_hostmem;
 }
 static int pool_import(VkWPool *P, VkBlk *bk, uint64_t cap, const VkMemoryAllocateFlagsInfo *afl) {
 #ifdef VK_EXT_external_memory_host
     if (!P->host || P->dev || !pool_import_on()) return 0;
     static size_t al;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
     if (!al) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp};
         vkGetPhysicalDeviceProperties2(G.phys, &p2);
         al = hp.minImportedHostPointerAlignment ? (size_t)hp.minImportedHostPointerAlignment : 4096;
-        gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     }
+    /* resolved per call, not cached with `al`: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     if (!gp || cap % al) return 0;
     void *host = pool_host_alloc(al, (size_t)cap);
     if (!host) return 0;
@@ -2769,8 +2927,8 @@ int coli_vk_host_buffer(const void *ptr, size_t bytes, void **buf_out, void **me
     uintptr_t p = (uintptr_t)ptr, base = p / al * al, end = (p + bytes + al - 1) / al * al;
     size_t sz = end - base;
     if (sz > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    /* resolved per call: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)base, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
@@ -2816,8 +2974,8 @@ int coli_vk_tensor_import(ColiVkTensor **tensor, const void *weights, size_t all
     if (rb != (size_t)rowwords(fmt, I) * 4) return 0;          /* rows the shaders would read padded */
     size_t wbytes = rb * (size_t)O, sz = (wbytes + al - 1) / al * al;
     if ((uintptr_t)weights % al || sz > alloc_bytes || wbytes > G.ssbo_range) return 0;
-    static PFN_vkGetMemoryHostPointerPropertiesEXT gp;
-    if (!gp) gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    /* resolved per call: the device can be torn down and rebuilt in one process (the tests do), and a pointer kept from the old one points into an unloaded driver */
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(G.dev, "vkGetMemoryHostPointerPropertiesEXT");
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (!gp || gp(G.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, weights, &mp) != VK_SUCCESS ||
         !mp.memoryTypeBits) return 0;
@@ -3559,7 +3717,18 @@ static int alloc_hostvis_d2(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, vo
     if (mt < 0) { vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE; return 0; }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt};
-    VKCHECK(vkAllocateMemory(G2.dev, &ai, NULL, mem), "d2 vkAllocateMemory");
+    VkResult ar = vkAllocateMemory(G2.dev, &ai, NULL, mem);
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G2.memtype) {
+        /* the second card's host-visible window full: its system memory, as alloc_buf_mt_q's */
+        const int sys = pick_memtype_sys(G2.phys, req.memoryTypeBits);
+        const int ms = sys >= 0 ? vk_bind_type(1, G2.phys, req.memoryTypeBits, (uint32_t)sys) : -1;
+        if (ms >= 0 && ms != mt) { ai.memoryTypeIndex = (uint32_t)ms; ar = vkAllocateMemory(G2.dev, &ai, NULL, mem); }
+    }
+    if (ar != VK_SUCCESS) {
+        fprintf(stderr, "[VK] d2 vkAllocateMemory failed: %d\n", ar);
+        vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+        return 0;
+    }
     VKCHECK(vkBindBufferMemory(G2.dev, *buf, *mem, 0), "d2 vkBindBufferMemory");
     if (ptr) VKCHECK(vkMapMemory(G2.dev, *mem, 0, bytes, 0, ptr), "d2 vkMapMemory");
     return 1;
@@ -4589,6 +4758,8 @@ size_t coli_vk_tensor_bytes(const ColiVkTensor *t) { return t ? t->wbytes : 0; }
 int coli_vk_device_integrated(void) {
     return G.phys ? vk_integrated(G.phys) : 0;
 }
+int coli_vk_device_metal(void) { return 0; }
+double coli_vk_device_wait_us(void) { return 0.0; }
 /* An integrated GPU with COLI_VK_IGPU_MANY_CU active compute units or more. A device without
  * VK_AMD_shader_core_properties2 reports no count and is treated as having fewer. */
 int coli_vk_device_igpu_many_cu(void) {
@@ -5662,7 +5833,8 @@ static void xb_expert_unlink(ColiVkExpert *e) {   /* its sets, not its tensors *
 void coli_vk_xb_expert_free(ColiVkExpert *e) {
     if (!e) return;
     xb_expert_unlink(e);
-    coli_vk_tensor_free(e->g); coli_vk_tensor_free(e->u); coli_vk_tensor_free(e->d);
+    if (e->g != e->u) coli_vk_tensor_free(e->g);   /* a gateless expert's gate is its up */
+    coli_vk_tensor_free(e->u); coli_vk_tensor_free(e->d);
     free(e);
 }
 
@@ -5953,7 +6125,7 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
                 int k = route[c];
                 const ColiVkTensor *gu[2] = {e->g, e->u};
                 VkDescriptorSet su[2] = {e->s_g, e->s_u};
-                for (int q = 0; q < 2; q++) {
+                for (int q = X->act == COLI_VK_ACT_RELU2 ? 1 : 0; q < 2; q++) {   /* no gate: up alone */
                     int bm, bn;
                     VkPipeline pipe = xb_mm_pipeline(X, gu[q], rows[c], k, &bm, &bn, &cooperative);
                     if (pipe != bound) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); bound = pipe; }
@@ -6743,6 +6915,49 @@ int coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float
     *stride = (size_t)t->rowWords * 4;
     return 1;
 }
+/* n tier tensors' rows and scales again from the caller's memory, their shapes unchanged (the streaming
+ * slots of an engine's own tier, ergo_vktier.h): staged uploads copy straight from the caller's pages
+ * where they import and the rows carry no padding, else through the uploader's staging, all n in one
+ * submission waited for once; mapped memory through the CPU. scales[k] NULL for a format with none (a
+ * block format's, fmt 10/11/14). Not while a batch reads them. 0 = a copy failed. */
+int coli_vk_tensor_overwrite_n(ColiVkTensor *const *t, const void *const *weights, const float *const *scales, int n) {
+    if (!G.ready || n < 1) return 0;
+    static const float one = 1.0f;
+    const int dev = t[0]->dev;
+    for (int k = 0; k < n; k++) if (!t[k] || t[k]->dev != dev || !weights[k]) return 0;
+    if (!g_up[dev].on) {
+        for (int k = 0; k < n; k++) {
+            ColiVkTensor *x = t[k];
+            const size_t rb = cpu_row_bytes(x->fmt, x->I), stride = (size_t)x->rowWords * 4;
+            const size_t sb = scale_floats(x->fmt, x->I, x->O, x->gs) * sizeof(float);
+            if (!x->wmap || !x->smap) return 0;
+            if (rb == stride) memcpy(x->wmap, weights[k], rb * (size_t)x->O);
+            else for (int o = 0; o < x->O; o++) memcpy((uint8_t *)x->wmap + (size_t)o * stride, (const uint8_t *)weights[k] + (size_t)o * rb, rb);
+            memcpy(x->smap, scales[k] ? (const void *)scales[k] : (const void *)&one, scales[k] ? sb : sizeof one);
+        }
+        return 1;
+    }
+    VkUp *u = &g_up[dev];
+    pthread_mutex_lock(&u->mx);
+    int ok = 1;
+    UpRows *rows = calloc((size_t)n, sizeof *rows);
+    if (!rows) ok = 0;
+    for (int k = 0; k < n && ok; k++) {
+        ColiVkTensor *x = t[k];
+        const size_t rb = cpu_row_bytes(x->fmt, x->I), stride = (size_t)x->rowWords * 4;
+        const size_t sb = scales[k] ? scale_floats(x->fmt, x->I, x->O, x->gs) * sizeof(float) : sizeof one;
+        size_t z = 0;
+        rows[k] = (UpRows){weights[k], rb, stride};
+        ok = ((rb == stride && up_add_host(u, weights[k], x->wbytes, 1, &x->wbuf, &z, &z, &x->wbytes)) ||
+              up_add(u, dev, x->wbuf, 0, x->wbytes, up_fill_rows, &rows[k])) &&
+             up_add(u, dev, x->sbuf, 0, sb, up_fill_bytes, scales[k] ? (const void *)scales[k] : (const void *)&one);
+    }
+    ok = up_finish(u, dev) && ok;
+    if (!ok) up_failed(dev, "the tensors are not resident");
+    pthread_mutex_unlock(&u->mx);
+    free(rows);
+    return ok;
+}
 /* coli_vk_tensor_refill in another format (a streaming slot of a tier whose layers mix
  * formats): the tensor takes fmt/I/O/gs when its ranges hold them (tensor_alloc_pad's
  * room), the rows zeroed past their bytes. 0 = no room or no memory. */
@@ -6856,7 +7071,111 @@ static void dev2_shutdown(void) {
     vk_pool_blocks(1);
 }
 
+/* ---- the keep-alive (COLI_VK_KEEPALIVE=1) ----------------------------------------------
+ * The driver's clock governor follows the card's utilisation, and a decode of short dispatches
+ * with host waits between them reads as a light load: an RTX 3070 ran the Vulkan chain at
+ * 780 to 960 MHz SM against 1755 under the CUDA chain (which never lets its stream go idle:
+ * its wait for the host is a kernel). A thread submits shaders/vk_idle.spv (one invocation,
+ * COLI_VK_KEEPALIVE_N rounds of an integer recurrence, about a millisecond) on a queue of its
+ * own again and again, so the card is never idle while the backend works. Measured in R17's
+ * E3 (vulkan.md). Costs a warp and some power, so it rests when the backend has submitted
+ * nothing for COLI_VK_KEEPALIVE_IDLE_MS (3000 by default, 0: never rests): a server between
+ * two requests lets the card idle, and the next request's first submit wakes it within 20 ms.
+ * Ends with the process (coli_vk_shutdown). */
+static struct {
+    pthread_t th; int on, stop;
+    VkCommandPool cp; VkCommandBuffer cb; VkFence fence;
+    VkBuffer buf; VkDeviceMemory mem;
+    VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorPool dp; VkDescriptorSet ds;
+    uint32_t n; unsigned long long rounds, rests, idle_ms; double ms, rest_ms;
+} g_ka;
+static void ka_nap(void) {
+#ifdef _WIN32
+    Sleep(20);
+#else
+    usleep(20000);
+#endif
+}
+static void *ka_main(void *arg) {
+    (void)arg;
+    double t0 = vk_now();
+    while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)) {
+        if (g_ka.idle_ms && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) {
+            double r0 = vk_now();   /* nothing submitted for a while: the card may idle */
+            while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)
+                   && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) ka_nap();
+            g_ka.rests++; g_ka.rest_ms += vk_now() - r0;
+            continue;
+        }
+        vkResetCommandBuffer(g_ka.cb, 0);
+        VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(g_ka.cb, &bi);
+        vkCmdBindPipeline(g_ka.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ka.pipe);
+        vkCmdBindDescriptorSets(g_ka.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ka.pl, 0, 1, &g_ka.ds, 0, NULL);
+        vkCmdPushConstants(g_ka.cb, g_ka.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &g_ka.n);
+        vkCmdDispatch(g_ka.cb, 1, 1, 1);
+        vkEndCommandBuffer(g_ka.cb);
+        vkResetFences(G.dev, 1, &g_ka.fence);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_ka.cb};
+        if (vkQueueSubmit(G.kqueue, 1, &si, g_ka.fence) != VK_SUCCESS) break;
+        if (vkWaitForFences(G.dev, 1, &g_ka.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
+        g_ka.rounds++;
+    }
+    g_ka.ms = vk_now() - t0;
+    return NULL;
+}
+static void ka_start(const char *spv_path) {
+    if (!G.ka_on || g_ka.on) return;
+    char path[512]; derive_dir_file(spv_path, "vk_idle.spv", path, sizeof path);
+    if (!(g_ka.mod = load_spv(G.dev, path))) { fprintf(stderr, "[VK] keep-alive: no %s, off\n", path); G.ka_on = 0; return; }
+    if (!build_pipeline(G.dev, 1, 4, g_ka.mod, &g_ka.dsl, &g_ka.pl, &g_ka.pipe, &g_ka.dp, &g_ka.ds)) { G.ka_on = 0; return; }
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(G.dev, &bci, NULL, &g_ka.buf) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(G.dev, g_ka.buf, &req);
+    uint32_t mt = 0; while (mt < 32 && !(req.memoryTypeBits & (1u << mt))) mt++;
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = mt};
+    if (vkAllocateMemory(G.dev, &ai, NULL, &g_ka.mem) != VK_SUCCESS || vkBindBufferMemory(G.dev, g_ka.buf, g_ka.mem, 0) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkDescriptorBufferInfo dbi = {.buffer = g_ka.buf, .offset = 0, .range = 64};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_ka.ds, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi};
+    vkUpdateDescriptorSets(G.dev, 1, &w, 0, NULL);
+    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = G.ka_fam};
+    if (vkCreateCommandPool(G.dev, &cpi, NULL, &g_ka.cp) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_ka.cp,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkAllocateCommandBuffers(G.dev, &cai, &g_ka.cb) != VK_SUCCESS || vkCreateFence(G.dev, &fci, NULL, &g_ka.fence) != VK_SUCCESS) { G.ka_on = 0; return; }
+    const char *e = getenv("COLI_VK_KEEPALIVE_N");
+    g_ka.n = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 400000u;
+    e = getenv("COLI_VK_KEEPALIVE_IDLE_MS");
+    g_ka.idle_ms = e && *e && atoi(e) >= 0 ? (unsigned long long)atoi(e) : 3000ull;
+    __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ka_watch, 1, __ATOMIC_RELAXED);
+    if (pthread_create(&g_ka.th, NULL, ka_main, NULL)) { __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED); G.ka_on = 0; return; }
+    g_ka.on = 1;
+    fprintf(stderr, "[VK] keep-alive: a spin of %u rounds submitted on queue %u of family %u again and again while the backend works, so the card does not idle between its dispatches",
+            g_ka.n, G.ka_idx, G.ka_fam);
+    if (g_ka.idle_ms) fprintf(stderr, "; rests after %llu ms without a submit", g_ka.idle_ms);
+    fprintf(stderr, " (COLI_VK_KEEPALIVE)\n");
+}
+static void ka_stop(void) {
+    if (!g_ka.on) return;
+    __atomic_store_n(&g_ka.stop, 1, __ATOMIC_RELAXED);
+    pthread_join(g_ka.th, NULL);
+    __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[VK] keep-alive: %llu spins in %.1f s (%.0f us each), %llu rests of %.1f s together\n", g_ka.rounds, (g_ka.ms - g_ka.rest_ms) / 1000.0,
+            g_ka.rounds ? (g_ka.ms - g_ka.rest_ms) * 1000.0 / g_ka.rounds : 0.0, g_ka.rests, g_ka.rest_ms / 1000.0);
+    vkDestroyFence(G.dev, g_ka.fence, NULL); vkDestroyCommandPool(G.dev, g_ka.cp, NULL);
+    vkDestroyBuffer(G.dev, g_ka.buf, NULL); vkFreeMemory(G.dev, g_ka.mem, NULL);
+    vkDestroyPipeline(G.dev, g_ka.pipe, NULL); vkDestroyPipelineLayout(G.dev, g_ka.pl, NULL);
+    vkDestroyDescriptorPool(G.dev, g_ka.dp, NULL); vkDestroyDescriptorSetLayout(G.dev, g_ka.dsl, NULL);
+    vkDestroyShaderModule(G.dev, g_ka.mod, NULL);
+    memset(&g_ka, 0, sizeof g_ka);
+}
 void coli_vk_shutdown(void) {
+    ka_stop();
     if (!G.ready) return;
     place_report();
     /* the uploader's thread may still be in a submit on a shared queue */
@@ -6923,6 +7242,10 @@ void coli_vk_shutdown(void) {
     if (PW.buf) { vkDestroyBuffer(G.dev, PW.buf, NULL); vkFreeMemory(G.dev, PW.mem, NULL); }
     free(PW.cp);
     memset(&PW, 0, sizeof PW);
+    for (int i = 0; i < g_up_nkeep[0]; i++) {   /* the kept host imports (coli_vk_host_keep) */
+        vkDestroyBuffer(G.dev, g_up_keep[0][i].buf, NULL); vkFreeMemory(G.dev, g_up_keep[0][i].mem, NULL);
+    }
+    g_up_nkeep[0] = 0;
     up_destroy(&g_up[0]);
     g_up[0].on = g_up[0].shared = 0; g_up[0].failed = 0; g_up[0].nfams = 0; g_up[0].dev = VK_NULL_HANDLE;
     dev2_shutdown();   /* a device of this instance: it goes first */
@@ -8251,6 +8574,62 @@ static int run_xbatch_v4_bd(void) {
     xb_shutdown(X);
     return bad;
 }
+/* An expert with no gate (COLI_VK_ACT_RELU2, Amazon Ergo's): Q8_0 experts made with up in the gate's
+ * place, x one value in column 0, up's row o that value times q/256, down the identity, so every row
+ * comes back as relu(x * q / 256)^2 exactly, on the decode GEMV and on the prompt's GEMM. */
+static int run_xbatch_relu2_bd(void) {
+    enum { D = 256, I = 256, K = 3 };
+    if (!coli_vk_xb_init(D, I, COLI_VK_ACT_RELU2, 0.f, 0.f, 0.f)) { printf("xbatch relu2 bd: no pass\n"); return 1; }
+    XbCtx *X = &g_xb[0];
+    if (!X->p_gu_bd || !X->p_mv_bd) {
+        printf("xbatch relu2 bd: skipped (no block-format GEMV on this device)\n");
+        xb_shutdown(X);
+        return 0;
+    }
+    int uq[K][I], bad = 0;
+    uint32_t rng = 12345u;   /* its own generator: rand()'s sequence stays the later cases' */
+    ColiVkExpert *ex[K];
+    for (int c = 0; c < K; c++) {
+        ColiVkTensor *t[2];
+        for (int k = 0; k < 2; k++) {
+            const int cols = k ? I : D, outs = k ? D : I;
+            uint8_t *rws; size_t stride; float *sc;
+            if (!coli_vk_tier_tensor(&t[k], 108, cols, outs, 0, &rws, &stride, &sc)) { printf("xbatch relu2 bd: no tensor\n"); return 1; }
+            for (int o = 0; o < outs; o++) {
+                if (!k) { rng = rng * 1664525u + 1013904223u; uq[c][o] = (int)((rng >> 16) % 255u) - 127; v4bd_row(rws + (size_t)o * stride, cols, 0, uq[c][o], 0x1C00); }   /* x 2^-8 */
+                else v4bd_row(rws + (size_t)o * stride, cols, o, 1, 0x3C00);   /* down: the identity */
+            }
+        }
+        if (!coli_vk_tensor_commit(t, 2)) { printf("xbatch relu2 bd: commit failed\n"); return 1; }
+        if (!(ex[c] = coli_vk_xb_expert(t[0], t[0], t[1]))) { printf("xbatch relu2 bd: no expert\n"); return 1; }
+    }
+    static const int dec[K] = {1, 3, 2}, pro[K] = {1, 3, 20};
+    for (int pass = 0; pass < 2 && !bad; pass++) {
+        const int *rows = pass ? pro : dec;
+        int total = 0; for (int c = 0; c < K; c++) total += rows[c];
+        float *x = calloc((size_t)total * D, sizeof(float));
+        const float **xr = malloc((size_t)total * sizeof(*xr)), **yr = malloc((size_t)total * sizeof(*yr));
+        static const float xs[4] = {1.0f, 2.0f, 0.5f, -1.0f};
+        for (int j = 0; j < total; j++) { x[(size_t)j * D] = xs[j % 4]; xr[j] = x + (size_t)j * D; }
+        const unsigned long long gemm0 = X->gemm_experts;
+        double dms = 0;
+        int mism = 0;
+        if (!coli_vk_xb_issue(ex, rows, K, xr) || !coli_vk_xb_join(yr, &dms)) { printf("xbatch relu2 bd: issue/join failed\n"); bad = 1; }
+        for (int c = 0, j = 0; !bad && c < K; c++)
+            for (int r = 0; r < rows[c]; r++, j++)
+                for (int o = 0; o < I; o++) {
+                    const float u = x[(size_t)j * D] * ldexpf((float)uq[c][o], -8), h = u > 0.0f ? u * u : 0.0f;
+                    if (yr[j][o] != h) { if (mism < 5) printf("  relu2 bd mismatch: expert %d row %d [%d]: device %.9g, reference %.9g\n", c, r, o, yr[j][o], h); mism++; }
+                }
+        printf("xbatch relu2 bd D=%d I=%d Q8_0, no gate, rows %d/%d/%d (%llu on a GEMM) | %d of %d values differ from relu(u)^2 | device %.3f ms\n",
+               D, I, rows[0], rows[1], rows[2], X->gemm_experts - gemm0, mism, total * I, dms);
+        if (mism) bad = 1;
+        free(x); free(xr); free(yr);
+    }
+    for (int c = 0; c < K; c++) coli_vk_xb_expert_free(ex[c]);
+    xb_shutdown(X);
+    return bad;
+}
 static int run_xbatch_all(void) {
     int bad = 0;
     if (!coli_vk_xb_init(320, 160, COLI_VK_ACT_SWIGLU, 0.f, 4.f, 25.f)) { printf("xbatch: init failed (gate_up.spv missing?)\n"); return 1; }
@@ -8281,6 +8660,7 @@ static int run_xbatch_all(void) {
     xb_shutdown(&g_xb[0]);
     bad |= run_xbatch_v4();   /* DeepSeek V4's activation, bit for bit */
     bad |= run_xbatch_v4_bd();   /* and on the block routes: the decode kernel and the grouped GEMM */
+    bad |= run_xbatch_relu2_bd();   /* an expert with no gate (Ergo) on the block GEMV and GEMM */
     return bad;
 }
 

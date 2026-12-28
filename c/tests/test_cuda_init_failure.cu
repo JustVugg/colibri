@@ -6,8 +6,15 @@ static int attempts, live_streams, fail_stream;
 static int fail_select=-1, fail_props=-1;
 static cudaError_t real_count(int *n) { return cudaGetDeviceCount(n); }
 static cudaError_t test_count(int *n) { *n=2;return cudaSuccess; }
+/* the logical device the thread was last switched to: select_ctx asks cudaGetDevice which it is on */
+static int cur_device=-1;
 static cudaError_t test_select(int device) {
-    return device==fail_select ? cudaErrorMemoryAllocation : cudaSetDevice(0);
+    if(device==fail_select) return cudaErrorMemoryAllocation;
+    cudaError_t e=cudaSetDevice(0);if(e==cudaSuccess)cur_device=device;return e;
+}
+static cudaError_t test_get(int *device) {
+    if(cur_device<0) return cudaErrorInvalidValue;   /* none yet: select_ctx switches */
+    *device=cur_device;return cudaSuccess;
 }
 static cudaError_t test_props(cudaDeviceProp *p,int device) {
     return device==fail_props ? cudaErrorMemoryAllocation : cudaGetDeviceProperties(p,0);
@@ -24,7 +31,9 @@ static cudaError_t test_destroy(cudaStream_t s) {
 #undef cudaGetDeviceProperties
 #undef cudaStreamCreateWithFlags
 #undef cudaStreamDestroy
+#undef cudaGetDevice
 #define cudaGetDeviceCount test_count
+#define cudaGetDevice test_get
 #define cudaSetDevice test_select
 #define cudaGetDeviceProperties test_props
 #define cudaStreamCreateWithFlags test_create
@@ -43,7 +52,7 @@ int main(void) {
         }
         fail_stream=0;
         for(int device=0;device<2;device++){
-            g_current_device=-1; /* force the runtime selection fault past the cache */
+            cur_device=-1; /* force the runtime selection fault: the thread on no logical device */
             fail_select=device;
             if(coli_cuda_init(ids,2)||live_streams||coli_cuda_device_count()) return 11;
             fail_select=-1;

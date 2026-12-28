@@ -14,6 +14,7 @@ Run GLM-5.2 (744B) locally on CPU with roughly 15-26 GB of RAM.
   coli mirror               Plan, stage, or verify a learned partial mirror
   coli doctor               installation and execution-plan diagnostics
   coli bench [task...]      quality benchmarks (MMLU/HellaSwag/...)
+  coli speedtest [--full]   speed test of the loaded model: a report to paste into an issue
   coli convert              convert GLM-5.2-FP8 to int4, one shard at a time
   coli build                build the engine
 
@@ -27,7 +28,7 @@ Configuration through environment variables or flags (also valid after the subco
   --topp P           adaptive expert top-p             --topk N   fixed top-k
   --ngen N           maximum response tokens           --cap N    cache slots/layer
 """
-import os, sys, subprocess, argparse, json, math, time, signal, shutil, threading, re, codecs, tempfile, textwrap, struct, shlex
+import os, sys, subprocess, argparse, json, math, time, signal, shutil, threading, re, codecs, tempfile, textwrap, struct, shlex, contextlib
 
 # input() only gets line editing and UP/DOWN history once the readline module
 # has been LOADED — without it the terminal's arrow-key escape sequences are
@@ -114,6 +115,7 @@ except ModuleNotFoundError:
 from family_registry import (FamilyConfigError, UnknownFamilyError, all_families,
                              display_for, family_by_id, family_for_config, resolve_model,
                              tuning_replay_prompt)
+import resource_plan   # the planner; its SYCL-build names for the switches (env_to_sycl) are the launcher's too
 
 _TUNE_ROTATION_PROMPT = (
     "A service has high median throughput but poor tail latency. Explain how "
@@ -133,10 +135,22 @@ _EXE = ".exe" if sys.platform == "win32" else ""
 _LIBEXEC = os.path.join(os.path.dirname(HERE), "libexec", "colibri")
 _here_colibri = os.path.join(HERE, "colibri" + _EXE)
 _here_glm = os.path.join(HERE, "glm" + _EXE)
+# A terminal bundle's engines are a package of their own (setup_components.py): COLI_ENGINE_DIR is its folder,
+# the Python tools stay beside this script.
+_ENGINE_DIR = os.environ.get("COLI_ENGINE_DIR") or ""
+if not _ENGINE_DIR and os.environ.get("COLIBRI_TERMINAL") == "1":
+    try:   # a bare `colibri serve` or `chat`: the engine package `colibri launch` installed
+        import setup_components
+        _ENGINE_DIR = setup_components.current_engine_dir() or ""
+    except Exception:
+        _ENGINE_DIR = ""
 
 if os.environ.get("COLI_ENGINE"):
     GLM = os.environ["COLI_ENGINE"]
     TOOLS = os.path.join(os.path.dirname(GLM), "tools")
+elif _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, "colibri" + _EXE)):
+    GLM = os.path.join(_ENGINE_DIR, "colibri" + _EXE)
+    TOOLS = os.path.join(HERE, "tools")
 elif os.path.exists(_here_colibri):
     GLM = _here_colibri
     TOOLS = os.path.join(HERE, "tools")
@@ -145,7 +159,10 @@ elif os.path.exists(_here_glm):
     TOOLS = os.path.join(HERE, "tools")
 else:
     GLM = os.path.join(_LIBEXEC, "colibri" + _EXE)
-    TOOLS = os.path.join(_LIBEXEC, "tools")
+    # A source checkout before its first build has no engine here but has its
+    # tools/, which `coli convert` and `coli mirror` run without the engine.
+    _here_tools = os.path.join(HERE, "tools")
+    TOOLS = _here_tools if os.path.isdir(_here_tools) else os.path.join(_LIBEXEC, "tools")
     sys.path.insert(0, _LIBEXEC)   # so `import resource_plan`, `doctor`, `openai_server` still resolve
 
 # No invented default: a path from whoever's machine this was written on is worse than
@@ -311,6 +328,14 @@ def is_decision_model(model):
     except (FamilyConfigError, UnknownFamilyError, OSError, TypeError, ValueError):
         return False
 
+def is_speech_model(model):
+    """A speech-to-text checkpoint (Qwen3-ASR): served by coli serve on
+    POST /v1/audio/transcriptions, never chatted with."""
+    try:
+        return resolve_model(model).descriptor.modality == "speech"
+    except (FamilyConfigError, UnknownFamilyError, OSError, TypeError, ValueError):
+        return False
+
 # What bounds the tokens a decision engine reads, and the variable that moves it.
 DECISION_LENGTH = {
     "laya": ("at most its checkpoint's max_len per question", "COLI_LAYA_MAX_LEN"),
@@ -347,6 +372,14 @@ def decision_refusal(family):
             f"(choice, score, noul) with {answers} and does not chat.\n"
             f"  Start it with: coli serve --model <dir>   (or coli web for the chat, its System One page)\n"
             f"  then POST /v1/systemone (docs/systemone.md, \"Decision engines\")")
+
+
+def speech_refusal(family):
+    """What every chatting command says about a speech-to-text model, and where to go."""
+    return (f"{C.yel}{family.display_name} is a speech-to-text model:{C.r} it writes down audio "
+            f"and does not chat.\n"
+            f"  Start it with: coli serve --model <dir>\n"
+            f"  then POST /v1/audio/transcriptions with the audio as `file` (multipart/form-data)")
 
 def image_banner_line(model):
     """Banner line of an image model: name, what it does, bytes on disk. Sizes
@@ -479,6 +512,16 @@ def engine_for(model):
     if family.id == "glm":
         return GLM
     name = family.engine_artifact
+    if _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, name + _EXE)):
+        return os.path.join(_ENGINE_DIR, name + _EXE)
+    if os.environ.get("COLIBRI_TERMINAL") == "1":   # a CUDA package carries one engine: the model's is in another
+        try:
+            import setup_components
+            found = setup_components.find_engine(name)
+        except Exception:
+            found = None
+        if found:
+            return found
     local = os.path.join(HERE, name + _EXE)
     return local if os.path.exists(local) else os.path.join(_LIBEXEC, name + _EXE)
 
@@ -509,8 +552,8 @@ def need_model(model, engine=None):
     # import may keep in a separate checkpoint.
     require_model(model, file=None)
     tokenizer = "tokenizer.json"
-    if is_image_model(model) or is_decision_model(model):
-        # a decision checkpoint keeps it in tokenizer/ (Laya)
+    if is_image_model(model) or is_decision_model(model) or is_speech_model(model):
+        # a decision checkpoint keeps it in tokenizer/ (Laya); Qwen3-ASR's is vocab.json
         try:
             resolved = resolve_model(model)
             tokenizer = resolved.descriptor.tokenizer_file
@@ -598,11 +641,87 @@ def cuda_device_order(env):
     return env
 
 
+def v4_gguf_checkpoint(model):
+    """A model directory tools/gguf_import.py made (its gguf.json names the GGUF), not a
+    safetensors checkpoint."""
+    return bool(model) and os.path.isfile(os.path.join(os.path.expanduser(str(model)), "gguf.json"))
+
+
+def apply_backend_recipes(env, arch, model=None):
+    """The measured defaults of the DeepSeek V4, V4.1 and GLM-5.3 expert tiers, for the
+    backend the launch ends up on. env_for_engine calls this once --gpu, --vram and
+    --auto-tier have set COLI_CUDA and COLI_VULKAN, and before a measured profile: before
+    the flags, `--gpu auto` or a planned CUDA tier went without the CUDA recipe and
+    `--gpu none` under an inherited COLI_CUDA=1 kept it (#3235)."""
+    # The engines read these opt-outs as "starts with 0" (vk_tier.c). With the tier off
+    # nothing here applies; with its host pool off (COLI_VK_TIER_HOST=0, or
+    # COLI_VK_TIER_EXCLUSIVE=0, without which there is no pool) V4 keeps its RAM cache,
+    # which the 22 slots give up for the pool, and the CPU has no pool pairs to share, so
+    # it keeps the normal team and its probe, as it does with COLI_VK_HYBRID=0.
+    def off(name):
+        return env.get(name, "").startswith("0")
+    tier = not off("COLI_VK_TIER")
+    pool = tier and not off("COLI_VK_TIER_HOST") and not off("COLI_VK_TIER_EXCLUSIVE")
+    # DeepSeek V4.1 and GLM-5.3 streaming on the CUDA tier: the CPU computes the host pool's expert
+    # pairs while the card computes its own, so on a hybrid CPU every physical core helps once the pairs
+    # are handed out as they come (COLI_VK_HYBRID_SCHED=dynamic), and a few promotions a forward move a
+    # partial host pool's hot experts onto the card (COLI_VK_TIER_PROMOTE_PARTIAL=4), with a decode
+    # row's pool pairs split with the card (COLI_VK_HYBRID_SPLIT=512). Measured on an i5-13500 (6 P + 8
+    # E cores), an RTX PRO 4000 24 GB and 64 GB, six 256-token turns (t116): V4.1 4.6-5.4 -> 12.4-13.5
+    # tok/s, GLM-5.3 Flash 5.6-6.4 -> 9.2-9.6. Qwen3.8, mostly on the card, lost 10-40% with the whole
+    # team, so the others keep theirs. Each is a default: a variable the user set wins.
+    # The partial promotions on Vulkan too: its tier copies a victim down by the copy engine where uploads
+    # are staged (a card without Resizable BAR; with it the tier keeps them off by itself). GLM-5.3 Flash
+    # on that RTX PRO 4000, four 300-token answers a serve, two serves a side alternated (t326): decode
+    # 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, 10-12% from the second answer, the prompt the same.
+    if tier and arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") != "1" \
+            and env.get("COLI_VULKAN") != "0":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+    # DeepSeek V4 Flash on the CUDA tier, the same recipe: its engine sizes its RAM cache before the tier
+    # starts and gives none of it back, so the tier's host pool held 40-92 experts in 0.5-0.8 GiB and the
+    # promotions had nothing to move. The cache at its least (COLI_V4_EXPERT_SLOTS=22: the 16 pins and the 6
+    # routed) leaves the pool the RAM (6015 experts in 38.75 GiB). UD-IQ1_S on that RTX PRO 4000 with 62 GB,
+    # four 300-token answers a serve, two serves a side alternated (t331): prompt 16.0-22.9 -> 19.2-28.0
+    # tok/s; decode the first answer 5.90-6.08 -> 5.12-5.14, the fourth 6.38-6.69 -> 7.07-7.08 (the
+    # promotions place the hot experts as a conversation goes; on average over the four 6.26-6.59 against
+    # 6.27-6.29). On Vulkan the same lost (prompt 15.4-19.3 -> 13.8-16.1, decode 6.14-6.31 -> 5.27-5.79), so
+    # the cache keeps its size there. A safetensors checkpoint keeps it too: its routed experts go
+    # through the RAM cache to the prompt's expert bank and the decode mirrors, with no host pool to
+    # leave the RAM to, so the cap only shrank the cache (an RTX 5080 with 94 GB, --ram 80, five
+    # 3.3k-token turns: 133 slots a layer -> 22, hit 77% -> 37%, a warm turn 18.4 -> 23.3 s).
+    if tier and arch == "deepseek_v4" and env.get("COLI_CUDA") == "1":
+        if pool and v4_gguf_checkpoint(model):
+            env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
+    if tier and arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
+        if pool and not off("COLI_VK_HYBRID") and env.get("COLI_OMP_TEAM_AUTO") \
+                and not env.get("COLI_NO_OMP_TUNE"):
+            from resource_plan import (performance_core_count, physical_cpu_count, bound_team,
+                                       cgroup_cpu_quota, allowed_cpu_count)
+            perf, phys = performance_core_count(), physical_cpu_count()
+            if perf and phys and perf < phys:
+                env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
+                env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
+                # the team as measured: omp_tune.h's probe would see the E-cores' slower region
+                # and take them out again
+                env.pop("COLI_OMP_TEAM_AUTO", None)
+
+
 def env_for_engine(a, arch, plan=None):
     if arch == "glm":
         return env_for(a)
-    explicit_env = set(os.environ)
-    env = cuda_device_order(os.environ.copy())
+    if getattr(a, "adapter", None):
+        sys.exit(f"{C.yel}--adapter:{C.r} LoRA adapters run on the GLM-5.2 family only for now, "
+                 f"not {family_by_id(arch).display_name}")
+    # On a SYCL build the switches have their SYCL names (COLI_SYCL=1, SYCL_EXPERT_GB, COLI_SYCL_CHAIN ...): this
+    # function thinks in the registry's names, and hands the engine the SYCL ones again at its end.
+    sycl_engine = launch_is_sycl(a)
+    environ = resource_plan.env_from_sycl(os.environ) if sycl_engine else os.environ
+    explicit_env = set(environ)
+    env = cuda_device_order(dict(environ))
     env.pop(_PROFILE_CAP_ENV,None)
     env.pop(_PLAN_CAP_ENV,None)
     family=family_by_id(arch)
@@ -614,6 +733,7 @@ def env_for_engine(a, arch, plan=None):
         sys.exit(f"{C.yel}--ctx does not apply to {family.display_name}:{C.r} a decision model reads "
                  f"{reads} ({knob} overrides it)")
     if getattr(a,"ram",0): explicit_env.add("RAM_GB")
+    platform_engine_env(a, env)
     # OMP_NUM_THREADS for the sister engines that do not size their own team.
     #
     # #805 set this from physical cores "on every platform" -- but only inside
@@ -650,47 +770,8 @@ def env_for_engine(a, arch, plan=None):
             env.setdefault("OMP_DYNAMIC", "FALSE")
             if sys.platform != "win32":
                 env.setdefault("OMP_PROC_BIND", "close")
-                env.setdefault("OMP_PLACES", "cores")
-    # DeepSeek V4.1 and GLM-5.3 streaming on the CUDA tier: the CPU computes the host pool's expert
-    # pairs while the card computes its own, so on a hybrid CPU every physical core helps once the pairs
-    # are handed out as they come (COLI_VK_HYBRID_SCHED=dynamic), and a few promotions a forward move a
-    # partial host pool's hot experts onto the card (COLI_VK_TIER_PROMOTE_PARTIAL=4), with a decode
-    # row's pool pairs split with the card (COLI_VK_HYBRID_SPLIT=512). Measured on an i5-13500 (6 P + 8
-    # E cores), an RTX PRO 4000 24 GB and 64 GB, six 256-token turns (t116): V4.1 4.6-5.4 -> 12.4-13.5
-    # tok/s, GLM-5.3 Flash 5.6-6.4 -> 9.2-9.6. Qwen3.8, mostly on the card, lost 10-40% with the whole
-    # team, so the others keep theirs. Each is a default: a variable the user set wins.
-    # The partial promotions on Vulkan too: its tier copies a victim down by the copy engine where uploads
-    # are staged (a card without Resizable BAR; with it the tier keeps them off by itself). GLM-5.3 Flash
-    # on that RTX PRO 4000, four 300-token answers a serve, two serves a side alternated (t326): decode
-    # 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, 10-12% from the second answer, the prompt the same.
-    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") != "1" and env.get("COLI_VULKAN") != "0":
-        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
-    # DeepSeek V4 Flash on the CUDA tier, the same recipe: its engine sizes its RAM cache before the tier
-    # starts and gives none of it back, so the tier's host pool held 40-92 experts in 0.5-0.8 GiB and the
-    # promotions had nothing to move. The cache at its least (COLI_V4_EXPERT_SLOTS=22: the 16 pins and the 6
-    # routed) leaves the pool the RAM (6015 experts in 38.75 GiB). UD-IQ1_S on that RTX PRO 4000 with 62 GB,
-    # four 300-token answers a serve, two serves a side alternated (t331): prompt 16.0-22.9 -> 19.2-28.0
-    # tok/s; decode the first answer 5.90-6.08 -> 5.12-5.14, the fourth 6.38-6.69 -> 7.07-7.08 (the
-    # promotions place the hot experts as a conversation goes; on average over the four 6.26-6.59 against
-    # 6.27-6.29). On Vulkan the same lost (prompt 15.4-19.3 -> 13.8-16.1, decode 6.14-6.31 -> 5.27-5.79), so
-    # the cache keeps its size there.
-    if arch == "deepseek_v4" and env.get("COLI_CUDA") == "1":
-        env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
-        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
-        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
-    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
-        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
-        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
-        if env.get("COLI_OMP_TEAM_AUTO") and not env.get("COLI_NO_OMP_TUNE"):
-            from resource_plan import (performance_core_count, physical_cpu_count, bound_team,
-                                       cgroup_cpu_quota, allowed_cpu_count)
-            perf, phys = performance_core_count(), physical_cpu_count()
-            if perf and phys and perf < phys:
-                env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
-                env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
-                # the team as measured: omp_tune.h's probe would see the E-cores' slower region
-                # and take them out again
-                env.pop("COLI_OMP_TEAM_AUTO", None)
+                from resource_plan import omp_places   # the performance cores first
+                env.setdefault("OMP_PLACES", omp_places())
     env["NGEN"] = str(ngen_for(a, family=arch))
     if a.temp is not None: env["COLI_TEMP"] = str(a.temp)
     # SNAP is how every engine but GLM learns its model directory. env_for()
@@ -712,7 +793,7 @@ def env_for_engine(a, arch, plan=None):
     # gained a RAM budget in #855; the qwen36 and qwen38 gateways turn it into
     # the positional cache cap, so they must receive the flag even though the
     # engine gets that cap.
-    if arch in ("deepseek_v4", "deepseek_v41", "kimi", "glm53", "olmoe", "mimo", "qwen36", "qwen38"):
+    if arch in ("deepseek_v4", "deepseek_v41", "hy4_flash", "kimi", "glm53", "olmoe", "mimo", "qwen36", "qwen38"):
         if a.ram: env["RAM_GB"] = str(a.ram)
     if arch == "glm53":
         # Expert workers: env_for() wires these for glm; glm53 goes through
@@ -782,11 +863,20 @@ def env_for_engine(a, arch, plan=None):
                 if not dsv4_cuda_available(a.model):
                     sys.exit(f"{C.yel}--gpu needs the CUDA build:{C.r} {dsv4_cuda_build_hint()}")
             elif not cuda_binary(engine_for_gpu_check(a)):
+                missing = gpu_runtime_unresolved(engine_for_gpu_check(a))
+                if missing:
+                    hint = (" (an Intel GPU build: `coli setup --backend sycl` keeps the oneAPI library "
+                            "folders it needs, or source /opt/intel/oneapi/setvars.sh)"
+                            if missing.startswith("libsycl") else "")
+                    sys.exit(f"{C.yel}--gpu: the engine links {missing}, which the loader does not "
+                             f"find{C.r}{hint}")
                 sys.exit(f"{C.yel}--gpu needs a GPU build:{C.r} the engine binary has no CUDA or Vulkan backend")
             env["COLI_CUDA"] = "1"
             if gpu != "auto":
                 env["COLI_GPUS"] = gpu
-            env.setdefault("CUDA_DENSE", "1")
+            # No CUDA_DENSE here: only colibri.c reads it (env_for() sets it for GLM), and
+            # in another engine's environment coli_env_check() counts it as a variable that
+            # engine does not read, which COLI_ENV_STRICT=1 refuses (#3246).
     if vram and gpu != "none":
         vulkan_tier_hint = "a Vulkan build sizes its expert tier with COLI_VK_TIER_GB"
         if arch == "deepseek_v4":
@@ -800,7 +890,8 @@ def env_for_engine(a, arch, plan=None):
                       else "the engine binary is CPU-only"))
         env["COLI_CUDA"] = "1"
         env["CUDA_EXPERT_GB"] = str(vram)
-    if getattr(a, "auto_tier", False) and family.modality in ("image", "decision"):
+    recipes_applied = False
+    if getattr(a, "auto_tier", False) and family.modality in ("image", "decision", "speech"):
         # The tier plan places experts and KV state; an image or decision model
         # has neither, and build_plan would stop on "no safetensors shards".
         print(f"  {C.dim}[PLAN] --auto-tier has nothing to place for "
@@ -817,7 +908,7 @@ def env_for_engine(a, arch, plan=None):
                 # --gpu on a Vulkan build names Vulkan devices: no CUDA tier, and the
                 # plan sizes the device the engine opens
                 plan=build_plan(a.model,ram,ctx,[] if vulkan else devices,vram,policy=a.policy,
-                                kv_slots=requested_kv_slots(a,env),env=vulkan_plan_env(a,vulkan))
+                                kv_slots=requested_kv_slots(a,env),env=plan_env(a,env,vulkan_plan_env(a,vulkan)))
             plan_must_not_choose_omp=("OMP_NUM_THREADS" not in env
                                       and (arch == "deepseek_v4"
                                            or env.get("COLI_NO_OMP_TUNE")))
@@ -825,11 +916,14 @@ def env_for_engine(a, arch, plan=None):
             cuda_on = plan_cuda_enabled(a, arch, env)
             env=environment_for_plan(plan,env,cuda_enabled=cuda_on)
         except (OSError,ValueError,json.JSONDecodeError) as error:
-            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}")
+            sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}{plan_context_hint(a,env,vulkan,plan)}")
         # Outside the try on purpose: this only prints, and a display helper
         # that stumbled inside it would be reported as "invalid resource plan"
         # and take the launch down with it.
-        if not cuda_on: report_unapplied_vram_tier(plan, gpu_off_by_request)
+        if not cuda_on:
+            try: vk_build = vulkan_binary(engine_for_gpu_check(a))
+            except Exception: vk_build = False   # it only chooses the words
+            report_unapplied_vram_tier(plan, gpu_off_by_request, vk_build, env_flag_on(env, "COLI_VULKAN"))
         if plan_must_not_choose_omp:
             # environment_for_plan supplies the physical-core default used by
             # the other engines. V4 deliberately computes logical CPUs minus
@@ -839,6 +933,10 @@ def env_for_engine(a, arch, plan=None):
             # a team.
             env.pop("OMP_NUM_THREADS",None)
             env.pop("COLI_OMP_TEAM_AUTO",None)
+        # the recipes before the measured profile: it overrides what it measured, and the
+        # hybrid schedule still sees the default team it is a default for
+        apply_backend_recipes(env, arch, getattr(a, "model", None))
+        recipes_applied = True
         if not getattr(a, "no_tune_profile", False):
             from autotune import load_profile
             profile=load_profile(plan,a.model,engine_for(a.model))
@@ -848,6 +946,8 @@ def env_for_engine(a, arch, plan=None):
                 gain=100.0*profile["gain"]
                 print(f"  {C.dim}[TUNE] applied measured profile · +{gain:.1f}% "
                       f"calibration throughput{C.r}",file=sys.stderr)
+    if not recipes_applied:
+        apply_backend_recipes(env, arch, getattr(a, "model", None))
     # Kimi's CUDA path is gated on K3_CUDA, not COLI_CUDA. --gpu / --vram /
     # auto-tier write COLI_CUDA=1 after proving the build; without this copy
     # the flag was accepted and the experts still stayed on the CPU.
@@ -856,7 +956,14 @@ def env_for_engine(a, arch, plan=None):
             env["K3_CUDA"] = "0"
         elif env.get("COLI_CUDA") == "1" and "K3_CUDA" not in explicit_env:
             env["K3_CUDA"] = "1"
-    return env
+    # Intel NPU lane (docs/intel-npu.md): explicit request only, as --xdna for glm in env_for.
+    # Only the inkling engine has it; any other one is told rather than left to ignore it.
+    if getattr(a, "npu", False):
+        if arch == "inkling": env["COLI_NPU"] = "1"
+        else: print(f"[NPU] requested, but the lane covers Inkling-2 GGUF models only, not {arch}: "
+                    "continuing on the normal path", file=sys.stderr)
+    if getattr(a, "npu_stats", False) and arch == "inkling": env["COLI_NPU_STATS"] = "1"
+    return resource_plan.env_to_sycl(env) if sycl_engine else env
 
 def dsv4_cuda_available(model=None):
     # Windows loads the tier as a runtime DLL next to the engine; Linux links
@@ -923,10 +1030,15 @@ def cuda_binary(engine=None):
     if sys.platform == "linux":
         try:
             linked=subprocess.run(["ldd",engine],capture_output=True,text=True,timeout=3)
-            # Detect both CUDA (libcudart) and HIP (libamdhip64) builds.
-            return any(("libcudart" in line or "libamdhip64" in line) and "not found" not in line
-                       for line in linked.stdout.splitlines())
+            # Detect CUDA, HIP and SYCL builds.
+            if any(("libcudart" in line or "libamdhip64" in line or "libsycl" in line) and "not found" not in line
+                   for line in linked.stdout.splitlines()):
+                return True
         except (OSError,subprocess.SubprocessError): return False
+        # the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package): it opens the driver by name
+        try:
+            with open(engine,"rb") as f: return b"libcuda.so.1" in f.read()
+        except OSError: return False
     if sys.platform == "win32":
         # Windows CUDA_DLL/HIP_DLL hosts never link the GPU runtime directly:
         # the engine LoadLibrary's its backend (backend_loader.c). The host
@@ -943,6 +1055,19 @@ def cuda_binary(engine=None):
         if not expected: return False
         return os.path.exists(os.path.join(os.path.dirname(engine),expected))
     return False
+
+def gpu_runtime_unresolved(engine):
+    """The GPU runtime library `engine` links but the loader cannot find (Linux), or None.
+    cuda_binary() reads such a build as CPU-only, rightly: it does not start. A SYCL
+    build's libsycl is found only once the oneAPI environment is sourced."""
+    if sys.platform != "linux" or not engine or not os.path.exists(engine): return None
+    try:
+        linked=subprocess.run(["ldd",engine],capture_output=True,text=True,timeout=3)
+    except (OSError,subprocess.SubprocessError): return None
+    for line in linked.stdout.splitlines():
+        if "not found" in line and any(lib in line for lib in ("libcudart","libamdhip64","libsycl")):
+            return line.split()[0]
+    return None
 
 def vulkan_binary(engine=None):
     """Was `engine` (default: the GLM binary) built with the Vulkan backend (VK=1)?
@@ -999,6 +1124,40 @@ def vulkan_plan_env(a, vulkan):
     elif vulkan: vulkan_gpu_env(env,a.gpu)
     return env
 
+def q38_sycl_hybrid_expected(a, env):
+    """Will qwen38's SYCL defaults apply (qwen38.c: the qualified hybrid where the FP8 tier streams to Data Center GPU
+    Max cards)? What the gateway can see of the engine's own conditions: qwen38 on the card (--gpu other than none, or
+    COLI_CUDA=1; --gpu none is the CPU whatever COLI_CUDA says), a SYCL engine, every Intel GPU a Max, the native FP8
+    checkpoint (no gguf.json, no int4 or low-bit sidecar the engine would attach, Q38_NATIVE_FP8 on), no explicit
+    COLI_CUDA_CHAIN=1 or Q38_DN_GPU=1, COLI_PLATFORM_DEFAULTS not 0."""
+    model=getattr(a,"model",None)
+    if not model or (env.get("COLI_PLATFORM_DEFAULTS") or "").strip()=="0": return False
+    try:
+        if resolve_model(model).descriptor.id!="qwen38": return False
+    except Exception: return False
+    gpu=getattr(a,"gpu",None)
+    env=resource_plan.env_from_sycl(env)
+    if gpu=="none" or not (gpu is not None or env.get("COLI_CUDA")=="1"): return False
+    if env.get("COLI_CUDA_CHAIN")=="1" or env.get("Q38_DN_GPU")=="1" or (env.get("Q38_NATIVE_FP8") or "").strip()=="0": return False
+    if os.path.exists(os.path.join(model,"gguf.json")): return False
+    if os.path.isdir(os.path.join(model,"experts-int4g64")) and (env.get("Q38_EXPERT_INT4") or "").strip()!="0": return False
+    # a low-bit expert sidecar (qwen38_core.h's q38_expert_lowbit_wanted: Q38_EXPERT_LOWBIT named, or Q38_EXPERT_INT2
+    # other than 0): the engine computes from it, its FP8 tier does not start and the table does not apply
+    if (env.get("Q38_EXPERT_LOWBIT") or "").strip() or (env.get("Q38_EXPERT_INT2") or "").strip() not in ("","0"): return False
+    try: engine=engine_for(model)
+    except Exception: return False
+    return sycl_binary(engine) and intel_max_cards_only()
+
+def plan_env(a, env, base=None):
+    """The environment build_plan prices with: base as it is (None: the process's own, as before; a caller that
+    already gives build_plan an environment of its own passes it here) unless qwen38's SYCL defaults will leave the
+    MTP head off (q38_sycl_hybrid_expected) and nobody set Q38_MTP -- then base with Q38_MTP=0, so the plan does not
+    price a head the engine does not load. Nothing else changes, and nothing is written into this process's
+    environment or the engine's (the engine takes 0 from its own table)."""
+    priced = os.environ if base is None else base
+    if (env.get("Q38_MTP") or "").strip() or (priced.get("Q38_MTP") or "").strip(): return base
+    return dict(priced, Q38_MTP="0") if q38_sycl_hybrid_expected(a, env) else base
+
 def resource_request(a, env):
     from family_registry import default_context
     resolved=resolve_model(a.model) if getattr(a,"model",None) else None
@@ -1013,7 +1172,7 @@ def resource_request(a, env):
         try: return float(v)
         except ValueError: return 0.0  # "auto": the planner sizes it; the engine reads the string itself
     ram=a.ram or num(env.get("RAM_GB",0))
-    vram=a.vram or num(env.get("CUDA_EXPERT_GB",0))
+    vram=a.vram or num(cuda_env(env,"CUDA_EXPERT_GB",0))
     gpu=a.gpu
     if gpu is None:
         gpu=env.get("COLI_GPUS",env.get("COLI_GPU","auto"))
@@ -1022,10 +1181,121 @@ def resource_request(a, env):
     return ram,ctx,devices,vram
 
 
+# Data Center GPU Max (Ponte Vecchio): the PCI ids of Intel's i915 driver (1.25 DKMS: 0x0b69, 0x0b6e, 0x0bd0, 0x0bd4-0x0bdb)
+# and the rest of the 0x0bd0-0x0bdb range
+PVC_DEVICE_IDS=frozenset({"0x0b69","0x0b6e"} | {f"0x0bd{d}" for d in "0123456789ab"})
+
+def intel_max_cards_only(sysfs="/sys/class/drm"):
+    """True when this host has Intel GPUs and every one is a Data Center GPU Max card: read from sysfs
+    (card*/device/vendor and device), no device opened. False where sysfs is missing (not Linux)."""
+    found=False
+    try: names=sorted(os.listdir(sysfs))
+    except OSError: return False
+    for name in names:
+        if not name.startswith("card") or not name[4:].isdigit(): continue
+        dev=os.path.join(sysfs,name,"device")
+        try:
+            with open(os.path.join(dev,"vendor")) as f: vendor=f.read().strip().lower()
+            with open(os.path.join(dev,"device")) as f: device=f.read().strip().lower()
+        except OSError: continue
+        if vendor!="0x8086": continue
+        if device not in PVC_DEVICE_IDS: return False
+        found=True
+    return found
+
+def saved_sycl_runtime():
+    """The oneAPI library folders `coli setup` kept for a SYCL engine (setup.json's sycl_lib_dirs) put in
+    front of LD_LIBRARY_PATH (setup_sycl.apply_saved_runtime), so this process's ldd checks and every
+    engine it starts find libsycl without setvars.sh. Linux only; nothing without such a setup."""
+    if sys.platform!="linux": return False
+    try:
+        import setup_flow, setup_sycl
+        return setup_sycl.apply_saved_runtime(os.environ, setup_sycl.read_saved_config(setup_flow.config_path()))
+    except Exception:   # a setup that cannot be read changes nothing here
+        return False
+
+def sycl_binary(engine):
+    """Was `engine` built with the SYCL backend (links libsycl)? Linux only, from ldd, as cuda_binary."""
+    if not engine or not os.path.exists(engine) or sys.platform!="linux": return False
+    try:
+        linked=subprocess.run(["ldd",engine],capture_output=True,text=True,timeout=3)
+        return any("libsycl" in line and "not found" not in line for line in linked.stdout.splitlines())
+    except (OSError,subprocess.SubprocessError): return False
+
+def launch_is_sycl(a):
+    """Is the engine this launch runs a SYCL build (an Intel card)? Then its switches are COLI_SYCL=1, COLI_SYCL_* and
+    SYCL_* in what the launcher sets and prints; a CUDA or HIP build keeps COLI_CUDA*. False where no engine is known."""
+    try:
+        return sycl_binary(engine_for_gpu_check(a))
+    except Exception:
+        return False
+
+def cuda_env(env, name, default=None):
+    """env[name], in the registry's name, whether the environment holds it as that or as the SYCL build's name."""
+    value = env.get(name)
+    return value if value is not None else env.get(resource_plan.sycl_env_name(name), default)
+
+def qwen36_35b_a3b_shape(model):
+    """Is `model` (a directory) the Qwen3.6 MoE the slot measurement was made on: model_type qwen3_5_moe(_text),
+    hidden 2048, 256 experts? Other models of the qwen36 family keep the generic default."""
+    try:
+        with open(os.path.join(model,"config.json"),encoding="utf-8") as f: c=json.load(f)
+    except (OSError,ValueError,TypeError): return False
+    t=c.get("text_config") if isinstance(c.get("text_config"),dict) else c
+    return (t.get("model_type") or c.get("model_type")) in ("qwen3_5_moe_text","qwen3_5_moe") and \
+           t.get("hidden_size")==2048 and t.get("num_experts")==256
+
+def qwen36_on_max(a, env):
+    """The measured case of the platform's serving defaults: the Qwen3.6 MoE measured (qwen36_35b_a3b_shape) on the
+    card (--gpu other than none, or COLI_CUDA=1; --gpu none is the CPU whatever COLI_CUDA says) with a SYCL engine on
+    a host whose Intel GPUs are all Data Center GPU Max cards; never under COLI_PLATFORM_DEFAULTS=0, as the engine's
+    measured defaults."""
+    if (env.get("COLI_PLATFORM_DEFAULTS") or "").strip()=="0": return False
+    model=getattr(a,"model",None)
+    if not model: return False
+    try:
+        if resolve_model(model).descriptor.id!="qwen36": return False
+    except Exception: return False
+    gpu=getattr(a,"gpu",None)
+    if gpu=="none" or not (gpu is not None or cuda_env(env,"COLI_CUDA")=="1"): return False
+    if not qwen36_35b_a3b_shape(model): return False
+    try: engine=engine_for(model)
+    except Exception: return False
+    return sycl_binary(engine) and intel_max_cards_only()
+
+def platform_kv_slots(a, env):
+    """The measured default the platform gives --kv-slots, or None: 8 in the measured case (qwen36_on_max) -- one
+    engine a card serving several users: 207 tok/s at eight requests against 79 for one, every text the request's
+    alone (campaign records M4, H10, M5). With more than one slot the engine drafts nothing and keeps no prompt-end
+    snapshot, parks nothing and reuses no attention-only prefix: one request alone lost 0-4 % on the prompts tried."""
+    return 8 if qwen36_on_max(a, env) else None
+
+# the Level Zero runtime's memory pool every Qwen3.6 measurement on Max cards ran with (an expert's device allocations
+# pooled: warm start 11.5 -> 3.9 s with nothing else changed, campaign record h4-load); read by the runtime when it
+# starts, so the gateway sets it (the engine cannot know the card before the runtime reads it)
+L0_POOL = "1;32M;device:4M,4,256M"
+
+def platform_engine_env(a, env):
+    """The platform's defaults for the environment of every engine the gateway starts in the measured case
+    (qwen36_on_max): the runtime's memory pool, unless either of its two names is set already (the runtime reads
+    UR_L0_USM_ALLOCATOR first, so filling it in would override a value set under the older name)."""
+    if qwen36_on_max(a, env):
+        names=("UR_L0_USM_ALLOCATOR","SYCL_PI_LEVEL_ZERO_USM_ALLOCATOR")
+        if not any((env.get(k) or "").strip() for k in names):
+            for k in names: env[k]=L0_POOL
+
 def requested_kv_slots(a, env):
+    """--kv-slots: as given; else COLI_KV_SLOTS; else the platform's measured default (platform_kv_slots); else 1.
+    serve, plan, doctor, tune and the engine's environment all take it from here. A command without the option
+    (chat, run, tui) starts an engine of one conversation and plans for one."""
+    if not hasattr(a,"kv_slots"): return 1
     value=getattr(a,"kv_slots",None)
-    if value is None: value=int(env.get("COLI_KV_SLOTS","1"))
-    return value
+    if value is not None: return value
+    raw=env.get("COLI_KV_SLOTS")
+    if raw is None or not str(raw).strip(): return platform_kv_slots(a,env) or 1
+    try: return int(raw)
+    except (TypeError,ValueError):
+        raise ValueError(f"invalid COLI_KV_SLOTS={raw!r}: expected an integer")
 
 def plan_cuda_enabled(a, arch, env):
     """Should --auto-tier apply the VRAM tier that `coli plan` printed?
@@ -1049,7 +1319,7 @@ def plan_cuda_enabled(a, arch, env):
     below says. `--gpu none` (COLI_CUDA=0) is still the off switch, and an
     explicit --gpu/--vram has already proved the build before we get here.
     """
-    value = env.get("COLI_CUDA")
+    value = cuda_env(env, "COLI_CUDA")
     if value == "1": return True      # --gpu / --vram validated the build above
     if value == "0": return False     # --gpu none, or the user set it by hand
     # DeepSeek V4 links its tier differently on each platform, so it has its own
@@ -1058,12 +1328,18 @@ def plan_cuda_enabled(a, arch, env):
     return cuda_binary(engine_for_gpu_check(a))
 
 
-def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
+def report_unapplied_vram_tier(plan, gpu_off_by_request=False, vulkan_build=False, vulkan_on=False):
     """Say so when a real VRAM tier from the plan is not going into the launch.
 
     After plan_cuda_enabled() there are only two ways to get here, and the user
     can act on exactly one of them, so the notice says which: the GPU was turned
     off by request, or the engine binary has no GPU backend to turn on.
+
+    A Vulkan build is neither: the plan's tier is CUDA's, and the Vulkan engine
+    sizes its own on the device it opens (vk_tier.c, its [VK] tier line says how
+    much). With COLI_VULKAN on there is nothing to say; without it, the one thing
+    to do is to turn it on. #3436's Radeon 780M was told to rebuild with CUDA=1
+    while its Vulkan engine ran on the device.
 
     Being told matters because `coli plan` and `coli doctor` print the VRAM tier
     as part of the plan and --auto-tier is documented as applying that plan. In
@@ -1083,15 +1359,56 @@ def report_unapplied_vram_tier(plan, gpu_off_by_request=False):
         return
     if not devices or budget <= 0:
         return
+    if vulkan_build and vulkan_on and not gpu_off_by_request:
+        return
     where = ", ".join(f"{d['index']}:{d.get('name') or 'GPU'}" for d in devices)
     why = ("--gpu none turns the GPU off, so the tier is not applied. Drop it "
            "to use the plan as printed."
            if gpu_off_by_request else
+           "the engine is a Vulkan build and COLI_VULKAN is not on. --gpu auto (or "
+           "COLI_VULKAN=1) runs it on the device, whose expert tier sizes itself there."
+           if vulkan_build else
            "the engine binary has no GPU backend, so there is nothing to apply "
            "it with. Rebuild the engine with CUDA=1 to use it.")
     print(f"  {C.yel}[PLAN] the plan's VRAM tier is not being applied{C.r}\n"
           f"  {C.dim}{budget / GB:.1f} GB on {where} stays unused: {why}{C.r}",
           file=sys.stderr)
+
+
+def env_flag_on(env, name):
+    """An engine's integer switch (COLI_VULKAN, ...): on when it reads as a number other than 0."""
+    try: return int((env.get(name) or "0").strip()) != 0
+    except ValueError: return False
+
+
+def plan_context_hint(a, env, vulkan, plan):
+    """For a plan that left the expert cache no slot a layer (Qwen3.8 does not start so): the
+    largest --ctx whose plan leaves one on this machine as it is now (the refused plan's RAM,
+    disk and devices), as lines to add to the refusal; "" when the plan has its slot, or when
+    nothing can be said. #3436: Qwen4-35B-A3B at --ctx 128000 on a 29 GB box was refused with
+    no context named that would start."""
+    try:
+        from resource_plan import GB, build_plan, largest_context, plan_has_cache_slot
+        if not plan or plan_has_cache_slot(plan):
+            return ""
+        ram, ctx, devices, vram = resource_request(a, env)
+        same = dict(policy=a.policy, kv_slots=requested_kv_slots(a, env), env=vulkan_plan_env(a, vulkan),
+                    available_memory=plan["memory"]["available_bytes"],
+                    available_disk=plan["tiers"]["disk"]["available_bytes"],
+                    gpus=[{k: v for k, v in d.items() if k not in ("reserve_bytes", "usable_bytes")}
+                          for d in plan["tiers"]["vram"]["devices"]])
+        fit = largest_context(lambda c: build_plan(a.model, ram, c, [] if vulkan else devices, vram, **same), ctx)
+        r = plan["tiers"]["ram"]
+        room = (f"the {r['budget_bytes'] / GB:.1f} GB of RAM the plan has now "
+                f"({r['dense_bytes'] / GB:.1f} GB of it the dense part)")
+        if fit:
+            return (f"\n  {ctx} tokens of context take {r['sequence_state_bytes'] / GB:.1f} GB of conversation "
+                    f"state: in {room} the expert cache gets no slot.\n  --ctx {fit} is the most that starts "
+                    f"now; closing what else holds the RAM gives more.")
+        return (f"\n  not even 4096 tokens of context leave the expert cache a slot in {room}: "
+                f"close what else holds the RAM, or take a smaller model.")
+    except Exception:      # only words for the refusal: never a second error in its place
+        return ""
 
 
 def env_for(a):
@@ -1164,6 +1481,10 @@ def env_for(a):
     # Explicit request only. Absent flag => variable absent => engine default,
     # which is the current path. Never set from discovery or from a plan.
     if getattr(a, "xdna", False): e["COLI_XDNA"]="1"
+    # The Intel NPU lane (docs/intel-npu.md) covers Inkling-2 only: say so rather than ignore it.
+    if getattr(a, "npu", False):
+        print("[NPU] requested, but the lane covers Inkling-2 GGUF models only: "
+              "continuing on the normal path", file=sys.stderr)
     if getattr(a, "cluster_workers", None): e["CLUSTER_WORKERS"] = a.cluster_workers
     if getattr(a, "cluster_coordinator", None): e["CLUSTER_COORDINATOR"] = a.cluster_coordinator
     if a.ram:  e["RAM_GB"]=str(a.ram)
@@ -1174,6 +1495,7 @@ def env_for(a):
                                                         # COLI_TEMP, non TEMP: ROCm e Windows leggono $TEMP come dir temporanea (#509)
     if a.repin: e["REPIN"]=str(a.repin)
     if a.ctx: e["CTX"]=str(a.ctx)
+    if getattr(a, "adapter", None): e["ADAPTER"]=os.path.abspath(os.path.expanduser(a.adapter))
     if a.auto_tier:
         from resource_plan import build_plan, environment_for_plan, format_bytes
         vulkan=vulkan_gpu(a,"glm")
@@ -1195,7 +1517,7 @@ def env_for(a):
         try:
             ram,ctx,devices,vram=resource_request(a,e)
             plan=build_plan(a.model,ram,ctx,[] if vulkan else devices,vram,policy=a.policy,
-                            kv_slots=requested_kv_slots(a,e),env=vulkan_plan_env(a,vulkan))
+                            kv_slots=requested_kv_slots(a,e),env=plan_env(a,e,vulkan_plan_env(a,vulkan)))
         except (OSError,ValueError,json.JSONDecodeError) as error:
             sys.exit(f"{C.yel}invalid resource plan:{C.r} {error}")
         has_cuda=cuda_binary()
@@ -1245,7 +1567,7 @@ def env_for(a):
         # CUDA_* sizing vars).
         # COLI_VULKAN=1 is a backend choice too (coli setup's, on a card the CUDA
         # DLL does not run on): CUDA does not stack on it unasked.
-        if (sys.platform == "win32" and a.gpu is None and not a.vram
+        if ((sys.platform == "win32" or os.environ.get("COLIBRI_TERMINAL") == "1") and a.gpu is None and not a.vram
                 and e.get("COLI_CUDA") != "0"
                 and str(e.get("COLI_VULKAN","")).strip() in ("","0")):
             if cuda_binary():
@@ -1267,7 +1589,7 @@ def env_for(a):
                     ram,ctx,devices,vram_req = resource_request(a, e)
                     try:
                         plan=build_plan(a.model,ram,ctx,devices,vram_req,policy=a.policy,
-                                        kv_slots=requested_kv_slots(a,e))
+                                        kv_slots=requested_kv_slots(a,e),env=plan_env(a,e))
                         planned=environment_for_plan(plan,e,cuda_enabled=True)
                         # no automatic team under COLI_NO_OMP_TUNE, as with --auto-tier
                         if "OMP_NUM_THREADS" not in e and e.get("COLI_NO_OMP_TUNE"):
@@ -1743,7 +2065,7 @@ def cmd_plan(a):
         if ctx<1: raise ValueError("--ctx must be positive")
         if a.vram<0: raise ValueError("--vram cannot be negative")
         plan=build_plan(a.model,ram,ctx,devices,vram,policy=a.policy,
-                        kv_slots=requested_kv_slots(a,os.environ))
+                        kv_slots=requested_kv_slots(a,os.environ),env=plan_env(a,os.environ))
     except (OSError, ValueError, json.JSONDecodeError) as error:
         sys.exit(f"{C.yel}cannot create resource plan:{C.r} {error}")
     if a.json:
@@ -1753,8 +2075,37 @@ def cmd_plan(a):
     print(textwrap.indent(format_plan(plan),"  "))
     print()
 
+def sycl_doctor_checks(a, engine, report):
+    """`coli doctor --gpu` with a SYCL engine: the Level Zero checks `coli setup` ends with
+    (setup_sycl.level_zero_checks: the cards listed, a kernel on each, the engine's first forward
+    with this model), their rows added to the report. Progress on stderr. Linux only."""
+    import setup_flow, setup_sycl
+    gpus=setup_flow.parse_gpus(a.gpu)
+    env=dict(os.environ, COLI_COLOR="0", PYTHONUNBUFFERED="1")
+    log=setup_flow.log_path("check-sycl")
+    coli=os.path.realpath(__file__)
+    args=["web","--model",os.path.abspath(a.model),"--gpu",gpus,"--auto-tier"]
+    if a.ctx: args+=["--ctx",str(a.ctx)]
+    def forward(devices):
+        return setup_sycl.check_forward(coli,args,devices,gpus,env,log,
+            stop=lambda port: subprocess.run([sys.executable,coli,"stop","--port",str(port)],capture_output=True,
+                                             timeout=120,env=env,stdin=subprocess.DEVNULL))
+    print("Level Zero checks on the Intel card (the SYCL backend)",file=sys.stderr,flush=True)
+    rows=setup_sycl.level_zero_checks(os.path.dirname(engine),gpus,env=env,forward=forward,log_path=log,
+                                      say=lambda line: print(line,file=sys.stderr,flush=True))
+    report["checks"].extend(rows)
+    if setup_sycl.checks_failed(rows): report["status"]="error"
+    return report
+
 def cmd_doctor(a):
     from doctor import exit_code, format_doctor, run_doctor
+    if not a.model and a.gpu not in (None,"none"):
+        # `coli doctor --gpu` after `coli setup`: the model the setup configured
+        try:
+            import setup_flow, setup_sycl
+            a.model=(setup_sycl.read_saved_config(setup_flow.config_path()) or {}).get("model_dir")
+        except Exception:
+            pass
     if not a.model:
         report={"schema_version":1,"status":"error","model":None,
                 "mode":"deep" if a.deep else "standard",
@@ -1769,6 +2120,8 @@ def cmd_doctor(a):
         if ctx<1: raise ValueError("--ctx must be positive")
         if ram<0: raise ValueError("--ram cannot be negative")
         if vram<0: raise ValueError("--vram cannot be negative")
+        # doctor.py plans from this process's environment and starts no engine: plan_env's one value goes there
+        if plan_env(a,os.environ) is not None: os.environ.setdefault("Q38_MTP","0")
     except ValueError as error:
         report={"schema_version":1,"status":"error","model":os.path.abspath(a.model) if a.model else None,
                 "mode":"deep" if a.deep else "standard",
@@ -1802,6 +2155,12 @@ def cmd_doctor(a):
         engine_error=engine_error,
         mirror_dir=os.environ.get("COLI_MODEL_MIRROR"),
     )
+    if a.gpu not in (None,"none") and engine_error is None and sycl_binary(engine):
+        try:
+            report=sycl_doctor_checks(a,engine,report)
+        except Exception as error:   # a check that cannot run is a failed check, not a traceback
+            report["checks"].append({"id":"gpu.sycl","status":"fail","summary":str(error)})
+            report["status"]="error"
     print(json.dumps(report,indent=2) if a.json else format_doctor(report))
     return exit_code(report)
 
@@ -1822,7 +2181,7 @@ def cmd_tune(a):
         # sizes the device env_for_engine/env_for open
         vulkan=vulkan_gpu(a,resolve_model(a.model).descriptor.id)
         plan=build_plan(a.model,ram,ctx,[] if vulkan else devices,vram,policy=a.policy,
-                        kv_slots=requested_kv_slots(a,os.environ),env=vulkan_plan_env(a,vulkan))
+                        kv_slots=requested_kv_slots(a,os.environ),env=plan_env(a,os.environ,vulkan_plan_env(a,vulkan)))
     except (OSError,ValueError,json.JSONDecodeError) as error:
         sys.exit(f"{C.yel}cannot create tuning plan:{C.r} {error}")
     a.auto_tier=True
@@ -1834,7 +2193,7 @@ def cmd_tune(a):
     # family it then mis-dispatched.
     family=resolve_model(a.model).descriptor
     arch=family.id
-    if family.modality in ("image","decision"):
+    if family.modality in ("image","decision","speech"):
         sys.exit(f"{C.yel}coli tune measures text engines;{C.r} {family.display_name} has no "
                  f"expert cache or decode loop to tune")
     if not family.has_gateway_adapter:
@@ -1842,6 +2201,8 @@ def cmd_tune(a):
     engine=engine_for(a.model)
     need_model(a.model,engine)
     base_env=(env_for_engine(a,arch,plan=plan) if arch!="glm" else env_for(a))
+    held=tune_sweep_holds(arch,plan,base_env)
+    base_env={**base_env,**held}
     # Prompts have to use the engine's own template: GLM's [gMASK]<sop>
     # markers are ordinary text to every other tokenizer. Sibling engines keep
     # one serve process alive per candidate and alternate these prompts; this
@@ -1863,7 +2224,11 @@ def cmd_tune(a):
         active=min(a.repeats,len(prompts))
         print(f"  persistent rotation: {a.tokens} tokens · {a.repeats} request(s) "
               f"per candidate · {active} distinct prompt(s)")
-    print("  only quality-preserving scheduling knobs are eligible\n")
+    print("  only quality-preserving scheduling knobs are eligible")
+    if held:
+        print("  held still for the sweep on a card: "+", ".join(f"{k}={v}" for k,v in held.items())
+              +" (lookup drafts and expert promotion change the tokens from one run to the next)")
+    print()
     try:
         explicit_resources={key for key in ("RAM_GB","K3_EXPERT_GB")
                             if key in os.environ}
@@ -1896,21 +2261,40 @@ def cmd_tune(a):
               f"{100*a.min_gain:.1f}% gain and safety gates")
     print(f"  profile: {path}\n")
 
-def run_via_gateway(a, family, engine, prompt):
-    """coli run for a family the gateway drives (Qwen3.8 and the others without a one-shot
-    adapter, #2189): the private server coli chat starts, on a free port, one streamed
-    turn printed as it comes, then the server stopped."""
-    import socket, urllib.request, urllib.error
+def tune_sweep_holds(arch, plan, env):
+    """What a tuning sweep on a card has to hold still for qwen36, as the variables to set
+    (the user's own setting of either is left alone): {} for another engine or a CPU plan.
+
+    The sweep disqualifies a candidate whose tokens differ from the baseline's. On a card
+    two things change this engine's tokens from one run to the next with no knob touched
+    (measured on an Arc Pro B60, the tune's own prompt through the gateway at temperature 0):
+    the lookup drafts, whose checks of three or more rows do not keep plain decoding's
+    bits on SYCL yet, and the promotion of experts from the host into the card between
+    requests, where a moved expert computes other bits. With both off, two requests of one
+    prompt gave the same text. The profile the sweep writes applies to a run with both on;
+    what it ranks is the scheduling knobs, which is what it is for."""
+    if arch != "qwen36" or not plan.get("tiers", {}).get("vram", {}).get("devices"):
+        return {}
+    sycl = resource_plan.plan_is_sycl(plan)   # an Intel card: its names, as the engine is handed them
+    return {(resource_plan.sycl_env_name(key) if sycl else key): value
+            for key, value in (("COLI_LOOKUP", "0"), ("COLI_CUDA_CHAIN_PROMOTE", "0"))
+            if key not in env and resource_plan.sycl_env_name(key) not in env}
+
+@contextlib.contextmanager
+def private_gateway(a, family, engine, kv_slots=None):
+    """The private server coli chat starts, on a free local port, with the engine's own
+    environment (env_for_engine: --gpu, --ram, --auto-tier, as coli serve has them):
+    yields (base URL, model id) once it answers, and stops it on the way out."""
     from family_registry import default_model_id
     resolved=resolve_model(a.model); arch=family.id
     model_id=default_model_id(resolved)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1",0)); port=probe.getsockname()[1]
+    port=free_local_port()
     base=f"http://127.0.0.1:{port}"
     import openai_server
     cmd=[sys.executable,openai_server.__file__,"--model",a.model,"--engine",engine,"--arch",arch,
          "--model-id",model_id,"--host","127.0.0.1","--port",str(port),"--max-tokens",str(serve_max_tokens(a))]
-    if a.cap is not None: cmd+=["--cap",str(a.cap)]
+    if getattr(a,"cap",None) is not None: cmd+=["--cap",str(a.cap)]
+    if kv_slots: cmd+=["--kv-slots",str(kv_slots)]
     p=subprocess.Popen(cmd,env=env_for_engine(a,arch))
     try:
         sp=Spinner(f"loading {model_id}…"); sp.start()
@@ -1922,14 +2306,33 @@ def run_via_gateway(a, family, engine, prompt):
         else:
             sp.stop(); sys.exit(f"timed out loading {model_id}")
         sp.stop()
+        yield base, model_id
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=10)
+            except subprocess.TimeoutExpired: p.kill()
+
+def run_via_gateway(a, family, engine, prompt):
+    """coli run for a family the gateway drives (Qwen3.8 and the others without a one-shot
+    adapter, #2189): the private server coli chat starts, on a free port, one streamed
+    turn printed as it comes, then the server stopped."""
+    import urllib.request, urllib.error
+    arch=family.id
+    with private_gateway(a, family, engine) as (base, model_id):
         request={"model":model_id,"messages":[{"role":"user","content":prompt}],"stream":True,
-                 "max_tokens":ngen_for(a,interactive=True,family=family)}
+                 "max_tokens":ngen_for(a,interactive=True,family=family),
+                 "stream_options":{"include_usage":True}}   # exact completion_tokens in the last chunk
         if getattr(a,"effort",None): request["reasoning_effort"]=a.effort
         if getattr(a,"think",None) is not None: request["enable_thinking"]=a.think
         elif arch in CHAT_THINK_OFF: request["enable_thinking"]=False
         req=urllib.request.Request(base+"/v1/chat/completions",data=json.dumps(request).encode(),
                                    headers={"Content-Type":"application/json"})
         think_open=False
+        # the footer of coli chat (gen_stats): the answer's tokens, the time from the request to the
+        # last token, tok/s, and the first token's wait; before it a `coli run` through the gateway
+        # printed no speed at all, and every measurement had to read the engine's own log
+        reply=[]; exact_tokens=None; t0=time.time(); first=None; interrupted=False
         try:
             with urllib.request.urlopen(req) as r:
                 for raw in r:
@@ -1938,6 +2341,9 @@ def run_via_gateway(a, family, engine, prompt):
                     if line[6:]=="[DONE]": break
                     try: ev=json.loads(line[6:])
                     except ValueError: continue
+                    usage=ev.get("usage")
+                    if isinstance(usage,dict) and isinstance(usage.get("completion_tokens"),int):
+                        exact_tokens=usage["completion_tokens"]
                     for ch in ev.get("choices",[]):
                         d=ch.get("delta",{})
                         rtxt=d.get("reasoning_content")
@@ -1946,24 +2352,35 @@ def run_via_gateway(a, family, engine, prompt):
                             sys.stdout.write(rtxt); sys.stdout.flush()
                         txt=d.get("content")
                         if txt:
+                            if first is None: first=time.time()
+                            reply.append(txt)
                             if think_open: think_open=False; sys.stdout.write(C.r+"\n")
                             sys.stdout.write(txt); sys.stdout.flush()
                 else:
                     sys.exit("\nthe server closed the generation stream before completion")
         except KeyboardInterrupt:
-            pass
+            interrupted=True
         except urllib.error.HTTPError as e:
             try: detail=json.loads(e.read().decode("utf-8","replace")).get("error",{}).get("message","")
             except Exception: detail=""
             sys.exit(f"\n{C.yel}the server rejected the request: HTTP {e.code}{C.r} {detail}")
         sys.stdout.write((C.r if think_open else "")+"\n"); sys.stdout.flush()
-    finally:
-        if p.poll() is None:
-            p.terminate()
-            try: p.wait(timeout=10)
-            except subprocess.TimeoutExpired: p.kill()
+        footer=run_stats_footer(a, "".join(reply), time.time()-t0, exact_tokens,
+                                None if first is None else first-t0, interrupted)
+        if footer: print(f"  {C.dgray}└─ {footer}{C.r}", file=sys.stderr)
+
+def run_stats_footer(a, reply_text, elapsed, exact_tokens=None, first_token=None, interrupted=False):
+    """coli run's footer: the chat's statistics (render_gen_stats, --stats / COLI_CHAT_STATS)
+    and the first token's wait in full mode; '' when the mode is off."""
+    mode=chat_stats_mode(a)
+    body=render_gen_stats(gen_stats(reply_text, elapsed, exact_tokens, interrupted), mode)
+    if body and mode=="full" and first_token is not None:
+        body+=f" · first token {first_token:.2f}s"
+    return body
 
 def cmd_run(a):
+    if is_speech_model(a.model):   # before the engine check: building it would not make it chat
+        sys.exit(speech_refusal(resolve_model(a.model).descriptor))
     need_model(a.model)
     family=resolve_model(a.model).descriptor
     if getattr(a, "image", None) and family.modality != "image":
@@ -2056,6 +2473,13 @@ def server_probe(base, api_key=None, timeout=1.5):
     except Exception:
         return None
 
+def free_local_port():
+    """A port free on 127.0.0.1 now, for a private gateway: the fixed :8000 could be another
+    coli serve, which the loading probe would then attach to (#3373)."""
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0)); return probe.getsockname()[1]
+
 def server_restarting(base, api_key=None, timeout=1.5):
     """Is the coli serve at `base` starting its engine again? Its /health answers 503
     "restarting" while it does (openai_server.keep_engine, #2290): server_probe sees no
@@ -2123,6 +2547,7 @@ CHAT_COMMANDS = {
     "file":   "PATH       a text file or a PDF, read here, its text sent with your next message",
     "decide": "a | b | c  System One mode: score the options instead of generating; no options returns to chat",
     "reset": "            start the conversation again",
+    "benchmark": "[full]     speed test of this model, fixed prompts: a report to paste into an issue",
     "help":  "            this list",
     "quit":  "            leave (also :q)",
 }
@@ -2242,9 +2667,10 @@ def chat_brio(a, base, model_id, msgs, question, options, w):
 # Families whose template thinks by default but that coli chat starts with thinking
 # OFF. On a model that streams its experts from disk at about 1 tok/s, the default
 # reasoning of MiMo-V2.6's template is minutes of tokens before the first word of the
-# answer, and a terminal that shows a spinner for that long looks hung. The API and
-# the web keep the template's default; here `--think` turns it on.
-CHAT_THINK_OFF = {"mimo"}
+# answer, and a terminal that shows a spinner for that long looks hung. Ergo's template
+# thinks by default too, over 1.1T streamed parameters. The API and the web keep the
+# template's default; here `--think` turns it on.
+CHAT_THINK_OFF = {"mimo", "ergo"}
 
 def server_arch(base, api_key=None, timeout=1.5):
     """The family a coli serve runs, from /health; None when it does not say."""
@@ -2323,6 +2749,10 @@ def chat_attached(a, base, model_id):
                 preload += ("\n\n" if preload else "") + block
                 print(f"  {C.dim}  it goes with your next message{C.r}\n")
             continue
+        if name == "benchmark":
+            if print_speedtest(base, getattr(a,"api_key",None), rest.strip()=="full", command="/benchmark in coli chat"):
+                print(f"  {C.dim}the test used the engine's cache: your next message reads this conversation again{C.r}\n")
+            continue
         if name == "reset":
             msgs=[]; brio_options=[]; compaction_seen=None; preload=""
             print(f"  {C.dim}✦ new conversation{C.r}\n"); continue
@@ -2357,6 +2787,7 @@ def chat_attached(a, base, model_id):
         # --------------------------------------------------------------------
         payload = message_with_images(msg)
         if payload is None: continue          # percorso sbagliato: gia' detto
+        attached = preload   # given back if this turn is rejected or dropped (#3374)
         if preload:   # --file and /file: the documents go with this message
             if isinstance(payload, str): payload = preload + "\n\n" + payload
             else: payload = [{"type":"text","text":preload}] + payload
@@ -2447,7 +2878,10 @@ def chat_attached(a, base, model_id):
                 detail=""
             print(f"\n  {C.yel}[the server rejected the request: HTTP {e.code}"
                   f"{' — '+detail if detail else ''}]{C.r}")
-            msgs.pop(); continue                      # la richiesta non è mai partita: togli il turno e riprova
+            msgs.pop()                                # la richiesta non è mai partita: togli il turno e riprova
+            if attached:
+                preload = attached; print(f"  {C.dim}  the attached file is kept for your next message{C.r}")
+            continue
         except OSError as e:
             sp.stop()
             print(f"\n  {C.yel}[server unreachable: {e}]{C.r}"); break
@@ -2460,7 +2894,10 @@ def chat_attached(a, base, model_id):
         elif not interrupted and not stream_done and finish is None:
             print(f"  {C.yel}[stream closed before the response finished]{C.r}")
         if reply: msgs.append({"role":"assistant","content":"".join(reply)})
-        else: msgs.pop()                              # turno vuoto: non sporcare la history
+        else:
+            msgs.pop()                                # turno vuoto: non sporcare la history
+            if attached:
+                preload = attached; print(f"  {C.dim}  the attached file is kept for your next message{C.r}")
         el=time.time()-t0
         footer=render_gen_stats(gen_stats("".join(reply), el, exact_tokens, interrupted), chat_stats_mode(a))
         if footer: print(f"\r  {C.dgray}└─ {footer}{C.r}")
@@ -3034,7 +3471,8 @@ def image_settings(a, info):
         except ImageRequestError as error: sys.exit(f"{C.yel}--size: {error}{C.r}")
         problem = check_size(width, height, info)
         if problem: sys.exit(f"{C.yel}--size: {problem}{C.r}")
-    steps = getattr(a, "steps", None) or info["default_steps"]
+    steps = getattr(a, "steps", None)
+    if steps is None: steps = info["default_steps"]   # --steps 0 is the user's, and check_steps refuses it (#3488)
     problem = check_steps(steps)
     if problem: sys.exit(f"{C.yel}--steps: {problem}{C.r}")
     seed = getattr(a, "seed", None)
@@ -3333,8 +3771,9 @@ def cmd_tui(a):
     from family_registry import default_model_id
     model_id = default_model_id(resolved)
     import openai_server
+    port = free_local_port(); private = f"http://127.0.0.1:{port}"
     cmd = [sys.executable, openai_server.__file__, "--model", a.model, "--engine", engine, "--arch", arch,
-           "--model-id", model_id, "--host", "127.0.0.1", "--port", "8000", "--max-tokens", str(serve_max_tokens(a))]
+           "--model-id", model_id, "--host", "127.0.0.1", "--port", str(port), "--max-tokens", str(serve_max_tokens(a))]
     if a.cap is not None: cmd += ["--cap", str(a.cap)]
     if a.api_key: cmd += ["--api-key", a.api_key]
     log_path = os.path.join(tempfile.gettempdir(), "colibri-tui-server.log")
@@ -3346,9 +3785,9 @@ def cmd_tui(a):
         for _ in range(1800):
             if p.poll() is not None:
                 sp.stop(); sys.exit(f"{model_id} server exited while loading: see {log_path}")
-            if server_probe("http://127.0.0.1:8000", a.api_key, timeout=1.0):
+            if server_probe(private, a.api_key, timeout=1.0) == model_id:
                 sp.stop()
-                code = run_tui(a, "http://127.0.0.1:8000")
+                code = run_tui(a, private)
                 print(f"  {C.dim}the server's log: {log_path}{C.r}")
                 sys.exit(code)
             time.sleep(1)
@@ -3398,6 +3837,8 @@ def cmd_chat(a):
                   f"{'image' if wants_images else 'text'} model: starting a private engine{C.r}")
         elif getattr(a,"attach",None):
             sys.exit(f"--attach: no coli serve answering at {base} (start one with: coli serve --model <dir>)")
+    if is_speech_model(a.model):   # before the engine check: building it would not make it chat
+        sys.exit(speech_refusal(resolve_model(a.model).descriptor))
     need_model(a.model)
     resolved=resolve_model(a.model); family=resolved.descriptor
     arch=family.id
@@ -3430,9 +3871,10 @@ def cmd_chat(a):
         # change); absent stays absent, and openai_server translates the
         # missing flag per model arch (cap_for_arch, #379: non-glm gets the
         # legacy 8, an explicit value -- 0 included -- passes verbatim).
+        port=free_local_port(); private=f"http://127.0.0.1:{port}"
         cmd=[sys.executable,openai_server.__file__,"--model",a.model,
              "--engine",engine,"--arch",arch,"--model-id",model_id,
-             "--host","127.0.0.1","--port","8000","--max-tokens",
+             "--host","127.0.0.1","--port",str(port),"--max-tokens",
              str(serve_max_tokens(a))]
         if a.cap is not None: cmd+=["--cap",str(a.cap)]
         if a.api_key: cmd+=["--api-key",a.api_key]
@@ -3442,9 +3884,9 @@ def cmd_chat(a):
             for _ in range(1800):
                 if p.poll() is not None:
                     sp.stop(); sys.exit(f"{model_id} server exited while loading")
-                if server_probe("http://127.0.0.1:8000",a.api_key,timeout=1.0):
+                if server_probe(private,a.api_key,timeout=1.0)==model_id:
                     sp.stop()
-                    chat_attached(a,"http://127.0.0.1:8000",model_id)
+                    chat_attached(a,private,model_id)
                     return
                 time.sleep(1)
             sp.stop(); sys.exit(f"timed out loading {model_id}")
@@ -3766,6 +4208,11 @@ def cmd_serve(a):
         sys.exit(f"{family.display_name}: gateway adapter is not wired")
     engine=engine_for(a.model)
     need_model(a.model,engine)
+    if getattr(a,"kv_slots",None) is None:
+        a.kv_slots=requested_kv_slots(a,os.environ)
+        if a.kv_slots>1 and not (os.environ.get("COLI_KV_SLOTS") or "").strip():
+            print(f"coli serve: --kv-slots {a.kv_slots}, the measured default for this model on Data Center GPU Max "
+                  "cards (--kv-slots N, COLI_KV_SLOTS=N or COLI_PLATFORM_DEFAULTS=0 to choose)",file=sys.stderr)
     if a.kv_slots>family.limits.max_kv_slots:
         sys.exit(f"{arch} currently supports at most {family.limits.max_kv_slots} KV slot(s)")
     # pidfile: cosi' `coli stop` spegne tutto con un comando, senza pkill a mano.
@@ -3874,47 +4321,80 @@ def cmd_cluster_coordinator(a):
     from cluster import serve
     serve(a.host, a.port, a.stale_after, a.allowed_host)
 
+def wait_for_listen(p, host, port):
+    """True once host:port accepts a connection, False if process `p` exits first."""
+    import socket
+    while p.poll() is None:
+        try:
+            socket.create_connection((host, port), timeout=1).close(); return True
+        except OSError:
+            time.sleep(1)
+    return False
+
+def cluster_register_first(coordinator, node, register):
+    """The first registration, retried while the coordinator starts; one line, not a
+    traceback, when it never answers or refuses the token (#3375)."""
+    for delay in (1, 2, 4, 8, 16, None):
+        try:
+            return register(coordinator, node)
+        except OSError as error:
+            if delay is None or getattr(error, "code", None) in (401, 403):   # a refused token stays refused
+                sys.exit(f"coli cluster worker: cannot register with the coordinator at "
+                         f"{coordinator}: {error} (is it running, and is COLI_CLUSTER_TOKEN "
+                         f"the coordinator's?)")
+            time.sleep(delay)
+
 def cmd_cluster_worker(a):
     engine=need_worker_model(a.model)
     coordinator=a.coordinator or os.environ.get("CLUSTER_COORDINATOR")
     host=a.advertise_host or os.environ.get("CLUSTER_ADVERTISE_HOST", "127.0.0.1")
     node_id=a.node_id or f"{host}:{a.port}"
     stop_heartbeat=threading.Event()
-    if coordinator:
-        from cluster import heartbeat, register
-        node={"node_id":node_id, "host":host, "port":a.port, "role":"expert", "layers":a.layers}
-        register(coordinator, node)
-        def keep_registered():
-            while not stop_heartbeat.wait(10):
-                try: heartbeat(coordinator, node_id)
-                except OSError:
-                    # a restarted coordinator has an empty registry and refuses the
-                    # heartbeat of a node it does not know: register again
-                    try: register(coordinator, node)
-                    except OSError: pass
-        threading.Thread(target=keep_registered, name="colibri-cluster-heartbeat", daemon=True).start()
     glm53 = resolve_model(a.model).descriptor.id == "glm53"
     e=env_for_engine(a,"glm53") if glm53 else env_for(a)
     e.update({"EXPERT_WORKER":"1", "CLUSTER_WORKER_PORT":str(a.port),
               "COLI_MMAP":os.environ.get("COLI_MMAP", "1")})
     print(f"  {C.dim}[CLUSTER] expert worker · {host}:{a.port} · layers {a.layers}{C.r}")
-    try:
-        # cap_for_launch, not a.cap: --cap defaults to None and str(None) is the
-        # literal "None", which the engine's argument parser refuses with
-        # `cache/layer: expected a whole number, got "None"` -- so the worker
-        # could only ever start with an explicit --cap (#1452). Fallback 0 is
-        # what the other GLM launch sites pass: the engine resolves its own cap
-        # when the argument is zero.
-        if glm53:
-            # glm53 takes only the cache/layer cap positionally (every number
-            # is read as a cap), and the model from --model; its expert bits
-            # come from the checkpoint.
-            return subprocess.call([engine,str(cap_for_launch(a.cap,e,0)),
-                                    "--model",os.path.abspath(a.model)],env=e)
-        return subprocess.call([engine,str(cap_for_launch(a.cap,e,0)),
-                                str(a.ebits),str(a.dbits)],env=e)
-    finally:
-        stop_heartbeat.set()
+    # cap_for_launch, not a.cap: --cap defaults to None and str(None) is the
+    # literal "None", which the engine's argument parser refuses with
+    # `cache/layer: expected a whole number, got "None"` -- so the worker
+    # could only ever start with an explicit --cap (#1452). Fallback 0 is
+    # what the other GLM launch sites pass: the engine resolves its own cap
+    # when the argument is zero.
+    if glm53:
+        # glm53 takes only the cache/layer cap positionally (every number
+        # is read as a cap), and the model from --model; its expert bits
+        # come from the checkpoint.
+        cmd=[engine,str(cap_for_launch(a.cap,e,0)),"--model",os.path.abspath(a.model)]
+    else:
+        cmd=[engine,str(cap_for_launch(a.cap,e,0)),str(a.ebits),str(a.dbits)]
+    if not coordinator:
+        return subprocess.call(cmd,env=e)
+    from cluster import heartbeat, register
+    node={"node_id":node_id, "host":host, "port":a.port, "role":"expert", "layers":a.layers}
+    def keep_registered():
+        while not stop_heartbeat.wait(10):
+            try: heartbeat(coordinator, node_id)
+            except OSError:
+                # a restarted coordinator has an empty registry and refuses the
+                # heartbeat of a node it does not know: register again
+                try: register(coordinator, node)
+                except OSError: pass
+    with subprocess.Popen(cmd,env=e) as p:
+        try:
+            # Registered before it listens, a worker still loading is discovered by a
+            # serve that cannot reach it and skips it (#3375).
+            bind = e.get("CLUSTER_WORKER_BIND") or ""
+            if not wait_for_listen(p, "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind, a.port):
+                return p.returncode
+            cluster_register_first(coordinator, node, register)
+            threading.Thread(target=keep_registered, name="colibri-cluster-heartbeat", daemon=True).start()
+            return p.wait()
+        except BaseException:
+            p.kill()                       # as subprocess.call does: no engine outlives the CLI
+            raise
+        finally:
+            stop_heartbeat.set()
 
 def _stop_proc_table(port):
     """(pid, cmdline, comm) for every process, in /proc's NUL-separated byte format.
@@ -3978,6 +4458,27 @@ def _stop_environ(pid):
     pairs=[t for t in out.split() if "=" in t and t.split("=",1)[0].replace("_","").isalnum()]
     return b"\0".join(t.encode("utf-8","replace") for t in pairs)+b"\0"
 
+def cmd_stop_all(a):
+    """`colibri stop`: the server, and the tunnel `colibri launch` opened for it."""
+    rc=cmd_stop(a)
+    try:
+        import launch
+        if launch.stop_tunnel(): print("  stopped the Cloudflare tunnel")
+    except Exception:
+        pass
+    return rc
+
+
+def cmd_gateway(a):
+    """`coli gateway`: the Ollama API (/api/chat, /api/tags, /api/pull, ...) on port 11434 in front
+    of `coli serve`, so Open WebUI and the other Ollama clients run on colibri unchanged. The
+    options are ollama_gateway.py's (`coli gateway --help`); `coli stop --port 11434` ends it
+    and the engine it started. main() hands the word over before parsing (see there); this
+    handler is for the subparser's listing in `coli --help` and a `coli gateway` typed through it."""
+    import ollama_gateway
+    ollama_gateway.main(getattr(a,"gateway_args",[]))
+
+
 def cmd_stop(a):
     """Shut down a running `coli serve` AND its engine — one command, no pkill.
     The engine re-execs itself for OMP tuning, so its process is named `exe`,
@@ -3996,9 +4497,19 @@ def cmd_stop(a):
             a.port=8000
     targets={}  # pid -> descrizione
     pf=serve_pidfile(a.port)
+    stale=False
     try:
-        with open(pf) as f: pid=int(f.read().split()[0])
-        if _pid_alive(pid): targets[pid]=f"coli serve (pidfile, port {a.port})"
+        with open(pf) as f: words=f.read().split()
+        pid=int(words[0])
+        # `coli gateway` keeps the same pidfile under its port: it ends its engine child itself.
+        what="coli gateway" if words[1:2]==["gateway"] else "coli serve"
+        if _pid_alive(pid):
+            from setup_flow import pidfile_outlived_its_serve
+            stale=pidfile_outlived_its_serve(pf,pid)
+            if stale:
+                print(f"  {C.dim}the pidfile names {pid}, a process started after it: "
+                      f"not the {what} that wrote it, left alone{C.r}")
+            else: targets[pid]=f"{what} (pidfile, port {a.port})"
     except (OSError,ValueError,IndexError): pass
     process_names={"exe"}
     for family in all_families(): process_names.update(family.process_names)
@@ -4010,6 +4521,9 @@ def cmd_stop(a):
                 targets.setdefault(pid,f"engine `{comm}` (port {a.port})")
         except (OSError,PermissionError): continue
     if not targets:
+        if stale and not a.dry_run:
+            try: os.unlink(pf)
+            except OSError: pass
         print(f"  nothing running — no serve on port {a.port}, no SERVE engines"); return
     for pid,desc in targets.items(): print(f"  {'would stop' if a.dry_run else 'stopping'} {pid}: {desc}")
     if a.dry_run: return
@@ -4017,8 +4531,8 @@ def cmd_stop(a):
     # (stdin EOF -> atexit -> HEAT_FILE save). SIGTERM the launchers and
     # give them the drain window to exit on their own; engine pids left
     # behind (orphaned, no launcher) get the old treatment after.
-    launchers = [pid for pid, d in targets.items() if d.startswith("coli serve")]
-    strays   = [pid for pid, d in targets.items() if not d.startswith("coli serve")]
+    launchers = [pid for pid, d in targets.items() if d.startswith(("coli serve", "coli gateway"))]
+    strays   = [pid for pid, d in targets.items() if not d.startswith(("coli serve", "coli gateway"))]
     deadline = time.time() + 30.0
     # The serve's own stop first (_request_stop): it needs no rights on the process.
     # On Windows a SIGTERM is TerminateProcess, no drain, so it is sent only to a
@@ -4170,21 +4684,41 @@ def project_python():
     return candidate if os.path.exists(candidate) else sys.executable
 
 
-def cmd_bench(a):
-    need_model(a.model)
-    banner("bench", model=a.model)
-    # tools/eval_glm.py drives the GLM engine through a scoring protocol no
-    # sibling engine speaks; handed any other model it started the GLM engine
-    # on it, which died on "this engine requires n_group=1" (#898's shape).
-    family=resolve_model(a.model).descriptor
-    if family.id!="glm":
-        sys.exit(f"{C.yel}coli bench is not wired for {family.display_name};{C.r} "
-                 f"its harness scores the GLM-5.2/5.3 engine only")
-    # python con `tokenizers`: l'ambiente del progetto se c'e', altrimenti quello corrente
-    py = project_python()
+def bench_gap(family):
+    """Why coli bench has nothing to score `family` with, in one line, or None.
+
+    The bench reads each answer option's log-likelihood. GLM's engine computes it
+    itself (SCORE, tools/eval_glm.py); every other text family through its gateway's
+    /v1/completions prompt echo, which needs an engine that reads out every prompt
+    position from 0 and never resumes a live prefix while it does: the family's
+    logprobs_echo. Handed to the GLM engine instead, a sibling's model died on
+    "this engine requires n_group=1" (#898's shape)."""
+    if family.modality == "image":
+        return (f"{family.display_name} is an image model: coli bench scores a text model's "
+                f"answers to multiple-choice questions, and measures nothing for an image model yet")
+    if family.modality == "decision":
+        return (f"{family.display_name} is a decision model: an encoder and a decision head that "
+                f"answer typed questions with probabilities (POST /v1/systemone), with no language-model "
+                f"head to read an answer's likelihood, so coli bench measures nothing for it yet")
+    if family.id == "glm":
+        return None
+    if not family.has_gateway_adapter:
+        return (f"coli bench is not wired for {family.display_name}: the gateway it scores "
+                f"through does not serve this family")
+    if not family.capabilities.logprobs_echo:
+        return (f"coli bench is not wired for {family.display_name}: its engine "
+                f"({family.engine_artifact}) does not read out every prompt position from 0 under "
+                f"SUBMIT logprobs= (FamilyCapabilities.logprobs_echo), so its gateway answers no "
+                f"/v1/completions echo to score the options with")
+    return None
+
+def bench_tasks(a, py):
+    """The tasks to run, comma-joined, after fetching the missing datasets once."""
     tasks = ",".join(a.tasks) if a.tasks else "hellaswag,arc_challenge,mmlu"
-    # dataset mancanti -> li scarica una volta (fetch_benchmarks.py li mette in --data come JSONL)
-    missing=[t for t in tasks.split(",") if not os.path.exists(os.path.join(a.data,f"{t}.jsonl"))]
+    # dataset mancanti -> li scarica una volta (fetch_benchmarks.py li mette in --data come JSONL).
+    # smoke is the harness's own offline set: it has no file and nothing to fetch.
+    missing=[t for t in tasks.split(",")
+             if t!="smoke" and not os.path.exists(os.path.join(a.data,f"{t}.jsonl"))]
     if missing:
         print(f"  {C.dim}downloading missing datasets: {', '.join(missing)}{C.r}")
         subprocess.call([py, os.path.join(TOOLS,"fetch_benchmarks.py"),
@@ -4193,18 +4727,51 @@ def cmd_bench(a):
         # disponibili invece di passare a eval file inesistenti.
         # EN: the fetch retries on its own (#304), but if the hub stays down the bench
         # runs on the available tasks instead of handing eval nonexistent files.
-        still=[t for t in tasks.split(",") if not os.path.exists(os.path.join(a.data,f"{t}.jsonl"))]
+        still=[t for t in missing if not os.path.exists(os.path.join(a.data,f"{t}.jsonl"))]
         if still:
             tasks=",".join(t for t in tasks.split(",") if t not in still)
             print(f"  {C.yel}skipping (download failed, rerun later): {', '.join(still)}{C.r}")
             if not tasks:
                 print(f"  {C.yel}no datasets available — nothing to bench{C.r}"); sys.exit(1)
+    return tasks
+
+def cmd_bench(a):
+    # what the model is, before what it needs: an image or decision model would
+    # otherwise be told to build an engine that has nothing to score either
+    require_model(a.model, file=None)
+    banner("bench", model=a.model)
+    family=resolve_model(a.model).descriptor
+    gap=bench_gap(family)
+    if gap:
+        sys.exit(f"{C.yel}{gap}{C.r}")
+    need_model(a.model)
+    # python con `tokenizers`: l'ambiente del progetto se c'e', altrimenti quello corrente
+    py = project_python()
+    tasks = bench_tasks(a, py)
+    if family.id!="glm":
+        return bench_via_gateway(a, family, py, tasks)
     cmd=[py, os.path.join(TOOLS,"eval_glm.py"), "--glm", GLM, "--snap",a.model,
          "--tasks", tasks, "--limit", str(a.limit), "--data", a.data]
     if a.ram: cmd+=["--ram",str(a.ram)]
     e=env_for(a)
-    print(f"  {C.dim}decode is disk-bound: this takes HOURS on slow hardware. Raise --limit on faster machines.{C.r}\n")
+    print(f"  {C.dim}decode is disk-bound: this takes HOURS on slow hardware. Raise --limit on faster machines.{C.r}\n",
+          flush=True)
     sys.exit(subprocess.call(cmd, env=e))
+
+def bench_via_gateway(a, family, py, tasks):
+    """coli bench for a family scored through its gateway: the private server coli run
+    starts (the engine's environment, --gpu and the plan as coli serve has them), one KV
+    slot, every option read out in turn by tools/eval_glm.py --server, then the server
+    stopped. The harness needs no tokenizer: the gateway's echo carries the tokens."""
+    engine=engine_for(a.model)
+    need_model(a.model,engine)
+    with private_gateway(a, family, engine, kv_slots=1) as (base, model_id):
+        cmd=[py, os.path.join(TOOLS,"eval_glm.py"), "--server", base, "--model-id", model_id,
+             "--snap", a.model, "--tasks", tasks, "--limit", str(a.limit), "--data", a.data]
+        print(f"  {C.dim}each option is one prompt read out by the engine; a model streaming from disk "
+              f"takes hours. Raise --limit on faster machines.{C.r}\n", flush=True)
+        code=subprocess.call(cmd)
+    sys.exit(code)
 
 #: Le opzioni di precisione di `coli convert`: nome sulla riga di comando e
 #: default. Il parser le dichiara con default=None apposta, cosi' "l'utente
@@ -4276,6 +4843,78 @@ def convert_output_refusal(out_dir):
         return (head + f"\n  To convert shards already on disk, run the family's converter on them:\n"
                        f"      python3 tools/{family.converter} --indir {out_dir} --outdir <new dir>")
     return head + "\n  To convert into a fresh directory: coli convert --repo <hf repo> --model <new dir>"
+
+def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
+    """speedtest.run against the serve at `base`, then the report to copy and the issue link.
+    False when it refused a server on another machine before sending anything."""
+    import speedtest, webbrowser
+    print(f"  {C.dim}fixed prompts, thinking off{' · up to 32k tokens deep' if full else ''}; "
+          f"nothing leaves this machine unless you post it{C.r}")
+    try:
+        report=speedtest.run(base, api_key, full=full, load_s=load_s,
+                             progress=lambda m: print(f"  {C.dim}· {m}{C.r}", flush=True))
+    except (OSError, ValueError) as error:
+        print(f"  {C.yel}the speed test stopped:{C.r} {error}\n")
+        return not isinstance(error, speedtest.NotThisMachine)
+    print(f"\n{C.dim}──── copy from here ────{C.r}\n\n{speedtest.render(report)}\n{C.dim}──── to here ────{C.r}\n")
+    url=speedtest.issue_url(report, command)
+    if TTY and sys.stdin.isatty():
+        try: answer=input("  open a pre-filled performance issue on GitHub in your browser? [y/N] ")
+        except EOFError: answer=""
+        if answer.strip().lower() in ("y","yes"): webbrowser.open(url)
+    else:
+        print(f"  a pre-filled performance issue (nothing is sent until you submit it):\n  {url}\n")
+    return True
+
+def cmd_speedtest(a):
+    """The model a local coli serve has loaded, or --model on a server of its own for the
+    test: the same fixed prompts on every machine, and a report with nothing private in it."""
+    if a.port is None:
+        try:
+            from setup_flow import configured_port
+            a.port=configured_port(8000)
+        except Exception:
+            a.port=8000
+    base=f"http://127.0.0.1:{a.port}"
+    if server_probe(base, a.api_key):
+        banner(f"speedtest · the model on port {a.port}")
+        print_speedtest(base, a.api_key, a.full)
+        return
+    if not a.model:
+        sys.exit(f"{C.yel}no coli serve on port {a.port}.{C.r} Start your model first (coli start, or "
+                 f"coli web --model <dir>) and run this again, or pass --model <dir> to test it on "
+                 f"a server of its own")
+    need_model(a.model)
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0)); port=probe.getsockname()[1]
+    # the same `coli serve` a user runs, with this command's flags, on a free port
+    argv=sys.argv[sys.argv.index("speedtest")+1:]
+    argv=[x for i,x in enumerate(argv) if x!="--full" and not x.startswith("--port=")
+          and x!="--port" and (i==0 or argv[i-1]!="--port")]
+    banner("speedtest · a server of its own", model=a.model)
+    # the server's own lines go to a log, shown only when it fails
+    log=tempfile.NamedTemporaryFile(prefix="coli-speedtest-", suffix=".log", delete=False)
+    start=time.time()
+    p=subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", *argv, "--port", str(port)],
+                       stdout=log, stderr=subprocess.STDOUT)
+    try:
+        sp=Spinner("loading the model…"); sp.start()
+        base=f"http://127.0.0.1:{port}"
+        while not server_probe(base, a.api_key, timeout=1.0):
+            if p.poll() is not None:
+                sp.stop(); log.close()
+                with open(log.name, encoding="utf-8", errors="replace") as f: tail=f.read()[-4000:]
+                sys.exit(f"{tail}\n{C.yel}the server exited while loading{C.r} (its log: {log.name})")
+            time.sleep(1)
+        sp.stop()
+        print_speedtest(base, a.api_key, a.full, load_s=time.time()-start)
+    finally:
+        if p.poll() is None:
+            _request_stop(port)
+            try: p.wait(timeout=60)
+            except subprocess.TimeoutExpired: p.kill()
+        log.close()
 
 def cmd_import(a):
     """A GGUF already on disk -> a colibri model directory, no re-quantization.
@@ -4409,52 +5048,133 @@ def cmd_mirror(a):
     return subprocess.call(command)
 
 
-def main():
-    common=argparse.ArgumentParser(add_help=False)
-    common.add_argument("--model", default=DEF_MODEL); common.add_argument("--ram", type=int, default=0)  # 0 = auto (il motore usa l'88% della RAM disponibile)
-    common.add_argument("--auto-tier",action="store_true",help="automatically apply the RAM/VRAM plan")
-    common.add_argument("--no-tune-profile",action="store_true",
-                        help="ignore a saved measured tuning profile")
-    common.add_argument("--ctx",type=int,default=0)
-    common.add_argument("--gpu",default=None,help="auto, none, or a device list such as 0,1")
-    common.add_argument("--vram",type=float,default=0,help="total VRAM budget in GB (0=auto)")
-    common.add_argument("--policy",choices=("quality","balanced","experimental-fast"),
-                        default=os.environ.get("COLI_POLICY","quality"),
-                        help="resource policy (explicit --topk/--topp overrides warn and proceed)")
-    common.add_argument("--repin", type=int, default=0, help="adapt RAM/VRAM experts every N tokens")
+def _line_count(value):
+    """`coli logs -n`: a count of lines from the end, at least one, as the MCP logs tool
+    takes it. tail_file slices [-n:], so 0 printed the whole log and -3 all of it but
+    its first three lines."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {n}")
+    return n
+
+
+POLICIES = ("quality", "balanced", "experimental-fast")
+
+
+def _parse_env_int(name, default, opt_flag, ap):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        ap.error(f"invalid {name}={raw!r}: expected an integer (or pass {opt_flag})")
+
+
+def _parse_env_float(name, default, opt_flag, ap):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        ap.error(f"invalid {name}={raw!r}: expected a number (or pass {opt_flag})")
+    if not math.isfinite(val):
+        ap.error(f"invalid {name}={raw!r}: expected a finite number (or pass {opt_flag})")
+    return val
+
+
+def _parse_env_policy(name, default, ap):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    if raw not in POLICIES:
+        ap.error(f"invalid {name}={raw!r}: choose from {', '.join(POLICIES)}")
+    return raw
+
+
+def _make_common_parser(sub=False):
+    S = argparse.SUPPRESS
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--model", default=S if sub else DEF_MODEL)
+    p.add_argument("--ram", type=int, default=S if sub else 0)  # 0 = auto (il motore usa l'88% della RAM disponibile)
+    p.add_argument("--auto-tier", action="store_true", default=S if sub else False,
+                   help="automatically apply the RAM/VRAM plan")
+    p.add_argument("--no-tune-profile", action="store_true", default=S if sub else False,
+                   help="ignore a saved measured tuning profile")
+    p.add_argument("--ctx", type=int, default=S if sub else 0)
+    p.add_argument("--adapter", default=S if sub else None, metavar="DIR",
+                   help="LoRA adapter directory (Hugging Face PEFT or colibri-lora-v1); GLM-5.2 family, CPU builds")
+    p.add_argument("--gpu", nargs="?", const="auto", default=S if sub else None,
+                   help="auto (also --gpu alone), none, or a device list such as 0,1")
+    p.add_argument("--vram", type=float, default=S if sub else 0, help="total VRAM budget in GB (0=auto)")
+    p.add_argument("--policy", choices=POLICIES, default=S if sub else None,
+                   help="resource policy (explicit --topk/--topp overrides warn and proceed)")
+    p.add_argument("--repin", type=int, default=S if sub else 0, help="adapt RAM/VRAM experts every N tokens")
     # Explicit, default-off opt-in to the qualified native XDNA2 (Ryzen AI NPU)
     # lane. Deliberately NOT a --policy value: --policy chooses how the planner may
     # spend memory, this chooses a compute device, and a user wanting quality
     # planning ON the NPU must be able to say both. Deliberately not inferred from
     # hardware either -- the reduced-precision consequence means the user has to ask.
-    common.add_argument("--xdna", action="store_true",
-                        help="experimental: run qualified GLM operations on the AMD XDNA2 NPU "
-                             "(reduced-precision BF16 path; output may differ; unsupported "
-                             "operations use the normal path)")
+    p.add_argument("--xdna", action="store_true", default=S if sub else False,
+                   help="experimental: run qualified GLM operations on the AMD XDNA2 NPU "
+                        "(reduced-precision BF16 path; output may differ; unsupported "
+                        "operations use the normal path)")
+    # Intel NPU (OpenVINO) lane: same reasoning as --xdna -- a compute device, explicit only.
+    p.add_argument("--npu", action="store_true", default=S if sub else False,
+                   help="experimental: run Inkling-2's routed experts of prompt chunks on an "
+                        "Intel NPU through OpenVINO (reduced-precision fp16 path; output may "
+                        "differ; decode and everything else use the normal path)")
+    p.add_argument("--npu-stats", action="store_true", default=S if sub else False,
+                   help="print the NPU lane's per-turn statistics (COLI_NPU_STATS=1)")
     # Absent (None) = not explicitly set: the glm engine gets the 0 sentinel and picks
     # (8 historically; 1 on Metal+darwin+fast SSD, #379 -- an honest F_NOCACHE probe
     # measures "fast", cached in <model>/.coli_ssd), while non-glm arches get the
     # legacy 8 (openai_server.cap_for_arch). An explicit --cap N -- 0 included --
     # reaches the engine verbatim; see colibri.c's coli_resolve_cap().
-    common.add_argument("--cap", type=int, default=None, help="cache slots/layer (default: auto)")
+    p.add_argument("--cap", type=int, default=S if sub else None, help="cache slots/layer (default: auto)")
     # default None, resolved per command by ngen_for() below. 1024 is a sensible
     # safety net for a one-shot `coli run`; it is the wrong number for a session
     # where the browser shows a "max output tokens" control, because the server
     # clamps to it and the control silently does nothing above 1024 (#889).
-    common.add_argument("--ngen", type=int, default=None)  # rete di sicurezza: la fine vera la decidono gli stop token
-    common.add_argument("--topp", type=float, default=0); common.add_argument("--topk", type=int, default=0)
-    common.add_argument("--effort", choices=("minimal","low","medium","high","xhigh"),
-                        default=None)   # quanto il modello riflette prima di rispondere
+    p.add_argument("--ngen", type=int, default=S if sub else None)  # rete di sicurezza: la fine vera la decidono gli stop token
+    p.add_argument("--topp", type=float, default=S if sub else 0)
+    p.add_argument("--topk", type=int, default=S if sub else 0)
+    p.add_argument("--effort", choices=("minimal","low","medium","high","xhigh"),
+                   default=S if sub else None)   # quanto il modello riflette prima di rispondere
     # --think / --no-think: se riflettere del tutto. Spento, il prompt chiude
     # subito il blocco e la risposta arriva alla prima parola.
-    common.add_argument("--think", action="store_true", default=None)
-    common.add_argument("--no-think", dest="think", action="store_false")
-    common.add_argument("--temp", type=float, default=None)  # temperatura token (0=greedy, default 1.0+nucleus .95)
-    common.add_argument("--cluster-workers", default=os.environ.get("CLUSTER_WORKERS"),
-                        help="comma-separated expert workers, host:port,...")
-    common.add_argument("--cluster-coordinator", default=os.environ.get("CLUSTER_COORDINATOR"),
-                        help="control-plane URL used to discover expert workers")
-    ap=argparse.ArgumentParser(prog="coli", parents=[common], description="colibri — run GLM-5.2 locally")
+    p.add_argument("--think", action="store_true", default=S if sub else None)
+    p.add_argument("--no-think", dest="think", action="store_false", default=S)
+    p.add_argument("--temp", type=float, default=S if sub else None)  # temperatura token (0=greedy, default 1.0+nucleus .95)
+    p.add_argument("--cluster-workers",
+                   default=S if sub else os.environ.get("CLUSTER_WORKERS"),
+                   help="comma-separated expert workers, host:port,...")
+    p.add_argument("--cluster-coordinator",
+                   default=S if sub else os.environ.get("CLUSTER_COORDINATOR"),
+                   help="control-plane URL used to discover expert workers")
+    return p
+
+
+def _cli_modules():
+    """launch, connect and commands, or three Nones: the slim container image
+    (docker/Dockerfile.slim) carries what serving needs, not those"""
+    try:
+        import launch, connect, commands
+    except ModuleNotFoundError as error:
+        if error.name not in ("launch", "connect", "commands"):
+            raise
+        return None, None, None
+    return launch, connect, commands
+
+
+def _build_parser():
+    common_top = _make_common_parser(sub=False)
+    common = _make_common_parser(sub=True)
+    ap=argparse.ArgumentParser(prog="coli", parents=[common_top], description="colibri — run GLM-5.2 locally")
     ap.add_argument("--version", action="version", version=f"colibri {_version}")
     sub=ap.add_subparsers(dest="cmd")
     sub.add_parser("build", parents=[common]); sub.add_parser("info", parents=[common])
@@ -4486,6 +5206,9 @@ def main():
                     help="minimum fractional throughput gain required to accept a candidate")
     pt.add_argument("--profile-dir",default=None,help=argparse.SUPPRESS)
     pr=sub.add_parser("run", parents=[common]);  pr.add_argument("prompt", nargs="*")
+    pr.add_argument("--stats", choices=list(CHAT_STATS_MODES), default=None,
+                    help="statistics after the answer (a model run through the gateway): full (tokens, seconds, "
+                         "tok/s, first token), compact (tokens, tok/s), off. Default from COLI_CHAT_STATS, else full.")
     # Image models: what to draw and where to put it. Ignored by text models.
     image_flags=(("--size",dict(default=None,help="image size WxH (image models; default: the engine's)")),
                  ("--steps",dict(type=int,default=None,help="denoising steps (image models)")),
@@ -4522,9 +5245,10 @@ def main():
     ps.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     ps.add_argument("--cors-origin",action="append",default=None,
                     help="allowed browser origin, repeatable; plain values replace the default list, +ORIGIN adds to it")
-    ps.add_argument("--max-queue",type=int,default=int(os.environ.get("COLI_MAX_QUEUE","8")))
-    ps.add_argument("--queue-timeout",type=float,default=float(os.environ.get("COLI_QUEUE_TIMEOUT","300")))
-    ps.add_argument("--kv-slots",type=int,default=int(os.environ.get("COLI_KV_SLOTS","1")))
+    ps.add_argument("--max-queue",type=int,default=None)
+    ps.add_argument("--queue-timeout",type=float,default=None)
+    ps.add_argument("--kv-slots",type=int,default=None,
+                    help="KV slots (conversations at once); default COLI_KV_SLOTS, else 8 for qwen36 on Data Center GPU Max cards with a SYCL engine, else 1")
     ps.add_argument("--allowed-host",action="append",
         default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS","").split(",") if h.strip()],
         help="additional Host header accepted by the DNS-rebinding guard; repeat as needed")
@@ -4537,11 +5261,15 @@ def main():
                         default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS","").split(",") if h.strip()],
                         help="additional Host header accepted by the DNS-rebinding guard; repeat as needed")
     pworker=cluster_sub.add_parser("worker", parents=[common], help="serve disk-backed expert compute")
-    pworker.add_argument("--port",type=int,default=int(os.environ.get("CLUSTER_WORKER_PORT","9100")))
+    pworker.add_argument("--port",type=int,default=None)
     pworker.add_argument("--coordinator",default=os.environ.get("CLUSTER_COORDINATOR"))
     pworker.add_argument("--node-id",default=None); pworker.add_argument("--advertise-host",default=None)
     pworker.add_argument("--layers",default="all",help="topology label, e.g. 0-37")
     pworker.add_argument("--ebits",type=int,default=8); pworker.add_argument("--dbits",type=int,default=8)
+    pg=sub.add_parser("gateway", add_help=False,
+                      help="the Ollama API (port 11434) in front of coli serve: Open WebUI and other "
+                           "Ollama clients run on colibri unchanged (`coli gateway --help` for its options)")
+    pg.add_argument("gateway_args", nargs=argparse.REMAINDER)
     pst=sub.add_parser("stop", parents=[common], help="shut down a running coli serve and its engine")
     pst.add_argument("--port",type=int,default=None,
                      help="port of the server to stop (default 8000, or the one `coli setup` configured)")
@@ -4554,9 +5282,9 @@ def main():
                    ("--api-key",dict(default=os.environ.get("COLI_API_KEY"))),
                    ("--cors-origin",dict(action="append",default=None,
                                          help="allowed browser origin, repeatable; plain values replace the default list, +ORIGIN adds to it")),
-                   ("--max-queue",dict(type=int,default=int(os.environ.get("COLI_MAX_QUEUE","8")))),
-                   ("--queue-timeout",dict(type=float,default=float(os.environ.get("COLI_QUEUE_TIMEOUT","300")))),
-                   ("--kv-slots",dict(type=int,default=int(os.environ.get("COLI_KV_SLOTS","1")))),
+                   ("--max-queue",dict(type=int,default=None)),
+                   ("--queue-timeout",dict(type=float,default=None)),
+                   ("--kv-slots",dict(type=int,default=None)),
                    ("--allowed-host",dict(action="append",
                        default=[h.strip() for h in os.environ.get("COLI_ALLOWED_HOSTS","").split(",") if h.strip()],
                        help="additional Host header accepted by the DNS-rebinding guard; repeat as needed"))):
@@ -4589,10 +5317,20 @@ def main():
                       help="use a model already on disk instead of downloading one")
     pset.add_argument("--dir",default=None,metavar="DIR",
                       help="folder for downloaded models (default ~/colibri-models)")
-    pset.add_argument("--backend",choices=("auto","cpu","vulkan","cuda"),default=None,
+    pset.add_argument("--backend",choices=("auto","cpu","vulkan","cuda","sycl"),default=None,
                       help="engine build: auto (default) picks CUDA when the toolkit builds for the "
-                      "card, then Vulkan, then the CPU, and a build that fails falls back to the next")
+                      "card, then the SYCL backend for an Intel card (installing what it needs "
+                      "after asking), then Vulkan, then the CPU, and a build that fails falls back "
+                      "to the next")
     pset.add_argument("--no-gpu",action="store_true",help="same as --backend cpu")
+    pset.add_argument("--gpu",default=None,metavar="CARDS",
+                      help="the Intel cards the SYCL backend runs on and the setup's Level Zero "
+                      "checks test: auto (default; COLI_GPUS when set) or numbers such as 1 or 0,1, "
+                      "as coli-sycl-list numbers them")
+    pset.add_argument("--install",action="store_true",
+                      help="install what the SYCL backend needs (packages, Intel's oneAPI "
+                      "repository) without asking: every command is printed and logged; "
+                      "--yes alone installs nothing")
     pset.add_argument("--host",default=None,help="address to serve on (default 127.0.0.1)")
     pset.add_argument("--port",type=int,default=None,help="port to serve on (default 8000)")
     pset.add_argument("--ctx",type=int,default=None,metavar="TOKENS",
@@ -4609,6 +5347,9 @@ def main():
     pset.add_argument("--via-windows",choices=("auto","yes","no"),default="auto",
                       help="WSL only: download through Windows' curl.exe (auto: when it measures faster)")
     pset.add_argument("--no-verify",action="store_true",help="skip the checksum of downloaded files")
+    pset.add_argument("--no-measure",action="store_true",
+                      help="from a terminal bundle: take the first backend instead of timing the candidates "
+                           "(an integrated GPU against the CPU, Vulkan against CUDA on Windows)")
     pset.add_argument("--json",action="store_true",
                       help="machine-readable result; implies --yes and a background start")
     pstart=sub.add_parser("start",help="start what `coli setup` configured")
@@ -4620,7 +5361,8 @@ def main():
     pstatus=sub.add_parser("status",help="what is set up, whether it runs, its URLs and speed")
     pstatus.add_argument("--json",action="store_true")
     plogs=sub.add_parser("logs",help="the last lines of the background server (or install) log")
-    plogs.add_argument("-n","--lines",type=int,default=100)
+    plogs.add_argument("-n","--lines",type=_line_count,default=100,
+                       help="how many lines from the end (default 100)")
     plogs.add_argument("--install",action="store_true",help="the install log instead of the server's")
     sub.add_parser("mcp",help="Model Context Protocol server on stdio, for AI coding assistants")
     pb=sub.add_parser("bench", parents=[common]); pb.add_argument("tasks", nargs="*")
@@ -4631,6 +5373,11 @@ def main():
         _cache_root = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
     _bench_cache = os.path.join(_cache_root, "colibri", "bench")
     pb.add_argument("--data",default=_bench_cache)
+    pspeed=sub.add_parser("speedtest", parents=[common],
+                          help="speed test of the loaded model (or --model): a report to paste into an issue")
+    pspeed.add_argument("--full",action="store_true",help="also read 16k- and 32k-token prompts (takes longer)")
+    pspeed.add_argument("--port",type=int,default=None,help="the serve to test (default: 8000, or the one coli setup configured)")
+    pspeed.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     pim=sub.add_parser("import", parents=[common],
                        help="use a GGUF you already have: make a colibri model directory from it")
     pim.add_argument("gguf", help="the .gguf file (first part of a split model)")
@@ -4663,11 +5410,62 @@ def main():
     pc.add_argument("--group-size",type=int,default=None,
         help="int4 scale group size: 64 (default, group-scaled quality) or 0 (legacy per-row)")
     pc.add_argument("--no-mtp",action="store_true",help="skip the MTP head (no speculative drafts)")
-    a=ap.parse_args()
+    launch, connect, commands = _cli_modules()
+    if launch:
+        launch.add_parser(sub)
+        connect.add_parser(sub)
+        commands.add_parsers(sub)
+    return ap
+
+
+def parse_cli_args(argv=None, ap=None):
+    ap = ap or _build_parser()
+    a = ap.parse_args(argv)
+    if a.cmd in ("serve", "web"):
+        if a.max_queue is None:
+            a.max_queue = _parse_env_int("COLI_MAX_QUEUE", 8, "--max-queue", ap)
+        if a.queue_timeout is None:
+            a.queue_timeout = _parse_env_float("COLI_QUEUE_TIMEOUT", 300.0, "--queue-timeout", ap)
+        # Leave an omitted value to requested_kv_slots once the engine and cards are known.
+        if a.kv_slots is None and os.environ.get("COLI_KV_SLOTS", "").strip():
+            a.kv_slots = _parse_env_int("COLI_KV_SLOTS", None, "--kv-slots", ap)
+    if a.cmd == "cluster" and getattr(a, "cluster_cmd", None) == "worker":
+        if a.port is None:
+            a.port = _parse_env_int("CLUSTER_WORKER_PORT", 9100, "--port", ap)
+    if hasattr(a, "policy") and a.policy is None:
+        if a.cmd is not None and a.cmd not in ("setup", "start", "status", "logs", "ui", "mcp") and not (
+            a.cmd == "cluster" and getattr(a, "cluster_cmd", None) != "worker"
+        ):
+            a.policy = _parse_env_policy("COLI_POLICY", "quality", ap)
+        else:
+            a.policy = "quality"
+    return a
+
+
+def main():
+    # `coli gateway ...`: every option after the word is ollama_gateway.py's (--port, --model
+    # NAME=PATH, --help), so it does not go through this parser; argparse's REMAINDER would
+    # still read a leading --port as one of coli's own options.
+    if len(sys.argv)>1 and sys.argv[1]=="gateway":
+        import ollama_gateway
+        return ollama_gateway.main(sys.argv[2:])
+    argv = sys.argv[1:]
+    launch, connect, commands = _cli_modules()
+    if launch and len(argv) > 1 and argv[0] == "plan" and not argv[1].startswith("-"):
+        sys.exit(launch.plan_main(argv[1:]))   # `colibri plan qwen4`: what launch would do
+    ap = _build_parser()
+    a = parse_cli_args(argv, ap)
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop_all,"bench":cmd_bench,"speedtest":cmd_speedtest,
+             "gateway":cmd_gateway,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
+    if a.cmd in ("launch","key","presets"):
+        sys.exit(launch.run(a))
+    if a.cmd=="connect":
+        sys.exit(connect.run(a))
+    if a.cmd in ("update","components","models","downloads","monitor","complete","verify-index"):
+        sys.exit(commands.run(a, ap))
     if a.cmd in ("setup","start","status","logs"):
         import setup_flow
         flow={"setup":setup_flow.cmd_setup,"start":setup_flow.cmd_start,
@@ -4680,10 +5478,17 @@ def main():
         if a.cluster_cmd=="coordinator": handler=cmd_cluster_coordinator
         elif a.cluster_cmd=="worker": handler=cmd_cluster_worker
     if handler:
+        saved_sycl_runtime()
         try:
             sys.exit(handler(a) or 0)
         except (FamilyConfigError,UnknownFamilyError) as error:
             sys.exit(f"{C.yel}unsupported model:{C.r} {error}")
+        except OSError as error:
+            # an engine Windows refused under an application control policy (#3331): what to do, not a traceback
+            from openai_server import windows_policy_block
+            blocked=windows_policy_block(error, getattr(error,"filename",None))
+            if blocked: sys.exit(f"{C.yel}engine blocked:{C.r} {blocked}")
+            raise
     banner(); print(__doc__)
 
 if __name__=="__main__":

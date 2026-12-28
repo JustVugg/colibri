@@ -182,6 +182,71 @@ CATALOG = (
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
         license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
         resident_gb=1.21, experts_gb=0.0, dense_read_gb=1.21, active_gb=1.21, layers=32, backends=("cuda", "vulkan", "cpu"), default_pick=False),
+    # The CPU loader keeps a second copy of the tied embedding for the output head.
+    # Decode reads that head in full, but only looks up one row in the input embedding.
+    CatalogModel(
+        id="qwen3.5-9b", family="qwen36", name="Qwen3.5-9B Q4_K_M",
+        repo="unsloth/Qwen3.5-9B-GGUF",
+        include=("Qwen3.5-9B-Q4_K_M.gguf",), disk_gb=5.68,
+        ram_min_gb=7, ram_good_gb=9, dense_gb=5.67, rank=19, size_class="small",
+        summary="dense Qwen3.5-9B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=5.67, experts_gb=0.0, dense_read_gb=5.10, active_gb=5.10, layers=32, default_pick=False),
+    CatalogModel(
+        id="qwen3.5-4b", family="qwen36", name="Qwen3.5-4B Q4_K_M",
+        repo="unsloth/Qwen3.5-4B-GGUF",
+        include=("Qwen3.5-4B-Q4_K_M.gguf",), disk_gb=2.74,
+        ram_min_gb=5, ram_good_gb=7, dense_gb=3.25, rank=14, size_class="small",
+        summary="dense Qwen3.5-4B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=3.25, experts_gb=0.0, dense_read_gb=2.73, active_gb=2.73, layers=32, default_pick=False),
+    CatalogModel(
+        id="qwen3.5-2b", family="qwen36", name="Qwen3.5-2B Q4_K_M",
+        repo="unsloth/Qwen3.5-2B-GGUF",
+        include=("Qwen3.5-2B-Q4_K_M.gguf",), disk_gb=1.28,
+        ram_min_gb=3, ram_good_gb=5, dense_gb=1.69, rank=9, size_class="small",
+        summary="dense Qwen3.5-2B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=1.69, experts_gb=0.0, dense_read_gb=1.27, active_gb=1.27, layers=24, default_pick=False),
+    CatalogModel(
+        id="qwen3.5-0.8b", family="qwen36", name="Qwen3.5-0.8B Q4_K_M",
+        repo="unsloth/Qwen3.5-0.8B-GGUF",
+        include=("Qwen3.5-0.8B-Q4_K_M.gguf",), disk_gb=0.53,
+        ram_min_gb=2, ram_good_gb=4, dense_gb=0.73, rank=6, size_class="small",
+        summary="dense Qwen3.5-0.8B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=0.73, experts_gb=0.0, dense_read_gb=0.52, active_gb=0.52, layers=24, default_pick=False),
+    CatalogModel(
+        id="qwen3-4b", family="qwen36", name="Qwen3-4B Q4_K_M",
+        repo="unsloth/Qwen3-4B-GGUF",
+        include=("Qwen3-4B-Q4_K_M.gguf",), disk_gb=2.50,
+        ram_min_gb=4, ram_good_gb=6, dense_gb=2.81, rank=13, size_class="small",
+        summary="dense Qwen3-4B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=2.81, experts_gb=0.0, dense_read_gb=2.49, active_gb=2.49, layers=36, default_pick=False),
+    CatalogModel(
+        id="qwen3-1.7b", family="qwen36", name="Qwen3-1.7B Q4_K_M",
+        repo="unsloth/Qwen3-1.7B-GGUF",
+        include=("Qwen3-1.7B-Q4_K_M.gguf",), disk_gb=1.11,
+        ram_min_gb=3, ram_good_gb=5, dense_gb=1.36, rank=8, size_class="small",
+        summary="dense Qwen3-1.7B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=1.36, experts_gb=0.0, dense_read_gb=1.10, active_gb=1.10, layers=28, default_pick=False),
+    CatalogModel(
+        id="qwen3-0.6b", family="qwen36", name="Qwen3-0.6B Q4_K_M",
+        repo="unsloth/Qwen3-0.6B-GGUF",
+        include=("Qwen3-0.6B-Q4_K_M.gguf",), disk_gb=0.40,
+        ram_min_gb=2, ram_good_gb=4, dense_gb=0.52, rank=5, size_class="small",
+        summary="dense Qwen3-0.6B with thinking and tools; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#small-official-qwen-ggufs",
+        license_note="Apache 2.0",
+        resident_gb=0.52, experts_gb=0.0, dense_read_gb=0.39, active_gb=0.39, layers=28, default_pick=False),
     CatalogModel(
         id="inkling2-mini", family="inkling", name="Inkling-2-Mini UD-Q4_K_XL",
         repo="unsloth/Inkling-2-Mini-GGUF",
@@ -202,6 +267,13 @@ CATALOG = (
         doc="docs/inkling.md#inkling-2-mini",
         resident_gb=1.86, experts_gb=7.25, dense_read_gb=0.98, active_gb=1.43, layers=48, cost="inkling2"),
     CatalogModel(
+        id="qwen3-asr-1.7b", family="qwen3_asr", name="Qwen3-ASR-1.7B",
+        repo="Qwen/Qwen3-ASR-1.7B", disk_gb=4.5,
+        ram_min_gb=6, ram_good_gb=8, dense_gb=4.0, rank=2, size_class="small",
+        modality="speech", prebuilt_since="2.5.0",
+        summary="speech to text (52 languages and dialects), BF16 safetensors: POST /v1/audio/transcriptions, no chat",
+        doc="docs/plans/2026-11-22-qwen3-asr-port.md"),
+    CatalogModel(
         id="deepseek-v4-flash-reap", family="deepseek_v4", name="DeepSeek V4 Flash REAP 150B",
         repo="puwaer/DeepSeek-V4-Flash-0731-reap-150b", disk_gb=84.7,
         ram_min_gb=16, ram_good_gb=32, dense_gb=7.9, rank=40, size_class="large",
@@ -215,6 +287,16 @@ CATALOG = (
         summary="284B, official checkpoint, no conversion",
         doc="docs/deepseek-v4.md",
         resident_gb=18.65, experts_gb=147.17, dense_read_gb=7.79, active_gb=11.24, layers=43),
+    CatalogModel(
+        id="deepseek-v4-flash-q2", family="deepseek_v4", name="DeepSeek V4 Flash UD-Q2_K_XL",
+        repo="unsloth/DeepSeek-V4-Flash-0731-GGUF", include=("UD-Q2_K_XL/*",), disk_gb=96.8,
+        # the GGUF runs every layer on the CUDA chain (deepseek_v4_cuchain.h, the official checkpoint's dense part does
+        # not): a DGX Spark 17.2-18.1 tok/s against 3.2-3.7 (docs/dgx-spark.md)
+        ram_min_gb=16, ram_good_gb=32, dense_gb=7.05, rank=48, size_class="large",
+        summary="DeepSeek V4 Flash with 2-bit experts; unsloth's GGUF, every layer on the CUDA chain",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/dgx-spark.md",
+        resident_gb=7.05, experts_gb=89.77, dense_read_gb=6.69, active_gb=8.79, layers=43,
+        default_pick=False),
     CatalogModel(
         id="qwen38-flash-next", family="qwen38", name="Qwen3.8-Flash-Next",
         repo="Qwen/Qwen3.8-Flash-Next-FP8", revision="bcd9f01ddc9cff2316eb84281bebcd5b058bddce",
@@ -276,6 +358,27 @@ CATALOG = (
         exclude=("dflash/*", "audio_tokenizer/*", "model_mtp.safetensors"),
         prebuilt_since="2.0.0", doc="docs/mimo.md",
         resident_gb=10.82, experts_gb=160.86, dense_read_gb=8.11, active_gb=13.14, layers=48),
+    CatalogModel(
+        id="mimo-v2.6-flash-iq2", family="mimo", name="MiMo-V2.6 Flash IQ2_XXS",
+        repo="Blaze-Workshop/MiMo-V2.6-Flash-MOPD-GGUF",
+        include=("IQ2_XXS-Surgical/*", "mtp-MiMo-V2.6-Flash-MOPD-Q8_0.gguf"), disk_gb=111.5,
+        # the experts 2-bit, the dense part Q8_0 and the MTP layers' file beside it (gguf_import links it; MIMO_MTP=1
+        # drafts with it on the CUDA chain): a DGX Spark 10.2-12.7 tok/s against 6.8 for the official FP8 checkpoint
+        ram_min_gb=16, ram_good_gb=32, dense_gb=6.35, rank=58, size_class="large",
+        summary="MiMo-V2.6 Flash with 2-bit experts and its MTP layers; Blaze-Workshop's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/mimo.md",
+        resident_gb=6.35, experts_gb=102.73, dense_read_gb=5.84, active_gb=9.05, layers=48,
+        default_pick=False),
+    CatalogModel(
+        id="glm-5.3-flash-iq2", family="glm53", name="GLM-5.3-Flash UD-IQ2_XXS",
+        repo="unsloth/GLM-5.3-Flash-GGUF", include=("UD-IQ2_XXS/*",), disk_gb=101.8,
+        # the engine reads the GGUF as it is (glm53.c) and drafts with its MTP layer on the CUDA chain:
+        # a DGX Spark 19.1 tok/s on prose, 27.3 on code (docs/dgx-spark.md)
+        ram_min_gb=16, ram_good_gb=32, dense_gb=6.67, rank=55, size_class="large",
+        summary="GLM-5.3-Flash with 2-bit experts and its MTP layer; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/glm53-flash.md",
+        resident_gb=6.67, experts_gb=95.16, dense_read_gb=6.28, active_gb=8.92, layers=45,
+        default_pick=False),
     CatalogModel(
         id="glm-5.2", family="glm", name="GLM-5.2",
         repo="mastouri/GLM-5.2-colibri-int4-g64-with-int8-mtp", disk_gb=429.3,
@@ -348,15 +451,26 @@ CATALOG = (
 
 
 def catalog():
-    """The built-in entries, plus any from the JSON list COLI_SETUP_CATALOG names:
+    """The built-in entries, the versions `colibri launch` added (<setup home>/models-added.json), plus any from
+    the JSON list COLI_SETUP_CATALOG names:
     a mirror, a private repository, or a test fixture served by a fake hub. An
     extra entry with a built-in id replaces it."""
     entries = {entry.id: entry for entry in CATALOG}
+    known = {f.name for f in fields(CatalogModel)}
+    # the versions `colibri launch` added (launch_models.py: a GGUF repository's other versions, a Hub model)
+    try:
+        import launch_models
+        for item in launch_models.added_entries():
+            values = {k: tuple(tuple(x) if isinstance(x, list) else x for x in v) if isinstance(v, list) else v
+                      for k, v in item.items() if k in known}
+            if values.get("id") and values["id"] not in entries:
+                entries[values["id"]] = CatalogModel(**values)
+    except Exception:   # a damaged file: the built-in catalog
+        pass
     path = os.environ.get("COLI_SETUP_CATALOG")
     if path:
         with open(path, encoding="utf-8") as handle:
             extra = json.load(handle)
-        known = {f.name for f in fields(CatalogModel)}
         geo = ("resident_gb", "experts_gb", "dense_read_gb", "active_gb", "layers", "tpf", "cost")
         for item in extra if isinstance(extra, list) else []:
             values = {k: tuple(v) if isinstance(v, list) else v

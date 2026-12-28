@@ -445,6 +445,20 @@ class GapCheckerEvidenceTests(_GapFixture):
             1, tps="-0.00", hit="-0.0", rss="-0.00"))
         self.assertEqual(problems, [])
 
+        for suffix in (b" cached=0", b" cached=1"):
+            with self.subTest(suffix=suffix):
+                blob = self.VALID.replace(b"DONE 7 STAT 1 0.10 100.0 10.00 1 0\n",
+                                          b"DONE 7 STAT 1 0.10 100.0 10.00 1 0" + suffix + b"\n")
+                _, _, problems = self.problems(blob)
+                self.assertEqual(problems, [])
+
+        for bad_suffix in (b" cached=2", b" cached=01", b" cached=-1", b" bogus=0", b" cached=0 extra=1"):
+            with self.subTest(bad_suffix=bad_suffix):
+                blob = self.VALID.replace(b"DONE 7 STAT 1 0.10 100.0 10.00 1 0\n",
+                                          b"DONE 7 STAT 1 0.10 100.0 10.00 1 0" + bad_suffix + b"\n")
+                _, _, problems = self.problems(blob)
+                self.assertTrue(problems, f"expected rejection for {bad_suffix!r}")
+
     def test_noncanonical_ascii_numeric_grammar_never_passes(self):
         base = self.VALID
         cases = (

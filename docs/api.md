@@ -3,7 +3,9 @@
 ## `coli serve`
 
 `coli serve` keeps one model process loaded and exposes a text-only
-OpenAI-compatible HTTP API. The gateway uses only the Python standard library;
+OpenAI-compatible HTTP API. (Clients that speak Ollama's API instead -- Open WebUI,
+the Ollama libraries -- get it from `coli gateway`, which sits in front of this
+server: [openwebui.md](openwebui.md).) The gateway uses only the Python standard library;
 inference still runs in the same dependency-free C engine.
 
 ```bash
@@ -122,6 +124,24 @@ either way, and the template's default applies; a client that sends
 `reasoning_content` back can set `preserve_thinking: true` to get the reuse
 too. Both values render byte for byte like the official `chat_template.jinja`.
 
+`thinking_budget: N` limits a chat request's reasoning to about N tokens (a positive
+integer, also read from `chat_template_kwargs`). When the reasoning reaches N the gateway
+stops the engine, closes the block as the model's template does, and the answer continues
+in the same slot with what is left of `max_tokens`. The few tokens the engine wrote before
+it read the stop are kept, so the reasoning can run slightly past N, and a character
+that takes several tokens counts once. `usage` adds up both parts; the closing marker is
+not counted. Without a budget a model that never closes its reasoning spends all of
+`max_tokens` there and returns an empty answer. `COLI_THINK_BUDGET=N` sets a default for
+the requests that name none. An engine that reuses the prefix it holds reads only the
+marker again; one that does not reads the prompt twice. On Inkling-2 the budget ends the
+reasoning part and opens the text part, as its template writes a turn. With tools offered it
+ends the reasoning part and the model opens the next part, a call or text; one more reasoning
+part is ended at once, into the text part. A reasoning part the model ends by itself is left
+as it is. The first
+Inkling, Kimi K3, Muse Spark, Flint and the models with no thinking mode refuse
+`thinking_budget` with a 400, as does a request with `logprobs`; the server default is
+ignored there.
+
 The server serves one generation at a time: the model stays in one persistent
 process, so concurrent HTTP requests queue instead of loading duplicate model
 copies. Tool calling depends on the active engine; see the support matrix below.
@@ -147,6 +167,18 @@ result-shaping requests are refused explicitly: `best_of` values above 1, a
 non-empty `logit_bias`, and `suffix` infill. The optional `modalities` array
 accepts text output only; malformed values and requests for other output
 modalities receive a named 400 rather than silently returning text.
+
+### `prompt_tokens_details.cached_tokens`
+
+When the engine reports prompt-prefix reuse on its `DONE` frame (all generation
+engines), `usage` on `/v1/chat/completions`, `/v1/completions` (both JSON and
+streaming with `stream_options.include_usage: true`), and the Responses shim
+includes `prompt_tokens_details: {"cached_tokens": <n>}` (or
+`input_tokens_details.cached_tokens` on `/v1/responses`), giving the exact
+number of prompt tokens served from the engine's KV prefix cache, pinned
+snapshot, prefix store, or cross-slot adoption (`0` on a cold prefill). Older
+engines that omit the count from `DONE` omit `prompt_tokens_details` rather
+than fabricating `0`.
 
 ### `seed`
 
@@ -214,10 +246,17 @@ the argmax. Per-token values are printed by the engine to six decimal digits of 
 Non-finite values (a degenerate all-`-inf` logit row, say) serialize as JSON `null`, never
 a clamped number.
 
-These endpoints request the numeric per-token channel only from a glm or a MiMo engine,
-the two that read out every prompt position `echo` needs; on every other engine the
-request returns a named 400 rather than being silently ignored. That is a
-statement about what these endpoints request, and about nothing else.
+These endpoints request the numeric per-token channel only from an engine whose family
+reads out every prompt position `echo` needs (`logprobs_echo` in `c/family_registry.py`:
+glm, qwen36, mimo and ergo); on every other engine the request returns a named 400 rather
+than being silently ignored. A checkpoint that ships another family's chat template (a
+Qwen3.8-27B, Qwen3-Coder, Flint, Muse Spark or LFM3 checkpoint on the qwen36 engine) keeps
+the channel on `/v1/completions`, which renders no template and parses no tool call, and
+loses it on chat, where that template's tool-call parser reports no spans to align the
+records with. Mistral-Large-4 has it on neither: its `[THINK]` markers are rewritten on
+every endpoint. That is a statement about what these endpoints request, and about nothing
+else. `coli bench` scores every such model through `/v1/completions` (`echo`, `logprobs: 1`,
+`max_tokens: 1`), as lm-evaluation-harness does with an OpenAI-compatible server.
 
 Known limitations, current build:
 
@@ -363,12 +402,15 @@ admission queue instead of pretending to run unsafe parallel sequences.
 Configure it with `--max-queue N` (default 8) and `--queue-timeout SECONDS`
 (default 300), or the `COLI_MAX_QUEUE` / `COLI_QUEUE_TIMEOUT` environment
 variables. Saturated and timed-out requests receive OpenAI-shaped HTTP 429
-errors before streaming headers are sent. With `--max-queue 0`, a request
+errors before streaming headers are sent, except a streamed request that already
+waited `COLI_QUEUE_HEARTBEAT_S` seconds: its stream is open, and the error arrives
+as a `data:` chunk with the same error object. With `--max-queue 0`, a request
 pinned to an occupied KV slot is rejected immediately even if another slot
 is free. Queue deadlines are checked before slot assignment: an expired
 waiter receives `queue_timeout` even if a slot is now available. `GET /health` exposes
 active/queued/completed/rejected counters, and successful generation responses
-include `x-colibri-queue-wait-ms`.
+include `x-colibri-queue-wait-ms` (not a stream that opened while it waited: its
+headers went out first, and it beats `: waiting in the queue` comments instead).
 Requests targeting any slot may use a free slot not reserved by earlier waiters.
 An earlier pinned request keeps priority for its target; an earlier any-slot
 request keeps priority across all slots. A full waiting queue does not reject
@@ -487,8 +529,14 @@ is enabled with `{"thinking": {"type": "enabled"}}` and translated to that
 architecture's reasoning protocol; OLMoE disables it explicitly.
 `{"type": "disabled"}` turns it off, and `{"type": "adaptive"}` (what Claude Code
 sends) leaves the choice to the model: the family's default, as with no
-`thinking` field (on for Qwen3.8, MiMo and LFM3, or for every family under
-`COLI_THINK=1`). Any other `type` is refused.
+`thinking` field and on `/v1/chat/completions` (on for Qwen3.8, Qwen4, the full
+GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
+`COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
+limits its reasoning like `thinking_budget` above; a model that does not support the
+limit runs without it. When thinking is on, `output_config.effort` (Claude Code's
+`/effort`) sets the reasoning effort: `low`, `medium`, `high` and `xhigh` as
+`reasoning_effort` takes them, and `max` as `xhigh` (`high` on Mistral-Large-4, its
+highest level).
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another
@@ -743,13 +791,19 @@ The context itself: a server whose context variable nobody set (`--ctx`, or the
 family's `CTX`, `Q36_MAXT`, ...) picks the largest of 16384, 32768, 65536, 131072
 and 262144 tokens (up to the family's maximum) whose conversation state, for every
 KV slot, takes at most a quarter of the memory up to 65536 tokens and a tenth
-beyond (`RAM_GB` when set, the available memory otherwise), and the family's own
-default when even 16384 does not fit that. The larger share up to 64k is for
+beyond (`RAM_GB` when set, the available memory otherwise; on a card run the free
+memory of the smallest card the run uses, when that is less, since the chain keeps
+the conversation state's mirrors on the card), and the family's own default when
+even 16384 does not fit that. The larger share up to 64k is for
 coding agents, which do not run on less. DeepSeek V4.1 and MiMo, whose expert cache
 the plan sizes and which do not start without a slot a layer, count the prompt's
 workspace beside the state: V4.1 prefills a prompt in one forward (about 200 KB a
 token), so a 64 GB box gets 65536 tokens rather than the 262144 its 6.4 KB a token of
-state allowed, which left the cache nothing. The startup log says which
+state allowed, which left the cache nothing. The state is counted as the engine
+holds it: Qwen3.6 and Qwen3.8 (Qwen4 among them) keep K and V as float16, so
+Qwen4-35B-A3B's 65536 tokens are 1.7 GB, not the 3.0 of float32 values. Where
+CUDA runs the model (`COLI_CUDA=1`) the float32 count stays, since the card's
+copies of the cache follow the context. The startup log says which
 (`[gateway] 65536 tokens of context ...`), and `GET /v1/models` reports it as
 `context_length` (and `max_model_len`), where agents read it.
 

@@ -52,6 +52,16 @@ static void ink2v_layernorm(float *out, const float *x, const float *w, const fl
     for (int i = 0; i < D; i++) out[i] = (float)(x[i] - mu) * r * w[i] + b[i];
 }
 
+/* load_w with load_tn's count check: the CPU products read a f32 / bf16 matrix unchecked */
+static Wt ink2v_load_w(Model *m, const char *name, int64_t want) {
+    const int64_t n = st_numel(&m->S, name);
+    if (n >= 0 && n < want) {   /* missing: load_w says so */
+        fprintf(stderr, "%s: %lld elements, config implies %lld -- refusing\n", name, (long long)n, (long long)want);
+        exit(1);
+    }
+    return load_w(m, name, 0);
+}
+
 /* the tower when the snapshot has one (config.json's vision_config and model.visual.*), else NULL;
  * its matrices stay on the CPU (load_w without the device): a picture is read once a request,
  * and the card's memory goes to the expert tier */
@@ -72,7 +82,6 @@ static Ink2Vision *ink2_vision_load(Model *m, const char *snap) {
     v->D = (int)jnum(vc, "hidden_size", 1024);
     v->L = (int)jnum(vc, "num_hidden_layers", 23);
     v->H = (int)jnum(vc, "num_attention_heads", 16);
-    v->hd = v->D / v->H;
     v->I = (int)jnum(vc, "intermediate_size", v->D * jnum(vc, "mlp_ratio", 4.0));
     v->patch = (int)jnum(vc, "patch_size", jnum(vc, "native_patch_size", 20));
     v->merge = (int)jnum(vc, "spatial_merge_size", jnum(vc, "adapter_merge_size", 2));
@@ -84,7 +93,15 @@ static Ink2Vision *ink2_vision_load(Model *m, const char *snap) {
     v->image_tok = (int)jnum(root, "image_token_id", 200054);
     v->out_D = m->c.hidden;
     free(buf); free(arena);
-    if (v->hd % 4 || v->D % v->H) { fprintf(stderr, "inkling2 vision: head width %d is not a multiple of 4\n", v->hd); exit(1); }
+    if (v->D < 1 || v->H < 1 || v->D % v->H || v->L < 1 || v->I < 1 || v->patch < 1 || v->merge < 1 ||
+        v->grid < 1 || v->proj < 1) {
+        fprintf(stderr, "inkling2 vision: vision_config out of range (hidden_size %d, num_attention_heads %d, "
+                        "num_hidden_layers %d, intermediate_size %d, patch %d, merge %d, posemb_grid_size %d, "
+                        "projection_hidden_dim %d)\n", v->D, v->H, v->L, v->I, v->patch, v->merge, v->grid, v->proj);
+        exit(1);
+    }
+    v->hd = v->D / v->H;
+    if (v->hd % 4) { fprintf(stderr, "inkling2 vision: head width %d is not a multiple of 4\n", v->hd); exit(1); }
     char nm[256];
     #define PV(suffix) (snprintf(nm, sizeof(nm), "model.visual." suffix), nm)
     if (conv) {   /* the GGUF's convolution [D][3][P][P]: each row's pixels in the checkpoint's order, [P][P][3] */
@@ -100,32 +117,33 @@ static Ink2Vision *ink2_vision_load(Model *m, const char *snap) {
         memset(&v->patch_w, 0, sizeof v->patch_w);
         v->patch_w.f = w;
     } else
-        v->patch_w = load_w(m, PV("backbone.embeddings.patch_embedding.weight"), 0);
-    v->pos = load_t(m, PV("backbone.embeddings.position_embedding"));
-    v->cls = load_t(m, PV("backbone.embeddings.class_embedding"));
-    float *cp = load_t(m, PV("backbone.embeddings.cls_position_embedding"));
+        v->patch_w = ink2v_load_w(m, PV("backbone.embeddings.patch_embedding.weight"), (int64_t)v->D * 3 * v->patch * v->patch);
+    v->pos = load_tn(m, PV("backbone.embeddings.position_embedding"), (int64_t)v->grid * v->grid * v->D);
+    v->cls = load_tn(m, PV("backbone.embeddings.class_embedding"), v->D);
+    float *cp = load_tn(m, PV("backbone.embeddings.cls_position_embedding"), v->D);
     for (int i = 0; i < v->D; i++) v->cls[i] += cp[i];
     free(cp);
-    v->pre_w = load_t(m, PV("backbone.ln_pre.weight"));
-    v->pre_b = load_t(m, PV("backbone.ln_pre.bias"));
+    v->pre_w = load_tn(m, PV("backbone.ln_pre.weight"), v->D);
+    v->pre_b = load_tn(m, PV("backbone.ln_pre.bias"), v->D);
     v->layer = calloc((size_t)v->L, sizeof *v->layer);
     if (!v->layer) { fprintf(stderr, "OOM\n"); exit(1); }
+    const int64_t D = v->D, DD = D * D, DI = D * v->I;
     for (int i = 0; i < v->L; i++) {
         Ink2VisLayer *l = &v->layer[i];
         #define PL(suffix) (snprintf(nm, sizeof(nm), "model.visual.backbone.layers.%d." suffix, i), nm)
-        l->ln1w = load_t(m, PL("ln_1.weight")); l->ln1b = load_t(m, PL("ln_1.bias"));
-        l->ln2w = load_t(m, PL("ln_2.weight")); l->ln2b = load_t(m, PL("ln_2.bias"));
-        l->ls1 = load_t(m, PL("ls_1.gamma")); l->ls2 = load_t(m, PL("ls_2.gamma"));
-        l->q = load_w(m, PL("self_attn.q_proj.weight"), 0); l->qb = load_t(m, PL("self_attn.q_proj.bias"));
-        l->k = load_w(m, PL("self_attn.k_proj.weight"), 0); l->kb = load_t(m, PL("self_attn.k_proj.bias"));
-        l->v = load_w(m, PL("self_attn.v_proj.weight"), 0); l->vb = load_t(m, PL("self_attn.v_proj.bias"));
-        l->o = load_w(m, PL("self_attn.out_proj.weight"), 0); l->ob = load_t(m, PL("self_attn.out_proj.bias"));
-        l->fc1 = load_w(m, PL("mlp.c_fc.weight"), 0); l->fc1b = load_t(m, PL("mlp.c_fc.bias"));
-        l->fc2 = load_w(m, PL("mlp.c_proj.weight"), 0); l->fc2b = load_t(m, PL("mlp.c_proj.bias"));
+        l->ln1w = load_tn(m, PL("ln_1.weight"), D); l->ln1b = load_tn(m, PL("ln_1.bias"), D);
+        l->ln2w = load_tn(m, PL("ln_2.weight"), D); l->ln2b = load_tn(m, PL("ln_2.bias"), D);
+        l->ls1 = load_tn(m, PL("ls_1.gamma"), D); l->ls2 = load_tn(m, PL("ls_2.gamma"), D);
+        l->q = ink2v_load_w(m, PL("self_attn.q_proj.weight"), DD); l->qb = load_tn(m, PL("self_attn.q_proj.bias"), D);
+        l->k = ink2v_load_w(m, PL("self_attn.k_proj.weight"), DD); l->kb = load_tn(m, PL("self_attn.k_proj.bias"), D);
+        l->v = ink2v_load_w(m, PL("self_attn.v_proj.weight"), DD); l->vb = load_tn(m, PL("self_attn.v_proj.bias"), D);
+        l->o = ink2v_load_w(m, PL("self_attn.out_proj.weight"), DD); l->ob = load_tn(m, PL("self_attn.out_proj.bias"), D);
+        l->fc1 = ink2v_load_w(m, PL("mlp.c_fc.weight"), DI); l->fc1b = load_tn(m, PL("mlp.c_fc.bias"), v->I);
+        l->fc2 = ink2v_load_w(m, PL("mlp.c_proj.weight"), DI); l->fc2b = load_tn(m, PL("mlp.c_proj.bias"), D);
         #undef PL
     }
-    v->proj_in = load_w(m, PV("proj_in.weight"), 0);
-    v->proj_out = load_w(m, PV("proj_out.weight"), 0);
+    v->proj_in = ink2v_load_w(m, PV("proj_in.weight"), (int64_t)v->proj * v->merge * v->merge * v->D);
+    v->proj_out = ink2v_load_w(m, PV("proj_out.weight"), (int64_t)v->out_D * v->proj);
     #undef PV
     fprintf(stderr, "[inkling2] vision tower: %d layers of %d, %d-pixel patches merged %dx%d (a %d-pixel tile a token), "
                     "image token %d\n", v->L, v->D, v->patch, v->merge, v->merge, v->patch * v->merge, v->image_tok);

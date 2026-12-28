@@ -13,11 +13,14 @@ the Responses API over the gateway's chat API, for agents that speak only that).
 /models/ is the Models page (ui/models.py): in this process when the gateway is on
 this machine, else a models service on the engine's machine (--models-backend);
 with neither it answers 404 and the page says the feature is not available.
+/app/ is what `colibri launch` does, for the page (ui/app.py): a model chosen, set up,
+served and shared on this machine, without a terminal (the desktop app's screens). It
+answers only this page on this machine, and only when the gateway is on this machine.
 
 Streams (chat in SSE) are passed through chunk by chunk. A confirmed client reset
 or failed response write closes upstream. A client that only closes its request
 write side can still read its response."""
-import argparse, hmac, ipaddress, json, os, secrets, sys, time, urllib.parse
+import argparse, hmac, ipaddress, json, os, secrets, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,9 +29,12 @@ import agents, docs, responses_shim, web   # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROXIED = ("/v1/", "/health", "/profile", "/experts", "/power")
 MODELS = "/models/"   # the Models page: what fits this machine, search, download and switch models
+APP = "/app/"         # the launch, the access and the apps, as `colibri launch` and `colibri connect` do them
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"}
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 SESSION_COOKIE = "coli_ui_session"
+# what a reverse proxy adds to the requests it relays (#3382)
+PROXY_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP")
 
 
 def host_name(value):
@@ -46,12 +52,16 @@ class Handler(BaseHTTPRequestHandler):
     backend = None
     models_backend = None   # a models service elsewhere (--models-backend)
     models = None           # ui/models.py in this process (the gateway is on this machine)
+    app = None              # ui/app.py in this process (the gateway is on this machine)
     port = 8790
     bind_host = "127.0.0.1"  # what this server listens on (--host)
     allowed_hosts = ()       # more Host names the API paths accept (--allowed-host)
     allow_remote = False     # let a peer on another machine use the page-only routes (--allow-remote-ui)
+    proxied_local = False    # a request a reverse proxy relays counts as this machine's (--proxied-as-local)
+    proxy_logged = False     # _caller_local's refusal is logged once
     api_key = ""             # gateway API key (COLI_API_KEY); never sent to the browser (#2063)
     session_token = secrets.token_urlsafe(32)   # per-process HttpOnly cookie token for local dashboard loads
+    bench_lock = threading.Lock()   # one speed test at a time: two would measure each other
 
     def _gateway_key(self):
         if self.api_key:
@@ -78,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
         never grants access to remote peers or cross-site origins."""
         if self.headers.get("Authorization") or self.headers.get("x-api-key"):
             return None
-        if not self._peer_local():
+        if not self._caller_local():
             return None
         if host_name(self.headers.get("Host")) not in LOOPBACK:
             return None
@@ -93,7 +103,10 @@ class Handler(BaseHTTPRequestHandler):
             if o.netloc.lower() != (self.headers.get("Host") or "").strip().lower():
                 return None
         tok = self._cookie_value(SESSION_COOKIE)
-        if not tok or not self.session_token or not hmac.compare_digest(tok, self.session_token):
+        if not tok or not self.session_token:
+            return None
+        if not hmac.compare_digest(tok.encode("utf-8", "surrogateescape"),
+                                    self.session_token.encode("utf-8", "surrogateescape")):
             return None
         key = self._gateway_key()
         return ("Bearer " + key) if key else None
@@ -104,6 +117,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        if code >= 400:   # a refusal may leave the body unread; kept alive, it would parse as the next request (#3381)
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(b)
 
@@ -117,6 +132,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, IndexError, TypeError):
             return False
 
+    def _caller_local(self):
+        """_peer_local, with no reverse proxy in between (#3382). A proxy on this machine shows a
+        loopback peer for every user it serves, and nginx's default Host ($proxy_host) is loopback too,
+        so a request carrying a proxy's forwarding headers is a remote user's: no session cookie (it
+        sends COLI_API_KEY upstream) and no page-only routes, unless the operator says that proxy
+        serves only this machine's users (--proxied-as-local, or COLI_UI_PROXIED_AS_LOCAL=1)"""
+        if not self._peer_local():
+            return False
+        found = [name for name in PROXY_HEADERS if name in self.headers]
+        if not found or self.proxied_local:
+            return True
+        if not Handler.proxy_logged:
+            Handler.proxy_logged = True
+            self.log_error("a request relayed by a reverse proxy (%s) is not treated as this machine's: no session "
+                           "cookie, no gateway key from it, no page-only routes. --proxied-as-local (or "
+                           "COLI_UI_PROXIED_AS_LOCAL=1) lifts it, only if everyone who reaches that proxy may use "
+                           "them (logged once)", ", ".join(found))
+        return False
+
     def _local_ok(self, post):
         """/agents only for this page: its own Host and Origin (no DNS rebinding, no other site),
         and on a POST a header of its own, which a page elsewhere cannot send without a CORS
@@ -124,16 +158,29 @@ class Handler(BaseHTTPRequestHandler):
         headers are the caller's to write, so once the server listens beyond loopback a remote
         client sends them too (--allow-remote-ui lifts this, for a UI reached through Docker's
         port mapping or a reverse proxy, where the peer is not loopback)"""
-        if not (self.allow_remote or self._peer_local()):
+        if not (self.allow_remote or self._caller_local()):
             self.log_error("page-only route refused for %s: this server answers only a caller on this machine "
                            "(--allow-remote-ui, or COLI_UI_ALLOW_REMOTE=1, lifts it)", self.client_address[0])
             return False
         hosts = {"127.0.0.1:%d" % self.port, "localhost:%d" % self.port}
-        if self.headers.get("Host") not in hosts:
+        host_raw = (self.headers.get("Host") or "").strip()
+        hname = host_name(host_raw)
+        if not (host_raw.lower() in hosts or "*" in self.allowed_hosts or (hname and hname in self.allowed_hosts)):
+            self.log_error("page-only route refused for Host %r: add it with --allowed-host (or COLI_ALLOWED_HOSTS)",
+                           host_raw)
             return False
         origin = self.headers.get("Origin")
         if origin is not None and origin not in {"http://" + h for h in hosts}:
-            return False
+            try:
+                o = urllib.parse.urlparse(origin)
+            except ValueError:
+                self.log_error("page-only route refused for Origin %r", origin)
+                return False
+            oname = (o.hostname or "").lower()
+            if not (o.scheme in ("http", "https") and oname and
+                    (oname in self.allowed_hosts or ("*" in self.allowed_hosts and o.netloc.lower() == host_raw.lower()))):
+                self.log_error("page-only route refused for Origin %r", origin)
+                return False
         if post and (self.headers.get("X-Colibri-UI") != "1" or not (self.headers.get("Content-Type") or "").startswith("application/json")):
             return False
         return True
@@ -184,9 +231,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/agents" and not post:
             return self._json(200, agents.detect())
         if path == "/agents/refresh" and post:
+            # the page sends '{}': read it, or it becomes the next request line on this connection
+            n = int(self.headers.get("Content-Length") or 0)
+            if 0 < n <= 4096:
+                self.rfile.read(n)
+            else:
+                self.close_connection = n > 0
             return self._json(200, agents.detect(force=True))
         if path == "/agents/launch" and post:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = responses_shim.body_length(self)
+            if n is None:
+                return
             if n <= 0 or n > 4096:
                 return self._json(400, {"ok": False, "message": "richiesta non valida"})
             try:
@@ -195,8 +250,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, AssertionError):
                 return self._json(400, {"ok": False, "message": "richiesta non valida"})
             backend = "%s://%s" % (self.backend.scheme, self.backend.netloc)
-            ok, msg = agents.launch(req.get("agent"), req.get("model"), req.get("folder"), req.get("key") or "",
-                                    backend, "http://127.0.0.1:%d" % self.port)
+            # the page's key, else the gateway's own (#3475): the agent talks to that gateway with it
+            ok, msg = agents.launch(req.get("agent"), req.get("model"), req.get("folder"),
+                                    req.get("key") or self._gateway_key() or "", backend, "http://127.0.0.1:%d" % self.port)
             return self._json(200 if ok else 400, {"ok": ok, "message": msg})
         return self._json(404, {"error": "no such route"})
 
@@ -215,17 +271,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        if (self._peer_local() and host_name(self.headers.get("Host")) in LOOPBACK
+        self._session_cookie()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _session_cookie(self):
+        """the page's session cookie (see _session_auth_header), when the gateway takes a key"""
+        if (self._caller_local() and host_name(self.headers.get("Host")) in LOOPBACK
                 and self.session_token and self._gateway_key()):
             self.send_header("Set-Cookie",
                              "%s=%s; HttpOnly; SameSite=Strict; Path=/" % (SESSION_COOKIE, self.session_token))
-        self.end_headers()
-        self.wfile.write(body)
 
     def _proxy(self, u=None):
         is_gateway = u is None
         u = u or self.backend
-        length = int(self.headers.get("Content-Length") or 0)
+        length = responses_shim.body_length(self)
+        if length is None:
+            return
         body = self.rfile.read(length) if length else None
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in HOP and k.lower() not in ("origin", "cookie")}
@@ -259,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
-                    if k.lower() not in HOP:
+                    if k.lower() not in HOP and k.lower() not in ("server", "date"):   # send_response wrote ours
                         self.send_header(k, v)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Cache-Control", "no-store")
@@ -272,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 self.close_connection = True
             finally:
                 resp.close()
@@ -306,19 +368,101 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy(self.models_backend)
         if self.models is None:
             return self._json(404, {"error": {"message": "no models service on this server (--models-backend)"}})
-        n = int(self.headers.get("Content-Length") or 0)
+        n = responses_shim.body_length(self)
+        if n is None:
+            return
         if n > 65536:
             return self._json(413, {"error": "richiesta troppo grande"})
         u = urllib.parse.urlparse(self.path)
         code, obj = self.models.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
         return self._json(code, obj)
 
+    def _bench(self):
+        """/bench: the chat page's /benchmark, coli speedtest (speedtest.py) against the gateway. A
+        stream of progress lines, then the report and its issue link. Only this page, and only a
+        gateway on this machine: the report describes the hardware the test runs on. Closing the
+        page ends the test at its next step (the stream's write fails)."""
+        # The request's body is read first, whatever the answer: a connection closed with bytes still unread is
+        # reset by the system, and the client loses the answer it was reading (macOS CI, ConnectionResetError).
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1 << 20:
+            self.close_connection = True
+            return self._json(413, {"error": "richiesta troppo grande"})
+        if n:
+            self.rfile.read(n)
+        if not self._local_ok(True) or self.headers.get("X-Colibri-UI") != "1":
+            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+        if (self.backend.hostname or "").lower() not in LOOPBACK:
+            return self._json(400, {"error": "Il test misura questa macchina: il motore deve girare qui."})
+        try:
+            import models     # noqa: F401 - puts colibri's own modules on the path
+            import speedtest
+        except ImportError as e:
+            return self._json(404, {"error": "no speed test in this tree (%s)" % e})
+        if not Handler.bench_lock.acquire(blocking=False):
+            return self._json(409, {"error": "Un test di velocità è già in corso."})
+        try:
+            full = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("full") == ["1"]
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            def emit(obj):
+                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+                self.wfile.flush()
+            base = "%s://%s" % (self.backend.scheme, self.backend.netloc)
+            try:
+                report = speedtest.run(base, self._gateway_key() or None, full=full,
+                                       progress=lambda m: emit({"progress": m}))
+                emit({"text": speedtest.render(report),
+                      "url": speedtest.issue_url(report, "/benchmark in the chat page")})
+            except (OSError, ValueError) as e:
+                try:
+                    emit({"error": str(e) or type(e).__name__})
+                except OSError:
+                    pass   # the page is gone
+        finally:
+            Handler.bench_lock.release()
+
+    def _app(self):
+        """what `colibri launch` does (ui/app.py): only for this page on this machine, like /models"""
+        post = self.command == "POST"
+        if not self._local_ok(post):
+            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+        if self.app is None:
+            return self._json(404, {"error": "no launch control on this server (the gateway is on another machine)"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 65536:
+            return self._json(413, {"error": "richiesta troppo grande"})
+        u = urllib.parse.urlparse(self.path)
+        code, obj = self.app.handle(self.command, u.path, u.query, self.rfile.read(n) if n else b"")
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        if u.path == "/app/state":   # a launch may have set a key since the page loaded
+            self._session_cookie()
+        self.end_headers()
+        self.wfile.write(b)
+
     def _doc(self):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
         if not self._local_ok(False) or self.headers.get("X-Colibri-UI") != "1":
+            # a small body is read before the refusal, as _bench does: a connection closed with bytes unread is
+            # reset by the system and the client loses the 403 (Windows CI, ConnectionAbortedError)
+            size = (self.headers.get("Content-Length") or "0").strip()
+            if size.isdigit() and int(size) <= 1 << 20 and not self.headers.get("Transfer-Encoding"):
+                self.rfile.read(int(size))
+            else:
+                self.close_connection = True
             return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
-        n = int(self.headers.get("Content-Length") or 0)
+        n = responses_shim.body_length(self)
+        if n is None:
+            return
         if n <= 0:
             return self._json(400, {"error": "file vuoto"})
         if n > docs.MAX_BYTES:
@@ -340,6 +484,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._origin_refused()
         if path == "/doc/extract" and self.command == "POST":
             self._doc()
+        elif path == "/bench" and self.command == "POST":
+            self._bench()
         elif path.startswith("/web/") and self.command == "GET":
             self._web(path)
         elif path == "/v1/responses" and self.command == "POST":
@@ -350,6 +496,8 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy()
         elif path.startswith(MODELS):
             self._models()
+        elif path.startswith(APP):
+            self._app()
         elif self.command == "GET":
             self._static()
         else:
@@ -363,6 +511,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _server_moved(base, key):
+    """ui/app.py launched a model: the page's API goes to it now, with its key"""
+    Handler.backend = urllib.parse.urlparse(base)
+    Handler.api_key = key or ""
+    if Handler.models is not None:
+        u = Handler.backend
+        Handler.models.CFG.gateway = "%s://%s" % (u.scheme or "http", u.netloc)
+        Handler.models.CFG.host, Handler.models.CFG.port = u.hostname or "127.0.0.1", u.port or 80
+
+
 def _alive(pid):
     """a process that runs: the gateway a model switch started is this process's child, and once
     it exits it stays in /proc as a zombie until reaped"""
@@ -373,7 +531,17 @@ def _alive(pid):
         pass
     except OSError:
         return False
-    return os.path.exists("/proc/%d" % pid)
+    if os.path.isdir("/proc/self"):
+        return os.path.exists("/proc/%d" % pid)
+    try:   # macOS: no /proc; a child that ended was reaped just above
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _parent_watch(pid):
@@ -443,6 +611,12 @@ def main():
                     help="let a caller on another machine use the page-only routes (/agents, /models, /web, "
                          "/doc/extract): they download and switch models and open agents, and are answered "
                          "only to this machine unless this is set (or COLI_UI_ALLOW_REMOTE=1)")
+    ap.add_argument("--proxied-as-local", action="store_true",
+                    default=os.environ.get("COLI_UI_PROXIED_AS_LOCAL") == "1",
+                    help="treat a request that a reverse proxy on this machine relays (X-Forwarded-For, Forwarded, "
+                         "X-Real-IP, ...) as this machine's: the dashboard session cookie, which sends COLI_API_KEY "
+                         "to the gateway, and the page-only routes. Set it (or COLI_UI_PROXIED_AS_LOCAL=1) only if "
+                         "everyone who can reach that proxy may use them")
     ap.add_argument("--exit-with-parent", type=int, default=0, metavar="PID",
                     help="exit when the process PID (`coli web`, this UI's parent) ends, however it ends "
                          "(coli stop, Ctrl-C, a crash)")
@@ -483,6 +657,7 @@ def main():
     if "*" in Handler.allowed_hosts:
         print("WARNING: --allowed-host '*' accepts ANY Host header (DNS-rebinding guard disabled)", file=sys.stderr)
     Handler.allow_remote = a.allow_remote_ui
+    Handler.proxied_local = a.proxied_as_local
     Handler.api_key = os.environ.get("COLI_API_KEY") or ""
     Handler.session_token = secrets.token_urlsafe(32)
     if a.allow_remote_ui and a.host.strip("[]").lower() not in LOOPBACK:
@@ -495,7 +670,17 @@ def main():
             Handler.models = models
         except Exception as e:   # noqa: BLE001 - a tree without colibri's setup modules: no Models page
             print("colibri UI: no Models page (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+        try:   # and the launch: a model set up, served and shared from the page
+            import app
+            app.start(_server_moved, lambda: Handler.backend)
+            Handler.app = app
+            if not Handler.api_key:
+                Handler.api_key = app.configured_key()
+        except Exception as e:   # noqa: BLE001 - a tree without colibri's launch modules: no launch control
+            print("colibri UI: no launch control (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
+    class UIServer(ThreadingHTTPServer):
+        request_queue_size = 64
+    srv = UIServer((a.host, a.port), Handler)
     srv.daemon_threads = True
     print("colibri UI: http://%s:%d  (the gateway: %s)" % (a.host, a.port, a.backend), flush=True)
     try:

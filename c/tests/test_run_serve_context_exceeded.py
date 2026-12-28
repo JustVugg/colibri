@@ -6,7 +6,8 @@ answer plus `STAT ... CONTEXT_EXCEEDED <cause>` (#2097). This drives the real
 `colibri` binary with SERVE=1 against the tiny GLM oracle model
 (`c/tools/make_glm_oracle.py`) with a small CTX and asserts the refusal in
 both modes, the cause token for a filled history, and that a prompt that fits
-is still answered.
+is still answered. A CTX of 0, a negative number or no number at all serves
+at the default 4096 in both modes, as every other CTX reader in colibri.c does.
 
 Needs a built `colibri` and COLI_ORACLE_FIXTURE pointing at a directory with
 the oracle's model.safetensors + config.json. The byte-level tokenizer.json is
@@ -38,15 +39,20 @@ def byte_tokenizer():
             "added_tokens": []}
 
 
+def engine_env(snap, ctx):
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
+            "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"}
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update(SNAP=str(snap), SERVE="1", CTX=ctx, NGEN=str(NGEN), KVSAVE="0",
+               COLI_TEMP="0", OMP_NUM_THREADS="2", COLI_NO_OMP_TUNE="1")
+    return env
+
+
 class ServeSession:
     """One SERVE=1 engine process speaking the legacy byte protocol."""
 
-    def __init__(self, snap):
-        keep = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
-                "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"}
-        env = {k: v for k, v in os.environ.items() if k in keep}
-        env.update(SNAP=str(snap), SERVE="1", CTX=str(CTX), NGEN=str(NGEN),
-                   COLI_TEMP="0", OMP_NUM_THREADS="2", COLI_NO_OMP_TUNE="1")
+    def __init__(self, snap, ctx=str(CTX)):
+        env = engine_env(snap, ctx)
         self.process = subprocess.Popen([str(BINARY), "0"], env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, bufsize=0)
@@ -116,8 +122,8 @@ class RunServeContextExceededTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.scratch.cleanup()
 
-    def session(self):
-        session = ServeSession(self.snap)
+    def session(self, ctx=str(CTX)):
+        session = ServeSession(self.snap, ctx)
         self.addCleanup(session.close)
         return session
 
@@ -148,6 +154,26 @@ class RunServeContextExceededTest(unittest.TestCase):
         answer, stat = self.session().turn(b"hi")
         self.assertTrue(answer.strip(), "a fitting turn must be answered")
         self.assertNotIn("CONTEXT_EXCEEDED", stat)
+
+    def test_an_unusable_ctx_serves_at_the_default(self):
+        # 0 refused every turn as too long; a negative CTX aborted in falloc once the model was loaded
+        for ctx in ("0", "-1", "abc"):
+            with self.subTest(CTX=ctx):
+                answer, stat = self.session(ctx).turn(b"hi")
+                self.assertTrue(answer.strip(), "a fitting turn must be answered")
+                self.assertNotIn("CONTEXT_EXCEEDED", stat)
+
+    def test_an_unusable_ctx_serves_at_the_default_multiplexed(self):
+        # 0 answered every SUBMIT with ERROR EMPTY_PROMPT; a negative CTX aborted as above
+        for ctx in ("0", "-1", "abc"):
+            with self.subTest(CTX=ctx):
+                env = dict(engine_env(self.snap, ctx), SERVE_BATCH="1")
+                done = subprocess.run([str(BINARY), "0"], env=env, input=b"SUBMIT 1 0 2 4 0 1\nhi\n",
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+                out = done.stdout.decode("utf-8", "replace")
+                self.assertEqual(done.returncode, 0, out[-300:])
+                self.assertIn("DONE 1 STAT", out)
+                self.assertNotIn("ERROR 1", out)
 
 
 if __name__ == "__main__":

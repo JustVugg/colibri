@@ -20,11 +20,12 @@ from autotune import (
 )
 
 
-def plan(cores=8, sockets=1, gpu=True, cold=0):
+def plan(cores=8, sockets=1, gpu=True, cold=0, nodes=None):
     devices = [{"name": "Test GPU", "total_bytes": 24_000_000_000}] if gpu else []
     return {
         "version": 2,
-        "cpu": {"physical_cores": cores, "sockets": sockets},
+        "cpu": {"physical_cores": cores, "sockets": sockets,
+                "memory_nodes": sockets if nodes is None else nodes},
         "tiers": {
             "disk": {"cold_expert_bytes": cold},
             "vram": {"devices": devices},
@@ -132,6 +133,22 @@ class AutotuneUnitTest(unittest.TestCase):
                                  & {key for change in steps.values() for key in change})
                 self.assertTrue(any(name.startswith("omp-") for name in steps), steps)
 
+    def test_qwen36_spreads_memory_over_the_nodes_of_a_cpu_run(self):
+        """qwen36 reads COLI_NUMA (its own set_mempolicy at start). The sweep
+        offers it on a CPU plan with more than one memory node, counted as
+        nodes, not sockets (one socket may carry two); never with a card, where
+        the engine ignores it; never to the other siblings."""
+        two_nodes = plan(sockets=1, gpu=False, nodes=2)
+        self.assertEqual(dict(candidate_steps(two_nodes, {}, "qwen36"))["numa-on"],
+                         {"COLI_NUMA": "1"})
+        self.assertNotIn("numa-on", dict(candidate_steps(two_nodes, {"COLI_NUMA": "1"}, "qwen36")))
+        self.assertNotIn("numa-on", dict(candidate_steps(plan(sockets=1, gpu=False, nodes=1), {}, "qwen36")))
+        self.assertNotIn("numa-on", dict(candidate_steps(plan(sockets=1, gpu=True, nodes=2), {}, "qwen36")))
+        for arch in ("qwen38", "glm53", "deepseek_v4", "kimi", "inkling", "olmoe"):
+            self.assertNotIn("numa-on", dict(candidate_steps(two_nodes, {}, arch)), arch)
+        # glm keeps its socket rule
+        self.assertIn("numa-on", dict(candidate_steps(plan(sockets=2, gpu=False, nodes=2), {}, "glm")))
+
     def test_v4_loader_lanes_are_bounded_and_only_swept_when_disk_is_cold(self):
         cold_plan = plan(cores=16, gpu=False, cold=1 << 30)
         steps = dict(candidate_steps(cold_plan, {}, "deepseek_v4"))
@@ -158,10 +175,10 @@ class AutotuneUnitTest(unittest.TestCase):
         self.assertEqual([name for name, _ in steps if name.startswith("omp-")], ["omp-3"])
 
     def test_resource_candidates_only_shrink_the_safe_expert_cache(self):
-        p = plan(cores=16, gpu=False, cold=40 * (1024 ** 3))
+        p = plan(cores=16, gpu=False, cold=40_000_000_000)
         p["tiers"]["ram"] = {
-            "budget_bytes": 60 * (1024 ** 3),
-            "expert_cache_bytes": 40 * (1024 ** 3),
+            "budget_bytes": 60_000_000_000,      # RAM_GB is decimal GB (#3372)
+            "expert_cache_bytes": 40_000_000_000,
             "cache_slots_per_layer": 100,
         }
         glm = resource_candidate_steps(p, {"RAM_GB": "60.000"}, "glm", 100)

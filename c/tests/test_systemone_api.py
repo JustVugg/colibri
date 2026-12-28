@@ -693,5 +693,55 @@ class MissingOptionScores(unittest.TestCase):
         self.assertEqual(error["error"]["code"], "engine_error")
 
 
+class PrefixOptionEngine:
+    """A model sure of "merge later" (#3422): after "Answer:" it reads "merge" for certain,
+    then " later" at 0.97 or the end of the answer (a newline) at 0.03. Tokens are the
+    prompt's words and newlines; one ECHO per position."""
+
+    def __init__(self):
+        self.kv_slots = 1
+        self.calls = []
+
+    def generate(self, prompt, *args, on_accept=None, on_echo=None, logprobs=0, pin=False, **kwargs):
+        import re
+        self.calls.append(prompt)
+        toks = re.findall(r"[^\s]+|\n", prompt)
+        if on_accept:
+            on_accept({"prompt_tokens": len(toks)})
+        if not (on_echo and logprobs):
+            return
+        a = max(i for i, t in enumerate(toks) if t == "Answer:")
+        for pos, tok in enumerate(toks):
+            lp = -1.0
+            if pos == a + 1:
+                lp = 0.0 if tok == "merge" else -9.0
+            elif pos == a + 2:
+                lp = {"later": math.log(0.97), "\n": math.log(0.03)}.get(tok, -9.0)
+            elif pos == a + 3:
+                lp = 0.0 if tok == "\n" else -9.0
+            on_echo({"pos": pos, "logprob": lp})
+
+    def close(self):
+        pass
+
+
+class PrefixOptions(unittest.TestCase):
+    def test_an_option_that_extends_another_can_win(self):
+        engine = PrefixOptionEngine()
+        server = APIServer(("127.0.0.1", 0), engine, "test-model", kv_slots=1)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        body = {"state": STATE, "questions": {"next": {"type": "choice", "criteria": {
+            "merge": "merge it now", "merge later": "wait for the next release"}}}}
+        request = Request(f"http://127.0.0.1:{server.server_port}/v1/systemone",
+                          data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=10) as response:
+            answer = json.loads(response.read())["answers"]["next"]
+        self.assertEqual(answer["choice"], "merge later")
+        self.assertAlmostEqual(answer["probabilities"]["merge later"], 0.97, places=2)
+        self.assertTrue(all(p.endswith("\n") for p in engine.calls if p.rstrip().endswith(("merge", "later"))))
+
+
 if __name__ == "__main__":
     unittest.main()

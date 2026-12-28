@@ -64,6 +64,22 @@ int main(){
         double d=got[i]-ref[i];ge+=d*d;gz+=(double)ref[i]*ref[i];
     }
     double grms=std::sqrt(ge/(gz+1e-30));
+
+    /* #3337: slot reuse with same key & host pointers and length >= previous L_A */
+    const int prefix_keep=P/2;
+    for(int pos=prefix_keep;pos<n[2];pos++){
+        for(int k=0;k<K;k++)l[0][(size_t)pos*K+k]=((int)((pos*7+k*3)%13)-6)*.09f;
+        for(int rr=0;rr<R;rr++)r[0][(size_t)pos*R+rr]=((int)((pos*5+rr)%7)-3)*.07f;
+    }
+    coli_cuda_ragged_forget(tw,keys[0],prefix_keep);
+    int reuse_n[S]={n[2],n[1],n[2]};
+    if(!coli_cuda_attention_project_ragged(tw,tp,got,q.data(),keys,lp,rp,reuse_n,S,H,Q,R,V,K,T,.2f))return 8;
+    if(!coli_cuda_attention_project_batch(tw,tp,ref,q.data(),lp[0],rp[0],1,H,Q,R,V,K,reuse_n[0],.2f))return 9;
+    double re=0,rz=0;for(int i=0;i<O;i++){
+        double d=got[i]-ref[i];re+=d*d;rz+=(double)ref[i]*ref[i];
+    }
+    double rrms=std::sqrt(re/(rz+1e-30));
+
     int bench_n[S]={B,B,B};
     auto b0=std::chrono::steady_clock::now();
     if(!coli_cuda_attention_project_ragged(tw,tp,warm,q.data(),keys,lp,rp,bench_n,
@@ -73,12 +89,12 @@ int main(){
     for(int i=0;i<100;i++)if(!coli_cuda_attention_project_ragged(
         tw,tp,warm,q.data(),keys,lp,rp,bench_n,S,H,Q,R,V,K,B,.2f))return 2;
     auto t4=std::chrono::steady_clock::now();
-    std::printf("ragged_relative_rms=%.9g ragged_g64_relative_rms=%.9g warm_ms=%.3f cross_page_growth_ms=%.3f grow_1024_ms=%.3f steady_1024_ms=%.3f\n",
-        rms,grms,
+    std::printf("ragged_relative_rms=%.9g ragged_g64_relative_rms=%.9g ragged_reuse_rms=%.9g warm_ms=%.3f cross_page_growth_ms=%.3f grow_1024_ms=%.3f steady_1024_ms=%.3f\n",
+        rms,grms,rrms,
         std::chrono::duration<double,std::milli>(t1-t0).count(),
         std::chrono::duration<double,std::milli>(t2-t1).count(),
         std::chrono::duration<double,std::milli>(b1-b0).count(),
         std::chrono::duration<double,std::milli>(t4-t3).count()/100.0);
     coli_cuda_tensor_free(tw);coli_cuda_tensor_free(tg);coli_cuda_tensor_free(tp);coli_cuda_shutdown();
-    return rms<1e-6&&grms<1e-6?0:4;
+    return rms<1e-6&&grms<1e-6&&rrms<1e-6?0:4;
 }

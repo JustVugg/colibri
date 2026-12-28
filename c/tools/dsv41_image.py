@@ -18,6 +18,10 @@ import io
 import json
 import math
 from pathlib import Path
+try:
+    from image_upright import upright   # EXIF Orientation (#3433)
+except ImportError:   # imported as tools.dsv41_image
+    from tools.image_upright import upright
 
 DEFAULTS = dict(patch_size=14, downsample_ratio=3, max_image_tokens=1024,
                 min_pixels=295936, max_wh_ratio=None)
@@ -90,7 +94,7 @@ def preprocess(source, model_dir=None, max_tokens=None):
     patch = int(settings["patch_size"])
     data = source if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
     with Image.open(io.BytesIO(data)) as opened:
-        image = opened.convert("RGB")
+        image = upright(opened).convert("RGB")
         n_llm_h, n_llm_w, best_h, best_w = plan_grid(image.width, image.height, settings, max_tokens)
         wh_ratio = settings.get("max_wh_ratio")
         if wh_ratio is not None and image.width >= wh_ratio * image.height:

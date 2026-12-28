@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://justvugg.github.io/colibri"><b>Сайт</b></a> ·
   <a href="https://discord.gg/RXV83nSZdk"><b>Discord</b></a> ·
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · Русский
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · Русский
 </p>
 
 **Крошечный движок, огромная модель.** colibri запускает очень большие открытые модели на машине, которая у вас уже есть. Модель mixture-of-experts (смесь экспертов) с сотнями миллиардов параметров использует для каждого токена лишь небольшую часть себя: colibri держит эту часть в RAM, а остальное, то есть эксперты, читает с диска, когда модель их запрашивает. Чистый C, один файл на семейство моделей, GPU не нужна.
@@ -19,7 +19,7 @@
 
 ```
 $ ./coli chat
-  colibri v2.4.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.5.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -178,6 +178,10 @@ Starting colibri
 | Qwen3.8-27B (плотная): текст и изображения | 56 GB, 51 GB после конвертации | 20 GB в int4, 30 GB в int8 | Vulkan | 3.45 tok/s в int4, 2.1 в int8 (сервер CPU на 16 потоков) |
 | **GLM-5.3-Flash** (321B): зрение и инструменты | 328 GB, сконвертированы шард за шардом в 195 GB | 25 GB | CUDA, Vulkan | около 20 s на токен на прогретом, 44 s на холодном (6 ядер, 25 GB, обычный диск) |
 | **DeepSeek V4.1 Flash** (552B): зрение и инструменты, без конвертации, но с разовой подготовкой | 510 GB | около 18 GB плюс кэш экспертов (пик 24.8 GB при 8 на слой) | Vulkan | 0.21-0.24 tok/s (сервер CPU на 16 потоков, который держит 68% экспертов) |
+| **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
+| **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
+| **Qwen3-ASR** | 1.7B, 0.6B | speech to text: Whisper-style audio encoder + Qwen3 decoder, served at `POST /v1/audio/transcriptions` (qwen3_asr, BF16 safetensors / Q8_0 GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 
@@ -253,7 +257,7 @@ CI проверяет путь Vulkan каждого движка против �
 
 ### CUDA: карты NVIDIA
 
-Установка собирает CUDA в Linux, если установлен CUDA toolkit, для движков, у которых есть путь CUDA: GLM-5.2/5.3 и Mistral-Large-4, GLM-5.3-Flash, Inkling, Kimi K3, DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6, Qwen3.8-Flash-Next, Qwen3.6 с моделями, которые он запускает, а также OLMoE и движки решений (Laya, GLiNER2.5-Decide). В Windows движок CUDA — это отдельная DLL ([windows.md](docs/windows.md)), и каждый релиз поставляется уже собранным: `colibri-<version>-windows-x86_64-cuda.zip` содержит `coli_cuda.dll` (карты с compute capability 8.0 и новее) и движки colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya и gliner_decide, которые её загружают, вместе с собственными CUDA DLL для DeepSeek V4. Распакуйте его поверх основного архива, и установка выберет CUDA.
+Установка собирает CUDA в Linux, если установлен CUDA toolkit, для движков, у которых есть путь CUDA: GLM-5.2/5.3 и Mistral-Large-4, GLM-5.3-Flash, Inkling, Kimi K3, DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6, Qwen3.8-Flash-Next, Qwen3.6 с моделями, которые он запускает, а также OLMoE и движки решений (Laya, GLiNER2.5-Decide). В Windows движок CUDA — это отдельная DLL ([windows.md](docs/windows.md)), и каждый релиз поставляется уже собранным: `colibri-<version>-windows-x86_64-cuda.zip` содержит `coli_cuda.dll` (карты с compute capability 7.5 и новее) и движки colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya и gliner_decide, которые её загружают, вместе с собственными CUDA DLL для DeepSeek V4. Распакуйте его поверх основного архива, и установка выберет CUDA.
 
 - **Каждый слой на карте** для Qwen3.6, Qwen3.8 и OLMoE: плотные слои, attention и маршрутизируемые эксперты, которые есть на карте, работают как одна цепочка, а те, которых на карте нет, выполняются на CPU. На RTX PRO 4000 Qwen3.6-35B-A3B UD-Q4_K_M декодирует со скоростью 104.8 tok/s и читает промпт из 3,491 токена, OLMoE — 354.6 и 10,418 ([таблица](#three-backends-on-one-machine)).
 - **DeepSeek V4 Flash, MiMo-V2.6 и Qwen-Image тоже на цепочке**: хост считает только тех маршрутизируемых экспертов, которых нет на карте. На той же карте DeepSeek V4 Flash UD-IQ1_S читает промпт из 1000 токенов со скоростью 54.6-59.2 tok/s после первого ответа и декодирует четвёртый ответ со скоростью 11.1-11.3 (27.4-28.0 и 7.0 без цепочки); MiMo-V2.6-Flash Q2_K_S читает промпт из 2,832 токенов за 86.9 с вместо 296.5; Qwen-Image-2.1 Turbo рисует 1024x1024 за 8 шагов за 23.7 с против 46.6 с Vulkan ([cuda.md](docs/cuda.md)).
@@ -465,6 +469,7 @@ make qwen36 VK=1                          # one engine, here with Vulkan (CUDA=1
 ./coli plan  --model /nvme/qwen36          # where the model will live: VRAM, RAM, disk
 ./coli doctor --model /nvme/qwen36         # read-only check: is everything ready?
 ./coli tune  --model /nvme/qwen36          # measure and save this machine's fastest safe settings
+./coli speedtest                           # speed test of the running model: a report to paste into an issue
 ./coli import /nvme/Flint-UD-Q4_K_XL.gguf  # a GGUF: writes Flint-UD-Q4_K_XL.colibri next to it
 ./coli ui                                  # the chat UI alone, next to a running coli serve
 ./coli tui                                 # the full-screen chat in the terminal, with the monitor and the expert map (on a running coli serve, or --model)

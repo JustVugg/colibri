@@ -34,7 +34,9 @@ Knobs (environment), all optional:
     QWENIMAGE_STUB_EDITS       1 exercises the reference transport (default 0)
 Prompts containing __stub_error__ get an ERROR, __stub_crash__ kills the
 process in the middle of denoising, __stub_garbage__ writes a stray stdout line
-first: the three failure shapes a front end has to survive.
+first: the three failure shapes a front end has to survive. __stub_long__ gets
+the engine's refusal of a prompt past its token limit, an ERROR with
+"param": "prompt" before any PROGRESS (qwenimage.c engine_prompt_check).
 """
 import argparse
 import hashlib
@@ -305,6 +307,10 @@ def serve(args):
                 wire.out.flush()
         if "__stub_error__" in prompt:
             wire.line("ERROR", {"id": rid, "message": "stub failure requested by the prompt"})
+            continue
+        if "__stub_long__" in prompt:
+            wire.line("ERROR", {"id": rid, "message": "prompt too long: 4001 tokens, the limit is 1024",
+                                "param": "prompt"})
             continue
         if "__stub_bool_dims__" in prompt:
             # JSON true is a bool, and bool is a subclass of int. A client that

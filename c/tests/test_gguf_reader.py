@@ -183,6 +183,8 @@ class GGMLTypeTableTest(unittest.TestCase):
             gguf_reader.GGML_TYPE_Q1_0: (128, 18),
             gguf_reader.GGML_TYPE_Q2_0: (64, 18),
             gguf_reader.GGML_TYPE_MXFP8: (32, 33),
+            # not a file's id (refused when a file declares it): the table's plain 43 at a byte a value
+            gguf_reader.GGML_TYPE_F8_E4M3: (32, 32),
         }
 
     def test_block_table_matches_verified_values(self):
@@ -251,6 +253,30 @@ class GGUFRefusalTest(unittest.TestCase):
         self._expect_error(
             _raw_header(tensor_count=1) + info,
             "unsupported_type.gguf")
+
+    def test_engine_f8_e4m3_id_refused(self):
+        info = _tensor_info(dims=(32,), ggml_type=gguf_reader.GGML_TYPE_F8_E4M3)
+        self._expect_error(_raw_header(tensor_count=1) + info, "f8_id.gguf", "unsupported ggml type 44")
+
+    def _type43(self, tensors, data_len, header_only=False):
+        hdr = _raw_header(tensor_count=len(tensors)) + b"".join(
+            _tensor_info(name=n, n_dims=len(d), dims=d, ggml_type=t, offset=o) for n, d, t, o in tensors)
+        hdr += bytes(-len(hdr) % 32)
+        with GGUFReader(self._write(hdr + bytes(data_len), "t43.gguf"), header_only=header_only) as r:
+            return [(t["type_name"], t["nbytes"]) for t in r.tensors]
+
+    def test_type_43_at_a_byte_a_value_is_f8_e4m3(self):
+        # the GGUF table's plain type 43 (AngelSlim's Hy4 Engram table) next to colibri's MXFP8
+        n, mx = 96 * 64, 96 * 64 * 33 // 32
+        self.assertEqual(self._type43([(b"e", (96, 64), 43, 0)], n), [("F8_E4M3", n)])
+        self.assertEqual(self._type43([(b"e", (96, 64), 43, 0)], mx), [("MXFP8", mx)])
+        for ho in (False, True):
+            self.assertEqual(self._type43([(b"e", (96, 64), 43, 0), (b"w", (32,), 0, n)], n + 128, ho),
+                             [("F8_E4M3", n), ("F32", 128)])
+            self.assertEqual(self._type43([(b"e", (96, 64), 43, 0), (b"w", (32,), 0, mx)], mx + 128, ho),
+                             [("MXFP8", mx), ("F32", 128)])
+        with self.assertRaisesRegex(GGUFError, "exceeds file size"):   # cut short: not reread as E4M3
+            self._type43([(b"e", (96, 64), 43, 0)], n + 100)
 
     def test_rank_above_cap(self):
         info = _tensor_info(n_dims=9, dims=(1,) * 9)

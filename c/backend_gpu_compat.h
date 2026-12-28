@@ -17,7 +17,17 @@
  * __half and nvcuda::wmma names are mapped to their rocWMMA equivalents.
  * Note: grouped_s4_wmma uses wmma::experimental::precision::s4 (4-bit)
  * which has no rocWMMA equivalent — that kernel stays a no-op under HIP
- * and falls back to quant_matmul. */
+ * and falls back to quant_matmul.
+ *
+ * COLI_GPU_PORTABLE_ONLY: the input of the SYCL migration (c/sycl/, dpct over
+ * these sources). Every NVIDIA-only construct the migration tool cannot carry
+ * is compiled out behind it -- the WMMA and mma.sync tensor-core kernels and
+ * their host gates, the inline PTX (cp.async, ldmatrix, griddepcontrol), the
+ * stream-ordered allocator's pool, cuda_fp8.h's conversions, batched copies --
+ * so what the tool sees is the plain CUDA C the HIP arm already runs on. The
+ * host dispatch then takes the same fallbacks as COLI_HIP_NO_WMMA (the block
+ * kernels, the warp kernels, hcg_ok/tcg_ok 0). Undefined for nvcc and hipcc
+ * builds: nothing in them changes. */
 #ifndef COLIBRI_BACKEND_GPU_COMPAT_H
 #define COLIBRI_BACKEND_GPU_COMPAT_H
 
@@ -95,11 +105,15 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaGetErrorString       hipGetErrorString
 #define cudaGetLastError         hipGetLastError
 #define cudaPeekAtLastError      hipPeekAtLastError   /* cu_xb.cu */
+typedef hipPointerAttribute_t cudaPointerAttributes;   /* cu_xb.cu: is a source page-locked host memory */
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost       hipMemoryTypeHost
 #define cudaSetDevice            hipSetDevice
 #define cudaGetDeviceCount       hipGetDeviceCount
 #define cudaDeviceProp           hipDeviceProp_t
 #define cudaGetDeviceProperties  hipGetDeviceProperties
 #define cudaDevAttrIntegrated    hipDeviceAttributeIntegrated
+#define cudaDevAttrPageableMemoryAccess hipDeviceAttributePageableMemoryAccess
 #define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
 #define cudaDeviceGetAttribute  hipDeviceGetAttribute
 #define cudaDeviceCanAccessPeer  hipDeviceCanAccessPeer
@@ -108,6 +122,9 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaErrorPeerAccessAlreadyEnabled  hipErrorPeerAccessAlreadyEnabled
 #define cudaProfilerStart        hipProfilerStart
 #define cudaProfilerStop         hipProfilerStop
+#define cudaPointerAttributes    hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost       hipMemoryTypeHost
 #define cudaMalloc               hipMalloc
 #define cudaMallocManaged        hipMallocManaged
 #define cudaFree                 hipFree
@@ -117,6 +134,8 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaFuncSetAttribute(func, attr, value) \
     hipFuncSetAttribute((const void *)(func), (hipFuncAttribute)(attr), (int)(value))
 #define cudaGetDevice            hipGetDevice
+#define cudaSetDeviceFlags       hipSetDeviceFlags    /* backend_cuda_ink.cu: spin-sync */
+#define cudaDeviceScheduleSpin   hipDeviceScheduleSpin
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaMemcpyAsync          hipMemcpyAsync
 #define cudaMemcpyToSymbol       hipMemcpyToSymbol   /* fmt=6 E8 codebook upload */
@@ -159,7 +178,23 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
 #define cudaEventElapsedTime     hipEventElapsedTime
 #define cudaMallocHost           hipHostMalloc
 #define cudaFreeHost             hipHostFree
-#define cudaHostAlloc            hipHostMalloc        /* cuda_chain.cu: mapped host buffers */
+/* cuda_chain.cu: mapped host buffers: the chain's doorbells (a kernel spins on a word the host writes, the host on one
+ * a kernel writes) and the rows the two hand each other every step. On Windows every mapped allocation is made
+ * coherent, as the reference engine's host_alloc does there: the card reads the host's rows of each step, not a copy of
+ * them its caches kept from the step before. (The doorbells alone worked either way on an RX 6700 XT; what held them
+ * there was the driver's batching, cc_flush_on.) COLI_HIP_MAPPED_COHERENT=0: the flags as asked */
+static inline hipError_t coli_hip_host_alloc(void **p, size_t bytes, unsigned int flags) {
+#if defined(_WIN32)
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_HIP_MAPPED_COHERENT"); on = !(e && *e == '0'); }
+    if (on && (flags & hipHostMallocMapped)) flags |= hipHostMallocCoherent;
+#endif
+    return hipHostMalloc(p, bytes, flags);
+}
+template <typename T> static inline hipError_t coli_hip_host_alloc(T **p, size_t bytes, unsigned int flags) {
+    return coli_hip_host_alloc(reinterpret_cast<void **>(p), bytes, flags);
+}
+#define cudaHostAlloc            coli_hip_host_alloc
 #define cudaHostAllocMapped      hipHostMallocMapped
 #define cudaHostAllocPortable    hipHostMallocPortable   /* cu_xb.cu: the tier's host pool and scratch */
 #define cudaHostAllocWriteCombined hipHostMallocWriteCombined
@@ -167,6 +202,9 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
 #define cudaHostRegister         hipHostRegister      /* the qwen36 tier's host pool */
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister       hipHostUnregister
+#define cudaPointerAttributes    hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes   /* cu_xb.cu */
+#define cudaMemoryTypeHost       hipMemoryTypeHost        /* cu_xb.cu */
 #define cudaMemcpyDefault        hipMemcpyDefault
 #define cudaMemcpyHostToHost     hipMemcpyHostToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
@@ -186,12 +224,20 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
 #define __trap                   abort
 #else
 #include <cuda_runtime.h>
+#if !defined(COLI_GPU_PORTABLE_ONLY)
 #include <mma.h>
 #define COLI_GPU_HAS_WMMA        1
 /* nvcuda::wmma::experimental::precision::s4 exists here; the kernel body still
  * needs sm_75+, which the host checks at run time from the device's compute
  * capability (see the grouped_s4_wmma dispatch in backend_cuda.cu). */
 #define COLI_GPU_HAS_S4_WMMA     1
+#else
+/* the migration's input: no tensor-core kernels (their bodies are compiled out
+ * with the same guard), so the host gates fall back as under COLI_HIP_NO_WMMA */
+#include <cuda_fp16.h>   /* __half (the f16 KV mirrors): mma.h brought it in above */
+#define COLI_GPU_HAS_WMMA        0
+#define COLI_GPU_HAS_S4_WMMA     0
+#endif
 #endif
 
 /* Programmatic dependent launch (sm_90 and later). A kernel coli_launch starts may be set up
@@ -202,25 +248,37 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
  * Elsewhere (HIP, older archs, COLI_CUDA_PDL=0, a fatbin whose code for this device was built
  * below sm_90, the legacy default stream) coli_launch is a plain launch and the wait returns at
  * once. */
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(COLI_GPU_PORTABLE_ONLY)
 #define COLI_PDL_WAIT()          asm volatile("griddepcontrol.wait;" ::: "memory")
 #define COLI_PDL_TRIGGER()       asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
 #else
 #define COLI_PDL_WAIT()          ((void)0)
 #define COLI_PDL_TRIGGER()       ((void)0)
 #endif
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #include <cstdlib>
 __global__ static void coli_pdl_probe_k(void) {}
 /* per translation unit (each .cu's fatbin is probed): on where the device is sm_90 or later
  * and this unit's code for it was compiled from sm_90 or later (code JIT-compiled from older
  * PTX has no wait in its kernels) */
 static inline int coli_pdl_on(void) {
-    static int env = -1;
+    static const int has_sm90 = []() -> int {
+        const char *e = std::getenv("COLI_CUDA_PDL");
+        if (e && *e == '0') return 0;
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) != cudaSuccess || nd <= 0) { (void)cudaGetLastError(); return 0; }
+        if (nd > 16) nd = 16;
+        for (int i = 0; i < nd; i++) {
+            int maj = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, i) == cudaSuccess && maj >= 9)
+                return 1;
+        }
+        (void)cudaGetLastError();
+        return 0;
+    }();
+    if (!has_sm90) return 0;
     static signed char on[16];
     static unsigned char known[16];
-    if (env < 0) { const char *e = std::getenv("COLI_CUDA_PDL"); env = !(e && *e == '0'); }
-    if (!env) return 0;
     int d = 0;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 16) { (void)cudaGetLastError(); return 0; }
     if (!known[d]) {
@@ -246,6 +304,13 @@ static inline void coli_launch(void (*k)(P...), dim3 g, dim3 b, size_t sm, cudaS
     }
     k<<<g, b, sm, st>>>(a...);
 }
+#elif defined(COLI_GPU_PORTABLE_ONLY)
+/* The migration's input: a plain launch as a macro. The migration tool migrates a launch it sees
+ * the kernel of; one through a kernel pointer (the template above) or inside a macro it does not,
+ * so c/sycl/tools/dpct-prep.py expands this macro at every call site before the tool runs (a
+ * kernel with template arguments carries commas a macro cannot pass: the script splits on the
+ * brackets, which is why the sites are not parenthesised here). */
+#define coli_launch(k, g, b, sm, st, ...) k<<<g, b, sm, st>>>(__VA_ARGS__)
 #else
 template <typename... P, typename... A>
 static inline void coli_launch(void (*k)(P...), dim3 g, dim3 b, size_t sm, cudaStream_t st, A... a) { k<<<g, b, sm, st>>>(a...); }

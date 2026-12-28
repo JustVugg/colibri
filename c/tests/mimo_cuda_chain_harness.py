@@ -10,6 +10,12 @@ full layers' mirrors of 12 positions: past them the per-matrix path, and there a
 fail, COLI_GPU_FAIL_AFTER=0: the CPU reads back the matrices whose host copies the chain dropped),
 each the CPU's tokens, and the log says the chain ran. With the tensor cores on (the default) the
 first token is the CPU's. COLI_CUDA_CHAIN=0 keeps the per-matrix path.
+
+With --mtp-fixture (the same model with three MTP layers, make_mimo_tiny.py --mtp): the drafts
+(MIMO_MTP=1, mimo.c's MimoGen) leave the tokens the plain loop's, with the MTP layer's own drafts,
+with a test's drafts that are all right (MIMO_MTP_ORACLE: every verify keeps them, the bonus row
+too) and with every third one wrong (kept, dropped, the window's rings across the rollbacks), at
+one, two and three drafts a verify and in blocks of 3 for the prompt.
   make CUDA=1 mimo-cuda-chain-check
 """
 import argparse
@@ -18,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TRUNKS = {"f32": {}, "int8": {"MIMO_DENSE_BITS": "8"}}
@@ -48,6 +55,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
     ap.add_argument("--fixture", required=True, help="the tiny fixture (tools/make_mimo_tiny.py) with its ref.json")
+    ap.add_argument("--mtp-fixture", help="the same fixture with MTP layers (make_mimo_tiny.py --mtp 3)")
     a = ap.parse_args()
     ref = json.loads((Path(a.fixture) / "ref.json").read_text())
     base = dict(ref["engine_env"])
@@ -78,8 +86,46 @@ def main():
         _, on, _ = run(a.binary, a.fixture, case, base, dict(CUDA, COLI_CUDA_CHAIN="0"))
         print(f"{'OK  ' if not on else 'FAIL'} {cn} COLI_CUDA_CHAIN=0: no chain")
         fails += on > 0
+    if a.mtp_fixture:
+        fails += mtp_checks(a.binary, a.mtp_fixture, ref, base)
     print("mimo-cuda-chain-check: " + (f"{fails} FAILED" if fails else "all passed"))
     return 1 if fails else 0
+
+
+def mtp_checks(binary, fixture, ref, base):
+    fails = 0
+    exact = dict(CUDA, COLI_CUDA_TC_GEMM="0")
+    drafts = dict(exact, MIMO_MTP="1")
+    for cn, case in ref["cases"].items():
+        for tn, trunk in TRUNKS.items():
+            plain, on, err = run(binary, fixture, case, base, dict(trunk, **exact, MIMO_MTP="0"))
+            if not on or not plain or "MTP" in err:
+                print(f"FAIL {cn} {tn} MTP: the plain run (MIMO_MTP=0) did not run the chain alone")
+                fails += 1
+                continue
+            with tempfile.NamedTemporaryFile("w", suffix=".ids", delete=False) as f:
+                f.write(" ".join(map(str, plain)))
+            runs = [("its own drafts", {}), ("three drafts a verify", {"MIMO_MTP_DRAFTS": "3"}),
+                    ("two drafts a verify", {"MIMO_MTP_DRAFTS": "2"}),
+                    ("right drafts", {"MIMO_MTP_ORACLE": f.name, "MIMO_MTP_DRAFTS": "3"}),
+                    ("every third draft wrong", {"MIMO_MTP_ORACLE": f.name, "MIMO_MTP_ORACLE_SKIP": "3", "MIMO_MTP_DRAFTS": "3"}),
+                    ("every other draft wrong, blocks of 3", {"MIMO_MTP_ORACLE": f.name, "MIMO_MTP_ORACLE_SKIP": "2",
+                                                              "MIMO_CHUNK": "3", "MIMO_MTP_DRAFTS": "3"}),
+                    ("a draft only when sure", {"MIMO_MTP_P": "0.5"})]
+            for rn, extra in runs:
+                got, on, err = run(binary, fixture, case, base, dict(trunk, **drafts, **extra))
+                m = re.search(r"MTP turn: .*?(\d+) verifies .*?(\d+) of (\d+) drafts kept", err)
+                kept = int(m.group(2)) if m else -1
+                want_kept = "ORACLE" in "".join(extra) and kept < 1
+                ok = got == plain and m is not None and (int(m.group(1)) > 0 or "MIMO_MTP_P" in extra) and not want_kept
+                print(f"{'OK  ' if ok else 'FAIL'} {cn} {tn} MTP {rn}: "
+                      f"{m.group(0) if m else 'no MTP turn line'}; "
+                      f"{'the plain tokens' if got == plain else 'tokens ' + ' '.join(map(str, got)) + ', plain ' + ' '.join(map(str, plain))}")
+                if not m:
+                    print("   " + "\n   ".join(l for l in err.splitlines() if "MTP" in l or "CUDA" in l)[:1500])
+                fails += not ok
+            os.unlink(f.name)
+    return fails
 
 
 if __name__ == "__main__":

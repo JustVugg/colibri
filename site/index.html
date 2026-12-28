@@ -399,7 +399,7 @@ footer .mlist a{display:inline-block;white-space:nowrap;margin:0 14px 2px 0;line
 
 <section class="dark">
   <div class="wrap cta">
-    <div><h2>Take flight</h2><p>Your first huge model in one command.</p><p style="font-size:14.5px;margin-top:22px;color:#8fb3ba">Currently shipping <b>v2.4.0</b> &middot; <a href="https://github.com/JustVugg/colibri/releases" style="color:#8fe0e6">release notes and archives</a></p></div>
+    <div><h2>Take flight</h2><p>Your first huge model in one command.</p><p style="font-size:14.5px;margin-top:22px;color:#8fb3ba">Currently shipping <b>v2.5.0</b> &middot; <a href="https://github.com/JustVugg/colibri/releases" style="color:#8fe0e6">release notes and archives</a></p></div>
     <div class="inst" data-inst style="margin-top:0">
       <div class="tabs"><button data-os="mac">macOS</button><button data-os="linux" class="on">Linux</button><button data-os="win">Windows (PowerShell)</button></div>
       <div class="cmd"><span class="d">$</span><code data-cmd></code><button data-copy>copy</button></div>
@@ -566,6 +566,9 @@ const MODELS=[
  ['MiMo-V2.6 Flash','309B','huge',['vision','tools'],'106-172 GB','32 GB'],
  ['GLM-5.3-Flash','321B','huge',['vision','tools'],'95-328 GB','25 GB'],
  ['DeepSeek V4.1 Flash','552B','huge',['vision','tools','DSpark head'],'300-510 GB','18 GB'],
+ ['Hy4-Flash','220B','huge',['Engram','LatentMoE','GGUF'],'125-157 GB','12 GB'],
+ ['Ergo','1.1T, 55B active','huge',['text','tools','reasoning'],'626 GB','62 GB*'],
+ ['NemoChonk-Nano','95B, 7B active','huge',['text','tools','reasoning','1M context'],'50 GB','62 GB*'],
  ['Inkling-2-Small','594B, 17B active','huge',['text','pictures','tools'],'172-354 GB','62 GB*'],
  ['GLM-5.2/5.3','744B','huge',['tools','MTP head'],'202-429 GB','16 GB'],
  ['Muse Spark Open','816B, 42B active','huge',['text','tools'],'176-505 GB','62 GB*'],
@@ -575,9 +578,10 @@ const MODELS=[
  ['Kimi K3 and K3.1 Pro','2.8T','huge',['tools','sparse attention'],'594 GB-1.56 TB','32 GB'],
  ['Laya','decision model','decisions',['System One'],'0.85 GB','1.7 GB'],
  ['GLiNER2.5-Decide','decision model','decisions',['System One'],'1.95 GB','1.9 GB'],
+ ['Qwen3-ASR','1.7B or 0.6B','speech',['speech to text'],'BF16 or Q8_0 GGUF','4.9 GB'],
  ['Clef','Qwen3.8-27B with a decision head','decisions',['System One','chat'],'55 GB','19 GB']];
 let mv='All';
-function showModels(){const V=[['All','All'],['chat','Chat and code'],['vision','Vision'],['pictures','Pictures'],['huge','Huge, from the SSD'],['decisions','Decisions']];
+function showModels(){const V=[['All','All'],['chat','Chat and code'],['vision','Vision'],['pictures','Pictures'],['huge','Huge, from the SSD'],['decisions','Decisions'],['speech','Speech']];
   const rows=MODELS.filter(m=>mv==='All'||m[2]===mv);
   $('mfilter').innerHTML=V.map(([k,l])=>`<button class="${k===mv?'on':''}" data-k="${k}">${l}</button>`).join('')+`<span class="cnt">${rows.length} models</span>`;
   $('mgrid').innerHTML=rows.map(m=>`<div class="mc${m[2]==='huge'?' huge':''}"><b>${m[0]}</b><span class="p">${m[1]}</span><div class="tg">${m[3].map(x=>`<span>${x}</span>`).join('')}</div><div class="z"><span>${m[4]}</span><span>${m[5].endsWith('*')?'measured with '+m[5].slice(0,-1):'RAM from '+m[5]}</span></div></div>`).join('');

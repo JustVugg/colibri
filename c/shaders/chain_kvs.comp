@@ -422,10 +422,10 @@ void dsa() {
             else if (e >= 0 && e < nwin) kb = w_off + e * hd;
             else if (e >= nwin) { int sl = slot_of(e - nwin, B, bt_off, nblk); if (sl >= 0) kb = c_off + (sl * B + (e - nwin) % B) * hd; }
             if (kb >= 0) {
-                float d = 0.0;
-                if (e >= 0 && e < nwin) for (int i = 0; i < hd; i++) d += qs[i] * b1[kb + i];
-                else if (kb < cold_base) for (int i = 0; i < hd; i++) d += qs[i] * b2[kb + i];
-                else for (int i = 0; i < hd; i++) d += qs[i] * b6[kb - cold_base + i];
+                precise float d = 0.0;   // fma written out, as chain_dsv4.comp mode 0's: its bits on any compiler
+                if (e >= 0 && e < nwin) for (int i = 0; i < hd; i++) d = fma(qs[i], b1[kb + i], d);
+                else if (kb < cold_base) for (int i = 0; i < hd; i++) d = fma(qs[i], b2[kb + i], d);
+                else for (int i = 0; i < hd; i++) d = fma(qs[i], b6[kb - cold_base + i], d);
                 best = max(best, d * scale);
             }
         }
@@ -450,10 +450,10 @@ void dsa() {
             else if (e >= 0 && e < nwin) kb = w_off + e * hd;
             else if (e >= nwin) { int sl = slot_of(e - nwin, B, bt_off, nblk); if (sl >= 0) kb = c_off + (sl * B + (e - nwin) % B) * hd; }
             if (kb >= 0) {
-                float d = 0.0;
-                if (e >= 0 && e < nwin) for (int i = 0; i < hd; i++) d += qs[i] * b1[kb + i];
-                else if (kb < cold_base) for (int i = 0; i < hd; i++) d += qs[i] * b2[kb + i];
-                else for (int i = 0; i < hd; i++) d += qs[i] * b6[kb - cold_base + i];
+                precise float d = 0.0;   // fma written out, as chain_dsv4.comp mode 0's: its bits on any compiler
+                if (e >= 0 && e < nwin) for (int i = 0; i < hd; i++) d = fma(qs[i], b1[kb + i], d);
+                else if (kb < cold_base) for (int i = 0; i < hd; i++) d = fma(qs[i], b2[kb + i], d);
+                else for (int i = 0; i < hd; i++) d = fma(qs[i], b6[kb - cold_base + i], d);
                 w = d * scale;
                 kb = e >= 0 && e < nwin ? kb : -2 - kb;   // the compressed rows' offsets as -2 - offset
             }
@@ -471,12 +471,12 @@ void dsa() {
         for (int k = 0; k < 4; k++) {
             int i = tid + 256 * k;
             if (i >= hd) break;
-            float a = acc[k];
+            precise float a = acc[k];
             for (int q = 0; q < c; q++) {
                 int o = pr[q];
                 if (o == -1) continue;
                 float wv = (flags & 1) != 0 ? bf16r(pe[q]) : pe[q];
-                a += wv * (o >= 0 ? b1[o + i] : -2 - o < cold_base ? b2[-2 - o + i] : b6[-2 - o - cold_base + i]);
+                a = fma(wv, o >= 0 ? b1[o + i] : -2 - o < cold_base ? b2[-2 - o + i] : b6[-2 - o - cold_base + i], a);
             }
             acc[k] = a;
         }

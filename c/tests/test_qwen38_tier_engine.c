@@ -12,9 +12,10 @@
  *
  * Needs ./qwen38_tiny_fp8 (make qwen38-tiny-fp8-generate). Given a snapshot
  * converted to int4-g64 experts on argv (make qwen38-tiny-int4-check passes
- * ./qwen38_tiny_int4), a third pass checks that the tier declines those
- * experts -- it streams e4m3 bytes only -- and that the engine then computes
- * them on the CPU and reproduces the int4 reference. Include order as in
+ * ./qwen38_tiny_int4), a third pass checks that the tier takes those
+ * experts in its int4 mode (a scale per 64 inputs, the slots' planar blocks,
+ * copied inside qt_note as they pass: the RAM slot is recycled after it) and
+ * that the engine, every issue refused, reproduces the int4 reference. Include order as in
  * test_qwen36_tier_int8_engine.c: engine first, then the fake backend, then
  * the tier source, so the tier's statics (G, qs()) are readable here. */
 #define main qwen38_main_unused
@@ -165,23 +166,27 @@ int main(int argc, char **argv_in) {
     setenv("COLI_CUDA_CHAIN", "0", 1);
 
     if (argc > 1) {
-        /* Third pass: the int4-g64 sidecar. The tier must stay off -- no
-         * upload, no routed expert ever consulted -- and the CPU must answer
-         * every expert from the sidecar, matching the int4 reference. */
+        /* Third pass: the int4-g64 sidecar. The tier takes its experts in the int4 mode (fmt 4, groups of
+         * 64, planar sources) and copies each one inside qt_note (the engine's LRU recycles the slot, an
+         * interleaved slot comes back through a buffer); its residents are consulted; the fake refuses
+         * every issue, so the CPU answers every expert from the sidecar, matching the int4 reference. */
         printf(" int4-g64 experts (%s)\n", argv_in[1]);
         char ref[2048]; snprintf(ref, sizeof ref, "%s/ref_int4.json", argv_in[1]);
         char *argv4[] = { (char *)"qwen38", (char *)"2", (char *)"8", ref };
         setenv("SNAP", argv_in[1], 1);
         setenv("Q38_EXPERT_INT4", "1", 1);
-        fake_uploads = 0; fake_dense_compute = 0;
-        unsigned long long before = G.miss; for (int i = 0; i < QT_MAX_DEV; i++) before += G.hits[i];
+        setenv("COLI_VULKAN", "0", 1);               /* a build with Vulkan too hands the sidecar to its tier unless told */
+        fake_uploads = 0; fake_dense_compute = 1;   /* the trunk goes to the card as in the second pass: computed there */
         rc = qwen38_main_unused(4, argv4);
         tk(rc == 0, "engine with int4 experts under COLI_CUDA=1 reproduces the int4 reference");
-        tk(!G.on && !G_fp8_stream, "the tier declined: it streams native FP8 experts only");
-        tk(fake_uploads == 0 && qt_dense_count() == 0, "nothing was uploaded, experts or trunk");
+        tk(G.on && G.wfmt == 4 && G.egs == 64 && G_src_planar && !G_fp8_stream, "the tier took them: int4, a scale per 64, planar sources");
+        tk(G_stream && G_note_copy, "copied as they pass, every expert in RAM or not");
+        tk(g_q38_i4_tier, "the int4 tier's flag (the CUDA chain's default, the warm start)");
         unsigned long long consulted = G.miss; for (int i = 0; i < QT_MAX_DEV; i++) consulted += G.hits[i];
-        tk(consulted == before, "qt_issue never took a routed expert off the CPU");
-        unsetenv("Q38_EXPERT_INT4");
+        int resident = 0; for (int i = 0; i < G.nl * G.ne; i++) resident += G.slot[i].resident != 0;
+        tk(resident > 0 && consulted > 0, "experts on the card, the tier consulted for the routed ones");
+        qt_shutdown();
+        unsetenv("Q38_EXPERT_INT4"); unsetenv("COLI_VULKAN");
     }
 
     if (t_fails) { printf("test_qwen38_tier_engine: %d failure(s)\n", t_fails); return 1; }

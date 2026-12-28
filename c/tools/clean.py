@@ -23,6 +23,7 @@ FILES = [
     "qwen36", "qwen36.exe",
     "qwen38", "qwen38.exe",
     "tests/qwen4_moe_layers", "tests/qwen4_moe_layers.exe",
+    "tests/qwen38_ple_cache_bench", "tests/qwen38_ple_cache_bench.exe",
     "glm53", "glm53.exe",
     "glm", "glm.exe",                       # pre-rename name of the colibri engine
     "iobench", "iobench.exe",
@@ -37,17 +38,23 @@ FILES = [
     "backend_cuda_bench", "backend_cuda_bench.exe",
     "backend_metal.o", "backend_metal_test", "qwen36_metal.o",
     "coli_cuda.dll", "coli_cuda.lib", "coli_cuda.exp",
+    "nemochonk_cuda.dll", "nemochonk_cuda.lib", "nemochonk_cuda.exp",
     # hipcc emits an import library, export file and PDB alongside the DLL.
     "coli_hip.dll", "coli_hip.lib", "coli_hip.exp", "coli_hip.pdb",
     "tests/compat_prefetch_module.dll",
     "libcoli_xdna.so",                      # `make xdna-helper` (Linux)
+    "backend_npu.o", "coli_npu.dll",        # NPU=1 and tools/build_npu_helper.cmd
     "deepseek_v4", "deepseek_v4.exe", "deepseek_v4.cflags", "deepseek_v4.cudaflags",
     "deepseek_v4.ldflags",
     "deepseek_v41", "deepseek_v41.exe",
+    "hy4_flash", "hy4_flash.exe",
+    "ergo", "ergo.exe",
     "mimo", "mimo.exe",
+    "nemochonk", "nemochonk.exe", "libnemochonk_gpu.so", "nemochonk_hip.dll",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",
+    "qwen3_asr", "qwen3_asr.exe",
     "colibri-tui", "colibri-tui.exe",
     "native_quant.o", "native_quant_parallel.o", "native_quant_dual.o",
     "native_quant_batch_avx512.o", "native_quant_fp4_rows16.o",
@@ -81,16 +88,23 @@ FILES = [
 # tools/ for the ctypes library; build/segment/ and build/ownership/ go as
 # whole directories below.
 ARTIFACT_GLOBS = ["tests/test_*", "tests/bench_*", "tests/fuzz_*",
-                  "tests/*_probe*", "tests/xdna_fake_helper*", "COLI_V4_UNIT_*.o",
+                  "tests/*_probe*", "tests/xdna_fake_helper*", "tests/nc_mma_check_*", "tests/npu_fake_helper*", "COLI_V4_UNIT_*.o",
                   "*.d", "tests/*.d", "tools/*.d",
                   # helper objects the tests link (#1741), one unit per command
-                  "tests/*.o"]
+                  "tests/*.o",
+                  # SYCL=1: the fat objects and the device-link object in sycl/, the
+                  # host-only profile test and the dispatch test (sycl/README.md)
+                  "sycl/*.o", "sycl/*.d", "sycl/tests/test_*", "cuda_chain_test*", "sycl_chain_test*", "sycl_backend_test*", "coli-sycl-list*",
+                  # the Qwen3.8 FP8 stage exporters (tests/export_qwen38_fp8_*), built on demand like the
+                  # probe: one outliving its .d would be a built target whose headers are untracked
+                  "tests/export_*"]
 KEEP_EXT = (".c", ".h", ".cc", ".cpp", ".cu", ".mm", ".py", ".txt", ".json",
             ".md", ".bin", ".sh", ".toml", ".yml", ".yaml")
 # Directories to remove. build/segment/ holds only build output (the
 # segment-library objects, their .d and the archive); an object left there
 # without its .d would be a built target whose headers are untracked (#1741).
-DIRS = ["tests/__pycache__", "build/ownership", "build/segment"]
+# omp_spin/ holds the Windows gcc builds' OpenMP runtime archive (Makefile, OMP_SPIN_LIB).
+DIRS = ["tests/__pycache__", "build/ownership", "build/segment", "omp_spin"]
 
 def clean():
     """Remove everything above, relative to the current directory."""

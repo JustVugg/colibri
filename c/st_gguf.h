@@ -413,6 +413,43 @@ static const st_gg_name st_gg_mimo_layer[] = {
     {"ffn_gate_inp.weight", "mlp.gate.weight"}, {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
     {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"}, {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
     {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    /* the MTP layers (blk.<L + j> of the mtp-*.gguf beside the model, gguf.json "mtp") */
+    {"nextn.eh_proj.weight", "eh_proj.weight"}, {"nextn.enorm.weight", "enorm.weight"},
+    {"nextn.hnorm.weight", "hnorm.weight"}, {"layer_output_norm.weight", "final_layernorm.weight"},
+    {NULL, NULL}};
+/* the MTP file's layers alone: its embedding and head are the model's (the engine reads the model's) */
+static const st_gg_name st_gg_none_glob[] = {{NULL, NULL}};
+
+/* Amazon Ergo (ergo): llama.cpp's names, as the release names them (ergo.c reads the release).
+ * Two matrices keep the GGUF's orientation under names of their own: the router [E, H] (the
+ * release's gate_kernel is [H, E]) and the shared expert's [out, in] (the release's (in, out)).
+ * The routed experts per expert, the [E][rows][cols] tensors split. */
+static const st_gg_name st_gg_ergo_glob[] = {
+    {"token_embd.weight", "tok_embeddings.weight"}, {"output_norm.weight", "norm.weight"},
+    {"output.weight", "output.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_ergo_layer[] = {
+    {"attn_norm.weight", "attention_norm.weight"}, {"attn_qkv.weight", "attention.wqkv.weight"},
+    {"attn_output.weight", "attention.wo.weight"},
+    {"attn_q_norm.weight", "attention.q_norm.weight"}, {"attn_k_norm.weight", "attention.k_norm.weight"},
+    {"post_attention_norm.weight", "post_attention_norm.weight"}, {"attn_resid_scale.weight", "post_attention_residual.scale"},
+    {"ffn_norm.weight", "ffn_norm.weight"}, {"post_ffw_norm.weight", "post_ffn_norm.weight"},
+    {"ffn_resid_scale.weight", "post_ffn_residual.scale"},
+    {"ffn_up.weight", "feed_forward.up.weight"}, {"ffn_down.weight", "feed_forward.down.weight"},
+    {"ffn_gate_inp.weight", "feed_forward.router.weight"}, {"exp_probs_b.bias", "feed_forward.router_bias"},
+    {"ffn_post_exp_norm.weight", "feed_forward.expert_output_norm.scale"},
+    {"ffn_up_shexp.weight", "feed_forward.shared_up.weight"}, {"ffn_down_shexp.weight", "feed_forward.shared_down.weight"},
+    {"ffn_post_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
+    {"ffn_up_exps.weight", "feed_forward.experts.%d.up"}, {"ffn_down_exps.weight", "feed_forward.experts.%d.down"},
+    /* antirez's DwarfStar GGUF (antirez/ergo-gguf): the same tensors under names of its own, the
+     * matrices in the same orientation (the shared up's rows the release's columns, the router's
+     * too: checked against the release's bytes, layer 1) and the residual gates as released,
+     * not folded (layer 1's attention gate bit for bit) */
+    {"post_attn_norm.weight", "post_attention_norm.weight"}, {"attn_residual.weight", "post_attention_residual.scale"},
+    {"post_ffn_norm.weight", "post_ffn_norm.weight"}, {"ffn_residual.weight", "post_ffn_residual.scale"},
+    {"exp_probs_b.weight", "feed_forward.router_bias"},
+    {"ffn_exp_norm.weight", "feed_forward.expert_output_norm.scale"},
+    {"ffn_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
     {NULL, NULL}};
 
 /* OLMoE (olmoe): conversion/olmo.py OlmoeModel, the checkpoint's names; q and k as the
@@ -458,14 +495,130 @@ static const st_gg_name st_gg_q3vl_layer[] = {
     {"ffn_down.weight", "mlp.down_proj.weight"},
     {NULL, NULL}};
 
+/* Tencent Hy4-Flash (hy_v4_flash): iHC + hybrid Gated-MLA/DSA + SWA + Engram + LatentMoE.
+ * Both sparse and sliding-window layers share the same MLA latent geometry (split k_b and v_b);
+ * optional NextN/MTP blocks past num_hidden_layers keep their tensors cleanly mapped. */
+static const st_gg_name st_gg_hy4_glob[] = {
+    {"token_embd.weight", "model.embed_tokens.weight"}, {"output_norm.weight", "model.norm.weight"},
+    {"output.weight", "lm_head.weight"},
+    {"output_hc_fn.weight", "model.hc_head_fn"}, {"output_hc_base.weight", "model.hc_head_base"},
+    {"output_hc_scale.weight", "model.hc_head_scale"},
+    {"per_layer_token_embd.weight", "engram.embed.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_hy4_layer[] = {
+    {"attn_norm.weight", "input_layernorm.weight"}, {"attn_post_norm.weight", "post_proj_norm.weight"},
+    {"post_attention_norm.weight", "post_proj_norm.weight"},
+    {"ffn_norm.weight", "post_attention_layernorm.weight"}, {"ffn_post_norm.weight", "post_fc2_norm.weight"},
+    {"post_ffw_norm.weight", "post_fc2_norm.weight"},
+    {"hc_attn_fn.weight", "hc_attn_fn"}, {"hc_attn_base.weight", "hc_attn_base"}, {"hc_attn_scale.weight", "hc_attn_scale"},
+    {"hc_ffn_fn.weight", "hc_ffn_fn"}, {"hc_ffn_base.weight", "hc_ffn_base"}, {"hc_ffn_scale.weight", "hc_ffn_scale"},
+    {"attn_sinks.weight", "self_attn.learnable_sink_param"},
+    {"attn_q_a.weight", "self_attn.q_a_proj.weight"}, {"attn_q_a_norm.weight", "self_attn.q_a_layernorm.weight"},
+    {"attn_q_b.weight", "self_attn.q_b_proj.weight"},
+    {"attn_kv_a_mqa.weight", "self_attn.kv_a_proj_with_mqa.weight"}, {"attn_kv_a_norm.weight", "self_attn.kv_a_layernorm.weight"},
+    {"attn_k_b.weight", "self_attn.k_b_proj.weight"}, {"attn_v_b.weight", "self_attn.v_b_proj.weight"},
+    {"attn_output.weight", "self_attn.o_proj.weight"}, {"attn_gate.weight", "self_attn.linear_gate.weight"},
+    {"indexer.attn_k.weight", "self_attn.compressed_indexer.token_key_projection.weight"},
+    {"indexer.k_norm.weight", "self_attn.compressed_indexer.token_key_norm.weight"},
+    {"indexer_compressor_kv.weight", "self_attn.compressed_indexer.key_value_projection.weight"},
+    {"indexer_compressor_value.weight", "self_attn.compressed_indexer.key_value_projection.weight"},
+    {"indexer_compressor_gate.weight", "self_attn.compressed_indexer.key_gate_projection.weight"},
+    {"indexer_compressor_ape.weight", "self_attn.compressed_indexer.intra_group_ape"},
+    {"indexer_compressor_norm.weight", "self_attn.compressed_indexer.key_norm.weight"},
+    {"indexer.attn_q_b.weight", "self_attn.compressed_indexer.query_projection.weight"},
+    {"indexer.proj.weight", "self_attn.compressed_indexer.head_weight_projection.weight"},
+    {"engram_kv.weight", "engram.kv.weight"}, {"engram_kv_b.weight", "engram.kv_b.weight"},
+    {"engram_gate.weight", "engram.gate.weight"}, {"engram_lookup_norm.weight", "engram.lookup_norm.weight"},
+    {"engram_pre_gamma.weight", "engram.pre_gamma.weight"}, {"engram_hc_scale.weight", "engram.hc_scale.weight"},
+    {"ffn_gate.weight", "mlp.gate_proj.weight"}, {"ffn_up.weight", "mlp.up_proj.weight"},
+    {"ffn_down.weight", "mlp.down_proj.weight"},
+    {"ffn_gate_inp.weight", "mlp.gate.weight"}, {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
+    {"ffn_routed_down.weight", "mlp.routed_expert_down_proj.weight"},
+    {"ffn_routed_up.weight", "mlp.routed_expert_up_proj.weight"},
+    {"ffn_gate_shexp.weight", "mlp.shared_experts.gate_proj.weight"},
+    {"ffn_up_shexp.weight", "mlp.shared_experts.up_proj.weight"},
+    {"ffn_down_shexp.weight", "mlp.shared_experts.down_proj.weight"},
+    {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"},
+    {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
+    {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    {"nextn.eh_proj.weight", "eh_proj.weight"}, {"nextn.enorm.weight", "enorm.weight"},
+    {"nextn.hnorm.weight", "hnorm.weight"}, {"nextn.shared_head_norm.weight", "shared_head.norm.weight"},
+    {NULL, NULL}};
+
+/* Mistral's NemoChonk (nemochonk): the int4g64 snapshot's names (tools/convert_nemochonk_int4.py) under the GGUF's
+ * block index (nemochonk.c reads the blocks by it). The converter's values: the streams' read and write weights after
+ * their sigmoids, the retention as the diagonal of hc_*_mix, ssm_a as -exp(A_log), the three convolutions as one
+ * tensor (q, k then v channels); nemochonk.c takes them so. */
+static const st_gg_name st_gg_nc_glob[] = {
+    {"token_embd.weight", "tok_embeddings.weight"}, {"output.weight", "output.weight"},
+    {"output_norm.weight", "norm.weight"}, {"hc_head_read.weight", "wide_residual_readout.read_logit"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_nc_layer[] = {
+    {"attn_norm.weight", "attention_norm.weight"}, {"ffn_norm.weight", "ffn_norm.weight"},
+    {"hc_attn_read.weight", "attention_connection.reader.read_logit"},
+    {"hc_attn_write.weight", "attention_connection.writer.write_logit"},
+    {"hc_attn_mix.weight", "attention_connection.writer.discount.retention_logit"},
+    {"hc_ffn_read.weight", "ffn_connection.reader.read_logit"},
+    {"hc_ffn_write.weight", "ffn_connection.writer.write_logit"},
+    {"hc_ffn_mix.weight", "ffn_connection.writer.discount.retention_logit"},
+    {"hc_moe_read.weight", "shortcut_moe_reader.read_logit"},
+    {"attn_q.weight", "attention.wq.weight"}, {"attn_k.weight", "attention.wk.weight"},
+    {"attn_v.weight", "attention.wv.weight"}, {"attn_gate.weight", "attention.wo_gate.weight"},
+    {"attn_output.weight", "attention.wo.weight"},
+    {"ssm_alpha.weight", "attention.w_decay.weight"}, {"ssm_beta.weight", "attention.w_beta.weight"},
+    {"ssm_conv1d.weight", "attention.conv1d.weight"}, {"ssm_a.weight", "attention.decay.A"},
+    {"ssm_dt.bias", "attention.decay.dt_bias"}, {"ssm_norm.weight", "attention.o_norm.weight"},
+    {"indexer.attn_q_b.weight", "attention.indexer.wq_b.weight"}, {"indexer.attn_k.weight", "attention.indexer.wk.weight"},
+    {"indexer.proj.weight", "attention.indexer.weights_proj.weight"},
+    {"indexer.q_norm.weight", "attention.indexer.q_input_norm.weight"},
+    {"indexer.q_norm.bias", "attention.indexer.q_input_norm.bias"},
+    {"indexer.k_norm.weight", "attention.indexer.k_norm.weight"}, {"indexer.k_norm.bias", "attention.indexer.k_norm.bias"},
+    {"ffn_up.weight", "ffn.ffn.w1.weight"}, {"ffn_down.weight", "ffn.ffn.w2.weight"},
+    {"ffn_pre_exp_norm.weight", "shortcut_moe_pre_norm.weight"},
+    {"ffn_gate_inp.weight", "gate.weight"}, {"exp_probs_b.bias", "router_biases"},
+    {"ffn_latent_down.weight", "routed_expert_down_proj.weight"}, {"ffn_latent_up.weight", "routed_expert_up_proj.weight"},
+    {"ffn_routed_norm.weight", "routed_expert_norm.weight"},
+    {"ffn_up_shexp.weight", "shared_experts.w1.weight"}, {"ffn_down_shexp.weight", "shared_experts.w2.weight"},
+    {"ffn_up_exps.weight", "experts.%d.w1.weight"}, {"ffn_down_exps.weight", "experts.%d.w2.weight"},
+    {NULL, NULL}};
+
+/* NemoChonk's MTP head, its own mtp-*.gguf (blk.<layers>, gguf.json "mtp"): the snapshot's mtp_* names in full (the map's
+ * layer prefix empty); its embedding and output are the model's */
+static const st_gg_name st_gg_nc_mtp_glob[] = {   /* its copies of the model's embedding and output, apart (unread) */
+    {"token_embd.weight", "mtp_file.tok_embeddings.weight"}, {"output.weight", "mtp_file.output.weight"}, {NULL, NULL}};
+static const st_gg_name st_gg_nc_mtp_layer[] = {
+    {"attn_norm.weight", "mtp_layers.0.attention_norm.weight"}, {"ffn_norm.weight", "mtp_layers.0.ffn_norm.weight"},
+    {"attn_q.weight", "mtp_layers.0.attention.wq.weight"}, {"attn_k.weight", "mtp_layers.0.attention.wk.weight"},
+    {"attn_v.weight", "mtp_layers.0.attention.wv.weight"}, {"attn_output.weight", "mtp_layers.0.attention.wo.weight"},
+    {"indexer.attn_q_b.weight", "mtp_layers.0.attention.indexer.wq_b.weight"},
+    {"indexer.attn_k.weight", "mtp_layers.0.attention.indexer.wk.weight"},
+    {"indexer.proj.weight", "mtp_layers.0.attention.indexer.weights_proj.weight"},
+    {"indexer.q_norm.weight", "mtp_layers.0.attention.indexer.q_input_norm.weight"},
+    {"indexer.q_norm.bias", "mtp_layers.0.attention.indexer.q_input_norm.bias"},
+    {"indexer.k_norm.weight", "mtp_layers.0.attention.indexer.k_norm.weight"},
+    {"indexer.k_norm.bias", "mtp_layers.0.attention.indexer.k_norm.bias"},
+    {"ffn_pre_exp_norm.weight", "mtp_layers.0.shortcut_moe_pre_norm.weight"},
+    {"ffn_gate_inp.weight", "mtp_layers.0.gate.weight"}, {"exp_probs_b.bias", "mtp_layers.0.router_biases"},
+    {"ffn_latent_down.weight", "mtp_layers.0.routed_expert_down_proj.weight"},
+    {"ffn_latent_up.weight", "mtp_layers.0.routed_expert_up_proj.weight"},
+    {"ffn_routed_norm.weight", "mtp_layers.0.routed_expert_norm.weight"},
+    {"ffn_up_shexp.weight", "mtp_layers.0.shared_experts.w1.weight"}, {"ffn_down_shexp.weight", "mtp_layers.0.shared_experts.w2.weight"},
+    {"ffn_up_exps.weight", "mtp_layers.0.experts.%d.w1.weight"}, {"ffn_down_exps.weight", "mtp_layers.0.experts.%d.w2.weight"},
+    {"nextn.eh_proj.weight", "mtp_linear.weight"}, {"nextn.enorm.weight", "mtp_norm_e.weight"},
+    {"nextn.hnorm.weight", "mtp_norm_h.weight"}, {"nextn.shared_head_norm.weight", "mtp_norm.weight"},
+    {NULL, NULL}};
+
 static const st_gg_map st_gguf_maps[] = {
+    {"nemochonk", "layers.%d.", st_gg_nc_glob, st_gg_nc_layer, NULL, NULL},
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
+    {"ergo", "layers.%d.", st_gg_ergo_glob, st_gg_ergo_layer, NULL, NULL},
     {"glm-dsa", "model.layers.%d.", st_gg_gdsa_glob, st_gg_gdsa_layer, NULL, NULL},
     {"mistral-large4", "model.layers.%d.", st_gg_ml4_glob, st_gg_ml4_layer, NULL, NULL},
     {"glm5-next", "model.language_model.layers.%d.", st_gg_g5n_glob, st_gg_g5n_layer, NULL, NULL},
     {"deepseek4", "layers.%d.", st_gg_dsv4_glob, st_gg_dsv4_layer, NULL, NULL},
     {"deepseek41", "layers.%d.", st_gg_dsv41_glob, st_gg_dsv41_layer, NULL, NULL},
+    {"hy_v4_flash", "model.layers.%d.", st_gg_hy4_glob, st_gg_hy4_layer, NULL, NULL},
     {"dflash", "mtp.%d.", st_gg_dflash_glob, st_gg_dsv41_layer, NULL, NULL},
     {"kimi-k3", "model.layers.%d.", st_gg_k3_glob, st_gg_k3_layer, NULL, NULL},
     {"inkling", "model.layers.%d.", st_gg_ink_glob, st_gg_ink_layer, NULL, NULL},
@@ -488,6 +641,8 @@ static const st_gg_map *st_gguf_map(const char *arch) {
 static gguf_ctx st_gguf_meta;
 static gguf_ctx st_gguf_head;   /* gguf.json "dspark": a draft head's own GGUF, when there is one */
 static gguf_ctx st_gguf_vis;    /* gguf.json "mmproj": Inkling-2's vision tower, when there is one */
+static gguf_ctx st_gguf_mtp;    /* gguf.json "mtp": MiMo's MTP layers' own GGUF, when there is one */
+static gguf_ctx st_gguf_eng;    /* gguf.json "engram": DeepSeek V4.1's engram table in a GGUF of its own */
 static int st_gguf_active;
 
 static int st_gguf_dtype(int type) {
@@ -554,8 +709,9 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
         if (packed && sscanf(t->name, "blk.%d.ffn_exps_colibri%n", &pl, &pn) == 1 && !t->name[pn]) {
             /* a layer's packed experts: each kind's matrices at their place in every slot */
             static const char *kinds[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
-            if (pl < 0 || pl >= pk.layers || t->n_dims != 2 || (uint64_t)t->ne[0] != pk.stride[pl])
-                coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: disagrees with the container's layout", t->name);
+            if (pl < 0 || pl >= pk.layers || !gguf_packed_tensor_ok(t, pk.stride[pl]))
+                coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: disagrees with the container's layout (an I8 tensor "
+                                                      "[stride, experts])", t->name);
             uint64_t inner = 0;
             for (int k = 0; k < 3; k++) {
                 const char *kh = NULL;
@@ -564,8 +720,11 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
                     coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: this engine reads %s's routed experts as whole tensors, not "
                                                           "a colibri container: import with --mode link", path, arch);
                 const uint64_t b = pk.bytes[3 * pl + k], cols = pk.dims[6 * pl + 2 * k], rows = pk.dims[6 * pl + 2 * k + 1];
-                const int64_t rb = gq_row_bytes((int)pk.types[3 * pl + k], (int64_t)cols);
-                if (rb < 0 || (uint64_t)rb * rows != b || inner + b > pk.stride[pl])
+                const int ty = (int)pk.types[3 * pl + k];
+                if (!gguf_file_type_ok(ty))
+                    coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: matrix %d: type %d (%s) is not one a file holds",
+                                   t->name, k, ty, gq_type_name(ty));
+                if (!gguf_packed_matrix_ok(ty, cols, rows, b, pk.stride[pl] - inner))
                     coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: matrix %d disagrees with the container's layout", t->name, k);
                 for (int64_t x = 0; x < t->ne[1]; x++) {
                     char rest[256], pre[64];
@@ -573,7 +732,7 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
                     snprintf(nm, sizeof nm, "%s%s", pre, rest);
                     st_tensor *s = st_gguf_add(S, nm);
                     s->fd = fds[t->file]; s->off = (int64_t)(t->off + (uint64_t)x * pk.stride[pl] + inner); s->nbytes = (int64_t)b;
-                    s->dtype = st_gguf_dtype((int)pk.types[3 * pl + k]);
+                    s->dtype = st_gguf_dtype(ty);
                     s->rank = 2; s->shape[0] = (int64_t)rows; s->shape[1] = (int64_t)cols; s->numel = (int64_t)(rows * cols);
                 }
                 inner += b;
@@ -670,9 +829,12 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
     char *arena = NULL; jval *root = json_parse(buf, &arena);
     jval *gv = root ? json_get(root, "gguf") : NULL, *hv = root ? json_get(root, "dspark") : NULL;
     jval *av = root ? json_get(root, "arch") : NULL, *mv = root ? json_get(root, "mmproj") : NULL;
+    jval *tv = root ? json_get(root, "mtp") : NULL, *ev = root ? json_get(root, "engram") : NULL;
     const char *g = gv && gv->t == J_STR ? gv->str : NULL;
     if (!g || !*g) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no \"gguf\" path", gj);
-    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "";
+    char path[4096], hpath[4096] = "", jarch[64] = "", mpath[4096] = "", tpath[4096] = "", epath[4096] = "";
+    if (ev && ev->t == J_STR && ev->str[0]) gguf_path_join(epath, sizeof epath, snap_dir, ev->str);
+    if (tv && tv->t == J_STR && tv->str[0]) gguf_path_join(tpath, sizeof tpath, snap_dir, tv->str);
     if (av && av->t == J_STR) snprintf(jarch, sizeof jarch, "%s", av->str);
     gguf_path_join(path, sizeof path, snap_dir, g);
     if (hv && hv->t == J_STR && hv->str[0]) gguf_path_join(hpath, sizeof hpath, snap_dir, hv->str);
@@ -701,6 +863,37 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         const int was = S->n;
         st_gguf_index(S, H, st_gguf_map("dflash"), hpath, ha, (int)stages - 1, &experts, &renamed, &kept);
         head = S->n - was;
+    }
+    if (tpath[0] && arch && !strcmp(arch, "mimo2")) {   /* MiMo's MTP layers (the Qwen engines read their head themselves) */
+        gguf_ctx *T = &st_gguf_mtp;
+        if (gguf_open(T, tpath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", tpath, T->err);
+        const char *ta = gguf_get_str(T, "general.architecture");
+        if (!ta || strcmp(ta, "mimo2")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not MiMo's MTP layers (architecture '%s')", tpath, ta ? ta : "?");
+        const st_gg_map mt = {"mimo2", map->layer_fmt, st_gg_none_glob, map->layer, NULL, NULL};
+        st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
+    }
+    if (tpath[0] && arch && !strcmp(arch, "nemochonk")) {   /* NemoChonk's MTP head */
+        gguf_ctx *T = &st_gguf_mtp;
+        if (gguf_open(T, tpath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", tpath, T->err);
+        const char *ta = gguf_get_str(T, "general.architecture");
+        if (!ta || strcmp(ta, "nemochonk")) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: not NemoChonk's MTP head (architecture '%s')", tpath, ta ? ta : "?");
+        const st_gg_map mt = {"nemochonk", "", st_gg_nc_mtp_glob, st_gg_nc_mtp_layer, NULL, NULL};
+        st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
+    }
+    int eng = 0;
+    if (epath[0] && arch && !strcmp(arch, "deepseek41")) {   /* the engram's table: per_layer_token_embd under the model's map */
+        gguf_ctx *E = &st_gguf_eng;
+        if (gguf_open(E, epath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", epath, E->err);
+        const int was = S->n;
+        if (S->n + E->n_tensors + 16 > S->cap) {
+            S->cap = S->n + E->n_tensors + 16;
+            st_tensor *t = (st_tensor *)realloc(S->t, (size_t)S->cap * sizeof(st_tensor));
+            if (!t) coli_load_fail(COLI_LOAD_FAIL_NOMEM, "out of memory indexing the GGUF");
+            S->t = t;
+        }
+        st_gguf_index(S, E, map, epath, arch, 0, &experts, &renamed, &kept);
+        eng = S->n - was;
+        if (!eng) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: no engram table in it", epath);
     }
     int vis = 0;
     if (mpath[0] && arch && (!strcmp(arch, "inkling2") || !strcmp(arch, "inkling2_loop"))) {   /* the vision tower's own file (the other engines read theirs) */
@@ -739,6 +932,7 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
             packed ? "matrices of the container's expert slots" : "fused expert tensors split", kept);
     if (head) fprintf(stderr, "[gguf] the DSpark head from %s: %d of those tensors\n", hpath, head);
     if (vis) fprintf(stderr, "[gguf] the vision tower from %s: %d of those tensors\n", mpath, vis);
+    if (eng) fprintf(stderr, "[gguf] the engram table from %s\n", epath);
     return 1;
 }
 

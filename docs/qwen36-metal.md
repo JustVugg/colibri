@@ -38,8 +38,10 @@ layers (Flint, Muse Spark: the CPU engine runs them), a geometry outside its
 kernels (top-k up to 8, up to 256 experts, heads of up to 256, DeltaNet keys of
 up to 128, widths in multiples of 64), a Clef decision head ([clef.md](clef.md):
 DECIDE reads the hidden state of every position, and the graph returns only the
-last one), no Metal device or one that cannot build the kernels, and the Apple
-Paravirtual device of virtual machines and CI runners. A serve of several
+last one), no Metal device or one that cannot build the kernels, and a device that
+does not finish work (a small fill waited for 5 s at start: the Apple Paravirtual
+device of GitHub's macOS runners never finishes a command buffer; a leased Mac's,
+as instabox's, does and runs the graph). A serve of several
 conversations at once (`KV_SLOTS` above 1) keeps the CPU engine too: the graph
 holds one conversation's state on the GPU.
 
@@ -626,8 +628,8 @@ window in one batch or in two, the steps it does not run where most tokens lie
 past the ids it drafts from (`Q36_MTP_VOCAB`) and the prompts that skip it,
 and fast experts in a verify.
 Without the head, prompt lookup's forced drafts (`COLI_LOOKUP_FORCE`) check
-verifies of up to six rows against plain decoding. On the Apple Paravirtual
-device it checks only the steps aside.
+verifies of up to six rows against plain decoding. On a device that does not
+finish work (GitHub's runners) it checks only the steps aside.
 
 It also writes the same kind of model as a GGUF, in the form `coli import`
 gives a model (`gguf.json` beside the file), as llama.cpp's converter writes
@@ -664,3 +666,10 @@ compared layer by layer this way.
 - A `STOP` or `CANCEL` sent during a prompt takes effect once the prompt is
   read: the graph does not poll controls between layers as the CPU engine does
   ([serve_protocol.md](serve_protocol.md)).
+
+
+## Concurrent text generation
+
+Set `COLIBRI_QWEN_BATCH=1` and `KV_SLOTS=2` through `6` to opt in to a shared Metal graph. Each slot reserves its own KV cache and DeltaNet state for the configured `Q36_MAXT`. Weights and the expert cache are shared. Metal multislot decoding disables MTP.
+
+By default, the engine processes each prompt in full. Set `COLIBRI_PREFILL_CHUNK` to a positive token count to interleave prompt blocks with decoding for active requests. Smaller blocks trade prompt throughput for more frequent opportunities to emit text.

@@ -23,6 +23,12 @@ COVERED_FILES = (
     "cuda_k3c.cuh",
 )
 
+# Kernels that wait later by design: what they read before COLI_PDL_WAIT() no kernel in front writes.
+LATE_WAIT = {
+    # its constant fp8 weights' loads go before the wait, as the reference engine's k_ink_gemv_multi_fp8_m1_l1
+    "ccg_ink2_f8mv_k",
+}
+
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _LAUNCH_RE = re.compile(r"\bcoli_launch\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)")
 _GLOBAL_RE = re.compile(r"\b__global__\b")
@@ -85,6 +91,9 @@ class CudaPdlWaitTest(unittest.TestCase):
                     unresolved.append(f"{fname}: {name}")
                     continue
                 def_file, body = all_kernels[name]
+                if name in LATE_WAIT:
+                    self.assertIn("COLI_PDL_WAIT", body, f"{name} never waits")
+                    continue
                 if not re.match(r"^COLI_PDL_WAIT\s*\(\s*\)\s*;", body):
                     missing.append(f"{def_file}: {name}")
 

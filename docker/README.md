@@ -535,7 +535,8 @@ docker run --rm -p 36873:8000 -e COLI_ALLOW_INSECURE_BIND=1 \
 ```
 
 `--allowed-host '*'` disables the guard (it warns at startup); prefer an
-explicit `--allowed-host my-server.lan` when you know the name. This is a
+explicit `--allowed-host my-server.lan` when you know the name. It does not let
+web pages from other sites call the server; that takes `--cors-origin`. This is a
 LAN-exposure decision, hence opt-in alongside `COLI_ALLOW_INSECURE_BIND=1`.
 
 The entrypoint is `coli`, so the first argument is the subcommand (`info`,

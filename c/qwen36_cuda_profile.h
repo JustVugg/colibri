@@ -22,6 +22,9 @@ enum {
     Q36_GPU_TURING_GTX,
     Q36_GPU_VOLTA,
     Q36_GPU_PASCAL,
+    /* Intel Xe2 discrete GPUs (Battlemage: the Arc B-series, Arc Pro B60 and B70), the SYCL build's
+     * chain table (sycl/chain_sycl.cpp) keys it on the device's architecture, not its name */
+    Q36_GPU_BATTLEMAGE,
 };
 
 enum {
@@ -42,6 +45,8 @@ enum {
 #define Q36_ALL_FEATURES ((1u << 13) - 1u)
 #define Q36_AVAILABLE_FEATURES ((1u << 13) - 1u)
 
+#define Q36_PRO4000_NAME "NVIDIA RTX PRO 4000 Blackwell"
+
 /* Match the complete device name and compute capability for each profile. */
 static inline int q36_cuda_device_profile(int major, int minor, const char *name,
                                           size_t total_global_mem) {
@@ -56,7 +61,7 @@ static inline int q36_cuda_device_profile(int major, int minor, const char *name
         {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 0, 0},
         {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 4500 Blackwell", 0, 0},
-        {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 4000 Blackwell", "NVIDIA RTX PRO 4000 Blackwell SFF Edition", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, Q36_PRO4000_NAME, "NVIDIA RTX PRO 4000 Blackwell SFF Edition", 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 2000 Blackwell", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5090 Laptop GPU", NULL, 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 5080 Laptop GPU", 0, 0},
@@ -374,6 +379,10 @@ static inline unsigned q36_device_features(int profile) {
     case Q36_GPU_PASCAL:
         return Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
                Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
+    case Q36_GPU_BATTLEMAGE:
+        /* bits whose operations the SYCL table has, each with the bits of the path without a profile,
+         * and no slower; measured on an Arc Pro B60 only (sycl/README.md) */
+        return Q36_SHARED_SWIGLU | Q36_EXPERT_ROUTE | Q36_FUSED_NORM;
     case Q36_GPU_4090:
     case Q36_GPU_5090:
     case Q36_GPU_PRO6000:

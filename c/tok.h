@@ -81,6 +81,15 @@ typedef struct {
     int nfc;             /* 1 = tokenizer.json's normalizer is {"type":"NFC"} (OLMoE, MiMo):
                           * with TOK_NFC, the text between added tokens is composed before
                           * pre-tokenizing */
+    int spm;             /* 1 = SentencePiece-style BPE (Ergo): a Replace normalizer turns
+                          * spaces into U+2581, no pre_tokenizer (a span between added
+                          * tokens is ONE word), merges over UTF-8 characters, bytes the
+                          * vocabulary lacks as <0xXX> tokens (byte_fallback); see tok_spm_* */
+    int spm_unk;         /* spm without byte_fallback: the id of an unknown character */
+    int spm_byte[256];   /* spm: the id of <0xXX>, -1 when absent */
+    Special *spn; int nspn;   /* spm: the added tokens with "normalized": true, matched in the
+                               * normalized text (the "▁▁" runs, newline and tab runs, tags);
+                               * sp then holds only the normalized:false ones, matched raw */
 } Tok;
 
 /* ---------- UTF-8 ---------- */
@@ -145,6 +154,7 @@ static void tok_free(Tok *T){
     hm_free(&T->merges,1);
     hm_free(&T->vocab,0);
     free(T->sp);
+    free(T->spn);
     free(T->id2str);
     free(T->id_added);
     free(T->id_special);
@@ -164,10 +174,12 @@ static int tk_checked_id(const jval *value){
     return (int)value->num;
 }
 
-static void tok_load(Tok *T, const char *path){
+/* A tokenizer.json already in memory (buf of fn bytes, NUL-terminated; tok_load_text frees
+ * it): for an engine whose checkpoint ships vocab.json + merges.txt and assembles the same
+ * document itself (qwen3_asr.c). tok_load below is this on the file's bytes. */
+static void tok_load_text(Tok *T, char *buf, long fn){
     memset(T,0,sizeof(*T));
     tk_build_bytemap(T);
-    long fn; char *buf=tk_read_file(path,&fn);
     jval *root=memchr(buf,0,(size_t)fn) ? NULL : json_parse_checked(buf);
     free(buf);
     if(!root){ fprintf(stderr,"tokenizer.json: malformed JSON\n"); exit(1); }
@@ -276,48 +288,114 @@ static void tok_load(Tok *T, const char *path){
     if(nz && nz->t==J_OBJ){
         jval *nty=json_get(nz,"type");
         if(nty && nty->t==J_STR && nty->str && !strcmp(nty->str,"NFC")) T->nfc=1;
+        /* SentencePiece-style BPE (Ergo, Gemma's family): Replace(" " -> U+2581), no
+         * pre_tokenizer, merges over characters, byte_fallback */
+        jval *pat=json_get(nz,"pattern"), *cont=json_get(nz,"content");
+        jval *pstr=pat?json_get(pat,"String"):NULL;
+        if(nty && nty->t==J_STR && !strcmp(nty->str,"Replace") && pstr && pstr->t==J_STR && !strcmp(pstr->str," ") &&
+           cont && cont->t==J_STR && !strcmp(cont->str,"\xe2\x96\x81") && (!pt || pt->t==J_NULL) && !T->rankbpe) T->spm=1;
+    }
+    if(T->spm){
+        jval *bf=json_get(model,"byte_fallback");
+        int fallback = bf && bf->t==J_BOOL && bf->boolean;
+        for(int b=0;b<256;b++){
+            char name[8]; snprintf(name,sizeof name,"<0x%02X>",b);
+            T->spm_byte[b]=fallback ? hm_get(&T->vocab,name,6) : -1;
+        }
+        jval *unk=json_get(model,"unk_token");
+        T->spm_unk = unk && unk->t==J_STR ? hm_get(&T->vocab,unk->str,(int)strlen(unk->str)) : -1;
+        if(T->spm_unk<0 && unk && unk->t==J_STR)
+            for(int i=0;i<T->nsp;i++) if(!strcmp(T->sp[i].str,unk->str)) T->spm_unk=T->sp[i].id;
+        /* the added tokens split in two: normalized:false matched on the raw text,
+         * normalized:true on the text after the normalizer (HF's AddedVocabulary) */
+        if(added && T->nsp){
+            Special *raw=calloc((size_t)T->nsp,sizeof(Special)), *nrm=calloc((size_t)T->nsp,sizeof(Special));
+            int nr=0, nn=0;
+            for(int i=0;i<added->len;i++){
+                jval *a=added->kids[i], *jn=json_get(a,"normalized");
+                const char *content=json_get(a,"content")->str;
+                int id=(int)json_get(a,"id")->num;
+                Special sp={(char*)content,(int)strlen(content),id};
+                if(jn && jn->t==J_BOOL && jn->boolean) nrm[nn++]=sp; else raw[nr++]=sp;
+            }
+            free(T->sp);
+            qsort(raw,nr,sizeof(Special),cmp_sp_len); qsort(nrm,nn,sizeof(Special),cmp_sp_len);
+            T->sp=raw; T->nsp=nr; T->spn=nrm; T->nspn=nn;
+        }
     }
     T->json_root=root;
+}
+static void tok_load(Tok *T, const char *path){
+    long fn; char *buf=tk_read_file(path,&fn);
+    tok_load_text(T, buf, fn);
+}
+
+/* ---------- BPE merges by a heap (bpe_piece, spm_word) ----------
+ * The pair of lowest rank merges first, the leftmost on a tie, until no pair has a merge. Candidate
+ * pairs sit in a min-heap keyed (rank, left symbol) over a linked list of symbols; an entry whose
+ * symbols changed since its push is stale and skipped when popped. O(n log n) a word, where a
+ * rescan of every pair per merge was O(n^2) (a long run without spaces stalled the engine, #3378). */
+typedef struct { int rank, left, right, len; } SpmCand;
+static void spm_push(SpmCand *h, int *n, SpmCand c){
+    int i=(*n)++; h[i]=c;
+    while(i>0){ int p=(i-1)/2;
+        if(h[p].rank<h[i].rank || (h[p].rank==h[i].rank && h[p].left<=h[i].left)) break;
+        SpmCand t=h[p]; h[p]=h[i]; h[i]=t; i=p; }
+}
+static SpmCand spm_pop(SpmCand *h, int *n){
+    SpmCand top=h[0]; h[0]=h[--(*n)]; int i=0;
+    for(;;){ int l=2*i+1, r=l+1, m=i;
+        if(l<*n && (h[l].rank<h[m].rank || (h[l].rank==h[m].rank && h[l].left<h[m].left))) m=l;
+        if(r<*n && (h[r].rank<h[m].rank || (h[r].rank==h[m].rank && h[r].left<h[m].left))) m=r;
+        if(m==i) break; SpmCand t=h[m]; h[m]=h[i]; h[i]=t; i=m; }
+    return top;
+}
+
+/* rank of merging the symbols at s+oa (la bytes) and s+ob (lb bytes); -1 when they do not merge */
+static int bpe_rank(Tok *T, const char *s, int oa, int la, int ob, int lb, char *kbuf){
+    if(T->rankbpe) return hm_get(&T->vocab,s+oa,la+lb);   /* tiktoken: rank of the CONCATENATION (contigui in s) */
+    memcpy(kbuf,s+oa,la); kbuf[la]=0; memcpy(kbuf+la+1,s+ob,lb);
+    return hm_get(&T->merges,kbuf,la+1+lb);
 }
 
 /* ---------- BPE su un pezzo: byte grezzi [a,b) -> id appesi a out ---------- */
 static void bpe_piece(Tok *T, const unsigned char *p, int a, int b, int *out, int *no, int max){
     int nb=b-a;
     /* stringa byte-level (concatenazione di byte2str): <=2 byte per byte di input */
-    char *s=malloc(2*nb+1); int sl=0;
+    char *s=malloc(2*(size_t)nb+1); int sl=0;
+    if(!s){ fprintf(stderr,"tok: OOM in bpe_piece\n"); exit(1); }
     for(int i=a;i<b;i++){ int bb=p[i]; memcpy(s+sl,T->byte2str[bb],T->byte2cp_len[bb]); sl+=T->byte2cp_len[bb]; }
     s[sl]=0;
     /* ignore_merges: se l'intero pezzo e' un token, emettilo diretto */
     int whole=hm_get(&T->vocab,s,sl);
     if(whole>=0){ if(*no<max) out[(*no)++]=whole; free(s); return; }
-    /* simboli iniziali = codepoint della stringa byte-level */
-    int *soff=malloc((sl+1)*sizeof(int)), *slen=malloc((sl+1)*sizeof(int)); int ns=0;
+    /* simboli iniziali = codepoint della stringa byte-level; heap: <= ns-1 pair, + 2 a merge */
+    int *off=malloc((size_t)(sl+1)*sizeof(int)), *len=malloc((size_t)(sl+1)*sizeof(int));
+    int *nx=malloc((size_t)(sl+1)*sizeof(int)), *pv=malloc((size_t)(sl+1)*sizeof(int));
+    SpmCand *h=malloc((size_t)(sl+1)*3*sizeof(SpmCand)); int nh=0, ns=0;
+    char *kbuf=malloc(2*(size_t)sl+2);
+    if(!off||!len||!nx||!pv||!h||!kbuf){ fprintf(stderr,"tok: OOM in bpe_piece\n"); exit(1); }
     for(int i=0;i<sl;){ uint32_t cp; int k=u8_next((const unsigned char*)s,sl,i,&cp);
-        soff[ns]=i; slen[ns]=k; ns++; i+=k; }
-    char *kbuf=malloc(2*sl+2);
-    for(;;){
-        int best=INT_MAX, bp=-1;
-        for(int i=0;i+1<ns;i++){
-            int ll=slen[i], rl=slen[i+1];
-            int rk;
-            if(T->rankbpe){                                /* tiktoken: rank of the CONCATENATION */
-                rk=hm_get(&T->vocab,s+soff[i],ll+rl);      /* contigui in s */
-            } else {
-                memcpy(kbuf,s+soff[i],ll); kbuf[ll]=0; memcpy(kbuf+ll+1,s+soff[i+1],rl);
-                rk=hm_get(&T->merges,kbuf,ll+1+rl);
-            }
-            if(rk>=0 && rk<best){ best=rk; bp=i; }
-        }
-        if(bp<0) break;
-        slen[bp]=soff[bp+1]+slen[bp+1]-soff[bp];          /* fonde bp e bp+1 (contigui in s) */
-        for(int j=bp+1;j<ns-1;j++){ soff[j]=soff[j+1]; slen[j]=slen[j+1]; }
-        ns--;
+        off[ns]=i; len[ns]=k; ns++; i+=k; }
+    for(int i=0;i<ns;i++){ nx[i]=i+1<ns?i+1:-1; pv[i]=i-1; }
+    for(int i=0;i+1<ns;i++){ int r=bpe_rank(T,s,off[i],len[i],off[i+1],len[i+1],kbuf);
+        if(r>=0) spm_push(h,&nh,(SpmCand){r,i,i+1,len[i]+len[i+1]}); }
+    while(nh>0){
+        SpmCand c=spm_pop(h,&nh);
+        if(len[c.left]<=0 || nx[c.left]!=c.right || len[c.left]+len[c.right]!=c.len) continue;   /* stale */
+        len[c.left]=c.len; len[c.right]=0;                 /* fonde left e right (contigui in s) */
+        nx[c.left]=nx[c.right]; if(nx[c.right]>=0) pv[nx[c.right]]=c.left;
+        int l=pv[c.left], r=nx[c.left];
+        if(l>=0){ int k=bpe_rank(T,s,off[l],len[l],off[c.left],len[c.left],kbuf);
+            if(k>=0) spm_push(h,&nh,(SpmCand){k,l,c.left,len[l]+len[c.left]}); }
+        if(r>=0){ int k=bpe_rank(T,s,off[c.left],len[c.left],off[r],len[r],kbuf);
+            if(k>=0) spm_push(h,&nh,(SpmCand){k,c.left,r,len[c.left]+len[r]}); }
     }
-    for(int i=0;i<ns;i++){
-        int id=hm_get(&T->vocab,s+soff[i],slen[i]);
+    for(int i=0;i>=0 && i<ns;i=nx[i]){
+        int id=hm_get(&T->vocab,s+off[i],len[i]);
         if(id>=0 && *no<max) out[(*no)++]=id;
     }
-    free(s); free(soff); free(slen); free(kbuf);
+    free(s); free(off); free(len); free(nx); free(pv); free(h); free(kbuf);
 }
 
 /* ---------- pre-tokenizer regex (pattern cl100k) su una porzione di testo ----------
@@ -743,18 +821,107 @@ static void pretok_chunk_deepseek(Tok *T, const unsigned char *p, int a, int b, 
     free(cp); free(off);
 }
 
+/* ---------- SentencePiece-style BPE (T->spm): one normalized span, merges by a heap ----------
+ * HF's BPE on a word: symbols are the characters (a character the vocabulary lacks becomes its
+ * bytes' <0xXX> tokens, which never merge), and the pair of lowest rank merges first, the
+ * leftmost on a tie, until no pair has a merge. With no pre_tokenizer the word is the whole span
+ * between two added tokens, a long prompt's paragraph at once: the heap of candidate pairs with
+ * lazy deletion (spm_push / spm_pop, as bpe_piece) keeps it O(n log n). */
+static void spm_word(Tok *T, const char *s, int n, int *out, int *no, int max){
+    if(n<=0) return;
+    int whole=hm_get(&T->vocab,s,n);   /* the whole span a token: HF looks it up first (its cache) */
+    if(whole>=0){ if(*no<max) out[(*no)++]=whole; return; }
+    int *off=malloc((size_t)(n+1)*sizeof(int)), *len=malloc((size_t)(n+1)*sizeof(int));
+    int *nx=malloc((size_t)(n+1)*sizeof(int)), *pv=malloc((size_t)(n+1)*sizeof(int)), *bid=malloc((size_t)(n+1)*sizeof(int));
+    SpmCand *h=malloc((size_t)(n+1)*2*sizeof(SpmCand)*2); int nh=0, ns=0;
+    char *kb=malloc((size_t)n+2);
+    if(!off||!len||!nx||!pv||!bid||!h||!kb){ fprintf(stderr,"tok: OOM in spm_word\n"); exit(1); }
+    for(int i=0;i<n;){
+        uint32_t cp; int k=u8_next((const unsigned char*)s,n,i,&cp);
+        if(hm_get(&T->vocab,s+i,k)>=0){ off[ns]=i; len[ns]=k; bid[ns]=-1; ns++; }
+        else {   /* byte fallback: one symbol a byte, never merged */
+            int all=1; for(int b=0;b<k;b++) all &= T->spm_byte[(unsigned char)s[i+b]]>=0;
+            if(all) for(int b=0;b<k;b++){ off[ns]=i+b; len[ns]=1; bid[ns]=T->spm_byte[(unsigned char)s[i+b]]; ns++; }
+            else { off[ns]=i; len[ns]=k; bid[ns]=T->spm_unk>=0 ? T->spm_unk : -2; ns++; }
+        }
+        i+=k;
+    }
+    for(int i=0;i<ns;i++){ nx[i]=i+1<ns?i+1:-1; pv[i]=i-1; }
+    #define SPM_RANK(a,b) (bid[a]!=-1||bid[b]!=-1 ? -1 : \
+        (memcpy(kb,s+off[a],(size_t)len[a]), kb[len[a]]=0, memcpy(kb+len[a]+1,s+off[b],(size_t)len[b]), \
+         hm_get(&T->merges,kb,len[a]+1+len[b])))
+    for(int i=0;i+1<ns;i++){ int r=SPM_RANK(i,i+1); if(r>=0) spm_push(h,&nh,(SpmCand){r,i,i+1,len[i]+len[i+1]}); }
+    while(nh>0){
+        SpmCand c=spm_pop(h,&nh);
+        if(len[c.left]<=0 || nx[c.left]!=c.right || len[c.left]+len[c.right]!=c.len) continue;   /* stale */
+        len[c.left]+=len[c.right]; len[c.right]=0;
+        nx[c.left]=nx[c.right]; if(nx[c.right]>=0) pv[nx[c.right]]=c.left;
+        int a=pv[c.left], b=nx[c.left];
+        if(a>=0){ int r=SPM_RANK(a,c.left); if(r>=0) spm_push(h,&nh,(SpmCand){r,a,c.left,len[a]+len[c.left]}); }
+        if(b>=0){ int r=SPM_RANK(c.left,b); if(r>=0) spm_push(h,&nh,(SpmCand){r,c.left,b,len[c.left]+len[b]}); }
+    }
+    #undef SPM_RANK
+    for(int i=0;i>=0 && i<ns;i=nx[i]){
+        int id = bid[i]==-1 ? hm_get(&T->vocab,s+off[i],len[i]) : bid[i];
+        if(id>=0 && *no<max) out[(*no)++]=id;
+    }
+    free(off); free(len); free(nx); free(pv); free(bid); free(h); free(kb);
+}
+/* ---------- added tokens: the next occurrence, the longest there ----------
+ * sp bucketed by first byte, sp's order (longest first) kept in each bucket: a position memcmp's
+ * only the tokens that start with its byte, where every token was tried at every position (#3378).
+ * Bucket c is idx[first[c] .. first[c+1]-1]; the caller frees idx (NULL when n is 0). */
+static int *tk_added_index(const Special *sp, int n, int first[257]){
+    memset(first,0,257*sizeof(int));
+    int *idx = n>0 ? malloc((size_t)n*sizeof(int)) : NULL;
+    if(n>0 && !idx){ fprintf(stderr,"tok: OOM indexing added tokens\n"); exit(1); }
+    for(int k=0;k<n;k++) if(sp[k].len>0) first[(unsigned char)sp[k].str[0]+1]++;
+    for(int c=0;c<256;c++) first[c+1]+=first[c];
+    int fill[256]; memcpy(fill,first,sizeof fill);
+    for(int k=0;k<n;k++) if(sp[k].len>0) idx[fill[(unsigned char)sp[k].str[0]]++]=k;
+    return idx;
+}
+/* the first position >= i where an added token starts, -1 if none; the longest there in *hitlen, *hitid */
+static int tk_added_find(const Special *sp, const int *first, const int *idx, const unsigned char *s, int i, int n,
+                         int *hitlen, int *hitid){
+    for(int j=i;j<n;j++)
+        for(int q=first[s[j]];q<first[s[j]+1];q++){
+            const Special *t=&sp[idx[q]];
+            if(j+t->len<=n && !memcmp(s+j,t->str,(size_t)t->len)){ *hitlen=t->len; *hitid=t->id; return j; }
+        }
+    return -1;
+}
+
+/* a span between two raw added tokens: spaces to U+2581, then the normalized added tokens
+ * (leftmost, longest) and the words between them */
+static void spm_span(Tok *T, const char *text, int a, int b, int *out, int *no, int max){
+    int cnt=0; for(int i=a;i<b;i++) cnt += text[i]==' ';
+    int n=(b-a)+2*cnt; char *s=malloc((size_t)n+1);
+    if(!s){ fprintf(stderr,"tok: OOM normalizing\n"); exit(1); }
+    int o=0;
+    for(int i=a;i<b;i++){ if(text[i]==' '){ s[o++]=(char)0xE2; s[o++]=(char)0x96; s[o++]=(char)0x81; } else s[o++]=text[i]; }
+    int first[257]; int *idx=tk_added_index(T->spn,T->nspn,first);
+    int i=0;
+    while(i<n){
+        int hitlen=0, hitid=-1;
+        int hitpos=tk_added_find(T->spn,first,idx,(const unsigned char*)s,i,n,&hitlen,&hitid);
+        int end = hitpos<0 ? n : hitpos;
+        spm_word(T,s+i,end-i,out,no,max);
+        if(hitpos<0) break;
+        if(*no<max) out[(*no)++]=hitid;
+        i=hitpos+hitlen;
+    }
+    free(s); free(idx);
+}
+
 /* ---------- encode: testo -> id (split sugli added token, poi pretok+BPE) ---------- */
 static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
     const unsigned char *p=(const unsigned char*)text; int no=0; int i=0;
+    int first[257]; int *idx=tk_added_index(T->sp,T->nsp,first);
     while(i<len){
         /* prossima occorrenza di un added-token a partire da >= i (match piu' lungo) */
-        int hitpos=-1, hitlen=0, hitid=-1;
-        for(int j=i;j<len && hitpos<0;j++){
-            for(int k=0;k<T->nsp;k++){
-                int sl=T->sp[k].len;
-                if(sl>0 && j+sl<=len && !memcmp(p+j,T->sp[k].str,sl)){ hitpos=j; hitlen=sl; hitid=T->sp[k].id; break; }
-            }
-        }
+        int hitlen=0, hitid=-1;
+        int hitpos=tk_added_find(T->sp,first,idx,p,i,len,&hitlen,&hitid);
         int chunk_end = (hitpos<0) ? len : hitpos;
         if(chunk_end>i){
             /* added tokens are matched on the raw bytes above (normalized:false);
@@ -769,7 +936,8 @@ static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
                 s=(const unsigned char*)norm; a=0; b=(int)nl;
             }
 #endif
-            if(T->gpt2)       pretok_chunk_gpt2(T,s,a,b,out,&no,max);
+            if(T->spm)        spm_span(T,(const char*)s,a,b,out,&no,max);
+            else if(T->gpt2)  pretok_chunk_gpt2(T,s,a,b,out,&no,max);
             else if(T->deepseek) pretok_chunk_deepseek(T,s,a,b,out,&no,max);
             else if(T->kimi)  pretok_chunk_kimi(T,s,a,b,out,&no,max);
             else if(T->o200k) pretok_chunk_o200k(T,s,a,b,out,&no,max);
@@ -780,12 +948,14 @@ static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
         if(no<max) out[no++]=hitid;
         i=hitpos+hitlen;
     }
+    free(idx);
     return no;
 }
 
 /* id di un added-token dato il suo contenuto (es. "<|endoftext|>"); -1 se assente */
 static int tok_id_of(Tok *T, const char *content){
     for(int i=0;i<T->nsp;i++) if(!strcmp(T->sp[i].str,content)) return T->sp[i].id;
+    for(int i=0;i<T->nspn;i++) if(!strcmp(T->spn[i].str,content)) return T->spn[i].id;
     return -1;
 }
 
@@ -795,6 +965,17 @@ static int tok_decode(Tok *T, const int *ids, int n, char *out, int max){
     for(int i=0;i<n;i++){
         int id=ids[i]; if(id<0||id>=T->n_ids||!T->id2str[id]) continue;
         const char *s=T->id2str[id];
+        if(T->spm){   /* the decoder chain: U+2581 back to a space, <0xXX> to its byte, fused */
+            int l=(int)strlen(s), hex=-1;
+            if(l==6 && s[0]=='<' && s[1]=='0' && s[2]=='x' && s[5]=='>'){
+                char *e; long v=strtol(s+3,&e,16); if(e==s+5) hex=(int)v; }
+            if(hex>=0){ if(o<max) out[o++]=(char)hex; continue; }
+            for(int j=0;j<l && o<max;){
+                if(j+2<l && (unsigned char)s[j]==0xE2 && (unsigned char)s[j+1]==0x96 && (unsigned char)s[j+2]==0x81){ out[o++]=' '; j+=3; }
+                else out[o++]=s[j++];
+            }
+            continue;
+        }
         if(T->id_added[id]){ int l=(int)strlen(s); for(int j=0;j<l && o<max;j++) out[o++]=s[j]; continue; }
         int sl=(int)strlen(s);
         for(int j=0;j<sl;){ uint32_t c; int k=u8_next((const unsigned char*)s,sl,j,&c); j+=k;

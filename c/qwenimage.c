@@ -46,6 +46,7 @@
 #include <omp.h>
 #endif
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
+#include "compat.h"      /* compat_mem_available_gb: the load's threads */
 #include "coli_env.h"
 #define ST_GGUF   /* a gguf_import folder (gguf.json) reads as the checkpoint (st_gguf.h) */
 #include "st.h"
@@ -207,14 +208,16 @@ static st_tensor *need_tensor(shards *S, const char *name, int64_t n0, int64_t n
     return t;
 }
 
-/* How many layers load at once (COLI_IMG_LOAD_THREADS, default 4): each thread holds
- * one matrix's bf16 bytes while it quantizes them (up to ~140 MB for the text encoder's
- * MLP), so the count bounds the load's transient memory as well as its speed. */
+/* How many layers load at once (COLI_IMG_LOAD_THREADS; default 4, 16 with 16 GB available or
+ * more): each thread holds one matrix's bf16 bytes while it quantizes them (up to ~140 MB for
+ * the text encoder's MLP), so the count bounds the load's transient memory as well as its
+ * speed. A DGX Spark's 20 cores loaded the official Turbo checkpoint's text encoder and
+ * transformer in 38.9 s with 4, 13.6 s with 16 (the same picture). */
 static int qi_load_threads(void){
     static int n = 0;
     if (!n) {
         const char *e = getenv("COLI_IMG_LOAD_THREADS");
-        n = e && atoi(e) > 0 ? atoi(e) : 4;
+        n = e && atoi(e) > 0 ? atoi(e) : compat_mem_available_gb() >= 16.0 ? 16 : 4;
 #ifdef _OPENMP
         if (n > omp_get_max_threads()) n = omp_get_max_threads();
 #endif
@@ -983,6 +986,9 @@ typedef struct {
     int slot, slots, height, width;   /* slot range in the VLM token sequence */
 } DitReference;
 static unsigned g_qi_gen;   /* every prefix and step layout a number of its own (the device chain's uploads) */
+#ifdef COLI_CUDA
+static int qcc_prefix_run(Dit *d, const float *x, int L, const float *mod, const float *cs, const float *sn, Prefix *p);   /* qwenimage_cuchain.h */
+#endif
 
 static void prefix_free(Prefix *p, int layers){
     if (p->K) for (int l = 0; l < layers; l++) { free(p->K[l]); free(p->V[l]); }
@@ -1087,6 +1093,14 @@ static void dit_prefix(Dit *d, const float *emb, int L, const DitReference *ref,
     dit_rope_table(d, pos, L, cs, sn);
     p->L = L; p->target_position = L + offset; p->gen = ++g_qi_gen;
     p->K = calloc(d->layers, sizeof(float *)); p->V = calloc(d->layers, sizeof(float *));
+#ifdef COLI_CUDA
+    /* a text prompt's pass on the card where the chain runs (qwenimage_cuchain.h), else the CPU's below */
+    if (!ref) {
+        free(p->K); free(p->V); p->K = p->V = NULL;
+        if (qcc_prefix_run(d, x, L, mod, cs, sn, p)) { free(x); free(mod); free(outs); free(pos); free(cs); free(sn); return; }
+        p->K = calloc(d->layers, sizeof(float *)); p->V = calloc(d->layers, sizeof(float *));
+    }
+#endif
     DitScratch w; scratch_alloc(&w, d, L);
     for (int l = 0; l < d->layers; l++) {
         p->K[l] = fmalloc((size_t)L * D); p->V[l] = fmalloc((size_t)L * D);
@@ -1471,6 +1485,18 @@ static void engine_edit_prefix(Engine *e, const QiReference *ref, const QiImageP
  * one token each, took 6.4 GB on the tiny model); the pipeline's own prompts
  * are a few dozen tokens. */
 
+/* A prompt engine_prefix would refuse, refused before the request's first PROGRESS frame: the gateway
+ * then answers 400, not a 200 stream that ends in an error (#3480). 0: the prompt is fine. */
+static int engine_prompt_check(Engine *e, const char *prompt, char *msg, size_t msgn){
+    int n, drop;
+    int *ids = te_encode_prompt(&e->te, prompt, &n, &drop);
+    int bad = n <= drop || n > QI_MAX_PROMPT_TOKENS;
+    if (n <= drop) snprintf(msg, msgn, "empty prompt");
+    else if (bad) snprintf(msg, msgn, "prompt too long: %d tokens, the limit is %d", n, QI_MAX_PROMPT_TOKENS);
+    free(ids);
+    return bad;
+}
+
 static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_out, char *msg, size_t msgn){
     if (e->last_prompt && !strcmp(e->last_prompt, prompt) && e->prefix.K && !emb_out) {
         *L_out = e->prefix.L; return 1;
@@ -1485,7 +1511,9 @@ static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_
         free(ids); return -1;
     }
     te_load(&e->te, e->model);
+    double tp0 = now_s();
     float *h = te_forward(&e->te, ids, n);
+    double tp1 = now_s();
     free(ids);
     if (!e->te_resident) te_unload(&e->te);
     int L = n - drop;
@@ -1493,7 +1521,9 @@ static int engine_prefix(Engine *e, const char *prompt, float **emb_out, int *L_
     memcpy(emb, h + (int64_t)drop * e->te.hidden, (size_t)L * e->te.hidden * 4);
     free(h);
     dit_load(&e->dit, e->model);
+    double tp2 = now_s();
     dit_prefix(&e->dit, emb, L, NULL, &e->prefix, NULL);
+    if (g_prof) fprintf(stderr, "[qwenimage] prompt %d tokens: text encoder %.2f s, the transformer's prefix %.2f s\n", n, tp1 - tp0, now_s() - tp2);
     if (emb_out) *emb_out = emb; else free(emb);
     e->last_prompt = strdup(prompt);
     *L_out = L;
@@ -1698,10 +1728,14 @@ static void json_escape_out(const char *s){
         else putchar(c);
     }
 }
-static void send_error(const char *id, const char *m){
-    printf("ERROR {\"id\":\""); json_escape_out(id); printf("\",\"message\":\""); json_escape_out(m); printf("\"}\n");
+/* param: the request field at fault (a client error, #3480), NULL for the engine's own failure */
+static void send_error_param(const char *id, const char *m, const char *param){
+    printf("ERROR {\"id\":\""); json_escape_out(id); printf("\",\"message\":\""); json_escape_out(m);
+    if (param) { printf("\",\"param\":\""); json_escape_out(param); }
+    printf("\"}\n");
     fflush(stdout);
 }
+static void send_error(const char *id, const char *m){ send_error_param(id, m, NULL); }
 
 static int engine_edit_supported(Engine *e){
 #ifdef QI_HAVE_VAE
@@ -1793,6 +1827,7 @@ static int serve_loop(Engine *e, int dw, int dh, int dsteps){
         else if (!prompt || !*prompt) send_error(id, "empty prompt");
         else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
         else if (serve_reference(j, edit_supported, &ref, msg, sizeof msg)) send_error(id, msg);
+        else if (!ref.pixels && engine_prompt_check(e, prompt, msg, sizeof msg)) send_error_param(id, msg, "prompt");
         else {
             g_cancel_pending = 0;
             uint8_t *rgba = xmalloc((size_t)w * h * 4);
@@ -2139,6 +2174,7 @@ static void usage(void){
 }
 
 int main(int argc, char **argv){
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_QWENIMAGE, "qwenimage");
     coli_env_dump(CE_QWENIMAGE, "qwenimage");
     /* Windows: the IMAGE and PREVIEW frames carry raw bytes; a text-mode stdout

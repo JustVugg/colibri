@@ -13,6 +13,7 @@
  *   projector   an RMSNorm (the text model's eps), the 2 x 2 patches of a block side by side
  *               (unfold's order: channel, then the block's row, then its column), a linear map
  *               to the tower's width (no bias), linear to the model's width, exact GELU, linear
+ *               (NemoChonk's adapter: the tanh GELU, the mmproj's clip.projector.gelu_tanh)
  *
  * An mmproj's q and k rows come in interleaved rotary order (GGUF converters permute them): the
  * rotation takes the pairs (2j, 2j + 1) there, the same angles as the release's rotate-half. With
@@ -41,6 +42,7 @@ typedef struct { float *ln1, *ln2; MvMat q, k, v, o, gate, up, down; } MvLayer;
 typedef struct {
     int depth, hidden, heads, head_dim, inter, patch, merge, in_ch, out_hidden;
     float eps, proj_eps, theta;
+    int gelu_tanh;    /* the adapter's GELU: 0 exact (erf), 1 the tanh approximation */
     int rope_pairs;   /* 1: q and k rows of a head in interleaved rotary order, as GGUF converters write
                        * them (row 2j is the release's row j, 2j + 1 its row j + head_dim / 2): the
                        * rotation takes the pairs (2j, 2j + 1). 0: the release's order, rotate-half */
@@ -60,6 +62,11 @@ static inline float mv_hsum(const mv_v8 *v) { float a = 0.f; for (int i = 0; i <
 /* y[S, O] = x[S, I] . w^T, both rows contiguous: 1 done on the device, 0 left to the CPU */
 typedef int (*mv_device_mm_fn)(MvMat *w, float *y, const float *x, int S);
 static mv_device_mm_fn mv_device_mm;
+/* att[N, D] = softmax(scale q k^T) v, head by head (q, k, v [N, D], heads of hd): 1 done on the device, 0 left to
+ * the CPU */
+typedef int (*mv_device_attn_fn)(const float *q, const float *k, const float *v, float *att, int N, int H, int hd,
+                                 float scale);
+static mv_device_attn_fn mv_device_attn;
 
 /* y[s, o] = x[s, :] . w[o, :]: each thread turns 32 rows of w to f32 once and runs every row
  * of x against them, 4 rows x 4 outputs a step in 16 vector sums */
@@ -164,6 +171,7 @@ static int mistral_vision_forward(MistralVision *v, const float *patches, int gh
                     kh[a] = k1 * c[j] - k2 * s[j]; kh[b] = k2 * c[j] + k1 * s[j];
                 }
             }
+        if (!(mv_device_attn && mv_device_attn(q, k, vv, att, N, H, hd, scale)))
         #pragma omp parallel
         {
             float *sc = (float *)malloc((size_t)N * sizeof(float));
@@ -218,8 +226,16 @@ static int mistral_vision_forward(MistralVision *v, const float *patches, int gh
     const int P = v->l1.O;
     float *t1 = g;   /* R rows of P: g holds N F floats */
     mv_gemm(t1, P, k, D, &v->l1, R);
-    #pragma omp parallel for schedule(static)
-    for (size_t t = 0; t < (size_t)R * P; t++) t1[t] = 0.5f * t1[t] * (1.f + erff(t1[t] * 0.70710678118654752f));
+    if (v->gelu_tanh) {
+        #pragma omp parallel for schedule(static)
+        for (size_t t = 0; t < (size_t)R * P; t++) {
+            const float a = t1[t];
+            t1[t] = 0.5f * a * (1.f + tanhf(0.79788456080286536f * (a + 0.044715f * a * a * a)));
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (size_t t = 0; t < (size_t)R * P; t++) t1[t] = 0.5f * t1[t] * (1.f + erff(t1[t] * 0.70710678118654752f));
+    }
     mv_gemm(out, v->out_hidden, t1, P, &v->l2, R);
     free(x); free(h); free(q); free(k); free(vv); free(att); free(g); free(u); free(cs);
     return R;
@@ -261,6 +277,7 @@ static int mistral_vision_load(MistralVision *v, const char *path, int out_hidde
     v->eps = (float)gguf_get_float(&g, "clip.vision.attention.layer_norm_epsilon", 1e-5);
     v->theta = (float)gguf_get_float(&g, "clip.rope.freq_base", 10000.0);
     v->in_ch = 3; v->out_hidden = out_hidden; v->proj_eps = proj_eps;
+    v->gelu_tanh = gguf_get_int(&g, "clip.projector.gelu_tanh", 0) != 0;
     v->rope_pairs = 1;   /* an mmproj: its converter permuted q and k (checked: the shapes of a test picture,
                           * and tools/mistral_vision_ref.py, which undoes it and rotates halves) */
     if (v->depth < 1 || v->hidden < 8 || v->heads < 1 || v->hidden % v->heads || v->inter < 1 || v->patch < 1 ||

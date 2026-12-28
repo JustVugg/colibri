@@ -255,6 +255,28 @@ def write_mimo2(path, rng, types=None):
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
 
 
+def write_mimo2_mtp(path, rng, layers=4, n=2, h=256, heads=4, kv=4, hd=48, vd=32):
+    """MiMo's MTP layers as their own GGUF (the mtp-*.gguf beside a mimo2 model): blk.<layers + j>
+    for j < n, each a sliding window's attention with sinks, a dense MLP, nextn.eh_proj over
+    [enorm(e) | hnorm(h)] and layer_output_norm, the file's own embedding and head."""
+    w = gguf.GGUFWriter(str(path), "mimo2")
+    p = "mimo2."
+    for key, v in (("block_count", layers + n), ("embedding_length", h), ("nextn_predict_layers", n),
+                   ("feed_forward_length", 256), ("attention.head_count", heads)):
+        w.add_uint32(p + key, v)
+    def q(name, shape, t="Q8_0"): w.add_tensor(name, blocks(t, shape, rng), raw_dtype=QT[t])
+    def ones(name): w.add_tensor(name, np.ones(h, np.float32))
+    for j in range(n):
+        b = f"blk.{layers + j}."
+        q(b + "nextn.eh_proj.weight", (h, 2 * h)); ones(b + "nextn.enorm.weight"); ones(b + "nextn.hnorm.weight")
+        ones(b + "layer_output_norm.weight"); ones(b + "attn_norm.weight"); ones(b + "ffn_norm.weight")
+        q(b + "attn_qkv.weight", (heads * hd + kv * (hd + vd), h)); q(b + "attn_output.weight", (h, heads * vd))
+        w.add_tensor(b + "attn_sinks.weight", (rng.standard_normal(heads) * 0.5).astype(np.float32))
+        q(b + "ffn_gate.weight", (256, h)); q(b + "ffn_up.weight", (256, h)); q(b + "ffn_down.weight", (h, 256))
+    q("token_embd.weight", (VOCAB, h)); q("output.weight", (VOCAB, h)); w.add_tensor("output_norm.weight", np.ones(h, np.float32))
+    w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+
+
 def write_glmdsa(path, rng, copies=()):
     """llama.cpp's glm-dsa (GLM-5.2), small: a dense first layer, then MoE layers with a shared
     expert; MLA with kv_b split as k_b and v_b in Q8_0 (the colibri engine keeps them as the
@@ -1739,6 +1761,54 @@ class MimoGguf(unittest.TestCase):
             link, copy = self.tokens("link", env), self.tokens("copy", env)
             self.assertEqual(len(link), 6, link)
             self.assertEqual(link, copy, env)
+
+
+@unittest.skipIf(gguf is None, "gguf-py (pip install gguf) is not installed")
+class MimoMtpGguf(unittest.TestCase):
+    """MiMo's MTP layers in their own GGUF beside the model (mtp-*.gguf in the parent folder, as
+    published): the import links it in gguf.json "mtp" and writes num_nextn_predict_layers; one of
+    another model (another block count) is named and left out; the CPU engine, which drafts
+    nothing, reads the directory and gives the tokens it gives without the file."""
+    def test_linked_and_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp); (d / "Q").mkdir()
+            src = d / "Q" / "tiny-mimo2.gguf"
+            write_mimo2(src, np.random.default_rng(5))
+            write_mimo2_mtp(d / "mtp-tiny-Q8_0.gguf", np.random.default_rng(7))
+            p = subprocess.run([sys.executable, str(HERE / "tools" / "gguf_import.py"), str(src), str(d / "out")],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(p.returncode, 0, p.stdout.decode())
+            self.assertIn("MTP layers:", p.stdout.decode())
+            link = json.loads((d / "out" / "gguf.json").read_text())
+            self.assertEqual(Path(link["mtp"]).name, "mtp-tiny-Q8_0.gguf")
+            self.assertEqual(json.loads((d / "out" / "config.json").read_text())["num_nextn_predict_layers"], 2)
+            p = subprocess.run([sys.executable, str(HERE / "tools" / "gguf_import.py"), str(src), str(d / "plain"), "--no-mtp"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(p.returncode, 0, p.stdout.decode())
+            self.assertNotIn("mtp", json.loads((d / "plain" / "gguf.json").read_text()))
+            if MIMO.is_file():
+                def toks(where):
+                    r = subprocess.run([str(MIMO), str(where), "--ids", "5 6 7 8 20 21", "--ngen", "4"],
+                                       env=dict(os.environ, COLI_TEMP="0", OMP_NUM_THREADS="2", COLI_NO_OMP_TUNE="1"),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace")[-2000:])
+                    return r.stdout.decode().split()
+                self.assertEqual(toks(d / "out"), toks(d / "plain"))
+
+    def test_another_models_layers_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp); (d / "Q").mkdir()
+            src = d / "Q" / "tiny-mimo2.gguf"
+            write_mimo2(src, np.random.default_rng(5))
+            write_mimo2_mtp(d / "mtp-other-Q8_0.gguf", np.random.default_rng(7), layers=6)
+            p = subprocess.run([sys.executable, str(HERE / "tools" / "gguf_import.py"), str(src), str(d / "out")],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(p.returncode, 0, p.stdout.decode())
+            self.assertIn("not this model's MTP layers", p.stdout.decode())
+            self.assertNotIn("mtp", json.loads((d / "out" / "gguf.json").read_text()))
+            p = subprocess.run([sys.executable, str(HERE / "tools" / "gguf_import.py"), str(src), str(d / "named"),
+                                "--mtp", str(d / "mtp-other-Q8_0.gguf")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(p.returncode, 0)
 
 
 @unittest.skipIf(gguf is None, "gguf-py (pip install gguf) is not installed")
