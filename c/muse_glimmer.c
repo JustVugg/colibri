@@ -14,13 +14,13 @@
  *       x += post_attn_norm( attn( pre_norm(x) ) )
  *       x += post_ffw_norm ( ffn(  ffn_norm(x) ) )
  *     with an RMSNorm (eps 1e-5) after the token embeddings and a final
- *     output_norm (eps 1e-8) before the head.
+ *     output_norm (eps 1e-5) before the head.
  *   - Gated attention: sigmoid(W_gate x) multiplies the attention output
  *     BEFORE o_proj (attn_gate is [hidden, heads*head_dim], not [hidden,hidden]).
  *   - QK-norm: per-head RMSNorm on q and k (attn_q_norm/attn_k_norm, [head_dim])
  *     with qk_scale_factor 3.87.
- *   - Logits: logits * output_multiplier (0.19611613513818404), then
- *     final_logit_softcapping: tanh(x/20)*20.
+ *   - Logits: final_logit_softcapping tanh(x/20)*20 first, then the output
+ *     multiplier (0.19611613513818404).
  *
  * Weights: the GGUF (Muse-Glimmer-1.5-30B-INT4-Q4_K, 731 tensors = 3 global +
  * 52 blocks x 14) is read in place via gguf.h; the Q4_K matrices stay in the
@@ -54,8 +54,10 @@
  * (sigmoid(W_gate h) * ctx, pre-o_proj) and the post-norm residual.
  * Micro-slice 2e: the SwiGLU FFN (mg_ffn_block) — ffn_norm pre-norm, gate/up
  * projections, silu(gate) * up, down projection and the post_ffw_norm
- * residual. The final norm, the logits and the serve loop come in the next
- * slice.
+ * residual.
+ * Micro-slice 2f: the final norm (mg_final_norm), the logits with softcap and
+ * output multiplier (mg_logits) and the forward orchestrator (mg_forward).
+ * The serve loop comes in the next slice.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -787,6 +789,38 @@ static void mg_ffn_block(mg_ctx *x, int li, int pos) {
     free(xb);
 }
 
+/* ---------- forward pass: final norm, logits, orchestrator (micro-slice 2f) ---------- */
+
+/* The final norm: out = output_norm(x), the RMSNorm before the head (eps
+ * 1e-5, the pre-norms' epsilon — the post-norms' 1e-8 is only for the
+ * per-layer residuals). */
+static void mg_final_norm(mg_ctx *x, float *out, const float *in) {
+    mg_rmsnorm(out, in, x->final_norm, x->cfg.hidden, x->cfg.eps);
+}
+
+/* The logits: logits = x @ output.weight (the tied head when the file has no
+ * output.weight — mg_load aliases it to token_embd), then the softcap
+ * tanh(l/softcap)*softcap and the output multiplier, in that order. */
+static void mg_logits(mg_ctx *x, const float *h, float *logits) {
+    mg_wmat(x, &x->output, h, 1, logits);
+    const float cap = x->cfg.softcap;
+    for (int i = 0; i < x->cfg.vocab; i++) logits[i] = tanhf(logits[i] / cap) * cap * x->cfg.out_mult;
+}
+
+/* The forward orchestrator: all 52 layers in order, each the attention block
+ * then the FFN block, on the residual-stream row at absolute position `pos`
+ * (the decode step; prefill reuses it per token). The embedding and the final
+ * norm + logits are the caller's: the serve loop (next slice) embeds the
+ * token into x->xb[pos], calls this, then mg_final_norm + mg_logits. */
+static void mg_forward(mg_ctx *x, int pos) {
+    x->current_layer = 0;
+    for (int i = 0; i < x->cfg.n_layers; i++) {
+        mg_attn_block(x, i, pos);
+        mg_ffn_block(x, i, pos);
+        x->current_layer = i + 1;
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     const char *snap = getenv("SNAP");
@@ -798,7 +832,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     mg_load(snap);
-    /* The forward pass and the serve loop land in the next slice: for now a
-     * successful load is the whole engine, and the check it passes. */
+    /* The serve loop lands in the next slice: for now a successful load is
+     * the whole engine, and the check it passes. */
     return 0;
 }
