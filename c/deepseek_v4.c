@@ -1525,6 +1525,196 @@ static uint64_t context_bytes(const ColiDeepSeekV4Config *config, int context) {
     return total;
 }
 
+#if defined(COLI_V4_MEMORY_DIAG) && defined(__linux__)
+#include "compat.h"
+
+static void v4_plan_diag_read_line(const char *path, char *value,
+                                   size_t value_size) {
+    if (!value_size) return;
+    value[0] = 0;
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        snprintf(value, value_size, "<unreadable>");
+        return;
+    }
+    if (!fgets(value, (int)value_size, file))
+        snprintf(value, value_size, "<empty>");
+    fclose(file);
+    value[strcspn(value, "\r\n")] = 0;
+}
+
+static void v4_plan_diag_cgroup_walk(const char *root, const char *member,
+                                     int v1) {
+    char directory[1400];
+    size_t root_length = strlen(root);
+    int length = snprintf(directory, sizeof(directory), "%s%s", root, member);
+    if (length < 0 || (size_t)length >= sizeof(directory)) {
+        fprintf(stderr, "[V4_PLAN_DIAG] cgroup path too long\n");
+        return;
+    }
+    for (int depth = 0; depth < 64; depth++) {
+        char limit_path[1500], current_path[1500], stat_path[1500];
+        char limit[96], current[96];
+        const char *limit_name = v1 ? "memory.limit_in_bytes" : "memory.max";
+        const char *current_name = v1 ? "memory.usage_in_bytes" : "memory.current";
+        if (snprintf(limit_path, sizeof(limit_path), "%s/%s", directory,
+                     limit_name) >= (int)sizeof(limit_path) ||
+            snprintf(current_path, sizeof(current_path), "%s/%s", directory,
+                     current_name) >= (int)sizeof(current_path) ||
+            snprintf(stat_path, sizeof(stat_path), "%s/memory.stat", directory) >=
+                (int)sizeof(stat_path))
+            break;
+        v4_plan_diag_read_line(limit_path, limit, sizeof(limit));
+        v4_plan_diag_read_line(current_path, current, sizeof(current));
+        unsigned long long inactive_file = 0, active_file = 0;
+        int have_inactive = 0, have_active = 0;
+        FILE *stat_file = fopen(stat_path, "r");
+        if (stat_file) {
+            char line[256], key[64];
+            unsigned long long value;
+            const char *inactive_key = v1 ? "total_inactive_file" : "inactive_file";
+            const char *active_key = v1 ? "total_active_file" : "active_file";
+            while (fgets(line, sizeof(line), stat_file)) {
+                if (sscanf(line, "%63s %llu", key, &value) != 2) continue;
+                if (!strcmp(key, inactive_key)) {
+                    inactive_file = value;
+                    have_inactive = 1;
+                } else if (!strcmp(key, active_key)) {
+                    active_file = value;
+                    have_active = 1;
+                }
+            }
+            fclose(stat_file);
+        }
+        fprintf(stderr,
+                "[V4_PLAN_DIAG] cgroup_v%d path=%s limit=%s current=%s "
+                "inactive_file=%s%llu active_file=%s%llu\n",
+                v1 ? 1 : 2, directory, limit, current,
+                have_inactive ? "" : "missing:", inactive_file,
+                have_active ? "" : "missing:", active_file);
+        char *parent = strrchr(directory + root_length, '/');
+        if (!parent) break;
+        *parent = 0;
+    }
+}
+
+static void v4_plan_diag_snapshot(void) {
+    FILE *meminfo = fopen("/proc/meminfo", "r");
+    if (meminfo) {
+        char line[256];
+        while (fgets(line, sizeof(line), meminfo))
+            if (!strncmp(line, "MemTotal:", 9) ||
+                !strncmp(line, "MemAvailable:", 13))
+                fprintf(stderr, "[V4_PLAN_DIAG] proc_meminfo %s", line);
+        fclose(meminfo);
+    } else {
+        fprintf(stderr, "[V4_PLAN_DIAG] proc_meminfo unavailable\n");
+    }
+    double total_gb = 0.0, available_gb = 0.0;
+    compat_meminfo_gb(&total_gb, &available_gb);
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] compat_meminfo total_gb=%.9f available_gb=%.9f "
+            "compat_mem_available_gb=%.9f\n",
+            total_gb, available_gb, compat_mem_available_gb());
+    uint64_t cgroup_limit = 0, cgroup_room = 0;
+    int has_cgroup_limit = compat_cgroup_room(
+        "/sys/fs/cgroup", "/proc/self/cgroup", &cgroup_limit, &cgroup_room);
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] compat_cgroup_room found=%d limit_bytes=%llu "
+            "room_bytes=%llu\n",
+            has_cgroup_limit, (unsigned long long)cgroup_limit,
+            (unsigned long long)cgroup_room);
+
+    FILE *cgroups = fopen("/proc/self/cgroup", "r");
+    if (!cgroups) {
+        fprintf(stderr, "[V4_PLAN_DIAG] proc_self_cgroup unavailable\n");
+        return;
+    }
+    char line[2048], v2_member[1024] = "", v1_member[1024] = "";
+    while (fgets(line, sizeof(line), cgroups)) {
+        line[strcspn(line, "\r\n")] = 0;
+        fprintf(stderr, "[V4_PLAN_DIAG] proc_self_cgroup %s\n", line);
+        char *first = strchr(line, ':');
+        char *second = first ? strchr(first + 1, ':') : NULL;
+        if (!second) continue;
+        *first = *second = 0;
+        const char *member = second + 1;
+        if (!strcmp(line, "0") && !first[1]) {
+            snprintf(v2_member, sizeof(v2_member), "%s", member);
+            continue;
+        }
+        for (const char *controller = first + 1; *controller;) {
+            size_t n = strcspn(controller, ",");
+            if (n == 6 && !strncmp(controller, "memory", 6)) {
+                snprintf(v1_member, sizeof(v1_member), "%s", member);
+                break;
+            }
+            controller += n + (controller[n] == ',');
+        }
+    }
+    fclose(cgroups);
+    if (v2_member[0])
+        v4_plan_diag_cgroup_walk("/sys/fs/cgroup", v2_member, 0);
+    if (v1_member[0])
+        v4_plan_diag_cgroup_walk("/sys/fs/cgroup/memory", v1_member, 1);
+}
+
+static void v4_plan_diag_report(
+    const ColiDeepSeekV4RuntimeOptions *runtime,
+    const ColiDeepSeekV4Config *config,
+    int requested_context, int context,
+    uint64_t context_requirement, uint64_t hidden, uint64_t scratch,
+    uint64_t runtime_other, uint64_t maximum_layer, uint64_t dense_total,
+    uint64_t expert_record, const ColiDeepSeekV4ResourceInputs *inputs,
+    const ColiDeepSeekV4ResourcePlan *plan, int result, const char *error) {
+    int explicit_active = inputs->user_limit_bytes &&
+        inputs->user_limit_bytes < inputs->available_bytes;
+    uint64_t usable = 0;
+    if (plan && plan->planner_available_bytes >= plan->system_reserve_bytes &&
+        plan->planner_available_bytes - plan->system_reserve_bytes >=
+            plan->runtime_reserve_bytes)
+        usable = plan->planner_available_bytes - plan->system_reserve_bytes -
+                 plan->runtime_reserve_bytes;
+    const char *ram_gb = getenv("RAM_GB");
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] model layers=%d experts_per_layer=%d "
+            "routed_topk=%d hidden_size=%d hc_mult=%d max_context=%d "
+            "requested_context=%d effective_context=%d\n",
+            config->num_hidden_layers, config->n_routed_experts,
+            config->num_experts_per_tok, config->hidden_size, config->hc_mult,
+            config->max_position_embeddings, requested_context, context);
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] model layer_bytes_sum=%llu maximum_layer_bytes=%llu "
+            "expert_record_bytes=%llu minimum_expert_bytes=%llu\n",
+            (unsigned long long)dense_total, (unsigned long long)maximum_layer,
+            (unsigned long long)expert_record,
+            (unsigned long long)(plan ? plan->minimum_expert_bytes : 0));
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] reserves context_bytes=%llu hidden_bytes=%llu "
+            "scratch_bytes=%llu dspark_bytes=%llu runtime_other_bytes=%llu "
+            "runtime_reserve_bytes=%llu system_reserve_bytes=%llu\n",
+            (unsigned long long)context_requirement,
+            (unsigned long long)hidden, (unsigned long long)scratch,
+            (unsigned long long)runtime->dspark_reserve_bytes,
+            (unsigned long long)runtime_other,
+            (unsigned long long)(plan ? plan->runtime_reserve_bytes : 0),
+            (unsigned long long)(plan ? plan->system_reserve_bytes : 0));
+    fprintf(stderr,
+            "[V4_PLAN_DIAG] memory RAM_GB=%s memory_limit_bytes=%llu "
+            "explicit_limit_active=%d os_available_bytes=%llu "
+            "planner_available_bytes=%llu final_usable_bytes=%llu "
+            "final_usable_GiB=%.9f\n",
+            ram_gb ? ram_gb : "<unset>",
+            (unsigned long long)runtime->memory_limit_bytes, explicit_active,
+            (unsigned long long)inputs->available_bytes,
+            (unsigned long long)(plan ? plan->planner_available_bytes : 0),
+            (unsigned long long)usable, (double)usable / (double)GIB);
+    fprintf(stderr, "[V4_PLAN_DIAG] planner_result=%d error=%s\n",
+            result, (result && error && *error) ? error : "<none>");
+    fflush(stderr);
+}
+#endif
+
 static int build_runtime_plan(ColiV4Engine *engine,
                               const ColiDeepSeekV4ExpertStoreOptions *options,
                               ColiDeepSeekV4ResourcePlan *plan,
@@ -1575,7 +1765,8 @@ static int build_runtime_plan(ColiV4Engine *engine,
     uint64_t hidden = (uint64_t)64 * config->hc_mult * config->hidden_size *
                       sizeof(float) * 2;
     uint64_t scratch = 512 * MIB;
-    uint64_t runtime_other = context_bytes(config, context) + hidden + scratch;
+    uint64_t context_requirement = context_bytes(config, context);
+    uint64_t runtime_other = context_requirement + hidden + scratch;
     if (UINT64_MAX - runtime_other < runtime->dspark_reserve_bytes) {
         snprintf(error, error_size, "V4 DSpark reserve overflow");
         return -1;
@@ -1591,7 +1782,24 @@ static int build_runtime_plan(ColiV4Engine *engine,
         runtime_other, record, config->num_hidden_layers,
         config->num_experts_per_tok, config->n_routed_experts,
     };
-    return coli_v4_resource_plan_compute(plan, &inputs, error, error_size);
+#if defined(COLI_V4_MEMORY_DIAG) && defined(__linux__)
+    if (plan) memset(plan, 0, sizeof(*plan));
+    v4_plan_diag_snapshot();
+#endif
+    int plan_result = coli_v4_resource_plan_compute(
+        plan, &inputs, error, error_size);
+#if defined(COLI_V4_MEMORY_DIAG) && defined(__linux__)
+    v4_plan_diag_report(
+        runtime, config, runtime->context_tokens, context, context_requirement,
+        hidden, scratch, runtime_other, maximum_layer, dense_total, record,
+        &inputs, plan, plan_result, error);
+    if (plan_result == 0) {
+        snprintf(error, error_size,
+                 "V4 diagnostic build stopped after resource planning");
+        return -1;
+    }
+#endif
+    return plan_result;
 }
 
 
