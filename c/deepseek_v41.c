@@ -6056,11 +6056,26 @@ static void model_reset(Model *m) { model_reset_rows(m, -1); }
 
 static const ColiServeWireProfile v41_wire = {
     .max_header_bytes = 511,
-    .max_payload_bytes = 1u << 24,
+    .max_payload_bytes = 1u << 26,   /* an IMAGE frame's patches: 1024 tokens of 9 x 14 x 14 x 3 f32 are 21.7 MB */
     .max_tokens = 1 << 20,
     .require_exact_lf = 1,
     .require_finite_sampling = 1,
 };
+
+/* A request whose IMAGE is refused has its ERROR, and the gateway sends its SUBMIT right after
+ * the IMAGE without waiting: that SUBMIT is dropped, not answered without the picture (#3471). */
+static char g_v41_image_refused[sizeof(((ColiServeCommand *)0)->id)];
+static void v41_refuse_image(const ColiServeCommand *cmd, float **pending_image, const char *why) {
+    free(*pending_image); *pending_image = NULL;
+    snprintf(g_v41_image_refused, sizeof g_v41_image_refused, "%s", cmd->id);
+    if (cmd->id[0]) coli_serve_write_error(stdout, cmd->id, why);
+}
+static int v41_image_was_refused(const ColiServeCommand *cmd) {
+    int refused = g_v41_image_refused[0] && !strcmp(g_v41_image_refused, cmd->id);
+    g_v41_image_refused[0] = 0;
+    return refused;
+}
+#define V41_IMAGE_BAD "bad IMAGE header, or an image over 64 MiB (V41_MAX_IMAGE_TOKENS makes images smaller)"
 
 typedef struct { float p; int id; } SampleProb;
 static int sample_desc(const void *a, const void *b) {
@@ -6913,14 +6928,15 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                     coli_serve_write_error(stdout, command.id, "bad submit header");
                     free(pending_image); pending_image = NULL;
-                }
+                } else if (command.kind == COLI_SERVE_COMMAND_IMAGE)
+                    v41_refuse_image(&command, &pending_image, V41_IMAGE_BAD);
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 int patch_in = 3 * c->vision_patch * c->vision_patch;
                 uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
-                if (!m->vision) coli_serve_write_error(stdout, command.id, "this container has no vision tower");
+                if (!m->vision) v41_refuse_image(&command, &pending_image, "this container has no vision tower");
                 else if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected)
-                    coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
+                    v41_refuse_image(&command, &pending_image, "IMAGE payload does not match its grid");
                 else {
                     if (pending_image) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
                     free(pending_image);
@@ -6936,7 +6952,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 }
                 if (!found && command.kind == COLI_SERVE_COMMAND_CANCEL) coli_serve_write_error(stdout, command.id, "NOT_FOUND");
                 coli_serve_command_dispose(&command);
-            } else if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
+            } else if (command.kind != COLI_SERVE_COMMAND_SUBMIT || v41_image_was_refused(&command)) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
@@ -7017,7 +7033,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                 coli_serve_write_error(stdout, command.id, "bad submit header");
                 free(pending_image); pending_image = NULL;
-            }
+            } else if (command.kind == COLI_SERVE_COMMAND_IMAGE)
+                v41_refuse_image(&command, &pending_image, V41_IMAGE_BAD);
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -7026,14 +7043,14 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
              * SUBMIT replaces the first and says so: answering about the wrong photo
              * is worse than refusing. */
             if (!m->vision) {
-                coli_serve_write_error(stdout, command.id, "this container has no vision tower");
+                v41_refuse_image(&command, &pending_image, "this container has no vision tower");
                 coli_serve_command_dispose(&command);
                 continue;
             }
             int patch_in = 3 * c->vision_patch * c->vision_patch;
             uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
             if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected) {
-                coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
+                v41_refuse_image(&command, &pending_image, "IMAGE payload does not match its grid");
                 coli_serve_command_dispose(&command);
                 continue;
             }
@@ -7051,6 +7068,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
+        if (v41_image_was_refused(&command)) { coli_serve_command_dispose(&command); continue; }
         V41Req rq;
         if (!v41_serve_start(m, tokenizer, &command, ids, logits, &pending_image, &pending_h, &pending_w, &rq, 1)) continue;
         double turn_started = rq.turn_started;
