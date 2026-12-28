@@ -4108,13 +4108,24 @@ int main(int argc, char **argv) {
              * the card and in a host pool; Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000: prompt
              * 209-213 tok/s and decode 49.6-50.8 against the Vulkan chain's 194-197 and 44-51). Any
              * other GGUF runs on Vulkan in a build with both backends when CUDA was asked for and
-             * COLI_VULKAN was not set; COLI_VULKAN=0 keeps CUDA. */
+             * COLI_VULKAN was not set; COLI_VULKAN=0 keeps CUDA. The frame reads a layer's gate and
+             * up as one type (q38_tier_start's check): unsloth's Qwen4 UD-IQ2_XXS has gate and up of
+             * two types in 32 of its 40 layers (IQ2_XXS with IQ2_XS, IQ2_S with IQ3_S), and the tier left
+             * every expert on the CPU (a Tesla T4: 0.22 tok/s and 28 s to the first token, the CPU
+             * alone 1.73 tok/s and 3 s). */
             int cuda_blocks = 1;
 #ifdef COLI_CUDA
             for (int i = 0; i < g_q38gg.n_tensors && cuda_blocks; i++) {
-                if (!strstr(g_q38gg.t[i].name, "_exps.weight")) continue;
+                const char *name = g_q38gg.t[i].name, *gate = strstr(name, "ffn_gate_exps.weight");
+                if (!strstr(name, "_exps.weight")) continue;
                 const int t = g_q38gg.t[i].type;
                 cuda_blocks = cc_moe_block_type(t) && coli_cuda_block_elems(100 + t) > 0;
+                if (cuda_blocks && gate) {
+                    char up[160];
+                    snprintf(up, sizeof up, "%.*sffn_up_exps.weight", (int)(gate - name), name);
+                    const gguf_tensor *u = gguf_find(&g_q38gg, up);
+                    cuda_blocks = !u || u->type == t;
+                }
             }
 #else
             cuda_blocks = 0;
@@ -4123,7 +4134,7 @@ int main(int argc, char **argv) {
                 if (cu && *cu == '1' && !(vk && *vk) && !cuda_blocks) {
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
                     setenv("COLI_VULKAN", "1", 1); setenv("COLI_CUDA", "0", 1);
-                    fprintf(stderr, "[gguf] the " COLI_GPU_W " chain's frame does not take every expert type of this GGUF: it runs on "
+                    fprintf(stderr, "[gguf] the " COLI_GPU_W " chain's frame does not take every expert type of this GGUF (or a layer's gate and up differ in type): it runs on "
                                     "Vulkan, the same card (COLI_VULKAN=0 keeps " COLI_GPU_NAME ", those experts then on the CPU)\n");
 #endif
                 }
