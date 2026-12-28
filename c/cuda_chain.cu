@@ -617,6 +617,7 @@ __device__ __forceinline__ void cc_st4(cc_bf16 *p, float4 v) {
 /* n values between floats and BF16 bits (to_half: cc_bf16_bits' rounding; else exact), four a thread where both ends allow */
 template<bool TO_HALF>
 __global__ static void __launch_bounds__(256) cc_h16_copy_k(void *__restrict__ dst, const void *__restrict__ src, long long n) {
+    COLI_PDL_WAIT();
     const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
     if (4 * i >= n) return;
     if (4 * i + 4 <= n) {
@@ -685,6 +686,7 @@ __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict
 template<int KN>
 __global__ static void __launch_bounds__(256) cc_norm_rb_k(const float *__restrict__ x, const float *__restrict__ w,
                                                            float *__restrict__ y, CcNorm p, __half *__restrict__ yh) {
+    COLI_PDL_WAIT();
     __shared__ float red[8];
     const int g = (int)blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     const int row = g / p.per_row, j = g - row * p.per_row;
@@ -1655,6 +1657,7 @@ __device__ __forceinline__ cc_w11_h16 cc_w11_kv16(const KT *__restrict__ a, size
 template<typename KT>
 __global__ static void __launch_bounds__(128) cc_attn_w11(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
+    COLI_PDL_WAIT();
 #if CC_W11_BODY
     constexpr int HD = 256, WCH = 32, LDV = WCH + 8;
     __shared__ float part[4][16][WCH + 1];
@@ -1812,6 +1815,7 @@ __device__ __forceinline__ cc_w11_h16 cc_w4_frag(const _Float16 *p) {
 template<typename KT, int RB, bool ROT = false>
 __global__ static void __launch_bounds__(256, COLI_CUDA_ATTN_W4_LB) cc_attn_w4(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, const int *__restrict__ sel, CcAttn p, int G) {
+    COLI_PDL_WAIT();
 #if CC_W11_BODY
     constexpr int HD = 256, KS = HD + 8, VS = 16 + 8, NR = RB * 16;
     extern __shared__ unsigned memw[];
@@ -3905,6 +3909,7 @@ __device__ static inline float cc_dnconv4_at(const float *__restrict__ xin, cons
 __global__ static void __launch_bounds__(128) cc_dnprep_conv_k(const float *__restrict__ xin, const float *__restrict__ ring,
         const float *__restrict__ ab, const float *__restrict__ prm, float *__restrict__ qk, float *__restrict__ bd, int nvb,
         CcDnRec p, CcDnConv cp) {
+    COLI_PDL_WAIT();
     constexpr int KD = 128;
     COLI_PDL_WAIT();
     const int lane = threadIdx.x & 31;
@@ -3957,6 +3962,7 @@ template <bool SNAP, bool DPP, bool CONV = false>
 __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__restrict__ cv, const float *__restrict__ qk,
         const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, float *__restrict__ snap, CcDnRec p,
         const float *__restrict__ ring, const float *__restrict__ cw, CcDnConv cp) {
+    COLI_PDL_WAIT();
     constexpr int KD = 128, HT = 4, QRS = 36, QPF = HT * 2 * KD / 4 / 128;
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];
     __shared__ float sgb[2][2][HT];
@@ -4073,6 +4079,7 @@ __global__ static void __launch_bounds__(128) cc_dnrec_quad_k(const float *__res
 __global__ static void __launch_bounds__(256) cc_dnrec_gdn_k(const float *__restrict__ cv, const float *__restrict__ qk,
         const float *__restrict__ bd, float *__restrict__ st, float *__restrict__ y, const float *__restrict__ ring,
         const float *__restrict__ prm, CcDnRec p, CcDnConv cp, const float *__restrict__ zin, __half *__restrict__ yh, int ldh) {
+    COLI_PDL_WAIT();
     constexpr int KD = 128, VD = 128, W = 4, NR = 2, KV = 8;
     __shared__ float4 s_qk[2][2][W][32];
     __shared__ float4 s_v[2][W][32];
@@ -9238,7 +9245,7 @@ static int cc_dnrec_x(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *
         }
         if (!launched(c, "dnrec split")) return 0;
         if (prepare_recurrence) cc_dnrec_norm_k<1><<<grid1((size_t)p->S * p->VH, 8), 256, 0, c->stream>>>(zz, pr, yy, *p);
-        else coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p);
+        else coli_launch(cc_dnnorm_k, (unsigned)((p->S * p->VH + 3) / 4), 128, 0, c->stream, zz, pr, yy, *p, (__half *)nullptr, 0);
         return launched(c, "dnrec norm");
     }
 rows:
