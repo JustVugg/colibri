@@ -94,3 +94,31 @@ not copy Swiftlet or huggingface_hub source code.
 emitted by Swiftlet's `scripts/verify_container.py`. They are new Python
 implementations with stricter path, transport, credential, resume, and digest
 validation; no Swiftlet source code is copied.
+
+## Mistral 5 Nano reference (`c/tools/make_nemochonk_tiny.py`)
+
+Parts of the float32 Torch reference in `c/tools/make_nemochonk_tiny.py` (the
+gated DeltaProduct recurrence, the lightning indexer, the wide residual
+streams, the latent MoE) are adapted from vLLM's Mistral 5 implementation in
+Mistral's vLLM fork, `mistral/Mistral5-NemoChonk-Preview`
+(`vllm/models/mistral/mistral_large5`). vLLM is licensed under the Apache
+License 2.0 (Copyright contributors to the vLLM project); this repository's
+`LICENSE` contains the applicable Apache 2.0 text. The file carries the same
+attribution in its header. The GGUF writer and the tests
+are new Python code.
+
+## LLVM OpenMP runtime (`libomp.dylib`, macOS engine packages)
+
+The macOS engine packages carry the build machine's `libomp.dylib`, the LLVM
+project's OpenMP runtime (https://openmp.llvm.org), with its install name
+changed to load from the package. It is licensed under the Apache License 2.0
+with LLVM Exceptions (https://llvm.org/LICENSE.txt).
+
+## Intel DPCT helper headers
+
+The files under `c/sycl/include/dpct/` are Intel Corporation's helper
+headers distributed with the Intel DPC++ Compatibility Tool. They carry
+the SPDX license identifier `Apache-2.0 WITH LLVM-exception`. See the
+[license and LLVM exception](https://llvm.org/LICENSE.txt) and the
+copyright and license notices in the individual headers. The
+[SYCL migration notes](c/sycl/MIGRATION.md) describe their generation.

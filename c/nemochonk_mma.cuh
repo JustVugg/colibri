@@ -17,7 +17,25 @@
 #if (defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && !defined(NC_EMU_MMA)
 #define NC_EMU_MMA 1
 #endif
-#ifdef NC_EMU_MMA
+/* CUDA cards older than an instruction take its shuffle version, chosen per instruction in the device pass:
+ * ldmatrix needs sm_75, the f16 m16n8k16 and s8 m16n8k32 sm_80, the e4m3 m16n8k32 sm_89. On sm_70 (V100)
+ * all four are shuffles; sm_80 and newer keep every instruction they have. */
+#if defined(NC_EMU_MMA)
+#define NC_SW_LDSM 1
+#define NC_SW_MMA 1
+#define NC_SW_E4M3 1
+#elif defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ < 750
+#define NC_SW_LDSM 1
+#endif
+#if __CUDA_ARCH__ < 800
+#define NC_SW_MMA 1
+#endif
+#if __CUDA_ARCH__ < 890
+#define NC_SW_E4M3 1
+#endif
+#endif
+#if defined(NC_SW_LDSM) || defined(NC_SW_MMA) || defined(NC_SW_E4M3)
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #define NC_SHFL(v, l) __shfl((v), (l), 32)
 #else
@@ -49,7 +67,7 @@ __device__ __forceinline__ int nc_dot_s8(uint32_t a, uint32_t b, int c) {
 #endif
 
 __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-#ifdef NC_EMU_MMA
+#ifdef NC_SW_MMA
     /* A [16 x 16] f16 by rows: a0 row g k 2t..2t+1, a1 row g+8, a2 row g k 2t+8.., a3 row g+8; B [16 x 8]: b0 k 2t.., b1 k
      * 2t+8.., column g */
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -69,7 +87,7 @@ __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32
 #endif
 }
 __device__ __forceinline__ void mma_e4m3(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
-#ifdef NC_EMU_MMA
+#ifdef NC_SW_E4M3
     /* A [16 x 32] bytes: a0 row g k 4t..4t+3, a1 row g+8, a2 row g k 4t+16.., a3 row g+8; B: b0 k 4t.., b1 k 4t+16.., column g */
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
@@ -88,7 +106,7 @@ __device__ __forceinline__ void mma_e4m3(float *c, const uint32_t *a, uint32_t b
 #endif
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *p) {
-#ifdef NC_EMU_MMA
+#ifdef NC_SW_LDSM
     /* four 8 x 8 matrices of halves, lane 8i + j giving row j of matrix i; transposed: a lane takes column g of rows
      * 2t and 2t + 1 (the first in the low half) */
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -107,7 +125,7 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t &r0, uint32_t &r1, uint32_t &
 #endif
 }
 __device__ __forceinline__ void mma_s8(int c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-#ifdef NC_EMU_MMA
+#ifdef NC_SW_MMA
     /* as mma_e4m3's fragments, int8 bytes and int32 sums: exact */
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll

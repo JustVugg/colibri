@@ -11,6 +11,11 @@ Dipendenze: solo `tokenizers` + il binario ./glm. I dataset si leggono da JSONL 
     {"ctx": "...", "choices": ["...","..."], "gold": 0}
 Cosi' la harness e' offline e deterministica.
 
+Every other text family is scored the same way through its gateway (--server, what
+`coli bench` starts for it): each option's log-likelihood read from /v1/completions'
+prompt echo. That needs no `tokenizers` and no GLM binary, only an engine whose
+family keeps the echo contract (FamilyCapabilities.logprobs_echo).
+
 USO:
   # 1) (una volta, quando hai rete) scarica i benchmark in ./bench/*.jsonl
   python3 tools/fetch_benchmarks.py --out ./bench --tasks hellaswag,arc_challenge,mmlu --limit 200
@@ -21,6 +26,8 @@ USO:
                       --tasks hellaswag,arc_challenge,mmlu --limit 40 --ram 15
   # leve di ricerca: passate al motore via env
   TOPP=0.9 python3 tools/eval_glm.py --snap /path/to/glm52_i4 --data ./bench --tasks mmlu --ram 15
+  # any family, through a running `coli serve` (coli bench does this on a private port):
+  python3 tools/eval_glm.py --server http://127.0.0.1:8000 --data ./bench --tasks hellaswag --limit 40
 """
 import argparse
 import hashlib
@@ -472,9 +479,237 @@ def score_accuracy(tasks, meta, perq, lp):
     if overall:
         print(f"\nMEAN acc_norm: {sum(overall)/len(overall):.1f}% across {len(overall)} tasks")
 
+# ---------------------------------------------------------------- the gateway's channel
+#
+# Every family but GLM is scored through the server `coli serve` runs (coli bench
+# starts a private one): one POST /v1/completions per answer option, the context and
+# the option as one prompt, with `echo`, `logprobs` and one greedy token -- the recipe
+# lm-evaluation-harness uses on an OpenAI-compatible server. The gateway answers `echo`
+# only from an engine that reads out EVERY prompt position from 0
+# (FamilyCapabilities.logprobs_echo; it refuses one that would leave a hole), so the
+# option's tokens are the tail of that run, whatever the engine put in front of the
+# text. No tokenizer is needed on this side: the option is found by its characters,
+# counted back from the end of the echoed prompt. /v1/completions takes no
+# max_tokens=0, so each option costs one decode step past its read-out, never read.
+
+class GatewayError(RuntimeError):
+    """The gateway refused a scoring request or could not be reached."""
+
+
+def gateway_score_body(model_id, prompt):
+    """The /v1/completions request that reads `prompt` out, position by position."""
+    return {"model": model_id, "prompt": prompt, "max_tokens": 1, "temperature": 0,
+            "logprobs": 1, "echo": True}
+
+
+def gateway_post(base, path, body=None, api_key=None, timeout=None):
+    """POST `body` (GET when None) to the gateway; the JSON reply, or GatewayError
+    carrying the gateway's own message."""
+    import urllib.error
+    import urllib.request
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(base.rstrip("/") + path, data=data,
+                                 headers={"Content-Type": "application/json"})
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as reply:
+            return json.loads(reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8", "replace"))["error"]["message"]
+        except Exception:
+            detail = exc.reason
+        raise GatewayError(f"HTTP {exc.code} from {path}: {detail}") from None
+    except (OSError, ValueError) as exc:
+        raise GatewayError(f"{path}: {exc}") from None
+
+
+def gateway_model_id(base, api_key=None):
+    """The model the gateway at `base` serves (its /v1/models' first id)."""
+    data = gateway_post(base, "/v1/models", api_key=api_key, timeout=30).get("data") or []
+    if not data or not isinstance(data[0], dict) or not data[0].get("id"):
+        raise GatewayError("/v1/models lists no model")
+    return data[0]["id"]
+
+
+def gateway_continuation(reply, continuation):
+    """(logprob, tokens, greedy) of `continuation`, the end of one echoed prompt.
+
+    `reply` is the /v1/completions answer to gateway_score_body: its logprobs arrays
+    hold the prompt's positions (the first usage.prompt_tokens) and then the token it
+    generated, if that token produced text. The option's tokens are the shortest tail
+    of the prompt's whose text covers the option; a token across the boundary is the
+    option's, as the longest-common-prefix split of build_requests makes it. `greedy`
+    is 1 when each of them is its position's top candidate. Anything that does not add
+    up -- a prompt that does not end with the option, a position with no finite
+    logprob, no context before the option -- is an EvidenceError: an accuracy built on
+    positions that are not the option's would be a wrong PASS."""
+    try:
+        logprobs = reply["choices"][0]["logprobs"]
+        tokens = logprobs["tokens"]
+        values = logprobs["token_logprobs"]
+        tops = logprobs["top_logprobs"]
+        count = reply["usage"]["prompt_tokens"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise EvidenceError(f"the reply carries no echoed logprobs ({exc!r})") from None
+    if (type(count) is not int or not isinstance(tokens, list) or
+            not isinstance(values, list) or not isinstance(tops, list) or
+            not len(tokens) == len(values) == len(tops) or
+            not 1 <= count <= len(tokens) <= count + 1):
+        raise EvidenceError(f"echo arrays do not match {count!r} prompt tokens")
+    prompt = tokens[:count]
+    if any(not isinstance(text, str) for text in prompt):
+        raise EvidenceError("an echoed token is not text")
+    if not continuation or not "".join(prompt).endswith(continuation):
+        raise EvidenceError(f"the echoed prompt does not end with the option {continuation!r}")
+    first, covered = count, 0
+    while covered < len(continuation):
+        first -= 1
+        covered += len(prompt[first])
+    # a codepoint split over two tokens decodes on the second: the first reads as ""
+    while first > 0 and prompt[first - 1] == "" and not continuation[0].isascii():
+        first -= 1
+    if first < 1:
+        raise EvidenceError(f"no context token before the option {continuation!r}")
+    total, greedy = 0.0, 1
+    for position in range(first, count):
+        value = values[position]
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                not math.isfinite(value) or value > 0.0):
+            raise EvidenceError(f"position {position} has no finite logprob: {value!r}")
+        total += value
+        top = [v for v in (tops[position] or {}).values()
+               if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if not top or max(top) > value:
+            greedy = 0
+    return total, count - first, greedy
+
+
+def build_text_requests(docs_by_task, prefix=""):
+    """The gateway's requests: per option the prompt and the option itself, with the
+    same `meta` and `perq` shapes build_requests gives (contlen 0 until scored)."""
+    prompts, conts, meta, perq = [], [], [], {}
+    for t, docs in docs_by_task.items():
+        for qi, d in enumerate(docs):
+            ctx, choices, gold = prefix + d["ctx"], d["choices"], int(d["gold"])
+            for oi, cont in enumerate(choices):
+                if not ctx or not cont:
+                    raise EvidenceError(
+                        f"{t} question {qi} choice {oi} has no context or no option text")
+                prompts.append(ctx + cont)
+                conts.append(cont)
+                meta.append((t, qi, oi, 0, max(1, len(cont)), gold))
+                perq.setdefault((t, qi), []).append(len(meta) - 1)
+    return prompts, conts, meta, perq
+
+
+def run_gateway(a, tasks, docs_by_task, prefix):
+    """Score every option through the gateway at a.server; the exit code."""
+    try:
+        prompts, conts, meta, perq = build_text_requests(docs_by_task, prefix)
+    except EvidenceError as exc:
+        return prelaunch_incomplete(a.out, str(exc))
+    print(f"total requests: {len(prompts)} (answer options)", file=sys.stderr)
+    if not prompts:
+        return prelaunch_incomplete(a.out, "selected tasks produced zero scoring requests")
+    if a.dry:
+        for p in prompts[:3]:
+            print("  example prompt:", repr(p[:80]), "...", file=sys.stderr)
+        print("DRY: request construction passed. The gateway was not called.", file=sys.stderr)
+        return 0
+    try:
+        model_id = a.model_id or gateway_model_id(a.server, a.api_key)
+    except GatewayError as exc:
+        return prelaunch_incomplete(a.out, str(exc))
+    print(f"scoring through {a.server} ({model_id})", file=sys.stderr)
+    out_f = open(a.out, "a") if a.out else None
+    if out_f:
+        out_f.write(f"# eval_glm server={a.server} model={model_id} tasks={a.tasks} limit={a.limit} "
+                    f"seed={a.seed} started={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+        out_f.write("req_idx,task,qi,oi,contlen,contchars,gold,logprob,greedy\n")
+        out_f.flush()
+    lp = [None] * len(prompts)
+    n_done = continuation_tokens = prompt_tokens = 0
+    stream_error = refused = None
+    t0 = time.time()
+    try:
+        for i, prompt in enumerate(prompts):
+            try:
+                reply = gateway_post(a.server, "/v1/completions",
+                                     gateway_score_body(model_id, prompt), a.api_key)
+            except GatewayError as exc:
+                refused = exc
+                break
+            try:
+                logprob, contlen, greedy = gateway_continuation(reply, conts[i])
+            except EvidenceError as exc:
+                stream_error = EvidenceError(f"request {i}: {exc}")
+                break
+            lp[i] = logprob
+            t, qi, oi, _clen, cchars, gold = meta[i]
+            meta[i] = (t, qi, oi, contlen, cchars, gold)
+            continuation_tokens += contlen
+            prompt_tokens += reply["usage"]["prompt_tokens"]
+            if out_f:
+                write_result_row(out_f, i, meta[i], repr(logprob), greedy)
+                out_f.flush()
+            n_done += 1
+            if n_done % 5 == 0 or n_done == len(prompts):
+                elapsed = time.time() - t0
+                rate = n_done / elapsed if elapsed > 0 else 0
+                eta = (len(prompts) - n_done) / rate if rate > 0 else 0
+                print(f"[progress] {n_done}/{len(prompts)} requests scored | {elapsed:.0f}s elapsed | "
+                      f"{rate:.2f} req/s | ETA {eta:.0f}s | last: {t} q{qi} opt{oi} lp={logprob:.3f}",
+                      file=sys.stderr)
+        elapsed = time.time() - t0
+        if refused:
+            print(f"gateway: {refused}", file=sys.stderr)
+        # the engine path's contract (completion_error): a refusal after some options
+        # were scored leaves a partial table; one before any, nothing to report
+        fatal = completion_error(0, n_done, len(prompts), continuation_tokens, stream_error)
+        if not fatal and refused and not n_done:
+            fatal = f"nothing scored: {refused}"
+        partial = n_done != len(prompts)
+        if out_f:
+            state = "INCOMPLETE" if fatal else "finished"
+            out_f.write(f"# {state}: {n_done}/{len(prompts)} in {elapsed:.0f}s, "
+                        f"tokens={continuation_tokens}, prompt_tokens={prompt_tokens}"
+                        + (f"; error={fatal}" if fatal else "") + "\n")
+            if partial and not fatal:
+                out_f.write(f"# INCOMPLETE: {n_done}/{len(prompts)} requests scored; "
+                            f"gateway: {refused}\n")
+            out_f.close()
+            out_f = None
+        if fatal:
+            print(f"EVIDENCE INCOMPLETE: {fatal}", file=sys.stderr)
+            return 1
+        if partial:
+            print(f"WARNING: only {n_done}/{len(prompts)} requests scored; scoring partial "
+                  "results.", file=sys.stderr)
+        lp = [float("-inf") if value is None else value for value in lp]
+        print(f"(gateway: {elapsed:.0f}s, {n_done}/{len(prompts)} scored, "
+              f"{continuation_tokens} continuation tokens, {prompt_tokens} prompt tokens read)",
+              file=sys.stderr)
+        score_accuracy(tasks, meta, perq, lp)
+        print("\nNOTE: compare acc_norm with the model's PUBLISHED score, or a GPU run with the same"
+              "\n      model's CPU run (coli bench --gpu none): a close result says the path computes"
+              "\n      what the reference does.")
+        return 0
+    finally:
+        if out_f:
+            out_f.write("# INCOMPLETE: evaluator terminated before a complete denominator\n")
+            out_f.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--snap", required=True)
+    ap.add_argument("--snap", default="",
+                    help="the model directory (required without --server: its tokenizer and engine)")
+    ap.add_argument("--server", default="",
+                    help="score through this gateway (coli serve) instead of the GLM engine")
+    ap.add_argument("--model-id", default="", help="with --server: the model to ask for")
+    ap.add_argument("--api-key", default=os.environ.get("COLI_API_KEY", ""))
     ap.add_argument("--glm", default="./glm")
     ap.add_argument("--data", default="./bench")
     ap.add_argument("--tasks", default="smoke")
@@ -494,9 +729,17 @@ def main():
         score_accuracy(["t"], meta, perq, lp)
         print("selftest OK" if True else ""); return
 
+    if not a.snap and not a.server:
+        ap.error("--snap is required (or --server, to score through a gateway)")
     tasks = [t.strip() for t in a.tasks.split(",") if t.strip()]
     if not tasks:
         return prelaunch_incomplete(a.out,"no benchmark tasks selected")
+
+    if a.server:                                     # any family: the gateway's echo, no tokenizer here
+        docs_by_task = {t: load_docs(t, a.data, a.limit, a.seed) for t in tasks}
+        for t, d in docs_by_task.items(): print(f"[{t}] {len(d)} questions", file=sys.stderr)
+        prefix = detect_prefix(a.snap) if a.snap else os.environ.get("EVAL_PREFIX", "")
+        return run_gateway(a, tasks, docs_by_task, prefix)
 
     from tokenizers import Tokenizer
     tk = Tokenizer.from_file(os.path.join(a.snap, "tokenizer.json"))

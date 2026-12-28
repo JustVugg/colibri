@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "hypothesis": "On Metal, qwen38's prompt overlaps a chunk's expert reads with the GPU (Q38_METAL_PIPE, on by default) also when the expert cache holds fewer than two groups of 32, in groups of half the cache: at 40 slots a layer on a 16 GB Mac, where dev reads every expert of a chunk before the GPU starts, the 2714-token prompt is read faster, with the same logits and the same text.",
+  "commit": "a906b6577f7882961e5bb4d2b2f17c2ebdc59db0",
+  "model": "Qwen4-35B-A3B UD-Q4_K_M GGUF (Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf and its second part), read in place (tools/gguf_import.py --mode link), with its vision tower mmproj-F16.gguf; routed experts GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert",
+  "command": "cd c && make -j4 -B qwen38 METAL=1 && sudo purge && env SNAP=<model> N_NEW=33 COLI_TEMP=0 SEED=1 COLI_TIMERS=1 COLI_METAL=1 Q38_MTP=0 Q38_KV=f32 OMP_NUM_THREADS=4 COLI_USAGE=<a new file a run> [Q38_METAL_PIPE=0] ./qwen38 40 8 prompt-2714-tokens.txt",
+  "prompt_hash": "3ec66d7ea9f669a1e52c21ababbc3e372b8044ada9b7d6a75bbd38cc7f47fa3d",
+  "hardware": {
+    "cpu": "Apple M4 (4 performance and 6 efficiency cores, 10-core GPU; Mac16,10); the engine's team OMP_NUM_THREADS=4",
+    "ram": "16 GiB unified memory, shared by the CPU and the GPU",
+    "storage": "the internal SSD (245.1 GB, Apple Fabric), APFS; the GGUF read in place from it through the file cache, emptied with sudo purge before every run",
+    "os": "macOS 27.2.1 (26B131), Darwin 27.2.0; Apple clang version 21.0.0 (clang-2100.5.3.3); libomp 22.1.8; Metal (qwen38 built with METAL=1, COLI_METAL=1)"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "Q38_METAL_PIPE"
+  ],
+  "baseline": {
+    "config": {
+      "model": "Qwen4-35B-A3B UD-Q4_K_M GGUF (Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf and its second part), read in place (tools/gguf_import.py --mode link), with its vision tower mmproj-F16.gguf; routed experts GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert",
+      "case": "the 2714-token prompt (prompt-2714-tokens.txt), 40 cache slots a layer, then 33 tokens",
+      "prompt_tokens": 2714,
+      "new_tokens": 33,
+      "cache_slots_per_layer": 40,
+      "history": "none: a new COLI_USAGE file a run",
+      "build": "a906b6577f78, cd c && make -j4 -B qwen38 METAL=1",
+      "COLI_METAL": "1",
+      "Q38_MTP": "0",
+      "Q38_KV": "f32",
+      "OMP_NUM_THREADS": "4",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "Q38_METAL_PIPE": "0",
+      "Q38_METAL_AHEAD": "unset (off)"
+    },
+    "samples": {
+      "tok_s": [
+        82.52,
+        82.62,
+        82.49
+      ],
+      "decode_tok_s": [
+        4.631,
+        4.604,
+        4.571
+      ],
+      "ttft_s": [
+        32.89,
+        32.85,
+        32.9
+      ],
+      "request_s": [
+        39.8,
+        39.8,
+        39.9
+      ],
+      "peak_rss_gb": [
+        9.37,
+        9.37,
+        9.38
+      ]
+    },
+    "median_tok_s": 82.52,
+    "quality": {
+      "method": "the logits after the prompt (DUMP=<file> with N_NEW=1: one float32 row of the vocabulary) are bit-identical in both arms (sha256 fd22f172747ebb55c5ec290a2991923fe2f534412d6f2757b2f2d76c740238a1), and the same as dev ee60884ecadb's; the 300-token greedy text with COLI_LOOKUP_DRAFTS=4 (every verify of the prompt lookup on the Metal decode chain) is the same in both arms (stdout sha256 4454893d68a875baee2d1b006bfa9101c63d93dfc53984b7ded75764f2e8781b); the 33 tokens of every counted run are the same (stdout sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5); make check (Ran 3874 tests in 345.383s) and make -C c test-qwen38-metal METAL=1 pass on a906b6577f78",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen38-metal-prefill-ahead-2026-12-19/prompt-pipe.txt",
+      "sha256": "2624a42666ed1492e125a2d5fd4e42105435415d5c03a30d1e40b13af76db006"
+    }
+  },
+  "trial": {
+    "config": {
+      "model": "Qwen4-35B-A3B UD-Q4_K_M GGUF (Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf and its second part), read in place (tools/gguf_import.py --mode link), with its vision tower mmproj-F16.gguf; routed experts GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert",
+      "case": "the 2714-token prompt (prompt-2714-tokens.txt), 40 cache slots a layer, then 33 tokens",
+      "prompt_tokens": 2714,
+      "new_tokens": 33,
+      "cache_slots_per_layer": 40,
+      "history": "none: a new COLI_USAGE file a run",
+      "build": "a906b6577f78, cd c && make -j4 -B qwen38 METAL=1",
+      "COLI_METAL": "1",
+      "Q38_MTP": "0",
+      "Q38_KV": "f32",
+      "OMP_NUM_THREADS": "4",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "Q38_METAL_PIPE": "unset (on)",
+      "Q38_METAL_AHEAD": "unset (off)"
+    },
+    "samples": {
+      "tok_s": [
+        94.7,
+        94.4,
+        94.3
+      ],
+      "decode_tok_s": [
+        4.611,
+        4.604,
+        4.624
+      ],
+      "ttft_s": [
+        28.66,
+        28.75,
+        28.78
+      ],
+      "request_s": [
+        35.6,
+        35.7,
+        35.7
+      ],
+      "peak_rss_gb": [
+        9.26,
+        9.27,
+        9.26
+      ]
+    },
+    "median_tok_s": 94.4,
+    "quality": {
+      "method": "the logits after the prompt (DUMP=<file> with N_NEW=1: one float32 row of the vocabulary) are bit-identical in both arms (sha256 fd22f172747ebb55c5ec290a2991923fe2f534412d6f2757b2f2d76c740238a1), and the same as dev ee60884ecadb's; the 300-token greedy text with COLI_LOOKUP_DRAFTS=4 (every verify of the prompt lookup on the Metal decode chain) is the same in both arms (stdout sha256 4454893d68a875baee2d1b006bfa9101c63d93dfc53984b7ded75764f2e8781b); the 33 tokens of every counted run are the same (stdout sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5); make check (Ran 3874 tests in 345.383s) and make -C c test-qwen38-metal METAL=1 pass on a906b6577f78",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen38-metal-prefill-ahead-2026-12-19/prompt-pipe.txt",
+      "sha256": "2624a42666ed1492e125a2d5fd4e42105435415d5c03a30d1e40b13af76db006"
+    }
+  },
+  "outcome": "improvement"
+}

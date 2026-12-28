@@ -81,6 +81,14 @@ static int qcv_setup(QiVae *v) {
         ok = cv[k]->cu || coli_cuda_tensor_upload((ColiCudaTensor **)&cv[k]->cu, cv[k]->w, NULL, 0, cv[k]->cin * cv[k]->k * cv[k]->k,
                                                   cv[k]->cout, g_qcc.dev);
     if (!ok) { qcv_off(cc_lost() ? "the device was lost" : "the device refused its weights"); return 0; }
+    /* the 3x3 convs' weights as halves for the f16 GEMM where the transformer's chain has it (the reference engine's VAE:
+     * f16 taps x 2^-7, cuBLAS's f16 GEMM, x 2^7); a conv whose outputs are not a multiple of 8 keeps the f32 GEMM */
+    for (int k = 0; g_qcc.wh && k < nc; k++) {
+        if (cv[k]->k != 3 || cv[k]->cout % 8 || (9 * cv[k]->cin) % 8) continue;
+        CcBuf *h = cc_buf((size_t)cv[k]->cout * 9 * cv[k]->cin * 2, CC_DEV);
+        if (h && cc_begin() && cc_h16w((ColiCudaTensor *)cv[k]->cu, h, 0) == 1 && cc_submit(1)) cv[k]->cuh = h;
+        else if (h) cc_free(h);
+    }
     g_qcv.ok = 1;
     return 1;
 }
@@ -98,6 +106,21 @@ static int qcv_pre(CcBuf *x, CcBuf *t, size_t HW, int C, int go) {
 /* y = conv3x3(x) + bias over an Ho x Wo map (x H x W, upsampled 2x first with up), in bands of output rows */
 static int qcv_conv3(const QivConv *c, CcBuf *x, int H, int W, int up, CcBuf *y) {
     int C = c->cin, Co = c->cout, Ho = H << up, Wo = W << up;
+    if (c->cuh) {   /* f16 taps x 2^-7 (twice the rows a band), cuBLASLt's f16 GEMM x 2^7, then the bias */
+        const size_t per_h = (size_t)Wo * 9 * C;
+        int bh = (int)(QCV_TAPS * 2 / per_h);
+        if (bh < 1) bh = 1;
+        if (bh > Ho) bh = Ho;
+        int r = cc_reserve(&g_qcv.q, (size_t)bh * per_h * 2, CC_DEV) ? 1 : 0;
+        for (int y0 = 0; r == 1 && y0 < Ho; y0 += bh) {
+            int nb = Ho - y0 < bh ? Ho - y0 : bh;
+            CcVae p = {2, C, H, W, up, Ho, Wo, y0, (int)((size_t)nb * per_h), 0, 0, Co, 0};
+            r = cc_vae(x, g_qcv.q, NULL, &p) ? cc_h16gemm((CcBuf *)c->cuh, Co, 9 * C, NULL, 0, nb * Wo, y, (size_t)y0 * Wo * Co,
+                                                          g_qcv.q, g_qcc.ws, 128.f) : 0;
+            if (r == 1 && !qcv_bias(y, (size_t)y0 * Wo * Co, nb * Wo, c)) r = 0;
+        }
+        if (r >= 0) return r;   /* -1: the GEMM not taken at all (its first band): the f32 GEMM's bands below */
+    }
     size_t per_row = (size_t)Wo * 9 * C;
     int band = (int)(QCV_TAPS / per_row);
     if (band < 1) band = 1;

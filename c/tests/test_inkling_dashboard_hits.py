@@ -15,6 +15,12 @@ except ModuleNotFoundError as exc:
     from test_inkling_prefix_serve import ENGINE, FIXTURE, MAXTOK, Engine, ensure_tokenizer
 
 
+def emap_tiers(hexs):
+    """EMAP's experts by tier (the top two bits of each byte), as TIERS orders them: device, RAM, disk."""
+    tiers = [int(hexs[k:k + 2], 16) >> 6 for k in range(0, len(hexs), 2)]
+    return [tiers.count(2), tiers.count(1), tiers.count(0)]
+
+
 def read_until(engine, kind, limit=200):
     """Lines after the previous read, up to and including the first `kind`."""
     lines = []
@@ -63,6 +69,17 @@ class InklingDashboardHitsTest(unittest.TestCase):
         self.assertEqual(len(hexs), ((int(rows) * int(cols) + 7) // 8) * 2)
         self.assertNotEqual(int(hexs, 16), 0,
                             "a 9-token prompt through the sparse layers routed no expert at all")
+
+    def test_tiers_counts_the_grid(self):
+        """#3523: the Monitor's VRAM, RAM and disk figures are TIERS's, the grid's colours EMAP's.
+        TIERS printed VRAM 0 while EMAP coloured the device's experts: the two count the same
+        experts now, each once, whichever tier holds them."""
+        tiers = self.only(self.boot, "TIERS")
+        _, rows, cols, emap = self.only(self.boot, "EMAP")
+        self.assertEqual([int(x) for x in tiers[1:4]], emap_tiers(emap), "TIERS vram ram disk against EMAP")
+        self.assertEqual(sum(int(x) for x in tiers[1:4]), int(rows) * int(cols))
+        if int(tiers[1]) == 0:
+            self.assertEqual(float(tiers[4]), 0.0, "no VRAM GB without VRAM experts")
 
     def test_prof_counts_forwards_not_tokens(self):
         """A turn stopped by max_tokens does not run a forward for the token it

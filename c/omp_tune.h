@@ -46,6 +46,9 @@
 #include <string.h>
 
 #include "compat.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -206,6 +209,140 @@ static int coli_physical_cores(void)
 #endif
 }
 
+#if defined(__linux__)
+/* A Linux CPU's cores (one per SMT sibling list, as coli_physical_cores counts them), each with
+ * its class: perf 1 for a performance core, 0 for an efficiency one. The class from, in order:
+ * Intel's hybrid PMU lists (cpu_core the P-cores; cpu_atom, and cpu_lowpower for the SoC tile's
+ * LP E-cores of Meteor Lake and Arrow Lake-H that are in neither of the others); else each core's
+ * cpu_capacity (ARM's big.LITTLE and DynamIQ); else its cpuinfo_max_freq (an AMD part with
+ * Zen 5c cores, 3.3 GHz against 5.1, whose capacity reads the same): a core under 90% of the
+ * largest is an efficiency one, so a favoured core a few percent faster than the others does
+ * not split a CPU of one kind. *hybrid 1 when both classes are there. Returns the core count
+ * (out filled up to max; NULL to count), 0 where /sys cannot be read. */
+#ifndef COLI_SYSFS
+#define COLI_SYSFS "/sys"   /* a test's fake tree in its place (tests/test_hybrid_cores.py) */
+#endif
+typedef struct { char sib[64]; int cpu, perf; long cap; } ColiCore;
+static int coli_cpulist_has(const char *list, int cpu)
+{
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *t = strtok(buf, ",\n"); t; t = strtok(NULL, ",\n")) {
+        int lo, hi;
+        if (sscanf(t, "%d-%d", &lo, &hi) != 2) { if (sscanf(t, "%d", &lo) != 1) continue; hi = lo; }
+        if (cpu >= lo && cpu <= hi) return 1;
+    }
+    return 0;
+}
+static int coli_read_line(const char *path, char *line, size_t n)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    const int ok = fgets(line, (int)n, f) != NULL;
+    fclose(f);
+    if (ok) line[strcspn(line, "\n")] = 0;
+    return ok && line[0];
+}
+static int coli_linux_cores(ColiCore *out, int max, int *hybrid)
+{
+    *hybrid = 0;
+    enum { MOST = 1024 };
+    ColiCore *c = (ColiCore *)calloc(MOST, sizeof *c);
+    if (!c) return 0;
+    int n = 0;
+    char path[160], line[1024];
+    for (int cpu = 0; cpu < 4096 && n < MOST; cpu++) {
+        snprintf(path, sizeof path, COLI_SYSFS "/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        if (!coli_read_line(path, line, sizeof line)) {
+            snprintf(path, sizeof path, COLI_SYSFS "/devices/system/cpu/cpu%d", cpu);
+            DIR *d = opendir(path);
+            if (d) { closedir(d); continue; }   /* offline: no topology */
+            break;
+        }
+        int dup = 0;
+        for (int i = 0; i < n; i++) if (!strcmp(c[i].sib, line)) { dup = 1; break; }
+        if (dup) continue;
+        snprintf(c[n].sib, sizeof c[n].sib, "%s", line);
+        c[n].cpu = cpu; c[n].perf = 1; c[n].cap = 0;
+        n++;
+    }
+    if (n > 0) {
+        char pl[1024] = "", el[1024] = "", ll[1024] = "";
+        const int pmu = coli_read_line(COLI_SYSFS "/devices/cpu_core/cpus", pl, sizeof pl) &&
+                        (coli_read_line(COLI_SYSFS "/devices/cpu_atom/cpus", el, sizeof el) |
+                         coli_read_line(COLI_SYSFS "/devices/cpu_lowpower/cpus", ll, sizeof ll));
+        int got = 0;
+        if (pmu) {
+            for (int i = 0; i < n; i++) c[i].perf = coli_cpulist_has(pl, c[i].cpu) && !coli_cpulist_has(el, c[i].cpu) &&
+                                                    !coli_cpulist_has(ll, c[i].cpu);
+            got = 1;
+        }
+        static const char *const src[2] = {"cpu_capacity", "cpufreq/cpuinfo_max_freq"};
+        for (int k = 0; k < 2 && !got; k++) {
+            long hi = 0, lo = -1;
+            int all = 1;
+            for (int i = 0; i < n && all; i++) {
+                snprintf(path, sizeof path, COLI_SYSFS "/devices/system/cpu/cpu%d/%s", c[i].cpu, src[k]);
+                all = coli_read_line(path, line, sizeof line) && (c[i].cap = atol(line)) > 0;
+                if (all) { if (c[i].cap > hi) hi = c[i].cap; if (lo < 0 || c[i].cap < lo) lo = c[i].cap; }
+            }
+            if (!all || hi <= 0 || lo * 10 >= hi * 9) continue;
+            for (int i = 0; i < n; i++) c[i].perf = c[i].cap * 10 >= hi * 9;
+            got = 1;
+        }
+        int np = 0;
+        for (int i = 0; i < n; i++) np += c[i].perf;
+        *hybrid = got && np > 0 && np < n;
+        if (!*hybrid) for (int i = 0; i < n; i++) c[i].perf = 1;
+    }
+    if (out) memcpy(out, c, sizeof *c * (size_t)(n < max ? n : max));
+    free(c);
+    return out && n > max ? max : n;
+}
+#endif
+
+/* OMP_PLACES for a team that must start on the performance cores: every core a place, the
+ * performance ones first (each place a core's SMT siblings), so OMP_PROC_BIND=close puts a team
+ * of their count on them and a larger team on the others after. "cores" where there is one
+ * kind of core or no /sys to read: Intel numbers its P-cores first anyway, but an ARM board or
+ * an AMD Zen 5c part may number its efficiency cores first. buf of n bytes; returns buf. */
+static const char *coli_omp_places(char *buf, size_t n)
+{
+    snprintf(buf, n, "cores");
+#if defined(__linux__)
+    int hybrid = 0, k = coli_linux_cores(NULL, 0, &hybrid);
+    if (k <= 0 || !hybrid) return buf;
+    ColiCore *c = (ColiCore *)malloc(sizeof *c * (size_t)k);
+    if (!c) return buf;
+    k = coli_linux_cores(c, k, &hybrid);
+    size_t at = 0;
+    int ok = hybrid;
+    for (int pass = 1; pass >= 0 && ok; pass--)
+        for (int i = 0; i < k && ok; i++) {
+            if (c[i].perf != pass) continue;
+            char sib[64];
+            snprintf(sib, sizeof sib, "%s", c[i].sib);
+            int w = snprintf(buf + at, n - at, "%s{", at ? "," : "");
+            ok = w > 0 && (size_t)w < n - at; at += ok ? (size_t)w : 0;
+            int first = 1;
+            for (char *t = strtok(sib, ","); t && ok; t = strtok(NULL, ",")) {
+                int lo, hi;
+                if (sscanf(t, "%d-%d", &lo, &hi) != 2) { if (sscanf(t, "%d", &lo) != 1) { ok = 0; break; } hi = lo; }
+                for (int v = lo; v <= hi && ok; v++) {
+                    w = snprintf(buf + at, n - at, first ? "%d" : ",%d", v);
+                    ok = w > 0 && (size_t)w < n - at; at += ok ? (size_t)w : 0;
+                    first = 0;
+                }
+            }
+            w = ok ? snprintf(buf + at, n - at, "}") : 0;
+            ok = ok && w > 0 && (size_t)w < n - at; at += ok ? (size_t)w : 0;
+        }
+    free(c);
+    if (!ok) snprintf(buf, n, "cores");
+#endif
+    return buf;
+}
+
 /* The performance cores of a hybrid x86 CPU (Intel's P and E cores), 0 on a CPU with
  * one kind of core or where it cannot be told. A team meets at a barrier after every
  * matmul, so its slowest thread sets the pace, as with Apple's efficiency cores (#707):
@@ -226,35 +363,14 @@ static int coli_performance_cores(void)
     free(buf);
     return perf;
 #elif defined(__linux__)
-    /* a hybrid Intel CPU registers two core PMUs, cpu_core (P) and cpu_atom (E); the
-     * P-cores counted once per SMT sibling list */
-    char pl[1024] = "", el[64] = "";
-    FILE *f = fopen("/sys/devices/cpu_core/cpus", "r");
-    if (!f) return 0;
-    if (!fgets(pl, sizeof pl, f)) pl[0] = 0;
-    fclose(f);
-    if (!(f = fopen("/sys/devices/cpu_atom/cpus", "r"))) return 0;
-    if (!fgets(el, sizeof el, f)) el[0] = 0;
-    fclose(f);
-    if (el[0] < '0' || el[0] > '9') return 0;
-    char seen[256][64]; int n = 0;
-    for (char *t = strtok(pl, ",\n"); t && n < 256; t = strtok(NULL, ",\n")) {
-        int lo, hi;
-        if (sscanf(t, "%d-%d", &lo, &hi) != 2) { if (sscanf(t, "%d", &lo) != 1) return 0; hi = lo; }
-        for (int c = lo; c <= hi && n < 256; c++) {
-            char path[128], line[64];
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
-            FILE *g = fopen(path, "r");
-            if (!g) return 0;
-            if (!fgets(line, sizeof line, g)) line[0] = 0;
-            fclose(g);
-            line[strcspn(line, "\n")] = 0;
-            int dup = 0;
-            for (int i = 0; i < n; i++) if (!strcmp(seen[i], line)) { dup = 1; break; }
-            if (!dup) { snprintf(seen[n], sizeof seen[0], "%s", line); n++; }
-        }
-    }
-    return n;
+    int hybrid = 0, n = coli_linux_cores(NULL, 0, &hybrid), perf = 0;
+    if (n <= 0 || !hybrid) return 0;
+    ColiCore *c = (ColiCore *)malloc(sizeof *c * (size_t)n);
+    if (!c) return 0;
+    n = coli_linux_cores(c, n, &hybrid);
+    for (int i = 0; i < n; i++) perf += c[i].perf;
+    free(c);
+    return hybrid ? perf : 0;
 #else
     return 0;   /* macOS: coli_physical_cores counts the performance level already */
 #endif
@@ -387,6 +503,28 @@ static inline int coli_omp_team_from(int phys, int perf, int logical, int quota,
     return team < logical ? team : logical;
 }
 
+/* Windows 11 runs a process it judges in the background under EcoQoS: its threads on the
+ * efficiency cores at low clocks. The engine opts out (ProcessPowerThrottling, the execution
+ * speed bit cleared), so a server's engine behind a minimized window keeps the clocks of one in
+ * front. No affinity is set: Windows' own placement of the team measured faster than a thread
+ * per core, the performance cores first (SetThreadSelectedCpuSets), on a 2 P + 8 E laptop, a
+ * 64 MB int8 matrix-vector step: 4 threads 2.38 ms against 2.88, 6 threads 2.20-2.22 against
+ * 2.40-2.48. A team elsewhere is placed by OMP_PLACES (coli_omp_places). */
+#if defined(_WIN32)
+typedef BOOL(WINAPI *ColiSetProcessInformation)(HANDLE, int, LPVOID, DWORD);
+#endif
+static inline void coli_omp_high_qos(void)
+{
+#if defined(_WIN32)
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    ColiSetProcessInformation spi = k32 ? (ColiSetProcessInformation)(void *)GetProcAddress(k32, "SetProcessInformation") : NULL;
+    if (spi) {   /* ProcessPowerThrottling (4): Version 1, ControlMask EXECUTION_SPEED (1), StateMask 0: off */
+        struct { ULONG version, control, state; } pt = {1, 1, 0};
+        spi(GetCurrentProcess(), 4, &pt, (DWORD)sizeof pt);
+    }
+#endif
+}
+
 /* Dimensiona la squadra OpenMP sui core fisici. Rispetta OMP_NUM_THREADS se
  * l'utente l'ha impostata, e non fa nulla se il conteggio non e' affidabile.
  * `engine` finisce solo nella riga di log. The launcher sets OMP_NUM_THREADS too, as its
@@ -399,6 +537,7 @@ static inline void coli_omp_tune_threads(const char *engine)
     if (off) return;                       /* stesso kill-switch degli altri motori */
     if (getenv("OMP_NUM_THREADS")) {
         if (getenv("COLI_OMP_TEAM_AUTO")) coli_omp_probe_team(engine, omp_get_max_threads());
+        coli_omp_high_qos();
         return;                            /* l'utente comanda */
     }
 
@@ -412,6 +551,7 @@ static inline void coli_omp_tune_threads(const char *engine)
 
     if (team >= logical) {                 /* niente da evitare: silenzio */
         coli_omp_probe_team(engine, logical);
+        coli_omp_high_qos();
         return;
     }
 
@@ -437,6 +577,7 @@ static inline void coli_omp_tune_threads(const char *engine)
                         "set OMP_NUM_THREADS=<n> to override\n",
                 engine, phys, logical);
     coli_omp_probe_team(engine, team);
+    coli_omp_high_qos();
 #else
     (void)engine;
 #endif
@@ -504,7 +645,9 @@ static inline void coli_omp_hot_team(char **argv, const char *engine, int gpu_on
     setenv("GOMP_SPINCOUNT", "200000", 0);
     setenv("KMP_BLOCKTIME", "200", 0);
     setenv("OMP_PROC_BIND", "close", 0);
-    setenv("OMP_PLACES", "cores", 0);
+    {   char places[4096];   /* the performance cores first (coli_omp_places), else "cores" */
+        setenv("OMP_PLACES", coli_omp_places(places, sizeof places), 0);
+    }
     setenv("OMP_DYNAMIC", "FALSE", 0);
     setenv("COLI_OMP_TUNED", "1", 1);
     fprintf(stderr, "[OMP] %s: hot-thread tuning, re-exec once (COLI_NO_OMP_TUNE=1 to skip)\n", engine);

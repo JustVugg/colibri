@@ -77,6 +77,29 @@ typedef struct {
  * "lies inside the file" check is skipped. Reading a tensor then fails. */
 static int gguf_header_only;
 
+/* A type a file may declare. 64.. are the engine's own interleaved forms (GQ_*_R16), built at
+ * load for whole groups of 16 rows: never a file's type, or its rows are read as groups they do
+ * not fill. GQ_F8_E4M3 (44) is the engine's id for the GGUF table's plain type 43 (gguf_parse_one
+ * reads it as such), never a file's. */
+static inline int gguf_file_type_ok(int t) {
+    return t >= 0 && t < GQ_TYPE_MAX && t != GQ_F8_E4M3 && gq_r16_base(t) < 0;
+}
+
+/* The colibri container (colibri.layout "expert-packed-v1", tools/gguf_import.py): per layer one
+ * I8 tensor [stride, experts], an expert's matrices at their place in its slot. A slot is
+ * stride bytes only when the tensor is I8: under one byte an element, later slots would lie
+ * past the tensor's bytes. */
+static inline int gguf_packed_tensor_ok(const gguf_tensor *t, uint64_t stride) {
+    return t->type == GQ_I8 && t->n_dims == 2 && (uint64_t)t->ne[0] == stride &&
+           (uint64_t)t->nbytes == stride * (uint64_t)t->ne[1];
+}
+/* One matrix of a slot: `bytes`, at most `room`, are `rows` rows of `cols` in file type t. */
+static inline int gguf_packed_matrix_ok(int t, uint64_t cols, uint64_t rows, uint64_t bytes, uint64_t room) {
+    const int64_t rb = gguf_file_type_ok(t) && cols <= (uint64_t)INT64_MAX ? gq_row_bytes(t, (int64_t)cols) : -1;
+    return rb > 0 && rows && bytes <= room && (uint64_t)rb <= bytes / rows && (uint64_t)rb * rows == bytes &&
+           cols <= (uint64_t)INT64_MAX / rows;
+}
+
 /* ---------------- header reader ---------------- */
 typedef struct { FILE *f; uint64_t pos, size; int bad; char *err; } gguf_rd;
 
@@ -252,13 +275,11 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
             if (v == 0 || v > (1ull << 40) || (numel > 0 && (int64_t)v > INT64_MAX / numel)) { r.bad = 1; snprintf(g->err, sizeof g->err, "%s: tensor %s dimension %u = %llu", path, t->name, d, (unsigned long long)v); break; }
             t->ne[d] = (int64_t)v; numel *= (int64_t)v;
         }
+        while (t->n_dims > 1 && t->ne[t->n_dims - 1] == 1) t->n_dims--;   /* trailing dims of 1 dropped: some files write every tensor with 4 */
         t->type = (int)gguf_rd_u32(&r);
         uint64_t rel = gguf_rd_u64(&r);
         if (r.bad) { free(t->name); break; }
-        /* 64.. are the engine's own interleaved forms (GQ_*_R16), built at load for whole groups
-         * of 16 rows: never a file's type, or its rows are read as groups they do not fill */
-        /* GQ_F8_E4M3 (44) is the engine's id for the GGUF table's plain type 43 (below), never a file's */
-        int64_t rb = (t->type >= 0 && t->type < GQ_TYPE_MAX && t->type != GQ_F8_E4M3) ? gq_row_bytes(t->type, t->ne[0]) : -1;
+        int64_t rb = gguf_file_type_ok(t->type) ? gq_row_bytes(t->type, t->ne[0]) : -1;
         if (rb < 0) { r.bad = 1; snprintf(g->err, sizeof g->err, "%s: tensor %s: type %d (%s) cannot hold rows of %lld", path, t->name, t->type, gq_type_name(t->type), (long long)t->ne[0]); free(t->name); break; }
         int64_t rows = numel / t->ne[0];
         if (rb > INT64_MAX / rows) {
@@ -507,10 +528,16 @@ static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, 
 #endif
 }
 
+#if defined(POSIX_FADV_WILLNEED) && !defined(_WIN32)
+#define GGUF_CAN_ADVISE 1
+#else
+#define GGUF_CAN_ADVISE 0
+#endif
+
 /* Ask the OS to read n bytes at byte `off` inside tensor t ahead (POSIX_FADV_WILLNEED), so a
  * gguf_read of them later finds them in the page cache; nothing where there is no fadvise. */
 static void gguf_advise(const gguf_ctx *g, const gguf_tensor *t, int64_t off, int64_t n) {
-#if defined(POSIX_FADV_WILLNEED) && !defined(_WIN32)
+#if GGUF_CAN_ADVISE
     if (off < 0 || n <= 0 || off > t->nbytes || n > t->nbytes - off) return;
     (void)posix_fadvise(g->fds[t->file], (off_t)(t->off + (uint64_t)off), (off_t)n, POSIX_FADV_WILLNEED);
 #else

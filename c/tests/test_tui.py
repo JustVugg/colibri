@@ -140,8 +140,25 @@ class Screen:
     def screen(self):
         return "\n".join("".join(row).rstrip() for row in self.grid.cells)
 
-    def type(self, data):
-        os.write(self.fd, data.encode() if isinstance(data, str) else data)
+    def type(self, data, seconds=30):
+        """Written in pieces, reading what the TUI writes meanwhile: a pseudo-terminal's input queue is small
+        (about 1 KB on macOS), and a TUI blocked on a full output queue stops reading its input, so one blocking
+        write of a long paste waited on the TUI while the TUI waited on us."""
+        import fcntl
+        data = data.encode() if isinstance(data, str) else data
+        flags = fcntl.fcntl(self.fd, fcntl.F_GETFL)
+        fcntl.fcntl(self.fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        end = time.time() + seconds
+        try:
+            while data:
+                try:
+                    data = data[os.write(self.fd, data[:1024]):]
+                except BlockingIOError:
+                    if time.time() > end:
+                        raise AssertionError("the TUI stopped reading its input: %d bytes left" % len(data))
+                    self.pump(0.02)
+        finally:
+            fcntl.fcntl(self.fd, fcntl.F_SETFL, flags)
 
     def close(self, seconds=5):
         end = time.time() + seconds
@@ -161,6 +178,7 @@ class FakeServer(BaseHTTPRequestHandler):
     """A coli serve as far as the TUI looks: /health, /v1/models, /profile, /experts, and a chat
     completion streamed in SSE. Every request lands in `seen`."""
     seen = []
+    health = {}      # what a test adds to /health
 
     def log_message(self, *args):
         pass
@@ -183,7 +201,8 @@ class FakeServer(BaseHTTPRequestHandler):
                                    "engine_rss_gb": 1.5, "engine_cpu_pct": 50.0,
                                    "gpus": [{"name": "Test GPU", "util": 42.0, "mem_used_gb": 3.0,
                                              "mem_total_gb": 8.0, "temp": 50.0, "power_w": 30.0,
-                                             "power_max_w": 70.0}]}})
+                                             "power_max_w": 70.0}]},
+                        **self.health})
         elif self.path == "/v1/models":
             self.reply({"object": "list", "data": [{"id": "tiny-model"}]})
         elif self.path == "/profile":
@@ -212,6 +231,37 @@ class FakeServer(BaseHTTPRequestHandler):
             self.wfile.flush()
             time.sleep(0.05)
         self.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        self.close_connection = True
+
+
+class StillThinkingServer(FakeServer):
+    """Streams some reasoning and then neither an answer nor an end for a while."""
+
+    def stream_reply(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        delta = {"reasoning_content": "weighing the question"}
+        self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}).encode() + b"\n\n")
+        self.wfile.flush()
+        time.sleep(8)
+        self.close_connection = True
+
+
+class OnlyReasonedServer(FakeServer):
+    """Ends at max_tokens before any answer."""
+
+    def stream_reply(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for delta, end in (({"reasoning_content": "weighing "}, None), ({"reasoning_content": "the question"}, None), ({}, "length")):
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]}).encode() + b"\n\n")
+            self.wfile.flush()
+            time.sleep(0.2)
+        self.wfile.write(b"data: [DONE]\n\n")
         self.close_connection = True
 
 
@@ -539,6 +589,18 @@ def messages(seen):
     return [json.loads(x[3])["messages"] for x in seen if x[0] == "POST"]
 
 
+class ThinksServer(FakeServer):
+    health = {"thinking_default": True}
+
+
+class ThinksNotServer(FakeServer):
+    health = {"thinking_default": False}
+
+
+class NoThinkingModeServer(FakeServer):
+    health = {"thinking_default": None}
+
+
 @unittest.skipUnless(CC and not WINDOWS, "needs a C compiler and a POSIX pseudo-terminal")
 class TuiInteractionTest(unittest.TestCase):
     """The keys terminals send (F keys, enter with a modifier, alt), the input's words and lines, /commands, the
@@ -609,6 +671,34 @@ class TuiInteractionTest(unittest.TestCase):
                          [[{"role": "user", "content": "line one\nline two\nline three\nline four"}]])
         self.quit(s)
 
+    def test_a_long_paste_is_sent_whole(self):
+        # #3484: the input held 4095 bytes and dropped the rest of a paste without a word
+        s, _ = self.serve(FakeServer)
+        text = "".join("line %05d of a pasted log\n" % i for i in range(500)).rstrip("\n")   # ~13 KB
+        s.type("\x1b[200~" + text + "\x1b[201~")
+        s.pump(0.5)
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s, 20), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text)
+        self.quit(s)
+
+    def test_a_paste_past_256_lines_keeps_its_lines(self):
+        # #3576: the input's layout kept 256 line starts: every later line was drawn on the 256th, run together,
+        # and the cursor and up/down went by the wrong lines
+        s, _ = self.serve(FakeServer)
+        text = "\n".join("row %05d" % i for i in range(300))
+        s.type("\x1b[200~" + text + "\x1b[201~")
+        s.pump(0.5)
+        screen = s.screen()
+        self.assertIn("row 00299", screen)
+        self.assertIn("row 00298", screen)
+        self.assertNotIn("row 00255row", screen)
+        s.type("\x1b[A!")                                    # up: the end of row 00298
+        s.type("\r")
+        self.assertTrue(wait_until(lambda: messages(FakeServer.seen), s, 20), s.out[-400:])
+        self.assertEqual(messages(FakeServer.seen)[0][-1]["content"], text.replace("row 00298", "row 00298!"))
+        self.quit(s)
+
     def test_words_and_lines_in_the_input(self):
         s, _ = self.serve(FakeServer)
         s.type("alpha beta gamma")
@@ -654,6 +744,33 @@ class TuiInteractionTest(unittest.TestCase):
         s.out = b""
         s.type("\r")
         self.assertTrue(s.wait_shows("layers \u00b7"), s.screen())   # the expert map
+        self.quit(s)
+
+    def test_the_reasoning_shows_while_the_model_is_still_thinking(self):
+        s, _ = self.serve(StillThinkingServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("reasoning "), s.screen())
+        s.type("\x12")                                       # ctrl+r
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.quit(s)
+
+    def test_a_turn_stopped_while_reasoning_keeps_it(self):
+        s, _ = self.serve(StillThinkingServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("reasoning "), s.screen())
+        s.type("\x1b")
+        self.assertTrue(s.wait_shows("ctrl+p commands"), s.screen())   # stopped
+        s.type("\x12")
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.quit(s)
+
+    def test_a_reply_that_only_reasoned_shows_it_as_it_says(self):
+        s, _ = self.serve(OnlyReasonedServer)
+        s.type("hi\r")
+        self.assertTrue(s.wait_shows("ctrl+r shows it"), s.screen())
+        s.type("\x12")
+        self.assertTrue(s.wait_shows("weighing the question", 4), s.screen())
+        self.assertTrue(s.wait_shows("\u00b7 reasoning ", 4), s.screen())   # its time, to click
         self.quit(s)
 
     def test_an_unknown_command_is_not_sent_and_a_path_is(self):
@@ -713,6 +830,39 @@ class TuiInteractionTest(unittest.TestCase):
         s.pump(0.3)
         self.assertNotIn(b"\x1b]0;", s.out)                   # the window's title did not change: the same conversation
         self.quit(s)
+
+    def thinking_turns(self, handler, steps):
+        """Each step: the keys typed, what the TUI says then, and the enable_thinking of the next request
+        (None: not in it)."""
+        s, _ = self.serve(handler)
+        s.pump(2.5)                                          # /health read
+        for n, (keys, says, sent) in enumerate(steps, 1):
+            s.type(keys)
+            if says:
+                self.assertTrue(s.wait_shows(says), s.screen())
+            s.type("hi\r")
+            self.assertTrue(wait_until(lambda: sum(x[0] == "POST" for x in handler.seen) == n, s), s.out[-400:])
+            body = json.loads([x[3] for x in handler.seen if x[0] == "POST"][-1])
+            self.assertIs(body.get("enable_thinking"), sent)
+            self.assertEqual("enable_thinking" in body, sent is not None)
+            s.pump(0.8)                                      # the answer ends
+        self.quit(s)
+
+    def test_thinking_starts_as_the_server_has_it_and_the_command_and_key_turn_it(self):
+        self.thinking_turns(ThinksServer, [
+            ("", None, None),
+            ("/think\r", "Model thinking off", False),
+            ("\x14", "Model thinking on", True)])
+        self.thinking_turns(ThinksNotServer, [
+            ("", None, None),
+            ("\x14", "Model thinking on", True)])
+
+    def test_thinking_on_a_model_without_it_and_on_a_server_that_does_not_say(self):
+        self.thinking_turns(NoThinkingModeServer, [
+            ("\x14", "This model has no thinking mode", None)])
+        self.thinking_turns(FakeServer, [
+            ("", None, None),
+            ("\x14", "Model thinking on", True)])
 
     def test_the_palette_and_the_monitor_take_clicks(self):
         s = self.demo()

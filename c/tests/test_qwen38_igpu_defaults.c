@@ -77,6 +77,18 @@ static void reserve(void) {
     free(cache[LAYERS].slots);
 }
 
+#ifdef COLI_VULKAN
+/* q38c_whole_room: a model that fits an integrated GPU's memory, and what does not */
+static void whole(void) {
+    const double G = 1073741824.0;
+    CHECK(q38c_whole_room(18 * G, 18 * G, 11.3 * G, 1.7 * G, 0.2 * G), "a model that fits");
+    CHECK(!q38c_whole_room(14 * G, 18 * G, 11.3 * G, 1.7 * G, 0.2 * G), "the device short");
+    CHECK(!q38c_whole_room(18 * G, 15 * G, 11.3 * G, 1.7 * G, 0.2 * G), "the RAM short");
+    CHECK(!q38c_whole_room(18 * G, 18 * G, 11.3 * G, 1.7 * G, 2.0 * G), "a long context's state");
+    CHECK(!q38c_whole_room(18 * G, 18 * G, 0, 1.7 * G, 0.2 * G), "experts of an unknown size");
+}
+#endif
+
 int main(void) {
     defaults("no setting", NULL, NULL, 1, EXPERTS);
     defaults("Q38_MTP_DRAFTS", "3", NULL, 2, EXPERTS);
@@ -85,6 +97,9 @@ int main(void) {
     filled_cache();
     wanted();
     reserve();
+#ifdef COLI_VULKAN
+    whole();
+#endif
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;
 }

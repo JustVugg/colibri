@@ -1282,12 +1282,29 @@ static void test_qsa(void) {
         {.what = "first blocks", .rows = 8, .pos_base = 0},   /* 0 to 2 blocks: every block taken */
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) test_qsa_select(&QSA_MODEL, &cases[i]);
+    if (!getenv("COLI_VK_ATTN_SLICE")) {
+        /* sliced QSA (64-row alignment + non-multiple tail): exact same selection as unsliced */
+        VkcStats s0, s1; vkc_stats(&s0);
+        setenv("COLI_VK_ATTN_SLICE", "1", 1);
+        static const QsaCase sliced = {.what = "sliced 150 rows", .rows = 150, .pos_base = 8000, .key_count = 97, .min_rows_with_cut_ties = 1};
+        test_qsa_select(&QSA_MODEL, &sliced);
+        unsetenv("COLI_VK_ATTN_SLICE");
+        vkc_stats(&s1);
+#ifndef COLI_METAL   /* vk_metal.c runs the selection whole: the same rows, no slices to count */
+        CHECK(s1.attn_slices >= s0.attn_slices + 2, "qsa sliced: %llu extra submissions", s1.attn_slices - s0.attn_slices);
+        printf("  qsa selection in slices: %llu extra submissions\n", s1.attn_slices - s0.attn_slices);
+#else
+        (void)s0; (void)s1;
+#endif
+    }
 }
 
 /* ---- PLE ---------------------------------------------------------------------------- */
 static void test_ple(void) {
     int S = 4, C = 3, H = 20, W = C * H, CK = 4, NG = 3, SL = (CK - 1) * NG;
     float *keys = fvec((size_t)S * W, 1.f), *hyp = fvec((size_t)S * W, 1.f), *val = fvec((size_t)S * H, 1.f);
+    memset(keys, 0, (size_t)H * sizeof *keys);
+    val[0] = 2.f;   /* zero dot in the first stream */
     float *prm = fvec((size_t)3 * W, 0.3f), *conv = fvec((size_t)W * CK, 0.5f), *ring = fvec((size_t)W * SL, 0.5f);
     float *ring0 = malloc((size_t)W * SL * sizeof *ring0); memcpy(ring0, ring, (size_t)W * SL * sizeof *ring0);
     float *href = malloc((size_t)S * W * sizeof *href); memcpy(href, hyp, (size_t)S * W * sizeof *href);
@@ -1299,7 +1316,7 @@ static void test_ple(void) {
         float rk = 1.f / sqrtf((float)(sk / H) + 1e-6f), rq = 1.f / sqrtf((float)(sq / H) + 1e-6f);
         for (int d = 0; d < H; d++) { kn[d] = keys[s * W + b * H + d] * rk * (1.f + prm[b * H + d]); qn[d] = hyp[s * W + b * H + d] * rq * (1.f + prm[W + b * H + d]); }
         float dot = 0; for (int d = 0; d < H; d++) dot += kn[d] * qn[d]; dot /= sqrtf((float)H);
-        float g = sigm(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
+        float g = dot == 0.f ? 0.5f : sigm(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
         double sg = 0;
         for (int d = 0; d < H; d++) { gated[s * W + b * H + d] = g * val[s * H + d]; sg += (double)gated[s * W + b * H + d] * gated[s * W + b * H + d]; }
         float rg = 1.f / sqrtf((float)(sg / H) + 1e-6f);

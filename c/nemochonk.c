@@ -19,6 +19,7 @@
 #include <omp.h>
 #include "compat.h"
 #include "json.h"
+#define ST_GGUF   /* a gguf_import folder reads as the snapshot (st_gguf.h, its "nemochonk" names) */
 #include "st.h"
 #include "quant.h"
 #include "tok.h"
@@ -29,11 +30,18 @@
 #include "nemochonk.h"
 #include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
 #ifdef NC_GPU_DLL
-/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): nemochonk_hip.dll beside the program on Windows,
+/* the GPU path from a library loaded at start (nemochonk.h's NcGpu): on Windows nemochonk_cuda.dll beside the program
+ * (CUDA_DLL=1, make nemochonk-cuda-dll) or nemochonk_hip.dll (HIP_DLL=1, make nemochonk-hip-dll), one name a build,
  * libnemochonk_gpu.so on Linux; NC_GPU_LIB names another. Not there: the CPU */
 #ifdef _WIN32
 #include <windows.h>
+#ifdef COLI_HIP_DLL
 #define NC_GPU_LIBNAME "nemochonk_hip.dll"
+#define NC_GPU_NEEDS "the HIP runtime it links, amdhip64_7.dll, on PATH or in COLI_HIP_RUNTIME_DIR"
+#else
+#define NC_GPU_LIBNAME "nemochonk_cuda.dll"
+#define NC_GPU_NEEDS "the CUDA runtime it links, cudart64_12.dll, goes beside it, with an NVIDIA driver for CUDA 12"
+#endif
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -65,6 +73,7 @@ static int nc_gpu_load(void) {
         strncat(path, NC_GPU_LIBNAME, sizeof path - strlen(path) - 1);
     }
 #ifdef _WIN32
+#ifdef COLI_HIP_DLL
     {   /* the HIP runtime from COLI_HIP_RUNTIME_DIR first, by its exact path (backend_loader.c's contract): the library
          * then binds that one, not whichever amdhip64_7.dll PATH finds */
         const char *rd = getenv("COLI_HIP_RUNTIME_DIR");
@@ -73,13 +82,19 @@ static int nc_gpu_load(void) {
             if (!LoadLibraryExA(rp, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)) fprintf(stderr, "nemochonk: no HIP runtime at %s\n", rp);
         }
     }
+#endif
     HMODULE h = LoadLibraryA(path);
+    const unsigned long why = h ? 0 : (unsigned long)GetLastError();
+    if (!h && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {   /* there, but a library it links is not */
+        fprintf(stderr, "nemochonk: %s is there but did not load (Windows error %lu): %s\n", path, why, NC_GPU_NEEDS);
+        return 0;
+    }
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)(void (*)(void))GetProcAddress(h, "nc_gpu_open") : NULL;
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)dlsym(h, "nc_gpu_open") : NULL;
 #endif
-    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows};
+    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx};
     if (!open || !open(NC_GPU_ABI, &host, &g_gpu)) {
         fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
         return 0;
@@ -100,11 +115,14 @@ static int nc_gpu_load(void) {
 #define nc_cuda_vis_mm(...) g_gpu.vis_mm(__VA_ARGS__)
 #define nc_cuda_vis_attn g_gpu.vis_attn
 #define nc_cuda_vis_free(...) g_gpu.vis_free(__VA_ARGS__)
+#define nc_cuda_cache(...) g_gpu.cache(__VA_ARGS__)
+#define nc_cuda_cache_copy(...) g_gpu.cache_copy(__VA_ARGS__)
 #endif
 
 static NcModel M;
 static shards g_S;
 static uint8_t **g_base;   /* the shard files mapped, by st_fidx */
+static int g_gg;           /* the model a GGUF (gguf_import's folder): its blocks by index, its matrices in ggml types */
 
 static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
 static void *xz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "nemochonk: out of memory (%zu)\n", n); exit(1); } return p; }
@@ -125,6 +143,11 @@ static float *vec(const char *name) {   /* a small tensor widened to f32 */
 static float *vecf(const char *fmt, int i) { char n[256]; snprintf(n, sizeof n, fmt, i); return vec(n); }
 static void logit3(const char *fmt, int i, float *o, int kind) {   /* kind 0 sigmoid, 1 2*sigmoid, 2 retention */
     float *v = vecf(fmt, i);
+    if (g_gg) {   /* a GGUF has them computed: the read and write weights, the retention as hc_*_mix's diagonal */
+        char n[256]; snprintf(n, sizeof n, fmt, i); st_tensor *t = st_find(&g_S, n);
+        for (int s = 0; s < NS; s++) o[s] = kind == 2 && t->numel == NS * NS ? v[s * NS + s] : v[s];
+        free(v); return;
+    }
     for (int s = 0; s < NS; s++) {
         float sg = 1.f / (1.f + expf(-v[s]));
         o[s] = kind == 0 ? sg : kind == 1 ? 2.f * sg : 1.f - M.maxf * (1.f / (1.f + expf(v[s])));
@@ -134,19 +157,155 @@ static void logit3(const char *fmt, int i, float *o, int kind) {   /* kind 0 sig
 static Mat mat(const char *fmt, int i) {
     char n[256], qn[264]; snprintf(n, sizeof n, fmt, i); snprintf(qn, sizeof qn, "%s.qs", n);
     Mat m = {0}; st_tensor *t; const void *p = tp(n, &t);
-    if (st_has(&g_S, qn)) {
+    if (t->dtype >= ST_GGML_BASE) {   /* a GGUF's quantized rows, read where the file has them */
+        m.kind = NC_GGML + (t->dtype - ST_GGML_BASE); m.q = p; m.O = (int)t->shape[0]; m.I = (int)t->shape[1];
+    } else if (st_has(&g_S, qn)) {
         m.q = p; m.s = tp(qn, NULL); m.O = (int)t->shape[0];
         if (t->dtype == 3 && !strstr(n, "output.")) { m.kind = 4; m.I = (int)t->shape[1] * 2; }
         else { m.kind = 8; m.I = (int)t->shape[1]; }
     } else { m.kind = 32; m.O = (int)t->shape[0]; m.I = (int)t->shape[1]; m.f = vec(n); if (t->dtype == 0) m.bf = p; }
     return m;
 }
+/* a GGUF's GDP rows key-major ((j H + h) d + c, j of the nh Householder keys, h of the H heads) into the snapshot's
+ * head-major order ((h nh + j) d + c): k's (d = dk), v's (d = dv) and beta's (d = 1) rows, their convolution's channels too */
+static int nc_gg_src(int r, int H, int nh, int d) { const int c = r % d, hj = r / d, h = hj / nh, j = hj % nh; return (j * H + h) * d + c; }
+static void nc_gg_perm(Mat *m, int H, int nh, int d) {
+    if (m->O != H * nh * d) { fprintf(stderr, "nemochonk: a GDP matrix of %d rows, not %d x %d x %d\n", m->O, H, nh, d); exit(1); }
+    if (m->kind >= NC_GGML) {
+        const int64_t rb = gq_row_bytes(m->kind - NC_GGML, m->I);
+        uint8_t *q = xm((size_t)rb * m->O);
+        for (int r = 0; r < m->O; r++) memcpy(q + (size_t)r * rb, m->q + (size_t)nc_gg_src(r, H, nh, d) * rb, (size_t)rb);
+        m->q = q;
+    } else if (m->kind == 32) {
+        float *f = xm((size_t)m->O * m->I * 4);
+        for (int r = 0; r < m->O; r++) memcpy(f + (size_t)r * m->I, m->f + (size_t)nc_gg_src(r, H, nh, d) * m->I, (size_t)m->I * 4);
+        free(m->f); m->f = f; m->bf = NULL;
+    } else { fprintf(stderr, "nemochonk: a GGUF's GDP matrix of kind %d\n", m->kind); exit(1); }
+}
+static float *nc_gg_perm_taps(const float *t, int H, int nh, int d) {   /* the convolution's channels, four taps each */
+    const int C = H * nh * d; float *o = xm((size_t)C * 16);
+    for (int r = 0; r < C; r++) memcpy(o + (size_t)r * 4, t + (size_t)nc_gg_src(r, H, nh, d) * 4, 16);
+    return o;
+}
 static void mm(float *y, const float *x, const Mat *m) {
-    if (m->kind == 4) matmul_i4_grouped(y, x, m->q, m->s, 1, m->I, m->O, 64);
+    if (m->kind >= NC_GGML) { if (gq_matmul(y, x, m->q, m->kind - NC_GGML, 1, m->I, m->O)) { fprintf(stderr, "nemochonk: ggml type %d\n", m->kind - NC_GGML); exit(1); } }
+    else if (m->kind == 4) matmul_i4_grouped(y, x, m->q, m->s, 1, m->I, m->O, 64);
     else if (m->kind == 8) matmul_q(y, x, (const int8_t *)m->q, m->s, 1, m->I, m->O);
     else matmul(y, x, m->f, 1, m->I, m->O);
 }
 
+/* an expert's matrix: MXFP4 with its scales (the snapshot's), or a GGUF's ggml rows of type t */
+static void nc_ex_mm(float *y, const float *x, const uint8_t *w, const uint8_t *s, int t, int S, int I, int O) {
+    if (!s) { if (gq_matmul(y, x, w, t, S, I, O)) { fprintf(stderr, "nemochonk: expert ggml type %d\n", t); exit(1); } }
+    else matmul_mxfp4(y, x, w, s, S, I, O);
+}
+/* MXFP4 of n floats (n a multiple of 32): each 32 a UE8M0 scale 2^(e - 127) and e2m1 codes (sign, then the index of
+ * 0, 0.5, 1, 1.5, 2, 3, 4, 6), two a byte (the even one low). The scale's exponent is the shared one of the block's
+ * largest magnitude (floor(log2(amax)) - 2) or the one above it, whichever leaves the smaller squared error */
+static const float NC_E2M1[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+static int nc_e2m1_code(float a) {   /* a >= 0 in units of the scale: the nearest magnitude's index, 6 past it */
+    return a < 0.25f ? 0 : a < 0.75f ? 1 : a < 1.25f ? 2 : a < 1.75f ? 3 : a < 2.5f ? 4 : a < 3.5f ? 5 : a < 5.f ? 6 : 7;
+}
+static void nc_mx_quant(const float *x, int n, uint8_t *q, uint8_t *sc) {
+    for (int b = 0; b < n / 32; b++) {
+        const float *v = x + b * 32; float am = 0.f;
+        for (int i = 0; i < 32; i++) am = fmaxf(am, fabsf(v[i]));
+        int best = 0; uint8_t code[32];
+        if (am > 0.f) {
+            const int e0 = (int)floorf(log2f(am)) - 2; double err[2]; uint8_t cs[2][32];
+            for (int k = 0; k < 2; k++) {
+                int e = e0 + k; if (e < -127) e = -127; if (e > 127) e = 127;
+                const float inv = ldexpf(1.f, -e), s = ldexpf(1.f, e); double er = 0.;
+                for (int i = 0; i < 32; i++) {
+                    const int c = nc_e2m1_code(fabsf(v[i]) * inv);
+                    const float d = (v[i] < 0.f ? -NC_E2M1[c] : NC_E2M1[c]) * s - v[i]; er += (double)d * d;
+                    cs[k][i] = (uint8_t)(c | (v[i] < 0.f && c ? 8 : 0));
+                }
+                err[k] = er;
+            }
+            best = err[1] < err[0];
+            int e = e0 + best; if (e < -127) e = -127; if (e > 127) e = 127;
+            sc[b] = (uint8_t)(e + 127); memcpy(code, cs[best], 32);
+        } else { sc[b] = 0; memset(code, 0, 32); }
+        for (int j = 0; j < 16; j++) q[b * 16 + j] = (uint8_t)(code[2 * j] | (code[2 * j + 1] << 4));
+    }
+}
+static void nc_mx_rows(const uint8_t *w, int t, int O, int I, uint8_t *q, uint8_t *sc) {
+    const int64_t rb = gq_row_bytes(t, I); float *row = xm((size_t)I * 4);
+    for (int r = 0; r < O; r++) {
+        gq_dequant_row(t, w + (size_t)r * rb, row, I);
+        nc_mx_quant(row, I, q + (size_t)r * (I / 2), sc + (size_t)r * (I / 32));
+    }
+    free(row);
+}
+void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst) {
+    const size_t L = (size_t)m->lat, E = (size_t)m->einter;
+    uint8_t *q1 = dst, *s1 = q1 + E * (L / 2), *q2 = s1 + E * (L / 32), *s2 = q2 + L * (E / 2);
+    nc_mx_rows(x->w1, x->t1, (int)E, (int)L, q1, s1);
+    nc_mx_rows(x->w2, x->t2, (int)L, (int)E, q2, s2);
+}
+/* A GGUF's matrices in the snapshot's formats, for the card's kernels (nc_cuda_init): int4g64 where the snapshot has it
+ * (tools/convert_nemochonk_int4.py's quant_int4_grouped), int8 rows for the output head (quant_int8_rows), from the
+ * file's ggml rows or floats. The router, the GDP's gates and the indexer's head weights stay floats, as there */
+static float *nc_gg_rowsf(const Mat *m) {
+    float *w = xm((size_t)m->O * m->I * 4);
+    if (m->kind >= NC_GGML) {
+        const int t = m->kind - NC_GGML; const int64_t rb = gq_row_bytes(t, m->I);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < m->O; r++) gq_dequant_row(t, m->q + (size_t)r * rb, w + (size_t)r * m->I, m->I);
+    } else memcpy(w, m->f, (size_t)m->O * m->I * 4);
+    return w;
+}
+static void nc_gg_req(Mat *m, int bits) {
+    if (!m->O || m->kind == 4 || m->kind == 8 || (m->kind != 32 && m->kind < NC_GGML)) return;
+    if (bits == 32) { if (m->kind == 32) return; m->f = nc_gg_rowsf(m); m->kind = 32; m->q = NULL; m->s = NULL; m->bf = NULL; return; }
+    float *w = nc_gg_rowsf(m);
+    const int O = m->O, I = m->I;
+    if (bits == 4) {
+        if (I % 64) { fprintf(stderr, "nemochonk: a matrix of %d inputs for int4g64\n", I); exit(1); }
+        uint8_t *q = xm((size_t)O * I / 2); float *sc = xm((size_t)O * (I / 64) * 4);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < O; r++)
+            for (int g = 0; g < I / 64; g++) {
+                const float *x = w + (size_t)r * I + g * 64; float am = 0.f;
+                for (int i = 0; i < 64; i++) am = fmaxf(am, fabsf(x[i]));
+                float s = am / 7.f; if (s < 1e-8f) s = 1e-8f;
+                sc[(size_t)r * (I / 64) + g] = s;
+                uint8_t *d = q + (size_t)r * (I / 2) + g * 32;
+                for (int j = 0; j < 32; j++) {
+                    int lo = (int)rintf(x[2 * j] / s), hi = (int)rintf(x[2 * j + 1] / s);
+                    lo = lo < -8 ? -8 : lo > 7 ? 7 : lo; hi = hi < -8 ? -8 : hi > 7 ? 7 : hi;
+                    d[j] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+                }
+            }
+        m->q = q; m->s = sc; m->kind = 4;
+    } else {
+        int8_t *q = xm((size_t)O * I); float *sc = xm((size_t)O * 4);
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < O; r++) {
+            const float *x = w + (size_t)r * I; float am = 0.f;
+            for (int i = 0; i < I; i++) am = fmaxf(am, fabsf(x[i]));
+            float s = am / 127.f; if (s < 1e-12f) s = 1e-12f;
+            sc[r] = s;
+            for (int i = 0; i < I; i++) { int v = (int)rintf(x[i] / s); q[(size_t)r * I + i] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+        }
+        m->q = (const uint8_t *)q; m->s = sc; m->kind = 8;
+    }
+    m->f = NULL; m->bf = NULL;
+    free(w);
+}
+static void nc_gg_for_card(void) {
+    if (!g_gg) return;
+    for (int bi = 0; bi < M.nb + (M.mtp ? 1 : 0); bi++) {   /* (the MTP head's block too) */
+        Block *B = &M.b[bi];
+        Mat *q4[] = {&B->wq, &B->wk, &B->wv, &B->wog, &B->wo, &B->iq, &B->ik, &B->w1, &B->w2, &B->down, &B->up, &B->sw1, &B->sw2};
+        for (size_t k = 0; k < sizeof q4 / sizeof *q4; k++) nc_gg_req(q4[k], 4);
+        Mat *f32[] = {&B->wdec, &B->wbeta, &B->gate, &B->iw};
+        for (size_t k = 0; k < sizeof f32 / sizeof *f32; k++) nc_gg_req(f32[k], 32);
+    }
+    nc_gg_req(&M.out, 8);
+    if (M.mtp) nc_gg_req(&M.mtp_lin, 4);   /* (the CPU head keeps the file's rows in g_mtp_lin) */
+}
 static int jint(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return (int)v->num; }
 static double jnum(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return v->num; }
 
@@ -159,7 +318,15 @@ static void load(const char *dir) {
     M.eps = (float)jnum(P, "norm_eps"); M.clamp = (float)jnum(P, "squared_relu_tanh_clamp_scale");
     { jval *ds = json_get(P, "dsa");   /* the sparse attention: NC_DSA_TOPK sets the keys a query keeps (a test at small contexts), 0 full attention */
       if (ds && ds->t == J_OBJ && json_get(ds, "topk")) { M.dsa_topk = jint(ds, "topk"); M.dsa_nh = jint(ds, "n_heads"); M.dsa_hd = jint(ds, "head_dim"); }
-      const char *e = getenv("NC_DSA_TOPK"); if (e) M.dsa_topk = atoi(e); }
+      const char *e = getenv("NC_DSA_TOPK");
+      if (e) {   /* a count of keys; 0 full attention. A negative one or no number read keys before the cache (#3578) */
+          char *end = NULL; const long v = strtol(e, &end, 10);
+          if (end == e || *end || v < 0 || v > INT32_MAX) {
+              fprintf(stderr, "nemochonk: NC_DSA_TOPK=%s: the keys a query keeps, a count (0 = full attention)\n", e); exit(2);
+          }
+          M.dsa_topk = (int)v;
+      }
+      if (M.dsa_topk < 0) { fprintf(stderr, "nemochonk: the container's dsa.topk is %d, not a count\n", M.dsa_topk); exit(2); } }
     jval *moe = json_get(P, "moe"), *g = json_get(P, "gdp");
     M.topk = jint(moe, "num_experts_per_tok"); M.nexp = jint(moe, "num_experts"); M.rscale = (float)jnum(moe, "routed_scale");
     M.gH = jint(g, "n_qk_heads"); M.gdk = jint(g, "qk_head_dim"); M.gdv = jint(g, "v_head_dim"); M.gnh = jint(g, "num_householder");
@@ -167,12 +334,17 @@ static void load(const char *dir) {
     const char *pat = json_get(P, "hybrid_layer_pattern")->str;
 
     st_init(&g_S, dir);
+    { char gj[1100]; snprintf(gj, sizeof gj, "%s/gguf.json", dir); FILE *gf = fopen(gj, "rb"); if (gf) { g_gg = 1; fclose(gf); } }
     g_base = xz(sizeof(uint8_t *) * (size_t)g_S.nfd);
     for (int f = 0; f < g_S.nfd; f++) {   /* read only, the files whole (compat.h: a view on Windows) */
         compat_ro_map mp; const void *d;
         if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
         g_base[f] = (uint8_t *)d;
     }
+    { size_t sb = 0; for (int f = 0; f < g_S.nfd; f++) sb += (size_t)g_S.sizes[f];
+      M.advise = nc_advise_pick(sb);
+      if (getenv("NC_ADVISE") == NULL && M.advise)
+          fprintf(stderr, "nemochonk: the shards (%.1f GB) are more than 85%% of the RAM: missing experts asked of the OS whole (NC_ADVISE=0 off)\n", sb / 1e9); }
     M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
         char c = pat[i];
@@ -180,6 +352,7 @@ static void load(const char *dir) {
         Block *B = &M.b[M.nb - 1]; char nm[128]; snprintf(nm, sizeof nm, "layers.%d.ffn_norm.weight", i);
         B->ffn = c; B->fidx = st_has(&g_S, nm) ? i : B->idx;
     }
+    if (g_gg) for (int bi = 0; bi < M.nb; bi++) M.b[bi].idx = M.b[bi].fidx = bi;   /* a GGUF's block, mixer and FFN alike */
     for (int bi = 0; bi < M.nb; bi++) {
         Block *B = &M.b[bi]; int i = B->idx, fi = B->fidx;
         logit3("layers.%d.attention_connection.reader.read_logit", i, B->rd_att, 0);
@@ -191,9 +364,22 @@ static void load(const char *dir) {
             B->wv = mat("layers.%d.attention.wv.weight", i); B->wog = mat("layers.%d.attention.wo_gate.weight", i);
             B->wdec = mat("layers.%d.attention.w_decay.weight", i); B->wbeta = mat("layers.%d.attention.w_beta.weight", i);
             B->wo = mat("layers.%d.attention.wo.weight", i);
+            if (g_gg) {   /* one tensor of q's, k's then v's channels, four taps each; A as -exp(A_log) */
+                float *cv = vecf("layers.%d.attention.conv1d.weight", i);
+                const size_t nq = (size_t)B->wq.O * 4, nk = (size_t)B->wk.O * 4, nv = (size_t)B->wv.O * 4;
+                B->qconv = xm(nq * 4); B->kconv = xm(nk * 4); B->vconv = xm(nv * 4);
+                const int nh = M.gnh;
+                memcpy(B->qconv, cv, nq * 4); free(B->kconv); free(B->vconv);
+                B->kconv = nc_gg_perm_taps(cv + nq, M.gH, nh, M.gdk); B->vconv = nc_gg_perm_taps(cv + nq + nk, M.gH, nh, M.gdv); free(cv);
+                nc_gg_perm(&B->wk, M.gH, nh, M.gdk); nc_gg_perm(&B->wv, M.gH, nh, M.gdv); nc_gg_perm(&B->wbeta, M.gH, nh, 1);
+                B->A = vecf("layers.%d.attention.decay.A", i);
+                for (int h = 0; h < M.gH; h++) B->A[h] = logf(-B->A[h]);
+            } else {
             B->qconv = vecf("layers.%d.attention.q_conv1d.weight", i); B->kconv = vecf("layers.%d.attention.k_conv1d.weight", i);
             B->vconv = vecf("layers.%d.attention.v_conv1d.weight", i);
-            B->A = vecf("layers.%d.attention.decay.A_log", i); B->dtb = vecf("layers.%d.attention.decay.dt_bias", i);
+            B->A = vecf("layers.%d.attention.decay.A_log", i);
+            }
+            B->dtb = vecf("layers.%d.attention.decay.dt_bias", i);
             B->onorm = vecf("layers.%d.attention.o_norm.weight", i);
             B->hq = xz((size_t)B->wq.O * 3 * 4); B->hk = xz((size_t)B->wk.O * 3 * 4); B->hv = xz((size_t)B->wv.O * 3 * 4);
             B->st = xz((size_t)M.gH * M.gdv * M.gdk * 4);
@@ -224,7 +410,12 @@ static void load(const char *dir) {
         B->renorm = vecf("layers.%d.routed_expert_norm.weight", fi);
         B->sw1 = mat("layers.%d.shared_experts.w1.weight", fi); B->sw2 = mat("layers.%d.shared_experts.w2.weight", fi);
         B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
-        for (int e = 0; e < M.nexp; e++) {
+        for (int e = 0; e < M.nexp && g_gg; e++) {   /* a GGUF's experts: their ggml rows, no scales */
+            char nm[160]; st_tensor *t;
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight", fi, e); B->ex[e].w1 = tp(nm, &t); B->ex[e].t1 = t->dtype - ST_GGML_BASE;
+            snprintf(nm, sizeof nm, "layers.%d.experts.%d.w2.weight", fi, e); B->ex[e].w2 = tp(nm, &t); B->ex[e].t2 = t->dtype - ST_GGML_BASE;
+        }
+        for (int e = 0; e < M.nexp && !g_gg; e++) {
             char nm[160];
             snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight", fi, e); B->ex[e].w1 = tp(nm, NULL);
             snprintf(nm, sizeof nm, "layers.%d.experts.%d.w1.weight_scale", fi, e); B->ex[e].s1 = tp(nm, NULL);
@@ -237,7 +428,22 @@ static void load(const char *dir) {
         char nm[128]; st_tensor *t; snprintf(nm, sizeof nm, "layers.%d.experts.0.w1.weight", M.b[bi].fidx);
         tp(nm, &t); M.einter = (int)t->shape[0]; break;
     }
-    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t); }
+    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t);
+      if (t->dtype != 0) {   /* F16, F32 or quantized rows to bf16 for nc_embed_row and mtp_step (round to nearest even) */
+          const int gt = st_ggml_type_any(t->dtype);
+          const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
+          if (rb < 0) { fprintf(stderr, "nemochonk: unsupported tok_embeddings.weight dtype %d or row width %lld\n", t->dtype, (long long)D); exit(1); }
+          uint16_t *e = xm((size_t)V * D * 2);
+          #pragma omp parallel
+          { float *row = xm((size_t)D * 4);
+            #pragma omp for schedule(static)
+            for (int64_t v = 0; v < V; v++) {
+                gq_dequant_row(gt, (const uint8_t *)M.emb + (size_t)v * rb, row, D);
+                for (int64_t d = 0; d < D; d++) { union { float f; uint32_t u; } b; b.f = row[d]; e[(size_t)v * D + d] = (uint16_t)((b.u + 0x7fff + ((b.u >> 16) & 1)) >> 16); }
+            }
+            free(row); }
+          M.emb = e;
+      } }
     M.out = mat("output.weight%.0d", 0);
     M.norm = vec("norm.weight");
     logit3("wide_residual_readout.read_logit%.0d", 0, M.rd_out, 0);
@@ -411,13 +617,17 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
         ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
     }
     for (int k = 0; k < K; k++) { w[k] = w[k] / sum * M.rscale; g_routes[k] = ids[k]; }
+    if (nc_advise_on(&M)) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int k = 0; k < K; k++) nc_advise(&M, &B->ex[ids[k]]);
+    }
     float *lat = xm((size_t)L * 4), *acc = xz((size_t)L * 4), *h = xm((size_t)I * 4), *o = xm((size_t)L * 4);
     mm(lat, sc, &B->down);
     for (int k = 0; k < K; k++) {
         const Expert *X = &B->ex[ids[k]];
-        matmul_mxfp4(h, lat, X->w1, X->s1, 1, L, I);
+        nc_ex_mm(h, lat, X->w1, X->s1, X->t1, 1, L, I);
         for (int i = 0; i < I; i++) h[i] = relu2c(h[i]);
-        matmul_mxfp4(o, h, X->w2, X->s2, 1, I, L);
+        nc_ex_mm(o, h, X->w2, X->s2, X->t2, 1, I, L);
         for (int i = 0; i < L; i++) acc[i] += w[k] * o[i];
     }
     rms(acc, B->renorm, L);
@@ -432,16 +642,16 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
 /* an expert over S rows of the latent (a prompt's few-row missing experts, nc_cuda_prefill) */
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out) {
     float *h = xm((size_t)S * m->einter * 4);
-    matmul_mxfp4(h, lat, x->w1, x->s1, S, m->lat, m->einter);
+    nc_ex_mm(h, lat, x->w1, x->s1, x->t1, S, m->lat, m->einter);
     for (size_t i = 0; i < (size_t)S * m->einter; i++) h[i] = relu2c(h[i]);
-    matmul_mxfp4(out, h, x->w2, x->s2, S, m->einter, m->lat);
+    nc_ex_mm(out, h, x->w2, x->s2, x->t2, S, m->einter, m->lat);
     free(h);
 }
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out) {
     float *h = xm((size_t)m->einter * 4);
-    matmul_mxfp4(h, lat, x->w1, x->s1, 1, m->lat, m->einter);
+    nc_ex_mm(h, lat, x->w1, x->s1, x->t1, 1, m->lat, m->einter);
     for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
-    matmul_mxfp4(out, h, x->w2, x->s2, 1, m->einter, m->lat);
+    nc_ex_mm(out, h, x->w2, x->s2, x->t2, 1, m->einter, m->lat);
     free(h);
 }
 
@@ -475,7 +685,12 @@ static void mtp_load(void) {
     B->renorm = vecf("mtp_layers.%d.routed_expert_norm.weight", 0);
     B->sw1 = mat("mtp_layers.%d.shared_experts.w1.weight", 0); B->sw2 = mat("mtp_layers.%d.shared_experts.w2.weight", 0);
     B->ex = xz(sizeof(Expert) * (size_t)M.nexp);
-    for (int e = 0; e < M.nexp; e++) {
+    for (int e = 0; e < M.nexp && g_gg; e++) {   /* a GGUF head's experts: ggml rows, no scales */
+        char nm[160]; st_tensor *t;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, &t); B->ex[e].t1 = t->dtype - ST_GGML_BASE;
+        snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w2.weight", e); B->ex[e].w2 = tp(nm, &t); B->ex[e].t2 = t->dtype - ST_GGML_BASE;
+    }
+    for (int e = 0; e < M.nexp && !g_gg; e++) {
         char nm[160];
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight", e); B->ex[e].w1 = tp(nm, NULL);
         snprintf(nm, sizeof nm, "mtp_layers.0.experts.%d.w1.weight_scale", e); B->ex[e].s1 = tp(nm, NULL);
@@ -657,7 +872,7 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
         const double t0 = now();
         int i0 = 0;
 #ifdef NC_CUDA
-        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { nc_cuda_prefill(&M, nw, k - 1); i0 = k - 1; } }
+        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { const int p0 = M.pos; nc_cuda_prefill(&M, nw, k - 1); i0 = M.pos - p0; } }   /* (what it read: nothing without room for its workspace) */
 #endif
         for (int i = i0; i < k; i++) step(cuda, nw[i], lg, 1, best, bv);
         n += k;
@@ -709,6 +924,96 @@ static void state_op(int cuda, int op) {
 #endif
     (void)cuda; state_cpu(op);
 }
+/* ---- the prefix store (prefix_store.h): the prompts read, kept by content for any later request. The slot goes on
+ * from what it holds or from the last prompt's end; a new conversation on the same system prompt, or one that comes
+ * back after another took the slot, read its whole prompt again. The attention blocks' rows (K, V, the indexer's
+ * keys) are kept in blocks of tokens every prompt that starts with them shares; a checkpoint holds the GDP blocks'
+ * states and conv histories, which cannot be wound back: where a prompt's messages start, and where a conversation
+ * stood when another takes the slot. The rows go between the store and where the backend keeps them, in its own
+ * format. Text only: a picture's rows are not its ids'. ---- */
+static int g_ps_cuda;
+static void nc_ps_copy(void *buf, void *a, size_t n, int out) {
+#ifdef NC_CUDA
+    if (g_ps_cuda) { nc_cuda_cache_copy(buf, a, n, out); return; }
+#endif
+    memcpy(out ? buf : a, out ? a : buf, n);
+}
+#define COLI_PS_COPY(buf, a, len, out) nc_ps_copy(buf, a, len, out)
+#include "prefix_store.h"
+static ColiPrefixStore g_ps;
+static int nc_ps_cache(int bi, NcCache out[4]) {   /* as nc_cuda_cache, for the CPU's blocks */
+#ifdef NC_CUDA
+    if (g_ps_cuda) return nc_cuda_cache(&M, bi, out);
+#endif
+    const Block *B = &M.b[bi];
+    if (B->mixer == 'M') {
+        out[0] = (NcCache){B->st, (size_t)M.gH * M.gdv * M.gdk * 4}; out[1] = (NcCache){B->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = (NcCache){B->hk, (size_t)B->wk.O * 3 * 4}; out[3] = (NcCache){B->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    out[0] = (NcCache){B->kc, (size_t)B->wk.O * 4}; out[1] = (NcCache){B->vc, (size_t)B->wv.O * 4};
+    if (!B->ik8) return 2;
+    out[2] = (NcCache){B->ik8, (size_t)M.dsa_hd * 4}; out[3] = (NcCache){B->iks, 4};
+    return 4;
+}
+static int nc_ps_parts(ColiPsPart *parts) {   /* the attention blocks' rows; parts[4 * M.nb] */
+    int n = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer == 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) parts[n++] = (ColiPsPart){c[j].base, c[j].row, M.ctx, 1, 0, 1};
+    }
+    return n;
+}
+static size_t nc_ps_state(char *st, int out) {   /* the GDP blocks' states one after the other to st (out) or back; their bytes */
+    size_t b = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer != 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) { if (st) nc_ps_copy(st + b, c[j].base, c[j].row, out); b += c[j].row; }
+    }
+    return b;
+}
+static int nc_ps_save(const int *ids, int P) {   /* ids[0, P) as the state holds them now; 1 when kept */
+    if (!g_ps.on || P < g_ps.B) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    const size_t sb = nc_ps_state(NULL, 1);
+    char *st = malloc(sb); int ok = 0;
+    if (st) { nc_ps_state(st, 1); ok = coli_ps_save(&g_ps, ids, P, parts, np, st, sb, free, compat_mem_available_gb() * 1024.0); }
+    free(parts);
+    return ok;
+}
+/* another conversation takes the slot: this one kept where its last prompt ended and where it stands (a client that sends
+ * the reply back without its reasoning parts at the first), each when a block past what the store has of it */
+static void nc_ps_leave(const int *fed, int nfed, const int *ck, int nck, int kept) {
+    const int mid = nck - kept >= g_ps.B, end = nfed - (mid ? nck : kept) >= g_ps.B;
+    if (!g_ps.on) return;
+    if (end) nc_ps_save(fed, nfed);
+    if (mid) { state_op(g_ps_cuda, 2); nc_ps_save(ck, nck); }
+}
+/* the deepest prefix of ids[0, n) the store holds, when it reaches past the `held` positions the slot goes on from: its
+ * rows (those below `same` are in place) and its state put back. The positions now held; 0 when nothing */
+static int nc_ps_take(const int *ids, int n, int held, int same) {
+    if (!g_ps.on || n < 2) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    ColiPsHit h; int P = 0;
+    if (coli_ps_layout(&g_ps, parts, np)) {
+        P = coli_ps_lookup(&g_ps, ids, n, n - 1, 1, &h);
+        if (P <= held + coli_ps_min_gain(&g_ps)) P = 0;
+        if (P) {
+            state_op(g_ps_cuda, 0);
+            nc_ps_state((char *)coli_ps_load_from(&g_ps, &h, parts, np, same), 0);
+            if (getenv("COLI_PREFIX_LOG"))
+                fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                        P, n, h.depth, g_ps.B, held);
+        }
+        coli_ps_hit_free(&h);
+    }
+    free(parts);
+    return P;
+}
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static double rand01(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (double)(g_rng >> 11) / 9007199254740992.0; }
 static int pick(const int *best, const float *bv, int K, float temp, float top_p) {
@@ -724,13 +1029,20 @@ static int pick(const int *best, const float *bv, int K, float temp, float top_p
 }
 static double rss_gb(void) { return compat_rss_gb(); }
 static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
-    if (!coli_serve_stdin_ready()) return 0;
-    ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
     int r = 0;
-    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
-        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
-        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
-        coli_serve_command_dispose(&ctl);
+    while (!r && coli_serve_stdin_ready()) {
+        ColiServeCommand ctl; memset(&ctl, 0, sizeof ctl);
+        ColiServeReadResult rr = coli_serve_read_command(stdin, prof, &ctl);
+        if (rr == COLI_SERVE_READ_OK) {
+            if (strcmp(ctl.id, id) == 0) {
+                if (ctl.kind == COLI_SERVE_COMMAND_CANCEL) r = 1;
+                else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
+            }
+            coli_serve_command_dispose(&ctl);
+        } else {
+            coli_serve_command_dispose(&ctl);
+            if (rr == COLI_SERVE_READ_EOF || rr == COLI_SERVE_READ_BAD_FRAME) break;
+        }
     }
     return r;
 }
@@ -743,7 +1055,9 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
 static const char *g_dir;
 static int g_cuda;   /* SERVE on the card */
 static MistralVision g_ncv; static int g_ncv_tried;
-static struct { float *pix; uint64_t bytes, digest; int gh, gw; } g_img;        /* the IMAGE frame waiting for its SUBMIT */
+static struct { float *pix; uint64_t bytes, digest; int gh, gw; char id[COLI_SERVE_ID_CAP]; } g_img;   /* the IMAGE frame waiting for its SUBMIT */
+/* the waiting picture goes: its request was refused, or another request came (#3568) */
+static void nc_img_drop(void) { free(g_img.pix); g_img.pix = NULL; g_img.id[0] = 0; }
 static struct { float *rows; uint64_t digest; int gh, gw, n; } g_rows;          /* the last picture's rows */
 static uint64_t nc_digest(const void *p, size_t n, int gh, int gw) {           /* FNV-1a over the patches and the grid */
     uint64_t h = 1469598103934665603ull ^ ((uint64_t)gh << 32 | (uint32_t)gw);
@@ -808,9 +1122,40 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
     return NULL;
 }
 
-static int run_serve(Tok *T, int cuda) {
+/* ids[i, to) read into the state, in chunks on the card, a CANCEL polled between; else, or without room for the chunks'
+ * workspace, a token at a time. The position reached */
+static int serve_read(int cuda, const int *ids, int i, int to, float *lg, int K, int *best, float *bv,
+                      ColiServeWireProfile *prof, const char *id, int *cancelled) {
+#ifdef NC_CUDA
+    const char *e = getenv("NC_PREFILL");
+    if (cuda && to - i > 8 && (!e || atoi(e))) {
+        const int CH = 8192;
+        while (i < to && !(*cancelled = serve_poll_cancel(prof, id))) {
+            nc_cuda_prefill(&M, ids + i, to - i < CH ? to - i : CH);
+            if (M.pos == i) break;
+            i = M.pos;
+        }
+    }
+#endif
+    for (int k = 0; i < to && !*cancelled; i++, k++) {
+        if (!(k & 255) && (*cancelled = serve_poll_cancel(prof, id))) break;
+        step(cuda, ids[i], lg, K, best, bv);
+    }
+    return i;
+}
+
+static void serve_logits(const int *best, const float *bv) {   /* COLI_LOGIT_DUMP: coli_logit_dump's line, from the step's best 5 */
+    fprintf(stderr, "[LOGITS]");
+    for (int k = 0; k < 5; k++) fprintf(stderr, " %d:%.6f", best[k], bv[k]);
+    fprintf(stderr, "\n");
+}
+
+static int run_serve(Tok *T, int cuda, const char *usage) {
     coli_serve_stdio_init();
-    g_cuda = cuda;
+    g_cuda = g_ps_cuda = cuda;
+    const char *pe = getenv("COLI_KV_PREFIX");
+    const int reuse = !(pe && *pe == '0'), plog = getenv("COLI_PREFIX_LOG") != NULL, ldump = getenv("COLI_LOGIT_DUMP") != NULL;
+    int ps_ready = 0, kept = 0;   /* the store set up; the positions of the slot's conversation it holds */
     const int vision = nc_has_tower();
     if (!coli_serve_write_ready_caps(stdout, rss_gb(), vision ? "vision=1" : "vision=0")) return 1;
     ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);
@@ -826,9 +1171,8 @@ static int run_serve(Tok *T, int cuda) {
         ColiServeReadResult rr = coli_serve_read_command(stdin, &prof, &cmd);
         if (rr == COLI_SERVE_READ_EOF) break;
         if (rr == COLI_SERVE_READ_IGNORED) continue;
-        if (rr != COLI_SERVE_READ_OK) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
-        if (cmd.kind == COLI_SERVE_COMMAND_STOP) { coli_serve_command_dispose(&cmd); break; }
-        if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
+        if (rr != COLI_SERVE_READ_OK) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) { coli_serve_command_dispose(&cmd); continue; }
         if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {   /* the picture waits for its SUBMIT */
             if (!vision) coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported");
             else {
@@ -837,14 +1181,24 @@ static int run_serve(Tok *T, int cuda) {
                 g_img.bytes = cmd.payload_bytes; g_img.gh = cmd.grid_h; g_img.gw = cmd.grid_w;
                 g_img.pix = (float *)coli_serve_command_take_payload(&cmd);
                 g_img.digest = g_img.pix ? nc_digest(g_img.pix, (size_t)g_img.bytes, g_img.gh, g_img.gw) : 0;
+                snprintf(g_img.id, sizeof g_img.id, "%s", cmd.id);
             }
             coli_serve_command_dispose(&cmd);
             continue;
         }
-        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
-        const int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
-        if (n < 1) { coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
+        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND"); coli_serve_command_dispose(&cmd); continue; }
+        if (g_img.pix && strcmp(g_img.id, cmd.id)) {   /* a picture is its own request's only */
+            fprintf(stderr, "nemochonk: the picture of request %s dropped: request %s came instead\n", g_img.id, cmd.id);
+            nc_img_drop();
+        }
+        int n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, M.ctx + 1);
+        if (n < 1) { nc_img_drop(); coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT"); coli_serve_command_dispose(&cmd); continue; }
         if (n >= M.ctx) {
+            if (n > M.ctx) {   /* the encode stopped at ctx + 1: the prompt's whole count, for the client (#3578) */
+                int *all = (int *)malloc(((size_t)cmd.payload_bytes + 16) * sizeof(int));
+                if (all) { n = tok_encode(T, (const char *)cmd.payload, (int)cmd.payload_bytes, all, (int)cmd.payload_bytes + 16); free(all); }
+            }
+            nc_img_drop();
             char msg[128]; snprintf(msg, sizeof msg, "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d", n, cmd.max_tokens, M.ctx);
             coli_serve_write_error(stdout, cmd.id, msg); coli_serve_command_dispose(&cmd); continue;
         }
@@ -853,7 +1207,7 @@ static int run_serve(Tok *T, int cuda) {
         int at = -1; uint64_t dg = 0;   /* this prompt's picture */
         if (g_img.pix) {
             const char *why = nc_place_picture(ids, n, vmap, &at, &dg);
-            free(g_img.pix); g_img.pix = NULL;
+            nc_img_drop();
             if (why) { coli_serve_write_error(stdout, cmd.id, why); coli_serve_command_dispose(&cmd); continue; }
         }
         /* where the state starts: at least the prompt's last token is read again, for its logits. Past a picture
@@ -861,37 +1215,44 @@ static int run_serve(Tok *T, int cuda) {
         int lim = n;
         if (at != pic_at || dg != pic_dg) { if (at >= 0) lim = at; if (pic_at >= 0 && pic_at < lim) lim = pic_at; }
         int from = 0;
-        if (nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
-        else if (nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
-        else state_op(cuda, 0);
+        if (!ps_ready) { ps_ready = 1; coli_ps_init_env(&g_ps, !reuse, compat_mem_available_gb() * 1024.0); }
+        if (reuse && nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
+        else if (reuse && nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
+        else {
+            if (pic_at < 0) nc_ps_leave(fed, nfed, ck, nck, kept);
+            state_op(cuda, 0); kept = 0;
+        }
+        if (at < 0) {   /* the store's, when it reaches further */
+            int same = 0; while (same < nfed && same < lim && fed[same] == ids[same]) same++;
+            const int got = nc_ps_take(ids, n, from, same);
+            if (got) from = kept = got;
+        }
+        if (plog) fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", from ? "reusing" : "no reuse,", from, n);
         pic_at = at; pic_dg = dg;
         if (at >= 0) { M.vis_rows = g_rows.rows; M.vis_map = vmap; M.vis_len = n; }
         M.pos = from;
         coli_serve_write_accept(stdout, cmd.id, n);
-        int best[16], K = cmd.temperature > 1e-6f ? 16 : 1; float bv[16];
+        int best[16], K = cmd.temperature > 1e-6f ? 16 : ldump ? 5 : 1; float bv[16];
         const double t0 = now();
-        int cancelled = 0, i = from;
-#ifdef NC_CUDA
-        { const char *e = getenv("NC_PREFILL"); if (cuda && n - 1 - from > 8 && (!e || atoi(e))) {   /* the prompt but its last token in chunks, a CANCEL between */
-            const int CH = 8192;
-            for (; i < n - 1 && !cancelled; i += (n - 1 - i < CH ? n - 1 - i : CH)) {
-                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-                nc_cuda_prefill(&M, ids + i, n - 1 - i < CH ? n - 1 - i : CH);
-            }
-        } }
-#endif
-        for (; i < n && !cancelled; i++) {
-            if (!((i - from) & 255) && (cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-            step(cuda, ids[i], lg, K, best, bv);
+        /* the prompt but its last token, in pieces where its messages start ([INST]; [/INST] opens the reply), each kept */
+        static const int opens[2] = {3, 4};
+        int cancelled = 0, i = from, marks[2];
+        const int nm = g_ps.on && at < 0 ? coli_ps_marks(ids, n, from, g_ps.B, opens, 2, marks) : 0;
+        for (int k = 0; k < nm && !cancelled; k++) {
+            i = serve_read(cuda, ids, i, marks[k], lg, K, best, bv, &prof, cmd.id, &cancelled);
+            if (!cancelled && nc_ps_save(ids, i)) kept = i;
         }
+        if (!cancelled) i = serve_read(cuda, ids, i, n - 1, lg, K, best, bv, &prof, cmd.id, &cancelled);
+        if (!cancelled) serve_read(cuda, ids, i, n, lg, K, best, bv, &prof, cmd.id, &cancelled);
         M.vis_rows = NULL; M.vis_map = NULL; M.vis_len = 0;   /* the answer's tokens are text */
         nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
         if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
-        else { nck = -1; state_op(cuda, 0); M.pos = 0; }
+        else { nck = -1; kept = 0; pic_at = -1; pic_dg = 0; state_op(cuda, 0); M.pos = 0; }
         const double t1 = now();
         int gen = 0, eos = 0;
         for (int s = 0; s < budget && !cancelled; s++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            if (ldump) serve_logits(best, bv);
             const int tk = pick(best, bv, K, cmd.temperature, cmd.top_p);
             if (tk == 2) { eos = 1; break; }   /* </s> */
             const int nb = tok_decode(T, &tk, 1, out, (int)sizeof out);
@@ -899,7 +1260,7 @@ static int run_serve(Tok *T, int cuda) {
             gen++;
             if (s + 1 < budget && M.pos < M.ctx) { step(cuda, tk, lg, K, best, bv); fed[nfed++] = tk; }
         }
-        if (cancelled) { nfed = 0; nck = -1; state_op(cuda, 0); M.pos = 0; }
+        if (cancelled == 1) { nfed = 0; nck = -1; kept = 0; pic_at = -1; pic_dg = 0; state_op(cuda, 0); M.pos = 0; }
         const double el = now() - t1;
         ColiServeDone done; memset(&done, 0, sizeof done);
         done.completion_tokens = gen; done.tokens_per_second = gen > 0 && el > 0 ? gen / el : 0.0;
@@ -908,9 +1269,12 @@ static int run_serve(Tok *T, int cuda) {
         coli_serve_write_done(stdout, cmd.id, &done);
         fprintf(stderr, "nemochonk serve: %d prompt tokens (%d read again from %d) in %.2f s, %d answer tokens %.2f tok/s\n",
                 n, n - from, from, t1 - t0, gen, done.tokens_per_second);
+#ifdef NC_CUDA
+        if (cuda && usage) nc_cuda_save_usage(&M, usage);   /* after the answer went out: Ctrl-C and a service's stop reach this process before the gateway closes its stdin */
+#endif
         coli_serve_command_dispose(&cmd);
-        if (cancelled == 2) break;
     }
+    coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
     free(ids); free(fed); free(ck); free(lg); free(vmap);
     return 0;
 }
@@ -953,8 +1317,8 @@ int main(int argc, char **argv) {
     load(dir); g_dir = dir;
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
+    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);   /* run_serve's too, on the CPU build */
 #ifdef NC_CUDA
-    char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
 #ifdef NC_GPU_DLL
@@ -963,6 +1327,7 @@ int main(int argc, char **argv) {
         cuda = 0;   /* the gateway's engine still serves, on the CPU */
     }
 #endif
+    if (cuda) nc_gg_for_card();   /* a GGUF's dense matrices in the formats the card's kernels read */
     if (cuda && nc_cuda_init(&M, cache_gb)) {
         if (!serve) { fprintf(stderr, "nemochonk: --cuda, but no card\n"); return 1; }
         fprintf(stderr, "nemochonk: no CUDA card, the CPU\n"); cuda = 0;   /* the gateway's engine still serves */
@@ -980,13 +1345,7 @@ int main(int argc, char **argv) {
         if (mtp_depth > 8) mtp_depth = 8;
         g_hf = xm((size_t)M.dim * 4);
     }
-    if (serve) {
-        const int rc = run_serve(&T, cuda);
-#ifdef NC_CUDA
-        if (cuda && !getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage);
-#endif
-        return rc;
-    }
+    if (serve) return run_serve(&T, cuda, getenv("NC_NO_USAGE_SAVE") ? NULL : usage);
     if (chat) return chat_run(chat, &T, cuda, ngen);
     int *ids = (int *)xm((size_t)M.ctx * 4), n = 0;
     if (idarg) { for (const char *p = idarg; *p && n < M.ctx;) { ids[n++] = atoi(p); p = strchr(p, ','); if (!p) break; p++; } }
@@ -1002,7 +1361,7 @@ int main(int argc, char **argv) {
     int best[16]; float bv[16]; const int K = top;
     int i0 = 0;
 #ifdef NC_CUDA
-    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
+    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = M.pos; } }   /* (what it read: nothing without room for its workspace) */
 #endif
     int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
     float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;

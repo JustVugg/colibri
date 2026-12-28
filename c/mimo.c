@@ -661,8 +661,16 @@ static void dw_reload(DW *d) {
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *base, *buf; } Slot;
+/* pin: the Vulkan tier's holds (mimo_vk_load_batch to mimo_vk_release): the device may be reading the slot in place
+ * (COLI_VK_TIER_ATS), so it is no victim (#3429) */
+typedef struct { int eid; uint64_t used; uint8_t *base, *buf; int pin; } Slot;
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
+/* the slots a read may take: the layer's, less those the Vulkan tier holds (at least 1) */
+static int mimo_room(const LCache *lc) {
+    int held = 0;
+    for (int j = 0; j < lc->n; j++) held += lc->s[j].pin > 0;
+    return lc->cap - held > 1 ? lc->cap - held : 1;
+}
 typedef struct { int fd[6]; int64_t off[6]; int contig; } ERef;   /* a GGUF's: down, gate, up blocks in fd/off[0..2] */
 
 typedef struct {
@@ -948,7 +956,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
             uint64_t oldest = UINT64_MAX, dev_oldest = UINT64_MAX;
             int dev = -1;
             for (int s = 0; s < lc->n; s++) {
-                if (lc->s[s].used >= stamp) continue;
+                if (lc->s[s].used >= stamp || lc->s[s].pin) continue;
                 if (lc->s[s].eid >= 0 && XT(ram_first)(li, lc->s[s].eid)) {
                     if (lc->s[s].used < dev_oldest) { dev_oldest = lc->s[s].used; dev = s; }
                 } else if (lc->s[s].used < oldest) { oldest = lc->s[s].used; best = s; }
@@ -1440,18 +1448,24 @@ static VktExpertSrc mimo_vk_src(const Model *m, int li, const uint8_t *buf) {
  * read in parallel, up to the cache's capacity), valid until the next ensure. */
 static int mimo_vk_load_batch(void *ctx, int li, const int *e, int n, VktExpertSrc *srcs, void **h) {
     Model *m = ctx;
-    int cap = m->cache[li].cap;
-    if (n > cap) n = cap;
+    /* held until the tier's release, not only until the next ensure: the CPU's reads of the same step go to other
+     * slots (#3429), and it keeps room for a row's top-k besides */
+    const int most = mimo_room(&m->cache[li]) - m->c.topk;
+    if (n > most) n = most;
     if (n < 1 || n > 64) return 0;
     Slot *sl[64];
     experts_ensure(m, li, e, n, sl);
-    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; }
+    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; sl[i]->pin++; }
     return n;
 }
 static int mimo_vk_load(void *ctx, int li, int e, VktExpertSrc *src, void **h) {
     return mimo_vk_load_batch(ctx, li, &e, 1, src, h) == 1;
 }
-static void mimo_vk_release(void *ctx, void *h) { (void)ctx; (void)h; }
+static void mimo_vk_release(void *ctx, void *h) {
+    (void)ctx;
+    Slot *slot = h;
+    if (slot && slot->pin > 0) slot->pin--;
+}
 
 /* The CPU's experts of one MoE step: every (row, choice) pair i of sel -- or,
  * with a mask, those whose mask[i] is mval -- runs its expert, and its output
@@ -1479,7 +1493,7 @@ static int moe_cpu(Model *m, int li, const float *xn, int n, const int *sel,
     int nu = 0;
     for (int i = 0; i < n * K; i++) if (MIMO_WANT(i) && !seen[sel[i]]) { seen[sel[i]] = 1; uni[nu++] = sel[i]; }
     free(seen);
-    int cap = m->cache[li].cap;
+    int cap = mimo_room(&m->cache[li]);   /* the Vulkan tier's holds stay where they are (#3429) */
     int *row = xmalloc((size_t)n * K * sizeof(int), "expert rows index");
     int *first = xmalloc((size_t)(cap + 1) * sizeof(int), "expert row offsets");
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
@@ -2570,7 +2584,7 @@ static int sample_desc(const void *a, const void *b) {
     return (pb > pa) - (pa > pb);
 }
 
-static int sample(const float *logits, int vocab, float temperature, float top_p) {
+static int sample_rng(const float *logits, int vocab, float temperature, float top_p, uint64_t *rng) {
     coli_logit_dump(logits, vocab);
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
@@ -2585,11 +2599,14 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
     int n = 0;
     while (n < vocab && kept < cut) kept += rank[n++].p;
-    double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
+    double draw = (rng ? coli_rng_u01(rng) : (double)rand() / RAND_MAX) * kept, acc = 0.0;
     int pick = rank[0].id;
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
     free(rank);
     return pick;
+}
+static int sample(const float *logits, int vocab, float temperature, float top_p) {
+    return sample_rng(logits, vocab, temperature, top_p, NULL);
 }
 
 /* ---------------------------------------------------------------- photos ---- */
@@ -2763,7 +2780,8 @@ static void serve_emap(Model *m) {
     for (int li = 0; li < c->n_layers; li++) {
         if (!c->moe[li]) continue;
         for (int e = 0; e < cols; e++) {
-            int byte = (XT(resident)(li, e) ? 2 : m->cache[li].by_expert[e] >= 0) << 6;   /* 2 = on the Vulkan device */
+            int held = XT(map_tier)(li, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            int byte = (held ? held : m->cache[li].by_expert[e] >= 0) << 6;
             hex[w++] = "0123456789abcdef"[byte >> 4];
             hex[w++] = "0123456789abcdef"[byte & 15];
         }
@@ -2805,8 +2823,9 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     return budget < room ? budget : room;
 }
 
-/* When a request was accepted, and the counters then: DONE and PROF report its share. */
-typedef struct { double started, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } MimoReq;
+/* When a request was accepted, and the counters then: DONE and PROF report its share.
+ * decode0: when its decode began, DONE's tok_s being the decode rate. */
+typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, cached_tokens, budget; } MimoReq;
 
 /* A request's prompt into the caches the Model's layers hold: its tokens, the budget,
  * the image, the prefix reuse and the photos, ACCEPT, the prefill and its read-out.
@@ -3116,7 +3135,7 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
         else {
             ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
+            coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
         }
         fflush(stdout);
         free(image);
@@ -3129,8 +3148,8 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         else pin_save(m, ids, n_prompt, logits);
     }
     free(image);
-    rq->started = started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
-    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->started = started; rq->decode0 = now_s(); rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->cached_tokens = reuse; rq->budget = budget;
     return 1;
 }
 
@@ -3149,6 +3168,7 @@ typedef struct {
     char id[COLI_SERVE_ID_CAP];
     float temperature, top_p;
     int logprobs, active, stop, cancel, limited, emitted;
+    int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
     float *logits;                /* the logits the next pick reads */
     MimoReq rq;
 } MimoMuxReq;
@@ -3165,11 +3185,11 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
     r->active = 0;
     if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
     if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.started;
+    const double now = now_s(), wall = now - r->rq.started, dec = now - r->rq.decode0;
     uint64_t th = m->hits - r->rq.hits0, tm = m->miss - r->rq.miss0;
-    ColiServeDone done = { r->emitted, wall > 0 ? r->emitted / wall : 0.0,
+    ColiServeDone done = { r->emitted, dec > 0 ? r->emitted / dec : 0.0,
                            (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), r->rq.n_prompt, r->limited };
-    coli_serve_write_done(stdout, r->id, &done);
+    coli_serve_write_done_cached(stdout, r->id, &done, r->rq.cached_tokens);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0, 0.0,
                (unsigned long long)(m->forwards - r->rq.fw0));
@@ -3181,7 +3201,7 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
 static int mimo_mux_pick(Model *m, Tok *tokenizer, MimoMuxReq *r, const int *eos, int n_eos, int *tk_out) {
     Cfg *c = &m->c;
     if (r->cancel || r->stop || r->emitted >= r->rq.budget) { mimo_mux_finish(m, r); return 0; }
-    int token = sample(r->logits, c->vocab, r->temperature, r->top_p);
+    int token = sample_rng(r->logits, c->vocab, r->temperature, r->top_p, r->has_seed ? &r->rng : NULL);
     for (int i = 0; i < n_eos; i++) if (token == eos[i]) { r->limited = 0; mimo_mux_finish(m, r); return 0; }
     char piece[512];
     int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
@@ -3223,7 +3243,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                    coli_serve_write_error(stdout, command.id, "bad submit header");
+                    free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+                }
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 /* one image waits for the SUBMIT that names it; a second replaces it */
@@ -3250,6 +3273,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
+                free(pending); pending = NULL;   /* refused with it: the image goes too (#3476) */
                 coli_serve_command_dispose(&command);
             } else {
                 MimoMuxReq *t = &rq[command.slot];
@@ -3257,6 +3281,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 memset(t, 0, sizeof *t); t->logits = keep;
                 snprintf(t->id, sizeof t->id, "%s", command.id);
                 t->temperature = command.temperature; t->top_p = command.top_p; t->logprobs = command.logprobs;
+                t->has_seed = command.has_seed; t->rng = command.has_seed ? coli_rng_seed(command.seed) : 0;
                 mimo_mux_bind(m, command.slot);
                 if (mimo_serve_start(m, tokenizer, &command, ids, t->logits, &pending, &pending_h, &pending_w, &t->rq, 0)) {
                     t->active = 1; t->limited = 1;
@@ -3293,9 +3318,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
+    coli_serve_stdio_init();   /* before the mux too: a buffered stdin hides a second command in the pipe (#3424) */
     if (g_mimo_mux_slots > 1) { serve_mux(m, tokenizer, dir); coli_ps_report(&g_mimo_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos[8];
     int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     /* CAPS: the gateway offers pictures only when the tower actually loaded */
@@ -3314,7 +3339,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                coli_serve_write_error(stdout, command.id, "bad submit header");
+                free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+            }
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -3350,11 +3378,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         uint64_t hits0 = rq.hits0, miss0 = rq.miss0, fw0 = rq.fw0;
         int n_prompt = rq.n_prompt, budget = rq.budget;
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        int has_seed = command.has_seed;
+        uint64_t rng = has_seed ? coli_rng_seed(command.seed) : 0;
         char piece[512];
         static MimoGen gen;   /* MTP drafts when the chain has MTP layers on the card */
         mg_begin(m, &gen, logits);
         while (emitted < budget && !cancelled && !done_early) {
-            int token = sample(gen.cur, c->vocab, command.temperature, command.top_p);
+            int token = sample_rng(gen.cur, c->vocab, command.temperature, command.top_p, has_seed ? &rng : NULL);
             int stop = 0;
             for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
             if (stop) { limited = 0; break; }
@@ -3386,11 +3416,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - started;
+        const double now = now_s(), wall = now - started, dec = now - rq.decode0;   /* the turn; its decode, for tok_s */
         uint64_t th = m->hits - hits0, tm = m->miss - miss0;
-        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+        ColiServeDone done = { emitted, dec > 0 ? emitted / dec : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
-        coli_serve_write_done(stdout, command.id, &done);
+        coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0, 0.0,
                    (unsigned long long)(m->forwards - fw0));
@@ -3455,6 +3485,7 @@ static int is_dir(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
          * (COLI_CUDA=1) and COLI_VULKAN was not set: the dense chain runs a layer's work on the card in one
@@ -3628,6 +3659,10 @@ int main(int argc, char **argv) {
     int image_rows = 0;
     if (image_path) {
         if (!g_vision) { fprintf(stderr, "[mimo] --image: this container has no vision tower\n"); return 2; }
+        if (grid_h < 2 || grid_w < 2 || grid_h % 2 || grid_w % 2) {   /* vision_run merges 2x2 patches (#3487) */
+            fprintf(stderr, "[mimo] --grid %d %d: each side must be even and at least 2\n", grid_h, grid_w);
+            return 2;
+        }
         size_t want = (size_t)grid_h * grid_w * g_vision->patch_in;
         float *patches = xmalloc(want * sizeof(float), "patches");
         FILE *f = fopen(image_path, "rb");
@@ -3643,6 +3678,7 @@ int main(int argc, char **argv) {
         }
         image = vision_run(m, patches, grid_h, grid_w, &image_rows);
         free(patches);
+        if (!image) { fprintf(stderr, "[mimo] --image: the vision tower gave no rows for the %dx%d grid\n", grid_h, grid_w); return 2; }
     }
     ImageRows img = { image, image_rows };
     double tp = now_s();

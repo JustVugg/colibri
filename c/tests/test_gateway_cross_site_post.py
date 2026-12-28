@@ -29,9 +29,9 @@ BODY = json.dumps({"model": "test-model", "max_tokens": 1,
 
 
 class CrossSitePostTest(unittest.TestCase):
-    def start(self, api_key=None, cors=None):
+    def start(self, api_key=None, cors=None, allowed_hosts=()):
         engine = FakeEngine()
-        kwargs = {"kv_slots": 2}
+        kwargs = {"kv_slots": 2, "allowed_hosts": allowed_hosts}
         if cors is not None:
             kwargs["cors_origins"] = cors
         server = APIServer(("127.0.0.1", 0), engine, "test-model", api_key, 64, **kwargs)
@@ -105,6 +105,28 @@ class CrossSitePostTest(unittest.TestCase):
     def test_a_wildcard_accepts_any_origin(self):
         server, engine = self.start(cors=("*",))
         self.assertEqual(self.post(server, "https://anywhere.example")[0], 200)
+
+    def test_the_allowed_host_wildcard_does_not_let_other_sites_in(self):
+        server, engine = self.start(allowed_hosts=("*",))
+        lan = "192.168.1.5:%d" % server.server_port
+        self.assertEqual(self.post(server, "https://evil.example", host=lan)[0], 403)
+        self.assertEqual(engine.prompts, [])
+        self.assertEqual(self.post(server, "http://" + lan, host=lan)[0], 200)
+        self.assertEqual(self.post(server, None, host=lan)[0], 200)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("GET", "/v1/models", headers={"Origin": "https://evil.example"})
+            response = conn.getresponse()
+            response.read()
+            self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+        finally:
+            conn.close()
+
+    def test_a_named_allowed_host_runs(self):
+        server, engine = self.start(allowed_hosts=("chat.example",))
+        self.assertEqual(self.post(server, "https://chat.example")[0], 200)
+        self.assertEqual(self.post(server, "https://evil.example")[0], 403)
+        self.assertEqual(len(engine.prompts), 1)
 
     def test_a_get_with_a_foreign_origin_is_unchanged(self):
         server, _ = self.start()

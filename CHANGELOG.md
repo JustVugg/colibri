@@ -5,8 +5,43 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-28
+
 ### Added
 
+- **The desktop app does what the terminal does.** The window (`desktop/`) opens on two new screens of the
+  chat page (`ui/app.py`):
+  - *Start*: every model `colibri launch` knows, a search of Hugging Face's GGUFs (each file's header read before
+    anything is downloaded) or a GGUF of one's own. Then the version, the models folder, the context, the requests
+    at once, pictures, who may use it (this computer, the network, a Cloudflare address, Tailscale) and a preset.
+    It runs `colibri launch`'s stages with their bars: the engine package for the machine, the download, the
+    backends measured against each other, the access and its key.
+  - *Share*: the addresses, the API key (shown, copied, made anew), who may use it, a curl and a Python
+    example, and the settings each coding app needs, written into its own file with the old one kept.
+
+  A server another colibri started (a terminal, an older install) shows which folder it runs from, and a setup
+  whose engine is gone shows as out of date. The settings can keep the model serving when the window closes.
+- **Desktop installers.** Each release builds the app as an installer with the terminal bundle inside it, so
+  nothing else needs installing: an NSIS `setup.exe` for Windows (the user's own account), a `.dmg` for macOS on
+  Apple silicon, and a `.deb` for Linux x86-64 and aarch64, plus an AppImage on x86-64. The release workflow
+  installs or unpacks each one and runs the terminal inside it. They are not signed yet (desktop/README.md).
+- **The desktop app updates itself.** Once a day it checks the release's index; a newer release shows a bar above
+  *Start*. *Update now* downloads that release's installer for this system, checks its size and SHA-256 against
+  the signed index (the installers are in it beside the engine packages), stops the model it serves, closes the
+  window, installs the new version over this one and opens it again. The models, presets and settings stay; the
+  new version's first start takes its own engine package (`coli update`: tried before it is used, the model
+  started again on it). Windows runs the NSIS installer in its passive mode, macOS puts the new `colibri.app` in
+  place of the old one, an AppImage replaces itself, and a `.deb` asks the package manager for the password.
+- **NemoChonk: the missing experts read whole, side by side.** The shards are mapped, so an expert the page cache did not
+  hold was read a fault at a time by the thread that copied or multiplied it. The engine now asks the OS for a step's
+  missing experts (`MADV_WILLNEED`) as soon as the router has picked them, in decode and in the prompt, on the card's
+  path and the CPU's. Mistral 5 Nano on an RTX 4070 12 GB with 27 GB of RAM: decode 6.18 -> 9.57 tok/s, a 1577-token
+  prompt 37.6 -> 25.0 s, the same text (docs/experiments/nemochonk-advise-2026-12-23.md). On by itself only when the shards are more than 85% of the RAM: with the whole model in the page cache (62 GB of RAM, RTX PRO 4000) the calls cost 2-3% of the decode. `NC_ADVISE=0` or `1` forces it.
+- **NemoChonk: the prefix store.** `coli serve`, `chat` and `web` keep every prompt Mistral 5 Nano reads by content
+  (`prefix_store.h`, as the other engines do): a new conversation on the same system prompt and tools, or one back
+  after another took the slot, reads only what is new. The attention rows go straight between the card and the store
+  in the card's format. `COLI_PREFIX_STORE=0` turns it off; `COLI_KV_PREFIX=0` now turns all reuse off on this engine,
+  and `COLI_LOGIT_DUMP=1` prints its served steps' top five logits.
 - **NemoChonk-Nano (Mistral 5 Nano 95B-A7B).** Mistral's NemoChonk-Nano-95B-A7B-Preview runs in its own engine
   (`nemochonk`): Gated DeltaProduct and DSA attention blocks, 512 latent experts with a shortcut expert, three
   residual streams, contexts to 1M. Its container comes from `tools/convert_nemochonk_int4.py`: the experts
@@ -20,6 +55,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
   Measured decode: 61-70 tok/s on an RTX PRO 4000 (24 GB, 62 GB of RAM), 54-56 on a GB10. A prompt of 1,048,574
   tokens reads in 1349 s on the GB10. Text only; no Vulkan, HIP or Metal path yet (docs/nemochonk.md).
+- **Mistral 5 Nano on NVIDIA cards under Windows (#3558).** The CUDA package for Windows
+  (`windows-x86_64-cuda.zip`) carries `nemochonk.exe` and `nemochonk_cuda.dll`: the engine's own kernels, built
+  by nvcc with MSVC (`make nemochonk-cuda-dll`), which `nemochonk.exe` built with `CUDA_DLL=1` loads at start,
+  as the other engines load `coli_cuda.dll`. Before, Windows had only the HIP library for AMD cards, and Mistral 5
+  Nano ran on the CPU with an NVIDIA card.
+  - `coli setup` and `coli doctor` know the library, `colibri launch` fetches the engine's own package, which
+    carries it (and no Vulkan, which the engine does not have), and runs it on CUDA without measuring Vulkan first.
+  - The engine packages of `colibri launch` carry `nemochonk` on every system, as the release archives do.
+  - A library that is there but does not load (the CUDA runtime missing beside it) is named with what it needs.
+  - Every commit's Windows CUDA check builds the library and the engine.
+- **Mistral 5 Nano reference.** `tools/make_nemochonk_tiny.py`: the float32 Torch reference and tiny GGUF fixture for Mistral 5 Nano (nemochonk).
 - **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
   sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
   held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4
@@ -140,8 +186,77 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the host pool. Qwen4 at 32,768 positions on an RTX PRO 4000: four chats at once at 129.1 tok/s together against
   76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
+- **A reasoning budget for Inkling-2 (#3544).** `thinking_budget`, `budget_tokens` on `/v1/messages` and
+  `COLI_THINK_BUDGET` now work on Inkling-2 checkpoints: past the budget the gateway ends the reasoning part and
+  opens the text part, as the model's template writes a turn, and the answer gets what is left of `max_tokens`.
+  With tools offered it ends the reasoning part and the model opens the next part, a call or text; one more
+  reasoning part is ended at once, into the text part. A reasoning part the model ends by itself is left as it
+  is. The first Inkling's checkpoints still refuse a budget.
+- **Intel GPUs with SYCL.** mrighini's #2922: Qwen3.6 on Arc Pro B-series, Arc B-series and Data Center GPU
+  Max cards, opt-in (`make -C c qwen36 SYCL=1 SYCL_DEVICES=bmg`, then `COLI_SYCL=1`), with an optional oneDNN
+  attention (`SYCL_DNNL=1`, `COLI_SYCL_DNNL_ATTN=1`) and a memory plan that counts the cache and the scratch
+  before the experts ([sycl.md](docs/sycl.md)).
+- **Qwen3-ASR, speech to text.** nirodg's #2977 (through #3601): `Qwen/Qwen3-ASR-1.7B` and 0.6B in their own C
+  engine (`qwen3_asr`), behind `/v1/audio/transcriptions` (Whisper-style clients' model names accepted). On the
+  check recording it gives the same 20 token ids as transformers.
+- **The chain engines on Apple's GPU (#3352).** A `METAL=1` build runs the chain engines' layers and the routed
+  expert tier on Metal (qwen38, inkling, olmoe, mimo, GLM-5.2 and the others the Vulkan chain runs), each checked
+  against its CPU run; the experts sit in buffers the CPU fills in place, since both share the memory. No
+  MoltenVK. With it, seb34000's #3353 (Qwen3.8 and Qwen4: a Metal layer with the i-quants, prompts that read the
+  next experts while the GPU computes, the web UI on macOS), Satoru-ita's #3419 and #3435 (Qwen3.6's multislot
+  decode on one Metal graph, Qwen3.8's keep-alive calibrated per Mac and model) and MichelePiperno's #3496 and
+  #3498 (prompt expert reads overlapped with a small cache, at most 4 lookup drafts by default).
+- **DGX Spark (GB10) (#3405).** One memory plan for the card and the CPU's shared 128 GB: every catalog model
+  fits, runs and drafts on the card, and those bigger than the memory stream from the NVMe
+  ([dgx-spark.md](docs/dgx-spark.md)).
+- **Release packages and `colibri launch` (#3466, #3609, #3608).** A release carries a terminal bundle per
+  system and prebuilt engine packages in a signed index: CUDA 13 (one package per engine) and ROCm on Linux
+  x86-64, CUDA 13 for GB10 on Linux aarch64, CUDA and now ROCm (`coli_hip.dll`, RDNA3, Strix Halo, RDNA4) on
+  Windows, Metal on macOS, Vulkan and the CPU for every other card. `colibri launch` takes the one this computer needs,
+  measures the backends where the faster is not plain (Vulkan against CUDA on Windows, ROCm against Vulkan on a
+  Radeon), and can tune colibri for the computer (a Tuning screen, No first, or `--tune`).
+- **`coli speedtest` and `/benchmark`.** GrahamIrwin's #3251: one speed test on every machine and a report to
+  paste into the performance form; `--model DIR` starts and stops its own server.
+- **colibri-tui (#3406).** `/commands` in the input, a conversation's menu on a right click, the terminal's keys
+  and the mouse, the conversations' list; IllusionFpv's #3622 (ctrl+r shows a server's reasoning before the answer
+  starts) and #3628 (`/think` turns the model's thinking on and off).
+- **Hugging Face PEFT adapters.** ZacharyZcR's #3364: GLM-5.2's LoRA runtime loads the adapters as published
+  (`adapter_config.json`, `adapter_model.safetensors`) on q_a, q_b and kv_a as well as o_proj; `coli --adapter`.
+- **The OpenAI and Anthropic APIs.** ZacharyZcR's #3191 (`n` up to 16), #3192 (string and token-ID prompt arrays
+  on `/v1/completions`), #3280 (a request's `seed` in qwen36, glm53 and mimo) and #3281 (temperature and top-p
+  for deepseek_v4); Matheussoranco's #3324 (`prompt_tokens_details.cached_tokens` from every engine); dongioia's
+  #3494 (`thinking_budget`, `budget_tokens`, `COLI_THINK_BUDGET`); dinhkarate's #3228 (`/v1/messages` thinks by
+  default where chat completions does) and #3595 (its effort from `output_config.effort`); tahazarif10's #3220
+  (a strict tool call that misses a required argument is refused).
+- **DeepSeek V4 and V4.1.** dcutugno's #2905, #2906 and #3078, all opt-in: a prompt chunk's attention after the
+  indexer as one device chain (`V4_PREFILL_CHAIN`), the compressor in one parallel pass (`V4_COMP_BATCH`), a
+  decode lane's read copied to its mirror as it lands (`V4_UPLOAD_PIECES`). lBroth's #2955: V4.1's routed experts
+  on the CUDA tier beside the Vulkan chain (`V41_TIER=cuda`). mbalser's #3473: V4.1's vision tower on every
+  thread, with the same bits.
+- **Inkling-2.** Andreas-FPV's #3201: an experimental lane for a prompt chunk's experts on an Intel Core Ultra NPU
+  through OpenVINO (`NPU=1` build, `coli --npu`), off unless asked. wenmiI's #3157: a prompt chunk's routing and
+  NVFP4 pairs over the threads. Golden007-prog's #3225: nucleus sampling over the useful prefix only.
+- **NVIDIA V100 and other Volta cards.** dongioia's #3448 (sm_70 in the `portable-pre-ampere` preset), #3449 (the
+  DeltaNet recurrence with its state in registers on sm_70), #3490 (a verify's kernels no longer read small host
+  tables over PCIe), #3517 and #3522 (nemochonk below sm_89, down to sm_70).
+- **Qwen3.6 on CUDA.** CoTi1938's #3075: the CUDA device profiles for the UD-Q4_K_XL GGUF, matched by the file's
+  size and SHA-256. #3584: a greedy step takes its argmax on the card and brings back one word, not the logits.
+- **Qwen3.8 on the CPU, opt-in.** riccardi-samuele's #3403 (AVX2 tiles for batched FP32 expert routing) and #3408
+  (completed QSA index keys reused in single-stream decode), Anionex's #3265 (a bounded PLE row cache), and riccardi-samuele's
+  #3416 (four IQ3_S levels and signs a word in the R16 converter).
+- **The guides.** The README is short, with the desktop app first; the long guide is
+  [docs/guide.md](docs/guide.md) (#3599). leegunwoooo's Korean README (#2803), a Persian one, and how to run
+  [Open WebUI](docs/openwebui.md) on `coli gateway`.
 
 ### Changed
+
+- **qwen38 on an integrated GPU whose memory holds the whole model.** With a GGUF model that fits, the dense chain is
+  on and the expert tier takes every routed expert, whatever the number of compute units. On a Radeon 780M,
+  Qwen4-35B-A3B IQ3_XXS reads a 3.5K-token prompt at 171 tok/s instead of 71 and decodes at 21.7 instead of 16.2.
+- **nemochonk on older CUDA cards.** The CUDA build no longer needs compute 8.9: below the arch of each
+  tensor-core instruction (ldmatrix sm_75, f16 and s8 products sm_80, e4m3 sm_89) `nemochonk_mma.cuh` builds the
+  shuffle version AMD already uses. Checked on a V100 (sm_70): `make nc-mma-check`, and `--cuda` against the CPU
+  engine with the same top-1 over 16 greedy steps on two prompts. sm_89 and newer compile the same code as before.
 
 - **Qwen4-35B-A3B on a small card: the routed experts stay in the dense chain's frame when the host
   pool is short.** A layer ran in the frame only when the card and the tier's host pool held all
@@ -151,6 +266,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   (`COLI_VK_HYBRID_COLD=0` turns it off). An RTX PRO 4000 held to 7.4 GiB of free VRAM, 19 GB of
   RAM and six E-cores, the IQ3_XXS GGUF: 28-31 -> 37-41 tok/s, and 22-23 -> 29-30 at `--ctx 131072`.
 
+- **nemochonk on compute 7.0: a decode step over every key takes the plain split attention.** Below the DSA's
+  topk (2048 keys) a decode step attends to all of them, and `NC_ATTN_DMMA`'s kernel scores them with f16
+  products that a V100 can only emulate with shuffles. There it now goes to the plain split kernel, as with
+  `NC_ATTN_DMMA=0`, but the DSA's gathered keys and the prompt keep `NC_ATTN_DMMA`'s kernels, so the keys a query
+  attends to don't change (`NC_ATTN_DMMA=0` turns the selection off). V100, Mistral 5 Nano through `coli serve`,
+  12 alternating launches: decode 64.3 -> 68.4 tok/s; two 5.9K-token prompts give the same text byte for byte.
+  `NC_ATTN_DMMA_DENSE=1` keeps the old path; other cards and HIP don't change.
 - **Qwen4-35B-A3B on an 8 GB card, CUDA: the card goes to the experts.** At `--ctx 131072` the chain's
   K/V mirrors started at 65536 positions (2.2 GiB) and left 0.28 GB for the experts, 249 of 10240, 40 % of
   a decode step's routes on the card. The mirrors now start lower, down to 8192 positions, while the card
@@ -271,6 +393,118 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`coli gateway` with `--api-key` asks for the key on every POST and on `/v1` too.** AyushRajSinghParihar's
+  #3627 (#3614): a request that goes through to the engine got the gateway's own key added when it sent none, so
+  anyone who reached the port could use `/v1/*` and make the gateway load another model. The 401 has OpenAI's
+  error form and comes before a model is loaded.
+- **`--allowed-host '*'` no longer lets every web page read the answers.** AyushRajSinghParihar's #3625 (#3617):
+  the `*` turns the Host check off and no longer counts for the Origin.
+- **`coli gateway` does not cut off a long reply, and says when the engine failed.** AyushRajSinghParihar's #3626
+  (#3619): with `stream: false` the gateway's 600 s read timeout dropped any generation that took longer; it sets
+  none on a generation now, and an engine that times out or closes answers 504 or 502 with the reason.
+- **A preset whose name the file name would change keeps its own file.** PratikDhanave's #3600 (#3573): "模型" and
+  "测试" were both `preset.json`, so saving the second overwrote the first; such a name gets a short hash, and the
+  files of earlier versions are still found.
+- **A cluster worker forgets the expert it failed to load over.** MaxUaLLM's #3602 (#3565): a load that failed half
+  way left the slot under the old expert's id, and the next request for it got wrong weights without an error.
+- **An agent starts with a gateway key in base64.** dinhkarate's #3604 (#3577): `+`, `/`, `=` and `~` pass, so a key
+  from `openssl rand -base64 32` no longer refuses every agent.
+- **`colibri stop` leaves a process that reused the tunnel's PID alone.** dinhkarate's #3605 (#3572): the process
+  must be a `cloudflared tunnel` before it is stopped.
+- **qwen38's CUDA chain comes back after a stop with the device alive.** kreuzzelg's #3606: a frame that failed
+  without a CUDA error kept the chain off for the rest of the process; it is tried again, as the Vulkan chain is.
+- **A default reinstall clears a saved trial feed.** Stamina9's #3610 (#3574): both installers kept the trial
+  folder as the feed; now they clear it, keep an explicit URL, and save a local folder as an absolute path.
+- **`/benchmark` refuses a server on another machine.** zaidazmi's #3624: the report put a remote server's speed
+  beside this machine's CPU and memory.
+- **macOS engine packages start without Homebrew's libomp** (#3566). The engines loaded
+  `libomp.dylib` by the build machine's `/opt/homebrew` path. `tools/release_components.py`
+  now puts that library in each engine package and points the engines at it, and stops the
+  release on any other library that is not the system's.
+- **The web page shows why a streamed answer failed after a wait in the queue (#3570).** A chat that waits behind
+  another conversation gets its stream opened early (`COLI_QUEUE_HEARTBEAT_S`), and a queue timeout or a prompt past
+  the context then arrives as a chunk with the error object. The page skipped that chunk and said "Il flusso si è
+  chiuso prima della fine."; it now shows the error. Such a stream has no `x-colibri-queue-wait-ms`, so the page
+  never said "In coda" for it either; the queue's `: waiting in the queue` comments now set it.
+- **The desktop app keeps its run files in a folder of the user's own (#3616, #3620).** The file of the model the
+  window owns, the update's folder, the page server's log and coli's output were in the system's temp folder under
+  names any user could guess; on Linux that folder is shared, so a file or folder another user made first under one
+  of those names was taken as the window's, and an old log of another user's kept the page's server from starting.
+  They are now in one folder a run inside `$XDG_RUNTIME_DIR/colibri-desktop` on Linux (else the user's cache
+  folder's), mode 0700, `$TMPDIR`'s on macOS and `%TEMP%`'s on Windows. The window runs an update's script only
+  from a folder no other user may enter or write in, the page refuses an update folder that is not the user's
+  alone, and the page's server starts without its log where the log cannot be written.
+- **`coli gateway` answers requests to this machine only, and a model switch waits for the replies under way
+  (#3615, #3618).** On 127.0.0.1 a request must name a `Host` of loopback's or one `--allowed-host` names
+  (`COLI_ALLOWED_HOSTS`), and one from a web page (an `Origin`) runs for the gateway's own pages, pages on this
+  machine and those `--allowed-origin` names; others get 403 naming the option. A request for another model
+  waits for the requests generating on the loaded one, then switches (an unload too); before, the switch stopped
+  the engine under them and their replies ended as if finished. A stream the engine ends with an error, or
+  without its end, ends with an `error` line instead of `done_reason: "stop"`.
+- **nemochonk: `NC_DSA_TOPK`, the prompt's count past the context, and a refused request's picture (#3578,
+  #3568).** `NC_DSA_TOPK` must be a count (0 = full attention): a negative one read keys before the indexer's
+  cache. `CONTEXT_EXCEEDED` names the prompt's whole count, not where the encode stopped (ctx + 1). A picture
+  goes with the SUBMIT of its own id only, and is dropped when that request is refused or another comes, so the
+  next request no longer fails on a picture it never sent.
+- **A stream opened while its request waited in the queue gets no second status line (#3575).** The retry after
+  a context compaction waited in the queue again, and its heartbeat wrote the 200 and the headers a second time
+  inside the event stream; it now only beats there, and the compaction's summary runs with a heartbeat too.
+- **`coli tui`: a paste longer than 256 lines (#3576).** Every line past the 256th was drawn on that one and the
+  cursor and up/down went by the wrong lines; the input's lines are no longer capped.
+- **`install.ps1`: the `colibri` command for a user name with an accent or in another script (#3567).** The
+  command had its home folder written into it in ASCII, which turned such a name into `?`; it now finds its home
+  from its own place when it runs. The saved feed is UTF-8.
+- **`colibri` and `deepseek_v41` expert workers: a deadline, keepalive and a bind address (#3571).**
+  `CLUSTER_TIMEOUT` (default 120 s) bounds every message on both sides and TCP keepalive finds a peer gone without
+  closing; a connection that has sent nothing gives way to the next one, so a client that connects and says
+  nothing no longer keeps a worker from its coordinator; `CLUSTER_WORKER_BIND` sets the listening address, as
+  glm53's; a v2 request's items ask together for at most the batch's rows times top-k plus one.
+- **qwen3_asr's environment variables were read as no engine's.** The registry kept a variable's engines in 16
+  bits and qwen3_asr's bit is the 17th; the mask is 32 bits now.
+- **`colibri launch` on the network measures the backends again.** The backends' trial starts ran on the launch's
+  own address, and a network launch's 0.0.0.0 without its key yet refused to start: no backend was measured, and
+  the launch kept the first one. The trials now run on 127.0.0.1.
+- **A server another colibri started on the same port is not taken for this setup's.** `coli serve`'s pidfile names
+  the model it serves; a live server with another model counts as another program's, so `coli start` moves to the
+  next port instead of reporting the other model as this one ready.
+- **The web page in French left a text in Italian when it held a number of four digits or more.** French groups the digits
+  with a no-break space ("1 234"), which the translation read as two numbers, so "1 234 caratteri" matched no entry. The
+  other languages group with a point or a comma and were right.
+- **NemoChonk: a served session's expert usage reaches the next start's warm start.** `coli serve` and `coli web`
+  wrote `.nc_usage` only when the gateway closed the engine's stdin. Ctrl-C in the terminal and a service's stop
+  signal the engine directly, so it ended before that and the history of the session was lost. It is now written
+  after each request, once the answer is out, as colibri.c does.
+- **NemoChonk: a prompt the card has no room to read in chunks is read, not skipped.** With few expert slots (a small
+  card, or a long context's K/V) the chunked prefill has no room for its workspace; it said "a token at a time" and
+  returned, but its three callers (`--prompt`, `--chat`, `SERVE=1`) went on as if the prompt had been read, and the
+  model answered from the last token alone. They now go on from where the read stopped.
+- **Qwen3.8 CUDA chain: `--vram` above the card's free memory, and a refusal of the card's memory (#3553).**
+  - A `--vram` / `CUDA_EXPERT_GB` above what the card has free is lowered at load to the automatic allowance's
+    most (the free memory less the headroom and what the engine keeps for its K/V mirrors), and a line says so.
+    It left the chain's buffers no room: Qwen4-35B-A3B IQ3_XXS with 6.5 GB free and `--vram 7.6`, 100000
+    positions, on an RTX PRO 4000 held to that free memory, answered 120 tokens in 46.2 s on the per-matrix path;
+    with the allowance lowered (5.5 GB), 1.5 s, and a 12564-token prompt in 5.1 s.
+  - A refusal of the card's memory names the buffer (the K/V mirrors, the 4-bit K/V's reads, a chunk's buffers,
+    the streams, the logits, the mixed rows), the rows and positions, its size where known and the card's free
+    memory, before the first request too. It was one line, "device memory for N rows refused".
+  - After a refusal only that conversation runs on the per-matrix path: a forward from the start, or of fewer
+    positions than were refused, asks the card again. The chain was off for the rest of the process. With
+    several conversations on the card (`KV_SLOTS`) it stays off, as before.
+  - The first prompt no longer crashes the engine after a chunk's buffers were refused before it: the refusal
+    left the chunk's rows counted as reserved, and the prompt wrote its n-gram rows into host memory that was
+    never allocated (SIGSEGV twice in the case above before the third start ran on the per-matrix path).
+- **qwen36: the per-head widths in `qwen36_meta.json` are checked at load.** `k_head_dim`, `v_head_dim`,
+  `q_head_dim` and `o_in` now have to agree with `head_dim` the way the attention uses them; a container whose
+  numbers disagree stops at load and names the field, where before it showed up later as a weight shape error or
+  as wrong output. Containers from `tools/convert_qwen36.py` and GGUF files already agree.
+- **`make cuda-test` on cards of 33 to 64 multiprocessors (an RTX 4070 has 46).** `gemv_sk_part_test` still expected an int8
+  matrix's inputs to split until its blocks fill the multiprocessors twice; since the split-K threshold was tightened they
+  split when the blocks are fewer than the multiprocessors. `ENVIRONMENT.md` says so too, and that `COLI_CUDA_SK_PART` is
+  on by default.
+- **`cuda_chain_test` on cards before sm_80.** The check of attention over a quantized K/V cache's codes
+  (`attn_q`) against its float16 copies failed three times there: below sm_80 `attn_q` never takes those
+  rows (-1, `attn_q_rows` 0) and the caller reads the float16 copies, but the test counted -1 as a failure.
+  Where `attn_q_rows` is 0 the check is now skipped and says so; elsewhere -1 still fails it.
 - **Qwen3.8 CUDA chain: a long conversation on an 8 GB card keeps the chain.** The K/V mirrors double as a
   conversation grows; where the doubling did not fit (131072 positions are 3.4 GiB, about the whole arena of an
   8 GB card) the second try asked the card's free memory and the prompt staging's end, never the arena at the
@@ -286,6 +520,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   card left: refused, the verify went to the CPU, whose matmuls found no memory either, and the chain ran on the
   CPU from there (7.4 GiB of free VRAM, a 12564-token prompt). Beside a card short of the experts the copies
   the MTP head's verifies need are now reserved at the first decode step, and no verify takes more drafts.
+- **A streamed request waiting behind another conversation no longer times out with nothing received.** The
+  gateway runs one request at a time a slot; one that waited in the queue got no byte, not even its status line,
+  until the engine took it, and an agent's or a proxy's timeout to the first byte ended it while a long prompt ran
+  ahead of it (minutes on a DGX Spark or a Radeon 8060S). After 5 s of waiting (`COLI_QUEUE_HEARTBEAT_S`) its `200`
+  and stream headers go out, then an SSE comment every 10 s; a queue timeout after them is a stream error chunk.
+  Qwen4 on an RTX PRO 4000, a request 1 s behind a 30k-token prompt: first byte at 6 s instead of 16.5 s.
 - **Vulkan without Resizable BAR: the expert tier no longer stops when the window is full (#3330).** On a card
   whose host-visible device memory is a window of a few hundred MiB, another process (a browser, the compositor)
   can take all of it; the expert batch's first scratch was refused and the tier stopped for good, every expert on
@@ -391,6 +631,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Qwen4's GGUF rows checked against the official model.** Anionex's #3264 compares the fused GGUF's
   layers, attention mixes and logits with transformers' `Qwen4MoeForCausalLM` and requires four wrong-row
   mutations to fail it (`make qwen4-moe-oracle-check`, optional).
+- **`coli speedtest`, and `/benchmark` in the chat page and in `coli chat`: one speed test, the same on
+  every machine, and a report to paste.** It measures the running model (or `--model` on a server of its
+  own, timing the load) with fixed prompts, thinking off and a warm-up first: writing speed on a short
+  prompt (median of 3), reading and writing on a ~4k-token prompt (median of 2), and with `--full` 16k and
+  32k tokens deep. The report gives CPU, RAM and its speed, GPU and driver, OS, colibri's version, the
+  model's id, format and size, the context, where the experts sit, the engine settings changed from their
+  defaults, where the writing time went (from `/profile`), and the peak VRAM, GPU temperature and lowest
+  free RAM. It holds no host or user name, path, address or serial number, and no chat text: settings are
+  reported only when their value is a number or a switch. Nothing is sent: the report is printed to copy,
+  and a link opens a pre-filled Performance report issue to read before submitting. The gateway's
+  `/health` (with the key) also says the engine's settings and the size of its weights, for the report.
+- **Windows 11 is named Windows 11** in `coli setup` and the Models page: `platform.release()` says 10 on
+  both, so the build number decides.
 
 ## [2.3.0] - 2026-12-02
 

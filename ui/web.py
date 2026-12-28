@@ -116,10 +116,12 @@ def _ddg_page(url, q):
 def _duckduckgo(q, n):
     rows = None
     for url in _DDG_PAGES:
-        rows = _ddg_page(url, q)
+        page_rows = _ddg_page(url, q)
+        if page_rows is not None:   # this page answered: its rows, even none, are the answer so far
+            rows = page_rows
         if rows:
             break
-    if rows is None:
+    if rows is None:   # every page answered with its bot check
         raise RuntimeError("DuckDuckGo answered with its bot check instead of results; give the chat a "
                            "SearXNG instance (COLIBRI_SEARX=URL, or coli ui --searx URL)")
     out, seen = [], set()

@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "hypothesis": "the shards are mapped, so an expert the page cache does not hold is read a fault at a time by the thread that uses it; asking the OS for a step's missing experts as soon as they are picked reads them side by side and raises decode throughput when the experts do not fit in RAM",
+  "commit": "ec7c857f0bc05996bf164916314a0f136d08f161",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk CUDA=1; NC_ADVISE=<0|1> NC_INST=1 NC_NO_USAGE_SAVE=1 ./c/nemochonk --model <container> --prompt-file prompt.txt --cuda -n 96",
+  "prompt_hash": "2dbd55100a22f804ebb2ebdfdfdbfb0d1c699da3a3214c66b1f046e19394f527",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 7600, 6 cores",
+    "ram": "32 GB DDR5-6000, 27 GB for WSL2",
+    "storage": "Crucial P5 500 GB NVMe, ext4 (rw,noatime) in a VHD",
+    "os": "Debian 13.7 on WSL2, kernel 6.18.58.1, gcc 14.2.0, CUDA 13.4, NVIDIA driver 621.47, RTX 4070 12 GB, PCIe gen4 x16"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "NC_ADVISE"
+  ],
+  "baseline": {
+    "config": {
+      "NC_ADVISE": 0,
+      "read_ahead_kb": 128,
+      "slots": "the card's free memory (2081)",
+      "page_cache": "dropped before every run"
+    },
+    "samples": {
+      "tok_s": [
+        5.96,
+        6.39,
+        6.2,
+        5.93,
+        6.5,
+        6.15
+      ]
+    },
+    "median_tok_s": 6.175,
+    "quality": {
+      "method": "greedy text of 96 tokens identical in all 18 runs (md5 of the reply); NC_ADVISE only advises, the bytes read are the mapping's",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-advise-2026-12-23-raw.txt",
+      "sha256": "71c42c2130a42eef394001c5e33dc2e06baed63df2f02cfd0b0be4136ccef008"
+    }
+  },
+  "trial": {
+    "config": {
+      "NC_ADVISE": 1,
+      "read_ahead_kb": 128,
+      "slots": "the card's free memory (2081)",
+      "page_cache": "dropped before every run"
+    },
+    "samples": {
+      "tok_s": [
+        9.08,
+        10.05,
+        8.44,
+        10.87,
+        8.22,
+        10.35
+      ]
+    },
+    "median_tok_s": 9.565,
+    "quality": {
+      "method": "greedy text of 96 tokens identical in all 18 runs (md5 of the reply); NC_ADVISE only advises, the bytes read are the mapping's",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-advise-2026-12-23-raw.txt",
+      "sha256": "71c42c2130a42eef394001c5e33dc2e06baed63df2f02cfd0b0be4136ccef008"
+    }
+  },
+  "outcome": "improvement"
+}

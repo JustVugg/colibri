@@ -40,6 +40,9 @@ class FamilyCapabilities:
     # command) and generates nothing. The engine confirms it at start-up with
     # `CAPS decide=1 chat=0`, which is what the gateway routes on.
     decision: bool = False
+    # Audio transcription / speech-to-text: the engine announces transcribe=1
+    # and serves POST /v1/audio/transcriptions through the gateway.
+    transcribe: bool = False
     # The numeric logprobs/echo channel (the SUBMIT `logprobs=` key): the engine
     # emits one ECHO frame per prompt position it read out, position 0 included
     # (" nan 0"), so the gateway can serve a run that starts at 0 -- which is what
@@ -193,12 +196,13 @@ class FamilyDescriptor:
     # banner stampa display_scale come sempre.
     reference_experts: int = 0
     # "text" for the chat engines, "image" for a text-to-image pipeline,
-    # "decision" for a decision model. An image family has no KV cache, no
+    # "decision" for a decision model, "speech" for speech to text. An image family has no KV cache, no
     # experts and no chat template: coli routes it to the image REPL, the image
     # planner and POST /v1/images/generations, and every text-only invariant
     # (context variable, segment conformance, tuning) is scoped to modality
     # "text". A decision family has none of them either: it is served by
-    # `coli serve` / `coli web` and answers POST /v1/systemone only.
+    # `coli serve` / `coli web` and answers POST /v1/systemone only. A speech family
+    # (qwen3_asr) answers POST /v1/audio/transcriptions only: no chat, no tuning.
     modality: str = "text"
     # Where the tokenizer lives, relative to the model directory. A diffusers
     # pipeline keeps it in processor/, not at the root.
@@ -207,6 +211,8 @@ class FamilyDescriptor:
     # the tokenizer, relative to the model directory: what `coli doctor`
     # checks. Each decision family keeps its configuration in its own layout.
     checkpoint_files: tuple = ()
+    # Tried, in order, when tokenizer_file is absent.
+    tokenizer_fallbacks: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -858,6 +864,35 @@ def _inkling_geometry(config, context, _model_dir):
 
 
 
+# deepseek_v4.c reads a prompt in segments of V4_PREFILL_SEGMENT rows (4096, at least 64:
+# session_generate_impl's prefill loop) and each segment's attention in blocks of V4_PREFILL_CHUNK
+# rows (128, clamped to [1, 128]: target_batch), so the prompt's buffers hold a block or a
+# segment, never the context.
+_DSV4_PREFILL_SEGMENT_ROWS = 4096
+_DSV4_PREFILL_CHUNK_ROWS = 128
+
+
+def _dsv4_env_rows(name, default):
+    """An engine row setting as C's atoi reads it: unset is the default, junk is 0."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip() or 0)
+    except ValueError:
+        return 0
+
+
+def _dsv4_prompt_rows(context):
+    """(segment rows, attention block rows) of one prompt forward, as deepseek_v4.c picks them."""
+    segment = max(64, _dsv4_env_rows("V4_PREFILL_SEGMENT", _DSV4_PREFILL_SEGMENT_ROWS))
+    chunk = _dsv4_env_rows("V4_PREFILL_CHUNK", _DSV4_PREFILL_CHUNK_ROWS)
+    if chunk < 1 or chunk > _DSV4_PREFILL_CHUNK_ROWS:
+        chunk = _DSV4_PREFILL_CHUNK_ROWS
+    segment = min(context, segment)
+    return segment, min(segment, chunk)
+
+
 def _dsv4_geometry(config, context, _model_dir):
     """DeepSeek V4: sliding-window ring + per-layer compressor/indexer states.
 
@@ -876,18 +911,24 @@ def _dsv4_geometry(config, context, _model_dir):
     indexer states scale with ``context / ratio`` and belong in
     context_state_bytes.
 
-    Workspace mirrors the batched-attention scratch set
-    (deepseek_v4.c:2741-2750): qa (q_rank), q (q_width), kv (head_dim),
-    attended (q_width), oa (oa_width), norm (max(q_rank, head_dim)) -- with
-    q_width = heads * head_dim and oa_width = o_groups * o_lora_rank. With
-    batch == context at prefill the peak is the sum of the batch-wide float
-    buffers plus the single norm buffer.
+    Workspace is what a prompt holds besides that state, at the rows the engine
+    gives one forward (_dsv4_prompt_rows): the batched-attention scratch set
+    (coli_v4_attention_window_batch_ref) for one block of rows -- qa (q_rank),
+    q (q_width), kv (head_dim), attended (q_width), oa (oa_width), norm
+    (max(q_rank, head_dim)), with q_width = heads * head_dim and oa_width =
+    o_groups * o_lora_rank -- and the prompt's two arrays of hyper-connection
+    streams (state and next, hc_mult * hidden_size floats a row) for one
+    segment, as the engine's own v4_state_later counts them. A block is 128
+    rows and a segment 4096, so past 4096 tokens the workspace stops growing
+    with the context (it was sized at the whole context's rows: 78 GB at
+    262144 for V4 Flash, against about 0.5 GB the engine takes).
 
     Experts: configured_experts = n_routed_experts.
     """
     layers = _required_int(config, "num_hidden_layers", "deepseek_v4")
     experts = _required_int(config, "n_routed_experts", "deepseek_v4")
-    _required_int(config, "hidden_size", "deepseek_v4")
+    hidden = _required_int(config, "hidden_size", "deepseek_v4")
+    hc_mult = _required_int(config, "hc_mult", "deepseek_v4")
     heads = _required_int(config, "num_attention_heads", "deepseek_v4")
     head_dim = _required_int(config, "head_dim", "deepseek_v4")
     q_rank = _required_int(config, "q_lora_rank", "deepseek_v4")
@@ -917,11 +958,14 @@ def _dsv4_geometry(config, context, _model_dir):
             raise ValueError("deepseek_v4: compress_ratios entries must be "
                              "non-negative integers")
 
-    # Batched-attention scratch (prefill, batch == context).
+    # A prompt's attention scratch for one block of rows, and its hyper-connection
+    # streams (state, next) for one segment.
+    segment_rows, block_rows = _dsv4_prompt_rows(context)
     q_width = heads * head_dim
     oa_width = o_groups * o_rank
-    workspace = (context * (q_rank + 2 * q_width + head_dim + oa_width) +
+    workspace = (block_rows * (q_rank + 2 * q_width + head_dim + oa_width) +
                  max(q_rank, head_dim)) * 4
+    workspace += 2 * segment_rows * hc_mult * hidden * 4
 
     return PlannerGeometry(state, fixed, workspace, experts)
 
@@ -1460,6 +1504,29 @@ def _qwen38_resident_inventory(name, size, _config, dtype=None):
     return elements * 4
 
 
+def _qwen3_asr_geometry(config, context, _model_dir):
+    """Dense audio encoder + dense Qwen3 decoder; no routed experts."""
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    ac = config.get("audio_config") or config.get("thinker_config", {}).get("audio_config") or {}
+    layers = _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    hidden = _required_int(tc, "hidden_size", "qwen3_asr")
+    kv_heads = _required_int(tc, "num_key_value_heads", "qwen3_asr")
+    head_dim = _required_int(tc, "head_dim", "qwen3_asr")
+    # KV cache for text decoder: 2 (K,V) * layers * kv_heads * head_dim * fp16
+    kv = layers * kv_heads * head_dim * 2 * 2 * max(1, int(context))
+    # Audio encoder activations/workspace are rough placeholders until engine lands.
+    enc_layers = int(ac.get("encoder_layers", ac.get("num_hidden_layers", 24)) or 24)
+    enc_d = int(ac.get("d_model", 1024) or 1024)
+    workspace = enc_layers * enc_d * 4096 * 4
+    return PlannerGeometry(kv, 0, workspace, 0, dense=True)
+
+
+def _qwen3_asr_expert_inventory(_name, _size, config, _dtype=None):
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    return 0
+
+
 COMMON_CAP = FamilyCapabilities(False, False, False, True)
 
 FAMILIES = (
@@ -1505,7 +1572,7 @@ FAMILIES = (
         # share COMMON_CAP, which says otherwise -- the flag is descriptive
         # (it only feeds the capability dict) so nothing broke, but a client
         # reading it programmatically was told the opposite of the truth.
-        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        capabilities=FamilyCapabilities(True, False, False, True, image=True, seed=True),
         has_gateway_adapter=True,
         has_cli_adapter=True,
         # Dal chat_template.jinja del checkpoint: nessun a capo, e <think>
@@ -1772,7 +1839,7 @@ FAMILIES = (
         config_section="text_config",
         limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 8, "Q36_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True,
-                                        logprobs_echo=True),
+                                        logprobs_echo=True, seed=True),
         has_gateway_adapter=True,
         # coli run stays unwired on purpose: cmd_run dispatches per arch after
         # this gate, and without a qwen36 branch the engine would inherit GLM's
@@ -1787,6 +1854,7 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="qwen38",
+        tokenizer_fallbacks=("tokenizer-compat/tokenizer.json",),
         model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
         display_name="Qwen3.8-Flash-Next",
         display_scale="176B",
@@ -2043,7 +2111,7 @@ FAMILIES = (
         # tools (the XML call form, parse_mimo_tool_calls), thinking (on by default,
         # as the template has it); no grammars, no audio in or out
         capabilities=FamilyCapabilities(True, False, False, True, image=True,
-                                        logprobs_echo=True, submit_gbytes=True),
+                                        logprobs_echo=True, submit_gbytes=True, seed=True),
         has_gateway_adapter=True,
         # the engine is driven through the gateway (SERVE); coli run has no mimo
         # branch and would fall through to GLM's binary, as for deepseek_v41
@@ -2184,6 +2252,42 @@ FAMILIES = (
         tokenizer_file="tokenizer.json",
         checkpoint_files=("config.json", "encoder_config/config.json"),
     ),
+    FamilyDescriptor(
+        id="qwen3_asr",
+        model_types=("qwen3_asr",),
+        display_name="Qwen3-ASR-1.7B",
+        display_scale="1.7B",
+        display_variants=(
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 2048)),
+                           "Qwen3-ASR-1.7B", "1.7B"),
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 1024)),
+                           "Qwen3-ASR-0.6B", "0.6B", model_id="qwen3-asr-0.6b-colibri"),
+        ),
+        engine_artifact="qwen3_asr",
+        engine_aliases=(),
+        engine_group="qwen3_asr",
+        internal_arch="qwen3_asr",
+        build_target="qwen3_asr",
+        process_names=("qwen3_asr",),
+        default_model_id="qwen3-asr-1.7b-colibri",
+        cli_adapter="qwen3_asr",
+        gateway_adapter="qwen3_asr",
+        planner_id="qwen3_asr_dense",
+        planner_geometry=_qwen3_asr_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=_qwen3_asr_expert_inventory,
+        config_section="thinker_config",
+        # no context variable: the engine sizes its decoder from the audio, and reads no
+        # Q3ASR_MAXT (an empty name: coli sets none)
+        limits=FamilyLimits(8192, 65536, 256, 1024, 1, 0, ""),
+        capabilities=FamilyCapabilities(False, False, True, False, transcribe=True),
+        supports_accelerator=False,   # CPU only: its build rule links no backend object
+        has_gateway_adapter=True,
+        has_cli_adapter=False,
+        modality="speech",
+        tokenizer_file="vocab.json",
+        checkpoint_files=("config.json",),
+    ),
 )
 
 
@@ -2207,9 +2311,11 @@ def _build_registry(families):
                 not isinstance(family.has_cli_adapter, bool) or
                 not isinstance(family.tune_prompt_template, str) or
                 "{prompt}" not in family.tune_prompt_template or
-                family.modality not in ("text", "image", "decision") or
+                family.modality not in ("text", "image", "decision", "speech") or
                 family.capabilities.decision != (family.modality == "decision") or
                 not isinstance(family.tokenizer_file, str) or not family.tokenizer_file or
+                not isinstance(family.tokenizer_fallbacks, tuple) or
+                any(not isinstance(name, str) or not name for name in family.tokenizer_fallbacks) or
                 not isinstance(family.checkpoint_files, tuple) or
                 any(not isinstance(name, str) or not name for name in family.checkpoint_files)):
             raise RegistryError(f"incomplete family descriptor: {family.id}")

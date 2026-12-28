@@ -42,6 +42,7 @@
  * beside the chain. A device lost while it holds that state: the engine rebuilds it
  * on the CPU from the prefix record and continues there (q38cc_recover).
  * COLI_CUDA_CHAIN_FAULT=n fakes the loss at the n-th frame. */
+#include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the places at the whole context, planned at the tier */
 #include "cuda_chain.h"
 
@@ -55,7 +56,7 @@
  * (q38cc_lane_use swaps them in); the host's arrays of rows too. */
 #define Q38CC_LANE_BUFS(X) X(hyper) X(hn) X(low) X(mix) X(mixed) X(inj_a) X(inj_m) X(blk) X(q) X(k) X(v) X(ip) X(ctx) \
     X(qsc) X(sel) X(qkv) X(z) X(ab) X(cv) X(dny) X(lg) X(gs) X(us) X(hs) X(ds) X(sgd) X(keys) X(val) X(gated) X(normv) \
-    X(mixd) X(lgd) X(kvd) X(routed) X(emb) X(embd) X(cs) X(pcs) X(gseg) X(nseg) X(dm_ids) X(dm_w) X(dm_idsd) X(dm_wd) \
+    X(mixd) X(lgd) X(kvd) X(routed) X(emb) X(embd) X(cs) X(csd) X(pcs) X(gseg) X(nseg) X(dm_ids) X(dm_w) X(dm_idsd) X(dm_wd) \
     X(dm_hid) X(dm_y) X(dm_hy) X(dm_dfl) X(dm_hfl) X(hyper_up)
 typedef struct {
 #define Q38CC_LB(f) CcBuf *f;
@@ -180,6 +181,7 @@ typedef struct {
     CcBuf *mixq, *mixq_src; int mixq_n;
     CcBuf *emb, *embd, *keys, *val, *gated, *normv;   /* emb: the PLE rows the host writes, embd: on the device */
     CcBuf *mixd, *lgd, *kvd, *outd, *hypd, *find, *routed, *cs, *pcs;
+    CcBuf *csd, *csd_of; int csd_n;   /* a decode step's or a verify's cs on the card: the copy of csd_of's first csd_n rows (q38cc_cs) */
     CcBuf *hyps;   /* a layer-major segment's streams down at its last layer, its chunks without a wait each (q38cc_l1_seg_ok) */
     /* hns: a layer-major segment's next read normed by its apply (Q38_HC_SEG_NORM): its factors, gn * C floats, then the f16
      * rows from half hns_xo; hns_tag[k] the norm (its offset + 1) chunk k's rows (hns_n[k] of them) hold, 0 none */
@@ -249,14 +251,16 @@ typedef struct {
      * the pooled experts so; the CPU's rate measured over decode steps (pb_*). pb_cur: the share the decode table holds,
      * pb_num in a decode step's, 0 in a prompt chunk's (whose GEMMs would read the bus's share over it row tile by row
      * tile: a 52-token prompt's first token 0.6 -> 3.2 s), the table rewritten where a forward's differs */
-    uint8_t *dm_tdb; int pb_num, pb_on, pb_win, pb_upd, pb_cur; double pb_link, pb_ms0, pb_acc_ms; unsigned long long pb_jobs0, pb_acc_jobs;
+    uint8_t *dm_tdb; int pb_num, pb_on, pb_win, pb_upd, pb_cur, pb_use, pb_fix; double pb_link, pb_ms0, pb_acc_ms; unsigned long long pb_jobs0, pb_acc_jobs;
     /* a decode step's pooled experts: the CPU's or the bus's (q38cc_pd_*). pd_mode 0 measured, 1 the
      * CPU's, 2 the bus's; pd_dec 1 once decided (pd_bus), pd_now this forward's (1: the bus);
      * pd_stg the staging given to cc_moe; the round's steps (pd_k from pd_k0) and times by path
-     * and rows, the next round at pd_next */
+     * (0 the CPU's, 1 the bus's, 2 the CPU's with the bus's share, pb_use) and rows, the next round at
+     * pd_next; pd_split 1 where the share was the choice; pd_drop the paths a round measures no more
+     * (Q38CC_PD_DROP), pd_turn the measured steps the round gave its paths in turn */
     int pd_mode, pd_dec, pd_bus, pd_now, pd_stg, pd_rounds, pd_st_n; size_t pd_st_slot;
     unsigned long long pd_k, pd_k0, pd_next;
-    double pd_t[2][16], pd_ms[2]; int pd_n[2][16], pd_rows;
+    double pd_t[3][16], pd_ms[3]; int pd_n[3][16], pd_rows, pd_split, pd_drop, pd_turn;
     /* the host pool (q38cc_pool_init): pool_n experts in pool_nb buffers of pool_per, pool_of[l*E+e] its slot or -1 */
     CcBuf **pool_buf; int pool_nb, pool_per, pool_n; size_t pool_stride; int32_t *pool_of;
     /* the pool packed at each layer's own expert size (NULL: places of the largest layer's): a
@@ -305,7 +309,10 @@ typedef struct {
     uint32_t *pk_seen; uint32_t pk_stamp; int pk_once;
     int hp_rows;                         /* a prompt's rows since the last decode step (q38cc_heat_prompt) */
     int spec_pre;                        /* the deepest verify's copies were asked for (q38cc_forward) */
-    int lm_mshyb;                        /* this layer-major prompt's staging: the hybrid layers' misses (q38cc_stage_table) */
+    /* park: the positions a forward asked for when the card refused its memory (q38cc_forward): the steps of that
+     * conversation on the per-matrix path, a forward from the start or of fewer positions on the card again. 0: none */
+    int park;
+    int lm_mshyb;                       /* this layer-major prompt's staging: the hybrid layers' misses (q38cc_stage_table) */
     struct Q38CCPend { int k, slot; unsigned ticket; int ring, place; } *pend; int npend, cpend;   /* ring -2: a resident on its way to pool place `place` (q38cc_swap_init) */
     /* the swaps (q38cc_swap_init): pool_cap places with the spare ones, each place's bytes, the places and the
      * card's slots nobody holds */
@@ -442,11 +449,27 @@ static int q38cc_hip_big_shared(int dev) {
     return v;
 }
 #endif
+/* The rows the chain's reserve was sized for in this load (q38cc_plan_now's first plan; reset by q38cc_rows_plan_reset as
+ * the tier offers the chain): the prompts run at them. The reserve asks at the tier's start, and a load that has not opened
+ * the device yet cannot read its size there, so the reserve was sized for 2048 rows while the prompts, which read the size,
+ * ran 1024 on a 16 GB card: Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5080 held 4.63 GiB for the chain (2048 rows) and read a
+ * 45k-token prompt in 1024-row chunks, its routed experts in calls of about 80 rows an expert (half their 128-row tiles),
+ * in 8.1-8.3 s; at the rows the reserve holds 7.4-7.8, the experts the card holds the same (7175 -> 7150). */
+static int g_q38cc_rows_plan;
+static void q38cc_rows_plan_reset(void) { g_q38cc_rows_plan = 0; }
+static int q38cc_rows_card(int dev);
 /* Card-sized prompt chunk rows when COLI_CUDA_CHAIN_ROWS is unset: <=12 GiB GPUs keep ~0.9 GiB more VRAM for experts. */
 static int q38cc_rows_for_card(int dev) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     if (e && *e) return q38cc_rows_env();
     if (g_q38cc_rows_fit) return g_q38cc_rows_fit;   /* what q38cc_reserve_fit lowered the card's default to */
+    if (g_q38cc_rows_plan) {   /* what the reserve holds, under a short card's cap (q38cc_reserve_planned) */
+        const int rs = g_q38cc_rows_short;
+        return rs && rs < g_q38cc_rows_plan ? rs : g_q38cc_rows_plan;
+    }
+    return q38cc_rows_card(dev);
+}
+static int q38cc_rows_card(int dev) {
     const int rs = g_q38cc_rows_short;
     /* the card's size once: every step asks (a decode step three times), and cudaMemGetInfo took 20-47 us each on an
      * RTX PRO 4000, between a token's pick and the next step's first launch */
@@ -518,7 +541,7 @@ static int q38cc_pc_rows(void) {
     return r;
 }
 static void q38cc_fatal(const char *what) {
-    fprintf(stderr, "[chain] qwen38: %s -- stopping (COLI_CUDA_CHAIN=0 keeps the state on the CPU)\n", what);
+    fprintf(stderr, "[chain] qwen38: %s -- stopping (" COLI_GPU_SW "_CHAIN=0 keeps the state on the CPU)\n", what);
     exit(1);
 }
 static int q38cc_geometry_ok(const Cfg *c) {
@@ -859,7 +882,9 @@ static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
 /* the plan the engine runs with: what the environment sets, else the defaults or what q38cc_reserve_fit lowered them to */
 static Q38CCPlan q38cc_plan_now(Model *m) {
     const Cfg *c = &m->c; Q38CCPlan p;
-    p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows(); p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
+    p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows();
+    if (!g_q38cc_rows_plan) g_q38cc_rows_plan = p.rows;   /* the rows the reserve is sized for: the prompts' */
+    p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
     p.stage = q38cc_prompt_stage_bytes(m); p.kvh = q38cc_kvh(); p.kvq = q38cc_kvq_on(m);
     p.ctx = q38cc_kv_start_of(m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx());   /* the mirrors' first capacity */
     if (c->max_positions > 0 && p.ctx > c->max_positions) p.ctx = c->max_positions;
@@ -1000,10 +1025,10 @@ static size_t q38cc_reserve_fit(size_t room) {
     char seg[64] = "", segenv[64] = "";   /* COLI_CUDA_CHAIN_LAYERWISE=0: no segment, in the reserve or in the line */
     if (q38cc_layer_major()) {
         snprintf(seg, sizeof seg, ", %d a layer-major segment (%d)", p.lm, base.lm);
-        snprintf(segenv, sizeof segenv, " COLI_CUDA_CHAIN_LAYERWISE_ROWS=%d", p.lm);
+        snprintf(segenv, sizeof segenv, " " COLI_GPU_SW "_CHAIN_LAYERWISE_ROWS=%d", p.lm);
     }
     fprintf(stderr, "[chain] qwen38: %.2f GiB asked, %.2f GiB left by the trunk: %d rows a prompt chunk (%d)%s%s%s, "
-                    "%.2f GiB -- the same from the environment: COLI_CUDA_CHAIN_ROWS=%d%s%s\n",
+                    "%.2f GiB -- the same from the environment: " COLI_GPU_SW "_CHAIN_ROWS=%d%s%s\n",
             asked / 1073741824.0, room / 1073741824.0, p.rows, base.rows, seg, base.head && !p.head ? ", the MTP head off the card" : "",
             low, rb / 1073741824.0, p.rows, segenv, base.head && !p.head ? " Q38_MTP_CHAIN=0" : "");
     return rb;
@@ -1170,8 +1195,8 @@ static size_t q38cc_kv_dcap(const Q38CChain *ch, size_t cap) {
 static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     Cfg *c = &m->c; int L = c->layers;
     if (m->cchain) return ((Q38CChain *)m->cchain)->ok ? (Q38CChain *)m->cchain : NULL;
-    if (!cc_available()) { fprintf(stderr, "[chain] qwen38: the CUDA backend has no chain (an older DLL); the per-matrix path\n"); return NULL; }
-    if (!qt_ready()) { fprintf(stderr, "[chain] qwen38: no CUDA expert tier; the chain stays off\n"); return NULL; }
+    if (!cc_available()) { fprintf(stderr, "[chain] qwen38: the " COLI_GPU_BACKEND " has no chain (an older DLL); the per-matrix path\n"); return NULL; }
+    if (!qt_ready()) { fprintf(stderr, "[chain] qwen38: no " COLI_GPU_W " expert tier; the chain stays off\n"); return NULL; }
     /* several conversations: each its place on the card (q38cc_conv_*), unless the MTP head drafts, which follows one */
     if (mux_slots > 1 && q38cc_mtp_planned(m)) {
         fprintf(stderr, "[chain] qwen38: KV_SLOTS > 1 with the MTP head (it drafts for one conversation): the conversations' state on the host, the chain stays off\n");
@@ -1205,7 +1230,7 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     if (!cc_init(ch->dev)) { fprintf(stderr, "[chain] qwen38: the chain's context on device %d did not come up\n", ch->dev); return NULL; }
     ch->kvh = q38cc_kvh();
     if (q38_kv16() && !ch->kvh && !cc_kv16_ready()) {
-        fprintf(stderr, "[chain] qwen38: the CUDA backend neither holds a float16 cache nor rounds to one (Q38_KV=f16); the chain stays off\n");
+        fprintf(stderr, "[chain] qwen38: the " COLI_GPU_BACKEND " neither holds a float16 cache nor rounds to one (Q38_KV=f16); the chain stays off\n");
         return NULL;
     }
     ch->kvq = q38cc_kvq_on(m); ch->kq_layer = ch->kc_layer = -1; ch->pa_layer = -1; ch->pa_mlayer = -1;
@@ -1293,12 +1318,12 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     ch->dm_on = q38cc_dm_able(ch, m);
     if (ch->dm_on) q38cc_head_card(ch, m);   /* the MTP head's experts in Q2_0 on the card */
     if (ch->dm_on) fprintf(stderr, "[chain] qwen38: a decode step's routed experts in the frame (the tier's residents by address, "
-                                   "format %d%s, group %d; COLI_CUDA_CHAIN_MOE=0: the host's step)\n", ch->dm_fmt,
+                                   "format %d%s, group %d; " COLI_GPU_SW "_CHAIN_MOE=0: the host's step)\n", ch->dm_fmt,
                                    ch->dm_fmt >= 100 ? " (a GGUF's blocks, by layer)" : "", ch->dm_gs);
     else if (!g_q38_gguf && !q38_layer_int4(m, 0))   /* q38cc_dm_able: the frame computes int4 or a GGUF's blocks */
         fprintf(stderr, "[chain] qwen38: the FP8 routed experts run in the host's step every layer (the tier's card and the CPU), "
                         "not in the chain's frame\n");
-    fprintf(stderr, "[chain] qwen38: %d layers on CUDA device %d (%d QSA), the final mixer and lm_head too; %.2f GiB of the tier's "
+    fprintf(stderr, "[chain] qwen38: %d layers on " COLI_GPU_DEVICE " %d (%d QSA), the final mixer and lm_head too; %.2f GiB of the tier's "
                     "trunk, %.1f MiB uploaded by the chain, %.1f MiB of parameters\n",
             L, ch->dev, ch->n_attn, tier / 1073741824.0, own / 1048576.0, ch->prm_floats * 4 / 1048576.0);
     return ch;
@@ -1354,6 +1379,7 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
              cc_reserve(&ch->outd, 2 * (size_t)c->vocab * F, CC_DOWN) && cc_reserve(&ch->routed, r * H * F, CC_UP) &&
              cc_reserve(&ch->emb, r * Ep * F, CC_UP) && cc_reserve(&ch->embd, r * Ep * F, CC_DEV) &&
              cc_reserve(&ch->cs, r * (c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_UP) &&
+             cc_reserve(&ch->csd, 8 * (size_t)(c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_DEV) &&
              cc_reserve(&ch->pcs, (size_t)nbmax * (c->rotary_dim > 0 ? c->rotary_dim : 2) * F, CC_UP);
     /* a verify's PLE segments (q38cc_ple) here, not in the frame: growing a buffer there waits
      * for the stream, which a hybrid layer before it holds until the host serves it */
@@ -1478,7 +1504,7 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
          * Where the CPU's measured a tenth faster at least, it stays: an 8 GB card beside six P-cores, 13.81 ms a step
          * with the CPU's and 18.79 over the bus, decoded 105-116 tok/s before that prompt and 55-64 after it over the
          * bus */
-        if (out > 0 && ch->pd_mode == 0 && ch->pd_dec && !ch->pd_bus && !(ch->pd_ms[0] > 0 && ch->pd_ms[0] < 0.9 * ch->pd_ms[1]))
+        if (out > 0 && ch->pd_mode == 0 && ch->pd_dec && !ch->pd_bus && !(ch->pd_ms[ch->pd_split ? 2 : 0] > 0 && ch->pd_ms[ch->pd_split ? 2 : 0] < 0.9 * ch->pd_ms[1]))
             ch->pd_bus = 1;
     }
     ch->kv_carved = bytes;
@@ -1817,14 +1843,18 @@ static int q38cc_scratch(Q38CChain *ch, Model *m, int rows) {
     int Ep = c->ngram_heads * c->ngram_head_dim; if (Ep < 1) Ep = 1;
     size_t r = (size_t)rows;
     int need_rows = ch->rows < rows;
+    const int was = ch->rows;
     if (need_rows) ch->rows = rows;   /* kvd's stride follows */
-    if (!q38cc_bufs(ch, m, rows)) return 0;
+    /* A refusal leaves the rows as they were: the host's rows below are sized for them, and a later forward of fewer
+     * rows asks for no growth and writes there. An overcommitted card refused the 1024 rows reserved before the first
+     * request, and the first prompt's 35 wrote their n-gram rows into a host_emb never allocated (SIGSEGV, #3553). */
+    if (!q38cc_bufs(ch, m, rows)) { ch->rows = was; return 0; }
     if (need_rows) {
         float *hr = realloc(ch->host_routed, r * H * sizeof(float)), *he;
-        if (!hr) return 0;
+        if (!hr) { ch->rows = was; return 0; }
         ch->host_routed = hr;
         he = realloc(ch->host_emb, r * Ep * sizeof(float));
-        if (!he) return 0;
+        if (!he) { ch->rows = was; return 0; }
         ch->host_emb = he;
     }
     return 1;
@@ -1847,12 +1877,23 @@ static void q38cc_dm_caps_back(Q38CChain *ch, Model *m) {
  * The host's K/V/index rows are canonical, those are not: rebuild them on the CPU by
  * running the `upto` positions the prefix record names (the PLE n-gram history replayed
  * with them), then leave the chain off. */
+/* the stops with the device alive (a frame that failed without a CUDA error: a buffer the card refused, a host share
+ * that never came) and the requests to wait before the next try, as vkc_frame_failed keeps them for the Vulkan chain:
+ * the next request, then 2, 4, ... 64 later (q38cc_retry). A lost device stays lost. */
+static int g_q38cc_soft, g_q38cc_wait;
 static void q38cc_recover(Model *m, int upto) {
     Q38CChain *ch = q38cc_of(m);
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, nl = c->layers;
     int ple = c->ple_layer >= 0 && c->ple_layer < nl;
+    const int was_on = g_cuda_chain;
     g_cuda_chain = 0;
     if (ch) { ch->failed = 1; ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0; q38cc_dm_caps_back(ch, m); }
+    if (ch && was_on && !ch->conv && g_q38_mux_slots <= 1 && !cc_lost() && cc_finish()) {
+        g_q38cc_soft++;
+        g_q38cc_wait = 1 << (g_q38cc_soft - 1 < 6 ? g_q38cc_soft - 1 : 6);
+        fprintf(stderr, "[chain] qwen38: the chain stopped with the device alive (%d so far): the per-matrix path from here, "
+                        "the chain again in %d request%s\n", g_q38cc_soft, g_q38cc_wait, g_q38cc_wait == 1 ? "" : "s");
+    }
     for (int i = 0; i < nl; i++) {
         if (c->is_attn[i]) continue;
         memset(m->DN_rec[i], 0, (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim * sizeof(float));
@@ -1863,8 +1904,8 @@ static void q38cc_recover(Model *m, int upto) {
     if (upto <= 0) return;
     if (m->kvp.tainted || m->kvp.len < upto || !m->kvp.fed)
         q38cc_fatal("the device was lost with a recurrent state its token ids do not describe (an image)");
-    fprintf(stderr, "[chain] qwen38: the device was lost; rebuilding the state of %d positions on the CPU, "
-                    "which runs from here on\n", upto);
+    fprintf(stderr, "[chain] qwen38: %s; rebuilding the state of %d positions on the CPU, which runs from here on\n",
+            cc_lost() ? "the device was lost" : "the chain stopped", upto);
     int *ids = (int *)malloc((size_t)upto * sizeof(int));
     float *hyper = falloc((int64_t)upto * W), *mixed = falloc((int64_t)upto * H);
     float *inject = falloc((int64_t)upto * C), *block = falloc((int64_t)upto * H);
@@ -2030,7 +2071,7 @@ static int q38cc_stream_row(Model *m, const float *streams, int r, float *out) {
  * at all (q38cc_forward checks it between chunks), so its state needs no copy to come back to */
 static int q38cc_one_chunk(Model *m, int n) {
     const Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
-    return ch && ch->ok && !ch->failed && n <= q38cc_rows_for_card(ch->dev);
+    return ch && ch->ok && !ch->failed && !ch->park && n <= q38cc_rows_for_card(ch->dev);
 }
 /* a served prompt longer than a call (q38_serve_prefill's segments): the K/V mirrors grown for all of it before its first
  * call, so the call that crosses their capacity does not read every row before it up from the host again (Qwen4-35B-A3B,
@@ -2040,7 +2081,7 @@ static void q38cc_kv_hint(Model *m, int need) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("Q38_KV_HINT"); on = !(e && *e == '0'); }
     Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
-    if (!on || !ch || !ch->ok || ch->failed || ch->conv || g_q38_mux_slots > 1 || cc_lost() || need <= ch->cap) return;
+    if (!on || !ch || !ch->ok || ch->failed || ch->park || ch->conv || g_q38_mux_slots > 1 || cc_lost() || need <= ch->cap) return;
     /* the capacity the calls' growths would end at (q38cc_mirror's steps), not the prompt's own: its answer's tokens
      * would grow them again at once (8 GB: 87936 positions, then 131072 at the first token, every row up again) */
     long long w = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);
@@ -2501,6 +2542,16 @@ static int q38cc_kv_copy_down(CcBuf *dst, size_t doff, CcBuf *src, size_t n) {
     const int r = q38cc_kvd_async_on() ? cc_copy_down(dst, doff, src, 0, n) : -1;
     return r < 0 ? cc_copy(dst, doff, src, 0, n) : r;
 }
+/* the angles cc_norm_rope reads: cs is mapped host memory, and every head's segment of every attention layer read its row
+ * over PCIe; up to 8 rows are copied to the card once, by the first layer that needs them after cs was filled (csd_n = 0) */
+static CcBuf *q38cc_cs(Q38CChain *ch, int n, int half) {
+    if (n > 8 || half < 1) return ch->cs;
+    if (ch->csd_of != ch->cs || ch->csd_n < n) {
+        if (!cc_copy(ch->csd, 0, ch->cs, 0, (size_t)n * half * 2)) return NULL;
+        ch->csd_of = ch->cs; ch->csd_n = n;
+    }
+    return ch->csd;
+}
 /* kvonly: the rows leave only their K and V rows, the index keys and the pooled blocks (a prompt's MTP head rows before its
  * last ones: nothing reads their attention): no selections, no queries' norm and rope, no attention, no output */
 static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb, int kvonly);
@@ -2546,6 +2597,8 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     int sr = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)nbmax));
     if (sr > n) sr = n;
     if (sr < 1) { free(rg); free(ri); return 0; }
+    CcBuf *cs = q38cc_cs(ch, n, half);   /* before the branch below: both halves read it */
+    if (!cs) { free(rg); free(ri); return 0; }
     const int side = n <= 8 && q38cc_side_on() && cc_side_begin();   /* a decode step's or a verify's rows: a prompt's GEMMs fill the card */
     /* each norm and its rope in one launch (cc_norm_rope, the same bits): a decode step's or a verify's rows, and a prompt
      * chunk's where the heads are 256 values or fewer (its warp a head; a block a head for the prompt's thousands of them
@@ -2553,8 +2606,8 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     const int nrope = half && (n <= 8 || (D <= 256 && ID <= 256));
     int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     if (ok) {
-        const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, ch->cs, &ri_, 0) : -1;
-        ok = nr != 0 && (nr > 0 || (cc_norm(ch->ip, ch->prm, ch->ip, &in) && (!half || cc_rope(ch->ip, ch->cs, &ri_))));
+        const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, cs, &ri_, 0) : -1;
+        ok = nr != 0 && (nr > 0 || (cc_norm(ch->ip, ch->prm, ch->ip, &in) && (!half || cc_rope(ch->ip, cs, &ri_))));
     }
     ok = ok && cc_copy_regions(ch->ik[i], ch->ip, ri, n);
     if (ok && nb > b0 && ch->kvq) {   /* the ring's rows: a call a pass of the ring, each with its blocks' angles in pcs */
@@ -2588,18 +2641,18 @@ static int q38cc_attention_x(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     if (qrf < 0) { const char *e = getenv("COLI_CUDA_QROT_FUSE"); qrf = !(e && *e == '0'); }
     int qrot = 0;
     if (ok && nrope) {
-        krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, ch->cs, &rk, kv16);
+        krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, cs, &rk, kv16);
         if (krope > 0 && !kvonly && qrf && ch->kvq && D == 256) {
-            qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 2);
+            qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, cs, &rq, 2);
             qrot = qrope > 0;
-            if (qrope < 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
-        } else if (krope > 0) qrope = kvonly ? 1 : cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+            if (qrope < 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, cs, &rq, 0);
+        } else if (krope > 0) qrope = kvonly ? 1 : cc_norm_rope(ch->q, ch->prm, ch->q, &qn, cs, &rq, 0);
         if (krope == 0 || qrope == 0) ok = 0;
         if (krope > 0) ch->norm_ropes += qrope > 0 ? 2 : 1;
     }
     if (kvonly && krope <= 0) qrope = 1;
     ok = ok && (krope > 0 || cc_norm(ch->k, ch->prm, ch->k, &kn)) && (qrope > 0 || cc_norm(ch->q, ch->prm, ch->q, &qn)) &&
-         (!half || ((krope > 0 || cc_rope(ch->k, ch->cs, &rk)) && (qrope > 0 || cc_rope(ch->q, ch->cs, &rq))));
+         (!half || ((krope > 0 || cc_rope(ch->k, cs, &rk)) && (qrope > 0 || cc_rope(ch->q, cs, &rq))));
     CcEw r16 = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
     if (ok && kv16 && krope <= 0) ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r16);   /* k's rounding where its rope's launch did not */
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
@@ -3470,7 +3523,7 @@ static int q38cc_promote_init(Q38CChain *ch, Model *m) {
     }
     fprintf(stderr, "[chain] qwen38: the card's %d slots are the chain's to fill (%d held): up to %d experts a forward promoted from the "
                     "pool by this conversation's routes, none while the last %d frames found %d %% or more of their routes on the card "
-                    "(COLI_CUDA_CHAIN_PROMOTE=0 keeps the warm start's set)\n", n, held, ch->promo_rate, Q38CC_PROMO_WIN, ch->promo_hits);
+                    "(" COLI_GPU_SW "_CHAIN_PROMOTE=0 keeps the warm start's set)\n", n, held, ch->promo_rate, Q38CC_PROMO_WIN, ch->promo_hits);
     return 1;
 }
 /* ---- swaps beside a pool that holds the experts the card leaves and no other ----------------------
@@ -3555,6 +3608,7 @@ static void q38cc_pb_init(Q38CChain *ch) {
     ch->pb_num = 0; ch->pb_on = 0; ch->pb_win = 0; ch->pb_upd = 0; ch->pb_acc_ms = 0; ch->pb_acc_jobs = 0;
     ch->pb_ms0 = ch->pc_ms; ch->pb_jobs0 = ch->pc_pairs; ch->pb_link = ch->pc_bus_gbs;
     const char *e = getenv("COLI_CUDA_CHAIN_POOL_BUS");
+    ch->pb_fix = e && *e && atof(e) > 0;   /* a share asked for: the CPU's path takes it */
     if (!ch->pool_cpu || ch->i4_pool || ch->pd_mode != 0 || coli_cuda_device_integrated(ch->dev) || (e && *e && atof(e) <= 0)) return;
     if (e && *e) ch->pb_num = q38cc_pb_num_of(atof(e) > 1 ? 1 : atof(e));
     else if (ch->pb_link > 0) {
@@ -3765,6 +3819,17 @@ static void q38cc_heat_prompt(Q38CChain *ch, Model *m) {
     for (size_t j = 0; j < (size_t)m->c.layers * m->c.experts; j++) ch->heat[j] >>= sh;
 }
 /* COLI_CUDA_CHAIN_PROMOTE_PARTIAL=0: promotions only where the host pool holds every expert (as before) */
+/* The experts the card leaves that a pool may lack and still keep the card's set and its swaps (q38cc_swap_init), not
+ * the SSD's regime: one in COLI_CUDA_CHAIN_POOL_NEAR (32; 0: none). The pool takes the history's most used first, so
+ * those it lacks are the coldest, and the host reads them from the RAM cache or the file as it does an expert the
+ * mirrors put out. A RAM a few hundred MB short of every one (8095 of 8118 pooled) took the SSD's regime, its
+ * promotions from the file and no swaps: an 8 GB card, Qwen4-35B-A3B IQ3_XXS, decode 91-104 tok/s against 114-117. */
+#define Q38CC_POOL_NEAR 32
+static int q38cc_pool_near(int left) {
+    const char *e = getenv("COLI_CUDA_CHAIN_POOL_NEAR");
+    const int d = e && *e ? atoi(e) : Q38CC_POOL_NEAR;
+    return d > 0 ? left / d : 0;
+}
 static int q38cc_promote_partial_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_PARTIAL"); on = !(e && *e == '0'); }
@@ -4331,6 +4396,19 @@ static double q38cc_cpu_probe(Q38CChain *ch, Model *m, int i, const int *ex, int
 static void q38cc_srv_up(Q38CChain *ch, Model *m);
 static void q38cc_head_pool(Q38CChain *ch, Model *m);
 static int q38cc_ms_on(void);
+/* what the plan keeps for the system on a card that shares the host's memory (resource_plan.py's UNIFIED_SYSTEM_*:
+ * 4 GiB, or 4% of the memory if more), in bytes; the RAM caches stop growing there too (q38_cache_grow_ok), the
+ * prefix store's budget kept as well (it fills after them): sized past the pool's guess of their growth (a top-k wave
+ * a layer) they took the rest a step at a time, the memory available down to 1 GB, then 2 GB with the store filling
+ * after them */
+static double q38cc_unified_floor(Model *m) {
+    double total_gb = 0, now_gb = 0;
+    compat_meminfo_gb(&total_gb, &now_gb);
+    const double GiB = 1073741824.0, keep = total_gb * 0.04e9 > 4.0 * GiB ? total_gb * 0.04e9 : 4.0 * GiB;
+    const double brake = keep + (double)q38_ps_plan(m);
+    if (brake / 1e9 > g_q38_ram_floor_gb) g_q38_ram_floor_gb = brake / 1e9;
+    return keep;
+}
 static void q38cc_pool_init(Model *m) {
     Q38CChain *ch = q38cc_of(m);
     const char *on = getenv("COLI_CUDA_CHAIN_POOL"), *gbs = getenv("COLI_CUDA_CHAIN_POOL_GB");
@@ -4346,7 +4424,15 @@ static void q38cc_pool_init(Model *m) {
      * COLI_CUDA_CHAIN_POOL=1 makes one there anyway */
     if (q38cc_late_want(ch) && !(on && *on == '1')) {
         fprintf(stderr, "[chain] qwen38: no host pool: this card reads the experts in the RAM cache where they are "
-                        "(COLI_CUDA_CHAIN_POOL=1: a pool anyway)\n");
+                        "(" COLI_GPU_SW "_CHAIN_POOL=1: a pool anyway)\n");
+        /* with no pool still what the pool's path does first on a card that shares the memory: the drafter's rows and
+         * cache taken now, and the floor the RAM caches stop growing at raised to what the system keeps (#3428; the
+         * floor stayed at 1 GB on a GB10). q38cc_late_load checks every slot, so the smaller caps this gives are safe */
+        if (q38cc_df(m) && !df_reserve(&g_q38_df, ch->rows, m->kv_cap)) {
+            fprintf(stderr, "[dflash] memory for the drafter's rows and cache refused: drafts off\n");
+            cc_finish(); df_free(&g_q38_df);
+        }
+        q38cc_unified_floor(m);
         return;
     }
     Cfg *c = &m->c; int L = c->layers, E = c->experts;
@@ -4486,17 +4572,7 @@ static void q38cc_pool_init(Model *m) {
      * system there (resource_plan.py's UNIFIED_SYSTEM_*: 4 GiB, or 4% of the memory if more) on top of the 4 GiB: its
      * tier is out of the same RAM already, and the 4 GiB alone went to the page cache and the RAM cache (Qwen3.8-
      * Flash-Next Q6 on a GB10: a 19.25 GiB pool after an 87.5 GB tier, the system left 0 GB) */
-    if (coli_cuda_device_integrated(ch->dev)) {
-        double total_gb = 0, now_gb = 0;
-        compat_meminfo_gb(&total_gb, &now_gb);
-        const double keep = total_gb * 0.04e9 > 4.0 * GiB ? total_gb * 0.04e9 : 4.0 * GiB;
-        floor_b += keep;
-        /* and the RAM caches stop growing there too (q38_cache_grow_ok), the prefix store's budget kept as well (it
-         * fills after them): sized past this pool's guess of their growth (a top-k wave a layer) they took the rest a
-         * step at a time, the memory available down to 1 GB, then 2 GB with the store filling after them */
-        const double brake = keep + (double)q38_ps_plan(m);
-        if (brake / 1e9 > g_q38_ram_floor_gb) g_q38_ram_floor_gb = brake / 1e9;
-    }
+    if (coli_cuda_device_integrated(ch->dev)) floor_b += q38cc_unified_floor(m);
     const double grow_use = (avail_b - floor_b - later >= left_b) ? 0.0 : grow;
     double want = gbs && *gbs ? atof(gbs) * GiB : avail_b - floor_b - grow_use - later;
     size_t blk = (size_t)256 << 20;
@@ -4548,7 +4624,7 @@ static void q38cc_pool_init(Model *m) {
     }
     if (per < 1 || fit < 1) {
         fprintf(stderr, "[chain] qwen38: no RAM for a host pool (%.1f GiB free less %.1f GiB, the RAM cache's %.1f GiB to come "
-                        "and the serve's KV and state, %.1f GiB; COLI_CUDA_CHAIN_POOL_GB sets it)\n",
+                        "and the serve's KV and state, %.1f GiB; " COLI_GPU_SW "_CHAIN_POOL_GB sets it)\n",
                 avail_b / GiB, floor_b / GiB, grow_use / GiB, later / GiB);
         if (!i4 && q38cc_ms_on() && left > 0) {
             const size_t stage_max = Q38CC_PROMPT_STAGE + qt_stage_extra();
@@ -4637,7 +4713,7 @@ static void q38cc_pool_init(Model *m) {
     double ta = now_s();
     #pragma omp parallel for schedule(dynamic, 4)
     for (int k = 0; k < (int)fit; k++) {
-        if (i4) { q38_x4_read(m, hot[k].i, hot[k].e, (void *)q38cc_pool_hptr(ch, k), m->x4->record_bytes, "pread Qwen3.8 int4 expert (CUDA host pool)"); continue; }
+        if (i4) { q38_x4_read(m, hot[k].i, hot[k].e, (void *)q38cc_pool_hptr(ch, k), m->x4->record_bytes, "pread Qwen3.8 int4 expert (" COLI_GPU_W " host pool)"); continue; }
         const gguf_tensor *t[3]; q38_gg_expert_tensors(m, hot[k].i, t);
         int64_t gb, db; q38cc_pool_types(m, hot[k].i, &gb, &db);
         char *dst = (char *)q38cc_pool_hptr(ch, k);
@@ -4729,12 +4805,12 @@ static void q38cc_pool_init(Model *m) {
     if (ch->srv && !ch->hd_tab) q38cc_head_pool(ch, m);
     if (ch->pool_n == all && full)
         fprintf(stderr, "[chain] qwen38: host pool, every expert (the %d the card leaves and its own %d) in %.2f GiB of page-locked RAM "
-                        "the device reads over the bus (%.1f s to allocate, %.1f s to read; COLI_CUDA_CHAIN_POOL=0 off)\n",
+                        "the device reads over the bus (%.1f s to allocate, %.1f s to read; " COLI_GPU_SW "_CHAIN_POOL=0 off)\n",
                 left, on_card, pool_b / GiB, ta - t0, now_s() - ta);
     else
         fprintf(stderr, "[chain] qwen38: host pool, %d of the %d experts the card leaves in %.2f GiB of page-locked RAM the device "
-                        "reads over the bus, the history's most used first (%.1f s to allocate, %.1f s to read; COLI_CUDA_CHAIN_POOL=0 off, "
-                        "COLI_CUDA_CHAIN_POOL_GB sets it)\n",
+                        "reads over the bus, the history's most used first (%.1f s to allocate, %.1f s to read; " COLI_GPU_SW "_CHAIN_POOL=0 off, "
+                        COLI_GPU_SW "_CHAIN_POOL_GB sets it)\n",
                 ch->pool_n, left, pool_b / GiB, ta - t0, now_s() - ta);
     if (ch->ln_nb > 0)
         fprintf(stderr, "[chain] qwen38: %lld of the pool's experts (%d blocks of 256 MiB) in RAM the conversation's K/V takes later "
@@ -4746,7 +4822,7 @@ static void q38cc_pool_init(Model *m) {
     { const char *e = getenv("COLI_CUDA_CHAIN_HOST_SKIP"); if (e && *e == '0') ch->dm_skip_on = 0; }
     if (ch->pool_cpu && ch->pd_mode == 0)
         fprintf(stderr, "[chain] qwen38: a decode step's pooled experts on the CPU or read by the device over the bus, whichever "
-                        "the first decode steps measure faster (COLI_CUDA_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n");
+                        "the first decode steps measure faster (" COLI_GPU_SW "_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n");
     if (ch->dm_stage) {
         int pmin = q38cc_stage_cap(ch, 0), pmax = pmin;
         for (int i = 1; i < L; i++) { int q = q38cc_stage_cap(ch, i); if (q < pmin) pmin = q; if (q > pmax) pmax = q; }
@@ -4759,7 +4835,7 @@ static void q38cc_pool_init(Model *m) {
         const double rows = Q38CC_PC_BUS * ch->pc_stage_bytes / ch->pc_bus_gbs / 1e6 / slot_ms;
         fprintf(stderr, "[chain] qwen38: a prompt's pooled experts on the CPU where that takes at most %.1f times their copy (%.2f GB "
                         "a chunk at %.1f GB/s; %.1f us a slot on the CPU's %d threads, %.1f %% of the routes to the pool by the history): "
-                        "prompts of up to about %d rows (COLI_CUDA_CHAIN_POOL_CPU_ROWS=%d at most, 0 off)\n",
+                        "prompts of up to about %d rows (" COLI_GPU_SW "_CHAIN_POOL_CPU_ROWS=%d at most, 0 off)\n",
                 Q38CC_PC_BUS, ch->pc_stage_bytes / 1e9, ch->pc_bus_gbs, ch->pc_slot_us, q38cc_pg_threads(), 100.0 * ch->pc_frac0,
                 rows < q38cc_pc_rows() ? (int)rows : q38cc_pc_rows(), q38cc_pc_rows());
     }
@@ -4769,9 +4845,15 @@ static void q38cc_pool_init(Model *m) {
      * holds every one of them but not the card's own (a RAM cap the card's set leaves room in) keeps the card's
      * set: a promotion there put out an expert RAM held nowhere else, which the file then gave back (an RTX 5090,
      * Qwen3.8 IQ1_M at --ram 16: 1671 of 1671 pooled, 0.3-1.4 GB read a request, decode 15-55% slower) */
-    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 && ch->pool_n >= left) {
-        fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
-                        "promotions from the file\n", ch->pool_n);
+    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 &&
+             ch->pool_n >= left - q38cc_pool_near(left)) {
+        if (ch->pool_n >= left)
+            fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
+                            "promotions from the file\n", ch->pool_n);
+        else
+            fprintf(stderr, "[chain] qwen38: the host pool holds %d of the %d experts the card leaves, the history's coldest out "
+                            "(" COLI_GPU_SW "_CHAIN_POOL_NEAR): the card keeps its set, no promotions from the file; the host reads the "
+                            "others\n", ch->pool_n, left);
         /* mirrors that start below the context's (q38cc_reserve_planned) grow from the experts' arena, which is the
          * chain's only once it owns the slots: without them a 12564-token prompt found the mirrors' growth refused
          * and took the per-matrix path (12 GiB free on the card, 19 GB of RAM: 205 s, decode 11 tok/s after it).
@@ -4794,7 +4876,7 @@ static void q38cc_pool_init(Model *m) {
             ch->pr_nslots = nr; ch->pr_slot_bytes = mx; ch->promo_partial = 1;
             if (q38cc_promote_init(ch, m))
                 fprintf(stderr, "[chain] qwen38: promotions with %d of the %d experts the card leaves in the pool: the others come up from "
-                                "the file (%d places of %.2f MiB in page-locked RAM; COLI_CUDA_CHAIN_PROMOTE_PARTIAL=0: none)\n",
+                                "the file (%d places of %.2f MiB in page-locked RAM; " COLI_GPU_SW "_CHAIN_PROMOTE_PARTIAL=0: none)\n",
                         ch->pool_n, left, nr, mx / 1048576.0);
             else { ch->promo_partial = 0; ch->pr_nslots = 0; cc_free(ch->pr_stage); ch->pr_stage = NULL; }
         }
@@ -4862,7 +4944,7 @@ static int q38cc_stage_table(Q38CChain *ch, Model *m);
  * sum, the experts' table */
 static int q38la_on(void);
 /* the late path (late_on): a card that reads host addresses as they are and shares the host's memory, a GGUF's experts
- * (the RAM cache holds their rows as the file has them; q38cc_late_publish checks each); COLI_CUDA_CHAIN_LATE=0 off.
+ * (the RAM cache holds their rows as the file has them; q38cc_late_load checks each); COLI_CUDA_CHAIN_LATE=0 off.
  * Qwen3.8-Flash-Next Q6 on a GB10 computed 32 missed experts a token on the CPU at 868 us each; the device reads
  * one there in about 31 us (163 GB/s of malloc'd memory) */
 static int q38cc_late_want(Q38CChain *ch) {
@@ -4887,7 +4969,7 @@ static int q38cc_dm_begin(Q38CChain *ch, Model *m, int n) {
     Cfg *c = &m->c; int L = c->layers, E = c->experts, K = c->topk;
     size_t ne = (size_t)L * E;
     if (n <= Q38CC_DM_ROWS) q38cc_loan_check(ch, m, n);   /* a decode step's; a prompt's once, as its forward starts */
-    const int pbw = n <= Q38CC_DM_ROWS ? ch->pb_num : 0;   /* the bus's share of the pooled experts: a decode step's only */
+    const int pbw = n <= Q38CC_DM_ROWS && ch->pb_use ? ch->pb_num : 0;   /* the bus's share of the pooled experts: a decode step's only, where its path takes it */
     if (!ch->late_prev && ch->dm_late && cc_ptr(ch->dm_late)) {
         ch->late_prev = (int *)malloc((size_t)L * Q38CC_LATE_MAX * sizeof(int)); ch->late_prevn = (int *)calloc((size_t)L, sizeof(int));
         ch->late_dirty = (int *)malloc((size_t)L * sizeof(int)); ch->late_ndirty = 0;
@@ -4895,7 +4977,7 @@ static int q38cc_dm_begin(Q38CChain *ch, Model *m, int n) {
             memset(cc_ptr(ch->dm_late), 0, ne * sizeof(CcExpert));
             ch->late_on = 1;
             fprintf(stderr, "[chain] qwen38: a decode step's missed experts on the device too, read from the RAM cache where "
-                            "they are (this card reads host memory; COLI_CUDA_CHAIN_LATE=0: the CPU's)\n");
+                            "they are (this card reads host memory; " COLI_GPU_SW "_CHAIN_LATE=0: the CPU's)\n");
         }
     }
     if (!ch->dm_host) {
@@ -5262,7 +5344,7 @@ static int q38cc_dm_sum(Q38CChain *ch, Model *m, int i, int n, unsigned v, CcBuf
                           : cc_wait_host(ch->dm_hfl, 0, v));
     CcBuf *hy = ch->dm_hy;
     if (ok && v && ch->late_on && hid == ch->dm_hid && !lay_S && n <= Q38CC_DM_ROWS) {
-        /* the experts the host read for the device (q38cc_late_publish): dm_hy2 = the host's row + theirs, the misses
+        /* the experts the host read for the device (q38cc_late_pick, q38cc_late_load): dm_hy2 = the host's row + theirs, the misses
          * first as on the CPU's path; then the card's slots on top */
         CcMoe ml = ms; ml.parts = 3;
         ok = cc_moe_xq(ch->dm_late, ch->mixed, NULL, ch->dm_ids, ch->dm_w, hid, ch->dm_hy2, ch->dm_hy, &ml);
@@ -6126,50 +6208,71 @@ static void q38cc_late_clear(Q38CChain *ch, int E) {
     }
     ch->late_ndirty = 0;
 }
-/* a decode step's missed slots of layer i (dm_dev 0): their experts into the RAM cache (in parallel where the cache
- * holds the step's, q38_expert_get_batch), the rows' addresses into dm_late for the device; a slot whose expert is not
- * there in the file's form stays the host's. Returns the slots left to the host. */
-static int q38cc_late_publish(Q38CChain *ch, Model *m, int i, int n, const int *ids) {
+/* The late path in two halves around the host's share (#3428). The device reads the published rows only after the
+ * host's word (q38cc_dm_sum), so the host's own reads come first and cannot recycle a published slot; the published
+ * experts are at most the layer cache's cap, so each has a slot of its own, and every slot is checked to hold its
+ * expert before any row is published.
+ * q38cc_late_pick: a decode step's missed slots of layer i (dm_dev 0) whose experts the device will take, marked
+ * dm_dev (mark[a] = 1); ex/ne their experts. Returns the slots left to the host. */
+static int q38cc_late_pick(Q38CChain *ch, Model *m, int i, int n, const int *ids, int *ex, int *ne_out, uint8_t *mark) {
     Cfg *c = &m->c; const int E = c->experts, K = c->topk, H = c->hidden, I = c->inter;
-    int left = 0, fg, fd;
+    int left = 0, fg, fd, ne = 0;
+    *ne_out = 0;
+    memset(mark, 0, (size_t)n * K);
     for (int a = 0; a < n * K; a++) left += !ch->dm_dev[a];
     if (!qt_chain_layer_format(i, &fg, &fd) || fg < 100 || fd < 100 ||
         gq_row_bytes(fg - 100, H) % 4 || gq_row_bytes(fd - 100, I) % 4) return left;
-    const double t0 = now_s();
-    int ex[Q38CC_LATE_MAX], ne = 0;
+    LCache *lc = &m->cache[i];
+    q38_cache_grow_ok(lc);   /* low RAM freezes the cap before the step is sized against it */
+    const int most = lc->cap < Q38CC_LATE_MAX ? lc->cap : Q38CC_LATE_MAX;
     for (int a = 0; a < n * K; a++) {
         const int e = ids[a];
         if (ch->dm_dev[a] || e < 0 || e >= E) continue;
         int seen = 0;
         for (int j = 0; j < ne && !seen; j++) seen = ex[j] == e;
-        if (!seen && ne < Q38CC_LATE_MAX) ex[ne++] = e;
-    }
-    Slot *sel[Q38CC_LATE_MAX];
-    if (!(ne >= 2 && q38_expert_get_batch(m, i, ex, ne, sel)))
-        for (int j = 0; j < ne; j++) sel[j] = q38_expert_get(m, i, ex[j]);
-    CcExpert *lt = (CcExpert *)cc_ptr(ch->dm_late) + (size_t)i * E;
-    int *prev = ch->late_prev + (size_t)i * Q38CC_LATE_MAX;
-    int put[Q38CC_LATE_MAX];
-    for (int j = 0; j < ne; j++) {
-        const Slot *sl = sel[j];
-        put[j] = sl && sl->gate.kind == Q38_WEIGHT_GGML && sl->up.kind == Q38_WEIGHT_GGML && sl->down.kind == Q38_WEIGHT_GGML &&
-                 sl->gate.gq_type == fg - 100 && sl->up.gq_type == fg - 100 && sl->down.gq_type == fd - 100 &&
-                 sl->gate.data && sl->up.data && sl->down.data;
-        if (!put[j]) continue;
-        CcExpert x = {sl->gate.data, sl->up.data, sl->down.data, NULL, NULL, NULL, 0, 0};
-        if (!ch->late_prevn[i]) ch->late_dirty[ch->late_ndirty++] = i;
-        lt[ex[j]] = x;
-        prev[ch->late_prevn[i]++] = ex[j];
+        if (!seen && ne < most) ex[ne++] = e;
     }
     left = 0;
     for (int a = 0; a < n * K; a++) {
         if (ch->dm_dev[a]) continue;
         int on = 0;
-        for (int j = 0; j < ne && !on; j++) on = ex[j] == ids[a] && put[j];
-        if (on) { ch->dm_dev[a] = 1; ch->late_slots++; ch->dm_pairs--; } else { left++; ch->late_left++; }
+        for (int j = 0; j < ne && !on; j++) on = ex[j] == ids[a];
+        if (on) { ch->dm_dev[a] = 1; mark[a] = 1; ch->late_slots++; ch->dm_pairs--; } else { left++; ch->late_left++; }
+    }
+    *ne_out = ne;
+    return left;
+}
+/* q38cc_late_load: after the host's share, the picked experts into the RAM cache (in parallel where the cache holds
+ * the step's, q38_expert_get_batch) and the rows' addresses into dm_late for the device. 0 when a slot does not hold
+ * its expert in the file's form: then nothing is published, and the caller gives the marked slots back to the host. */
+static int q38cc_late_load(Q38CChain *ch, Model *m, int i, const int *ex, int ne) {
+    Cfg *c = &m->c; const int E = c->experts;
+    int fg, fd;
+    if (!ne) return 1;
+    const double t0 = now_s();
+    if (!qt_chain_layer_format(i, &fg, &fd)) return 0;
+    Slot *sel[Q38CC_LATE_MAX];
+    if (!(ne >= 2 && q38_expert_get_batch(m, i, ex, ne, sel)))
+        for (int j = 0; j < ne; j++) sel[j] = q38_expert_get(m, i, ex[j]);
+    int ok = 1;
+    for (int j = 0; j < ne && ok; j++) {   /* after every load: a later one may have taken an earlier one's slot */
+        const Slot *sl = sel[j];
+        ok = sl && sl->eid == ex[j] && sl->gate.kind == Q38_WEIGHT_GGML && sl->up.kind == Q38_WEIGHT_GGML &&
+             sl->down.kind == Q38_WEIGHT_GGML && sl->gate.gq_type == fg - 100 && sl->up.gq_type == fg - 100 &&
+             sl->down.gq_type == fd - 100 && sl->gate.data && sl->up.data && sl->down.data;
+    }
+    if (ok) {
+        CcExpert *lt = (CcExpert *)cc_ptr(ch->dm_late) + (size_t)i * E;
+        int *prev = ch->late_prev + (size_t)i * Q38CC_LATE_MAX;
+        for (int j = 0; j < ne; j++) {
+            CcExpert x = {sel[j]->gate.data, sel[j]->up.data, sel[j]->down.data, NULL, NULL, NULL, 0, 0};
+            if (!ch->late_prevn[i]) ch->late_dirty[ch->late_ndirty++] = i;
+            lt[ex[j]] = x;
+            prev[ch->late_prevn[i]++] = ex[j];
+        }
     }
     ch->late_ms += (now_s() - t0) * 1e3;
-    return left;
+    return ok;
 }
 static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk;
@@ -6234,11 +6337,21 @@ static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     /* the device waits for the word wherever a route has no table entry (q38cc_dm_skips): a step whose misses were handed
      * to the device (the late path) still sends it */
     const int had_miss = nmiss;
-    if (ch->late_on && !big && nmiss) nmiss = q38cc_late_publish(ch, m, i, n, ids);   /* the device's, from the RAM cache */
+    int lex[Q38CC_LATE_MAX], lne = 0;
+    uint8_t lmark[Q38CC_LATE_MAX];
+    if (ch->late_on && !big && nmiss && n * K <= Q38CC_LATE_MAX) nmiss = q38cc_late_pick(ch, m, i, n, ids, lex, &lne, lmark);   /* the device's, from the RAM cache */
     if (!npc && !had_miss && q38cc_dm_skips(ch, n, 0)) { ch->dm_skip++; ch->dm_spin_ms += (t1 - t0) * 1e3; return 1; }   /* the device went on */
     if (nmiss && !q38_moe_decode_grouped(m, &m->L[i], i, x, n, ch->host_routed, NULL, 1, 0, ids, w, ch->dm_dev)) {
         fprintf(stderr, "[chain] qwen38: the host's step refused layer %d's experts\n", i);
         return 0;
+    }
+    if (lne && !q38cc_late_load(ch, m, i, lex, lne)) {   /* a slot without its expert: the picked slots are the host's again */
+        for (int a = 0; a < n * K; a++)
+            if (lmark[a]) { ch->dm_dev[a] = 0; ch->late_slots--; ch->dm_pairs++; ch->late_left++; nmiss++; }
+        if (!q38_moe_decode_grouped(m, &m->L[i], i, x, n, ch->host_routed, NULL, 1, 0, ids, w, ch->dm_dev)) {
+            fprintf(stderr, "[chain] qwen38: the host's step refused layer %d's experts\n", i);
+            return 0;
+        }
     }
     if (!nmiss) memset(ch->host_routed, 0, (size_t)n * H * sizeof(float));
     if (npc && big) {   /* a prompt chunk's, by expert */
@@ -6764,7 +6877,7 @@ static int q38cc_hs_up(void) {
         g_q38cc_hs_state = -1;
         pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
         if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
-        fprintf(stderr, "[chain] qwen38: a hybrid step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
+        fprintf(stderr, "[chain] qwen38: a hybrid step's host shares on %s (" COLI_GPU_SW "_CHAIN_HOST_THREAD=0: the recording thread's)\n",
                 g_q38cc_hs_state == 1 ? "a thread of their own" : "the recording thread (its thread did not start)");
     }
     return g_q38cc_hs_state == 1;
@@ -6860,7 +6973,7 @@ static void q38cc_srv_up(Q38CChain *ch, Model *m) {
         return;
     }
     if (ch->i4_pool) memcpy(ch->srv->i4o, ch->i4_off, sizeof ch->srv->i4o);   /* before any job: a post is a release */
-    fprintf(stderr, "[chain] qwen38: the pool's server: %d threads for a decode step's pooled experts (COLI_CUDA_CHAIN_SERVE_THREADS=0: "
+    fprintf(stderr, "[chain] qwen38: the pool's server: %d threads for a decode step's pooled experts (" COLI_GPU_SW "_CHAIN_SERVE_THREADS=0: "
                     "the recording thread's)\n", ch->srv->started);
 }
 /* One pass of a block's Q2_0 search: v = s x, its code q = round(v id) within -1..2, the sums of v q and
@@ -7011,7 +7124,7 @@ static int q38cc_head_card(Q38CChain *ch, Model *m) {
         return 0;
     }
     fprintf(stderr, "[chain] qwen38: the MTP head's %d routed experts on the card in %s (%.2f GiB, from %s in %.1f s; "
-                    "COLI_CUDA_CHAIN_MTP_CARD=0: in RAM, =q2: in Q2_0)\n", E, gq_type_name(ch->hd_fmt - 100), (double)E * stride / 1073741824.0, from, now_s() - t0);
+                    COLI_GPU_SW "_CHAIN_MTP_CARD=0: in RAM, =q2: in Q2_0)\n", E, gq_type_name(ch->hd_fmt - 100), (double)E * stride / 1073741824.0, from, now_s() - t0);
     return 1;
 }
 static void q38cc_head_card_free(Model *m) {
@@ -7058,7 +7171,7 @@ static void q38cc_head_pool(Q38CChain *ch, Model *m) {
     __sync_synchronize();
     ch->hd_base = base;
     fprintf(stderr, "[chain] qwen38: the MTP head's %d routed experts (%s) in %.2f GiB of RAM for the pool's server, read in %.1f s "
-                    "(COLI_CUDA_CHAIN_MTP_POOL=0: the host's step)\n", E, gq_type_name(tg), (double)E * stride / 1073741824.0, now_s() - t0);
+                    "(" COLI_GPU_SW "_CHAIN_MTP_POOL=0: the host's step)\n", E, gq_type_name(tg), (double)E * stride / 1073741824.0, now_s() - t0);
 }
 static Q38CCSrv *q38cc_srv_of(Q38CChain *ch, Model *m, int n) {
     if (!ch->srv || n > Q38CC_DM_ROWS || !q38cc_pc_step(ch, n) || m->c.layers > Q38CC_SRV_RING) return NULL;
@@ -7902,6 +8015,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                     if (pe2) ch->emb = k & 1 ? ch->emb2 : emb0;
                 }
                 if (!q38cc_frame_begin(ch)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; ch->emb = emb0; free(cs_all); return q38cc_lm_stop(ch, __LINE__, i); }
+                ch->csd_n = 0;
                 if (half) memcpy(cc_ptr(ch->cs), cs_all + (size_t)c0 * half * 2, (size_t)n * half * 2 * sizeof(float));
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;   /* the chunk's streams where they wait, in place */
                 int ok = 1;
@@ -8290,7 +8404,7 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
         q38cc_lane_use(ch, k);
         if (half) {
             const float *den = q38cc_rope_den(c, half);
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             for (int s = 0; s < nl[k]; s++) for (int j = 0; j < half; j++) {
                 float ang = q38_rope_at(m, pl[k] + s, j) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
@@ -8347,7 +8461,7 @@ static int q38cc_greedy_ok(Model *m, int S, int nlogits) {
     const int on = !(e && *e == '0');
     const Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
     const int max_s = m->mux_rows ? 16 : Q38_SPEC_ROWS;
-    return on && m->greedy_out && ch && ch->ok && !ch->failed && S <= max_s && nlogits >= 1 && nlogits <= S &&
+    return on && m->greedy_out && ch && ch->ok && !ch->failed && !ch->park && S <= max_s && nlogits >= 1 && nlogits <= S &&
            S <= q38cc_rows_for_card(ch->dev) && cc_pick_rows_ready();
 }
 /* A server's first long prompt grew the chain's buffers to a chunk's rows on its way: page-locked
@@ -8362,16 +8476,30 @@ static void q38cc_prewarm(Model *m) {
     if (!ch || !ch->ok || ch->failed || cc_lost()) return;
     Cfg *c = &m->c; const int CH = q38cc_rows_for_card(ch->dev), W = c->hc_width, H = c->hidden, C = c->hc_count;
     const double t0 = now_s();
-    int ok = q38cc_mirror(ch, m, 0) && q38cc_kvq_bufs(ch, m, CH, CH) && q38cc_scratch(ch, m, CH);
-    if (ok && m->mtp) ok = cc_reserve(&ch->hypd, (size_t)CH * W * 4, CC_DOWN);   /* q38cc_forward's want_streams */
-    if (ok && ch->dm_on && c->experts > 0) ok = q38cc_dm_bufs(ch, m);
-    if (ok && ch->mtp_on && m->mtp) ok = cc_reserve(&ch->fin, (size_t)CH * H * 4, CC_UP) && cc_reserve(&ch->ones, (size_t)CH * C * 4, CC_DEV);
-    if (ok) ok = cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN);
+    /* each asked for in turn, so that a refusal names it (#3553: an overcommitted 8 GB card said only that "a chunk's
+     * buffers" were not reserved, and its first request then found the card's memory refused) */
+    const char *what = NULL;
+    if (!q38cc_mirror(ch, m, 0)) what = "the K/V mirrors";
+    else if (!q38cc_kvq_bufs(ch, m, CH, CH)) what = "the 4-bit K/V's float16 reads";
+    else if (!q38cc_scratch(ch, m, CH)) what = "a chunk's buffers";
+    else if (m->mtp && !cc_reserve(&ch->hypd, (size_t)CH * W * 4, CC_DOWN)) what = "the streams' rows";   /* q38cc_forward's want_streams */
+    else if (ch->dm_on && c->experts > 0 && !q38cc_dm_bufs(ch, m)) what = "the routed experts' frame buffers";
+    else if (ch->mtp_on && m->mtp && !(cc_reserve(&ch->fin, (size_t)CH * H * 4, CC_UP) && cc_reserve(&ch->ones, (size_t)CH * C * 4, CC_DEV)))
+        what = "the MTP head's rows";
+    else if (!cc_reserve(&ch->ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) what = "a prompt's end snapshot";
+    const int ok = !what;
     /* a pool that holds a part of the experts: a long prompt's layers will be hybrid, and its missed experts' bounce
      * (the staging's size in page-locked RAM) took 0.2 s of the first such prompt */
     if (ok && ch->promo_partial && ch->dm_stage && q38cc_lmh_on() && q38cc_ms_on() && cc_fetch_ready()) (void)q38cc_ms_ready(ch, m);
     const int loaded = ok && cc_preload();
-    if (!ok) { fprintf(stderr, "[chain] qwen38: a chunk's buffers not reserved before the first request; its prompt grows them\n"); return; }
+    if (!ok) {
+        size_t fr = 0, tot = 0;
+        if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
+        fprintf(stderr, "[chain] qwen38: memory for %s refused before the first request (a %d-row chunk, %.0f MiB free on the "
+                        "card); the first prompt asks again, and a card this full may leave the chain's requests to the "
+                        "per-matrix path (a lower --vram or --ctx leaves it room)\n", what, CH, fr / 1048576.0);
+        return;
+    }
     fprintf(stderr, "[chain] qwen38: a %d-row chunk's buffers reserved%s before the first request (%.0f ms)\n", CH,
             loaded ? " and the backend's kernels loaded" : "", (now_s() - t0) * 1e3);
 }
@@ -8393,52 +8521,99 @@ static void q38cc_prewarm(Model *m) {
 #define Q38CC_PD_MAX 512
 #define Q38CC_PD_EVERY 4096
 #define Q38CC_PD_MARGIN 0.02
+/* a path whose mean over Q38CC_PD_EARLY steps of a row count is Q38CC_PD_DROP times another's is measured no more
+ * in the round: each slow path's steps cost the decode (six E-cores of an i5-13500 beside an 8 GB card: 35 ms a
+ * step with the CPU's, 30 shared, 17 over the bus; measuring all three to Q38CC_PD_N steps took warm2 from 84.7 to
+ * 69.0 tok/s) */
+#define Q38CC_PD_EARLY 8
+#define Q38CC_PD_DROP 1.3
 _Static_assert(Q38CC_DM_ROWS < 16, "pd_t holds a time a row count up to 15");
-/* this forward's path: pd_now, and cc_moe's staging (the pool's in a step over the bus) */
-static void q38cc_pd_set(Q38CChain *ch, int bus) {
-    ch->pd_now = bus;
+/* this forward's path: pd_now, pb_use, and cc_moe's staging (the pool's in a step over the bus). Path 2, the
+ * CPU's with the bus's share of the pooled experts (q38cc_pb_*), is measured as a path of its own: beside six
+ * P-cores (i5-13500, an 8 GB card emulated, Qwen4-35B-A3B IQ3_XXS) the share at 0.20 made the CPU's step 19.8 ms
+ * against 13.8 without it, so the measure took the bus's (19.3) and decoded 74-89 tok/s instead of 112-119 */
+static void q38cc_pd_set(Q38CChain *ch, int path) {
+    const int bus = path == 1;
+    ch->pd_now = bus; ch->pb_use = path == 2 || (path == 0 && ch->pb_fix);
     const int want = bus && ch->pool_stage;
     if (want != ch->pd_stg && cc_moe_stage(want ? ch->pool_stage : NULL, want ? ch->pd_st_slot : 0, want ? ch->pd_st_n : 0)) ch->pd_stg = want;
 }
-/* a forward of S rows: 0 the CPU's, 1 the bus's, -1 not a measured decode step */
+/* the paths measured: the share's too where there is one, and it is not asked for */
+static int q38cc_pd_paths(const Q38CChain *ch) { return ch->pb_num > 0 && !ch->pb_fix ? 3 : 2; }
+/* a forward of S rows: 0 the CPU's, 1 the bus's, 2 the CPU's with the bus's share, -1 not a measured decode step */
 static int q38cc_pd_begin(Q38CChain *ch, int S) {
-    if (ch->pd_mode != 0 || !ch->pool_of) return -1;
+    if (ch->pd_mode != 0 || !ch->pool_of) { ch->pb_use = 1; return -1; }
     if (!ch->pool_cpu) { q38cc_pd_set(ch, 1); return -1; }   /* the decode table refused (q38cc_dm_begin): the bus's */
     if (S > Q38CC_DM_ROWS) { q38cc_pd_set(ch, 0); return -1; }
     if (ch->pd_dec && ch->pd_k >= ch->pd_next) {   /* the next round */
-        ch->pd_dec = 0; ch->pd_k0 = ch->pd_k;
+        ch->pd_dec = 0; ch->pd_k0 = ch->pd_k; ch->pd_drop = 0; ch->pd_turn = 0;
         memset(ch->pd_t, 0, sizeof ch->pd_t); memset(ch->pd_n, 0, sizeof ch->pd_n);
     }
-    const int bus = ch->pd_dec ? ch->pd_bus : (int)(((ch->pd_k - ch->pd_k0) / Q38CC_PD_BLK) & 1);
-    q38cc_pd_set(ch, bus);
-    return bus;
+    int path = ch->pd_dec ? (ch->pd_bus ? 1 : ch->pd_split ? 2 : 0) : -1;
+    if (path < 0) {   /* the paths still measured, Q38CC_PD_BLK steps each in turn */
+        int live[3], nl = 0;
+        for (int p = 0; p < q38cc_pd_paths(ch); p++) if (!(ch->pd_drop >> p & 1)) live[nl++] = p;
+        path = live[(ch->pd_turn++ / Q38CC_PD_BLK) % nl];
+    }
+    q38cc_pd_set(ch, path);
+    return path;
 }
-/* its end: the step's time (sec, 0 for none) on its path's books, the choice once both have enough */
+/* its end: the step's time (sec, 0 for none) on its path's books, the choice once every path has enough */
 static void q38cc_pd_end(Q38CChain *ch, int S, int pd, double sec) {
     if (pd < 0) return;
     q38cc_pd_set(ch, 0);
     ch->pd_k++;
     if (ch->pd_dec || sec <= 0) return;
     ch->pd_t[pd][S] += sec; ch->pd_n[pd][S]++;
-    int r = 0;
-    double cpu = 0, bus = 0, wt = 0;
-    for (int s = 1; s <= Q38CC_DM_ROWS && !r; s++)
-        if (ch->pd_n[0][s] >= Q38CC_PD_N && ch->pd_n[1][s] >= Q38CC_PD_N) { r = s; cpu = ch->pd_t[0][s] / ch->pd_n[0][s]; bus = ch->pd_t[1][s] / ch->pd_n[1][s]; }
+    const int np = q38cc_pd_paths(ch);
+    if (ch->pd_n[pd][S] >= Q38CC_PD_EARLY)   /* a slow path dropped, or this one */
+        for (int q = 0; q < np; q++) {
+            if (q == pd || (ch->pd_drop >> q & 1) || ch->pd_n[q][S] < Q38CC_PD_EARLY) continue;
+            const double a = ch->pd_t[pd][S] / ch->pd_n[pd][S], b = ch->pd_t[q][S] / ch->pd_n[q][S];
+            if (a > Q38CC_PD_DROP * b) { ch->pd_drop |= 1 << pd; break; }
+            if (b > Q38CC_PD_DROP * a) ch->pd_drop |= 1 << q;
+        }
+    int r = 0, nlive = 0;
+    double t[3] = {0, 0, 0}, wt = 0;
+    for (int p = 0; p < np; p++) nlive += !(ch->pd_drop >> p & 1);
+    for (int s = 1; s <= Q38CC_DM_ROWS && !r; s++) {   /* the row count every path still measured has enough of */
+        int p = 0;
+        while (p < np && ((ch->pd_drop >> p & 1) || ch->pd_n[p][s] >= Q38CC_PD_N)) p++;
+        if (p < np) continue;
+        r = s;
+        for (p = 0; p < np; p++) t[p] = ch->pd_n[p][s] ? ch->pd_t[p][s] / ch->pd_n[p][s] : 0;
+    }
+    if (!r && nlive == 1) {   /* one path left: its row count with the most steps, the others' means where they have them */
+        int lp = 0;
+        while (ch->pd_drop >> lp & 1) lp++;
+        for (int s = 1; s <= Q38CC_DM_ROWS; s++) if (ch->pd_n[lp][s] >= Q38CC_PD_EARLY && (!r || ch->pd_n[lp][s] > ch->pd_n[lp][r])) r = s;
+    }
+    if (r && nlive == 1) for (int p = 0; p < np; p++) t[p] = ch->pd_n[p][r] ? ch->pd_t[p][r] / ch->pd_n[p][r] : 0;
     if (!r) {
         if (ch->pd_k - ch->pd_k0 < Q38CC_PD_MAX) return;
         for (int s = 1; s <= Q38CC_DM_ROWS; s++) {
-            const int w = ch->pd_n[0][s] < ch->pd_n[1][s] ? ch->pd_n[0][s] : ch->pd_n[1][s];
-            if (w > 0) { cpu += w * ch->pd_t[0][s] / ch->pd_n[0][s]; bus += w * ch->pd_t[1][s] / ch->pd_n[1][s]; wt += w; }
+            int w = -1;
+            for (int p = 0; p < np; p++) if (!(ch->pd_drop >> p & 1) && (w < 0 || ch->pd_n[p][s] < w)) w = ch->pd_n[p][s];
+            if (w > 0) { for (int p = 0; p < np; p++) if (!(ch->pd_drop >> p & 1)) t[p] += w * ch->pd_t[p][s] / ch->pd_n[p][s]; wt += w; }
         }
-        if (wt > 0) { cpu /= wt; bus /= wt; }
+        if (wt > 0) for (int p = 0; p < np; p++) t[p] /= wt;
     }
-    const int was = ch->pd_rounds ? ch->pd_bus : -1;
-    ch->pd_bus = cpu > 0 && bus > 0 && bus < cpu * (1.0 - Q38CC_PD_MARGIN);
+    const int was = ch->pd_rounds ? (ch->pd_bus ? 1 : ch->pd_split ? 2 : 0) : -1;
+    const int d0 = ch->pd_drop & 1, d1 = ch->pd_drop >> 1 & 1, d2 = ch->pd_drop >> 2 & 1;
+    ch->pd_split = np > 2 && !d2 && t[2] > 0 && (d0 || (t[0] > 0 && t[2] < t[0] * (1.0 - Q38CC_PD_MARGIN)));   /* the share where it is measured faster */
+    const double cpu = ch->pd_split ? t[2] : t[0], bus = t[1];
+    ch->pd_bus = !d1 && bus > 0 && (d0 && (np < 3 || d2) ? 1 : cpu > 0 && bus < cpu * (1.0 - Q38CC_PD_MARGIN));
     ch->pd_dec = 1; ch->pd_next = ch->pd_k + Q38CC_PD_EVERY; ch->pd_rounds++;
-    ch->pd_ms[0] = cpu * 1e3; ch->pd_ms[1] = bus * 1e3; ch->pd_rows = r;
-    if (ch->pd_bus != was)
-        fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s: %.2f ms a step%s%.0d with the CPU's, %.2f over the bus\n",
-                ch->pd_bus ? "read by the device over the bus" : "on the CPU", cpu * 1e3, r ? " of " : "", r, bus * 1e3);
+    for (int p = 0; p < 3; p++) ch->pd_ms[p] = t[p] * 1e3;
+    ch->pd_rows = r;
+    const int now = ch->pd_bus ? 1 : ch->pd_split ? 2 : 0;
+    if (now != was) {
+        char sh[48] = "";
+        if (np > 2) snprintf(sh, sizeof sh, ", %.2f with %.2f of them over the bus", t[2] * 1e3, ch->pb_num / 256.0);
+        fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s: %.2f ms a step%s%.0d with the CPU's, %.2f over the bus%s\n",
+                now == 1 ? "read by the device over the bus" : now == 2 ? "shared between the CPU and the bus" : "on the CPU",
+                t[0] * 1e3, r ? " of " : "", r, bus * 1e3, sh);
+    }
 }
 /* Every layer for S rows. hyper_h: the rows' streams in, the final ones out when
  * want_streams; mixed_h (or NULL): every row's final mixed row, for the prefill
@@ -8930,6 +9105,29 @@ static void q38cc_mux_report(Model *m) {
             g_q38_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
             ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
 }
+/* A request after the chain stopped with the device alive (q38cc_recover): the chain again where the wait is over.
+ * The chain was off for the rest of the process, every later request on the per-matrix path, as after a lost
+ * device; the Vulkan chain has come back since q38c_retry. q38cc_recover left the state on the host and the CPU ran
+ * from there: the rows only the pages' codes held are decoded into the host's (q38cc_host_kv), the mirrors go back to
+ * the card's free memory and the next forward makes them from the host's rows as a parked conversation's are, the
+ * DeltaNet and PLE state go up with it. One conversation; a lost device, or frames that will not finish, stay as
+ * they are. 1: the chain is on again. */
+static int q38cc_retry(Model *m) {
+    Q38CChain *ch = q38cc_of(m);
+    if (g_cuda_chain || !ch || !ch->ok || !ch->failed || !g_q38cc_soft || ch->conv || g_q38_mux_slots > 1 || m->mux_rows) return 0;
+    if (cc_lost()) return 0;
+    if (--g_q38cc_wait > 0) return 0;
+    if (!cc_finish()) return 0;
+    q38cc_host_kv(m);
+    q38cc_mirror_free(ch, &m->c);
+    ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0;
+    ch->park = 0; ch->lz_h = NULL;
+    ch->failed = 0; g_cuda_chain = 1;
+    /* the RAM caches' slots q38cc_recover took back (q38cc_dm_caps_back), where every expert is on the card */
+    if (ch->dm_on && !q38cc_dm_able(ch, m)) { ch->dm_on = 0; q38cc_dm_recheck(m); }
+    fprintf(stderr, "[chain] qwen38: back on the card after its stop (%d so far); the state goes up from the host's\n", g_q38cc_soft);
+    return 1;
+}
 static int q38cc_lost_at;   /* the source line of the step's last failed op (the lost message names it) */
 static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlogits, float *hyper_h,
                          int want_streams, float *mixed_h, float *logit) {
@@ -8937,6 +9135,14 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     /* a multiplexed step only through q38cc_mux_step (its rows' places in ch->mx_conv) */
     if (!g_cuda_chain || (m->mux_rows && !(ch && ch->mx_rows))) return 0;
     if (!ch || !ch->ok || ch->failed) return 0;
+    /* the card refused this conversation's memory (below): its steps on the per-matrix path, until a forward from the
+     * start or of fewer positions than were refused (another conversation, or a prefix of this one) */
+    if (ch->park) {
+        if (pos_base > 0 && pos_base + S >= ch->park) return 0;
+        fprintf(stderr, "[chain] qwen38: a forward at position %d after %d positions were refused: the chain tries the card again\n",
+                pos_base, ch->park);
+        ch->park = 0;
+    }
     ch->lz_h = NULL;   /* hyper_all is this forward's from here on */
     q38cc_lend_back(ch, m);   /* and the arena's end the last prompt borrowed the experts' again */
     if (S > Q38CC_DM_ROWS) { if (ch->hp_rows < (1 << 30)) ch->hp_rows += S; }
@@ -8968,13 +9174,36 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         fprintf(stderr, "[chain] qwen38: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
     }
-    if ((!mx && !q38cc_mirror(ch, m, pos_base + S)) || !q38cc_kvq_bufs(ch, m, S, rows) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
-        (nlogits > 2 && !cc_reserve(&ch->outd, (size_t)nlogits * V * 4, CC_DOWN)) ||
-        (mixed_h && !cc_reserve(&ch->find, (size_t)rows * H * 4, CC_DOWN))) {
-        fprintf(stderr, "[chain] qwen38: device memory for %d rows refused; the per-matrix path\n", rows);
-        q38cc_mirror_free(ch, c);   /* the chain stays off (failed): its mirrors would hold the card until the process ends */
-        ch->failed = 1;
-        return 0;
+    /* What the forward needs on the card and in page-locked memory, asked for one at a time: a refusal names its
+     * buffer, its size where it is known here and the card's free memory. One line for all of them ("device memory
+     * for 16 rows refused") left an 8 GB card's cause unsaid (#3553). The mirrors then go back to the card's free
+     * memory, and the chain sits this conversation out (park): its steps on the per-matrix path, the next one's on the
+     * card again. It was off for the rest of the process, every later request on the per-matrix path. Several
+     * conversations on the card (KV_SLOTS) leave it off, as before: their states are not this one's to rebuild. */
+    {
+        const char *what = NULL; size_t asked = 0; int pinned = 0;
+        if (!mx && !q38cc_mirror(ch, m, pos_base + S)) what = "the K/V mirrors";
+        else if (!q38cc_kvq_bufs(ch, m, S, rows)) what = "the 4-bit K/V's float16 reads";
+        else if (!q38cc_scratch(ch, m, rows)) what = "a chunk's buffers";
+        else if (want_streams && !cc_reserve(&ch->hypd, asked = (size_t)rows * W * 4, CC_DOWN)) { what = "the streams' rows"; pinned = 1; }
+        else if (nlogits > 2 && !cc_reserve(&ch->outd, asked = (size_t)nlogits * V * 4, CC_DOWN)) { what = "the rows' logits"; pinned = 1; }
+        else if (mixed_h && !cc_reserve(&ch->find, asked = (size_t)rows * H * 4, CC_DOWN)) { what = "the mixed rows"; pinned = 1; }
+        if (what) {
+            size_t fr = 0, tot = 0;
+            if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
+            const int all = (mx || ch->conv) != 0;
+            char sz[48] = "";
+            if (asked) snprintf(sz, sizeof sz, ", %.1f MiB", asked / 1048576.0);
+            fprintf(stderr, "[chain] qwen38: %s memory for %s refused (%d rows at %d positions%s; %.0f MiB free on the card); %s\n",
+                    pinned ? "page-locked" : "device", what, rows, pos_base + S, sz, fr / 1048576.0,
+                    all ? "the chain off, every step on the per-matrix path"
+                        : "this conversation on the per-matrix path, the next one on the card again (a lower --vram or --ctx "
+                          "leaves the chain room)");
+            q38cc_mirror_free(ch, c);   /* off or parked: its mirrors would hold the card the per-matrix path reads beside */
+            if (all) ch->failed = 1;
+            else ch->park = pos_base + S;
+            return 0;
+        }
     }
     Q38CCSrv *sv = NULL;   /* a decode step's pooled slots on the server's threads (q38cc_srv_of) */
     int pd = -1; double pd_t0 = 0;   /* a decode step's path for its pooled experts (q38cc_pd_begin) and its start */
@@ -9019,7 +9248,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (ns) snapped = c0 + ns;
         if (half) {
             const float *den = q38cc_rope_den(c, half);
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
                 /* a picture's rows by their 3D positions (q38_rope_at); a multiplexed step's rows never hold one */
                 float ang = (mx ? (float)mx[c0 + s].pos : q38_rope_at(m, pb + s, j)) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
@@ -9239,7 +9468,7 @@ static void q38cc_mtp_host(Model *m, int pos) {
 static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S, int pos_base, float *logit,
                           float *hidden, int settle, int *pick, float *pick_p) {
     Q38CChain *ch = q38cc_of(m);
-    if (!g_cuda_chain || !ch || !ch->ok || ch->failed || !ch->mtp_on || S < 1 || cc_lost()) return 0;
+    if (!g_cuda_chain || !ch || !ch->ok || ch->failed || ch->park || !ch->mtp_on || S < 1 || cc_lost()) return 0;
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, E = c->experts, V = c->vocab, L = c->layers;
     int half = c->rotary_dim / 2, R = c->idx_ratio > 0 ? c->idx_ratio : 1;
     Layer *l = &m->L[L];
@@ -9295,7 +9524,7 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
         #pragma omp parallel for schedule(static) if(n >= 64)
         for (int s = 0; s < n; s++) q38_embed_row(m, next[base + s], pb + s + 1, fin_h + (size_t)s * H);
         if (half) {
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs); ch->csd_n = 0;
             #pragma omp parallel for schedule(static) if(n >= 64)
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
                 float ang = (float)(pb + s) / powf(c->mtp_theta, (float)(2 * j) / c->rotary_dim);
@@ -9434,7 +9663,7 @@ static void q38cc_report(Model *m) {
     if (ch->lm_all_ms > 0)
         fprintf(stderr, "[chain] qwen38: layer-major prompts: %.1f ms in all, %.1f ms the layers' first passes (attention, DeltaNet), "
                         "%.1f ms the expert passes of layers not hybrid; %llu with a chunk's frame in flight in the first passes "
-                        "(COLI_CUDA_CHAIN_LM_PIPE=0: each waited for); %.1f ms before the first segment, %.1f ms the segments' streams up, "
+                        "(" COLI_GPU_SW "_CHAIN_LM_PIPE=0: each waited for); %.1f ms before the first segment, %.1f ms the segments' streams up, "
                         "%.1f ms after the last layer (%.1f its last frames, %.1f the promotions picked)\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms,
                 ch->lm_pipe, ch->lm_pre_ms, ch->lm_up_ms, ch->lm_post_ms, ch->lm_fin_ms, ch->lm_pick_ms);
     if (q38cc_lm_prof() && ch->lm_all_ms > 0)
@@ -9468,7 +9697,7 @@ static void q38cc_report(Model *m) {
     if (ch->lends)
         fprintf(stderr, "[chain] qwen38: %llu long prompts (%llu rows) borrowed the expert arena's end for their streams and a group's "
                         "scratch: %llu residents out for them (%.0f ms), %llu back from the pool and %llu from the file (%.0f ms; "
-                        "COLI_CUDA_CHAIN_LEND=0: none)\n", ch->lends, ch->lend_rows, ch->lend_out, ch->lend_ms, ch->lend_pool, ch->lend_file,
+                        "" COLI_GPU_SW "_CHAIN_LEND=0: none)\n", ch->lends, ch->lend_rows, ch->lend_out, ch->lend_ms, ch->lend_pool, ch->lend_file,
                 ch->lend_back_ms);
     if (ch->lmh_full_layers)
         fprintf(stderr, "[chain] qwen38: Q38_LM_HYBRID_CARD: %llu hybrid layer steps ran with every expert their rows took on the "
@@ -9476,11 +9705,11 @@ static void q38cc_report(Model *m) {
                 ch->lmh_full_layers, ch->lmh_part_layers);
     if (ch->lm_books_late)
         fprintf(stderr, "[chain] qwen38: %llu layer-major layers' books kept after the next layer's first pass, no wait at their end "
-                        "(COLI_CUDA_LM_BOOKS_LATE=0: each waited for)\n", ch->lm_books_late);
+                        "(" COLI_GPU_SW "_LM_BOOKS_LATE=0: each waited for)\n", ch->lm_books_late);
     if (ch->lmh_pool_layers)
         if (ch->lm_async_layers)
-            fprintf(stderr, "[chain] qwen38: COLI_CUDA_CHAIN_LM_ASYNC: %llu layer-major expert passes waited once (%llu chunks without a "
-                            "wait each; COLI_CUDA_CHAIN_LM_ASYNC=0: each chunk waited for)\n", ch->lm_async_layers, ch->lm_async_chunks);
+            fprintf(stderr, "[chain] qwen38: " COLI_GPU_SW "_CHAIN_LM_ASYNC: %llu layer-major expert passes waited once (%llu chunks without a "
+                            "wait each; " COLI_GPU_SW "_CHAIN_LM_ASYNC=0: each chunk waited for)\n", ch->lm_async_layers, ch->lm_async_chunks);
         if (ch->pa_layers)
             fprintf(stderr, "[chain] qwen38: Q38_LM_POOL_AHEAD: %llu hybrid layer steps' pooled experts (%llu, %.1f GiB) copied as their "
                             "first pass ran, %llu of them read by the routes, %llu copied after them; %llu steps' misses (%llu) read from "
@@ -9491,11 +9720,11 @@ static void q38cc_report(Model *m) {
                 ch->lmh_pool_layers, ch->lmh_pool_experts, ch->lmh_pool_bytes / 1073741824.0);
     if (ch->lm_mapped)
         fprintf(stderr, "[chain] qwen38: %llu long prompts (%llu rows) kept their segments' streams in page-locked RAM the card "
-                        "reads over the bus: no room for them on the card (COLI_CUDA_CHAIN_LM_MAPPED=0: shorter segments)\n",
+                        "reads over the bus: no room for them on the card (" COLI_GPU_SW "_CHAIN_LM_MAPPED=0: shorter segments)\n",
                 ch->lm_mapped, ch->lm_mapped_rows);
     if (ch->lm_seg_low)
         fprintf(stderr, "[chain] qwen38: a layer-major segment of %d rows, not %d: the card's room for its streams (%.0f MiB "
-                        "asked, %.0f free; COLI_CUDA_CHAIN_LAYERWISE_ROWS sets it)\n", ch->lm_seg_low, q38cc_lm_rows(),
+                        "asked, %.0f free; " COLI_GPU_SW "_CHAIN_LAYERWISE_ROWS sets it)\n", ch->lm_seg_low, q38cc_lm_rows(),
                 ch->lm_seg_asked / 1048576.0, ch->lm_seg_free / 1048576.0);
     if (ch->lm_no[0] + ch->lm_no[1] + ch->lm_no[2] + ch->lm_no[3])
         fprintf(stderr, "[chain] qwen38: prompts chunk by chunk after all: %llu the experts' tables, %llu nothing to stage, "
@@ -9503,11 +9732,12 @@ static void q38cc_report(Model *m) {
                 ch->lm_no[0], ch->lm_no[1], ch->lm_no[2], ch->lm_no[3]);
     if (ch->dm_skip)
         fprintf(stderr, "[chain] qwen38: %llu hybrid layer steps without a slot of the host's: the device went on without its word "
-                        "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
+                        "(" COLI_GPU_SW "_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
     if (ch->pd_rounds)
         fprintf(stderr, "[chain] qwen38: a decode step's pooled experts %s, as %llu measures found (the last: %.2f ms a step with the CPU's, "
-                        "%.2f over the bus; COLI_CUDA_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n", ch->pd_bus ? "over the bus" : "on the CPU",
-                (unsigned long long)ch->pd_rounds, ch->pd_ms[0], ch->pd_ms[1]);
+                        "%.2f over the bus, %.2f shared; " COLI_GPU_SW "_CHAIN_POOL_READ=1 the bus, 0 the CPU)\n",
+                ch->pd_bus ? "over the bus" : ch->pd_split ? "shared between the CPU and the bus" : "on the CPU",
+                (unsigned long long)ch->pd_rounds, ch->pd_ms[0], ch->pd_ms[1], ch->pd_ms[2]);
     if (ch->dv_drafts) fprintf(stderr, "[chain] qwen38: %llu drafts from the draft list's lm_head rows on the card\n", ch->dv_drafts);
     if (ch->hd_rows) fprintf(stderr, "[chain] qwen38: %llu MTP head rows with their routed experts on the pool's server\n", ch->hd_rows);
     if (ch->hd_card_rows) fprintf(stderr, "[chain] qwen38: %llu MTP head rows with their routed experts on the card (%s)\n", ch->hd_card_rows, gq_type_name(ch->hd_fmt - 100));
@@ -9517,39 +9747,39 @@ static void q38cc_report(Model *m) {
                 ch->sv_ns / 1e6, ch->sv_slots ? ch->sv_ns / 1e3 / ch->sv_slots : 0.0);
     if (ch->pc_pairs)
         fprintf(stderr, "[chain] qwen38: %llu of a decode step's slots from the host pool on the CPU in %.1f ms (%.1f us a slot; "
-                        "COLI_CUDA_CHAIN_POOL_READ=1: the device reads them over the bus)\n",
+                        COLI_GPU_SW "_CHAIN_POOL_READ=1: the device reads them over the bus)\n",
                 ch->pc_pairs, ch->pc_ms, ch->pc_ms * 1e3 / (double)ch->pc_pairs);
     if (ch->pg_pairs)
         fprintf(stderr, "[chain] qwen38: %llu prompts' pooled experts on the CPU, %llu staged; %llu slots from the host pool on the CPU, "
-                        "%llu experts, in %.1f ms (%.1f us a slot; COLI_CUDA_CHAIN_POOL_CPU_ROWS=0: the prompt's chunks stage them over the bus)\n",
+                        "%llu experts, in %.1f ms (%.1f us a slot; " COLI_GPU_SW "_CHAIN_POOL_CPU_ROWS=0: the prompt's chunks stage them over the bus)\n",
                 ch->pc_took, ch->pc_staged, ch->pg_pairs, ch->pg_groups, ch->pg_ms, ch->pg_ms * 1e3 / (double)ch->pg_pairs);
     if (ch->lane_chunks)
         fprintf(stderr, "[chain] qwen38: %llu prompt chunks in two lanes, one lane's pooled experts on the CPU while the card runs the other "
-                        "(COLI_CUDA_CHAIN_LANES=0: one lane); %llu pooled experts copied over for the card in %llu layer steps "
-                        "(COLI_CUDA_CHAIN_LANE_STAGE=0: none)\n", ch->lane_chunks, ch->ls_experts, ch->ls_layers);
+                        "(" COLI_GPU_SW "_CHAIN_LANES=0: one lane); %llu pooled experts copied over for the card in %llu layer steps "
+                        "(" COLI_GPU_SW "_CHAIN_LANE_STAGE=0: none)\n", ch->lane_chunks, ch->ls_experts, ch->ls_layers);
     if (ch->dm_staged)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps staged the host pool's experts (%.2f GB copied over the bus)\n",
                 ch->dm_staged, ch->dm_stage_bytes / 1073741824.0);
     if (ch->norm_ropes)
-        fprintf(stderr, "[chain] qwen38: %llu attention norms with their rope in one launch (COLI_CUDA_NORM_ROPE=0: apart)\n", ch->norm_ropes);
+        fprintf(stderr, "[chain] qwen38: %llu attention norms with their rope in one launch (" COLI_GPU_SW "_NORM_ROPE=0: apart)\n", ch->norm_ropes);
     if (ch->sync_ones)
-        fprintf(stderr, "[chain] qwen38: %llu copies of the state to the host in one pass (COLI_CUDA_CHAIN_SYNC_ONE=0: a read a layer)\n",
+        fprintf(stderr, "[chain] qwen38: %llu copies of the state to the host in one pass (" COLI_GPU_SW "_CHAIN_SYNC_ONE=0: a read a layer)\n",
                 ch->sync_ones);
     if (ch->apply_norms)
-        fprintf(stderr, "[chain] qwen38: %llu hyper-connection applies in the next norm's launch (COLI_CUDA_APPLY_NORM=0: apart)\n",
+        fprintf(stderr, "[chain] qwen38: %llu hyper-connection applies in the next norm's launch (" COLI_GPU_SW "_APPLY_NORM=0: apart)\n",
                 ch->apply_norms);
     if (ch->hg_n)
         fprintf(stderr, "[chain] qwen38: %llu decode steps after another, %.0f us of the host's between a frame's end and the next "
                         "step's frame (the MTP head's drafts between them included)\n", ch->hg_n, ch->hg_sum / ch->hg_n * 1e6);
     if (ch->kv_stores)
-        fprintf(stderr, "[chain] qwen38: %llu attention steps' new rows stored in one launch (COLI_CUDA_KV_STORE=0: six)\n", ch->kv_stores);
+        fprintf(stderr, "[chain] qwen38: %llu attention steps' new rows stored in one launch (" COLI_GPU_SW "_KV_STORE=0: six)\n", ch->kv_stores);
     if (ch->kq_gathers || ch->kq_ranges)
         fprintf(stderr, "[chain] qwen38: the 4-bit K/V read in float16: %llu steps' selected rows, %llu prompt chunks' positions (%.1f "
                         "a chunk on average)\n", ch->kq_gathers, ch->kq_ranges,
                 ch->kq_ranges ? (double)ch->kq_range_pos / (double)ch->kq_ranges : 0.0);
     if (ch->kq_direct)
         fprintf(stderr, "[chain] qwen38: %llu prompt chunks' and steps' attention read the K/V codes as they are, the rows' own selections "
-                        "(%llu positions' codes up from the host's pages; COLI_CUDA_ATTN_SG=0: float16 copies)\n", ch->kq_direct, ch->kq_code_pos);
+                        "(%llu positions' codes up from the host's pages; " COLI_GPU_SW "_ATTN_SG=0: float16 copies)\n", ch->kq_direct, ch->kq_code_pos);
     if (ch->kpg && ch->kp_resolves) {   /* the pages brought into the pools (each table's fourth control int) since they were laid out */
         unsigned long long fills = 0;
         for (int i = 0; i < m->c.layers + (ch->mtp_on ? 1 : 0); i++) {
@@ -9576,19 +9806,19 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: Q38_KH_KEEP: %llu rows' codes left in the host's pages by the mirrors' growths, not coded again "
                         "(Q38_KH_KEEP=0: every row again)\n", ch->kh_kept);
     if (ch->router_routes)
-        fprintf(stderr, "[chain] qwen38: %llu layers' routers and routes in one launch (COLI_CUDA_ROUTER_ROUTE=0: two)\n", ch->router_routes);
+        fprintf(stderr, "[chain] qwen38: %llu layers' routers and routes in one launch (" COLI_GPU_SW "_ROUTER_ROUTE=0: two)\n", ch->router_routes);
     if (ch->lazy_prompts)
         fprintf(stderr, "[chain] qwen38: %llu prompts' final streams kept on the card for the MTP head's %llu rows (%llu brought down after all; "
-                        "COLI_CUDA_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);
+                        COLI_GPU_SW "_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);
     if (ch->lm_forwards)
         fprintf(stderr, "[chain] qwen38: %llu prompts layer by layer (%llu of them with every expert on the card), each layer's host "
-                        "pool experts staged once (COLI_CUDA_CHAIN_LAYERWISE=0: chunk by chunk)\n", ch->lm_forwards, ch->lm_resident);
+                        "pool experts staged once (" COLI_GPU_SW "_CHAIN_LAYERWISE=0: chunk by chunk)\n", ch->lm_forwards, ch->lm_resident);
     if (ch->dm_early)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps' copies started beside the layer before's experts (%.2f GB of them; "
-                        "COLI_CUDA_CHAIN_STAGE_RING=0: after them)\n", ch->dm_early, ch->dm_early_bytes / 1073741824.0);
+                        COLI_GPU_SW "_CHAIN_STAGE_RING=0: after them)\n", ch->dm_early, ch->dm_early_bytes / 1073741824.0);
     if (ch->mg_groups)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps' routed experts in one call for %llu chunks (%llu of them chunk by chunk "
-                        "after all; COLI_CUDA_CHAIN_MOE_GROUP=0: each chunk's)\n", ch->mg_groups, ch->mg_chunks, ch->mg_declined);
+                        "after all; " COLI_GPU_SW "_CHAIN_MOE_GROUP=0: each chunk's)\n", ch->mg_groups, ch->mg_chunks, ch->mg_declined);
     if (ch->mtp_rows)
         fprintf(stderr, "[chain] qwen38: %llu MTP head rows and %llu drafts' logits on the card\n", ch->mtp_rows, ch->drafts);
     if (ch->own)
@@ -9601,5 +9831,5 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: decode steps' routes since the last line: %.1f %% on the card (%.0f of %.0f)\n", 100.0 * (r - o) / r, r - o, r);
         ch->dec_r0 = ch->dec_routes; ch->dec_o0 = ch->dec_off;
     }
-    if (ch->greedy_rows) fprintf(stderr, "[chain] qwen38: %llu greedy rows picked on the card, no logits down (COLI_CUDA_CHAIN_GREEDY_CARD=0: the logits)\n", ch->greedy_rows);
+    if (ch->greedy_rows) fprintf(stderr, "[chain] qwen38: %llu greedy rows picked on the card, no logits down (" COLI_GPU_SW "_CHAIN_GREEDY_CARD=0: the logits)\n", ch->greedy_rows);
 }

@@ -348,12 +348,17 @@ def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     """The KV the engine allocates for the planner's float32 state of a context: qwen36.c keeps
     K and V as float16 (kv16.h) unless Q36_KV=f32, a served qwen38 its K and V (halved: their
     float32 bytes, PlannerGeometry.halved_state_bytes; the index keys stay float32) unless
-    Q38_KV=f32. Only the cache's sizing takes it; chat_context keeps the float32 steps, so the
-    default context stays what it was: a wider one would grow the CUDA chain's mirrors on the card
-    further at a request without max_tokens (#2900)."""
+    Q38_KV=f32. The cache's sizing takes it, and chat_context where CUDA does not run the model:
+    there the float32 steps stay, since a wider default context would grow the CUDA chain's mirrors
+    on the card further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
-    if family_id == "qwen38" and (env.get("Q38_KV") or "").strip() != "f32":
+    q38_kv = (env.get("Q38_KV") or "").strip()
+    # a Metal build keeps qwen38's caches float32 unless Q38_KV says otherwise (#3366); on by default
+    # there, so a Mac counts floats unless COLI_METAL=0 (a CPU-only Mac build is overcounted, not short)
+    if family_id == "qwen38" and not q38_kv and sys.platform == "darwin" and (env.get("COLI_METAL") or "").strip() != "0":
+        return state_bytes
+    if family_id == "qwen38" and q38_kv != "f32":
         return state_bytes - min(halved, state_bytes) // 2
     return state_bytes
 
@@ -2942,7 +2947,13 @@ def discover_gpus():
     devices = _discover_nvidia_gpus()
     if devices:
         return devices
-    return _discover_amd_gpus()
+    devices = _discover_amd_gpus()
+    if devices:
+        return devices
+    # Intel GPUs last, and only from a SYCL=1 build's own lister: before this an Intel host
+    # with a SYCL engine was planned CPU-only ("no supported GPU detected"), four Arc Pro
+    # B60 cards included.
+    return _discover_intel_gpus()
 
 
 def _discover_metal_gpus():
@@ -2972,12 +2983,127 @@ def _discover_metal_gpus():
     return devices
 
 
+def _filter_cuda_visible_devices(devices, visible=None):
+    if visible is None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return devices
+    spec = visible.strip()
+    if not spec or spec.lower() == "nodevfiles":
+        return []
+    by_index = {d["index"]: d for d in devices}
+    selected = []
+    seen = set()
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            break
+        matched = None
+        if re.fullmatch(r"\d+", tok):
+            matched = by_index.get(int(tok))
+        elif re.fullmatch(r"-\d+", tok):
+            break
+        else:
+            low = tok.lower()
+            exact = [d for d in devices if (d.get("uuid") or "").lower() == low]
+            if len(exact) == 1:
+                matched = exact[0]
+            else:
+                pref = [d for d in devices if (d.get("uuid") or "").lower().startswith(low)]
+                if len(pref) == 1:
+                    matched = pref[0]
+        if matched is None:
+            break
+        phys = matched["index"]
+        if phys in seen:
+            continue
+        seen.add(phys)
+        copy = dict(matched)
+        copy["physical_index"] = phys
+        copy["index"] = len(selected)
+        selected.append(copy)
+    return selected
+
+
+def _sycl_list_executable():
+    """The SYCL backend's device lister, which a SYCL=1 build leaves beside the engines
+    (sycl/tools/coli_sycl_list.cpp); None in any other build."""
+    tool = Path(__file__).resolve().parent / "coli-sycl-list"
+    return tool if tool.is_file() and os.access(tool, os.X_OK) else None
+
+
+# why the last Intel discovery found nothing although the build has a lister: the plan
+# names it, so a "no supported GPU detected" on a machine with cards says what to fix
+_sycl_list_failure = None
+
+
+def sycl_list_failure():
+    """The SYCL lister's last failure in this process, in a line; None where it ran, or
+    where there is no lister (not a SYCL build)."""
+    return _sycl_list_failure
+
+
+def _discover_intel_gpus():
+    """Intel GPUs as the SYCL backend lists them: Level Zero's, in PCI order, under the
+    ordinals COLI_GPUS and --gpu name, with the runtime's own total and free bytes. The
+    lister opens no device and runs no kernel. Linux only, as SYCL=1 is, and only where
+    the build is a SYCL one: with no lister there is no engine here that could use the card.
+
+    A discrete card's free figure is its budget, as an NVIDIA card's. An integrated part
+    (the lister's "integrated": the device shares the host's memory) keeps its numbers and
+    is marked unified, as the GB10 is above. A device with no free-memory query (Level Zero
+    without sysman) is reported with free_bytes None: found, not a budget (plans_placement).
+    The integrated case is written from the runtime's documentation, not measured on one."""
+    if not sys.platform.startswith("linux"):
+        return []
+    tool = _sycl_list_executable()
+    if tool is None:
+        return []
+    global _sycl_list_failure
+    try:
+        result = subprocess.run([str(tool), "--json"], text=True, capture_output=True,
+                                check=True, timeout=30)
+        listed = json.loads(result.stdout)["devices"]
+    except subprocess.CalledProcessError as error:
+        # the usual case: the SYCL runtime's libraries are not on the path (the oneAPI
+        # environment was not sourced), and the loader says so on stderr
+        said = (error.stderr or "").strip().splitlines()
+        _sycl_list_failure = (f"{tool.name} exited {error.returncode}" +
+                              (f": {said[-1].strip()}" if said else ""))
+        return []
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        _sycl_list_failure = f"{tool.name}: {error}"
+        return []
+    _sycl_list_failure = None
+    devices = []
+    for entry in listed if isinstance(listed, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        index, name, total, free = (entry.get(key) for key in
+                                    ("index", "name", "total_bytes", "free_bytes"))
+        # bool is an int in Python: a true/false where a number belongs is not a number
+        if (not isinstance(index, int) or isinstance(index, bool) or index < 0
+                or not isinstance(name, str) or not name
+                or not isinstance(total, int) or isinstance(total, bool) or total <= 0):
+            continue
+        if not isinstance(free, int) or isinstance(free, bool) or free < 0:
+            free = None
+        device = {"index": index, "name": name, "total_bytes": total,
+                  "free_bytes": None if free is None else min(free, total),
+                  "unified_memory": entry.get("integrated") is True, "backend": "sycl"}
+        for key in ("pci_address", "pci_device_id", "arch"):
+            if isinstance(entry.get(key), str) and entry[key]:
+                device[key] = entry[key]
+        devices.append(device)
+    return devices
+
+
 def _discover_nvidia_gpus():
-    # compute_cap last: a driver that predates the field refuses the whole query,
-    # and then the same without it (setup_hw.py does the same)
+    # compute_cap last before uuid: a driver that predates compute_cap refuses
+    # the whole query, and then the same without it (setup_hw.py does the same)
     result = None
-    for fields_asked in ("index,name,memory.total,memory.free,compute_cap",
-                         "index,name,memory.total,memory.free"):
+    for fields_asked in ("index,name,memory.total,memory.free,compute_cap,uuid",
+                         "index,name,memory.total,memory.free,uuid"):
         command = ["nvidia-smi", f"--query-gpu={fields_asked}", "--format=csv,noheader,nounits"]
         try:
             result = subprocess.run(command, text=True, capture_output=True, check=True, timeout=5)
@@ -2992,12 +3118,21 @@ def _discover_nvidia_gpus():
     import csv
     for fields in csv.reader(result.stdout.splitlines()):
         fields = [f.strip() for f in fields]
-        if len(fields) not in (4, 5):
+        if len(fields) not in (4, 5, 6):
             continue
         cap = None
-        if len(fields) == 5:
+        uuid = None
+        if len(fields) == 6:
             m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
             cap = (int(m.group(1)), int(m.group(2))) if m else None
+            uuid = fields[5] or None
+            fields = fields[:4]
+        elif len(fields) == 5:
+            m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
+            if m:
+                cap = (int(m.group(1)), int(m.group(2)))
+            else:
+                uuid = fields[4] or None
             fields = fields[:4]
         try:
             index = int(fields[0])
@@ -3024,8 +3159,10 @@ def _discover_nvidia_gpus():
                   "unified_memory": unified}
         if cap:
             device["compute_cap"] = cap
+        if uuid:
+            device["uuid"] = uuid
         devices.append(device)
-    return devices
+    return _filter_cuda_visible_devices(devices)
 
 
 _HIPINFO_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2,
@@ -3200,7 +3337,7 @@ def _discover_amd_gpus():
 #: The oldest compute capability an engine's CUDA tier is built for by default, and
 #: what reaches older cards (docs/deepseek-v4.md).
 CUDA_TIER_FLOOR = {
-    "deepseek_v4": ((8, 0), "a build with CUDA_ARCH=portable-pre-ampere NO_TC=1 (CUDA <= 12.9) runs on Pascal and Turing"),
+    "deepseek_v4": ((8, 0), "a build with CUDA_ARCH=portable-pre-ampere NO_TC=1 (CUDA <= 12.9) runs on Pascal, Volta and Turing"),
 }
 
 
@@ -3424,23 +3561,99 @@ def performance_core_count():
     return None
 
 
-def _linux_performance_cores(sysfs):
-    """performance_core_count's Linux half: a hybrid Intel CPU registers two core PMUs,
-    cpu_core (P) and cpu_atom (E); the P-cores counted once per SMT sibling list."""
+def _linux_cores(sysfs):
+    """A Linux CPU's cores, each (first CPU, its SMT sibling list, performance core?), and
+    whether there are both kinds, as omp_tune.h's coli_linux_cores reads them. The kind from,
+    in order: Intel's hybrid PMU lists (cpu_core the P-cores; cpu_atom, and cpu_lowpower for the
+    LP E-cores of Meteor Lake and Arrow Lake-H, which are in neither of the others); else each
+    core's cpu_capacity (ARM's big.LITTLE); else its cpuinfo_max_freq (AMD's Zen 5c cores, whose
+    capacity reads the same): under 90% of the largest is an efficiency core, so a favoured core
+    a few percent faster does not split a CPU of one kind. None where /sys cannot be read."""
+    cpu_dir = sysfs / "devices/system/cpu"
+    cores, seen = [], set()
     try:
-        p = _cpulist((sysfs / "devices/cpu_core/cpus").read_text(encoding="ascii"))
-        e = _cpulist((sysfs / "devices/cpu_atom/cpus").read_text(encoding="ascii"))
+        cpus = sorted(int(d.name[3:]) for d in cpu_dir.iterdir() if re.fullmatch(r"cpu\d+", d.name))
     except OSError:
         return None
-    if not p or not e:
-        return None
-    cores = set()
-    for cpu in p:
+    for cpu in cpus:
         try:
-            cores.add((sysfs / f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip())
+            sib = (cpu_dir / f"cpu{cpu}/topology/thread_siblings_list").read_text(encoding="ascii").strip()
+        except OSError:
+            continue   # offline
+        if sib and sib not in seen:
+            seen.add(sib)
+            cores.append([cpu, sib, True])
+    if not cores:
+        return None
+
+    def read(path):
+        try:
+            return path.read_text(encoding="ascii")
         except OSError:
             return None
-    return len(cores) or None
+    p = read(sysfs / "devices/cpu_core/cpus")
+    e = read(sysfs / "devices/cpu_atom/cpus")
+    lp = read(sysfs / "devices/cpu_lowpower/cpus")
+    known = False
+    if p is not None and (e is not None or lp is not None):
+        pc, other = _cpulist(p), _cpulist(e or "") | _cpulist(lp or "")
+        for c in cores:
+            c[2] = c[0] in pc and c[0] not in other
+        known = True
+    for what in ("cpu_capacity", "cpufreq/cpuinfo_max_freq"):
+        if known:
+            break
+        caps = []
+        for c in cores:
+            v = read(cpu_dir / f"cpu{c[0]}/{what}")
+            try:
+                caps.append(int(v))
+            except (TypeError, ValueError):
+                caps = None
+                break
+        if not caps or min(caps) <= 0 or min(caps) * 10 >= max(caps) * 9:
+            continue
+        for c, cap in zip(cores, caps):
+            c[2] = cap * 10 >= max(caps) * 9
+        known = True
+    perf = sum(c[2] for c in cores)
+    hybrid = known and 0 < perf < len(cores)
+    if not hybrid:
+        for c in cores:
+            c[2] = True
+    return [tuple(c) for c in cores], hybrid
+
+
+def _linux_performance_cores(sysfs):
+    """performance_core_count's Linux half: the performance cores of _linux_cores, None on a
+    CPU of one kind."""
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return None
+    return sum(1 for c in got[0] if c[2]) or None
+
+
+def omp_places(sysfs=None):
+    """OMP_PLACES for a team that must start on the performance cores, as omp_tune.h's
+    coli_omp_places writes it: every core a place, the performance ones first, so
+    OMP_PROC_BIND=close puts a team of their count on them (Intel numbers its P-cores first
+    anyway; an ARM board or an AMD part with Zen 5c cores may not). "cores" on a CPU of one
+    kind, or off Linux."""
+    if sysfs is None:
+        if not sys.platform.startswith("linux"):
+            return "cores"
+        sysfs = Path("/sys")
+    got = _linux_cores(sysfs)
+    if not got or not got[1]:
+        return "cores"
+    order = [c for c in got[0] if c[2]] + [c for c in got[0] if not c[2]]
+    places = []
+    for c in order:
+        cpus = sorted(_cpulist(c[1]))
+        if not cpus:
+            return "cores"
+        places.append("{" + ",".join(map(str, cpus)) + "}")
+    return ",".join(places)
 
 
 def _windows_performance_cores(raw):
@@ -3655,12 +3868,66 @@ def cpu_socket_count():
     return 1
 
 
+def memory_node_count():
+    """The memory nodes the kernel reports (Linux); 1 elsewhere or when unknown.
+
+    Not the socket count: a Xeon Platinum 8580 is one socket with two nodes of
+    four memory channels each, and spreading a CPU run's weights over both is
+    what gains the bandwidth (qwen36's COLI_NUMA)."""
+    if not sys.platform.startswith("linux"):
+        return 1
+    try:
+        nodes = [name for name in os.listdir("/sys/devices/system/node")
+                 if name.startswith("node") and name[4:].isdigit()]
+    except OSError:
+        return 1
+    return max(1, len(nodes))
+
+
+def qwen36_cpu_team(team_threads, memory_nodes, has_gpu, engine_group):
+    """qwen36 on the CPU of a host with several memory nodes: a team of one node's worth of
+    cores, or None where the rule does not apply (another engine, one node, a card in the plan).
+
+    Measured on Qwen3.6 35B A3B int4, a one-socket Xeon of 60 cores in two memory nodes, the
+    memory spread over the nodes (COLI_NUMA=1), 1,000 new tokens, two runs each: 30 threads
+    46.9 and 47.7 tok/s, 40 threads 45.6 and 46.5, 45 threads 45.5 and 46.4, 60 threads 40.0
+    and 41.9; the same tokens and the same score at 30 as at 60. The decode is bound by the
+    memory channels, and more threads than a node's cores add contention, not bandwidth.
+    The tuning sweep keeps the whole count as a candidate (candidate_steps: the cores and
+    half of them), so a host where this does not hold can still measure its way back."""
+    if engine_group != "qwen36" or has_gpu or memory_nodes <= 1:
+        return None
+    return max(1, int(team_threads) // int(memory_nodes))
+
+
 def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_metal,
-               engine_group=None, unified=False):
+               engine_group=None, unified=False, memory_nodes=1):
     """Derive tuning knobs from the bottleneck classification."""
     tune = {}
     has_gpu = bool(gpus)
     n_gpu = len(gpus)
+
+    # qwen36 reads one of the knobs below: COLI_NUMA=1 spreads a CPU run's pages
+    # over every memory node (set_mempolicy at start, before the weights are
+    # read). Worth it where there is more than one node and no device tier:
+    # Qwen3.6 35B int4 on a one-socket Xeon with two nodes, 60 threads, went
+    # from 34 to 36 tok/s to 43 with it. With a card the engine leaves it off.
+    if engine_group == "qwen36":
+        if memory_nodes > 1 and not has_gpu:
+            tune["COLI_NUMA"] = {"value": "1",
+                                 "reason": "CPU run, several memory nodes: spread the weights over all of them"}
+        # A card run keeps a CPU team for the router, the norms and the experts that did not
+        # fit the card; unbound, that team is unstable. Measured on two Arc Pro B60 (Qwen3.6 35B
+        # int4, 60 threads, 400 tokens): unbound 84.5, 82.4, 83.8, 13.9, 65.6, 65.6 tok/s, the
+        # slow runs spending their time fetching experts for the host (28.6 ms a token against
+        # 5.1 of compute); OMP_PROC_BIND=close 83.0 to 83.8 in seven runs; the wait policy
+        # (active or passive) made no difference. A card run does not re-exec through
+        # omp_tune.h, so the engine's own binding does not apply; the plan sets it. An explicit
+        # OMP_PROC_BIND in the environment wins (environment_for_plan uses setdefault).
+        if has_gpu:
+            tune["OMP_PROC_BIND"] = {"value": "close",
+                                     "reason": "card run: bind the CPU team; unbound it collapses at times (measured 84 or 14 tok/s)"}
+        return tune
 
     # glm53 has its own loader/cache controls and does not consume the generic
     # DRAFT/PIPE/PIN/NUMA knobs below. Recommending them is worse than leaving
@@ -3829,10 +4096,50 @@ CHAT_CONTEXT_AGENT_SHARE = 0.25
 CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo")
 
 
-def chat_context(model, env=None, kv_slots=1, available=None):
+def _chat_state_bytes(family_id, geometry, env):
+    """A step's conversation state as chat_context counts it: as the engine holds it (K and V as
+    float16 where it rounds them, _engine_state_bytes), and the planner's float32 bytes where CUDA
+    runs the model (COLI_CUDA=1), so a card's mirrors do not follow a wider default context
+    (#2900). Counted as float32 everywhere, Qwen4-35B-A3B's 65536 (3.0 GB, 1.7 as the engine holds
+    it) wanted 12.1 GB of free memory: a 29 GB box with a Radeon 780M and less than that free
+    started at 32768 and refused a coding agent's 48174-token prompt (#3436)."""
+    if (env.get("COLI_CUDA") or "").strip() == "1":
+        return geometry.context_state_bytes
+    return _engine_state_bytes(family_id, geometry.context_state_bytes, env,
+                               getattr(geometry, "halved_state_bytes", 0))
+
+
+def card_budget(env, gpus=None):
+    """On a card run (COLI_CUDA=1), the free bytes of the smallest card the run uses (COLI_GPUS,
+    else every card found); None on a CPU run, where no card's free figure is known, or for a
+    part that shares the host's memory. The chain keeps the conversation state's mirrors on the
+    card, out of the experts' allowance: the context a card run starts with is sized to it."""
+    if env.get("COLI_CUDA") != "1":
+        return None
+    if gpus is None:
+        gpus = discover_gpus()
+    wanted = None
+    raw = env.get("COLI_GPUS", "")
+    if raw:
+        try:
+            wanted = {int(x) for x in raw.split(",") if x.strip()}
+        except ValueError:
+            wanted = None
+    frees = [g["free_bytes"] for g in gpus
+             if g.get("free_bytes") and not g.get("unified_memory")
+             and (wanted is None or g.get("index") in wanted)]
+    return min(frees) if frees else None
+
+
+def chat_context(model, env=None, kv_slots=1, available=None, card_bytes=None):
     """(context, reason) for a text model whose context nobody set; (None, reason) leaves
     the engine its own default. `available`: bytes, measured when not given (RAM_GB, when
-    set, is the budget instead)."""
+    set, is the budget instead). On a card run the smaller of that and the card's free
+    bytes is the budget (`card_bytes`, found through card_budget when not given): the
+    chain's KV mirrors sit on the card. Measured on an Arc Pro B60 (22.7 GB free) with
+    Qwen3.6-35B-A3B: the host's 455 GB allowed 262144 tokens, whose mirrors took 5 GiB
+    of the card and left the experts 16.6 GB, part of them on the host at every token;
+    the card's budget gives 65536 (2.7 GB)."""
     from family_registry import checkpoint_decides, default_context
     env = os.environ if env is None else env
     resolved = resolve_model(model)
@@ -3856,6 +4163,12 @@ def chat_context(model, env=None, kv_slots=1, available=None):
             budget = None
     if not budget:
         return None, "available memory unknown"
+    where = f"{budget / GB:.1f} GB"
+    if env.get("COLI_CUDA") == "1":
+        card = card_bytes if card_bytes is not None else card_budget(env)
+        if card and card < budget:
+            budget = card
+            where = f"{budget / GB:.1f} GB free on the card"
     base = default_context(resolved)
     chosen = base
     for step in CHAT_CONTEXT_STEPS:
@@ -3867,23 +4180,23 @@ def chat_context(model, env=None, kv_slots=1, available=None):
             break
         workspace = geometry.workspace_bytes if family.id in CHAT_CONTEXT_WORKSPACE else 0
         share = CHAT_CONTEXT_AGENT_SHARE if step <= CHAT_CONTEXT_AGENT else CHAT_CONTEXT_SHARE
-        if geometry.context_state_bytes * kv_slots + workspace > share * budget:
+        if _chat_state_bytes(family.id, geometry, env) * kv_slots + workspace > share * budget:
             break
         chosen = step
     if chosen == base:
-        return None, f"{base} tokens is what {budget / GB:.1f} GB allows"
+        return None, f"{base} tokens is what {where} allows"
     geometry = planner_geometry(resolved, chosen)
-    state = geometry.context_state_bytes * kv_slots
+    state = _chat_state_bytes(family.id, geometry, env) * kv_slots
     workspace = (f" and {geometry.workspace_bytes / GB:.1f} GB of prompt workspace"
                  if family.id in CHAT_CONTEXT_WORKSPACE else "")
     return chosen, (f"{chosen} tokens of context ({state / GB:.1f} GB of conversation state"
-                    f"{workspace} of {budget / GB:.1f} GB); --ctx sets it")
+                    f"{workspace} of {where}); --ctx sets it")
 
 
 def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                available_memory=None, available_disk=None, gpus=None,
                policy="quality", physical_cpus=None, cpu_sockets=None,
-               kv_slots=1, env=None, vulkan=None):
+               kv_slots=1, env=None, vulkan=None, memory_nodes=None):
     if policy not in POLICIES:
         raise ValueError(f"unknown policy: {policy}")
     info = qwen38_int4_sidecar(analyze_model(model))
@@ -3939,6 +4252,7 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                   else (None, None))
     physical_cpus = physical_cpu_count() if physical_cpus is None else physical_cpus
     cpu_sockets = cpu_socket_count() if cpu_sockets is None else cpu_sockets
+    memory_nodes = memory_node_count() if memory_nodes is None else memory_nodes
     resolved = info["resolved_family"]
     if info.get("qwen38_int4_experts") and info.get("qwen38_sidecar") != "int4g64":
         # qwen38's CUDA tier takes native FP8 experts and a whole int4-g64 sidecar
@@ -4104,6 +4418,11 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
         # (GLM-5.3-Flash with its MTP head on a GB10: the floor took the rounding and 94 experts left the card)
         card_round = min(max(0, min(requested_vram_before_clamp, unified_pool) - vram_budget), rounding)
     warnings = []
+    if not gpus and sycl_list_failure():
+        # a SYCL build whose lister could not run: the cards are there and the plan does
+        # not see them; say why instead of a bare "no supported GPU detected"
+        warnings.append(f"no card planned: the SYCL device lister failed ({sycl_list_failure()}); "
+                        "for the cards run with the oneAPI environment (setvars.sh) on the path")
     for gpu in below:
         cc = gpu["compute_cap"]
         warnings.append(
@@ -4215,7 +4534,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
 
     tune = _auto_tune(bottleneck_class, projected_hit, planning_gpus, cpu_sockets,
                       plan_has_metal=False,
-                      engine_group=resolved.descriptor.engine_group, unified=unified)
+                      engine_group=resolved.descriptor.engine_group, unified=unified,
+                      memory_nodes=memory_nodes)
     # DRAFT/PIPE/PIN/NUMA stay colibri.c-only (#1585). These two are the
     # opposite leftover: the engines that size the expert LRU from their own
     # *EXPERT_GB variable, which RAM_GB does not set.
@@ -4237,6 +4557,15 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     limit_threads = bound_team(cpu["physical_cores"], *cpu_limits)
     if limit_threads < cpu["physical_cores"]:
         cpu["limit_threads"] = limit_threads
+    # the memory nodes, named only where there are several (qwen36's COLI_NUMA in
+    # the sweep): a one-node machine keeps its block, and its fingerprint
+    if memory_nodes > 1:
+        cpu["memory_nodes"] = int(memory_nodes)
+    team = qwen36_cpu_team(cpu["team_threads"], memory_nodes, bool(planning_gpus),
+                           resolved.descriptor.engine_group)
+    if team is not None:
+        cpu["team_threads"] = team
+        cpu["thread_policy"] = "one memory node's cores"
 
     return {
         "version": 2,
@@ -4301,6 +4630,118 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
         "ssd_probe_gbs": probe_gbs,
         "ssd_probe_state": probe_state,
     }
+
+
+def plan_has_cache_slot(plan):
+    """Whether a plan leaves the expert cache a slot a layer (what Qwen3.8 needs to start)."""
+    cap = plan["tiers"]["ram"].get("cache_slots_per_layer")
+    return isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
+
+
+def largest_context(build, context, low=4096, step=1024):
+    """The largest context below `context` (a multiple of `step`, `low` at least) whose plan,
+    build(c), leaves the expert cache a slot a layer; None when not even `low` does. The
+    conversation state comes out of the same RAM as the cache, so the slots only fall as the
+    context grows, and a bisection takes a few plans. For a launch the plan refused: Qwen4-35B-A3B
+    at --ctx 128000 on a 29 GB box left the cache no slot, and the refusal named no context that
+    would start (#3436)."""
+    if context <= low or not plan_has_cache_slot(build(low)):
+        return None
+    lo, hi = low // step, (context - 1) // step
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if plan_has_cache_slot(build(mid * step)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * step
+
+
+# --- the names on a SYCL build (docs/ai-engineering/arc/design/sycl-naming.md) --------------------------
+# The launcher thinks in the registry's CUDA names (COLI_CUDA=1, CUDA_EXPERT_GB, COLI_CUDA_PIPE ...). Where the
+# engine is a SYCL build it hands the engine, and prints, the same switches under their SYCL names: COLI_SYCL=1,
+# SYCL_EXPERT_GB, COLI_SYCL_PIPE. The engine reads either (coli_env_sycl_aliases in c/coli_env.h); this is
+# that rule for the launcher: COLI_CUDA<x> is COLI_SYCL<x>, CUDA_<x> is SYCL_<x>, for the registry's rows
+# that have no SYCL row of their own. The one special case: COLI_SYCL_PROFILE is the device profile, so the
+# timing COLI_CUDA_PROFILE is COLI_SYCL_TIMING (SYCL_SPECIAL, as coli_env_sycl_special in c/coli_env.h).
+SYCL_SPECIAL = {"COLI_CUDA_PROFILE": "COLI_SYCL_TIMING"}
+_ENV_ROWS = None
+
+
+def _registry_rows():
+    global _ENV_ROWS
+    if _ENV_ROWS is None:
+        try:
+            with open(Path(__file__).resolve().parent / "coli_env.h", encoding="utf-8", errors="replace") as handle:
+                _ENV_ROWS = frozenset(re.findall(r'^\s*\{"([A-Z0-9_]+)"', handle.read(), re.MULTILINE))
+        except OSError:
+            _ENV_ROWS = frozenset()
+    return _ENV_ROWS
+
+
+def sycl_env_name(name):
+    """`name` as a SYCL build reads it: COLI_CUDA_CHAIN -> COLI_SYCL_CHAIN; any other name as it is."""
+    rows = _registry_rows()
+    if name in SYCL_SPECIAL and SYCL_SPECIAL[name] in rows:
+        return SYCL_SPECIAL[name]
+    if name in rows:
+        if name == "COLI_CUDA" or name.startswith("COLI_CUDA_"):
+            alias = "COLI_SYCL" + name[len("COLI_CUDA"):]
+        elif name.startswith("CUDA_"):
+            alias = "SYCL_" + name[len("CUDA_"):]
+        else:
+            return name
+        if alias not in rows:
+            return alias
+    return name
+
+
+def cuda_env_name(name):
+    """The registry's name for a SYCL-build name: COLI_SYCL_CHAIN -> COLI_CUDA_CHAIN; any other name as it is."""
+    rows = _registry_rows()
+    for cuda, sycl in SYCL_SPECIAL.items():
+        if name == sycl and cuda in rows:
+            return cuda
+    if name in rows:
+        return name
+    if name == "COLI_SYCL" or name.startswith("COLI_SYCL_"):
+        twin = "COLI_CUDA" + name[len("COLI_SYCL"):]
+    elif name.startswith("SYCL_"):
+        twin = "CUDA_" + name[len("SYCL_"):]
+    else:
+        return name
+    return twin if twin in rows else name
+
+
+def env_to_sycl(env):
+    """A copy of `env` with every switch under its SYCL-build name (the CUDA name wins where both are set)."""
+    result = {}
+    for key, value in env.items():
+        result[sycl_env_name(key)] = value
+    for key, value in env.items():
+        if sycl_env_name(key) != key:
+            result[sycl_env_name(key)] = value
+    return result
+
+
+def env_from_sycl(env):
+    """A copy of `env` with the SYCL-build names put back to the registry's (the COLI_CUDA one wins where both are set)."""
+    result = dict(env)
+    for key in list(env):
+        twin = cuda_env_name(key)
+        if twin != key:
+            result.setdefault(twin, result.pop(key))
+            result.pop(key, None)
+    return result
+
+
+def plan_is_sycl(plan):
+    """Is every card the plan places on a SYCL device (the lister's, backend "sycl")?"""
+    try:
+        devices = [d for d in plan["tiers"]["vram"]["devices"] if plans_placement(d)]
+    except (KeyError, TypeError):
+        return False
+    return bool(devices) and all(d.get("backend") == "sycl" for d in devices)
 
 
 def environment_for_plan(plan, env=None, cuda_enabled=True):
@@ -4470,7 +4911,8 @@ def format_plan(plan):
         for key, entry in tune.items():
             if key.startswith("_"):
                 continue
-            lines.append(f"  {key}={entry['value']:12s} {entry['reason']}")
+            shown = sycl_env_name(key) if plan_is_sycl(plan) else key   # a SYCL build's names, as it reads them
+            lines.append(f"  {shown}={entry['value']:12s} {entry['reason']}")
         hint = tune.get("_numa_hint")
         if hint:
             lines.append(f"  hint: {hint}")

@@ -15,11 +15,11 @@
         "groups": [
           {
             "group": "Get started",
-            "pages": ["index", "quickstart", "gguf", "AI_SETUP", "MCP_SERVER"]
+            "pages": ["index", "guide", "quickstart", "gguf", "AI_SETUP", "MCP_SERVER"]
           },
           {
             "group": "Serve models",
-            "pages": ["api-reference/overview", "api", "systemone", "serve_protocol"]
+            "pages": ["api-reference/overview", "api", "openwebui", "systemone", "serve_protocol"]
           },
           {
             "group": "Model engines",
@@ -31,7 +31,7 @@
           },
           {
             "group": "Hardware backends",
-            "pages": ["cuda", "metal", "vulkan", "gpu-parity", "windows"]
+            "pages": ["cuda", "sycl", "metal", "vulkan", "gpu-parity", "windows", "intel-npu"]
           },
           {
             "group": "Contribute",

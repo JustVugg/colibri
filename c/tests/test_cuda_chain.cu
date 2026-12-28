@@ -218,7 +218,6 @@ static void ref_ple(const float *keys, float *hyp, const float *val, const float
             float rk = 1.f / sqrtf(a / (float)p->H + p->eps), rq = 1.f / sqrtf(b / (float)p->H + p->eps), dt = 0.f;
             for (int d = 0; d < p->H; d++) dt += (keys[kb + d] * rk * (1.f + prm[wk + d])) * (hyp[hb + d] * rq * (1.f + prm[wq + d]));
             float dot = dt / sqrtf((float)p->H), shaped = (dot > 0.f ? 1.f : dot < 0.f ? -1.f : 0.f) * sqrtf(fmaxf(fabsf(dot), 1e-6f));
-            if (dot == 0.f) shaped = sqrtf(1e-6f);
             float gt = sig(shaped), c3 = 0.f;
             for (int d = 0; d < p->H; d++) { float u = gt * val[vb + d]; gated[s * W + k * p->H + d] = u; c3 += u * u; }
             float rc = 1.f / sqrtf(c3 / (float)p->H + p->eps);
@@ -1159,14 +1158,63 @@ int main(void) {
                 const CcKvq put = {0, hd, KV, cap, cap, 0, 0, 0, 0, 0, hd, cap * hd, 0, 0, kbits, vbits};
                 const CcKvq rng = {2, hd, KV, cap, cap, 0, 0, 0, 0, cap, 0, 0, 0, 0, kbits, vbits};
                 int okq = ka && va && kh && vh && oa && ob2 && T->begin() && T->kvq(kb, vb, ka, va, NULL, NULL, NULL, NULL, &put) &&
-                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq) &&
-                          T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) == 1 && T->submit(1);
-                const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
-                snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
-                ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq);
+                /* attn_q: 1 launched, 0 failed, -1 not taken. Where attn_q_rows says 0 (a card before sm_80) it never takes
+                 * these rows and the caller reads the float16 copies: nothing to compare. Elsewhere -1 is a failure */
+                const int rq = okq ? T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) : 0;
+                const int none = rq < 0 && T->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof T->attn_q_rows &&
+                                 T->attn_q_rows && !T->attn_q_rows();
+                okq = okq && (rq == 1 || none) && T->submit(1);
+                if (okq && none) {
+                    printf("  (attn_q not taken on this device: the %d-bit keys' and %d-bit values' codes check skipped)\n", kbits, vbits);
+                } else {
+                    const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
+                    snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
+                    ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                }
                 T->free(ka); T->free(va); T->free(kh); T->free(vh); T->free(oa); T->free(ob2);
             }
             unsetenv("COLI_CUDA_ATTN_SG");
+        }
+        T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
+    }
+    for (int over = 0; over < 2; over++) {   /* the same on Qwen4's shape (8 query heads a kv head): each block's union of
+        * selected positions packed (cc_sel_pack_k, cc_attn_f2_pk, COLI_CUDA_ATTN_SEL_PACK); over 1: short lists and every
+        * other row without one, so a block's union passes its room and that block walks the aligned keys instead */
+        const int H = 16, KV = 2, hd = 256, qdim = 2 * hd, cap = 1600, pos_base = 1100, S = 41, NS = over ? 40 : 520, SR = NS + 1;
+        std::vector<float> q = rnd((size_t)S * H * qdim, 81 + over), kc = rnd((size_t)KV * cap * hd, 83), vc = rnd((size_t)KV * cap * hd, 84);
+        std::vector<int> sel((size_t)S * SR, 0);
+        for (int r = 0; r < S; r++) {
+            const int vis = pos_base + r + 1;
+            if (r == 5 || (over && r % 2)) { sel[(size_t)r * SR] = -1; continue; }
+            std::vector<int> pos;
+            const int want = over ? NS : r % 7 == 0 ? 37 : NS - 8;
+            for (int b = 0; b * 4 < vis - 4 && (int)pos.size() + 4 <= want; b++)
+                if ((b * 2654435761u + (unsigned)r * 40503u) % 5 < 2 || b * 4 > vis - 200)
+                    for (int i = 0; i < 4; i++) pos.push_back(b * 4 + i);
+            for (int t = (vis - 4) / 4 * 4; t < vis && (int)pos.size() < want; t++) if (pos.empty() || t > pos.back()) pos.push_back(t);
+            sel[(size_t)r * SR] = (int)pos.size();
+            for (size_t i = 0; i < pos.size(); i++) sel[(size_t)r * SR + 1 + i] = pos[i];
+        }
+        CcAttn p = {S, H, KV, hd, pos_base, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, SR, 1.f / sqrtf((float)hd), 0, 0};
+        std::vector<float> ref((size_t)S * H * hd);
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), sel.data(), &p);
+        CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *ob = T->buf(ref.size() * 4, CC_DEV), *sb = T->buf(sel.size() * 4, CC_DEV);
+        int ok = qb && kb && vb && ob && sb && T->begin() && T->write(sb, 0, sel.data(), sel.size() * 4) && T->attn(qb, kb, vb, ob, qb, sb, &p) && T->submit(1);
+        const double d = ok ? maxdiff(down(ob, ref.size()).data(), ref.data(), ref.size()) : 1;
+        char what[200];
+        snprintf(what, sizeof what, "41 rows with selection lists at 8 query heads a kv head, the union packed%s, against the reference (|d| %.1e)",
+                 over ? " (a block past its room walks the aligned keys)" : "", d);
+        ck(ok && d < 4e-3, what);
+        if (ok && T->kvh()) {   /* a float16 cache of the same values (cc_attn_f2_pkp, the tiles pipelined): the float32 cache's bits */
+            std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+            kv16_pack(kh.data(), kc.data(), (int64_t)kc.size()); kv16_pack(vh.data(), vc.data(), (int64_t)vc.size());
+            std::vector<float> o32 = down(ob, ref.size());
+            CcBuf *khb = T->buf(kh.size() * 2, CC_DEV), *vhb = T->buf(vh.size() * 2, CC_DEV), *o16 = T->buf(ref.size() * 4, CC_DEV);
+            const int ok16 = khb && vhb && o16 && T->begin() && T->write(khb, 0, kh.data(), kh.size() * 2) && T->write(vhb, 0, vh.data(), vh.size() * 2) &&
+                             T->attn_h(qb, khb, vhb, o16, qb, sb, &p) && T->submit(1);
+            ck(ok16 && !memcmp(o32.data(), down(o16, ref.size()).data(), ref.size() * 4), "  and from a float16 cache of the same values, the float32 cache's bits");
+            T->free(khb); T->free(vhb); T->free(o16);
         }
         T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
     }
@@ -1475,6 +1523,43 @@ int main(void) {
         for (int r = 0; r < NS; r++) same = same && rs[0][r] == rs[1][r] && cs[0][r] == cs[1][r];
         ck(same, "the same bits: outputs, the state and the ring carried, the seven states and rings copied");
     }
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    /* sm 7.0: cc_dnrec_dec_k's rows are the prompt path's (cc_dnprep_k, cc_dnrec_split_k, cc_dnnorm_k) bit for bit:
+     * eight rows in one call (the prompt path) against eight calls of one row (the decode kernel) */
+    {
+        int dev = 0, ma = 0, mi = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+        const char *de = getenv("COLI_CUDA_DNREC_DEC"), *re = getenv("COLI_CUDA_DNREC_ROWS");
+        const char *se = getenv("COLI_CUDA_DNREC_SPLIT"), *fe = getenv("COLI_CUDA_DNREC_CFG");   /* the prompt path as dev runs it: split, 8 x 4 */
+        if (ma == 7 && mi == 0 && !(de && *de == '0') && !(re && *re == '0') && !(se && *se == '0') && !(fe && atoi(fe) != 84)) {
+            printf("dnrec: sm_70 decode rows\n");
+            const int KD = 128, S = 8, VH = 4, KH = 2, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;
+            std::vector<float> cv = rnd((size_t)S * CD, 111), ab = rnd((size_t)S * 2 * VH, 112), z = rnd((size_t)S * vd, 113), st = rnd((size_t)VH * KD * VD, 114, 0.1f);
+            std::vector<float> prm(2 * VH + VD); unsigned sd = 115; for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&sd); prm[VH + h] = 0.2f * frand(&sd); } for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&sd);
+            for (int fl = 0; fl < 8; fl += 7) {   /* flags 0, and 7: the sigmoid gate, a GGUF's A, its tiled value heads */
+                std::vector<float> ys[2], sts[2];
+                for (int one = 0; one < 2; one++) {
+                    CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf((size_t)S * vd * 4, CC_DEV);
+                    int ok = T->begin();
+                    if (!one) {
+                        CcDnRec p = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                        ok = ok && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                    } else
+                        for (int r = 0; r < S && ok; r++) {
+                            CcDnRec p = {1, VH, KH, VD, Ktot, r * CD, CD, r * 2 * VH, 2 * VH, VH + r * 2 * VH, 2 * VH, r * vd, vd, r * vd, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                            ok = T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                        }
+                    ck(ok && T->submit(1), one ? "eight calls of one row" : "one call of eight rows");
+                    ys[one] = down(yb, (size_t)S * vd); sts[one] = down(sb, st.size());
+                    T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb);
+                }
+                ck(ys[0] == ys[1] && sts[0] == sts[1], fl ? "sm_70 decode rows, flags 7: the prompt path's bits" : "sm_70 decode rows: the prompt path's bits");
+            }
+        }
+    }
+#endif
     printf("ew\n");
     {
         const int R = 3, D = 40, C = 4, n = R * D;
@@ -1558,6 +1643,8 @@ int main(void) {
         const int S = 3, C = 4, H = 24, W = C * H, CK = 3, NG = 3, SL = (CK - 1) * NG;
         std::vector<float> keys = rnd((size_t)S * W, 101), hyp = rnd((size_t)S * W, 102), val = rnd((size_t)S * H, 103), prm = rnd(3 * W, 104, 0.2f);
         std::vector<float> conv = rnd((size_t)W * CK, 105, 0.5f), ring = rnd((size_t)2 * W * SL, 106), gated((size_t)S * W), normv((size_t)S * W);
+        for (int i = 0; i < H; i++) keys[i] = 0.f;
+        val[0] = 2.f;   /* stream 0 must pass exactly half */
         std::vector<float> rh = hyp, rg = gated, rn = normv, rr = ring;
         CcPle g = {0, S, C, H, CK, NG, 0, 0, 0, -1, 0, 1e-6f, 0, 0, 0};
         ref_ple(keys.data(), rh.data(), val.data(), prm.data(), rg.data(), rn.data(), NULL, NULL, &g);

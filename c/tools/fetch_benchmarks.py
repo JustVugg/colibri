@@ -1,7 +1,8 @@
 """
 Scarica i benchmark LLM standard e li converte nel formato JSONL della harness
 ({"ctx","choices","gold"} per riga). Da eseguire UNA volta, quando hai rete.
-Richiede `datasets`:  pip install --break-system-packages datasets   (o in una venv)
+Richiede `datasets`:  pip install --break-system-packages datasets   (o in una venv);
+senza, legge le stesse righe dal dataset viewer dell'Hub (solo libreria standard).
 
 USO:
   python3 tools/fetch_benchmarks.py --out ./bench --tasks hellaswag,arc_challenge,arc_easy,mmlu,winogrande,piqa,openbookqa --limit 300
@@ -38,14 +39,98 @@ TASKS = {  # task: (path, config, split, formatter)
     "openbookqa":    ("allenai/openbookqa", "main", "validation", f_openbookqa),
 }
 
+VIEWER = "https://datasets-server.huggingface.co"
+VIEWER_PAGE = 100   # the most rows the viewer's /rows returns at once
+# Unauthenticated, the viewer answers about 30 requests a minute and then 429 for about a
+# minute (measured from one address, no Retry-After header): one request every two
+# seconds stays under it, and a 429 waits the minute out instead of spending a retry.
+VIEWER_GAP_S = 2.0
+VIEWER_LIMITED_WAIT_S = 60
+VIEWER_LIMITED_TRIES = 10
+
+
+class ViewerRows:
+    """One split read through the Hub's dataset viewer (/rows), for a machine without
+    `datasets`: standard library only, no token. The rows are the split's parquet
+    export, the one `datasets` reads too, in the same order, so the seeded shuffle
+    below picks the same questions either way. A page of rows is fetched the first
+    time an index on it is asked for, at most one every VIEWER_GAP_S. A row the
+    viewer truncated is refused, not shortened: a cut question would be scored as
+    if it were whole."""
+
+    def __init__(self, path, cfg, split, tries=5, gap=None, limited_wait=None):
+        self.path, self.cfg, self.split, self.tries = path, cfg or "default", split, tries
+        self.gap = VIEWER_GAP_S if gap is None else gap
+        self.limited_wait = VIEWER_LIMITED_WAIT_S if limited_wait is None else limited_wait
+        self.pages = {}
+        self.total = None
+        self.last = None
+        self._page(0)
+
+    def __len__(self):
+        return self.total
+
+    def __getitem__(self, i):
+        rows = self._page(i // VIEWER_PAGE)
+        entry = rows[i % VIEWER_PAGE]
+        if entry.get("row_idx") != i:
+            raise RuntimeError(f"{self.path}: the viewer returned row {entry.get('row_idx')} for {i}")
+        if entry.get("truncated_cells"):
+            raise RuntimeError(f"{self.path}: the viewer truncated row {i} ({entry['truncated_cells']}); "
+                               "install `datasets` to read it whole")
+        return entry["row"]
+
+    def _page(self, page):
+        if page not in self.pages:
+            from urllib.parse import urlencode
+            from urllib.request import Request, urlopen
+            query = urlencode({"dataset": self.path, "config": self.cfg, "split": self.split,
+                               "offset": page * VIEWER_PAGE, "length": VIEWER_PAGE})
+            from urllib.error import HTTPError
+            request = Request(f"{VIEWER}/rows?{query}", headers={"User-Agent": "colibri-fetch-benchmarks"})
+            k = limited = 0
+            while True:
+                if self.last is not None:
+                    time.sleep(max(0.0, self.last + self.gap - time.monotonic()))
+                self.last = time.monotonic()
+                try:
+                    with urlopen(request, timeout=60) as reply:
+                        data = json.loads(reply.read().decode("utf-8"))
+                    break
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except HTTPError as e:
+                    if e.code != 429 or limited >= VIEWER_LIMITED_TRIES: error = e
+                    else:
+                        limited += 1
+                        print(f"  {self.path}: the viewer is rate limiting (429) — waiting {self.limited_wait}s")
+                        time.sleep(self.limited_wait)
+                        continue
+                except Exception as e:
+                    error = e
+                k += 1
+                if k >= self.tries: raise error
+                wait = 2 ** k
+                print(f"  {self.path}: {type(error).__name__}: {error} — retry {k}/{self.tries-1} in {wait}s")
+                time.sleep(wait)
+            self.total = int(data["num_rows_total"])
+            self.pages[page] = data["rows"]
+        return self.pages[page]
+
+
 def load_retry(path, cfg, split, tries=5):
     """L'hub restituisce 5xx/timeout transitori (#304): riprova con backoff invece di
     morire al primo HEAD fallito. hf_hub riprende i download parziali dalla cache,
     quindi il retry riparte da dove si era fermato, non da zero.
     EN: the hub throws transient 5xx/timeouts (#304): retry with backoff instead of
     dying on the first failed HEAD. hf_hub resumes partial downloads from its cache,
-    so a retry continues where it stopped rather than starting over."""
-    from datasets import load_dataset
+    so a retry continues where it stopped rather than starting over.
+    Without `datasets` the split is read through the Hub's dataset viewer (ViewerRows)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        print(f"  {path}: `datasets` is not installed; reading the split through the Hub's dataset viewer")
+        return ViewerRows(path, cfg, split, tries)
     for k in range(tries):
         try:
             return load_dataset(path, cfg, split=split)
@@ -78,13 +163,18 @@ def main():
             failed.append(t); continue
         idx = list(range(len(ds))); random.Random(a.seed).shuffle(idx)
         rows, n = [], 0
-        for i in idx:
-            try:
-                ctx, choices, gold = fn(ds[i])
-                if ctx and choices and 0 <= gold < len(choices):
-                    rows.append({"ctx": ctx, "choices": choices, "gold": gold}); n += 1
-            except Exception: continue
-            if n >= a.limit: break
+        try:
+            for i in idx:
+                row = ds[i]             # a row that cannot be read stops the task, unlike a malformed one
+                try:
+                    ctx, choices, gold = fn(row)
+                    if ctx and choices and 0 <= gold < len(choices):
+                        rows.append({"ctx": ctx, "choices": choices, "gold": gold}); n += 1
+                except Exception: continue
+                if n >= a.limit: break
+        except Exception as e:
+            print(f"{t}: FAILED reading its rows ({type(e).__name__}: {e}) — skipping; existing data is unchanged")
+            failed.append(t); continue
         if not rows:
             print(f"{t}: FAILED — no usable benchmark rows; existing data is unchanged")
             failed.append(t)

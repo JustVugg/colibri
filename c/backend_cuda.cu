@@ -22,7 +22,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 /* Optional fmt=8 decode candidate (COLI_CUDA_F8_WARP=2): cuda_fp8.h maps
  * __nv_cvt_fp8_to_halfraw to an sm_89+ cvt instruction, with a bit-manip
  * fallback below 890. CUDA-only; the HIP build keeps the LUT decode. */
-#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 11080 && !defined(COLI_GPU_PORTABLE_ONLY)
 #include <cuda_fp8.h>
 #define COLI_F8_HWCVT 1
 #else
@@ -51,6 +51,14 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #include <sys/stat.h>
+#endif
+
+/* The ragged KV cache is hosted by the kv_b tensor and only ever touched by
+ * coli_cuda_attention_project_ragged. It is allocated on first use so the
+ * many uploaded expert tensors that never see a ragged decode do not each
+ * carry 28 KiB of empty slots. */
+#ifndef COLI_RAGGED_KV_SLOTS
+#define COLI_RAGGED_KV_SLOTS 512
 #endif
 
 struct RaggedKVEntry {
@@ -91,7 +99,7 @@ struct ColiCudaTensor {
     size_t archive_bytes;
     int compressed;
 #endif
-    RaggedKVEntry ragged[512];
+    RaggedKVEntry *ragged;     /* lazily allocated cache; null until a ragged decode */
     int ragged_count;
     void *pfg_w;               /* pfg_gemm's f16 rows of the weights, kept (pfg_w_keep); NULL: converted each product */
     const void *pfg_w_of;      /* the weights they were made from: read only while they are still the tensor's */
@@ -278,19 +286,18 @@ static DeviceContext *find_ctx(int device) {
 
 /* cudaSetDevice on every call doubles expert-matmul time on 2 GPUs when the
  * serial expert loop alternates devices (measured on RTX 5090 + 4090: 14.3s
- * -> 25.4s per 32 tokens). The current device is per-thread in the CUDA
- * runtime, so a thread-local cache skips the redundant switches. */
-static thread_local int g_current_device = -1;
-
+ * -> 25.4s per 32 tokens), so the switch is skipped when the thread is already
+ * on the device. The runtime is asked which one it is (cudaGetDevice reads the
+ * thread's own state, no driver call): the tier (cu_xb.cu) and the chain
+ * (cuda_chain.cu) switch it with cudaSetDevice of their own, which a cache kept
+ * here did not see, and the next call for the other device then ran on the
+ * wrong one with its streams and pointers (an illegal address on the first
+ * request with the chain on device 0 and the experts on device 1). */
 static int select_ctx(DeviceContext *ctx, bool force = false) {
     if (!ctx) return 0;
-    if (!force && g_current_device == ctx->device) return 1;
-    if (!cuda_ok(cudaSetDevice(ctx->device), "select device")) {
-        g_current_device = -1;
-        return 0;
-    }
-    g_current_device = ctx->device;
-    return 1;
+    int cur = -1;
+    if (!force && cudaGetDevice(&cur) == cudaSuccess && cur == ctx->device) return 1;
+    return cuda_ok(cudaSetDevice(ctx->device), "select device");
 }
 
 /* fmt=6 (E8/IQ3) geometry, mirroring quant.h. A super-block packs 256 weights
@@ -520,7 +527,7 @@ __global__ static void offset_to_signed_s4(uint8_t *q,size_t n){
  * with fast-math: nvcc's --use_fast_math implies -ftz=true, which flushes the
  * scale*subnormal contributions the denormal-scale test pins down. (-ftz has
  * no macro of its own to test; the Makefile pins -ftz=false on the nvcc line.) */
-#if defined(__USE_FAST_MATH__) || defined(__FAST_MATH__)
+#if (defined(__USE_FAST_MATH__) && !defined(COLI_GPU_PORTABLE_ONLY)) || defined(__FAST_MATH__)   /* the migration tool predefines nvcc's */
 #error "backend_cuda.cu: fmt=8 kernels forbid fast-math builds (FTZ breaks CPU parity)"
 #endif
 
@@ -964,7 +971,7 @@ __global__ static void situ_mul(float *gate, const float *up, size_t n, float b1
  * prefill: the first prototype reloaded/converter A once per 16 output cols. */
 __global__ static void w4a16_matmul(float *y,const float *x,const uint8_t *w,
                                     const float *scale,int M,int K,int N){
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 700 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;int warp=threadIdx.x>>5,lane=threadIdx.x&31;
     int m0=blockIdx.y*16,n0=blockIdx.x*64+warp*16;
     __shared__ __half ah[256],bh[4][256];
@@ -998,7 +1005,7 @@ __global__ static void w4a16_matmul(float *y,const float *x,const uint8_t *w,
 __global__ static void w4a16_gate_up(float *gate,float *up,const float *x,
         const uint8_t *gw,const uint8_t *uw,const float *gs,const float *us,
         int M,int K,int N){
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 700 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;int warp=threadIdx.x>>5,lane=threadIdx.x&31,which=warp&1,tile=warp>>1;
     int m0=blockIdx.y*16,n0=blockIdx.x*64+tile*16;const uint8_t *w=which?uw:gw;
     const float *scale=which?us:gs;float *y=which?up:gate;size_t rb=(size_t)(K+1)/2;
@@ -1037,7 +1044,7 @@ __global__ static void quantize_s4_rows(uint8_t *q,float *scale,const float *x,i
 
 __global__ static void grouped_s4_wmma(float *y,const uint8_t *x,const float *xscale,
                                         const GroupDesc *desc,int K,int O,int which){
-#if __CUDA_ARCH__ >= 750
+#if __CUDA_ARCH__ >= 750 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;
     int warp=threadIdx.x/32,lane=threadIdx.x%32,tile=blockIdx.x*8+warp,c=blockIdx.y;
     if(tile*8>=O)return; GroupDesc d=desc[c];
@@ -2015,7 +2022,7 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         ctx->compute_major=prop.major;ctx->compute_minor=prop.minor;
         ctx->device_profile = q36_cuda_device_profile(prop.major, prop.minor, prop.name, prop.totalGlobalMem);
         ctx->sms=prop.multiProcessorCount>0?prop.multiProcessorCount:1;
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
         ctx->smem_optin=48*1024;
 #else
         ctx->smem_optin=prop.sharedMemPerBlockOptin>48*1024?(size_t)prop.sharedMemPerBlockOptin:48*1024;
@@ -2023,7 +2030,7 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         if(!cuda_ok(cudaStreamCreateWithFlags(&ctx->stream,cudaStreamNonBlocking),"stream creation")){
             coli_cuda_shutdown();return 0;
         }
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)
         {   /* the scratch the kernels take with cudaMallocAsync stays in the device's pool up to 64 MiB:
              * with the default threshold of 0 every synchronization handed it back and the next
              * allocation went to the driver again (300 us between two MTP drafts on an RTX PRO 4000) */
@@ -2367,6 +2374,28 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     if (!exact && S > BD_GEMV_MAX_S && bd_tensor_gemm(ctx, t, y, x, S, st)) return 1;
     if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
+}
+/* page-locked staging for the tier's uploads (backend_cuda.h): the SYCL backend's; not offered here */
+extern "C" void *coli_cuda_host_alloc(int device, size_t bytes) { (void)device; (void)bytes; return NULL; }
+extern "C" void coli_cuda_host_free(int device, void *p) { (void)device; (void)p; }
+/* the native int4 format in an arena's slot (backend_cuda.h): the SYCL backend's; not offered here,
+ * so the tier keeps a cudaMalloc a matrix on this backend */
+extern "C" int coli_cuda_slot_fill_s4(int device, void *dev_w, const void *w, size_t nw,
+                                      float *dev_s, const float *s, size_t ns) {
+    (void)device; (void)dev_w; (void)w; (void)nw; (void)dev_s; (void)s; (void)ns;
+    return 0;
+}
+extern "C" int coli_cuda_tensor_at_g(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                     int I, int O, int device, int gs) {
+    (void)tensor; (void)dev_w; (void)dev_s; (void)I; (void)O; (void)device; (void)gs;
+    return 0;
+}
+/* the fp8 format over an arena's slot (backend_cuda.h): the SYCL backend's; not offered here, so the
+ * tier's question at qt_init is answered 0 and it keeps a cudaMalloc a matrix on this backend */
+extern "C" int coli_cuda_tensor_at_f8(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                      int I, int O, int device) {
+    (void)tensor; (void)dev_w; (void)dev_s; (void)I; (void)O; (void)device;
+    return 0;
 }
 /* a block-format tensor in device memory the caller owns (an arena's slot of cap bytes):
  * coli_cuda_tensor_free leaves the memory, and its bytes are counted where it was allocated */
@@ -2776,6 +2805,21 @@ extern "C" int coli_cuda_matmul(ColiCudaTensor **tensor,
     if (!cuda_ok(cudaGetLastError(), "matmul launch") ||
         !cuda_ok(cudaMemcpy(y, ctx->dy, yb, cudaMemcpyDeviceToHost), "output download")) return 0;
     return 1;
+}
+
+/* coli_cuda_matmul_i8act (backend_cuda.h): the SYCL backend's exact int8 product (Qwen3.8's Q38_TRUNK_GPU_I8); here
+ * 0, so an engine asking for it keeps the CPU path */
+extern "C" int coli_cuda_matmul_i8act(ColiCudaTensor *tensor, float *y, const signed char *xq, const float *sx,
+                                      int S, int I, int O) {
+    (void)tensor; (void)y; (void)xq; (void)sx; (void)S; (void)I; (void)O;
+    return 0;
+}
+
+/* coli_cuda_tuned_default (backend_cuda.h): the SYCL backend's per-architecture defaults; no table here, so every
+ * switch keeps the code's own default */
+extern "C" int coli_cuda_tuned_default(const char *knob, int generic) {
+    (void)knob;
+    return generic;
 }
 
 /* ---- a vision tower's attention (see backend_cuda.h) ---------------------- */
@@ -3902,6 +3946,10 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
        proj->device!=w->device||proj->I!=H*V)return 0;
     DeviceContext *dc=find_ctx(w->device);
     if(!select_ctx(dc))return 0;
+    if(!w->ragged){
+        w->ragged=(RaggedKVEntry*)std::calloc(COLI_RAGGED_KV_SLOTS,sizeof(*w->ragged));
+        if(!w->ragged)return 0;
+    }
     int *old=(int*)std::malloc((size_t)S*sizeof(*old));
     int *add=(int*)std::malloc((size_t)S*sizeof(*add));
     int *off=(int*)std::malloc((size_t)S*sizeof(*off));int packed_n=0;
@@ -3912,7 +3960,7 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
         RaggedKVEntry *e=nullptr;
         for(int i=0;i<w->ragged_count;i++)if(w->ragged[i].key==keys[s]){e=&w->ragged[i];break;}
         if(!e){
-            if(w->ragged_count>=512){std::free(old);std::free(add);std::free(off);return 0;}
+            if(w->ragged_count>=COLI_RAGGED_KV_SLOTS){std::free(old);std::free(add);std::free(off);return 0;}
             e=&w->ragged[w->ragged_count++];std::memset(e,0,sizeof(*e));e->key=keys[s];
         }
         if(e->K!=K||e->R!=R||e->host_l!=latent[s]||e->host_r!=rope[s]||lengths[s]<e->length){
@@ -4004,6 +4052,26 @@ static void pfg_wc_forget(const ColiCudaTensor *t) {
     for (auto &e : g_pfg_wc)
         if (e.t == t && e.buf) { (void)cudaDeviceSynchronize(); cudaFree(e.buf); e = PfgWc{}; (void)cudaGetLastError(); }
 }
+extern "C" void coli_cuda_ragged_forget(ColiCudaTensor *w,const void *key,int from_pos){
+    if(!w||!key)return;
+    for(int i=0;i<w->ragged_count;i++){
+        RaggedKVEntry *e=&w->ragged[i];
+        if(e->key!=key)continue;
+        if(from_pos<=0){
+            if(e->page_count>0){
+                DeviceContext *dc=find_ctx(w->device);
+                if(dc)select_ctx(dc);
+            }
+            ragged_kv_clear(e);
+            e->host_l=nullptr;
+            e->host_r=nullptr;
+        }else if(e->length>from_pos){
+            e->length=from_pos;
+        }
+        break;
+    }
+}
+
 extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     if (!tensor) return;
     pfg_wc_forget(tensor);
@@ -4024,7 +4092,10 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
     if (tensor->pfg_w) cudaFree(tensor->pfg_w);
     if (tensor->scales && !tensor->arena) cudaFree(tensor->scales);
-    for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+    if (tensor->ragged) {
+        for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+        std::free(tensor->ragged);
+    }
     std::free(tensor);
 }
 
@@ -4185,7 +4256,7 @@ extern "C" int coli_cuda_tensor_shape(const ColiCudaTensor *t, int *fmt, int *I,
 #define TCG_BN 64
 #define TCG_BK 32
 #define TCG_LD (TCG_BK + 4)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define TCG_BODY 1
 #else
 #define TCG_BODY 0
@@ -4327,7 +4398,7 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
  * a multiple of 64. */
 #define HCG_BK 64
 #define HCG_LDH (HCG_BK + 8)   /* halves a staged row: 144 bytes, the warps' rows on other banks */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define HCG_BODY 1
 #elif (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && COLI_GPU_HAS_WMMA
 /* AMD with matrix cores (RDNA3/3.5/4 WMMA, CDNA MFMA): the same tiles through rocWMMA's 16 x 16 x 16 f16 fragments, as
@@ -5031,7 +5102,7 @@ static int hcm_type(int fmt, int I) {
  * no faster on that card and ten times the error: the scales are per element there, here per
  * weight once a tile. */
 #define HCM_BK 32
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define HCM_BODY 1
 #else
 #define HCM_BODY 0
@@ -5568,7 +5639,7 @@ __global__ static void hcm_sum_k(float *__restrict__ y, const float *__restrict_
 struct HcgPart { float *yp; void *scr; int ns, kc; cudaError_t scratch_error = cudaSuccess; };
 static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, int per_sm, int S, int I, int O, int can, cudaStream_t st,
                         int projections = 1) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)   /* the f16 tiles are off there (hcg_ok) */
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)   /* the f16 tiles are off there (hcg_ok) */
     (void)ctx; (void)blocks; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections;
     HcgPart h = {y, nullptr, 1, I};
     return h;
@@ -5595,7 +5666,7 @@ static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, in
 }
 static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t st) {
     if (h.ns <= 1) return;
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)
     const long long ny = (long long)S * O;
     hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, h.yp, ny, h.ns);
     (void)cudaFreeAsync(h.scr, st);
@@ -5603,7 +5674,7 @@ static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t 
     (void)y; (void)S; (void)O; (void)st;
 #endif
 }
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))   /* HIP has no carveout attribute; hcm_gemm is off there */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)   /* HIP has no carveout attribute; hcm_gemm is off there */
 template<int T, int BM, int BN, bool GLU = false>
 static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, const bd_u32 *w, int rw, int S, int I, int O, int kc,
                        const bd_u32 *wu = nullptr, const bd_u32 *tab = nullptr) {
@@ -5627,7 +5698,7 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
 static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
                     ColiCudaTensor *tu = nullptr, bool pub = false, const __half *xg = nullptr) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; (void)xg; return 0;
 #else
     static int on = -1, ftile = 0, fsplit = 0;
@@ -5723,7 +5794,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
  * by fc, cuda_chain.cu's matmul then CC_EW_HC_MIX with the same bits. The product's rows (t: 4 H
  * outputs of a block type hcm_dense_k takes) are never written: 84 MB a 2048-row chunk of Qwen3.8,
  * then read again. 1 done, -1 not taken (another type, few rows, a K the tiles would split), 0 a failure */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
     if (ctx->hcm_lent.p && ctx->hcm_lent.st == st && ctx->hcm_lent.cap >= need) return ctx->hcm_lent.p;
     int k = -1;
@@ -5790,7 +5861,10 @@ static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const 
  * -1 not taken */
 extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const void *R, int R_row, const float *r,
                                                    const float *w, float post, int add1, int S, int H, int C, float fc, void *stream, int rh) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(COLI_GPU_PORTABLE_ONLY)
+    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)rh;
+    return -1;
+#elif defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
 #if HCG_BODY
     if (fault_injected()) return 0;
     if (!t || !mixed || !x || !R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
@@ -5808,7 +5882,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mix
 }
 static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
                     const float *mr, const float *mw, float mpost, int mrow, int madd1) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)mr; (void)mw; (void)mpost; (void)mrow; (void)madd1;
     return -1;
 #else
@@ -7018,7 +7092,7 @@ extern "C" void coli_cuda_host_unregister(void *p) {
 }
 /* the f16 GEMMs (sm_70 and later; not under HIP); COLI_CUDA_TC_F16=0 keeps TF32 where it runs */
 static int hcg_ok(const DeviceContext *ctx) {
-#if (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !COLI_GPU_HAS_WMMA
+#if ((defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !COLI_GPU_HAS_WMMA) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; return 0;
 #elif defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
     /* the tiles through rocWMMA (HCG_BODY); COLI_CUDA_TC_F16=0 the GEMV kernels as before */
@@ -7049,7 +7123,7 @@ __global__ static void __launch_bounds__(128) tcg_dense_k(float *__restrict__ y,
 }
 /* the device takes TF32 fragments (sm_80 and later; not under HIP); COLI_CUDA_TC_GEMM=0: the block kernel */
 static int tcg_ok(const DeviceContext *ctx) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; return 0;
 #else
     static int off = -1;
@@ -7201,9 +7275,9 @@ __global__ static void gemv_i8_sk_sum(float *__restrict__ y, const float *__rest
     for (int z = 1; z < ks; z++) a += part[(size_t)z * S * O + i];
     y[i] = a * sc[i % O];
 }
-/* the splits of an int8 matrix's inputs (gemv_i8_w4): until its blocks (of 32 outputs) fill the
- * multiprocessors twice, whole steps of 512, from 2048 inputs (Qwen3.8's hyper-connection read:
- * 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
+/* the splits of an int8 matrix's inputs (gemv_i8_w4): when its blocks (of 32 outputs) are fewer than
+ * the multiprocessors, enough splits to fill them twice, whole steps of 512, from 2048 inputs (Qwen3.8's
+ * hyper-connection read: 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
 static int gemv_i8_sk_splits(const DeviceContext *ctx, int I, unsigned bx) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_GEMV_SK"); on = !(e && *e == '0'); }
@@ -7452,7 +7526,7 @@ extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float
  * outputs 32 (w >> 1): 2 x 4 products of 16 x 8 a k8, the fragments by ldmatrix. blockIdx.z: a
  * split K's part, its partial sums into its own S x O of y. Qwen3.6's router (2048 x 257) at
  * 512 rows took f32_gemm_k 251 us, its DeltaNet b and a rows (2048 x 64, 32 blocks) 173. */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define F32T_BODY 1
 #else
 #define F32T_BODY 0
@@ -7559,7 +7633,7 @@ __global__ static void __launch_bounds__(128) f32t_gemm_k(float *__restrict__ y,
  * the blocks fill less than a wave, 256 inputs a split at least. 0: not taken. COLI_CUDA_F32T=0
  * keeps f32_gemm_k. */
 static int f32t_gemm(DeviceContext *ctx, float *y, const float *x, const float *w, int S, int I, int O, cudaStream_t st) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)y; (void)x; (void)w; (void)S; (void)I; (void)O; (void)st; return 0;
 #else
     static int on = -1;
@@ -8462,7 +8536,7 @@ extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, con
  * inside a server's first long prompt on an RTX PRO 4000. A kernel's attributes asked for on the
  * current device load the module there now (cuda_chain.cu's cc_preload, before the first request). */
 extern "C" int coli_cuda_load_module(void) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(COLI_GPU_PORTABLE_ONLY)
     return 1;
 #else
     cudaFuncAttributes fa;
@@ -10058,7 +10132,7 @@ __global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__
 /* the experts through hcm_moe_*_k where their types and rows let them; 0: not taken (hcg_tile's) */
 /* whether hcm_moe takes this call's experts (their types and rows), before any allocation */
 static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)p; (void)btab; return 0;
 #else
     static int on = -1;
@@ -10181,7 +10255,7 @@ static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, c
 }
 static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st,
                    const bd_u32 *btab, int cols = 0, const float *w = nullptr, float *y = nullptr) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)tab; (void)x; (void)hid; (void)m; (void)p; (void)st; (void)btab; (void)cols; (void)w; (void)y; return 0;
 #else
     if (!hcm_moe_able(ctx, p, btab)) return 0;
@@ -10818,7 +10892,7 @@ static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, con
     coli_launch(moe_bd_dn_k<TD>, dim3(gx, gy), 256, sm, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
     return 1;
 }
-#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(39) X(40) X(42)
+#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(39) X(40) X(41) X(42)
 /* 1 = both types have an integer step and the widths whole blocks of them */
 static int moe_bd_ok(const CcMoe *p) {
     int tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;

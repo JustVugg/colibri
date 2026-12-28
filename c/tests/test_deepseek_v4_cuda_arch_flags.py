@@ -212,7 +212,7 @@ class DeepseekV4CudaArchFlagsTest(unittest.TestCase):
 class PreAmperePresetToolkitTest(unittest.TestCase):
     """CUDA 13 dropped compute_61, the oldest target of CUDA_ARCH=portable-pre-ampere,
     so nvcc 13 stops at once with "Unsupported gpu architecture 'compute_61'". Every
-    place that sends Pascal and Turing cards to the preset names the last toolkit
+    place that sends Pascal, Volta and Turing cards to the preset names the last toolkit
     that still builds it. Reads files only: no make, no CUDA."""
 
     def test_every_hint_names_the_last_toolkit_that_builds_the_preset(self):

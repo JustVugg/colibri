@@ -1323,6 +1323,17 @@ GQ_EXACT_FN static void gq_ublk(int t, const uint8_t *b, int8_t *w, float *sw, f
             vst1q_s8(w + 128 * c + 96 + 16 * h, vreinterpretq_s8_u8(vshrq_n_u8(q, 6)));
         }
         return; }
+    case GQ_Q2_0: {
+        /* element 4k+r is in bits 2r of code byte k: the four pairs of 16 bytes, stored
+         * interleaved by vst4q, are the 64 elements in order */
+        const uint8x16_t v = vld1q_u8(b + 2), m3 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+        uint8x16x4_t e;
+        e.val[0] = vsubq_u8(vandq_u8(v, m3), one);
+        e.val[1] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 2), m3), one);
+        e.val[2] = vsubq_u8(vandq_u8(vshrq_n_u8(v, 4), m3), one);
+        e.val[3] = vsubq_u8(vshrq_n_u8(v, 6), one);
+        vst4q_u8((uint8_t *)w, e);
+        gq_set_g(sw, mw, 0, 4, gq_f16(gq_rd16(b)), 0.f); return; }
     default: break;
     }
 #endif
@@ -2111,6 +2122,39 @@ static inline __attribute__((always_inline)) void gq_dot_q2_0_body(float *y, int
     }
     for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]);
 }
+/* Q1_0 (128 elements in 18 bytes: an f16 scale, then a bit an element, element j in bit j & 7
+ * of byte j >> 3, value +d if set, -d if clear): a 32-element half's four bytes become a mask
+ * of the clear bits (each byte copied to its eight lanes, the lane's bit picked), the
+ * activation negated under it, and the sum taken as gq_dot_i8 does, with the block's scale */
+static inline __attribute__((always_inline)) void gq_dot_q1_0_body(float *y, int ystride, const uint8_t *row, const int8_t *xq,
+                                                                  const float *dx, int I, const int S) {
+    const __m256i shuf = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bits = _mm256_set1_epi64x(0x8040201008040201LL), one = _mm256_set1_epi8(1), zero = _mm256_setzero_si256();
+    __m256 vacc[GQ_FUSED_ROWS]; for (int s = 0; s < S; s++) vacc[s] = _mm256_setzero_ps();
+    for (int64_t b = 0; b < I / 128; b++) {
+        const uint8_t *blk = row + b * 18; const float d = gq_f16(gq_rd16(blk));
+        for (int k = 0; k < 4; k++) {
+            int32_t q; memcpy(&q, blk + 2 + 4 * k, 4);
+            const __m256i sm = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(q), shuf), bits), zero);
+            const int64_t xb = 4 * b + k;
+            for (int s = 0; s < S; s++) {
+                const __m256i x = _mm256_loadu_si256((const __m256i *)(xq + (int64_t)s * I + xb * 32));
+                const __m256i p = GQ_DP32(one, _mm256_sub_epi8(_mm256_xor_si256(x, sm), sm));
+                vacc[s] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * dx[(int64_t)s * (I / 32) + xb]), vacc[s]);
+            }
+        }
+    }
+    for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]);
+}
+static void gq_dot_q1_0(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) {
+    switch (S) {
+    case 1: gq_dot_q1_0_body(y, ystride, row, xq, dx, I, 1); break;
+    case 2: gq_dot_q1_0_body(y, ystride, row, xq, dx, I, 2); break;
+    case 3: gq_dot_q1_0_body(y, ystride, row, xq, dx, I, 3); break;
+    default: gq_dot_q1_0_body(y, ystride, row, xq, dx, I, 4); break;
+    }
+}
 #ifdef GQ_VNNI512
 /* Q2_0 on AVX-512: element e of a block is bits 2e..2e+1 of its 16 code bytes, so one
  * vpmultishiftqb lifts the 64 codes into 64 bytes (qword j of the result reads bits 16j
@@ -2630,7 +2674,44 @@ GQ_EXACT_FN static int gq_row_512(float *y, int ystride, const gq_act *a, const 
     }
 }
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+/* Q2_0 times S activation rows, each block unpacked straight into the product: code byte k
+ * holds elements 4k..4k+3, the four of int32 lane k of a sdot, so the lanes, the scales and
+ * the order of the float sums are gq_dot_i8's on the unpacked row, and so are the bits. */
+static void gq_dot_q2_0_neon(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) {
+    static const uint8_t pick[64] = {  0, 0, 0, 0,  1, 1, 1, 1,  2, 2, 2, 2,  3, 3, 3, 3,  4, 4, 4, 4,  5, 5, 5, 5,  6, 6, 6, 6,  7, 7, 7, 7,
+                                       8, 8, 8, 8,  9, 9, 9, 9, 10,10,10,10, 11,11,11,11, 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15 };
+    static const int8_t shift[16] = { 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6 };
+    const uint8x16_t i0 = vld1q_u8(pick), i1 = vld1q_u8(pick + 16), i2 = vld1q_u8(pick + 32), i3 = vld1q_u8(pick + 48);
+    const int8x16_t sh = vld1q_s8(shift); const uint8x16_t m3 = vdupq_n_u8(3), one = vdupq_n_u8(1);
+    for (int s0 = 0; s0 < S; s0 += 4) {
+        const int n = S - s0 < 4 ? S - s0 : 4;
+        float32x4_t vacc[4]; for (int s = 0; s < n; s++) vacc[s] = vdupq_n_f32(0.f);
+        for (int64_t b = 0; b < I / 64; b++) {
+            const uint8_t *blk = row + b * 18; const float d = gq_f16(gq_rd16(blk));
+            const uint8x16_t c = vld1q_u8(blk + 2);
+            #define GQ_Q2W(IDX) vreinterpretq_s8_u8(vsubq_u8(vandq_u8(vshlq_u8(vqtbl1q_u8(c, IDX), sh), m3), one))
+            const int8x16_t w0 = GQ_Q2W(i0), w1 = GQ_Q2W(i1), w2 = GQ_Q2W(i2), w3 = GQ_Q2W(i3);
+            #undef GQ_Q2W
+            for (int s = 0; s < n; s++) {
+                const int8_t *x = xq + (int64_t)(s0 + s) * I + b * 64;
+                const float *dv = dx + (int64_t)(s0 + s) * (I / 32) + 2 * b;
+                const int32x4_t p0 = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(x)), p1 = vdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(x + 16));
+                const int32x4_t p2 = vdotq_s32(vdupq_n_s32(0), w2, vld1q_s8(x + 32)), p3 = vdotq_s32(vdupq_n_s32(0), w3, vld1q_s8(x + 48));
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p0), d * dv[0]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p1), d * dv[0]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p2), d * dv[1]);
+                vacc[s] = vmlaq_n_f32(vacc[s], vcvtq_f32_s32(p3), d * dv[1]);
+            }
+        }
+        for (int s = 0; s < n; s++) y[(int64_t)(s0 + s) * ystride] = vaddvq_f32(vacc[s]);
+    }
+}
+#endif
 static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint8_t *row, int t, int I) {
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (t == GQ_Q2_0 && I % 64 == 0) { gq_dot_q2_0_neon(y, ystride, row, a->q, a->d, I, a->S); return; }
+#endif
 #ifdef GQ_VNNI512
     if (t == GQ_Q2_0 && I % 64 == 0 && a->l4) { gq_dot_q2_0_512(y, ystride, row, a, I); return; }
     if (gq_row_512(y, ystride, a, row, t, I)) return;
@@ -2646,7 +2727,7 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
     if (a->S <= GQ_EXACT_ROWS) {   /* a verify's rows too: the fused kernels GQ_FUSED_ROWS at a time, each row's bits its own */
         const int b32 = t == GQ_Q4_0 || t == GQ_Q4_1 || t == GQ_Q5_0 || t == GQ_Q5_1 || t == GQ_IQ4_NL || t == GQ_MXFP4;
         const gq_fdot_fn f = gq_fdot_sb256(t);
-        if (b32 || f || t == GQ_Q4_K || t == GQ_Q2_0 || t == GQ_Q5_K || t == GQ_Q6_K || t == GQ_Q3_K || t == GQ_Q2_K) {
+        if (b32 || f || t == GQ_Q4_K || t == GQ_Q2_0 || (t == GQ_Q1_0 && I % 128 == 0) || t == GQ_Q5_K || t == GQ_Q6_K || t == GQ_Q3_K || t == GQ_Q2_K) {
             for (int s0 = 0; s0 < a->S; s0 += GQ_FUSED_ROWS) {
                 const int n = a->S - s0 < GQ_FUSED_ROWS ? a->S - s0 : GQ_FUSED_ROWS;
                 float *ys = y + (int64_t)s0 * ystride; const int8_t *xq = a->q + (int64_t)s0 * I;
@@ -2655,6 +2736,7 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
                 else if (f) f(ys, ystride, row, xq, dx, I, n);
                 else if (t == GQ_Q4_K) gq_dot_q4_k(ys, ystride, row, xq, dx, xs, I, n);
                 else if (t == GQ_Q2_0) gq_dot_q2_0(ys, ystride, row, xq, dx, I, n);
+                else if (t == GQ_Q1_0) gq_dot_q1_0(ys, ystride, row, xq, dx, I, n);
                 else if (t == GQ_Q5_K) gq_dot_q5_k(ys, ystride, row, xq, dx, xs, I, n);
                 else if (t == GQ_Q6_K) gq_dot_q6_k(ys, ystride, row, xq, dx, xs, I, n);
                 else if (t == GQ_Q3_K) gq_dot_q3_k(ys, ystride, row, xq, dx, xs, I, n);
@@ -2887,6 +2969,22 @@ static inline void gq_levels_iq1(const int8_t *w8, uint8_t *l) {
     for (int e = 0; e < 256; e++) l[e] = (uint8_t)((w8[e] + 9) >> 3);
 #endif
 }
+/* Four IQ3_S codes in file byte order. The grid holds odd magnitudes 1..15.
+ * Shifting the word and masking each byte gives four levels. The multiply
+ * places sign bits 0..3 at bits 3, 11, 19 and 27 after masking. */
+static inline uint32_t gq_iq3s_codes4(const uint8_t *qs, unsigned high, const uint8_t *sg, int j) {
+    const unsigned idx = qs[j] | (((high >> j) & 1u) << 8);
+    const uint32_t levels = (gq_rd32(GGML_IQ3S_GRID + 4 * idx) >> 1) & 0x07070707u;
+    const uint32_t nibble = (sg[j / 2] >> (4 * (j & 1))) & 15u;
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const uint32_t mask = (nibble * 0x01020408u) & 0x08080808u;
+#else
+    uint8_t sign[4];
+    for (int i = 0; i < 4; i++) sign[i] = (uint8_t)(((nibble >> i) & 1) << 3);
+    const uint32_t mask = gq_rd32(sign);
+#endif
+    return levels | mask;
+}
 static void gq_r16_pack_blk(int t, uint8_t *o, const uint8_t *const *b) {
     if (t >= GQ_IQ2_XXS_R16 && t <= GQ_IQ2_S_R16) memset(o + gq_p2_lv(t) + 1024, 0, 512);   /* the sign words are or-ed in */
     if (t == GQ_IQ1_S_R16 || t == GQ_IQ1_M_R16) memset(o + gq_p1_lv(t) + 1024, 0, gq_p1_m(t) ? 64 : 16);   /* the delta words are or-ed in */
@@ -2959,16 +3057,13 @@ static void gq_r16_pack_blk(int t, uint8_t *o, const uint8_t *const *b) {
             memcpy(o + 2 * r, s, 2);
             for (int ib = 0; ib < 8; ib++) {
                 o[32 + 16 * ib + r] = (uint8_t)(1 + 2 * ((sc[ib >> 1] >> (4 * (ib & 1))) & 15));
-                uint8_t nb[16] = {0};   /* element k at byte k % 16, the low nibble for k < 16 */
-                for (int g4 = 0; g4 < 8; g4++) {   /* a grid row: four elements */
-                    const uint8_t *g = GGML_IQ3S_GRID + 4 * (qs[8 * ib + g4] | (((qh[ib] >> g4) & 1) << 8));
-                    const int sb = sg[4 * ib + g4 / 2] >> (4 * (g4 & 1));
-                    for (int j = 0; j < 4; j++) {
-                        const int k = 4 * g4 + j;
-                        nb[k & 15] |= (uint8_t)((((sb >> j) & 1) << 3 | (g[j] - 1) >> 1) << (k < 16 ? 0 : 4));
-                    }
+                const uint8_t *signs = sg + 4 * ib;
+                for (int q = 0; q < 4; q++) {
+                    const uint32_t lo = gq_iq3s_codes4(qs + 8 * ib, qh[ib], signs, q);
+                    const uint32_t hi = gq_iq3s_codes4(qs + 8 * ib, qh[ib], signs, q + 4);
+                    const uint32_t word = lo | (hi << 4);
+                    memcpy(o + 160 + (4 * ib + q) * 64 + 4 * r, &word, 4);
                 }
-                for (int q = 0; q < 4; q++) memcpy(o + 160 + (4 * ib + q) * 64 + 4 * r, nb + 4 * q, 4);
             }
             break; }
         case GQ_IQ3_XXS_R16: {   /* IQ3_S_R16's layout, the values as gq_ublk decodes them */
@@ -4540,6 +4635,30 @@ GQ_SB_FN void gq_f8_q2_0(GQ_F8_ARGS) {
     }
     GQ_F8_STORE
 }
+/* Q1_0: d, then a block of 128's bits, eight a byte from its low bit (set: +d, clear: -d): a
+ * group of 32's four bytes a row; quads 2m and 2m + 1 are the low and high nibble of byte m,
+ * copied to the four bytes of the quad, each byte's bit picked, as codes 0 or 2, unsigned with
+ * a bias of 1 */
+GQ_SB_FN void gq_f8_q1_0(GQ_F8_ARGS) {
+    const __m256i base = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
+                                          0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
+    const __m256i lo = _mm256_set1_epi32(0x08040201), hi = _mm256_set1_epi32((int)0x80402010u), two = _mm256_set1_epi8(2);
+    GQ_F8_ZERO
+    for (int64_t g32 = 0; g32 < I / 32; g32++) {
+        const uint8_t *b[8];
+        for (int r = 0; r < 8; r++) b[r] = row + r * rb + (g32 >> 2) * 18;
+        const __m256 sv = gq_f8_h16(b, 0);
+        const __m256i wb = gq_f8_w32(b, 2 + 4 * (int)(g32 & 3));
+        __m256i c[8];
+        for (int m = 0; m < 4; m++) {
+            const __m256i v = _mm256_shuffle_epi8(wb, _mm256_add_epi8(base, _mm256_set1_epi8((char)m)));   /* byte m of the lane, four times */
+            c[2 * m] = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(v, lo), lo), two);
+            c[2 * m + 1] = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(v, hi), hi), two);
+        }
+        GQ_F8_ACC32(c, sv, 0, sv, 1, GQ_F8_DOTU)
+    }
+    GQ_F8_STORE
+}
 /* The grid types row by row: |w| the grid's bytes, the signs on x as +1 / -1 rows. */
 #if GQ_F8_VNNI
 #define GQ_F8_DPR(u, x) GQ_F8_DPU(_mm256_setzero_si256(), (u), (x))
@@ -4700,6 +4819,7 @@ static inline int gq_f8_ok(int t, int I) {
     case GQ_Q4_K: case GQ_Q5_K: case GQ_Q6_K: case GQ_Q3_K: return I % 256 == 0;
     case GQ_Q8_0: case GQ_IQ4_NL: case GQ_Q5_0: case GQ_Q5_1: return I % 32 == 0;
     case GQ_Q2_0: return I % 64 == 0;
+    case GQ_Q1_0: return I % 128 == 0;
     default: return 0;
     }
 #else
@@ -4731,6 +4851,7 @@ static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *ro
             case GQ_Q8_0: GQ_F8_N(gq_f8_q8_0(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ4_NL: GQ_F8_N(gq_f8_iq4_nl(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q2_0: GQ_F8_N(gq_f8_q2_0(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_Q1_0: GQ_F8_N(gq_f8_q1_0(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q5_0: GQ_F8_N(gq_f8_q5(ys, ystride, rw, rb, xq, dx, xs, I, S, 0)); break;
             case GQ_Q5_1: GQ_F8_N(gq_f8_q5(ys, ystride, rw, rb, xq, dx, xs, I, S, 1)); break;
             }

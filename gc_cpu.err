@@ -1,0 +1,16 @@
+In file included from qwen36.c:78:
+omp_tune.h: In function ‘coli_linux_cores’:
+omp_tune.h:265:46: warning: ‘%s’ directive output may be truncated writing up to 1023 bytes into a region of size 64 [-Wformat-truncation=]
+  265 |         snprintf(c[n].sib, sizeof c[n].sib, "%s", line);
+      |                                              ^~   ~~~~
+In file included from /usr/include/stdio.h:980,
+                 from qwen36.c:22:
+In function ‘snprintf’,
+    inlined from ‘coli_linux_cores’ at omp_tune.h:265:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 1 and 1024 bytes into a destination of size 64
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~

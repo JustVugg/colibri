@@ -135,6 +135,19 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
         3, 8, 6, 64, UINT32_C(0x48593446),
     },
     {
+        "nemochonk", "NemoChonk-Nano", "fixture/nemochonk-gdp-mqa-streams-v1",
+        "Gated DeltaProduct recurrent state + convolution windows + sparse MQA KV "
+        "+ lightning indexer keys + residual streams",
+        "tools/make_nemochonk_tiny.py",
+        COLI_SEGMENT_FIXTURE_RECURRENT |
+            COLI_SEGMENT_FIXTURE_CONVOLUTION |
+            COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SPARSE_ATTN |
+            COLI_SEGMENT_FIXTURE_DSA_INDEXER |
+            COLI_SEGMENT_FIXTURE_MHC,
+        5, 8, 4, 64, UINT32_C(0x4e43484b),
+    },
+    {
         "ergo", "Amazon Ergo", "fixture/ergo-kv-ring-v1",
         "global NoPE KV + sliding-window KV ring",
         "tools/make_ergo_tiny.py",
@@ -403,8 +416,9 @@ DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
 DECLARE_OPEN_WRAPPER(hy4_flash, 9)
-DECLARE_OPEN_WRAPPER(ergo, 10)
-DECLARE_OPEN_WRAPPER(mimo, 11)
+DECLARE_OPEN_WRAPPER(nemochonk, 10)
+DECLARE_OPEN_WRAPPER(ergo, 11)
+DECLARE_OPEN_WRAPPER(mimo, 12)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -432,6 +446,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(deepseek_v4),
     FIXTURE_ADAPTER(deepseek_v41),
     FIXTURE_ADAPTER(hy4_flash),
+    FIXTURE_ADAPTER(nemochonk),
     FIXTURE_ADAPTER(ergo),
     FIXTURE_ADAPTER(mimo),
 };

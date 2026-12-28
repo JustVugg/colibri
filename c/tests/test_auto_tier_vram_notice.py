@@ -154,6 +154,29 @@ class VramNoticeTest(unittest.TestCase):
             with self.subTest(plan=broken):
                 self.assertEqual(notice_for(broken), "")
 
+    def vulkan_notice(self, on, off_by_request=False):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            coli.report_unapplied_vram_tier(plan(QUALIFIED, 400_000_000), off_by_request, True, on)
+        return err.getvalue()
+
+    def test_a_vulkan_run_sizes_its_own_tier(self):
+        """#3436: a Radeon 780M running the Vulkan engine was told to rebuild with CUDA=1."""
+        self.assertEqual(self.vulkan_notice(on=True), "")
+
+    def test_a_vulkan_build_left_off_is_told_to_turn_it_on(self):
+        out = self.vulkan_notice(on=False)
+        self.assertIn("COLI_VULKAN=1", out)
+        self.assertIn("--gpu auto", out)
+        self.assertNotIn("CUDA=1", out)
+        self.assertIn("--gpu none", self.vulkan_notice(on=True, off_by_request=True))
+
+    def test_the_vulkan_switch_reads_as_the_engine_reads_it(self):
+        for value, on in (("1", True), ("2", True), ("0", False), ("", False), ("yes", False)):
+            with self.subTest(value=value):
+                self.assertEqual(coli.env_flag_on({"COLI_VULKAN": value}, "COLI_VULKAN"), on)
+        self.assertFalse(coli.env_flag_on({}, "COLI_VULKAN"))
+
 
 if __name__ == "__main__":
     unittest.main()

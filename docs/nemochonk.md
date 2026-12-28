@@ -61,7 +61,37 @@ next turn of the conversation does not run it again and goes on from the state.
 
 The engine keeps the conversation's state between requests. A request that goes on from what
 the engine read goes on from there; one that re-sends the last prompt with more turns goes on
-from a checkpoint kept at that prompt's end. Anything else starts from zero.
+from a checkpoint kept at that prompt's end. Anything else goes on from what the prefix store has
+of it, or starts from zero. `COLI_KV_PREFIX=0` reads every prompt whole.
+
+### Every prompt kept: the prefix store
+
+The GDP blocks carry a recurrence that cannot be wound back, and the engine serves one conversation
+at a time. A new conversation on the same system prompt and tools read its whole prompt again; so did
+a conversation back after another took the slot. `prefix_store.h` keeps the prompts read, as the other
+engines do ([qwen36.md](qwen36.md#the-prefix-store)): the attention blocks' K/V rows and indexer keys in
+blocks of 256 tokens named by their tokens, shared by every prompt that starts with them, and
+checkpoints of the GDP blocks' states and conv histories. A checkpoint is kept where a prompt's
+messages start (`[INST]`) and, once another conversation takes the slot, where the one that leaves
+stood and where its last prompt ended (a client that sends the reply back without its reasoning parts
+there). A request takes the deepest checkpoint its prompt starts with when it reaches further than the
+slot. A picture's prompt neither keeps nor takes anything.
+
+With the K/V on the card, the rows go straight between the card and the store's blocks, in the card's
+format (f16 K/V, fp8 keys: 9.2 KB a token over the 8 attention blocks; 20.5 KB in f32 on the CPU). A
+checkpoint's state is 32 MB. `COLI_PREFIX_STORE_MB` sets the budget (40% of the RAM free above 2.5 GiB
+once the model is loaded, up to 8 GiB, off under 1 GiB), `COLI_PREFIX_STORE=0` turns it off,
+`COLI_PREFIX_LOG=1` says what each request took.
+
+Mistral 5 Nano on an RTX 4070 12 GB with 27 GB of RAM: a new question on a 4200-token system prompt already
+read gives its first token in 2.5 s instead of 21.5, and a conversation back after another took the slot in
+2.0 s instead of 17.4 ([the measurements](experiments/nemochonk-prefix-store-2026-12-23.md)).
+
+`tests/test_nemochonk_prefix_store.py` holds every request that took the store to a fresh engine reading
+the same prompt, each step's top five logits to the last digit on the CPU, on a random model in the
+engine's container. `NC_TEST_CUDA=1` runs it on the card, `NC_TEST_METAL=1` on an Apple GPU: three conversations taking turns on the slot
+each give, to the last digit, what they give on an engine of their own. Leaving out the GDP state or
+the indexer's keys makes it fail.
 
 ## On the card
 
@@ -69,14 +99,19 @@ from a checkpoint kept at that prompt's end. Anything else starts from zero.
 experts of the usage history are loaded (the warm start). A step's missing experts are copied
 over the bus or computed on the CPU, the share set from the link measured at start
 (`NC_GPU_SHARE`). The picks of a MoE block are made before its mixer, so its missing experts
-load during it.
+load during it. An expert that neither the card nor the page cache holds is asked of the OS whole as soon
+as it is picked, a step's missing ones side by side (`NC_ADVISE`), not read from the mapping a fault at a
+time. This is on only when the shards are more than 85% of the RAM: when the page cache holds them all, the calls only cost.
 
 When every expert fits on the card, a table on the card says where each one is. The step then
 runs without waiting on the host, captured as CUDA graphs between attention blocks.
 
 The prompt runs in chunks of 512 tokens. Its experts are streamed through a ring of slots, and
-the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tensor cores, so
-the CUDA build needs compute 8.9 or newer (RTX 40, RTX 50 and RTX PRO Blackwell, GB10).
+the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tensor cores
+(compute 8.9 and newer: RTX 40, RTX 50 and RTX PRO Blackwell, GB10). On older cards each
+tensor-core instruction the card lacks (ldmatrix below sm_75, the f16 and s8 products below sm_80,
+the e4m3 product below sm_89) is built as the shuffle version `nemochonk_mma.cuh` gives AMD; a
+V100 (sm_70) runs the engine that way.
 
 Measured, greedy:
 
@@ -103,9 +138,27 @@ make -C c nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031   (a s
 (16 GB of RAM, so the experts come from the SSD) the first tokens are the CPU's, and `coli serve`
 answers pictures there as well (the tower's products on the card).
 
+## NVIDIA on Windows
+
+The release's `colibri-<version>-windows-x86_64-cuda.zip` has `nemochonk.exe` with
+`nemochonk_cuda.dll`, the same kernels built by nvcc with MSVC as a library the engine loads at
+start (a MinGW engine cannot link nvcc's objects, as for the other engines' `coli_cuda.dll`), and
+the CUDA runtime beside them; `coli.cmd setup` then picks CUDA for an NVIDIA card of compute
+capability 7.5 and newer. To build them, with the CUDA toolkit and MSVC as in
+[windows.md](windows.md#nvidia-gpu-optional-via-runtime-dll):
+
+```
+make -C c nemochonk.exe CUDA_DLL=1
+make -C c nemochonk-cuda-dll CUDA_ARCH=portable   (a shell with vcvars64)
+```
+
+and copy `cudart64_12.dll` from the toolkit's `bin` folder beside them. The library has no
+OpenMP, as `coli_cuda.dll`: the experts it stages for the card are copied on one thread. A
+library that is there but does not load is named with what it needs.
+
 ## Not yet
 
-- No Vulkan or Metal path, and no CUDA build for Windows.
+- No Vulkan or Metal path.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 

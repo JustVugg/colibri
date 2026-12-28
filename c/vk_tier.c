@@ -20,6 +20,7 @@
  * stays on the primary device. A second device that fails gives its experts back
  * to the CPU and the tier goes on with the primary one. */
 #ifdef COLI_VULKAN
+#include "backend_names.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3428,6 +3429,9 @@ int vkt_resident(int layer, int eid) {
     return T.on && layer >= 0 && layer < T.c.layers && eid >= 0 && eid < T.c.experts &&
            slot(layer, eid)->state == VS_RESIDENT;
 }
+int vkt_map_tier(int layer, int eid) {
+    return !vkt_resident(layer, eid) ? 0 : slot(layer, eid)->host ? 1 : 2;
+}
 int vkt_ready(void) { return T.on; }
 int vkt_lost(void) { return T.lost; }
 
@@ -4015,6 +4019,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
+    int whole = 0;
     const char *cap = getenv("COLI_VK_TIER_GB");
 #ifdef VKT_PLAN_GB_ENV
     /* the CUDA tier on a card that shares the host's memory (a GB10): the plan's number for the shared pool
@@ -4029,6 +4034,13 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         double avail = (double)mem_available();
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
         want = ram_room / 4;
+        if (T.c.whole && T.exp_bytes) {
+            /* in whole blocks of the pool, as `fit` counts them below */
+            const size_t wb = coli_vk_block_bytes((size_t)256 << 20), per = wb / T.exp_bytes;
+            const size_t n = (size_t)T.main_layers * (size_t)T.c.experts;
+            const double every = per ? (double)((n + per - 1) / per) * (double)wb : (double)n * (double)T.exp_bytes;
+            if (avail >= every + (double)T.c.dense_bytes + 2.0 * GiB && every <= room) { want = every; whole = 1; }
+        }
         /* Metal: the tier takes a prompt's chunks only (vkt_takes) and the decode reads the CPU's RAM cache, so a
          * cache sized to the RAM (--cap) left it nothing and the prompt's cold experts stayed on the CPU (Qwen4
          * UD-Q4_K_XL on a 16 GB Mac, --cap 95: 15 -> 71 s). Its streaming slots and a few residents at least:
@@ -4235,7 +4247,8 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
                                  human((double)T.c.chain_bytes, hb, sizeof hb));
     if (T.stage_room) fprintf(stderr, "; %s for a prompt chunk's host pool experts", human((double)T.stage_room, hb, sizeof hb));
     fprintf(stderr, "), %s, %s queue, up to %d promotions per token%s%s",
-            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : vkt_plan_gb_set() ? "shared RAM, the plan's share (CUDA_EXPERT_GB)"
+            T.uma ? (cap && *cap ? "shared RAM (COLI_VK_TIER_GB)" : vkt_plan_gb_set() ? "shared RAM, the plan's share (" COLI_GPU_SWN "EXPERT_GB)"
+                                                                     : whole ? "shared RAM, which holds every expert"
                                                                      : "shared RAM: a quarter of what the expert cache leaves")
                   : "device memory", coli_vk_xb_queue_shared() ? "shared" : "own", T.rate,
             T.balance ? ", balanced against the CPU" : "", T.sync ? ", uploads awaited (COLI_VK_TIER_SYNC)" : "");

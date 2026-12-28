@@ -1494,6 +1494,10 @@ static void promote_case(void) {
         vkt_put_done();
         unsigned m0 = dev_mask(0), m1 = dev_mask(1);
         CHECK(m0 == 3u && m1 == 3u, "promote: the warm start's device set is %#x / %#x, not the history's 0 and 1", m0, m1);
+        /* the dashboard's tiers: the device's four in VRAM, the host pool's in RAM */
+        int map[3] = {0}, mapped = 1;
+        for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) { int v = vkt_map_tier(l, e); map[v]++; mapped &= v == (e < 2 ? 2 : 1); }
+        CHECK(mapped, "promote: the dashboard has %d experts in VRAM and %d in RAM, not 4 and %d", map[2], map[1], L * E - 4);
         /* phase A: batch steps on experts 5..9 (5 and 6 the hottest) */
         Books bk = {0, 0}; double worst = 0;
         int idx[8 * K]; float w[8 * K];

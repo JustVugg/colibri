@@ -100,7 +100,7 @@
  *    keep one step in flight: join before the next layer's issue.
  *
  * 4. Report: vkt_report("run" or "turn", ram_hits, disk_loads) where the engine
- *    prints its "[VK] <engine>" line; EMAP's tier bits: vkt_resident(l, e) -> 2.
+ *    prints its "[VK] <engine>" line; EMAP's tier bits: vkt_map_tier(l, e).
  *
  * 5. Streaming (optional, for prompts; vk_tier.c, "streaming"): give .load and .release
  *    (and .load_batch when the engine reads several experts in parallel), which hand
@@ -198,6 +198,10 @@ typedef struct {
      * room of GLM-5.3's KV cache at 131072 tokens, and the cache's allocation then failed at
      * start (#2314). */
     size_t ram_later;
+    /* Optional, a device that shares the RAM: 1 = the engine found room for every expert beside all it
+     * places, so the budget is all of them and not a quarter of what the RAM caches leave (those caches
+     * stay empty: no expert is left for them). Taken only while the free RAM still holds them and 2 GiB. */
+    int whole;
     size_t dense_bytes;            /* dense weights the engine puts on the device after vkt_init */
     size_t chain_bytes;            /* what the dense chain allocates at its first forward, after the
                                       tier has filled the device (its KV mirror, a prompt chunk): left free */
@@ -306,6 +310,9 @@ int  vkt_join(const float **rows);
  * summed on the device; else *sum = NULL. w as vkt_issue_w's (NULL = 1). */
 int vkt_join_sum(const float **rows, const float *w, const float **sum);
 int  vkt_resident(int layer, int eid);
+/* The dashboard's tier of an expert the tier holds (EMAP, TIERS): 2 in a device's memory, 1 in
+ * the host pool, which is system RAM the device reads; 0 not resident here. */
+int  vkt_map_tier(int layer, int eid);
 /* The next vkt_issue starts a forward (promotion rate, decay, eviction candidates).
  * Optional: the tier tells forwards apart by the layer index going back, which a model
  * with a single MoE layer never does; such an engine calls this at its first MoE layer. */
@@ -466,6 +473,7 @@ static inline int  vkt_wants(int l,int e){(void)l;(void)e;return 0;}
 static inline int  vkt_join(const float **r){(void)r;return 0;}
 static inline int  vkt_join_sum(const float **r, const float *w, const float **s){(void)r;(void)w;*s=0;return 0;}
 static inline int  vkt_resident(int l,int e){(void)l;(void)e;return 0;}
+static inline int  vkt_map_tier(int l,int e){(void)l;(void)e;return 0;}
 static inline void vkt_begin_forward(void){}
 static inline void vkt_report(const char *s,unsigned long long r,unsigned long long d){(void)s;(void)r;(void)d;}
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}

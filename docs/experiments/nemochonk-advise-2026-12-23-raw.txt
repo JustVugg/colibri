@@ -1,0 +1,152 @@
+NemoChonk-Nano-95B-A7B (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py, engine nemochonk built with CUDA=1.
+Box: Ryzen 5 7600 (6 cores), 32 GB of DDR5-6000 of which WSL2 has 27 GB, RTX 4070 12 GB on PCIe gen4 x16 (driver 621.47, CUDA 13.4), Crucial P5 500 GB NVMe, the container on ext4 in a VHD on it, Debian 13.7, kernel 6.18.58.1-microsoft-standard-WSL2, gcc 14.2.0.
+Both arms are the same binary, NC_ADVISE=0 and NC_ADVISE=1, alternated 0 1 1 0 0 1 1 0 ..., each a new process after `echo 3 > /proc/sys/vm/drop_caches`.
+Command: NC_ADVISE=<0|1> NC_INST=1 NC_NO_USAGE_SAVE=1 ./c/nemochonk --model <container> --prompt-file prompt.txt --cuda -n 96
+prompt.txt: the first 5000 characters of docs/ENVIRONMENT.md at f041a45c, then "\n\nIn a few sentences, what is this document for?\n".
+ra: /sys/block/<drive>/queue/read_ahead_kb. read_GB: what the drive read over the whole run (warm start, prompt, decode), rounded down. text: the first 8 hex digits of the md5 of the reply's line.
+adv128c is the series at 128 KB, Linux's default; adv8192c the one at 8192 KB, what WSL2 sets on these drives.
+
+@@ adv128c
+advise=0 rep=1 ra=128 prompt 1577 tok in 39.73 s, 95 steps 5.96 tok/s read_GB=51 text=3ec56820
+advise=1 rep=1 ra=128 prompt 1577 tok in 24.50 s, 95 steps 9.08 tok/s read_GB=50 text=3ec56820
+advise=1 rep=2 ra=128 prompt 1577 tok in 20.31 s, 95 steps 10.05 tok/s read_GB=50 text=3ec56820
+advise=0 rep=2 ra=128 prompt 1577 tok in 37.36 s, 95 steps 6.39 tok/s read_GB=50 text=3ec56820
+advise=0 rep=3 ra=128 prompt 1577 tok in 39.05 s, 95 steps 6.20 tok/s read_GB=51 text=3ec56820
+advise=1 rep=3 ra=128 prompt 1577 tok in 26.47 s, 95 steps 8.44 tok/s read_GB=50 text=3ec56820
+advise=1 rep=4 ra=128 prompt 1577 tok in 33.58 s, 95 steps 10.87 tok/s read_GB=49 text=3ec56820
+advise=0 rep=4 ra=128 prompt 1577 tok in 37.02 s, 95 steps 5.93 tok/s read_GB=51 text=3ec56820
+advise=0 rep=5 ra=128 prompt 1577 tok in 36.34 s, 95 steps 6.50 tok/s read_GB=51 text=3ec56820
+advise=1 rep=5 ra=128 prompt 1577 tok in 25.54 s, 95 steps 8.22 tok/s read_GB=50 text=3ec56820
+advise=1 rep=6 ra=128 prompt 1577 tok in 22.94 s, 95 steps 10.35 tok/s read_GB=50 text=3ec56820
+advise=0 rep=6 ra=128 prompt 1577 tok in 37.79 s, 95 steps 6.15 tok/s read_GB=51 text=3ec56820
+-- a0-r1
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.4 s
+nemochonk: prompt 1577 tok in 39.73 s, 95 steps 5.96 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r1
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.3 s
+nemochonk: prompt 1577 tok in 24.50 s, 95 steps 9.08 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r2
+nemochonk cuda: link 6.8 GB/s, the card's share of the misses 0.19, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.5 s
+nemochonk: prompt 1577 tok in 37.36 s, 95 steps 6.39 tok/s
+nemochonk cuda: experts: 17680 hits, 9200 misses (65.8% hit), 6060 of them on the CPU
+-- a1-r2
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.6 s
+nemochonk: prompt 1577 tok in 20.31 s, 95 steps 10.05 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r3
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.4 s
+nemochonk: prompt 1577 tok in 39.05 s, 95 steps 6.20 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r3
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.9 s
+nemochonk: prompt 1577 tok in 26.47 s, 95 steps 8.44 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r4
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.1 s
+nemochonk: prompt 1577 tok in 37.02 s, 95 steps 5.93 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r4
+nemochonk cuda: link 6.8 GB/s, the card's share of the misses 0.19, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 6.6 s
+nemochonk: prompt 1577 tok in 33.58 s, 95 steps 10.87 tok/s
+nemochonk cuda: experts: 17680 hits, 9200 misses (65.8% hit), 6060 of them on the CPU
+-- a0-r5
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.6 s
+nemochonk: prompt 1577 tok in 36.34 s, 95 steps 6.50 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r5
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.6 s
+nemochonk: prompt 1577 tok in 25.54 s, 95 steps 8.22 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r6
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.3 s
+nemochonk: prompt 1577 tok in 37.79 s, 95 steps 6.15 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r6
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 7.5 s
+nemochonk: prompt 1577 tok in 22.94 s, 95 steps 10.35 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+@@ adv8192c
+advise=0 rep=1 ra=8192 prompt 1577 tok in 22.70 s, 95 steps 3.94 tok/s read_GB=96 text=3ec56820
+advise=1 rep=1 ra=8192 prompt 1577 tok in 19.64 s, 95 steps 9.62 tok/s read_GB=66 text=3ec56820
+advise=1 rep=2 ra=8192 prompt 1577 tok in 19.34 s, 95 steps 9.97 tok/s read_GB=66 text=3ec56820
+advise=0 rep=2 ra=8192 prompt 1577 tok in 25.75 s, 95 steps 3.82 tok/s read_GB=96 text=3ec56820
+advise=0 rep=3 ra=8192 prompt 1577 tok in 22.97 s, 95 steps 3.85 tok/s read_GB=96 text=3ec56820
+advise=1 rep=3 ra=8192 prompt 1577 tok in 21.80 s, 95 steps 9.98 tok/s read_GB=66 text=3ec56820
+-- a0-r1
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 11.9 s
+nemochonk: prompt 1577 tok in 22.70 s, 95 steps 3.94 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r1
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 11.2 s
+nemochonk: prompt 1577 tok in 19.64 s, 95 steps 9.62 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r2
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 11.3 s
+nemochonk: prompt 1577 tok in 25.75 s, 95 steps 3.82 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r2
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 12.0 s
+nemochonk: prompt 1577 tok in 19.34 s, 95 steps 9.97 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a0-r3
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 16.1 s
+nemochonk: prompt 1577 tok in 22.97 s, 95 steps 3.85 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+-- a1-r3
+nemochonk cuda: link 26.9 GB/s, the card's share of the misses 0.55, all of them while a slot is free (NC_GPU_SHARE sets it)
+nemochonk cuda: dense 3.60 GB on the card, 2081 expert slots (7.0 GB, 15% of 14336)
+nemochonk cuda: warm start, 2081 experts from the history in 11.1 s
+nemochonk: prompt 1577 tok in 21.80 s, 95 steps 9.98 tok/s
+nemochonk cuda: experts: 18713 hits, 8167 misses (69.6% hit), 2298 of them on the CPU
+@@ text
+testo: [THINK]I need respond to user asks "In a few sentences, what is this document for?" Should summarize provided document. Should understand content. It's environment variables reference for colibrì engine, lists variables read by ten engine binaries, defaults/effects, ownership, startup validation warnings unknown/mismatched, CLI mapping, etc. Should have concise few sentences. Should mention it documents env vars, which engines read them, defaults/effects, how to check/override, avoid silent
+33ef60d422b908e73a72886cab573f86e5013185c35c04a8e44af6f29fba4263  /mnt/nano/prD/c/nemochonk
+
+@@ cost of the advice when the page cache holds the expert (600 experts of a shard read first, then nc_advise on each, one thread, three passes)
+44.1 us an expert
+42.8 us an expert
+42.7 us an expert
+
+@@ the first version (one MADV_WILLNEED an expert, 3.3 MB, from one thread), 128 KB
+advise=0 rep=1 ra=128 prompt 1577 tok in 38.07 s, 95 steps 5.77 tok/s read_GB=50 text=3ec56820
+advise=1 rep=1 ra=128 prompt 1577 tok in 33.01 s, 95 steps 5.77 tok/s read_GB=50 text=3ec56820
+advise=1 rep=2 ra=128 prompt 1577 tok in 36.39 s, 95 steps 5.79 tok/s read_GB=50 text=3ec56820
+advise=0 rep=2 ra=128 prompt 1577 tok in 37.90 s, 95 steps 5.80 tok/s read_GB=51 text=3ec56820
+advise=0 rep=3 ra=128 prompt 1577 tok in 37.84 s, 95 steps 5.99 tok/s read_GB=51 text=3ec56820
+advise=1 rep=3 ra=128 prompt 1577 tok in 33.32 s, 95 steps 6.87 tok/s read_GB=50 text=3ec56820

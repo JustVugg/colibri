@@ -464,10 +464,14 @@ def windows_backend_dll(image):
     and coli_cuda.dll otherwise. That string is the build marker. The GLM/Qwen
     banner "[CUDA] mode: routed experts" is only printed by those two engines;
     a Kimi K3 CUDA_DLL host links the same loader and prints [K3-CUDA] instead.
-    DeepSeek V4 has its own pair and is not this function's job.
+    nemochonk's CUDA_DLL build loads kernels of its own, nemochonk_cuda.dll
+    (nemochonk.c's nc_gpu_load). DeepSeek V4 has its own pair and is not this
+    function's job.
     """
     if not image or b"[DSV4 CUDA]" in image:
         return None
+    if b"nemochonk_cuda.dll" in image:
+        return "nemochonk_cuda.dll"
     if b"coli_hip.dll" in image:
         return "coli_hip.dll"
     if b"coli_cuda.dll" in image:
@@ -615,9 +619,10 @@ def _runtime_linkage(engine):
             return {"linked": False, "missing": False}
         # A HIP/ROCm build links libamdhip64 (never libcudart), so match both
         # vendors here or a working AMD engine is reported CPU-only (#663). Mirrors
-        # the vendor-aware probe cuda_binary() already uses in c/coli.
+        # the vendor-aware probe cuda_binary() already uses in c/coli. A SYCL=1 build
+        # (an Intel card) links libsycl, as sycl_binary() in c/coli reads it.
         lines = [line for line in result.stdout.splitlines()
-                 if "libcudart" in line or "libamdhip64" in line]
+                 if "libcudart" in line or "libamdhip64" in line or "libsycl" in line]
         return {"linked": any("not found" not in line for line in lines),
                 "missing": any("not found" in line for line in lines)}
     if sys.platform == "win32":
@@ -726,13 +731,13 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
             checks.append(_check("model.family", "fail", str(error)))
     else:
         checks.append(_check("model.family", "skip", "family detection requires a valid config"))
-    tokenizer = model / "tokenizer.json"
-    if not tokenizer.is_file():
-        compat_tok = model / "tokenizer-compat" / "tokenizer.json"
-        if compat_tok.is_file():
-            tokenizer = compat_tok
-    checks.append(_check("model.tokenizer", "pass" if tokenizer.is_file() else "fail",
-                         f"{tokenizer.relative_to(model).as_posix()} found" if tokenizer.is_file() else "tokenizer.json is missing"))
+    candidates = ("tokenizer.json",)
+    if resolved is not None:
+        family = resolved.descriptor
+        candidates = (family.tokenizer_file,) + family.tokenizer_fallbacks
+    found = next((name for name in candidates if (model / name).is_file()), None)
+    checks.append(_check("model.tokenizer", "pass" if found else "fail",
+                         f"{found} found" if found else f"{candidates[0]} is missing"))
     if model.is_dir() and os.access(model, os.W_OK):
         checks.append(_check("storage.persistence", "pass", "model directory can store usage and KV state"))
     elif model.is_dir():

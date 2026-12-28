@@ -33,6 +33,10 @@ import math
 import os
 import sys
 from pathlib import Path
+try:
+    from image_upright import upright   # EXIF Orientation (#3433)
+except ImportError:   # imported as tools.glm53_image
+    from tools.image_upright import upright
 
 # Dal processor_config.json del checkpoint. Restano qui come default e vengono
 # sovrascritti da quel file quando lo si passa: due copie che divergono in
@@ -164,7 +168,7 @@ def preprocess(source, model_dir=None):
         image = Image.open(io.BytesIO(source))
     else:
         image = source
-    image = image.convert("RGB")
+    image = upright(image).convert("RGB")
 
     height, width = image.height, image.width
     target_h, target_w = smart_resize(height, width, temporal=temporal,

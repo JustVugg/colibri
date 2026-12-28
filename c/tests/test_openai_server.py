@@ -997,6 +997,17 @@ class TemplateTest(unittest.TestCase):
                 with patch.dict("openai_server.os.environ", {"COLI_TEMP": invalid}):
                     self.assertEqual(generation_options({}, 8)[1], 0.7)
 
+    def test_coli_top_p_is_the_default_for_requests_that_omit_top_p(self):
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "0.95"}):
+            self.assertEqual(generation_options({}, 8)[2], 0.95)
+            self.assertEqual(generation_options({"top_p": 0.5}, 8)[2], 0.5)
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "1"}):
+            self.assertEqual(generation_options({}, 8)[2], 1.0)
+        for invalid in ("malformed", "0", "-0.5", "1.5", "nan", "1e999"):
+            with self.subTest(invalid=invalid):
+                with patch.dict("openai_server.os.environ", {"COLI_TOP_P": invalid}):
+                    self.assertEqual(generation_options({}, 8)[2], 0.9)
+
     def test_validates_stop_sequences(self):
         self.assertEqual(generation_options({"stop": "END"}, 8)[4], ("END",))
         self.assertEqual(generation_options({"stop": ["ONE", "TWO"]}, 8)[4],
@@ -2995,7 +3006,7 @@ class CompletionTokenIdsTest(unittest.TestCase):
     def test_malformed_token_ids_are_refused_before_generation(self):
         engine = ScriptedEngine()
         base = _spawn_test_server(self, engine)
-        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2]]):
+        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2], []]):
             with self.subTest(prompt=prompt):
                 status, error = _error_body(self, lambda: _post_completions(base, {
                     "model": "test-model", "prompt": prompt}))
@@ -3931,6 +3942,15 @@ class HTTPTest(unittest.TestCase):
             urlopen(self.base + "/metrics", timeout=2)
         self.addCleanup(caught.exception.close)
         self.assertEqual(caught.exception.code, 401)
+
+    def test_health_says_whether_a_request_that_names_no_thinking_thinks(self):
+        for arch, flavor, env, expected in (("qwen36", None, "0", False), ("qwen36", None, "1", True),
+                                            ("mimo", None, "0", True), ("inkling", None, "0", False),
+                                            ("olmoe", None, "1", None), ("qwen36", "qwen3_coder", "1", None)):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                 patch.object(openai_server, "ARCH", arch), patch.object(openai_server, "CHAT_FLAVOR", flavor), \
+                 patch.dict(os.environ, {"COLI_THINK": env}), self.request("/health") as response:
+                self.assertIs(json.load(response)["thinking_default"], expected)
 
     def test_health_reports_scheduler_and_kv_slots(self):
         with self.request("/health") as response:
@@ -6001,11 +6021,11 @@ class KeepAliveFramingTest(unittest.TestCase):
         self.assertEqual(status, 200, "the 401's unread body desynchronised the connection")
         self.assertEqual(json.loads(payload)["object"], "chat.completion")
 
-    def test_unknown_model_does_not_desync_the_next_request(self):
+    def test_refused_model_does_not_desync_the_next_request(self):
         server = self._server()
         conn = self._conn(server)
-        status, _ = self._post(conn, body=dict(self.CHAT, model="nope"))
-        self.assertEqual(status, 404)
+        status, _ = self._post(conn, body=dict(self.CHAT, model=["nope"]))
+        self.assertEqual(status, 400)
         status, _ = self._post(conn)
         self.assertEqual(status, 200)
 
@@ -6087,10 +6107,11 @@ class KeepAliveFramingTest(unittest.TestCase):
     def test_body_under_a_raised_cap_is_read(self):
         """A body over the 4 MiB default but under a raised MAX_BODY gets past the size check."""
         server = self._server()
-        body = dict(self.CHAT, model="other", pad="x" * (5 << 20))
+        body = dict(self.CHAT, model=7, pad="x" * (5 << 20))
         with patch.object(openai_server, "MAX_BODY", 8 << 20):
-            status, _ = self._post(self._conn(server), body)
-        self.assertEqual(status, 404)   # the model check, after the body was read
+            status, raw = self._post(self._conn(server), body)
+        self.assertEqual(status, 400)   # the model check, after the body was read
+        self.assertIn(b"`model` must be a string", raw)
 
     # --- a streaming 200 is close-framed, and says so ------------------------------------
 
@@ -6710,6 +6731,124 @@ class WriteFailureHTTPTest(unittest.TestCase):
         # (generate() never returned normally).
         self.assertNotIn(b"engine_error", raw)
         self.assertNotIn(b"data: [DONE]", raw)
+
+
+class QueueHeartbeatTest(unittest.TestCase):
+    """A streamed request waiting in the queue opens its stream after QUEUE_HEARTBEAT_S and beats an SSE comment
+    until its admission (_QueueHeartbeat): an agent's timeout to the first byte no longer ends it behind another
+    conversation's long prompt."""
+
+    def _server(self, queue_timeout=300):
+        server = APIServer(("127.0.0.1", 0), FakeEngine(), "test-model", "secret", 16, queue_timeout=queue_timeout)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _open(self, server, path, body):
+        payload = json.dumps(body).encode()
+        sock = socket.create_connection(("127.0.0.1", server.server_port), 5)
+        sock.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        sock.settimeout(5)
+        self.addCleanup(sock.close)
+        return sock
+
+    def _read_until(self, sock, marker, got=b""):
+        while marker not in got:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+    def _read_all(self, sock, got=b""):
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return got
+            got += chunk
+
+    def test_a_queued_stream_opens_and_beats_then_streams_once_admitted(self):
+        for path, body, first in (("/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                            "messages": [{"role": "user", "content": "hi"}]}, b"data: [DONE]"),
+                                  ("/v1/messages", {"model": "test-model", "stream": True, "max_tokens": 8,
+                                                    "messages": [{"role": "user", "content": "hi"}]}, b"message_stop")):
+            with self.subTest(path=path), patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), \
+                    patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+                server = self._server()
+                server.scheduler.pause()   # the engine busy with another conversation
+                sock = self._open(server, path, body)
+                got = self._read_until(sock, b": waiting in the queue\n\n")
+                got = self._read_until(sock, b": waiting in the queue\n\n", got.replace(b": waiting in the queue\n\n", b"", 1))
+                self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+                self.assertIn(b"text/event-stream", got)
+                server.scheduler.resume()
+                got = self._read_all(sock, got)
+                self.assertEqual(got.count(b"HTTP/1.1"), 1)   # one status line: the early one
+                self.assertIn(first, got)
+                self.assertIn(b"llo", got)
+
+    def test_a_stream_admitted_at_once_sends_no_beat(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05):
+            server = self._server()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertNotIn(b"waiting in the queue", got)
+            self.assertIn(b"x-colibri-queue-wait-ms", got)   # the headers of an admitted stream, as before
+            self.assertIn(b"data: [DONE]", got)
+
+    def test_a_queue_timeout_after_the_early_headers_is_a_stream_error(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server(queue_timeout=0.4)
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertEqual(got.count(b"HTTP/1.1"), 1)
+            self.assertIn(b'"code": "queue_timeout"', got)
+            self.assertNotIn(b"data: [DONE]", got)
+
+    def test_a_second_wait_on_an_open_stream_only_beats(self):
+        """#3575: the retry after a context compaction waits in the queue again on the stream its first wait opened
+        (and the summary runs on it): that heartbeat sends no second status line, only its comments."""
+        class Handler:
+            def __init__(self, open_already):
+                self.wfile, self.opened, self._early_stream = io.BytesIO(), 0, open_already
+
+            def _send_stream_headers(self, request_id):
+                self.opened += 1
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.02):
+            for open_already, status_lines in ((False, 1), (True, 0)):
+                with self.subTest(open_already=open_already):
+                    handler = Handler(open_already)
+                    with openai_server._QueueHeartbeat(handler, "r", 0.01):
+                        time.sleep(0.15)
+                    sent = handler.wfile.getvalue()
+                    self.assertEqual((handler.opened, sent.count(b"HTTP/1.1")), (status_lines, status_lines))
+                    self.assertIn(b": waiting in the queue", sent)
+                    self.assertTrue(handler._early_stream)
+
+    def test_a_request_not_streamed_waits_as_before(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server()
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model",
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            sock.settimeout(0.4)
+            with self.assertRaises(socket.timeout):
+                sock.recv(4096)
+            server.scheduler.resume()
+            sock.settimeout(5)
+            got = self._read_until(sock, b"llo")
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertIn(b"application/json", got)
 
 
 class PendingMapCleanupTest(unittest.TestCase):
@@ -8188,6 +8327,52 @@ class ChatFlavorLogprobsGateTest(unittest.TestCase):
                     else:
                         self.assertEqual(engine.supports_logprobs_echo,
                                          family_id in declared)
+                    # a completion runs no flavor's parser: the family's wire decides alone
+                    self.assertEqual(engine.supports_completion_echo, family_id in declared)
+
+    def test_mistral_large4_rewrites_a_completion_so_its_echo_stays_closed(self):
+        # generate() turns Mistral-Large-4's [THINK] into <think> on every endpoint, so the
+        # generated records would no longer describe the text a completion returns.
+        engine = self._engine("glm", "mistral_large4")
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertFalse(engine.supports_completion_echo)
+
+    def test_a_completion_echo_passes_on_a_qwen36_engine_with_the_qwen38_template(self):
+        # What coli bench reads a Qwen3.8-27B (or Qwen3-Coder, Flint, Muse Spark, LFM3)
+        # checkpoint of the qwen36 engine through: the raw prompt, read out from 0.
+        submits = []
+
+        def respond(process, frame):
+            if not frame.startswith(b"SUBMIT "):
+                return
+            submits.append(frame.split(b"\n", 1)[0])
+            request_id = frame.split()[1]
+            process.stdout.feed(b"ACCEPT " + request_id + b" 3\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 3 0 nan 0\nThe\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 4 1 -2.5 1 11 -0.5\n sun\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 6 2 -0.25 1 12 -0.25\n rises\n")
+            process.stdout.feed(b"DATA " + request_id + b" 3 -0.1 1 13 -0.1\n in\n")
+            process.stdout.feed(b"DONE " + request_id + b" STAT 1 2.5 0 1.0 3 0\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("engine", "model", family=family_by_id("qwen36"))
+        self.addCleanup(engine.close)
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertTrue(engine.supports_completion_echo)
+        base = _spawn_test_server(self, engine)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"):
+            with _post_completions(base, {"model": "test-model", "prompt": "The sun rises",
+                                          "max_tokens": 1, "temperature": 0, "logprobs": 1,
+                                          "echo": True}) as response:
+                reply = json.load(response)
+        self.assertEqual(len(submits), 1)
+        self.assertIn(b" logprobs=1", submits[0])
+        logprobs = reply["choices"][0]["logprobs"]
+        self.assertEqual(logprobs["tokens"], ["The", " sun", " rises", " in"])
+        self.assertEqual(logprobs["token_logprobs"], [None, -2.5, -0.25, -0.1])
+        self.assertEqual(reply["usage"]["prompt_tokens"], 3)
 
     def test_logprobs_is_refused_on_a_qwen36_engine_with_the_qwen38_template(self):
         engine = self._engine("qwen36", "qwen38")
@@ -9130,6 +9315,125 @@ class ServedModalityTest(unittest.TestCase):
                     "messages": [{"role": "user", "content": "hello"}]}) as response:
                 self.assertEqual(response.status, 200)
             self.assertEqual(len(engine.calls), 1)
+
+
+class CachedTokensUsageTests(unittest.TestCase):
+    """Engine-reported cached prompt tokens on DONE surface as
+    usage.prompt_tokens_details.cached_tokens (#1698)."""
+
+    def test_stats_parses_cached_kv_and_positional_v4_tail(self):
+        legacy = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0"])
+        self.assertNotIn("cached_tokens", legacy)
+
+        cold = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=0"])
+        self.assertEqual(cold["cached_tokens"], 0)
+
+        warm = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=7"])
+        self.assertEqual(warm["cached_tokens"], 7)
+
+        clamped = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=25"])
+        self.assertEqual(clamped["cached_tokens"], 10)
+
+        with_cluster = openai_server.Engine._stats([
+            "STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=6", "cluster_g_ms=12.5",
+        ])
+        self.assertEqual(with_cluster["cached_tokens"], 6)
+        self.assertEqual(with_cluster["cluster_g_ms"], 12.5)
+
+        v4_positional = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "8"])
+        self.assertEqual(v4_positional["cached_tokens"], 8)
+
+        malformed = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=-1"])
+        self.assertNotIn("cached_tokens", malformed)
+
+    def test_usage_includes_prompt_tokens_details_only_when_reported(self):
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3}),
+            {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 0}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 7}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 7},
+            },
+        )
+
+    def test_http_chat_and_completions_report_cached_tokens(self):
+        class CachedFakeEngine(FakeEngine):
+            def __init__(self, cached_values):
+                super().__init__()
+                self._cached_values = iter(cached_values)
+
+            def generate(self, *args, **kwargs):
+                stats = super().generate(*args, **kwargs)
+                stats["cached_tokens"] = next(self._cached_values)
+                return stats
+
+        engine = CachedFakeEngine([0, 5, 4, 6])
+        server = openai_server.APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 4)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def post(path, body):
+            req = Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+            )
+            return urlopen(req, timeout=2)
+
+        # 1. Chat completion (non-streaming, cold)
+        with post("/v1/chat/completions", {
+            "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+        }) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+
+        # 2. Chat completion (streaming with include_usage, warm)
+        with post("/v1/chat/completions", {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi again"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+
+        # 3. Legacy completions (non-streaming)
+        with post("/v1/completions", {"model": "test-model", "prompt": "Hello"}) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+
+        # 4. Legacy completions (streaming with include_usage)
+        with post("/v1/completions", {
+            "model": "test-model", "prompt": "Hello", "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 6})
 
 
 if __name__ == "__main__":
