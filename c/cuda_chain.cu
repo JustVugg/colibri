@@ -6573,6 +6573,43 @@ __global__ static void __launch_bounds__(256) cc_ple_k(const float *__restrict__
     }
     for (int t = 0; t < 32; t++) if (t < SL) ring[p.ring_off + d * SL + t] = rg[t];
 }
+/* cc_ple_k's mode 1 with every row at once: a thread a (row, channel), each tap read where cc_ple_k's ring would have it (an
+ * earlier row of normv, or before the call the ring's), summed in its order: the same bits. Then cc_ple_ring_k writes the
+ * snapshot and the ring. One thread a channel walked the rows one by one: an 8190-token prompt of Qwen4-35B-A3B on a
+ * Radeon 8060S, 29 ms in that launch. COLI_CUDA_PLE_PAR=0: cc_ple_k */
+__global__ static void __launch_bounds__(256) cc_ple_conv_k(float *__restrict__ hyp, const float *__restrict__ gated,
+        const float *__restrict__ normv, const float *__restrict__ conv, const float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)p.S * W) return;
+    const int s = (int)(i / W), d = (int)(i - (long long)s * W), SL = (p.CK - 1) * p.NG, cw = p.conv_off + d * p.CK;
+    const float nv = normv[s * W + d];
+    float a = conv[cw + p.CK - 1] * nv;
+    for (int t = 0; t < p.CK - 1; t++) {
+        const int tau = s - SL + t * p.NG;   /* the tap's row; before the call's first, the ring's */
+        a += conv[cw + t] * (tau >= 0 ? normv[tau * W + d] : ring[p.ring_off + d * SL + tau + SL]);
+    }
+    hyp[p.hyp_off + s * W + d] += gated[s * W + d] + a * cc_sig(a);
+}
+__global__ static void __launch_bounds__(256) cc_ple_ring_k(const float *__restrict__ normv, float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= W) return;
+    const int SL = (p.CK - 1) * p.NG;
+    float old[32];
+    for (int t = 0; t < 32; t++) old[t] = t < SL ? ring[p.ring_off + d * SL + t] : 0.f;
+    if (p.snap_row >= 0 && p.snap_row < p.S)   /* the ring after row snap_row */
+        for (int t = 0; t < SL; t++) {
+            const int tau = p.snap_row + 1 - SL + t;
+            ring[p.snap_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+        }
+    for (int t = 0; t < SL; t++) {
+        const int tau = p.S - SL + t;
+        ring[p.ring_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+    }
+}
 __global__ static void cc_ew_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                const float *__restrict__ c, const float *__restrict__ e, CcEw p) {
     COLI_PDL_WAIT();
@@ -9893,7 +9930,13 @@ static int cc_ple(CcBuf *keys, CcBuf *hyp, CcBuf *val, CcBuf *prm, CcBuf *gated,
         coli_launch(cc_ple_k, (unsigned)(p->S * p->C), 256, 0, c->stream, fp(keys), fpw(hyp), fp(val), fp(prm), fpw(gated), fpw(normv), nullptr, nullptr, *p);
     } else if (p->mode == 1) {
         if (!conv || !ring || p->CK < 2 || (p->CK - 1) * p->NG > 32) return 0;
-        coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
+        static int par = -1;
+        if (par < 0) { const char *e = getenv("COLI_CUDA_PLE_PAR"); par = !(e && *e == '0'); }
+        if (par && p->S > 1) {
+            coli_launch(cc_ple_conv_k, grid1((size_t)p->S * p->C * p->H, 256), 256, 0, c->stream, fpw(hyp), fp(gated), fp(normv), fp(conv), fp(ring), *p);
+            coli_launch(cc_ple_ring_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, fp(normv), fpw(ring), *p);
+        } else
+            coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
     } else return 0;
     return launched(c, "ple");
 }
