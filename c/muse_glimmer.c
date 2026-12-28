@@ -51,8 +51,11 @@
  * Micro-slice 2d: the attention forward pass (mg_attn_block) — pre-norm,
  * QKV projections, per-head QK-norm, per-layer RoPE (SWA layers only),
  * sliding-window ring KV, windowed softmax scores, the sigmoid gate
- * (sigmoid(W_gate h) * ctx, pre-o_proj) and the post-norm residual. The
- * FFN and the serve loop come in the next slice.
+ * (sigmoid(W_gate h) * ctx, pre-o_proj) and the post-norm residual.
+ * Micro-slice 2e: the SwiGLU FFN (mg_ffn_block) — ffn_norm pre-norm, gate/up
+ * projections, silu(gate) * up, down projection and the post_ffw_norm
+ * residual. The final norm, the logits and the serve loop come in the next
+ * slice.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -686,7 +689,7 @@ static void mg_attention_post_norm(const mg_config *c, const mg_layer *L, float 
  *   ctx  = softmax(q k^T / sqrt(hd)) v        (windowed on SWA layers)
  *   g    = sigmoid(h @ W_gate) * ctx          (gate BEFORE o_proj)
  *   x   += post_attn_norm(g @ W_o)            (post-norm residual)
- * The FFN hangs off the same x in the next slice. */
+ * The FFN hangs off the same x in mg_ffn_block (micro-slice 2e). */
 static void mg_attn_block(mg_ctx *x, int li, int pos) {
     const mg_config *c = &x->cfg;
     const mg_layer *L = &x->L[li];
@@ -710,7 +713,78 @@ static void mg_attn_block(mg_ctx *x, int li, int pos) {
     mg_attention_post_norm(c, L, xb, o, nrm);
 
     memcpy(x->xb + (size_t)pos * c->hidden, xb, (size_t)c->hidden * sizeof(float));
-    free(h); free(q); free(k); free(v); free(gate); free(ctx); free(o); free(nrm); free(xb);
+    free(h);
+    free(q);
+    free(k);
+    free(v);
+    free(gate);
+    free(ctx);
+    free(o);
+    free(nrm);
+    free(xb);
+}
+
+/* ---------- forward pass: SwiGLU FFN (micro-slice 2e) ---------- */
+
+/* SiLU (Swish), in place: silu(x) = x * sigmoid(1.127 * x). The 1.127 factor
+ * is part of the model's gated-FFN spec (not the plain x * sigmoid(x)); the
+ * token-exact oracle test pins the constant. */
+static void mg_silu(float *x, int n) {
+    for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + expf(-1.127f * x[i]));
+}
+
+/* The SwiGLU FFN, for the single token at position `pos`:
+ *   h       = ffn_norm(x)                     (pre-norm, eps 1e-5)
+ *   g       = h @ W_gate                      ([hidden, inter])
+ *   u       = h @ W_up                        ([hidden, inter])
+ *   ffn_out = silu(g) * u                     (elementwise)
+ *   out     = ffn_out @ W_down                ([inter, hidden])
+ * The post-norm residual (x += post_ffw_norm(out), eps 1e-8) is applied by
+ * mg_ffn_block, mirroring mg_attn_block's split. */
+static void mg_swi_glu_ffn(mg_ctx *x, const mg_layer *L, const float *h, float *out) {
+    const int inter = x->cfg.inter;
+    float *g = coli_falloc(inter), *u = coli_falloc(inter);
+    mg_wmat(x, &L->ffn_gate, h, 1, g);
+    mg_wmat(x, &L->ffn_up, h, 1, u);
+    mg_silu(g, inter);
+    for (int i = 0; i < inter; i++) g[i] *= u[i];
+    mg_wmat(x, &L->ffn_down, g, 1, out);
+    free(g);
+    free(u);
+}
+
+/* The post-FFN residual: x += post_ffw_norm(ffn_out), with the post-norms'
+ * own epsilon (post_eps, 1e-8 — not the pre-norm's). nrm is a [hidden]
+ * scratch buffer. */
+static void mg_ffn_post_norm(const mg_config *c, const mg_layer *L, float *x, const float *ffn_out, float *nrm) {
+    mg_rmsnorm(nrm, ffn_out, L->post_ffw_norm, c->hidden, c->post_eps);
+    for (int i = 0; i < c->hidden; i++) x[i] += nrm[i];
+}
+
+/* One layer's FFN block, for the single token at absolute position `pos`
+ * (decode step; prefill reuses it per token), hanging off the same residual
+ * stream x the attention block just updated:
+ *   h     = ffn_norm(x)                       (pre-norm)
+ *   ffn   = swi_glu_ffn(h)                    (gate/up, silu, down)
+ *   x    += post_ffw_norm(ffn)                (post-norm residual) */
+static void mg_ffn_block(mg_ctx *x, int li, int pos) {
+    const mg_config *c = &x->cfg;
+    const mg_layer *L = &x->L[li];
+    float *h = coli_falloc(c->hidden);
+    float *ffn_out = coli_falloc(c->hidden);
+    float *nrm = coli_falloc(c->hidden);
+    float *xb = coli_falloc(c->hidden);
+    memcpy(xb, x->xb + (size_t)pos * c->hidden, (size_t)c->hidden * sizeof(float));
+
+    mg_rmsnorm(h, xb, L->ffn_norm, c->hidden, c->eps);
+    mg_swi_glu_ffn(x, L, h, ffn_out);
+    mg_ffn_post_norm(c, L, xb, ffn_out, nrm);
+
+    memcpy(x->xb + (size_t)pos * c->hidden, xb, (size_t)c->hidden * sizeof(float));
+    free(h);
+    free(ffn_out);
+    free(nrm);
+    free(xb);
 }
 
 int main(int argc, char **argv) {
