@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "hypothesis": "Where qmatmul_gemm_bd.comp does not fit in 32 KiB of shared memory, a prompt's rows on the block-format experts run a GEMV each and decode every weight again per row; the same GEMM on 64x32 tiles decodes a weight once for 32 rows and raises the prompt's throughput",
+  "commit": "8838e4cee390e7af5a6137d737b8d75d6800b06a",
+  "model": "Qwen4-35B-A3B, ISTA-DASLab GSQ-RCO IQ3_XXS GGUF",
+  "command": "make -C c qwen38 VK=1; COLI_VULKAN=1 [COLI_VK_TIER_GEMM_BDS=0] coli serve --model <dir> --auto-tier --ctx 8192; a new server a run, order off/on, on/off, off/on; streamed requests, temperature 0, 128 tokens: a short warm-up, then short, doc3000 (the document's first 3,000 characters) and doc9000 (prompt.md). tok_s is doc9000's prompt tokens / time to first token",
+  "prompt_hash": "27296c7d4ee66697544931e464aa9727ba065136aaf582b640fccec0c135eac7",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 5600X, 6 cores / 12 threads",
+    "ram": "32 GB (2 x 16 GB) at 3466 MT/s",
+    "storage": "NVMe SSD, NTFS",
+    "os": "Windows 11 Pro 26300, gcc 16.2.0 (MSYS2 UCRT64), Radeon RX 7600 8 GB, AMD driver 26.12.1 (proprietary, LLPC), cooperative matrices off (the default there)"
+  },
+  "warmup_runs": 3,
+  "changed_variables": [
+    "COLI_VK_TIER_GEMM_BDS"
+  ],
+  "baseline": {
+    "config": {
+      "COLI_VULKAN": "1",
+      "ctx": 8192,
+      "COLI_VK_TIER_GEMM_BDS": "0"
+    },
+    "samples": {
+      "tok_s": [
+        21.056,
+        20.743,
+        20.641
+      ]
+    },
+    "median_tok_s": 20.743,
+    "quality": {
+      "method": "test_vk_tier on the same card: every block format within 1.4e-6 (relative) of the CPU's result. The greedy texts are in the raw file; they can differ in a few words, also between two runs of one arm",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/vulkan-gemm-32k-2026-12-28/qwen4-raw.jsonl",
+      "sha256": "95955893b94e7b82865fca47f86e3357edfe1bf24b2b525b8f767e503e359d0d"
+    }
+  },
+  "trial": {
+    "config": {
+      "COLI_VULKAN": "1",
+      "ctx": 8192,
+      "COLI_VK_TIER_GEMM_BDS": "unset (64x32)"
+    },
+    "samples": {
+      "tok_s": [
+        59.475,
+        57.974,
+        58.635
+      ]
+    },
+    "median_tok_s": 58.635,
+    "quality": {
+      "method": "test_vk_tier on the same card: every block format within 1.4e-6 (relative) of the CPU's result. The greedy texts are in the raw file; they can differ in a few words, also between two runs of one arm",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/vulkan-gemm-32k-2026-12-28/qwen4-raw.jsonl",
+      "sha256": "95955893b94e7b82865fca47f86e3357edfe1bf24b2b525b8f767e503e359d0d"
+    }
+  },
+  "outcome": "improvement"
+}
