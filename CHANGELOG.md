@@ -42,6 +42,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `reasoning_effort: "minimal"` turns thinking off on the templates whose thinking is only on or off (Qwen3.6, LFM3,
   MiMo-V2.6, Ergo). It turned it on at full length: LFM3-VL-2B with 120 tokens thought through all of them and
   answered nothing.
+- **`--gpu none` turns Metal off too.** (#3668) A Metal build of qwen36 or qwen38 runs on the Apple GPU unless
+  `COLI_METAL=0`, and `--gpu none` set only `COLI_CUDA=0` and `COLI_VULKAN=0`, so a `COLI_METAL=1` left in the
+  environment kept the GPU. The server's implicit expert cache plan also reads the engine's environment now, not
+  its own, so the KV it prices is the engine's.
+- **DeepSeek V4's HIP build takes a list of cards.** (#3667) `HIP_ARCH="gfx1032 gfx1100"` (or with commas) gives
+  one `--offload-arch` per card, as the other engines' build does, instead of a bare `gfx1100` that hipcc read as a
+  file; `native` is this machine's cards; and a card without matrix cores in the list (RDNA2, Vega) builds the
+  engine without the rocWMMA kernels instead of stopping in their headers.
+- **NemoChonk's CUDA object builds for Pascal `sm_60`.** (#3666) `dp4a` came with `sm_61`; on a P100 it is now the
+  same sum in scalar code.
 
 ## [2.5.0] - 2026-12-28
 
