@@ -175,7 +175,11 @@ int main(void) {
          * windowed softmax over exactly 8 rows. */
         float sc[8];
         float q[128];
-        for (int i = 0; i < hd; i++) q[i] = (float)(i % 5) - 2.0f;
+        /* Zero-init every head's slice (review M1): mg_attention_scores and
+         * the hand-rolled softmax below read q[h*hd+i] for ALL heads, but the
+         * old loop only filled head 0, leaving the rest uninitialised for
+         * valgrind/MSAN. Head 0's values are unchanged (i % 5). */
+        for (int i = 0; i < c->heads * hd; i++) q[i] = (float)(i % 5) - 2.0f;
         float *ctx2 = coli_falloc(c->heads * hd);
         mg_attention_scores(c, q, kv, pos, ctx2);
         float want[128];
