@@ -994,6 +994,18 @@ __global__ static void w4a16_matmul(float *y,const float *x,const uint8_t *w,
     __shared__ float out[4][256];wmma::store_matrix_sync(out[warp],acc,16,wmma::mem_row_major);__syncwarp();
     for(int z=lane;z<256;z+=32){int m=z/16,n=z%16;
         if(m0+m<M&&n0+n<N)y[(size_t)(m0+m)*N+n0+n]=out[warp][z];}
+#elif defined(__CUDA_ARCH__) && !defined(COLI_GPU_PORTABLE_ONLY)
+    /* below sm_70 (Pascal): no WMMA. The same tile (16 rows x 64 outputs a block), the same fp16 rounding of
+     * x and of each dequantized weight, the products summed in f32 on the CUDA cores. Callers gate the launch
+     * on compute_major >= 7, so this body is the defined result if one ever reaches a Pascal card. */
+    const int m0=blockIdx.y*16,nb=blockIdx.x*64;const size_t rb=(size_t)(K+1)/2;
+    for(int z=threadIdx.x;z<16*64;z+=blockDim.x){
+        const int gm=m0+z/64,gn=nb+z%64;if(gm>=M||gn>=N)continue;
+        const float *xr=x+(size_t)gm*K;const uint8_t *wr=w+(size_t)gn*rb;const float sc=scale[gn];float acc=0.f;
+        for(int k=0;k<K;k++){uint8_t q=wr[k>>1];int a=(k&1)?q>>4:q&15;
+            acc=fmaf(__half2float(__float2half(xr[k])),__half2float(__float2half((float)(a&8?a-16:a)*sc)),acc);}
+        y[(size_t)gm*N+gn]=acc;
+    }
 #endif
 }
 
@@ -1023,6 +1035,18 @@ __global__ static void w4a16_gate_up(float *gate,float *up,const float *x,
     __shared__ float out[8][256];wmma::store_matrix_sync(out[warp],acc,16,wmma::mem_row_major);__syncwarp();
     for(int z=lane;z<256;z+=32){int m=z/16,n=z%16;
         if(m0+m<M&&n0+n<N)y[(size_t)(m0+m)*N+n0+n]=out[warp][z];}
+#elif defined(__CUDA_ARCH__) && !defined(COLI_GPU_PORTABLE_ONLY)
+    /* below sm_70 (Pascal): w4a16_matmul's fallback for gate and up of the same tile (16 rows x 64 outputs),
+     * the same fp16 rounding, f32 sums. Callers gate the launch on compute_major >= 7. */
+    const int m0=blockIdx.y*16,nb=blockIdx.x*64;const size_t rb=(size_t)(K+1)/2;
+    for(int z=threadIdx.x;z<2*16*64;z+=blockDim.x){
+        const int which=z/(16*64),r=z%(16*64),gm=m0+r/64,gn=nb+r%64;if(gm>=M||gn>=N)continue;
+        const uint8_t *wr=(which?uw:gw)+(size_t)gn*rb;const float sc=(which?us:gs)[gn];
+        const float *xr=x+(size_t)gm*K;float acc=0.f;
+        for(int k=0;k<K;k++){uint8_t q=wr[k>>1];int a=(k&1)?q>>4:q&15;
+            acc=fmaf(__half2float(__float2half(xr[k])),__half2float(__float2half((float)(a&8?a-16:a)*sc)),acc);}
+        (which?up:gate)[(size_t)gm*N+gn]=acc;
+    }
 #endif
 }
 
@@ -1065,6 +1089,22 @@ __global__ static void grouped_s4_wmma(float *y,const uint8_t *x,const float *xs
                      * EN: the two sibling kernels carry this; same cross-lane read follows. */
     for(int i=lane;i<64;i+=32){int s=i/8,o=tile*8+i%8;
         if(s<d.rows&&o<O)y[(size_t)(d.offset+s)*O+o]=(float)out[warp][i]*xscale[d.offset+s]*ws[o];}
+#elif defined(__CUDA_ARCH__) && !defined(COLI_GPU_PORTABLE_ONLY)
+    /* below sm_75 (no s4 WMMA): the same 8 x 8 tile a warp (the group's rows 0-7, outputs tile*8 ..), the int4
+     * products summed exactly in int32, then the row and output scales. Callers gate the launch on compute
+     * capability >= 7.5 and the s4 fragment, so this is the defined result if one ever runs here. */
+    int warp=threadIdx.x/32,lane=threadIdx.x%32,tile=blockIdx.x*8+warp,c=blockIdx.y;
+    if(tile*8>=O)return; GroupDesc d=desc[c];
+    const void *w=which==0?d.g:(which==1?d.u:d.d);
+    const float *ws=which==0?d.gs:(which==1?d.us:d.ds);
+    int fmt=which==0?d.gf:(which==1?d.uf:d.df);
+    if(fmt!=2)return;
+    const size_t rb=(size_t)(K+1)/2;
+    for(int i=lane;i<64;i+=32){int s=i/8,o=tile*8+i%8;if(s>=d.rows||o>=O)continue;
+        const uint8_t *ar=x+(size_t)(d.offset+s)*rb,*br=(const uint8_t*)w+(size_t)o*rb;int acc=0;
+        for(int k=0;k<K;k++){int qa=(k&1)?ar[k>>1]>>4:ar[k>>1]&15,qb=(k&1)?br[k>>1]>>4:br[k>>1]&15;
+            acc+=(qa&8?qa-16:qa)*(qb&8?qb-16:qb);}
+        y[(size_t)(d.offset+s)*O+o]=(float)acc*xscale[d.offset+s]*ws[o];}
 #endif
 }
 
