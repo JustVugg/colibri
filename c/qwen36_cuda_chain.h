@@ -71,6 +71,8 @@ typedef struct {
     unsigned long long used;
 } Q36ccConv;
 
+#define Q36CC_PEERS 7   /* the other cards a chain's step takes (the tier's eight at most) */
+#define Q36CC_PEER 4    /* dm_res of an expert the tier holds on a card other than the chain's (Q36CChain.peer) */
 #define Q36CC_PROMO_SLOTS 32   /* promotions in flight at most (their staging: an expert each) */
 #define Q36CC_PROMO_WIN 64     /* decode steps the brake looks back on (q36cc_promote) */
 typedef struct {
@@ -175,6 +177,18 @@ typedef struct {
     unsigned long long head_steps, head_rows;
 #endif
     double dm_host_ms, dm_spin_ms;
+    /* more than one card in the tier on CUDA (q36cc_peer_setup): the chain on dev, a GGUF's experts the tier holds on
+     * the other pn cards (pdev) computed there in the frame (dm_res Q36CC_PEER, no entry in dm_tab). Each such card gets
+     * the layer's rows and routes by a copy (pxb, pids), runs its experts with its own table (ptab, phid) and copies
+     * their rows of down's output back to the chain's card (prem; a prompt chunk's put in slot order first, pout);
+     * there a decode step's join the card's own in hid (cc_moe_merge, ptabc: ptab's entries as flags) and the sum reads
+     * every slot (p_tabs: every card's entries), a chunk's are summed with the card's own (cc_moe_join_peers). pfl0 the
+     * chain's card's marks of the copies back, pfl1 the other card's of the copies there; p_any[i]: layer i has an
+     * expert on another card; p_pend the layer whose copies back the sum waits for */
+    int peer, pn, pdev[Q36CC_PEERS], p_pend; unsigned long long p_steps, p_chunks;
+    CcBuf *ptab[Q36CC_PEERS], *ptabc[Q36CC_PEERS], *pxb[Q36CC_PEERS], *pids[Q36CC_PEERS], *phid[Q36CC_PEERS], *prem[Q36CC_PEERS];
+    CcBuf *pout[Q36CC_PEERS], *pfl0[Q36CC_PEERS], *pfl1[Q36CC_PEERS], *p_tabs;
+    CcExpert *p_host[Q36CC_PEERS], *p_hosts; uint8_t *p_any;
 #ifdef COLI_SYCL
     Q36RouteDecode eval;
     unsigned long long eval_calls, eval_hits, poll_calls, poll_hits, guard_skips;
@@ -598,7 +612,10 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
     ch->head = 1;
     if (!cc_init(ch->dev)) { fprintf(stderr, "[chain] qwen36: the chain's context on device %d did not come up\n", ch->dev); return NULL; }
     const char *draft = getenv("COLI_DFLASH"), *mtp = getenv("Q36_MTP");
+    /* one card: the profiles' kernels (a tiled hid, sums added in place) are one card's; with more the experts' rows go
+     * between the cards at their slots' places and are summed in rank order (q36cc_peer_setup) */
     ch->device_profile = cc_select_qwen36_profile((g_gguf || (g_expert_is_int4 && c->expert_gs == 64)) && !c->muse && !c->lfm3 &&
+                              qt_chain_devices() <= 1 &&
                               D == 2048 && L == 40 && c->n_experts == 256 && c->topk == 8 && c->inter == 512 &&
                               c->q_heads == 16 && c->kv_heads == 2 && c->head_dim == 256 && c->k_head_dim == 256 &&
                               mux_slots <= 1 && !(draft && *draft) && !(mtp && !strcmp(mtp, "1")) &&
@@ -2032,15 +2049,52 @@ static void q36cc_head_setup(Q36CChain *ch, Model *m) {
                     "logits to the host by its own copy\n", v0 - 1, ch->dev, v0, V - 1, ch->dev2);
 }
 #endif
+/* More than one card in the tier on CUDA: the chain on one, and a step's slots whose expert the tier holds on another
+ * card computed there in the frame (q36cc_dm_layer). Without it the chain kept a step's routed experts out of the
+ * frame with more than one card. COLI_CUDA_CHAIN_PEER=0: that path. */
+static int q36cc_peer_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PEER"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the other cards' chain contexts and the copies between them and the chain's card, once; 0 (said): the routed
+ * experts out of the frame, as before */
+static int q36cc_peer_setup(Q36CChain *ch) {
+    const char *why = NULL;
+    int pn = 0, pdev[Q36CC_PEERS];
+    for (int k = 0; k < qt_chain_devices(); k++) {
+        const int d = qt_chain_device(k);
+        if (d >= 0 && d != ch->dev && pn < Q36CC_PEERS) pdev[pn++] = d;
+    }
+    if (!pn) why = "no other card in the tier";
+    else if (!cc_peer_chunk_ready()) why = "the backend has no copies from card to card";
+    else if (ch->dm_fmt < 100) why = "only a GGUF's experts";
+    for (int p = 0; !why && p < pn; p++) {
+        const int up = cc_init(pdev[p]);
+        cc_device(ch->dev);
+        if (!up) why = "no chain context on another card";
+        else if (!cc_peer_copy_ok(pdev[p])) why = "no copies between the cards";
+    }
+    cc_device(ch->dev);
+    if (why) {
+        fprintf(stderr, "[chain] qwen36: more than one card: the routed experts out of the frame (%s)\n", why);
+        return 0;
+    }
+    ch->pn = pn; memcpy(ch->pdev, pdev, sizeof pdev); ch->peer = 1; ch->p_pend = -1;
+    fprintf(stderr, "[chain] qwen36: more than one card: a step's slots on the other %d card%s in the frame (their rows and routes "
+                    "copied there, their experts' rows copied back and summed on card %d in rank order; " COLI_GPU_SW "_CHAIN_PEER=0: "
+                    "out of the frame)\n", pn, pn > 1 ? "s" : "", ch->dev);
+    return 1;
+}
 static int q36cc_dm_able(Q36CChain *ch, Model *m) {
     Cfg *c = &m->c; int E = c->n_experts, K = c->topk, ng = c->n_group > 1 && c->n_group <= E ? c->n_group : 1;
 #ifdef COLI_SYCL
-    const int two = qt_chain_devices() == 2 && q36cc_split_wanted();
+    const int two = qt_chain_devices() == 2 && q36cc_split_wanted(), peer = 0;
 #else
-    const int two = 0;
+    const int two = 0, peer = qt_chain_devices() > 1 && q36cc_peer_wanted();
 #endif
     if (!q36cc_dm_wanted() || !cc_moe_ready() || E <= 0 || E > CC_ROUTE_EMAX || K < 1 || K > 32 || g_cache_route || g_route_agree ||
-        c->has_bias || !qt_experts_on() || (qt_chain_devices() != 1 && !two)) return 0;
+        c->has_bias || !qt_experts_on() || (qt_chain_devices() != 1 && !two && !peer)) return 0;
     if (ng > 1 && (ng > 64 || E % ng || c->topk_group < 1 || c->topk_group > ng)) return 0;
     if (!qt_chain_format(&ch->dm_fmt, &ch->dm_gs)) return 0;
     if (c->hidden % 32 || c->inter % 32 || c->hidden > CC_MOE_DIM_MAX || c->inter > CC_MOE_DIM_MAX ||
@@ -2052,7 +2106,7 @@ static int q36cc_dm_able(Q36CChain *ch, Model *m) {
 #ifdef COLI_SYCL
     return two ? q36cc_split_setup(ch) : 1;
 #else
-    return 1;
+    return peer ? q36cc_peer_setup(ch) : 1;
 #endif
 }
 static void q36cc_kv_down_slot(Q36CChain *ch, Model *m, int i, int n, int pb, int slot, int ordered_books) {
@@ -2545,6 +2599,57 @@ static int q36cc_split_tables(Q36CChain *ch, Model *m) {
     return ok;
 }
 #endif
+/* the other cards' buffers (peer): each card's own on it, the rows they copy back and the marks on the chain's */
+static int q36cc_peer_bufs(Q36CChain *ch, Model *m) {
+    Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts, K = c->topk, D = c->hidden, I = c->inter;
+    const size_t r = (size_t)ch->rows, ne = (size_t)L * E, F = sizeof(float);
+    int ok = cc_reserve(&ch->p_tabs, ne * sizeof(CcExpert), CC_DEV);
+    for (int p = 0; ok && p < ch->pn; p++) {
+        ok = cc_reserve(&ch->ptabc[p], ne * sizeof(CcExpert), CC_DEV) && cc_reserve(&ch->prem[p], r * K * D * F, CC_DEV) &&
+             cc_reserve(&ch->pfl0[p], 64, CC_DEV);
+        cc_device(ch->pdev[p]);
+        ok = ok && cc_reserve(&ch->ptab[p], ne * sizeof(CcExpert), CC_DEV) && cc_reserve(&ch->pxb[p], r * D * F, CC_DEV) &&
+             cc_reserve(&ch->pids[p], r * K * 4, CC_DEV) && cc_reserve(&ch->phid[p], cc_moe_hid_floats((int)r, K, D, I, E) * F, CC_DEV) &&
+             cc_reserve(&ch->pfl1[p], 64, CC_DEV) && cc_reserve(&ch->pout[p], r * K * D * F, CC_DEV);
+        cc_device(ch->dev);
+    }
+    if (ok && !ch->p_hosts) {
+        ch->p_hosts = malloc(ne * sizeof(CcExpert)); ch->p_any = calloc((size_t)L + 1, 1);
+        ok = ch->p_hosts && ch->p_any;
+        for (int p = 0; ok && p < ch->pn; p++) ok = (ch->p_host[p] = malloc(ne * sizeof(CcExpert))) != NULL;
+    }
+    return ok;
+}
+/* every entry read again (peer): the chain's card's residents in dm_tab, each expert another card holds in that card's
+ * table (the first card's that does), p_tabs every card's; dm_res Q36CC_PEER for those, a layer partial (dm_part) only
+ * with an expert on no card */
+static int q36cc_peer_tables(Q36CChain *ch, Model *m) {
+    Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts;
+    const size_t ne = (size_t)L * E;
+    for (int p = 0; p < ch->pn; p++) memset(ch->p_host[p], 0, ne * sizeof(CcExpert));
+    for (int i = 0; i < L; i++) {
+        int miss = 0, any = 0;
+        for (int e = 0; e < E; e++) {
+            const size_t j = (size_t)i * E + e;
+            int on = q36cc_dm_entry(ch, E, i, e);
+            ch->p_hosts[j] = ch->dm_host[j];
+            for (int p = 0; !on && p < ch->pn; p++)
+                if (q36cc_dm_entry_at(&ch->p_host[p][j], i, e, ch->pdev[p])) { on = Q36CC_PEER; ch->p_hosts[j] = ch->p_host[p][j]; any = 1; }
+            ch->dm_res[j] = (uint8_t)on; miss += !on;
+        }
+        ch->dm_nres[i] = miss; ch->dm_part[i] = miss > 0; ch->p_any[i] = (uint8_t)any;
+    }
+    int ok = cc_begin() && cc_write(ch->dm_tab, 0, ch->dm_host, ne * sizeof(CcExpert)) && cc_write(ch->p_tabs, 0, ch->p_hosts, ne * sizeof(CcExpert));
+    for (int p = 0; ok && p < ch->pn; p++) ok = cc_write(ch->ptabc[p], 0, ch->p_host[p], ne * sizeof(CcExpert));
+    ok = ok && cc_submit(1);
+    for (int p = 0; ok && p < ch->pn; p++) {
+        cc_device(ch->pdev[p]);
+        ok = cc_begin() && cc_write(ch->ptab[p], 0, ch->p_host[p], ne * sizeof(CcExpert)) && cc_submit(1);
+        cc_device(ch->dev);
+    }
+    ch->dm_rebuilds++;
+    return ok;
+}
 /* the step's buffers, and the table when the tier's residents moved (the tier held) */
 static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
     Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts, K = c->topk, D = c->hidden, I = c->inter;
@@ -2568,7 +2673,7 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
         (!ch->device_profile && !cc_reserve(&ch->dm_hid, cc_moe_hid_floats((int)r, K, D, I, E) * F, CC_DEV)) ||
         !cc_reserve(&ch->dm_y, r * D * F, CC_DEV) ||
         !cc_reserve(&ch->dm_hy, r * D * F, CC_UP) || !cc_reserve(&ch->dm_dfl, 64, CC_DOWN) || !cc_reserve(&ch->dm_hfl, 64, CC_UP) ||
-        !cc_reserve(&ch->dm_tab, ne * sizeof(CcExpert), CC_DEV)
+        !cc_reserve(&ch->dm_tab, ne * sizeof(CcExpert), CC_DEV) || (ch->peer && !q36cc_peer_bufs(ch, m))
 #ifdef COLI_SYCL
         || (ch->split && !q36cc_split_bufs(ch, m))
 #endif
@@ -2586,7 +2691,9 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
             if (!q36cc_split_tables(ch, m)) return 0;
         } else
 #endif
-        if (over || !ch->dm_read) {
+        if (ch->peer) {   /* more than one card: every card's table, read whole */
+            if (!q36cc_peer_tables(ch, m)) return 0;
+        } else if (over || !ch->dm_read) {
             for (int i = 0; i < L; i++) {
                 int miss = 0;
                 for (int e = 0; e < E; e++) { int on = q36cc_dm_entry(ch, E, i, e); ch->dm_res[(size_t)i * E + e] = (uint8_t)on; miss += !on; }
@@ -2899,7 +3006,26 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
              cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K) &&
              cc_copy(ch->h2d, 0, ch->h2, 0, (size_t)n * D) && (ordered || cc_signal(ch->dm_dfl, 0, *v));
     }
-    if (q36cc_permits(ch, Q36_EXPERT_MATMUL) && !part) mp.parts = 3;
+    /* the other cards' slots first (peer): their rows and routes copied there, their experts run beside this card's, their
+     * rows of down's output copied back (a prompt chunk's put in slot order first) */
+    const int pp = ch->peer && ch->p_any[i];
+    ch->p_pend = -1;
+    if (ok && pp) {
+        const int big = n > Q36CC_DM_ROWS;
+        for (int p = 0; ok && p < ch->pn; p++) {
+            CcPeerSeg to[2] = {{ch->pxb[p], 0, ch->h2, 0, (size_t)n * D}, {ch->pids[p], 0, ch->dm_ids, (size_t)io, (size_t)n * K}};
+            CcPeerSeg back = {ch->prem[p], 0, big ? ch->pout[p] : ch->phid[p], big ? 0 : (size_t)n * K * I, (size_t)n * K * D};
+            CcMoe m1 = mp;
+            m1.x_off = 0; m1.i_off = 0; m1.planar = 0; m1.parts = 1;
+            ok = cc_peer_copy(to, 2, ch->pfl1[p], 0, 0);
+            cc_device(ch->pdev[p]);
+            ok = ok && cc_peer_after(ch->pfl1[p], 0, 0) && cc_moe(ch->ptab[p], ch->pxb[p], ch->pids[p], NULL, ch->phid[p], NULL, NULL, &m1) &&
+                 (!big || cc_moe_rows_out(ch->phid[p], ch->pout[p], &m1)) && cc_peer_copy(&back, 1, ch->pfl0[p], 0, 0);
+            cc_device(ch->dev);
+        }
+        if (ok) { ch->p_pend = i; if (big) ch->p_chunks++; else ch->p_steps++; }
+    }
+    if (q36cc_permits(ch, Q36_EXPERT_MATMUL) && !part && !pp) mp.parts = 3;
     ok = ok && q36cc_shared(ch, m, l, i, n) && (!stg || q36cc_fetch_wait(ch, i)) &&
          cc_moe(tab, ch->h2, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     /* The sum reads no weights, so this bank can stage its next layer. */
@@ -2914,7 +3040,17 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
         } else if (ok && ordered) ok = cc_host_eval(q36_route_eval, &ch->eval, i);
 #endif
         mp.parts = 2; mp.h_off = part ? 0 : -1;
-        ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
+        if (ch->p_pend == i) {   /* the other cards' rows: a chunk's summed with this card's and the host's in rank order, a
+                                  * step's into hid at their slots' places and then the sum over every card's table */
+            ch->p_pend = -1;
+            for (int p = 0; ok && p < ch->pn; p++) ok = cc_peer_after(ch->pfl0[p], 0, 0);
+            if (n > Q36CC_DM_ROWS)
+                ok = ok && cc_moe_join_peers(ch->dm_ids, ch->dm_w, ch->dm_hid, ch->ptabc, ch->prem, ch->pn, ch->dm_y, ch->dm_hy, &mp);
+            else {
+                for (int p = 0; ok && p < ch->pn; p++) ok = cc_moe_merge(ch->ptabc[p], ch->dm_ids, ch->prem[p], ch->dm_hid, &mp);
+                ok = ok && cc_moe(ch->p_tabs, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
+            }
+        } else ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
     }
     ch->dm_steps++;
     return ok;
@@ -3679,6 +3815,9 @@ static void q36cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen36: %llu layer steps with the routed experts in the frame, %llu of them hybrid "
                         "(%llu slots on the host in %.1f ms, %.1f ms waiting for the device's routes)\n",
                 ch->dm_steps, ch->dm_hyb, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms);
+    if (ch->p_steps || ch->p_chunks)
+        fprintf(stderr, "[chain] qwen36: other cards: %llu decode layer steps and %llu prompt chunks' layers with their slots in the frame\n",
+                ch->p_steps, ch->p_chunks);
 #ifdef COLI_SYCL
     if (ch->t_lm1)
         fprintf(stderr, "[SYCL] qwen36: two cards: lm_head split by vocabulary in %llu steps (%llu rows), cards %d and %d\n",
