@@ -1720,7 +1720,79 @@ static inline int gq_q8k_type(int t) {
     (void)t; return 0;
 #endif
 }
+#if defined(__AVX2__)
+static inline int gq_ctz8(int m) {
+    static const uint8_t lut[16] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};
+    return (m & 15) ? lut[m & 15] : 4 + lut[(m >> 4) & 15];
+}
+#endif
 static void gq_q8k_set(const float *x, int n, gq_q8k *y) {
+#if defined(__AVX2__)
+    const __m256 sign = _mm256_set1_ps(-0.f);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    for (int i = 0; i < n / 256; i++, x += 256) {
+        __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
+        __m256 m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
+        for (int j = 0; j < 256; j += 32) {
+            /* abs_v first, acc second: VMAXPS returns acc on NaN, matching scalar (a > amax). */
+            m0 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j)), m0);
+            m1 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 8)), m1);
+            m2 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 16)), m2);
+            m3 = _mm256_max_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 24)), m3);
+        }
+        const __m256 ma = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 hm = _mm_max_ps(_mm256_castps256_ps128(ma), _mm256_extractf128_ps(ma, 1));
+        hm = _mm_max_ps(hm, _mm_movehl_ps(hm, hm));
+        hm = _mm_max_ss(hm, _mm_movehdup_ps(hm));
+        const float amax = _mm_cvtss_f32(hm);
+        if (!amax) { y[i].d = 0.f; memset(y[i].qs, 0, 256); memset(y[i].bsums, 0, sizeof y[i].bsums); continue; }
+        /* First-index signed tie-breaker: preserve exact mx when +amax and -amax tie in the block. */
+        const __m256 vamax = _mm256_set1_ps(amax);
+        float mx = amax;
+        for (int j = 0; j < 256; j += 32) {
+            const __m256 e0 = _mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j)), vamax, _CMP_EQ_OQ);
+            const __m256 e1 = _mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 8)), vamax, _CMP_EQ_OQ);
+            const __m256 e2 = _mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 16)), vamax, _CMP_EQ_OQ);
+            const __m256 e3 = _mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j + 24)), vamax, _CMP_EQ_OQ);
+            const __m256 any = _mm256_or_ps(_mm256_or_ps(e0, e1), _mm256_or_ps(e2, e3));
+            if (!_mm256_testz_ps(any, any)) {
+                int m;
+                if ((m = _mm256_movemask_ps(e0))) mx = x[j + gq_ctz8(m)];
+                else if ((m = _mm256_movemask_ps(e1))) mx = x[j + 8 + gq_ctz8(m)];
+                else if ((m = _mm256_movemask_ps(e2))) mx = x[j + 16 + gq_ctz8(m)];
+                else mx = x[j + 24 + gq_ctz8(_mm256_movemask_ps(e3))];
+                break;
+            }
+        }
+        const float is = -127.f / mx;
+        const __m256 isv = _mm256_set1_ps(is);
+        for (int h = 0; h < 2; h++) {
+            const float *xh = x + h * 128;
+            int8_t *qh = y[i].qs + h * 128;
+            __m256i p2[4];
+            for (int b = 0; b < 4; b++) {
+                const float *xb = xh + b * 32;
+                const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xb), isv));
+                const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xb + 8), isv));
+                const __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xb + 16), isv));
+                const __m256i q3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xb + 24), isv));
+                const __m256i pk = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+                const __m256i q = _mm256_permutevar8x32_epi32(pk, perm);
+                _mm256_storeu_si256((__m256i *)(qh + b * 32), q);
+                p2[b] = _mm256_maddubs_epi16(one8, q);
+            }
+            const __m256i s01 = _mm256_hadd_epi16(p2[0], p2[1]);
+            const __m256i s23 = _mm256_hadd_epi16(p2[2], p2[3]);
+            const __m256i s4 = _mm256_hadd_epi16(s01, s23);
+            const __m256i s8 = _mm256_hadd_epi16(s4, s4);
+            const __m128i lo = _mm256_castsi256_si128(s8);
+            const __m128i hi = _mm256_extracti128_si256(s8, 1);
+            _mm_storeu_si128((__m128i *)(y[i].bsums + h * 8), _mm_unpacklo_epi16(lo, hi));
+        }
+        y[i].d = 1.f / is;
+    }
+#else
     for (int i = 0; i < n / 256; i++, x += 256) {
         float mx = 0.f, amax = 0.f;
         for (int j = 0; j < 256; j++) { const float a = fabsf(x[j]); if (a > amax) { amax = a; mx = x[j]; } }
@@ -1730,6 +1802,7 @@ static void gq_q8k_set(const float *x, int n, gq_q8k *y) {
         for (int j = 0; j < 16; j++) { int sm = 0; for (int k = 0; k < 16; k++) sm += y[i].qs[j * 16 + k]; y[i].bsums[j] = (int16_t)sm; }
         y[i].d = 1.f / is;
     }
+#endif
 }
 #if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
 static const uint8_t gq_k4_shuf[256] = {
