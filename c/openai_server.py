@@ -1345,7 +1345,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls, None, None
         return parse_k3_tool_calls(reply, tools) + (None, None)  # pre-#1147 engines
-    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3"):
+    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "qwen3_json", "lfm3"):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
@@ -1457,7 +1457,7 @@ class ToolTextStream:
         self.tools = tools
         self.sideband = sideband
         self.qwen = (QwenToolStream(emit, tools) if chat_flavor() in
-                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3") else None)
+                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "qwen3_json", "lfm3") else None)
         self.buf = ""
         self.in_tool = False
         self.hold = _tool_hold()
@@ -1602,6 +1602,15 @@ def detect_chat_flavor(family_id, model_dir):
         # LFM3 (LiquidAI/LFM3-VL): ChatML after its BOS, <think> always written, tools as JSON
         if "macro render_tool_response" in text and "<additional_tools>" in text:
             return "lfm3"
+        # Original Qwen3 and Qwen3-Coder can have identical model dimensions.
+        if name == "tokenizer_config.json":
+            try:
+                config = json.loads(text)
+            except ValueError:
+                continue
+            text = config.get("chat_template") if isinstance(config, dict) else None
+        if isinstance(text, str) and QWEN3_JSON_INSTRUCTION in text:
+            return "qwen3_json"
     return None
 
 INK_THINK, INK_TEXT = "<|content_thinking|>", "<|content_text|>"
@@ -2361,6 +2370,7 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
     if tools is not None and not isinstance(tools, list):
         raise APIError(400, "`tools` must be an array.", "tools")
     tools, forced = _forced_tools(tools, tool_choice)
+    json_tools = chat_flavor() == "qwen3_json"
     # The template's last_query_index: the last user turn that is a real query and not a
     # tool result riding in as one. An assistant turn after it keeps its <think> block
     # with or without preserve_thinking. With no query at all the template raises; here
@@ -2384,15 +2394,19 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
     start = 0
     if first_role in ("system", "developer"):
         raw = first.get("content")
-        system_text = content_text(raw, "messages.0.content").strip() if raw is not None else ""
+        system_text = content_text(raw, "messages.0.content") if raw is not None else ""
+        if not json_tools:
+            system_text = system_text.strip()
         start = 1
     if tools:
-        block = _qwen_tool_block(tools)
+        block = _qwen3_json_tool_block(tools) if json_tools else _qwen_tool_block(tools)
         if forced:
             block += forced_tool_instruction(forced)
         elif tool_choice == "required":
             block += TOOL_CHOICE_REQUIRED_INSTRUCTION
-        if system_text:
+        if json_tools and start:
+            block = system_text + "\n\n" + block
+        elif system_text:
             block += "\n\n" + system_text
         parts.append(f"<|im_start|>system\n{block}<|im_end|>\n")
     elif start:
@@ -2409,7 +2423,9 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
             raise APIError(400, "System message must be at the beginning.",
                            f"messages.{index}.role")
         raw = message.get("content")
-        text = content_text(raw, f"messages.{index}.content").strip() if raw is not None else ""
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if not json_tools:
+            text = text.strip()
         if not add_generation_prompt and role == "assistant" and index == len(messages) - 1:
             # Continued turn: the template gives a post-query assistant turn a <think></think>
             # block, then the model resumes the content. Match it, minus the terminator/cue.
@@ -2450,19 +2466,24 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
                 if "</think>" in text:
                     reasoning = text.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
                     text = text.split("</think>")[-1].lstrip("\n")
-            if preserve_thinking or index > last_query:
+            if json_tools:
+                rendered = text
+                if index > last_query and (reasoning or index == len(messages) - 1):
+                    rendered = "<think>\n" + reasoning.strip("\n") + "\n</think>\n\n" + text.lstrip("\n")
+            elif preserve_thinking or index > last_query:
                 rendered = f"<think>\n{reasoning.strip()}\n</think>\n\n{text}"
             else:
                 rendered = text
             calls = message.get("tool_calls")
             if calls:
-                rendered += _qwen_tool_calls(calls, bool(text.strip()), index)
+                rendered += _qwen_tool_calls(calls, bool(text if json_tools else text.strip()), index, json_tools)
             parts.append(f"<|im_start|>assistant\n{rendered}<|im_end|>\n")
             continue
         parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
-        parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+        if not (json_tools and enable_thinking):
+            parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
     return "".join(parts)
 
 
@@ -2481,6 +2502,19 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
 QWEN_TOOL_PREAMBLE = ("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
 
 
+QWEN3_JSON_INSTRUCTION = ("For each function call, return a json object with function name and arguments "
+                          "within <tool_call></tool_call> XML tags:")
+
+
+def _qwen3_json_tool_block(tools):
+    """Qwen/Qwen3-30B-A3B's tokenizer_config.json, with one signature per line."""
+    signatures = "\n".join(json.dumps(tool, ensure_ascii=False) for tool in tools)
+    return ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            f"<tools>\n{signatures}\n</tools>\n\n{QWEN3_JSON_INSTRUCTION}\n"
+            '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>')
+
+
 def _qwen_tool_block(tools):
     """The `# Tools` system section, byte-identical to the template's."""
     lines = ["# Tools\n\nYou have access to the following functions:\n\n<tools>"]
@@ -2491,8 +2525,8 @@ def _qwen_tool_block(tools):
     return "".join(lines)
 
 
-def _qwen_tool_calls(tool_calls, has_content, index):
-    """Render assistant tool_calls. The template separates the FIRST call from
+def _qwen_tool_calls(tool_calls, has_content, index, json_tools=False):
+    """Render assistant tool_calls. The XML template separates the FIRST call from
     preceding content with a blank line only when that content is non-empty, and
     every later call with a single newline; getting that wrong changes the prompt
     the model is conditioned on."""
@@ -2511,15 +2545,26 @@ def _qwen_tool_calls(tool_calls, has_content, index):
         if not isinstance(name, str) or not name:
             raise APIError(400, "`function.name` must be a non-empty string.",
                            f"messages.{index}.tool_calls.{position}.function.name")
-        lead = ("\n\n" if has_content else "") if position == 0 else "\n"
-        out.append(f"{lead}<tool_call>\n<function={name}>\n")
-        args = fn.get("arguments", "")
+        raw = args = fn.get("arguments", {} if json_tools else "")
         if isinstance(args, str) and args:
             try:
                 args = json.loads(args)
             except (TypeError, ValueError, RecursionError):
                 raise APIError(400, "`function.arguments` must be a JSON object.",
                                f"messages.{index}.tool_calls.{position}.function.arguments")
+        if json_tools:
+            if not isinstance(args, dict) or not _json_shaped(args):
+                raise APIError(400, "`function.arguments` must be a JSON object.",
+                               f"messages.{index}.tool_calls.{position}.function.arguments")
+            # OpenAI returns arguments as JSON text. The template includes it verbatim.
+            encoded = raw if isinstance(raw, str) else json.dumps(args, ensure_ascii=False)
+            if position or has_content:
+                out.append("\n")
+            out.append('<tool_call>\n{"name": ' + json.dumps(name, ensure_ascii=False)
+                       + ', "arguments": ' + encoded + '}\n</tool_call>')
+            continue
+        lead = ("\n\n" if has_content else "") if position == 0 else "\n"
+        out.append(f"{lead}<tool_call>\n<function={name}>\n")
         if isinstance(args, dict):
             for key, value in args.items():
                 # The template stringifies a str as-is and tojson's everything
@@ -3397,14 +3442,74 @@ def _qwen_argument(raw, declared, root=None):
     raise ValueError("tool parameter does not match its declared type")
 
 
-def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
-    """Parse Qwen's XML-ish calls back into OpenAI `tool_calls`.
+def _qwen3_json_call(body, tools):
+    """Take only complete, declared calls. Leave malformed boxes in the answer."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
 
-    Values are returned as strings, which is what the template feeds in: it
+    try:
+        call = json.loads(body, object_pairs_hook=unique, parse_constant=_reject_json_constant)
+        if not isinstance(call, dict) or not _json_shaped(call):
+            return None
+    except (ValueError, RecursionError):
+        return None
+    name, args = call.get("name"), call.get("arguments")
+    if not isinstance(name, str) or not name or not isinstance(args, dict):
+        return None
+    fn = next((fn for fn in map(_tool_function, tools or []) if fn.get("name") == name), None)
+    if fn is None:
+        return None
+    params = fn.get("parameters", {})
+    if not isinstance(params, dict):
+        return None
+    props = params.get("properties", {})
+    required = params.get("required", [])
+    if not isinstance(props, dict) or not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+        return None
+    for key, value in args.items():
+        if key not in props and params.get("additionalProperties") is False:
+            return None
+        kinds = _declared_kinds(props.get(key), params)
+        if kinds is None or None in kinds:
+            continue
+        kind = {str: "string", bool: "boolean", int: "integer", float: "number",
+                list: "array", dict: "object", type(None): "null"}[type(value)]
+        if kind == "integer" and "number" in kinds:
+            continue
+        if kind == "number" and "integer" in kinds and value.is_integer():
+            continue
+        if kind not in kinds:
+            return None
+    if _strict_missing(fn, args):
+        return None
+    return {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
+    """Parse Qwen's original JSON or XML-ish calls back into OpenAI `tool_calls`.
+
+    XML values are returned as strings, which is what the template feeds in: it
     writes a str argument unquoted, so the original type is not recoverable from
     the text alone. Where the declared schema says a parameter is not a string we
     re-read it as JSON, which restores numbers and booleans without guessing at
     anything the schema did not promise."""
+    if chat_flavor() == "qwen3_json":
+        calls = []
+
+        def take(match):
+            call = _qwen3_json_call(match.group(1), tools)
+            if call is None:
+                return match.group(0)
+            calls.append(call)
+            return ""
+
+        text = _BOX_RE.sub(take, reply or "")
+        return (text.strip() if strip_text else text), calls
+
     schema = {}
     roots = {}
     fns = {}
@@ -6962,7 +7067,7 @@ def starts_in_reasoning(enable_thinking, add_generation_prompt=True):
     proseguito non ne apre nessuno."""
     if add_generation_prompt is CONTINUE_IN_THINK:   # the prompt ends inside an open <think>
         return True
-    if chat_flavor() in ("flint", "muse"):   # a turn starts as text, and <think> opens reasoning
+    if chat_flavor() in ("flint", "muse", "qwen3_json"):   # a turn starts as text, and <think> opens reasoning
         return False
     if mistral_format():   # its answer opens [THINK] itself (read as <think>)
         return False
