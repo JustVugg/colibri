@@ -44,8 +44,10 @@ static void ck(int ok, const char *what) {
 
 /* The golden greedy continuation of the prompt below over the seeded fixture
  * (MG_N_TOKENS tokens, temperature 0). Regenerate with MG_PRINT_GOLDEN=1 if
- * the fixture's seed or geometry moves. */
-static const int golden_ids[] = {40, 20, 10, 44, 49, 83, 93, 90};
+ * the fixture's seed or geometry moves. Regenerated at micro-slice 6a: the
+ * original ids were never verified against a real 52-layer fixture (the
+ * generator lacked --layers until then). */
+static const int golden_ids[] = {98, 80, 98, 7, 87, 88, 6, 35};
 #define MG_N_TOKENS ((int)(sizeof golden_ids / sizeof golden_ids[0]))
 
 /* The known prompt: five ids inside the toy vocabulary. */

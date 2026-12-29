@@ -160,8 +160,11 @@ def main():
     ap.add_argument("--out", required=True, help="a directory: model.gguf goes here")
     ap.add_argument("--seed", type=int, default=20261022)
     ap.add_argument("--vocab", type=int, default=100)
+    ap.add_argument("--layers", type=int, default=2,
+                    help="layer count (the engine test uses 52; the sliding pattern "
+                         "alternates [L,G] over whatever count is given)")
     args = ap.parse_args()
-    cfg = tiny_config(vocab=args.vocab)
+    cfg = tiny_config(vocab=args.vocab, layers=args.layers)
     w = random_weights(cfg, args.seed)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
