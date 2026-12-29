@@ -256,6 +256,7 @@ vitesse : un SSD NVMe rapide aide le plus)
 | Modèle | Téléchargement, puis sur le disque | RAM | GPU | Mesuré |
 |---|---|---|---|---|
 | **OLMoE** (7B) : petit, pour apprendre les outils | 14 GB, 7 GB après conversion en int8 | 8 GB | Vulkan | 22-23 tok/s (A, CPU) |
+| **Ministral 3** (3B) : dense, texte seul, nouveau | 7.7 GB | 10 GB (estimation) | CPU, Vulkan | non mesuré |
 | Qwen3.8-27B (dense) : texte et images | 56 GB, 51 GB après conversion | 20 GB en int4, 30 GB en int8 | Vulkan | 3.45 tok/s en int4, 2.1 en int8 (serveur CPU à 16 threads) |
 | **GLM-5.3-Flash** (321B) : vision et outils | 328 GB, converti shard par shard en 195 GB | 25 GB | CUDA, Vulkan | environ 20 s par token à chaud, 44 s à froid (6 cœurs, 25 GB, disque ordinaire) |
 | **DeepSeek V4.1 Flash** (552B) : vision et outils, sans conversion mais avec une préparation unique | 510 GB | environ 18 GB plus le cache d'experts (pic de 24.8 GB avec 8 par couche) | Vulkan | 0.21-0.24 tok/s (serveur CPU à 16 threads détenant 68% des experts) |

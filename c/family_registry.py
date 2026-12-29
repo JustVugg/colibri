@@ -599,6 +599,15 @@ def _olmoe_geometry(config, context, _model_dir):
 
 
 
+def _ministral_geometry(config, context, _model_dir):
+    """Ministral 3: dense, every layer a positional fp32 K and V of
+    num_key_value_heads * head_dim (c/ministral.c, load_weights)."""
+    layers = _required_int(config, "num_hidden_layers", "ministral")
+    kv_heads = _required_int(config, "num_key_value_heads", "ministral")
+    head_dim = _required_int(config, "head_dim", "ministral")
+    return PlannerGeometry(layers * context * kv_heads * head_dim * 2 * 4, 0, 0, 0, dense=True)
+
+
 def _kimi_geometry(config, context, _model_dir):
     """Kimi K3: hybrid -- 69 KDA (recurrent) + 24 gated MLA layers.
 
@@ -1733,6 +1742,34 @@ FAMILIES = (
         capabilities=FamilyCapabilities(True, False, False, True),
         has_gateway_adapter=True,
         tune_prompt_template="K3CHAT1\nM user {prompt_len}\n{prompt}G 0\n\n",
+    ),
+    FamilyDescriptor(
+        id="ministral",
+        # The released checkpoints say mistral3 outside and ministral3 in text_config.
+        # mistral3 also names other Mistral models: the engine refuses those by name.
+        model_types=("mistral3", "ministral3"),
+        display_name="Ministral 3",
+        display_scale="3B-14B",
+        engine_artifact="ministral",
+        engine_aliases=(),
+        engine_group="ministral",
+        internal_arch="ministral",
+        build_target="ministral",
+        process_names=("ministral",),
+        default_model_id="ministral-colibri",
+        cli_adapter="ministral",
+        gateway_adapter="ministral",
+        planner_id="ministral_gqa",
+        planner_geometry=_ministral_geometry,
+        planner_unsupported_reason="",
+        supports_accelerator=False,
+        expert_inventory=_individual_expert_inventory(_GLM_EXPERT),
+        config_section="text_config",
+        limits=FamilyLimits(4096, 262144, 1024, 2048, 1, 1, "CTX"),
+        capabilities=FamilyCapabilities(True, False, False, False),
+        has_gateway_adapter=True,
+        has_cli_adapter=False,   # `coli run` goes through the gateway
+        tune_prompt_template="[INST]{prompt}[/INST]",
     ),
     FamilyDescriptor(
         id="olmoe",

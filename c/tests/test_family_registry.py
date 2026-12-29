@@ -1210,6 +1210,7 @@ class FamilyRegistryTest(unittest.TestCase):
             "inkling": "<|user|>hello {world}<|assistant|>",
             "kimi": "K3CHAT1\nM user 13\nhello {world}G 0\n\n",
             "olmoe": "<|user|>\nhello {world}\n<|assistant|>\n",
+            "ministral": "[INST]hello {world}[/INST]",
             # qwen36's checkpoints ship different templates: `coli tune` renders
             # through the gateway (tune_renders_chat, tests/test_tune_chat_prompt.py)
             "qwen36": "hello {world}",

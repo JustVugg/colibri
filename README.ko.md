@@ -181,6 +181,7 @@ Mixture-of-Experts 모델은 디스크에서는 용량이 크지만 토큰당 �
 | 모델 | 다운로드 후 디스크 | RAM | GPU | 측정치 |
 |---|---|---|---|---|
 | **OLMoE** (7B): 작고 도구 호출을 익히기 좋다 | 14 GB, int8 변환 후 7 GB | 8 GB | Vulkan | 22-23 tok/s (A, CPU) |
+| **Ministral 3** (3B): dense, text only, new | 7.7 GB | 10 GB (estimate) | CPU, Vulkan | not measured |
 | Qwen3.8-27B (dense): 텍스트와 이미지 | 56 GB, 변환 후 51 GB | int4에서 20 GB, int8에서 30 GB | Vulkan | int4에서 3.45 tok/s, int8에서 2.1 (16스레드 CPU 서버) |
 | **GLM-5.3-Flash** (321B): 비전과 도구 호출 | 328 GB, 샤드 단위 변환 후 195 GB | 25 GB | CUDA, Vulkan | 웜 상태 토큰당 약 20초, 콜드 44초 (6코어, 25 GB, 일반 디스크) |
 | **DeepSeek V4.1 Flash** (552B): 비전과 도구 호출, 변환은 없지만 일회성 준비 필요 | 510 GB | 약 18 GB + 엑스퍼트 캐시 (레이어당 8개 기준 피크 24.8 GB) | Vulkan | 0.21-0.24 tok/s (엑스퍼트의 68%를 RAM에 둔 16스레드 CPU 서버) |

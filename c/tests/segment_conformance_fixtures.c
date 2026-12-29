@@ -164,6 +164,13 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_VISION_TOWER,
         3, 8, 6, 64, UINT32_C(0x4d494d4f),
     },
+    {
+        "ministral", "Ministral 3", "fixture/ministral-kv-v1",
+        "conventional key/value attention cache",
+        "tools/make_ministral_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV,
+        1, 6, 4, 32, UINT32_C(0x4d4e5354),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -419,6 +426,7 @@ DECLARE_OPEN_WRAPPER(hy4_flash, 9)
 DECLARE_OPEN_WRAPPER(nemochonk, 10)
 DECLARE_OPEN_WRAPPER(ergo, 11)
 DECLARE_OPEN_WRAPPER(mimo, 12)
+DECLARE_OPEN_WRAPPER(ministral, 13)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -449,6 +457,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(nemochonk),
     FIXTURE_ADAPTER(ergo),
     FIXTURE_ADAPTER(mimo),
+    FIXTURE_ADAPTER(ministral),
 };
 
 int coli_segment_conformance_register_fixtures(void) {

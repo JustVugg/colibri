@@ -82,6 +82,34 @@ class CatalogModel:
 
 CATALOG = (
     CatalogModel(
+        id="ministral-3-3b", family="ministral", name="Ministral 3 3B Instruct",
+        repo="mistralai/Ministral-3-3B-Instruct-2512-BF16", disk_gb=7.7,
+        # consolidated.safetensors is the same weights a second time, in Mistral's own layout
+        exclude=("consolidated.safetensors",),
+        # RAM figures estimated from the file sizes: not yet measured on the released weights
+        ram_min_gb=10, ram_good_gb=12, dense_gb=7.7, rank=1, size_class="small",
+        summary="small dense chat model, text only", default_pick=False,
+        prebuilt_since="2.4.1", resident_gb=7.7, dense_read_gb=7.7, active_gb=7.7, layers=26,
+    ),
+    CatalogModel(
+        id="ministral-3-8b", family="ministral", name="Ministral 3 8B Instruct",
+        repo="mistralai/Ministral-3-8B-Instruct-2512-BF16", disk_gb=17.6,
+        exclude=("consolidated*.safetensors",),
+        # estimated from the parameter count: never downloaded or run on colibri
+        ram_min_gb=20, ram_good_gb=24, dense_gb=17.6, rank=2, size_class="small",
+        summary="dense chat model, text only; needs a lot of RAM", default_pick=False,
+        prebuilt_since="2.4.1", resident_gb=17.6, dense_read_gb=17.6, active_gb=17.6, layers=34,
+    ),
+    CatalogModel(
+        id="ministral-3-14b", family="ministral", name="Ministral 3 14B Instruct",
+        repo="mistralai/Ministral-3-14B-Instruct-2512-BF16", disk_gb=28.0,
+        exclude=("consolidated*.safetensors",),
+        # estimated from the parameter count: never downloaded or run on colibri
+        ram_min_gb=31, ram_good_gb=36, dense_gb=28.0, rank=3, size_class="small",
+        summary="dense chat model, text only; needs a lot of RAM", default_pick=False,
+        prebuilt_since="2.4.1", resident_gb=28.0, dense_read_gb=28.0, active_gb=28.0, layers=40,
+    ),
+    CatalogModel(
         id="qwen36-35b", family="qwen36", name="Qwen3.6-35B-A3B",
         repo="Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64", disk_gb=23.1,
         # docs/qwen36.md: peak RSS 17 GB with every expert cached (cap 256);

@@ -1349,7 +1349,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
-    if mistral_format():
+    if mistral_format() or ARCH == "ministral":
         return parse_mistral_tool_calls(reply, tools) + (None, None)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return parse_inkling2_tool_calls(reply, tools) + (None, None)
@@ -1374,7 +1374,7 @@ def _tool_stream_markers():
         return (K3_TOOLS_OPEN,)
     if chat_flavor() == "muse":
         return (MUSE_ATEM_OPEN,)
-    if mistral_format():
+    if mistral_format() or ARCH == "ministral":
         return (ML4_CALLS,)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return (INK2_CALL_OPEN,)
@@ -2324,6 +2324,50 @@ def render_chat_olmoe(messages, enable_thinking=False, reasoning_effort=None, to
                 parts.append("\n")
     if add_generation_prompt:
         parts.append("<|assistant|>\n")
+    return "".join(parts)
+
+
+def render_chat_ministral(messages, tools=None, tool_choice=None, add_generation_prompt=True):
+    """Ministral 3's turns: <s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]
+    [INST]u[/INST][TOOL_CALLS]name[ARGS]{json}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]a</s>
+    The checkpoint's template also adds a long default system message when the request has
+    none; this does not. No pictures or thinking."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice == "none":
+        tools = None
+    tools, _ = _forced_tools(tools, tool_choice)
+    declared = f"[AVAILABLE_TOOLS]{_ml4_json(tools)}[/AVAILABLE_TOOLS]" if tools else ""
+    parts = ["<s>"]
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "developer"):
+            parts.append(f"[SYSTEM_PROMPT]{text}[/SYSTEM_PROMPT]")
+            continue
+        if declared:   # the tools follow the system prompt, before the first turn
+            parts.append(declared)
+            declared = ""
+        if role == "user":
+            parts.append(f"[INST]{text}[/INST]")
+        elif role == "tool":
+            parts.append(f"[TOOL_RESULTS]{text}[/TOOL_RESULTS]")
+        else:
+            calls = []
+            for call in _history_tool_calls(message.get("tool_calls"), index) or []:
+                fn = call.get("function") or {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = _ml4_json(args if args is not None else {})
+                calls.append(ML4_CALLS + str(fn.get("name", "")) + ML4_ARGS + (args or "{}"))
+            # a continued turn is the last message left open
+            open_turn = not add_generation_prompt and index == len(messages) - 1
+            parts.append(text + "".join(calls) + ("" if open_turn else "</s>"))
     return "".join(parts)
 
 
@@ -6607,7 +6651,7 @@ class ErgoStreamSplit(Hy4FlashStreamSplit):
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo", "hy4_flash", "ergo"}
+                         "kimi", "deepseek_v41", "mimo", "hy4_flash", "ergo", "ministral"}
 
 
 _CPU_LAST = {}
@@ -6821,7 +6865,7 @@ def default_reasoning_effort():
 def template_thinks():
     """False for the templates with no thinking mode at all: Qwen3-Coder's (no <think>
     anywhere) and OLMoE's (enable_thinking accepted but unused)."""
-    return not (ARCH == "olmoe" or chat_flavor() == "qwen3_coder")
+    return not (ARCH in ("olmoe", "ministral") or chat_flavor() == "qwen3_coder")
 
 
 def thinking_has_levels():
@@ -6914,6 +6958,8 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "glm":
         return render_chat(messages, enable_thinking, reasoning_effort, tools,
                            tool_choice, add_generation_prompt)
+    if ARCH == "ministral":
+        return render_chat_ministral(messages, tools, tool_choice, add_generation_prompt)
     if ARCH == "olmoe":
         return render_chat_olmoe(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)

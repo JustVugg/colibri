@@ -157,7 +157,7 @@ memory still runs: the parts it does not hold are read from the disk, so a fast 
 </details>
 
 <details>
-<summary><b>Small models</b> · Ternary-Bonsai-2, Qwen3.5, Qwen3, LFM3-VL, OLMoE · from 2 GB</summary>
+<summary><b>Small models</b> · Ternary-Bonsai-2, Qwen3.5, Qwen3, LFM3-VL, OLMoE, Ministral 3 · from 2 GB</summary>
 
 | From | Versions | Download |
 | --- | --- | --- |
@@ -165,6 +165,7 @@ memory still runs: the parts it does not hold are read from the disk, so a fast 
 | **Qwen3.5** 9B, 4B, 2B, 0.8B (Unsloth) | UD-IQ2_XXS to BF16, 22 versions each | 0.3-18 GB |
 | **Qwen3** 4B, 1.7B, 0.6B (Unsloth) | UD-IQ1_S to BF16, 26 versions each | 0.2-8 GB |
 | **LFM3-VL-2B** (Liquid AI, pictures) | Q4_0, Q4_K_M, Q5_K_M, NVFP4, Q6_K, Q8_0, BF16, F16 | 1-3.5 GB |
+| **Ministral 3 3B** (Mistral AI, [notes](docs/ministral.md)) | safetensors, text only | 7.7 GB |
 | **OLMoE-1B-7B** (AllenAI) | Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q4_0, Q4_K_S, Q4_K_M, Q5_0, Q5_K_S, Q5_K_M, Q6_K, Q8_0, F16 | 3-14 GB |
 
 [GGUF guide](docs/gguf.md)

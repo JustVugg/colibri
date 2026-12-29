@@ -174,6 +174,7 @@ Starting colibri
 | 模型 | 下载大小，以及之后在磁盘上的大小 | 内存 | GPU | 实测 |
 |---|---|---|---|---|
 | **OLMoE**（7B）：小模型，适合用来熟悉工具 | 14 GB，转换为 int8 后为 7 GB | 8 GB | Vulkan | 22-23 tok/s（A，CPU） |
+| **Ministral 3**（3B）：稠密模型，仅文本，新增 | 7.7 GB | 10 GB（估计） | CPU, Vulkan | 未测量 |
 | Qwen3.8-27B（稠密）：文本和图像 | 56 GB，转换后为 51 GB | int4 时 20 GB，int8 时 30 GB | Vulkan | int4 时 3.45 tok/s，int8 时 2.1（16 线程 CPU 服务器） |
 | **GLM-5.3-Flash**（321B）：视觉和工具调用 | 328 GB，逐个 shard 转换为 195 GB | 25 GB | CUDA、Vulkan | 热缓存时每个 token 约 20 秒，冷启动 44 秒（6 核心，25 GB，普通磁盘） |
 | **DeepSeek V4.1 Flash**（552B）：视觉和工具调用，无需转换，但需要一次性准备 | 510 GB | 约 18 GB，再加上专家缓存（每层 8 个时峰值 24.8 GB） | Vulkan | 0.21-0.24 tok/s（16 线程 CPU 服务器，容纳 68% 的专家） |
