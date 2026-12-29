@@ -173,6 +173,20 @@ class KvSlotsDefault(unittest.TestCase):
             openai_server.cap_for_arch("qwen36", None, {"RAM_GB": "0"}, model=model)
         self.assertEqual(seen, [8, None])   # one slot: build_plan called as before, without the argument
 
+    def test_server_implicit_cap_plans_with_the_engines_environment(self):
+        """the implicit cap's plan reads the engine's environment, not the server's: a --gpu none engine has
+        COLI_METAL=0 where the server's own shell may say 1, and the KV it prices is the engine's (#3668)"""
+        import openai_server
+        seen = []
+        def fake_plan(model, **kw):
+            seen.append(kw.get("env"))
+            return {"tiers": {"ram": {"cache_slots_per_layer": 40}}}
+        model = self.model({"model_type": "qwen3_5_moe_text", "hidden_size": 2048, "num_experts": 256})
+        child = {"COLI_METAL": "0", "RAM_GB": "0"}
+        with mock.patch.dict(os.environ, {"COLI_METAL": "1"}), mock.patch("resource_plan.build_plan", fake_plan):
+            openai_server.cap_for_arch("qwen38", None, child, model=model)
+        self.assertEqual(seen, [child])
+
     def test_engine_env_pool(self):
         """the runtime's memory pool in the engine's environment: the measured case only, never over a value set"""
         m = self.model({"model_type": "qwen3_5_moe_text", "hidden_size": 2048, "num_experts": 256})

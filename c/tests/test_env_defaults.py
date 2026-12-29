@@ -121,6 +121,32 @@ class EnvDefaultsTest(unittest.TestCase):
             self.assertNotIn(k, e)
 
 
+class GpuNoneTest(unittest.TestCase):
+    """--gpu none is the CPU on every backend: a Metal build of qwen36 or qwen38 runs on the
+    Apple GPU unless COLI_METAL=0, so a COLI_METAL=1 left in the environment kept it (#3668)."""
+
+    def setUp(self):
+        from tests.test_resource_plan import ResourcePlanTest
+        self.fixture = ResourcePlanTest()
+        self.fixture.setUp()
+        self.fixture.write_qwen38()
+        self.addCleanup(self.fixture.tearDown)
+
+    def test_serve_turns_every_gpu_off(self):
+        opts = args(model=str(self.fixture.model), ctx=128, gpu="none", port=8080,
+                    cap=None, auto_tier=False, no_tune_profile=True)
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.dict(os.environ, {"COLI_METAL": "1", "COLI_NO_OMP_TUNE": "1"}, clear=True):
+            env = coli._serve_engine_env(opts, "qwen38")
+        self.assertEqual([env.get(k) for k in ("COLI_CUDA", "COLI_VULKAN", "COLI_METAL")], ["0", "0", "0"])
+
+    def test_the_plan_sees_the_cpu_too(self):
+        with mock.patch.dict(os.environ, {"COLI_METAL": "1"}, clear=True):
+            env = coli.vulkan_plan_env(args(gpu="none"), None)
+            self.assertEqual((env["COLI_VULKAN"], env["COLI_METAL"]), ("0", "0"))
+            self.assertEqual(coli.vulkan_plan_env(args(gpu=None), None)["COLI_METAL"], "1")   # no --gpu: as set
+
+
 class AutoTierKillSwitchTest(unittest.TestCase):
     """--auto-tier on the GLM path: the plan's team under COLI_NO_OMP_TUNE.
 

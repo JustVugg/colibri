@@ -11,7 +11,7 @@ import sys
 import time
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from pathlib import Path
@@ -3160,7 +3160,9 @@ class CapSentinelShimTest(unittest.TestCase):
                     engine = Engine("deepseek_v41", model, env=settings)
                     engine.close()
                 planner.assert_called_once_with(model, ram_gb=expected_ram,
-                                                context=8192, gpu_indices=[])
+                                                context=8192, gpu_indices=[], env=ANY)
+                # the engine's environment, not this process's (#3668)
+                self.assertEqual(planner.call_args.kwargs["env"].get("CTX"), "8192")
                 self.assertEqual(popen.call_args[0][0], ["deepseek_v41", "96"])
 
     def test_qwen_ram_plan_reaches_engine_argv(self):
