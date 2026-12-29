@@ -89,6 +89,7 @@
 #include "serve_poll.h" /* coli_serve_stdin_ready: a CANCEL between two tokens */
 #include "decode_batch.h"
 #include "omp_tune.h"
+#include "cpu_check.h" /* the processor runs what this build assumes, or it says so (#1979) */
 
 /* ---------- constants ---------- */
 
@@ -1204,7 +1205,9 @@ int main(int argc, char **argv) {
         if (end != thr && *end == 0) g_mg_threads = (int)v;
     }
     (void)g_mg_ilv16;
-    (void)g_mg_threads;
+#ifdef _OPENMP
+    if (g_mg_threads > 0) omp_set_num_threads(g_mg_threads); /* MG_THREADS: the user chose the team */
+#endif
     const int serving = getenv("SERVE") && getenv("SERVE")[0] == '1';
     const char *snap = serving ? getenv("SNAP") : NULL;
     if (!snap || !*snap) snap = getenv("COLI_MODEL"); /* the launcher's name for it */
