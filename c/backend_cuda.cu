@@ -8749,6 +8749,15 @@ static MoeSort moe_sort_of(float *hid, const CcMoe *p) {
     m.te = m.ntile + 1; m.tr = m.te + m.T; m.order = m.tr + m.T; m.posof = m.order + A;
     return m;
 }
+/* where moe_sort_of puts posof, in ints from hid's start: a prompt chunk's (more than CC_MOE_FRAME_ROWS rows) on every path
+ * but the tiled int4 one (CcMoe.fmt 4, gs 64); -1 for a decode step's (each slot's row at its own place). A chain's other
+ * card reads it (cuda_chain.cu's moe_rows_out, moe_join_peers) */
+extern "C" long long coli_cuda_moe_posof(const CcMoe *p) {
+    const int LS = p ? (p->lay_S > 0 ? p->lay_S : p->S) : 0;
+    if (!p || LS <= CC_MOE_FRAME_ROWS || p->K < 1 || p->E < 1) return -1;
+    const size_t A = (size_t)LS * p->K, T = (A + 63) / 64 + (size_t)(p->E < (int)A ? p->E : (int)A);
+    return (long long)(A * (size_t)(p->I + p->D) + 3 * (size_t)p->E + 2 + 2 * T + A);
+}
 __device__ __forceinline__ int moe_slot_expert(const CcExpert *tab, const int *ids, const CcMoe &p, int a) {
     int s = a / p.K, k = a - s * p.K, e = ids[p.i_off + s * p.i_row + k];
     return e >= 0 && e < p.E && tab[p.t_off + e].g ? e : -1;

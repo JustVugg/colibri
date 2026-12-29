@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **qwen38's CUDA chain on more than one card.** With `COLI_GPUS=0,1` the chain used to stay off (the trunk
+  spread over both cards); now the trunk goes on one card and each card computes the experts it holds, their
+  rows copied between the cards and summed on the chain's card in rank order (one card's bits). 2x L4,
+  Qwen4-35B-A3B UD-Q4_K_XL: decode 3.8 -> 60.7 tok/s (one card 53). `COLI_CUDA_CHAIN_PEER=0` turns it off,
+  `COLI_CUDA_CHAIN_PEER_COPY=0` sends the other card's slots through the host's step, `COLI_CUDA_P2P=0` copies
+  through the host (docs/qwen38.md).
+
 ### Changed
 
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the

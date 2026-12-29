@@ -1098,6 +1098,9 @@ static int auto_place_b60_qwen(int nl, int ne, int topk, const size_t *capacity,
 }
 #endif
 
+/* qt_trunk_together: every offer on one card (an engine whose device chain needs its whole trunk on its card) */
+static int G_trunk_together;
+void qt_trunk_together(int on){ G_trunk_together = on; }
 static void auto_place(int nl, int ne, int topk, const size_t *capacity, const uint32_t *heat0){
     size_t room[QT_MAX_DEV];
     for(int i = 0; i < G.ndev; i++){ room[i] = capacity[i]; G_trunk_bytes[i] = 0; }
@@ -1124,6 +1127,10 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
             size_t bytes = G_offer[o].bytes;
             int di = 0;
             for(int i = 1; i < G.ndev; i++) if(room[i] > room[di]) di = i;
+            /* the trunk together (qt_trunk_together): the card with the most room at the start for every offer. Two L4s
+             * by the room alone took Qwen4's trunk half and half and the chain's reserve on the second card, and the
+             * chain, which runs its layers on one card, stayed off: 4.2 tok/s against 50 on one card */
+            if(G_trunk_together && !G_home_layer){ di = 0; for(int i = 1; i < G.ndev; i++) if(capacity[i] > capacity[di]) di = i; }
             /* pipeline homes: a layer's trunk goes where its experts live, lm_head
              * to the last layer's card -- the token then changes card once */
             if(G_home_layer) di = is_lmh ? G_layer_dev[nl-1] : G_layer_dev[G_offer[o].layer < QT_DN_MAX_LAYERS ? G_offer[o].layer : nl-1];
@@ -2330,8 +2337,8 @@ unsigned qt_chain_epoch(void){
     return e;
 }
 int qt_chain_devices(void){ return G.on ? G.ndev : 0; }
-#ifdef COLI_SYCL
 int qt_chain_device(int k){ return G.on && k>=0 && k<G.ndev ? G.dev[k] : -1; }
+#ifdef COLI_SYCL
 void qt_peer_context_want(int on){ G_peer_want = on; }
 #endif
 int qt_chain_history(void){ return G.on && G.heat0; }
@@ -2745,15 +2752,28 @@ int qt_resident_home(int layer,int eid){
  * Synchronous, from any thread. Every expert must be resident on one device now, else 0 and nothing is computed (the
  * caller runs them on the CPU). No heat, hit or tick: a prompt pass does not move the tier. Holds issue_open as a
  * decode group does, so no swap frees a tensor meanwhile; refused while a decode group is open. */
+static int G_chain_card=-1;   /* qt_chain_card's */
+void qt_chain_card(int device){ G_chain_card=device; }
+static int qt_group_any(int layer,const int *eids,const int *rows,int n,const float *x,float *y,int off_chain);
 int qt_prefill_group(int layer,const int *eids,const int *rows,int n,const float *x,float *y){
+    return qt_group_any(layer,eids,rows,n,x,y,0);
+}
+int qt_peer_group(int layer,const int *eids,const int *rows,int n,const float *x,float *y){
+    return qt_group_any(layer,eids,rows,n,x,y,1);
+}
+static int qt_group_any(int layer,const int *eids,const int *rows,int n,const float *x,float *y,int off_chain){
     if(!G.on || G_chain_own || G_trunk_only || n<1 || n>64 || layer<0 || layer>=G.nl || !eids || !rows || !x || !y) return 0;
+    if(off_chain && G_chain_card<0) return 0;
     ColiCudaTensor *tg[64],*tu[64],*td[64]; int dev=-1;
     pthread_mutex_lock(&G.mx);
-    if(G.th_stop || G.issue_open || G.chain_hold){ pthread_mutex_unlock(&G.mx); return 0; }   /* nor during a chain frame */
+    /* nor during a chain frame, unless the group's card is not the chain's (qt_peer_group) */
+    if(G.th_stop || G.issue_open || (G.chain_hold && !off_chain)){ pthread_mutex_unlock(&G.mx); return 0; }
     for(int i=0;i<n;i++){
         if(eids[i]<0 || eids[i]>=G.ne || rows[i]<1){ pthread_mutex_unlock(&G.mx); return 0; }
         const QSlot *s=qs(layer,eids[i]); const int di=home2(layer,eids[i]);
-        if(!s->resident || !s->tg || !s->tu || !s->td || (dev>=0 && di!=dev)){ pthread_mutex_unlock(&G.mx); return 0; }
+        if(!s->resident || !s->tg || !s->tu || !s->td || (dev>=0 && di!=dev) || (off_chain && G.dev[di]==G_chain_card)){
+            pthread_mutex_unlock(&G.mx); return 0;
+        }
         dev=di; tg[i]=s->tg; tu[i]=s->tu; td[i]=s->td;
     }
     G.issue_open=1;
@@ -3405,10 +3425,17 @@ static void qt_lfru_tick_locked(int skip_full_scan){
     }
 }
 
+static uint32_t qt_issue_any(int layer,const int *eids,int K,const float *x,const float *const *xk,int skip_full_scan);
 uint32_t qt_issue(int layer,const int *eids,int K,const float *x){
-    return qt_issue_mode(layer,eids,K,x,0);
+    return qt_issue_any(layer,eids,K,x,NULL,0);
 }
 uint32_t qt_issue_mode(int layer,const int *eids,int K,const float *x,int skip_full_scan){
+    return qt_issue_any(layer,eids,K,x,NULL,skip_full_scan);
+}
+uint32_t qt_issue_rows(int layer,const int *eids,int K,const float *const *xk){
+    return xk ? qt_issue_any(layer,eids,K,NULL,xk,0) : 0;
+}
+static uint32_t qt_issue_any(int layer,const int *eids,int K,const float *x,const float *const *xk,int skip_full_scan){
     if(!G.on||K>QT_MAX_ROWS||G_chain_own) return 0;
     uint32_t mask=0;
     ColiCudaTensor *tg[QT_MAX_DEV][QT_MAX_ROWS],*tu[QT_MAX_DEV][QT_MAX_ROWS],*td[QT_MAX_DEV][QT_MAX_ROWS];
@@ -3447,7 +3474,7 @@ uint32_t qt_issue_mode(int layer,const int *eids,int K,const float *x,int skip_f
         int c=G.is_cnt[di];
         if(!c) continue;
         float *xr=G.is_x + (size_t)di*QT_MAX_ROWS*G.D;     /* per-device input block */
-        for(int j=0;j<c;j++) memcpy(xr+(size_t)j*G.D, x, (size_t)G.D*sizeof(float));
+        for(int j=0;j<c;j++) memcpy(xr+(size_t)j*G.D, xk ? xk[G.is_k[di][j]] : x, (size_t)G.D*sizeof(float));
         if(!coli_cuda_expert_group_issue(tg[di],tu[di],td[di],rows,c,xr)){
             /* issue failed -> hand these k back to the CPU */
             for(int j=0;j<c;j++) mask &= ~(1u<<G.is_k[di][j]);

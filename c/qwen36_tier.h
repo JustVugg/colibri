@@ -251,6 +251,8 @@ void qt_note(int layer, int eid,
  * the GPU. Compute the misses on the CPU, then call qt_take(). */
 uint32_t qt_issue(int layer, const int *eids, int K, const float *x);
 uint32_t qt_issue_mode(int layer, const int *eids, int K, const float *x, int skip_full_scan);
+/* qt_issue with an input row of its own for each k (xk[k]): the slots of several rows in one group */
+uint32_t qt_issue_rows(int layer, const int *eids, int K, const float *const *xk);
 
 /* Collect all GPU results and accumulate val[k]*y_k into out[hidden].
  * Returns 0 on collection failure, leaving out unchanged. The caller must
@@ -359,6 +361,14 @@ void qt_note_heat_pass(int layer, int eid);   /* a prompt pass's: none with a tr
  * expert; 0: not computed (an expert not resident, a decode group open, the backend refused) */
 int  qt_resident_home(int layer, int eid);
 int  qt_prefill_group(int layer, const int *eids, const int *rows, int n, const float *x, float *y);
+/* qt_prefill_group for a chain's step with more than one card: the same group on a card other than the one the chain
+ * runs on (qt_chain_card), taken while the chain holds the tier; 0 for a group on the chain's card, or before
+ * qt_chain_card names it */
+int  qt_peer_group(int layer, const int *eids, const int *rows, int n, const float *x, float *y);
+void qt_chain_card(int device);
+/* before qt_init: every trunk offer on one card, the one with the most room (an engine whose device chain runs its
+ * layers on one card); a layer placement (QT_HOME=layer) keeps its own */
+void qt_trunk_together(int on);
 #ifdef COLI_SYCL
 /* Synchronous grouped gs64 INT4 prompt pass. Only the chain owner can call
  * during a hold, after the routing readback and with no device wait on the
@@ -367,13 +377,13 @@ int  qt_prefill_group(int layer, const int *eids, const int *rows, int n, const 
  * 1 on success, 0 to use the CPU, -1 on backend failure (abort the pass). */
 #define QT_SYCL_BATCH_ROWS 4096
 int  qt_sycl_batch(int layer, const int *eids, const int *rows, int n, const float *x, float *y, int allow_stage);
-/* Physical device ordinal for a split chain, -1 past the last device. */
-int  qt_chain_device(int k);
 /* before qt_init: 1 asks for one device context for the tier's two cards where the backend has the
  * choice (SYCL: COLI_SYCL_PEER_CONTEXT, when unset), so that a chain's kernels store card to card */
 void qt_peer_context_want(int on);
 #endif
 int  qt_chain_devices(void);
+/* the tier's k-th card (its device ordinal), -1 past the last */
+int  qt_chain_device(int k);
 int  qt_chain_history(void);
 /* The chain's promotions (qwen36_tier.c's comment): after a decode-sized step, up to max of its
  * misses into the buffers of the coldest residents by this conversation's routes -- the pairs,
@@ -487,7 +497,11 @@ static inline void qt_note_heat(int a,int b){(void)a;(void)b;}
 static inline void qt_note_heat_pass(int a,int b){(void)a;(void)b;}
 static inline int  qt_resident_home(int a,int b){(void)a;(void)b;return -1;}
 static inline int  qt_prefill_group(int a,const int *b,const int *c,int d,const float *e,float *f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+static inline int  qt_peer_group(int a,const int *b,const int *c,int d,const float *e,float *f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+static inline void qt_chain_card(int a){(void)a;}
+static inline void qt_trunk_together(int a){(void)a;}
 static inline int  qt_chain_devices(void){return 0;}
+static inline int  qt_chain_device(int k){(void)k;return -1;}
 static inline int  qt_chain_history(void){return 0;}
 typedef struct { int ci, vi; const uint8_t *g, *u, *d; const float *gs, *us, *ds; struct ColiCudaTensor *tg, *tu, *td; size_t mb, sb_gu, sb_d; } QtPromo;
 static inline int  qt_chain_promote(int a,QtPromo*b){(void)a;(void)b;return 0;}
@@ -512,6 +526,7 @@ static inline void qt_shutdown(void){}
 static inline void qt_note(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
 static inline uint32_t qt_issue(int a,const int*b,int c,const float*d){(void)a;(void)b;(void)c;(void)d;return 0;}
 static inline uint32_t qt_issue_mode(int a,const int*b,int c,const float*d,int e){(void)e;return qt_issue(a,b,c,d);}
+static inline uint32_t qt_issue_rows(int a,const int*b,int c,const float*const*d){(void)a;(void)b;(void)c;(void)d;return 0;}
 static inline int qt_take(uint32_t a,const float*b,int c,float*d){(void)b;(void)c;(void)d;return a==0;}
 static inline int qt_take_scaled(uint32_t a,const float*b,int c,float*d,const float*s,float e){(void)b;(void)c;(void)d;(void)s;(void)e;return a==0;}
 static inline int qt_take_rows(uint32_t a,int b,float*c,size_t d){(void)b;(void)c;(void)d;return a==0;}

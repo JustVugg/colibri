@@ -210,6 +210,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_MTP_CARD", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MTP_POOL", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_ONE_STREAM", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_CHAIN_PEER", CE_BOOL, CE_QWEN38, 0, NULL}, /* qwen38: the chain with more than one card, the other cards' experts computed there; 0: one card. */
+    {"COLI_CUDA_CHAIN_PEER_COPY", CE_BOOL, CE_QWEN38, 0, NULL}, /* qwen38: the other cards' slots in the frame, rows copied between the cards; 0: the host's step. */
     {"COLI_CUDA_CHAIN_PLE_BF16", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL_BUS", CE_STR, CE_QWEN38, 0, NULL}, /* qwen38: the share of a decode step's pooled experts the device reads over the bus while the CPU computes the others; 0 off. */
@@ -366,6 +368,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_NORM_SKIP_Y", CE_BOOL, CE_QWEN, 0, NULL}, /* Allows normalization to omit the float output when the caller requests quantized output only. Default on. */
     {"COLI_CUDA_NORM_WARP", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_ORT_FUSE", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a 4-bit K/V cache's prompt attention output rotated back and gated by its own launch (the same bits). */
+    {"COLI_CUDA_P2P", CE_BOOL, CE_QWEN38, 0, NULL}, /* the chain's copies between two cards: 0 through the host, not the direct path. */
     {"COLI_CUDA_PDL", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_PFG", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's Q8_0 matrices on the matrix cores' f16 GEMM of decoded weights; 0: the integer kernels. */
     {"COLI_CUDA_PFG_F32W", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's float matrices (the router) on gfx11's f16 matrix cores as three f16 products (hi and lo halves); 0: the f32 GEMM. */

@@ -118,6 +118,7 @@ typedef hipPointerAttribute_t cudaPointerAttributes;   /* cu_xb.cu: is a source 
 #define cudaDeviceGetAttribute  hipDeviceGetAttribute
 #define cudaDeviceCanAccessPeer  hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+#define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaErrorHostMemoryAlreadyRegistered hipErrorHostMemoryAlreadyRegistered
 #define cudaErrorPeerAccessAlreadyEnabled  hipErrorPeerAccessAlreadyEnabled
 #define cudaProfilerStart        hipProfilerStart

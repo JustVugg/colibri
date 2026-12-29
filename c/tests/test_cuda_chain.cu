@@ -487,13 +487,13 @@ static int moe_planar(int gs, int I, int O, unsigned seed, uint8_t **hw, float *
     *dw = a; *ds = (const float *)b;
     return 1;
 }
-static ColiCudaTensor *moe_mat(int fmt, int gs, int I, int O, unsigned seed, std::vector<float> &dq) {
+static ColiCudaTensor *moe_mat(int fmt, int gs, int I, int O, unsigned seed, std::vector<float> &dq, int dev = 0) {
     unsigned s = seed; dq.assign((size_t)O * I, 0.f);
     ColiCudaTensor *t = NULL; int ok = 0;
     if (fmt == 1) {
         std::vector<int8_t> q((size_t)O * I); std::vector<float> sc(O);
         for (int o = 0; o < O; o++) { sc[o] = 0.01f + 0.005f * frand(&s); for (int i = 0; i < I; i++) { q[(size_t)o * I + i] = (int8_t)(frand(&s) * 100); dq[(size_t)o * I + i] = q[(size_t)o * I + i] * sc[o]; } }
-        ok = coli_cuda_tensor_upload(&t, q.data(), sc.data(), 1, I, O, 0);
+        ok = coli_cuda_tensor_upload(&t, q.data(), sc.data(), 1, I, O, dev);
     } else if (fmt == 2 || fmt == 4) {
         int ng = fmt == 4 ? I / gs : 1;
         std::vector<uint8_t> q((size_t)O * I / 2); std::vector<float> sc((size_t)O * ng);
@@ -682,8 +682,9 @@ static void test_two_banks(StageCase &c) {
     ck(!T->fetch_at(c.banks, &one, 1, 2) && !T->fetch_wait_at(2) && !T->fetch_done_at(-1), "a third bank refused");
 }
 int main(void) {
-    int dev = 0;
-    if (!coli_cuda_init(&dev, 1)) { printf("no CUDA device: skipped\n"); return 0; }
+    int devs[2] = {0, 1}, nd = 0;   /* two cards where there are (the moe on two cards' tensors on card 1) */
+    if (cudaGetDeviceCount(&nd) != cudaSuccess) nd = 0;
+    if (!coli_cuda_init(devs, nd >= 2 ? 2 : 1)) { printf("no CUDA device: skipped\n"); return 0; }
     T = coli_cuda_chain_ops();
     ck(T != NULL && T->size == sizeof(ColiCudaChainOps), "the backend exports the chain's table");
     if (!T) return 1;
@@ -2002,6 +2003,93 @@ int main(void) {
             }
             for (int e = 0; e < E; e++) { coli_cuda_tensor_free(tg[e]); coli_cuda_tensor_free(tu[e]); coli_cuda_tensor_free(td[e]); }
             T->free(tb); T->free(pb); T->free(xb); T->free(ib); T->free(wb); T->free(hb); T->free(yb); T->free(hyb);
+        }
+    }
+    printf("moe on two cards\n");
+    {
+        /* a decode step's experts on two cards (peer_ok, peer_put, peer_wait, moe_merge): the odd experts on card 1, which
+         * gets the rows and the routes by a copy, runs its slots and copies their rows back; card 0 runs its own, merges
+         * card 1's into its hid and sums with a table of both cards' experts. The same bits as card 0 with every expert. */
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) != cudaSuccess) nd = 0;
+        const int has = T->size >= offsetof(ColiCudaChainOps, moe_join_peers) + sizeof T->moe_join_peers && T->moe_merge && T->moe_rows_out &&
+                        T->moe_join_peers && T->peer_ok && T->peer_put && T->peer_wait;
+        if (nd < 2 || !has) printf("  (skipped: %s)\n", nd < 2 ? "one device" : "no moe_merge in the backend");
+        else for (int S : {2, 12}) {   /* a decode step's (moe_merge), a prompt chunk's sorted by expert (moe_rows_out, moe_join_peers) */
+            const int K = 4, E = 8, D = 256, I = 128;
+            std::vector<std::vector<float>> G(E), U(E), Dn(E);
+            std::vector<ColiCudaTensor *> t0(3 * E, nullptr), t1(3 * E, nullptr);
+            std::vector<CcExpert> all(E), mine(E), card1(E), both(E);
+            int made = T->init(1);
+            T->device(0);
+            for (int e = 0; made && e < E; e++) {
+                unsigned sd = 900 + 3 * e;
+                t0[3 * e] = moe_mat(1, 0, D, I, sd, G[e]); t0[3 * e + 1] = moe_mat(1, 0, D, I, sd + 1, U[e]); t0[3 * e + 2] = moe_mat(1, 0, I, D, sd + 2, Dn[e]);
+                made &= t0[3 * e] && t0[3 * e + 1] && t0[3 * e + 2];
+                CcExpert &x = all[e]; memset(&x, 0, sizeof x);
+                if (made) { T->tensor_dev(t0[3 * e], &x.g, &x.gs, NULL); T->tensor_dev(t0[3 * e + 1], &x.u, &x.us, NULL); T->tensor_dev(t0[3 * e + 2], &x.d, &x.ds, NULL); }
+                mine[e] = all[e]; memset(&card1[e], 0, sizeof card1[e]);
+                if (made && (e & 1)) {
+                    std::vector<float> dq;
+                    t1[3 * e] = moe_mat(1, 0, D, I, sd, dq, 1); t1[3 * e + 1] = moe_mat(1, 0, D, I, sd + 1, dq, 1); t1[3 * e + 2] = moe_mat(1, 0, I, D, sd + 2, dq, 1);
+                    made &= t1[3 * e] && t1[3 * e + 1] && t1[3 * e + 2];
+                    CcExpert &y = card1[e];
+                    if (made) { T->tensor_dev(t1[3 * e], &y.g, &y.gs, NULL); T->tensor_dev(t1[3 * e + 1], &y.u, &y.us, NULL); T->tensor_dev(t1[3 * e + 2], &y.d, &y.ds, NULL); }
+                    memset(&mine[e], 0, sizeof mine[e]);
+                }
+                both[e] = (e & 1) ? card1[e] : mine[e];
+            }
+            ck(made, "the experts on card 0, the odd ones on card 1 too");
+            T->device(0);
+            ck(made && T->peer_ok(1), "copies from card 0 to card 1");
+            std::vector<float> x = rnd((size_t)S * D, 950), w((size_t)S * K);
+            std::vector<int> ids((size_t)S * K);
+            for (int r = 0; r < S; r++)   /* both cards' experts in every row, distinct in a row, an empty slot in row 1 */
+                for (int k = 0; k < K; k++) { ids[(size_t)r * K + k] = (r + 3 * k) % E; w[(size_t)r * K + k] = 0.4f / (1 + k) + 0.01f * r; }
+            ids[(size_t)1 * K + 2] = -1;
+            const size_t ne = (size_t)E * sizeof(CcExpert);
+            CcBuf *ta = T->buf(ne, CC_DEV), *tm = T->buf(ne, CC_DEV), *tbh = T->buf(ne, CC_DEV), *tc = T->buf(ne, CC_DEV);
+            CcBuf *xb = up(x), *ib = T->buf(ids.size() * 4, CC_DEV), *wb = up(w), *hr = T->buf(cc_moe_hid_floats(S, K, D, I, E) * 4, CC_DEV);
+            CcBuf *hb = T->buf(cc_moe_hid_floats(S, K, D, I, E) * 4, CC_DEV), *yr = T->buf((size_t)S * D * 4, CC_DEV), *yb = T->buf((size_t)S * D * 4, CC_DEV);
+            CcBuf *rem = T->buf((size_t)S * K * D * 4, CC_DEV), *fl0 = T->buf(64, CC_DEV);
+            int ok = made && ta && tm && tbh && tc && ib && hr && hb && yr && yb && rem && fl0 && T->begin() && T->write(ta, 0, all.data(), ne) &&
+                     T->write(tm, 0, mine.data(), ne) && T->write(tbh, 0, both.data(), ne) && T->write(tc, 0, card1.data(), ne) &&
+                     T->write(ib, 0, ids.data(), ids.size() * 4) && T->submit(1);
+            T->device(1);
+            CcBuf *t1b = T->buf(ne, CC_DEV), *x1 = T->buf((size_t)S * D * 4, CC_DEV), *i1 = T->buf(ids.size() * 4, CC_DEV);
+            CcBuf *h1 = T->buf(cc_moe_hid_floats(S, K, D, I, E) * 4, CC_DEV), *fl1 = T->buf(64, CC_DEV);
+            ok = ok && t1b && x1 && i1 && h1 && fl1 && T->begin() && T->write(t1b, 0, card1.data(), ne) && T->submit(1);
+            T->device(0);
+            CcMoe m1 = {S, K, D, I, 1, 0, 0, 1, 0, 0, D, 0, K, 0, K, 0, D, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f}, m2 = m1;
+            m2.parts = 2;
+            /* card 0 with every expert, the step's two calls */
+            ok = ok && T->begin() && T->moe(ta, xb, ib, wb, hr, yr, NULL, &m1) && T->moe(ta, NULL, ib, wb, hr, yr, NULL, &m2) && T->submit(1);
+            CcPeerSeg to[2] = {{x1, 0, xb, 0, (size_t)S * D}, {i1, 0, ib, 0, (size_t)S * K}};
+            CcPeerSeg back = {rem, 0, h1, (size_t)S * K * I, (size_t)S * K * D};
+            CcBuf *o1 = NULL;
+            if (S > 8) {   /* a prompt chunk's: card 1's rows in slot order first */
+                T->device(1); o1 = T->buf((size_t)S * K * D * 4, CC_DEV); T->device(0);
+                back = {rem, 0, o1, 0, (size_t)S * K * D};
+            }
+            ok = ok && T->begin() && T->peer_put(to, 2, fl1, 0, 1);
+            T->device(1);
+            ok = ok && T->peer_wait(fl1, 0, 1, NULL) && T->moe(t1b, x1, i1, NULL, h1, NULL, NULL, &m1) && (!o1 || T->moe_rows_out(h1, o1, &m1)) &&
+                 T->peer_put(&back, 1, fl0, 0, 1);
+            T->device(0);
+            if (S > 8) ok = ok && T->moe(tm, xb, ib, wb, hb, yb, NULL, &m1) && T->peer_wait(fl0, 0, 1, NULL) &&
+                            T->moe_join_peers(ib, wb, hb, &tc, &rem, 1, yb, NULL, &m2) && T->submit(1);
+            else ok = ok && T->moe(tm, xb, ib, wb, hb, yb, NULL, &m1) && T->peer_wait(fl0, 0, 1, NULL) && T->moe_merge(tc, ib, rem, hb, &m2) &&
+                      T->moe(tbh, NULL, ib, wb, hb, yb, NULL, &m2) && T->submit(1);
+            std::vector<float> yref = down(yr, (size_t)S * D), ytwo = down(yb, (size_t)S * D);
+            ck(ok && !memcmp(yref.data(), ytwo.data(), (size_t)S * D * 4), S > 8 ? "a prompt chunk's: card 1's rows in slot order, joined in rank order: card 0's bits"
+                                                                               : "the odd experts on card 1, their rows copied back and merged: card 0's bits");
+            if (o1) T->free(o1);
+            T->device(1);
+            T->free(t1b); T->free(x1); T->free(i1); T->free(h1); T->free(fl1);
+            T->device(0);
+            for (int e = 0; e < 3 * E; e++) { if (t0[e]) coli_cuda_tensor_free(t0[e]); if (t1[e]) coli_cuda_tensor_free(t1[e]); }
+            T->free(ta); T->free(tm); T->free(tbh); T->free(tc); T->free(xb); T->free(ib); T->free(wb); T->free(hr); T->free(hb);
+            T->free(yr); T->free(yb); T->free(rem); T->free(fl0);
         }
     }
     printf("signal, wait_host\n");
