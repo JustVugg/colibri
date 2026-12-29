@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "hypothesis": "Running AngelSlim/Hy4.1-flash-GGUF Q4_K_M (220B-A12B, 156.8 GiB) on an Apple M5 Pro 64 GB via the hy4_flash Metal dense chain and routed-expert tier (COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1) accelerates greedy decode and prompt prefill over the 18-core CPU path at an equal ~19-20 GiB expert-cache budget while preserving byte-identical greedy output and zero added swap.",
+  "commit": "db94e336f967309e16c40a5bfccea81757460bfb",
+  "model": "AngelSlim/Hy4.1-flash-GGUF Q4_K_M (hy_v4_flash 220B-A12B, 2-part GGUF 156.79 GiB = 97.78 GiB backbone+experts + 59.01 GiB streamed Engram, linked via tools/gguf_import.py --mode link)",
+  "command": "make -C c hy4_flash METAL=1; SNAP=<model-dir> CTX=8192 NGEN=32 COLI_TEMP=0 USAGE_SAVE=0 [CPU: COLI_VULKAN=0 RAM_GB=20 | Metal: COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1] /usr/bin/time -l ./c/hy4_flash --prompt \"$PROMPT\" --ctx 8192 --max-tokens 32 --temp 0 (1 Metal warmup, then 3 alternating CPU/Metal pairs)",
+  "prompt_hash": "0048493c7e84a05a0b3151ff24e0febc669aae6bdd823bd214fa2aaf2ea1cb8c",
+  "hardware": {
+    "cpu": "Apple M5 Pro (18 cores: 6 Super + 12 Performance) + 20-core Apple GPU (Metal 4)",
+    "ram": "64 GB unified memory (8.28 GB local background services resident, 0 active requests)",
+    "storage": "Internal Apple SSD (iobench O_DIRECT 19 MB x 64, 8 threads: 7.05 GB/s, 2.8 ms/block)",
+    "os": "macOS 27.3 (Build 26C62, Darwin 27.3.0 arm64), Apple clang 21.0.0"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "backend"
+  ],
+  "baseline": {
+    "config": {
+      "backend": "cpu",
+      "expert_cache_budget": "~19-20 GiB unified memory (CPU: COLI_VULKAN=0 RAM_GB=20; Metal: COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1)",
+      "ctx": 8192,
+      "max_tokens": 32,
+      "temp": 0,
+      "usage_save": 0,
+      "prompt_tokens": 20,
+      "page_cache": "warm (after 1 Metal warmup run)"
+    },
+    "samples": {
+      "tok_s": [
+        3.1,
+        3.49,
+        3.5
+      ],
+      "prefill_tok_s": [
+        2.4,
+        2.6,
+        2.5
+      ],
+      "prefill_s": [
+        8.43,
+        7.75,
+        7.86
+      ],
+      "decode_s": [
+        10.31,
+        9.17,
+        9.14
+      ],
+      "peak_footprint_gb": [
+        27.93,
+        28.14,
+        27.7
+      ]
+    },
+    "median_tok_s": 3.49,
+    "quality": {
+      "method": "./c/tests/test_metal_chain (METAL=1) PASSED (0 failed across dsv4, attn_full, route, expert batch); greedy decoding over 32 tokens matches byte-for-byte across all 14 CLI runs (1 warmup + 6 alternating CPU/Metal runs + 7 configuration sweep runs, stdout sha256 ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652)",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/hy4-flash-m5pro-metal-2026-12-29-raw.txt",
+      "sha256": "0e473e8c0d443442550b9b39897af5fc172ac192302f5489834aad0e67a98f53"
+    }
+  },
+  "trial": {
+    "config": {
+      "backend": "metal",
+      "expert_cache_budget": "~19-20 GiB unified memory (CPU: COLI_VULKAN=0 RAM_GB=20; Metal: COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1)",
+      "ctx": 8192,
+      "max_tokens": 32,
+      "temp": 0,
+      "usage_save": 0,
+      "prompt_tokens": 20,
+      "page_cache": "warm (after 1 Metal warmup run)"
+    },
+    "samples": {
+      "tok_s": [
+        4.81,
+        4.72,
+        4.81
+      ],
+      "prefill_tok_s": [
+        2.8,
+        3.0,
+        3.0
+      ],
+      "prefill_s": [
+        7.07,
+        6.69,
+        6.65
+      ],
+      "decode_s": [
+        6.65,
+        6.78,
+        6.65
+      ],
+      "peak_footprint_gb": [
+        23.34,
+        23.36,
+        23.31
+      ]
+    },
+    "median_tok_s": 4.81,
+    "quality": {
+      "method": "./c/tests/test_metal_chain (METAL=1) PASSED (0 failed across dsv4, attn_full, route, expert batch); greedy decoding over 32 tokens matches byte-for-byte across all 14 CLI runs (1 warmup + 6 alternating CPU/Metal runs + 7 configuration sweep runs, stdout sha256 ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652)",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/hy4-flash-m5pro-metal-2026-12-29-raw.txt",
+      "sha256": "0e473e8c0d443442550b9b39897af5fc172ac192302f5489834aad0e67a98f53"
+    }
+  },
+  "outcome": "improvement"
+}

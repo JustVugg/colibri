@@ -1,0 +1,105 @@
+AngelSlim/Hy4.1-flash-GGUF Q4_K_M (Tencent Hy4-Flash, hy_v4_flash, 220B-A12B: 42 layers = 1 dense + 41 sparse MoE with 512 routed experts/layer, 16 active + 1 shared expert, 4 streamed Engram layers [2, 12, 22, 32]).
+GGUF files (156.79 GiB / 168.35 GB total on disk, linked via python3 c/tools/gguf_import.py --mode link, text-only without --mmproj):
+  part 1/2: Hy4.1-flash-Q4_K_M-00001-of-00002.gguf  104986517536 bytes (97.78 GiB)  sha256=90a97ef815fa7373dc49783c30a3eaaaddc397e561904dc72ed07498047de111
+  part 2/2: Hy4.1-flash-Q4_K_M-00002-of-00002.gguf   63360616128 bytes (59.01 GiB)  sha256=653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3
+Commit: db94e336f967309e16c40a5bfccea81757460bfb (colibri 2.5.0, dev).
+Build: make -C c hy4_flash METAL=1 (Apple clang 21.0.0 clang-2100.5.3.3, libomp via Homebrew).
+Hardware: Apple Mac mini (Mac17,16), Apple M5 Pro, 18 CPU cores (6 Super + 12 Performance), 20-core Apple GPU (Metal 4), 64 GB unified memory, internal Apple SSD.
+OS: macOS 27.3 (Build 26C62, Darwin 27.3.0 arm64).
+Storage iobench (./c/iobench on the model volume):
+  O_DIRECT x8 threads: 64 reads x 19 MB = 1.3 GB in 0.18s -> 7.05 GB/s (2.8 effective ms/block)
+Background memory state: local background services kept ~2.3-8.3 GB resident with 0 active requests; all other large LLMs were unloaded before every session.
+
+@@ unit test pre-check (./c/tests/test_metal_chain, METAL=1)
+  dsv4 done (0 failed)
+  attn_full done (0 failed)
+  route done (0 failed)
+  expert batch done (0 failed)
+  PASSED: 0 failed
+
+@@ prompt (SHA-256)
+  p_moe  chars=108  tokens=20  sha256=0048493c7e84a05a0b3151ff24e0febc669aae6bdd823bd214fa2aaf2ea1cb8c
+  text: "Explain in three concise sentences how Mixture-of-Experts models reduce compute per token during inference."
+  greedy reply (32 tokens, identical across all 14 CLI runs, stdout sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652)
+
+@@ session 2: alternating CPU vs Metal A/B (1 Metal warmup + 3 alternating pairs, warm OS page cache, 0 added swap)
+Background resident memory: 8.28 GB (active_requests=0).
+Swap before warmup: total = 4096.00M  used = 2989.31M  free = 1106.69M  (encrypted)
+Swap after r3_metal: total = 4096.00M  used = 2989.31M  free = 1106.69M  (encrypted)  (delta = 0.00 MB)
+Common flags: --prompt "$PROMPT" --ctx 8192 --max-tokens 32 --temp 0 (CTX=8192 NGEN=32 COLI_TEMP=0 USAGE_SAVE=0)
+Baseline (cpu):   COLI_VULKAN=0 RAM_GB=20  (4357 experts of 4.4 MiB = 20.0 GB RAM cache)
+Trial    (metal): COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1  (4400 experts of 4.1 MiB on 18.00 GiB Metal tier + 217 experts in 1.0 GB RAM cache + 8.50 GB trunk/KV on device)
+
+run=warmup_metal backend=metal rc=0 prefill_tok=20 prefill_s=8.77 prefill_tok_s=2.3 decode_tok=32 decode_s=7.98 decode_tok_s=4.01 wall_s=19.88 user_s=24.98 sys_s=25.26 max_rss_gb=20.38 peak_footprint_gb=23.44 page_faults=233 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r1_cpu    backend=cpu   rc=0 prefill_tok=20 prefill_s=8.43 prefill_tok_s=2.4 decode_tok=32 decode_s=10.31 decode_tok_s=3.10 wall_s=20.47 user_s=60.80 sys_s=40.01 max_rss_gb=27.16 peak_footprint_gb=27.93 page_faults=29 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r1_metal  backend=metal rc=0 prefill_tok=20 prefill_s=7.07 prefill_tok_s=2.8 decode_tok=32 decode_s=6.65 decode_tok_s=4.81 wall_s=15.30 user_s=24.97 sys_s=24.60 max_rss_gb=23.27 peak_footprint_gb=23.34 page_faults=251 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r2_cpu    backend=cpu   rc=0 prefill_tok=20 prefill_s=7.75 prefill_tok_s=2.6 decode_tok=32 decode_s=9.17 decode_tok_s=3.49 wall_s=18.66 user_s=60.69 sys_s=24.18 max_rss_gb=27.36 peak_footprint_gb=28.14 page_faults=26 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r2_metal  backend=metal rc=0 prefill_tok=20 prefill_s=6.69 prefill_tok_s=3.0 decode_tok=32 decode_s=6.78 decode_tok_s=4.72 wall_s=15.04 user_s=24.85 sys_s=24.87 max_rss_gb=23.30 peak_footprint_gb=23.36 page_faults=257 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r3_cpu    backend=cpu   rc=0 prefill_tok=20 prefill_s=7.86 prefill_tok_s=2.5 decode_tok=32 decode_s=9.14 decode_tok_s=3.50 wall_s=18.72 user_s=61.30 sys_s=24.25 max_rss_gb=27.16 peak_footprint_gb=27.70 page_faults=26 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=ab_r3_metal  backend=metal rc=0 prefill_tok=20 prefill_s=6.65 prefill_tok_s=3.0 decode_tok=32 decode_s=6.65 decode_tok_s=4.81 wall_s=14.88 user_s=24.28 sys_s=25.05 max_rss_gb=23.24 peak_footprint_gb=23.31 page_faults=263 swaps=0 swap_used_mb=2989.31 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+
+  engine init lines (ab_r3_metal, paths redacted):
+  [gguf] <gguf-dir>/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf: hy_v4_flash, 2 part(s), 65802 tensors under the checkpoint's names (1290 renamed, 126 fused expert tensors split per expert, 0 kept as named), read in place
+  [hy4] RAM expert cache: 217 experts of 4.4 MiB (1.0 GB, RAM_GB)
+  [VK] hy4_flash: the chain on Metal, Apple M5 Pro (memory the CPU shares; the routed experts' tier on it)
+  [VK] hy4_flash: dense chain on on Metal
+  [VK] tier hy4_flash: on, Apple M5 Pro, budget 18.00 GiB = 4400 experts of 4.1 MiB (fmt 112, down fmt 114; 20 layers in 1 form other than most layers', every expert in a room of its own form's size (2 sizes)), shared RAM (COLI_VK_TIER_GB), shared queue, up to 16 promotions per token, streaming cold experts of prompt steps through 64 slots
+  [VK] hy4_flash: routed experts on the Vulkan tier, the trunk's 609 matrices on the device (8.50 GB)
+  [VK] hy4 chain: on, every layer a frame, 512 rows a step (0.6s, 7.04 GB on the device)
+  [VK] tier hy4_flash stream: a step of 20 rows; cold experts with 9 rows or more go to the device (the GEMM's 9 rows: the upload and the CPU's rows not measured yet); layer 1: 0 resident, 1 streamed (0 of them copied from the host pool), 185 kept on the CPU (307 rows)
+  [hy4] prefill 20 tok in 6.65s (3.0 tok/s) | decode 32 tok in 6.65s (4.81 tok/s)
+
+@@ session 1: single-run CLI configuration and memory-tier sweep (same prompt p_moe, 32 tokens, greedy parity 7/7 sha256=ce70c44d...)
+run=run_cpu                  cfg="COLI_VULKAN=0 RAM_GB=32 (cold, 6972 RAM experts)"                                         prefill_s=9.58  prefill_tok_s=2.1 decode_s=13.15 decode_tok_s=2.43 wall_s=25.39 max_rss_gb=21.79 peak_footprint_gb=38.63 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=metal_b1_default         cfg="COLI_VULKAN=1 RAM_GB=32 (auto tier -> 0.0 KiB -> 16.3 MiB = 2 experts, no stream slots)"  prefill_s=9.62  prefill_tok_s=2.1 decode_s=10.79 decode_tok_s=2.97 wall_s=23.19 max_rss_gb=25.40 peak_footprint_gb=47.62 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=metal_b2_tier32_dec1     cfg="COLI_VULKAN=1 COLI_VK_TIER_GB=32 RAM_GB=2 warm_start=1 (7872 experts in 11.7s, pressure)" prefill_s=25.31 prefill_tok_s=0.8 decode_s=19.91 decode_tok_s=1.61 wall_s=59.85 max_rss_gb=33.91 peak_footprint_gb=53.80 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=metal_b3_ram32_dec0      cfg="COLI_VULKAN=1 RAM_GB=32 COLI_VK_TIER_GB=2 COLI_VK_TIER_DECODE=0 warm_start=1 (thrashing)" prefill_s=28.83 prefill_tok_s=0.7 decode_s=66.06 decode_tok_s=0.48 wall_s=98.73 max_rss_gb=21.98 peak_footprint_gb=49.53 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=m1_tier20_dec1_nowarm    cfg="COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 TIER_GB=20 RAM=1" prefill_s=7.87  prefill_tok_s=2.5 decode_s=6.47  decode_tok_s=4.94 wall_s=15.92 max_rss_gb=23.05 peak_footprint_gb=23.12 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=m2_ram26_dec0_tier2      cfg="COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=0 COLI_VK_TIER_WARM=0 TIER_GB=2 RAM=26" prefill_s=9.87  prefill_tok_s=2.0 decode_s=9.58  decode_tok_s=3.34 wall_s=22.23 max_rss_gb=22.76 peak_footprint_gb=43.80 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+run=m3_tier20_nochain        cfg="COLI_VULKAN=1 COLI_VK_CHAIN=0 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 TIER_GB=20 RAM=1" prefill_s=7.56  prefill_tok_s=2.6 decode_s=7.07  decode_tok_s=4.53 wall_s=16.22 max_rss_gb=14.24 peak_footprint_gb=14.30 stdout_sha256=ce70c44dea0e7cacda4dda60b851fa06609a6108a6b9e6e4744ae78ec1d20652
+
+  verbatim auto-budget lines from metal_b1_default (RAM_GB=32, COLI_VK_TIER_GB unset):
+  [VK] tier: a batch's round trip 98 us on this device: decode steps on the tier (COLI_VK_TIER_DECODE sets it)
+  [VK] tier hy4_flash: the budget (0.0 KiB) holds fewer experts than streaming needs; 16.3 MiB for two residents and two staging slots, every other expert streamed
+  [VK] tier hy4_flash: on, Apple M5 Pro, budget 16.3 MiB = 2 experts of 4.1 MiB (fmt 112, down fmt 114; 20 layers in 1 form other than most layers', every expert in a room of its own form's size (2 sizes)), shared RAM: a quarter of what the expert cache leaves, shared queue, up to 16 promotions per token, streaming cold experts of prompt steps through 2 slots
+  [VK] tier hy4_flash: no device memory for the streaming slots, cold experts stay on the CPU
+
+@@ session 1: coli speedtest (quick, --ctx 8192 --no-tune-profile, COLI_VK_TIER_GB=18 RAM_GB=1)
+Command:
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=18 RAM_GB=1 CTX=8192 USAGE_SAVE=0 \
+    python3 c/coli speedtest --model <model-dir> --port 18089 --ctx 8192 --no-tune-profile
+Swap before: total = 7168.00M  used = 5842.00M  free = 1326.00M  (encrypted)
+Swap after:  total = 6144.00M  used = 4835.81M  free = 1308.19M  (encrypted)  (0 added swap)
+Per-run short timings: 1/3: 128 tok in 28.0 s | 2/3: 128 tok in 29.3 s | 3/3: 128 tok in 27.9 s
+
+**colibri speedtest** (quick) · colibri 2.5.0 (db94e336) · macOS 27.3 · arm64
+
+- CPU: Apple M5 Pro · 18 cores / 18 threads · asimd asimddp
+- RAM: 64 GB · lowest free during the test 12.1 GB
+- Model: Bf16 (hy4-flash-colibri) on the hy4_flash engine · GGUF 105.0 GB · context 8,192 · 1 KV slot
+- Settings set in the environment: COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_GB=18 COLI_VK_TIER_WARM=0 COLI_VULKAN=1 CTX=8192 RAM_GB=1
+- Loaded in 2 s
+
+| test | runs | prompt | written | first token | read | write |
+|---|---|---|---|---|---|---|
+| short prompt | 3 | 72 tok | 128 tok | 10.03 s | – | 4.54 tok/s |
+| 4,050-token prompt | 2 | 4,050 tok | 64 tok | 207.1 s | 20 tok/s | 4.19 tok/s |
+
+Medians of the runs. Read = prompt tokens / time to the first token.
+Note: coli speedtest displays the linked GGUF part-1 size (105.0 GB) and config metadata label "Bf16"; actual model on disk is the 2-part Q4_K_M GGUF totaling 168.35 GB (156.79 GiB).
+
+@@ session 1: coli serve multi-turn scaling at COLI_VK_TIER_GB=24 RAM_GB=1 CTX=8192 (demonstrates swap onset above 20 GiB)
+Command:
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_DECODE=1 COLI_VK_TIER_WARM=0 COLI_VK_TIER_GB=24 RAM_GB=1 CTX=8192 USAGE_SAVE=0 COLI_TEMP=0 \
+    python3 c/coli serve --model <model-dir> --port 18088 --ctx 8192 --no-tune-profile
+Server ready in 1.50s (temperature=0.0, stream=true)
+turn=turn1_cold_128 prompt_rows=43   completion_tok=128 ttft_s=11.46  total_s=40.83  decode_tps=4.32 engine_rss_gb=22.86 swap_used_mb=4007.69
+turn=turn2_warm_128 prompt_rows=41   completion_tok=128 ttft_s=9.32   total_s=44.66  decode_tps=3.59 engine_rss_gb=5.67  swap_used_mb=4860.94
+turn=turn3_ctx1k_64 prompt_rows=887  completion_tok=64  ttft_s=41.71  total_s=58.40  decode_tps=3.78 engine_rss_gb=7.03  swap_used_mb=5113.00
+turn=turn4_ctx4k_64 prompt_rows=3434 completion_tok=64  ttft_s=179.10 total_s=196.12 decode_tps=3.70 engine_rss_gb=7.07  swap_used_mb=5858.00
+
+  verbatim [VK] hy4 chain cumulative profiler lines across the 4 serve turns:
+  turn1 (128 steps): 9060 ms waiting for the device's frames, 29422 ms on the host's experts (1429 ms tier issue, 14567 ms RAM cache misses, 12684 ms CPU experts, 469 ms waiting for tier, 222 ms notes/sums)
+  turn2 (256 steps): 17711 ms waiting for the device's frames, 64288 ms on the host's experts (3159 ms tier issue, 30985 ms RAM cache misses, 23248 ms CPU experts, 6314 ms waiting for tier, 471 ms notes/sums)
+  turn3 (321 steps): 38507 ms waiting for the device's frames, 101114 ms on the host's experts (11593 ms tier issue, 37999 ms RAM cache misses, 36582 ms CPU experts, 13263 ms waiting for tier, 1530 ms notes/sums)
+  turn4 (391 steps): 128535 ms waiting for the device's frames, 205892 ms on the host's experts (39556 ms tier issue, 52160 ms RAM cache misses, 76309 ms CPU experts, 34030 ms waiting for tier, 3632 ms notes/sums)
