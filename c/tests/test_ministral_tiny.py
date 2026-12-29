@@ -61,6 +61,35 @@ class MinistralTiny(unittest.TestCase):
         for token, want in self.ref["top_logits"].items():
             self.assertAlmostEqual(last[int(token)], want, delta=2e-3)
 
+    def test_gpu_matches_the_reference(self):
+        # make ministral VK=1 and a Vulkan device (a software one, lavapipe, will do)
+        dump = Path(self.tmp.name) / "gpu.bin"
+        result = subprocess.run([ENGINE, str(self.model), "--ids", self.ids, "--dump-logits", str(dump)],
+                                env=dict(os.environ, COLI_VULKAN="1", MINISTRAL_VK_BITS="16"),
+                                capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        if b"[ministral] GPU: 16-bit" not in result.stderr:
+            self.skipTest("no GPU path: not a VK=1 build, or no Vulkan device")
+        values = array.array("f", dump.read_bytes())
+        last = values[-make_ministral_tiny.VOCAB:]
+        for token, want in self.ref["top_logits"].items():
+            self.assertAlmostEqual(last[int(token)], want, delta=2e-3)
+
+    def test_gpu_and_cpu_layer_split(self):
+        # one layer on the device, the rest and their cache on the CPU
+        dump = Path(self.tmp.name) / "split.bin"
+        env = dict(os.environ, COLI_VULKAN="1", MINISTRAL_VK_BITS="16", MINISTRAL_GPU_LAYERS="1")
+        result = subprocess.run([ENGINE, str(self.model), "--ids", self.ids, "--dump-logits", str(dump),
+                                 "--chunk", "7"], env=env, capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        if b"[ministral] GPU: 1 of " not in result.stderr:
+            self.skipTest("no GPU path: not a VK=1 build, or no Vulkan device")
+        values = array.array("f", dump.read_bytes())
+        last = values[-make_ministral_tiny.VOCAB:]
+        for token, want in self.ref["top_logits"].items():
+            # the device layer's cache is float16 here, so a little looser than the CPU
+            self.assertAlmostEqual(last[int(token)], want, delta=2e-2)
+
     def test_serve_mode_accepts_before_it_reads(self):
         prompt = b"hello there"
         env = dict(os.environ, SERVE="1", SNAP=str(self.model), CTX="128")

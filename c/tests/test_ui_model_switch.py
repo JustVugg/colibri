@@ -63,6 +63,7 @@ class ModelSwitchTests(unittest.TestCase):
             (self.root / name).mkdir()
         (self.root / 'c/fixture-engine').touch()
         self.owned, self.workers, self.clients, self.launches, self.signals = {}, [], [], [], []
+        self.commands = []
         self.current = None
         self.closing = self.gate_b = self.hold_ready = self.fail_next_start = False
         self.fail_model = None
@@ -90,7 +91,8 @@ class ModelSwitchTests(unittest.TestCase):
             def release(self):
                 fixture.real_lock.release()
 
-        descriptor = SimpleNamespace(descriptor=SimpleNamespace(engine_artifact='fixture-engine', build_target='fixture-engine'))
+        self.descriptor = descriptor = SimpleNamespace(descriptor=SimpleNamespace(engine_artifact='fixture-engine', build_target='fixture-engine',
+                                                     supports_accelerator=True, id='fixture'))
         for target, name, options in (
             (models, 'gateway_proc', {'side_effect': lambda: self.current}),
             (models, 'COLI_DIR', {'new': str(self.root / 'c')}),
@@ -198,6 +200,7 @@ class ModelSwitchTests(unittest.TestCase):
         process, port = self.child(self.port, fail=Path(model).name == self.fail_model)
         self.current = self.record(process, argv)
         self.launches.append((process.pid, model))
+        self.commands.append((list(argv), dict(env)))
         return process
 
     def wait_up(self, process, log, job, limit_s=1800):
@@ -271,6 +274,30 @@ class ModelSwitchTests(unittest.TestCase):
         self.successful_use('A')
         self.successful_use('B')
         self.assertEqual([Path(model).name for _, model in self.launches], ['A', 'B'])
+
+    def test_cpu_only_model_does_not_inherit_the_gpu_choice(self):
+        # coli exits on --gpu / --vram for a CPU-only engine, so the new server must not get them
+        self.descriptor.descriptor.supports_accelerator = False
+        self.current['argv'] += ['--gpu', 'auto', '--vram', '6']
+        self.current['env'].update(COLI_CUDA='1', COLI_GPUS='0', CUDA_DENSE='1')
+        self.successful_use('A')
+        argv, env = self.commands[-1]
+        self.assertNotIn('--gpu', argv)
+        self.assertNotIn('--vram', argv)
+        self.assertFalse({'COLI_CUDA', 'COLI_GPUS', 'CUDA_DENSE'} & set(env))
+
+    def test_ministral_takes_a_gpu_only_when_built_with_vulkan(self):
+        self.descriptor.descriptor.id = 'ministral'
+        for vulkan, name in ((False, 'A'), (True, 'B')):
+            self.current['argv'] += ['--gpu', 'auto']
+            with patch.object(models, 'built_with_vulkan', return_value=vulkan):
+                self.successful_use(name)
+            self.assertEqual('--gpu' in self.commands[-1][0], vulkan)
+
+    def test_gpu_model_keeps_the_gpu_choice(self):
+        self.current['argv'] += ['--gpu', 'auto']
+        self.successful_use('A')
+        self.assertIn('--gpu', self.commands[-1][0])
 
     def test_busy_switch_is_rejected_without_another_worker(self):
         self.hold_ready = True

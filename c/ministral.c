@@ -3,7 +3,7 @@
  * A dense decoder: RMSNorm, grouped-query attention with YaRN RoPE, a SiLU-gated MLP.
  * Its own engine: colibri.c (MLA + experts) and qwen36.c are not involved.
  *
- * CPU only.
+ * On the CPU; on a Vulkan GPU with make VK=1 and COLI_VULKAN=1 (ministral_vk.h).
  *
  * Loads either
  *   - a Hugging Face folder (config.json, *.safetensors, tokenizer.json): BF16, F16 or F32;
@@ -427,6 +427,9 @@ static void cpu_final_norm(const Model *m, float *n, const float *x, int first, 
     for (int s = first; s < S; s++) rmsnorm(n + (int64_t)(s - first) * D, x + (int64_t)s * D, m->norm, D, m->c.eps);
 }
 
+#ifdef COLI_VULKAN
+#include "ministral_vk.h"
+#endif
 
 /* S tokens of one conversation from position m->pos. logits: [vocab] for the last token,
  * or [S][vocab] with all != 0. */
@@ -434,6 +437,9 @@ static void forward(Model *m, const int *ids, int S, float *logits, int all) {
     Cfg *c = &m->c;
     const int D = c->hidden;
     if (S < 1 || m->pos + S > m->ctx) DIE("context of %d tokens is full (--ctx)", m->ctx);
+#ifdef COLI_VULKAN
+    if (G.on) { vkm_forward(m, ids, S, logits, all); return; }
+#endif
     float *x = xmalloc((size_t)S * D * sizeof(float)), *n = xmalloc((size_t)S * D * sizeof(float));
     for (int s = 0; s < S; s++) {
         if (ids[s] < 0 || ids[s] >= c->vocab) DIE("token id %d outside the vocabulary", ids[s]);
@@ -716,8 +722,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ministral] %s: %d layers, hidden %d, %d/%d heads of %d, context %d\n",
             m.is_gguf ? "GGUF" : "safetensors", m.c.layers, m.c.hidden, m.c.heads, m.c.kv_heads, m.c.hd, m.ctx);
 
+#ifdef COLI_VULKAN
+    vkm_init(&m, chunk);
+#else
     if (getenv("COLI_VULKAN") && atoi(getenv("COLI_VULKAN")))
         fprintf(stderr, "[ministral] this binary has no GPU support (make ministral VK=1), using the CPU\n");
+#endif
 
     static Tok tok;
     Tok *T = NULL;

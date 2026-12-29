@@ -1,7 +1,7 @@
 # Ministral 3 on colibri
 
 `c/ministral` runs [Ministral 3 3B Instruct](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-BF16)
-(Apache-2.0), text only, on the CPU, on Linux, Windows and macOS. It reads the
+(Apache-2.0), text only, on the CPU or a Vulkan GPU, on Linux, Windows and macOS. It reads the
 Hugging Face folder as downloaded (BF16, F16 or F32, no conversion) or a
 llama.cpp GGUF with the release's `tokenizer.json` beside it. It is a separate
 engine from the one for Mistral-Large-4 ([mistral-large4.md](mistral-large4.md)).
@@ -62,6 +62,38 @@ python c/coli chat --model D:/Models/ministral3-3b
 
 The engine also runs on its own: `c/ministral MODEL -p "..." -n 64`, or
 `c/ministral MODEL --chat`.
+
+## GPU
+
+Vulkan (NVIDIA, AMD, Intel). Build with `VK=1`, then pass `--gpu auto`:
+
+```sh
+sudo apt install libvulkan-dev glslc          # Debian/Ubuntu: headers and shader compiler
+make -C c ministral VK=1
+./c/coli chat --model ~/Models/ministral3-3b --gpu auto
+```
+
+On Windows (UCRT64) install `mingw-w64-ucrt-x86_64-vulkan-headers` and
+`mingw-w64-ucrt-x86_64-shaderc`, then `make -C c ministral.exe VK=1`.
+
+The whole model goes on the device: 16-bit weights when they fit in free video
+memory, otherwise each row is quantized to 8 bits at load (about 3.5 GB plus the
+cache for the 3B, so a 6 GB card). `MINISTRAL_VK_BITS=16` or `8` decides it.
+8-bit answers differ somewhat from 16-bit ones. A GGUF runs on the CPU and says so.
+
+### A context larger than the card
+
+When the weights and the cache of `--ctx` tokens do not fit, the first layers go
+on the GPU and the others run on the CPU with their cache in RAM. The engine says
+how it split them:
+
+```
+[ministral] GPU: N of 26 layers on the device, M on the CPU with X GB of cache in RAM
+```
+
+Every layer on the CPU makes generation slower. A split also stores the GPU
+layers' cache as float16, which is slightly less precise than float32.
+`MINISTRAL_GPU_LAYERS=N` puts at most N layers on the GPU (0: none).
 
 ## What it needs
 
