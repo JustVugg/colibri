@@ -1003,6 +1003,7 @@ static int mg_generate(mg_ctx *x, Tok *T, float *logits, int budget, mg_emit_fn 
         float h[x->cfg.hidden];
         mg_final_norm(x, h, x->xb + (size_t)pos * x->cfg.hidden);
         mg_logits(x, h, logits);
+        coli_logit_dump(logits, x->cfg.vocab); /* COLI_LOGIT_DUMP: before mg_topk zeroes them */
     }
     return n;
 }

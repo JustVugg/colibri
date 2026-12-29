@@ -515,7 +515,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_LAYA_MAX_LEN", CE_INT, CE_LAYA, 0, NULL},
     {"COLI_LEDGER_WINDOW", CE_STR, CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_OLMOE | CE_KIMI | CE_INKLING | CE_GLM53 | CE_DSV4 | CE_DSV41, 0, NULL},   /* <skip>:<take> decode steps in Ledger's window (ledger_map.h) */
     {"COLI_LMHEAD_GPU", CE_INT, CE_QWEN | CE_QWEN38, 0, NULL},
-    {"COLI_LOGIT_DUMP",                  CE_STR   , CE_ALL | CE_COLIBRI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_GLM53 | CE_MIMO | CE_ERGO | CE_NEMOCHONK, 0             , NULL},
+    {"COLI_LOGIT_DUMP",                  CE_STR   , CE_ALL | CE_COLIBRI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_GLM53 | CE_MIMO | CE_ERGO | CE_NEMOCHONK | CE_MUSE_GLIMMER, 0, NULL},
     {"COLI_LOGIT_GAP",                   CE_BOOL  , CE_ALL | CE_COLIBRI | CE_OLMOE, 0             , NULL},
     {"COLI_LOOKUP", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_LOOKUP_DRAFTS", CE_INT, CE_QWEN | CE_QWEN38, 0, NULL},
