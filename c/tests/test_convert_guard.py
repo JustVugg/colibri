@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import convert_fp8_to_int4  # noqa: E402
 from convert_fp8_to_int4 import (  # noqa: E402
     GLM52_MODEL_TYPES,
+    GLM54_MODEL_TYPES,
     ML4_MODEL_TYPES,
     OTHER_FAMILY_PATHS,
     check_model_family,
@@ -35,6 +36,10 @@ from family_registry import FAMILIES  # noqa: E402
 class ConvertGuardTest(unittest.TestCase):
     def test_glm52_passes(self):
         for model_type in sorted(GLM52_MODEL_TYPES):
+            check_model_family({"model_type": model_type}, "x")  # nessuna eccezione
+
+    def test_glm54_is_accepted_and_handed_to_its_converter(self):
+        for model_type in sorted(GLM54_MODEL_TYPES):
             check_model_family({"model_type": model_type}, "x")  # nessuna eccezione
 
     def test_mistral_large4_passes_in_its_own_names(self):
@@ -90,7 +95,8 @@ class ConvertGuardTest(unittest.TestCase):
         rifiuterebbe il modello che esiste per servire, e questo E' un
         disastro."""
         glm = next(f for f in FAMILIES if f.id == "glm")
-        self.assertEqual(GLM52_MODEL_TYPES | ML4_MODEL_TYPES, set(glm.model_types),
+        self.assertEqual(GLM52_MODEL_TYPES | ML4_MODEL_TYPES | GLM54_MODEL_TYPES,
+                         set(glm.model_types),
                          "la guardia e family_registry non concordano su cosa "
                          "sia GLM-5.2: il convertitore rifiuterebbe il suo "
                          "stesso modello")

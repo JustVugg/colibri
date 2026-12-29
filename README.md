@@ -222,8 +222,9 @@ memory still runs: the parts it does not hold are read from the disk, so a fast 
 | **Unsloth**: GLM-5.3 | UD-IQ1_S, UD-IQ1_M, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16 | 217-1508 GB |
 | **Unsloth**: GLM-5.2 | UD-IQ1_S to BF16, 22 versions | 217-1508 GB |
 | **colibri** | GLM-5.3 and GLM-5.2 in int4, GLM-5.2 with its MTP head | 419-429 GB |
+| **Z.ai** | GLM-5.4 (744B): a looped middle block run twice, converted shard by shard with `convert_glm54.py` | MXFP8 release |
 
-[GLM-5.3-Flash guide](docs/glm53-flash.md)
+[GLM-5.3-Flash guide](docs/glm53-flash.md) · [GLM-5.4 guide](docs/glm54.md)
 
 </details>
 

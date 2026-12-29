@@ -295,24 +295,43 @@ def _optional_int(config, key, default=0, minimum=0):
 
 
 def _glm_geometry(config, context, _model_dir):
-    layers = _required_int(config, "num_hidden_layers", "glm") + 1
-    experts = _required_int(config, "n_routed_experts", "glm")
-    kv_lora = _required_int(config, "kv_lora_rank", "glm")
-    rope = _required_int(config, "qk_rope_head_dim", "glm")
-    heads = _required_int(config, "num_attention_heads", "glm")
-    nope = _required_int(config, "qk_nope_head_dim", "glm")
-    value = _required_int(config, "v_head_dim", "glm")
+    # GLM-5.4's HF config nests the text model under text_config; a converted
+    # container flattens it. Accept both so `coli plan` works before conversion.
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    n_layers = _required_int(text, "num_hidden_layers", "glm")
+    # GLM-5.4 (model_type glm_loop): the looped region runs loop_cycles times,
+    # with one KV row per executed pass (the engine's slot schedule), and the
+    # MTP row after it. Pure glm_moe_dsa checkpoints keep n_layers + 1 rows.
+    prelude = _optional_int(text, "loop_prelude_layers", 0)
+    loop_layers = _optional_int(text, "loop_layers", 0)
+    cycles = _optional_int(text, "loop_cycles", 1, 1)
+    coda = _optional_int(text, "loop_coda_layers", 0)
+    if loop_layers and cycles >= 2:
+        if prelude + loop_layers + coda != n_layers:
+            raise ValueError("glm: loop_prelude_layers + loop_layers + loop_coda_layers "
+                             f"({prelude} + {loop_layers} + {coda}) != num_hidden_layers ({n_layers})")
+        layers = prelude + cycles * loop_layers + coda + 1
+    else:
+        layers = n_layers + 1
+    experts = _required_int(text, "n_routed_experts", "glm")
+    kv_lora = _required_int(text, "kv_lora_rank", "glm")
+    rope = _required_int(text, "qk_rope_head_dim", "glm")
+    heads = _required_int(text, "num_attention_heads", "glm")
+    nope = _required_int(text, "qk_nope_head_dim", "glm")
+    value = _required_int(text, "v_head_dim", "glm")
     state = layers * context * (kv_lora + rope) * 4
-    index_dim = _optional_int(config, "index_head_dim", 0)
-    if index_dim and config.get("_colibri_indexer_present", False):
-        kinds = config.get("indexer_types")
+    index_dim = _optional_int(text, "index_head_dim", 0)
+    if index_dim and text.get("_colibri_indexer_present", False):
+        kinds = text.get("indexer_types")
         if isinstance(kinds, list):
-            active = sum(kind == "full" for kind in kinds[:layers - 1])
+            # One index-key cache per FULL physical layer's first pass (a loop's
+            # later passes run no indexer and reuse the first pass's keys/choice).
+            active = sum(kind == "full" for kind in kinds[:n_layers])
         else:
-            frequency = max(1, _optional_int(config, "index_topk_freq", 1, 1))
-            offset = _optional_int(config, "index_skip_topk_offset", 2)
+            frequency = max(1, _optional_int(text, "index_topk_freq", 1, 1))
+            offset = _optional_int(text, "index_skip_topk_offset", 2)
             active = 0
-            for layer in range(layers - 1):
+            for layer in range(n_layers):
                 index_value = max(layer - offset + 1, 0)
                 active += index_value % frequency == 0
         state += active * context * index_dim * 4
@@ -1581,7 +1600,7 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="glm",
-        model_types=("glm_moe_dsa", "glm5_moe", "glm", "mistral_large4"),
+        model_types=("glm_moe_dsa", "glm5_moe", "glm", "mistral_large4", "glm_loop", "glm_loop_text"),
         # Two model names, one family, and that is not a shortcut. Z.ai state
         # it on GLM-5.3's own card: "GLM-5.3 uses the same base model as
         # GLM-5.2 -- every gain comes from post-training." The checkpoints
@@ -1606,6 +1625,13 @@ FAMILIES = (
             DisplayVariant((("model_type", "glm_moe_dsa"),), "GLM-5.2/5.3", "744B"),
             DisplayVariant((("model_type", "glm5_moe"),), "GLM-5.2/5.3", "744B"),
             DisplayVariant((("model_type", "glm"),), "GLM-5.2/5.3", "744B"),
+            # GLM-5.4 (zai-org/GLM-5.4): the GLM engine with its looped middle block
+            # (26 prelude + 28 layers run twice + 24 coda = 106 slots). glm_loop is the
+            # multimodal wrapper's root type; glm_loop_text a flat text export.
+            DisplayVariant((("model_type", "glm_loop"),), "GLM-5.4", "744B",
+                           model_id="glm-5.4-colibri"),
+            DisplayVariant((("model_type", "glm_loop_text"),), "GLM-5.4", "744B",
+                           model_id="glm-5.4-colibri"),
             DisplayVariant((("model_type", "mistral_large4"),), "Mistral-Large-4-1T-A52B", "1T",
                            model_id="mistral-large-4-colibri"),
         ),

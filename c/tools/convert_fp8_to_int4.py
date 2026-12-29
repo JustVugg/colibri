@@ -49,6 +49,11 @@ _positioned_write_lock = threading.Lock()
 # famiglia aggiunta o rinominata.
 GLM52_MODEL_TYPES = {"glm_moe_dsa", "glm5_moe", "glm"}
 ML4_MODEL_TYPES = {"mistral_large4"}   # the registry's glm family too: the same engine
+# GLM-5.4 (model_type glm_loop / glm_loop_text): its own layout (looped layers,
+# MXFP8 1x32 UE8M0 scales, top-level loop_region_gate tensors) and its own
+# converter, tools/convert_glm54.py. This guard accepts it only to hand the run
+# over there; the GLM-5.2 tensor rules must never see it (#1304).
+GLM54_MODEL_TYPES = {"glm_loop", "glm_loop_text"}
 # Mistral-Large-4 (mistralai/Mistral-Large-4-1T-A52B): its FP8 release in Mistral's own names
 # (consolidated-*.safetensors), read through ml4_name into the names colibri.c reads; set from
 # the checkpoint's config.json (model_type mistral_large4)
@@ -197,6 +202,30 @@ OTHER_FAMILY_PATHS = {
 CONFIG_MODEL_TYPE_ALIASES = {"extractor": "gliner2_span_deberta-v2", "gliner2": "gliner2_span_deberta-v2"}
 
 
+def _glm54_argv(argv):
+    """The GLM-5.4 converter's command line from this one's: keep the options it
+    understands and drop the GLM-5.2 precision flags it does not (they were already
+    validated against the glm family's converter_accepts by `coli convert`)."""
+    value_flags = {"repo", "outdir", "indir", "group-size", "min-free-gb", "limit-shards",
+                   "jobs", "ebits", "io-bits", "xbits"}
+    bool_flags = {"keep-source", "mtp"}
+    kept, i, raw = [], 0, list(argv)
+    while i < len(raw):
+        a = raw[i]
+        if a.startswith("--"):
+            key = a[2:].split("=", 1)[0]
+            if key in bool_flags:
+                kept.append(a)
+            elif key in value_flags and "=" in a:
+                kept.append(a)
+            elif key in value_flags and i + 1 < len(raw):
+                kept.extend([a, raw[i + 1]])
+                i += 2
+                continue
+        i += 1
+    return kept
+
+
 def check_model_family(config, where):
     """Ferma il convertitore su un checkpoint che non e' GLM-5.2.
 
@@ -213,6 +242,8 @@ def check_model_family(config, where):
         return
     if model_type in ML4_MODEL_TYPES:   # its FP8 release, in Mistral's own names
         ML4 = True
+        return
+    if model_type in GLM54_MODEL_TYPES:
         return
     hint = OTHER_FAMILY_PATHS.get(CONFIG_MODEL_TYPE_ALIASES.get(model_type, model_type))
     if hint:
@@ -725,6 +756,34 @@ def source_label(a):
     raise SystemExit("one of --indir or --repo is required")
 
 def main():
+    # GLM-5.4 (glm_loop): its layout and scales differ from GLM-5.2's. Hand the
+    # whole run (download, conversion, metadata) to tools/convert_glm54.py before
+    # any GLM-5.2 tensor rule can touch it.
+    if "--selftest" not in sys.argv and "--selftest-nvfp4" not in sys.argv:
+        _cfg, _where = None, ""
+        for _i, _a in enumerate(sys.argv):
+            if _a == "--indir" and _i + 1 < len(sys.argv):
+                try:
+                    with open(os.path.join(sys.argv[_i + 1], "config.json"), encoding="utf-8") as _fh:
+                        _cfg = json.load(_fh)
+                except (OSError, ValueError):
+                    _cfg = None
+                _where = sys.argv[_i + 1]
+            elif _a == "--repo" and _i + 1 < len(sys.argv):
+                _where = sys.argv[_i + 1]
+        if _cfg is None and _where and "--repo" in sys.argv:
+            try:
+                import urllib.request
+                _url = f"https://huggingface.co/{_where}/resolve/main/config.json"
+                _req = _hf_request(_url, {"User-Agent": "colibri-convert"})
+                with urllib.request.urlopen(_req, timeout=30) as _resp:
+                    _cfg = json.load(_resp)
+            except Exception:   # noqa: BLE001
+                _cfg = None
+        if isinstance(_cfg, dict) and _cfg.get("model_type") in GLM54_MODEL_TYPES:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import convert_glm54
+            return convert_glm54.main(_glm54_argv(sys.argv[1:]))
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=None)
     ap.add_argument("--indir", default=None)

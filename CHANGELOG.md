@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **GLM-5.4 (`glm_loop`).** The GLM engine runs GLM-5.4's loop schedule
+  (26 prelude + 28 loop layers run twice + 24 coda = 106 slots) on its CPU f32
+  path, with per-slot KV rows, the loop damp gates, and the pass-1 dual-bank
+  DSA attention over the first pass's top-k choice plus the last 128 rows of
+  the second pass's own cache. `tools/convert_glm54.py` converts the MXFP8
+  release (int4-gs64 experts, BF16/F32 dense weights) and is also reached
+  through `convert_fp8_to_int4.py`. Vision tower and MTP are not emitted yet;
+  quantized KV and the GPU whole-forward chains are off for loop models
+  ([glm54.md](docs/glm54.md)).
+
 ## [2.5.0] - 2026-12-28
 
 ### Added
