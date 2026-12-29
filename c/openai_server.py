@@ -3429,7 +3429,13 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
 
     def make_call(name, body):
         if tools and name not in schema:
-            return refuse(name, "the request declares no such tool")
+            # Agents trained on one harness write its names: Qwen4 calls pi's "bash" as "Bash"
+            # and the call stayed in the text, ending the agent's turn. A name that differs from
+            # exactly one declared tool only in case is that tool.
+            same = [declared for declared in schema if declared.casefold() == name.casefold()]
+            if len(same) != 1:
+                return refuse(name, "the request declares no such tool")
+            name = same[0]
         args = {}
         if QWEN_PARAM_RE.sub("", body).strip():
             return refuse(name, "text outside its parameters")
