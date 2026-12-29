@@ -111,6 +111,29 @@ class CudaBinaryEngineTest(unittest.TestCase):
             self.assertEqual(env["COLI_CUDA"], "0")
             self.assertEqual(env["K3_CUDA"], "0")
 
+    def test_inkling_gpu_flag_names_its_devices(self):
+        """Inkling reads GPU_DEV, not COLI_GPUS: --gpu 1 left it on device 0. A second index is the
+        expert tier's second card (COLI_VK_DEV2), whose experts its dense chain runs there."""
+        with tempfile.TemporaryDirectory() as d:
+            for gpu, dev, dev2 in (("1", "1", None), ("0,1", "0", "1"), ("1,0", "1", "0")):
+                a = types.SimpleNamespace(
+                    model=d, gpu=gpu, vram=None, ram=0, ctx=None,
+                    ngen=None, temp=None, cap=None, auto_tier=False)
+                with mock.patch.dict(os.environ, {"GPU_DEV": "3", "COLI_VK_DEV2": "2"}, clear=True), \
+                     mock.patch.object(self.m, "cuda_binary", return_value=True):
+                    env = self.m.env_for_engine(a, "inkling")
+                self.assertEqual(env["COLI_CUDA"], "1")
+                self.assertEqual(env["GPU_DEV"], dev)
+                self.assertEqual(env.get("COLI_VK_DEV2"), dev2)
+            for gpu in ("0,0", "0,1,2"):
+                a = types.SimpleNamespace(
+                    model=d, gpu=gpu, vram=None, ram=0, ctx=None,
+                    ngen=None, temp=None, cap=None, auto_tier=False)
+                with mock.patch.dict(os.environ, {}, clear=True), \
+                     mock.patch.object(self.m, "cuda_binary", return_value=True), \
+                     self.assertRaises(SystemExit):
+                    self.m.env_for_engine(a, "inkling")
+
     def sycl_args(self, d, **kw):
         model = Path(d)
         (model / "config.json").write_text(json.dumps({"model_type": "kimi_linear"}), encoding="utf-8")

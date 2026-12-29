@@ -4376,18 +4376,29 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
 int vkt_devices(void) { return !T.on ? 0 : T.d2 ? 2 : 1; }
 
 unsigned vkt_epoch(void) { return T.epoch; }
-/* one expert's entry (zero where it is not on the primary device): 1 resident there, 0 not, -1 an error */
-static int dev_entry(int layer, int e, uint32_t *o) {
+/* one expert's entry (zero where it is not on device dev: 0 the primary, 1 the second): 1 resident there, 0 not, -1 an error */
+static int dev_entry_on(int layer, int e, int dev, uint32_t *o) {
     VSlot *v = slot(layer, e);
     memset(o, 0, COLI_VK_XB_ENTRY * sizeof *o);
-    if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex) return 0;
+    if (v->state != VS_RESIDENT || v->dev != dev || !v->ex) return 0;
     return coli_vk_xb_expert_entry(v->ex, o) ? 1 : -1;
 }
+static int dev_entry(int layer, int e, uint32_t *o) { return dev_entry_on(layer, e, 0, o); }
 int vkt_dev_table(int layer, uint32_t *ent) {
     if (!T.on || layer < 0 || layer >= T.c.layers || !ent) return -1;
     int n = 0;
     for (int e = 0; e < T.c.experts; e++) {
         int r = dev_entry(layer, e, ent + (size_t)e * COLI_VK_XB_ENTRY);
+        if (r < 0) return -1;
+        n += r;
+    }
+    return n;
+}
+int vkt_dev_table_on(int layer, int dev, uint32_t *ent) {
+    if (!T.on || layer < 0 || layer >= T.c.layers || !ent || dev < 0 || dev > (T.d2 ? 1 : 0)) return -1;
+    int n = 0;
+    for (int e = 0; e < T.c.experts; e++) {
+        int r = dev_entry_on(layer, e, dev, ent + (size_t)e * COLI_VK_XB_ENTRY);
         if (r < 0) return -1;
         n += r;
     }
