@@ -96,7 +96,7 @@ See `docs/ENVIRONMENT.md` for the table. The engine's own knobs:
 | Env | Effect |
 |---|---|
 | `MG_MAXT=N` | KV/context capacity (default 8192, ceiling 131072) |
-| `MG_ILV16=0\|1` | interleave the Q4_K rows in groups of 16 for the AVX2 kernels (default 0) |
+| `MG_ILV16=0\|1` | interleave the Q4_K rows in groups of 16 for the AVX2 kernels (default 0) — **planned, not yet functional**: the engine parses it but discards it until the serve-loop row cache lands |
 | `MG_THREADS=N` | OpenMP team size (default `omp_tune`'s choice) |
 
 The shared family knobs apply as they do everywhere else: `COLI_KV_PREFIX`
@@ -138,6 +138,8 @@ implemented**:
   one; the engine is text-only today.
 - **DFlash-2** — speculative decoding against a drafter, as the other engines
   measure.
+- **MG_ILV16** — the Q4_K row interleave for the AVX2 kernels. The knob is
+  parsed but discarded until the serve-loop row cache lands.
 
 Until then, this engine is what it says: a correct, tested, CPU text-only
 reader of the Muse-Glimmer-1.5 GGUF.

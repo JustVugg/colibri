@@ -23,6 +23,7 @@ what follows, but the sister engines read their own:
 | `qwenimage` | `c/qwenimage.c` | `COLI_IMG_*`, `QWENIMAGE_*` and `QIV_PROFILE` |
 | `deepseek_v41` | `c/deepseek_v41.c` | the `V41_*` family and the Vulkan expert tier's `COLI_VK_TIER*`: see [DeepSeek V4.1 engine](#deepseek-v41-engine-deepseek_v41) |
 | `mimo` | `c/mimo.c` | the `MIMO_*` family, and the Vulkan expert tier's `COLI_VK_TIER*`: see [MiMo-V2.6 engine](#mimo-v26-engine-mimo) |
+| `muse_glimmer` | `c/muse_glimmer.c` | the `MG_*` family (`MG_MAXT`, `MG_ILV16`, `MG_THREADS`): see [Muse-Glimmer engine](muse-glimmer.md) |
 
 Setting an `INK_*` variable while running `colibri` does nothing, and vice
 versa; the startup registry warns about that mismatch. A few variables are genuinely shared because
