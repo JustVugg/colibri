@@ -196,6 +196,10 @@ typedef struct {
     kv_prefix kvp;     /* prefix reuse (kv_prefix.h) */
 } mg_ctx;
 
+#ifdef COLI_CUDA
+#include "muse_glimmer_cuchain.h" /* COLI_CUDA_CHAIN: the layers on the CUDA chain (D1d) */
+#endif
+
 /* ---------- tensor map + loader (micro-slice 2b) ---------- */
 
 /* The 14 per-block tensors, in load order. The names are identical across all
@@ -853,6 +857,15 @@ static void mg_logits(mg_ctx *x, const float *h, float *logits) {
  * norm + logits are the caller's: the serve loop (next slice) embeds the
  * token into x->xb[pos], calls this, then mg_final_norm + mg_logits. */
 static void mg_forward(mg_ctx *x, int pos) {
+#ifdef COLI_CUDA
+    /* D1d: the CUDA chain's per-layer forward when it is up (COLI_CUDA_CHAIN=1);
+     * a device lost turns the chain off and the CPU path below runs the row. */
+    if (g_mgcc_chain && mgcc_forward(x, pos)) {
+        x->current_layer = MG_N_LAYERS;
+        return;
+    }
+    if (g_mgcc_chain) mgcc_recover(x);
+#endif
     x->current_layer = 0;
     for (int i = 0; i < x->cfg.n_layers; i++) {
         mg_attn_block(x, i, pos);
@@ -935,6 +948,10 @@ static int mg_prefill(mg_ctx *x, const int *ids, int at, int n, float *logits) {
         kv_prefix_record(&x->kvp, ids, pos, 1);
     }
     if (logits && n > 0 && n - 1 < x->max_t) {
+#ifdef COLI_CUDA
+        if (g_mgcc_chain && mgcc_logits(x, n - 1, logits)) return 1;
+        if (g_mgcc_chain) mgcc_recover(x);
+#endif
         float h[c->hidden];
         mg_final_norm(x, h, x->xb + (size_t)(n - 1) * c->hidden);
         mg_logits(x, h, logits);
@@ -1000,6 +1017,13 @@ static int mg_generate(mg_ctx *x, Tok *T, float *logits, int budget, mg_emit_fn 
         mg_embed_row(x, tok, x->xb + (size_t)pos * x->cfg.hidden);
         mg_forward(x, pos);
         kv_prefix_record(&x->kvp, &tok, pos, 1);
+#ifdef COLI_CUDA
+        if (g_mgcc_chain && mgcc_logits(x, pos, logits)) {
+            coli_logit_dump(logits, x->cfg.vocab);
+            continue;
+        }
+        if (g_mgcc_chain) mgcc_recover(x);
+#endif
         float h[x->cfg.hidden];
         mg_final_norm(x, h, x->xb + (size_t)pos * x->cfg.hidden);
         mg_logits(x, h, logits);
@@ -1194,10 +1218,6 @@ static Tok *mg_tokenizer(const char *snap) {
     return T;
 }
 
-#ifdef COLI_CUDA
-#include "muse_glimmer_cuchain.h"   /* COLI_CUDA_CHAIN: the layers on the CUDA chain (D1a wiring) */
-#endif
-
 int main(int argc, char **argv) {
     coli_omp_tune_threads("muse_glimmer");
     /* The remaining MG_ knobs (coli_env.h rows): read now, consumed when the
@@ -1226,7 +1246,7 @@ int main(int argc, char **argv) {
     mg_ctx *x = mg_load(snap);
     if (getenv("GGUF_CHECK")) return 0; /* the header check is the whole run */
 #ifdef COLI_CUDA
-    mgcc_startup(x);   /* COLI_CUDA_CHAIN=1: the CUDA chain's decision (muse_glimmer_cuchain.h) */
+    mgcc_startup(x); /* COLI_CUDA_CHAIN=1: the CUDA chain's decision (muse_glimmer_cuchain.h) */
 #endif
 
     /* The sampling defaults: the model's own (temperature 1.0, top-p 0.95),
