@@ -2223,6 +2223,18 @@ muse_glimmer$(EXE): muse_glimmer.c .build-config
 tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
 	$(CC) $(CFLAGS) tests/test_muse_glimmer_engine.c -o tests/test_muse_glimmer_engine$(EXE) $(LDFLAGS)
 
+# Tiny Muse-Glimmer fixture + the token-exact greedy oracle. The generator
+# (tools/make_muse_glimmer_tiny.py, numpy, deterministic seed) is invoked by
+# the test itself under /tmp/mg-tiny52 when the fixture is missing, so this
+# rule only needs the test binary; it exists as the named entry point the
+# other engines expose (qwen38-tiny-check, laya-tiny-check, ...).
+.PHONY: muse-glimmer-tiny-generate muse-glimmer-tiny-check
+muse-glimmer-tiny-generate:
+	$(PYTHON) tools/make_muse_glimmer_tiny.py --out /tmp/mg-tiny52 --layers 52 --seed 20261022
+
+muse-glimmer-tiny-check: tests/test_muse_glimmer_engine$(EXE)
+	./tests/test_muse_glimmer_engine$(EXE)
+
 # Tiny Laya checkpoint + the laya package's own answers on it. The generator is
 # numpy and deterministic; laya_tiny/ref.json is committed and comes from the
 # `laya` package (tools/make_laya_ref.py, maintainer-run, fixture SHA-256

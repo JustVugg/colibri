@@ -1709,6 +1709,19 @@ jobs:
       - name: The prefix store against a cold engine
         run: make -C c ergo-tiny-serve-check
 
+  muse-glimmer-tiny-check:
+    name: Muse Glimmer tiny oracle (token-exact vs the generated reference)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixture, build muse_glimmer, compare with the committed reference
+        run: make -C c muse-glimmer-tiny-check
+
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
     runs-on: ubuntu-latest
@@ -2577,7 +2590,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo nemochonk
+        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo nemochonk muse_glimmer
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 
