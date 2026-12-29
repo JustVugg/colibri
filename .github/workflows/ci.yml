@@ -2492,6 +2492,9 @@ jobs:
           test -f nemochonk.exe || { echo "nemochonk CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           grep -aq nemochonk_cuda.dll nemochonk.exe || { echo "nemochonk.exe does not look for nemochonk_cuda.dll" >&2; exit 1; }
           echo "nemochonk.exe built against its library's loader"
+          make muse_glimmer.exe CUDA_DLL=1
+          test -f muse_glimmer.exe || { echo "muse_glimmer CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "muse_glimmer.exe built against the DLL loader"
           # the table inkling.exe's ink_cuda_* forward through (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q "coli_cuda_ink_ops" || { echo "coli_cuda.dll does not export coli_cuda_ink_ops" >&2; exit 1; }
       - name: make nemochonk-cuda-dll (nemochonk's kernels, nvcc + MSVC host, as the release ships it)
@@ -2574,6 +2577,7 @@ jobs:
             c/gliner_decide.exe
             c/qwenimage.exe
             c/nemochonk.exe
+            c/muse_glimmer.exe
 
   python:
     name: Python tests
