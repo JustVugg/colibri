@@ -104,9 +104,7 @@ class MuseGlimmerGatewayTest(unittest.TestCase):
             for i in range(0, len(reply), size):
                 channels.feed(reply[i:i + size])
             channels.finish()
-            self.assertEqual("".join(out), "\u0000thinkingThe user asks for the capital.\u0000"
-                                            "Looking it up.\u0000thinkingIt is Paris.\u0000"
-                                            "\n\nParis.<|eot|>", size)
+            self.assertEqual("".join(out), "<think>The user asks for the capital.</think>Looking it up.<think>It is Paris.</think>\n\nParis.<|eot|>", size)
 
     def test_turn_ends_on_eot_and_eom_is_never_a_stop(self):
         stops = openai_server.stop_policy({}, True)[0]
