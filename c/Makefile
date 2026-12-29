@@ -2236,7 +2236,7 @@ muse-glimmer-tiny-generate:
 	$(PYTHON) tools/make_muse_glimmer_tiny.py --out /tmp/mg-tiny52 --layers 52 --seed 20261022
 
 muse-glimmer-tiny-check: tests/test_muse_glimmer_engine$(EXE)
-	./tests/test_muse_glimmer_engine$(EXE)
+	$(ASAN_ENV) ./tests/test_muse_glimmer_engine$(EXE)
 
 # Tiny Laya checkpoint + the laya package's own answers on it. The generator is
 # numpy and deterministic; laya_tiny/ref.json is committed and comes from the
