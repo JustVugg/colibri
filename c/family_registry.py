@@ -1527,6 +1527,26 @@ def _qwen3_asr_expert_inventory(_name, _size, config, _dtype=None):
     return 0
 
 
+def _muse_glimmer_geometry(config, context, _model_dir):
+    """Muse-Glimmer-1.5: dense, no routed experts. The KV is a ring of
+    `sliding_window` rows on the SWA layers and the full cache up to the
+    context on the global ones; K and V are kv_heads*head_dim f32 rows
+    (mg_kv_alloc in muse_glimmer.c)."""
+    family = "muse_glimmer"
+    layers = _required_int(config, "num_hidden_layers", family)
+    kv_heads = _required_int(config, "num_key_value_heads", family)
+    head_dim = _required_int(config, "head_dim", family)
+    window = _required_int(config, "sliding_window", family)
+    kinds = config.get("layer_types")
+    if not isinstance(kinds, list) or len(kinds) != layers:
+        raise ValueError(f"{family}: missing or invalid planning key 'layer_types'")
+    swa = sum(kind == "sliding_attention" for kind in kinds)
+    global_ = layers - swa
+    kv_dim = kv_heads * head_dim * 2 * 4   # K and V, f32
+    kv = (swa * window + global_ * context) * kv_dim
+    return PlannerGeometry(kv, 0, 0, 0, dense=True)
+
+
 COMMON_CAP = FamilyCapabilities(False, False, False, True)
 
 FAMILIES = (
@@ -2287,6 +2307,47 @@ FAMILIES = (
         modality="speech",
         tokenizer_file="vocab.json",
         checkpoint_files=("config.json",),
+    ),
+    FamilyDescriptor(
+        id="muse_glimmer",
+        # muse_glimmer_text: Muse-Glimmer-1.5 (its GGUFs, tools/gguf_import.py,
+        # the GGUF arch string "muse-glimmer"). Dense: 52 layers, 6656 wide,
+        # 32 heads, 2 KV heads, head_dim 128, n_ff 19968. The sliding layers
+        # take RoPE, the global ones none (NoPE), as llama.cpp's muse-glimmer.cpp
+        # lays it out.
+        model_types=("muse_glimmer_text",),
+        display_name="Muse-Glimmer-30B",
+        display_scale="30B",
+        engine_artifact="muse_glimmer",
+        engine_aliases=(),
+        engine_group="muse_glimmer",
+        internal_arch="muse_glimmer",
+        build_target="muse_glimmer",
+        process_names=("muse_glimmer",),
+        default_model_id="muse-glimmer-30b-colibri",
+        cli_adapter="muse_glimmer",
+        gateway_adapter="muse_glimmer",
+        planner_id="muse_glimmer_dense",
+        planner_geometry=_muse_glimmer_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=lambda _name, _size, _config, _dtype=None: (),
+        config_section="root",
+        # MG_MAXT (default 8192) caps prompt+output; the hard ceiling it may
+        # not exceed is 131072 (1.5's gated budget, MG_HARD_MAX_CTX).
+        limits=FamilyLimits(8192, 131072, 1024, 8192, 16, 8, "MG_MAXT"),
+        # tools=True: render_chat_muse_glimmer renders <atem:function_calls> tool defs and
+        # parse_muse_glimmer_tool_calls reads the calls back (test_family_registry checks the
+        # flag against the renderer).
+        capabilities=FamilyCapabilities(True, False, False, True),
+        has_gateway_adapter=True,
+        # coli run stays unwired on purpose: cmd_run dispatches per arch after
+        # this gate, and without a muse_glimmer branch the engine would inherit
+        # a sibling's prompt template. False gives the user "use coli chat or
+        # coli serve", which is true and actionable; chat/serve/web work through
+        # the gateway.
+        has_cli_adapter=False,
+        # CPU only: the build rule links no backend object (test_registry_engine_agreement)
+        supports_accelerator=False,
     ),
 )
 
