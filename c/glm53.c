@@ -7193,11 +7193,21 @@ static void glm53_vk_report(const GModel *m, const char *scope) {
 /* COLI_CUDA=1 with no Vulkan tier: the CUDA device opens for the routed experts, the same tier
  * (cu_tier.h) holds them, and the resident dense matrices go to it as far as their budget goes
  * (cu_dense.h) */
+/* The backend's devices: GPU_DEV (default 0), and with COLI_VK_DEV2 (its index; auto the first other, as the tier picks
+ * it) that card too, so that the chain runs the tier's residents there (glm53_cuchain.h: more than one card); the first
+ * alone when that card is not there. */
+static int glm53_cuda_open(void) {
+    const char *e = getenv("COLI_VK_DEV2"), *g = getenv("GPU_DEV");
+    const int n = coli_cuda_available_device_count(), dev = g && *g ? atoi(g) : 0;
+    int d[2] = {dev, -1};
+    if (e && *e) d[1] = !strcmp(e, "auto") ? (dev == 0 ? 1 : 0) : atoi(e);
+    if (d[1] >= 0 && d[1] < n && d[1] != dev && coli_cuda_init(d, 2)) return 1;
+    return coli_cuda_init(d, 1);
+}
 static void glm53_cu_tier_start(GModel *m) {
     const char *cu = getenv("COLI_CUDA");
-    int dev = 0;
     if (!(cu && atoi(cu)) || XT(ready)() || !m->streaming || m->c.n_experts < 1 || !cut_wanted()) return;
-    if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[CUDA] glm53: no CUDA device, the routed experts stay on the CPU\n"); return; }
+    if (!glm53_cuda_open()) { fprintf(stderr, "[CUDA] glm53: no CUDA device, the routed experts stay on the CPU\n"); return; }
     g_g53_cu = 1;
     xt_use_cuda(1);
     /* the CUDA chain (glm53_cuchain.h) runs every layer on the card and wants every dense matrix

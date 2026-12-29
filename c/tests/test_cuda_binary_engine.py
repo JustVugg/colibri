@@ -112,16 +112,17 @@ class CudaBinaryEngineTest(unittest.TestCase):
             self.assertEqual(env["K3_CUDA"], "0")
 
     def test_inkling_gpu_flag_names_its_devices(self):
-        """Inkling reads GPU_DEV, not COLI_GPUS: --gpu 1 left it on device 0. A second index is the
-        expert tier's second card (COLI_VK_DEV2), whose experts its dense chain runs there."""
+        """Inkling and GLM-5.3 read GPU_DEV, not COLI_GPUS: --gpu 1 left them on device 0. A second
+        index is the expert tier's second card (COLI_VK_DEV2), whose experts their chain runs there."""
         with tempfile.TemporaryDirectory() as d:
-            for gpu, dev, dev2 in (("1", "1", None), ("0,1", "0", "1"), ("1,0", "1", "0")):
+            for arch, gpu, dev, dev2 in (("inkling", "1", "1", None), ("inkling", "0,1", "0", "1"),
+                                         ("inkling", "1,0", "1", "0"), ("glm53", "0,1", "0", "1")):
                 a = types.SimpleNamespace(
                     model=d, gpu=gpu, vram=None, ram=0, ctx=None,
                     ngen=None, temp=None, cap=None, auto_tier=False)
                 with mock.patch.dict(os.environ, {"GPU_DEV": "3", "COLI_VK_DEV2": "2"}, clear=True), \
                      mock.patch.object(self.m, "cuda_binary", return_value=True):
-                    env = self.m.env_for_engine(a, "inkling")
+                    env = self.m.env_for_engine(a, arch)
                 self.assertEqual(env["COLI_CUDA"], "1")
                 self.assertEqual(env["GPU_DEV"], dev)
                 self.assertEqual(env.get("COLI_VK_DEV2"), dev2)
