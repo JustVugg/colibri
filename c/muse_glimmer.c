@@ -17,10 +17,11 @@
  *     output_norm (eps 1e-5) before the head.
  *   - Gated attention: sigmoid(W_gate x) multiplies the attention output
  *     BEFORE o_proj (attn_gate is [hidden, heads*head_dim], not [hidden,hidden]).
- *   - QK-norm: per-head RMSNorm on q and k (attn_q_norm/attn_k_norm, [head_dim])
- *     with qk_scale_factor 3.87.
- *   - Logits: final_logit_softcapping tanh(x/20)*20 first, then the output
- *     multiplier (0.19611613513818404).
+ *   - QK-norm: per-head RMSNorm on q and k (attn_q_norm/attn_k_norm, [head_dim]);
+ *     the qk_scale_factor is carried by the loaded q_norm weight (synthesized at
+ *     conversion, llama.cpp convention), so the engine applies a PLAIN RMSNorm.
+ *   - Logits: the output multiplier (0.19611613513818404) FIRST, then the
+ *     final_logit_softcapping tanh(x/20)*20 (llama.cpp muse-glimmer.cpp order).
  *
  * Weights: the GGUF (Muse-Glimmer-1.5-30B-INT4-Q4_K, 731 tensors = 3 global +
  * 52 blocks x 14) is read in place via gguf.h; the Q4_K matrices stay in the
@@ -95,6 +96,8 @@
 #define MG_WINDOW 2048          /* the SWA layers' sliding window (itself included) */
 #define MG_DEFAULT_MAX_CTX 8192 /* conservative default, like qwen36's */
 #define MG_HARD_MAX_CTX 131072  /* MG_MAXT may never exceed this */
+static int g_mg_ilv16;          /* MG_ILV16: interleave Q4_K rows in groups of 16 (planned) */
+static int g_mg_threads;        /* MG_THREADS: OpenMP team size, 0 = omp_tune's choice */
 
 /* ---------- config ---------- */
 
@@ -203,7 +206,7 @@ typedef struct {
  *   ffn_up / ffn_gate   [hidden, inter]
  *   ffn_down            [inter, hidden]
  * and the seven norms are [hidden] (the QK-norms [head_dim]), all F32. */
-static const char *const mg_blk_names[14] = {
+static const char *const mg_blk_names[14] __attribute__((unused)) = {
     "attn_norm.weight",     "post_attention_norm.weight",
     "post_ffw_norm.weight", "ffn_norm.weight",
     "attn_q.weight",        "attn_k.weight",
@@ -298,23 +301,36 @@ static void mg_cfg(gguf_ctx *g, mg_config *c) {
     if (nl != MG_N_LAYERS)
         mg_die("GGUF: block_count %lld, this engine is built for %d layers", (long long)nl, MG_N_LAYERS);
     c->n_layers = MG_N_LAYERS;
-    c->hidden = (int)gguf_get_int(g, "muse-glimmer.embedding_length", 0);
-    c->inter = (int)gguf_get_int(g, "muse-glimmer.feed_forward_length", 0);
-    c->heads = (int)gguf_get_int(g, "muse-glimmer.attention.head_count", 0);
-    c->kv_heads = (int)gguf_get_int(g, "muse-glimmer.attention.head_count_kv", 0);
-    c->head_dim = (int)gguf_get_int(g, "muse-glimmer.attention.key_length", 0);
-    if (c->hidden <= 0 || c->inter <= 0 || c->heads <= 0 || c->kv_heads <= 0 || c->head_dim <= 0)
+    const int64_t hidden = gguf_get_int(g, "muse-glimmer.embedding_length", 0);
+    const int64_t inter = gguf_get_int(g, "muse-glimmer.feed_forward_length", 0);
+    const int64_t heads = gguf_get_int(g, "muse-glimmer.attention.head_count", 0);
+    const int64_t kv_heads = gguf_get_int(g, "muse-glimmer.attention.head_count_kv", 0);
+    const int64_t head_dim = gguf_get_int(g, "muse-glimmer.attention.key_length", 0);
+    if (hidden <= 0 || inter <= 0 || heads <= 0 || kv_heads <= 0 || head_dim <= 0)
         mg_die("GGUF: muse-glimmer.* geometry keys are missing");
+    /* Sanity bounds (audit M1): a crafted GGUF must not overflow the int casts
+     * or the int products qd = heads*head_dim / kd = kv_heads*head_dim. */
+    if (hidden > (1 << 21) || inter > (1 << 21) || heads > 4096 || head_dim > 1024 || kv_heads > heads ||
+        heads * head_dim > (1 << 24))
+        mg_die("GGUF: muse-glimmer.* geometry out of sane bounds (hidden %lld inter %lld heads %lld kv_heads %lld "
+               "head_dim %lld)",
+               (long long)hidden, (long long)inter, (long long)heads, (long long)kv_heads, (long long)head_dim);
+    c->hidden = (int)hidden;
+    c->inter = (int)inter;
+    c->heads = (int)heads;
+    c->kv_heads = (int)kv_heads;
+    c->head_dim = (int)head_dim;
     if (c->hidden % c->heads) mg_die("GGUF: hidden %d is not a multiple of head_count %d", c->hidden, c->heads);
     if (gguf_get_int(g, "muse-glimmer.attention.value_length", c->head_dim) != c->head_dim)
         mg_die("GGUF: attention.value_length differs from key_length");
     c->window = (int)gguf_get_int(g, "muse-glimmer.attention.sliding_window", MG_WINDOW);
-    if (c->window <= 0 || c->window > MG_N_LAYERS * 0 + (1 << 24)) c->window = MG_WINDOW;
+    if (c->window <= 0 || c->window > (1 << 20)) c->window = MG_WINDOW;
     c->max_positions = (int)gguf_get_int(g, "muse-glimmer.context_length", 1048576);
     c->eps = (float)gguf_get_float(g, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
     c->post_eps = (float)gguf_get_float(g, "muse-glimmer.post_norm_eps", 1e-8);
     c->rope_theta = (float)gguf_get_float(g, "muse-glimmer.rope.freq_base", 500000.0);
     c->softcap = (float)gguf_get_float(g, "muse-glimmer.final_logit_softcapping", 20.0);
+    if (!(c->softcap > 0.0f)) mg_die("GGUF: final_logit_softcapping must be > 0"); /* also rejects NaN */
     c->out_mult = (float)gguf_get_float(g, "muse-glimmer.logit_scale", 0.1961161345243454);
     c->qk_scale = 3.87f; /* qk_scale_factor: not in the GGUF header; pinned by the oracle test */
     c->bos = (int)gguf_get_int(g, "tokenizer.ggml.bos_token_id", 200000);
@@ -429,9 +445,11 @@ static mg_ctx *mg_load(const char *snap) {
     snprintf(gj, sizeof gj, "%s/gguf.json", snap);
     FILE *f = fopen(gj, "rb");
     if (f) {
-        char buf[8192];
+        char buf[65536];
         size_t n = fread(buf, 1, sizeof buf - 1, f);
+        const int truncated = n == sizeof buf - 1 && fgetc(f) != EOF;
         fclose(f);
+        if (truncated) mg_die("%s: larger than %d bytes", gj, (int)sizeof buf - 1);
         buf[n] = 0;
         char *arena = NULL;
         jval *r = json_parse(buf, &arena);
@@ -465,6 +483,8 @@ static mg_ctx *mg_load(const char *snap) {
     if (te->n_dims != 2 || te->ne[0] != x->cfg.hidden)
         mg_die("GGUF token_embd.weight: expected [%d, vocab], found [%lld, %lld]", x->cfg.hidden, (long long)te->ne[0],
                (long long)(te->n_dims > 1 ? te->ne[1] : -1));
+    if (te->ne[1] <= 0 || te->ne[1] > (1 << 22))
+        mg_die("GGUF token_embd.weight: vocab %lld out of sane bounds", (long long)te->ne[1]);
     x->cfg.vocab = (int)te->ne[1];
     mg_type_ok(te);
     x->embed = mg_w_of(g, te);
@@ -512,10 +532,16 @@ static mg_ctx *mg_load(const char *snap) {
     x->final_norm = g_mg_dry ? (float *)calloc((size_t)x->cfg.hidden, sizeof(float)) : coli_falloc(x->cfg.hidden);
     if (!g_mg_dry && gguf_read_f32(g, tn, x->final_norm)) mg_die("GGUF output_norm.weight: read failed");
 
-    /* The context ceiling: the conservative default until MG_MAXT's coli_env.h
-     * row lands (check-env refuses a getenv with no row); never above the hard
-     * ceiling. */
+    /* The context ceiling: MG_MAXT (default 8192, clamped 512..131072), never
+     * above the hard ceiling. */
+    const char *maxt = getenv("MG_MAXT");
     x->max_t = MG_DEFAULT_MAX_CTX;
+    if (maxt && *maxt) {
+        char *end = NULL;
+        const long v = strtol(maxt, &end, 10);
+        if (end != maxt && *end == 0) x->max_t = (int)v;
+    }
+    if (x->max_t < 512) x->max_t = 512;
     if (x->max_t > MG_HARD_MAX_CTX) x->max_t = MG_HARD_MAX_CTX;
     x->kv = (mg_kv *)calloc((size_t)x->cfg.n_layers, sizeof(mg_kv));
     if (!x->kv) mg_die("out of memory");
@@ -591,17 +617,17 @@ static void mg_qkv_proj(mg_ctx *x, const mg_layer *L, const float *h, float *q, 
 }
 
 /* QK-norm: a per-head RMSNorm (weights attn_q_norm / attn_k_norm, [head_dim])
- * on every q and k head, then the qk_scale_factor (3.87) on both. The exact
- * placement of the scale (both vs q only) is undocumented upstream and is
- * pinned by the token-exact oracle test (slice 2 acceptance). */
+ * on every q and k head, eps 1e-5. The qk_scale_factor is carried by the
+ * loaded weights (the GGUF's q_norm is the synthesized qk_scale_factor
+ * constant, k_norm ones — the llama.cpp conversion convention), so the engine
+ * applies a PLAIN RMSNorm: no extra scale here. Scaling k as well would be
+ * wrong under either upstream convention (llama.cpp: absorbed in q_norm;
+ * vLLM: q_scale on Q heads only). */
 static void mg_qk_norm(const mg_config *c, float *q, float *k, const float *qw, const float *kw) {
     for (int h = 0; h < c->heads; h++)
         mg_rmsnorm(q + (size_t)h * c->head_dim, q + (size_t)h * c->head_dim, qw, c->head_dim, c->eps);
     for (int h = 0; h < c->kv_heads; h++)
         mg_rmsnorm(k + (size_t)h * c->head_dim, k + (size_t)h * c->head_dim, kw, c->head_dim, c->eps);
-    const float s = c->qk_scale;
-    for (int i = 0; i < c->heads * c->head_dim; i++) q[i] *= s;
-    for (int i = 0; i < c->kv_heads * c->head_dim; i++) k[i] *= s;
 }
 
 /* Rotary position embeddings, rotate-half style (pairs (i, i + head_dim/2)):
@@ -690,7 +716,7 @@ static void mg_attention_post_norm(const mg_config *c, const mg_layer *L, float 
  * `pos` (decode step; prefill reuses it per token):
  *   h    = attn_norm(x)                       (pre-norm)
  *   q,k,v = h @ W_q, W_k, W_v                 (GQA projections)
- *   q,k  = qk_norm(q), qk_norm(k)             (per-head RMS + 3.87)
+ *   q,k  = qk_norm(q), qk_norm(k)             (per-head plain RMS, eps 1e-5)
  *   q,k  = rope(q, k, pos, layer_rope_theta)  (SWA layers only; theta 0 = none)
  *   kv   <- (k, v)                            (ring on SWA, full on global)
  *   ctx  = softmax(q k^T / sqrt(hd)) v        (windowed on SWA layers)
@@ -733,11 +759,10 @@ static void mg_attn_block(mg_ctx *x, int li, int pos) {
 
 /* ---------- forward pass: SwiGLU FFN (micro-slice 2e) ---------- */
 
-/* SiLU (Swish), in place: silu(x) = x * sigmoid(1.127 * x). The 1.127 factor
- * is part of the model's gated-FFN spec (not the plain x * sigmoid(x)); the
- * token-exact oracle test pins the constant. */
+/* SiLU (Swish), in place: silu(x) = x * sigmoid(x) — the plain form, as in
+ * llama.cpp's LLM_FFN_SILU and vLLM's SwiGLU FFN (no extra factor). */
 static void mg_silu(float *x, int n) {
-    for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + expf(-1.127f * x[i]));
+    for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
 /* The SwiGLU FFN, for the single token at position `pos`:
@@ -804,12 +829,15 @@ static void mg_final_norm(mg_ctx *x, float *out, const float *in) {
 }
 
 /* The logits: logits = x @ output.weight (the tied head when the file has no
- * output.weight — mg_load aliases it to token_embd), then the softcap
- * tanh(l/softcap)*softcap and the output multiplier, in that order. */
+ * output.weight — mg_load aliases it to token_embd), then the output
+ * multiplier FIRST and the softcap tanh(l*mult/softcap)*softcap AFTER it —
+ * the llama.cpp muse-glimmer.cpp order (ggml_scale(f_logit_scale) then the
+ * gemma3-style softcap block). The reverse order is wrong. */
 static void mg_logits(mg_ctx *x, const float *h, float *logits) {
     mg_wmat(x, &x->output, h, 1, logits);
     const float cap = x->cfg.softcap;
-    for (int i = 0; i < x->cfg.vocab; i++) logits[i] = tanhf(logits[i] / cap) * cap * x->cfg.out_mult;
+    const float m = x->cfg.out_mult;
+    for (int i = 0; i < x->cfg.vocab; i++) logits[i] = tanhf(logits[i] * m / cap) * cap;
 }
 
 /* The forward orchestrator: all 52 layers in order, each the attention block
@@ -864,6 +892,13 @@ static void mg_embed_row(mg_ctx *x, int token, float *out) {
     if (gguf_read(x->g, t, blk, (int64_t)token * rb, rb)) mg_die("GGUF token_embd.weight: read failed");
     if (gq_dequant_row(t->type, blk, out, (int64_t)c->hidden)) mg_die("GGUF token_embd.weight: decode failed");
     free(blk);
+    /* The scaleless RMSNorm after the token embeddings (llama.cpp:
+     * build_norm(inpL, nullptr, ...) with eps 1e-5): the residual stream
+     * starts normed, before the first layer. */
+    float ss = 0;
+    for (int i = 0; i < c->hidden; i++) ss += out[i] * out[i];
+    const float r = 1.0f / sqrtf(ss / (float)c->hidden + c->eps);
+    for (int i = 0; i < c->hidden; i++) out[i] *= r;
 }
 
 /* Forget the state: every KV row zeroed and the prefix record dropped, the
@@ -905,6 +940,7 @@ static int mg_prefill(mg_ctx *x, const int *ids, int at, int n, float *logits) {
  * the earlier slot), so the pick is deterministic. */
 static void mg_topk(float *lo, int V, int k) {
     if (k <= 0 || k >= V) return;
+    if (k > MG_TOP_K) k = MG_TOP_K; /* the arrays below are fixed-size */
     int idx[MG_TOP_K];
     float val[MG_TOP_K];
     for (int i = 0; i < k; i++) {
@@ -1152,6 +1188,17 @@ static Tok *mg_tokenizer(const char *snap) {
 
 int main(int argc, char **argv) {
     coli_omp_tune_threads("muse_glimmer");
+    /* The remaining MG_ knobs (coli_env.h rows): read now, consumed when the
+     * Q4_K interleave / serve-loop work lands. */
+    if (getenv("MG_ILV16")) g_mg_ilv16 = getenv("MG_ILV16")[0] == '1';
+    if (getenv("MG_THREADS")) {
+        const char *thr = getenv("MG_THREADS");
+        char *end = NULL;
+        const long v = strtol(thr, &end, 10);
+        if (end != thr && *end == 0) g_mg_threads = (int)v;
+    }
+    (void)g_mg_ilv16;
+    (void)g_mg_threads;
     const int serving = getenv("SERVE") && getenv("SERVE")[0] == '1';
     const char *snap = serving ? getenv("SNAP") : NULL;
     if (!snap || !*snap) snap = getenv("COLI_MODEL"); /* the launcher's name for it */

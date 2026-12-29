@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "backend_names.h"   /* COLI_GPU_TAG and the other words a message uses for the device */
 #include "qwen36_tier.h"   /* CUDA VRAM expert tier, shared with qwen36; CPU-only builds get the inline no-op stubs */
 #ifdef COLI_CUDA
@@ -7135,7 +7136,7 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
                 /* every online CPU for the worker: a thread inherits its creator's mask, and with OMP_PROC_BIND the
                  * OpenMP master is bound to one core (the tier's uploader had the same, qt_aff_widen) */
                 pthread_attr_t pga; pthread_attr_init(&pga);
-#if defined(__linux__) && defined(CPU_SETSIZE)
+#if defined(__linux__) && defined(CPU_SETSIZE) && defined(__GLIBC__)
                 { cpu_set_t all; CPU_ZERO(&all); long ncpu=sysconf(_SC_NPROCESSORS_ONLN);
                   for(long i=0;i<ncpu&&i<CPU_SETSIZE;i++)CPU_SET((int)i,&all);
                   pthread_attr_setaffinity_np(&pga,sizeof all,&all); }

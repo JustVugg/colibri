@@ -1,7 +1,7 @@
+#define _GNU_SOURCE
 /* A failed deeper verify must release its unfinished rollback slot, preserve
  * complete slots, and permit a later retry. Inject every allocation failure
  * while growing from one slot to three, including the PLE copy. */
-#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 

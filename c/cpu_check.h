@@ -15,10 +15,13 @@
  * ...) with what the processor reports, and on a gap writes the reason on
  * stderr and, in serve mode, the LOAD_FAIL line of load_fail.h, then exits 1.
  *
- * It writes with write() and copies by hand, on purpose: with _FORTIFY_SOURCE
- * the stdio and string functions are inline wrappers compiled for the
- * engine's processor, which gcc may not inline into a baseline function, and
+ * It writes with syscall(SYS_write, ...) and copies by hand, on purpose:
+ * with _FORTIFY_SOURCE the stdio and string functions are inline wrappers
+ * compiled for the engine's processor, which gcc may not inline into a
+ * baseline function (under -fsanitize=address,undefined the fortify write
+ * wrapper fails to inline at all: "target specific option mismatch"), and
  * load_fail.h's helpers are compiled for the engine's processor as well.
+ * The raw syscall bypasses the fortify wrapper entirely.
  *
  * Include it in an engine's main translation unit only: every inclusion is a
  * constructor of its own. COLI_CPU_CHECK=0 skips the check (an emulator that
@@ -35,7 +38,8 @@
 #define COLI_CPU_WRITE(fd, text, n) _write((fd), (text), (unsigned)(n))
 #else
 #include <unistd.h>
-#define COLI_CPU_WRITE(fd, text, n) write((fd), (text), (size_t)(n))
+#include <sys/syscall.h>
+#define COLI_CPU_WRITE(fd, text, n) syscall(SYS_write, (fd), (text), (size_t)(n))
 #endif
 
 #define COLI_CPU_BASELINE __attribute__((target("arch=x86-64"), noinline, unused))

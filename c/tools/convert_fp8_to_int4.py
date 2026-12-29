@@ -167,6 +167,7 @@ OTHER_FAMILY_PATHS = {
     "inkling2_loop_text": "Inkling-2-Mini: use tools/convert_inkling2_int4.py, or run one of its "
                        "GGUFs (coli import), see docs/inkling.md",
     "olmoe":           "OLMoE: use tools/convert_olmoe.py",
+    "muse_glimmer_text": "Muse-Glimmer-30B: no conversion needed -- run its GGUF (coli import), see docs/gguf.md",
     "kimi_k3":         "Kimi K3: see docs/kimi_k3.md for its container pipeline",
     "kimi_linear":     "Kimi K3: see docs/kimi_k3.md for its container pipeline",
     "kimi_k31":        "Kimi K3.1: see docs/kimi_k3.md for its container pipeline",

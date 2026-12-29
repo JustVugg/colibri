@@ -2212,6 +2212,17 @@ test-qwen3-asr: qwen3_asr$(EXE)
 		python3 tools/test_qwen3_asr_smoke.py --engine ./qwen3_asr$(EXE) --model "$(QWEN3_ASR_MODEL)"; \
 	fi
 
+# Muse-Glimmer text engine: pure C, single translation unit.
+ifneq ($(EXE),)
+.PHONY: muse_glimmer
+muse_glimmer: muse_glimmer$(EXE)
+endif
+muse_glimmer$(EXE): muse_glimmer.c .build-config
+	$(CC) $(CFLAGS) muse_glimmer.c -o muse_glimmer$(EXE) $(LDFLAGS)
+
+tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_engine.c -o tests/test_muse_glimmer_engine$(EXE) $(LDFLAGS)
+
 # Tiny Laya checkpoint + the laya package's own answers on it. The generator is
 # numpy and deterministic; laya_tiny/ref.json is committed and comes from the
 # `laya` package (tools/make_laya_ref.py, maintainer-run, fixture SHA-256
@@ -4683,7 +4694,10 @@ bench-omp-grain: tests/bench_omp_grain.c
 #
 # -O1: ASan needs frame pointers and readable stacks; -O3 costs signal for speed
 # that a test run does not need.
-ASAN_CFLAGS  = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+# -D_GNU_SOURCE: pthread_attr_setaffinity_np (qwen38_core.h) is a GNU extension;
+# the sources define it at top-of-file, but passing it here too makes the ASAN
+# build independent of include order and of any -U_GNU_SOURCE in toolchain specs.
+ASAN_CFLAGS  = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -D_GNU_SOURCE
 ASAN_LDFLAGS = -fsanitize=address,undefined
 # detect_stack_use_after_return=0: ASan's fake stack frames are only 32-byte aligned,
 # and on an AVX-512 host (-march=native) GCC keeps 64-byte aligned locals there and
@@ -4715,7 +4729,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) muse_glimmer$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -4732,6 +4746,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 755 laya$(EXE) $(DESTDIR)$(LIBEXECDIR)/laya$(EXE)
 	$(INSTALL) -m 755 gliner_decide$(EXE) $(DESTDIR)$(LIBEXECDIR)/gliner_decide$(EXE)
 	$(INSTALL) -m 755 qwen3_asr$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3_asr$(EXE)
+	$(INSTALL) -m 755 muse_glimmer$(EXE) $(DESTDIR)$(LIBEXECDIR)/muse_glimmer$(EXE)
 	$(INSTALL) -m 755 deepseek_v41$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v41$(EXE)
 	$(INSTALL) -m 755 hy4_flash$(EXE) $(DESTDIR)$(LIBEXECDIR)/hy4_flash$(EXE)
 	$(INSTALL) -m 755 ergo$(EXE) $(DESTDIR)$(LIBEXECDIR)/ergo$(EXE)

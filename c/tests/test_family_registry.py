@@ -1239,6 +1239,8 @@ class FamilyRegistryTest(unittest.TestCase):
             "gliner_decide": "hello {world}",
             # speech to text: no chat template, the bare text
             "qwen3_asr": "hello {world}",
+            # Muse-Glimmer: dense text model, the bare text
+            "muse_glimmer": "hello {world}",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},

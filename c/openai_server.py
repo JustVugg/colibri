@@ -3163,9 +3163,12 @@ _MUSE_GLIMMER_HEADER = re.compile(r"<\|start\|>assistant to=[^<]*<\|message\|>")
 
 def _muse_glimmer_value(raw):
     """A parameter's text as its value: JSON when it reads as one (true/false, null included),
-    the raw string otherwise."""
+    the raw string otherwise. NaN/Infinity tokens are rejected (parse_constant raises, even
+    nested inside arrays/objects) so json.dumps(allow_nan=False) downstream can never 500."""
+    def _reject(const):
+        raise ValueError("non-finite JSON constant: " + const)
     try:
-        return json.loads(raw)
+        return json.loads(raw, parse_constant=_reject)
     except ValueError:
         return raw
 
