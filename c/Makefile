@@ -2223,6 +2223,9 @@ muse_glimmer$(EXE): muse_glimmer.c .build-config
 tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
 	$(CC) $(CFLAGS) tests/test_muse_glimmer_engine.c -o tests/test_muse_glimmer_engine$(EXE) $(LDFLAGS)
 
+tests/test_muse_glimmer_serve_framing$(EXE): tests/test_muse_glimmer_serve_framing.c muse_glimmer.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_serve_framing.c -o tests/test_muse_glimmer_serve_framing$(EXE) $(LDFLAGS)
+
 # Tiny Muse-Glimmer fixture + the token-exact greedy oracle. The generator
 # (tools/make_muse_glimmer_tiny.py, numpy, deterministic seed) is invoked by
 # the test itself under /tmp/mg-tiny52 when the fixture is missing, so this
