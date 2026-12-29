@@ -166,6 +166,11 @@ c/qwen38_2p4t_tiny_c/
 # Claude Code working directory (agent worktrees, session scratch) — never a repo artifact
 .claude/
 
+# Qwen Code working files (task plan/state tracking, session scratch) — never repo artifacts
+.qwen/
+PLAN.md
+CURR.md
+
 # DeepGEMM sm120 checkout made by c/tools/fetch_deepgemm.sh (pinned commit,
 # not vendored): the DeepSeek V4 DeepGEMM flavour's headers.
 c/third_party/deepgemm/

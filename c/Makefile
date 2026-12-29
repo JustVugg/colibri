@@ -10,6 +10,16 @@
 # (present on Linux and mingw, and a clang shim on macOS).
 DETECT_CC := $(if $(filter default,$(origin CC)),gcc,$(CC))
 TRIPLET   := $(shell $(DETECT_CC) -dumpmachine 2>/dev/null)
+# MSYS2's CLANGARM64 shell (Windows on ARM) ships clang only: there is no gcc to
+# probe, and an empty TRIPLET would drop the build into the OS=/uname fallback
+# below with no CPU name. Probe clang when the default gcc did not answer; an
+# explicit CC is the user's choice and stays untouched.
+ifeq ($(TRIPLET),)
+ifeq ($(filter default,$(origin CC)),default)
+DETECT_CC := clang
+TRIPLET   := $(shell $(DETECT_CC) -dumpmachine 2>/dev/null)
+endif
+endif
 
 # clang names the same MinGW target x86_64-w64-windows-gnu (MSYS2's clang, llvm-mingw)
 MINGW  := $(findstring mingw,$(TRIPLET))$(findstring windows-gnu,$(TRIPLET))
@@ -129,6 +139,7 @@ LDFLAGS += -flto
 endif
 EXE     =
 else ifneq ($(IS_WIN),)
+ifeq (,$(AARCH64))
 # --- Windows 11 x86-64 (MinGW-w64 / MSYS2) ---
 # GCC + libgomp + winpthreads: pthread, OpenMP, clock_gettime, opendir/readdir,
 # AVX2 intrinsics - tutto gratis, nessun porting.
@@ -184,6 +195,58 @@ CFLAGS  += -flto
 LDFLAGS += -flto
 endif
 EXE     = .exe
+else
+# --- Windows 11 ARM64 (MSYS2 CLANGARM64) ---
+# clang + LLVM's OpenMP runtime: MSYS2's Windows-on-ARM toolchain ships no gcc
+# (DETECT_CC above probes clang for it), and its llvm-openmp package is the same
+# libomp.a the macOS branch links. NEON is baseline on every aarch64 Windows CPU,
+# so ARCH defaults to the portable armv8-a - the baseline the linux-aarch64
+# release ships - and the __ARM_FEATURE_DOTPROD / __ARM_FEATURE_MATMUL_INT8 int8/
+# int4 kernels stay compiled out until a build asks for them (ARCH=armv8.2-a+dotprod,
+# or ARCH=native). The ARCHFLAG split below is the Linux aarch64 branch's: clang
+# takes -march for ISA strings and -mcpu for core names and native.
+CC      = clang
+# make check's test_ledger_map compiles ledger_map.h's C++ test with $(CXX);
+# CLANGARM64 ships clang++ but no g++, so point CXX at it (the global
+# `CXX ?= g++` default below only serves the Linux XRT helper).
+CXX     = clang++
+ARCH   ?= armv8-a
+ifeq ($(ARCH),native)
+ARCHFLAG := -mcpu=native
+else ifneq (,$(filter armv%,$(ARCH)))
+ARCHFLAG := -march=$(ARCH)
+else
+ARCHFLAG := -mcpu=$(ARCH)
+endif
+CFLAGS  = -D_FILE_OFFSET_BITS=64 -O3 $(ARCHFLAG) -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-function $(EXTRA_CFLAGS)
+# Same -static -lpsapi link as the x86-64 branch: compat.h's GetProcessMemoryInfo
+# needs psapi, and a static link keeps the release archive runnable without the
+# MSYS2 runtime DLLs. clang's -fopenmp links LLVM's libomp.a (#2286), which spins
+# between parallel regions, so no OMP_SPIN here (that one is gcc/libgomp-only).
+# -lwinpthread: colibri.c uses POSIX threads directly (<pthread.h> is included
+# unconditionally) and winpthread also backs clock_gettime64/sched_yield on this
+# target. MSYS2's gcc pulls them in for free on x86-64 (see above), but clang's
+# windows-gnu link does not: without it the -static link fails with undefined
+# pthread_create/pthread_cond_*/clock_gettime64/sched_yield. The clang package
+# depends on mingw-w64-clang-aarch64-winpthreads, so libwinpthread.a is always
+# present wherever this toolchain is installed.
+LDFLAGS = -lm -fopenmp -static -lpsapi -lwinpthread $(EXTRA_LDFLAGS)
+# The -static link needs libomp.a from mingw-w64-clang-aarch64-llvm-openmp; when
+# it is missing, -print-file-name echoes the bare name back. Warn up front and
+# name the package, as the x86-64 branch does for libgomp (#1900). LIBGOMP_CHECK=0 silences it.
+ifneq ($(LIBGOMP_CHECK),0)
+ifneq ($(filter-out clean%,$(or $(MAKECMDGOALS),all)),)
+ifeq ($(shell $(DETECT_CC) -print-file-name=libomp.a 2>/dev/null),libomp.a)
+$(warning $(DETECT_CC) has no libomp.a, so the -static -fopenmp link will fail with "cannot find -lomp". In the "MSYS2 CLANGARM64" shell run: pacman -S --needed mingw-w64-clang-aarch64-llvm-openmp (docs/windows.md))
+endif
+endif
+endif
+ifeq ($(LTO),1)
+CFLAGS  += -flto
+LDFLAGS += -flto
+endif
+EXE     = .exe
+endif
 else
 ifneq (,$(PPC64))
 # --- Linux PowerPC (POWER8/POWER9/POWER10) ---

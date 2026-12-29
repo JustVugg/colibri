@@ -16,8 +16,8 @@ $ProgressPreference = "SilentlyContinue"
 function Fail($text) { Write-Host "colibri install: $text" -ForegroundColor Red; exit 1 }
 
 if (-not [Environment]::Is64BitOperatingSystem) { Fail "colibri needs 64-bit Windows" }
-if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { Fail "no colibri terminal for Windows on ARM yet" }
-$platform = "windows-x86_64"
+# A native ARM64 shell takes the arm64 terminal; an x64 one (emulated, or on x64 Windows) the x86-64's.
+if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { $platform = "windows-arm64" } else { $platform = "windows-x86_64" }
 $home_ = if ($env:COLI_SETUP_HOME) { $env:COLI_SETUP_HOME } else { Join-Path $env:LOCALAPPDATA "colibri" }
 if (-not $Feed) { $Feed = "https://github.com/JustVugg/colibri/releases/latest/download" }
 $local = -not ($Feed -match "^https?://")

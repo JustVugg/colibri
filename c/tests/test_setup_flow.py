@@ -1156,6 +1156,7 @@ class Releases(HomeTestCase):
         suffix = setup_flow.release_asset_suffix
         self.assertEqual(suffix("linux", "x86_64"), "linux-x86_64.tar.gz")
         self.assertEqual(suffix("win32", "AMD64"), "windows-x86_64.zip")
+        self.assertEqual(suffix("win32", "ARM64"), "windows-arm64.zip")
         self.assertEqual(suffix("darwin", "arm64"), "macos-arm64.tar.gz")
         self.assertEqual(suffix("linux", "aarch64"), "linux-aarch64.tar.gz")
         self.assertIsNone(suffix("linux", "armv7l"))

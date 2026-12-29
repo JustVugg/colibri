@@ -11,7 +11,9 @@
   "macos-arm64": {"file": "cpython-3.12.16+20261110-aarch64-apple-darwin-install_only.tar.gz",
                   "sha256": "e956e60bc9465d577ef8062059aa05cd3a2665b4b8678a2ed24e432368330b8f"},
   "windows-x86_64": {"file": "cpython-3.12.16+20261110-x86_64-pc-windows-msvc-install_only.tar.gz",
-                     "sha256": "e23fe5b16926de1d81661b1a97352e89fb167549c55a6825796ccd0f32ec7f1b"}
+                     "sha256": "e23fe5b16926de1d81661b1a97352e89fb167549c55a6825796ccd0f32ec7f1b"},
+  "windows-arm64": {"file": "cpython-3.12.16+20261110-aarch64-pc-windows-msvc-install_only.tar.gz",
+                    "sha256": "7122bf62a0cf601527ba62e19ca715d64db86b269765da23937e9ac7f968f39c"}
  },
  "packages": ["numpy==2.5.5", "pillow==13.0.0"]
 }

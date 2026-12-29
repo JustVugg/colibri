@@ -794,7 +794,7 @@ def prebuilt_runs(family, backend, directory=None):
 
 
 #: The release archives whose engines are built with Vulkan (release.yml, VK=1).
-RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
+RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip", "windows-arm64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
 #: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
@@ -959,6 +959,8 @@ def release_asset_suffix(os_name=None, machine=None):
         return "macos-arm64.tar.gz"
     if os_name == "win32" and machine in ("amd64", "x86_64"):
         return "windows-x86_64.zip"
+    if os_name == "win32" and machine == "arm64":
+        return "windows-arm64.zip"
     return None
 
 

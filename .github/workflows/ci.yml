@@ -596,6 +596,18 @@ jobs:
             # release.yml's DeepSeek V4 (clang with LLVM's libomp, #2286, and VK=1),
             # built after the default gcc one
             v4_args: "CC=clang VK=1"
+
+          - os: windows-11-arm
+            name: windows-arm64
+            # GitHub shells are format strings: 'msys2 {0}', never bare 'msys2'.
+            shell: "msys2 {0}"
+            # Windows on ARM is not in COLI_V4_SUPPORTED (the amalgamated V4
+            # target covers x86_64 Linux and Windows plus aarch64 Linux and
+            # macOS), so this leg builds the CPU engines only: no deepseek-v4,
+            # and no XDNA lane (an x86 NPU one). The toolchain is MSYS2's
+            # CLANGARM64 -- clang only, no gcc -- which the Makefile detects via
+            # `clang -dumpmachine` saying aarch64-w64-windows-gnu.
+            v4: "0"
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -621,6 +633,28 @@ jobs:
         run: |
           omp=mingw-w64-ucrt-x86_64-llvm-openmp
           pacman -Si $omp > /dev/null 2>&1 || omp=mingw-w64-ucrt-x86_64-openmp
+          pacman -S --needed --noconfirm $omp
+      # Windows on ARM: MSYS2's CLANGARM64 shell. No gcc package exists there,
+      # so clang is the compiler and the Makefile's DETECT_CC probes it when the
+      # default gcc does not answer -dumpmachine. shaderc for VK=1 engines'
+      # shaders (the rule falls back to the committed .spv files if glslc ever
+      # goes missing), vulkan-headers for the same path.
+      - if: matrix.os == 'windows-11-arm'
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          path-type: inherit
+          install: >-
+            make
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-vulkan-headers
+            mingw-w64-clang-aarch64-shaderc
+      # the OpenMP package under either of its names, as above
+      - if: matrix.os == 'windows-11-arm'
+        run: |
+          omp=mingw-w64-clang-aarch64-llvm-openmp
+          pacman -Si $omp > /dev/null 2>&1 || omp=mingw-w64-clang-aarch64-openmp
           pacman -S --needed --noconfirm $omp
       - if: matrix.os == 'macos-latest'
         run: brew install libomp
