@@ -234,3 +234,7 @@ desktop/src-tauri/version.json
 # Generated-fixture runner
 c/tests/qwen38_ple_cache_bench
 c/tests/qwen38_ple_cache_bench.exe
+
+# Muse-Glimmer engine binary (built by make muse_glimmer)
+c/muse_glimmer
+c/muse_glimmer.exe
