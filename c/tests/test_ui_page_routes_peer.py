@@ -110,6 +110,51 @@ class PageRoutesPeerTest(unittest.TestCase):
         # the Host check still holds: another site's name re-pointed at this server
         self.assertEqual(self.call("GET", "/web/status", host="attacker.example:%d" % self.port)[0], 403)
 
+    def test_allowed_hosts_wildcard_accepts_lan_host_and_same_origin(self):
+        saved = ui.Handler.allowed_hosts
+        try:
+            ui.Handler.allow_remote = True
+            ui.Handler.allowed_hosts = ("*",)
+            PeerServer.peer = "192.168.168.10"
+            lan_host = "192.168.168.62:%d" % self.port
+            self.assertEqual(self.call("GET", "/web/status", host=lan_host)[0], 200)
+            # Browser same-origin fetch with Origin matching Host:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.putrequest("GET", "/web/status", skip_host=True)
+                conn.putheader("Host", lan_host)
+                conn.putheader("Origin", "http://" + lan_host)
+                conn.endheaders()
+                self.assertEqual(conn.getresponse().status, 200)
+            finally:
+                conn.close()
+            # Cross-site Origin is still refused even under '*'
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.putrequest("GET", "/web/status", skip_host=True)
+                conn.putheader("Host", lan_host)
+                conn.putheader("Origin", "http://evil.example")
+                conn.endheaders()
+                self.assertEqual(conn.getresponse().status, 403)
+            finally:
+                conn.close()
+            # Without --allow-remote-ui, '*' does NOT bypass the peer check (#3011)
+            ui.Handler.allow_remote = False
+            self.assertEqual(self.call("GET", "/web/status", host=lan_host)[0], 403)
+        finally:
+            ui.Handler.allowed_hosts = saved
+
+    def test_explicit_allowed_host_accepts_named_lan_host(self):
+        saved = ui.Handler.allowed_hosts
+        try:
+            ui.Handler.allow_remote = True
+            ui.Handler.allowed_hosts = ("mybox.lan",)
+            PeerServer.peer = "10.0.0.5"
+            self.assertEqual(self.call("GET", "/web/status", host="mybox.lan:%d" % self.port)[0], 200)
+            self.assertEqual(self.call("GET", "/web/status", host="other.lan:%d" % self.port)[0], 403)
+        finally:
+            ui.Handler.allowed_hosts = saved
+
     def test_the_page_itself_is_not_a_page_only_route(self):
         PeerServer.peer = "10.0.0.5"
         status, body = self.call("GET", "/")

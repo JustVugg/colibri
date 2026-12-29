@@ -1,0 +1,14 @@
+#version 450
+// The keep-alive (backend_vulkan.c, COLI_VK_KEEPALIVE): one invocation that spins p.n rounds of
+// a dependent integer recurrence, submitted again and again on a queue of its own, so the card
+// never reads as idle to the driver's clock governor between the chain's frames and waits
+// (an RTX 3070 ran the Vulkan decode at 780-960 MHz against 1755 under CUDA). The store keeps
+// the loop from being optimised away; it never happens.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer B { uint v[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    uint x = v[0];
+    for (uint i = 0u; i < p.n; i++) x = x * 1664525u + 1013904223u;
+    if (x == 0x12345678u) v[1] = x;
+}

@@ -140,6 +140,49 @@
       "real_adapter_required": true
     },
     {
+      "family_id": "hy4_flash",
+      "state_schema": "fixture/hy4-flash-mla-cla-v1",
+      "state_components": [
+        "mla_kv",
+        "cla_shared_kv",
+        "moe_routing"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_hy4_flash_tiny.py"
+      },
+      "real_adapter_required": true
+    },
+    {
+      "family_id": "nemochonk",
+      "state_schema": "fixture/nemochonk-gdp-mqa-streams-v1",
+      "state_components": [
+        "gdp_recurrent",
+        "convolution_ring",
+        "attention_kv",
+        "indexer_keys",
+        "residual_streams"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_nemochonk_tiny.py"
+      },
+      "real_adapter_required": true
+    },
+    {
+      "family_id": "ergo",
+      "state_schema": "fixture/ergo-kv-ring-v1",
+      "state_components": [
+        "full_attention_kv",
+        "window_attention"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_ergo_tiny.py"
+      },
+      "real_adapter_required": true
+    },
+    {
       "family_id": "mimo",
       "state_schema": "fixture/mimo-kv-ring-sink-v1",
       "state_components": [

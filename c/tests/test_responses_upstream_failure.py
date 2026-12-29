@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import unittest
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 spec = importlib.util.spec_from_file_location("responses_shim", Path(__file__).resolve().parents[2] / "ui/responses_shim.py")
@@ -27,13 +28,15 @@ class ResponsesUpstreamFailureTest(unittest.TestCase):
     def setUpClass(cls):
         class Backend(BaseHTTPRequestHandler):
             body = b""
+            status = 200
 
             def do_POST(self):
                 # Drain the request first: closing a socket with unread bytes sends RST,
                 # and on Windows a RST can discard the reply before the shim reads it.
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
+                self.send_response(type(self).status)
+                self.send_header("Content-Type", "text/event-stream" if type(self).status == 200 else "application/json")
+                self.send_header("Content-Length", str(len(type(self).body)))
                 self.end_headers()
                 self.wfile.write(type(self).body)
 
@@ -64,8 +67,8 @@ class ResponsesUpstreamFailureTest(unittest.TestCase):
         for thread in cls.threads:
             thread.join(timeout=2)
 
-    def request(self, data, stream=True):
-        self.backend_handler.body = data
+    def request(self, data, stream=True, status=200):
+        self.backend_handler.body, self.backend_handler.status = data, status
         req = Request("http://127.0.0.1:%d/v1/responses" % self.proxy.server_port,
                       data=json.dumps({"input": "hello", "stream": stream}).encode(),
                       headers={"Content-Type": "application/json"})
@@ -126,6 +129,34 @@ class ResponsesUpstreamFailureTest(unittest.TestCase):
         events = self.request(data + frames(FINISH, done=True))
         self.assertEqual(events[-1]["type"], "response.completed")
         self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["text"], "ok")
+
+    def test_upstream_error_object_is_passed_on_not_wrapped(self):
+        # #3481: the gateway's {"error": {...}} reaches the client as it is, with its status
+        err = {"error": {"message": "`messages` must not be empty", "type": "invalid_request_error",
+                         "param": "messages", "code": None}}
+        for status, body, want in ((400, json.dumps(err).encode(), err["error"]),
+                                   (401, b'{"error": {"message": "Invalid API key", "type": "authentication_error"}}',
+                                    {"message": "Invalid API key", "type": "authentication_error"}),
+                                   (401, b"no key", {"message": "no key", "type": "authentication_error"}),
+                                   (503, b"busy", {"message": "busy", "type": "server_error"})):
+            with self.subTest(status=status, body=body):
+                with self.assertRaises(HTTPError) as cm:
+                    self.request(body, stream=False, status=status)
+                self.assertEqual(cm.exception.code, status)
+                self.assertEqual(json.loads(cm.exception.read())["error"], want)
+                cm.exception.close()
+
+    def test_reasoning_summary_part_is_closed(self):
+        # #3482: every summary part the stream opens it also closes, with the summary's text
+        rsn = {"choices": [{"index": 0, "delta": {"reasoning_content": "think"}, "finish_reason": None}]}
+        events = self.request(frames(rsn, TEXT, FINISH, done=True))
+        types = [e["type"] for e in events]
+        self.assertIn("response.reasoning_summary_part.done", types)
+        self.assertLess(types.index("response.reasoning_summary_text.done"), types.index("response.reasoning_summary_part.done"))
+        self.assertLess(types.index("response.reasoning_summary_part.done"), types.index("response.output_item.done"))
+        done = events[types.index("response.reasoning_summary_part.done")]
+        self.assertEqual(done["part"], {"type": "summary_text", "text": "think"})
+        self.assertEqual(events[-1]["type"], "response.completed")
 
 
 if __name__ == "__main__":

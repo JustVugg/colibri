@@ -44,6 +44,10 @@ import json
 import math
 import sys
 from pathlib import Path
+try:
+    from image_upright import upright   # EXIF Orientation (#3433)
+except ImportError:   # imported as tools.qwen38_image
+    from tools.image_upright import upright
 
 PATCH = 16
 MERGE = 2
@@ -183,7 +187,7 @@ def preprocess(source, model_dir=None, max_tokens=None):
         import io
         source = io.BytesIO(source)
     image = Image.open(source) if not hasattr(source, "mode") else source
-    image = image.convert("RGB")
+    image = upright(image).convert("RGB")
     width, height = image.size
     target_h, target_w = smart_resize(height, width, factor=patch * merge,
                                       min_pixels=min_pixels, max_pixels=max_pixels)

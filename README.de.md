@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://justvugg.github.io/colibri"><b>Website</b></a> ·
   <a href="https://discord.gg/RXV83nSZdk"><b>Discord</b></a> ·
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · Deutsch · <a href="README.ru.md">Русский</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · Deutsch · <a href="README.ru.md">Русский</a>
 </p>
 
 **Winziger Motor, riesiges Modell.** colibri lässt sehr große offene Modelle auf
@@ -32,7 +32,7 @@ Vulkan und auf NVIDIA-Karten über CUDA. [Welches für meinen Rechner](#which-mo
 
 ```
 $ ./coli chat
-  colibri v2.4.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.5.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -255,6 +255,10 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 | Qwen3.8-27B (dicht): Text und Bilder | 56 GB, 51 GB nach der Konvertierung | 20 GB in int4, 30 GB in int8 | Vulkan | 3.45 tok/s in int4, 2.1 in int8 (CPU-Server mit 16 Threads) |
 | **GLM-5.3-Flash** (321B): Vision und Tools | 328 GB, Shard für Shard konvertiert auf 195 GB | 25 GB | CUDA, Vulkan | etwa 20 s pro Token warm, 44 s kalt (6 Kerne, 25 GB, normale Festplatte) |
 | **DeepSeek V4.1 Flash** (552B): Vision und Tools, keine Konvertierung, aber eine einmalige Vorbereitung | 510 GB | etwa 18 GB plus der Expert-Cache (24.8 GB Spitze mit 8 pro Layer) | Vulkan | 0.21-0.24 tok/s (CPU-Server mit 16 Threads, der 68 % der Experts hält) |
+| **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
+| **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
+| **NemoChonk-Nano** | 95B-A7B | Gated DeltaProduct + DSA attention, latent MoE with a shortcut expert, MTP head, contexts to 1M (nemochonk, int4g64 / MXFP4 experts, CPU and CUDA) |
+| **Qwen3-ASR** | 1.7B, 0.6B | speech to text: Whisper-style audio encoder + Qwen3 decoder, served at `POST /v1/audio/transcriptions` (qwen3_asr, BF16 safetensors / Q8_0 GGUF, CPU) |
 
 <a id="from-a-gguf"></a>
 
@@ -398,7 +402,7 @@ Qwen3.8-Flash-Next, Qwen3.6 mit den Modellen, die es ausführt, OLMoE und die
 Entscheidungs-Engines (Laya, GLiNER2.5-Decide). Unter Windows ist die
 CUDA-Engine eine eigene DLL ([windows.md](docs/windows.md)), und jedes Release liefert
 sie bereits gebaut mit: `colibri-<version>-windows-x86_64-cuda.zip` enthält
-`coli_cuda.dll` (Karten mit Compute Capability 8.0 oder neuer) und die Engines colibri,
+`coli_cuda.dll` (Karten mit Compute Capability 7.5 oder neuer) und die Engines colibri,
 glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya und gliner_decide, die sie laden, mit den CUDA-DLLs von DeepSeek V4. Entpacke
 es über das Hauptarchiv, dann wählt die Einrichtung CUDA.
 
@@ -776,6 +780,7 @@ daher sind die Befehle für jedes Modell gleich:
 ./coli plan  --model /nvme/qwen36          # where the model will live: VRAM, RAM, disk
 ./coli doctor --model /nvme/qwen36         # read-only check: is everything ready?
 ./coli tune  --model /nvme/qwen36          # measure and save this machine's fastest safe settings
+./coli speedtest                           # speed test of the running model: a report to paste into an issue
 ./coli import /nvme/Flint-UD-Q4_K_XL.gguf  # a GGUF: writes Flint-UD-Q4_K_XL.colibri next to it
 ./coli ui                                  # the chat UI alone, next to a running coli serve
 ./coli tui                                 # the full-screen chat in the terminal, with the monitor and the expert map (on a running coli serve, or --model)

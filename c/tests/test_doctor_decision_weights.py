@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from doctor import run_decision_doctor
+from tests.cli_memory_fixture import cli_with_memory
 
 
 class DecisionWeightsTest(unittest.TestCase):
@@ -94,7 +95,7 @@ class DecisionWeightsTest(unittest.TestCase):
                 self.write_weights({"w": {"dtype": dtype, "shape": [4],
                                           "data_offsets": [0, byte_count]}}, bytes(byte_count))
                 result = subprocess.run(
-                    [sys.executable, str(cli), "doctor", "--model", str(self.model), "--json"],
+                    cli_with_memory("doctor", "--model", str(self.model), "--json"),
                     capture_output=True, text=True, timeout=15,
                     env=dict(os.environ, COLI_ENGINE=str(cli.parent / "colibri")))
                 report = json.loads(result.stdout)

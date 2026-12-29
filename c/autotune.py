@@ -42,7 +42,8 @@ TUNABLE_KEYS = frozenset({
     "RAM_GB", "K3_EXPERT_GB",
 })
 
-GIB = 1024 ** 3
+# RAM_GB is decimal GB everywhere (resource_plan, colibri.c, coli --ram) (#3372).
+GB = 1_000_000_000
 CAP_ARCHES = frozenset({"glm", "inkling", "olmoe", "qwen36", "qwen38"})
 
 
@@ -128,7 +129,7 @@ def load_profile(plan: dict, model: str, engine: str, profile_dir: str | None = 
                 or not isinstance(safe_cap, int) or cap > safe_cap):
             return None
     for key, divisor, plan_key in (
-            ("RAM_GB", GIB, "budget_bytes"),
+            ("RAM_GB", GB, "budget_bytes"),
             ("K3_EXPERT_GB", 1_000_000_000, "expert_cache_bytes")):
         if key not in env:
             continue
@@ -196,9 +197,14 @@ def candidate_steps(plan: dict, base_env: dict, arch: str = "glm") -> list[tuple
             if threads != current_threads:
                 steps.append((f"omp-{threads}", {"OMP_NUM_THREADS": str(threads)}))
     sockets = int(plan.get("cpu", {}).get("sockets", 1))
+    has_gpu = bool(plan.get("tiers", {}).get("vram", {}).get("devices"))
     if sockets > 1 and arch == "glm" and base_env.get("COLI_NUMA") != "1":
         steps.append(("numa-on", {"COLI_NUMA": "1"}))
-    has_gpu = bool(plan.get("tiers", {}).get("vram", {}).get("devices"))
+    # qwen36 spreads a CPU run's memory over the nodes it finds (not the sockets:
+    # one socket may carry two); with a card the engine ignores the knob
+    nodes = int(plan.get("cpu", {}).get("memory_nodes", 1))
+    if nodes > 1 and arch == "qwen36" and not has_gpu and base_env.get("COLI_NUMA") != "1":
+        steps.append(("numa-on", {"COLI_NUMA": "1"}))
     # Same rule for the CUDA knobs: COLI_CUDA_PIPE is read in colibri.c only,
     # and COLI_CUDA_ASYNC only on the grouped-expert call colibri.c makes.
     if has_gpu and arch == "glm":
@@ -239,7 +245,7 @@ def _scaled_ram_budget(plan: dict, fraction: float) -> float | None:
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
     fixed = max(0, budget - cache)
-    return (fixed + int(cache * fraction)) / GIB
+    return (fixed + int(cache * fraction)) / GB
 
 
 def resource_candidate_steps(plan: dict, base_env: dict, arch: str, cap: int,

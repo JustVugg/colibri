@@ -187,6 +187,7 @@ typedef struct { float *f; uint16_t *h; void *dev;
 #ifdef COLI_CUDA
                  void *cut; int cutf;/* the backend's tensor (ColiCudaTensor) and its format, where
                                       * Inkling-2's CUDA chain moved the matrix (inkling2_cuchain.h) */
+                 void *cut8;          /* its fp8 twin for the chain's decode rows (ink2cc_af8), NULL without */
 #endif
                } Wt;
 
@@ -225,6 +226,7 @@ typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> local slot, -1 if absent */
     int n, cap;
+    void *grow_w, *grow_s;                /* ink_cache_grow's slabs (xq), the added slots' */
 } LCache;
 
 /* One conversation's state for a multiplexed serve (KV_SLOTS>1, serve_mux below):
@@ -291,6 +293,12 @@ typedef struct {
     /* A multiplexed decode step (ink_step_rows): row s is the token at
      * mux_rows[s].pos of mux_rows[s].seq; NULL in every other forward. */
     const InkRow *mux_rows;
+    /* cand_req: the next forward may hand its sampler the top 128 of its logits in place of all of them (a decode step's
+     * sampling with neither logprobs nor a repeat penalty); cand_n > 0: it did, cand_v/cand_i the larger first (of two equal
+     * the lower id), and the logits it returned are not to be read */
+    int cand_req, cand_n;
+    float cand_v[128];
+    int cand_i[128];
 } Model;
 
 /* ---------- utility ---------- */
@@ -1517,6 +1525,27 @@ static void read_u8_slice(shards *S, const char *name, uint8_t *out, int64_t bof
  * int4 (low nibble = even column, offset +8 — convert_inkling_int4.py / glm.c) */
 
 static double mem_avail_bytes(void);
+/* A layer's expert slot, its rows' part: a GGUF layer's own (its formats as held, gq_row_bytes), every other
+ * the model's (rb13/rb2, the largest). The slabs were all of the largest: Inkling-2-Mini UD-Q4_K_XL's 4 layers of
+ * another form made its 20 others' 4.9 MiB experts take 8.4 MiB slots, 36 a layer 7.3 GB. */
+static void ink_slot_rows(const Model *m, int layer, int64_t *st13, int64_t *st2) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    if (m->gx) {
+        const int *h3 = m->gx_h + 3 * layer;
+        *st13 = I * (gq_row_bytes(h3[0], D) + gq_row_bytes(h3[1], D)); *st2 = D * gq_row_bytes(h3[2], I);
+    } else { *st13 = m->rb13*2*I; *st2 = m->rb2*D; }
+}
+/* the bytes of one slot in every sparse layer [b, e) */
+static double ink_slot_row_bytes(const Model *m, int b, int e) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    double t = 0;
+    for (int i = b; i < e; i++) if (m->c.sparse[i]) {
+        if (m->xq) { int64_t a, d; ink_slot_rows(m, i, &a, &d); t += (double)(a + d + (m->ns13+m->ns2)*4); }
+        else t += (double)(m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4);
+    }
+    return t;
+}
+static int g_ink_cap_auto;   /* the expert cache's size was not asked for (cap <= 0, or the server's RAM plan): ink_cache_grow may grow it */
 
 #ifdef COLI_VULKAN
 /* After the weights: open the device (COLI_VULKAN=1) and mark the resident
@@ -2086,9 +2115,11 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     t0 += now_s() - t_vk;   /* the device's start is not the weights' load (dense_load_s), as before */
     if (cap <= 0 && g_ink_dho) avail_auto = mem_avail_bytes();
 #endif
+    if (cap <= 0) g_ink_cap_auto = 1;
     if (cap <= 0) {   /* auto: fit the LRU in available RAM, 20% + 4 GB headroom */
         double avail = avail_auto;
-        cap = avail > 0 ? (int)((avail*0.80 - 4e9) / ((double)slotb * (nsp ? nsp : 1))) : 16;
+        const double row = ink_slot_row_bytes(m, layer_begin, layer_end);
+        cap = avail > 0 ? (int)((avail*0.80 - 4e9) / (row > 0 ? row : (double)slotb)) : 16;
         if (cap < 4) cap = 4;
         if (cap > c->n_experts) cap = c->n_experts;
         fprintf(stderr, "[cap auto] %d experts/layer (%.1f GB cache budget)\n",
@@ -2116,12 +2147,13 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
      * malloc, and (under Metal) each slab registers ONCE for zero-copy GPU
      * resolve instead of churning register/unregister on every fill. */
     if (m->xq) {
-        int64_t st13 = m->rb13*2*I, st2 = m->rb2*D;
         size_t pg = 16384;
-        size_t wlen = ((size_t)cap*(st13+st2) + pg - 1) / pg * pg;
         size_t slen = ((size_t)cap*(m->ns13+m->ns2)*4 + pg - 1) / pg * pg;
         for (int i = layer_begin; i < layer_end; i++) {
             if (!c->sparse[i]) continue;
+            int64_t st13, st2;
+            ink_slot_rows(m, i, &st13, &st2);
+            size_t wlen = ((size_t)cap*(st13+st2) + pg - 1) / pg * pg;
             void *wsl = NULL, *ssl = NULL;
             if (posix_memalign(&wsl, pg, wlen) || posix_memalign(&ssl, pg, slen)) {
                 fprintf(stderr, "OOM expert slab layer %d (%zu MB)\n", i, (wlen+slen)>>20); exit(1); }
@@ -2262,6 +2294,9 @@ static void ink2_deinterleave(float *w, int64_t I, int64_t D) {
     free(t);
 }
 
+#ifdef COLI_NPU
+static int64_t g_ink_gx_read;   /* GGUF expert bytes read by slot_fill (from the SSD or the OS cache) */
+#endif
 static void slot_fill(Model *m, int layer, Slot *s) {
     Cfg *c = &m->c;
     int64_t D = c->hidden, I = c->moe_inter, n13 = 2*I*D, n2 = D*I;
@@ -2279,6 +2314,9 @@ static void slot_fill(Model *m, int layer, Slot *s) {
             snprintf(nm, sizeof(nm), "%s.%d.mlp.experts.%lld.%s", ink_lpfx(m), layer, (long long)eid, k3[k]);
             st_tensor *t = st_find(&m->S, nm);
             const int64_t n = rows[k] * rb[k];
+#ifdef COLI_NPU
+            __atomic_fetch_add(&g_ink_gx_read, n, __ATOMIC_RELAXED);   /* --npu-stats: bytes read */
+#endif
             if (h3[k] == t3[k]) { pread_all(t->fd, dst[k], n, t->off); continue; }
             if (raw_n < n) {
                 free(raw); raw = malloc((size_t)n); raw_n = raw ? n : 0;
@@ -2996,6 +3034,125 @@ static size_t ink_kv_later(const Model *m) {
     return b * (size_t)(g_ink_mux_slots > 1 ? g_ink_mux_slots : 1);
 }
 static size_t ink_ps_plan(void);   /* the prefix store's budget (prefix_store.h), planned with the RAM */
+static void ink_ps_cap(size_t b);   /* lowers it (ink_cache_grow) */
+/* The expert cache sized as the reference engine sizes its host experts once the device holds its own: every
+ * expert the device does not hold goes to RAM, up to the RAM available less a reserve for the system of a quarter of
+ * it, between 2 and 4 GiB (on Windows the available RAM is the lesser of the physical and the commit left), and less
+ * what this engine still allocates later (the K/V a serve's slots take, the prefix store). Only a size nobody asked
+ * for grows (cap <= 0, or the server's plan: COLI_CAP_PLANNED), never shrinks; COLI_INK_CAP_GROW=0 keeps it.
+ * The plan sized it before the device was known: Inkling-2-Mini UD-Q4_K_XL on an RX 6700 XT (12 GB) with 16 GB of
+ * RAM, 12.3 GB free, planned 35 experts a layer (4.3 GB) with 1644 of its 3072 experts on the device, and a prompt's
+ * first token spent 1.0-1.7 s of its 2.5-3.2 reading experts from the file; 75 a layer took 1.85-2.5 s. */
+static void ink_cache_grow(Model *m) {
+    const char *e = getenv("COLI_INK_CAP_GROW"), *pl = getenv("COLI_CAP_PLANNED");
+    if ((e && *e == '0') || !(g_ink_cap_auto || (pl && *pl == '1'))) {
+        if (getenv("INK_PROMPT_LOG")) fprintf(stderr, "%s inkling: expert cache as asked (COLI_CAP_PLANNED %s)\n", XT_TAG, pl ? pl : "unset");
+        return;
+    }
+    const Cfg *c = &m->c;
+    const int64_t D = c->hidden, I = c->moe_inter;
+    int nsp = 0, cap = 0;
+    double unfilled = 0;   /* slots allocated and not yet written: the RAM measure still counts them free */
+    for (int l = 0; l < c->n_layers; l++) if (c->sparse[l] && m->cache[l].slots) {
+        nsp++; cap = m->cache[l].cap;
+        unfilled += (double)(m->cache[l].cap - m->cache[l].n) * ink_slot_row_bytes(m, l, l + 1);
+    }
+    const double row = ink_slot_row_bytes(m, 0, c->n_layers);
+    if (!nsp || cap >= c->n_experts) return;
+    const double GiB = 1073741824.0, avail = mem_avail_bytes();
+    if (avail <= 0) return;
+    double os_res = avail / 4;
+    if (os_res > 4 * GiB) os_res = 4 * GiB;
+    if (os_res < 2 * GiB) os_res = 2 * GiB;
+    /* the prefix store keeps its least (1 GiB) and what the experts leave, below its plan (the same RAM, 40% of it) */
+    const double GiB1 = 1073741824.0, ps = (double)ink_ps_plan(), ps_min = ps > GiB1 ? GiB1 : ps;
+    const double later = (double)ink_kv_later(m) + ps_min;
+    const double room = avail - os_res - later - unfilled;
+    int add = room > 0 && row > 0 ? (int)(room / row) : 0;
+    if (cap + add > c->n_experts) add = c->n_experts - cap;
+    if (add < 1) {
+        fprintf(stderr, "%s inkling: expert cache stays at %d experts a layer: %.1f GB available less %.1f reserved, %.1f still to come "
+                        "and %.1f of its slots not yet read\n", XT_TAG, cap, avail / 1e9, os_res / 1e9, later / 1e9, unfilled / 1e9);
+        return;
+    }
+    const int nc = cap + add;
+    const size_t pg = 16384;
+    for (int l = 0; l < c->n_layers; l++) {
+        LCache *lc = &m->cache[l];
+        if (!c->sparse[l] || !lc->slots) continue;
+        int64_t st13, st2;
+        ink_slot_rows(m, l, &st13, &st2);
+        Slot *ns = realloc(lc->slots, (size_t)nc * sizeof(Slot));
+        if (!ns) { fprintf(stderr, "[inkling] expert cache: no memory to grow layer %d, it stays at %d\n", l, lc->cap); break; }
+        memset(ns + lc->cap, 0, (size_t)(nc - lc->cap) * sizeof(Slot));
+        lc->slots = ns;
+        if (m->xq) {   /* the added slots' own slab, carved as model_init_range carves the first */
+            const int k = nc - lc->cap;
+            size_t wlen = ((size_t)k*(st13+st2) + pg - 1) / pg * pg, slen = ((size_t)k*(m->ns13+m->ns2)*4 + pg - 1) / pg * pg;
+            void *wsl = NULL, *ssl = NULL;
+            if (posix_memalign(&wsl, pg, wlen) || posix_memalign(&ssl, pg, slen)) {
+                free(wsl); free(ssl);
+                fprintf(stderr, "[inkling] expert cache: no memory to grow layer %d, it stays at %d\n", l, lc->cap); break;
+            }
+            for (int j = 0; j < k; j++) {
+                Slot *sl = &lc->slots[lc->cap + j];
+                sl->p13 = (uint8_t*)wsl + (int64_t)j*(st13+st2);
+                sl->p2  = sl->p13 + st13;
+                sl->s13 = (float*)ssl + (int64_t)j*(m->ns13+m->ns2);
+                sl->s2  = sl->s13 + m->ns13;
+            }
+            lc->grow_w = wsl; lc->grow_s = ssl;
+        }
+        lc->cap = nc;
+    }
+    if (ps > ps_min) {
+        double left = room - (double)(nc - cap) * row;
+        double nb = ps_min + (left > 0 ? left : 0);
+        if (nb < ps) { ink_ps_cap((size_t)nb); fprintf(stderr, "%s inkling: prefix store up to %.0f MiB (the experts' RAM first)\n", XT_TAG, nb / 1048576.0); }
+    }
+    fprintf(stderr, "%s inkling: expert cache %d -> %d experts a layer (%.1f GB), the RAM the device's experts leave: "
+                    "%.1f GB available less %.1f reserved and %.1f still to come (COLI_INK_CAP_GROW=0: as planned)\n",
+            XT_TAG, cap, nc, (double)nc * row / 1e9, avail / 1e9, os_res / 1e9, later / 1e9);
+}
+/* The RAM cache's warm start, after the device's (COLI_INK_RAM_WARM, on; 0 off): each layer's experts the tier does not
+ * hold read into its RAM cache up to the cache's room, the most used of the history first, in parallel - the reference
+ * engine keeps every expert off the card in a host arena from its start. The cache started empty and a prompt read its
+ * cold experts from the file (Inkling-2-Mini UD-Q4_K_XL on an RX 6700 XT, 16 GB of RAM: 1.0-1.75 s of a 2-3 s first
+ * token were the file); they still pass through it as before (its LRU, its hits). */
+static void ink_ram_warm(Model *m) {
+    const char *e = getenv("COLI_INK_RAM_WARM");
+    if (e && *e == '0') return;
+    const Cfg *c = &m->c;
+    const int E = c->n_experts;
+    int *ord = malloc((size_t)E * sizeof(int));
+    Slot **fill = malloc((size_t)E * sizeof(Slot *));
+    if (!ord || !fill) { free(ord); free(fill); return; }
+    double t0 = now_s();
+    long long got = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        LCache *lc = &m->cache[l];
+        if (!lc->slots || lc->cap < 1) continue;
+        int n = 0;
+        for (int x = 0; x < E; x++) if (!XT(resident)(l, x) && !slot_find(m, l, x)) ord[n++] = x;
+        const uint32_t *u = m->eusage ? m->eusage[l] : NULL;
+        if (u)   /* the most used first: an insertion sort of up to E ids */
+            for (int i = 1; i < n; i++) {
+                const int v = ord[i]; int j = i - 1;
+                while (j >= 0 && u[ord[j]] < u[v]) { ord[j + 1] = ord[j]; j--; }
+                ord[j + 1] = v;
+            }
+        int room = lc->cap - lc->n, nf = 0;
+        if (room > n) room = n;
+        for (int i = 0; i < room; i++) {
+            Slot *sl = slot_acquire(m, l, ord[i]);
+            if (sl && sl->eid == ord[i]) fill[nf++] = sl;
+        }
+        if (nf) { ink_fill_slots(m, l, NULL, fill, nf); got += nf; }
+    }
+    free(ord); free(fill);
+    if (got) fprintf(stderr, "%s inkling: RAM cache warm, %lld experts the device does not hold read in %.1fs (COLI_INK_RAM_WARM=0: none)\n",
+                     XT_TAG, got, now_s() - t0);
+}
 /* The warm start on the tier XT names: the hottest experts of the history first (vkt_plan),
  * read from disk in parallel, each handed over and released. */
 static void ink_tier_warm(Model *m, const char *engine) {
@@ -3020,6 +3177,8 @@ static void ink_tier_warm(Model *m, const char *engine) {
         XT(warm_report)(engine, n, now_s() - t0);
     }
     free(pl); free(pe);
+    ink_cache_grow(m);
+    ink_ram_warm(m);
     /* Inkling-2: the history pinned its hottest experts in RAM (pins_load) and the warm start
      * put the same ones on the device or in its host pool. A pinned copy of an expert the tier
      * holds goes back to the LRU, the first the cache gives up (XT(ram_first)), so that RAM
@@ -3156,6 +3315,7 @@ static void ink_vk_tier_start(Model *m) {
 static size_t ink2cc_plan_bytes(const Model *m);   /* inkling2_cuchain.h */
 static int ink2cc_wanted(const Cfg *c);             /* inkling2_cuchain.h */
 static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O);   /* inkling2_cuchain.h */
+static ColiCudaTensor *ink2cc_af8(Wt *w, int I, int O);   /* inkling2_cuchain.h */
 /* Inkling-2 from a GGUF on the CUDA build: the attention's block-format matrices and the head on
  * the device as the file has them (cuda_bd.cuh; matmul_w reads W.cut), before the tier measures
  * what memory is left. The backend's bf16 path (load_w) takes none of them. */
@@ -3183,6 +3343,7 @@ static void ink2_cuda_gguf_dense(Model *m) {
             if (!w->gq || w->cut) continue;
             n++;
             if (ink2cc_mat(w, I6[j], O6[j])) { up++; bytes += (double)w->qn; }
+            if (l && ink2cc_wanted(c)) ink2cc_af8(w, I6[j], O6[j]);   /* the chain's decode rows' fp8 twin, before the tier sizes */
         }
     }
     if (n) fprintf(stderr, "[CUDA] inkling2: %d of the GGUF's %d dense matrices on the device as the file has them (%.2f GB)%s\n",
@@ -3410,6 +3571,7 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
         }
         int ndev;
         if (xscaled) {
+            #pragma omp parallel for schedule(static) if (n > 512)
             for (int i = 0; i < n; i++) {
                 if (ib[i] < 0) continue;
                 const float sc = l->xgsc[ib[i]], *xr = xb + (int64_t)(i / K) * D;
@@ -3430,6 +3592,7 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
             ink_vk_cpu_pairs(m, layer, xb, n, ib, taken, ctb, g);
             memset(taken, 0, (size_t)n);
         }
+        #pragma omp parallel for schedule(static) if (rows > 64)
         for (int s = 0; s < rows; s++) {
             float *os = out + (int64_t)(s0 + s) * D;
             const float *w = wgt + (int64_t)(s0 + s) * (K + ns);
@@ -3445,6 +3608,302 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
         m->t_expert += now_s() - te - sh - (m->t_fill - f0);
     }
     free(xp); free(ctb); free(shb); free(g); free(hh); free(ib); free(taken); free(want); free(dev);
+}
+#endif
+
+#ifdef COLI_NPU
+/* ---------- optional Intel NPU lane (backend_npu.h, docs/intel-npu.md) ----------
+ * A prompt chunk's routed experts, expert by expert. moe()'s CPU path walks the chunk's
+ * (token, expert) pairs in token order, in rounds of at most the cache's room, so in a
+ * prompt each expert sees about one row per round and every product is a matrix-vector
+ * one. Here the chunk's pairs are grouped by expert first: each expert is read once per
+ * chunk and all its rows go through it together. An expert with at least
+ * COLI_NPU_MIN_ROWS rows is decoded from its GGUF blocks to f16 straight into a free NPU
+ * request (its global scales folded into the rows) and submitted; the NPU computes it while
+ * the CPU decodes the next. An expert with fewer rows is computed on the CPU, all its rows
+ * at once, with the block kernels. Decode (a chunk below the lane's threshold) never comes
+ * here. The NPU computes in fp16: output may differ from the CPU path, which is why the lane
+ * runs only on request. */
+#include "backend_npu.h"
+#include "backend_npu_rows.h"
+static ColiNpuLane *g_npu;
+static int g_npu_tried, g_npu_min_s = 16;
+
+static void ink_npu_start(Model *m) {
+    if (g_npu_tried) return;
+    g_npu_tried = 1;
+    const char *r = getenv("COLI_NPU");
+    if (!r || !*r || !strcmp(r, "0")) return;
+    if (!m->gx || !m->c.v2 || m->c.n_shared) {
+        fprintf(stderr, "[NPU] requested, but the lane covers Inkling-2's routed experts from a GGUF only: "
+                        "continuing on the normal path\n");
+        return;
+    }
+    const char *ms = getenv("COLI_NPU_MIN_S");
+    if (ms && atoi(ms) > 0) g_npu_min_s = atoi(ms);
+    g_npu = coli_npu_lane_open("Inkling-2", m->c.hidden, m->c.moe_inter, 1, m->c.gate_cap, m->c.up_cap);
+}
+
+/* the lane's counts and times, then the expert cache over the same span: hits and misses as
+ * moe() counts them, and the GGUF expert bytes slot_fill read (a "turn" since the last
+ * report, a "run" in total) */
+static void ink_npu_report(const Model *m, const char *scope) {
+    static int64_t h0, m0, b0;
+    if (!g_npu || !coli_npu_lane_stats(g_npu) || !coli_npu_lane_stats(g_npu)->chunks) return;
+    coli_npu_lane_report(g_npu, scope);
+    const int turn = !strcmp(scope, "turn");
+    const int64_t h = (int64_t)m->hits - (turn ? h0 : 0), ms = (int64_t)m->miss - (turn ? m0 : 0),
+                  b = g_ink_gx_read - (turn ? b0 : 0);
+    if (getenv("COLI_NPU_STATS") && atoi(getenv("COLI_NPU_STATS")))
+        fprintf(stderr, "[NPU] %s: expert cache %lld hits, %lld misses (%.1f%% hits), %.2f GiB of GGUF experts read\n",
+                scope, (long long)h, (long long)ms, h + ms ? 100.0 * h / (double)(h + ms) : 0.0, b / 1073741824.0);
+    h0 = m->hits; m0 = m->miss; b0 = g_ink_gx_read;
+}
+
+/* An expert's three matrices (ggml types t3, as the slot holds them) -> f16 in an NPU
+ * request: gate rows times gs, then up rows times us, into w13 [2I, D]; down rows times ds
+ * into w2 [D, I]. One parallel region over the 2I + D rows. */
+static void ink_npu_expert_f16(const int *t3, const Slot *sl, int I, int D, float gs, float us, float ds,
+                               uint16_t *w13, uint16_t *w2) {
+    const int64_t rbg = gq_row_bytes(t3[0], D), rbu = gq_row_bytes(t3[1], D), rbd = gq_row_bytes(t3[2], I);
+    const uint8_t *pg = sl->p13, *pu = sl->p13 + (int64_t)I * rbg, *pd = sl->p2;
+    const int r16g = gq_r16_base(t3[0]) >= 0, r16u = gq_r16_base(t3[1]) >= 0, r16d = gq_r16_base(t3[2]) >= 0;
+    int bad = 0;
+    #pragma omp parallel
+    {
+        float *row = (float *)malloc((size_t)(D > I ? D : I) * sizeof(float));
+        #pragma omp for schedule(static)
+        for (int o = 0; o < 2 * I + D; o++) {
+            if (!row) { bad = 1; continue; }
+            int t, rc, cols, r16; const uint8_t *src; int64_t rb; float mul; uint16_t *dst; int lo;
+            if (o < I)          { t = t3[0]; src = pg; rb = rbg; r16 = r16g; lo = o;         cols = D; mul = gs; dst = w13 + (int64_t)o * D; }
+            else if (o < 2 * I) { t = t3[1]; src = pu; rb = rbu; r16 = r16u; lo = o - I;     cols = D; mul = us; dst = w13 + (int64_t)o * D; }
+            else                { t = t3[2]; src = pd; rb = rbd; r16 = r16d; lo = o - 2 * I; cols = I; mul = ds; dst = w2 + (int64_t)lo * I; }
+            if (!r16) {   /* backend_npu_rows.h: the vector unpack where it is exact, else the scalar path */
+                if (coli_npu_row_f16(t, src + (int64_t)lo * rb, cols, mul, dst, row)) bad = 1;
+                continue;
+            }
+            rc = gq_r16_dequant_row(t, src, lo, row, cols);
+            if (rc) { bad = 1; continue; }
+            if (mul != 1.f) for (int i = 0; i < cols; i++) row[i] *= mul;
+            coli_npu_f32_to_f16(row, dst, cols);
+        }
+        free(row);
+    }
+    if (bad) { fprintf(stderr, "[NPU] ggml types %d/%d/%d: rows could not be decoded\n", t3[0], t3[1], t3[2]); exit(1); }
+}
+
+typedef struct { int id, r0, n; const Slot *sl; } InkNpuJob;
+
+static void ink_npu_cpu_expert(Model *m, int layer, const Slot *e, const float *x, const int *rs, const float *rw,
+                               int n, float *out);
+static void ink_npu_check(Model *m, int layer, const InkNpuJob *j, const float *x, const int *rs, const float *y);
+
+/* the job's output rows times their combine weights into out, then the request is free.
+ * Its slot is still held (jobs complete before the next group acquires): a failed wait
+ * recomputes the rows on the CPU, so no row is ever lost. */
+static void ink_npu_finish(Model *m, int layer, const float *x, const InkNpuJob *j, const int *rs, const float *rw,
+                           float *out, ColiNpuStats *st) {
+    const int D = m->c.hidden;
+    const float *y = NULL;
+    double tw = now_s();
+    const int ok = coli_npu_lane_wait(g_npu, j->id, &y) == 0;
+    st->t_wait += now_s() - tw;
+    if (ok) {
+        ink_npu_check(m, layer, j, x, rs, y);
+        for (int r = 0; r < j->n; r++) {
+            float *os = out + (int64_t)rs[j->r0 + r] * D;
+            const float w = rw[j->r0 + r], *yr = y + (int64_t)r * D;
+            for (int d = 0; d < D; d++) os[d] += w * yr[d];
+        }
+    }
+    coli_npu_lane_release(g_npu, j->id);
+    if (!ok) {
+        const double tc = now_s();
+        ink_npu_cpu_expert(m, layer, j->sl, x, rs + j->r0, rw + j->r0, j->n, out);
+        st->t_cpu += now_s() - tc; st->cpu_rows += j->n;
+    }
+}
+
+/* One expert's rows on the CPU, all at once: gate/up, the softcapped SwiGLU, down, its down
+ * scale included: hb [n, D] (the caller's buffer). */
+static void ink_npu_cpu_rows(Model *m, int layer, const Slot *e, const float *x, const int *rs, int n, float *hb) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    const int *t3 = m->gx_h + 3 * layer;
+    float *xb = falloc(n * D), *gb = falloc(n * I), *ub = falloc(n * I);
+    for (int r = 0; r < n; r++) memcpy(xb + r * D, x + (int64_t)rs[r] * D, (size_t)D * sizeof(float));
+    ColiTensorView vg = { COLI_TENSOR_GGML, COLI_SCALE_NONE, e->p13, NULL, 0, 0, I, D, 1, (uint32_t)t3[0], NULL };
+    ColiTensorView vu = vg;
+    vu.data = e->p13 + I * gq_row_bytes(t3[0], D); vu.block_columns = (uint32_t)t3[1];
+    ColiTensorView vd = { COLI_TENSOR_GGML, COLI_SCALE_NONE, e->p2, NULL, 0, 0, D, I, 1, (uint32_t)t3[2], NULL };
+    if (coli_ggml_matmul2(gb, &vg, ub, &vu, xb, n)) { fprintf(stderr, "layer %d: GGUF expert gate/up failed\n", layer); exit(1); }
+    const Layer *ly = &m->L[layer];
+    if (ly->xgsc) {
+        const float gs = ly->xgsc[e->eid], us = ly->xusc[e->eid];
+        for (int64_t k = 0; k < n * I; k++) { gb[k] *= gs; ub[k] *= us; }
+    }
+    ink_glu(&m->c, gb, ub, n * I);
+    if (coli_ggml_matmul(hb, &vd, gb, n)) { fprintf(stderr, "layer %d: GGUF expert down failed\n", layer); exit(1); }
+    if (ly->xdsc) { const float ds = ly->xdsc[e->eid]; for (int64_t k = 0; k < n * D; k++) hb[k] *= ds; }
+    free(xb); free(gb); free(ub);
+}
+
+static void ink_npu_cpu_expert(Model *m, int layer, const Slot *e, const float *x, const int *rs, const float *rw,
+                               int n, float *out) {
+    const int64_t D = m->c.hidden;
+    float *hb = falloc(n * D);
+    ink_npu_cpu_rows(m, layer, e, x, rs, n, hb);
+    for (int r = 0; r < n; r++) {
+        float *os = out + (int64_t)rs[r] * D;
+        const float w = rw[r], *hr = hb + (int64_t)r * D;
+        for (int64_t d = 0; d < D; d++) os[d] += w * hr[d];
+    }
+    free(hb);
+}
+
+/* COLI_NPU_CHECK=N: the first N NPU jobs are also computed on the CPU (the engine's own block
+ * kernels, the same expert, the same rows) and the difference is printed. A measurement of
+ * the lane on the real weights, not a gate: the NPU's result is the one used. */
+static int g_npu_check = -1;
+static double g_npu_check_worst;
+static void ink_npu_check(Model *m, int layer, const InkNpuJob *j, const float *x, const int *rs, const float *y) {
+    if (g_npu_check < 0) { const char *v = getenv("COLI_NPU_CHECK"); g_npu_check = v ? atoi(v) : 0; }
+    if (g_npu_check <= 0) return;
+    g_npu_check--;
+    const int64_t D = m->c.hidden;
+    float *hb = falloc(j->n * D);
+    ink_npu_cpu_rows(m, layer, j->sl, x, rs + j->r0, j->n, hb);
+    double num = 0, den = 0, mx = 0;
+    for (int64_t k = 0; k < j->n * D; k++) {
+        const double d = (double)y[k] - hb[k];
+        num += d * d; den += (double)hb[k] * hb[k];
+        if (fabs(d) > mx) mx = fabs(d);
+    }
+    const double rel = sqrt(num / (den > 0 ? den : 1e-30));
+    if (rel > g_npu_check_worst) g_npu_check_worst = rel;
+    fprintf(stderr, "[NPU] check layer %d expert %d, %d rows: relative L2 %.3e, max |diff| %.3e (worst so far %.3e)\n",
+            layer, j->sl->eid, j->n, rel, mx, g_npu_check_worst);
+    free(hb);
+}
+
+static void ink_npu_moe(Model *m, int layer, const float *x, int S, float *out,
+                        const int *idx, const int *keff, const float *wgt) {
+    Cfg *c = &m->c;
+    const int D = c->hidden, K = c->topk, I = c->moe_inter, E = c->n_experts, ns = c->n_shared;
+    ColiNpuStats *st = coli_npu_lane_stats(g_npu);
+    const double t0 = now_s(), f0 = m->t_fill;
+    st->chunks++;
+    /* the chunk's pairs grouped by expert, each expert's rows in token order */
+    int *cnt = calloc((size_t)E, sizeof(int)), *off = malloc((size_t)(E + 1) * sizeof(int));
+    int *rs = malloc((size_t)S * K * sizeof(int)), *ex = malloc((size_t)E * sizeof(int));
+    float *rw = malloc((size_t)S * K * sizeof(float));
+    Slot **fill = malloc((size_t)E * sizeof(Slot *)), **use = malloc((size_t)E * sizeof(Slot *));
+    if (!cnt || !off || !rs || !ex || !rw || !fill || !use) { fprintf(stderr, "OOM ink_npu_moe\n"); exit(1); }
+    for (int s = 0; s < S; s++)
+        for (int kk = 0; kk < keff[s]; kk++) {
+            const int e = idx[(int64_t)s * K + kk];
+            cnt[e]++;
+            if (m->eusage && m->eusage[layer]) m->eusage[layer][e]++;
+        }
+    off[0] = 0;
+    int nex = 0;
+    for (int e = 0; e < E; e++) { off[e + 1] = off[e] + cnt[e]; if (cnt[e]) ex[nex++] = e; }
+    {
+        int *pos = malloc((size_t)E * sizeof(int));
+        memcpy(pos, off, (size_t)E * sizeof(int));
+        for (int s = 0; s < S; s++)
+            for (int kk = 0; kk < keff[s]; kk++) {
+                const int e = idx[(int64_t)s * K + kk], p = pos[e]++;
+                rs[p] = s; rw[p] = wgt[(int64_t)s * (K + ns) + kk];
+            }
+        free(pos);
+    }
+    const int minr = coli_npu_lane_min_rows(g_npu), maxr = coli_npu_lane_max_rows(g_npu);
+    InkNpuJob jobs[64]; int jh = 0, jn = 0;   /* in flight, oldest at jh */
+    const int rc = slot_round_cap(m, layer);
+    const int *t3 = m->gx_h + 3 * layer;
+    const Layer *ly = &m->L[layer];
+    for (int g0 = 0; g0 < nex; g0 += rc) {
+        const int ng = nex - g0 < rc ? nex - g0 : rc;
+        int nfill = 0;
+        for (int j = 0; j < ng; j++) {   /* acquire the group's experts; hits and misses as moe() counts them */
+            const int e = ex[g0 + j];
+            ehit_mark(m, layer, e);
+            Slot *sl = slot_find(m, layer, e);
+            if (sl) m->hits += cnt[e];
+            else { m->miss++; m->hits += cnt[e] - 1; sl = slot_acquire(m, layer, e); fill[nfill++] = sl; }
+            /* held until the group's jobs complete: slot_acquire evicts an expert the Vulkan tier
+             * holds before any LRU one (vkt_ram_first), so without this a later acquire of the
+             * same group could take a slot this group still needs. ng <= the round's room
+             * (cap - npin) leaves a victim for every acquire. 2 = this group's pin. */
+            if (!sl->pinned) sl->pinned = 2;
+            use[j] = sl;
+        }
+        if (nfill) { const double tf = now_s(); ink_fill_slots(m, layer, NULL, fill, nfill); m->t_fill += now_s() - tf; }
+        for (int j = 0; j < ng; j++) {
+            const int e = ex[g0 + j];
+            if (use[j]->eid != e) {
+                fprintf(stderr, "layer %d: cache served expert %d for requested expert %d\n", layer, use[j]->eid, e);
+                exit(1);
+            }
+        }
+        for (int j = 0; j < ng; j++) {
+            const int e = ex[g0 + j], n = cnt[e];
+            const Slot *sl = use[j];
+            if (!coli_npu_lane_ok(g_npu) || n < minr) {
+                const double tc = now_s();
+                ink_npu_cpu_expert(m, layer, sl, x, rs + off[e], rw + off[e], n, out);
+                st->t_cpu += now_s() - tc; st->cpu_experts++; st->cpu_rows += n;
+                continue;
+            }
+            for (int r0 = 0; r0 < n; ) {
+                const int nr = n - r0 < maxr ? n - r0 : maxr;
+                ColiNpuSlot q; int id;
+                while ((id = coli_npu_lane_acquire(g_npu, nr, &q)) == -2 && jn > 0) {
+                    ink_npu_finish(m, layer, x, &jobs[jh], rs, rw, out, st); jh = (jh + 1) % 64; jn--;
+                }
+                if (id < 0) {   /* the lane failed (it said so): these rows on the CPU */
+                    const double tc = now_s();
+                    ink_npu_cpu_expert(m, layer, sl, x, rs + off[e] + r0, rw + off[e] + r0, n - r0, out);
+                    st->t_cpu += now_s() - tc; st->cpu_experts++; st->cpu_rows += n - r0;
+                    break;
+                }
+                const double td = now_s();
+                for (int r = 0; r < nr; r++)
+                    memcpy(q.x + (int64_t)r * D, x + (int64_t)rs[off[e] + r0 + r] * D, (size_t)D * sizeof(float));
+                const float gs = ly->xgsc ? ly->xgsc[e] : 1.f, us = ly->xusc ? ly->xusc[e] : 1.f,
+                            ds = ly->xdsc ? ly->xdsc[e] : 1.f;
+                /* every request owns its weight buffers: the expert's rows decoded into this one */
+                ink_npu_expert_f16(t3, sl, I, D, gs, us, ds, q.w13, q.w2);
+                st->t_decode += now_s() - td;
+                if (coli_npu_lane_submit(g_npu, id)) {
+                    coli_npu_lane_release(g_npu, id);
+                    const double tc = now_s();
+                    ink_npu_cpu_expert(m, layer, sl, x, rs + off[e] + r0, rw + off[e] + r0, n - r0, out);
+                    st->t_cpu += now_s() - tc; st->cpu_experts++; st->cpu_rows += n - r0;
+                    break;
+                }
+                InkNpuJob *jb = &jobs[(jh + jn) % 64];
+                jb->id = id; jb->sl = sl; jb->r0 = off[e] + r0; jb->n = nr; jn++;
+                st->experts += (r0 == 0); st->rows += nr; st->pad_rows += q.rows - nr;
+                r0 += nr;
+                if (jn == 64) { ink_npu_finish(m, layer, x, &jobs[jh], rs, rw, out, st); jh = (jh + 1) % 64; jn--; }
+            }
+        }
+        /* the group's jobs complete while its slots are still held (the next group may evict them) */
+        while (jn > 0) { ink_npu_finish(m, layer, x, &jobs[jh], rs, rw, out, st); jh = (jh + 1) % 64; jn--; }
+        for (int j = 0; j < ng; j++) if (use[j]->pinned == 2) use[j]->pinned = 0;
+    }
+    st->t_total += now_s() - t0;
+    m->t_expert += now_s() - t0 - (m->t_fill - f0);
+    free(cnt); free(off); free(rs); free(ex); free(rw); free(fill); free(use);
+}
+#else
+/* A build without the lane still answers an explicit request rather than ignoring it. */
+static void ink_npu_absent(void) {
+    const char *r = getenv("COLI_NPU");
+    if (r && *r && strcmp(r, "0"))
+        fprintf(stderr, "[NPU] requested, but this build has no NPU support (make NPU=1): continuing on the normal path\n");
 }
 #endif
 
@@ -3521,8 +3980,19 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     m->ereq += (int64_t)S * K;
     m->euse += keff_sum;
     if (shw) for (int s = 0; s < S; s++) for (int j = 0; j < ns; j++) shw[(int64_t)j*S + s] = wgt[(int64_t)s*(K+ns) + K + j];
+#ifdef COLI_NPU
+    if (!g_npu_tried) ink_npu_start(m);
+    if (g_npu && coli_npu_lane_ok(g_npu) && S >= g_npu_min_s && ns == 0) {   /* a prompt chunk: expert by expert */
+        ink_npu_moe(m, layer, x, S, out, idx, keff, wgt);
+        if (!lg_in) free(logits);
+        free(idx); free(keff); free(wgt); free(use); free(fill); free(fl); free(fresh);
+        return;
+    }
+#endif
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (XT(ready)()) {   /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe) */
+    /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe); on Metal a prompt's chunks only
+     * (vkt_takes): a decode step on the tier's batch ran 2.3 tok/s on Inkling-2-Mini where the CPU's path below ran 3.0 */
+    if (XT(ready)() && XT(takes)(S)) {
         ink_vk_moe(m, l, layer, x, S, out, idx, keff, wgt, shw != NULL);
         if (!lg_in) free(logits);
         free(idx); free(keff); free(wgt); free(use); free(fill); free(fl); free(fresh);
@@ -3988,6 +4458,7 @@ static void ink_pin_state_restore(Model *m, const InkPinState *st){
 static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
                       const uint8_t *dmel, int naud) {
     Cfg *c = &m->c; int D = c->hidden;
+    m->cand_n = 0;
     float *x = falloc((int64_t)S*D);
     float *arow = (dmel && naud > 0) ? falloc(D) : NULL;
     int aidx = 0, used_img = 0;
@@ -4104,7 +4575,7 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
         free(normed); free(logits);
     }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (chain_logit) { free(x); free(last); return chain_logit; }   /* the chain's last frame ran the head */
+    if (chain_logit) { free(x); free(last); free(logit); return chain_logit; }   /* the chain's last frame ran the head */
 #endif
     rmsnorm_row(last, x + (int64_t)(S-1)*D, m->final_norm, D, c->eps);
     for (int d = 0; d < D; d++) last[d] /= c->mup;
@@ -4388,6 +4859,9 @@ static void generate_stream(Model *m, Tok *T, const char *prompt, int n_new,
     printf("[phases] fill %.1fs | expert-mm %.1fs | shared %.1fs | attn %.1fs | other %.1fs\n",
            m->t_fill, m->t_expert, m->t_shared, m->t_attn,
            wall - m->t_fill - m->t_expert - m->t_shared - m->t_attn);
+#ifdef COLI_NPU
+    fflush(stdout); ink_npu_report(m, "run");
+#endif
 #ifdef COLI_VULKAN
     fflush(stdout); ink_vk_report(); ink_vk_tier_report(m, "run"); inkc_report(m);
 #elif defined(COLI_CUDA)
@@ -4421,26 +4895,96 @@ static int pi_desc(const void *a, const void *b) {
     float d = ((const PI*)b)->p - ((const PI*)a)->p;
     return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
+static double ink_nucleus_mass(const PI *rank, int count, double cut, int *kept) {
+    double mass = 0;
+    *kept = 0;
+    while (*kept < count && mass < cut) {
+        mass += rank[*kept].p;
+        (*kept)++;
+    }
+    return mass;
+}
+
 static int sample_logits(const float *logit, int n, float temp, float top_p) {
     coli_logit_dump(logit, n);
     int best = 0;
     for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
     if (temp <= 0.f) return best;
     PI *c = malloc((size_t)n * sizeof(PI));
-    double sum = 0;
+    const float head_min = 1e-6f;
+    double sum = 0, head_mass = 0;
+    int head_count = 0;
     for (int i = 0; i < n; i++) {
         c[i].p = expf((logit[i] - logit[best]) / temp);
         c[i].i = i; sum += c[i].p;
+        if (c[i].p >= head_min) {
+            head_mass += c[i].p;
+            head_count++;
+        }
     }
-    qsort(c, n, sizeof(PI), pi_desc);
     double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
-    double acc = 0; int k = 0;
-    while (k < n && acc < cut) acc += c[k++].p;
+    PI *rank = c;
+    int count = n;
+    /* Skip the shortcut when a fallback would repeat most of the sort. */
+    if (cut < sum && head_mass >= cut && head_count <= n / 4) {
+        /* Every omitted weight is smaller than each candidate. Keep the
+         * original order available in case we need the full sort. */
+        PI *head = malloc((size_t)head_count * sizeof(PI));
+        if (head) {
+            count = 0;
+            for (int i = 0; i < n; i++)
+                if (c[i].p >= head_min) head[count++] = c[i];
+            rank = head;
+        }
+    }
+    int k;
+    qsort(rank, count, sizeof(PI), pi_desc);
+    double acc = ink_nucleus_mass(rank, count, cut, &k);
+    if (rank != c) {
+        int tied = 0;
+        for (int i = 1; i < count && i <= k; i++) {
+            if (rank[i].p == rank[i - 1].p) {
+                tied = 1;
+                break;
+            }
+        }
+        /* The full qsort may order equal weights differently. Use it to
+         * preserve seeded draws across ties or a rounded-down prefix. */
+        if (tied || acc < cut) {
+            free(rank);
+            rank = c;
+            qsort(rank, n, sizeof(PI), pi_desc);
+            acc = ink_nucleus_mass(rank, n, cut, &k);
+        }
+    }
     double r = rng_next() * acc, run = 0;
-    int pick = c[0].i;
-    for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
+    int pick = rank[0].i;
+    for (int i = 0; i < k; i++) { run += rank[i].p; if (run >= r) { pick = rank[i].i; break; } }
+    if (rank != c) free(rank);
     free(c);
     return pick;
+}
+
+/* sample_logits over the forward's top 128 (Model.cand_*), as the reference engine's sampler takes its head's candidates:
+ * the greedy pick the same id (the largest, of two equal the lower id); a temperature's draw over them alone */
+static int sample_cands(const Model *m, float temp, float top_p) {
+    const int n = m->cand_n;
+    if (temp <= 0.f || n < 2) return m->cand_i[0];
+    double p[128], sum = 0;
+    for (int i = 0; i < n; i++) { p[i] = expf((m->cand_v[i] - m->cand_v[0]) / temp); sum += p[i]; }
+    double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
+    double acc = 0; int k = 0;
+    while (k < n && acc < cut) acc += p[k++];
+    double r = rng_next() * acc, run = 0;
+    int pick = m->cand_i[0];
+    for (int i = 0; i < k; i++) { run += p[i]; if (run >= r) { pick = m->cand_i[i]; break; } }
+    return pick;
+}
+/* whether a decode step may take the candidates: COLI_INK2_TOPK (on), no logprobs, no repeat penalty, no logit dump */
+static int ink_cand_ok(int logprobs, float rep) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_TOPK"); on = !(e && *e == '0') && !getenv("COLI_LOGIT_DUMP"); }
+    return on && logprobs <= 0 && rep <= 1.f;
 }
 
 /* REP_PEN, or the engine's default: 1.1 for Inkling, off for Inkling-2. Its tool calls repeat the
@@ -4527,7 +5071,8 @@ static void ink_image_attach(SReq *q) {
 }
 
 /* read one control line (+ payload for SUBMIT). cur_id: request in flight;
- * returns 1 if that request was cancelled, 0 otherwise, -1 on stdin EOF. */
+ * returns 1 if that request was cancelled, 2 if it was stopped (a STOP: the
+ * turn ends through DONE), 0 otherwise, -1 on stdin EOF. */
 static int serve_read_cmd(FILE *input, FILE *output, const char *cur_id) {
     ColiServeCommand command;
     ColiServeReadResult result=coli_serve_read_command(input,&inkling_wire,&command);
@@ -4561,7 +5106,8 @@ static int serve_read_cmd(FILE *input, FILE *output, const char *cur_id) {
         coli_serve_command_dispose(&command); return matched;
     }
     if(command.kind==COLI_SERVE_COMMAND_STOP){
-        coli_serve_command_dispose(&command); return 0;
+        int matched=cur_id&&!strcmp(command.id,cur_id);
+        coli_serve_command_dispose(&command); return matched?2:0;
     }
     if(command.kind==COLI_SERVE_COMMAND_IMAGE){ ink_image_hold(&command); coli_serve_command_dispose(&command); return 0; }
     if(command.kind==COLI_SERVE_COMMAND_SUBMIT){
@@ -4604,21 +5150,22 @@ static void serve_hits(Model *m) {
     fflush(stdout); free(hex); free(bm);
 }
 
-/* When a request's prefill began, and the counters then: DONE and PROF report its share. */
-typedef struct { double t0, f0, e0, s0, a0; uint64_t h0, m0; } InkReqClock;
+/* When a request's prefill began, and the counters then: DONE and PROF report its share.
+ * d0: when its decode began, DONE's tok_s being the decode rate. */
+typedef struct { double t0, f0, e0, s0, a0, d0; uint64_t h0, m0; int cached_tokens; } InkReqClock;
 
 /* A request's prompt into the state the Model holds: its tokens and audio, the
  * budget, the prefix reuse and the photos, the prefill and its read-out. 1 with the
  * prompt's ids and the logits after it; 0 when the request ended here, its ERROR
  * written. serve_one and serve_mux start every request here. */
-/* A lone request's prompt reads its CANCEL between two layers of the CPU's path
- * (prompt_break.h), with the reader its decode loop uses. The multiplexed loop owns its
- * command stream and reads it between steps. */
+/* A lone request's prompt reads its CANCEL or STOP between two layers of the CPU's path
+ * (prompt_break.h), with the reader its decode loop uses: control 1 CANCEL, 2 STOP. The
+ * multiplexed loop owns its command stream and reads it between steps. */
 static int ink_prompt_poll(ColiPromptBreak *b) {
     while (!b->control && !b->eof && coli_stdin_readable()) {
         int r = serve_read_cmd(stdin, stdout, b->id);
         if (r < 0) b->eof = 1;   /* as the decode loop: it stops at its next read */
-        else if (r > 0) b->control = 1;
+        else if (r > 0) b->control = r;
     }
     return b->control;
 }
@@ -4704,6 +5251,7 @@ static int ink_ps_on(void) {
 }
 /* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
 static size_t ink_ps_plan(void) { ink_ps_on(); return g_ink_ps.on ? g_ink_ps.budget : 0; }
+static void ink_ps_cap(size_t b) { if (g_ink_ps.on && b < g_ink_ps.budget) g_ink_ps.budget = b; }
 /* the global layers' K and V rows, head by head */
 static int ink_ps_parts(Model *m, ColiPsPart *parts) {
     Cfg *c = &m->c; int n = 0;
@@ -4954,6 +5502,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
     if (!reuse) state_reset(m);
     clk->t0 = now_s();
     clk->h0 = m->hits; clk->m0 = m->miss;
+    clk->cached_tokens = reuse;
     /* per-turn phase snapshot for the PROF line (timers accumulate globally) */
     clk->f0 = m->t_fill; clk->e0 = m->t_expert; clk->s0 = m->t_shared; clk->a0 = m->t_attn;
     /* `reuse` is the ABSOLUTE position of the first fresh token: attention and
@@ -5005,12 +5554,22 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
          * part of this prompt, so the state starts over and the next request reads its prompt
          * whole; between two segments it is the prompt read so far */
         if (!whole_steps) state_reset(m);
-        coli_prompt_break_log(1, whole_steps ? m->kvp.len : 0, np);
+        coli_prompt_break_log(brk.control != 2, whole_steps ? m->kvp.len : 0, np);
         g_echo_k = 0; g_echo_id = NULL;
-        coli_serve_write_error(stdout, q->id, "CANCELLED");
+        if (brk.control == 2) {   /* a STOP ends the turn through DONE, as in the decode loop */
+            ColiServeDone done = {0, 0.0, 0.0, rss_gb(), np, 0};
+            coli_serve_write_done(stdout, q->id, &done);
+        } else coli_serve_write_error(stdout, q->id, "CANCELLED");
         free(ids);
         return 0;
     }
+    if (getenv("INK_PROMPT_LOG")) {   /* the prompt's time by phase (the timers since the turn's start) */
+        fprintf(stderr, "[ink2] prompt %d rows (%d reused): %.3f s | experts from the file %.3f | routed experts %.3f | shared %.3f | attention %.3f\n",
+                np - reuse, reuse, now_s() - clk->t0, m->t_fill - clk->f0, m->t_expert - clk->e0, m->t_shared - clk->s0, m->t_attn - clk->a0);
+        fflush(stderr);
+    }
+    if (ps_plain && ink_ps_on() && m->kv_len == np && np - reuse >= g_ink_ps.B)
+        ink_ps_save(m, ids, np);   /* the prompt's end: the next turn resumes here when its history drops this turn's reasoning */
     if (q->pin && logit && !media) {
         coli_pin_pool_init(&g_pins, c->unpad_vocab);
         ColiPin *k = coli_pin_store(&g_pins, ids, np, logit);
@@ -5022,6 +5581,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         }
     }
     g_echo_k = 0; g_echo_id = NULL;   /* la lettura riguarda il prefill, non la decodifica */
+    clk->d0 = now_s();
     *ids_out = ids; *np_out = np; *logit_out = logit;
     return 1;
 }
@@ -5056,7 +5616,7 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
                 while (coli_stdin_readable()) {
                     int r = serve_read_cmd(stdin, stdout, q->id);
                     if (r < 0) { free(ids); return -1; }
-                    if (r > 0) { cancelled = 1; limited = 0; }
+                    if (r > 0) { cancelled = 1; limited = 0; }   /* CANCEL (1) or STOP (2): DONE either way */
                 }
                 if (cancelled || gen >= q->max_tok) stop = 1;
             }
@@ -5066,8 +5626,12 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         }
     } else
     for (int s = 0; s < q->max_tok && !cancelled; s++) {
-        apply_rep_penalty(logit, c->unpad_vocab, hist, nhist, rep);
-        int tk = sample_logits(logit, c->unpad_vocab, q->temp, q->top_p);
+        int tk;
+        if (m->cand_n > 0) tk = sample_cands(m, q->temp, q->top_p);   /* the forward's top 128 (ink_cand_ok) */
+        else {
+            apply_rep_penalty(logit, c->unpad_vocab, hist, nhist, rep);
+            tk = sample_logits(logit, c->unpad_vocab, q->temp, q->top_p);
+        }
         char lptail[1024]; lptail[0] = 0;
         if (q->logprobs > 0) coli_logprob_tail(lptail, sizeof lptail, logit, c->unpad_vocab, tk, q->logprobs);
         free(logit); logit = NULL;
@@ -5081,18 +5645,20 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         while (coli_stdin_readable()) {
             int r = serve_read_cmd(stdin, stdout, q->id);
             if (r < 0) { free(ids); return -1; }
-            if (r > 0) { cancelled = 1; limited = 0; }
+            if (r > 0) { cancelled = 1; limited = 0; }   /* CANCEL (1) or STOP (2): DONE either way */
         }
         if (cancelled || s == q->max_tok - 1) break;
+        m->cand_req = ink_cand_ok(q->logprobs, rep);
         logit = step(m, &tk, 1, len - 1, NULL); forwards++;
+        m->cand_req = 0;
     }
     free(logit);
-    double dt = now_s() - t0;
+    const double now = now_s(), dt = now - t0, dec = now - clk.d0;   /* the turn; its decode, for tok_s */
     double tot = (double)(m->hits - h0 + m->miss - m0);
-    ColiServeDone done={gen,dt>0?gen/dt:0.0,
+    ColiServeDone done={gen,dec>0?gen/dec:0.0,
                         tot?100.0*(m->hits-h0)/tot:0.0,rss_gb(),np,limited};
     char done_line[256];
-    int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),q->id,&done);
+    int done_bytes=coli_serve_format_done_cached(done_line,sizeof(done_line),q->id,&done,clk.cached_tokens);
     if(done_bytes>0) fwrite(done_line,1,(size_t)done_bytes,stdout);
     /* PROF: per-turn phase timings for the dashboard (gateway schema — we map
      * expert_wait -> shared-expert compute, lm_head folded into 0). */
@@ -5106,6 +5672,9 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         const int least = mn && atoi(mn) > 0 ? atoi(mn) : 1024;
         if (m->kv_len >= least && m->kvp.len == m->kv_len) ink_ps_save(m, m->kvp.fed, m->kv_len);
     }
+#ifdef COLI_NPU
+    ink_npu_report(m, "turn");
+#endif
 #ifdef COLI_VULKAN
     ink_vk_report(); ink_vk_tier_report(m, "turn"); inkc_report(m);
 #elif defined(COLI_CUDA)
@@ -5171,13 +5740,15 @@ static void serve_hwinfo(Model *m) {
 
 static void serve_tiers_emap(Model *m) {
     Cfg *c = &m->c; int E = c->n_experts;
-    int nsp = 0, filled = 0;
-    for (int i = 0; i < c->n_layers; i++) if (c->sparse[i]) { nsp++; filled += m->cache[i].n; }
+    int nsp = 0;
+    for (int i = 0; i < c->n_layers; i++) if (c->sparse[i]) nsp++;
     int64_t I = c->moe_inter, D = c->hidden;
     int64_t slotb = m->xq ? m->rb13*2*I + m->rb2*D + (m->ns13+m->ns2)*4
                   : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
-    printf("TIERS 0 %d %d 0.00 %.2f\n", filled, nsp*E - filled, filled*(double)slotb/1e9);
-    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=Vulkan device)<<6 | heat(6b: log2 usage) */
+    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=the CUDA or Vulkan device)<<6 | heat(6b: log2 usage).
+     * TIERS counts the same tiers, an expert once: one in the device's memory is a VRAM expert even while the
+     * RAM cache still holds its copy (the cache gives such slots up first, XT(ram_first)). */
+    int tiers[3] = {0, 0, 0};
     char *hex = malloc((size_t)nsp*E*2 + 1); int w = 0;
     for (int i = 0; i < c->n_layers; i++) {
         if (!c->sparse[i]) continue;
@@ -5185,15 +5756,23 @@ static void serve_tiers_emap(Model *m) {
             Slot *resident = slot_indexed(m, i, e);
             int tier = resident && resident->filled;
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) tier = 2;   /* on the device */
+            int held = XT(map_tier)(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) tier = held;
 #endif
+            tiers[tier]++;
             uint32_t u = m->eusage[i] ? m->eusage[i][e] : 0;
             int heat = 0; while (u) { heat++; u >>= 1; } if (heat > 63) heat = 63;
             int b = (tier << 6) | heat;
-            hex[w++] = "0123456789abcdef"[b >> 4];
-            hex[w++] = "0123456789abcdef"[b & 15];
+            if (hex) {
+                hex[w++] = "0123456789abcdef"[b >> 4];
+                hex[w++] = "0123456789abcdef"[b & 15];
+            }
         }
     }
+    /* the device holds an expert's bytes as the RAM cache's slot does (the file's codes) */
+    printf("TIERS %d %d %d %.2f %.2f\n", tiers[2], tiers[1], tiers[0],
+           tiers[2]*(double)slotb/1e9, tiers[1]*(double)slotb/1e9);
+    if (!hex) { fflush(stdout); return; }
     hex[w] = 0;
     printf("EMAP %d %d %s\n", nsp, E, hex);
     fflush(stdout); free(hex);
@@ -5206,11 +5785,11 @@ static void serve_tiers_emap(Model *m) {
  * picks the next token of each active request and runs one forward over a row of
  * each (ink_step_rows): the matrices and the experts are read once for all of them.
  * A request's frames are a lone request's; they interleave by id. As alone, CANCEL
- * ends a request with DONE and STOP is not read. */
+ * and STOP end a request with DONE. */
 
 typedef struct {
     SReq q;
-    int active, cancel, limited, forwards;
+    int active, cancel, stop, limited, forwards;
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads */
     int hist[128], nhist;       /* the repetition penalty's history, as serve_one keeps it */
@@ -5246,13 +5825,13 @@ static int ink_mux_room(Model *m, int slot) {
 static void ink_mux_finish(Model *m, InkMuxReq *r) {
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0;
     if (g_ink_mux_busy && r->slot >= 0 && r->slot < g_ink_mux_slots) g_ink_mux_busy[r->slot] = 0;   /* its place may go to a waiting one */
-    if (r->cancel) r->limited = 0;
-    double dt = now_s() - r->clk.t0;
+    if (r->cancel || r->stop) r->limited = 0;
+    const double now = now_s(), dt = now - r->clk.t0, dec = now - r->clk.d0;
     double tot = (double)(m->hits - r->clk.h0 + m->miss - r->clk.m0);
-    ColiServeDone done = {r->gen, dt > 0 ? r->gen/dt : 0.0,
+    ColiServeDone done = {r->gen, dec > 0 ? r->gen/dec : 0.0,
                           tot ? 100.0*(m->hits - r->clk.h0)/tot : 0.0, rss_gb(), r->np, r->limited};
     char done_line[256];
-    int done_bytes = coli_serve_format_done(done_line, sizeof(done_line), r->q.id, &done);
+    int done_bytes = coli_serve_format_done_cached(done_line, sizeof(done_line), r->q.id, &done, r->clk.cached_tokens);
     if (done_bytes > 0) fwrite(done_line, 1, (size_t)done_bytes, stdout);
     printf("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %d\n", dt, r->np, r->gen,
            m->t_fill - r->clk.f0, m->t_shared - r->clk.s0, m->t_expert - r->clk.e0, m->t_attn - r->clk.a0,
@@ -5265,7 +5844,7 @@ static void ink_mux_finish(Model *m, InkMuxReq *r) {
  * with the token when the request goes on, 0 when it ended. */
 static int ink_mux_pick(Model *m, Tok *T, InkMuxReq *r, float rep, int *tk_out) {
     Cfg *c = &m->c;
-    if (r->cancel || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
+    if (r->cancel || r->stop || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
     apply_rep_penalty(r->lo, c->unpad_vocab, r->hist, r->nhist, rep);
     int tk = sample_logits(r->lo, c->unpad_vocab, r->q.temp, r->q.top_p);
     char lptail[1024]; lptail[0] = 0;
@@ -5333,7 +5912,9 @@ static void serve_mux(Model *m, Tok *T) {
                 if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
                 coli_serve_command_dispose(&command);
             } else if (result == COLI_SERVE_READ_OK) {
-                if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
+                if (command.kind == COLI_SERVE_COMMAND_STOP) {   /* a waiting request has no text a stop could match */
+                    for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].stop = 1;
+                } else if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
                     for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].cancel = 1;
                     for (int i = 0; i < n; i++) if (rq[i].waiting && !strcmp(rq[i].q.id, command.id)) {   /* before it started */
                         coli_serve_write_error(stdout, rq[i].q.id, "CANCELLED");
@@ -5462,6 +6043,7 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 
 #ifndef INKLING_NO_MAIN
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     /* OpenMP hot-thread tuning, same trick (and rationale) as glm.c: the
      * per-expert matmul regions are tiny and back-to-back; the default passive
      * wait policy parks the team between regions and re-wake latency dominates.
@@ -5489,7 +6071,8 @@ int main(int argc, char **argv) {
         setenv("OMP_WAIT_POLICY","active",0);
         setenv("GOMP_SPINCOUNT","200000",0);
         setenv("OMP_PROC_BIND","close",0);
-        setenv("OMP_PLACES","cores",0);        /* a place per core, not per SMT thread (see colibri.c) */
+        { char places[4096];   /* a place per core, the performance cores first (coli_omp_places) */
+          setenv("OMP_PLACES", coli_omp_places(places, sizeof places), 0); }
         setenv("OMP_DYNAMIC","FALSE",0);
         setenv("COLI_OMP_TUNED","1",1);
 #ifdef __linux__
@@ -5608,6 +6191,11 @@ int main(int argc, char **argv) {
         }
         Model m; model_init(&m, snap, cap, bits);
         pins_load(&m, snap);
+#ifdef COLI_NPU
+        ink_npu_start(&m);       /* compile (or load from the cache) before the first request */
+#else
+        ink_npu_absent();
+#endif
 #ifdef COLI_VULKAN
         ink_vk_tier_start(&m);   /* after the history: the warm start reads it */
         inkc_start(&m);          /* COLI_VK_CHAIN, after the tier */
@@ -5637,6 +6225,11 @@ int main(int argc, char **argv) {
                m.c.n_layers, m.gx ? "GGUF" : m.xg64 ? "container (int4 g64)" : m.xq ? "container" : bits ? "int" : "f32",
                m.cache[0].cap);
         pins_load(&m, snap);
+#ifdef COLI_NPU
+        ink_npu_start(&m);
+#else
+        ink_npu_absent();
+#endif
 #ifdef COLI_VULKAN
         ink_vk_tier_start(&m);
         inkc_start(&m);          /* COLI_VK_CHAIN, after the tier */
@@ -5853,6 +6446,7 @@ static void inkling_segment_model_destroy(InklingSegmentEngine *engine) {
         if (model->xq && cache->cap > 0 && cache->slots) {
             free(cache->slots[0].p13);
             free(cache->slots[0].s13);
+            free(cache->grow_w); free(cache->grow_s);
         } else if (cache->slots) {
             for (int slot = 0; slot < cache->cap; slot++) {
                 free(cache->slots[slot].q13); free(cache->slots[slot].q2);

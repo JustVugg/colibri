@@ -1494,6 +1494,10 @@ static void promote_case(void) {
         vkt_put_done();
         unsigned m0 = dev_mask(0), m1 = dev_mask(1);
         CHECK(m0 == 3u && m1 == 3u, "promote: the warm start's device set is %#x / %#x, not the history's 0 and 1", m0, m1);
+        /* the dashboard's tiers: the device's four in VRAM, the host pool's in RAM */
+        int map[3] = {0}, mapped = 1;
+        for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) { int v = vkt_map_tier(l, e); map[v]++; mapped &= v == (e < 2 ? 2 : 1); }
+        CHECK(mapped, "promote: the dashboard has %d experts in VRAM and %d in RAM, not 4 and %d", map[2], map[1], L * E - 4);
         /* phase A: batch steps on experts 5..9 (5 and 6 the hottest) */
         Books bk = {0, 0}; double worst = 0;
         int idx[8 * K]; float w[8 * K];
@@ -1675,7 +1679,9 @@ static void host_pairs_case(double tol) {
         printf("  %-16s %d pairs of %d experts: grouped %s one by one, worst relative error %.2e against the float reference\n",
                nm[c], NP, NE, diff ? "DIFFERS from" : "the same bits as", worst);
         CHECK(!diff, "host pairs %s: the grouped pairs are not the bits of each on its own", nm[c]);
-        CHECK(worst < (ty[c][0] == -12 && tol > 1e-5 ? 1e-5 : tol), "host pairs %s: relative error %.3g", nm[c], worst);
+        /* FP8: the float form only; IQ2_XXS: the Q8_K dot (COLI_VK_HOST_Q8K, on), the integer form's error whichever form */
+        const double tc = ty[c][0] == -12 && tol > 1e-5 ? 1e-5 : ty[c][0] == GQ_IQ2_XXS && tol < 5e-2 ? 5e-2 : tol;
+        CHECK(worst < tc, "host pairs %s: relative error %.3g", nm[c], worst);
         free(x); free(gs); free(hs); free(all); free(one); free(hr);
         for (int e = 0; e < NE; e++) { mat_free(&xe[e].g); mat_free(&xe[e].u); mat_free(&xe[e].d); }
     }

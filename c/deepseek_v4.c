@@ -3399,7 +3399,7 @@ static double v4_attn_prof_now(void) {
  * cached arena per slot amortizes them to zero; explicit memset keeps the old
  * calloc semantics where the algorithm may read before writing. */
 static void *v4_attn_scratch(int slot, size_t bytes, int zero) {
-    enum { V4_ATTN_SCRATCH_SLOTS = 24 };
+    enum { V4_ATTN_SCRATCH_SLOTS = 27 };
     static void *arena[V4_ATTN_SCRATCH_SLOTS];
     static size_t capacity[V4_ATTN_SCRATCH_SLOTS];
     if (slot < 0 || slot >= V4_ATTN_SCRATCH_SLOTS || !bytes) return NULL;
@@ -3410,6 +3410,54 @@ static void *v4_attn_scratch(int slot, size_t bytes, int zero) {
     }
     if (arena[slot] && zero) memset(arena[slot], 0, bytes);
     return arena[slot];
+}
+
+/* V4_PREFILL_CHAIN (opt-in): a prompt chunk's attention after the indexer as
+ * one device chain (coli_v4_gpu_attention_prefill_chain): the normalized
+ * query ranks go up once and the outputs come down once. The query's
+ * projection, norm and RoPE, the attention, the inverse RoPE and wo run on
+ * the card; the query no longer comes down for its norm and RoPE and goes up
+ * again, nor the attended for its inverse RoPE. 1: on; 2: verify (the chain
+ * runs beside the host's path and every output is compared, "pfchain" lines;
+ * the host's outputs are kept). */
+static int v4_prefill_chain_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("V4_PREFILL_CHAIN");
+        mode = e && *e ? atoi(e) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
+}
+/* the prompt chunk's query on the host (wq_b, bf16 round, per-head rmsnorm,
+ * RoPE): what the chain does on the card, for a chunk it declined */
+static int v4_prefill_q_host(float *q, const ColiTensorView *wq_b, const float *qa, int batch,
+                             int heads, int head_dim, int rope_dim, float eps,
+                             const float *cosines, const float *sines) {
+    size_t q_width = (size_t)heads * head_dim;
+    size_t rope_pairs = (size_t)rope_dim / 2;
+    int result = coli_fp8_matmul_batch_ref(q, wq_b, qa, batch);
+    if (!result) coli_bf16_round_array(q, (size_t)batch * q_width);
+    for (int item = 0; !result && item < batch; item++)
+        for (int head = 0; head < heads; head++) {
+            float *values = q + (size_t)item * q_width + (size_t)head * head_dim;
+            float square = 0.0f;
+            for (int i = 0; i < head_dim; i++) square += values[i] * values[i];
+            float scale = 1.0f / sqrtf(square / head_dim + eps);
+            for (int i = 0; i < head_dim; i++)
+                values[i] = coli_bf16_round(values[i] * scale);
+        }
+    for (int item = 0; !result && item < batch; item++) {
+        const float *item_cos = cosines + (size_t)item * rope_pairs;
+        const float *item_sin = sines + (size_t)item * rope_pairs;
+        float *item_q = q + (size_t)item * q_width;
+        for (int head = 0; head < heads; head++) {
+            float *rope = item_q + (size_t)head * head_dim + head_dim - rope_dim;
+            coli_v4_rope_apply(rope, 1, rope_dim, item_cos, item_sin, 0);
+            coli_bf16_round_array(rope, (size_t)rope_dim);
+        }
+    }
+    return result;
 }
 
 int coli_v4_attention_window_batch_ref(
@@ -3457,7 +3505,8 @@ int coli_v4_attention_window_batch_ref(
 
     double prof_t = v4_attn_prof_enabled() ? v4_attn_prof_now() : 0.0;
     double prof_qa = 0, prof_comp = 0, prof_idx = 0, prof_qb = 0,
-           prof_kv = 0, prof_rope = 0, prof_attn = 0, prof_wo = 0;
+           prof_kv = 0, prof_rope = 0, prof_attn = 0, prof_wo = 0,
+           prof_sync = 0, prof_chain = 0, prof_adv = 0;   /* parts of attn */
 #define V4_ATTN_PROF_MARK(slot) do { if (prof_t) { \
         double _now = v4_attn_prof_now(); (slot) += _now - prof_t; \
         prof_t = _now; } } while (0)
@@ -3559,6 +3608,48 @@ int coli_v4_attention_window_batch_ref(
         const char *env = getenv("V4_IDX_BATCH");
         idx_batch = !(env && *env == '0');
     }
+    /* V4_COMP_BATCH (opt-in): the chunk's compressor advances at once (the
+     * attention's and the indexer's), from the batched projections; the
+     * per-item loop below then only commits each emit. 2 = verify: the batch
+     * runs on a copy of the attention compressor and every emit and the final
+     * state are compared with the per-token walk, which stays the real path
+     * (compbatch lines). */
+    static int comp_batch = -1;
+    if (comp_batch < 0) {
+        const char *env = getenv("V4_COMP_BATCH");
+        comp_batch = env && *env ? atoi(env) : 0;
+        if (comp_batch < 0 || comp_batch > 2) comp_batch = 0;
+    }
+    float *comp_emits = NULL;
+    int *idx_counts = NULL;
+    int comp_e = 0, comp_nemit = -1;
+    ColiDeepSeekV4CompressorState *comp_check = NULL;
+    if (!result && weights->plan.compression_ratio && comp_kv_proj && comp_batch) {
+        result = prepare_compressed_state(state, weights, config, error, error_size);
+        if (!result && state->compressor) {
+            int cap = batch / 4 + 2;
+            comp_emits = v4_attn_scratch(25, (size_t)cap * head_dim * sizeof(*comp_emits), 0);
+            if (comp_batch == 2) {
+                comp_check = coli_v4_compressor_clone(state->compressor);
+                if (comp_emits && comp_check)
+                    comp_nemit = coli_v4_compressor_advance_batch(
+                        comp_check, comp_emits, cap, comp_kv_proj, comp_gate_proj,
+                        comp_rows, start_position, batch);
+            } else if (comp_emits) {
+                comp_nemit = coli_v4_compressor_advance_batch(
+                    state->compressor, comp_emits, cap, comp_kv_proj, comp_gate_proj,
+                    comp_rows, start_position, batch);
+            }
+            if (comp_nemit < 0 || comp_batch == 2) comp_emits = NULL;   /* verify: the walk commits */
+            if (state->indexer && idx_batch && idx_kv_proj && comp_batch == 1) {
+                idx_counts = v4_attn_scratch(26, (size_t)batch * sizeof(*idx_counts), 0);
+                if (!idx_counts || coli_v4_indexer_advance_batch(
+                        state->indexer, idx_kv_proj, idx_gate_proj, idx_rows,
+                        start_position, batch, idx_counts, error, error_size))
+                    idx_counts = NULL;
+            }
+        }
+    }
     for (int item = 0; !result && item < batch; item++) {
         int position = start_position + item;
         if (weights->plan.compression_ratio) {
@@ -3567,7 +3658,15 @@ int coli_v4_attention_window_batch_ref(
             if (!result && (position + 1) % state->ratio == 0)
                 result = grow_compressed_state(state, error, error_size);
             int produced = 0;
-            if (!result) result = comp_kv_proj
+            if (!result && comp_emits) {
+                if ((position + 1) % state->ratio == 0) {
+                    memcpy(state->compressed + (size_t)state->compressed_count * head_dim,
+                           comp_emits + (size_t)comp_e * head_dim,
+                           (size_t)head_dim * sizeof(*comp_emits));
+                    comp_e++;
+                    produced = 1;
+                }
+            } else if (!result) result = comp_kv_proj
                 ? coli_v4_compressor_advance(
                     state->compressor,
                     state->compressed + (size_t)state->compressed_count * head_dim,
@@ -3579,10 +3678,29 @@ int coli_v4_attention_window_batch_ref(
                     state->compressed + (size_t)state->compressed_count * head_dim,
                     &produced, inputs + (size_t)item * hidden, position,
                     error, error_size);
+            if (!result && produced && comp_check && comp_nemit >= 0) {
+                /* verify: this emit against the batched one */
+                const float *ref = state->compressed + (size_t)state->compressed_count * head_dim;
+                int bad = comp_e >= comp_nemit ? head_dim : 0, first = bad ? 0 : -1;
+                if (!bad) {
+                    const float *got = (const float *)v4_attn_scratch(25, 1, 0) + (size_t)comp_e * head_dim;
+                    for (int c = 0; c < head_dim; c++)
+                        if (memcmp(&got[c], &ref[c], sizeof(float))) {
+                            if (first < 0) first = c;
+                            bad++;
+                        }
+                }
+                if (bad)
+                    fprintf(stderr, "compbatch layer=%d start=%d emit=%d MISMATCH cols=%d first=%d\n",
+                            weights->plan.layer, start_position, comp_e, bad, first);
+                comp_e++;
+            }
             if (!result && produced) state->compressed_count++;
             compressed_counts[item] = state->compressed_count;
             V4_ATTN_PROF_MARK(prof_comp);
-            if (!result && state->indexer && idx_batch) {
+            if (!result && idx_counts) {
+                selected_counts[item] = idx_counts[item];
+            } else if (!result && state->indexer && idx_batch) {
                 /* Advance only; selection happens once for the whole chunk
                  * below (batched wq_b projection + scoring kernel). Until
                  * then selected_counts holds the visible candidate count. */
@@ -3616,6 +3734,25 @@ int coli_v4_attention_window_batch_ref(
             V4_ATTN_PROF_MARK(prof_idx);
         }
     }
+    if (comp_check) {
+        /* the batch declines what it does not handle (the ratio-128 layers):
+         * nothing to compare there */
+        static long long calls, declined, bad_calls, emits;
+        calls++;
+        if (comp_nemit < 0) declined++;
+        else {
+            emits += comp_e;
+            if (comp_e != comp_nemit || !coli_v4_compressor_state_equal(comp_check, state->compressor)) {
+                bad_calls++;
+                fprintf(stderr, "compbatch layer=%d start=%d emits=%d walk_emits=%d state MISMATCH\n",
+                        weights->plan.layer, start_position, comp_nemit, comp_e);
+            }
+        }
+        if (calls % 43 == 0)
+            fprintf(stderr, "compbatch verify calls=%lld declined=%lld mismatched=%lld emits_checked=%lld\n",
+                    calls, declined, bad_calls, emits);
+        coli_v4_compressor_destroy(comp_check);
+    }
     if (!result && weights->plan.compression_ratio && state->indexer &&
         idx_batch) {
         int *visible = v4_attn_scratch(23, (size_t)batch * sizeof(*visible), 0);
@@ -3630,10 +3767,20 @@ int coli_v4_attention_window_batch_ref(
         V4_ATTN_PROF_MARK(prof_idx);
     }
 
-
-    if (!result) result = coli_fp8_matmul_batch_ref(q, &wq_b, qa, batch);
-    if (!result) coli_bf16_round_array(q, (size_t)batch * q_width);
-    for (int item = 0; !result && item < batch; item++)
+    /* V4_PREFILL_CHAIN: the query stays on the card when the chain takes the
+     * chunk below; made on the host only if it declines (q_defer cleared).
+     * Verify (2) keeps the host's query and runs the chain beside it. */
+    int q_defer = 0;
+#ifdef COLI_V4_GPU_TIER
+    int chain_mode = gpu_batch && state && weights->plan.compression_ratio &&
+                 wq_b.gpu && wo_a.gpu && wo_b.gpu &&
+                 layer_data(weights, "attn.attn_sink", NULL) != NULL
+        ? v4_prefill_chain_mode() : 0;
+    q_defer = chain_mode == 1;
+#endif
+    if (!result && !q_defer) result = coli_fp8_matmul_batch_ref(q, &wq_b, qa, batch);
+    if (!result && !q_defer) coli_bf16_round_array(q, (size_t)batch * q_width);
+    for (int item = 0; !result && !q_defer && item < batch; item++)
         for (int head = 0; head < heads; head++) {
             float *values = q + (size_t)item * q_width + (size_t)head * head_dim;
             float square = 0.0f;
@@ -3667,7 +3814,7 @@ int coli_v4_attention_window_batch_ref(
         const float *item_sin = sines + (size_t)item * rope_pairs;
         float *item_q = q + (size_t)item * q_width;
         float *item_kv = kv + (size_t)item * head_dim;
-        for (int head = 0; head < heads; head++) {
+        for (int head = 0; !q_defer && head < heads; head++) {
             float *rope = item_q + (size_t)head * head_dim + head_dim - rope_dim;
             coli_v4_rope_apply(rope, 1, rope_dim, item_cos, item_sin, 0);
             coli_bf16_round_array(rope, (size_t)rope_dim);
@@ -3688,7 +3835,8 @@ int coli_v4_attention_window_batch_ref(
     V4_ATTN_PROF_MARK(prof_rope);
 
     const float *sinks = layer_data(weights, "attn.attn_sink", NULL);
-    int gpu_attn_done = 0;
+    int gpu_attn_done = 0, chain_done = 0;
+    float *chain_check = NULL;   /* verify: the chain's outputs */
 #ifdef COLI_V4_GPU_TIER
     /* Whole-chunk GPU sparse attention. Requires the indexer selection to be
      * the full compressed set (always true while compressed_count fits under
@@ -3727,10 +3875,49 @@ int coli_v4_attention_window_batch_ref(
              * separate buffer and enter the ring only AFTER attention (with
              * slots indexed position%window, appending first would overwrite
              * the oldest rows early chunk tokens still attend to). */
-            if (meta && coli_v4_gpu_kv_cache_sync(
+            V4_ATTN_PROF_MARK(prof_attn);
+            int synced = meta && coli_v4_gpu_kv_cache_sync(
                     weights, state->kv, state->window_size, head_dim,
-                    start_position, state->compressed, comp_total)) {
-                if ((use_idx
+                    start_position, state->compressed, comp_total);
+            V4_ATTN_PROF_MARK(prof_sync);
+            if (synced) {
+                /* V4_PREFILL_CHAIN: the query, the attention and wo on the
+                 * card in one chain; the kv rows enter the ring below as
+                 * usual. The chain reads the cache and appends nothing, so
+                 * under verify the host's path runs after it unchanged. */
+                if (chain_mode) {
+                    float *chain_out = chain_mode == 2
+                        ? v4_attn_scratch(24, (size_t)batch * hidden * sizeof(float), 0)
+                        : outputs;
+                    if (chain_out && coli_v4_gpu_attention_prefill_chain(
+                            weights, qa, q_rank, &wq_b, config->rms_norm_eps, cosines,
+                            sines, rope_dim, kv, start_position, sinks, meta,
+                            use_idx ? compressed_indices : NULL, config->index_topk,
+                            first, comp_total, heads, head_dim, batch, &wo_a, groups,
+                            &wo_b, chain_out) == 0) {
+                        coli_bf16_round_array(chain_out, (size_t)batch * hidden);
+                        V4_ATTN_PROF_MARK(prof_chain);
+                        if (chain_mode == 2) chain_check = chain_out;
+                        else {
+                            chain_done = 1;
+                            gpu_attn_done = 1;
+                            q_defer = 0;   /* the query was the chain's: no host one */
+                            coli_v4_gpu_kv_cache_advance(weights, kv, start_position,
+                                                         batch, state->window_size,
+                                                         head_dim, comp_total);
+                            V4_ATTN_PROF_MARK(prof_adv);
+                        }
+                    }
+                    if (!chain_done && q_defer) {
+                        result = v4_prefill_q_host(q, &wq_b, qa, batch, heads, head_dim,
+                                                   rope_dim, config->rms_norm_eps,
+                                                   cosines, sines);
+                        q_defer = 0;
+                    }
+                }
+                if (chain_done || result) {
+                    /* the chain took the chunk, or its host query failed */
+                } else if ((use_idx
                          ? coli_v4_gpu_sparse_attention_batch_cached_idx(
                                weights, attended, q, kv, start_position,
                                sinks, meta, compressed_indices,
@@ -3747,6 +3934,12 @@ int coli_v4_attention_window_batch_ref(
                 } else {
                     coli_v4_gpu_kv_cache_poison(weights);
                 }
+            }
+            if (!result && q_defer) {
+                /* no device cache for the chunk, so no chain: the host's query */
+                result = v4_prefill_q_host(q, &wq_b, qa, batch, heads, head_dim, rope_dim,
+                                           config->rms_norm_eps, cosines, sines);
+                q_defer = 0;
             }
             /* The legacy slab path assumes identity selection — with use_idx
              * a cache failure falls through to the CPU loop instead. */
@@ -3773,15 +3966,22 @@ int coli_v4_attention_window_batch_ref(
 
         }
     }
+    if (!result && q_defer) {
+        /* the chain never ran (no device cache for the chunk): the host's query */
+        result = v4_prefill_q_host(q, &wq_b, qa, batch, heads, head_dim, rope_dim,
+                                   config->rms_norm_eps, cosines, sines);
+        q_defer = 0;
+    }
     if (gpu_attn_done) {
         /* Commit the chunk into the window ring and finish with the same
-         * inverse RoPE the CPU loop applies. */
+         * inverse RoPE the CPU loop applies (the chain did its own). */
         for (int item = 0; !result && item < batch; item++) {
             int position = start_position + item;
             memcpy(state->kv +
                        (size_t)(position % state->window_size) * head_dim,
                    kv + (size_t)item * head_dim,
                    (size_t)head_dim * sizeof(*kv));
+            if (chain_done) continue;
             float *item_attended = attended + (size_t)item * q_width;
             const float *item_cos = cosines + (size_t)item * rope_pairs;
             const float *item_sin = sines + (size_t)item * rope_pairs;
@@ -3855,12 +4055,12 @@ int coli_v4_attention_window_batch_ref(
     int group_width = heads_per_group * head_dim;
     int scale_columns = (group_width + 127) / 128;
     int scale_rows = (o_rank + 127) / 128;
-    int gpu_wo_done = 0;
+    int gpu_wo_done = chain_done;
 #ifdef COLI_V4_GPU_TIER
     /* Whole-chunk grouped wo_a + wo_b on the GPU (fp8-bf16 wo_a mirror). The
      * backend rounds through bf16 between the two GEMMs exactly where the CPU
      * reference rounds oa. */
-    if (!result && gpu_batch &&
+    if (!result && gpu_batch && !chain_done &&
         coli_v4_gpu_attention_wo_batch(weights, outputs, attended, groups,
                                        (int)q_width, hidden, batch) == 0) {
         coli_bf16_round_array(outputs, (size_t)batch * hidden);
@@ -3917,12 +4117,38 @@ int coli_v4_attention_window_batch_ref(
         if (!result) coli_bf16_round_array(outputs, (size_t)batch * hidden);
     }
     V4_ATTN_PROF_MARK(prof_wo);
+    if (!result && chain_check) {
+        /* V4_PREFILL_CHAIN=2: the chain's outputs against the host's, bit for bit */
+        static long long calls, bad_calls, elements, bad_elements;
+        static double worst;
+        long long bad = 0;
+        size_t count = (size_t)batch * hidden;
+        for (size_t i = 0; i < count; i++)
+            if (memcmp(&outputs[i], &chain_check[i], sizeof(float))) {
+                double d = fabs((double)outputs[i] - chain_check[i]);
+                if (d > worst) worst = d;
+                bad++;
+            }
+        calls++;
+        elements += (long long)count;
+        bad_elements += bad;
+        if (bad) {
+            bad_calls++;
+            fprintf(stderr, "pfchain verify layer=%d start=%d n=%d MISMATCH %lld of %zu outputs\n",
+                    weights->plan.layer, start_position, batch, bad, count);
+        }
+        if (calls % 43 == 0)
+            fprintf(stderr, "pfchain verify calls=%lld mismatched_calls=%lld outputs=%lld differing=%lld max_abs=%g\n",
+                    calls, bad_calls, elements, bad_elements, worst);
+    }
     if (prof_t)
         fprintf(stderr, "attnprof layer=%d start=%d n=%d qa=%.0f comp=%.0f "
-                "idx=%.0f qb=%.0f kv=%.0f rope=%.0f attn=%.0f wo=%.0f ms\n",
+                "idx=%.0f qb=%.0f kv=%.0f rope=%.0f attn=%.0f wo=%.0f ms "
+                "(attn: sync=%.1f chain=%.1f adv=%.1f)\n",
                 weights->plan.layer, start_position, batch, prof_qa * 1e3,
                 prof_comp * 1e3, prof_idx * 1e3, prof_qb * 1e3, prof_kv * 1e3,
-                prof_rope * 1e3, prof_attn * 1e3, prof_wo * 1e3);
+                prof_rope * 1e3, (prof_attn + prof_sync + prof_chain + prof_adv) * 1e3,
+                prof_wo * 1e3, prof_sync * 1e3, prof_chain * 1e3, prof_adv * 1e3);
 #undef V4_ATTN_PROF_MARK
 
     free(inputs_act_scales); free(inputs_act);
@@ -4273,6 +4499,145 @@ int coli_v4_compressor_advance(ColiDeepSeekV4CompressorState *state,
                                     error, error_size);
 }
 
+/* V4_COMP_BATCH: a chunk's advances at once, from the chunk's batched
+ * projections (ratio 4 only). Every emit's eight pooled rows are known before
+ * the chunk starts (the projections and the rows carried in the state), so the
+ * emits' pooling runs as one parallel pass over (emit, column) with the serial
+ * emit's expression order per column, then each emit's tail
+ * (compressor_finish); the state rows are then set as the per-token walk
+ * leaves them. Returns the number of emits written to emitted (head_dim floats
+ * each, in order); -1 with the state untouched when the shape is not handled. */
+int coli_v4_compressor_advance_batch(ColiDeepSeekV4CompressorState *state,
+                                     float *emitted, int emit_capacity,
+                                     const float *kv_proj,
+                                     const float *gate_proj, int proj_stride,
+                                     int start_position, int batch) {
+    if (!state || !emitted || !kv_proj || !gate_proj || start_position < 0 ||
+        batch < 1 || state->ratio != 4 || state->state_rows != 8 ||
+        proj_stride != state->projection_dim || state->projection_dim != 2 * state->head_dim)
+        return -1;
+    const float *ape = compressor_ape(state);
+    const float *norm = compressor_norm(state);
+    if (!ape || !norm) return -1;
+    const int dim = state->head_dim, proj = state->projection_dim;
+    int nemit = 0, last_emit = -1;
+    for (int item = 0; item < batch; item++)
+        if ((start_position + item + 1) % 4 == 0) { nemit++; last_emit = item; }
+    if (nemit > emit_capacity) return -1;
+    int *emit_item = malloc((size_t)(nemit ? nemit : 1) * sizeof(*emit_item));
+    if (!emit_item) return -1;
+    for (int item = 0, e = 0; item < batch; item++)
+        if ((start_position + item + 1) % 4 == 0) emit_item[e++] = item;
+    const float *kv_state = state->kv_state, *score_state = state->score_state;
+    /* the last position emitted before the chunk: positions up to it sit in
+     * state rows 0..3 (shifted there by that emit), the ones after it in rows
+     * 4..7 (the group still open when the chunk starts) */
+    const int last_before = start_position / 4 * 4 - 1;
+    /* the pooling: rows 0..3 are the previous group's positions (their first
+     * dim columns), rows 4..7 this group's (the next dim columns), as
+     * compressor_pool_and_emit reads them from the state */
+    #pragma omp parallel for schedule(static)
+    for (long long w = 0; w < (long long)nemit * dim; w++) {
+        int ei = (int)(w / dim), column = (int)(w % dim);
+        int pos = start_position + emit_item[ei];
+        float sc[8], kv[8];
+        float maximum = -INFINITY;
+        for (int row = 0; row < 8; row++) {
+            int p = pos - 7 + row, i = p - start_position;
+            int col = row >= 4 ? column + dim : column;
+            if (i >= 0) {
+                sc[row] = gate_proj[(size_t)i * proj + col] + ape[(size_t)(p % 4) * proj + col];
+                kv[row] = kv_proj[(size_t)i * proj + col];
+            } else {
+                /* a carried position of an earlier group read as this emit's
+                 * row 0..3: still in row 4 + row when its group had not
+                 * emitted before the chunk (a chunk starting mid-group) */
+                int source = row < 4 && p > last_before ? row + 4 : row;
+                sc[row] = score_state[(size_t)source * proj + col];
+                kv[row] = kv_state[(size_t)source * proj + col];
+            }
+            if (sc[row] > maximum) maximum = sc[row];
+        }
+        float total = 0.0f, weighted = 0.0f;
+        for (int row = 0; row < 8; row++) {
+            float weight = expf(sc[row] - maximum);
+            total += weight;
+            weighted += kv[row] * weight;
+        }
+        emitted[(size_t)ei * dim + column] = weighted / total;
+    }
+    /* each emit's tail, independent across emits */
+    int failed = 0;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int ei = 0; ei < nemit; ei++) {
+        char err[128] = {0};
+        if (compressor_finish(state, emitted + (size_t)ei * dim,
+                              start_position + emit_item[ei], norm, err, sizeof(err))) {
+            #pragma omp atomic write
+            failed = 1;
+        }
+    }
+    free(emit_item);
+    if (failed) return -1;
+    /* the state as the walk leaves it */
+    float *kvs = state->kv_state, *scs = state->score_state;
+    int first_trailing = 0;
+    if (last_emit >= 0) {
+        for (int slot = 0; slot < 4; slot++) {
+            int i = last_emit - 3 + slot;
+            if (i < 0) continue;   /* carried from before the chunk: already in row 4 + slot */
+            int p = start_position + i;
+            float *kv_row = kvs + (size_t)(4 + slot) * proj;
+            float *sc_row = scs + (size_t)(4 + slot) * proj;
+            for (int c = 0; c < proj; c++) {
+                kv_row[c] = kv_proj[(size_t)i * proj + c];
+                sc_row[c] = gate_proj[(size_t)i * proj + c] + ape[(size_t)(p % 4) * proj + c];
+            }
+        }
+        memcpy(kvs, kvs + (size_t)4 * proj, (size_t)4 * proj * sizeof(*kvs));
+        memcpy(scs, scs + (size_t)4 * proj, (size_t)4 * proj * sizeof(*scs));
+        first_trailing = last_emit + 1;
+    }
+    for (int i = first_trailing; i < batch; i++) {
+        int p = start_position + i, slot = p % 4;
+        float *kv_row = kvs + (size_t)(4 + slot) * proj;
+        float *sc_row = scs + (size_t)(4 + slot) * proj;
+        for (int c = 0; c < proj; c++) {
+            kv_row[c] = kv_proj[(size_t)i * proj + c];
+            sc_row[c] = gate_proj[(size_t)i * proj + c] + ape[(size_t)slot * proj + c];
+        }
+    }
+    return nemit;
+}
+
+/* a copy of the compressor's state (V4_COMP_BATCH=2 runs the batch on it) */
+ColiDeepSeekV4CompressorState *coli_v4_compressor_clone(
+    const ColiDeepSeekV4CompressorState *state) {
+    if (!state) return NULL;
+    ColiDeepSeekV4CompressorState *copy = malloc(sizeof(*copy));
+    if (!copy) return NULL;
+    *copy = *state;
+    copy->norm_dec = NULL;
+    copy->norm_src = NULL;
+    size_t n = (size_t)state->state_rows * state->projection_dim;
+    copy->kv_state = malloc(n * sizeof(*copy->kv_state));
+    copy->score_state = malloc(n * sizeof(*copy->score_state));
+    if (!copy->kv_state || !copy->score_state) {
+        free(copy->kv_state); free(copy->score_state); free(copy);
+        return NULL;
+    }
+    memcpy(copy->kv_state, state->kv_state, n * sizeof(*copy->kv_state));
+    memcpy(copy->score_state, state->score_state, n * sizeof(*copy->score_state));
+    return copy;
+}
+int coli_v4_compressor_state_equal(const ColiDeepSeekV4CompressorState *a,
+                                   const ColiDeepSeekV4CompressorState *b) {
+    if (!a || !b || a->state_rows != b->state_rows || a->projection_dim != b->projection_dim) return 0;
+    size_t n = (size_t)a->state_rows * a->projection_dim;
+    return !memcmp(a->kv_state, b->kv_state, n * sizeof(float)) &&
+           !memcmp(a->score_state, b->score_state, n * sizeof(float));
+}
+
 static int compressor_pool_and_emit(ColiDeepSeekV4CompressorState *state,
                                     float *output, int *produced,
                                     int position, char *error,
@@ -4604,6 +4969,42 @@ int coli_v4_indexer_advance(ColiDeepSeekV4Indexer *state, const float *input,
         return set_error(error, error_size, "invalid indexer advance arguments");
     return indexer_advance(state, input, position, kv_proj, gate_proj,
                            error, error_size);
+}
+
+/* V4_COMP_BATCH: the chunk's advances at once: the keys appended in order,
+ * counts[item] the count visible to each token (what the per-token advance
+ * returns). -1 with the state untouched when not handled. */
+int coli_v4_indexer_advance_batch(ColiDeepSeekV4Indexer *state,
+                                  const float *kv_proj, const float *gate_proj,
+                                  int proj_stride, int start_position,
+                                  int batch, int *counts, char *error,
+                                  size_t error_size) {
+    if (!state || !kv_proj || !gate_proj || start_position < 0 || batch < 1 || !counts)
+        return set_error(error, error_size, "invalid indexer batch advance arguments");
+    int dimension = state->config->index_head_dim;
+    int nemit = 0;
+    for (int item = 0; item < batch; item++)
+        if ((start_position + item + 1) % 4 == 0) nemit++;
+    if (state->count + nemit > state->capacity) {
+        int next_capacity = state->capacity > 0 ? state->capacity : 1;
+        while (next_capacity < state->count + nemit) next_capacity *= 2;
+        float *grown = realloc(state->compressed,
+            (size_t)next_capacity * dimension * sizeof(*grown));
+        if (!grown) return set_error(error, error_size, "cannot grow indexer cache");
+        memset(grown + (size_t)state->capacity * dimension, 0,
+               (size_t)(next_capacity - state->capacity) * dimension * sizeof(*grown));
+        state->compressed = grown;
+        state->capacity = next_capacity;
+    }
+    int n = coli_v4_compressor_advance_batch(
+        state->compressor, state->compressed + (size_t)state->count * dimension,
+        nemit, kv_proj, gate_proj, proj_stride, start_position, batch);
+    if (n < 0) return -1;
+    for (int item = 0; item < batch; item++) {
+        if ((start_position + item + 1) % 4 == 0) state->count++;
+        counts[item] = state->count;
+    }
+    return 0;
 }
 
 /* Prepare one token's scoring queries in place: bf16 round, RoPE, per-head
@@ -5329,6 +5730,9 @@ static __thread int v4_moe_routed_only;
 #else
 #define V4_SHARED_HERE 1
 #endif
+/* a token's MoE output: the routed sum plus the shared expert, to bf16; under a dense chain the routed sum alone
+ * (shared_output is zeros there) */
+#define V4_MOE_OUT(v) (V4_SHARED_HERE ? coli_bf16_round(v) : (v))
 /* ######## deepseek_v4_block_hybrid.c ######## */
 /* Accepted decode pipeline plus batched causal attention for prompt prefill. */
 /* ---- begin include deepseek_v4_block_pipeline.c ---- */
@@ -6398,7 +6802,8 @@ static int moe_token_pipeline(float *output,
     double profile_moe_began = coli_v4_block_profile_now();
 #endif
 #if defined(COLI_V4_GPU_TIER) && !defined(COLI_V4_DISABLE_BF16_ROUTE)
-    int device_moe = coli_v4_gpu_resident_route(output, weights, config, store, input, token);
+    /* it adds the shared expert itself: not under a dense chain, which adds its own (V4_SHARED_HERE) */
+    int device_moe = V4_SHARED_HERE ? coli_v4_gpu_resident_route(output, weights, config, store, input, token) : 0;
     if (device_moe) {
 #ifdef COLI_V4_EXPERIMENTAL_BLOCK_OTHER_PROFILE
         coli_v4_block_profile_add(COLI_V4_BLOCK_PROFILE_MOE_TOTAL,
@@ -6540,6 +6945,14 @@ static int moe_token_pipeline(float *output,
      * must provide (all of them unless VRAM-first finds mirrors); leased[i]
      * marks views holding a store lease, the only ones released at the end. */
     int alloc_n = selected ? selected : 1;
+#ifdef COLI_V4_GPU_TIER
+    /* V4_UPLOAD_PIECES: the reads this step starts may copy to a mirror as
+     * they land; closed once the lanes are done, then fenced and settled as
+     * the uploader's copies are */
+    int pieces_open = !result && store->gpu && coli_v4_upload_thread_on() &&
+                      !coli_v4_hybrid_enabled();
+    if (pieces_open) coli_v4_gpu_pieces_window(1);
+#endif
     ColiExpertView *views = malloc((size_t)alloc_n * sizeof(*views));
     unsigned char *leased = calloc((size_t)alloc_n, 1);
     int *fetch = malloc((size_t)alloc_n * sizeof(*fetch));
@@ -6639,6 +7052,7 @@ static int moe_token_pipeline(float *output,
                           weights->plan.layer);
     if (!result && V4_SHARED_HERE) result = coli_v4_shared_expert_forward_ref(
         shared_output, &w1, &w2, &w3, input, config->swiglu_limit);
+    else if (!V4_SHARED_HERE) memset(shared_output, 0, (size_t)d * sizeof(*shared_output));   /* the chain adds its own */
     if (result && !moe_reason()[0])
         moe_fail("layer %d: the shared expert failed", weights->plan.layer);
     if (!result) memset(output, 0, (size_t)d * sizeof(*output));
@@ -6723,15 +7137,15 @@ static int moe_token_pipeline(float *output,
     }
     v4_lanes_finish(store, jobs, loaders, loader_active);
 #ifdef COLI_V4_GPU_TIER
-    if (uploads_queued) {
+    if (pieces_open) coli_v4_gpu_pieces_window(0);
+    if (uploads_queued || pieces_open) {
         /* on every exit of the loop, a failed read included: the views and
          * their leases are the uploader's until it has reported them */
         double join0 = v4_wait_clock();
         coli_v4_gpu_expert_upload_join();
-        if (dec) {
-            g_v4_dec_attach_s += v4_wait_clock() - join0;
+        if (dec) g_v4_dec_attach_s += v4_wait_clock() - join0;
+        if (dec && uploads_queued)
             g_v4_dec_uploads += coli_v4_gpu_expert_uploads() - uploads_before;
-        }
         for (int i = 0; i < selected; i++)
             if (!views[i].gate.gpu || !views[i].up.gpu || !views[i].down.gpu)
                 gpu_compute = 0;
@@ -6831,7 +7245,7 @@ static int moe_token_pipeline(float *output,
         }
         if (!result) {
             for (int i = 0; i < d; i++)
-                output[i] = coli_bf16_round(
+                output[i] = V4_MOE_OUT(
                     output[i] + (hot_group.ok ? hot_group.sum[i] : 0.0f) +
                     shared_output[i]);
             g_v4_hyb_gpu_n += (unsigned long long)hot_group.count;
@@ -6842,7 +7256,8 @@ static int moe_token_pipeline(float *output,
         void *sg = coli_v4_layer_gpu(weights, "ffn.shared_experts.w1");
         void *su = coli_v4_layer_gpu(weights, "ffn.shared_experts.w3");
         void *sd = coli_v4_layer_gpu(weights, "ffn.shared_experts.w2");
-        int moe_ok = sg && su && sd;
+        /* dsv4_cuda_moe adds the shared expert: under a dense chain the routed group alone (dsv4_cuda_expert_group) */
+        int moe_ok = V4_SHARED_HERE && sg && su && sd;
         void **gates = malloc((size_t)selected * sizeof(*gates));
         void **ups = malloc((size_t)selected * sizeof(*ups));
         void **downs = malloc((size_t)selected * sizeof(*downs));
@@ -6910,7 +7325,7 @@ static int moe_token_pipeline(float *output,
             }
             if (!result)
                 for (int i = 0; i < d; i++)
-                    output[i] = coli_bf16_round(expert_output[i]);
+                    output[i] = V4_MOE_OUT(expert_output[i]);
         }
         free(gates); free(ups); free(downs);
         if (dec) g_v4_dec_gpu_s += v4_wait_clock() - gpu_t0;
@@ -7008,13 +7423,13 @@ static int moe_token_pipeline(float *output,
         if (!result) {
             if (gpu_ok) {
                 for (int i = 0; i < d; i++)
-                    output[i] = coli_bf16_round(
+                    output[i] = V4_MOE_OUT(
                         output[i] + gpu_sum[i] + shared_output[i]);
                 g_v4_hyb_gpu_n += (unsigned long long)gpu_n;
                 g_v4_hyb_cpu_n += (unsigned long long)cpu_n;
             } else {
                 for (int i = 0; i < d; i++)
-                    output[i] = coli_bf16_round(output[i] + shared_output[i]);
+                    output[i] = V4_MOE_OUT(output[i] + shared_output[i]);
             }
         }
         free(gates); free(ups); free(downs);
@@ -7052,7 +7467,7 @@ static int moe_token_pipeline(float *output,
     if (hybrid_pending_drain) coli_v4_gpu_expert_drain(store);
     /* The uploader's copies read from the leased slabs: wait for the ones
      * still in flight before the leases go. */
-    if (uploads_queued) coli_v4_gpu_expert_upload_settle();
+    if (uploads_queued || pieces_open) coli_v4_gpu_expert_upload_settle();
     /* A view still without a lease was computed from VRAM (VRAM-first): its
      * routing never reached the store, which counts it here, once per
      * token-layer (fetch[] is free again: it carries the expert ids). */
@@ -10589,14 +11004,120 @@ static int v4_slab_shift_on(void) {
     return !(setting && *setting == '0');
 }
 
+/* V4_UPLOAD_PIECES=N (unset or 0 = off; 16 at most): a direct read that
+ * someone wants reported lands in N pieces, each handed over as it is in (1:
+ * the whole window, once it is in),
+ * so its bytes can go to the card while the rest of the record is still being
+ * read (coli_v4_gpu_pieces_land). Only where the record stays where the
+ * window put it (V4_SLAB_SHIFT): bytes that are moved afterwards cannot be
+ * copied from under the read. record_base is the record offset of the range a
+ * window carries (0 for a whole record, the scale run's length for the
+ * weights' window). */
+typedef struct {
+    void (*land)(void *context, unsigned long long record_offset, size_t length,
+                 const unsigned char *bytes);
+    void *context;
+    uint64_t record_base;
+} V4ReadHook;
+#ifdef COLI_V4_TEST_HOOKS
+void (*coli_v4_test_piece_hook)(void *context, unsigned long long record_offset,
+                                size_t length, const unsigned char *bytes);
+#endif
+static int v4_upload_pieces(void) {
+    const char *setting = getenv("V4_UPLOAD_PIECES");
+    int pieces = setting && *setting ? atoi(setting) : 0;
+    return pieces < 0 ? 0 : pieces > 16 ? 16 : pieces;
+}
+/* [from, to) of the window at slab is in; the caller's range is
+ * [pad, pad + length) of that window */
+static void v4_window_landed(const V4ReadHook *hook, const unsigned char *slab, size_t pad,
+                             size_t length, size_t from, size_t to) {
+    size_t low = from > pad ? from : pad;
+    size_t end = pad + length;
+    size_t high = to < end ? to : end;
+    if (low < high)
+        hook->land(hook->context, hook->record_base + (low - pad), high - low, slab + low);
+}
+/* The window in pieces of whole pages. On Windows every piece's read is in
+ * flight at once (the direct handles are opened FILE_FLAG_OVERLAPPED) and they
+ * are waited for in order, so a piece is reported once every byte before it
+ * is in; elsewhere one piece after the other. -1 on any failure: the reads
+ * still out are cancelled and waited for, and the caller falls back. */
+static int v4_pread_pieces(int fd, unsigned char *slab, size_t window, uint64_t base,
+                           int pieces, const V4ReadHook *hook, size_t pad, size_t length) {
+    size_t piece = ((window + (size_t)pieces - 1) / (size_t)pieces + 4095u) & ~(size_t)4095u;
+    if (!piece) return -1;
+#ifdef _WIN32
+    enum { V4_PIECE_READS = 16 };
+    intptr_t os_handle = _get_osfhandle(fd);
+    if (os_handle == -1 || os_handle == -2) return -1;
+    HANDLE handle = (HANDLE)os_handle;
+    HANDLE event[V4_PIECE_READS];
+    OVERLAPPED overlapped[V4_PIECE_READS];
+    size_t at[V4_PIECE_READS], size[V4_PIECE_READS];
+    int issued = 0, done = 0, result = -1;
+    for (size_t position = 0; position < window && issued < V4_PIECE_READS;) {
+        size_t count = window - position < piece ? window - position : piece;
+        if (count > 0x7FFFFFFFu) goto cancel;
+        event[issued] = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (!event[issued]) goto cancel;
+        memset(&overlapped[issued], 0, sizeof(overlapped[issued]));
+        uint64_t file_offset = base + position;
+        overlapped[issued].Offset = (DWORD)(file_offset & 0xFFFFFFFFu);
+        overlapped[issued].OffsetHigh = (DWORD)(file_offset >> 32);
+        overlapped[issued].hEvent = event[issued];
+        at[issued] = position; size[issued] = count;
+        DWORD got = 0;
+        BOOL started = ReadFile(handle, slab + position, (DWORD)count, &got, &overlapped[issued]);
+        DWORD error = started ? 0 : GetLastError();
+        issued++;
+        if (!started && error != ERROR_IO_PENDING) {
+            issued--;   /* it never started: nothing to cancel or wait for */
+            CloseHandle(event[issued]);
+            goto cancel;
+        }
+        position += count;
+    }
+    {
+        size_t covered = issued ? at[issued - 1] + size[issued - 1] : 0;
+        if (covered != window) goto cancel;
+    }
+    for (int i = 0; i < issued; i++) {
+        DWORD got = 0;
+        if (!GetOverlappedResult(handle, &overlapped[i], &got, TRUE) || got != (DWORD)size[i])
+            goto cancel;
+        done = i + 1;
+        v4_window_landed(hook, slab, pad, length, at[i], at[i] + size[i]);
+    }
+    result = 0;
+cancel:
+    for (int i = done; i < issued; i++) {
+        DWORD got = 0;
+        if (result) CancelIoEx(handle, &overlapped[i]);
+        GetOverlappedResult(handle, &overlapped[i], &got, TRUE);
+    }
+    for (int i = 0; i < issued; i++) CloseHandle(event[i]);
+    return result;
+#else
+    for (size_t position = 0; position < window;) {
+        size_t count = window - position < piece ? window - position : piece;
+        if (v4_pread_full_try(fd, slab + position, count, base + position)) return -1;
+        v4_window_landed(hook, slab, pad, length, position, position + count);
+        position += count;
+    }
+    return 0;
+#endif
+}
+
 /* shift: NULL moves the range to slab + destination_offset, as a caller that
  * tiles several ranges into one slab needs. Otherwise the range stays where
  * the window put it, *shift bytes into the slab (destination_offset is then
- * 0), and nothing is moved. */
+ * 0), and nothing is moved. hook: with a shift, the window is read in
+ * V4_UPLOAD_PIECES pieces and each is reported as it lands. */
 static int v4_read_direct_window(const V4ExpertStoreState *state, int shard,
                                  int rep, unsigned char *slab, uint64_t offset,
                                  size_t length, size_t destination_offset,
-                                 size_t *shift) {
+                                 size_t *shift, const V4ReadHook *hook) {
     if (!state || !state->index || shard < 0 || shard >= state->index->nfd) return -1;
     /* DUAL-SSD: prefer the routed replica's O_DIRECT twin. */
     int dfd = rep ? state->index->mdfds[rep - 1][shard] : state->index->dfds[shard];
@@ -10615,10 +11136,19 @@ static int v4_read_direct_window(const V4ExpertStoreState *state, int shard,
     uint64_t available = file_bytes - base;
     if ((uint64_t)direct_length > available)
         direct_length = (size_t)(available & ~(alignment - 1));
-    if (direct_length && v4_pread_full_try(dfd, slab, direct_length, base)) return -1;
-    if (direct_length < wanted && v4_pread_full_try(
-            fd, slab + direct_length,
-            wanted - direct_length, base + direct_length)) return -1;
+    int pieces = hook && shift ? v4_upload_pieces() : 0;
+    if (direct_length && pieces > 1) {
+        if (v4_pread_pieces(dfd, slab, direct_length, base, pieces, hook, pad, length))
+            return -1;
+    } else if (direct_length) {
+        if (v4_pread_full_try(dfd, slab, direct_length, base)) return -1;
+        if (pieces == 1) v4_window_landed(hook, slab, pad, length, 0, direct_length);
+    }
+    if (direct_length < wanted) {
+        if (v4_pread_full_try(fd, slab + direct_length, wanted - direct_length,
+                              base + direct_length)) return -1;
+        if (pieces > 0) v4_window_landed(hook, slab, pad, length, direct_length, wanted);
+    }
     if (shift)
         *shift = pad;
     else
@@ -10639,7 +11169,7 @@ static int v4_read_direct_copy(const V4ExpertStoreState *state, int shard,
     unsigned char *bounce = NULL;
     if (posix_memalign((void **)&bounce, 4096, length + 8192u)) return -1;
     int result = v4_read_direct_window(state, shard, rep, bounce, offset,
-                                       length, 0, NULL);
+                                       length, 0, NULL, NULL);
     if (!result) memcpy(destination, bounce, length);
     compat_aligned_free(bounce);
     return result;
@@ -10654,7 +11184,7 @@ static int v4_try_direct_segment(V4ExpertStoreState *state, int shard, int rep,
     size_t length = (size_t)bytes;
     if (dest == 0)
         return v4_read_direct_window(state, shard, rep, slot->slab, offset,
-                                     length, 0, NULL);
+                                     length, 0, NULL, NULL);
     return v4_read_direct_copy(state, shard, rep, slot->slab + dest, offset,
                                length);
 }
@@ -10757,7 +11287,8 @@ static int v4_gguf_interleave(const V4ExpertRecord *record, unsigned char *slab)
 
 static int v4_read_expert_record(V4ExpertStoreState *state,
                                  const V4ExpertRecord *record,
-                                 V4ExpertSlot *slot, int rep) {
+                                 V4ExpertSlot *slot, int rep,
+                                 const V4ReadHook *hook) {
     /* whatever a previous record left: every path below that does not shift
      * puts the record at the slab's first byte */
     slot->data_shift = 0;
@@ -10818,12 +11349,19 @@ static int v4_read_expert_record(V4ExpertStoreState *state,
     int same_shard = record->scale_shard == record->weight_shard;
     int keep = v4_slab_shift_on();
     size_t window_shift = 0;
+    /* the pieces are reported only where the record stays in place */
+    V4ReadHook whole = {0}, weights = {0};
+    if (hook && keep && v4_upload_pieces() > 0) {
+        whole = *hook; whole.record_base = 0;
+        weights = *hook; weights.record_base = record->scale_bytes;
+    }
     if (direct_available && same_shard &&
         record->scale_offset + record->scale_bytes == record->weight_offset &&
         !v4_read_direct_window(state, record->scale_shard, rep, slot->slab,
                                record->scale_offset,
                                (size_t)record->record_bytes, 0,
-                               keep ? &window_shift : NULL)) {
+                               keep ? &window_shift : NULL,
+                               whole.land ? &whole : NULL)) {
         slot->data_shift = slot->weight_shift = window_shift;
         __atomic_fetch_add(&v4_direct_reads, UINT64_C(1), __ATOMIC_RELAXED);
         __atomic_fetch_add(&v4_direct_flock_reads, UINT64_C(1),
@@ -10843,16 +11381,21 @@ static int v4_read_expert_record(V4ExpertStoreState *state,
     int weight_direct = direct_available && !v4_read_direct_window(
         state, record->weight_shard, rep, slot->slab + weight_at,
         record->weight_offset, (size_t)record->weight_bytes,
-        keep ? 0 : (size_t)record->scale_bytes, keep ? &window_shift : NULL);
+        keep ? 0 : (size_t)record->scale_bytes, keep ? &window_shift : NULL,
+        weights.land ? &weights : NULL);
     if (weight_direct) {
         if (keep)
             slot->weight_shift = weight_at + window_shift - (size_t)record->scale_bytes;
         __atomic_fetch_add(&v4_direct_reads, UINT64_C(1), __ATOMIC_RELAXED);
         __atomic_fetch_add(&v4_direct_payload_bytes, record->weight_bytes,
                            __ATOMIC_RELAXED);
-        return coli_st_read_at_rep(state->index, record->scale_shard, rep,
-                                   record->scale_offset,
-                                   (size_t)record->scale_bytes, slot->slab);
+        int scales_read = coli_st_read_at_rep(state->index, record->scale_shard, rep,
+                                              record->scale_offset,
+                                              (size_t)record->scale_bytes, slot->slab);
+        /* the scale run, at the slab's first byte */
+        if (!scales_read && whole.land)
+            whole.land(whole.context, 0, (size_t)record->scale_bytes, slot->slab);
+        return scales_read;
     }
     if (direct_available)
         __atomic_fetch_add(&v4_direct_fallbacks, UINT64_C(1),
@@ -10865,6 +11408,56 @@ static int v4_read_expert_record(V4ExpertStoreState *state,
                                record->scale_offset,
                                (size_t)record->scale_bytes, slot->slab);
 }
+
+#ifdef COLI_V4_GPU_TIER
+/* The record as a two-run mirror takes it (V4_UPLOAD_PIECES): its scale run
+ * and its weight run each tiled by the three tensors, gate, up and down as
+ * the views name them. 0 for a GGUF or per-matrix record, or a layout a
+ * two-run mirror cannot hold. */
+static int v4_record_piece_layout(const V4ExpertRecord *record, V4PieceLayout *layout) {
+    static const int matrix[3] = {V4_W1, V4_W3, V4_W2};
+    if (record->gguf || record->per_matrix) return 0;
+    long long scale_sum = 0, weight_sum = 0, scale_size[3], weight_size[3];
+    for (int k = 0; k < 3; k++) {
+        const ColiSafetensorsTensor *weight = record->weight[matrix[k]];
+        const ColiSafetensorsTensor *scale = record->scale[matrix[k]];
+        if (!weight || !scale || weight->shape[0] <= 0 || weight->shape[1] <= 0) return 0;
+        if ((uint64_t)scale->off < record->scale_offset ||
+            (uint64_t)scale->off + (uint64_t)scale->nbytes > record->scale_offset + record->scale_bytes)
+            return 0;
+        if ((uint64_t)weight->off < record->weight_offset ||
+            (uint64_t)weight->off + (uint64_t)weight->nbytes > record->weight_offset + record->weight_bytes)
+            return 0;
+        if ((long long)weight->nbytes != (long long)weight->shape[0] * weight->shape[1] ||
+            (long long)scale->nbytes * 16 != (long long)weight->nbytes)
+            return 0;
+        layout->soff[k] = (long long)((uint64_t)scale->off - record->scale_offset);
+        layout->woff[k] = (long long)((uint64_t)weight->off - record->weight_offset);
+        if (layout->woff[k] & 15) return 0;
+        scale_size[k] = (long long)scale->nbytes;
+        weight_size[k] = (long long)weight->nbytes;
+        scale_sum += scale_size[k];
+        weight_sum += weight_size[k];
+        int rows = (int)weight->shape[0], columns = (int)weight->shape[1] * 2;
+        if (k == 0) { layout->dims[0] = rows; layout->dims[1] = columns; }
+        else if (k == 1) { if (rows != layout->dims[0] || columns != layout->dims[1]) return 0; }
+        else { layout->dims[2] = rows; layout->dims[3] = columns; }
+    }
+    if (scale_sum != (long long)record->scale_bytes || weight_sum != (long long)record->weight_bytes)
+        return 0;
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++) {
+            if (a == b) continue;
+            if (layout->soff[a] < layout->soff[b] + scale_size[b] &&
+                layout->soff[b] < layout->soff[a] + scale_size[a]) return 0;
+            if (layout->woff[a] < layout->woff[b] + weight_size[b] &&
+                layout->woff[b] < layout->woff[a] + weight_size[a]) return 0;
+        }
+    layout->S = (long long)record->scale_bytes;
+    layout->Wb = (long long)record->weight_bytes;
+    return 1;
+}
+#endif
 
 static void hot_fill_view(ColiTensorView *view,
                           const V4ExpertRecord *record,
@@ -11283,7 +11876,32 @@ retry_lookup:
     if (coli_v4_test_expert_read_hook)
         coli_v4_test_expert_read_hook(key);
 #endif
-    int read_result = v4_read_expert_record(state, record, slot, rep);
+    /* V4_UPLOAD_PIECES: a mirror reserved before the read takes each piece
+     * as it lands. The GPU unit decides (NULL: the read goes the usual way);
+     * the caller keeps its lease until the step has settled the copies. */
+    V4ReadHook piece_hook = {0};
+#ifdef COLI_V4_TEST_HOOKS
+    if (coli_v4_test_piece_hook) piece_hook.land = coli_v4_test_piece_hook;
+#endif
+#ifdef COLI_V4_GPU_TIER
+    void *piece_job = NULL;
+    V4PieceLayout piece_layout;
+    if (!piece_hook.land && store->gpu && slot->aligned_slab && v4_upload_pieces() > 0 &&
+        v4_slab_shift_on() && v4_record_piece_layout(record, &piece_layout)) {
+        piece_job = coli_v4_gpu_pieces_begin(
+            store, key, &piece_layout, slot->slab,
+            (size_t)state->record_bytes + COLI_V4_EXPERT_SLAB_SLACK);
+        if (piece_job) {
+            piece_hook.land = coli_v4_gpu_pieces_land;
+            piece_hook.context = piece_job;
+        }
+    }
+#endif
+    int read_result = v4_read_expert_record(state, record, slot, rep,
+                                            piece_hook.land ? &piece_hook : NULL);
+#ifdef COLI_V4_GPU_TIER
+    if (piece_job) coli_v4_gpu_pieces_end(piece_job, read_result == 0);
+#endif
     struct timespec disk_t1;
     clock_gettime(CLOCK_MONOTONIC, &disk_t1);
     /* Pack outside the mutex: the slot holds our reference so its slab is
@@ -11618,7 +12236,7 @@ int coli_v4_expert_store_read_private(ColiExpertStore *store, ColiExpertKey key,
     slot.slab = buffer; slot.aligned_slab = 1;
     slot.owner_layer = key.layer; slot.expert = key.expert; slot.loading_expert = -1;
     if (v4_read_expert_record(state, record, &slot,
-                              coli_st_expert_route(key.layer, key.expert)))
+                              coli_st_expert_route(key.layer, key.expert), NULL))
         return -1;
     memset(view, 0, sizeof(*view));
     view->key = key;
@@ -11877,26 +12495,37 @@ int COLI_V4_ROWS16_STORE_OPEN(
  *
  * The serve unit (COLI_V4_UNIT_GENERATE_STATS) calls these at turn
  * boundaries; the per-expert state lives here, so the store emits them.
- * V4 is CPU-only, so the VRAM tier is always 0 and "ram" means "resident in
- * the expert-store cache slots". Heat is the cumulative routing-selection
+ * "vram" counts the experts the device tier holds (Vulkan or CUDA), "ram" the
+ * ones resident in the expert-store cache slots and not on the device, each
+ * expert once, as EMAP colours it. Heat is the cumulative routing-selection
  * count (capped at 63, matching the GLM map's low-6-bit field).
  * ---------------------------------------------------------------------- */
+
+/* an expert's tier on the map: 0 disk, 1 the store's RAM slots, 2 the device (state->mutex held) */
+static int v4_store_tier(V4ExpertStoreState *state, int layer, int expert) {
+    V4ExpertSlot *slot = indexed_expert_slot(state, (ColiExpertKey){layer, expert});
+    int tier = slot && slot->slab && slot->expert == expert;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    int held = coli_v4_expert_store_device_tier ? coli_v4_expert_store_device_tier(layer, expert) : 0;
+    if (held) tier = held;   /* 2 on the device, 1 in its host pool (RAM) */
+#endif
+    return tier;
+}
 
 void coli_v4_expert_store_emit_tiers(ColiExpertStore *store) {
     V4ExpertStoreState *state;
     if (!store || !store->state) return;
     state = store->state;
-    int resident = 0;
+    int tiers[3] = {0, 0, 0};
     pthread_mutex_lock(&state->mutex);
-    for (int i = 0; i < state->layers * state->slots_per_layer; i++)
-        if (state->slots[i].slab && state->slots[i].expert >= 0) resident++;
+    for (int layer = 0; layer < state->layers; layer++)
+        for (int expert = 0; expert < state->experts_per_layer; expert++)
+            tiers[v4_store_tier(state, layer, expert)]++;
     pthread_mutex_unlock(&state->mutex);
-    int total = state->layers * state->experts_per_layer;
-    int ram = resident, disk = total - ram;
-    if (ram < 0) ram = 0;
-    if (disk < 0) disk = 0;
-    printf("TIERS 0 %d %d 0.00 %.2f\n", ram, disk,
-           (double)resident * state->record_bytes / 1e9);
+    /* the device holds an expert's record as the store's slot does */
+    printf("TIERS %d %d %d %.2f %.2f\n", tiers[2], tiers[1], tiers[0],
+           (double)tiers[2] * state->record_bytes / 1e9,
+           (double)tiers[1] * state->record_bytes / 1e9);
     fflush(stdout);
 }
 
@@ -11911,14 +12540,7 @@ void coli_v4_expert_store_emit_emap(ColiExpertStore *store) {
     pthread_mutex_lock(&state->mutex);
     for (size_t i = 0; i < cells; i++) {
         int layer = (int)(i / (size_t)cols), expert = (int)(i % (size_t)cols);
-        V4ExpertSlot *slot = indexed_expert_slot(
-            state, (ColiExpertKey){layer, expert});
-        int tier = slot && slot->slab && slot->expert == expert;
-#if defined(COLI_VULKAN) || defined(COLI_CUDA)
-        if (coli_v4_expert_store_device_tier &&
-            coli_v4_expert_store_device_tier(layer, expert))
-            tier = 2;   /* on the Vulkan device */
-#endif
+        int tier = v4_store_tier(state, layer, expert);
         int heat = state->eheat ? state->eheat[i] : 0;
         if (heat > 63) heat = 63;
         int b = (tier << 6) | heat;
@@ -13917,6 +14539,7 @@ struct V4GpuExpertMirrorCache {
      * mirror); V4_MIRROR_BLOCK_VERIFY: fills read back, and those that
      * differed */
     unsigned long long block_made, block_refills, block_scattered;
+    int recycling;   /* the last miss recycled a mirror (the cache cannot grow): the piece uploads reserve only then */
     unsigned long long block_verified, block_mismatches;
 };
 /* A layer attaches its 6 routed experts before computing them, and a slot is
@@ -14202,6 +14825,13 @@ int coli_v4_gpu_experts_preload(ColiV4Engine *engine, char *error, size_t size) 
         int end = coli_v4_gpu_layer_begin(i + 1, engine->gpu.device_count, layers);
         uint64_t slots = (uint64_t)(end - first) * experts;
         long long free_mb = dsv4_cuda_mem_free_mb(engine->gpu.devices[i]);
+        /* shared memory (GB10): the preload reads every expert through the RAM cache, which grows to its size
+         * beside the mirrors, and the system keeps its share (4 GiB): DeepSeek V4 Flash REAP's 76 GB of mirrors
+         * beside a 37.5 GB cache left 1.8 GB of a GB10's memory */
+        if (free_mb > 0 && dsv4_cuda_device_unified(engine->gpu.devices[i])) {
+            free_mb -= (long long)(engine->runtime.target_expert_cache_bytes >> 20);
+            if (reserve < 4096) reserve = 4096;
+        }
         if (slots > INT_MAX || bytes > UINT64_MAX / slots || free_mb < reserve ||
             bytes * slots / (1024 * 1024) + 1 > (uint64_t)(free_mb - reserve)) {
             if (error && size) snprintf(error, size,
@@ -14496,6 +15126,12 @@ static int v4_gpu_expert_attach_cached_mode(V4GpuExpertMirrorCache *cache,
             for (int i = 1; i < cache->count; i++)
                 if (cache->entries[i].clock < cache->entries[found].clock)
                     found = i;
+            cache->recycling = 1;
+            if (cache->entries[found].clock == UINT64_MAX) {
+                /* every mirror is reserved for a read in flight (V4_UPLOAD_PIECES) */
+                pthread_mutex_unlock(&cache->mutex);
+                return -1;
+            }
             /* RECYCLE IN PLACE: every routed expert has the same shape, so
              * refill the victim's device buffers (pinned DMA) instead of
              * cudaFree + cudaMalloc + pageable copy x3 — at long context
@@ -14550,6 +15186,7 @@ static int v4_gpu_expert_attach_cached_mode(V4GpuExpertMirrorCache *cache,
         } else {
             found = cache->count++;
             appended = 1;
+            cache->recycling = 0;
         }
         cache->entries[found].layer = view->key.layer;
         cache->entries[found].expert = view->key.expert;
@@ -14858,6 +15495,7 @@ static struct {
     int busy;           /* handed over and not yet reported */
     int sync;           /* of the views in flight: chosen when the first one is handed over */
     int backend;        /* -1 not asked yet, 1 the backend has the fence, 0 it has not */
+    int fence;          /* enqueued copies since the last settle: the uploader's (sync 3) or a lane's pieces */
     int devices[V4_UPLOAD_DEVICES], device_count;   /* cards whose second stream may hold copies */
     unsigned long long jobs, attached, fences, fence_drains;
     double seconds;     /* in the attach, on the thread */
@@ -14933,6 +15571,7 @@ int coli_v4_gpu_expert_attach_queued(ColiExpertStore *store, ColiExpertView *vie
         const char *fence = getenv("V4_UPLOAD_FENCE");
         g_v4_up.sync = !g_v4_up.backend ? 1 : fence && *fence && atoi(fence) == 0 ? 2 : 3;
     }
+    if (g_v4_up.sync == 3) g_v4_up.fence = 1;
     g_v4_up.queue[g_v4_up.tail % V4_UPLOAD_QUEUE] = (V4UploadJob){view, cache};
     g_v4_up.tail++;
     g_v4_up.busy++;
@@ -14946,9 +15585,9 @@ void coli_v4_gpu_expert_upload_join(void) {
     pthread_mutex_lock(&g_v4_up.mutex);
     while (g_v4_up.busy > 0)
         pthread_cond_wait(&g_v4_up.done, &g_v4_up.mutex);
-    int sync = g_v4_up.sync, count = g_v4_up.device_count;
+    int fence = g_v4_up.fence, count = g_v4_up.device_count;
     pthread_mutex_unlock(&g_v4_up.mutex);
-    if (sync != 3) return;   /* the uploader drained its copies itself */
+    if (!fence) return;   /* the uploader drained its copies itself, and no piece was copied */
     for (int i = 0; i < count; i++) {
         if (dsv4_cuda_upload_fence(g_v4_up.devices[i], 0)) {
             g_v4_up.fences++;
@@ -14964,17 +15603,20 @@ void coli_v4_gpu_expert_upload_settle(void) {
     pthread_mutex_lock(&g_v4_up.mutex);
     while (g_v4_up.busy > 0)
         pthread_cond_wait(&g_v4_up.done, &g_v4_up.mutex);
-    int sync = g_v4_up.sync, count = g_v4_up.device_count;
+    int fence = g_v4_up.fence, count = g_v4_up.device_count;
     g_v4_up.device_count = 0;
+    g_v4_up.fence = 0;
     pthread_mutex_unlock(&g_v4_up.mutex);
     /* After an expert group that synchronized its stream behind the fence this
      * waits on finished work; after a step that computed on the CPU instead it
      * is what keeps the slabs in place under the copies. */
-    if (sync == 3)
+    if (fence)
         for (int i = 0; i < count; i++)
             dsv4_cuda_upload_fence(g_v4_up.devices[i], 1);
 }
 
+static unsigned long long g_v4_pieces_reserved, g_v4_pieces_mirrored, g_v4_pieces_abandoned,
+                          g_v4_pieces_copies, g_v4_pieces_verified, g_v4_pieces_mismatches;
 static void v4_upload_report(void) {
     static unsigned long long reported;
     if (g_v4_up.jobs == reported) return;
@@ -14986,6 +15628,180 @@ static void v4_upload_report(void) {
             g_v4_up.sync == 3 ? "second-stream, fenced"
             : g_v4_up.sync == 2 ? "second-stream, drained" : "compute-stream, drained",
             g_v4_up.fences, g_v4_up.fence_drains);
+    if (g_v4_pieces_reserved)
+        fprintf(stderr, "v4_gpu pieces: reserved=%llu mirrored=%llu abandoned=%llu copies=%llu "
+                        "verified=%llu mismatches=%llu\n",
+                g_v4_pieces_reserved, g_v4_pieces_mirrored, g_v4_pieces_abandoned,
+                g_v4_pieces_copies, g_v4_pieces_verified, g_v4_pieces_mismatches);
+}
+
+/* ---- the piece uploads (V4_UPLOAD_PIECES=N; off by default) --------------
+ * With the uploader thread a mirror's copies start when its expert's read is
+ * complete: the link is idle under the read and busy after it. Here a decode
+ * lane reserves the mirror BEFORE its read, the store reads the record in N
+ * pieces and reports each as it lands, and the piece is copied to its place
+ * in the mirror at once, enqueued on the device's second stream. The link
+ * works under the read. When the last piece is in, the tensors are given
+ * their places in the runs and the entry becomes its expert's: the step then
+ * finds it mirrored and nothing is left to upload. The join's event orders
+ * the expert group after the pieces, as after the uploader's copies, and the
+ * settle waits for them.
+ *
+ * What it needs, each checked before a mirror is reserved: the uploader
+ * thread with its copies fenced (V4_UPLOAD_THREAD=1, V4_UPLOAD_FENCE not 0,
+ * a backend with dsv4_cuda_upload_fence), two-run mirrors (V4_MIRROR_BLOCK=1),
+ * the record where its read lands (V4_SLAB_SHIFT), a slab the backend can
+ * page-lock before the read, and a cache that recycles: the victim is its
+ * least recently used mirror, which must be a two-run one. While the cache
+ * still grows, and for any expert these do not hold for, the read goes the
+ * usual way and the uploader attaches it.
+ *
+ * A reserved entry belongs to no expert (layer and expert -1) and carries the
+ * clock UINT64_MAX until its job ends, so no lookup hits it and no recycle
+ * picks it. A job that ends short of the whole record leaves the entry empty
+ * with clock 0, the next one recycled; its expert takes the usual path. */
+typedef struct {
+    V4GpuExpertMirrorCache *cache;
+    Dsv4CudaTensor *gate, *up, *down;
+    V4PieceLayout layout;
+    ColiExpertKey key;
+    long long landed;
+    int ok, copies;
+    const unsigned char *scales, *weights;   /* the runs' host bytes, for V4_MIRROR_BLOCK_VERIFY */
+} V4PieceJob;
+static int g_v4_pieces_window;
+
+void coli_v4_gpu_pieces_window(int on) {
+    __atomic_store_n(&g_v4_pieces_window, on, __ATOMIC_RELEASE);
+}
+
+void *coli_v4_gpu_pieces_begin(ColiExpertStore *store, ColiExpertKey key,
+                               const V4PieceLayout *layout, const void *slab,
+                               size_t slab_bytes) {
+    if (!store || !store->gpu || !layout || !slab || !slab_bytes) return NULL;
+    if (!__atomic_load_n(&g_v4_pieces_window, __ATOMIC_ACQUIRE)) return NULL;
+    if (!coli_v4_upload_thread_on() || !v4_mirror_block_on() || dsv4_cuda_lost()) return NULL;
+    if (layout->S <= 0 || layout->Wb <= 0) return NULL;
+    V4GpuExpertMirrorCache *cache = v4_gpu_expert_cache(store, key.layer);
+    if (!cache || cache->experts_per_layer || cache->capacity < V4_MIRROR_RECYCLE_MIN)
+        return NULL;
+    /* a backend that refuses every piece: stop reserving after the first few */
+    if (__atomic_load_n(&g_v4_pieces_abandoned, __ATOMIC_RELAXED) >= 8 &&
+        !__atomic_load_n(&g_v4_pieces_mirrored, __ATOMIC_RELAXED))
+        return NULL;
+    pthread_mutex_lock(&g_v4_up.mutex);
+    if (g_v4_up.backend < 0)
+        g_v4_up.backend = dsv4_cuda_upload_fence(cache->device, 1) ? 1 : 0;
+    const char *fence = getenv("V4_UPLOAD_FENCE");
+    int fenced = g_v4_up.backend == 1 && !(fence && *fence && atoi(fence) == 0);
+    pthread_mutex_unlock(&g_v4_up.mutex);
+    if (!fenced) return NULL;
+    /* now, with no read in flight on the slab */
+    if (!dsv4_cuda_host_pin(slab, (long long)slab_bytes)) return NULL;
+    V4PieceJob *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    pthread_mutex_lock(&cache->mutex);
+    int found = -1;
+    if (cache->recycling && cache->count >= V4_MIRROR_RECYCLE_MIN) {
+        found = 0;
+        for (int i = 1; i < cache->count; i++)
+            if (cache->entries[i].clock < cache->entries[found].clock) found = i;
+        V4GpuExpertMirror *entry = &cache->entries[found];
+        if (entry->clock == UINT64_MAX || !entry->block || !entry->gate || !entry->up ||
+            !entry->down) {
+            found = -1;
+        } else {
+            entry->layer = entry->expert = -1;
+            entry->clock = UINT64_MAX;
+            job->gate = entry->gate; job->up = entry->up; job->down = entry->down;
+        }
+    }
+    pthread_mutex_unlock(&cache->mutex);
+    int noted = 0;
+    if (found >= 0) {
+        /* the join fences this card and the settle waits for it */
+        pthread_mutex_lock(&g_v4_up.mutex);
+        noted = v4_upload_note_device(cache->device);
+        if (noted) g_v4_up.fence = 1;
+        pthread_mutex_unlock(&g_v4_up.mutex);
+    }
+    job->cache = cache;
+    job->layout = *layout;
+    job->key = key;
+    job->ok = 1;
+    if (!noted) {
+        if (found >= 0) coli_v4_gpu_pieces_end(job, 0);   /* gives the entry back, empty */
+        else free(job);
+        return NULL;
+    }
+    __atomic_fetch_add(&g_v4_pieces_reserved, 1ULL, __ATOMIC_RELAXED);
+    return job;
+}
+
+void coli_v4_gpu_pieces_land(void *context, unsigned long long record_offset, size_t length,
+                             const unsigned char *bytes) {
+    V4PieceJob *job = context;
+    if (!job || !job->ok || !length || !bytes) return;
+    long long first = (long long)record_offset, end = first + (long long)length;
+    long long scales = job->layout.S, total = scales + job->layout.Wb;
+    if (first < 0 || end > total) { job->ok = 0; return; }
+    if (first == 0) job->scales = bytes;
+    if (first <= scales && end > scales) job->weights = bytes + (scales - first);
+    if (first < scales) {
+        long long count = (end < scales ? end : scales) - first;
+        if (!dsv4_cuda_mirror_copy(job->gate, 0, first, bytes, count)) { job->ok = 0; return; }
+        job->copies++;
+    }
+    if (end > scales) {
+        long long from = first > scales ? first : scales;
+        if (!dsv4_cuda_mirror_copy(job->gate, 1, from - scales, bytes + (from - first),
+                                   end - from)) { job->ok = 0; return; }
+        job->copies++;
+    }
+    job->landed += (long long)length;
+}
+
+void coli_v4_gpu_pieces_end(void *context, int read_ok) {
+    V4PieceJob *job = context;
+    if (!job) return;
+    V4GpuExpertMirrorCache *cache = job->cache;
+    const V4PieceLayout *layout = &job->layout;
+    int complete = read_ok && job->ok && job->landed == layout->S + layout->Wb &&
+                   dsv4_cuda_mirror_point(job->gate, job->up, job->down, layout->S,
+                                          layout->soff, layout->Wb, layout->woff);
+    if (complete && v4_mirror_block_verify_on() && job->scales && job->weights) {
+        /* the check waits for the second stream, then reads both runs back */
+        long long scale_bad = dsv4_cuda_mirror_check(job->gate, 0, job->scales, layout->S);
+        long long weight_bad = dsv4_cuda_mirror_check(job->gate, 1, job->weights, layout->Wb);
+        __atomic_fetch_add(&g_v4_pieces_verified, 1ULL, __ATOMIC_RELAXED);
+        if (scale_bad != -1 || weight_bad != -1) {
+            __atomic_fetch_add(&g_v4_pieces_mismatches, 1ULL, __ATOMIC_RELAXED);
+            fprintf(stderr, "piecesverify device=%d layer=%d expert=%d scales=%lld weights=%lld "
+                            "(first differing offset; -1 equal, -2 error)\n",
+                    cache->device, job->key.layer, job->key.expert, scale_bad, weight_bad);
+        }
+    }
+    pthread_mutex_lock(&cache->mutex);
+    for (int i = 0; i < cache->count; i++) {   /* by handle: entries move when one is dropped */
+        V4GpuExpertMirror *entry = &cache->entries[i];
+        if (entry->gate != job->gate) continue;
+        if (complete) {
+            entry->layer = job->key.layer;
+            entry->expert = job->key.expert;
+            entry->clock = v4_mirror_tick();
+            cache->block_refills++;
+        } else {
+            entry->layer = entry->expert = -1;
+            entry->clock = 0;   /* empty: the next one recycled */
+        }
+        break;
+    }
+    pthread_mutex_unlock(&cache->mutex);
+    if (complete) __atomic_fetch_add(&g_v4_mirror_uploads, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(complete ? &g_v4_pieces_mirrored : &g_v4_pieces_abandoned, 1ULL,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_v4_pieces_copies, (unsigned long long)job->copies, __ATOMIC_RELAXED);
+    free(job);
 }
 
 /* Lookup-only twin of attach: report whether {layer, expert} is already
@@ -15467,6 +16283,7 @@ static int v4_gpu_mirrors_make_room(ColiExpertStore *store, int device) {
             }
         }
         /* the growth guard probes the card again before the next mirror */
+        cache->recycling = 0;
         cache->last_free_mb = -1;
         cache->grown_bytes = 0;
         cache->upload_failed = 0;
@@ -15500,9 +16317,16 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
         } \
         return -1; \
     } while (0)
-    /* Resident tables use the token pipeline, without a second streaming bank. */
-    if (store && weights && coli_v4_gpu_experts_resident(store, weights->plan.layer))
-        return -1;
+    /* Resident tables (every expert of the layer on the card): the bank's slots copied on the card from their mirrors
+     * (dsv4_cuda_expert_bank_copy) and no second bank, as nothing is read from the store; V4_MOE_BANK_RESIDENT=0 or
+     * a backend without the copy keeps such a layer on the token pipeline (a GB10 holding every expert of DeepSeek
+     * V4 Flash REAP: a 128-row chunk-layer's MoE 170 ms there) */
+    const int resident_layer = store && weights && coli_v4_gpu_experts_resident(store, weights->plan.layer);
+    if (resident_layer) {
+        static int bank_resident = -1;
+        if (bank_resident < 0) { const char *e = getenv("V4_MOE_BANK_RESIDENT"); bank_resident = !(e && *e == '0'); }
+        if (!bank_resident) return -1;
+    }
     if (!coli_v4_gpu_moe_batch_wanted() || bank_failed) return -1;
     /* Decode never touches the bank (and so never starts a second-bank
      * prefetch either): see v4_gpu_moe_batch_in_prefill. */
@@ -15583,7 +16407,7 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
         struct timespec moeb_switch0 = {0, 0};
         if (moeb_prof) clock_gettime(CLOCK_MONOTONIC, &moeb_switch0);
         v4_bank2_join();
-        int double_on = v4_bank_double_usable() && !v4_bank2_alloc_failed;
+        int double_on = v4_bank_double_usable() && !v4_bank2_alloc_failed && !resident_layer;
         if (coli_v4_bank_pair_decide(double_on, v4_bank2_layer,
                                      weights->plan.layer) == V4_BANK_SWAP) {
             /* The prefetched bank becomes the active one; its valid map
@@ -15762,6 +16586,24 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
      * take the whole routing, bank hits included. */
     coli_v4_expert_store_touch_union(store, weights->plan.layer, ids,
                                      batch * topk);
+    if (resident_layer && missing_count) {   /* the missing slots from the layer's mirrors, on the card */
+        V4GpuExpertMirrorCache *rc = v4_gpu_expert_cache(store, weights->plan.layer);
+        int left = 0;
+        for (int i = 0; i < missing_count; i++) {
+            V4GpuExpertMirror *mirror = rc && rc->device == device
+                ? v4_gpu_expert_find(rc, weights->plan.layer, missing[i]) : NULL;
+            Dsv4CudaTensor *bg = NULL, *bu = NULL, *bd = NULL;
+            int copied = mirror && mirror->gate && mirror->up && mirror->down &&
+                dsv4_cuda_expert_bank_copy(bank, missing[i], mirror->gate, mirror->up,
+                                           mirror->down, &bg, &bu, &bd);
+            if (bg) dsv4_cuda_tensor_free(bg);
+            if (bu) dsv4_cuda_tensor_free(bu);
+            if (bd) dsv4_cuda_tensor_free(bd);
+            if (copied) bank_valid[missing[i]] = 1;
+            else missing[left++] = missing[i];   /* the store's, below */
+        }
+        missing_count = left;
+    }
     /* FULL-LAYER PREFETCH: a >=1k-token segment routes to nearly every
      * expert of the layer, and the incremental per-chunk refills that follow
      * the first one (3-30 experts each) run at poor disk queue depth. On the
@@ -16472,6 +17314,29 @@ int coli_v4_gpu_attention_decode_chain(
         ? 0 : -1;
 }
 
+int coli_v4_gpu_attention_prefill_chain(
+    const ColiDeepSeekV4LayerWeights *weights, const float *qa, int q_rank,
+    const ColiTensorView *wq_b, float eps, const float *cosines, const float *sines,
+    int rope_dim, const float *kv, int start_position, const float *sinks,
+    const int *meta, const int *sel, int selstride, int first, int comp_total,
+    int heads, int head_dim, int batch, const ColiTensorView *wo_a, int groups,
+    const ColiTensorView *wo_b, float *outputs) {
+    if (!coli_v4_gpu_attn_batch_wanted() || !weights || !qa || !wq_b || !wq_b->gpu ||
+        !cosines || !sines || !kv || !sinks || !meta || !wo_a || !wo_b || !wo_a->gpu ||
+        !wo_b->gpu || !outputs || batch < 1 || first < 0 || heads < 1 || head_dim < 1 ||
+        groups < 1 || q_rank < 1)
+        return -1;
+    int device = v4_gpu_layer_device(weights);
+    if (device < 0) return -1;
+    /* the fma forms: those of the decode chain (the host build contracts) */
+    return dsv4_cuda_attn_prefill_chain(
+               device, weights->plan.layer, qa, q_rank, (Dsv4CudaTensor *)wq_b->gpu, eps, 1,
+               cosines, sines, rope_dim, 1, kv, start_position, sinks, meta, sel, selstride,
+               first, comp_total, heads, head_dim, 1.0f / sqrtf((float)head_dim), batch,
+               (Dsv4CudaTensor *)wo_a->gpu, groups, (Dsv4CudaTensor *)wo_b->gpu, outputs)
+        ? 0 : -1;
+}
+
 
 void coli_v4_gpu_indexer_keys_reset(const ColiDeepSeekV4LayerWeights *weights,
                                     int layer) {
@@ -17018,6 +17883,15 @@ static int v4_vk_matmul_impl(int fmt, const void *data, const float *scales,
     /* With the dense weights on the device only the hook is on whatever COLI_VK_DENSE
      * says, for the matrices the device holds alone; the rest stay where it puts them. */
     if (!coli_vk_dense() && !(e && e->dho)) return -1;
+    /* On Metal each product is a batch the CPU waits for, while the chain runs the layers: the matrices the host keeps
+     * (the router, the compressor's rows for the CPU's own steps) stay on the CPU unless COLI_VK_DENSE=1 says otherwise,
+     * so a decode step multiplies them as its prompt row did and waits for no extra batch. */
+    static int metal_host = -1;
+    if (metal_host < 0) {
+        const char *d = getenv("COLI_VK_DENSE");
+        metal_host = coli_vk_device_metal() && !(d && *d && atoi(d) != 0);
+    }
+    if (metal_host && !(e && e->dho)) return -1;
     if (e && e->refused) return -1;
     /* a partial chain: the CPU's layers and the head stay on the CPU, nothing new goes up */
     if (v4c_partial() && !(e && e->tensor)) return -1;
@@ -17124,6 +17998,8 @@ static size_t v4_tier_dense_bytes(const ColiV4Engine *engine) {
 }
 #ifdef COLI_CUDA
 static void v4u_preload(ColiV4Engine *engine);                 /* deepseek_v4_cuchain.h */
+static void v4u_ckpt_open(const ColiV4Engine *engine);          /* deepseek_v4_cuchain.h */
+static int g_v4u_ckpt;                                          /* deepseek_v4_cuchain.h: a checkpoint's chain is on */
 static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx);   /* deepseek_v4_cuchain.h */
 static int v4u_wanted(const ColiV4Engine *engine);
 static int v4u_plan_ctx(const ColiV4Engine *engine);
@@ -17171,7 +18047,7 @@ static void v4_vkt_routed(ColiExpertKey key) { coli_v4_expert_store_note_routed(
 static int v4_vkt_in_ram(void *ctx, int layer, int expert) {
     return coli_v4_expert_store_in_ram((ColiExpertStore *)ctx, (ColiExpertKey){layer, expert});
 }
-static int v4_vkt_device_tier(int layer, int expert) { return XT(resident)(layer, expert); }
+static int v4_vkt_device_tier(int layer, int expert) { return XT(map_tier)(layer, expert); }
 
 /* rows16 (coli_fp4_pack_rows16_v10) back to rows: byte `column` of row `row` sits
  * at ((row / 16) * stride + column) * 16 + row % 16. */
@@ -17191,9 +18067,57 @@ static int v4_vkt_ggml_r16(const ColiTensorView *m) {
  * one the store keeps in rows16, or a GGUF one held interleaved by 16, goes back to rows
  * in *buffer (the caller frees it); else *src points into the view and *buffer is NULL.
  * 0, or -1 (no memory). */
+/* A checkpoint's FP4 experts on the CUDA tier as ggml MXFP4 blocks (v4_vk_tier_start, g_v4_vkt_mx): the same numbers
+ * (an E2M1 code and a UE8M0 scale per 32 weights; ggml's table holds the values doubled and its scale halves them), each
+ * 32 weights' scale byte then their 16 bytes, weight j's code in the low half of byte j and weight j + 16's in the high
+ * one where the checkpoint packs weights 2k and 2k + 1 in byte k. The dense chain then runs them in its frame
+ * (cc_moe's block types), where it takes no FP4 of the checkpoint's own form. */
+static int g_v4_vkt_mx;
+static int v4_vkt_mx_matrix(unsigned char *out, const ColiTensorView *m) {
+    const size_t rows = (size_t)m->rows, rb = rows ? m->data_bytes / rows : 0, sb = rows ? m->scale_bytes / rows : 0;
+    const size_t groups = rb * 2 / 32;
+    if (!rows || !rb || rb % 16 || !m->scales ||
+        !((m->scale_format == COLI_SCALE_UE8M0 && sb == groups) || (m->scale_format == COLI_SCALE_F32 && sb == 4 * groups)))
+        return -1;
+    const unsigned char *data = m->data, *scales = m->scales;
+    unsigned char *tmp = NULL;
+    if (m->block_rows == 16) {   /* a hot one the store keeps in rows16: back to rows first */
+        if (rows % 16 || !(tmp = malloc(rows * (rb + sb)))) return -1;
+        v4_vkt_unpack16(tmp, m->data, rows, rb);
+        v4_vkt_unpack16(tmp + rows * rb, m->scales, rows, sb);
+        data = tmp; scales = tmp + rows * rb;
+    }
+    for (size_t r = 0; r < rows; r++) {
+        const unsigned char *c = data + r * rb, *sc = scales + r * sb;
+        unsigned char *o = out + r * groups * 17;
+        for (size_t g = 0; g < groups; g++, o += 17, c += 16) {
+            uint8_t e;
+            if (m->scale_format == COLI_SCALE_UE8M0) e = sc[g];
+            else { uint32_t u; memcpy(&u, sc + 4 * g, 4); e = (uint8_t)(u >> 23); }   /* 2^(e - 127): its exponent field */
+            o[0] = e;
+            for (int j = 0; j < 16; j++) {
+                const int a = j, b = j + 16;
+                const unsigned lo = (a & 1) ? c[a >> 1] >> 4 : c[a >> 1] & 15u, hi = (b & 1) ? c[b >> 1] >> 4 : c[b >> 1] & 15u;
+                o[1 + j] = (unsigned char)(lo | hi << 4);
+            }
+        }
+    }
+    free(tmp);
+    return 0;
+}
 static int v4_vkt_rows(const ColiExpertView *view, VktExpertSrc *src, unsigned char **buffer) {
     const ColiTensorView *m[3] = {&view->gate, &view->up, &view->down};
     *buffer = NULL;
+    if (g_v4_vkt_mx) {
+        size_t off[3], total = 0;
+        for (int k = 0; k < 3; k++) { off[k] = total; total += m[k]->rows ? (size_t)m[k]->data_bytes * 2 / 32 * 17 : 0; }
+        unsigned char *b = *buffer = malloc(total ? total : 1);
+        if (!b) return -1;
+        for (int k = 0; k < 3; k++)
+            if (v4_vkt_mx_matrix(b + off[k], m[k])) { free(b); *buffer = NULL; return -1; }
+        *src = (VktExpertSrc){b + off[0], b + off[1], b + off[2], NULL, NULL, NULL};
+        return 0;
+    }
     int copy = 0;
     for (int k = 0; k < 3; k++) copy |= m[k]->block_rows == 16 || v4_vkt_ggml_r16(m[k]);
     if (!copy) {
@@ -17230,7 +18154,7 @@ static void v4_vkt_note(const ColiExpertView *view) {
     if (!v4_vkt_thread()) return;
     int layer = view->key.layer, expert = view->key.expert;
     const ColiTensorView *m[3] = {&view->gate, &view->up, &view->down};
-    int copy = 0;
+    int copy = g_v4_vkt_mx;
     for (int k = 0; k < 3; k++) copy |= m[k]->block_rows == 16 || v4_vkt_ggml_r16(m[k]);
     if (copy && !XT(wants)(layer, expert)) return;   /* converted only for the tier to take */
     VktExpertSrc src;
@@ -17281,6 +18205,10 @@ static size_t v4_state_later(const ColiV4Engine *engine) {
     uint64_t seg = sg ? (uint64_t)(atoi(sg) < 64 ? 64 : atoi(sg)) : 4096;
     b += 2 * (t < seg ? t : seg) * (uint64_t)c->hc_mult * c->hidden_size * sizeof(float);
     return (size_t)(b * (uint64_t)(g_v4_mux_slots > 1 ? g_v4_mux_slots : 1));
+}
+static int v4_tier_mx_wanted(void) {
+    const char *e = getenv("COLI_V4_TIER_MXFP4");
+    return !(e && *e == '0');
 }
 static void v4_vk_tier_start(const ColiV4Engine *engine) {
     const ColiDeepSeekV4Config *c = &engine->config;
@@ -17341,6 +18269,13 @@ static void v4_vk_tier_start(const ColiV4Engine *engine) {
         if (mixed) fprintf(stderr, " on %d of %d layers, the others their own types", bestn, L);
         fprintf(stderr, ")\n");
         if (!mixed) { free(lgu); free(ldn); lgu = ldn = NULL; }
+    } else if (xt_cuda() && v4_tier_mx_wanted()) {
+        /* a checkpoint's FP4 experts on the CUDA tier as ggml MXFP4 blocks (v4_vkt_rows): the same numbers, a form the
+         * dense chain's frame takes (COLI_V4_TIER_MXFP4=0: the checkpoint's own, fmt 7) */
+        gu = dn = (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_MXFP4), 0};
+        g_v4_vkt_mx = 1;
+        fprintf(stderr, "%s tier deepseek_v4: the checkpoint's FP4 experts go to the device as MXFP4 blocks (the same "
+                        "values; COLI_V4_TIER_MXFP4=0: as the checkpoint has them)\n", XT_TAG);
     }
     VktConfig vc = {.engine = "deepseek_v4", .layers = c->num_hidden_layers,
                     .experts = c->n_routed_experts, .hidden = c->hidden_size,
@@ -17606,6 +18541,16 @@ static void v4_cu_dense_close(void) {
 
 static void v4_cu_open(const ColiV4Engine *engine) {
     const char *cu = getenv("COLI_CUDA");
+    /* a checkpoint whose experts the FP4 tier holds (backend_cuda_dsv4.cu): its layers on the CUDA chain beside it only
+     * when asked (COLI_CUDA_V4_CHAIN=1): the chain's own copies of the dense matrices take 6.7 GB beside the tier's, and
+     * the routed experts stay a host step a layer (DeepSeek V4 Flash REAP on a GB10, all on the card: 4.7 -> 7.0 tok/s,
+     * the prompt kept on the engine's path; the whole V4 Flash streamed: no gain, and the memory it needs is gone). The
+     * CUDA tier (DSV4_CUDA=0, below) takes the experts as MXFP4 blocks and the chain runs them in its frame. */
+    if (!coli_v4_vk_tier && engine->experts && engine->experts->gpu && !coli_v4_index_gguf(engine->target_index)) {
+        const char *ch = getenv("COLI_CUDA_V4_CHAIN");
+        if (!(cu && *cu == '0') && ch && *ch == '1') v4u_ckpt_open(engine);
+        return;
+    }
     /* the FP4 tier's experts are a checkpoint's: a GGUF's stay on the CPU under it, and its dense part too */
     if (coli_v4_vk_tier || !(cu && atoi(cu)) || !engine->experts ||
         (engine->experts->gpu && !coli_v4_index_gguf(engine->target_index))) return;
@@ -17648,8 +18593,11 @@ static void v4_cu_open(const ColiV4Engine *engine) {
     }
     xt_use_cuda(1);
     if (g_v4_cu_dense) v4u_preload((ColiV4Engine *)engine);   /* the head and the chain's matrices first: the tier sizes after them */
+    /* a checkpoint's layers on the chain beside the tier, decided before the tier sizes: v4_tier_chain_bytes then
+     * leaves the chain its matrices and state, which it takes at its first forward (#3478) */
+    if (!coli_v4_index_gguf(engine->target_index)) v4u_ckpt_open(engine);
     v4_vk_tier_start(engine);   /* its budget leaves the dense matrices their room (v4_tier_dense_bytes) */
-    if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; return; }
+    if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; g_v4u_ckpt = 0; return; }
     if (g_v4_cu_dense) {
         coli_v4_cu_ggml = v4_cu_ggml;
 #ifdef COLI_V4_GPU_TIER
@@ -17954,6 +18902,82 @@ static int head_scores_argmax(const float *scores, int vocab,
     *best_logit = maximum;
     return winner < 0 ? -1 : 0;
 }
+typedef struct { float p; int id; } V4SampleProb;
+static int v4_sample_desc(const void *a, const void *b) {
+    float pa = ((const V4SampleProb *)a)->p, pb = ((const V4SampleProb *)b)->p;
+    if (pa != pb) return pb > pa ? 1 : -1;
+    return ((const V4SampleProb *)a)->id - ((const V4SampleProb *)b)->id;
+}
+/* Build the top-p truncated softmax distribution in `rank[0..n-1]` and return
+ * the kept count and its unnormalized sum `*kept_out`. */
+static int v4_sample_dist(const float *scores, int vocab, float temperature,
+                          float top_p, V4SampleProb *rank, double *kept_out) {
+    float top = -FLT_MAX;
+    for (int i = 0; i < vocab; i++)
+        if (isfinite(scores[i]) && scores[i] > top) top = scores[i];
+    if (top == -FLT_MAX) { *kept_out = 0.0; return 0; }
+    double total = 0.0;
+    for (int i = 0; i < vocab; i++) {
+        float p = isfinite(scores[i]) ? expf((scores[i] - top) / temperature) : 0.0f;
+        total += p;
+        rank[i].p = p;
+        rank[i].id = i;
+    }
+    if (total <= 0.0) { *kept_out = 0.0; return 0; }
+    qsort(rank, (size_t)vocab, sizeof(*rank), v4_sample_desc);
+    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total;
+    double kept = 0.0;
+    int n = 0;
+    while (n < vocab && (n == 0 || kept < cut)) kept += rank[n++].p;
+    *kept_out = kept;
+    return n;
+}
+static int v4_sample_scores(const float *scores, int vocab, float temperature,
+                            float top_p, int *best_token, float *best_logit) {
+    if (temperature <= 0.0f)
+        return head_scores_argmax(scores, vocab, best_token, best_logit);
+    if (vocab < 1) return -1;
+    V4SampleProb *rank = malloc((size_t)vocab * sizeof(*rank));
+    if (!rank) return -1;
+    double kept = 0.0;
+    int n = v4_sample_dist(scores, vocab, temperature, top_p, rank, &kept);
+    if (n <= 0 || kept <= 0.0) {
+        free(rank);
+        return head_scores_argmax(scores, vocab, best_token, best_logit);
+    }
+    double draw = ((double)rand() / ((double)RAND_MAX + 1.0)) * kept;
+    double acc = 0.0;
+    int pick = rank[0].id;
+    for (int i = 0; i < n; i++) {
+        acc += rank[i].p;
+        if (acc >= draw) { pick = rank[i].id; break; }
+    }
+    free(rank);
+    *best_token = pick;
+    *best_logit = scores[pick];
+    return 0;
+}
+/* Probability v4_sample_scores assigns to `token` under (temperature, top_p),
+ * or 0.0 outside the kept set. Matches deepseek_v41.c's spec_accept_prob. */
+static double v4_spec_accept_prob(const float *scores, int vocab,
+                                  float temperature, float top_p, int token) {
+    if (vocab < 1 || token < 0 || token >= vocab) return 0.0;
+    V4SampleProb *rank = malloc((size_t)vocab * sizeof(*rank));
+    if (!rank) return 0.0;
+    double kept = 0.0;
+    int n = v4_sample_dist(scores, vocab, temperature, top_p, rank, &kept);
+    double prob = 0.0;
+    if (n > 0 && kept > 0.0) {
+        for (int i = 0; i < n; i++)
+            if (rank[i].id == token) { prob = rank[i].p / kept; break; }
+    }
+    free(rank);
+    return prob;
+}
+static int head_scores_batch(ColiV4Engine *engine, const float *hidden,
+                             const ColiSafetensorsIndex *index,
+                             const ColiDeepSeekV4Config *config, int batch,
+                             float *scores);
 static int head_argmax_impl(ColiV4Engine *engine, const float *hidden,
                             const ColiSafetensorsIndex *index,
                             const ColiDeepSeekV4Config *config,
@@ -18119,6 +19143,7 @@ static int has_sentence_end(const char *text, int length) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_DSV4, "deepseek-v4");
     coli_env_dump(CE_DSV4, "deepseek-v4");
     if (argc < 3 || argc > 6) {
@@ -18663,7 +19688,7 @@ typedef struct {
     int greedy;
     int stop_sentence;
     int no_dspark;
-    double memory_gib;
+    double memory_gb;
     ColiDeepSeekV4PromptMode prompt_mode;
 } V4CliOptions;
 
@@ -18673,7 +19698,7 @@ static void v4_cli_usage(FILE *stream, const char *program) {
         "       %s MODEL --prompt-file FILE [options]\n"
         "       %s MODEL --oracle FILE [--teacher-forcing N] [--greedy N] [options]\n"
         "  --max-tokens N       maximum generated tokens (default: 128)\n"
-        "  --memory-gb GiB      cap this process; otherwise use available RAM\n"
+        "  --memory-gb GB       cap this process (10^9 bytes, as RAM_GB); otherwise use available RAM\n"
         "  --prompt-file PATH   read UTF-8 prompt from file (avoids argv encoding issues)\n"
         "  --system TEXT        optional system message\n"
         "  --thinking           enable the official V4 thinking prefix\n"
@@ -18760,7 +19785,7 @@ static int v4_cli_parse(int argc, char **argv, V4CliOptions *options) {
                 v4_cli_positive_int(argv[i], &options->max_new_tokens))
                 return -1;
         } else if (!strcmp(option, "--memory-gb")) {
-            if (++i == argc || v4_cli_memory(argv[i], &options->memory_gib))
+            if (++i == argc || v4_cli_memory(argv[i], &options->memory_gb))
                 return -1;
         } else if (!strcmp(option, "--prompt-file")) {
             if (++i == argc || !argv[i][0]) return -1;
@@ -19582,8 +20607,9 @@ static int session_generate_impl(ColiV4Session *session,
     /* The numeric channel (docs/systemone.md). Scratch sized to the head, kept on
      * the session so every early return below leaves nothing behind. */
     const int vocab = config->vocab_size;
+    const int sampling = options->temperature > 0.0f;
     const int echo = options->logprobs > 0 && options->on_echo != NULL;
-    const int want_scores = echo || options->pin || options->on_scores != NULL;
+    const int want_scores = echo || options->pin || options->on_scores != NULL || sampling;
     if (want_scores && (!session->echo_hidden || !session->echo_scores)) {
         free(session->echo_hidden);
         free(session->echo_scores);
@@ -19732,8 +20758,9 @@ static int session_generate_impl(ColiV4Session *session,
     if (final_hidden(hidden, last, index, config, error, error_size) ||
         (want_scores
              ? (head_scores(engine, hidden, index, config, session->echo_scores) ||
-                head_scores_argmax(session->echo_scores, vocab, &current,
-                                   &current_logit))
+                v4_sample_scores(session->echo_scores, vocab,
+                                 options->temperature, options->top_p,
+                                 &current, &current_logit))
              : head_argmax(engine, hidden, index, config, &current,
                            &current_logit))) {
         kv_prefix_taint(&session->fed);
@@ -19791,6 +20818,8 @@ static int session_generate_impl(ColiV4Session *session,
         session->mux.max_new = max_new;
         session->mux.done = done || generated_count >= max_new;
         session->mux.logprobs = options->logprobs;
+        session->mux.temperature = options->temperature;
+        session->mux.top_p = options->top_p;
         session->mux.first_at = first_at;
         session->mux.on_token = on_token;
         session->mux.user_data = user_data;
@@ -19915,11 +20944,21 @@ static int session_generate_impl(ColiV4Session *session,
                                     (size_t)item * config->hidden_size,
                                 state + (size_t)item * hd, index, config,
                                 error, error_size)) heads_ok = 0;
-                    if (heads_ok && head_argmax_batch(
-                            engine, batch_hidden, index, config, batch,
-                            predictions, logits)) heads_ok = 0;
+                    float *batch_scores = NULL;
+                    if (heads_ok && sampling) {
+                        batch_scores = malloc((size_t)batch * vocab * sizeof(float));
+                        if (!batch_scores ||
+                            head_scores_batch(engine, batch_hidden, index,
+                                              config, batch, batch_scores))
+                            heads_ok = 0;
+                    } else if (heads_ok && head_argmax_batch(
+                                   engine, batch_hidden, index, config, batch,
+                                   predictions, logits)) {
+                        heads_ok = 0;
+                    }
                     free(batch_hidden);
                     if (!heads_ok) {
+                        free(batch_scores);
                         (void)spec_attention_restore(
                             attention, snapshots, config->num_hidden_layers);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -19935,9 +20974,49 @@ static int session_generate_impl(ColiV4Session *session,
                     }
 
                     int accepted = 0;
-                    while (accepted < proposals &&
-                           predictions[accepted] == drafts[accepted])
-                        accepted++;
+                    if (!sampling) {
+                        while (accepted < proposals &&
+                               predictions[accepted] == drafts[accepted])
+                            accepted++;
+                    } else {
+                        while (accepted < proposals) {
+                            float *row = batch_scores + (size_t)accepted * vocab;
+                            int proposed = drafts[accepted];
+                            double p = v4_spec_accept_prob(
+                                row, vocab, options->temperature,
+                                options->top_p, proposed);
+                            if (((double)rand() / ((double)RAND_MAX + 1.0)) < p) {
+                                predictions[accepted] = proposed;
+                                logits[accepted] = row[proposed];
+                                accepted++;
+                            } else {
+                                float saved = row[proposed];
+                                row[proposed] = -INFINITY;
+                                if (v4_sample_scores(row, vocab,
+                                                     options->temperature,
+                                                     options->top_p,
+                                                     &predictions[accepted],
+                                                     &logits[accepted])) {
+                                    predictions[accepted] = proposed;
+                                    logits[accepted] = saved;
+                                }
+                                break;
+                            }
+                        }
+                        if (accepted == proposals) {
+                            const float *row =
+                                batch_scores + (size_t)proposals * vocab;
+                            if (v4_sample_scores(row, vocab,
+                                                 options->temperature,
+                                                 options->top_p,
+                                                 &predictions[proposals],
+                                                 &logits[proposals]))
+                                head_scores_argmax(row, vocab,
+                                                   &predictions[proposals],
+                                                   &logits[proposals]);
+                        }
+                        free(batch_scores);
+                    }
                     session->spec_attempts++;
                     session->spec_drafted += (uint64_t)proposals;
                     session->spec_accepted += (uint64_t)accepted;
@@ -20045,10 +21124,11 @@ static int session_generate_impl(ColiV4Session *session,
         session->state = state;
         session->next = next;
         if (final_hidden(hidden, state, index, config, error, error_size) ||
-            (options->on_scores
+            ((options->on_scores || sampling)
                  ? (head_scores(engine, hidden, index, config, session->echo_scores) ||
-                    head_scores_argmax(session->echo_scores, vocab, &current,
-                                       &current_logit))
+                    v4_sample_scores(session->echo_scores, vocab,
+                                     options->temperature, options->top_p,
+                                     &current, &current_logit))
                  : head_argmax(engine, hidden, index, config, &current,
                                &current_logit))) {
             kv_prefix_taint(&session->fed);
@@ -20241,7 +21321,8 @@ int coli_v4_sessions_step(ColiV4Session **sessions, int count,
         const float *row = scores + (size_t)t * vocab;
         int current = 0;
         float logit = 0.0f;
-        if (head_scores_argmax(row, vocab, &current, &logit)) {
+        if (v4_sample_scores(row, vocab, session->mux.temperature,
+                             session->mux.top_p, &current, &logit)) {
             snprintf(error, error_size, "V4 head failed");
             goto taint;
         }
@@ -20804,12 +21885,6 @@ static int v4_serve_admit(ColiV4Engine *engine, ColiV4Session *session,
         v4_serve_error(stdout, request->id, "unsupported request extension");
         return 0;
     }
-    if (request->temperature != 0.0f)
-        fprintf(stderr, "[V4] temperature %.3g ignored; target engine is greedy\n",
-                request->temperature);
-    if (request->top_p != 1.0f)
-        fprintf(stderr, "[V4] top_p %.3g ignored; target engine is greedy\n",
-                request->top_p);
 
     int prompt_count = tok_encode(&session->tokenizer, request->prompt,
                                   request->prompt_bytes, session->prompt_ids,
@@ -20903,6 +21978,8 @@ static int v4_serve_one(ColiV4Engine *engine, ColiV4Session *session,
             .on_echo = request->logprobs > 0 ? v4_serve_echo : NULL,
             .on_scores = request->logprobs > 0 ? v4_serve_scores : NULL,
             .scores_user_data = &stream,
+            .temperature = request->temperature,
+            .top_p = request->top_p,
         },
         v4_serve_token, &stream, &stats, error, sizeof(error));
     if (stream.fatal) return -1;
@@ -21073,6 +22150,8 @@ static void v4_mux_start(ColiV4Engine *engine, V4MuxRequest *r) {
             .on_scores = r->request.logprobs > 0 ? v4_serve_scores : NULL,
             .scores_user_data = &r->stream,
             .prefill_only = 1,
+            .temperature = r->request.temperature,
+            .top_p = r->request.top_p,
         },
         v4_serve_token, &r->stream, &stats, error, sizeof(error));
     if (result) {
@@ -21207,7 +22286,7 @@ static int v4_serve_main(void) {
     const char *ram = getenv("RAM_GB");
     if (ram && atof(ram) > 0.0)
         open_options.memory_limit_bytes =
-            (uint64_t)(atof(ram) * 1073741824.0);
+            (uint64_t)(atof(ram) * 1e9);   /* GB, as the planner, coli --ram and every other engine */
     v4_vk_hooks();   /* the RAM plan may put the dense layers on the Vulkan device only */
     if (coli_v4_engine_open(&engine, &open_options, error, sizeof(error))) {
         fprintf(stderr, "%s\n", error);
@@ -21250,6 +22329,8 @@ static int v4_serve_main(void) {
     const char *prewarm = getenv("COLI_V4_PREWARM");
     if (!prewarm || atoi(prewarm) != 0)
         coli_v4_expert_store_prewarm(engine->experts);
+    const char *seed_env = getenv("SEED");
+    srand(seed_env ? (unsigned)strtoul(seed_env, NULL, 10) : (unsigned)time(NULL));
     coli_serve_stdio_init();
     coli_serve_write_ready(stdout, v4_serve_rss_gb());
     v4_hwinfo_emit();
@@ -21407,6 +22488,7 @@ static int v4_gguf_check(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     if (getenv("GGUF_CHECK") && argc >= 2) return v4_gguf_check(argv[1]);
     coli_env_check(CE_DSV4, "deepseek-v4");
     coli_env_dump(CE_DSV4, "deepseek-v4");
@@ -21463,9 +22545,9 @@ int main(int argc, char **argv) {
              * unset or invalid falls back to the engine default (4096). */
             .context_tokens = getenv("CTX") ? atoi(getenv("CTX")) : 0,
         };
-        if (cli.memory_gib > 0.0)
+        if (cli.memory_gb > 0.0)
             open_opts.memory_limit_bytes =
-                (uint64_t)(cli.memory_gib * 1073741824.0);
+                (uint64_t)(cli.memory_gb * 1e9);
         v4_vk_hooks();   /* the RAM plan may put the dense layers on the Vulkan device only */
         if (coli_v4_engine_open(&engine, &open_opts, error, sizeof(error))) {
             fprintf(stderr, "%s\n", error);
@@ -21586,7 +22668,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "v4_cli mode=%s memory=%s target_only=%d\n",
             cli.prompt_mode == COLI_V4_PROMPT_RAW ? "raw" :
             cli.prompt_mode == COLI_V4_PROMPT_THINKING ? "thinking" : "chat",
-            cli.memory_gib > 0.0 ? "limited" : "auto", target_only);
+            cli.memory_gb > 0.0 ? "limited" : "auto", target_only);
 
     int session_context = engine->runtime.context_tokens;
     ColiV4SessionCreateOptions session_opts = {
@@ -22903,6 +23985,26 @@ const void *coli_v4_layer_data(const ColiDeepSeekV4LayerWeights *weights,
             return weights->data[i];
         }
     }
+    return NULL;
+}
+
+/* The resident unit's lookup of a tensor's device mirror. The compressor and
+ * indexer units call it when built with COLI_V4_GPU_TIER (the Windows test
+ * link); this loader attaches no mirror, so it finds the NULL a mirrorless
+ * tensor has and those units take their host path. */
+void *coli_v4_layer_gpu(const ColiDeepSeekV4LayerWeights *weights,
+                        const char *suffix) {
+    if (!weights || !suffix) return NULL;
+    char name[COLI_V4_MAX_TENSOR_NAME];
+    snprintf(name, sizeof(name), "layers.%d.%s.weight", weights->plan.layer,
+             suffix);
+    for (size_t i = 0; i < weights->plan.tensor_count; i++)
+        if (strcmp(weights->plan.tensors[i].name, name) == 0)
+            return weights->gpu[i];
+    snprintf(name, sizeof(name), "layers.%d.%s", weights->plan.layer, suffix);
+    for (size_t i = 0; i < weights->plan.tensor_count; i++)
+        if (strcmp(weights->plan.tensors[i].name, name) == 0)
+            return weights->gpu[i];
     return NULL;
 }
 #endif /* COLI_V4_UNIT_LAYER */

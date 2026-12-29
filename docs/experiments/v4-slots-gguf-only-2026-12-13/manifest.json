@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "hypothesis": "The gateway's COLI_V4_EXPERT_SLOTS=22 default for DeepSeek V4 on CUDA (2e42fb0c) leaves the RAM to the GGUF tier's host pool. A safetensors checkpoint has no such pool: its routed experts go through the RAM cache to the prompt's expert bank and the decode mirrors, so the cap only shrinks that cache, more experts come from disk, and decode slows. Without the cap the planner keeps the cache it sizes from --ram. Only how many experts stay in RAM changes, so the replies are the same.",
+  "commit": "a5c46e91dbe541528e3585c18bc8f4316d7abae2",
+  "model": "DeepSeek-V4-Flash-0731 architecture, abliterated weights (same shapes), safetensors, native FP8/FP4",
+  "command": "coli serve --ram 80 --ctx 20000 with the environment in config; five requests per service (prompt3k.txt prefixed with 'Request N. ', max_tokens 36, temperature 0); one fresh service with COLI_V4_EXPERT_SLOTS unset (the gateway's 22) and two with it at 256; tok_s = the engine's decode tokens per second of each turn (v4_serve_turn). The engine build and the switches it ran with are described in the evidence; the change under test is only the gateway's default",
+  "prompt_hash": "3def6f25ca23ac992efe343ea4eec2c4a71ffe48dc66a95c93de91014b6923da",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 3900X, 12 cores / 24 threads",
+    "ram": "94 GiB (--ram 80)",
+    "storage": "Samsung 990 PRO 4TB + 980 PRO 2TB NVMe striped in one LVM volume, ext4, direct aligned reads",
+    "os": "Ubuntu 26.04.1, Linux 7.0, gcc 15.2.0, CUDA 13.3, driver 595.91.07, RTX 5080 16 GB, PCIe 4.0 x16"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "COLI_V4_EXPERT_SLOTS"
+  ],
+  "baseline": {
+    "config": {
+      "COLI_CUDA": "1",
+      "COLI_GPU": "0",
+      "COLI_CUDA_ATTN_BATCH": "1",
+      "COLI_CUDA_MOE_BATCH": "1",
+      "COLI_CUDA_MOE_DOUBLE": "1",
+      "V4_MOE_REFILL_GROUP": "12",
+      "V4_LOADER_LANES": "3",
+      "DSV4_CUDA_PIN_CAP_GB": "80",
+      "V4_SERVE_STATS_LOG": "1",
+      "other": "the merged opt-in V4 switches and the not-yet-merged ones of the engine build, all on (see the evidence)",
+      "binary": "deepseek_v4 CUDA=1 DEEPGEMM=1 ARCH=native from dev 5e609dfb + the opt-in pieces of #2905/#2906/#3078 and those stacked on them, one binary for both arms",
+      "args": "coli serve --model <model> --ram 80 --ctx 20000",
+      "COLI_V4_EXPERT_SLOTS": "22"
+    },
+    "samples": {
+      "tok_s": [
+        4.569,
+        4.582,
+        4.464,
+        4.408,
+        4.633
+      ]
+    },
+    "median_tok_s": 4.569,
+    "quality": {
+      "method": "the five replies' md5 identical to the trial's",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/v4-slots-gguf-only-2026-12-13/service_turns.txt",
+      "sha256": "2a2b2425804172e34388b75844996201d8e9e312fb565d9e44bd1d4114f0eaeb"
+    }
+  },
+  "trial": {
+    "config": {
+      "COLI_CUDA": "1",
+      "COLI_GPU": "0",
+      "COLI_CUDA_ATTN_BATCH": "1",
+      "COLI_CUDA_MOE_BATCH": "1",
+      "COLI_CUDA_MOE_DOUBLE": "1",
+      "V4_MOE_REFILL_GROUP": "12",
+      "V4_LOADER_LANES": "3",
+      "DSV4_CUDA_PIN_CAP_GB": "80",
+      "V4_SERVE_STATS_LOG": "1",
+      "other": "the merged opt-in V4 switches and the not-yet-merged ones of the engine build, all on (see the evidence)",
+      "binary": "deepseek_v4 CUDA=1 DEEPGEMM=1 ARCH=native from dev 5e609dfb + the opt-in pieces of #2905/#2906/#3078 and those stacked on them, one binary for both arms",
+      "args": "coli serve --model <model> --ram 80 --ctx 20000",
+      "COLI_V4_EXPERT_SLOTS": "256"
+    },
+    "samples": {
+      "tok_s": [
+        6.626,
+        7.12,
+        6.837,
+        6.874,
+        7.034,
+        6.538,
+        7.092,
+        6.798,
+        6.83,
+        6.983
+      ]
+    },
+    "median_tok_s": 6.855499999999999,
+    "quality": {
+      "method": "the five replies' md5 identical in both services and to the baseline's",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/v4-slots-gguf-only-2026-12-13/service_turns.txt",
+      "sha256": "2a2b2425804172e34388b75844996201d8e9e312fb565d9e44bd1d4114f0eaeb"
+    }
+  },
+  "outcome": "improvement"
+}

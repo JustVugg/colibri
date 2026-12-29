@@ -81,7 +81,9 @@ class QwenStopProtocolTest(unittest.TestCase):
                                 self.assertTrue(sent)
                                 if command == "STOP":
                                     self.assertTrue(text.startswith("DONE control STAT "), text)
-                                    self.assertEqual(text.split()[-1], "0", "STOP is not length-limited")
+                                    # DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited>, then
+                                    # key=value fields such as cached=<n>: the flag by its place, not the line's last word
+                                    self.assertEqual(text.split()[8], "0", "STOP is not length-limited")
                                 else:
                                     self.assertEqual(text, "ERROR control CANCELLED")
                                 break

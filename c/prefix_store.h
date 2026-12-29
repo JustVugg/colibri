@@ -43,7 +43,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
+#ifndef COLI_PS_AUTO_FREE_MB
+#define COLI_PS_AUTO_FREE_MB 2560
+#endif
 #ifndef COLI_PS_RAM_FLOOR_MB
 #define COLI_PS_RAM_FLOOR_MB 1536
 #endif
@@ -199,6 +203,11 @@ static inline int coli_ps_layout(ColiPrefixStore *s, const ColiPsPart *parts, in
     return 1;
 }
 
+/* A part's bytes a into the store's buf (out) or back. An engine whose rows are on a card (nemochonk.c)
+ * defines its own before the include; a save calls it from several threads. */
+#ifndef COLI_PS_COPY
+#define COLI_PS_COPY(buf, a, len, out) memcpy((out) ? (buf) : (a), (out) ? (a) : (buf), len)
+#endif
 /* rows of positions [t0, t0 + n) of every part into buf (out) or from it (!out); t0 a block's
  * start, so a compressed part's rows are its groups [t0 / per, (t0 + n) / per) */
 static inline void coli_ps_rows(const ColiPsPart *parts, int nparts, int t0, int n, char *buf, int out) {
@@ -209,7 +218,7 @@ static inline void coli_ps_rows(const ColiPsPart *parts, int nparts, int t0, int
         if (!len) continue;
         for (int h = 0; h < q->heads; h++) {
             char *a = (char *)q->base + (size_t)h * q->head_stride + (size_t)(t0 / per) * q->row;
-            if (out) memcpy(buf, a, len); else memcpy(a, buf, len);
+            COLI_PS_COPY(buf, a, len, out);
             buf += len;
         }
     }
@@ -361,6 +370,9 @@ static inline int coli_ps_save(ColiPrefixStore *s, const int *ids, int P, const 
         cur = b; key = k;
     }
     coli_ps_touch_root(s, cur, d, ids, P);   /* before anything is evicted for this save */
+    /* the new blocks' rows are copied after the books, on the team: a block at a time, each into fresh pages, a
+     * 10.6K-token prompt's 41 blocks (300 MB of Qwen4's rows) held the next request back 86 ms */
+    int *nb_b = (int *)malloc((size_t)(nd - d > 0 ? nd - d : 1) * sizeof(int) * 2), nnb = 0;
     for (; d < nd; d++) {   /* the rest, new: past a new block nothing is stored */
         const int *tk = ids + (size_t)d * B;
         uint64_t k = coli_ps_key(key, tk, B);
@@ -384,12 +396,18 @@ static inline int coli_ps_save(ColiPrefixStore *s, const int *ids, int P, const 
         x->tok = (int *)malloc((size_t)B * sizeof(int)); x->rows = malloc(bb);
         if (!x->tok || !x->rows) { free(x->tok); free(x->rows); memset(x, 0, sizeof *x); ok = 0; break; }
         memcpy(x->tok, tk, (size_t)B * sizeof(int));
-        coli_ps_rows(parts, nparts, d * B, B, (char *)x->rows, 1);
+        if (nb_b) { nb_b[2 * nnb] = b; nb_b[2 * nnb + 1] = d; nnb++; }
+        else coli_ps_rows(parts, nparts, d * B, B, (char *)x->rows, 1);
         x->parent = cur; x->key = k; x->bytes = bb + (size_t)B * sizeof(int); x->live = 1; x->used = s->tick;
         if (cur >= 0) s->blk[cur].refs++;
         s->bytes += x->bytes; s->blocks_new++; added++;
         coli_ps_ht_put(s, k, b);
         cur = b; key = k;
+    }
+    if (nb_b) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int j = 0; j < nnb; j++) coli_ps_rows(parts, nparts, nb_b[2 * j + 1] * B, B, (char *)s->blk[nb_b[2 * j]].rows, 1);
+        free(nb_b);
     }
     if (!ok || !state) {
         if (state) { coli_ps_unwind(s, cur, added); if (state_free) state_free(state); }
@@ -445,8 +463,17 @@ static inline void coli_ps_init_env(ColiPrefixStore *s, int off, double avail_mb
     const char *e = getenv("COLI_PREFIX_STORE"), *mb = getenv("COLI_PREFIX_STORE_MB"), *bk = getenv("COLI_PREFIX_STORE_BLOCK");
     size_t budget = 0;
     if (!(e && *e == '0') && !off) {
-        double want = avail_mb > 0 ? avail_mb / 4 : 1024.0;
-        if (want > 4096.0) want = 4096.0;
+        /* from the RAM free once the model is loaded: 40% of what is left above COLI_PS_AUTO_FREE_MB (2560), at most 8192 MiB,
+         * in steps of 256, none under 1024. A quarter of what was free (4096 at most) filled an 8 GB card's host, 3.9 GB
+         * free beside its expert pool, with an 88k-token prompt's checkpoints: the pool gave its loan back (686 experts the
+         * host's), a 12564-token prompt 4.1 -> 7.0 s */
+        double want = 0;
+        if (avail_mb > 0) {
+            want = (avail_mb - COLI_PS_AUTO_FREE_MB) * 2 / 5;
+            if (want > 8192.0) want = 8192.0;
+            want -= fmod(want, 256.0);
+            if (want < 1024.0) want = 0;
+        } else want = 1024.0;
         budget = mb && *mb ? (size_t)atoll(mb) << 20 : (size_t)want << 20;
     }
     int B = bk && atoi(bk) >= 16 ? atoi(bk) : 256;

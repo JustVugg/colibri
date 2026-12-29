@@ -31,8 +31,9 @@ GB = 1_000_000_000
 
 #: A forward's share of a card's peak bandwidth, by backend (CALIBRATION: Inkling-2-Mini's two
 #: quantizations on CUDA part at 310 GB/s of the RTX PRO 4000 SFF's 432; Vulkan's chain reads
-#: Qwen3.6 at ~0.6 of it)
-GPU_EFF = {"cuda": 0.72, "vulkan": 0.62}
+#: Qwen3.6 at ~0.6 of it; the SYCL backend decodes Qwen3.6 int4 at 81.5-82.0 tok/s on one Arc Pro
+#: B60 (c/sycl/README.md), about half of its 456 GB/s with CUDA's fixed cost a layer)
+GPU_EFF = {"cuda": 0.72, "vulkan": 0.62, "sycl": 0.5}
 #: The CPU's share of the RAM's measured bandwidth in a decode (Qwen3.6 int4 on ds: 19.8 tok/s
 #: from 2.5 GB a token at 61.8 GB/s)
 CPU_EFF = 0.8
@@ -43,6 +44,15 @@ CPU_EFF = 0.8
 #: as fast as D's (35 GB/s), and Inkling-2-Mini UD-IQ2_XXS decodes there at 2.5-3.1 tok/s against
 #: 8.4 on D: the estimate from the RAM alone said 11.1.
 CPU_PACE_GBS = 900.0
+#: Windows: its C library's memchr (the UCRT's) is not the one glibc picks by the CPU's vector units, so
+#: the scan above reads a fraction of the cores' work there (a Ryzen 7 8745HS: 176-178 GB/s, 947-993
+#: under WSL on the same machine, #3395). There the same processes run CPython's own bytes.isascii, the
+#: same code on every system, and its rate becomes memchr's by the ratio measured where memchr is
+#: glibc's, by the vector units the CPU has: an i7-1355U (AVX2) 407-410 GB/s under WSL against 89-91
+#: with isascii on Windows (4.5); a Ryzen 7 PRO 8700GE (AVX-512) 908-913 and 139 with isascii, both
+#: under Linux (6.6), times the 1.12 the i7-1355U's isascii loses on Windows (7.3); a GB10's Arm cores
+#: 869 and 264 under Linux (3.3). A CPU without AVX2 keeps memchr, which is as wide there.
+WIN_ASCII_TO_FIND = {"avx512": 7.3, "avx2": 4.5, "arm64": 3.3}
 #: An integrated GPU reads the same RAM: what it changes is the compute. Measured on a Radeon 780M
 #: against its Ryzen 7 PRO 8700GE (docs/vulkan.md): decode on the GPU over decode on the CPU, for
 #: that GPU only (another integrated one is estimated as its CPU).
@@ -52,11 +62,11 @@ IGPU_RATIO = {"qwen36": 9.94 / 6.01, "qwen38": 3.81 / 3.49}
 #: forward gives with the head its downloads carry. Layers are the ones a token runs (a loop's
 #: passes counted). Fitted to CALIBRATION; a family without measurements takes DEFAULT_FAMILY.
 FAMILY = {
-    "qwen36": {"gpu_ms": {"cuda": 0.035, "vulkan": 0.02}, "cpu_ms": 0.0},
+    "qwen36": {"gpu_ms": {"cuda": 0.035, "vulkan": 0.02, "sycl": 0.035}, "cpu_ms": 0.0},
     "qwen38": {"gpu_ms": {"cuda": 0.05, "vulkan": 0.15}, "cpu_ms": 0.1, "tpf": 1.45},
     "inkling2": {"gpu_ms": {"cuda": 0.35, "vulkan": 0.33}, "cpu_ms": 1.0},   # Inkling-2's loop and mixes
 }
-DEFAULT_FAMILY = {"gpu_ms": {"cuda": 0.08, "vulkan": 0.12}, "cpu_ms": 0.3}
+DEFAULT_FAMILY = {"gpu_ms": {"cuda": 0.08, "vulkan": 0.12, "sycl": 0.08}, "cpu_ms": 0.3}
 #: The families whose engines quantize a checkpoint's 16-bit dense matrices to int8 as they load
 #: them: they hold and read half those bytes (ui/models.py's DENSE_I8_AT_LOAD).
 DENSE_I8_AT_LOAD = {"qwen36"}
@@ -110,7 +120,8 @@ CARD_GBS = (
     (r"6650 xt", 280), (r"6600 xt", 256), (r"6600", 224), (r"w7900", 864), (r"mi300", 5300),
     (r"mi250", 3200),
     (r"arc.*a770", 560), (r"arc.*a750|arc.*a580", 512), (r"arc.*a380", 186), (r"arc.*b580", 456),
-    (r"arc.*b570", 380),
+    (r"arc.*b570", 380), (r"arc.*pro.*b70", 608), (r"arc.*pro.*b60", 456), (r"arc.*pro.*b50", 224),
+    (r"max 1550", 3277), (r"max 1100", 1229),
 )
 
 
@@ -144,13 +155,15 @@ def driver_gbs(device):
 _CHILD = r'''
 import sys, time
 n, secs = int(sys.argv[1]), float(sys.argv[2])
+ascii_ = len(sys.argv) > 3 and sys.argv[3] == "ascii"
 buf = b"\x02" * n          # written: a page the system has not handed out reads as a cached zero
-buf.find(b"\x01")
+scan = buf.isascii if ascii_ else (lambda: buf.find(b"\x01"))
+scan()
 print("ready", flush=True)
 sys.stdin.readline()
 done, t0 = 0, time.perf_counter()
 while time.perf_counter() - t0 < secs:
-    buf.find(b"\x01")      # memchr over the whole buffer: no byte matches
+    scan()                  # the whole buffer: memchr finds no byte, isascii reads every word
     done += n
 print(done / (time.perf_counter() - t0), flush=True)
 '''
@@ -167,23 +180,50 @@ def measure_ram_bandwidth(cpus=None, avail_bytes=None, mb=128, seconds=0.6, runs
     return _scan_gbs(mb << 20, procs, seconds, runs)
 
 
+def _win_vector_class():
+    """A Windows machine's vector units as the system reports them: "avx512", "avx2", "arm64", or
+    None (none of those, or not Windows)."""
+    if os.name != "nt":
+        return None
+    import platform
+    if platform.machine().upper() in ("ARM64", "AARCH64"):
+        return "arm64"
+    try:
+        import ctypes
+        present = ctypes.windll.kernel32.IsProcessorFeaturePresent
+        if present(41):        # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+            return "avx512"
+        if present(40):        # PF_AVX2_INSTRUCTIONS_AVAILABLE
+            return "avx2"
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def measure_cpu_gbs(cpus=None, kib=192, seconds=0.6, runs=2):
     """The cores' vector work in GB/s, the best of `runs`: the RAM probe's memchr over `kib` KiB
     a process, a buffer its L2 keeps, every logical CPU at once. It counts what a decode on the
     CPU needs past the RAM: the cores, their vector width, the clock the power limit leaves (see
-    CPU_PACE_GBS). None if it cannot run."""
-    return _scan_gbs(kib << 10, cpus or os.cpu_count() or 2, seconds, runs)
+    CPU_PACE_GBS). On Windows bytes.isascii's rate in memchr's terms (WIN_ASCII_TO_FIND). None if
+    it cannot run."""
+    procs = cpus or os.cpu_count() or 2
+    vec = _win_vector_class()
+    if vec:
+        gbs = _scan_gbs(kib << 10, procs, seconds, runs, "ascii")
+        return round(gbs * WIN_ASCII_TO_FIND[vec], 1) if gbs else None
+    return _scan_gbs(kib << 10, procs, seconds, runs)
 
 
-def _scan_gbs(nbytes, procs, seconds, runs):
-    """`procs` processes, each scanning its own `nbytes` with memchr for `seconds`, started
-    together: the bytes they read a second in GB/s, the best of `runs`; None if none ran."""
+def _scan_gbs(nbytes, procs, seconds, runs, kernel="find"):
+    """`procs` processes, each scanning its own `nbytes` for `seconds` (kernel "find": memchr;
+    "ascii": CPython's own bytes.isascii), started together: the bytes they read a second in GB/s,
+    the best of `runs`; None if none ran."""
     best = None
     for _ in range(runs):
         children = []
         try:
             for _ in range(procs):
-                children.append(subprocess.Popen([sys.executable, "-c", _CHILD, str(nbytes), str(seconds)],
+                children.append(subprocess.Popen([sys.executable, "-c", _CHILD, str(nbytes), str(seconds), kernel],
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
             for c in children:
                 if (c.stdout.readline() or "").strip() != "ready":
@@ -308,6 +348,15 @@ def machine_from_hw(hw, ram_gbs=None, disk=None, cuda_devices=None, cpu_gbs=None
                       "gbs": card_gbs(name, vk.get("device_local_bytes")), "source": "name"})
     elif vk and vk.get("type") == "integrated":
         integrated = re.sub(r"^Microsoft Direct3D12 \((.+)\)$", r"\1", vk.get("name") or "")
+    # The Intel cards as the SYCL backend sees them (setup_hw's PCI list): its estimate reads these
+    # alone, the other backends' never (a Vulkan driver lists the same card above for Vulkan's)
+    for g in (hw.get("gpu") or {}).get("intel") or []:
+        if g.get("integrated") or not g.get("total_bytes"):
+            continue
+        name = g.get("name") or ""
+        cards.append({"name": name if name.lower().startswith("intel") else f"Intel {name}", "vendor": "Intel",
+                      "kind": "discrete", "vram": g["total_bytes"], "gbs": card_gbs(name, g["total_bytes"]),
+                      "source": "name", "backend": "sycl"})
     return {"ram": mem.get("total") or 0, "ram_avail": mem.get("available") or 0,
             "ram_gbs": ram_gbs, "cpu_gbs": cpu_gbs, "cards": cards, "integrated": integrated,
             "disk": disk, "disk_gbs": DISK_GBS.get(disk, DISK_GBS[None]),
@@ -352,7 +401,7 @@ def cpu_slowdown(machine):
 
 
 def estimate(entry, machine, backend):
-    """How `entry` runs on `machine` with `backend` (cuda, vulkan or cpu): {"tier", "tok_s",
+    """How `entry` runs on `machine` with `backend` (cuda, vulkan, sycl or cpu): {"tier", "tok_s",
     "where"} (gpu, hybrid, ram or ssd; decode tokens a second), or {"tier": None, "why"} when it
     does not fit anywhere here."""
     g = geometry(entry)
@@ -366,8 +415,9 @@ def estimate(entry, machine, backend):
     cpu_bw = ram_gbs * CPU_EFF / slow
     cpu_fixed = g["layers"] * fam["cpu_ms"] / 1000 * slow
     total = g["resident"] + g["experts"]
-    cards = [c for c in machine.get("cards") or [] if c.get("vram")]
-    if backend in ("cuda", "vulkan") and cards:
+    cards = [c for c in machine.get("cards") or [] if c.get("vram")
+             and (c.get("backend") == "sycl") == (backend == "sycl")]
+    if backend in ("cuda", "vulkan", "sycl") and cards:
         vram = sum(c["vram"] for c in cards) - VRAM_KEEP * len(cards)
         gbs = min(c.get("gbs") or card_gbs(c.get("name"), c["vram"]) or 300.0 for c in cards) * GB
         bw = gbs * GPU_EFF[backend]
@@ -437,7 +487,10 @@ def describe(machine):
     parts = ["RAM %.0f GB%s" % (machine["ram"] / GB, " at %.0f GB/s" % machine["ram_gbs"] if machine.get("ram_gbs") else "")]
     if cpu_slowdown(machine) > 1:
         parts.append("a CPU that computes %.1fx slower than its RAM reads" % cpu_slowdown(machine))
+    vulkan_intel = any(c.get("vendor") == "Intel" and c.get("backend") != "sycl" for c in machine.get("cards") or [])
     for c in machine.get("cards") or []:
+        if c.get("backend") == "sycl" and vulkan_intel:
+            continue        # the same card, named once
         parts.append("%s %.0f GB%s" % (c["name"], c["vram"] / GB, " at %.0f GB/s" % c["gbs"] if c.get("gbs") else ""))
     if machine.get("integrated"):
         parts.append("integrated GPU %s" % machine["integrated"])

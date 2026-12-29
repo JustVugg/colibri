@@ -20,6 +20,9 @@
 #ifndef QWEN36_TIER_H
 #define QWEN36_TIER_H
 #include <stdint.h>
+#ifdef COLI_SYCL
+#include "qwen36_expert_upload.h"
+#endif
 #define QT_VIS_MATS 12   /* qt_vision_blocks: a tower block's arrays */
 
 /* The tier's running counters (qt_counters): hits = routed experts computed on the card, miss =
@@ -51,6 +54,10 @@ typedef struct { int (*read)(void *ctx, int row0, int n, void *buf); void *ctx, 
  * blocks (the engine's RAM layout when its shared kernel runs the CPU's
  * experts), not the container's signed pairs; staging converts them. */
 void qt_source_planar(int on);
+/* Before qt_init: the bytes qt_note hands over live only for the call (RAM slots that get
+ * recycled, a conversion buffer), so the tier copies each expert as it passes even when RAM
+ * holds every expert (cap >= the experts a layer). */
+void qt_note_copies(int on);
 /* R4 role split: park the dense-i8 lm_head on its own CUDA device
  * (COLI_LMHEAD_GPU=<dev>). One GEMV per token, at token end — outside the
  * per-layer latency chain — so a slower second card can host it without
@@ -93,6 +100,7 @@ void qt_trunk_offer(const char *component, int layer, size_t bytes);
  * fit(0) is the placer taking its question back: the size fit gave was not placed after all (the experts it would
  * displace are worth more), so whatever the engine lowered to reach that size goes back to what it was. */
 void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room));
+void qt_trunk_offer_plan(size_t (*plan)(size_t room));   /* the last offer's size once its device's room is known */
 /* The automatic placement is a prediction; the engine measures it at startup
  * (one GEMV both ways, qwen36.c trunk_probe_gpu_wins) and withdraws the whole
  * trunk when the GPU loses, giving the bytes back to the expert budget. Only
@@ -105,6 +113,7 @@ void qt_experts_withdraw(const char *why);
 /* Bytes the engine will put on the device after the tier sizes itself (the CUDA chain's own
  * router, b|a and gate rows), kept out of the automatic allowance. Call before qt_init. */
 void qt_reserve(size_t bytes);
+size_t qt_headroom(size_t total);   /* what the allowance leaves free of a card of `total` bytes */
 /* The chain's KV mirrors at the whole context (full) and at their least (least), kept out of the automatic allowance
  * as qt_reserve's bytes; where the card would hold every expert of a GGUF with less of that room, the tier takes what
  * it lacks from it (down to least) and qt_mirror_room says what is left, the positions the chain plans its mirror for
@@ -174,6 +183,8 @@ int  qt_dnproj_z_init_fmt(int layer, const void *w, const QtRows *rows, int fmt,
 int  qt_dense_matmul(int handle, float *y, const float *x, int I, int O);
 /* Row-major x[S,I] -> y[S,O], using the same resident int8 tensor. */
 int  qt_dense_matmul_batch(int handle, float *y, const float *x, int S, int I, int O);
+/* Qwen3.8's Q38_TRUNK_GPU_I8: a resident int8 matrix times activations quantized as the CPU path does -- its bits */
+int  qt_dense_matmul_i8act(int handle, float *y, const signed char *xq, const float *sx, int S, int I, int O);
 int  qt_dense_count(void);
 /* The resident tensors behind the handles, for the dense chain (qwen36_cuda_chain.h):
  * the backend's object and the CUDA ordinal it lives on; NULL when nothing is placed. */
@@ -182,6 +193,11 @@ struct ColiCudaTensor *qt_dnproj_tensor(int layer, int *dev);
 /* z's tensor of a layer whose in_proj is two (qt_dnproj_z_init_fmt); NULL when it is one */
 struct ColiCudaTensor *qt_dnproj_z_tensor(int layer, int *dev);
 struct ColiCudaTensor *qt_lmhead_tensor(int *dev);
+#ifdef COLI_SYCL
+/* rows [row0, row0 + n) of the int8 lm_head (O rows of I; q, sc: every row, the engine's) on device dev too, a
+ * tensor of their own the tier frees: a chain splitting the head by vocabulary; NULL where not so placed */
+struct ColiCudaTensor *qt_lmhead_part(const int8_t *q, const float *sc, int I, int O, int row0, int n, int dev);
+#endif
 
 /* fp8 streaming mode (Qwen3.8): experts arrive as e4m3 bytes with 128x128
  * block scales and do NOT all fit in RAM. cap may be smaller than n_experts;
@@ -243,6 +259,13 @@ int qt_take(uint32_t mask, const float *val, int K, float *out);
 /* qt_take with Muse Spark's norm on every expert's row first: out += w * row*s / rms(row*s),
  * eps inside the root (the CPU path's products, in its order) */
 int qt_take_scaled(uint32_t mask, const float *val, int K, float *out, const float *s, float eps);
+/* Collect raw expert outputs into caller-owned rows[k*stride + 0..hidden).
+ * Copy only GPU ranks; CPU rows/padding remain untouched. Drain every issued
+ * device and validate the complete rank mask before publishing any row. Return
+ * 0 on failure with rows unchanged. Always release the issue, including mask0.
+ * The caller supplies K rows, stride in floats >= hidden, disjoint from the
+ * backend's borrowed result buffers. No borrowed pointer escapes this call. */
+int qt_take_rows(uint32_t mask, int K, float *rows, size_t stride);
 
 /* Warmstart: plan the full fill set (heat order, budget reserved), then any
  * number of loader threads may call qt_note_planned per planned expert. */
@@ -326,19 +349,46 @@ void qt_chain_own(void);
 /* the warm start's order from an engine's expert history (counts[l][e], nl x ne) */
 void qt_heat_order(uint32_t *const *counts, int nl, int ne);
 int  qt_note_wanted(int layer, int eid);
+/* copy mode: recompute the coldest resident a device (qt_note_wanted's bar) without a tick, for an engine
+ * that notes experts where no tick runs (a prompt pass) */
+void qt_cold_refresh(void);
 void qt_note_heat(int layer, int eid);
+void qt_note_heat_pass(int layer, int eid);   /* a prompt pass's: none with a trunk-only tier or the chain's */
+/* a prompt chunk's resident experts on the card (Q38_PREFILL_GPU): the device an expert is resident on now (-1: none,
+ * a hint), and a synchronous group of up to 64 resident experts of one device, rows[i] rows each, x and y expert by
+ * expert; 0: not computed (an expert not resident, a decode group open, the backend refused) */
+int  qt_resident_home(int layer, int eid);
+int  qt_prefill_group(int layer, const int *eids, const int *rows, int n, const float *x, float *y);
+#ifdef COLI_SYCL
+/* Synchronous grouped gs64 INT4 prompt pass. Only the chain owner can call
+ * during a hold, after the routing readback and with no device wait on the
+ * host. Up to 64 experts from one home, x and y packed by expert. allow_stage
+ * also permits one nonresident from the fully cached warm start. Returns
+ * 1 on success, 0 to use the CPU, -1 on backend failure (abort the pass). */
+#define QT_SYCL_BATCH_ROWS 4096
+int  qt_sycl_batch(int layer, const int *eids, const int *rows, int n, const float *x, float *y, int allow_stage);
+/* Physical device ordinal for a split chain, -1 past the last device. */
+int  qt_chain_device(int k);
+/* before qt_init: 1 asks for one device context for the tier's two cards where the backend has the
+ * choice (SYCL: COLI_SYCL_PEER_CONTEXT, when unset), so that a chain's kernels store card to card */
+void qt_peer_context_want(int on);
+#endif
 int  qt_chain_devices(void);
 int  qt_chain_history(void);
 /* The chain's promotions (qwen36_tier.c's comment): after a decode-sized step, up to max of its
  * misses into the buffers of the coldest residents by this conversation's routes -- the pairs,
  * the newcomer's RAM bytes and the victim's tensors, for the chain to copy; qt_chain_promote_done
- * once a pair's copy landed (ok) or failed; the changes of residency since the chain last asked
+ * once a pair's copy landed (ok 1) or failed (0: nothing in flight, the slot is free again; -1: a late
+ * copy may still land, the slot stays out of use); the changes of residency since the chain last asked
  * (slot indices; *overflow: read every entry again); how many promotions landed so far */
 typedef struct {
     int ci, vi;                                   /* newcomer and victim: layer * ne + eid */
     const uint8_t *g, *u, *d; const float *gs, *us, *ds;   /* the newcomer's RAM copy */
     struct ColiCudaTensor *tg, *tu, *td;          /* the victim's device tensors */
     size_t mb, sb_gu, sb_d;                       /* a matrix's bytes; the gate/up and down scales' bytes */
+#ifdef COLI_SYCL
+    Q36UploadSlot upload;
+#endif
 } QtPromo;
 int  qt_chain_promote(int max, QtPromo *out);
 void qt_chain_promote_stage(void *dst, const QtPromo *p);
@@ -376,10 +426,12 @@ static inline int  qt_lmhead_matmul(float*a,const float*b,int c,int d){(void)a;(
 static inline int  qt_place_of(const char*a,int b){(void)a;(void)b;return QT_PLACE_CPU;}
 static inline void qt_trunk_offer(const char*a,int b,size_t c){(void)a;(void)b;(void)c;}
 static inline void qt_trunk_offer_fit(const char*a,int b,size_t c,size_t(*f)(size_t)){(void)a;(void)b;(void)c;(void)f;}
+static inline void qt_trunk_offer_plan(size_t(*f)(size_t)){(void)f;}
 static inline int  qt_place_is_auto(void){return 0;}
 static inline void qt_trunk_withdraw(const char*a){(void)a;}
 static inline void qt_experts_withdraw(const char*a){(void)a;}
 static inline void qt_reserve(size_t b){(void)b;}
+static inline size_t qt_headroom(size_t t){(void)t;return (size_t)1<<30;}
 static inline void qt_reserve_mirror(size_t a,size_t b){(void)a;(void)b;}
 static inline size_t qt_mirror_room(void){return (size_t)-1;}
 static inline void qt_reserve_fn(size_t (*f)(size_t,int)){(void)f;}
@@ -404,6 +456,7 @@ static inline int  qt_dnproj_init_fmt(int a,const void*b,const QtRows*r,const fl
 static inline int  qt_dnproj_z_init_fmt(int a,const void*b,const QtRows*r,int c,int d,int e,int f){(void)a;(void)b;(void)r;(void)c;(void)d;(void)e;(void)f;return 0;}
 static inline int  qt_dense_matmul(int a,float*b,const float*c,int d,int e){(void)a;(void)b;(void)c;(void)d;(void)e;return 0;}
 static inline int  qt_dense_matmul_batch(int a,float*b,const float*c,int d,int e,int f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+static inline int  qt_dense_matmul_i8act(int a,float*b,const signed char*c,const float*d,int e,int f,int g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
 static inline int  qt_dense_count(void){return 0;}
 static inline void *qt_dense_tensor(int a,int*b){(void)a;(void)b;return NULL;}
 static inline void *qt_dnproj_tensor(int a,int*b){(void)a;(void)b;return NULL;}
@@ -429,7 +482,11 @@ static inline int  qt_chain_slot(int a,int b){(void)a;(void)b;return -1;}
 static inline void qt_chain_own(void){}
 static inline void qt_heat_order(uint32_t*const*a,int b,int c){(void)a;(void)b;(void)c;}
 static inline int  qt_note_wanted(int a,int b){(void)a;(void)b;return 0;}
+static inline void qt_cold_refresh(void){}
 static inline void qt_note_heat(int a,int b){(void)a;(void)b;}
+static inline void qt_note_heat_pass(int a,int b){(void)a;(void)b;}
+static inline int  qt_resident_home(int a,int b){(void)a;(void)b;return -1;}
+static inline int  qt_prefill_group(int a,const int *b,const int *c,int d,const float *e,float *f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
 static inline int  qt_chain_devices(void){return 0;}
 static inline int  qt_chain_history(void){return 0;}
 typedef struct { int ci, vi; const uint8_t *g, *u, *d; const float *gs, *us, *ds; struct ColiCudaTensor *tg, *tu, *td; size_t mb, sb_gu, sb_d; } QtPromo;
@@ -449,6 +506,7 @@ static inline int  qt_chain_host_all(void){return 0;}
 static inline int  qt_streaming(void){return 0;}
 static inline int  qt_experts_on(void){return 0;}
 static inline void qt_source_planar(int a){(void)a;}
+static inline void qt_note_copies(int a){(void)a;}
 static inline int  qt_is_resident(int a,int b){(void)a;(void)b;return 0;}
 static inline void qt_shutdown(void){}
 static inline void qt_note(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
@@ -456,6 +514,7 @@ static inline uint32_t qt_issue(int a,const int*b,int c,const float*d){(void)a;(
 static inline uint32_t qt_issue_mode(int a,const int*b,int c,const float*d,int e){(void)e;return qt_issue(a,b,c,d);}
 static inline int qt_take(uint32_t a,const float*b,int c,float*d){(void)b;(void)c;(void)d;return a==0;}
 static inline int qt_take_scaled(uint32_t a,const float*b,int c,float*d,const float*s,float e){(void)b;(void)c;(void)d;(void)s;(void)e;return a==0;}
+static inline int qt_take_rows(uint32_t a,int b,float*c,size_t d){(void)b;(void)c;(void)d;return a==0;}
 static inline int  qt_plan_fill(int*a,int*b,int c){(void)a;(void)b;(void)c;return 0;}
 static inline void qt_layer_off(int a){(void)a;}
 static inline void qt_note_planned(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}

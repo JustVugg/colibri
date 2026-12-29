@@ -77,8 +77,8 @@ the FP8 scale grid tiled per chunk (a Flash full-attention layer has 108 scale r
 not the 106 a contiguous grid would have). The layout is the one vLLM loads
 (`vllm/model_executor/models/mimo_v2.py`); the engine undoes it at load time.
 
-Not implemented yet: the three MTP layers and the separate DFlash drafter (no
-speculative decoding), audio and video input.
+Not implemented yet: the separate DFlash drafter, audio and video input. The first MTP layer
+drafts on the CUDA chain when asked (`MIMO_MTP=1`, below); it is off by default.
 
 ## Chat template
 
@@ -313,6 +313,32 @@ context: a 2832-token prompt in 86.9 s against 296.5 s on the per-matrix path (V
 and the third round of four 64-token answers at 5.4-8.7 tok/s against 5.2-6.1. The numbers and
 what they come from: [cuda.md](cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh).
 
+### MTP drafts (`MIMO_MTP=1`)
+
+The release's `model.mtp.layers.0` (a GGUF's `mtp-*.gguf` beside the model, which
+`tools/gguf_import.py` links as gguf.json `"mtp"`) drafts on the card: a sliding-window layer with
+sinks and a dense MLP, fed `eh_proj` of [enorm(the next token's embedding) | hnorm(the trunk's
+row after its final norm)], its output through its own `final_layernorm` into the shared head.
+Each step drafts up to `MIMO_MTP_DRAFTS` tokens (the layer again on its own output for each
+further one) and the trunk verifies them in one forward of their rows; the tokens are the plain
+loop's (greedy decoding gives the same text, `make CUDA=1 mimo-cuda-chain-check` checks it with
+drafts that are all right, partly wrong and the layer's own). The release's other two MTP layers,
+each drafting one token further from the one before's output, kept fewer drafts.
+
+It is off by default: it pays on code and costs on prose. MiMo-V2.6-Flash IQ2_XXS with its Q8_0 MTP
+file on a DGX Spark (103 GB of experts, 87% of them on the card), the second answer of each kind:
+
+| | Prose | Code |
+|---|---|---|
+| no drafts | 11.2 tok/s | 12.5 tok/s |
+| `MIMO_MTP=1 MIMO_MTP_DRAFTS=1` | 9.1 | 16.2 |
+| the same with `MIMO_MTP_P=0.6` | 8.2 | 16.4 |
+
+The first draft is kept 96-98% of the time on code and 68% on prose (96% past `MIMO_MTP_P=0.6`).
+Each row of a verify reads its own eight experts, and a prose row's are more often ones the card
+does not hold: a two-row verify cost 126 ms on code and 276 on prose, against 80-89 ms for one
+row. Three drafts a verify kept 2.9 tokens on code and decoded no faster than one draft.
+
 ## Environment
 
 | Variable | Default | Effect |
@@ -328,6 +354,10 @@ what they come from: [cuda.md](cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-
 | `MIMO_LOGITS` | unset | Oracle: dump every prompt position's logits (f32) to this file. |
 | `MIMO_TRACE` | unset | Oracle: dump the residual after every sublayer of the first block. |
 | `MIMO_DIRS` | unset | Extra directories holding shards (multi-disk). |
+| `MIMO_MTP` | 0 | 1, with the CUDA chain: the first MTP layer drafts (see [MTP drafts](#mtp-drafts-mimo_mtp1)). |
+| `MIMO_MTP_DRAFTS` | 1 | With `MIMO_MTP=1`: the drafts a verify checks at most (1-4). |
+| `MIMO_MTP_P` | 0 | With `MIMO_MTP=1`: a draft past the first only after one this sure (its probability). |
+| `MIMO_MTP_ORACLE` | unset | A test's drafts: a file of the turn's token ids (a plain run's), drafted in place of the layer's; `MIMO_MTP_ORACLE_SKIP=N` makes every N-th wrong. |
 | `COLI_VULKAN` | 0 | 1, in a `make mimo VK=1` build: the routed experts go to the shared Vulkan expert tier, and the dense matrices (qkv, o_proj, the dense MLP, lm_head, and the vision tower's) to the device where `COLI_VK_DENSE` puts them, uploaded at start-up in the form `MIMO_DENSE_BITS` gave them: FP8 with its 128-column block scales and BF16 by default, int8 with 8, f32 with 32. See [On a GPU](#on-a-gpu-vulkan). |
 | `MIMO_VK_EXPERTS` | unset | With `COLI_VULKAN=1`: 0 keeps every routed expert on the CPU (no tier); N sizes the expert tier's budget at N experts (`COLI_VK_TIER_GB`, which wins when set). Unset: the tier's own budget. Kept from the engine's own tier before the shared one, which filled up to N and never evicted. |
 | `COLI_CUDA` | 0 | 1, in a `make mimo CUDA=1` build: the routed experts on the CUDA expert tier, the dense matrices on the card (`cu_dense.h`), and every layer on the CUDA chain where the dense part fits whole. See [On a GPU (CUDA)](#on-a-gpu-cuda). |

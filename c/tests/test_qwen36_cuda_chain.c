@@ -488,6 +488,8 @@ static int record_selector(int on) {
     if (!selector_calls++) selector_request = on;
     return fcc_select_qwen36_profile(on);
 }
+static const char *selector_device_name;
+static int selector_device_named(const char *name) { return !strcmp(selector_device_name, name); }
 static int selector_init_failure(int dev) { (void)dev; return 0; }
 
 static int write_fixture_file(const char *path, const char *contents) {
@@ -521,6 +523,20 @@ static void test_cuda_model_filter(const Model *trunk) {
         {"model-00000.safetensors", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
         {"config.json", 2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
     };
+    char *gg_path = weight_path;
+    gguf_ctx gg = {.n_files = 1, .fds = &fd, .paths = &gg_path};
+    ck(q36_gguf_checkpoint_matches(&gg, &fixture_files[0], fixture_dir), "GGUF matches the opened bytes");
+    ck(q36_gguf_checkpoint_matches(&gg, &fixture_files[0], fixture_dir), "verified GGUF still qualifies");
+    gg.n_files = 2;
+    ck(!q36_gguf_checkpoint_matches(&gg, &fixture_files[0], fixture_dir), "split GGUF stays on its original path");
+    gg.n_files = 1;
+    ck(!q36_gguf_checkpoint_matches(&gg, &q36_gguf_q4_k_xl, fixture_dir), "other GGUF stays on its original path");
+    ck(write_fixture_file(weight_path, "abd") && !q36_gguf_checkpoint_matches(&gg, &fixture_files[0], fixture_dir),
+       "same-size GGUF with different bytes invalidates a cached match");
+    ck(write_fixture_file(weight_path, "abc"), "restore GGUF test data");
+    char gg_cache[256];
+    snprintf(gg_cache, sizeof gg_cache, "%s/.colibri-qwen36-cuda-gguf-v1", fixture_dir);
+    unlink(gg_cache);
     const Q36Checkpoint fixture_checkpoint = {fixture_dir, fixture_files, 1, 2};
     shards fixture_shards = {.nfd = 1, .fds = {fd}, .paths = {weight_path}, .sizes = {3}};
     const ColiCudaChainOps saved = fake_chain_table;
@@ -629,6 +645,20 @@ static void test_cuda_model_filter(const Model *trunk) {
     fake_device_profile = Q36_GPU_NONE;
     ck(cc_probe_qwen36_profile() == Q36_GPU_NONE && !fake_active_profile && fake_kernel_mask == old_mask,
        "querying another CUDA device leaves the engine on standard dispatch");
+    fake_chain_table.device_named = selector_device_named;
+    selector_device_name = "NVIDIA RTX PRO 4000 Blackwell SFF Edition";
+    fake_device_profile = q36_cuda_device_profile(12, 0, selector_device_name, (size_t)24 << 30);
+    ck(!q36cc_profile_eligible(1) && q36cc_profile_eligible(0), "SFF qualifies only for native INT4");
+    selector_device_name = "NVIDIA RTX PRO 4000 Blackwell";
+    fake_device_profile = q36_cuda_device_profile(12, 0, selector_device_name, (size_t)24 << 30);
+    ck(q36cc_profile_eligible(1) && q36cc_profile_eligible(0), "standard PRO 4000 qualifies for both formats");
+    fake_chain_table.size = offsetof(ColiCudaChainOps, device_named);
+    ck(!q36cc_profile_eligible(1) && q36cc_profile_eligible(0), "older backends cannot identify the PRO 4000 edition for GGUF");
+    fake_chain_table.size = sizeof fake_chain_table;
+    fake_chain_table.device_named = NULL;
+    ck(!q36cc_profile_eligible(1), "missing edition probe keeps the PRO 4000 on default GGUF dispatch");
+    fake_device_profile = Q36_GPU_L4;
+    ck(q36cc_profile_eligible(1), "other eligible GPUs need no edition check");
     fake_device_profile = old_profile;
     fake_chain_table.size = offsetof(ColiCudaChainOps, probe_qwen36_profile);
     selector_calls = 0;
@@ -729,6 +759,45 @@ static void head_logits_on_the_card(Weights *w, const Model *shared, const int *
     ck(fake_chain_host_stores == stores0, "no matmul of those steps stored into host memory: the head's logits come down in a copy");
     g_cuda_chain = 0;
 }
+
+static void placement_probe(Weights *w) {
+    QW *cw[2] = { &w->L[0].dn_qkv, &w->L[0].dn_qkv };
+    float x[D], y[CD];
+    for (int i = 0; i < D; i++) x[i] = sinf(0.37f * i);
+    double gpu = 0, cpu = 0;
+#ifdef COLI_SYCL
+    unsetenv("COLI_TRUNK_PROBE_PIPE");   /* exercise the SYCL default */
+#else
+    setenv("COLI_TRUNK_PROBE_PIPE", "1", 1);
+#endif
+    int frames0 = fake_chain_frames, ops0 = fake_chain_ops, dense0 = qt_dense_count();
+    size_t bytes0 = fake_chain_dev_bytes;
+    ck(trunk_probe_chain(cw, 2, 0, x, y, &gpu, &cpu) == 1 && gpu >= 0 && cpu >= 0,
+       "resident probe measures the GPU and CPU with the tiny matrices");
+    ck(fake_chain_frames - frames0 == 7 && fake_chain_ops - ops0 == 39,
+       "resident probe waits per batch, not per matrix");
+    ck(fake_chain_dev_bytes == bytes0 && qt_dense_count() == dense0 && fcc_ready(),
+       "probe frees temporary buffers, consumes no dense handles and leaves the context usable");
+    frames0 = fake_chain_frames;
+    setenv("COLI_TRUNK_PROBE_PIPE", "0", 1);
+    ck(trunk_probe_chain(cw, 2, 0, x, y, &gpu, &cpu) == 0 && fake_chain_frames == frames0,
+       "the probe knob restores the legacy path without submitting work");
+    setenv("COLI_TRUNK_PROBE_PIPE", "1", 1); setenv("COLI_CUDA_CHAIN", "0", 1);
+    ck(trunk_probe_chain(cw, 2, 0, x, y, &gpu, &cpu) == 0,
+       "a disabled chain keeps the synchronous probe");
+    setenv("COLI_CUDA_CHAIN", "1", 1); fake_chain_absent = 1;
+    ck(trunk_probe_chain(cw, 2, 0, x, y, &gpu, &cpu) == 0,
+       "an older backend without a chain keeps the synchronous probe");
+    fake_chain_absent = 0;
+    fake_chain_fail_at = fake_chain_frames + 1;
+    ck(trunk_probe_chain(cw, 2, 0, x, y, &gpu, &cpu) == -1 && fcc_lost(),
+       "a failed probe stops startup without retrying or claiming a timing result");
+    ck(fake_chain_dev_bytes == bytes0 && qt_dense_count() == dense0,
+       "failed probe releases its temporary buffers too");
+    fake_chain_fail_at = 0; fake_chain_lost = 0; fcc_shutdown();   /* fake device only: reset for independent tests (the loss too) */
+    unsetenv("COLI_TRUNK_PROBE_PIPE");
+}
+
 
 /* a short prompt chunk's copies for one layer (q36cc_routed_fetches): the experts its rows route
  * to that have regions in the staged table, two regions each, in the table's order. Only the
@@ -832,7 +901,7 @@ static void host_growth_requests(Weights *w, const Model *shared, int grow_cache
         }
         ServeReq req = {0}; strcpy(req.id, "cache-growth"); req.payload = "A"; req.plen = 1; req.max_tok = needs[k] - 1;
         Q36ReqClock clk = {0}; int *tokens = NULL, count = 0; float *logits = NULL;
-        ok = q36_serve_start(&m, &req, &tokens, &count, &logits, &clk) && count == 1 && logits &&
+        ok = q36_serve_start(&m, &req, &tokens, &count, &logits, &clk, NULL) && count == 1 && logits &&
              m.kv_cap == expected[grow_cache][k] && m.max_t == m.kv_cap;
         for (int j = 0; ok && j < V; j++) ok = isfinite(logits[j]);
         free(tokens); free(logits);
@@ -1020,6 +1089,25 @@ static void test_request_kernel_mask(void) {
        (rtx3090.decode_permissions & Q36_PROMPT_CACHE),
        "RTX 3090 resumes the growable cache when the same prefix is not live");
     q36cc_end_request(&rtx3090);
+    const int saved_gguf = g_gguf;
+    const int devices[] = {Q36_GPU_L4, Q36_GPU_A100, Q36_GPU_3090, Q36_GPU_PRO4000,
+                           Q36_GPU_4090, Q36_GPU_5090, Q36_GPU_PRO6000, Q36_GPU_L40S};
+    for (size_t i = 0; i < sizeof devices / sizeof devices[0]; i++) {
+        int device = devices[i];
+        fake_device_profile = device;
+        for (int gguf = 0; gguf <= 1; gguf++) {
+            Q36CChain tested = {0};
+            g_gguf = gguf;
+            tested.device_profile = cc_select_qwen36_profile(1);
+            const unsigned mask = q36_device_features(device);
+            const unsigned expected = gguf && device == Q36_GPU_4090
+                                      ? mask & ~Q36_ACTIVATION_CACHE : mask;
+            q36cc_set_permissions(&tested, mask);
+            ck(tested.active_permissions == expected && fake_kernel_mask == expected,
+               "the GGUF activation-cache exception is restricted to the RTX 4090");
+        }
+    }
+    g_gguf = saved_gguf;
     fake_device_profile = Q36_GPU_PRO6000;
     Q36CChain pro6000 = {0};
     pro6000.device_profile = cc_select_qwen36_profile(1);
@@ -1039,6 +1127,9 @@ static void test_request_kernel_mask(void) {
     fake_chain_table.size = saved_size;
 }
 
+static int preload_calls;
+static int count_preload(void) { preload_calls++; return 1; }
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc == 3 && !strcmp(argv[1], "--probe")) return probe(atoi(argv[2]), 0);
@@ -1053,6 +1144,7 @@ int main(int argc, char **argv) {
     setenv("COLI_CUDA_CHAIN", "1", 1);
     fake_ndev = 1; fake_dense_compute = 1;
     Weights w; make_weights(&w);
+    placement_probe(&w);
     const int ids[12] = {3, 17, 42, 9, 21, 60, 5, 33, 12, 48, 7, 29};   /* the verify reads three from index 6 */
 
     ck(qt_init(NL, E, D, INTER, E, TOPK, 0, 0), "the tier is up");
@@ -1609,6 +1701,18 @@ int main(int argc, char **argv) {
         cw->device_profile = fcc_select_qwen36_profile(1);   /* exercise the cache growth policy on the tiny model */
         q36cc_warmstart(&mw);
         ck(cw->cap >= Q36CC_CONV_ROWS && cw->rows > 0, "q36cc_warmstart pre-allocates KV mirrors and prompt scratch");
+        fake_chain_table.preload = count_preload;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 0, "short backend table: no preload slot");
+        fake_chain_table.size = offsetof(ColiCudaChainOps, preload) + sizeof fake_chain_table.preload;
+        cw->device_profile = Q36_GPU_L40S;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 0, "another profile leaves module loading on demand");
+        cw->device_profile = Q36_GPU_L4;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 1, "L4 warmstart preloads both modules through the backend");
+        fake_chain_table.size = CC_OPS_BASE_SIZE;
+        fake_chain_table.preload = NULL;
         float *lr = step_ex(&mr, ids, 4, 0, 1), *lw = step_ex(&mw, ids, 4, 0, 1);
         mr.kv_len = mw.kv_len = 4; mw.kvp.len = mr.kvp.len = 4;
         same_logits(lw, lr, V, "warmstarted chain prompt logits match CPU");

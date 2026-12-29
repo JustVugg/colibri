@@ -107,6 +107,41 @@ class TestQwen4MoeSupport(unittest.TestCase):
             self.assertEqual(geom.configured_experts, 256)
             self.assertFalse(geom.dense)
             self.assertGreater(geom.context_state_bytes, 0)
+            # served, K and V are kept as float16 (Q38Kv): their float32 bytes are halved_state_bytes,
+            # the index keys stay float32; Q38_KV=f32 keeps the float32 state
+            c = resolved.family_config
+            full = sum(k != "linear_attention" for k in c["layer_types"])
+            kv = full * 1048576 * 2 * c["num_key_value_heads"] * c["head_dim"] * 4
+            self.assertEqual(geom.halved_state_bytes, kv)
+            import resource_plan
+            from resource_plan import _engine_state_bytes
+            with patch.object(resource_plan.sys, "platform", "linux"):
+                self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {}, geom.halved_state_bytes),
+                                 geom.context_state_bytes - kv // 2)
+            self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {"Q38_KV": "f32"},
+                                                 geom.halved_state_bytes), geom.context_state_bytes)
+            # a Mac's Metal attention reads float32 caches, so unset Q38_KV counts floats there (#3366)
+            with patch.object(resource_plan.sys, "platform", "darwin"):
+                self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {}, geom.halved_state_bytes),
+                                 geom.context_state_bytes)
+                for env in ({"COLI_METAL": "0"}, {"Q38_KV": "f16"}):
+                    self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, env, geom.halved_state_bytes),
+                                     geom.context_state_bytes - kv // 2)
+
+    def test_chat_context_counts_the_state_as_the_engine_holds_it(self):
+        # #3436: a Radeon 780M box with about 10 GB free. 65536 is 3.0 GB of float32 state, more than a
+        # quarter of it, and 1.7 GB as the served engine holds it (K and V as float16): 65536 for a
+        # coding agent's prompt, not 32768. Where CUDA runs it, or with Q38_KV=f32, the float32 steps.
+        # The box runs Linux: on a Mac the state counts as float32, Metal's (#3366), whatever runs the tests.
+        import resource_plan
+        from resource_plan import GB, chat_context
+        with tempfile.TemporaryDirectory() as d, patch.object(resource_plan.sys, "platform", "linux"):
+            (Path(d) / "config.json").write_text(json.dumps(_qwen4_config()), encoding="utf-8")
+            context, why = chat_context(d, {"COLI_VULKAN": "1"}, available=10 * GB)
+            self.assertEqual(context, 65536)
+            self.assertIn("65536 tokens of context (1.7 GB of conversation state", why)
+            self.assertEqual(chat_context(d, {"COLI_CUDA": "1"}, available=10 * GB)[0], 32768)
+            self.assertEqual(chat_context(d, {"Q38_KV": "f32"}, available=10 * GB)[0], 32768)
 
     def test_detect_chat_flavor_qwen4_from_config_and_compat_template(self):
         with tempfile.TemporaryDirectory() as d:

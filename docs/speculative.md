@@ -202,6 +202,11 @@ paper and the DFlash2 description, and the checkpoint's tensor names and shapes:
   block by its drafts' probabilities among their candidates. The drafter's cache holds one
   conversation's positions: a forward the chain did not run, or a state the target took from
   another conversation's prefix, leaves it empty until the next prompt from position 0.
+  On `qwen38`, a prefix store checkpoint (`COLI_PREFIX_STORE_MB`) keeps the drafter's rows
+  up to that point beside the target's state. A request that takes the checkpoint gets them
+  back and drafts from its first step. That costs 2 x layers x KV heads x head_dim floats a
+  position, counted in the store's budget. A checkpoint read from disk (`Q38_PREFIX_DISK`)
+  carries none, nor does a pin. `COLI_PREFIX_LOG=1` says which one a request got.
 
 For `RadixArk/Qwen4-35B-A3B-Dflash2`, the Qwen4 target captures the next
 layer's attention input mix after PLE and the attention hyper-connection read.

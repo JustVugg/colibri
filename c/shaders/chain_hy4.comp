@@ -1,0 +1,498 @@
+#version 450
+// Hy4-Flash's layer ops on the dense chain (vk_chain.c, PM_HY4; vk_chain.h: vkc_hy4_*), the Vulkan twins of
+// cuda_hy4c.cuh's, in the same order of operations (hy4_flash.c's CPU forward, which follows Tencent's
+// reference). The CPU sums its norms in double; here they are float trees, so the two agree to rounding.
+// Per-step values come from the step buffer st (binding 3, ints): st[0] the first row's slot, st[2] and st[3]
+// the indexer groups to pool (from P0, NP of them), row s's three RoPE positions and Engram mask at 8 + 4 s.
+// v[1..] are the op's fields as vk_chain.h lists them.
+//
+// mode 15 and mode 0, the iHC mix: mode 15 a workgroup per slice of 1536 of a row's streams (the slice's squares
+//   and its share of each mix row's dot), mode 0 one workgroup per row s, the slices added in order. The row's H streams of D at x_off + s*x_row: r = 1/sqrt(mean
+//   of their squares + eps), mix[j] = sum_i (x_i * r) fn[j][i] for j < 2H (H in mode 1, the head), pre[h] =
+//   sigmoid(mix[h] * sc[0] + b[h]) + hc_eps, post[h] = sigmoid(mix[H+h] * sc[1] + b[H+h]) * mag + hc_eps (mode
+//   0 only, into y7 at w_off + s*H + h); y[d] = sum_h pre[h] x_h[d], then with nw_off >= 0 y's RMSNorm times
+//   prm[nw_off + d] (neps).
+// mode 1, the Engram's gate: one workgroup per row s, nothing when the row's mask is set. kv row s (kv_off +
+//   s*kv_row) plus the bias at b_off: its last D values through their RMSNorm times pre gamma are the signal;
+//   for each stream h, x_h and key_h through their RMSNorms (no weight), t = sum(x_h * key_h * gate_h) / sqrt(D),
+//   g = sigmoid(sign(t) * sqrt(max(|t|, 1e-6))), x_h += signal * (g + hs_h).
+// mode 2, RoPE: segment j of row s at x_off + s*x_row + j*x_seg + r_off, pair i turned by the row's height
+//   position when i % 3 == 1 and i < 3 sec1, its width one when i % 3 == 2 and i < 3 sec2, else its temporal
+//   one, the angle pos * freq[i] (f_off in prm, the host's floats).
+// mode 3, a latent KV row: one workgroup per row s, slot = (pos0 + rb + s) % cap (no ring: cap 0): its first
+//   K values through their RMSNorm times prm[nw_off ..], its last R turned (mode 2's rule), into y5 at slot *
+//   (K + R), and into y7 at d_off + s*d_row when d_row > 0.
+// mode 4, rows into their slots: f0's row s (x_off + s*x_row, W floats) to y5 at y_off + slot*y_row.
+// mode 5, the same for ints: st's row s to binding 6.
+// mode 6, the indexer's groups: one workgroup per group g = P0 + id (id < NP): per column d, the softmax over
+//   the group's kpool rows of gate + ape weighs their values (vg row g*kpool + k: values then gates, vg_row
+//   apart), then the RMSNorm times prm[nw_off ..] and the last R turned by the positions of the group's first
+//   slot (i4, 4 ints a slot), into y5 at g*ID.
+// mode 7, the indexer's scores: workgroup (64 groups, row s) when the row's groups before its own, nh =
+//   pos / kpool, are more than keep: sc = sum_h [dot > 0] dot * w_h * wscale, dot = q_h . pk[g] (q in f0, the
+//   weights w in f1, the pooled keys in f2), into y7 at s*sc_row + g.
+// mode 8, the choice: one workgroup per row: every position up to it when nh <= keep; else the keep best
+//   groups' slots in group order (a tie to the earlier group: the keep-th key by bisection on order-keeping
+//   keys), then with tail the row's own group's positions; count then positions at binding 6's (rb+s)*l_row.
+// modes 9 to 14, the absorbed MLA with the sinks over a row's positions (its list when win is 0, its window,
+//   or every position when win < 0), coli_cuda_hy4_attention's five steps on the scratch y7 (qa, scores,
+//   latent, parts): the absorbed query, the scores of 8 KV rows a workgroup, the softmax with the sink, the
+//   latent in parts of 256 positions, the parts added in order, the output through each head's V rows.
+//   The weights bf16 in binding 6, [H][Q + V][K].
+#extension GL_KHR_shader_subgroup_basic : enable
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer F0 { float f0[]; };   // streams, kv rows, q, vg, q of the indexer
+layout(std430, binding = 1) readonly buffer F1 { float f1[]; };   // prm
+layout(std430, binding = 2) readonly buffer F2 { float f2[]; };   // pooled keys, KV cache, the indexer's weights
+layout(std430, binding = 3) readonly buffer S3 { int s3[]; };     // the step
+layout(std430, binding = 4) readonly buffer I4 { int i4[]; };     // RoPE positions of every slot, lists
+layout(std430, binding = 5) buffer Y5 { float y5[]; };            // outputs
+layout(std430, binding = 6) buffer U6 { uint u6[]; };             // lists, positions; the attention's bf16 pairs
+layout(std430, binding = 7) buffer Y7 { float y7[]; };            // post weights, the host's copy, scratch
+
+layout(push_constant) uniform P { int v[32]; } p;
+#define MODE p.v[0]
+#define ST_ROW 8
+#define TILE 8
+#define PART 256
+
+shared float sm[4608];
+shared float red[256];
+shared uint cnt[256];
+
+float sig(float x) { return 1.0 / (1.0 + exp(-x)); }
+float fsum(float v, int tid) {
+    red[tid] = v;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        barrier();
+    }
+    float t = red[0];
+    barrier();
+    return t;
+}
+uint okey(float f) {
+    uint u = floatBitsToUint(f);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+uint wsum(uint v, int tid) {
+    cnt[tid] = v;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) cnt[tid] += cnt[tid + off];
+        barrier();
+    }
+    uint t = cnt[0];
+    barrier();
+    return t;
+}
+uint wscan(uint v, int tid) {   // exclusive, in thread order
+    cnt[tid] = v;
+    barrier();
+    for (int off = 1; off < 256; off <<= 1) {
+        uint a = tid >= off ? cnt[tid - off] : 0u;
+        barrier();
+        cnt[tid] += a;
+        barrier();
+    }
+    uint incl = cnt[tid];
+    barrier();
+    return incl - v;
+}
+// pair i's rotation at a slot's three positions (ps: their index in s3 or i4)
+vec2 turn(float a, float b, int t, int h, int w, int f_off, int i, int sec1, int sec2) {
+    int pos = (i % 3 == 1 && i < 3 * sec1) ? h : (i % 3 == 2 && i < 3 * sec2) ? w : t;
+    float ang = float(pos) * f1[f_off + i];
+    float c = cos(ang), sn = sin(ang);
+    return vec2(a * c - b * sn, a * sn + b * c);
+}
+float bf(int at) { uint u = u6[at >> 1]; return uintBitsToFloat(((at & 1) != 0 ? (u >> 16) : (u & 0xffffu)) << 16); }
+
+// ---- modes 15 and 0 -------------------------------------------------------------------
+// mode 15: workgroup (s, b) takes slice b of HC_SLICE of row s's streams: its squares and its share of every mix
+// row's dot, into y5 at (s nb + b) (nm + 1) (the dots, then the squares); mode 0 adds the slices in order (f2)
+#define HC_SLICE 1536
+void hc_part() {
+    int s = int(gl_WorkGroupID.x), b = int(gl_WorkGroupID.y), nb = int(gl_NumWorkGroups.y), tid = int(gl_LocalInvocationID.x);
+    int H = p.v[2], D = p.v[3], mode = p.v[4], x_off = p.v[5], x_row = p.v[6], fn_off = p.v[7];
+    if (s >= p.v[1]) return;
+    int HD = H * D, xb = x_off + s * x_row, nm = mode != 0 ? H : 2 * H;
+    int i0 = b * HC_SLICE, i1 = i0 + HC_SLICE < HD ? i0 + HC_SLICE : HD;
+    float a = 0.0, t[32];
+    for (int r = 0; r < 32; r++) t[r] = 0.0;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        float x = f0[xb + i];
+        a += x * x;
+        for (int r = 0; r < 32; r++) if (r < nm) t[r] += x * f1[fn_off + r * HD + i];
+    }
+    int ob = (s * nb + b) * (nm + 1);
+    for (int r = 0; r < nm; r++) {
+        float v = fsum(t[r], tid);
+        if (tid == 0) y5[ob + r] = v;
+    }
+    float v = fsum(a, tid);
+    if (tid == 0) y5[ob + nm] = v;
+}
+void hc() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int H = p.v[2], D = p.v[3], mode = p.v[4], x_off = p.v[5], x_row = p.v[6], sc_off = p.v[8], b_off = p.v[9];
+    int y_off = p.v[10], y_row = p.v[11], w_off = p.v[12], nw_off = p.v[13];
+    float eps = intBitsToFloat(p.v[14]), hc_eps = intBitsToFloat(p.v[15]), mag = intBitsToFloat(p.v[16]), neps = intBitsToFloat(p.v[17]);
+    if (s >= p.v[1]) return;
+    int HD = H * D, xb = x_off + s * x_row, nm = mode != 0 ? H : 2 * H, nb = (HD + HC_SLICE - 1) / HC_SLICE, pb = s * nb * (nm + 1);
+    if (tid <= nm) {   // the slices in order
+        float v = 0.0;
+        for (int b = 0; b < nb; b++) v += f2[pb + b * (nm + 1) + tid];
+        sm[tid] = v;
+    }
+    barrier();
+    float inv = 1.0 / sqrt(sm[nm] / float(HD) + eps);
+    if (tid < H) {
+        sm[64 + tid] = sig(sm[tid] * inv * f1[sc_off] + f1[b_off + tid]) + hc_eps;
+        if (mode == 0) y7[w_off + s * H + tid] = sig(sm[H + tid] * inv * f1[sc_off + 1] + f1[b_off + H + tid]) * mag + hc_eps;
+    }
+    barrier();
+    int yb = y_off + s * y_row;
+    float b2 = 0.0;
+    for (int d = tid; d < D; d += 256) {
+        float acc = 0.0;
+        for (int h = 0; h < H; h++) acc += f0[xb + h * D + d] * sm[64 + h];
+        y5[yb + d] = acc;
+        b2 += acc * acc;
+    }
+    if (nw_off < 0) return;
+    float iv = 1.0 / sqrt(fsum(b2, tid) / float(D) + neps);
+    for (int d = tid; d < D; d += 256) y5[yb + d] = y5[yb + d] * iv * f1[nw_off + d];
+}
+
+// ---- mode 1 ------------------------------------------------------------------------
+void engram() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int H = p.v[2], D = p.v[3], rb = p.v[4], kv_off = p.v[5], kv_row = p.v[6], x_off = p.v[7], x_row = p.v[8];
+    int b_off = p.v[9], g_off = p.v[10], hs_off = p.v[11], pg_off = p.v[12];
+    float eps = intBitsToFloat(p.v[13]);
+    if (s >= p.v[1] || s3[ST_ROW + 4 * (rb + s) + 3] != 0) return;
+    int kb = kv_off + s * kv_row;
+    float a = 0.0;
+    for (int d = tid; d < D; d += 256) { float v = f0[kb + H * D + d] + f1[b_off + H * D + d]; sm[d] = v; a += v * v; }
+    float inv = 1.0 / sqrt(fsum(a, tid) / float(D) + eps);
+    for (int d = tid; d < D; d += 256) sm[d] = sm[d] * inv * f1[pg_off + d];
+    barrier();
+    float isd = 1.0 / sqrt(float(D));
+    for (int h = 0; h < H; h++) {
+        int xb = x_off + s * x_row + h * D, hb = kb + h * D, bb = b_off + h * D;
+        float sx = 0.0, sk = 0.0;
+        for (int d = tid; d < D; d += 256) { float xv = y5[xb + d], kf = f0[hb + d] + f1[bb + d]; sx += xv * xv; sk += kf * kf; }
+        float ix = 1.0 / sqrt(fsum(sx, tid) / float(D) + eps);
+        float ik = 1.0 / sqrt(fsum(sk, tid) / float(D) + eps);
+        float dt = 0.0;
+        for (int d = tid; d < D; d += 256) dt += (y5[xb + d] * ix) * ((f0[hb + d] + f1[bb + d]) * ik) * f1[g_off + h * D + d];
+        float fd = fsum(dt, tid) * isd;
+        float mg = sqrt(abs(fd) > 1e-6 ? abs(fd) : 1e-6);
+        float gate = sig(fd < 0.0 ? -mg : mg);
+        for (int d = tid; d < D; d += 256) y5[xb + d] += sm[d] * (gate + f1[hs_off + h * D + d]);
+        barrier();
+    }
+}
+
+// ---- mode 2 ------------------------------------------------------------------------
+void rope() {
+    int j = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int rb = p.v[3], x_off = p.v[4], x_row = p.v[5], x_seg = p.v[6], r_off = p.v[7], R = p.v[8], f_off = p.v[9];
+    int sec1 = p.v[10], sec2 = p.v[11];
+    if (s >= p.v[1] || j >= p.v[2]) return;
+    int ps = ST_ROW + 4 * (rb + s), vb = x_off + s * x_row + j * x_seg + r_off;
+    for (int i = tid; i < R / 2; i += 256) {
+        vec2 r = turn(y5[vb + 2 * i], y5[vb + 2 * i + 1], s3[ps], s3[ps + 1], s3[ps + 2], f_off, i, sec1, sec2);
+        y5[vb + 2 * i] = r.x; y5[vb + 2 * i + 1] = r.y;
+    }
+}
+
+// ---- mode 3 ------------------------------------------------------------------------
+void kv() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int K = p.v[2], R = p.v[3], rb = p.v[4], x_off = p.v[5], x_row = p.v[6], nw_off = p.v[7], f_off = p.v[8];
+    int sec1 = p.v[9], sec2 = p.v[10], cap = p.v[11], d_off = p.v[12], d_row = p.v[13];
+    float eps = intBitsToFloat(p.v[14]);
+    if (s >= p.v[1]) return;
+    int KR = K + R, xb = x_off + s * x_row, pos = s3[0] + rb + s, slot = cap > 0 ? pos % cap : pos, db = slot * KR;
+    float a = 0.0;
+    for (int k = tid; k < K; k += 256) { float x = f0[xb + k]; a += x * x; }
+    float inv = 1.0 / sqrt(fsum(a, tid) / float(K) + eps);
+    for (int k = tid; k < K; k += 256) {
+        float v = f0[xb + k] * inv * f1[nw_off + k];
+        y5[db + k] = v;
+        if (d_row > 0) y7[d_off + s * d_row + k] = v;
+    }
+    int ps = ST_ROW + 4 * (rb + s);
+    for (int i = tid; i < R / 2; i += 256) {
+        vec2 r = turn(f0[xb + K + 2 * i], f0[xb + K + 2 * i + 1], s3[ps], s3[ps + 1], s3[ps + 2], f_off, i, sec1, sec2);
+        y5[db + K + 2 * i] = r.x; y5[db + K + 2 * i + 1] = r.y;
+        if (d_row > 0) { y7[d_off + s * d_row + K + 2 * i] = r.x; y7[d_off + s * d_row + K + 2 * i + 1] = r.y; }
+    }
+}
+
+// ---- modes 4 and 5 -----------------------------------------------------------------
+void put(bool ints) {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int W = p.v[2], rb = p.v[3], x_off = p.v[4], x_row = p.v[5], y_off = p.v[6], y_row = p.v[7], cap = p.v[8];
+    if (s >= p.v[1]) return;
+    int pos = s3[0] + rb + s, slot = cap > 0 ? pos % cap : pos;
+    for (int i = tid; i < W; i += 256) {
+        if (ints) u6[y_off + slot * y_row + i] = uint(s3[x_off + s * x_row + i]);
+        else y5[y_off + slot * y_row + i] = f0[x_off + s * x_row + i];
+    }
+}
+
+// ---- mode 6 ------------------------------------------------------------------------
+void pool() {
+    int id = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int ID = p.v[2], kp = p.v[3], R = p.v[4], vg_row = p.v[5], ape_off = p.v[6], nw_off = p.v[7], f_off = p.v[8];
+    int sec1 = p.v[9], sec2 = p.v[10];
+    float eps = intBitsToFloat(p.v[11]);
+    if (id >= s3[3]) return;
+    int g = s3[2] + id;
+    float a = 0.0;
+    for (int d = tid; d < ID; d += 256) {
+        float lg[16], lmax = -1e30;
+        for (int k = 0; k < kp; k++) {
+            lg[k] = f0[(g * kp + k) * vg_row + ID + d] + f1[ape_off + k * ID + d];
+            if (lg[k] > lmax) lmax = lg[k];
+        }
+        float den = 0.0;
+        for (int k = 0; k < kp; k++) { lg[k] = exp(lg[k] - lmax); den += lg[k]; }
+        float acc = 0.0;
+        for (int k = 0; k < kp; k++) acc += (lg[k] / den) * f0[(g * kp + k) * vg_row + d];
+        sm[d] = acc;
+        a += acc * acc;
+    }
+    float inv = 1.0 / sqrt(fsum(a, tid) / float(ID) + eps);
+    for (int d = tid; d < ID; d += 256) sm[d] = sm[d] * inv * f1[nw_off + d];
+    barrier();
+    int ob = g * ID, ps = 4 * g * kp;
+    for (int d = tid; d < ID - R; d += 256) y5[ob + d] = sm[d];
+    for (int i = tid; i < R / 2; i += 256) {
+        vec2 r = turn(sm[ID - R + 2 * i], sm[ID - R + 2 * i + 1], i4[ps], i4[ps + 1], i4[ps + 2], f_off, i, sec1, sec2);
+        y5[ob + ID - R + 2 * i] = r.x; y5[ob + ID - R + 2 * i + 1] = r.y;
+    }
+}
+
+// ---- modes 7 and 8 -----------------------------------------------------------------
+#define SEL_G 64
+void scores() {
+    int s = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x), lane = tid & 31, warp = tid >> 5;
+    int IH = p.v[2], ID = p.v[3], kp = p.v[4], keep = p.v[5], rb = p.v[7], q_off = p.v[8], q_row = p.v[9];
+    int w_off = p.v[10], w_row = p.v[11], sc_row = p.v[13];
+    float ws = intBitsToFloat(p.v[15]);
+    int pos = s3[0] + rb + s, nh = pos / kp, g0 = int(gl_WorkGroupID.x) * SEL_G;
+    if (s >= p.v[1] || nh <= keep || g0 >= nh) return;
+    for (int i = tid; i < IH * ID; i += 256) sm[i] = f0[q_off + s * q_row + i];
+    for (int h = tid; h < IH; h += 256) sm[IH * ID + h] = f1[w_off + s * w_row + h] * ws;
+    barrier();
+    int g1 = g0 + SEL_G < nh ? g0 + SEL_G : nh;
+    // a group a thread: its heads' dots in order (no subgroup operations: every device)
+    for (int g = g0 + tid; g < g1; g += 256) {
+        float tot = 0.0;
+        for (int h = 0; h < IH; h++) {
+            float dt = 0.0;
+            for (int d = 0; d < ID; d++) dt += sm[h * ID + d] * f2[g * ID + d];
+            if (dt > 0.0) tot += dt * sm[IH * ID + h];
+        }
+        y7[s * sc_row + g] = tot;
+    }
+}
+void pick() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int kp = p.v[4], keep = p.v[5], tail = p.v[6], rb = p.v[7], sc_row = p.v[13], l_row = p.v[14];
+    if (s >= p.v[1]) return;
+    int pos = s3[0] + rb + s, cg = pos / kp, nh = cg, lb = (rb + s) * l_row;
+    if (nh <= keep) {
+        for (int t = tid; t <= pos; t += 256) u6[lb + 1 + t] = uint(t);
+        if (tid == 0) u6[lb] = uint(pos + 1);
+        return;
+    }
+    int vb = s * sc_row;
+    uint K = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+        uint cand = K | (1u << uint(bit));
+        uint cn = 0u;
+        for (int j = tid; j < nh; j += 256) if (okey(y7[vb + j]) >= cand) cn++;
+        if (wsum(cn, tid) >= uint(keep)) K = cand;
+    }
+    uint ab = 0u;
+    for (int j = tid; j < nh; j += 256) if (okey(y7[vb + j]) > K) ab++;
+    int need = keep - int(wsum(ab, tid));
+    uint seen_eq = 0u, placed = 0u;
+    for (int j0 = 0; j0 < nh; j0 += 256) {
+        int j = j0 + tid;
+        bool ok = j < nh;
+        uint key = ok ? okey(y7[vb + j]) : 0u, eq = ok && key == K ? 1u : 0u;
+        uint eq_before = wscan(eq, tid) + seen_eq;
+        uint sel = ok && (key > K || (eq != 0u && eq_before < uint(need))) ? 1u : 0u;
+        uint at = wscan(sel, tid) + placed;
+        if (sel != 0u) for (int k = 0; k < kp; k++) u6[lb + 1 + int(at) * kp + k] = uint(j * kp + k);
+        seen_eq += wsum(eq, tid);
+        placed += wsum(sel, tid);
+    }
+    int base = keep * kp, tn = tail != 0 ? pos - cg * kp + 1 : 0;
+    for (int t = tid; t < tn; t += 256) u6[lb + 1 + base + t] = uint(cg * kp + t);
+    if (tid == 0) u6[lb] = uint(base + tn);
+}
+
+// ---- modes 9 to 14 -----------------------------------------------------------------
+#define A_S    p.v[1]
+#define A_H    p.v[3]
+#define A_Q    p.v[4]
+#define A_R    p.v[5]
+#define A_V    p.v[6]
+#define A_K    p.v[7]
+#define A_WIN  p.v[8]
+#define A_CAP  p.v[9]
+#define A_LCAP p.v[10]
+#define A_LROW p.v[11]
+#define A_QOFF p.v[12]
+#define A_QROW p.v[13]
+#define A_OOFF p.v[14]
+#define A_OROW p.v[15]
+#define A_SCALE intBitsToFloat(p.v[16])
+#define A_SINK p.v[17]
+#define A_R0   p.v[18]
+#define A_GN   p.v[19]
+// row r's positions: t0 + i (a window or every one), or the list's entry i (base: its first entry's index)
+int att_n(int r, out int t0, out int base) {
+    int pos = s3[0] + r;
+    t0 = 0; base = -1;
+    if (A_WIN > 0) { int a = pos - A_WIN + 1 > 0 ? pos - A_WIN + 1 : 0; t0 = a; return pos - a + 1; }
+    if (A_WIN < 0) return pos + 1;
+    base = r * A_LROW + 1;
+    return i4[r * A_LROW];
+}
+int att_t(int t0, int base, int i) { return base >= 0 ? i4[base + i] : t0 + i; }
+int slot_of(int t) { return A_CAP > 0 ? t % A_CAP : t; }
+// the scratch: qa [gn][H][K+R], scores [gn][H][lcap], latent [gn][H][K], parts [nz][gn][H][K]
+int sc_base() { return A_GN * A_H * (A_K + A_R); }
+int cl_base() { return sc_base() + A_GN * A_H * A_LCAP; }
+int part_base() { return cl_base() + A_GN * A_H * A_K; }
+void absorb() {
+    int h = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int K = A_K, Q = A_Q, R = A_R, V = A_V, KR = K + R;
+    if (s >= A_GN || h >= A_H) return;
+    int qb = A_QOFF + (A_R0 + s) * A_QROW + h * (Q + R), wk = h * (Q + V) * K, ob = (s * A_H + h) * KR;
+    int k = int(gl_WorkGroupID.z) * 256 + tid;   // an output a thread, a workgroup 256 of them
+    if (k < K) {
+        float a = 0.0;
+        for (int d = 0; d < Q; d++) a += f0[qb + d] * bf(wk + d * K + k);
+        y7[ob + k] = a;
+    }
+    if (gl_WorkGroupID.z == 0u) for (int d = tid; d < R; d += 256) y7[ob + K + d] = f0[qb + Q + d];
+}
+void ascore() {
+    int s = int(gl_WorkGroupID.y), i0 = int(gl_WorkGroupID.x) * TILE, tid = int(gl_LocalInvocationID.x);
+    int KR = A_K + A_R, H = A_H;
+    if (s >= A_GN) return;
+    int t0, base;
+    int n = att_n(A_R0 + s, t0, base), nt = n - i0 < TILE ? n - i0 : TILE;
+    if (nt <= 0) return;
+    for (int i = tid; i < nt * KR; i += 256) {
+        int j = i / KR;
+        sm[i] = f2[slot_of(att_t(t0, base, i0 + j)) * KR + i % KR];
+    }
+    barrier();
+    int sb = sc_base(), h0 = int(gl_WorkGroupID.z) * 8, hn = H - h0 < 8 ? H - h0 : 8;   // the workgroup's eight heads
+    // a (head, row) pair a thread, its dot in order
+    for (int q = tid; q < hn * nt; q += 256) {
+        int h = h0 + q / nt, t = q % nt, ab = (s * H + h) * KR, rb = t * KR;
+        float v = 0.0;
+        for (int k = 0; k < KR; k++) v += y7[ab + k] * sm[rb + k];
+        y7[sb + (s * H + h) * A_LCAP + i0 + t] = v * A_SCALE;
+    }
+}
+void softmax_() {
+    int h = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    if (s >= A_GN || h >= A_H) return;
+    int t0, base;
+    int n = att_n(A_R0 + s, t0, base), pb = sc_base() + (s * A_H + h) * A_LCAP;
+    float m = -3.402823466e+38;
+    for (int t = tid; t < n; t += 256) m = max(m, y7[pb + t]);
+    red[tid] = m;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+        barrier();
+    }
+    float sink = f1[A_SINK + h];
+    m = max(red[0], sink);
+    barrier();
+    float z = 0.0;
+    for (int t = tid; t < n; t += 256) { float e = exp(y7[pb + t] - m); y7[pb + t] = e; z += e; }
+    z = fsum(z, tid) + exp(sink - m);
+    float inv = 1.0 / z;
+    for (int t = tid; t < n; t += 256) y7[pb + t] *= inv;
+}
+void latent() {
+    int s = int(gl_WorkGroupID.y), z = int(gl_WorkGroupID.z), tid = int(gl_LocalInvocationID.x);
+    int k = int(gl_WorkGroupID.x) * 64 + (tid & 63), hg = tid >> 6, KR = A_K + A_R, H = A_H, K = A_K;
+    if (s >= A_GN) return;
+    int t0, base;
+    int n = att_n(A_R0 + s, t0, base), a = z * PART, b = n < a + PART ? n : a + PART;
+    if (a >= n || k >= K) return;
+    int ob = part_base() + z * A_GN * H * K, sb = sc_base();
+    for (int h0 = hg * 16; h0 < H; h0 += 64) {
+        int nh = H - h0 < 16 ? H - h0 : 16;
+        float acc[16];
+        for (int j = 0; j < 16; j++) acc[j] = 0.0;
+        for (int i = a; i < b; i++) {
+            float v = f2[slot_of(att_t(t0, base, i)) * KR + k];
+            int pr = sb + (s * H + h0) * A_LCAP + i;
+            for (int j = 0; j < nh; j++) acc[j] += y7[pr + j * A_LCAP] * v;
+        }
+        for (int j = 0; j < nh; j++) y7[ob + (s * H + h0 + j) * K + k] = acc[j];
+    }
+}
+void latent_sum() {
+    int s = int(gl_WorkGroupID.y), i = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x), H = A_H, K = A_K;
+    if (s >= A_GN || i >= H * K) return;
+    int t0, base;
+    int n = att_n(A_R0 + s, t0, base), nz = (n + PART - 1) / PART;
+    int at = s * H * K + i, pb = part_base();
+    float a = nz > 0 ? y7[pb + at] : 0.0;
+    for (int z = 1; z < nz; z++) a += y7[pb + z * A_GN * H * K + at];
+    y7[cl_base() + at] = a;
+}
+void out_() {
+    int h = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x), K = A_K, V = A_V;
+    if (s >= A_GN || h >= A_H) return;
+    int wv = h * (A_Q + V) * K + A_Q * K, cb = cl_base() + (s * A_H + h) * K;
+    for (int k = tid; k < K; k += 256) sm[k] = y7[cb + k];
+    barrier();
+    int v = int(gl_WorkGroupID.z) * 256 + tid;   // an output a thread
+    if (v < V) {
+        float a = 0.0;
+        for (int k = 0; k < K; k++) a += sm[k] * bf(wv + v * K + k);
+        y5[A_OOFF + (A_R0 + s) * A_OROW + h * V + v] = a;
+    }
+}
+
+void main() {
+    switch (MODE) {
+    case 0: hc(); break;
+    case 1: engram(); break;
+    case 2: rope(); break;
+    case 3: kv(); break;
+    case 4: put(false); break;
+    case 5: put(true); break;
+    case 6: pool(); break;
+    case 7: scores(); break;
+    case 8: pick(); break;
+    case 9: absorb(); break;
+    case 10: ascore(); break;
+    case 11: softmax_(); break;
+    case 12: latent(); break;
+    case 13: latent_sum(); break;
+    case 14: out_(); break;
+    case 15: hc_part(); break;
+    }
+}

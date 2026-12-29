@@ -2,10 +2,13 @@
  * One warp per output row, both operands rounded to bf16, f32 accumulate:
  * the same numeric contract as the CPU vdpbf16ps path (matmul_h), so GPU
  * and CPU runs stay closely comparable. */
-#include <cuda_runtime.h>
+#include "backend_gpu_compat.h"   /* nvcc: the CUDA runtime; hipcc (HIP=1): its HIP names */
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
 #include <cuda_bf16.h>
+#endif
 #include <stdio.h>
 #include "backend_cuda_ink.h"
+#include "cuda_uma.h"
 
 static cudaStream_t g_st;
 static float *g_dx = nullptr, *g_dy = nullptr;      /* device activation buffers */
@@ -33,6 +36,10 @@ extern "C" int ink_cuda_init(int dev) {
 extern "C" size_t ink_cuda_free_bytes(void) {
     size_t fr = 0, to = 0;
     if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return 0;
+    int dev = 0, igpu = 0;   /* shared memory: what the host can give back counts (cuda_uma.h) */
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&igpu, cudaDevAttrIntegrated, dev) == cudaSuccess && igpu)
+        fr = coli_uma_free(fr);
+    else (void)cudaGetLastError();
     return fr;
 }
 

@@ -134,11 +134,16 @@ typedef struct {
  * victim and read another expert into it mid-matmul (at cap 1 the only slot). */
 /* A GGUF's expert (Model.gx): g, u, d hold its ggml blocks as the file has them, of types gt[]. */
 typedef struct { int eid; int pinned; int busy; int8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used;
-                 int gt[3]; } Slot;
+                 int gt[3];
+                 int lru_prev, lru_next; /* 1-based slot indices (0 = none), safe across realloc/calloc */
+                 uint8_t lru_list;       /* 0 = unlinked, 1 = unpinned LRU, 2 = pinned LRU */
+               } Slot;
 typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> resident slot, -1 if absent */
     int n, cap;
+    int lru_head, lru_tail;               /* 1-based MRU..LRU list of unpinned resident slots */
+    int pin_head, pin_tail;               /* 1-based MRU..LRU list of pinned resident slots */
 } LCache;
 
 /* One conversation's KV for a multiplexed serve (KV_SLOTS>1, serve_mux below): its
@@ -271,8 +276,58 @@ static void cache_unindex(Model *m, int layer, Slot *s) {
         lc->slot_by_expert[eid] = -1;
 }
 
+static void lcache_lru_unlink(LCache *lc, int idx) {
+    Slot *s = &lc->slots[idx];
+    if (!s->lru_list) return;
+    int *head = s->lru_list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = s->lru_list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    int prev = s->lru_prev, next = s->lru_next;
+    if (prev) lc->slots[prev - 1].lru_next = next;
+    else *head = next;
+    if (next) lc->slots[next - 1].lru_prev = prev;
+    else *tail = prev;
+    s->lru_prev = 0;
+    s->lru_next = 0;
+    s->lru_list = 0;
+}
+
+static void lcache_lru_push_head(LCache *lc, int idx) {
+    Slot *s = &lc->slots[idx];
+    lcache_lru_unlink(lc, idx);
+    uint8_t list = s->pinned ? 2 : 1;
+    int *head = list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    int h = *head;
+    s->lru_prev = 0;
+    s->lru_next = h;
+    s->lru_list = list;
+    if (h) lc->slots[h - 1].lru_prev = idx + 1;
+    else *tail = idx + 1;
+    *head = idx + 1;
+}
+
+static void lcache_set_pinned(LCache *lc, int idx, int pinned) {
+    Slot *s = &lc->slots[idx];
+    if (s->pinned == pinned) return;
+    s->pinned = pinned;
+    if (s->lru_list) lcache_lru_push_head(lc, idx);
+}
+
+static void lcache_lru_relocate(LCache *lc, int new_idx) {
+    Slot *s = &lc->slots[new_idx];
+    if (!s->lru_list) return;
+    int *head = s->lru_list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = s->lru_list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    if (s->lru_prev) lc->slots[s->lru_prev - 1].lru_next = new_idx + 1;
+    else *head = new_idx + 1;
+    if (s->lru_next) lc->slots[s->lru_next - 1].lru_prev = new_idx + 1;
+    else *tail = new_idx + 1;
+}
+
 static void cache_hide(Model *m, int layer, Slot *s) {
+    LCache *lc = &m->cache[layer];
     cache_unindex(m, layer, s);
+    lcache_lru_unlink(lc, (int)(s - lc->slots));
     s->eid = -1;
 }
 
@@ -282,6 +337,7 @@ static void cache_publish(Model *m, int layer, Slot *s, int eid) {
     s->eid = eid;
     if (lc->slot_by_expert && eid >= 0 && eid < m->c.n_experts)
         lc->slot_by_expert[eid] = (int)(s - lc->slots);
+    lcache_lru_push_head(lc, (int)(s - lc->slots));
 }
 
 /* A slot being read keeps the index entry of the expert it is loading, marked
@@ -518,10 +574,13 @@ static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
  * instead of 1x 256-bit op). NO FMA here -- this branch targets Sandy Bridge
  * which has no FMA -- so use explicit mul+add for the inner accumulation. */
 static inline int32_t dot_i8_16(const int8_t *a, const int8_t *b) {
-    __m128i va_lo = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)a));        /* lower 8 int8 -> 8 int16 */
-    __m128i vb_lo = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)b));
-    __m128i va_hi = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(a + 8)));   /* upper 8 int8 -> 8 int16 */
-    __m128i vb_hi = _mm_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(b + 8)));
+    /* 8-byte loads: _mm_cvtepi8_epi16 reads only the low 8 bytes, and a 16-byte load at a + 8 would read
+     * 8 bytes past the end of the last block of a row (AddressSanitizer: heap-buffer-overflow in
+     * test_olmoe_matmul_q and test_olmoe_moe_by_expert). The values are unchanged. */
+    __m128i va_lo = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)a));        /* lower 8 int8 -> 8 int16 */
+    __m128i vb_lo = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)b));
+    __m128i va_hi = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(a + 8)));   /* upper 8 int8 -> 8 int16 */
+    __m128i vb_hi = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(b + 8)));
     __m128i p_lo = _mm_madd_epi16(va_lo, vb_lo);   /* 4 x int32 from 8 int16 pairs */
     __m128i p_hi = _mm_madd_epi16(va_hi, vb_hi);   /* 4 x int32 from 8 int16 pairs */
     __m128i sum = _mm_add_epi32(p_lo, p_hi);
@@ -1362,15 +1421,39 @@ static void ehit_mark(Model *m, int layer, int eid) {
 
 /* The unpinned slot a full layer cache gives up (caller holds g_pilot_mx), never one
  * being loaded or read: the least recently used, or before it the least recently used
- * of those whose expert the Vulkan tier holds. -1 when there is none. */
+ * of those whose expert the Vulkan tier holds. -1 when there is none.
+ * Walks from lru_tail (oldest first) in O(1) without scanning all cap slots. */
 static int olmoe_victim(const LCache *lc, int layer) {
-    int lru = -1, dev = -1;
-    for (int i = 0; i < lc->n; i++) {
-        if (lc->slots[i].pinned || lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
-        if (vkt_ram_first(layer, lc->slots[i].eid)) { if (dev < 0 || lc->slots[i].used < lc->slots[dev].used) dev = i; continue; }
-        if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
+    int lru = -1;
+#ifdef COLI_VULKAN
+    const int check_dev = vkt_devices() > 0;
+#else
+    const int check_dev = 0;
+#endif
+    for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        const Slot *s = &lc->slots[i];
+        if (s->pinned || s->eid < 0 || s->busy) continue;
+        if (check_dev && vkt_ram_first(layer, s->eid)) return i;
+        if (lru < 0) {
+            lru = i;
+            if (!check_dev) return lru;
+        }
     }
-    return dev >= 0 ? dev : lru;
+    return lru;
+}
+/* Fallback victim when all unpinned slots are busy or empty (caller holds g_pilot_mx):
+ * oldest non-in-flight, non-busy slot (may be pinned). */
+static int olmoe_victim_any(const LCache *lc) {
+    for (int cur = lc->pin_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        if (lc->slots[i].eid >= 0 && !lc->slots[i].busy) return i;
+    }
+    for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        if (lc->slots[i].eid >= 0 && !lc->slots[i].busy) return i;
+    }
+    return -1;
 }
 static void expert_get(Model *m, int layer, int eid, Slot **out) {
     LCache *lc = &m->cache[layer];
@@ -1386,6 +1469,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     }
     if (hit) {
         m->hits++; hit->used = ++m->clock; hit->busy++; *out = hit;
+        lcache_lru_push_head(lc, (int)(hit - lc->slots));
         if (m->last_access) m->last_access[layer * m->c.n_experts + eid] = m->clock;
         pthread_mutex_unlock(&g_pilot_mx);
         return;
@@ -1401,12 +1485,9 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
          * Vulkan tier holds goes first (vkt_ram_first: no second copy when RAM is short) */
         int lru = olmoe_victim(lc, layer);
         if (lru < 0) {
-            /* All slots are pinned, in-flight or busy; find oldest non-in-flight slot
+            /* All unpinned slots are busy or absent; find oldest non-in-flight slot
              * (may be pinned, but never select one currently being loaded or read). */
-            for (int i = 0; i < lc->n; i++) {
-                if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue; /* never evict in-flight */
-                if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
-            }
+            lru = olmoe_victim_any(lc);
         }
         while (lru < 0) {
             /* EVERY slot is in flight: each buffer is owned by an unlocked pread
@@ -1419,10 +1500,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
             pthread_mutex_unlock(&g_pilot_mx);
             sleep_ms(1);
             pthread_mutex_lock(&g_pilot_mx);
-            for (int i = 0; i < lc->n; i++) {
-                if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
-                if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
-            }
+            lru = olmoe_victim_any(lc);
         }
         s = &lc->slots[lru];
         s->pinned = 0;
@@ -1435,8 +1513,8 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     load_expert_merged(m, layer, eid, s);
 
     pthread_mutex_lock(&g_pilot_mx);
-    cache_publish(m, layer, s, eid);
     s->pinned = m->is_pinned[layer * c->n_experts + eid];
+    cache_publish(m, layer, s, eid);
     s->used = ++m->clock;
     s->busy++;
     if (m->last_access) m->last_access[layer * c->n_experts + eid] = m->clock;
@@ -1561,12 +1639,11 @@ static void kv_room_fit(Model *m, int positions) {
         lc->cap = cap; shrunk = 1;
         while (lc->n > cap) {
             int v = -1;
-            for (int i = 0; i < lc->n; i++) {
-                Slot *s = &lc->slots[i];
-                if (s->eid < 0 || s->busy) continue;
-                if (v < 0 || s->pinned < lc->slots[v].pinned ||
-                    (s->pinned == lc->slots[v].pinned && s->used < lc->slots[v].used)) v = i;
+            for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+                int i = cur - 1;
+                if (!lc->slots[i].pinned && lc->slots[i].eid >= 0 && !lc->slots[i].busy) { v = i; break; }
             }
+            if (v < 0) v = olmoe_victim_any(lc);
             Slot *last = &lc->slots[lc->n - 1];
             if (v < 0 || (v != lc->n - 1 && (last->eid < 0 || last->busy))) {
                 /* the slot to free or the one to move into its place is being
@@ -1577,10 +1654,12 @@ static void kv_room_fit(Model *m, int positions) {
                 continue;
             }
             Slot *s = &lc->slots[v];
+            lcache_lru_unlink(lc, v);
             cache_unindex(m, l, s);
             free(s->g); free(s->gs);   /* the two blocks slot_ensure_allocated made */
             if (s != last) {
                 *s = *last;
+                lcache_lru_relocate(lc, v);
                 if (lc->slot_by_expert && s->eid >= 0 && s->eid < c->n_experts)
                     lc->slot_by_expert[s->eid] = v;
             }
@@ -1642,7 +1721,7 @@ static void pin_hot_experts(Model *m) {
             int found = 0;
             pthread_mutex_lock(&g_pilot_mx);
             Slot *resident = slot_indexed(m, l, eid);
-            if (resident) { resident->pinned = 1; found = 1; }
+            if (resident) { lcache_set_pinned(&m->cache[l], (int)(resident - m->cache[l].slots), 1); found = 1; }
             pthread_mutex_unlock(&g_pilot_mx);
             if (!found && g_pilot > 0) {
                 /* Only enqueue when the prefetch worker is active (PILOT>0). */
@@ -2433,8 +2512,8 @@ static void pilot_realload(Model *m, int layer, int eid) {
     load_expert_merged(m, layer, eid, s);
 
     pthread_mutex_lock(&g_pilot_mx);
-    cache_publish(m, layer, s, eid);
     s->pinned = m->is_pinned[layer * c->n_experts + eid];
+    cache_publish(m, layer, s, eid);
     s->used = ++m->clock;
     if (m->last_access) m->last_access[layer * c->n_experts + eid] = m->clock;
     m->is_queued[layer * c->n_experts + eid] = 0;
@@ -2799,10 +2878,10 @@ static int serve_read_cmd(FILE *in, FILE *out, const char *cur_id) {
         return -1;
     }
     if (result != COLI_SERVE_READ_OK) return 0;
-    if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
-        int cancelled = cur_id && !strcmp(command.id, cur_id);
+    if (command.kind == COLI_SERVE_COMMAND_CANCEL || command.kind == COLI_SERVE_COMMAND_STOP) {
+        int stopped = cur_id && !strcmp(command.id, cur_id);
         coli_serve_command_dispose(&command);
-        return cancelled;
+        return stopped;
     }
     if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
         if (g_qn < SRV_QMAX) {
@@ -2846,7 +2925,7 @@ static void serve_hits(Model *m) {
 static int kv_prefix_off(void){ const char *e = getenv("COLI_KV_PREFIX"); return e && *e == '0'; }
 
 /* The counters when a request's prefill began: DONE and PROF report its share. */
-typedef struct { double t0, attn0, moe0, head0; uint64_t h0, m0, disk0; long long fwd0; } OlmReqClock;
+typedef struct { double t0, attn0, moe0, head0; uint64_t h0, m0, disk0; long long fwd0; int cached_tokens; } OlmReqClock;
 
 /* A short request between two turns of the conversation the Model holds (park.h): the
  * conversation's first rows of every layer's K and V aside with its tokens; the next request
@@ -3116,6 +3195,7 @@ static int olm_serve_start(Model *m, Tok *T, SReq *q, int ctx_cap, int **ids_out
     clk->disk0 = __atomic_load_n(&m->disk_ns, __ATOMIC_RELAXED);
     clk->attn0 = g_prof_attn_s; clk->moe0 = g_prof_moe_s; clk->head0 = g_prof_head_s;
     clk->fwd0 = g_prof_forwards;
+    clk->cached_tokens = reuse;
     /* `reuse` is the ABSOLUTE position of the first fresh token: attention
      * and the KV rows are position-indexed, so this has to be the real
      * offset, not a count of what is left to do. */
@@ -3218,7 +3298,7 @@ static int serve_one_turn(Model *m, Tok *T, SReq *q, int ctx_cap) {
         .prompt_tokens = np,
         .length_limited = limited,
     };
-    coli_serve_write_done(stdout, q->id, &done);
+    coli_serve_write_done_cached(stdout, q->id, &done, clk.cached_tokens);
     /* PROF: per-turn phase timings for the dashboard, field order the protocol's:
      * disk, wait, matmul, attention, lm_head, forwards. disk is what the expert
      * loads took (#1449 first half); matmul is the MoE block time minus that
@@ -3314,13 +3394,16 @@ static void serve_hwinfo(Model *m) {
 
 static void serve_tiers_emap(Model *m) {
     Cfg *c = &m->c; int E = c->n_experts;
-    int filled = 0;
-    for (int i = 0; i < c->n_layers; i++) filled += m->cache[i].n;
     int64_t I = c->inter, D = c->hidden;
     /* per-expert resident bytes: int8 gate/up/down + one f32 scale per row */
-    int64_t slotb = 3*I*D + (2*I+D)*4;
-    printf("TIERS 0 %d %d 0.00 %.2f\n", filled, c->n_layers*E - filled, filled*(double)slotb/1e9);
-    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=Vulkan device)<<6 | heat(6b: log2 usage) */
+    int64_t slotb = 3*I*D + (2*I+D)*4, devb = slotb;
+    int chain = 0;   /* COLI_CUDA=1's chain: every expert on the card */
+#ifdef COLI_CUDA
+    if (g_occ && g_occ->ok && !g_occ->failed) { chain = 1; devb = (int64_t)occ_stride(m); }
+#endif
+    /* EMAP: 1 byte/expert hex — tier(2b: 0=disk 1=RAM 2=the CUDA or Vulkan device)<<6 | heat(6b: log2 usage).
+     * TIERS counts the same tiers, an expert once: one on the device is a VRAM expert even with a RAM copy. */
+    int tiers[3] = {0, 0, 0};
     char *hex = malloc((size_t)c->n_layers*E*2 + 1); int w = 0;
     for (int i = 0; i < c->n_layers; i++) {
         LCache *lc = &m->cache[i];
@@ -3328,15 +3411,23 @@ static void serve_tiers_emap(Model *m) {
             int tier = 0;
             for (int z = 0; z < lc->n; z++) if (lc->slots[z].eid == e) { tier = 1; break; }
 #ifdef COLI_VULKAN
-            if (vkt_resident(i, e)) tier = 2;   /* on the Vulkan device */
+            int held = vkt_map_tier(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) tier = held;
 #endif
+            if (chain) tier = 2;
+            tiers[tier]++;
             uint32_t u = m->freq[i] ? m->freq[i][e] : 0;
             int heat = 0; while (u) { heat++; u >>= 1; } if (heat > 63) heat = 63;
             int b = (tier << 6) | heat;
-            hex[w++] = "0123456789abcdef"[b >> 4];
-            hex[w++] = "0123456789abcdef"[b & 15];
+            if (hex) {
+                hex[w++] = "0123456789abcdef"[b >> 4];
+                hex[w++] = "0123456789abcdef"[b & 15];
+            }
         }
     }
+    printf("TIERS %d %d %d %.2f %.2f\n", tiers[2], tiers[1], tiers[0],
+           tiers[2]*(double)devb/1e9, tiers[1]*(double)slotb/1e9);
+    if (!hex) { fflush(stdout); return; }
     hex[w] = 0;
     printf("EMAP %d %d %s\n", c->n_layers, E, hex);
     fflush(stdout); free(hex);
@@ -3349,11 +3440,11 @@ static void serve_tiers_emap(Model *m) {
  * picks the next token of each active request and runs one forward over a row of
  * each (olm_step_rows): the matrices and the experts are read once for all of them.
  * A request's frames are a lone request's; they interleave by id. As alone, CANCEL
- * ends a request with DONE and STOP is not read. */
+ * and STOP end a request early with DONE (length_limited=0). */
 
 typedef struct {
     SReq q;
-    int active, cancel, limited;
+    int active, cancel, stop, limited;
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads */
     OlmReqClock clk;
@@ -3369,7 +3460,7 @@ static void olm_mux_bind(Model *m, int slot) {
 /* A request's end, as serve_one ends one. */
 static void olm_mux_finish(Model *m, OlmMuxReq *r) {
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0;
-    if (r->cancel) r->limited = 0;
+    if (r->cancel || r->stop) r->limited = 0;
     double dt = now_s() - r->clk.t0;
     double tot = (double)(m->hits - r->clk.h0 + m->miss - r->clk.m0);
     ColiServeDone done = {
@@ -3380,7 +3471,7 @@ static void olm_mux_finish(Model *m, OlmMuxReq *r) {
         .prompt_tokens = r->np,
         .length_limited = r->limited,
     };
-    coli_serve_write_done(stdout, r->q.id, &done);
+    coli_serve_write_done_cached(stdout, r->q.id, &done, r->clk.cached_tokens);
     double disk_s = (double)(__atomic_load_n(&m->disk_ns, __ATOMIC_RELAXED) - r->clk.disk0) / 1e9;
     double matmul_s = (g_prof_moe_s - r->clk.moe0) - disk_s; if (matmul_s < 0.0) matmul_s = 0.0;
     printf("PROF %.6f %d %d %.6f 0.0 %.6f %.6f %.6f %lld\n", dt, r->np, r->gen, disk_s, matmul_s,
@@ -3393,7 +3484,7 @@ static void olm_mux_finish(Model *m, OlmMuxReq *r) {
  * with the token when the request goes on, 0 when it ended. */
 static int olm_mux_pick(Model *m, Tok *T, OlmMuxReq *r, int ctx_cap, int *tk_out) {
     Cfg *c = &m->c;
-    if (r->cancel || r->gen >= r->q.max_tok) { olm_mux_finish(m, r); return 0; }
+    if (r->cancel || r->stop || r->gen >= r->q.max_tok) { olm_mux_finish(m, r); return 0; }
     g_temp = r->q.temp; g_nuc = r->q.top_p;
     int nt = pick_tok(r->lo, c->vocab, -1);
     char lptail[1024]; lptail[0] = 0;
@@ -3429,8 +3520,11 @@ static void serve_mux(Model *m, Tok *T, int ctx_cap) {
                 if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
                 coli_serve_command_dispose(&command);
             } else if (result == COLI_SERVE_READ_OK) {
-                if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
-                    for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].cancel = 1;
+                if (command.kind == COLI_SERVE_COMMAND_CANCEL || command.kind == COLI_SERVE_COMMAND_STOP) {
+                    for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) {
+                        if (command.kind == COLI_SERVE_COMMAND_STOP) rq[i].stop = 1;
+                        else rq[i].cancel = 1;
+                    }
                 } else if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                     if (command.slot < 0 || command.slot >= n) coli_serve_write_error(stdout, command.id, "invalid cache slot");
                     else if (rq[command.slot].active) coli_serve_write_error(stdout, command.id, "SLOT_BUSY");
@@ -3551,6 +3645,7 @@ static int ref_fits(const int *prompt, int np, const int *full, int nfull, int v
 
 #ifndef OLMOE_NO_MAIN
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_omp_hot_team(argv, "olmoe", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));   /* omp_tune.h */
     coli_omp_tune_threads("olmoe");   /* squadra sui core fisici: vedi omp_tune.h */
     /* Registry check: an unknown or wrong-engine variable is silently ignored

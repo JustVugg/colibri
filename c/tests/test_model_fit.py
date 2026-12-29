@@ -6,7 +6,8 @@ CALIBRATION are runs of `coli serve` (100 tokens of decode after a prompt of abo
 D is an i5-13500 with 62 GB (its RAM read at 33-44 GB/s, model_fit's probe; its cores' vector work
 at 977-1024 GB/s, measure_cpu_gbs) and an RTX PRO 4000 Blackwell SFF (24 GB, 432 GB/s from the
 CUDA driver); ds a Ryzen 7 PRO 8700GE with 62 GB at 61.9 GB/s (912 GB/s of vector work); L an
-i7-1355U laptop under WSL with 27 GB at 35 GB/s and 288-304 GB/s of vector work. The geometry is the files' (ui/models.py's header reads). An estimate is held to the
+i7-1355U laptop under WSL with 27 GB at 35 GB/s and 288-304 GB/s of vector work; B60 one Arc Pro B60 (24 GB,
+456 GB/s by its name) on the SYCL backend, whose decode is c/sycl/README.md's (1,000 tokens, 2026-12-19). The geometry is the files' (ui/models.py's header reads). An estimate is held to the
 measurement within its tier's error: a fifth on the card and in RAM, a quarter half on the card
 half in RAM, and a factor for the models that stream from the disk, whose misses depend on the
 engine's cache (the pick counts those at half, model_fit.sure_speed)."""
@@ -47,6 +48,8 @@ Q38_IQ2 = entry("qwen38", 8.88, 42.28, 4.399, 0.826, 48)
 Q38_IQ3 = entry("qwen38", 8.66, 50.29, 4.001, 0.982, 48)
 GLM53F = entry("glm53", 6.67, 95.16, 6.278, 2.643, 46)
 V4F = entry("deepseek_v4", 6.99, 75.55, 6.688, 1.77, 43)
+B60 = dict(machine(256, 100.0, cpu_gbs=1000.0),
+           cards=[{"name": "Intel Arc Pro B60", "vram": 24480 * 2**20, "gbs": 456.0, "backend": "sycl"}])
 
 #: (name, model, machine, backend, tier, measured decode tok/s, the error held to)
 CALIBRATION = (
@@ -72,6 +75,7 @@ CALIBRATION = (
     ("GLM-5.3-Flash UD-IQ2_XXS", GLM53F, D, "vulkan", "ssd", 5.55, 0.7),
     ("DeepSeek V4 Flash UD-IQ1_S", V4F, D, "cuda", "ssd", 6.1, 0.7),
     ("DeepSeek V4 Flash UD-IQ1_S", V4F, D, "vulkan", "ssd", 6.45, 0.7),
+    ("Qwen3.6 int4 on one Arc Pro B60", Q36, B60, "sycl", "gpu", 81.75, 0.2),
 )
 
 
@@ -120,6 +124,26 @@ class Calibration(unittest.TestCase):
         self.assertEqual((m["cards"][0]["gbs"], m["cards"][0]["source"]), (432.0, "name"))
         self.assertEqual(m["disk_gbs"], model_fit.DISK_GBS["nvme"])
 
+    def test_the_intel_cards_count_for_the_sycl_backend_alone(self):
+        b60 = {"index": 1, "name": "Arc Pro B60", "family": "bmg", "integrated": False, "total_bytes": 24480 * 2**20}
+        igpu = {"index": 0, "name": "Arc Graphics", "family": None, "integrated": True, "total_bytes": None}
+        hw = {"memory": {"total": 64 * GB, "available": 50 * GB},
+              "gpu": {"nvidia": [], "vulkan": None, "intel": [igpu, b60]}}
+        m = model_fit.machine_from_hw(hw, 40.0, "nvme")
+        self.assertEqual(m["cards"], [{"name": "Intel Arc Pro B60", "vendor": "Intel", "kind": "discrete",
+                                       "vram": 24480 * 2**20, "gbs": 456.0, "source": "name", "backend": "sycl"}])
+        self.assertEqual(model_fit.estimate(Q36, m, "sycl")["tier"], "gpu")
+        self.assertEqual(model_fit.estimate(Q36, m, "cuda")["tier"], "ram")     # not a CUDA card
+        self.assertIn("Intel Arc Pro B60 26 GB at 456 GB/s", model_fit.describe(m))
+        # a Vulkan driver lists the same card: named once
+        hw["gpu"]["vulkan"] = {"name": "Intel(R) Arc(TM) Pro B60 Graphics", "type": "discrete", "vendor": "Intel",
+                               "device_local_bytes": 24 * GB}
+        m = model_fit.machine_from_hw(hw, 40.0, "nvme")
+        self.assertEqual(model_fit.describe(m).count("B60"), 1)
+        self.assertEqual(model_fit.estimate(Q36, m, "vulkan")["tier"], "gpu")
+        self.assertEqual(model_fit.card_gbs("Arc Pro B70"), 608)
+        self.assertEqual(model_fit.card_gbs("Intel Data Center GPU Max 1100"), 1229)
+
     def test_a_block_devices_kind(self):
         def device(root, name, rotational=None, model=None):
             d = os.path.join(root, name)
@@ -146,6 +170,32 @@ class TheMeasurements(unittest.TestCase):
         self.assertIsNotNone(gbs)
         self.assertGreater(gbs, 0.5)
         self.assertLess(gbs, 5000)
+
+    def test_the_isascii_scan_answers(self):
+        gbs = model_fit._scan_gbs(64 << 10, 1, 0.1, 1, "ascii")
+        self.assertIsNotNone(gbs)
+        self.assertGreater(gbs, 0.5)
+
+    def test_windows_counts_the_cores_with_isascii_in_memchr_terms(self):
+        # the UCRT's memchr reads a fraction of glibc's (#3395): on Windows the probe runs CPython's own
+        # isascii and scales it by the CPU's vector units; elsewhere, or without AVX2, memchr as before
+        calls = []
+        def scan(nbytes, procs, seconds, runs, kernel="find"):
+            calls.append(kernel)
+            return 130.0
+        saved = model_fit._scan_gbs, model_fit._win_vector_class
+        try:
+            model_fit._scan_gbs = scan
+            for vec, want, kernel in (("avx512", 130.0 * 7.3, "ascii"), ("avx2", 130.0 * 4.5, "ascii"),
+                                      ("arm64", 130.0 * 3.3, "ascii"), (None, 130.0, "find")):
+                calls.clear()
+                model_fit._win_vector_class = lambda vec=vec: vec
+                self.assertAlmostEqual(model_fit.measure_cpu_gbs(cpus=4), want, places=1)
+                self.assertEqual(calls, [kernel])
+        finally:
+            model_fit._scan_gbs, model_fit._win_vector_class = saved
+        if os.name != "nt":
+            self.assertIsNone(model_fit._win_vector_class())
 
     def test_the_disk_kind_is_one_of_four(self):
         self.assertIn(model_fit.disk_kind(str(C)), ("nvme", "ssd", "hdd", None))

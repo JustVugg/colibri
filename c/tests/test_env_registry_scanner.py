@@ -50,9 +50,22 @@ class RegistryScannerTest(unittest.TestCase):
         (self.root / "tests" / "fixture.c").write_text('getenv("FIXTURE_ONLY");')
         self.assertEqual(registry.scan_sources(), {})
 
+    def test_included_sources_are_scanned(self):
+        """#3246: V4_MTP_CONF, V4_MTP_GPU and V4_MTP_MISS are read only in
+        deepseek_v4_dspark.inc, and the chain's DSV4, KDA and MLA switches only in
+        .cuh headers, so the table went without them."""
+        (self.root / "engine_part.inc").write_text('getenv("V4_INC");\n')
+        (self.root / "kernels.cuh").write_text('getenv("COLI_CUH");\n')
+        self.assertEqual(registry.scan_sources(), {
+            "V4_INC": ["engine_part.inc:1"], "COLI_CUH": ["kernels.cuh:1"]})
+
     def test_objective_c_sources_are_scanned(self):
         (self.root / "glue.m").write_text('getenv("COLI_OBJC");\n')
         self.assertEqual(registry.scan_sources(), {"COLI_OBJC": ["glue.m:1"]})
+
+    def test_cuda_headers_are_scanned(self):
+        (self.root / "ops.cuh").write_text('getenv("COLI_CUH");\n')
+        self.assertEqual(registry.scan_sources(), {"COLI_CUH": ["ops.cuh:1"]})
 
     def _registry(self, *names):
         (self.root / "engine.c").write_text("".join('getenv("%s");\n' % n for n in names))
@@ -101,3 +114,49 @@ class RegistryScannerTest(unittest.TestCase):
                 code, said = self._run()
                 self.assertEqual(code, 1)
                 self.assertIn(expected, said)
+
+    def test_sycl_and_runtime_consumers_keep_registry_rows(self):
+        (self.root / "sycl").mkdir()
+        backend = self.root / "sycl" / "backend.cpp"
+        backend.write_text('getenv("COLI_TEST");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_TEST", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"OMP_PROC_BIND", CE_STR, CE_QWEN, 0, NULL},\n};\n')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(registry.main(), 0)
+        backend.write_text('// getenv("COLI_TEST")\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        self.assertIn("no code reads it: COLI_TEST", error.getvalue())
+
+    def test_a_sycl_name_is_covered_by_its_cuda_row(self):
+        """A SYCL build reads COLI_CUDA_<x> also as COLI_SYCL_<x> (coli_env_sycl_aliases): one row, not two."""
+        (self.root / "engine.c").write_text('getenv("COLI_SYCL_CHAIN");\ngetenv("COLI_SYCL_NOPE");\ngetenv("SYCL_EXPERT_GB");\n'
+                                            'getenv("COLI_SYCL");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_CUDA", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"COLI_CUDA_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"CUDA_EXPERT_GB", CE_BOOL, CE_QWEN, 0, NULL},\n};\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        said = error.getvalue()
+        self.assertIn("missing from coli_env.h: COLI_SYCL_NOPE", said)
+        for covered in ("COLI_SYCL_CHAIN", "SYCL_EXPERT_GB", "missing from coli_env.h: COLI_SYCL "):
+            self.assertNotIn(covered, said)
+        self.assertNotIn("no code reads it", said)            # the rows are read under the SYCL names
+        self.assertIsNone(registry.sycl_alias_of("COLI_SYCL_X", {"COLI_SYCL_X", "COLI_CUDA_X"}))   # a row of its own
+
+    def test_a_cuda_row_and_a_sycl_row_of_one_suffix_are_refused(self):
+        (self.root / "engine.c").write_text('getenv("COLI_SYCL_CHAIN");\ngetenv("COLI_CUDA_CHAIN");\n')
+        (self.root / "coli_env.h").write_text(
+            'static const ColiEnvVar coli_env_table[] = {\n'
+            '    {"COLI_CUDA_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n'
+            '    {"COLI_SYCL_CHAIN", CE_BOOL, CE_QWEN, 0, NULL},\n};\n')
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(registry.main(), 1)
+        self.assertIn("COLI_SYCL_CHAIN and COLI_CUDA_CHAIN are both rows", error.getvalue())

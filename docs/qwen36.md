@@ -411,7 +411,9 @@ text): 12.8 -> 15.7 tok/s, MoE per token 34 -> 20 ms on average and 30 -> 17
 ms in the last windows, peak RSS 29 -> 17 GB. Of the 20 ms, 11 are the kernel
 (the DRAM floor for the int4 bytes is 9) and 6 are the residual misses of a
 97.6% hit rate, fetched one at a time; that fetch is the next thing to
-overlap, not this kernel. `tests/test_expert_ffn` holds the numerics.
+overlap, not this kernel. (Since then a step that lacks two experts or more
+reads them side by side, a thread an expert: `c/expert_jobs.h`,
+`Q36_EXPERT_JOBS`.) `tests/test_expert_ffn` holds the numerics.
 `QWEN_EXPERT_KERNEL=0` restores the int8 path for A/Bs. The CUDA expert tier
 uses this kernel too for the experts it leaves to the CPU, and converts the
 planar bytes to its own pair layout when it uploads one (#2090).
@@ -499,7 +501,10 @@ named by `QWEN_DENSE_CACHE` that does not match stops the start with the reason.
 It is used only where every dense matrix is the int8 copy the engine would make:
 the whole model, `COLI_DENSE_BITS=8` (the default), no `COLI_KEEP_F32`, and a run
 on the CPU, not with `COLI_CUDA=1` or `COLI_VULKAN=1`, and not in the Segment and
-Edge adapters. A `VK=1` build that runs on the CPU, as the Linux and Windows
+Edge adapters. `COLI_CUDA_DENSE_CACHE=1` lets a `COLI_CUDA=1` run use it too (the
+placer uploads the int8 rows and scales, which are the file's or the conversion's);
+`QWEN_DENSE_CACHE_VERIFY=1` is a start that converts every matrix anyway and
+compares it with the file, byte for byte. A `VK=1` build that runs on the CPU, as the Linux and Windows
 release binaries do without `COLI_VULKAN=1`, uses it. The tool converts BF16, F16
 and F32 dense matrices, with or without the `language_model.` prefix (the
 containers of `convert_qwen36.py`); it does not convert a qpack container's

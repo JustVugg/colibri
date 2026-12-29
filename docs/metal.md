@@ -47,6 +47,10 @@ does not fall back per block: where the graph cannot run it steps aside at
 start with one line, and a GPU, memory or read error stops the process. The
 release archives build `qwen36` without it.
 
+The chain engines (Qwen4 and Qwen3.8 through `qwen38`, and Inkling-2) run their
+layers and routed-expert tier on Metal in a `METAL=1` build with
+`COLI_VULKAN=1`: [metal-chain.md](metal-chain.md).
+
 Measured on an M4 Max (128 GB, warm cache, MTP on): CPU 0.30 → Metal
 **0.42 tok/s (~1.4×)** (best config adds `DIRECT=1`; ~3× vs this machine's
 first cold run). An M5 Max with a 46.9 GB learned pin reached **2.06 tok/s**

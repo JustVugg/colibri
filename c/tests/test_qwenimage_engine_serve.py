@@ -81,8 +81,11 @@ class RealEngineServe(unittest.TestCase):
         self.assertEqual(len(self.generate(5)["rgba"]), 256 * 256 * 4)
 
     def test_engine_refuses_what_it_cannot_do(self):
-        with self.assertRaisesRegex(image_engine.ImageEngineError, "prompt too long"):
-            self.engine.generate("7" * 4000, 256, 256, 2, 1)    # 4 KB, one token per digit
+        seen = []
+        with self.assertRaisesRegex(image_engine.ImagePromptError, "prompt too long") as cm:
+            self.engine.generate("7" * 4000, 256, 256, 2, 1, on_progress=seen.append)    # 4 KB, one token per digit
+        # #3480: the client's error, named, and before any frame (the gateway then answers 400, not 200)
+        self.assertEqual((cm.exception.param, seen), ("prompt", []))
         for steps in (1, 201):
             with self.assertRaises(image_engine.ImageEngineError):
                 self.engine._send("GEN", {"id": "raw", "prompt": "x", "width": 256, "height": 256, "steps": steps})

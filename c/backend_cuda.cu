@@ -1,11 +1,15 @@
 #include "backend_cuda.h"
 #include "qwen36_cuda_profile.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
+#include "cuda_chain.h"
+#include "cuda_fp4.h"
+  /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "fp8_format.h"   /* FP8_BLOCK: the shared fmt=8 scale-block edge (see that header) */
 
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"        /* a GGUF's block formats: fmt 100 + ggml type (blockdec_host.h's table) */
+#include "cuda_uma.h"         /* a shared-memory device's free memory */
+#include "cuda_route.cuh"     /* the chain's routes over 256 experts (router_route_k's last block) */
 #include "ledger_map.h"       /* LEDGER_OUT: the memory map and the window Ledger reads */
 #if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
 #include <cuda_profiler_api.h>
@@ -18,7 +22,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 /* Optional fmt=8 decode candidate (COLI_CUDA_F8_WARP=2): cuda_fp8.h maps
  * __nv_cvt_fp8_to_halfraw to an sm_89+ cvt instruction, with a bit-manip
  * fallback below 890. CUDA-only; the HIP build keeps the LUT decode. */
-#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+#if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && defined(CUDART_VERSION) && CUDART_VERSION >= 11080 && !defined(COLI_GPU_PORTABLE_ONLY)
 #include <cuda_fp8.h>
 #define COLI_F8_HWCVT 1
 #else
@@ -47,6 +51,14 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #include <sys/stat.h>
+#endif
+
+/* The ragged KV cache is hosted by the kv_b tensor and only ever touched by
+ * coli_cuda_attention_project_ragged. It is allocated on first use so the
+ * many uploaded expert tensors that never see a ragged decode do not each
+ * carry 28 KiB of empty slots. */
+#ifndef COLI_RAGGED_KV_SLOTS
+#define COLI_RAGGED_KV_SLOTS 512
 #endif
 
 struct RaggedKVEntry {
@@ -82,11 +94,12 @@ struct ColiCudaTensor {
     size_t scale_count;        /* scale elements: ue8m0 bytes for fmt=7, floats otherwise */
     int tracked;
     int weights_owned;
+    int arena;                 /* weights and scales in an arena's slot (coli_cuda_tensor_upload_g_at): freed with it, not here */
 #ifdef COLI_ANS
     size_t archive_bytes;
     int compressed;
 #endif
-    RaggedKVEntry ragged[512];
+    RaggedKVEntry *ragged;     /* lazily allocated cache; null until a ragged decode */
     int ragged_count;
 };
 
@@ -161,7 +174,8 @@ typedef struct {
     size_t tensor_count, tensor_bytes;
     int group_pending; size_t group_pending_bytes;   /* async expert-group in flight (Inc.4) */
     void *moe_tab; size_t moe_tab_cap; float *moe_host; size_t moe_host_cap;   /* group_moe_launch's table and row ids */
-    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* persistent half scratch per stream for hcm_mix_k & hcm_moe (never regrown) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* half scratch per stream for hcm_mix_k & hcm_moe (hcm_scr_get: grown as a call needs) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_lent;      /* a caller's room for it (coli_cuda_hcm_scratch_lend), first */
     bd_u32 *bdtab;          /* blockdec_host.h's table, made with the first block-format tensor */
     size_t smem_optin;      /* shared bytes a block may ask for (the block GEMVs past 48 KiB) */
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
@@ -269,19 +283,18 @@ static DeviceContext *find_ctx(int device) {
 
 /* cudaSetDevice on every call doubles expert-matmul time on 2 GPUs when the
  * serial expert loop alternates devices (measured on RTX 5090 + 4090: 14.3s
- * -> 25.4s per 32 tokens). The current device is per-thread in the CUDA
- * runtime, so a thread-local cache skips the redundant switches. */
-static thread_local int g_current_device = -1;
-
+ * -> 25.4s per 32 tokens), so the switch is skipped when the thread is already
+ * on the device. The runtime is asked which one it is (cudaGetDevice reads the
+ * thread's own state, no driver call): the tier (cu_xb.cu) and the chain
+ * (cuda_chain.cu) switch it with cudaSetDevice of their own, which a cache kept
+ * here did not see, and the next call for the other device then ran on the
+ * wrong one with its streams and pointers (an illegal address on the first
+ * request with the chain on device 0 and the experts on device 1). */
 static int select_ctx(DeviceContext *ctx, bool force = false) {
     if (!ctx) return 0;
-    if (!force && g_current_device == ctx->device) return 1;
-    if (!cuda_ok(cudaSetDevice(ctx->device), "select device")) {
-        g_current_device = -1;
-        return 0;
-    }
-    g_current_device = ctx->device;
-    return 1;
+    int cur = -1;
+    if (!force && cudaGetDevice(&cur) == cudaSuccess && cur == ctx->device) return 1;
+    return cuda_ok(cudaSetDevice(ctx->device), "select device");
 }
 
 /* fmt=6 (E8/IQ3) geometry, mirroring quant.h. A super-block packs 256 weights
@@ -511,7 +524,7 @@ __global__ static void offset_to_signed_s4(uint8_t *q,size_t n){
  * with fast-math: nvcc's --use_fast_math implies -ftz=true, which flushes the
  * scale*subnormal contributions the denormal-scale test pins down. (-ftz has
  * no macro of its own to test; the Makefile pins -ftz=false on the nvcc line.) */
-#if defined(__USE_FAST_MATH__) || defined(__FAST_MATH__)
+#if (defined(__USE_FAST_MATH__) && !defined(COLI_GPU_PORTABLE_ONLY)) || defined(__FAST_MATH__)   /* the migration tool predefines nvcc's */
 #error "backend_cuda.cu: fmt=8 kernels forbid fast-math builds (FTZ breaks CPU parity)"
 #endif
 
@@ -622,6 +635,26 @@ __global__ static void quant_matmul_f8w(float *y,const float *x,const void *weig
         y[(size_t)s*O+o]=(float)a;
     }
     (void)S;
+}
+
+/* fmt 8 (E4M3 with a scale per 128 x 128 block) as f16 rows for a prompt chunk's tensor-core tiles (tensor_gemm_async):
+ * each weight its E4M3 value times its block's scale, rounded to f16 once, as a GGUF block matrix's weights reach the
+ * same tiles. Four weights a thread (I a multiple of 4). */
+__global__ static void f8_half_k(__half *__restrict__ wh, const uint8_t *__restrict__ w, const float *__restrict__ sc,
+                                 int I, size_t n) {
+    COLI_PDL_WAIT();
+    __shared__ float slut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) slut[i] = c_e4m3[i];
+    __syncthreads();
+    const size_t nb = (size_t)((I + 127) >> 7), step = (size_t)gridDim.x * blockDim.x * 4;
+    for (size_t k = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; k < n; k += step) {
+        const size_t o = k / (size_t)I, i = k % (size_t)I;
+        const float s = sc[(o >> 7) * nb + (i >> 7)];
+        const uint32_t q = *reinterpret_cast<const uint32_t *>(w + k);
+        __half2 *d = reinterpret_cast<__half2 *>(wh + k);
+        d[0] = __floats2half2_rn(slut[q & 255u] * s, slut[(q >> 8) & 255u] * s);
+        d[1] = __floats2half2_rn(slut[(q >> 16) & 255u] * s, slut[q >> 24] * s);
+    }
 }
 
 __global__ static void quant_matmul(float *y, const float *x, const void *weights,
@@ -935,7 +968,7 @@ __global__ static void situ_mul(float *gate, const float *up, size_t n, float b1
  * prefill: the first prototype reloaded/converter A once per 16 output cols. */
 __global__ static void w4a16_matmul(float *y,const float *x,const uint8_t *w,
                                     const float *scale,int M,int K,int N){
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 700 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;int warp=threadIdx.x>>5,lane=threadIdx.x&31;
     int m0=blockIdx.y*16,n0=blockIdx.x*64+warp*16;
     __shared__ __half ah[256],bh[4][256];
@@ -969,7 +1002,7 @@ __global__ static void w4a16_matmul(float *y,const float *x,const uint8_t *w,
 __global__ static void w4a16_gate_up(float *gate,float *up,const float *x,
         const uint8_t *gw,const uint8_t *uw,const float *gs,const float *us,
         int M,int K,int N){
-#if __CUDA_ARCH__ >= 700
+#if __CUDA_ARCH__ >= 700 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;int warp=threadIdx.x>>5,lane=threadIdx.x&31,which=warp&1,tile=warp>>1;
     int m0=blockIdx.y*16,n0=blockIdx.x*64+tile*16;const uint8_t *w=which?uw:gw;
     const float *scale=which?us:gs;float *y=which?up:gate;size_t rb=(size_t)(K+1)/2;
@@ -1008,7 +1041,7 @@ __global__ static void quantize_s4_rows(uint8_t *q,float *scale,const float *x,i
 
 __global__ static void grouped_s4_wmma(float *y,const uint8_t *x,const float *xscale,
                                         const GroupDesc *desc,int K,int O,int which){
-#if __CUDA_ARCH__ >= 750
+#if __CUDA_ARCH__ >= 750 && !defined(COLI_GPU_PORTABLE_ONLY)
     using namespace nvcuda;
     int warp=threadIdx.x/32,lane=threadIdx.x%32,tile=blockIdx.x*8+warp,c=blockIdx.y;
     if(tile*8>=O)return; GroupDesc d=desc[c];
@@ -1986,7 +2019,7 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         ctx->compute_major=prop.major;ctx->compute_minor=prop.minor;
         ctx->device_profile = q36_cuda_device_profile(prop.major, prop.minor, prop.name, prop.totalGlobalMem);
         ctx->sms=prop.multiProcessorCount>0?prop.multiProcessorCount:1;
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
         ctx->smem_optin=48*1024;
 #else
         ctx->smem_optin=prop.sharedMemPerBlockOptin>48*1024?(size_t)prop.sharedMemPerBlockOptin:48*1024;
@@ -1994,7 +2027,7 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         if(!cuda_ok(cudaStreamCreateWithFlags(&ctx->stream,cudaStreamNonBlocking),"stream creation")){
             coli_cuda_shutdown();return 0;
         }
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)
         {   /* the scratch the kernels take with cudaMallocAsync stays in the device's pool up to 64 MiB:
              * with the default threshold of 0 every synchronization handed it back and the next
              * allocation went to the driver again (300 us between two MTP drafts on an RTX PRO 4000) */
@@ -2122,7 +2155,11 @@ extern "C" int coli_cuda_device_at(int index) {
 extern "C" int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes) {
     DeviceContext *ctx = find_ctx(device);
     if (!free_bytes || !total_bytes || !select_ctx(ctx)) return 0;
-    return cuda_ok(cudaMemGetInfo(free_bytes, total_bytes), "memory info");
+    if (!cuda_ok(cudaMemGetInfo(free_bytes, total_bytes), "memory info")) return 0;
+    int igpu = 0;   /* shared memory: what the host can give back counts (cuda_uma.h) */
+    if (cudaDeviceGetAttribute(&igpu, cudaDevAttrIntegrated, ctx->device) != cudaSuccess) { (void)cudaGetLastError(); igpu = 0; }
+    if (igpu) *free_bytes = coli_uma_free(*free_bytes);
+    return 1;
 }
 
 /* #653: 1 when the device shares physical memory with the host (Grace-Blackwell /
@@ -2133,6 +2170,18 @@ extern "C" int coli_cuda_device_integrated(int device) {
     cudaDeviceProp prop{};
     if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "device properties")) return 0;
     return prop.integrated ? 1 : 0;
+}
+/* 1 when the device reads any host address, malloc'd memory and file mappings too, through the host's page tables
+ * (cudaDevAttrPageableMemoryAccess with ...UsesHostPageTables: GB10 and Grace parts; not Jetson): its kernels may take
+ * a host pointer as it is. A GB10 read 4 GB of malloc'd memory at 163 GB/s this way (its own at 242). */
+extern "C" int coli_cuda_device_ats(int device) {
+    int pageable = 0, tables = 0;
+    if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&tables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return pageable && tables;
 }
 
 extern "C" void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes) {
@@ -2173,11 +2222,11 @@ static std::mutex g_bdtab_mx;
 static const bd_u32 *bd_table(DeviceContext *ctx) {
     std::lock_guard<std::mutex> lk(g_bdtab_mx);
     if (ctx->bdtab) return ctx->bdtab;
-    std::vector<uint32_t> t(BDT_WORDS);
-    bdtab_fill(t.data(), NULL);
+    std::vector<uint32_t> t(BDT_CU_WORDS);
+    bd_cu_tab_fill(t.data());
     bd_u32 *d = NULL;
-    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_WORDS * 4), "block table allocation")) return NULL;
-    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
+    if (!cuda_ok(cudaMalloc(&d, (size_t)BDT_CU_WORDS * 4), "block table allocation")) return NULL;
+    if (!cuda_ok(cudaMemcpy(d, t.data(), (size_t)BDT_CU_WORDS * 4, cudaMemcpyHostToDevice), "block table upload")) { cudaFree(d); return NULL; }
     ctx->bdtab = d;
     return d;
 }
@@ -2321,6 +2370,28 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
 }
+/* page-locked staging for the tier's uploads (backend_cuda.h): the SYCL backend's; not offered here */
+extern "C" void *coli_cuda_host_alloc(int device, size_t bytes) { (void)device; (void)bytes; return NULL; }
+extern "C" void coli_cuda_host_free(int device, void *p) { (void)device; (void)p; }
+/* the native int4 format in an arena's slot (backend_cuda.h): the SYCL backend's; not offered here,
+ * so the tier keeps a cudaMalloc a matrix on this backend */
+extern "C" int coli_cuda_slot_fill_s4(int device, void *dev_w, const void *w, size_t nw,
+                                      float *dev_s, const float *s, size_t ns) {
+    (void)device; (void)dev_w; (void)w; (void)nw; (void)dev_s; (void)s; (void)ns;
+    return 0;
+}
+extern "C" int coli_cuda_tensor_at_g(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                     int I, int O, int device, int gs) {
+    (void)tensor; (void)dev_w; (void)dev_s; (void)I; (void)O; (void)device; (void)gs;
+    return 0;
+}
+/* the fp8 format over an arena's slot (backend_cuda.h): the SYCL backend's; not offered here, so the
+ * tier's question at qt_init is answered 0 and it keeps a cudaMalloc a matrix on this backend */
+extern "C" int coli_cuda_tensor_at_f8(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                      int I, int O, int device) {
+    (void)tensor; (void)dev_w; (void)dev_s; (void)I; (void)O; (void)device;
+    return 0;
+}
 /* a block-format tensor in device memory the caller owns (an arena's slot of cap bytes):
  * coli_cuda_tensor_free leaves the memory, and its bytes are counted where it was allocated */
 extern "C" int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
@@ -2341,6 +2412,36 @@ extern "C" int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, si
     *tensor = t;
     return 1;
 }
+/* An int4 tensor with group scales (fmt 4, gs) in an arena's slot of `cap` bytes at dev: the weights (converted to signed
+ * nibbles, as coli_cuda_tensor_upload does), then at the next 256 bytes its O x ceil(I/gs) float scales. The arena owns
+ * the memory: coli_cuda_tensor_free frees neither. An expert tier's arena of them holds an expert in its bytes, where three
+ * weight and three scale allocations each took the allocator's rounding (Qwen3.8-Flash-Next's int4-g64 experts: 3.33 MB
+ * each, 2.76 MB in an arena's slot). */
+extern "C" int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, const float *scales,
+                                            int fmt, int I, int O, int device, int gs) {
+    if (!tensor || *tensor || !dev || !weights || !scales || fmt != 4 || gs <= 0 || I < 1 || O < 1) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    const size_t rb = row_bytes(fmt, I);
+    if (!rb) return 0;
+    ColiCudaTensor *t = static_cast<ColiCudaTensor *>(std::calloc(1, sizeof(*t)));
+    if (!t) return 0;
+    t->fmt = fmt; t->I = I; t->O = O; t->device = device; t->weight_bytes = rb * (size_t)O;
+    t->gs = gs; t->ng = (I + gs - 1) / gs; t->scale_count = (size_t)O * (size_t)t->ng;
+    const size_t woff = (t->weight_bytes + 255) / 256 * 256;
+    if (woff + tensor_scale_bytes(t) > cap) { std::free(t); return 0; }
+    t->weights = dev; t->weights_owned = 0; t->arena = 1;
+    t->scales = reinterpret_cast<float *>(static_cast<char *>(dev) + woff);
+    if (!cuda_ok(cudaMemcpy(t->weights, weights, t->weight_bytes, cudaMemcpyHostToDevice), "tensor upload")) { std::free(t); return 0; }
+    offset_to_signed_s4<<<(unsigned)((t->weight_bytes + 255) / 256), 256>>>((uint8_t *)t->weights, t->weight_bytes);
+    if (!cuda_ok(cudaGetLastError(), "int4 weight conversion") ||
+        !cuda_ok(cudaMemcpy(t->scales, scales, tensor_scale_bytes(t), cudaMemcpyHostToDevice), "scale upload") ||
+        !upload_settled("tensor upload")) { std::free(t); return 0; }
+    ledger_tensor(t);
+    *tensor = t;
+    return 1;
+}
+extern "C" int coli_cuda_upload_g_at_ok(void) { return 1; }
 extern "C" int coli_cuda_block_elems(int fmt) { return bd_file_row_bytes(fmt, 256) && fmt >= 100 ? (int)BD_BLK[fmt - 100] : 0; }
 
 /* group size for the NEXT upload on this thread (fmt=4): routed through a
@@ -2431,7 +2532,7 @@ extern "C" int coli_cuda_tensor_upload_g(ColiCudaTensor **tensor,
 extern "C" int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *weights, const float *scales) {
     /* a block-format tensor: its own buffer or an arena's slot (coli_cuda_tensor_upload_at) */
     if (t && weights && t->weights && t->fmt >= 100) { DeviceContext *c = find_ctx(t->device); return select_ctx(c) && bd_rows_copy(t, weights, 0); }
-    if (!t || !weights || !t->weights || !t->weights_owned) return 0;
+    if (!t || !weights || !t->weights || !(t->weights_owned || t->arena)) return 0;
 #ifdef COLI_ANS
     if (t->compressed) return 0;            /* archive bytes, not a weight buffer of this size */
 #endif
@@ -2671,6 +2772,8 @@ static void quant_matmul_launch(float *y, const float *x, const void *w,
         coli_launch(quant_matmul, grid, 256, 0, 0, y, x, w, sc, fmt, S, I, O, rb, gs, ng);
 }
 
+/* fmt 9's fast products (below, beside the chain's matmul) */
+static int bf16_gemm_launch(DeviceContext *ctx, ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, cudaStream_t st);
 extern "C" int coli_cuda_matmul(ColiCudaTensor **tensor,
                                  float *y, const float *x,
                                  const void *weights, const float *scales,
@@ -2692,10 +2795,26 @@ extern "C" int coli_cuda_matmul(ColiCudaTensor **tensor,
     if (!reserve(&ctx->dx, &ctx->dx_cap, xb) || !reserve(&ctx->dy, &ctx->dy_cap, yb)) return 0;
     if (!cuda_ok(cudaMemcpy(ctx->dx, x, xb, cudaMemcpyHostToDevice), "input upload")) return 0;
     if (fmt >= 100) { if (!bd_tensor_gemv(ctx, t, ctx->dy, ctx->dx, S, 0)) return 0; }
-    else quant_matmul_launch(ctx->dy, ctx->dx, t->weights, t->scales, fmt, S, I, O, rb, t->gs, t->ng);
+    else if (!(fmt == 9 && t->fmt == 9 && bf16_gemm_launch(ctx, t, ctx->dy, ctx->dx, S, 0)))
+        quant_matmul_launch(ctx->dy, ctx->dx, t->weights, t->scales, fmt, S, I, O, rb, t->gs, t->ng);
     if (!cuda_ok(cudaGetLastError(), "matmul launch") ||
         !cuda_ok(cudaMemcpy(y, ctx->dy, yb, cudaMemcpyDeviceToHost), "output download")) return 0;
     return 1;
+}
+
+/* coli_cuda_matmul_i8act (backend_cuda.h): the SYCL backend's exact int8 product (Qwen3.8's Q38_TRUNK_GPU_I8); here
+ * 0, so an engine asking for it keeps the CPU path */
+extern "C" int coli_cuda_matmul_i8act(ColiCudaTensor *tensor, float *y, const signed char *xq, const float *sx,
+                                      int S, int I, int O) {
+    (void)tensor; (void)y; (void)xq; (void)sx; (void)S; (void)I; (void)O;
+    return 0;
+}
+
+/* coli_cuda_tuned_default (backend_cuda.h): the SYCL backend's per-architecture defaults; no table here, so every
+ * switch keeps the code's own default */
+extern "C" int coli_cuda_tuned_default(const char *knob, int generic) {
+    (void)knob;
+    return generic;
 }
 
 /* ---- a vision tower's attention (see backend_cuda.h) ---------------------- */
@@ -2741,6 +2860,178 @@ __global__ static void vis_attn_k(const float *__restrict__ qkv, float *__restri
         const float inv = 1.f / l;
         for (int d = 0; d < D; d++) out[(size_t)i * H + (size_t)h * D + d] = acc[d] * inv;
     }
+}
+
+/* Hy4-Flash's attention (coli_cuda_hy4_attention): block (h, s) is head h of row s, eight warps.
+ * The absorbed query (q's nope part through the head's Q latent rows), each chosen KV row's score
+ * (latent and rope parts), the softmax with the head's sink in its denominator, the attended
+ * latent, and the head's output through its V rows. Weights are bf16 as the GGUF has them; every
+ * sum is f32 and in a fixed order (the same bits for the same rows, whatever the batch). */
+__device__ static inline float hy4_bf16(uint16_t b){ return __uint_as_float((uint32_t)b << 16); }
+
+__global__ static void hy4_kv_scatter_kernel(float *kv, const float *rows, const int *slots, int nw, int KR){
+    for (int i = blockIdx.x; i < nw; i += gridDim.x)
+        for (int k = threadIdx.x; k < KR; k += blockDim.x) kv[(size_t)slots[i] * KR + k] = rows[(size_t)i * KR + k];
+}
+
+/* 1. The absorbed query of head h of row s: qa[s][h][0, K) = q's nope part through the head's Q
+ * latent rows, qa[s][h][K, K+R) = q's rope part as it is: one vector to score a KV row with. */
+__global__ static void hy4_absorb_kernel(float *qa, const float *q, const uint16_t *w, int H, int Q, int R, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, KR = K + R;
+    const float *qh = q + ((size_t)s * H + h) * (Q + R);
+    const uint16_t *wk = w + (size_t)h * (Q + V) * K;
+    float *out = qa + ((size_t)s * H + h) * KR;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        float a = 0.f;
+        for (int d = 0; d < Q; d++) a += qh[d] * hy4_bf16(wk[(size_t)d * K + k]);
+        out[k] = a;
+    }
+    for (int d = threadIdx.x; d < R; d += blockDim.x) out[K + d] = qh[Q + d];
+}
+
+/* 2. Scores: block (tile, s) reads its 16 chosen KV rows into shared memory once and scores them
+ * for every head, a warp per (head, row), lanes along the row. */
+#define HY4_TILE 16
+__global__ static void hy4_score_kernel(float *sc, const float *qa, const int *idx, const int *offs,
+        const float *kv, int H, int K, int R, int nmax, float scale){
+    const int s = blockIdx.y, t0 = blockIdx.x * HY4_TILE, KR = K + R, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int n = offs[s + 1] - offs[s], nt = n - t0 < HY4_TILE ? n - t0 : HY4_TILE;
+    if (nt <= 0) return;
+    const int *rows = idx + offs[s] + t0;
+    extern __shared__ float tile[];
+    for (int i = threadIdx.x; i < nt * KR; i += blockDim.x) tile[i] = kv[(size_t)rows[i / KR] * KR + i % KR];
+    __syncthreads();
+    for (int p = warp; p < H * nt; p += nw) {
+        const int h = p / nt, t = p % nt;
+        const float *a = qa + ((size_t)s * H + h) * KR, *r = tile + (size_t)t * KR;
+        float v = 0.f;
+        for (int k = lane; k < KR; k += 32) v += a[k] * r[k];
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (!lane) sc[((size_t)s * H + h) * nmax + t0 + t] = v * scale;
+    }
+}
+
+/* 3. The softmax of head h of row s, its sink in the denominator: the scores become weights. */
+__global__ static void hy4_softmax_kernel(float *sc, const int *offs, const float *sinks, int H, int nmax){
+    const int h = blockIdx.x, s = blockIdx.y, n = offs[s + 1] - offs[s], lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float *p = sc + ((size_t)s * H + h) * nmax;
+    __shared__ float red[32];
+    float m = -3.402823466e+38F;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) m = fmaxf(m, p[t]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (!lane) red[warp] = m;
+    __syncthreads();
+    m = sinks[h];
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float z = 0.f;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) { const float e = expf(p[t] - m); p[t] = e; z += e; }
+    for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (!lane) red[warp] = z;
+    __syncthreads();
+    z = expf(sinks[h] - m);
+    for (int i = 0; i < nw; i++) z += red[i];
+    const float inv = 1.f / z;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) p[t] *= inv;
+}
+
+/* 4. The attended latent, in parts of 256 chosen rows: block (64 columns, s, part) runs down its
+ * part's rows once for every head, a thread per (column, 16 heads), so each KV row is read once a
+ * 64 columns, not once a head; the parts land in part[z] and 4b adds them in order. A row's parts
+ * depend on its own rows only, so its bits are the same whatever the batch. */
+#define HY4_PART 256
+__global__ static void hy4_latent_kernel(float *part, const float *sc, const int *idx, const int *offs,
+        const float *kv, int S, int H, int K, int R, int nmax){
+    const int s = blockIdx.y, z = blockIdx.z, k = blockIdx.x * 64 + (threadIdx.x & 63), hg = threadIdx.x >> 6, ng = blockDim.x >> 6, KR = K + R;
+    const int n = offs[s + 1] - offs[s], t0 = z * HY4_PART, t1 = n < t0 + HY4_PART ? n : t0 + HY4_PART;
+    if (t0 >= n || k >= K) return;
+    const int *rows = idx + offs[s];
+    float *out = part + (size_t)z * S * H * K;
+    for (int h0 = hg * 16; h0 < H; h0 += ng * 16) {
+        const int nh = H - h0 < 16 ? H - h0 : 16;
+        float acc[16];
+        for (int j = 0; j < 16; j++) acc[j] = 0.f;
+        for (int t = t0; t < t1; t++) {
+            const float v = kv[(size_t)rows[t] * KR + k];
+            const float *p = sc + ((size_t)s * H + h0) * nmax + t;
+            for (int j = 0; j < nh; j++) acc[j] += p[(size_t)j * nmax] * v;
+        }
+        for (int j = 0; j < nh; j++) out[((size_t)s * H + h0 + j) * K + k] = acc[j];
+    }
+}
+
+/* 4b. A row's parts added in order: cl[s][h][k] = part[0] + part[1] + ... */
+__global__ static void hy4_latent_sum_kernel(float *cl, const float *part, const int *offs, int S, int H, int K){
+    const int s = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * K) return;
+    const int n = offs[s + 1] - offs[s], nz = (n + HY4_PART - 1) / HY4_PART;
+    const size_t at = (size_t)s * H * K + i;
+    float a = part[at];
+    for (int z = 1; z < nz; z++) a += part[(size_t)z * S * H * K + at];
+    cl[at] = a;
+}
+
+/* 5. Head h of row s's output through its V rows, a warp per output. */
+__global__ static void hy4_out_kernel(float *ctx, const float *cl, const uint16_t *w, int H, int Q, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const uint16_t *wv = w + (size_t)h * (Q + V) * K + (size_t)Q * K;
+    const float *c = cl + ((size_t)s * H + h) * K;
+    for (int v = warp; v < V; v += nw) {
+        const uint16_t *row = wv + (size_t)v * K;
+        float a = 0.f;
+        for (int k = lane; k < K; k += 32) a += c[k] * hy4_bf16(row[k]);
+        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (!lane) ctx[((size_t)s * H + h) * V + v] = a;
+    }
+}
+
+extern "C" int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                       const float *new_rows, const int *new_slots, int nw,
+                                       const int *idx, const int *offs, const void *w_dev,
+                                       float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                       int V, int K, float scale){
+    if (fault_injected()) return 0;
+    if (!ctx || !q || !offs || !w_dev || !kv_dev || !sinks_dev || S < 1 || H < 1 || Q < 1 || R < 0 ||
+        V < 1 || K < 1 || K > 1024 || nw < 0 || (nw && (!new_rows || !new_slots))) return 0;
+    int nmax = 0;
+    for (int s = 0; s < S; s++) {
+        const int n = offs[s + 1] - offs[s];
+        if (n < 1 || n > 4096 || offs[s] < 0) return 0;
+        if (n > nmax) nmax = n;
+    }
+    if (!idx) return 0;
+    DeviceContext *dc = find_ctx(device); if (!select_ctx(dc)) return 0;
+    const int KR = K + R, total = offs[S];
+    if (KR * HY4_TILE * (int)sizeof(float) > 48 * 1024) return 0;
+    const size_t qb = (size_t)S * H * (Q + R) * sizeof(float), cb = (size_t)S * H * V * sizeof(float);
+    const size_t ib = ((size_t)total + S + 1 + nw) * sizeof(int), rb = (size_t)nw * KR * sizeof(float);
+    /* the scratch on the card: q (aq), its absorbed form and the scores and latents (ar, after the
+     * new KV rows), the rows and offsets (al), the output (ac) */
+    const int nz = (nmax + HY4_PART - 1) / HY4_PART;
+    const size_t nb = (size_t)nw * KR, ab = (size_t)S * H * KR, sb = (size_t)S * H * nmax, lb = (size_t)S * H * K;
+    if (!reserve(&dc->aq, &dc->aq_cap, qb) || !reserve(&dc->al, &dc->al_cap, ib) || !reserve(&dc->ac, &dc->ac_cap, cb) ||
+        !reserve(&dc->ar, &dc->ar_cap, (nb + ab + sb + lb + (size_t)nz * lb) * sizeof(float))) return 0;
+    float *d_rows = dc->ar, *d_qa = d_rows + nb, *d_sc = d_qa + ab, *d_cl = d_sc + sb, *d_part = d_cl + lb;
+    int *d_idx = (int *)dc->al, *d_offs = d_idx + total, *d_slots = d_offs + S + 1;
+    (void)rb;
+    if (nw && (!cuda_ok(cudaMemcpyAsync(d_rows, new_rows, nb * sizeof(float), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv rows") ||
+               !cuda_ok(cudaMemcpyAsync(d_slots, new_slots, (size_t)nw * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv slots"))) return 0;
+    if (!cuda_ok(cudaMemcpyAsync(dc->aq, q, qb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention q") ||
+        !cuda_ok(cudaMemcpyAsync(d_idx, idx, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention rows") ||
+        !cuda_ok(cudaMemcpyAsync(d_offs, offs, (size_t)(S + 1) * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention offsets")) return 0;
+    if (nw) hy4_kv_scatter_kernel<<<nw < 64 ? nw : 64, 256, 0, dc->stream>>>(kv_dev, d_rows, d_slots, nw, KR);
+    const uint16_t *w = (const uint16_t *)w_dev;
+    hy4_absorb_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_qa, dc->aq, w, H, Q, R, V, K);
+    hy4_score_kernel<<<dim3((nmax + HY4_TILE - 1) / HY4_TILE, S), 256, (size_t)HY4_TILE * KR * sizeof(float), dc->stream>>>(
+        d_sc, d_qa, d_idx, d_offs, kv_dev, H, K, R, nmax, scale);
+    hy4_softmax_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_sc, d_offs, sinks_dev, H, nmax);
+    hy4_latent_kernel<<<dim3((K + 63) / 64, S, nz), 256, 0, dc->stream>>>(d_part, d_sc, d_idx, d_offs, kv_dev, S, H, K, R, nmax);
+    hy4_latent_sum_kernel<<<dim3((H * K + 255) / 256, S), 256, 0, dc->stream>>>(d_cl, d_part, d_offs, S, H, K);
+    hy4_out_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(dc->ac, d_cl, w, H, Q, V, K);
+    if (!cuda_ok(cudaGetLastError(), "hy4 attention launch") ||
+        !cuda_ok(cudaMemcpyAsync(ctx, dc->ac, cb, cudaMemcpyDeviceToHost, dc->stream), "hy4 attention ctx") ||
+        !cuda_ok(cudaStreamSynchronize(dc->stream), "hy4 attention sync")) return 0;
+    return 1;
 }
 
 extern "C" int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, int heads, int D, float scale) {
@@ -3650,6 +3941,10 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
        proj->device!=w->device||proj->I!=H*V)return 0;
     DeviceContext *dc=find_ctx(w->device);
     if(!select_ctx(dc))return 0;
+    if(!w->ragged){
+        w->ragged=(RaggedKVEntry*)std::calloc(COLI_RAGGED_KV_SLOTS,sizeof(*w->ragged));
+        if(!w->ragged)return 0;
+    }
     int *old=(int*)std::malloc((size_t)S*sizeof(*old));
     int *add=(int*)std::malloc((size_t)S*sizeof(*add));
     int *off=(int*)std::malloc((size_t)S*sizeof(*off));int packed_n=0;
@@ -3660,7 +3955,7 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
         RaggedKVEntry *e=nullptr;
         for(int i=0;i<w->ragged_count;i++)if(w->ragged[i].key==keys[s]){e=&w->ragged[i];break;}
         if(!e){
-            if(w->ragged_count>=512){std::free(old);std::free(add);std::free(off);return 0;}
+            if(w->ragged_count>=COLI_RAGGED_KV_SLOTS){std::free(old);std::free(add);std::free(off);return 0;}
             e=&w->ragged[w->ragged_count++];std::memset(e,0,sizeof(*e));e->key=keys[s];
         }
         if(e->K!=K||e->R!=R||e->host_l!=latent[s]||e->host_r!=rope[s]||lengths[s]<e->length){
@@ -3745,6 +4040,26 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
            cuda_ok(cudaStreamSynchronize(dc->stream),"ragged attention synchronize");
 }
 
+extern "C" void coli_cuda_ragged_forget(ColiCudaTensor *w,const void *key,int from_pos){
+    if(!w||!key)return;
+    for(int i=0;i<w->ragged_count;i++){
+        RaggedKVEntry *e=&w->ragged[i];
+        if(e->key!=key)continue;
+        if(from_pos<=0){
+            if(e->page_count>0){
+                DeviceContext *dc=find_ctx(w->device);
+                if(dc)select_ctx(dc);
+            }
+            ragged_kv_clear(e);
+            e->host_l=nullptr;
+            e->host_r=nullptr;
+        }else if(e->length>from_pos){
+            e->length=from_pos;
+        }
+        break;
+    }
+}
+
 extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     if (!tensor) return;
     DeviceContext *ctx = find_ctx(tensor->device);
@@ -3762,8 +4077,11 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
         if (ctx->tensor_bytes >= bytes) ctx->tensor_bytes -= bytes;
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
-    if (tensor->scales) cudaFree(tensor->scales);
-    for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+    if (tensor->scales && !tensor->arena) cudaFree(tensor->scales);
+    if (tensor->ragged) {
+        for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+        std::free(tensor->ragged);
+    }
     std::free(tensor);
 }
 
@@ -3924,7 +4242,7 @@ extern "C" int coli_cuda_tensor_shape(const ColiCudaTensor *t, int *fmt, int *I,
 #define TCG_BN 64
 #define TCG_BK 32
 #define TCG_LD (TCG_BK + 4)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define TCG_BODY 1
 #else
 #define TCG_BODY 0
@@ -3941,6 +4259,12 @@ __device__ __forceinline__ void tcg_stage_w(float (*Ws)[TCG_LD], const uint8_t *
             const int8_t *b = reinterpret_cast<const int8_t *>(&q);
             #pragma unroll
             for (int j = 0; j < 16; j++) v[j] = (float)b[j];   /* exact in TF32: the row's scale after the sum */
+        } else if (WF == 9) {   /* bf16: exact in TF32 (its 7 mantissa bits within TF32's 10), no scale */
+            const uint4 *p = reinterpret_cast<const uint4 *>(W + ((size_t)n * K + k0 + kh) * 2);
+            const uint4 q0 = p[0], q1 = p[1];
+            const unsigned u[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            #pragma unroll
+            for (int j = 0; j < 8; j++) { v[2 * j] = __uint_as_float(u[j] << 16); v[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u); }
         } else {
             uint2 q = *reinterpret_cast<const uint2 *>(W + ((size_t)n * K + k0 + kh) / 2);
             float sv = WF == 4 ? sc[(size_t)n * ng + (k0 + kh) / gs] : 1.f;   /* fmt 2: exact codes, the row's scale after the sum */
@@ -4037,10 +4361,10 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
         int r = e / TCG_BN, c = e - r * TCG_BN, n = n0 + c;
         if (r >= M || n >= N) continue;
         float g = Cs[r * CL + c];
-        if (WF != 4) g *= sc[0][n];   /* int8 and int4 rows: the codes went in exact, the row's scale here */
+        if (WF != 4 && WF != 9) g *= sc[0][n];   /* int8 and int4 rows: the codes went in exact, the row's scale here */
         if (NW == 2) {
             float u = Cs[TCG_BM * CL + r * CL + c];
-            if (WF != 4) u *= sc[NW - 1][n];
+            if (WF != 4 && WF != 9) u *= sc[NW - 1][n];
             g = (g / (1.f + expf(-g))) * u;
         }
         Y[(size_t)yr[r] * yld + n] = g;
@@ -4060,7 +4384,7 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
  * a multiple of 64. */
 #define HCG_BK 64
 #define HCG_LDH (HCG_BK + 8)   /* halves a staged row: 144 bytes, the warps' rows on other banks */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define HCG_BODY 1
 #else
 #define HCG_BODY 0
@@ -4068,19 +4392,21 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
 #if HCG_BODY
 /* a thread's share of a step: row t >> 2 of the 64, inputs k0 + 16 (t & 3) .. + 15 */
 template<int WF> struct HcgW { int4 q; float sv; };
-/* planar: the row in expert_ffn.h's planar blocks (CcExpert.planar; int4 per 64 only): the
- * thread's 16 weights are 16 bytes of block k0 / 64, their low nibbles (kq < 32) or high */
+/* planar 1: the row in expert_ffn.h's planar blocks (CcExpert.planar; int4 per 64 only): the
+ * thread's 16 weights are 16 bytes of block k0 / 64, their low nibbles (kq < 32) or high; planar 2:
+ * a CUDA tier's int4 rows (weight 2j low) with each nibble v + 8 (moe_nib_xor) */
 template<int WF>
 __device__ __forceinline__ void hcg_fetch_w(HcgW<WF> &r, const uint8_t *__restrict__ W, const float *__restrict__ sc,
                                             int gs, int ng, int n, int N, int k0, int K, int planar) {
     int kq = (threadIdx.x & 3) * 16;
     if (n >= N) { r.q = make_int4(0, 0, 0, 0); r.sv = 0.f; return; }
     if (WF == 1) { r.q = *reinterpret_cast<const int4 *>(W + (size_t)n * K + k0 + kq); r.sv = 1.f; }
-    else if (WF == 4 && planar) {
+    else if (WF == 4 && planar == 1) {
         r.q = *reinterpret_cast<const int4 *>(W + ((size_t)n * K + k0) / 2 + (kq & 31));
         r.sv = sc[(size_t)n * ng + (k0 + kq) / gs];
     } else {
         uint2 v = *reinterpret_cast<const uint2 *>(W + ((size_t)n * K + k0 + kq) / 2);
+        if (WF == 4 && planar == 2) { v.x ^= 0x88888888u; v.y ^= 0x88888888u; }
         r.q = make_int4((int)v.x, (int)v.y, 0, 0);
         r.sv = WF == 4 ? sc[(size_t)n * ng + (k0 + kq) / gs] : 1.f;
     }
@@ -4089,7 +4415,7 @@ template<int WF>
 __device__ __forceinline__ void hcg_store_w(__half (*Ws)[HCG_LDH], const HcgW<WF> &r, int planar) {
     int t = threadIdx.x, row = t >> 2, kq = (t & 3) * 16;
     __align__(16) __half v[16];
-    if (WF == 4 && planar) {   /* 16 bytes, a nibble each: v + 8 */
+    if (WF == 4 && planar == 1) {   /* 16 bytes, a nibble each: v + 8 */
         const uint8_t *b = reinterpret_cast<const uint8_t *>(&r.q);
         int sh = kq < 32 ? 0 : 4;
         #pragma unroll
@@ -4290,6 +4616,7 @@ struct HcgEpi { int act; float a, b, gsc, osc; };
 __device__ __forceinline__ float hcg_epi_glu(const HcgEpi &ep, float g, float u) {
     if (ep.gsc != 0.f) { g *= ep.gsc; u *= ep.gsc; }
     if (ep.act == 1) return ep.a * tanhf(g / ep.a) * (1.f / (1.f + expf(-g))) * ep.b * tanhf(u / ep.b);
+    if (ep.act == 2) { g = fminf(g, ep.a); u = fminf(fmaxf(u, -ep.a), ep.a); }   /* the clamped SwiGLU (GLM-5.3's), its limit a */
     return (g / (1.f + expf(-g))) * u;
 }
 template<int WF, int NW, bool PACKED = false, bool PARTIAL_GLU = false, bool PAIR_CODES = false>
@@ -4464,6 +4791,199 @@ __global__ static void __launch_bounds__(256) hcg2_dense_k(float *__restrict__ y
     (void)y; (void)x; (void)w; (void)sc; (void)gs; (void)S; (void)I; (void)O; (void)kc;
 #endif
 }
+/* x in f16 for the prompt GEMMs (hcm_gemm): a buffer a stream and device that keeps the last conversion, used again
+ * when the caller vouched that x is unchanged since (g_bd_x_same: the chain's q, k and v; DeltaNet's qkv, z, b and a;
+ * a hyper-connection's down and inject), as bd_xq_scratch keeps the GEMVs' quantized x. A stream's kernels run in
+ * order, so the next conversion waits for the GEMM before it. COLI_CUDA_HCM_XH=0: a conversion every GEMM. */
+static std::mutex g_hcm_xh_mu;
+static struct { cudaStream_t st; int dev; void *p; size_t cap; BdXqHeld h; } g_hcm_xh[16];
+static int g_hcm_xh_n;
+static void *hcm_xh_scratch(cudaStream_t st, size_t bytes, BdXqHeld **held) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_HCM_XH"); on = !(e && *e == '0'); }
+    int dev = -1;
+    if (!on || !bytes || cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
+    auto &c = g_hcm_xh;
+    int i = 0;
+    while (i < g_hcm_xh_n && !(c[i].st == st && c[i].dev == dev)) i++;
+    if (i == g_hcm_xh_n) { if (g_hcm_xh_n == 16) return nullptr; c[g_hcm_xh_n++] = {st, dev, nullptr, 0, {nullptr, 0, 0}}; }
+    if (c[i].cap < bytes) {
+        if (c[i].p && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(c[i].p);
+        c[i].p = nullptr; c[i].cap = 0; c[i].h = {nullptr, 0, 0};
+        if (cudaMalloc(&c[i].p, bytes) != cudaSuccess) { (void)cudaGetLastError(); c[i].p = nullptr; return nullptr; }
+        c[i].cap = bytes;
+    }
+    *held = &c[i].h;
+    return c[i].p;
+}
+static inline void hcm_xh_forget(cudaStream_t st) {
+    std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
+    for (int i = 0; i < g_hcm_xh_n; i++) if (g_hcm_xh[i].st == st) g_hcm_xh[i].h = {nullptr, 0, 0};
+}
+/* cuda_chain.cu's cc_norm_k line for line (its bits), then each block's segment of y quantized as bdx_quant_k quantizes it
+ * into gq (S rows of I = y_row, the GEMV's layout): a decode step's hyper-connection norm and its quantization in one
+ * launch (coli_cuda_norm_q_async) */
+__global__ static void __launch_bounds__(256) cc_norm_q_k(const float *__restrict__ x, const float *__restrict__ w, float *__restrict__ y,
+                                                          CcNorm p, uint4 *gq, int gS) {
+    COLI_PDL_WAIT();
+    __shared__ float red[256];
+    int g = blockIdx.x;
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    int tid = threadIdx.x;
+    float acc = 0.f;
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    float xv[8], wv8[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        xv[k] = i < p.D ? x[xb + i] : 0.f;
+        wv8[k] = wt && i < p.D ? w[wb + i] : 0.f;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k++)
+        if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv8[k] : xv[k]; acc += v * v; }
+    red[tid] = acc;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        if (i >= p.D) continue;
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
+        y[yb + i] = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+    }
+    __syncthreads();   /* the segment written: its blocks of 32 read back as bdx_quant_k reads them */
+    const int I = p.y_row, nb = I / 32, qr = bd_xq_row(I), bps = p.D / 32;
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)gS * qr);
+    int *gxs = reinterpret_cast<int *>(gdx + (size_t)gS * nb);
+    for (int b = tid; b < bps; b += 256) bdx_quant_block(y + p.y_off + (size_t)row * p.y_row, I, row, j * bps + b, gq, gdx, gxs);
+}
+/* cc_norm_q_k over the S rows of y (y whole from y_off: y_seg D, y_row per_row D), y's quantization recorded in the stream's
+ * scratch as bd_xq_quant's of y for the next GEMV of it (the caller's word that it follows at once); 0 not taken */
+extern "C" int coli_cuda_norm_q_async(const float *x, const float *w, float *y, const CcNorm *p, void *stream) {
+    if (!x || !y || !p || p->nseg < 1 || p->per_row < 1 || p->nseg % p->per_row || p->D > 8 * 256 || p->D % 32 || p->y_off ||
+        p->y_seg != p->D || p->y_row != p->per_row * p->D || (!(p->flags & 2) && !w) || p->eps < 0.f) return 0;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if (S > BD_GEMV_MAX_S || I % 32) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    BdXqHeld *h = nullptr;
+    uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
+    if (!gq || !h) return 0;
+    coli_launch(cc_norm_q_k, dim3((unsigned)p->nseg), 256, 0, st, x, w, y, *p, gq, S);
+    if (!cuda_ok(cudaGetLastError(), "norm and quantization launch")) { *h = {nullptr, 0, 0}; return 0; }
+    *h = {y, S, I};
+    return 1;
+}
+/* cc_norm_q_k with the hyper-connection apply before it: segment (row, k) of y (stream k of the row, D floats) becomes
+ * cc_hcapply4_k's (pe op CC_EW_HC_APPLY) or cc_combapply4_k's (CC_EW_COMBINE_HC_APPLY) values, written back, and those
+ * are the norm's x: each element the apply's expressions (the same contractions), the sum, the tree, the products and
+ * the quantization cc_norm_q_k's, so the same bits as the apply then cc_norm_q_k (a decode step's two launches a site) */
+__device__ static float cc_an_sig(float x) { return 1.f / (1.f + expf(-x)); }   /* cuda_chain.cu's cc_sig */
+__global__ static void __launch_bounds__(256) cc_apply_norm_q_k(float *__restrict__ hy, const float *__restrict__ a, const float *__restrict__ b,
+                                                                const float *__restrict__ cb, const float *__restrict__ e, CcEw pe,
+                                                                const float *__restrict__ w, float *__restrict__ y, CcNorm p, uint4 *gq, int gS) {
+    COLI_PDL_WAIT();
+    __shared__ float red[256];
+    __shared__ __align__(16) float ys[8 * 256];   /* the segment's outputs, quantized from here (not read back from y) */
+    int g = blockIdx.x;
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    int tid = threadIdx.x;
+    float acc = 0.f;
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    const float av = a[pe.a_off + row * pe.C + j];   /* the stream's inject */
+    const bool comb = pe.op == CC_EW_COMBINE_HC_APPLY;
+    const float gt = comb && (pe.flags & 2) ? ((pe.flags & 4) ? cc_an_sig(e[pe.e_off + row * pe.e_row]) : 1.f) : 0.f;
+    float xv[8], wv8[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        float v = 0.f;
+        if (i < p.D) {
+            float t;
+            if (comb) {
+                t = 0.f;
+                if (pe.flags & 1) t = b[pe.b_off + row * pe.D + i];
+                if (pe.flags & 2) t = t + gt * cb[pe.c_off + row * pe.D + i];
+            } else t = b[pe.b_off + row * pe.D + i];
+            v = hy[xb + i];
+            v += av * t;
+            hy[xb + i] = v;
+        }
+        xv[k] = v;
+        wv8[k] = wt && i < p.D ? w[wb + i] : 0.f;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k++)
+        if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv8[k] : xv[k]; acc += v * v; }
+    red[tid] = acc;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        if (i >= p.D) continue;
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
+        const float o = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+        y[yb + i] = o;
+        ys[i] = o;
+    }
+    __syncthreads();
+    const int I = p.y_row, nb = I / 32, qr = bd_xq_row(I), bps = p.D / 32;
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)gS * qr);
+    int *gxs = reinterpret_cast<int *>(gdx + (size_t)gS * nb);
+    for (int bb = tid; bb < bps; bb += 256) bdx_quant_block_at(ys + 32 * bb, I, row, j * bps + bb, gq, gdx, gxs);
+}
+/* the apply of pe into hy then coli_cuda_norm_q_async's norm of hy's streams into y, one launch: pe's rows the norm's
+ * (a segment a stream, p->x_row the streams' width, x = hy); 0 not taken */
+extern "C" int coli_cuda_apply_norm_q_async(float *hy, const float *a, const float *b, const float *cb, const float *e, const CcEw *pe,
+                                            const float *w, float *y, const CcNorm *p, void *stream) {
+    if (!hy || !a || !y || !p || !pe || p->nseg < 1 || p->per_row < 1 || p->nseg % p->per_row || p->D > 8 * 256 || p->D % 32 ||
+        p->y_off || p->y_seg != p->D || p->y_row != p->per_row * p->D || (!(p->flags & 2) && !w) || p->eps < 0.f) return 0;
+    if (pe->op != CC_EW_HC_APPLY && pe->op != CC_EW_COMBINE_HC_APPLY) return 0;
+    if (pe->C != p->per_row || pe->D != p->D || p->x_seg != p->D || p->x_row != pe->C * pe->D || p->x_off != pe->y_off ||
+        (long long)pe->n != (long long)(p->nseg / p->per_row) * p->x_row) return 0;
+    if (pe->op == CC_EW_HC_APPLY ? !b : (((pe->flags & 1) && !b) || ((pe->flags & 2) && !cb) || ((pe->flags & 4) && (pe->flags & 2) && !e)))
+        return 0;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if (S > BD_GEMV_MAX_S || I % 32) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    BdXqHeld *h = nullptr;
+    uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
+    if (!gq || !h) return 0;
+    coli_launch(cc_apply_norm_q_k, dim3((unsigned)p->nseg), 256, 0, st, hy, a, b, cb, e, *pe, w, y, *p, gq, S);
+    if (!cuda_ok(cudaGetLastError(), "apply, norm and quantization launch")) { *h = {nullptr, 0, 0}; return 0; }
+    *h = {y, S, I};
+    return 1;
+}
+/* the chain's norm_half: the stream's f16 scratch for S rows of I floats at x, recorded as x's copy for the next f16 GEMM
+ * of x (the caller writes the copy before it, on the stream); NULL where there is none */
+extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I) {
+    if (!x || S < 1 || I < 1) return nullptr;
+    cudaStream_t st = (cudaStream_t)stream;
+    bd_xq_forget(st);   /* x's new values: no quantization of the old ones stays */
+    BdXqHeld *hh = nullptr;
+    void *p = hcm_xh_scratch(st, (size_t)S * I * 2, &hh);
+    if (!p || !hh) return nullptr;
+    *hh = {x, S, I};
+    return p;
+}
 /* the types hcm_dense_k takes, I a multiple of their block; 0 elsewhere (the other tiles) */
 static int hcm_type(int fmt, int I) {
     int tt = fmt - 100;
@@ -4474,6 +4994,7 @@ static int hcm_type(int fmt, int I) {
     if (tt == 6 || tt == 7) return I % 32 ? 0 : tt;   /* Q5_0, Q5_1: the routed experts' only */
     if (tt == 42) return I % 64 ? 0 : tt;   /* Q2_0: the routed experts' only */
     if (tt == 40) return I % 64 ? 0 : tt;   /* NVFP4 (Inkling-2-Mini's GGUFs): the routed experts' only */
+    if (tt == 39) return I % 32 ? 0 : tt;   /* MXFP4 (DeepSeek V4 Flash's UD GGUFs, two layers' down): the routed experts' only */
     return 0;
 }
 /* A prompt chunk's rows of a Q8_0, Q4_K, Q5_K, Q6_K, F16 or BF16 tensor through f16 mma.sync, the weights'
@@ -4490,7 +5011,7 @@ static int hcm_type(int fmt, int I) {
  * no faster on that card and ten times the error: the scales are per element there, here per
  * weight once a tile. */
 #define HCM_BK 32
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define HCM_BODY 1
 #else
 #define HCM_BODY 0
@@ -4567,6 +5088,11 @@ __device__ __forceinline__ void hcm_fetch(HcmRaw &w, const bd_u32 *__restrict__ 
     } else if (T == 40) {   /* NVFP4: blocks of 64 in 36 bytes, the four E4M3 scale bytes first, then group g's 8 bytes */
         bd_u32 b = e0 >> 6, base = b * 36u, o = base + 4u + 8u * ((e0 & 63u) >> 4);
         w.r[0] = __ldg(W + (base >> 2)); w.r[1] = __ldg(W + (o >> 2)); w.r[2] = __ldg(W + (o >> 2) + 1u);
+    } else if (T == 39) {   /* MXFP4: the block's 17 bytes (its E8M0 scale, 16 of nibbles) in the five words around them */
+        bd_u32 a = ((e0 >> 5) * 17u) >> 2;
+        #pragma unroll
+        for (int k = 0; k < 5; k++) w.r[k] = __ldg(W + a + (bd_u32)k);
+        w.r[5] = 0u;
     } else if (T == 42) {   /* Q2_0: the scale, the 16 weights' four bytes of 2-bit codes (two words where they straddle) */
         bd_u32 b = e0 >> 6, base = b * 18u, o = base + 2u + ((e0 & 63u) >> 2);
         w.r[0] = __ldg(W + (base >> 2)); w.r[1] = __ldg(W + (o >> 2)); w.r[2] = (o & 2u) ? __ldg(W + (o >> 2) + 1u) : 0u;
@@ -4692,6 +5218,18 @@ __device__ __forceinline__ void hcm_dec(const HcmRaw &w, bd_u32 e0, bd_u32 *out,
         }
         return;
     }
+    if (T == 39) {   /* MXFP4: each nibble's e2m1 value doubled (bdi_km4) times the E8M0 scale halved; byte j of the 16 holds
+                      * weight j (low nibble) and 16 + j (high), cuda_bd.cuh's T == 39 step */
+        const bd_u32 base = (e0 >> 5) * 17u, r0 = base & 3u, sh = 4u * ((e0 >> 4) & 1u), x8 = (w.r[0] >> (8u * r0)) & 255u;
+        __half2 off = __float2half2_rn(1152.f), z2 = __float2half2_rn(0.f),
+                s2 = __float2half2_rn(__uint_as_float(x8 < 2u ? (0x00200000u << x8) : ((x8 - 1u) << 23)));
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const bd_u32 r = r0 + 1u + 4u * (bd_u32)k, wd = __funnelshift_r(w.r[r >> 2], w.r[(r >> 2) + 1u], (r & 3u) * 8u);
+            bd_codes_h((bd_u32)bdi_km4(wd, (int)sh) ^ 0x80808080u, off, s2, z2, out + 2 * k);
+        }
+        return;
+    }
     if (T == 40) {   /* NVFP4: each nibble's e2m1 value doubled (bdi_km4) times its group's E4M3 scale halved; byte j of the
                       * group's 8 holds weight j (low nibble) and 8 + j (high), the GEMVs' order (cuda_bd.cuh's T == 40 step) */
         const bd_u32 g = (e0 & 63u) >> 4;
@@ -4776,6 +5314,9 @@ struct HcmArgs {
     const bd_u32 *tab;   /* the decoders' table (bd_table): IQ2_S's grid */
     const float *hn; float fc;   /* MIX: the hyper-connection read's normalized streams (rows of 4 O) and its divisor */
     HcgEpi ep;           /* a routed expert's activation and scales (hcm_moe; zero: silu(g) * u, no scale) */
+    /* MIX with mr: hn not written, each value from the residual's streams as the norm makes it: hn points at them
+     * (rows mrow floats apart), ((x wv) r) post, wv = 1 + w (madd1) or w (mw: the norm's weights, 4 O), r = mr[row 4 + b] */
+    const float *mr, *mw; float mpost; int mrow, madd1;
 };
 /* MIX (BN 128): Qwen3.8's hyper-connection read's up projection and its mix in one pass. The block's
  * weight rows are four streams' 32 outputs from n0 (row b O + n0 + i, output i of stream b, O the
@@ -4809,6 +5350,13 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     }
     /* the thread's NX of a step's 4 BM input chunks: rows (t >> 2) + 64 q, chunk t & 3 */
     const int xr = t >> 2, xc = t & 3;
+    if constexpr (MIX) {   /* the epilogue's hn lines (a row's four streams at n0, 128 bytes each) asked into L2 now, under the products */
+        for (int i = t; i < 4 * M; i += 256) {
+            const int r = i >> 2;
+            const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + (size_t)(i & 3) * O + n0));
+        }
+    }
     const __half *Xp[NX]; unsigned xd[NX]; bool xl[NX];
     #pragma unroll
     for (int q = 0; q < NX; q++) {
@@ -4902,8 +5450,10 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
     } else if constexpr (MIX) {   /* the products' sigmoids through shared memory, 128 rows at a time, then each output's four streams in order */
         asm volatile("cp.async.wait_all;\n");
         float (*sg)[129] = reinterpret_cast<float (*)[129]>(hcm_sm);
+        /* PR rows a pass: 64 for a 128-row tile, whose sigmoids then fit the main loop's 40 KB, two blocks a multiprocessor */
+        constexpr int PR = BM == 128 ? 64 : 128;
         #pragma unroll
-        for (int pass = 0; pass < (BM + 127) / 128; pass++) {
+        for (int pass = 0; pass < (BM + PR - 1) / PR; pass++) {
             __syncthreads();   /* the main loop's stages, or the pass before, read */
             #pragma unroll
             for (int i = 0; i < 4; i++)
@@ -4911,21 +5461,30 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
                 for (int j = 0; j < NJ; j++)
                     #pragma unroll
                     for (int e = 0; e < 4; e += 2) {
-                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - 128 * pass, cl = wc * WN + j * 8 + tig * 2;
-                        if (r < 0 || r >= 128) continue;
+                        const int r = wr * 64 + i * 16 + g + (e < 2 ? 0 : 8) - PR * pass, cl = wc * WN + j * 8 + tig * 2;
+                        if (r < 0 || r >= PR) continue;
                         sg[r][cl] = 1.f / (1.f + expf(-acc[i][j][e]));
                         sg[r][cl + 1] = 1.f / (1.f + expf(-acc[i][j][e + 1]));
                     }
             __syncthreads();
             const int dd = t & 31;
-            for (int k = 0; k < 16; k++) {
-                const int rl = (t >> 5) + 8 * k, r = 128 * pass + rl;
+            for (int k = 0; k < PR / 8; k++) {
+                const int rl = (t >> 5) + 8 * k, r = PR * pass + rl;
                 if (r >= M || n0 + dd >= O) continue;
                 const size_t row = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
-                const float *hr = A.hn + row * (size_t)(4 * O) + n0 + dd;
+                const float *hr = A.hn + row * (size_t)(A.mr ? A.mrow : 4 * O) + n0 + dd;
                 float v = 0.f;
-                #pragma unroll
-                for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                if (A.mr) {   /* the norm's own expression for each of the row's four values */
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        const float wk = A.mw[(size_t)b * O + n0 + dd], wv = A.madd1 ? 1.f + wk : wk;
+                        const float hv = hr[(size_t)b * O] * wv * A.mr[row * 4 + b] * A.mpost;
+                        v += sg[rl][b * 32 + dd] * hv;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) v += sg[rl][b * 32 + dd] * hr[(size_t)b * O];
+                }
                 A.y[row * A.ldy + n0 + dd] = v / A.fc;
             }
         }
@@ -4963,10 +5522,12 @@ __global__ static void __launch_bounds__(256, (HcmTile<BM, BN>::MINB)) hcm_dense
  * x = H / 32, y = S / BM */
 template<int T, int BM>
 __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_mix_k(float *__restrict__ y, const __half *__restrict__ xh,
-        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab) {
+        const bd_u32 *__restrict__ w, int rw, int S, int I, int H, const float *__restrict__ hn, float fc, const bd_u32 *__restrict__ tab,
+        const float *__restrict__ mr, const float *__restrict__ mw, float mpost, int mrow, int madd1) {
     COLI_PDL_WAIT();
     const int m0 = blockIdx.y * BM;
     HcmArgs A = {y, H, nullptr, xh, I, nullptr, m0, S - m0 < BM ? S - m0 : BM, (int)blockIdx.x * 32, 0, I / HCM_BK, w, nullptr, rw, H, tab, hn, fc};
+    A.mr = mr; A.mw = mw; A.mpost = mpost; A.mrow = mrow; A.madd1 = madd1;
     hcm_body<T, BM, 128, false, true>(A);
 }
 /* a split K's partial sums, in the order of the splits */
@@ -4987,7 +5548,7 @@ __global__ static void hcm_sum_k(float *__restrict__ y, const float *__restrict_
 struct HcgPart { float *yp; void *scr; int ns, kc; cudaError_t scratch_error = cudaSuccess; };
 static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, int per_sm, int S, int I, int O, int can, cudaStream_t st,
                         int projections = 1) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)   /* the f16 tiles are off there (hcg_ok) */
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)   /* the f16 tiles are off there (hcg_ok) */
     (void)ctx; (void)blocks; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections;
     HcgPart h = {y, nullptr, 1, I};
     return h;
@@ -5014,7 +5575,7 @@ static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, in
 }
 static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t st) {
     if (h.ns <= 1) return;
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)
     const long long ny = (long long)S * O;
     hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, h.yp, ny, h.ns);
     (void)cudaFreeAsync(h.scr, st);
@@ -5022,7 +5583,7 @@ static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t 
     (void)y; (void)S; (void)O; (void)st;
 #endif
 }
-#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))   /* HIP has no carveout attribute; hcm_gemm is off there */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !defined(COLI_GPU_PORTABLE_ONLY)   /* HIP has no carveout attribute; hcm_gemm is off there */
 template<int T, int BM, int BN, bool GLU = false>
 static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, const bd_u32 *w, int rw, int S, int I, int O, int kc,
                        const bd_u32 *wu = nullptr, const bd_u32 *tab = nullptr) {
@@ -5043,10 +5604,11 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * scratch the stream allocates and frees in its own order. COLI_CUDA_HCM_TILE and
  * COLI_CUDA_HCM_SPLIT (2 ..) force a tile and a split K. 0: not taken. COLI_CUDA_BD_HCM=0 keeps
  * the other tiles. */
+static thread_local int t_hcd_nomem;   /* hcm_gemm answered 0 for memory, not for the tensor's type */
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
-                    ColiCudaTensor *tu = nullptr) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; return 0;
+                    ColiCudaTensor *tu = nullptr, bool pub = false, const __half *xg = nullptr) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
+    (void)ctx; (void)t; (void)y; (void)x; (void)S; (void)st; (void)tu; (void)pub; (void)xg; return 0;
 #else
     static int on = -1, ftile = 0, fsplit = 0;
     if (on < 0) {
@@ -5057,7 +5619,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     int tt = hcm_type(t->fmt, t->I);
     /* the routed experts' types (hcm_moe): hcm_launch has no dense tiles of them; Q2_0 has (Prism ML's ternary files are
      * all of it: Ternary-Bonsai-2-9B's 2670-token prompt 1196 -> 2704 tok/s on an RTX PRO 4000, the same tokens) */
-    if (tt == 22 || tt == 40 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;
+    if (tt == 22 || tt == 40 || tt == 39 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;
     if (tt == 21 && !bd_table(ctx)) tt = 0;   /* IQ3_S's grid: the decoders' table */
     if (!on || !tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S) return 0;
     const int I = t->I, O = t->O, glu = tu != nullptr, OB = glu ? 2 * O : O;   /* OB: the blocks' weight rows */
@@ -5087,14 +5649,31 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if (kc > I) kc = I;
     ns = (I + kc - 1) / kc;
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
+    BdXqHeld *hh = nullptr;
+    /* xg: the caller's f16 rows (matmul_h), else the stream's f16 x, kept for the next GEMM of the same x */
+    void *xs = xg ? (void *)xg : hcm_xh_scratch(st, n * 2, &hh);
+    /* pub: x's published copy alone (x's floats never written: cc_norm_r), else not taken, nothing launched */
+    if (pub && !xg && !(xs && hh && hh->x == x && hh->S == S && hh->I == I)) return 0;
+    size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
-    if (cudaMallocAsync(&scr, n * 2 + part + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) {
+        /* a full card: no splits (their partial sums are the larger part), and without x's bytes either the caller's
+         * GEMV, whose kernels a decode step has loaded. Not the float tiles: their first launch on a card with 11 MiB
+         * free was refused for memory and every launch after it failed (the chain called the device lost). */
+        (void)cudaGetLastError(); scr = NULL;
+        ns = 1; kc = I; part = 0; sb = xs ? 0 : n * 2;
+        if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); t_hcd_nomem = 1; return 0; }
+    }
     long long n4 = (long long)(n / 4);
-    hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(scr), n4);
-    float *yp = ns > 1 ? reinterpret_cast<float *>((char *)scr + ((n * 2 + 255) / 256) * 256) : y;
+    void *xdst = xs ? xs : scr;
+    if (!pub && !xg && !(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
+        hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xdst), n4);
+        if (xs) *hh = {x, S, I};
+    }
+    float *yp = ns > 1 ? (xs ? reinterpret_cast<float *>(scr) : reinterpret_cast<float *>((char *)scr + ((n * 2 + 255) / 256) * 256)) : y;
     dim3 gq((unsigned)((OB + BNt - 1) / BNt), (unsigned)((S + BMt - 1) / BMt), (unsigned)ns);
     const bd_u32 *wv = (const bd_u32 *)t->weights, *wuv = glu ? (const bd_u32 *)tu->weights : nullptr;
-    const __half *xh = (const __half *)scr;
+    const __half *xh = (const __half *)xdst;
     #define HCM_GO2(BM_, BN_, G_) do { switch (tt) { \
         case 1: hcm_launch<1, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
         case 30: hcm_launch<30, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
@@ -5115,7 +5694,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
         hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, yp, ny, ns);
     }
     cudaError_t le = cudaGetLastError();
-    (void)cudaFreeAsync(scr, st);
+    if (scr) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 block gemm launch");
 #endif
 }
@@ -5124,15 +5703,25 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
  * by fc, cuda_chain.cu's matmul then CC_EW_HC_MIX with the same bits. The product's rows (t: 4 H
  * outputs of a block type hcm_dense_k takes) are never written: 84 MB a 2048-row chunk of Qwen3.8,
  * then read again. 1 done, -1 not taken (another type, few rows, a K the tiles would split), 0 a failure */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
+    if (ctx->hcm_lent.p && ctx->hcm_lent.st == st && ctx->hcm_lent.cap >= need) return ctx->hcm_lent.p;
     int k = -1;
     for (int i = 0; i < 4 && k < 0; i++) if (ctx->hcm_scr[i].p && ctx->hcm_scr[i].st == st) k = i;
-    if (k >= 0) return ctx->hcm_scr[k].cap >= need ? ctx->hcm_scr[k].p : nullptr;
-    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
-    if (k < 0) return nullptr;
+    if (k >= 0 && ctx->hcm_scr[k].cap >= need) return ctx->hcm_scr[k].p;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return nullptr; }
+    if (k >= 0) {
+        /* a larger call than the stream's first (a prompt's chunks in one group after a chunk alone): the scratch grows.
+         * It stayed at its first size and each larger call asked cudaMallocAsync, which a card full of experts refused:
+         * the group then ran chunk by chunk (324 of 480 on 7.4 GiB of free VRAM, a 12564-token prompt). The stream's
+         * kernels that read the old one end first. */
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        (void)cudaFree(ctx->hcm_scr[k].p);
+        ctx->hcm_scr[k].p = nullptr; ctx->hcm_scr[k].cap = 0;
+    }
+    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
+    if (k < 0) return nullptr;
     size_t cap = need < ((size_t)8 << 20) ? ((size_t)8 << 20) : need;
     void *p = nullptr;
     if (cudaMalloc(&p, cap) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
@@ -5141,10 +5730,54 @@ static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
 }
 #endif
 
+/* the streams' scratch back to the card (hcm_scr_get grows it again at the next call that needs it), each stream's
+ * kernels done first; the bytes freed */
+/* A caller's device memory as the scratch of the stream's calls while it lends it (p NULL: no more), before the
+ * stream's own: a chain's long prompt lends a part of what it borrows from its expert arena, where the card's free
+ * memory is a few MiB short of a group's (an 8 GB card, 24 MiB asked and 19-27 free: 163-241 of 280 layer steps
+ * chunk by chunk). The caller ends the stream's work before it takes the room back. */
+extern "C" int coli_cuda_hcm_scratch_lend(int device, void *stream, void *p, size_t bytes) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx) return 0;
+    ctx->hcm_lent.st = (cudaStream_t)stream; ctx->hcm_lent.p = p; ctx->hcm_lent.cap = p ? bytes : 0;
+    return 1;
+}
+extern "C" size_t coli_cuda_hcm_scratch_trim(int device) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    size_t n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!ctx->hcm_scr[i].p) continue;
+        if (cudaStreamSynchronize(ctx->hcm_scr[i].st) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+        (void)cudaFree(ctx->hcm_scr[i].p);
+        n += ctx->hcm_scr[i].cap;
+        ctx->hcm_scr[i].st = nullptr; ctx->hcm_scr[i].p = nullptr; ctx->hcm_scr[i].cap = 0;
+    }
+    return n;
+}
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1);
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; return -1;
+    return hcmix_go(t, mixed, x, hn, S, H, C, fc, stream, nullptr, nullptr, 1.f, 0, 0);
+}
+/* the mix from the residual's streams R (rows R_row floats apart) and the norm's r (4 a row) and weights (4 H): hn never
+ * written (cc_norm_r), each of its values the norm's expression; a prompt chunk's rows only. -1 not taken */
+extern "C" int coli_cuda_tensor_gemm_hcmix_r_async(ColiCudaTensor *t, float *mixed, const float *x, const float *R, int R_row, const float *r,
+                                                   const float *w, float post, int add1, int S, int H, int C, float fc, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
+    (void)t; (void)mixed; (void)x; (void)R; (void)R_row; (void)r; (void)w; (void)post; (void)add1; (void)S; (void)H; (void)C; (void)fc; (void)stream;
+    return -1;
+#else
+    if (!R || !r || !w || R_row < C * H || S <= BD_GEMV_MAX_S) return -1;
+    return hcmix_go(t, mixed, x, R, S, H, C, fc, stream, r, w, post, R_row, add1);
+#endif
+}
+static int hcmix_go(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C, float fc, void *stream,
+                    const float *mr, const float *mw, float mpost, int mrow, int madd1) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
+    (void)t; (void)mixed; (void)x; (void)hn; (void)S; (void)H; (void)C; (void)fc; (void)stream; (void)mr; (void)mw; (void)mpost; (void)mrow; (void)madd1;
+    return -1;
 #else
     if (fault_injected()) return 0;
     if (!t || !mixed || !x || !hn || C != 4 || H < 32 || H % 32 || t->O != C * H || ((uintptr_t)x & 15)) return -1;
@@ -5152,13 +5785,46 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX"); on = !(e && *e == '0'); }
     DeviceContext *ctx = find_ctx(t->device);
     if (!on || !select_ctx(ctx) || t->fmt < 100) return -1;
+    if (S <= BD_GEMV_MAX_S && mr) return -1;
+    if (S <= BD_GEMV_MAX_S) {   /* a decode step's or a verify's rows: the GEMV's products and the mix in one launch */
+        /* COLI_CUDA_HCMIX_DEC=0: the GEMV and the ew apart (the same bits); never where bd_tensor_gemv takes the float
+         * form (COLI_CUDA_BD_FLOAT=1, GQ_EXACT=1) */
+        static int dec = -1;
+        if (dec < 0) {
+            const char *e = getenv("COLI_CUDA_HCMIX_DEC"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
+            dec = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
+        }
+        const int bt = t->fmt - 100;
+        if (!dec || !bd_fmt_ok(t->fmt) || !bdi_has(bt) || t->I % 32 || t->I % BD_BLK[bt]) return -1;
+        const bd_u32 *tab = bd_table(ctx), *wv = (const bd_u32 *)t->weights;
+        if (!tab) return -1;   /* bd_tensor_gemv's own condition */
+        cudaStream_t st = (cudaStream_t)stream;
+        const size_t smax = ctx->smem_optin ? ctx->smem_optin : 48 * 1024;
+        int r = -1;
+        switch (bt) {
+#define BD_HX_CASE(T_) case T_: r = bd_gemv_hcmix_launch<T_>(mixed, x, wv, tab, t->I, H, (int)t->row_words, S, hn, fc, smax, st); break;
+            BD_HX_CASE(6) BD_HX_CASE(7) BD_HX_CASE(8) BD_HX_CASE(10) BD_HX_CASE(11) BD_HX_CASE(12) BD_HX_CASE(13) BD_HX_CASE(14)
+            BD_HX_CASE(16) BD_HX_CASE(17) BD_HX_CASE(18) BD_HX_CASE(19) BD_HX_CASE(20) BD_HX_CASE(21) BD_HX_CASE(22) BD_HX_CASE(23)
+            BD_HX_CASE(29) BD_HX_CASE(42)
+#undef BD_HX_CASE
+            default: break;
+        }
+        if (r < 0) return -1;
+        return cuda_ok(cudaGetLastError(), "GEMV and mix launch") ? 1 : 0;
+    }
     int tt = hcm_type(t->fmt, t->I);
-    if (tt == 22 || tt == 42 || tt == 40 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
+    if (tt == 22 || tt == 42 || tt == 40 || tt == 39 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
     if (tt == 21 && !bd_table(ctx)) tt = 0;
     if (!tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S || t->I % HCM_BK) return -1;
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
      * sums are the whole K */
-    const int big = S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
+    /* 128-row tiles past 128 rows too, two blocks a multiprocessor: the epilogue in 64-row passes fits the main loop's
+     * 40 KB, and a block's mix runs under the other's products (Qwen4-35B-A3B on an RTX PRO 4000, an 88k-token prompt:
+     * 1126 -> 948 ms of hcm_mix_k, the same bits). COLI_CUDA_HCMIX_BM=256: 256-row tiles past 128 rows, one a
+     * multiprocessor */
+    static int bm128 = -1;
+    if (bm128 < 0) { const char *e = getenv("COLI_CUDA_HCMIX_BM"); bm128 = !(e && atoi(e) == 256); }
+    const int big = !bm128 && S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
     const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
     if (blocks < slots && t->I / 512 >= 2) return -1;
     cudaStream_t st = (cudaStream_t)stream;
@@ -5166,7 +5832,9 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        /* no memory for the scratch is not a lost device: not taken, the caller's matmul and mix apart (a 4 GB card full
+         * to the last MiB answered 0 here, and the chain gave the prompt to the CPU) */
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
         scr_tmp = 1;
     }
     long long n4 = (long long)(n / 4);
@@ -5175,13 +5843,13 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     const bd_u32 *wv = (const bd_u32 *)t->weights, *tab = bd_table(ctx);
     const __half *xh = (const __half *)scr;
     #define HCMIX_GO(T_, BM_) do { \
-        constexpr size_t sm_ = HcmTile<BM_, 128>::SMEM > (size_t)128 * 129 * 4 ? HcmTile<BM_, 128>::SMEM : (size_t)128 * 129 * 4; \
+        constexpr size_t pr_ = BM_ == 128 ? 64 : 128, sm_ = HcmTile<BM_, 128>::SMEM > pr_ * 129 * 4 ? HcmTile<BM_, 128>::SMEM : pr_ * 129 * 4; \
         static unsigned set_ = 0; int dev_ = 0; (void)cudaGetDevice(&dev_); \
         if (dev_ < 32 && !(set_ & (1u << dev_))) { \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_); \
             cudaFuncSetAttribute(hcm_mix_k<T_, BM_>, cudaFuncAttributePreferredSharedMemoryCarveout, 100); \
             (void)cudaGetLastError(); set_ |= 1u << dev_; } \
-        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab); } while (0)
+        hcm_mix_k<T_, BM_><<<g, 256, sm_, st>>>(mixed, xh, wv, t->row_words, S, t->I, H, hn, fc, tab, mr, mw, mpost, mrow, madd1); } while (0)
     #define HCMIX_T(BM_) do { switch (tt) { \
         case 1: HCMIX_GO(1, BM_); break;   case 30: HCMIX_GO(30, BM_); break; case 8: HCMIX_GO(8, BM_); break; \
         case 12: HCMIX_GO(12, BM_); break; case 13: HCMIX_GO(13, BM_); break; case 23: HCMIX_GO(23, BM_); break; \
@@ -5202,7 +5870,9 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;
+    t_hcd_nomem = 0;
     if (hcm_gemm(ctx, t, y, x, S, st)) return 1;   /* Q8_0 and the K-quants: f16 mma.sync, loads apart from decoding */
+    if (t_hcd_nomem) { t_hcd_nomem = 0; return 0; }   /* no memory for x's f16 copy: the GEMV (hcm_gemm) */
     if (!hcg_ok(ctx) || t->I % HCG_BK) return 0;
     dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
     const float *bt = reinterpret_cast<const float *>(tab);
@@ -5251,7 +5921,7 @@ extern "C" void coli_cuda_host_unregister(void *p) {
 }
 /* the f16 GEMMs (sm_70 and later; not under HIP); COLI_CUDA_TC_F16=0 keeps TF32 where it runs */
 static int hcg_ok(const DeviceContext *ctx) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; return 0;
 #else
     static int off = -1;
@@ -5277,7 +5947,7 @@ __global__ static void __launch_bounds__(128) tcg_dense_k(float *__restrict__ y,
 }
 /* the device takes TF32 fragments (sm_80 and later; not under HIP); COLI_CUDA_TC_GEMM=0: the block kernel */
 static int tcg_ok(const DeviceContext *ctx) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; return 0;
 #else
     static int off = -1;
@@ -5429,9 +6099,9 @@ __global__ static void gemv_i8_sk_sum(float *__restrict__ y, const float *__rest
     for (int z = 1; z < ks; z++) a += part[(size_t)z * S * O + i];
     y[i] = a * sc[i % O];
 }
-/* the splits of an int8 matrix's inputs (gemv_i8_w4): until its blocks (of 32 outputs) fill the
- * multiprocessors twice, whole steps of 512, from 2048 inputs (Qwen3.8's hyper-connection read:
- * 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
+/* the splits of an int8 matrix's inputs (gemv_i8_w4): when its blocks (of 32 outputs) are fewer than
+ * the multiprocessors, enough splits to fill them twice, whole steps of 512, from 2048 inputs (Qwen3.8's
+ * hyper-connection read: 10240 inputs, 320 outputs, 10 blocks). COLI_CUDA_GEMV_SK=0: none. */
 static int gemv_i8_sk_splits(const DeviceContext *ctx, int I, unsigned bx) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_GEMV_SK"); on = !(e && *e == '0'); }
@@ -5537,6 +6207,140 @@ __global__ static void __launch_bounds__(256) f32_gemv_k(float *__restrict__ y, 
     }
     if (!threadIdx.x) y[(size_t)s * O + o] = partial[0];
 }
+/* A decode step's router and its routes in one launch (coli_cuda_router_route_async): block (o, s) the router's output o
+ * of row s as f32_gemv_k computes it (its loads, its fused multiply-adds, its tree), and the block that finishes last the
+ * routes (cr_route_256w: cuda_chain.cu's cc_route_256w_k's work, its copies of them, x's rows to the host and the word),
+ * the logits read through the L2. With gxq the blocks o < I / 32 quantize x's block o of row s on the way, as bdx_quant
+ * would (BdX's layout, bd_x_bytes(I, 1) a row: moe_bd_gu_k's gxq). The same bits as the router's launch then the
+ * route's, one launch and its wait fewer; count: a word at 0 between launches (the last block puts it back) */
+__global__ static void __launch_bounds__(256) router_route_k(const float *__restrict__ W, const float *__restrict__ x, int I,
+        float *l, const float *__restrict__ bias, int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+        int *__restrict__ ids2, float *__restrict__ w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+        uint4 *__restrict__ gxq, unsigned *count) {
+    COLI_PDL_WAIT();
+    __shared__ float partial[256];
+    __shared__ unsigned last;
+    const int o = (int)blockIdx.x, s = (int)blockIdx.y;
+    {   /* f32_gemv_k's */
+        int i = threadIdx.x;
+        const float *wr = W + (size_t)o * I, *xr = x + (size_t)s * I;
+        float sum = 0.f;
+        for (; i + 7 * 256 < I; i += 8 * 256) {
+            float a[8], b[8];
+            #pragma unroll
+            for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+            #pragma unroll
+            for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+        }
+        for (; i < I; i += 256) sum = fmaf(xr[i], wr[i], sum);
+        partial[threadIdx.x] = sum;
+        __syncthreads();
+        for (int n = 128; n; n >>= 1) {
+            if (threadIdx.x < n) partial[threadIdx.x] += partial[threadIdx.x + n];
+            __syncthreads();
+        }
+        if (!threadIdx.x) l[p.l_off + s * p.l_row + o] = partial[0];
+    }
+    if (gxq && o < I / 32 && threadIdx.x == 32) {
+        uint4 *row = gxq + (size_t)s * (bd_x_bytes(I, 1) / 16);
+        float *rdx = reinterpret_cast<float *>(row + bd_xq_row(I));
+        bdx_quant_block(x + (size_t)s * I, I, 0, o, row, rdx, reinterpret_cast<int *>(rdx + I / 32));
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(count, 1u) == gridDim.x * gridDim.y - 1u;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *count = 0u;
+    __threadfence();
+    cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));
+}
+/* router_route_k with a warp an output (COLI_CUDA_ROUTER_WARP, on): the warp's lane l plays f32_gemv_k's threads l, l + 32,
+ * .. l + 224 (each its loads and fused multiply-adds in the same order), the tree's steps of 128 down to 32 in the lane's
+ * registers and those of 16 down to 1 by shuffles, so each logit is f32_gemv_k's bit for bit; then the routes as there.
+ * router_route_k spent a block of 256 threads and eight barriers on each of 256 outputs of each row: 15 us a layer for
+ * Qwen4-35B-A3B's 256 x 2048 router on an RTX PRO 4000 Blackwell (the reference engine's routes 6 us) */
+#define RRW_WARPS 8   /* 256 threads: cr_route_256w's 8 warps, a row each (S <= 8) */
+__global__ static void __launch_bounds__(32 * RRW_WARPS) router_route_w(const float *__restrict__ W, const float *__restrict__ x, int I,
+        float *l, const float *__restrict__ bias, int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+        int *__restrict__ ids2, float *__restrict__ w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+        uint4 *__restrict__ gxq, unsigned *count) {
+    COLI_PDL_WAIT();
+    __shared__ unsigned last;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, o = blockIdx.x * RRW_WARPS + wp;
+    if (o < p.E) {
+        const float *wr = W + (size_t)o * I;
+        for (int s = 0; s < p.S; s++) {
+            const float *xr = x + (size_t)s * I;
+            float part[8];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {   /* f32_gemv_k's thread lane + 32 j */
+                int i = lane + 32 * j;
+                float sum = 0.f;
+                for (; i + 7 * 256 < I; i += 8 * 256) {
+                    float a[8], b[8];
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+                    #pragma unroll
+                    for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+                }
+                for (; i < I; i += 256) sum = fmaf(xr[i], wr[i], sum);
+                part[j] = sum;
+            }
+            /* the tree: n = 128, 64, 32 between a lane's own threads, then 16 .. 1 across the lanes */
+            #pragma unroll
+            for (int j = 0; j < 4; j++) part[j] += part[j + 4];
+            #pragma unroll
+            for (int j = 0; j < 2; j++) part[j] += part[j + 2];
+            part[0] += part[1];
+            float t = part[0];
+            #pragma unroll
+            for (int n = 16; n; n >>= 1) { const float u = __shfl_down_sync(0xffffffffu, t, n); if (lane < n) t += u; }
+            if (lane == 0) l[p.l_off + s * p.l_row + o] = t;
+        }
+    }
+    if (gxq && lane == 0) {   /* x's blocks of 32 quantized as router_route_k's blocks o < I / 32 did, a warp a block */
+        for (int q = blockIdx.x * RRW_WARPS + wp; q < I / 32; q += gridDim.x * RRW_WARPS)
+            for (int s = 0; s < p.S; s++) {
+                uint4 *row = gxq + (size_t)s * (bd_x_bytes(I, 1) / 16);
+                float *rdx = reinterpret_cast<float *>(row + bd_xq_row(I));
+                bdx_quant_block(x + (size_t)s * I, I, 0, q, row, rdx, reinterpret_cast<int *>(rdx + I / 32));
+            }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(count, 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *count = 0u;
+    __threadfence();
+    cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));   /* as router_route_k's 8 warps: a row each */
+}
+static int router_warp_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ROUTER_WARP"); on = !(e && *e == '0'); }
+    return on;
+}
+/* router_route_k's launch: t an f32 matrix of p->E = 256 rows of I >= 1024 (tensor_gemm_async's f32_gemv_k), S of 1 to 8
+ * rows of x (I floats each, packed), the logits at l as p says (l_off, l_row); ids2 and w2 (or none), xd with nx = I (or
+ * none), flag's word v (or none), gxq (S rows of bd_x_bytes(I, 1), I a multiple of 128, or none) as router_route_k takes
+ * them. 1 launched, 0 a failure, -1 not taken */
+extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float *x, float *l, const float *bias, int *ids, float *w,
+                                            const CcRoute *p, int *ids2, float *w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+                                            void *gxq, unsigned *count, void *stream) {
+    if (fault_injected()) return 0;
+    if (!t || !t->weights || t->fmt != 0 || !x || !l || !ids || !w || !p || !count || p->S < 1 || p->S > GEMV_I8_MAX_S || p->S > 8 ||
+        p->E != 256 || t->O != p->E || t->I < 1024 || (!ids2) != (!w2) || (xd && nx != t->I) || (gxq && t->I % 128)) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return 0;
+    if (router_warp_on())
+        coli_launch(router_route_w, dim3((unsigned)((t->O + RRW_WARPS - 1) / RRW_WARPS)), 32 * RRW_WARPS, 0, (cudaStream_t)stream, (const float *)t->weights,
+                    x, t->I, l, bias, ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
+    else
+    coli_launch(router_route_k, dim3((unsigned)t->O, (unsigned)p->S), 256, 0, (cudaStream_t)stream, (const float *)t->weights, x, t->I, l, bias,
+                ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
+    return cuda_ok(cudaGetLastError(), "chain router and routes launch");
+}
 /* f32_gemm_k's products on the tensor cores in three TF32 parts (sm_80 and later): x = xh + xl,
  * w = wh + wl, each part rounded to TF32, xh wh and the corrections xh wl + xl wh summed apart in
  * fp32 (xl wl, below f32's last bits, dropped): f32's precision within a few units, as a
@@ -5546,7 +6350,7 @@ __global__ static void __launch_bounds__(256) f32_gemv_k(float *__restrict__ y, 
  * outputs 32 (w >> 1): 2 x 4 products of 16 x 8 a k8, the fragments by ldmatrix. blockIdx.z: a
  * split K's part, its partial sums into its own S x O of y. Qwen3.6's router (2048 x 257) at
  * 512 rows took f32_gemm_k 251 us, its DeltaNet b and a rows (2048 x 64, 32 blocks) 173. */
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
 #define F32T_BODY 1
 #else
 #define F32T_BODY 0
@@ -5653,7 +6457,7 @@ __global__ static void __launch_bounds__(128) f32t_gemm_k(float *__restrict__ y,
  * the blocks fill less than a wave, 256 inputs a split at least. 0: not taken. COLI_CUDA_F32T=0
  * keeps f32_gemm_k. */
 static int f32t_gemm(DeviceContext *ctx, float *y, const float *x, const float *w, int S, int I, int O, cudaStream_t st) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)y; (void)x; (void)w; (void)S; (void)I; (void)O; (void)st; return 0;
 #else
     static int on = -1;
@@ -5944,6 +6748,54 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
     if (!select_ctx(ctx) || !bd_table(ctx)) return 0;
     return hcm_gemm(ctx, tg, y_dev, x_dev, S, (cudaStream_t)stream, tu);
 }
+/* y[k] = x W[k]^T for n GGUF block tensors of one type, width and device that read the same S rows of x (a decode
+ * step's or a verify's: BD_GEMV_NR rows at most), in one launch (bd_gemv_multi_launch: x quantized once, every
+ * output the bits of its own GEMV). 0: not taken here (fewer than 2 tensors, another type or width, rows bd_mmg_k
+ * takes, GQ_EXACT's float form, COLI_CUDA_MULTI=0): the caller's matmuls do them. */
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc);
+extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
+                                            const int *ep, const float *fc) {
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, x_dev, nullptr, S, stream, ep, fc);
+}
+/* the same for one row with each tensor's own x (xs[k]) */
+extern "C" int coli_cuda_tensor_multi_xs_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *const *xs, void *stream) {
+    if (!xs) return 0;
+    for (int k = 0; k < n; k++) if (!xs[k] || ((uintptr_t)xs[k] & 15)) return 0;
+    return coli_cuda_tensor_multi_impl(t, n, y_dev, xs[0], xs, 1, stream, nullptr, nullptr);
+}
+static int coli_cuda_tensor_multi_impl(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, const float *const *xs,
+                                       int S, void *stream, const int *ep, const float *fc) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
+        on = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
+    }
+    /* up to BD_GEMV_MAX_S rows: past BD_GEMV_NR only where the split form takes them (bd_gemv_multi_t), the GEMV's then */
+    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 1 || (n < 2 && !(ep && ep[0])) || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_MAX_S ||
+        ((uintptr_t)x_dev & 15)) return 0;
+    BdMulti P = {};
+    for (int k = 0; k < n; k++) {
+        const ColiCudaTensor *a = t[k];
+        if (!a || !y_dev[k] || a->fmt < 100 || a->fmt != t[0]->fmt || a->I != t[0]->I || a->row_words != t[0]->row_words ||
+            a->device != t[0]->device) return 0;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+        /* a verify's rows in the one launch too, where bd_mmg_k would take each matrix (the same bits: bd_mmg_k gives
+         * each row the GEMV's; Qwen4's decode with MTP +1.5%); COLI_CUDA_MULTI_MMQ=0 leaves them to bd_mmg_k */
+        static int mmq_too = -1;
+        if (mmq_too < 0) { const char *e = getenv("COLI_CUDA_MULTI_MMQ"); mmq_too = !(e && *e == '0'); }
+        if (!mmq_too && bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
+#endif
+        P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
+        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f; P.xm[k] = xs ? xs[k] : nullptr;
+    }
+    P.n = n;
+    DeviceContext *bc = find_ctx(t[0]->device);
+    const bd_u32 *tab = select_ctx(bc) ? bd_table(bc) : nullptr;
+    if (!tab || !bd_gemv_multi_launch(P, t[0]->fmt, tab, x_dev, t[0]->I, t[0]->row_words, S, bc->smem_optin, (cudaStream_t)stream))
+        return 0;
+    return cuda_ok(cudaGetLastError(), "block multi launch");
+}
 /* y[j] = row ids[j] of a block-format tensor against one row of x, each the bits the whole GEMV
  * gives that row (a draft's vocabulary, cuda_chain.cu's cc_matmul_rows); 0 where not taken (another
  * format, GQ_EXACT's float form) */
@@ -6041,14 +6893,107 @@ static void *gemv_sk_part(DeviceContext *ctx, cudaStream_t st, size_t bytes) {
 }
 #endif
 
+/* bf16 rows (fmt 9) for up to GEMV_I8_MAX_S activation rows: the block's activation rows staged in shared memory
+ * (up to GEMV_BF_XS floats; longer rows read through the cache), each warp RPW output rows, a lane 8 weights (16
+ * bytes) of each a step, the steps two at a time so four loads are in flight a lane; each row's sum in the lanes'
+ * order and then the warp's, so its bits do not depend on S. quant_matmul read bf16 two bytes a thread, a block a
+ * row and the matrix once per activation row: 104 GB/s on an RTX PRO 4000 (Hy4-Flash's bf16 trunk). Needs
+ * I % 8 == 0 and x 16-byte aligned. */
+#define GEMV_BF_RPW 2
+#define GEMV_BF_ROWS (8 * GEMV_BF_RPW)
+#define GEMV_BF_XS 8192
+template <int NR, int XS>
+__global__ static void __launch_bounds__(256) gemv_bf16_k(float *__restrict__ y, const float *__restrict__ x,
+        const uint16_t *__restrict__ w, int I, int O, int S) {
+    COLI_PDL_WAIT();
+    extern __shared__ float4 xs4[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, s0 = blockIdx.y * NR;
+    const int nr = S - s0 < NR ? S - s0 : NR, I4 = I / 4;
+    if (XS) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(x + (size_t)s0 * I);
+        for (int k = threadIdx.x; k < nr * I4; k += 256) xs4[k] = x4[k];
+        __syncthreads();
+    }
+    const float *xb = XS ? reinterpret_cast<const float *>(xs4) : x + (size_t)s0 * I;
+    const int o0 = blockIdx.x * GEMV_BF_ROWS + warp * GEMV_BF_RPW;
+    float acc[GEMV_BF_RPW][NR];
+    #pragma unroll
+    for (int j = 0; j < GEMV_BF_RPW; j++)
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[j][r] = 0.f;
+    for (int i0 = lane * 8; i0 < I; i0 += 512) {
+        const int i1 = i0 + 256;
+        uint4 v[GEMV_BF_RPW][2];
+        #pragma unroll
+        for (int j = 0; j < GEMV_BF_RPW; j++) {
+            const int o = o0 + j < O ? o0 + j : O - 1;
+            const uint16_t *row = w + (size_t)o * I;
+            v[j][0] = __ldg(reinterpret_cast<const uint4 *>(row + i0));
+            v[j][1] = i1 < I ? __ldg(reinterpret_cast<const uint4 *>(row + i1)) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int ii = h ? i1 : i0;
+            if (ii >= I) break;
+            #pragma unroll
+            for (int r = 0; r < NR; r++) if (r < nr) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(xb + (size_t)r * I + ii);
+                const float4 a = x4[0], b = x4[1];
+                #pragma unroll
+                for (int j = 0; j < GEMV_BF_RPW; j++) {
+                    const uint4 q = v[j][h];
+                    acc[j][r] += a.x * __uint_as_float(q.x << 16) + a.y * __uint_as_float(q.x & 0xffff0000u) +
+                                 a.z * __uint_as_float(q.y << 16) + a.w * __uint_as_float(q.y & 0xffff0000u) +
+                                 b.x * __uint_as_float(q.z << 16) + b.y * __uint_as_float(q.z & 0xffff0000u) +
+                                 b.z * __uint_as_float(q.w << 16) + b.w * __uint_as_float(q.w & 0xffff0000u);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < GEMV_BF_RPW; j++)
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nr) {
+            float a = acc[j][r];
+            for (int off = 16; off > 0; off >>= 1) a += f8_shfl_down(a, off);
+            if (lane == 0 && o0 + j < O) y[(size_t)(s0 + r) * O + o0 + j] = a;
+        }
+}
+/* fmt 9's products: the warp GEMV for a decode step's rows, TF32's tensor cores for a prompt chunk's (sm_80 on),
+ * quant_matmul otherwise; 0 when the shapes do not take the first two (the caller's quant_matmul then) */
+static int bf16_gemm_launch(DeviceContext *ctx, ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, cudaStream_t st) {
+    const char *e = getenv("COLI_CUDA_BF16_GEMV");
+    if ((e && *e == '0') || t->I % 8 || ((uintptr_t)x_dev & 15) || ((uintptr_t)t->weights & 15)) return 0;
+    if (S <= GEMV_I8_MAX_S) {
+        const int nr = S == 1 ? 1 : GEMV_I8_NR;
+        const dim3 g((unsigned)((t->O + GEMV_BF_ROWS - 1) / GEMV_BF_ROWS), (unsigned)((S + nr - 1) / nr));
+        const size_t xs = (size_t)nr * t->I * sizeof(float);
+        const uint16_t *w = (const uint16_t *)t->weights;
+        if (xs <= GEMV_BF_XS * sizeof(float)) {
+            if (nr == 1) coli_launch(gemv_bf16_k<1, 1>, g, 256, xs, st, y_dev, x_dev, w, t->I, t->O, S);
+            else coli_launch(gemv_bf16_k<GEMV_I8_NR, 1>, g, 256, xs, st, y_dev, x_dev, w, t->I, t->O, S);
+        } else {
+            if (nr == 1) coli_launch(gemv_bf16_k<1, 0>, g, 256, 0, st, y_dev, x_dev, w, t->I, t->O, S);
+            else coli_launch(gemv_bf16_k<GEMV_I8_NR, 0>, g, 256, 0, st, y_dev, x_dev, w, t->I, t->O, S);
+        }
+        return cuda_ok(cudaGetLastError(), "bf16 gemv launch");
+    }
+    if (t->I % TCG_BK == 0 && tcg_ok(ctx)) {
+        const dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
+        coli_launch(tcg_dense_k<9>, g, 128, 0, st, y_dev, x_dev, (const uint8_t *)t->weights, (const float *)nullptr, 0, S, t->I, t->O);
+        return cuda_ok(cudaGetLastError(), "bf16 tensor-core gemm launch");
+    }
+    return 0;
+}
 static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     if (!t || !y_dev || !x_dev || S < 1) return 0;
     if (t->fmt == 4 && t->gs <= 0) return 0;
     DeviceContext *ctx = find_ctx(t->device);
     if (!select_ctx(ctx)) return 0;
     cudaStream_t st = (cudaStream_t)stream;
-    if (!g_bd_x_same) bd_xq_forget(st);   /* x may have changed since the stream's quantization */
+    if (!g_bd_x_same) { bd_xq_forget(st); hcm_xh_forget(st); }   /* x may have changed since the stream's quantization */
     if (t->fmt >= 100) return bd_tensor_gemv(ctx, t, y_dev, x_dev, S, st);   /* a GGUF's blocks: cuda_bd.cuh */
+    if (t->fmt == 9 && bf16_gemm_launch(ctx, t, y_dev, x_dev, S, st)) return 1;
     if (t->fmt == 1 && S <= GEMV_I8_MAX_S && t->I % 16 == 0 && t->I <= 12288 && ((uintptr_t)x_dev & 15) == 0) {   /* x in float4 loads */
         unsigned bx = (unsigned)((t->O + GEMV_I8_ROWS - 1) / GEMV_I8_ROWS);
         const int8_t *w = (const int8_t *)t->weights;
@@ -6130,6 +7075,30 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
         coli_launch(f32_few_k, dim3((unsigned)S), 256, 0, st, y_dev, x_dev, (const float *)t->weights, t->I, t->O);
         return cuda_ok(cudaGetLastError(), "chain f32 few-outputs launch");
     }
+    /* COLI_CUDA_F8_TILES=1 (DeepSeek V4's checkpoint on its CUDA chain sets it): a prompt chunk's rows of an fp8 matrix
+     * as its weights in f16 rows in a buffer of the stream's, then the f16 tiles a GGUF block matrix takes
+     * (bd_tensor_gemm), the f16 rounding a GGUF's prompt has there; the per-(row, output) kernel below reads each weight
+     * once per row (DeepSeek V4 Flash REAP on a GB10, a 20-token prompt 7.7 -> 1.7 s). Off by default: the other fp8
+     * engines keep that kernel's bits, the CPU reference's order */
+    static int f8_tiles = -1;
+    if (f8_tiles < 0) { const char *e = std::getenv("COLI_CUDA_F8_TILES"); f8_tiles = e && *e == '1'; }
+    if (t->fmt == 8 && f8_tiles && S > BD_GEMV_MAX_S && t->I % 32 == 0 && g_fp8_lut_ready && ((uintptr_t)x_dev & 15) == 0) {
+        const size_t n = (size_t)t->I * t->O;
+        __half *wh = nullptr;
+        if (cudaMallocAsync((void **)&wh, n * sizeof(__half), st) == cudaSuccess) {
+            const size_t want = (n / 4 + 255) / 256;
+            coli_launch(f8_half_k, dim3((unsigned)(want < 8192 ? want : 8192)), 256, 0, st, wh, (const uint8_t *)t->weights,
+                        (const float *)t->scales, t->I, n);
+            ColiCudaTensor h;
+            std::memset(&h, 0, sizeof h);
+            h.weights = wh; h.fmt = 101; h.I = t->I; h.O = t->O; h.device = t->device; h.ng = 1;
+            h.row_words = t->I / 2; h.weight_bytes = n * sizeof(__half);
+            const int ok = cuda_ok(cudaGetLastError(), "fp8 rows to f16") && bd_tensor_gemm(ctx, &h, y_dev, x_dev, S, st);
+            (void)cudaFreeAsync(wh, st);
+            if (ok) return 1;
+        }
+        (void)cudaGetLastError();
+    }
     dim3 grid((unsigned)t->O, (unsigned)S);
     if (t->fmt == 8 && f8_warp_mode())
         coli_launch(quant_matmul_f8w, grid, 256, 0, st, y_dev, x_dev, t->weights, t->scales, S, t->I, t->O);
@@ -6142,7 +7111,48 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     return !fault_injected() && tensor_gemm_async(t, y_dev, x_dev, S, stream);
 }
+/* y = x W^T for a prompt chunk's rows from x's published f16 copy (coli_cuda_hcm_x_publish; x's floats are not read, a
+ * norm that wrote the copy alone: cc_norm_r): where tensor_gemm_async would take these rows to hcm_gemm. 1 done, -1 not
+ * taken (nothing launched: the caller's floats then), 0 a failure */
+extern "C" int coli_cuda_tensor_gemm_pub_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)x_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !x_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)x_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, x_dev, S, (cudaStream_t)stream, nullptr, true)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (published rows)") ? 1 : 0;
+#endif
+}
 
+/* a prompt chunk's S rows from f16 rows the caller made (xh_dev, I halves a row: cuda_chain.cu's matmul_h after
+ * apply_norm_r), the f16 tiles of hcm_gemm with no conversion; -1 not taken (nothing launched) */
+extern "C" int coli_cuda_tensor_gemm_h_async(ColiCudaTensor *t, float *y_dev, const void *xh_dev, int S, void *stream) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)t; (void)y_dev; (void)xh_dev; (void)S; (void)stream; return -1;
+#else
+    if (fault_injected()) return 0;
+    if (!t || !y_dev || !xh_dev || t->fmt < 100 || S <= BD_GEMV_MAX_S || ((uintptr_t)xh_dev & 15)) return -1;
+    static int exact = -1, tiles = -1;   /* bd_tensor_gemv's and bd_tensor_gemm's own switches, as the published rows' */
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+        const char *tl = getenv("COLI_CUDA_BD_TILES"); tiles = !(tl && *tl == '0');
+    }
+    DeviceContext *ctx = find_ctx(t->device);
+    if (exact || !tiles || !select_ctx(ctx) || !bd_table(ctx) || bd_mmq_takes(ctx, t, S)) return -1;
+    if (!hcm_gemm(ctx, t, y_dev, nullptr, S, (cudaStream_t)stream, nullptr, true, (const __half *)xh_dev)) { t_hcd_nomem = 0; return -1; }
+    return cuda_ok(cudaGetLastError(), "f16 block gemm launch (the caller's rows)") ? 1 : 0;
+#endif
+}
 /* A resident tensor's device copy for the dense chain's routed experts (cuda_chain.cu's
  * table of CcExpert): its weights, its scales and the scales' group size (fmt 4). */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs) {
@@ -6158,7 +7168,7 @@ extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, con
  * inside a server's first long prompt on an RTX PRO 4000. A kernel's attributes asked for on the
  * current device load the module there now (cuda_chain.cu's cc_preload, before the first request). */
 extern "C" int coli_cuda_load_module(void) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(COLI_GPU_PORTABLE_ONLY)
     return 1;
 #else
     cudaFuncAttributes fa;
@@ -6229,9 +7239,11 @@ template<int FMT>
 __device__ __forceinline__ size_t moe_row_bytes(int n) { return FMT == 2 || FMT == 4 ? (size_t)n / 2 : (size_t)n; }
 
 /* the routed experts' activation (CcMoe.act): 0 silu(g) * u; 1 SiTU-GLU with the caps act_a, act_b
- * (Inkling-2's, situ_mul's expression) */
+ * (Inkling-2's, situ_mul's expression); 2 silu(min(g, act_a)) * clamp(u, -act_a, act_a), the clamped
+ * SwiGLU (GLM-5.3's swiglu_limit, glm53.c's swiglu_clamped) */
 __device__ __forceinline__ float moe_glu(const CcMoe &p, float g, float u) {
     if (p.act == 1) return p.act_a * tanhf(g / p.act_a) * (1.f / (1.f + expf(-g))) * p.act_b * tanhf(u / p.act_b);
+    if (p.act == 2) { g = fminf(g, p.act_a); u = fminf(fmaxf(u, -p.act_a), p.act_a); }
     return (g / (1.f + expf(-g))) * u;
 }
 /* entry t_off + e's scales outside its matrices (CcMoe.esc_off: gate's and up's, down's), 1 and 1 without */
@@ -6334,6 +7346,10 @@ __global__ static void moe_sum_k(const CcExpert *__restrict__ tab, const int *__
  * GEMMs' tiles (64 rows of one expert each), each slot's place. The integers sit in hid
  * after the floats: cnt[E] base[E + 1] cur[E] ntile[1] te[T] tr[T] order[A] posof[A]. */
 struct MoeSort { int *cnt, *base, *cur, *ntile, *te, *tr, *order, *posof; int T, TR; };   /* TR: a tile's rows, 64 or 128 (hcm_moe's) */
+/* Blackwell's FP4 prompt experts (cuda_fp4.cu, its own translation unit built for sm_120a / sm_121a): its table
+ * when it is linked in, else none */
+static const ColiCudaFp4 *g_fp4;
+extern "C" void coli_cuda_fp4_register(const ColiCudaFp4 *t) { g_fp4 = t && t->size >= (int)sizeof(ColiCudaFp4) ? t : nullptr; }
 static MoeSort moe_sort_of(float *hid, const CcMoe *p) {
     size_t A = (size_t)(p->lay_S > 0 ? p->lay_S : p->S) * p->K;
     int *q = reinterpret_cast<int *>(hid + A * (size_t)(p->I + p->D));
@@ -6423,6 +7439,8 @@ __global__ static void moe_rows_sum_k(const float *__restrict__ w, const float *
     }
     y[p.y_off + (size_t)s * p.y_row + d] = v;
 }
+/* int8, int4 or int2 experts; int4 planar 1 (expert_ffn.h's blocks) or 2 (a CUDA tier's nibbles v + 8), with
+ * Inkling-2's epilogue (CcMoe.act, esc_off) as the GGUF tiles below have it */
 template<int WF>
 __global__ static void __launch_bounds__(256) hcg_moe_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x, float *__restrict__ hid, MoeSort m, CcMoe p) {
     COLI_PDL_WAIT();
@@ -6432,7 +7450,9 @@ __global__ static void __launch_bounds__(256) hcg_moe_gu_k(const CcExpert *__res
     __syncthreads();
     CcExpert ex = tab[p.t_off + e];
     const uint8_t *W[2] = {(const uint8_t *)ex.g, (const uint8_t *)ex.u}; const float *Sc[2] = {ex.gs, ex.us};
-    hcg_tile<WF, 2>(hid, p.I, pr, x + p.x_off, p.x_row, xr, M, W, Sc, p.gs, p.I, p.D, blockIdx.x * TCG_BN, WF == 4 && ex.planar);
+    HcgEpi ep = {p.act, p.act_a, p.act_b, p.esc_off > 0 ? moe_esc(tab, p, e).x : 0.f, 0.f};
+    hcg_tile<WF, 2>(hid, p.I, pr, x + p.x_off, p.x_row, xr, M, W, Sc, p.gs, p.I, p.D, blockIdx.x * TCG_BN, WF == 4 ? ex.planar : 0,
+                    0, -1, nullptr, ep);
 }
 template<int WF>
 __global__ static void __launch_bounds__(256) hcg_moe_dn_k(const CcExpert *__restrict__ tab, float *__restrict__ hid, MoeSort m, CcMoe p) {
@@ -6444,7 +7464,9 @@ __global__ static void __launch_bounds__(256) hcg_moe_dn_k(const CcExpert *__res
     CcExpert ex = tab[p.t_off + e];
     const uint8_t *W[1] = {(const uint8_t *)ex.d}; const float *Sc[1] = {ex.ds};
     size_t A = (size_t)p.S * p.K;
-    hcg_tile<WF, 1>(hid + A * p.I, p.D, pr, hid, p.I, xr, M, W, Sc, p.gs, p.D, p.I, blockIdx.x * TCG_BN, WF == 4 && ex.planar);
+    HcgEpi ep = {0, 0.f, 0.f, 0.f, p.esc_off > 0 ? moe_esc(tab, p, e).y : 0.f};   /* down's scale outside the matrix */
+    hcg_tile<WF, 1>(hid + A * p.I, p.D, pr, hid, p.I, xr, M, W, Sc, p.gs, p.D, p.I, blockIdx.x * TCG_BN, WF == 4 ? ex.planar : 0,
+                    0, -1, nullptr, ep);
 }
 /* a GGUF's experts (WF 100, or a type's own, hcg_bt_wf): gate and up of type fmt, down of fmt_d, the
  * decoders' table btab */
@@ -6523,16 +7545,428 @@ __global__ static void hcm_half_rows_k(const float *__restrict__ x, int x_row, u
     (void)x; (void)x_row; (void)xh; (void)S; (void)D;
 #endif
 }
+/* ---- A prompt chunk's i-quant experts on the int8 tensor cores (hcm_moe's i8 path). An activation block of 32 values is
+ * x = d_x a, a = round(x / d_x) in -127..127, stored in natural order (per 64 values: 64 codes, then {d_0, d_1} and
+ * {d_0 sum a, d_1 sum a} for a minimum's term (Q4_K's), NAT_AB = 80); a weight sub-block of 32 values is w = d_w q, q the codebook's int8 entry with its signs
+ * (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S, ggml's grids). sum w x = d_w d_x sum q a, |sum q a| < 2^22: the mma
+ * starts from C = the bits of 1.5 * 2^23, so as_float(D) - 1.5 * 2^23 is the int32 dot as a float. A block of 512
+ * threads: 16 warps of 64 weight rows x 16 routed rows, WW of them along the weight rows; a tile is TR = 256 / WW rows
+ * of one expert (hcm_moe's m.TR: 64 or 128) against WR = 64 WW weight rows. A stage is 64 values of K: each weight row
+ * decoded by two threads (a 32-value sub-block each) into int8 and its scales in shared memory, double-buffered, the
+ * activations by cp.async four stages deep, the fragments by ldmatrix, mma m16n8k32 (m16n8k16 for the formats with a
+ * scale per 16 values). Gate/up: a tile row's gate and up rows of 8 features as an m16 tile, SwiGLU in the epilogue and
+ * H to int8 per 32 features (the down product's activations); down: f32 into the places' rows. The int8 activations
+ * round x and H as llama.cpp's MMQ does (q8_1 blocks of 32). COLI_CUDA_MOE_IQ8=0: the f16 tiles. */
+#define NAT_AB 80
+#define NAT_WLD 80
+#define NAT_NT 512
+#define NAT_AST 4
+#define NAT_MAGIC 0x4B400000
+#define NAT_MAGICF 12582912.0f
+__host__ __device__ constexpr int nat_bs(int t) { return t == 16 ? 66 : t == 17 ? 74 : t == 22 ? 82 : t == 18 ? 98 : t == 12 ? 144 : t == 29 ? 56 : 110; }
+__host__ __device__ constexpr bool nat_per16(int t) { return t == 17 || t == 22 || t == 29; }
+__host__ __device__ constexpr bool nat_min(int t) { return t == 12; }   /* a minimum per sub-block: the activations' sums */
+__host__ __device__ constexpr int nat_rw(int t) { return t == 12 ? 10 : 5; }   /* raw words a sub-block */
+__host__ __device__ constexpr int nat_grid_bytes(int t) {
+    return t == 16 ? 2048 : t == 17 ? 4096 : t == 22 ? 8192 : t == 18 ? 1024 : t == 29 ? 16384 : t == 12 ? 0 : 2048;
+}
+__host__ __device__ constexpr int nat_grid_off(int t) {
+    return t == 16 ? BDT_IQ2XXS : t == 17 ? BDT_IQ2XS : t == 22 ? BDT_IQ2S : t == 18 ? BDT_IQ3XXS : t == 29 ? BDT_IQ1S : BDT_IQ3S;
+}
+static inline bool nat_type(int t) { return t == 16 || t == 17 || t == 22 || t == 18 || t == 21 || t == 12 || t == 29; }
+static inline bool nat_on(void) {   /* COLI_CUDA_MOE_IQ8=0: the f16 tiles */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_IQ8"); on = !(e && *e == '0'); }
+    return on != 0;
+}
+/* types only the int8 tiles take (IQ1_M): hcm_moe takes the call for them, and gives it back where nat_moe does not */
+static inline bool nat_only(const CcMoe *p, const bd_u32 *btab) {
+    const int fd = p->fmt_d ? p->fmt_d : p->fmt;
+    return nat_on() && btab && nat_type(p->fmt - 100) && nat_type(fd - 100) && p->D % 256 == 0 && p->I % 256 == 0 && !p->act && p->esc_off <= 0;
+}
+static constexpr size_t nat_smem(int t, int ww) {
+    return (size_t)2 * (64 * ww) * NAT_WLD + (size_t)2 * (64 * ww) * 16 + (size_t)NAT_AST * (256 / ww) * NAT_AB + (size_t)2 * (256 / ww) * 4 +
+           (size_t)nat_grid_bytes(t);
+}
+/* rows of x (x_row floats apart, from x_off) into the blocks above, a warp per 64 values */
+__global__ static void nat_quant_k(const float *__restrict__ x, int x_off, int x_row, int S, int D, uint8_t *__restrict__ xa) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, nb = D / 64;
+    const long long w = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (w >= (long long)S * nb) return;
+    const int r = (int)(w / nb), b = (int)(w - (long long)r * nb);
+    const float *xr = x + x_off + (size_t)r * x_row + 64 * b;
+    const float r0 = xr[lane], r1 = xr[32 + lane];
+    const float v0 = isfinite(r0) ? r0 : 0.0f, v1 = isfinite(r1) ? r1 : 0.0f;
+    float a0 = fabsf(v0), a1 = fabsf(v1);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o)); a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o)); }
+    uint8_t *out = xa + (size_t)w * NAT_AB;
+    const int c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
+    const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+    out[lane] = (uint8_t)(int8_t)c0;
+    out[32 + lane] = (uint8_t)(int8_t)c1;
+    int s0 = c0, s1 = c1;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o); }
+    const float d0 = isfinite(a0) ? a0 / 127.0f : 0.0f, d1 = isfinite(a1) ? a1 / 127.0f : 0.0f;
+    if (lane == 0) *(float4 *)(out + 64) = make_float4(d0, d1, d0 * (float)s0, d1 * (float)s1);
+}
+#if HCM_BODY
+__device__ __forceinline__ void nat_cp16(void *dst, const void *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void nat_pf_l2(const void *p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
+__device__ __forceinline__ void nat_mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(NAT_MAGIC));
+}
+__device__ __forceinline__ void nat_mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a0), "r"(a1), "r"(b0), "r"(NAT_MAGIC));
+}
+__device__ __forceinline__ float nat_dotf(int d) { return __int_as_float(d) - NAT_MAGICF; }
+__device__ __forceinline__ void nat_ldsm4(uint32_t (&r)[4], const void *p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(p)) : "memory");
+}
+__device__ __forceinline__ uint32_t nat_ld16(const uint8_t *p) { return *(const uint16_t *)p; }
+__device__ __forceinline__ uint32_t nat_ld32(const uint8_t *p) { return nat_ld16(p) | (nat_ld16(p + 2) << 16); }
+__device__ __forceinline__ float nat_half(uint32_t w) { return __half2float(__ushort_as_half((unsigned short)w)); }
+/* ggml's sign unpacking: 7 bits of signs, the 8th their parity */
+__device__ __forceinline__ uint32_t nat_ksigns(uint32_t v) {
+    v &= 127;
+    return (v | (__popc(v) & 1) << 7) * 0x01010101u;
+}
+/* 8 bytes of a codebook entry with the sign byte s (broadcast) applied: bits 0-3 to qx, 4-7 to qy */
+__device__ __forceinline__ void nat_signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t &qx, uint32_t &qy) {
+    const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
+    qx = __vsub4(gx ^ m0, m0);
+    qy = __vsub4(gy ^ m1, m1);
+}
+/* the raw words of sub-block ib (0..7) of the 256-value block at bp */
+template <int T, int N> __device__ __forceinline__ void nat_load(const uint8_t *bp, int ib, uint32_t (&w)[N]) {
+    static_assert(N >= nat_rw(T), "raw words");
+    if constexpr (T == 12) {   /* Q4_K: the sub-block pair's 32 qs bytes (the nibble chosen in convert), d | dmin, the scale bytes, ib */
+        const uint8_t *q = bp + 16 + 32 * (ib >> 1);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = nat_ld32(q + 4 * k);
+        w[8] = nat_ld32(bp);
+        const uint8_t *sc = bp + 4;
+        w[9] = ib < 4 ? (uint32_t)sc[ib] | ((uint32_t)sc[ib + 4] << 8) : (uint32_t)sc[ib + 4] | ((uint32_t)sc[ib - 4] << 8) | ((uint32_t)sc[ib] << 16);
+        w[9] |= (uint32_t)ib << 24;
+    } else if constexpr (T == 29) {   /* IQ1_M: 4 qs bytes, 2 qh bytes, d (the scales' high nibbles) | the sub-block's 6 scale bits */
+        w[0] = nat_ld32(bp + 4 * ib);
+        w[1] = nat_ld16(bp + 32 + 2 * ib);
+        const uint32_t sc0 = nat_ld16(bp + 48), sc1 = nat_ld16(bp + 50), sc2 = nat_ld16(bp + 52), sc3 = nat_ld16(bp + 54);
+        const uint32_t d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const uint32_t tmp6 = (nat_ld16(bp + 48 + 2 * (ib >> 1)) >> (6 * (ib & 1))) & 0x3Fu;
+        w[2] = d16 | (tmp6 << 16);
+    } else if constexpr (T == 16) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp);
+    } else if constexpr (T == 17) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16);
+    } else if constexpr (T == 22) {
+        w[0] = nat_ld32(bp + 2 + 4 * ib); w[1] = nat_ld32(bp + 34 + 4 * ib);
+        w[2] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16) | ((uint32_t)bp[74 + ib] << 24);
+    } else if constexpr (T == 18) {
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld32(bp + 66 + 4 * ib); w[3] = nat_ld16(bp);
+    } else {   /* 21 IQ3_S */
+        w[0] = nat_ld32(bp + 2 + 8 * ib); w[1] = nat_ld32(bp + 6 + 8 * ib); w[2] = nat_ld32(bp + 74 + 4 * ib);
+        w[3] = nat_ld16(bp) | ((uint32_t)bp[66 + ib] << 16) | ((uint32_t)((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
+    }
+}
+/* the sub-block as 32 int8 (q[0..7], natural order) and its scales (s0: values 0-15, s1: 16-31) */
+/* Q4_K: s0 = d sc, s1 = -dmin m (the minimum's factor, times the activations' sums); IQ1_M: q = 8 (grid +- 1/8), s = d / 8 (2 sc + 1) */
+template <int T, int N> __device__ __forceinline__ void nat_convert(const uint32_t (&w)[N], const uint8_t *grid, uint32_t (&q)[8], float &s0, float &s1) {
+    if constexpr (T == 12) {
+        const int ib = (int)(w[9] >> 24), sh = 4 * (ib & 1);
+        uint32_t sc, mn;
+        if (ib < 4) { sc = w[9] & 63; mn = (w[9] >> 8) & 63; }
+        else { sc = (w[9] & 0xF) | (((w[9] >> 8) & 0xC0) >> 2); mn = ((w[9] >> 4) & 0xF) | (((w[9] >> 16) & 0xC0) >> 2); }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = (w[k] >> sh) & 0x0F0F0F0Fu;
+        s0 = nat_half(w[8]) * (float)sc;
+        s1 = -(nat_half(w[8] >> 16) * (float)mn);
+    } else if constexpr (T == 29) {
+        const uint2 *g = (const uint2 *)grid;   /* 2048 rows of 8 signed bytes (-1, 0, 1) */
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qh = (w[1] >> (4 * l)) & 0xFu;
+            const uint2 e = g[((w[0] >> (8 * l)) & 0xFFu) | ((qh & 7u) << 8)];
+            const uint32_t x8 = (e.x << 3) & 0xF8F8F8F8u, y8 = (e.y << 3) & 0xF8F8F8F8u;
+            q[2 * l] = (qh & 8u) ? __vsub4(x8, 0x01010101u) : __vadd4(x8, 0x01010101u);
+            q[2 * l + 1] = (qh & 8u) ? __vsub4(y8, 0x01010101u) : __vadd4(y8, 0x01010101u);
+        }
+        const float d = nat_half(w[2] & 0xFFFFu) * 0.125f;
+        const uint32_t t6 = (w[2] >> 16) & 0x3Fu;
+        s0 = d * (float)(2 * (t6 & 7u) + 1);
+        s1 = d * (float)(2 * ((t6 >> 3) & 7u) + 1);
+    } else if constexpr (T == 16) {
+        const uint2 *g = (const uint2 *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 e = g[(w[0] >> (8 * l)) & 255];
+            nat_signed8(e.x, e.y, nat_ksigns(w[1] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[2]) * (float)((w[1] >> 27) | 1) * 0.125f;
+    } else if constexpr (T == 17) {
+        const uint2 *g = (const uint2 *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t c = (w[l >> 1] >> (16 * (l & 1))) & 0xFFFF;
+            const uint2 e = g[c & 511];
+            nat_signed8(e.x, e.y, nat_ksigns(c >> 9), q[2 * l], q[2 * l + 1]);
+        }
+        const float d = nat_half(w[2]);
+        const uint32_t sc = w[2] >> 16;
+        s0 = d * (float)(2 * (sc & 15) + 1) * 0.125f;
+        s1 = d * (float)(2 * ((sc >> 4) & 15) + 1) * 0.125f;
+    } else if constexpr (T == 22) {
+        const uint2 *g = (const uint2 *)grid;
+        const uint32_t qh = (w[2] >> 16) & 255;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 e = g[((w[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+            nat_signed8(e.x, e.y, ((w[1] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+        }
+        const float d = nat_half(w[2]);
+        const uint32_t sc = w[2] >> 24;
+        s0 = d * (float)(2 * (sc & 15) + 1) * 0.125f;
+        s1 = d * (float)(2 * (sc >> 4) + 1) * 0.125f;
+    } else if constexpr (T == 18) {
+        const uint32_t *g = (const uint32_t *)grid;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
+            nat_signed8(g[i0], g[i1], nat_ksigns(w[2] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[3]) * (float)(2 * (w[2] >> 28) + 1) * 0.25f;
+    } else {
+        const uint32_t *g = (const uint32_t *)grid;
+        const uint32_t qh = (w[3] >> 16) & 255;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
+            nat_signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)], ((w[2] >> (8 * l)) & 255) * 0x01010101u,
+                        q[2 * l], q[2 * l + 1]);
+        }
+        s0 = s1 = nat_half(w[3]) * (float)(1 + 2 * (w[3] >> 24));
+    }
+}
+#endif
+/* GU: a tile's rows of x (act: S rows of D / 64 blocks) against WR rows of gate and up (WR / 2 features from fb WR / 2),
+ * SwiGLU, H to int8 into hq (a place's I / 64 blocks). !GU: the places' H rows (act = hq) against WR rows of down from
+ * wrow0 + fb WR, f32 into yd (a place's ldy floats). blockIdx.x = fb, blockIdx.y = the sort's tile */
+template <int WT, bool GU, int WW>
+__global__ static void __launch_bounds__(NAT_NT, 1) nat_moe_k(const CcExpert *__restrict__ tab, const uint8_t *__restrict__ act,
+        uint8_t *__restrict__ hq, float *__restrict__ yd, int ldy, int wrow0, MoeSort m, CcMoe p, const bd_u32 *__restrict__ btab) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    constexpr int TR = 256 / WW, WR = 64 * WW, NT = NAT_NT, AB = NAT_AB, WLD = NAT_WLD, AST = NAT_AST;
+    constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB, BS = nat_bs(WT);
+    constexpr bool K16 = nat_per16(WT);
+    extern __shared__ __align__(16) uint8_t nat_sm[];
+    uint8_t *wt = nat_sm;                                          /* [2][WR][WLD] decoded int8 weights */
+    float *ws = (float *)(nat_sm + 2 * WT_BYTES);                  /* [2][WR][4] their scales per 16 values */
+    uint8_t *stages = (uint8_t *)(ws + 2 * WS_FLOATS);             /* [AST][TR][AB] activations */
+    int *srow = (int *)(stages + AST * ACT_STAGE);                 /* [TR] the activation row of each tile row */
+    int *prow = srow + TR;                                         /* [TR] its place */
+    uint8_t *sgrid = (uint8_t *)(prow + TR);                       /* the codebook */
+    if ((int)blockIdx.y >= *m.ntile) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int wf = warp % WW, nb0 = 16 * (warp / WW);
+    {
+        const uint32_t *gs = btab + nat_grid_off(WT);
+        for (int i = tid; i < nat_grid_bytes(WT) / 4; i += NT) ((uint32_t *)sgrid)[i] = __ldg(gs + i);
+    }
+    int e;
+    const int nrows = moe_tile_rows(m, p, blockIdx.y, srow, prow, &e, GU ? 0 : 1);
+    const CcExpert ex = tab[p.t_off + e];
+    const int fb = blockIdx.x, rbase = fb * WR;
+    const int K = GU ? p.D : p.I, NS = K / 64, ACT_LD = NS * AB, rb = (int)(K / 256) * BS;   /* a weight row's bytes */
+    const int lm = lane >> 3, l8 = lane & 7;
+    const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLD + 16 * (lm >> 1);
+    const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
+    const bool dec = tid < 2 * WR;
+    const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
+    const uint8_t *wrow = GU ? (const uint8_t *)((ur & 8) ? ex.u : ex.g) + (size_t)(fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * rb
+                             : (const uint8_t *)ex.d + (size_t)(wrow0 + rbase + ur) * rb;
+    auto unit = [&](int s) -> const uint8_t * { return wrow + (s >> 2) * BS; };
+    auto sub = [&](int s) { return 2 * (s & 3) + uj; };
+    if (GU) {
+        if (dec) { nat_pf_l2(wrow + (uj ? BS - 1 : 0)); if (NS > 4) nat_pf_l2(wrow + BS + (uj ? BS - 1 : 0)); }
+    } else if (dec) {
+        for (int o = 128 * uj; o < rb + 127; o += 256) nat_pf_l2(wrow + min(o, rb - 1));
+    }
+    __syncthreads();   /* srow, prow, the grid */
+    if (tid < TR && tid >= nrows) srow[tid] = -1;
+    __syncthreads();
+    auto load_act = [&](int s) {
+        uint8_t *st = stages + (s % AST) * ACT_STAGE;
+        for (int c = tid; c < TR * 5; c += NT) {
+            const int r = c / 5, q = c % 5;
+            if (r < nrows) nat_cp16(st + r * AB + q * 16, act + (size_t)srow[r] * ACT_LD + s * AB + q * 16);
+        }
+    };
+    constexpr int RW = nat_rw(WT);
+    auto put = [&](const uint32_t (&raw)[RW], int buf) {
+        if (!dec) return;
+        uint32_t q[8];
+        float s0, s1;
+        nat_convert<WT>(raw, sgrid, q, s0, s1);
+        uint4 *d = (uint4 *)(wt + buf * WT_BYTES + ur * WLD + 32 * uj);
+        d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+        d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+        *(float2 *)(ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+    };
+    #pragma unroll
+    for (int s = 0; s < AST - 1; ++s) {
+        if (s < NS) load_act(s);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    uint32_t raw[RW] = {};
+    if (dec) nat_load<WT>(unit(0), sub(0), raw);
+    put(raw, 0);
+    if (dec && NS > 1) nat_load<WT>(unit(1), sub(1), raw);
+    const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
+    float acc[4][2][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int n = 0; n < 2; ++n)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+    for (int s = 0; s < NS; ++s) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(AST - 2));
+        __syncthreads();
+        if (s + AST - 1 < NS) load_act(s + AST - 1);
+        asm volatile("cp.async.commit_group;\n" ::);
+        if (GU && (s & 3) == 0 && dec && (s >> 2) + 2 < NS / 4) nat_pf_l2(unit(s + 8) + (uj ? BS - 1 : 0));
+        if (on0) {
+            const uint8_t *W = wt + (s & 1) * WT_BYTES;
+            const float *S = ws + (s & 1) * WS_FLOATS;
+            const uint8_t *sa = stages + (s % AST) * ACT_STAGE;
+            float2 dx[2][2], sx[2][2];   /* [n8 tile][column 2 tig + cc]: the scales, and (a minimum's) the scaled sums */
+            #pragma unroll
+            for (int n = 0; n < 2; ++n)
+                #pragma unroll
+                for (int cc = 0; cc < 2; ++cc) {
+                    if constexpr (nat_min(WT)) {
+                        const float4 v = *(const float4 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                        dx[n][cc] = make_float2(v.x, v.y); sx[n][cc] = make_float2(v.z, v.w);
+                    } else dx[n][cc] = *(const float2 *)(sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {   /* the stage's two 32-value halves */
+                uint32_t bq[4];
+                nat_ldsm4(bq, sa + b_off + 32 * h);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    nat_ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
+                    const float2 swa = *(const float2 *)(S + (64 * wf + 16 * i + g) * 4 + 2 * h);
+                    const float2 swb = *(const float2 *)(S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+                    #pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        if (n == 1 && !on1) break;
+                        if constexpr (K16) {
+                            int d0[4], d1[4];
+                            nat_mma16(d0, a[0], a[1], bq[2 * n]);
+                            nat_mma16(d1, a[2], a[3], bq[2 * n + 1]);
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float v = fmaf(q < 2 ? swa.y : swb.y, nat_dotf(d1[q]), (q < 2 ? swa.x : swb.x) * nat_dotf(d0[q]));
+                                acc[i][n][q] = fmaf(h ? dx[n][q & 1].y : dx[n][q & 1].x, v, acc[i][n][q]);
+                            }
+                        } else {
+                            int d[4];
+                            nat_mma32(d, a, bq[2 * n], bq[2 * n + 1]);
+                            #pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float pp = (q < 2 ? swa.x : swb.x) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                acc[i][n][q] = fmaf(pp, nat_dotf(d[q]), acc[i][n][q]);
+                                if constexpr (nat_min(WT)) acc[i][n][q] = fmaf(q < 2 ? swa.y : swb.y, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        /* the next stage's weights into the other buffer (read after the next barrier) */
+        if (s + 1 < NS) {
+            put(raw, (s + 1) & 1);
+            if (dec && s + 2 < NS) nat_load<WT>(unit(s + 2), sub(s + 2), raw);
+        }
+    }
+    if (!on0) return;
+    if constexpr (GU) {
+        /* SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g, tile rows nb0 + 8 n + 2 tig + c; H to int8 per row over the
+         * warp's 32 features (one 32-value half-block of the down product's K) */
+        const int blk = WW * fb + wf, HB = (p.I / 64) * AB;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            if (n == 1 && !on1) break;
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                float h[4], am = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                    const float hv = (gt / (1.f + expf(-gt))) * up;
+                    h[i] = isfinite(hv) ? hv : 0.0f;
+                    am = fmaxf(am, fabsf(h[i]));
+                }
+                #pragma unroll
+                for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                const int r = nb0 + 8 * n + 2 * tig + c;
+                int cd[4], cs = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { cd[i] = __float2int_rn(h[i] * inv); cs += cd[i]; }
+                #pragma unroll
+                for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);   /* the 32 features' codes */
+                if (r < nrows) {
+                    uint8_t *o = hq + (size_t)prow[r] * HB + (blk >> 1) * AB;
+                    const int hh = blk & 1;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t)(int8_t)cd[i];
+                    if (g == 0) { *(float *)(o + 64 + 4 * hh) = am / 127.0f; *(float *)(o + 72 + 4 * hh) = am / 127.0f * (float)cs; }
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                if (n == 1 && !on1) break;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int r = nb0 + 8 * n + 2 * tig + (q & 1);
+                    if (r < nrows) yd[(size_t)prow[r] * ldy + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = acc[i][n][q];
+                }
+            }
+    }
+#else
+    (void)tab; (void)act; (void)hq; (void)yd; (void)ldy; (void)wrow0; (void)m; (void)p; (void)btab;
+#endif
+}
 /* the experts through hcm_moe_*_k where their types and rows let them; 0: not taken (hcg_tile's) */
 /* whether hcm_moe takes this call's experts (their types and rows), before any allocation */
 static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)p; (void)btab; return 0;
 #else
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_HCM"); on = !(e && *e == '0'); }
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
-    if (!on || !ctx || ctx->compute_major < 8 || !tg || !td || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!on || !ctx || ctx->compute_major < 8 || p->D % 4 || p->I % 4 || p->x_row % 4) return 0;
+    if (!tg || !td) {   /* the int8 tiles' alone (IQ1_M) */
+        if (!nat_only(p, btab)) return 0;
+        const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
+        return rbg && rbd && rbg % 4 == 0 && rbd % 4 == 0;
+    }
     if (tg == 1 || tg == 30 || td == 1 || td == 30) return 0;   /* 16-bit experts: hcg's tiles (HCM_MOE's types below) */
     if ((tg == 22 || td == 22 || tg == 21 || td == 21 || tg == 16 || td == 16 || tg == 17 || td == 17 || tg == 18 || td == 18) && !btab)
         return 0;   /* IQ2_S, IQ3_S, IQ2_XXS, IQ2_XS and IQ3_XXS read their grids (and ksigns) from the decoders' table */
@@ -6557,26 +7991,138 @@ static inline void hcm_moe_attr_once(F fn) {
     }
 }
 #endif
+/* Q38_LM_PROF=1: hcm_moe's device time by part, each waited for, said once at the process's end */
+static double g_hcm_prof[4]; static unsigned long long g_hcm_prof_n[3];
+static void hcm_prof_say(void) {
+    if (g_hcm_prof_n[0])
+        fprintf(stderr, "[CUDA] Q38_LM_PROF: the f16 tiles of the routed experts, %llu calls (%llu rows, %llu tiles of the gate's and "
+                        "up's): %.1f ms the rows' halves, %.1f ms the gate and up, %.1f ms the hidden rows' halves, %.1f ms down and the sums\n",
+                g_hcm_prof_n[0], g_hcm_prof_n[1], g_hcm_prof_n[2], g_hcm_prof[0], g_hcm_prof[1], g_hcm_prof[2], g_hcm_prof[3]);
+}
+static int hcm_prof_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_PROF"); on = e && *e && *e != '0'; if (on) atexit(hcm_prof_say); }
+    return on;
+}
+static double hcm_prof_now(cudaStream_t st) {
+    (void)cudaStreamSynchronize(st);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();   /* MSVC has no clock_gettime */
+}
+/* hcm_moe found no memory for its scratch (the halves of the rows and of the hidden rows): none of its kernels
+ * was launched, the sort's alone were. coli_cuda_moe_cols_async answers -1 then (not taken), not 0. */
+static thread_local int t_hcm_nomem;
+/* hcm_moe's i8 path (nat_moe_k): 1 launched, 0 not taken (the f16 tiles then). xa: the scratch, S rows of D / 64 blocks */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+template <int T, bool GU, int WW, typename F>   /* a flag a kernel: the instances share F, their function's type */
+static inline void nat_attr_once(F fn, size_t smem) {
+    static unsigned set = 0;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 32 && !(set & (1u << dev))) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        (void)cudaGetLastError();
+        set |= 1u << dev;
+    }
+}
+#endif
+static int nat_moe(const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st, const bd_u32 *btab, int tg, int td,
+                   uint8_t *xa, int cols, const float *w, float *y) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    (void)tab; (void)x; (void)hid; (void)m; (void)p; (void)st; (void)btab; (void)tg; (void)td; (void)xa; (void)cols; (void)w; (void)y; return 0;
+#else
+    const int WW = m.TR == 128 ? 2 : 4, WR = 64 * WW;
+    if (!nat_on() || !btab || !nat_type(tg) || !nat_type(td) || p->act || p->esc_off > 0 || p->D % 256 || p->I % 256 || (2 * p->I) % WR ||
+        p->I % (WR / 2) || p->D % WR || (cols > 0 && cols % WR) || p->x_row % 4 || p->x_off % 4 || (m.TR != 64 && m.TR != 128)) return 0;
+    {
+        static int dev_ok[32];   /* 0 not asked, 1 yes, 2 no: the opt-in shared memory the largest instance needs */
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void)cudaGetLastError(); return 0; }
+        if (!dev_ok[dev]) {
+            int smem = 0, major = 0;
+            const bool ok = cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            major >= 8 && (size_t)smem >= nat_smem(29, 4) && (size_t)smem >= nat_smem(29, 2);
+            if (!ok) (void)cudaGetLastError();
+            dev_ok[dev] = ok ? 1 : 2;
+        }
+        if (dev_ok[dev] != 1) return 0;
+    }
+    const long long nw = (long long)p->S * (p->D / 64);
+    coli_launch(nat_quant_k, (unsigned)((nw + 7) / 8), 256, 0, st, x, p->x_off, p->x_row, p->S, p->D, xa);
+    uint8_t *hq = reinterpret_cast<uint8_t *>(hid);
+    float *yd = hid + (size_t)p->S * p->K * p->I;
+    #define NAT_GO(T_, GU_, WW_, GX_, ACT_, LDY_, W0_, Q_) do { \
+        auto k_ = nat_moe_k<T_, GU_, WW_>; constexpr size_t sm_ = nat_smem(T_, WW_); nat_attr_once<T_, GU_, WW_>(k_, sm_); \
+        coli_launch(k_, dim3((unsigned)(GX_), (unsigned)m.T), dim3(NAT_NT), sm_, st, tab, (const uint8_t *)(ACT_), hq, yd, (LDY_), (W0_), m, (Q_), btab); } while (0)
+    #define NAT_T(T, GU_, GX_, ACT_, LDY_, W0_, Q_) do { if (WW == 2) { switch (T) { \
+        case 16: NAT_GO(16, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 22: NAT_GO(22, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; \
+        default: NAT_GO(21, GU_, 2, GX_, ACT_, LDY_, W0_, Q_); break; } } else { switch (T) { \
+        case 16: NAT_GO(16, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 17: NAT_GO(17, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 22: NAT_GO(22, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 18: NAT_GO(18, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        case 12: NAT_GO(12, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; case 29: NAT_GO(29, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; \
+        default: NAT_GO(21, GU_, 4, GX_, ACT_, LDY_, W0_, Q_); break; } } } while (0)
+    NAT_T(tg, true, 2 * p->I / WR, xa, 0, 0, *p);
+    for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
+        CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
+        if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
+        NAT_T(td, false, q.D / WR, hq, q.D, c0, q);
+        if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
+                                  (const float *)nullptr, y, m, q);
+    }
+    #undef NAT_T
+    #undef NAT_GO
+    return 1;
+#endif
+}
 static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st,
                    const bd_u32 *btab, int cols = 0, const float *w = nullptr, float *y = nullptr) {
-#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(COLI_GPU_PORTABLE_ONLY)
     (void)ctx; (void)tab; (void)x; (void)hid; (void)m; (void)p; (void)st; (void)btab; (void)cols; (void)w; (void)y; return 0;
 #else
     if (!hcm_moe_able(ctx, p, btab)) return 0;
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
     const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
     const size_t A = (size_t)p->S * p->K, nx = (size_t)p->S * p->D, nh = A * p->I, need = (nx + nh) * sizeof(__half) + 256;
+    const int ng = tg ? tg : p->fmt - 100, nd = td ? td : fd - 100;   /* the int8 tiles' types (IQ1_M theirs alone) */
     void *scr = hcm_scr_get(ctx, st, need);
     int scr_tmp = 0;
     if (!scr) {
-        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) {
+            (void)cudaGetLastError(); t_hcm_nomem = 1;
+            static int said;
+            if (!said) {
+                said = 1;
+                size_t fr = 0, tot = 0;
+                (void)cudaMemGetInfo(&fr, &tot); (void)cudaGetLastError();
+                fprintf(stderr, "[CUDA] no memory for a call's routed experts' scratch (%.1f MiB for %d rows, %.1f MiB free on the card): "
+                                "its rows go in smaller calls\n", need / 1048576.0, p->S, fr / 1048576.0);
+            }
+            return 0;
+        }
         scr_tmp = 1;
     }
     __half *xh = (__half *)scr, *hh = xh + (nx + 63) / 64 * 64;
     long long n4 = (long long)(nx / 4);
+    if (nat_moe(tab, x, hid, m, p, st, btab, ng, nd, (uint8_t *)scr, cols, w, y)) {   /* the i-quants on the int8 tensor cores */
+        cudaError_t le = cudaGetLastError();
+        if (scr_tmp) (void)cudaFreeAsync(scr, st);
+        return cuda_ok(le, "int8 moe block rows launch");
+    }
+    if (!tg || !td) {   /* a type the f16 tiles do not decode: nothing launched, the caller's tiles (or smaller calls) */
+        if (scr_tmp) (void)cudaFreeAsync(scr, st);
+        t_hcm_nomem = 1;
+        return 0;
+    }
+    const int prof = hcm_prof_on() && p->S >= 512;
+    double tp = prof ? hcm_prof_now(st) : 0;
+    #define HCM_PROF(k_) do { if (prof) { const double tn_ = hcm_prof_now(st); g_hcm_prof[k_] += tn_ - tp; tp = tn_; } } while (0)
     coli_launch(hcm_half_rows_k, (unsigned)((n4 + 255) / 256), 256, 0, st, x + p->x_off, p->x_row, reinterpret_cast<uint2 *>(xh), p->S, p->D);
     dim3 gg((unsigned)((2 * p->I + 127) / 128), (unsigned)m.T);
     const int rwg = (int)(rbg / 4), rwd = (int)(rbd / 4);
+    HCM_PROF(0);
+    if (prof) { g_hcm_prof_n[0]++; g_hcm_prof_n[1] += (unsigned long long)p->S; g_hcm_prof_n[2] += (unsigned long long)m.T; }
     #define HCM_MOE_C(K_, BM_, TT_, ...) case TT_: hcm_moe_attr_once<decltype(&K_<TT_, BM_>), BM_>(K_<TT_, BM_>); coli_launch(K_<TT_, BM_>, __VA_ARGS__); break
     #define HCM_MOE(K_, BM_, T_, ...) do { switch (T_) { \
         HCM_MOE_C(K_, BM_, 8, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 12, __VA_ARGS__); \
@@ -6585,7 +8131,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         HCM_MOE_C(K_, BM_, 21, __VA_ARGS__); HCM_MOE_C(K_, BM_, 16, __VA_ARGS__); \
         HCM_MOE_C(K_, BM_, 17, __VA_ARGS__); HCM_MOE_C(K_, BM_, 6, __VA_ARGS__); \
         HCM_MOE_C(K_, BM_, 7, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 18, __VA_ARGS__); \
-        HCM_MOE_C(K_, BM_, 42, __VA_ARGS__); HCM_MOE_C(K_, BM_, 40, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 42, __VA_ARGS__); HCM_MOE_C(K_, BM_, 40, __VA_ARGS__); HCM_MOE_C(K_, BM_, 39, __VA_ARGS__); \
         default: hcm_moe_attr_once<decltype(&K_<14, BM_>), BM_>(K_<14, BM_>); coli_launch(K_<14, BM_>, __VA_ARGS__); break; } } while (0)
     long long h4 = (long long)(nh / 4);
     if (m.TR == 128) {   /* tiles of 128 rows (moe_rows_bd_launch's choice): an expert's weights decoded once for twice the rows */
@@ -6593,7 +8139,9 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     } else {
         HCM_MOE(hcm_moe_gu_k, 64, tg, gg, 256, HcmTile<64, 128>::SMEM, st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
     }
+    HCM_PROF(1);
     coli_launch(hcm_half_k, (unsigned)((h4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(hid), reinterpret_cast<uint2 *>(hh), h4);
+    HCM_PROF(2);
     for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
         CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
         if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
@@ -6603,6 +8151,8 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         if (cols > 0) coli_launch(moe_rows_sum_k, dim3((unsigned)((q.D + 255) / 256), (unsigned)p->S), 256, 0, st, w, (const float *)hid,
                                   (const float *)nullptr, y, m, q);
     }
+    HCM_PROF(3);
+    #undef HCM_PROF
     #undef HCM_MOE
     #undef HCM_MOE_C
     cudaError_t le = cudaGetLastError();
@@ -6622,11 +8172,17 @@ static int moe_rows_bd_launch(DeviceContext *ctx, const CcExpert *tab, const flo
      * products go to empty rows (a 545-token prompt 5% slower with them) */
     static int t128 = -2;
     if (t128 == -2) { const char *e = getenv("COLI_CUDA_MOE_TILE128"); t128 = e && *e ? atoi(e) : -1; }
-    m.TR = t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab) ? 128 : 64;
+    /* NVFP4 experts with SiTU-GLU on Blackwell's FP4 tensor cores (cuda_fp4.cu): tiles of 128 rows */
+    const int fp4 = cols == 0 && !w && g_fp4 && g_fp4->able(p);
+    m.TR = fp4 || (t128 != 0 && (t128 == 1 || A >= (size_t)32 * (size_t)p->E) && hcm_moe_able(ctx, p, btab)) ? 128 : 64;
     if (!cuda_ok(cudaMemsetAsync(m.cnt, 0, (size_t)p->E * sizeof(int), st), "chain moe sort")) return 0;
     coli_launch(moe_sort_count_k, ga, 256, 0, st, tab, ids, m, *p);
     coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p);
     coli_launch(moe_sort_place_k, ga, 256, 0, st, tab, ids, m, *p);
+    if (fp4) {
+        const CcFp4Sort fs = {m.cnt, m.base, m.ntile, m.te, m.tr, m.order, m.T};
+        if (g_fp4->moe_rows(tab, x, hid, fs, p, st)) return cuda_ok(cudaGetLastError(), "chain moe fp4 rows launch");
+    }
     if (hcm_moe(ctx, tab, x, hid, m, p, st, btab, cols, w, y)) return 1;
     if (cols > 0) return 0;   /* the slices are hcm_moe's alone (coli_cuda_moe_cols_async asked hcm_moe_able first) */
     if (m.TR != 64) { m.TR = 64; coli_launch(moe_sort_scan_k, 1, 32, 0, st, m, *p); }   /* hcg's tiles are of 64 rows */
@@ -6888,7 +8444,7 @@ __global__ static void __launch_bounds__(256) bd_stage_k(const CcExpert *__restr
 template<int TG>
 __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
         const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, int lpr, int rw, const bd_u32 *__restrict__ btab,
-        const char *__restrict__ stg, size_t sslot) {
+        const char *__restrict__ stg, size_t sslot, const uint4 *__restrict__ gxq) {
     COLI_PDL_WAIT();
     extern __shared__ uint4 bd_sm4[];
     __shared__ CcExpert ke[CC_ROUTE_KMAX];
@@ -6900,7 +8456,11 @@ __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__rest
     uint4 *xq = bd_sm4 + TW / 4;
     float *dx = reinterpret_cast<float *>(xq + qr);
     int *xs = reinterpret_cast<int *>(dx + nb);
-    bdx_quant(x + p.x_off + (size_t)s * p.x_row, 1, p.D, xq, dx, xs);
+    if (gxq) {   /* x's row quantized once already (bd_x_bytes(D, 1) a row, BdX's layout): the same codes and scales */
+        const int n4 = (int)(bd_x_bytes(p.D, 1) / 16);
+        const uint4 *src = gxq + (size_t)s * n4;
+        for (int k = tid; k < n4; k += (int)blockDim.x) xq[k] = src[k];
+    } else bdx_quant(x + p.x_off + (size_t)s * p.x_row, 1, p.D, xq, dx, xs);
     if (tid < p.K) {
         int e = ids[p.i_off + s * p.i_row + tid];
         int on = e >= 0 && tab[p.t_off + e].g != nullptr;
@@ -6923,6 +8483,7 @@ __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__rest
         float g = 0.f, uu = 0.f;
         if (live) {
             const bd_u32 *wg = (const bd_u32 *)ke[k].g + (size_t)o * rw, *wu = (const bd_u32 *)ke[k].u + (size_t)o * rw;
+            BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
             for (int q = ql; q < nq; q += lpr) { bdi_step<TG, 1>(wg, (bd_u32)q, X, 1, tb, &g); bdi_step<TG, 1>(wu, (bd_u32)q, X, 1, tb, &uu); }
         }
         g = mg_lanes_sum(g, lpr); uu = mg_lanes_sum(uu, lpr);
@@ -6961,15 +8522,144 @@ __global__ static void __launch_bounds__(256) moe_bd_dn_k(const CcExpert *__rest
         float v = 0.f;
         if (live) {
             const bd_u32 *wd = (const bd_u32 *)ex.d + (size_t)o * rw;
+            BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
             for (int q = ql; q < nq; q += lpr) bdi_step<TD, 1>(wd, (bd_u32)q, X, 1, tb, &v);
         }
         v = mg_lanes_sum(v, lpr);
         if (ql == 0 && live) hid[dn + (size_t)j * p.D + o] = v;
     }
 }
+/* A verify's rows (2 to 4) with an expert in more than one of them: its weights read once. moe_bd_gu_k's blocks, a row's
+ * blockIdx.y; a slot whose expert an earlier row routes to is that row's to compute, and a block computes its slots for
+ * every later row that routes to the same expert too (the rows' x quantized each as alone, bdi_step's rows: each output
+ * the bits moe_bd_gu_k gives it). COLI_CUDA_MOE_DEDUP=0: a row's slots each read alone */
+template<int TG>
+__global__ static void __launch_bounds__(256) moe_bd_gu_dk(const CcExpert *__restrict__ tab, const float *__restrict__ x,
+        const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, int lpr, int rw, const bd_u32 *__restrict__ btab,
+        const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    __shared__ CcExpert ke[CC_ROUTE_KMAX];
+    __shared__ int kl[CC_ROUTE_KMAX];
+    __shared__ float kg[CC_ROUTE_KMAX];
+    __shared__ int kr[CC_ROUTE_KMAX][4];   /* slot k's expert at row r: that row's slot (-1 none) */
+    constexpr int TW = bd_tab_words(TG);
+    BdTabs tb = bd_tables_fill<TG>(reinterpret_cast<bd_u32 *>(bd_sm4), btab);
+    const int s = blockIdx.y, tid = threadIdx.x, nb = p.D / 32, qr = bd_xq_row(p.D), S = p.S;
+    uint4 *xq = bd_sm4 + TW / 4;
+    float *dx = reinterpret_cast<float *>(xq + S * qr);
+    int *xs = reinterpret_cast<int *>(dx + S * nb);
+    for (int r = 0; r < S; r++) bdx_quant(x + p.x_off + (size_t)r * p.x_row, 1, p.D, xq + r * qr, dx + r * nb, xs + r * 2 * nb);
+    if (tid < p.K) {
+        const int e = ids[p.i_off + s * p.i_row + tid];
+        const int on = e >= 0 && tab[p.t_off + e].g != nullptr;
+        int dup = 0;
+        for (int r = 0; r < s && !dup; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { dup = 1; break; }
+        kl[tid] = on && !dup;
+        #pragma unroll
+        for (int r = 0; r < 4; r++) kr[tid][r] = -1;
+        if (on && !dup) {
+            CcExpert ex = tab[p.t_off + e];
+            int pc = stg ? ((const int *)stg)[s * p.K + tid] : -1;
+            if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+            ke[tid] = ex;
+            kg[tid] = moe_esc(tab, p, e).x;
+            kr[tid][s] = tid;
+            for (int r = s + 1; r < S; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { kr[tid][r] = k2; break; }
+        }
+    }
+    __syncthreads();
+    BdX X = {xq, dx, xs, qr, nb};
+    int lane = tid & 31, warp = tid >> 5, rps = 32 / lpr, sub = lane / lpr, ql = lane % lpr, nq = p.D / 32;
+    int NU = p.K * p.I, stride = (int)gridDim.x * 8 * rps;
+    for (int u0 = ((int)blockIdx.x * 8 + warp) * rps; u0 < NU; u0 += stride) {   /* uniform in the warp */
+        int u = min(u0 + sub, NU - 1), k = u / p.I, o = u - k * p.I;
+        bool live = u0 + sub < NU && kl[k];
+        float g[4] = {0.f, 0.f, 0.f, 0.f}, uu[4] = {0.f, 0.f, 0.f, 0.f};
+        if (live) {
+            const bd_u32 *wg = (const bd_u32 *)ke[k].g + (size_t)o * rw, *wu = (const bd_u32 *)ke[k].u + (size_t)o * rw;
+            BD_STEP_UNROLL
+            for (int q = ql; q < nq; q += lpr) { bdi_step<TG, 4>(wg, (bd_u32)q, X, S, tb, g); bdi_step<TG, 4>(wu, (bd_u32)q, X, S, tb, uu); }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; r++) if (r < S) {
+            const float gr = mg_lanes_sum(g[r], lpr), ur = mg_lanes_sum(uu[r], lpr);
+            const int kk = live ? kr[k][r] : -1;
+            if (ql == 0 && kk >= 0) hid[((size_t)r * p.K + kk) * p.I + o] = moe_glu(p, gr * kg[k], ur * kg[k]);
+        }
+    }
+}
+/* moe_bd_dn_k's form of moe_bd_gu_dk: a slot whose expert an earlier slot of an earlier row routes to returns, else its
+ * tile for every row from its own on that routes to the expert, each row's hidden quantized as alone */
+template<int TD>
+__global__ static void __launch_bounds__(256) moe_bd_dn_dk(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        float *__restrict__ hid, CcMoe p, int lpr, int tiles, int rw, const bd_u32 *__restrict__ btab,
+        const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    int wgi = (int)(blockIdx.x + blockIdx.y * gridDim.x), j = wgi / tiles, tile = wgi - j * tiles;
+    if (j >= p.S * p.K) return;
+    int s = j / p.K, k = j - s * p.K, e = ids[p.i_off + s * p.i_row + k];
+    if (e < 0) return;
+    for (int r = 0; r < s; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) return;   /* an earlier row's */
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    int pc = stg ? ((const int *)stg)[j] : -1;
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    int rs[4], ks[4], n = 0;
+    rs[n] = s; ks[n] = k; n++;
+    for (int r = s + 1; r < p.S && n < 4; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { rs[n] = r; ks[n] = k2; n++; break; }
+    constexpr int TW = bd_tab_words(TD);
+    BdTabs tb = bd_tables_fill<TD>(reinterpret_cast<bd_u32 *>(bd_sm4), btab);
+    int nb = p.I / 32, qr = bd_xq_row(p.I);
+    uint4 *xq = bd_sm4 + TW / 4;
+    float *dx = reinterpret_cast<float *>(xq + 4 * qr);
+    int *xs = reinterpret_cast<int *>(dx + 4 * nb);
+    for (int i = 0; i < n; i++)
+        bdx_quant(hid + ((size_t)rs[i] * p.K + ks[i]) * p.I, 1, p.I, xq + i * qr, dx + i * nb, xs + i * 2 * nb);
+    __syncthreads();
+    BdX X = {xq, dx, xs, qr, nb};
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rps = 32 / lpr, sub = lane / lpr, ql = lane % lpr, nq = p.I / 32;
+    int per_tile = (p.D + tiles - 1) / tiles, lo = tile * per_tile, hi = min(lo + per_tile, p.D);
+    size_t dn = (size_t)p.S * p.K * p.I;
+    for (int o0 = lo + warp * rps; o0 < hi; o0 += 8 * rps) {   /* uniform in the warp */
+        int o = o0 + sub;
+        bool live = o < hi;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (live) {
+            const bd_u32 *wd = (const bd_u32 *)ex.d + (size_t)o * rw;
+            BD_STEP_UNROLL
+            for (int q = ql; q < nq; q += lpr) bdi_step<TD, 4>(wd, (bd_u32)q, X, n, tb, v);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; i++) if (i < n) {
+            const float vi = mg_lanes_sum(v[i], lpr);
+            if (ql == 0 && live) hid[dn + ((size_t)rs[i] * p.K + ks[i]) * p.D + o] = vi;
+        }
+    }
+}
+static int moe_dedup_on(int S) {
+    /* COLI_CUDA_MOE_DEDUP=1 (off): Qwen4's 2-row verifies on an RTX PRO 4000 SFF went 1.21 -> 1.24 of a step with it (the
+     * card's L2 already served a shared expert's second read; each block quantizes every row) */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_DEDUP"); on = e && *e == '1'; }
+    return on && S >= 2 && S <= 4;
+}
 template<int TG>
 static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
-                            size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
+                            size_t smem_max, const char *stg, size_t sslot, cudaStream_t st, const uint4 *gxq) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && (p->act == 0 || p->act == 2)) {   /* moe_glu's activations */
+        const size_t sd = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, p->S);
+        if (sd <= smem_max) {
+            static unsigned raised_d;
+            bd_smem_raise((const void *)moe_bd_gu_dk<TG>, sd, smem_max, &raised_d);
+            int lpr = bd_lpr(p->D), upw = 8 * (32 / lpr), nwg = (p->K * p->I + upw - 1) / upw;
+            if (nwg > 1024) nwg = 1024;
+            int rw = (int)((size_t)p->D / BD_BLK[TG] * BD_BYTES[TG] + 3) / 4;
+            coli_launch(moe_bd_gu_dk<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sd, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot);
+            return 1;
+        }
+    }
     size_t sm = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, 1);
     if (sm > smem_max) return 0;
     static unsigned raised;
@@ -6977,12 +8667,25 @@ static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids,
     int lpr = bd_lpr(p->D), upw = 8 * (32 / lpr), nwg = (p->K * p->I + upw - 1) / upw;   /* units a block */
     if (nwg > 1024) nwg = 1024;
     int rw = (int)((size_t)p->D / BD_BLK[TG] * BD_BYTES[TG] + 3) / 4;
-    coli_launch(moe_bd_gu_k<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sm, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot);
+    coli_launch(moe_bd_gu_k<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sm, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot, gxq);
     return 1;
 }
 template<int TD>
 static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
                             size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && (p->act == 0 || p->act == 2)) {   /* moe_glu's activations */
+        const size_t sd = (size_t)bd_tab_words(TD) * 4 + bd_x_bytes(p->I, 4);
+        if (sd <= smem_max) {
+            static unsigned raised_d;
+            bd_smem_raise((const void *)moe_bd_dn_dk<TD>, sd, smem_max, &raised_d);
+            int lpr = bd_lpr(p->I), rpp = 8 * (32 / lpr), tiles = (p->D + rpp - 1) / rpp;
+            uint64_t nb = (uint64_t)p->S * p->K * tiles;
+            unsigned gx = nb < 65535 ? (unsigned)nb : 65535u, gy = (unsigned)((nb + gx - 1) / gx);
+            int rw = (int)((size_t)p->I / BD_BLK[TD] * BD_BYTES[TD] + 3) / 4;
+            coli_launch(moe_bd_dn_dk<TD>, dim3(gx, gy), 256, sd, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
+            return 1;
+        }
+    }
     size_t sm = (size_t)bd_tab_words(TD) * 4 + bd_x_bytes(p->I, 1);
     if (sm > smem_max) return 0;
     static unsigned raised;
@@ -6994,14 +8697,139 @@ static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, con
     coli_launch(moe_bd_dn_k<TD>, dim3(gx, gy), 256, sm, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
     return 1;
 }
-#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(40) X(42)
+#define BD_MOE_TYPES(X) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(39) X(40) X(41) X(42)
 /* 1 = both types have an integer step and the widths whole blocks of them */
 static int moe_bd_ok(const CcMoe *p) {
     int tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;
     return tg >= 0 && tg < 43 && td >= 0 && td < 43 && bd_fmt_ok(p->fmt) && bd_fmt_ok(td + 100) && bdi_moe_has(tg) && bdi_moe_has(td) &&
            p->D % BD_BLK[tg] == 0 && p->I % BD_BLK[td] == 0 && p->K <= CC_ROUTE_KMAX && !p->planar;
 }
-static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st) {
+/* ---- a decode step's NVFP4 experts (a GGUF's blocks of 64: four UE4M3 scales, then four groups of 8 bytes, byte j
+ * of group g weights 16 g + j (low nibble) and 16 g + 8 + j (high)) as the reference engine's k_ink_moe_gu_m1_l1 and
+ * k_ink_moe_dn_m1_l1: 16 features (gate and up) or 16 row pairs (down) a block of 256, 16 lanes a row, x (hid) in
+ * half2 in shared memory (in the blocks' nibble order, so a byte's two weights are a half2), the weights decoded to
+ * half2 16 at a time, a half2 dot of 16 then float sums, a lane's units 32 weights (a row of 2304: 4.5 rounds of
+ * 16 lanes, theirs); gate and up through moe_glu, the down's rows as moe_bd_dn_k's ---- */
+/* a word of a group's bytes (byte k: weight j = k low nibble, 8 + k high) to four half2 of (w_j, w_8+j): the e2m1
+ * magnitudes' half high bytes from a table of 8 by __byte_perm (two lookups the 8 weights), the signs moved to the
+ * halves' sign bits; exact (each e2m1 value a half) */
+__device__ __forceinline__ void nv4_dec8(unsigned a, __half2 *w) {
+    const unsigned T0 = 0x3E3C3800u, T1 = 0x46444240u;   /* 0, 0.5, 1, 1.5 | 2, 3, 4, 6: their halves' high bytes */
+    const unsigned M0 = __byte_perm(T0, T1, a & 0x7777u), M1 = __byte_perm(T0, T1, (a >> 16) & 0x7777u), a4 = a << 4;
+    unsigned h[4];
+    h[0] = __byte_perm(M0, 0u, 0x1404u) | (__byte_perm(a4, a, 0x4000u) & 0x80008000u);
+    h[1] = __byte_perm(M0, 0u, 0x3424u) | (__byte_perm(a4, a, 0x5010u) & 0x80008000u);
+    h[2] = __byte_perm(M1, 0u, 0x1404u) | (__byte_perm(a4, a, 0x6020u) & 0x80008000u);
+    h[3] = __byte_perm(M1, 0u, 0x3424u) | (__byte_perm(a4, a, 0x7030u) & 0x80008000u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) w[i] = *reinterpret_cast<const __half2 *>(&h[i]);
+}
+__device__ __forceinline__ float nv4_dot16(const __half2 (&w)[8], const __half2 *xh) {
+    const uint4 v0 = *reinterpret_cast<const uint4 *>(xh), v1 = *reinterpret_cast<const uint4 *>(xh + 4);
+    const __half2 *x0 = reinterpret_cast<const __half2 *>(&v0), *x1 = reinterpret_cast<const __half2 *>(&v1);
+    __half2 a0 = __hmul2(w[0], x0[0]), a1 = __hmul2(w[1], x0[1]);
+    a0 = __hfma2(w[2], x0[2], a0); a1 = __hfma2(w[3], x0[3], a1);
+    a0 = __hfma2(w[4], x1[0], a0); a1 = __hfma2(w[5], x1[1], a1);
+    a0 = __hfma2(w[6], x1[2], a0); a1 = __hfma2(w[7], x1[3], a1);
+    const float2 f = __half22float2(__hadd2(a0, a1));
+    return f.x + f.y;
+}
+__device__ __forceinline__ float nv4_sc(unsigned b) {   /* the group's scale: UE4M3 (gq_ue4m3_half times the doubled table's 2) */
+    b &= 255u;
+    if (b == 0u || b == 0x7Fu) return 0.f;
+    const unsigned e = (b >> 3) & 15u, m = b & 7u;
+    return e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
+}
+/* half u of a row's blocks of 64 (32 weights: two groups of 16, their scales): its dot with xh, x's 16 half2 of
+ * it in the groups' order (nv4_x) */
+__device__ __forceinline__ float nv4_unit(const unsigned char *row, int u, const __half2 *xh) {
+    const unsigned *q = reinterpret_cast<const unsigned *>(row + (size_t)(u >> 1) * 36);
+    const int j = u & 1;
+    const unsigned s = __ldg(q) >> (16 * j), a0 = __ldg(q + 1 + 4 * j), a1 = __ldg(q + 2 + 4 * j), a2 = __ldg(q + 3 + 4 * j), a3 = __ldg(q + 4 + 4 * j);
+    __half2 w[8];
+    nv4_dec8(a0, w); nv4_dec8(a1, w + 4);
+    const float d0 = nv4_dot16(w, xh);
+    nv4_dec8(a2, w); nv4_dec8(a3, w + 4);
+    return fmaf(nv4_dot16(w, xh + 8), nv4_sc(s >> 8), d0 * nv4_sc(s));
+}
+/* x's n floats to half2 in a block's shared memory in the groups' order: half2 8 g + j = (x 16 g + j, x 16 g + 8 + j) */
+__device__ __forceinline__ void nv4_x(const float *x, int n, __half2 *xs) {
+    for (int i = threadIdx.x; i < n / 2; i += blockDim.x) {
+        const int g = i >> 3, j = i & 7;
+        xs[i] = __floats2half2_rn(x[16 * g + j], x[16 * g + 8 + j]);
+    }
+}
+/* gate and up of slot blockIdx.y: x in half2 in shared memory (nv4_x), the hidden row out in half in the groups'
+ * order (hh: slot k's I halves at k * I), which the down kernel reads where it is (L1) */
+__global__ static void __launch_bounds__(256) moe_nv4_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
+        const int *__restrict__ ids, __half *__restrict__ hh, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    __shared__ __align__(16) __half2 xh[MOE_DIM_MAX / 2];
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, feat = (int)blockIdx.x * 16 + sub;
+    const int e = ids[p.i_off + k];
+    if (e < 0) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;   /* a host expert the staging holds (moe_bd_gu_k's) */
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    nv4_x(x + p.x_off, p.D, xh);
+    __syncthreads();
+    if (feat >= p.I) return;
+    const int nu = p.D / 32;
+    const size_t rb = (size_t)(p.D / 64) * 36;
+    const unsigned char *rg = (const unsigned char *)ex.g + (size_t)feat * rb, *ru = (const unsigned char *)ex.u + (size_t)feat * rb;
+    float ag = 0.f, au = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { ag += nv4_unit(rg, u, xh + u * 16); au += nv4_unit(ru, u, xh + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { ag += __shfl_xor_sync(0xFFFFFFFFu, ag, o); au += __shfl_xor_sync(0xFFFFFFFFu, au, o); }
+    const float kg = moe_esc(tab, p, e).x;
+    const int j = feat & 15;   /* feature 16 g + j: half 2 (8 g + j % 8) + j / 8 */
+    if (lg == 0) hh[(size_t)k * p.I + 2 * ((feat & ~15) / 2 + (j & 7)) + (j >> 3)] = __float2half_rn(moe_glu(p, ag * kg, au * kg));
+}
+__global__ static void __launch_bounds__(256) moe_nv4_dn_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        const __half2 *__restrict__ hh, float *__restrict__ hid, CcMoe p, const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    const int k = (int)blockIdx.y, tid = (int)threadIdx.x, sub = tid >> 4, lg = tid & 15, r0 = ((int)blockIdx.x * 16 + sub) * 2;
+    const int e = ids[p.i_off + k];
+    if (e < 0 || r0 >= p.D) return;
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    const int pc = stg ? ((const int *)stg)[k] : -1;
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    const __half2 *h = hh + (size_t)k * (p.I / 2);
+    const int nu = p.I / 32;
+    const size_t rb = (size_t)(p.I / 64) * 36;
+    const unsigned char *d0 = (const unsigned char *)ex.d + (size_t)r0 * rb, *d1 = d0 + rb;
+    const bool two = r0 + 1 < p.D;
+    float y0 = 0.f, y1 = 0.f;
+#pragma unroll 2
+    for (int u = lg; u < nu; u += 16) { y0 += nv4_unit(d0, u, h + u * 16); if (two) y1 += nv4_unit(d1, u, h + u * 16); }
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) { y0 += __shfl_xor_sync(0xFFFFFFFFu, y0, o); y1 += __shfl_xor_sync(0xFFFFFFFFu, y1, o); }
+    if (lg == 0) {
+        float *out = hid + (size_t)p.S * p.K * p.I + (size_t)k * p.D;
+        out[r0] = y0;
+        if (two) out[r0 + 1] = y1;
+    }
+}
+/* COLI_CUDA_MOE_NV4 (on): a decode step's single row of NVFP4 experts on moe_nv4_gu_k / moe_nv4_dn_k, with SiTU-GLU
+ * (CcMoe.act 1: its caps hold the hidden row to act_a * act_b, half's range); hid's gate and up part holds the
+ * hidden rows in half (K * I / 2 floats) */
+static int moe_nv4_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
+                          const char *stg, size_t sslot) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_NV4"); on = !(e && *e == '0'); }
+    const int td = p->fmt_d ? p->fmt_d : p->fmt;
+    if (!on || p->fmt != 140 || td != 140 || p->S != 1 || p->act != 1 || p->planar || p->D % 64 || p->I % 64 ||
+        p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX) return 0;
+    __half *hh = reinterpret_cast<__half *>(hid);
+    coli_launch(moe_nv4_gu_k, dim3((unsigned)(p->I / 16), (unsigned)p->K), 256, 0, st, tab, x, ids, hh, *p, stg, sslot);
+    coli_launch(moe_nv4_dn_k, dim3((unsigned)((p->D + 31) / 32), (unsigned)p->K), 256, 0, st, tab, ids, (const __half2 *)hh, hid, *p, stg, sslot);
+    return cuda_ok(cudaGetLastError(), "chain moe nvfp4 launch");
+}
+static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
+                         const uint4 *gxq = nullptr) {
     const bd_u32 *btab = bd_table(ctx);
     if (!btab || ((uintptr_t)(x + p->x_off) & 15) || p->x_row % 4) return 0;
     int ok = 0, tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;
@@ -7015,8 +8843,9 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         if (sn < 1) sn = 1;
         coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
+    if (moe_nv4_launch(tab, x, ids, hid, p, st, stg, sslot)) return 1;
     switch (tg) {
-#define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st); break;
+#define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st, gxq); break;
         BD_MOE_TYPES(BD_GU_CASE)
 #undef BD_GU_CASE
         default: return 0;
@@ -7053,15 +8882,30 @@ extern "C" int coli_cuda_moe_stage(int device, void *stage, size_t slot_bytes, i
     ctx->moe_stage_n = stage ? (slots < BD_STAGE_SLOTS ? slots : BD_STAGE_SLOTS) : 0;
     return 1;
 }
+/* coli_cuda_moe_async with gxq: x's rows already quantized (cuda_chain.h's cc_xq_row_bytes(D) a row, x's rows packed:
+ * the chain's cc_router_route), which a decode step's GGUF experts' gate and up blocks copy instead of quantizing x each
+ * (moe_bd_gu_k: the same codes, the same bits; 41.8 -> 41.0 us a layer of Qwen4's on an RTX PRO 4000) */
+static int moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
+                     float *hid, float *y, const float *hy, const CcMoe *p, void *stream, const void *gxq);
+extern "C" int coli_cuda_moe_xq_async(int device, const CcExpert *tab, const float *x, const void *gxq, const int *ids, const float *w,
+                                      float *hid, float *y, const float *hy, const CcMoe *p, void *stream) {
+    return moe_async(device, tab, x, ids, w, hid, y, hy, p, stream, gxq);
+}
 extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
                                    float *hid, float *y, const float *hy, const CcMoe *p, void *stream) {
+    return moe_async(device, tab, x, ids, w, hid, y, hy, p, stream, nullptr);
+}
+static int moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
+                     float *hid, float *y, const float *hy, const CcMoe *p, void *stream, const void *gxq) {
     if (fault_injected()) return 0;
-    if (!tab || !ids || !hid || !p || p->S < 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32 || p->act < 0 || p->act > 1 ||
-        p->esc_off < 0) return 0;
+    if (!tab || !ids || !hid || !p || p->S < 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32 || p->act < 0 || p->act > 2 ||
+        (p->act == 2 && !(p->act_a > 0.f)) || p->esc_off < 0) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;   /* the rows hid's layout is for: a part 1's, its rows' sums' (CcMoe.lay_S) */
-    /* SiTU-GLU and the scales outside the matrices (CcMoe.act 1, esc_off): a GGUF's experts (NVFP4 among them) on the
-     * GEMV kernels and the f16 tiles of a prompt chunk's rows (hcg_epi_glu), the other formats a decode step's only */
-    if ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100) return 0;
+    /* SiTU-GLU and the scales outside the matrices (CcMoe.act 1, esc_off): a GGUF's experts (NVFP4 among them) and
+     * int4 on the GEMV kernels and the f16 tiles of a prompt chunk's rows (hcg_epi_glu), the other formats a decode
+     * step's only */
+    const bool epi_rows = (p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS;
+    if (epi_rows && p->fmt < 100 && p->fmt != 4) return 0;
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > LS - p->S || ((p->parts & 1) && (LS != p->S || p->lay_s0))) return 0;
     if (p->fmt >= 100) {   /* a GGUF's experts: a decode step's rows on the GEMV kernels, a prompt chunk's sorted through the f16 tiles */
         if (!moe_bd_ok(p) || p->D > MOE_DIM_MAX || p->I > MOE_DIM_MAX) return 0;
@@ -7074,7 +8918,8 @@ extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float 
         int brows = tiles && btab && LS > CC_MOE_FRAME_ROWS && p->E > 0 && p->E <= 4096 && hcg_ok(bc) && p->D % HCG_BK == 0 && p->I % HCG_BK == 0 &&
                     (!x || ((uintptr_t)(x + p->x_off) & 15) == 0) && p->x_row % 4 == 0;
         MoeSort bm = moe_sort_of(hid, p);
-        if ((p->parts & 1) && (!x || !(brows ? moe_rows_bd_launch(bc, tab, x, ids, hid, bm, p, btab, bst) : moe_bd_launch(bc, tab, x, ids, hid, p, bst))))
+        const uint4 *gq = gxq && p->x_off == 0 && p->x_row == p->D && p->D % 128 == 0 ? (const uint4 *)gxq : nullptr;
+        if ((p->parts & 1) && (!x || !(brows ? moe_rows_bd_launch(bc, tab, x, ids, hid, bm, p, btab, bst) : moe_bd_launch(bc, tab, x, ids, hid, p, bst, gq))))
             return 0;
         if (p->parts & 2) {
             if (!w || !y || (p->h_off >= 0 && !hy)) return 0;
@@ -7101,6 +8946,7 @@ extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float 
                (p->fmt == 1 || p->fmt == 2 || (p->fmt == 4 && p->gs >= TCG_BK && p->gs % TCG_BK == 0)) &&
                (!x || ((uintptr_t)(x + p->x_off) & 15) == 0) && p->x_row % 4 == 0);
     if (p->planar && !(f16 && p->fmt == 4 && p->gs == 64)) return 0;   /* planar entries: only the f16 GEMMs read them */
+    if (epi_rows && !f16) return 0;   /* the epilogue is the f16 tiles' (TF32's has none) */
     MoeSort m = moe_sort_of(hid, p);
     if (p->parts & 1) {
         if (!x) return 0;
@@ -7142,7 +8988,14 @@ extern "C" int coli_cuda_moe_cols_async(int device, const CcExpert *tab, const f
         !hcm_moe_able(bc, p, btab)) return -1;
     CcMoe q = *p; q.D = cols < p->D ? cols : p->D;   /* the sort's integers after the slots' I and a slice's outputs */
     MoeSort m = moe_sort_of(hid, &q);
-    return moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y) ? 1 : 0;
+    /* No memory for the tiles' scratch is not a lost device: the sort wrote hid alone, which the caller's own calls
+     * write again. A card full of experts refused the 40 MB a group of 1024 rows asks (the scratch held is a
+     * chunk's), the chain called the device lost and the CPU read a 12564-token prompt (Qwen4-35B-A3B IQ3_XXS, 7.4
+     * GiB free, every expert in the host pool, 512 rows a chunk: past 25 minutes against 10 s). */
+    t_hcm_nomem = 0;
+    const int r = moe_rows_bd_launch(bc, tab, x, ids, hid, m, p, btab, (cudaStream_t)stream, cols, w, y);
+    if (!r && t_hcm_nomem) return -1;
+    return r ? 1 : 0;
 }
 
 /* sm_89 Qwen3.6 native INT4-g64 experts and their INT8 and float projections.
@@ -9080,7 +10933,7 @@ __global__ static void __launch_bounds__(NTHR) f32_gemm_k(float *__restrict__ y,
     constexpr int TX_DIM = NTHR == 64 ? 8 : 16, TY_DIM = NTHR / TX_DIM;
     constexpr int RT = BM / TY_DIM, CT = BN / TX_DIM, R_STEP = NTHR / 16;
     constexpr int STAGES = (BM + BN <= 64) ? 2 : 1;
-    __shared__ alignas(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
+    __shared__ __align__(16) float xs[STAGES][BM][F32G_K + 4], ws[STAGES][BN][F32G_K + 4];
     int tx = threadIdx.x & (TX_DIM - 1), ty = threadIdx.x / TX_DIM, r0 = (int)blockIdx.y * BM, o0 = (int)blockIdx.x * BN;
     int ld_r = threadIdx.x >> 4, ld_k = (threadIdx.x & 15) * 4;
     bool align4 = ((I & 3) == 0) && (((uintptr_t)x & 15) == 0) && (((uintptr_t)w & 15) == 0);

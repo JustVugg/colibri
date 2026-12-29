@@ -468,8 +468,10 @@ denoising, 7.5 s of VAE (6.1 s of it on the device; 8.0 s on the CPU). At 1024x1
 the VAE takes 24 s on the 780M against the CPU's 28 to 30: an integrated GPU's f32
 products gain little there, a discrete card's more. Loading went from 34 s to 7.5 s in this release: four
 layers at once, each matrix quantized straight from its bf16 rows
-(`COLI_IMG_LOAD_THREADS` sets how many; each holds one matrix's bf16 bytes, up to
-about 140 MB, while it quantizes). On a 1024x1024 step the 780M spends half the
+(`COLI_IMG_LOAD_THREADS` sets how many, 4 by default and 16 with 16 GB available or
+more; each holds one matrix's bf16 bytes, up to about 140 MB, while it quantizes; a DGX
+Spark loads the Turbo checkpoint in 13.6 s with 16 against 38.9 with 4). On a 1024x1024
+step the 780M spends half the
 time in the attention (the image tokens over each other, 4096 of them), the other
 half in the matrices. A discrete card has not been measured on this path yet; the
 matrices-one-by-one path took a 512x512 step in 4.5 s on an RTX 5060 Ti 16 GB
@@ -489,6 +491,31 @@ prefix through the blocks and the timestep's modulation use the transformer's ma
 (on the card it saved nothing measurable). The whole
 transformer stays on the card or the CPU runs it: a card without room for every block and a 1024x1024
 step's buffers says so at the start (the Q4_K_M GGUF's is 4.1 GB, the int8 checkpoint's 7.1).
+
+On the int8 checkpoint, where the card has the blocks' matrices as halves beside them with room to spare, the
+products run as the reference engine's: each int8 matrix becomes halves on the card once (code times its
+row's scale), a product's rows go to halves once for the matrices that share them (q, k, v; gate, up) and
+cuBLASLt's f16 GEMM with f32 sums runs them (Linux CUDA builds; the library loaded at run time). The norms
+and SwiGLU write the next product's halves themselves. `COLI_IMG_H16=0` keeps the chain's tiles.
+
+The prompt's pass through the blocks (its keys and values for every step) runs on the card too, a causal
+attention over its rows: `COLI_IMG_PREFIX_DEV=0` gives it back to the CPU.
+
+With the f16 products the attention runs as the reference engine's as well (CUDA sm_80 and later, head
+dim 128): one pass norms and turns q and k and writes them and v as halves head by head, and an `mma.sync`
+flash attention writes its outputs as halves straight into the next product; `COLI_IMG_QA=0` keeps
+`cc_attn_full`. The VAE's 3x3 convolutions take the same f16 GEMM (taps scaled by 2^-7 into halves, the
+product scaled back).
+
+On a DGX Spark (GB10) with the int8 Turbo checkpoint, serve mode, 8 steps, against the chain's tiles:
+
+| 1024x1024 | before | after |
+|---|---|---|
+| prompt | 2.9 s | 1.3 s |
+| eight steps | 22.6 s | 8.3 s |
+| VAE | 4.2 s | 3.2 s |
+
+The pictures stay 56 to 65 dB from the tiles' ones.
 
 Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
 encoder, 8 steps, one `qwenimage` run (load included):

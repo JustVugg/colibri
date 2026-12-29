@@ -1,0 +1,600 @@
+# qwen38 on Metal, the 2714-token prompt at 40 cache slots a layer: the default against Q38_METAL_AHEAD=1 (the next layer's experts read ahead) (2026-12-19)
+# Machine: Apple M4 (4 performance and 6 efficiency cores, 10-core GPU; Mac16,10); the engine's team OMP_NUM_THREADS=4; 16 GiB unified memory, shared by the CPU and the GPU; the internal SSD (245.1 GB, Apple Fabric), APFS; the GGUF read in place from it through the file cache, emptied with sudo purge before every run; macOS 27.2.1 (26B131), Darwin 27.2.0; Apple clang version 21.0.0 (clang-2100.5.3.3); libomp 22.1.8; Metal (qwen38 built with METAL=1, COLI_METAL=1).
+# Model: Qwen4-35B-A3B UD-Q4_K_M GGUF (Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf and its second part), read in place (tools/gguf_import.py --mode link), with its vision tower mmproj-F16.gguf; routed experts GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert.
+# Commit a906b6577f7882961e5bb4d2b2f17c2ebdc59db0, built with: cd c && make -j4 -B qwen38 METAL=1 (qwen38 sha256 prefix 25c7d3bc5fd3cd49).
+# Each run, a new process after sudo purge: cd c && env SNAP=<model> N_NEW=33 COLI_TEMP=0 SEED=1 COLI_TIMERS=1 COLI_METAL=1 Q38_MTP=0 Q38_KV=f32 OMP_NUM_THREADS=4 COLI_USAGE=<a new file a run> [the arm's variable] ./qwen38 40 8 prompt-2714-tokens.txt
+# Prompt: prompt-2714-tokens.txt beside this file (sha256 3ec66d7ea9f669a1e52c21ababbc3e372b8044ada9b7d6a75bbd38cc7f47fa3d, 9059 bytes, 2714 tokens).
+# A warm-up run of the default (res-freddo, not counted), then three rounds, the arms rotated: a b c, b c a, c a b. Arm c (Q38_METAL_AHEAD=1) belongs to the other manifest.
+# prompt tok/s = prompt tokens / TTFT; decode tok/s = 32 / (S - TTFT), S the seconds of the Speed line (33 tokens); request s = S. Before each run's stderr, a line of what the harness sampled every 2 s.
+# Paths shortened: the home folder as ~, the scratch folder as <tmp>.
+===== res-freddo: the harness measured 38.7 s of wall time, at most 9485 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 49 % free at least (every 2 s), 37427 MiB read from the SSD
+===== res-freddo.err (sha256 a694bb51ff83cb1781ff9c821848247275f3aa61d74e157314e64db89b0776d9)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.3s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+
+TTFT: 28.63 s (time to first token)
+[qwen38 spec gate] run: T(1) 205.2 ms, rows 2:1.34, rho 0.24, acceptance by position 0.17 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/4 drafts in 4 verifies) | gate on, 12 declined, 2 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 26.17 s; 0 failed; 5693 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.64 s waited (2.71 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read       16.899 s    512.099 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     17.845 s    540.770 ms/forward
+[qwen38 timers]   shared-expert      0.401 s     12.138 ms/forward
+[qwen38 timers]   resident-mm        4.743 s    143.732 ms/forward
+[qwen38 timers]   deltanet           3.705 s    112.284 ms/forward
+[qwen38 timers]   qsa-index          0.298 s      9.043 ms/forward
+[qwen38 timers]   qsa-attn           5.362 s    162.483 ms/forward
+[qwen38 timers]   ple                0.402 s     12.179 ms/forward
+[qwen38 timers]   lm-head            0.226 s      6.855 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read       14.019 s  14018.844 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     14.898 s  14897.913 ms/forward
+[qwen38 timers]   shared-expert      0.401 s    400.566 ms/forward
+[qwen38 timers]   resident-mm        1.178 s   1178.154 ms/forward
+[qwen38 timers]   deltanet           3.705 s   3705.372 ms/forward
+[qwen38 timers]   qsa-index          0.298 s    298.434 ms/forward
+[qwen38 timers]   qsa-attn           5.362 s   5361.935 ms/forward
+[qwen38 timers]   ple                0.320 s    319.751 ms/forward
+[qwen38 timers]   lm-head            0.009 s      9.401 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        2.880 s     90.013 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      2.947 s     92.109 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.565 s    111.406 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.082 s      2.567 ms/forward
+[qwen38 timers]   lm-head            0.217 s      6.775 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=52667 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=1532 resident-scales=0.00 MiB
+[qwen38 PLE I/O] rows=44000 reads=33612
+
+PEAK RSS: 9.26 GB
+Expert cache hit rate: 34.7% (hit=9330 miss=17559)
+Speed: 0.93 tok/s (35.6s for 33 tokens)
+[STATS] 880000 selections across 9213 distinct experts -> <tmp>/usage/res-freddo-t0.coli_usage
+===== res-freddo.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-b-r1: the harness measured 38.7 s of wall time, at most 9478 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 49 % free at least (every 2 s), 37335 MiB read from the SSD
+===== res-b-r1.err (sha256 125331adcf60e324a5fdfa8a3d9582831ec3c6c82061bbd0ee559601e32a7cae)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.3s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+
+TTFT: 28.66 s (time to first token)
+[qwen38 spec gate] run: T(1) 204.0 ms, rows 2:1.35, rho 0.23, acceptance by position 0.17 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/4 drafts in 4 verifies) | gate on, 12 declined, 2 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 26.21 s; 0 failed; 5697 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.64 s waited (2.71 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read       16.961 s    513.969 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     17.905 s    542.566 ms/forward
+[qwen38 timers]   shared-expert      0.402 s     12.184 ms/forward
+[qwen38 timers]   resident-mm        4.752 s    144.010 ms/forward
+[qwen38 timers]   deltanet           3.711 s    112.455 ms/forward
+[qwen38 timers]   qsa-index          0.299 s      9.068 ms/forward
+[qwen38 timers]   qsa-attn           5.329 s    161.486 ms/forward
+[qwen38 timers]   ple                0.407 s     12.327 ms/forward
+[qwen38 timers]   lm-head            0.223 s      6.755 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read       14.078 s  14078.386 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     14.953 s  14952.505 ms/forward
+[qwen38 timers]   shared-expert      0.402 s    402.086 ms/forward
+[qwen38 timers]   resident-mm        1.182 s   1181.506 ms/forward
+[qwen38 timers]   deltanet           3.711 s   3711.016 ms/forward
+[qwen38 timers]   qsa-index          0.299 s    299.257 ms/forward
+[qwen38 timers]   qsa-attn           5.329 s   5329.022 ms/forward
+[qwen38 timers]   ple                0.325 s    325.399 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.663 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        2.883 s     90.081 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      2.952 s     92.256 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.571 s    111.588 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.081 s      2.543 ms/forward
+[qwen38 timers]   lm-head            0.213 s      6.664 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=52667 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=1532 resident-scales=0.00 MiB
+[qwen38 PLE I/O] rows=44000 reads=33612
+
+PEAK RSS: 9.26 GB
+Expert cache hit rate: 34.7% (hit=9330 miss=17559)
+Speed: 0.93 tok/s (35.6s for 33 tokens)
+[STATS] 880000 selections across 9213 distinct experts -> <tmp>/usage/res-b-r1-t0.coli_usage
+===== res-b-r1.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-c-r1: the harness measured 28.5 s of wall time, at most 9449 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 46 % free at least (every 2 s), 29532 MiB read from the SSD
+===== res-c-r1.err (sha256 1245abb4178ed2a5e763bf9edc12b66e47386e369da9a30acd131727bc3c7dd2)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.1s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.3s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+[qwen38] read-ahead: a layer of experts, 562 MiB, 4 readers
+
+TTFT: 17.85 s (time to first token)
+[qwen38 spec gate] run: T(1) 207.6 ms, rows 2:1.37 3:1.49, rho 0.21, acceptance by position 0.13 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/7 drafts in 6 verifies) | gate on, 10 declined, 3 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 16.19 s; 0 failed; 7804 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.75 s waited (2.74 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read        3.549 s    107.531 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      7.820 s    236.970 ms/forward
+[qwen38 timers]   shared-expert      0.382 s     11.591 ms/forward
+[qwen38 timers]   resident-mm        4.723 s    143.124 ms/forward
+[qwen38 timers]   deltanet           3.574 s    108.305 ms/forward
+[qwen38 timers]   qsa-index          0.313 s      9.499 ms/forward
+[qwen38 timers]   qsa-attn           5.293 s    160.397 ms/forward
+[qwen38 timers]   ple                0.409 s     12.405 ms/forward
+[qwen38 timers]   lm-head            0.227 s      6.885 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read        0.354 s    354.449 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      4.498 s   4497.765 ms/forward
+[qwen38 timers]   shared-expert      0.382 s    382.499 ms/forward
+[qwen38 timers]   resident-mm        1.044 s   1044.221 ms/forward
+[qwen38 timers]   deltanet           3.574 s   3574.076 ms/forward
+[qwen38 timers]   qsa-index          0.313 s    313.468 ms/forward
+[qwen38 timers]   qsa-attn           5.293 s   5293.098 ms/forward
+[qwen38 timers]   ple                0.328 s    328.068 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.668 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        3.194 s     99.815 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      3.322 s    103.820 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.679 s    114.965 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.081 s      2.540 ms/forward
+[qwen38 timers]   lm-head            0.218 s      6.798 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=10179 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=809 resident-scales=0.00 MiB
+[qwen38 read-ahead] ahead=9984 ahead-unused=988
+[qwen38 PLE I/O] rows=44048 reads=33660
+
+PEAK RSS: 9.23 GB
+Expert cache hit rate: 54.8% (hit=15016 miss=12366)
+Speed: 1.31 tok/s (25.3s for 33 tokens)
+[STATS] 880960 selections across 9217 distinct experts -> <tmp>/usage/res-c-r1-t0.coli_usage
+===== res-c-r1.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-b-r2: the harness measured 39.0 s of wall time, at most 9487 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 49 % free at least (every 2 s), 37602 MiB read from the SSD
+===== res-b-r2.err (sha256 ef4006bd6103009b3c917a423ece9c0f0e5cb273d32ae1a3301fed26c6917417)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.3s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+
+TTFT: 28.75 s (time to first token)
+[qwen38 spec gate] run: T(1) 203.2 ms, rows 2:1.35, rho 0.23, acceptance by position 0.17 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/4 drafts in 4 verifies) | gate on, 12 declined, 2 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 26.29 s; 0 failed; 5695 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.65 s waited (2.72 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read       16.929 s    513.010 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     17.921 s    543.058 ms/forward
+[qwen38 timers]   shared-expert      0.402 s     12.174 ms/forward
+[qwen38 timers]   resident-mm        4.770 s    144.559 ms/forward
+[qwen38 timers]   deltanet           3.718 s    112.667 ms/forward
+[qwen38 timers]   qsa-index          0.301 s      9.116 ms/forward
+[qwen38 timers]   qsa-attn           5.357 s    162.325 ms/forward
+[qwen38 timers]   ple                0.405 s     12.266 ms/forward
+[qwen38 timers]   lm-head            0.225 s      6.805 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read       14.053 s  14052.816 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     14.979 s  14978.695 ms/forward
+[qwen38 timers]   shared-expert      0.402 s    401.735 ms/forward
+[qwen38 timers]   resident-mm        1.192 s   1192.190 ms/forward
+[qwen38 timers]   deltanet           3.718 s   3718.021 ms/forward
+[qwen38 timers]   qsa-index          0.301 s    300.829 ms/forward
+[qwen38 timers]   qsa-attn           5.357 s   5356.729 ms/forward
+[qwen38 timers]   ple                0.325 s    325.201 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.749 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        2.877 s     89.891 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      2.942 s     91.944 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.578 s    111.821 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.080 s      2.486 ms/forward
+[qwen38 timers]   lm-head            0.215 s      6.713 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=52667 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=1532 resident-scales=0.00 MiB
+[qwen38 PLE I/O] rows=44000 reads=33612
+
+PEAK RSS: 9.27 GB
+Expert cache hit rate: 34.7% (hit=9330 miss=17559)
+Speed: 0.92 tok/s (35.7s for 33 tokens)
+[STATS] 880000 selections across 9213 distinct experts -> <tmp>/usage/res-b-r2-t0.coli_usage
+===== res-b-r2.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-c-r2: the harness measured 28.7 s of wall time, at most 9452 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 46 % free at least (every 2 s), 29510 MiB read from the SSD
+===== res-c-r2.err (sha256 c52198a6c2f1d1c680bdea76ce6640867166a75a138776a7ff288ae1defdb6af)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.2s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+[qwen38] read-ahead: a layer of experts, 562 MiB, 4 readers
+
+TTFT: 18.01 s (time to first token)
+[qwen38 spec gate] run: T(1) 208.8 ms, rows 2:1.37 3:1.44, rho 0.20, acceptance by position 0.13 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/7 drafts in 6 verifies) | gate on, 10 declined, 3 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 16.35 s; 0 failed; 7803 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.78 s waited (2.77 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read        3.523 s    106.743 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      7.926 s    240.190 ms/forward
+[qwen38 timers]   shared-expert      0.385 s     11.673 ms/forward
+[qwen38 timers]   resident-mm        4.756 s    144.135 ms/forward
+[qwen38 timers]   deltanet           3.585 s    108.643 ms/forward
+[qwen38 timers]   qsa-index          0.318 s      9.646 ms/forward
+[qwen38 timers]   qsa-attn           5.298 s    160.554 ms/forward
+[qwen38 timers]   ple                0.415 s     12.565 ms/forward
+[qwen38 timers]   lm-head            0.229 s      6.948 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read        0.350 s    349.809 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      4.635 s   4634.688 ms/forward
+[qwen38 timers]   shared-expert      0.385 s    385.218 ms/forward
+[qwen38 timers]   resident-mm        1.045 s   1044.954 ms/forward
+[qwen38 timers]   deltanet           3.585 s   3585.205 ms/forward
+[qwen38 timers]   qsa-index          0.318 s    318.324 ms/forward
+[qwen38 timers]   qsa-attn           5.298 s   5298.271 ms/forward
+[qwen38 timers]   ple                0.332 s    332.381 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.508 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        3.173 s     99.147 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      3.292 s    102.862 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.712 s    115.985 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.082 s      2.570 ms/forward
+[qwen38 timers]   lm-head            0.220 s      6.868 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=10179 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=809 resident-scales=0.00 MiB
+[qwen38 read-ahead] ahead=9984 ahead-unused=988
+[qwen38 PLE I/O] rows=44048 reads=33660
+
+PEAK RSS: 9.24 GB
+Expert cache hit rate: 54.8% (hit=15016 miss=12366)
+Speed: 1.30 tok/s (25.4s for 33 tokens)
+[STATS] 880960 selections across 9217 distinct experts -> <tmp>/usage/res-c-r2-t0.coli_usage
+===== res-c-r2.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-c-r3: the harness measured 28.5 s of wall time, at most 9453 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 45 % free at least (every 2 s), 29539 MiB read from the SSD
+===== res-c-r3.err (sha256 883909be7de21374f0a44b4a79b000eb693740a2b0aa98c04848bafc0e166a76)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.2s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+[qwen38] read-ahead: a layer of experts, 562 MiB, 4 readers
+
+TTFT: 17.88 s (time to first token)
+[qwen38 spec gate] run: T(1) 207.4 ms, rows 2:1.37 3:1.44, rho 0.20, acceptance by position 0.13 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/7 drafts in 6 verifies) | gate on, 10 declined, 3 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 16.21 s; 0 failed; 7801 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.77 s waited (2.77 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read        3.516 s    106.531 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      7.791 s    236.086 ms/forward
+[qwen38 timers]   shared-expert      0.382 s     11.578 ms/forward
+[qwen38 timers]   resident-mm        4.748 s    143.892 ms/forward
+[qwen38 timers]   deltanet           3.575 s    108.340 ms/forward
+[qwen38 timers]   qsa-index          0.317 s      9.594 ms/forward
+[qwen38 timers]   qsa-attn           5.285 s    160.148 ms/forward
+[qwen38 timers]   ple                0.413 s     12.504 ms/forward
+[qwen38 timers]   lm-head            0.228 s      6.912 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read        0.360 s    360.164 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      4.526 s   4525.610 ms/forward
+[qwen38 timers]   shared-expert      0.382 s    382.082 ms/forward
+[qwen38 timers]   resident-mm        1.045 s   1045.389 ms/forward
+[qwen38 timers]   deltanet           3.575 s   3575.231 ms/forward
+[qwen38 timers]   qsa-index          0.317 s    316.618 ms/forward
+[qwen38 timers]   qsa-attn           5.285 s   5284.899 ms/forward
+[qwen38 timers]   ple                0.331 s    331.138 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.808 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        3.155 s     98.605 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      3.265 s    102.038 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.703 s    115.720 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.081 s      2.546 ms/forward
+[qwen38 timers]   lm-head            0.218 s      6.822 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=10179 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=809 resident-scales=0.00 MiB
+[qwen38 read-ahead] ahead=9984 ahead-unused=988
+[qwen38 PLE I/O] rows=44048 reads=33660
+
+PEAK RSS: 9.24 GB
+Expert cache hit rate: 54.8% (hit=15016 miss=12366)
+Speed: 1.31 tok/s (25.3s for 33 tokens)
+[STATS] 880960 selections across 9217 distinct experts -> <tmp>/usage/res-c-r3-t0.coli_usage
+===== res-c-r3.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== res-b-r3: the harness measured 39.0 s of wall time, at most 9487 MiB of RSS and 0 swap-outs (16 KiB pages), memory pressure level 1 at most and 49 % free at least (every 2 s), 37408 MiB read from the SSD
+===== res-b-r3.err (sha256 f8ceb30a2027cc7d3cc03bb333db82035cbb02b6ffd7a9db8e03f8814606a926)
+[gguf] ~/prove-modelli/modelli/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 2 file(s), 912 tensors, read in place (native ggml types, no conversion)
+[gguf] mmproj ~/prove-modelli/modelli/Qwen4-35B-A3B/mmproj-F16.gguf: 334 tensors
+== Qwen3.8-Flash-Next native text engine | cache=40/layer | CPU ==
+[tok] loaded 248320 base pieces + 33 added tokens (max id 248319) from ~/prove-modelli/colibri/modelli/qwen4-dev/tokenizer.json
+[enc] prompt tokens: 2714 | generating 33 new tokens
+[qwen38] vision tower (mmproj): 27 blocks, hidden 1152, 16 heads, patch 16, merge 2
+[qwen38] native text weights: prefix=model, 40 layers, PLE=1, cache=40/layer, FP8=native, BF16=native (resident matrices 4.37 GiB)
+[gguf] the MTP head's 27 tensors (blk.40.*) stay unread: it is not attached
+[qwen38] trunk: 10 matrices int8 on the CPU (0.01 GiB, 0.02 GiB of BF16 released) in 0.0s; Q38_TRUNK_CPU_INT8=0 keeps BF16
+[qwen38] routed experts: GGUF IQ4_XS/IQ4_XS/Q5_K (layer 0), 1.75 MiB per expert; cache 40/layer
+resident weights loaded in 2.2s | RSS after load: 5.49 GB
+Generated (33 new tokens):
+Text : [metal] qwen38: Apple M4, the prompt's GGUF matrix products and routed experts on the GPU (COLI_METAL=0 keeps them on the CPU)
+
+TTFT: 28.78 s (time to first token)
+[qwen38 spec gate] run: T(1) 205.9 ms, rows 2:1.34, rho 0.23, acceptance by position 0.17 0.50 0.50 0.50 0.50
+[qwen38 lookup] run: 1.00 tokens/forward (32 forwards per 32 tokens) | acceptance 0.0% (0/4 drafts in 4 verifies) | gate on, 12 declined, 2 probes
+[metal] qwen38: 157 matrix products and 841 expert batches (16058 experts) on the GPU, 80 shared experts, 113 hyper-connection reads, 60 DeltaNet layers, 0 DeltaNet and 10 attention chunks, 26.29 s; 0 failed; 5696 weight views
+[metal] qwen38: decode on the GPU: 1280 layers in 1344 command buffers, 3.65 s waited (2.71 s on the GPU); 0 layers routed on the GPU, 320 attention layers' QSA on the GPU
+[qwen38 timers] total: 33 forwards
+[qwen38 timers]   expert-read       16.981 s    514.582 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     18.006 s    545.630 ms/forward
+[qwen38 timers]   shared-expert      0.401 s     12.141 ms/forward
+[qwen38 timers]   resident-mm        4.764 s    144.371 ms/forward
+[qwen38 timers]   deltanet           3.703 s    112.223 ms/forward
+[qwen38 timers]   qsa-index          0.300 s      9.097 ms/forward
+[qwen38 timers]   qsa-attn           5.344 s    161.929 ms/forward
+[qwen38 timers]   ple                0.403 s     12.218 ms/forward
+[qwen38 timers]   lm-head            0.224 s      6.793 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] prefill: 1 forwards
+[qwen38 timers]   expert-read       14.080 s  14080.350 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert     15.038 s  15037.702 ms/forward
+[qwen38 timers]   shared-expert      0.401 s    400.660 ms/forward
+[qwen38 timers]   resident-mm        1.185 s   1185.472 ms/forward
+[qwen38 timers]   deltanet           3.703 s   3703.344 ms/forward
+[qwen38 timers]   qsa-index          0.300 s    300.195 ms/forward
+[qwen38 timers]   qsa-attn           5.344 s   5343.641 ms/forward
+[qwen38 timers]   ple                0.321 s    321.331 ms/forward
+[qwen38 timers]   lm-head            0.010 s      9.739 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 timers] decode: 32 forwards
+[qwen38 timers]   expert-read        2.901 s     90.651 ms/forward
+[qwen38 timers]   fp8-expand         0.000 s      0.000 ms/forward
+[qwen38 timers]   routed-expert      2.968 s     92.753 ms/forward
+[qwen38 timers]   shared-expert      0.000 s      0.000 ms/forward
+[qwen38 timers]   resident-mm        3.579 s    111.836 ms/forward
+[qwen38 timers]   deltanet           0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-index          0.000 s      0.000 ms/forward
+[qwen38 timers]   qsa-attn           0.000 s      0.000 ms/forward
+[qwen38 timers]   ple                0.082 s      2.558 ms/forward
+[qwen38 timers]   lm-head            0.214 s      6.701 ms/forward
+[qwen38 timers]   dn-recur           0.000 s      0.000 ms/forward
+[qwen38 timers]   dn-snap            0.000 s      0.000 ms/forward
+[qwen38 timers]   lm-draft           0.000 s      0.000 ms/forward
+[qwen38 timers] architecture phases overlap resident-mm; expert-read is disk service and fp8-expand is synchronous miss work
+[qwen38 expert I/O] weight-ranges=52667 scale-ranges=0 coalesced-gate-up=0 prefetched=0 parallel-batches=1532 resident-scales=0.00 MiB
+[qwen38 PLE I/O] rows=44000 reads=33612
+
+PEAK RSS: 9.26 GB
+Expert cache hit rate: 34.7% (hit=9330 miss=17559)
+Speed: 0.92 tok/s (35.7s for 33 tokens)
+[STATS] 880000 selections across 9213 distinct experts -> <tmp>/usage/res-b-r3-t0.coli_usage
+===== res-b-r3.out (sha256 126fdec76a5ac30575ccb39f8e334d5ffcc9c50c32a6a996dab70055f59dc3d5)
+…
+</p>
+</details>
+
+<details>
+<summary><b>Un modello che hai già</b></summary>
+
+```bash
+===== summary
+b (the default) prompt tok/s: 94.7, 94.4, 94.3; median 94.4
+b (the default) TTFT s: 28.66, 28.75, 28.78; median 28.75
+b (the default) decode tok/s (32 tokens): 4.611, 4.604, 4.624; median 4.611
+b (the default) request s (prompt + 33 tokens): 35.6, 35.7, 35.7; median 35.7
+b (the default) peak RSS GB: 9.26, 9.27, 9.26; median 9.26
+c (Q38_METAL_AHEAD=1) prompt tok/s: 152.04, 150.69, 151.79; median 151.79
+c (Q38_METAL_AHEAD=1) TTFT s: 17.85, 18.01, 17.88; median 17.88
+c (Q38_METAL_AHEAD=1) decode tok/s (32 tokens): 4.295, 4.33, 4.313; median 4.313
+c (Q38_METAL_AHEAD=1) request s (prompt + 33 tokens): 25.3, 25.4, 25.3; median 25.3
+c (Q38_METAL_AHEAD=1) peak RSS GB: 9.23, 9.24, 9.24; median 9.24

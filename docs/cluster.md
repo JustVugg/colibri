@@ -64,6 +64,19 @@ without closing is noticed by TCP keepalive in about two deadlines. Raise the
 deadline for a worker whose disk needs more than two minutes per prefill
 chunk.
 
+The `colibri` and `deepseek_v41` workers and coordinators have the same
+deadline as `CLUSTER_TIMEOUT` (seconds, default 120): a message that stops
+making progress, or a worker's reply that does not come, is an error instead of
+a wait without end, and a peer that vanished is noticed by TCP keepalive. Their
+coordinators speak first only with their first request (v1), which can come
+long after they connect, so a worker gives no client a deadline to speak:
+instead a connection that has sent nothing yet gives way to the next one that
+connects, and a client that connects and says nothing no longer keeps the
+worker from its coordinator. `CLUSTER_WORKER_BIND` sets their listening address
+too. A v2 request's items (rows named by their index in the batch) together ask
+for at most the batch's rows times the model's top-k plus one, what a batch
+routes, as each item's rows are copied out of it.
+
 ## Registration token
 
 Registration is open by default, and `--host 0.0.0.0` (above) lets any host that can reach the

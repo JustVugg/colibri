@@ -17,11 +17,19 @@ COLI_SETUP_HOME):
                         `coli status` and the MCP server while a setup runs)
     logs/serve.log      the server's output when started in the background
     logs/install.log    the output of a background install (MCP)
+    logs/install-sycl.log  the commands that installed what the SYCL backend needs, and
+                        their output (setup_sycl.run_install)
+    logs/check-sycl.log the engine's first forward on the Intel card (the Level Zero checks)
     runtime/            a prebuilt release, when there is no compiler
 
-It installs nothing system-wide. When a package is missing it prints the exact
-command for this system and lets the user run it.
+It installs nothing system-wide by itself. When a package is missing it prints the
+exact command for this system and lets the user run it. The one exception is the
+SYCL backend's (an Intel card): there the setup shows what it would install and
+from where, and runs those commands only after the user says yes at the terminal,
+or under `coli setup --install`; `--yes` alone never installs anything.
 """
+import getpass
+import platform
 import http.client
 import json
 import os
@@ -48,8 +56,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import setup_catalog  # noqa: E402
+import setup_components  # noqa: E402
 import setup_download  # noqa: E402
 import setup_hw  # noqa: E402
+import setup_sycl  # noqa: E402
 from family_registry import family_by_id  # noqa: E402
 
 GB = 1_000_000_000
@@ -371,6 +381,13 @@ def toolchain(here=None):
     tc["cuda_version"], tc["cuda_archs"] = None, None
     if tc["nvcc"]:
         tc.update(cuda_toolkit(tc["nvcc"]))
+    # The SYCL backend (SYCL=1, Linux only): the oneAPI compiler and the Level Zero runtime
+    # (setup_sycl.toolchain_info). choose_backend asks setup_sycl.needs_for what is missing.
+    tc["can_build_sycl"], tc["sycl_runtime"] = False, False
+    if sys.platform.startswith("linux"):
+        tc.update(setup_sycl.toolchain_info())
+        tc["can_build_sycl"] = bool(tc["can_build"] and tc.get("icpx") and tc.get("cxx"))
+        tc["sycl_runtime"] = bool(tc.get("ze_loader") and tc.get("ze_gpu") and tc.get("hwloc"))
     return tc
 
 
@@ -410,7 +427,8 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
+                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage; "
+                           "nemochonk_cuda.dll and nemochonk)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -458,6 +476,16 @@ def package_hint(kinds, os_info=None, platform_name=None):
 #: on an integrated GPU the other engines stay on the CPU unless asked
 #: (--backend vulkan). A discrete GPU, with its own VRAM, runs Vulkan for every one.
 VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
+#: The engines with no Vulkan path yet: CUDA on an NVIDIA card, else the CPU. Without this the
+#: setup would build them with VK=1 and announce a Vulkan GPU the engine never uses.
+NO_VULKAN_ENGINES = frozenset({"nemochonk", "qwen3_asr"})
+
+
+def _backend_label(decision):
+    """the backend as the Engine line says it: a qwen38 CPU build on Apple Silicon is built with
+    Metal (the make arguments add METAL=1), so it says METAL"""
+    b = decision["backend"].upper()
+    return "METAL" if b == "CPU" and str(decision.get("reason", "")).startswith("Apple GPU") else b
 
 #: The engines with a CUDA path on Linux, and what their CUDA build needs, read
 #: from the code (tests/test_setup_flow.py, CudaEngineTable, checks each entry
@@ -496,10 +524,14 @@ CUDA_ENGINES = {
     "kimi": {"object": "backend_cuda.o"},
     "glm53": {"object": "backend_cuda.o"},
     "deepseek_v41": {"object": "backend_cuda.o"},
+    "hy4_flash": {"object": "backend_cuda.o"},
+    "ergo": {"object": "backend_cuda.o"},
     "mimo": {"object": "backend_cuda.o"},
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
     "laya": {"object": "backend_cuda.o"},
+    # its own kernels: the prompt's indexer and attention on fp8 and f16 tensor cores (sm_89 and newer)
+    "nemochonk": {"object": "nemochonk_cuda.o", "min_compute": 89},
     "gliner_decide": {"object": "backend_cuda.o"},
     "qwen_image": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
@@ -507,8 +539,116 @@ CUDA_ENGINES = {
 }
 
 #: How a backend is named in a sentence: "the CUDA build", "using the CPU".
-BACKEND_NAME = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "CPU"}
-USING = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "the CPU"}
+BACKEND_NAME = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "CPU", "sycl": "SYCL"}
+USING = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "the CPU", "sycl": "the SYCL backend"}
+
+#: The engines with a SYCL path (SYCL=1, an Intel card): the ones whose Makefile link rule takes
+#: $(CUDA_OBJ), which under SYCL=1 is the sycl/ objects (c/sycl/README.md). Not olmoe, laya and
+#: gliner_decide (their rule takes $(CHAIN_CUDA_OBJ), the filter of backend_cuda.o / cuda_chain.o /
+#: backend_loader.o, which is empty under SYCL=1: they would get -lsycl and no backend), not inkling
+#: and deepseek_v4 (their GPU backends are their own: backend_cuda_ink.o, backend_cuda_dsv4.o), and not
+#: hy4_flash: its rule takes $(CUDA_OBJ), but it calls coli_cuda_hy4_attention, which nothing under
+#: c/sycl defines (the link fails). tests.test_setup_flow pins this set against the Makefile.
+SYCL_ENGINES = frozenset({"qwen36", "qwen38", "glm", "kimi", "glm53", "deepseek_v41", "ergo", "mimo",
+                          "qwen_image"})
+#: The engines the Makefile's link rule gives $(CUDA_OBJ) but the SYCL backend cannot serve (the test's list)
+SYCL_UNDEFINED_SYMBOLS = frozenset({"hy4_flash"})
+#: The engines the setup gives the SYCL backend by itself (--backend auto): the ones measured on
+#: an Intel card. Qwen3.6 is qualified on a Data Center GPU Max and has its Arc Pro B60 defaults
+#: (c/sycl/README.md, "Model qualification on PVC" and "B60 Qwen3.6 defaults"); the qwen36 engine
+#: runs the other models of its family the same way. Every other engine of SYCL_ENGINES builds
+#: and runs with --backend sycl.
+SYCL_MEASURED = frozenset({"qwen36"})
+#: The family names the build's SYCL_DEVICES takes (ocloc's), as a sentence says them
+INTEL_FAMILY_WORDS = {"bmg": "Battlemage", "pvc": "Data Center GPU Max"}
+
+
+def intel_name(card):
+    """The card as a sentence names it: "Intel Arc Pro B60"."""
+    name = card.get("name") or "GPU"
+    return name if name.lower().startswith("intel") else f"Intel {name}"
+
+
+def parse_gpus(value):
+    """`coli setup --gpu`: "auto", or the cards' numbers ("1", "0,1") as coli-sycl-list and
+    `coli run --gpu` number them. Returns the text, checked."""
+    value = (value or "auto").strip()
+    if value == "auto":
+        return value
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or not all(re.fullmatch(r"[0-9]+", part) for part in parts) or len(set(parts)) != len(parts):
+        raise SetupError(f"--gpu {value}: auto, or the cards' numbers such as 1 or 0,1 "
+                         "(the numbers `coli-sycl-list` and `coli run --gpu` use)")
+    return ",".join(parts)
+
+
+def sycl_cards(intel, gpus="auto"):
+    """The Intel cards the SYCL backend runs on: those `gpus` names (parse_gpus; numbered as
+    setup_hw numbers them, PCI order, which is coli-sycl-list's), else every card with a kernel
+    driver bound, the integrated ones left out where there is a discrete one."""
+    intel = list(intel or [])
+    if gpus and gpus != "auto":
+        wanted = [int(part) for part in gpus.split(",")]
+        return [card for index in wanted for card in intel if card.get("index") == index]
+    bound = [card for card in intel if card.get("driver")]
+    discrete = [card for card in bound if not card.get("integrated")]
+    return discrete or bound
+
+
+def sycl_make_args(cards):
+    """The make variables of a SYCL build for these cards: the families to compile the kernels
+    for ahead of time (SYCL_DEVICES, ocloc's names), or SPIR-V alone (SYCL_TARGETS=spir64, which
+    the driver compiles at first use) when no card is of a family the build knows."""
+    families = sorted({card["family"] for card in cards if card.get("family")})
+    return [f"SYCL_DEVICES={','.join(families)}"] if families else ["SYCL_TARGETS=spir64"]
+
+
+def _sycl_reason(cards, tc):
+    card = cards[0]
+    family = INTEL_FAMILY_WORDS.get(card.get("family"))
+    detail = ", ".join(p for p in (family, f"card {card.get('index')}") if p)
+    more = f" and {len(cards) - 1} more" if len(cards) > 1 else ""
+    compiler = f"the oneAPI {tc['icpx_version']} compiler" if tc.get("icpx_version") else "the oneAPI compiler"
+    return f"{intel_name(card)} ({detail}){more} with {compiler} and Level Zero"
+
+
+def sycl_problem(cards, family, tc, hw):
+    """Why the SYCL backend cannot be built and run here for these cards, as
+    {"why": ...} (nothing to install would change it), {"plan": ..., "needs": ..., "groups": ...}
+    (setup_sycl.install_plan: what to install first), or None when it can now."""
+    if not cards:
+        return {"why": "no Intel card with a kernel driver bound (the xe driver, in Linux 6.12 and "
+                       "newer for the Arc B-series; lspci -k shows which driver a card has)"}
+    unbound = [card for card in cards if not card.get("driver")]
+    if unbound:
+        return {"why": f"no kernel driver is bound to the {intel_name(unbound[0])} "
+                       f"({unbound[0].get('pci_address')}): the xe driver comes with Linux 6.12 and newer "
+                       "(lspci -k shows the card's driver)"}
+    if not tc.get("source_checkout"):
+        return {"why": "the SYCL backend is built from a source checkout (git clone "
+                       "https://github.com/JustVugg/colibri), and this one is a release's"}
+    needs, groups = setup_sycl.needs_for(cards, tc)
+    if not needs and not groups:
+        return None
+    os_info = hw.get("os") or {}
+    try:
+        user = getpass.getuser()
+    except Exception:       # no name for this uid: the group step is left out
+        user = None
+    plan = setup_sycl.install_plan(needs, os_info, distro_kind(os_info), groups=groups, user=user,
+                                   root=hasattr(os, "geteuid") and os.geteuid() == 0)
+    return {"plan": plan, "needs": needs, "groups": groups}
+
+
+def sycl_hint(plan):
+    """A plan as the one line the setup prints when it was not installed"""
+    parts = []
+    if plan["steps"]:
+        parts.append("run  " + " && ".join(step["show"] for step in plan["steps"]))
+    parts += plan["manual"]
+    if plan["relogin"]:
+        parts.append("log in again (a new group counts from the next login)")
+    return " ; ".join(parts + ["then rerun `coli setup`"])
 
 
 def cuda_problem(cards, family, tc):
@@ -569,12 +709,19 @@ def nvidia_name(card):
     return name if name.upper().startswith("NVIDIA") else f"NVIDIA {name}"
 
 
-def choose_backend(hw, family, tc, requested="auto", exclude=()):
+def choose_backend(hw, family, tc, requested="auto", exclude=(), gpus="auto"):
     """Which build to run the model with, and why.
 
     CUDA first for an NVIDIA card when this engine has a CUDA path (CUDA_ENGINES)
     and the toolkit here builds for every card (cuda_problem); its VRAM expert
-    tier is the measured fast path. Else Vulkan when a Vulkan GPU answered and
+    tier is the measured fast path. Then the SYCL backend for an Intel card (Linux,
+    setup_hw's gpu.intel, the cards `gpus` names) when the oneAPI compiler and the
+    Level Zero runtime are here (sycl_problem): by itself for the engines measured
+    on one (SYCL_MEASURED) on a card of a family the build knows (bmg, pvc), for
+    every engine of SYCL_ENGINES with --backend sycl. When something is missing the
+    decision carries "sycl_install", the plan cmd_setup offers to run
+    (offer_sycl_install), and goes on down the chain; --backend sycl stops there
+    instead, for the offer. Else Vulkan when a Vulkan GPU answered and
     the build has its headers and glslc, or a Vulkan engine needs no build (a
     release archive's, prebuilt_vulkan); else the CPU. On an integrated GPU,
     Vulkan only for the engines measured faster there (VULKAN_IGPU_MEASURED)
@@ -587,10 +734,14 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
     backends whose build already failed (resolve_with_fallback)."""
     gpu = hw.get("gpu") or {}
     vk, nvidia = gpu.get("vulkan"), gpu.get("nvidia") or []
+    intel = gpu.get("intel") or []
     decision = {"backend": "cpu", "reason": "", "missing": [], "gpu": None}
     if requested == "cpu":
         decision["reason"] = "CPU only, as requested"
         return decision
+    if requested == "vulkan" and family.id in NO_VULKAN_ENGINES:
+        raise SetupError(f"--backend vulkan: {family.display_name} has no Vulkan path yet; "
+                         "run with --backend auto (CUDA on an NVIDIA card, else the CPU)")
     cuda_engine = family.id in CUDA_ENGINES and host_os().startswith("linux")
     win_cuda = host_os() == "win32" and family.id in WINDOWS_CUDA_ENGINES
     blocked = None
@@ -601,7 +752,7 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
             sm = setup_hw.compute_cap_sm(card.get("compute_cap"))
             if requested == "cuda" or (sm is not None and sm >= WINDOWS_CUDA_FLOOR):
                 detail = f" (compute {card['compute_cap']})" if card.get("compute_cap") else ""
-                where = "coli_cuda.dll beside the engine" if here else \
+                where = f"{windows_cuda_dll(family.id)} beside the engine" if here else \
                     f"the release's CUDA backend ({RELEASE_CUDA_WIN32})"
                 decision.update(backend="cuda", gpu=card["name"],
                                 reason=f"{nvidia_name(card)}{detail} with {where}")
@@ -646,14 +797,64 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
             text += f"; {blocked['fix']} for the CUDA path"
         return text
 
-    if (vk and vk.get("type") == "integrated" and requested in ("auto", "cuda")
+    sycl_note = None
+    if requested == "sycl" and "sycl" not in exclude:
+        if not host_os().startswith("linux"):
+            raise SetupError("--backend sycl: the SYCL backend builds on Linux only; "
+                             "run with --backend auto to see what this machine can use")
+        if not intel:
+            raise SetupError("--backend sycl: no Intel GPU on the PCI bus; "
+                             "run with --backend auto to see what this machine can use")
+        if family.id not in SYCL_ENGINES:
+            raise SetupError(f"--backend sycl: {family.display_name} has no SYCL path; "
+                             "run with --backend auto to use Vulkan or the CPU")
+    if intel and requested in ("auto", "sycl") and "sycl" not in exclude and host_os().startswith("linux"):
+        cards = sycl_cards(intel, gpus)
+        if requested == "sycl" and not cards and gpus != "auto":
+            raise SetupError(f"--backend sycl --gpu {gpus}: no such Intel card (setup_hw numbers them "
+                             f"0 to {len(intel) - 1}, in PCI order)")
+        known = [card for card in cards if card.get("family")]
+        if requested == "auto" and not cards:
+            sycl_note = sycl_problem(cards, family, tc, hw)["why"]
+        elif requested == "auto" and family.id not in SYCL_ENGINES:
+            sycl_note = f"{family.display_name} has no SYCL path"
+        elif requested == "auto" and family.id not in SYCL_MEASURED:
+            sycl_note = (f"{family.display_name} was not measured on the SYCL backend "
+                         "(--backend sycl builds it anyway)")
+        elif requested == "auto" and not known:
+            sycl_note = (f"the {intel_name(cards[0]) if cards else 'Intel GPU'} is not of a family the SYCL "
+                         "build compiles for ahead of time (--backend sycl builds it as SPIR-V)")
+        else:
+            problem = sycl_problem(cards, family, tc, hw)
+            if problem is None:
+                decision.update(backend="sycl", gpu=intel_name(cards[0]),
+                                reason=because("the SYCL backend", _sycl_reason(cards, tc)),
+                                make_args=sycl_make_args(cards), intel=cards)
+                return decision
+            if "plan" in problem:
+                decision["sycl_install"] = dict(problem, cards=cards)
+                if requested == "sycl":
+                    decision["reason"] = "the SYCL backend, once what it needs is installed"
+                    return decision
+            elif requested == "sycl":
+                raise SetupError(f"--backend sycl: {problem['why']}")
+            else:
+                sycl_note = problem["why"]
+    if sycl_note:
+        decision["notes"] = [f"Intel card: {sycl_note}"]
+
+    if vk and family.id in NO_VULKAN_ENGINES:
+        decision["reason"] = because("the CPU", f"{family.display_name} has no Vulkan path yet, "
+                                                f"so the {vk['name']} is not used: the engine runs on the CPU")
+        return decision
+    if (vk and vk.get("type") == "integrated" and requested in ("auto", "cuda", "sycl")
             and family.id not in VULKAN_IGPU_MEASURED):
         igpu = (f"{vk['name']} is an integrated GPU, which shares the CPU's RAM, "
                 f"and {family.display_name} was not measured faster on one: "
                 "the engine runs on the CPU (--backend vulkan uses the GPU anyway)")
         decision["reason"] = igpu if blocked is None else f"{because('the CPU', '')}. {igpu}"
         return decision
-    if vk and requested in ("auto", "vulkan", "cuda") and "vulkan" not in exclude:
+    if vk and requested in ("auto", "vulkan", "cuda", "sycl") and "vulkan" not in exclude:
         if tc.get("can_build_vulkan") or prebuilt_vulkan(family, tc):
             kind = vk.get("type")
             decision.update(backend="vulkan", gpu=vk["name"],
@@ -666,8 +867,14 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
         # run under a Vulkan setup would look like a GPU one (#2846).
         raise SetupError(f"--backend vulkan: no Vulkan device answered{_no_vulkan_detail(nvidia)}; "
                          "run with --backend auto to see what this machine can use")
-    if not vk and not nvidia:
+    if not vk and not nvidia and host_os() == "darwin" and platform.machine() == "arm64" and family.id == "qwen38":
+        decision["reason"] = "Apple GPU, unified memory; COLI_METAL=0 keeps the CPU"
+    elif not vk and not nvidia and not intel:
         decision["reason"] = "no GPU found: the engine runs on the CPU"
+    elif intel and not vk and not nvidia and not decision["missing"] and not decision.get("sycl_install"):
+        decision["reason"] = (f"{intel_name(intel[0])} found, but "
+                              + ("its SYCL build failed" if "sycl" in exclude else (sycl_note or "the SYCL backend cannot run it here"))
+                              + ": the engine runs on the CPU")
     elif nvidia and blocked is None and not decision["missing"]:
         # An NVIDIA card with no path to it and nothing to install that would open one:
         # say which card and why, and the setup asks before the download (#2846).
@@ -737,19 +944,24 @@ def binary_links(path, needles):
 
 def binary_backends(path):
     """The GPU backends the binary was built with: none for a CPU build; a Windows
-    release engine can have both (CUDA through coli_cuda.dll, Vulkan)."""
+    release engine can have both (CUDA through coli_cuda.dll, or nemochonk_cuda.dll for nemochonk, Vulkan)."""
     found = set()
-    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"libamdhip64")):
+    # libcuda.so.1: the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package) opens the driver by name
+    # coli_hip.dll: a Windows engine built with HIP_DLL=1, the CUDA path compiled for a Radeon (backend_loader.c)
+    if binary_links(path, (b"libcudart", b"coli_cuda.dll", b"nemochonk_cuda.dll", b"libamdhip64", b"libcuda.so.1",
+                           b"coli_hip.dll")):
         found.add("cuda")
+    if binary_links(path, (b"libsycl.so",)):
+        found.add("sycl")       # SYCL=1: the Intel GPU build (it links the oneAPI runtime)
     if binary_links(path, (b"libvulkan.so", b"vulkan-1.dll", b"libvulkan.1.dylib")):
         found.add("vulkan")
     return found
 
 
 def binary_backend(path):
-    """The kind of build the binary is, which a rebuild keeps: CUDA before Vulkan."""
+    """The kind of build the binary is, which a rebuild keeps: CUDA, then SYCL, then Vulkan."""
     found = binary_backends(path)
-    return "cuda" if "cuda" in found else "vulkan" if "vulkan" in found else "cpu"
+    return next((b for b in ("cuda", "sycl", "vulkan") if b in found), "cpu")
 
 
 def prebuilt_runs(family, backend, directory=None):
@@ -762,7 +974,7 @@ def prebuilt_runs(family, backend, directory=None):
     if backend == "vulkan":
         return os.path.isfile(os.path.join(os.path.dirname(path), "shaders", "qmatmul.spv"))
     if backend == "cuda" and host_os() == "win32":   # the engine loads its backend at run time
-        return os.path.isfile(os.path.join(os.path.dirname(path), "coli_cuda.dll"))
+        return os.path.isfile(os.path.join(os.path.dirname(path), windows_gpu_dll(path, family.id)))
     return True
 
 
@@ -771,19 +983,39 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
 #: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
-#: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
-#: and newer plus compute_120 PTX.
-WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide", "qwen_image")
-WINDOWS_CUDA_FLOOR = 80
+#: ink_ops table); nemochonk's kernels are a DLL of their own too, nemochonk_cuda.dll
+#: (windows_cuda_dll), in the same package. And the oldest card the DLLs run on:
+#: CUDA_ARCH=portable is SASS for sm_75 and newer plus compute_120 PTX.
+WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",
+                        "olmoe", "laya", "gliner_decide", "qwen_image", "nemochonk")
+WINDOWS_CUDA_FLOOR = 75
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
-#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, and v2.2.0's no
-#: qwenimage.exe. With such a release the engine stays on Vulkan.
+#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, v2.2.0's no
+#: qwenimage.exe, v2.4.0's no ergo.exe, hy4_flash.exe and nemochonk.exe. With such a release the engine
+#: stays on Vulkan (nemochonk, which has no Vulkan path, on the CPU).
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
                       "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
-                      "qwen_image": "2.2.0"}
+                      "qwen_image": "2.2.0", "ergo": "2.4.0", "hy4_flash": "2.4.0",
+                      "nemochonk": "2.4.0"}
+
+
+def windows_cuda_dll(family_id):
+    """The library a Windows CUDA engine loads beside it at run time: coli_cuda.dll (backend_loader.c), but
+    nemochonk's own kernels from nemochonk_cuda.dll (nemochonk.c's nc_gpu_load)."""
+    return "nemochonk_cuda.dll" if family_id == "nemochonk" else "coli_cuda.dll"
+
+
+def windows_gpu_dll(engine, family_id):
+    """The library this Windows engine loads at run time, by the name compiled into it (doctor.windows_backend_dll):
+    coli_hip.dll for a HIP_DLL=1 build, else windows_cuda_dll's."""
+    try:
+        with open(engine, "rb") as handle:
+            image = handle.read()
+    except OSError:
+        image = b""
+    return "coli_hip.dll" if b"coli_hip.dll" in image else windows_cuda_dll(family_id)
 
 
 def prebuilt_vulkan(family, tc):
@@ -827,6 +1059,10 @@ def engine_path(directory, family):
 #: CUDA experts upload every routed expert at every call) and Inkling (its CUDA backend
 #: leaves the routed experts on the CPU)
 CUDA_WITH_VULKAN = ("qwen36", "qwen38", "glm", "kimi", "inkling", "deepseek_v4", "glm53", "deepseek_v41", "mimo")
+#: Built beside a SYCL engine: coli-sycl-list, the cards as the SYCL runtime sees them (no device
+#: opened), which the planner and the setup's Level Zero checks read, and test_sycl_hello, the
+#: checks' kernel on each card (setup_sycl.level_zero_checks)
+SYCL_EXTRA_TARGETS = ("coli-sycl-list", "sycl/tests/test_sycl_hello")
 
 
 def make_command(family, backend, tc, make_args=()):
@@ -838,6 +1074,14 @@ def make_command(family, backend, tc, make_args=()):
     args = [target, f"ARCH={os.environ.get('ARCH') or 'native'}"]
     if backend == "vulkan":
         args.append("VK=1")
+    elif backend == "sycl":
+        # The Intel card's build: icpx compiles the SYCL units, gcc the engine, in oneAPI's
+        # environment (setup_sycl.build_environment: setvars.sh read for make, nothing for the
+        # user to source), with what the setup's Level Zero checks run (SYCL_EXTRA_TARGETS). The
+        # SYCL_DEVICES or SYCL_TARGETS of sycl_make_args come in make_args.
+        args += ["SYCL=1"] + list(SYCL_EXTRA_TARGETS)
+        args += list(make_args)
+        return [tc.get("make") or "make", "-C", HERE] + args, HERE, setup_sycl.build_environment(tc)
     elif backend == "cuda":
         args.append("CUDA=1")
         # Vulkan too where it builds, for the engines that run on it when their CUDA path
@@ -847,6 +1091,11 @@ def make_command(family, backend, tc, make_args=()):
             args.append("VK=1")
         if not any(arg.startswith("CUDA_ARCH=") for arg in make_args):
             args.append(f"CUDA_ARCH={os.environ.get('CUDA_ARCH') or 'native'}")
+    # qwen38 on Apple Silicon: built with its Metal layer (the prompt's matrix products and routed
+    # experts on the GPU, docs/qwen38.md; COLI_METAL=0 at run time keeps the CPU), so that a
+    # refresh keeps it instead of rebuilding a CPU engine over it
+    if family.id == "qwen38" and host_os() == "darwin" and platform.machine() == "arm64" and backend == "cpu":
+        args.append("METAL=1")
     args += list(make_args)
     if host_os() == "win32" and tc.get("msys2"):
         bash = os.path.join(tc["msys2"], "usr", "bin", "bash.exe")
@@ -875,7 +1124,8 @@ def build_engine(family, backend, tc, out=print, make_args=(), update=False):
     """make the engine; `update` for one already here (refresh_engine), where make
     redoes only what changed since it was built."""
     cmd, cwd, env = make_command(family, backend, tc, make_args)
-    shown = [a for a in cmd if a == family.build_target or re.match(r"^[A-Z_]+=", a)]
+    shown = [a for a in cmd if a == family.build_target or re.match(r"^[A-Z_]+=", a)
+             or (backend == "sycl" and a in SYCL_EXTRA_TARGETS)]
     log_file = log_path(build_log_name(backend))
     if update:
         out(f"  updating: make {' '.join(shown)}  (only what changed since the last build; "
@@ -1178,7 +1428,8 @@ def seed_expert_profile(entry, model_dir, out=print):
         "loads first); your own use extends it")
     return True
 # What the toolchain needs to build each kind of engine (toolchain()).
-CAN_BUILD = {"cpu": "can_build", "vulkan": "can_build_vulkan", "cuda": "can_build_cuda"}
+CAN_BUILD = {"cpu": "can_build", "vulkan": "can_build_vulkan", "cuda": "can_build_cuda",
+             "sycl": "can_build_sycl"}
 
 
 def refresh_engine(family, backend, tc, path, out=print, make_args=()):
@@ -1227,12 +1478,160 @@ def refresh_configured(cfg, out=print, tc=None):
         return None
     tc = tc or toolchain()
     have = binary_backend(engine)
-    # The CUDA variables the setup built it with: they come from the cards it kept.
-    make_args = cuda_make_args(family, tc, cfg.get("nvidia") or []) if have == "cuda" else ()
+    # The CUDA variables the setup built it with: they come from the cards it kept; a SYCL
+    # build's families from the Intel cards it kept.
+    make_args = cuda_make_args(family, tc, cfg.get("nvidia") or []) if have == "cuda" else \
+        sycl_make_args(sycl_cards(cfg.get("intel"), cfg.get("gpus") or "auto")) if have == "sycl" else ()
     return refresh_engine(family, have, tc, engine, out=out, make_args=make_args)
 
 
-def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed=()):
+def engine_from_package(ui, family, hw, requested):
+    """A terminal bundle's engine (setup_components): the release package for this machine, downloaded and checked;
+    (engine_info, decision) as resolve_with_fallback's."""
+    version = current_version()
+    try:
+        index, base = setup_components.load_index(version)
+        pick = setup_components.choose(index, hw, family, requested, cuda_engines=tuple(CUDA_ENGINES),
+                                       igpu_measured=tuple(VULKAN_IGPU_MEASURED))
+        if pick["entry"] is None:
+            raise SetupError(pick["reason"])
+        ui.say(f"\nEngine: {family.engine_artifact} with {USING[pick['backend']]} ({pick['reason']})")
+        folder = setup_components.pinned_for(pick["entry"], setup_home())
+        if folder:   # `colibri update --rollback` chose it: kept until an update installs another
+            ui.say(f"  the engine package rolled back to: {os.path.basename(folder)}")
+        else:
+            folder = setup_components.install(pick["entry"], base, setup_home(), index.get("version") or version, out=ui.say)
+    except setup_components.ComponentError as error:
+        raise SetupError(str(error))
+    engine = engine_path(folder, family)
+    if not os.path.isfile(engine):
+        raise SetupError(f"the engine package {os.path.basename(folder)} has no {family.engine_artifact} engine")
+    decision = {"backend": pick["backend"], "reason": pick["reason"], "missing": [], "gpu": pick["gpu"],
+                "candidates": list(pick.get("candidates") or [])}
+    info = {"launcher_dir": HERE, "engine": engine, "backend": pick["backend"],
+            "source": f"engine package {os.path.basename(folder)}"}
+    return info, decision
+
+
+#: What measure_backends asks each candidate: two short answers, greedy, the second one timed (the first warms the
+#: expert cache and the GPU's pipelines, as a user's first question does).
+MEASURE_PROMPTS = ("In two sentences, why do rivers bend?", "Name five colours and a fruit of each colour.")
+MEASURE_TOKENS = 64
+MEASURE_LOAD_TIMEOUT = 1800
+#: an answer is timed for this long at most: a slow candidate is read from the tokens it wrote by then (a machine
+#: whose model streams from the disk wrote 64 tokens in five minutes, and each candidate answers twice)
+MEASURE_ANSWER_S = 90
+
+
+def _measure_answer(base, model, prompt, timeout=600, budget=None):
+    """One streamed answer from the server at `base`: its decode tok/s (from the first token to the last), or
+    None. Reasoning and content both count: either is a token the engine wrote. After `budget` seconds the answer
+    is left and the rate read from the tokens so far."""
+    budget = MEASURE_ANSWER_S if budget is None else budget
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True,
+                       "max_tokens": MEASURE_TOKENS, "temperature": 0,
+                       "stream_options": {"include_usage": True},
+                       "chat_template_kwargs": {"enable_thinking": False}}).encode()
+    request = urllib.request.Request(base + "/v1/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
+    first = last = None
+    chunks = 0
+    usage = None
+    started = time.perf_counter()
+    cut = False
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        for raw in response:
+            if time.perf_counter() - started > budget:
+                cut = True
+                break
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:") or line == "data: [DONE]":
+                continue
+            try:
+                event = json.loads(line[5:])
+            except ValueError:
+                continue
+            usage = event.get("usage") or usage
+            for choice in event.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                    now = time.perf_counter()
+                    first = first or now
+                    last = now
+                    chunks += 1
+    tokens = chunks if cut else (usage or {}).get("completion_tokens") or chunks
+    if first is None or last is None or last <= first or tokens < (3 if cut else 8):
+        return None
+    return round((tokens - 1) / (last - first), 2)
+
+
+def measure_backends(ui, cfg, candidates, family, hw, ctx=0):
+    """Each candidate backend started as `coli start` would (same engine, same plan), timed on a short answer
+    after a warm one, and stopped; the run configuration of the fastest, with every speed in "measured".
+    A candidate that does not start or answer is passed over (a Vulkan device lost, a driver too old): what
+    stays is one that ran here."""
+    ui.say(f"\nMeasuring which is faster here: {', '.join(USING[b] for b in candidates)} "
+           "(once, a short answer each)")
+    speeds, best = {}, None
+    for backend in candidates:
+        # on this machine only: the timing is local, and a server for the network would refuse to start before the
+        # launch gives it its key (COLI_API_KEY comes after the setup)
+        trial = dict(cfg, host="127.0.0.1", backend=backend, env=run_environment(backend, cfg["engine"], family, hw),
+                     args=launcher_args(backend, cfg["model_dir"], "127.0.0.1", cfg["port"], ctx, family))
+        if backend == "cpu":
+            trial["env"]["COLI_CUDA"] = "0"   # a CUDA engine would put its tier on the card by itself
+        speed, why = None, ""
+        try:
+            start_server(trial, background=True, open_browser=False, out=lambda *_: None, wait=1.0, ui=False)
+            deadline = time.time() + MEASURE_LOAD_TIMEOUT
+            status = server_status(trial)
+            while status["state"] == "loading" and time.time() < deadline:
+                time.sleep(2)
+                status = server_status(trial)
+            if status["state"] != "ready":
+                why = "it did not start" if status["state"] == "stopped" else "it took too long to load"
+            else:
+                shown = "127.0.0.1" if trial["host"] in ("0.0.0.0", "") else trial["host"]
+                base = f"http://{shown}:{trial['port']}"
+                model = status.get("model_id") or "colibri"
+                _measure_answer(base, model, MEASURE_PROMPTS[0])
+                speed = _measure_answer(base, model, MEASURE_PROMPTS[1])
+                if speed is None:
+                    why = "its answer was too short to time"
+        except (OSError, ValueError, SetupError, urllib.error.URLError) as error:
+            why = str(error)
+        finally:
+            stop_server(trial, out=lambda *_: None)
+        speeds[backend] = speed
+        ui.say(f"  {USING[backend]}: " + (f"{speed:g} tok/s" if speed else f"passed over ({why})"))
+        if speed and (best is None or speed > speeds[best]):
+            best = backend
+    if best is None:
+        ui.say("  no candidate answered: keeping the first one (`coli logs` has the server's log)")
+        best = candidates[0]
+        trial_speed = None
+    else:
+        trial_speed = speeds[best]
+        ui.say(f"  using {USING[best]}" + (f", the faster here ({trial_speed:g} tok/s)" if len(candidates) > 1 else ""))
+    chosen = dict(cfg, backend=best, env=run_environment(best, cfg["engine"], family, hw),
+                  args=launcher_args(best, cfg["model_dir"], cfg["host"], cfg["port"], ctx, family),
+                  measured={b: v for b, v in speeds.items()})
+    if best == "cpu":
+        chosen["env"]["COLI_CUDA"] = "0"
+        chosen["gpu"] = None
+    else:
+        chosen["gpu"] = cfg.get("gpu") or ((hw.get("gpu") or {}).get("vulkan") or {}).get("name")
+    return chosen
+
+
+def missing_line(kind, hint):
+    """A GPU path's missing package, as the setup prints it"""
+    if kind == "sycl":
+        return f"  to use the Intel card with the SYCL backend:  {hint}"
+    return f"  to use the GPU through {kind.upper()}, first run:  {hint}"
+
+
+def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed=(), gpus="auto"):
     """resolve_engine, and when a build fails the next backend that can work
     instead of a stop: CUDA, then Vulkan, then the CPU (choose_backend again,
     without the backends that failed). With someone at the terminal it asks
@@ -1250,7 +1649,8 @@ def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed
             if error.backend == "cpu":
                 raise
             failed.append(error.backend)
-            following = choose_backend(hw, family, tc, requested, exclude=tuple(failed))
+            following = choose_backend(hw, family, tc, requested, exclude=tuple(failed), gpus=gpus)
+            following.pop("sycl_install", None)    # offered before the build, not again here
             ui.say(f"  {error}")
             if ui.interactive and not ui.confirm(
                     f"  Build for {USING[following['backend']]} instead?", True):
@@ -1258,10 +1658,10 @@ def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed
             following["reason"] = (f"the {BACKEND_NAME[error.backend]} build failed "
                                    f"(full log: {error.log}): using {USING[following['backend']]}")
             decision = following
-            ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
+            ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
                    f"({decision['reason']})")
             for kind, hint in decision["missing"]:
-                ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")
+                ui.say(missing_line(kind, hint))
 
 
 # ---------------------------------------------------------------- the run configuration
@@ -1281,9 +1681,21 @@ def urls(host, port):
             "anthropic_base_url": base}
 
 
-def run_environment(backend, engine, family, hw):
-    """The environment `coli start` adds for the chosen backend."""
+def run_environment(backend, engine, family, hw, tc=None, host=None):
+    """The environment `coli start` adds for the chosen backend. A SYCL build (an Intel card's, or
+    one kept for the CPU) gets the oneAPI library folders it loads (setup_sycl.runtime_environment),
+    so it starts without setvars.sh. A packaged engine needs COLI_ENGINE_DIR."""
     env = {}
+    if tc and (backend == "sycl" or "sycl" in binary_backends(engine)):
+        env.update(setup_sycl.runtime_environment(tc))
+    if engine and os.path.dirname(os.path.abspath(engine)) != os.path.abspath(HERE):
+        env["COLI_ENGINE_DIR"] = os.path.dirname(os.path.abspath(engine))
+    if backend == "cuda" and engine and host_os() == "win32" and \
+            windows_gpu_dll(engine, family.id if family else "") == "coli_hip.dll":
+        # backend_loader.c binds amdhip64_7.dll only from the folder COLI_HIP_RUNTIME_DIR names: the AMD driver's
+        runtime = setup_components.windows_hip_runtime_dir()
+        if runtime:
+            env["COLI_HIP_RUNTIME_DIR"] = runtime
     if backend == "vulkan":
         env["COLI_VULKAN"] = "1"
         shaders = os.path.join(os.path.dirname(engine), "shaders")
@@ -1301,6 +1713,11 @@ def run_environment(backend, engine, family, hw):
             cores = (hw.get("cpu") or {}).get("physical_cores")
             if cores:
                 env["OMP_NUM_THREADS"] = str(cores)
+    if host == "0.0.0.0":
+        # Direct API clients connecting to a LAN IP while bound to 0.0.0.0 send
+        # that IP as Host, which openai_server.py's DNS-rebinding guard rejects
+        # unless COLI_ALLOWED_HOSTS allows it.
+        env.setdefault("COLI_ALLOWED_HOSTS", "*")
     return env
 
 
@@ -1311,14 +1728,16 @@ def applies_plan(backend, family):
     default whatever the plan said: Qwen3.6 at 8 slots a layer, 3.6 tok/s where the
     plan gives 17.5 (#2003). The GLM engines and OLMoE size their cache themselves
     (implicit cap 0) and keep doing so."""
-    return backend == "cuda" or family is None or family.limits.implicit_cap != 0
+    return backend in ("cuda", "sycl") or family is None or family.limits.implicit_cap != 0
 
 
-def launcher_args(backend, model_dir, host, port, ctx=0, family=None):
-    """What `coli start` runs."""
+def launcher_args(backend, model_dir, host, port, ctx=0, family=None, gpus="auto"):
+    """What `coli start` runs. The SYCL backend's cards are the ones the setup checked (`gpus`)."""
     args = ["web", "--model", model_dir, "--host", host, "--port", str(port)]
     if backend == "cuda":
         args += ["--gpu", "auto"]
+    elif backend == "sycl":
+        args += ["--gpu", gpus or "auto"]
     if applies_plan(backend, family):
         args.append("--auto-tier")
     if ctx:
@@ -1348,9 +1767,11 @@ def saved_ctx(cfg):
     return 0
 
 
-def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status="ready", ctx=0):
+def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status="ready", ctx=0,
+                tc=None, gpus="auto"):
     backend = engine_info["backend"]
-    return {
+    env = run_environment(backend, engine_info["engine"], family, hw, tc, host=host)
+    cfg = {
         "status": status,
         "model": {"id": entry.id if entry else None,
                   "name": entry.name if entry else family.display_name,
@@ -1363,13 +1784,18 @@ def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status
         "engine_source": engine_info.get("source"),
         "backend": backend,
         "gpu": engine_info.get("gpu"),
-        "env": run_environment(backend, engine_info["engine"], family, hw),
-        "args": launcher_args(backend, model_dir, host, port, ctx, family),
+        "env": env,
+        "args": launcher_args(backend, model_dir, host, port, ctx, family, gpus),
         "ctx": ctx,
         "host": host,
         "port": port,
         "urls": urls(host, port),
+        "gpus": gpus,
     }
+    if env.get("LD_LIBRARY_PATH") and tc and tc.get("sycl_lib_dirs"):
+        # what every `coli` command puts in front of LD_LIBRARY_PATH (setup_sycl.apply_saved_runtime)
+        cfg["sycl_lib_dirs"] = list(tc["sycl_lib_dirs"])
+    return cfg
 
 
 def launcher_in(directory):
@@ -1439,6 +1865,69 @@ def _pid_alive(pid):
         return True
     except OSError:
         return False
+
+
+def _process_start_time(pid):
+    """When `pid` started, in time.time() seconds; None when it cannot be read."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            k32.GetProcessTimes.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            handle = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                    return None
+                created = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+                return created / 1e7 - 11644473600         # 100 ns ticks since 1601
+            finally:
+                k32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read()
+        with open("/proc/uptime", "rb") as handle:
+            uptime = float(handle.read().split()[0])
+        ticks = int(stat[stat.rindex(b")") + 2:].split()[19])   # field 22, starttime
+        return time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        if os.path.isdir("/proc/self"):
+            return None
+    try:   # no /proc (macOS, the BSDs): elapsed time as [[DD-]HH:]MM:SS
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5, stdin=subprocess.DEVNULL).stdout.strip()
+        days, _, clock = out.rpartition("-")
+        seconds = 0
+        for part in clock.split(":"):
+            seconds = seconds * 60 + int(part)
+        return time.time() - seconds - int(days or 0) * 86400
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def pidfile_outlived_its_serve(path, pid):
+    """`pid` started after the pidfile at `path` was written: the serve that wrote it is gone
+    (SIGKILL, OOM) and another process reuses its PID, which `coli stop` must not kill and
+    `coli start` must not take for a running server (#3383). False when a time is unreadable."""
+    started = _process_start_time(pid)
+    try:
+        written = os.path.getmtime(path)
+    except OSError:
+        return False
+    # shortcut: Linux/macOS rebuild the start from the clock now, so a wall clock stepped
+    # forward since the serve started can misread it as stale; coli stop's cmdline scan
+    # still finds such a serve. 2 s covers ps's one-second resolution.
+    return started is not None and started > written + 2
 
 
 def _get_json(url, timeout=2.0, *, require_colibri=False):
@@ -1511,20 +2000,52 @@ def last_turn_speed(profile):
 _BACKGROUND_STARTS = {}
 
 
-def server_status(cfg):
-    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
-    pid = None
+def serve_pidfile_entry(port):
+    """(pid, model) from the pidfile `coli serve` writes for `port` ("<pid> <its --model>"); None for what it lacks."""
     try:
         with open(serve_pidfile(port), encoding="utf-8") as handle:
-            pid = int(handle.read().split()[0])
+            parts = handle.read().split(None, 1)
+        return int(parts[0]), (parts[1].strip() or None) if len(parts) > 1 else None
     except (OSError, ValueError, IndexError):
-        pid = None
+        return None, None
+
+
+def served_model(cfg):
+    """The model this setup's server is started with: the --model of its arguments, else its model folder."""
+    args = list(cfg.get("args") or [])
+    if "--model" in args and args.index("--model") + 1 < len(args):
+        return args[args.index("--model") + 1]
+    return cfg.get("model_dir")
+
+
+def same_path(a, b):
+    if not a or not b:
+        return False
+    def norm(p):
+        return os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+    return norm(a) == norm(b)
+
+
+def server_status(cfg):
+    """This setup's server: "ready", "loading" or "stopped". A colibri that another setup started on the same port
+    (another folder's, a terminal's with another model: the pidfile names the model it serves) is not this one's:
+    this setup then counts as stopped, a start moves to another port, and "other" says what holds the port."""
+    port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
+    pid, serving = serve_pidfile_entry(port)
+    if pid is not None and pidfile_outlived_its_serve(serve_pidfile(port), pid):
+        pid = serving = None
     started = _BACKGROUND_STARTS.get(port)
-    if pid is None and started is not None and started.poll() is None:
+    ours = started is not None and started.poll() is None
+    if pid is None and ours:
         pid = started.pid
     alive = _pid_alive(pid)
+    other = None
+    mine = served_model(cfg)   # a setup that names no model cannot tell another's server from its own
+    if alive and not ours and serving and mine and not same_path(serving, mine):
+        other = {"pid": pid, "model": serving}
+        alive = False
     shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    code, health = _get_json(f"http://{shown}:{port}/health", require_colibri=True)
+    code, health = (None, None) if other else _get_json(f"http://{shown}:{port}/health", require_colibri=True)
     if code == 200 and isinstance(health, dict) and health.get("status") == "ok":
         state = "ready"
     elif alive:
@@ -1535,6 +2056,8 @@ def server_status(cfg):
            "model": (cfg.get("model") or {}).get("name"), "model_dir": cfg.get("model_dir"),
            "backend": cfg.get("backend"), "model_id": None, "tokens_per_second": None,
            "last_turn": None}
+    if other:
+        out["other"] = other
     if state == "ready":
         _, profile = _get_json(f"http://{shown}:{port}/profile")
         turns = (profile or {}).get("turns") or []
@@ -1580,9 +2103,7 @@ def start_server(cfg, *, background=False, open_browser=True, out=print, wait=5.
         cmd.append("--no-browser")
     if not ui and "--no-ui" not in cmd:
         cmd.append("--no-ui")
-    env = dict(cfg.get("env") or {})
-    env.update(os.environ)          # what the user sets explicitly wins
-    env["PYTHONUNBUFFERED"] = "1"
+    env = server_environment(cfg)
     if not background:
         print_urls(cfg, out, ui)
         out("  stop: press Ctrl+C here (or close this window)\n")
@@ -1630,6 +2151,47 @@ def start_server(cfg, *, background=False, open_browser=True, out=print, wait=5.
            "says when it is ready). ") + f"Log: {log}")
     print_urls(cfg, out, ui)
     return status
+
+
+def server_environment(cfg):
+    """The environment the server starts in: the configuration's, then this process's (what the
+    user sets explicitly wins), the oneAPI folders a SYCL engine loads kept in front of the user's
+    own LD_LIBRARY_PATH."""
+    env = dict(cfg.get("env") or {})
+    env.update(os.environ)
+    saved = (cfg.get("env") or {}).get("LD_LIBRARY_PATH")
+    if saved and os.environ.get("LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = setup_sycl.merge_paths(saved.split(os.pathsep), os.environ["LD_LIBRARY_PATH"])
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def run_sycl_checks(cfg, out=print, forward=True):
+    """The Level Zero checks (setup_sycl.level_zero_checks) for a SYCL configuration: the engine's
+    folder, the cards of --gpu (numbered as the setup numbered them, when it named them), the
+    environment start_server gives the server, the first forward with the configuration's own
+    arguments. Not the first forward while a colibri server runs: its engine holds the card. The
+    output of each program in logs/check-sycl.log. Returns the rows."""
+    gpus = cfg.get("gpus") or "auto"
+    expected = None
+    if gpus != "auto":
+        expected = {card["index"]: card["pci_address"] for card in cfg.get("intel") or []
+                    if card.get("index") is not None and card.get("pci_address")}
+    env = server_environment(cfg)
+    env["COLI_COLOR"] = "0"
+    log = log_path("check-sycl")
+    if forward is True:
+        status = server_status(cfg)
+        if status["state"] != "stopped":
+            forward = (f"the first forward: a colibri server is running on port {cfg['port']} ({status['state']}) "
+                       "and its engine holds the card; after `coli stop`, `coli doctor --gpu` checks it")
+        else:
+            def forward(devices):
+                return setup_sycl.check_forward(
+                    cfg["launcher"], cfg["args"], devices, gpus, env, log,
+                    stop=lambda port: stop_server(dict(cfg, port=port), out=lambda *_: None))
+    return setup_sycl.level_zero_checks(os.path.dirname(cfg["engine"]), gpus, env=env, expected=expected,
+                                        forward=forward, say=out, log_path=log)
 
 
 def note_foreground_start(pid, cmd):
@@ -1844,6 +2406,65 @@ def choose_model(ui, rows, wanted=None, show_all=False):
         ui.say(f"  type a number from 1 to {len(fitting)}")
 
 
+def choose_host(ui, interfaces=None, default=DEFAULT_HOST):
+    """Prompt the user to pick a listen address when multiple IPv4 interfaces
+    exist (at least one non-loopback address alongside 127.0.0.1). Includes an
+    explicit 0.0.0.0 option for all interfaces."""
+    if not ui.interactive:
+        return default
+    if interfaces is None:
+        interfaces = setup_hw.detect_interfaces()
+    if len(interfaces) < 2:
+        return default
+    options = []
+    for iface in interfaces:
+        ip = iface["ip"]
+        if iface.get("loopback"):
+            label = "loopback (this machine only)"
+        else:
+            label = iface.get("name") or ip
+        options.append((ip, label))
+    options.append(("0.0.0.0", "all interfaces (allow network traffic)"))
+    default_index = next((i for i, (ip, _) in enumerate(options, 1) if ip == default), 1)
+    ui.say("\nNetwork interface to listen on")
+    for number, (ip, label) in enumerate(options, 1):
+        tag = "  [default]" if number == default_index else ""
+        ui.say(f"  {number:>2}) {ip:<16} {label}{tag}")
+    while True:
+        answer = ui.ask(f"Choose an interface [Enter = {default_index}]:", str(default_index))
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1][0]
+        ui.say(f"  type a number from 1 to {len(options)}")
+
+
+def is_loopback_host(host):
+    return (host or "").strip("[]").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def choose_bind_auth(ui, host, env=None):
+    """When binding beyond localhost, openai_server.py (#SEC-6) refuses to start
+    unless COLI_API_KEY is set or COLI_ALLOW_INSECURE_BIND=1. Prompt interactively
+    for either an API key or explicit confirmation; returns (host, extra_env)."""
+    if is_loopback_host(host):
+        return host, {}
+    env = os.environ if env is None else env
+    if env.get("COLI_API_KEY") or env.get("COLI_ALLOW_INSECURE_BIND") == "1":
+        return host, {}
+    if not ui.interactive:
+        return host, {}
+    ui.say(f"\n  note: colibri requires authentication when listening beyond localhost ({host}).")
+    ui.say("  Enter an API key (recommended), or leave blank to choose unauthenticated access.")
+    while True:
+        key = ui.ask("  COLI_API_KEY [Enter = none]:", "")
+        if key:
+            return host, {"COLI_API_KEY": key}
+        if ui.confirm(f"  Allow unauthenticated access on {host}? (sets COLI_ALLOW_INSECURE_BIND=1)", False):
+            ui.say(f"  warning: anyone reachable via {host} can use colibri without a key.")
+            return host, {"COLI_ALLOW_INSECURE_BIND": "1"}
+        ui.say(f"  keeping localhost ({DEFAULT_HOST}) instead of {host}.")
+        return DEFAULT_HOST, {}
+
+
 def models_root_for(entry, explicit=None):
     """Where the model goes: --dir, else ~/colibri-models; on Windows a fixed
     drive with room when the home drive has none."""
@@ -1977,11 +2598,15 @@ def run_post_install(entry, launcher_dir, model_dir, ui):
             raise SetupError(f"tools/{tool}.py failed: {(result.stderr or result.stdout).strip()[-400:]}")
 
 
-def plan_summary(model_dir, ctx=0):
-    """The real planner on the downloaded files: (one line, warnings)."""
+def plan_summary(model_dir, ctx=0, gpus=None):
+    """The real planner on the downloaded files: (one line, warnings). `gpus`: the cards the
+    run will use when the configuration names them (the SYCL backend's --gpu numbers)."""
+    kwargs = {"context": ctx} if ctx else {}
+    if gpus and gpus != "auto":
+        kwargs["gpu_indices"] = [int(n) for n in gpus.split(",")]
     try:
         from resource_plan import build_plan
-        plan = build_plan(model_dir, context=ctx) if ctx else build_plan(model_dir)
+        plan = build_plan(model_dir, **kwargs)
     except Exception as error:  # the plan is advice here; `coli plan` reports it fully
         return f"plan not available ({error})", []
     ram = plan["tiers"]["ram"]
@@ -2007,6 +2632,16 @@ def gpu_now_buildable(cfg, tc=None):
     for kind in pending:
         if not tc.get(f"can_build_{kind}"):
             continue
+        if kind == "sycl":
+            # the compiler is here; the runtime, ocloc and the cards' render nodes too (the
+            # cards the last setup kept: no hardware probe here)
+            cards = sycl_cards(cfg.get("intel"), cfg.get("gpus") or "auto")
+            needs, groups = setup_sycl.needs_for(
+                [dict(card, render_access=os.access(card["render_node"], os.R_OK | os.W_OK))
+                 if card.get("render_node") else card for card in cards], tc)
+            if not cards or needs or groups:
+                continue
+            return True
         if kind == "cuda":
             # A toolkit is here, but it has to build for the cards the last
             # setup found (kept in the configuration: no hardware probe here).
@@ -2043,7 +2678,7 @@ def cuda_unused(cfg):
     if host_os() == "win32":
         if family.id not in WINDOWS_CUDA_ENGINES or sms[0] is None or sms[0] < WINDOWS_CUDA_FLOOR:
             return None
-        where = "coli_cuda.dll beside the engine"
+        where = f"{windows_cuda_dll(family.id)} beside the engine"
     else:
         floor = CUDA_ENGINES.get(family.id, {}).get("min_compute")
         if family.id not in CUDA_ENGINES or any(floor and sm is not None and sm < floor for sm in sms):
@@ -2166,6 +2801,69 @@ def config_ready(cfg):
     return os.path.isfile(cfg.get("engine") or "") and os.path.isfile(cfg.get("launcher") or "")
 
 
+def offer_sycl_install(ui, a, decision, hw, family, tc, requested, failed=(), gpus="auto"):
+    """The SYCL path's install step (choose_backend's "sycl_install"): what the Intel card still
+    needs here, the packages, the repository they come from and the exact commands, then those
+    commands run (setup_sycl.run_install: each printed first and logged in logs/install-sycl.log)
+    only after a yes at the terminal, or with --install. --yes alone, --json and the MCP never
+    install anything system-wide. Returns (decision, tc, hw): after an install that worked, the
+    toolchain and the cards read again and the backend chosen again; otherwise the commands as a
+    missing item and the setup going on down the chain, without asking again whether to continue
+    on the CPU. An explicit --backend sycl stops instead."""
+    offer = decision.get("sycl_install")
+    if not offer:
+        return decision, tc, hw
+    plan = offer["plan"]
+    log = log_path("install-sycl")
+    cards = ", ".join(f"{intel_name(card)}, card {card.get('index')}" for card in offer["cards"])
+    ui.say(f"\nThe SYCL backend runs {family.display_name} on the Intel card ({cards}). "
+           "This machine still needs:")
+    for line in setup_sycl.describe_plan(plan, log):
+        ui.say(line)
+    install = False
+    if not plan["steps"]:
+        ui.say("  The setup cannot install these itself.")
+    elif getattr(a, "json", False):
+        pass        # nobody to say yes: --json and the MCP never install
+    elif getattr(a, "install", False):
+        install = True
+        ui.say("  --install: installing them now.")
+    elif ui.interactive:
+        install = ui.confirm("  Install them now?", False)
+    else:
+        ui.say("  Not installed: --yes alone changes nothing on the system (--install installs them).")
+    if install and not setup_sycl.can_run_steps():
+        ui.say("  sudo is not available here: run the commands as root, then rerun `coli setup`.")
+        install = False
+    if install:
+        write_state("install", backend="sycl")
+        ok, step = setup_sycl.run_install(plan, log, ui.say)
+        if ok:
+            tc = toolchain()
+            hw = dict(hw, gpu=dict(hw.get("gpu") or {}, intel=setup_hw.detect_intel()))
+            again = choose_backend(hw, family, tc, requested, exclude=tuple(failed), gpus=gpus)
+            if not again.get("sycl_install"):
+                ui.say(f"  installed (log: {log})")
+                return again, tc, hw
+            left = again["sycl_install"]
+            if not left["needs"] and plan["relogin"]:
+                ui.say("  installed; the Intel card's group counts from your next login.")
+                plan = dict(left["plan"], steps=[], manual=[], relogin=True)
+            else:
+                ui.say(f"  installed, but the SYCL backend still lacks: "
+                       f"{', '.join(setup_sycl.NEED_WHAT[need] for need in left['needs'])} (log: {log})")
+                plan = left["plan"]
+            decision = again
+        else:
+            ui.say(f"  the install stopped at: {step['show']} (log: {log})")
+    hint = sycl_hint(plan)
+    if requested == "sycl":
+        raise SetupError(f"the SYCL backend needs what is listed above: {hint}")
+    decision = dict(decision, missing=list(decision["missing"]) + [("sycl", hint)], asked=True)
+    decision.pop("sycl_install", None)
+    return decision, tc, hw
+
+
 def cmd_setup(a, ui=None):
     if a.port is not None and not 1 <= a.port <= 65535:
         raise SetupError("port must be from 1 to 65535; "
@@ -2193,7 +2891,8 @@ def cmd_setup(a, ui=None):
         return 0
 
     write_state("starting")
-    overriding = bool(a.backend or a.no_gpu or a.host is not None or a.port is not None)
+    overriding = bool(a.backend or a.no_gpu or a.host is not None or a.port is not None
+                      or getattr(a, "gpu", None) or getattr(a, "install", False))
     if cfg and not picking and not overriding and config_ready(cfg):
         cfg = remember_split_dirs(cfg, out=ui.say)
         tag = release_cuda_missing(cfg)
@@ -2276,45 +2975,80 @@ def cmd_setup(a, ui=None):
         ui.say(f"\nModel: {entry.name} ({entry.repo}) -> {model_dir}")
 
     check_ctx(ctx, family)
-    host = a.host or (resume or {}).get("host") or DEFAULT_HOST
+    if a.host is not None:
+        host = a.host
+    elif resume and resume.get("host"):
+        host = resume["host"]
+    elif ui.interactive:
+        host = choose_host(ui, default=DEFAULT_HOST)
+    else:
+        host = DEFAULT_HOST
+    resume_env = (resume or {}).get("env") or {}
+    host_env = {}
+    if not is_loopback_host(host):
+        host, host_env = choose_bind_auth(ui, host, env={**resume_env, **os.environ})
+        if not host_env:
+            for k in ("COLI_API_KEY", "COLI_ALLOW_INSECURE_BIND"):
+                if k in resume_env:
+                    host_env[k] = resume_env[k]
     port = int(a.port or (resume or {}).get("port") or DEFAULT_PORT)
     requested = "cpu" if a.no_gpu else (a.backend or (resume or {}).get("requested_backend") or "auto")
+    # the Intel cards the SYCL backend runs on and the Level Zero checks test: --gpu, else
+    # COLI_GPUS (when it names cards), else the last run's choice, else auto
+    gpus = parse_gpus(getattr(a, "gpu", None)) if getattr(a, "gpu", None) else None
+    if gpus is None and os.environ.get("COLI_GPUS"):
+        try:
+            gpus = parse_gpus(os.environ["COLI_GPUS"])
+        except SetupError:
+            gpus = None
+    gpus = gpus or (resume or {}).get("gpus") or "auto"
     pending = {"status": "pending", "model": {"id": entry.id if entry else None,
                                               "name": entry.name if entry else family.display_name,
                                               "repo": entry.repo if entry else None,
                                               "revision": entry.revision if entry else None},
                "model_dir": model_dir, "models_root": os.path.dirname(model_dir),
                "family": family.id, "host": host, "port": port, "requested_backend": requested,
-               "ctx": ctx}
+               "ctx": ctx, "gpus": gpus}
     if not resume or picking:
         save_config(pending)
     elif requested_ctx is not None:
         save_config(dict(resume, status="pending", ctx=ctx))
 
-    tc = toolchain()
+    if setup_components.active():   # a terminal bundle: the release's engine package, nothing built
+        engine_info, decision = engine_from_package(ui, family, hw, requested)
+        failed, tc = [], None
+    else:
+        engine_info, decision, failed, tc = None, None, [], toolchain()
     # A build that failed in the run this one resumes is not tried again; a new
     # choice (another model, --reconfigure, --backend) starts clean.
-    failed = [] if (a.backend or a.no_gpu or picking or not resume) else \
-        [b for b in (resume.get("failed_builds") or []) if b in ("cuda", "vulkan")]
-    decision = choose_backend(hw, family, tc, requested, exclude=tuple(failed))
-    if failed:
-        decision["reason"] = (f"the {BACKEND_NAME[failed[-1]]} build failed in the last run "
-                              f"(log: {log_path(build_log_name(failed[-1]))}): "
-                              f"using {USING[decision['backend']]}")
-    ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
-           f"({decision['reason']})")
-    for kind, hint in decision["missing"]:
-        ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")
-    if decision["missing"] and ui.interactive and decision["backend"] == "cpu":
+    if engine_info is None:
+        failed = [] if (a.backend or a.no_gpu or picking or not resume) else \
+            [b for b in (resume.get("failed_builds") or []) if b in ("cuda", "vulkan", "sycl")]
+        decision = choose_backend(hw, family, tc, requested, exclude=tuple(failed), gpus=gpus)
+        decision, tc, hw = offer_sycl_install(ui, a, decision, hw, family, tc, requested, failed, gpus)
+        if failed:
+            decision["reason"] = (f"the {BACKEND_NAME[failed[-1]]} build failed in the last run "
+                                  f"(log: {log_path(build_log_name(failed[-1]))}): "
+                                  f"using {USING[decision['backend']]}")
+        ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
+               f"({decision['reason']})")
+        for note in decision.get("notes") or []:
+            ui.say(f"  {note}")
+        for kind, hint in decision["missing"]:
+            ui.say(missing_line(kind, hint))
+    if decision.get("asked"):
+        pass        # the user answered the install question already: on down the chain
+    elif engine_info is None and decision["missing"] and ui.interactive and decision["backend"] == "cpu":
         if not ui.confirm("  Continue on the CPU for now (rerun after installing to switch)?", True):
             raise SetupError("stopped so you can install the GPU packages; rerun afterwards")
-    elif decision.get("gpu_unused") and ui.interactive and decision["backend"] == "cpu":
+    elif engine_info is None and decision.get("gpu_unused") and ui.interactive and decision["backend"] == "cpu":
         # nothing to install would change it: ask before the download, not after (#2846)
         if not ui.confirm(f"  Continue with {family.display_name} on the CPU?", True):
             raise SetupError("stopped before the download; `coli setup --reconfigure` "
                              "picks another model")
-    engine_info, decision, failed = resolve_with_fallback(ui, family, entry, decision, tc, hw,
-                                                          requested, failed)
+    if engine_info is None:
+        engine_info, decision, failed = resolve_with_fallback(ui, family, entry, decision, tc, hw,
+                                                              requested, failed, gpus)
     if failed:
         current = load_config()
         if current:
@@ -2334,13 +3068,21 @@ def cmd_setup(a, ui=None):
         run_post_install(entry, engine_info["launcher_dir"], model_dir, ui)
         seed_expert_profile(entry, model_dir, out=ui.say)
 
-    line, warnings = plan_summary(model_dir, ctx)
+    sycl_run = engine_info["backend"] == "sycl"
+    if sycl_run:
+        # the planner lists the cards with coli-sycl-list, which loads libsycl: the oneAPI
+        # library folders this configuration will keep, in front of this process's path as
+        # every later `coli` command puts them (setup_sycl.apply_saved_runtime)
+        setup_sycl.apply_saved_runtime(os.environ, {"sycl_lib_dirs": list(tc.get("sycl_lib_dirs") or [])})
+    line, warnings = plan_summary(model_dir, ctx, gpus if sycl_run else None)
     ui.say(f"\nPlan: {line}")
     for warning in warnings:
         ui.say(f"  plan warning: {warning}")
 
     cfg = make_config(model_dir=model_dir, family=family, entry=entry, engine_info=engine_info,
-                      hw=hw, host=host, port=port, ctx=ctx)
+                      hw=hw, host=host, port=port, ctx=ctx, tc=tc, gpus=gpus)
+    if host_env:
+        cfg["env"].update(host_env)
     cfg["requested_backend"] = requested
     # A GPU this setup found but could not build for: a rerun checks whether
     # the packages arrived and rebuilds (gpu_now_buildable).
@@ -2350,11 +3092,43 @@ def cmd_setup(a, ui=None):
     # against them without probing the hardware again.
     cfg["nvidia"] = [{"name": card.get("name"), "compute_cap": card.get("compute_cap")}
                      for card in (hw.get("gpu") or {}).get("nvidia") or []]
+    # the Intel cards, for the same: a rerun rebuilds the SYCL engine for their families and
+    # checks their render nodes without the PCI probe
+    cfg["intel"] = [{key: card.get(key) for key in ("index", "name", "family", "pci_address", "device_id",
+                                                    "driver", "render_node", "integrated")}
+                    for card in (hw.get("gpu") or {}).get("intel") or []]
     cfg["failed_builds"] = failed
+    measured = (resume or {}).get("measured") if (resume or {}).get("engine") == cfg["engine"] and \
+        (resume or {}).get("model_dir") == model_dir else None
+    if decision.get("candidates") and len(decision["candidates"]) > 1 and not getattr(a, "no_measure", False):
+        if measured and all(b in measured for b in decision["candidates"]):
+            fastest = max(decision["candidates"], key=lambda b: measured.get(b) or 0)
+            ui.say(f"\nMeasured before: {', '.join(f'{USING[b]} {measured.get(b) or 0:g} tok/s' for b in decision['candidates'])}; "
+                   f"using {USING[fastest]}")
+            cfg.update(backend=fastest, env=run_environment(fastest, cfg["engine"], family, hw),
+                       args=launcher_args(fastest, model_dir, host, port, ctx, family), measured=measured)
+            if fastest == "cpu":
+                cfg["env"]["COLI_CUDA"] = "0"
+                cfg["gpu"] = None
+            else:
+                cfg["gpu"] = cfg.get("gpu") or ((hw.get("gpu") or {}).get("vulkan") or {}).get("name")
+        else:
+            cfg = measure_backends(ui, cfg, decision["candidates"], family, hw, ctx)
     # the shard folders of a split model: the last run's, unless this environment names others
     split = split_dirs_name(family.id)
     if split and ((resume or {}).get("env") or {}).get(split):
         cfg["env"].setdefault(split, resume["env"][split])
+    if engine_info["backend"] == "sycl":
+        # The Level Zero checks before the configuration is ready: a failure stops here, the
+        # configuration stays pending, and a rerun checks again.
+        ui.say("\nLevel Zero checks on the Intel card (the SYCL backend)")
+        write_state("check", backend="sycl")
+        rows = run_sycl_checks(cfg, out=ui.say)
+        failed_row = setup_sycl.checks_failed(rows)
+        if failed_row:
+            raise SetupError(f"the Intel card did not pass the Level Zero check {failed_row['id']}: "
+                             f"{failed_row['summary']} (log: {log_path('check-sycl')})")
+        ui.say("  The Intel card is working as expected.")
     cfg = save_config(cfg)
     cfg = remember_split_dirs(cfg, out=ui.say)
     write_state("ready", model=cfg["model"].get("id"), model_dir=model_dir)
@@ -2491,6 +3265,9 @@ def cmd_status(a):
     server = report.get("server") or {}
     print(f"{'server':<10}{server.get('state', 'not configured')}"
           + (f" (pid {server['pid']})" if server.get("pid") else ""))
+    if server.get("other"):
+        print(f"{'':<10}another colibri serves on this port (pid {server['other']['pid']}, "
+              f"{server['other']['model']}): a start here moves to the next free port")
     if server:
         for key, label in (("browser", "browser"), ("openai_base_url", "openai"),
                            ("anthropic_base_url", "anthropic")):
@@ -2500,6 +3277,15 @@ def cmd_status(a):
         if server.get("tokens_per_second"):
             print(f"{'speed':<10}{server['tokens_per_second']} tok/s on the last answer "
                   "(prompt time included)")
+        launched = (load_config() or {}).get("launch") or {}
+        if launched:
+            import launch
+            print(f"{'launch':<10}{launch.plan_line(launched)}")
+            if launched.get("access") in ("lan", "tailscale"):
+                for line in launch.access_lines(load_config(), launched, tunnel=False)[:1]:
+                    print(f"{'access':<10}{line.strip()}")
+            if launched.get("api_key"):
+                print(f"{'key':<10}{launched['api_key'][:14]}...  (colibri key prints it)")
     return 0
 
 

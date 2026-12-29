@@ -32,6 +32,133 @@ static void test_disconnected_peer_is_an_io_error(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/* A snapshot with one MoE layer of two int8 experts (D=8, I=4), expert 1 last in the
+ * file. Returns the offset of expert 1's data. */
+static long write_two_expert_snapshot(const char *dir)
+{
+    enum { D = 8, I = 4 };
+    static const char *suffix[3] = {"gate_proj", "up_proj", "down_proj"};
+    char path[256], header[4096];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fprintf(f, "{\"hidden_size\":%d,\"num_hidden_layers\":1,\"num_attention_heads\":1,"
+               "\"n_routed_experts\":2,\"num_experts_per_tok\":1,\"moe_intermediate_size\":%d,"
+               "\"intermediate_size\":%d,\"first_k_dense_replace\":0,\"q_lora_rank\":1,"
+               "\"kv_lora_rank\":1,\"qk_nope_head_dim\":2,\"qk_rope_head_dim\":2,"
+               "\"v_head_dim\":2,\"n_shared_experts\":0,\"vocab_size\":4,\"n_group\":1,"
+               "\"topk_group\":1}", D, I, I);
+    assert(fclose(f) == 0);
+
+    int n = 0;
+    long offset = 0, second = 0;
+    for (int e = 0; e < 2; e++) {
+        if (e) second = offset;
+        for (int scales = 0; scales < 2; scales++) for (int k = 0; k < 3; k++) {
+            int rows = k == 2 ? D : I;
+            long size = scales ? rows * 4L : (long)D * I;
+            n += snprintf(header + n, sizeof(header) - (size_t)n,
+                "%c\"model.layers.0.mlp.experts.%d.%s.weight%s\":{\"dtype\":\"%s\",\"shape\":[%ld],"
+                "\"data_offsets\":[%ld,%ld]}", n ? ',' : '{', e, suffix[k], scales ? ".qs" : "",
+                scales ? "F32" : "U8", scales ? (long)rows : size, offset, offset + size);
+            offset += size;
+        }
+    }
+    header[n++] = '}';
+    while (n % 8) header[n++] = ' ';
+
+    snprintf(path, sizeof(path), "%s/model.safetensors", dir);
+    f = fopen(path, "wb");
+    assert(f);
+    uint64_t length = (uint64_t)n;
+    assert(fwrite(&length, 8, 1, f) == 1 && fwrite(header, 1, (size_t)n, f) == (size_t)n);
+    for (int e = 0; e < 2; e++) {
+        for (int i = 0; i < 3 * D * I; i++) fputc((uint8_t)(int8_t)(e ? 90 - i : i % 23 - 11), f);
+        for (int i = 0; i < I + I + D; i++) {
+            float scale = 0.01f * (float)(i + 1);
+            assert(fwrite(&scale, 4, 1, f) == 1);
+        }
+    }
+    assert(fclose(f) == 0);
+    return 8 + n + second;
+}
+
+static int connect_loopback(int port)
+{
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    for (int attempt = 0; attempt < 500; attempt++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
+        close(fd);
+        usleep(20000);
+    }
+    return -1;
+}
+
+/* One v1 request for one row of one expert: 0 when the worker answered. */
+static int ask_expert(int port, uint32_t eid, float out[8])
+{
+    float x[8] = {1.0f, -2.0f, 0.5f, 3.0f, -1.5f, 0.25f, 2.0f, -0.75f};
+    uint32_t request[] = {COLI_CLUSTER_VERSION, 0, 8, 4, 1, eid, 1}, reply[5];
+    int fd = connect_loopback(port), rc = 0;
+    assert(fd >= 0);
+    rc |= cluster_io(fd, (void *)COLI_CLUSTER_MAGIC, 8, 1);
+    for (size_t i = 0; i < 7; i++) rc |= cluster_u32(fd, &request[i], 1);
+    rc |= cluster_io(fd, x, sizeof(x), 1);
+    char magic[8];
+    rc |= cluster_io(fd, magic, sizeof(magic), 0);
+    for (size_t i = 0; !rc && i < 5; i++) rc |= cluster_u32(fd, &reply[i], 0);
+    if (!rc) rc = cluster_io(fd, out, 8 * sizeof(float), 0);
+    close(fd);
+    return rc;
+}
+
+static void test_a_failed_load_does_not_leave_a_corrupt_expert(void)
+{
+    /* The worker keeps one expert a layer. A load that fails half-way has already
+     * overwritten the one it kept, so the next request for that one must read it again. */
+    char dir[] = "/tmp/coli_worker_XXXXXX", weights[64], config[64];
+    assert(mkdtemp(dir));
+    snprintf(weights, sizeof(weights), "%s/model.safetensors", dir);
+    snprintf(config, sizeof(config), "%s/config.json", dir);
+    long second = write_two_expert_snapshot(dir);
+
+    struct sockaddr_in addr = {0};
+    socklen_t length = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    assert(probe >= 0 && bind(probe, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(getsockname(probe, (struct sockaddr *)&addr, &length) == 0);
+    int port = ntohs(addr.sin_port);
+    close(probe);
+
+    pid_t worker = fork();
+    assert(worker >= 0);
+    if (worker == 0) {
+        alarm(60);
+        _exit(cluster_worker_run(dir, port, 8, 8));
+    }
+
+    float before[8], after[8], other[8];
+    int first = ask_expert(port, 0, before);
+    int cut = truncate(weights, second + 20);     /* inside expert 1's gate */
+    int failed = ask_expert(port, 1, other);
+    int again = ask_expert(port, 0, after);
+    kill(worker, SIGKILL);
+    while (waitpid(worker, NULL, 0) < 0) assert(errno == EINTR);
+    unlink(weights); unlink(config); rmdir(dir);
+
+    assert(first == 0 && cut == 0);
+    assert(failed != 0);
+    assert(again == 0);
+    assert(memcmp(before, after, sizeof(before)) == 0);
+}
+
 typedef struct { int fd; int failed; } ClusterProtocolArgs;
 
 static void *cluster_protocol_worker(void *opaque)
@@ -881,12 +1008,71 @@ static void test_two_workers_sum_in_union_order(void)
     close(s1[1]);
 }
 
+/* #3571: a client that connects to a worker and says nothing no longer keeps it from the coordinator that connects
+ * next; a connection that has made a request keeps the worker however long it pauses. */
+static int tcp_listener(int *port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(fd, 4) == 0);
+    socklen_t n = sizeof(a);
+    assert(getsockname(fd, (struct sockaddr *)&a, &n) == 0);
+    *port = ntohs(a.sin_port);
+    return fd;
+}
+static int tcp_connect(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+    assert(fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    return fd;
+}
+static void test_a_silent_client_gives_way(void)
+{
+    int port, listener = tcp_listener(&port);
+    int silent = tcp_connect(port), cfd = accept(listener, NULL, NULL);
+    assert(cfd >= 0);
+    int coordinator = tcp_connect(port);
+    for (int i = 0; i < 200; i++) {                     /* the coordinator's connection is waiting to be accepted */
+        struct pollfd pf = {listener, POLLIN, 0};
+        if (poll(&pf, 1, 10) > 0) break;
+    }
+    assert(cluster_worker_wait(listener, cfd, 0) == 0); /* the silent one goes */
+    close(cfd);
+    cfd = accept(listener, NULL, NULL);
+    assert(cfd >= 0);
+    int extra = tcp_connect(port);                      /* another client waits, the coordinator has spoken */
+    char byte = 'x';
+    assert(write(coordinator, &byte, 1) == 1);
+    assert(cluster_worker_wait(listener, cfd, 1) == 1);
+    close(extra); close(coordinator); close(silent); close(cfd); close(listener);
+}
+static void test_socket_options_bound_a_message(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    cluster_socket_opts(sockets[0]);
+    struct timeval tv = {0}; socklen_t n = sizeof(tv);
+    assert(getsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &tv, &n) == 0 && tv.tv_sec == 2);
+    n = sizeof(tv); tv.tv_sec = 0;
+    assert(getsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &tv, &n) == 0 && tv.tv_sec == 2);
+    /* a stalled message is an error after the deadline, not a wait without end */
+    char buf[4];
+    assert(cluster_io(sockets[0], buf, sizeof(buf), 0) == -1);
+    close(sockets[0]); close(sockets[1]);
+}
+
 #endif
 
 int main(void)
 {
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    setenv("CLUSTER_TIMEOUT", "2", 1);
     test_disconnected_peer_is_an_io_error();
+    test_a_failed_load_does_not_leave_a_corrupt_expert();
     test_wire_round_trip();
     test_moe_batch_counts_the_wire();
     test_q8_codec_matches_qrow_i8();
@@ -899,6 +1085,8 @@ int main(void)
     test_failed_link_refuses_later_exchanges_without_io();
     test_fanout_puts_every_request_on_the_wire_first();
     test_two_workers_sum_in_union_order();
+    test_a_silent_client_gives_way();
+    test_socket_options_bound_a_message();
     puts("cluster protocol tests: ok");
 #else
     puts("cluster protocol tests: skipped on Windows");

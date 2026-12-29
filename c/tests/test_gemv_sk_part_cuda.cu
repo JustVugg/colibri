@@ -8,7 +8,7 @@
  * so two equal wrong answers do not pass.
  *
  * What a child runs, all through coli_cuda_tensor_gemm_async on int8 rows (fmt 1):
- *   1. shapes whose outputs are too few to fill the multiprocessors twice, so the inputs split
+ *   1. shapes whose blocks of 32 outputs are fewer than the multiprocessors, so the inputs split
  *      (checked: gemv_i8_sk_splits > 1), and one that does not split, at 1 to 8 rows;
  *   2. the same call on nine more streams: the eight buffers are taken by the first eight
  *      streams, the rest go to the allocator, every stream's y the same bits;
@@ -112,10 +112,10 @@ static int sk_child(const char *path) {
     if (!ctx || !select_ctx(ctx)) { std::printf("FAIL: no device context\n"); return 2; }
     std::printf("  [child SK_PART=%d] %d multiprocessors\n", on, ctx->sms);
 
-    /* splits while ceil(O / 32) < 2 x the multiprocessors; the last shape's outputs fill the card */
+    /* splits while ceil(O / 32) < the multiprocessors; the last shape's outputs fill the card */
     const int sms2 = 2 * ctx->sms;
     const int o_big = ((sms2 * 32 + 1023) / 1024 + 1) * 1024;
-    const SkShape shapes[] = { {10240, 320, 1}, {10240, 333, 1}, {12288, 256, 1}, {8192, 512, 1}, {6144, 2048, sms2 > 64}, {5120, o_big, 0} };
+    const SkShape shapes[] = { {10240, 320, 1}, {10240, 333, 1}, {12288, 256, 1}, {8192, 512, ctx->sms > 16}, {6144, 2048, ctx->sms > 64}, {5120, o_big, 0} };
     const int rows[] = {1, 2, 3, 4, 5, 8};
     const int IMAX = 12288, OMAX = o_big;
 

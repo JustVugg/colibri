@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "hypothesis": "Where the layer cache lacks part of a step's experts, reading each once, beside the compute, makes a prompt come sooner than reading them in token order, with the same logits.",
+  "commit": "ed1a9ff53063df47dc1a01aba5eda7ba3c859ee6",
+  "model": "Qwen3.6-35B-A3B, int4 experts in groups of 64 and an int8 trunk, its first 8 layers of 40",
+  "command": "SNAP=<model> N_NEW=49 COLI_LOOKUP=0 COLI_TEMP=0 OMP_NUM_THREADS=8 [Q36_EXPERT_JOBS=0] ./qwen36 64 4 prompt-mount.txt",
+  "prompt_hash": "9de7e92689c2b608731b49c20501e9aee49b546d2ddfcee7e338fb36811c48ed",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 7940HX with Radeon Graphics, 8 CPUs in the container",
+    "ram": "15.2 GiB in the virtual machine",
+    "storage": "a bind mount of the host NTFS in Docker Desktop, in a container of 3 GB",
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "Q36_EXPERT_JOBS"
+  ],
+  "baseline": {
+    "config": {
+      "case": "a prompt of 38 tokens, then 49 tokens",
+      "cache_slots_per_layer": 64,
+      "storage": "a bind mount of the host NTFS in Docker Desktop, in a container of 3 GB",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "N_NEW": "49",
+      "COLI_LOOKUP": "0",
+      "COLI_TEMP": "0",
+      "OMP_NUM_THREADS": "8",
+      "Q36_EXPERT_JOBS": "0"
+    },
+    "samples": {
+      "tok_s": [
+        5.85,
+        5.79,
+        5.7
+      ],
+      "decode_tok_s": [
+        7.01,
+        7.07,
+        6.8
+      ],
+      "ttft_s": [
+        6.501,
+        6.565,
+        6.666
+      ],
+      "request_s": [
+        13.351,
+        13.351,
+        13.725
+      ],
+      "expert_reads": [
+        1719,
+        1719,
+        1719
+      ]
+    },
+    "median_tok_s": 5.79,
+    "quality": {
+      "method": "the text of every counted run and its logits (DUMP) are the same bytes in both arms",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-expert-jobs-2026-12-23/session-1/mount.txt",
+      "sha256": "037accf079fc44545adc30a813fec728d2a6fb7e131ab3e41ee0a4a25eb3219c"
+    }
+  },
+  "trial": {
+    "config": {
+      "case": "a prompt of 38 tokens, then 49 tokens",
+      "cache_slots_per_layer": 64,
+      "storage": "a bind mount of the host NTFS in Docker Desktop, in a container of 3 GB",
+      "metric": "prompt tok/s = prompt tokens / TTFT",
+      "N_NEW": "49",
+      "COLI_LOOKUP": "0",
+      "COLI_TEMP": "0",
+      "OMP_NUM_THREADS": "8",
+      "Q36_EXPERT_JOBS": "unset (on)"
+    },
+    "samples": {
+      "tok_s": [
+        13.81,
+        13.88,
+        13.82
+      ],
+      "decode_tok_s": [
+        10.7,
+        10.44,
+        10.44
+      ],
+      "ttft_s": [
+        2.751,
+        2.737,
+        2.749
+      ],
+      "request_s": [
+        7.238,
+        7.335,
+        7.346
+      ],
+      "expert_reads": [
+        1576,
+        1576,
+        1576
+      ]
+    },
+    "median_tok_s": 13.82,
+    "quality": {
+      "method": "the text of every counted run and its logits (DUMP) are the same bytes in both arms",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-expert-jobs-2026-12-23/session-1/mount.txt",
+      "sha256": "037accf079fc44545adc30a813fec728d2a6fb7e131ab3e41ee0a4a25eb3219c"
+    }
+  },
+  "outcome": "improvement"
+}

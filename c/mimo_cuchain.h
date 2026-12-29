@@ -48,6 +48,8 @@
 #define MIMO_CUCHAIN_H
 #include "cuda_chain.h"
 
+static size_t mimo_cu_w(const DW *d);   /* mimo.c: a matrix's bytes on the card */
+
 typedef struct {
     int ok, failed;
     int rows, held;                            /* scratch capacity in rows; the most reserved */
@@ -66,6 +68,18 @@ typedef struct {
     float *host_out, *stage; size_t stage_n;
     unsigned long long forwards, frames, rows_run;
     double wait_ms, host_ms;
+    /* MTP drafts (mimo.c's mtp_draft): the MTP layer (M 1) at L in the arrays above, with its own ring
+     * on the card only; the trunk's last rows (after its final norm) and the layer's outputs (after its
+     * final_layernorm) in rings of mh_cap rows by position, the host's bookkeeping beside */
+    int M, mh_cap;
+    size_t o_men, o_mhn, o_mfn;
+    ColiCudaTensor *t_eh;
+    CcBuf *mh, *my, *me, *mcat, *mx, *mhin;
+    int mh_lo, mh_hi;                          /* the trunk rows mh holds: positions [lo, hi) */
+    int y_lo, y_hi;                            /* the entries my holds */
+    int valid, from;                           /* the layer's ring: entries [from, valid] read from the trunk's rows */
+    unsigned long long mt_frames;
+    double mt_ms;
 } McuChain;
 static McuChain *g_mcu;
 static int g_mcu_on;     /* decided at start (mcu_decide) */
@@ -90,9 +104,15 @@ static int mcu_kv_cap(const Model *m, int li) {
     const int rows = m->L[li].rows;
     return m->c.swa[li] || rows < r ? rows : r;
 }
+/* a prompt chunk's rows: 512, 2048 on a card that shares the host's memory (each expert more rows a step: the tier's GEMMs
+ * where it ran a GEMV an expert; MiMo-V2.6-Flash IQ2_XXS on a GB10, an 11.3K-token prompt 134 s at 512, 88 at 2048, 87 at
+ * 4096 with a slower decode after it) */
 static int mcu_rows_env(void) {
     static int r = -1;
-    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 512; }
+    if (r < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
+        r = e && atoi(e) > 0 ? atoi(e) : coli_cuda_device_integrated(g_cud.dev) ? 2048 : 512;
+    }
     return r;
 }
 /* why the chain cannot run this model (NULL: it can) */
@@ -131,7 +151,14 @@ static size_t mcu_plan_bytes(const Model *m) {
         size_t r = (size_t)3 * c->hidden + g.rw + g.kd + g.vdd + (size_t)g.nh * (g.hd + g.vd) + 2 * (size_t)c->dense_inter;
         if (r > row) row = r;
     }
-    return mcu_kv_bytes(m) + (size_t)mcu_rows_env() * row * 2 * sizeof(float) + (size_t)c->vocab * sizeof(float) + ((size_t)64 << 20);
+    size_t mt = 0;
+    if (m->n_mtp) {   /* the MTP layer: its matrices, its ring and the row rings */
+        const Layer *l = &m->L[c->n_layers];
+        McuGeo g = mcu_geo(m, c->n_layers);
+        mt += mimo_cu_w(&l->qkv) + mimo_cu_w(&l->o) + mimo_cu_w(&l->gate) + mimo_cu_w(&l->up) + mimo_cu_w(&l->down) +
+              mimo_cu_w(&m->mt_eh) + (size_t)2 * g.rows * g.kvh * g.hd * sizeof(float) + (size_t)6 * g.rows * c->hidden * sizeof(float);
+    }
+    return mcu_kv_bytes(m) + (size_t)mcu_rows_env() * row * 2 * sizeof(float) + (size_t)c->vocab * sizeof(float) + ((size_t)64 << 20) + mt;
 }
 /* at start, before the tier: whether the chain will run (the tier then leaves it its room) */
 static void mcu_decide(const Model *m) {
@@ -221,18 +248,18 @@ static void mcu_dho_start(Model *m) {
 /* ---- setup -------------------------------------------------------------------------- */
 static int mcu_setup(Model *m) {
     if (g_mcu) return g_mcu->ok;
-    Cfg *c = &m->c; const int L = c->n_layers, H = c->hidden;
+    Cfg *c = &m->c; const int L = c->n_layers, H = c->hidden, LM = L + m->n_mtp;
     McuChain *ch = (McuChain *)calloc(1, sizeof *ch);
     if (!ch) return 0;
     g_mcu = ch;
     const char *why = NULL;
     if (!cc_init(g_cud.dev) || !cc_ready()) why = "the chain's context did not come up";
     size_t **offs[] = {&ch->o_ln1, &ch->o_ln2, &ch->o_sink, &ch->o_kvd};
-    for (size_t k = 0; !why && k < sizeof offs / sizeof *offs; k++) if (!(*offs[k] = (size_t *)calloc((size_t)L, sizeof(size_t)))) why = "memory";
+    for (size_t k = 0; !why && k < sizeof offs / sizeof *offs; k++) if (!(*offs[k] = (size_t *)calloc((size_t)LM, sizeof(size_t)))) why = "memory";
     ColiCudaTensor ***ts[] = {&ch->t_qkv, &ch->t_o, &ch->t_g, &ch->t_u, &ch->t_d};
-    for (size_t k = 0; !why && k < sizeof ts / sizeof *ts; k++) if (!(*ts[k] = (ColiCudaTensor **)calloc((size_t)L, sizeof(ColiCudaTensor *)))) why = "memory";
-    if (!why && (!(ch->kc = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *))) || !(ch->vc = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *))) ||
-                 !(ch->cap = (int *)calloc((size_t)L, sizeof(int))) || !(ch->kv_valid = (int *)calloc((size_t)L, sizeof(int)))))
+    for (size_t k = 0; !why && k < sizeof ts / sizeof *ts; k++) if (!(*ts[k] = (ColiCudaTensor **)calloc((size_t)LM, sizeof(ColiCudaTensor *)))) why = "memory";
+    if (!why && (!(ch->kc = (CcBuf **)calloc((size_t)LM, sizeof(CcBuf *))) || !(ch->vc = (CcBuf **)calloc((size_t)LM, sizeof(CcBuf *))) ||
+                 !(ch->cap = (int *)calloc((size_t)LM, sizeof(int))) || !(ch->kv_valid = (int *)calloc((size_t)LM, sizeof(int)))))
         why = "memory";
     /* the matrices: every layer's and the head, on the device whole (cu_dense.h's copies) */
     for (int i = 0; !why && i < L; i++) {
@@ -242,20 +269,42 @@ static int mcu_setup(Model *m) {
             why = "a dense matrix the device refused (COLI_CUDA_DENSE_GB sizes their room)";
     }
     if (!why && !(ch->t_head = mcu_tensor(&m->head))) why = "the head the device refused";
+    /* the MTP layer's matrices, their host copies dropped (it drafts on the card alone); one the
+     * device refuses and the turns decode without drafts */
+    ch->M = why ? 0 : m->n_mtp;
+    if (ch->M) {
+        Layer *l = &m->L[L];
+        DW *ds[6] = {&l->qkv, &l->o, &l->gate, &l->up, &l->down, &m->mt_eh};
+        ColiCudaTensor **to[6] = {&ch->t_qkv[L], &ch->t_o[L], &ch->t_g[L], &ch->t_u[L], &ch->t_d[L], &ch->t_eh};
+        for (int q = 0; q < 6 && ch->M; q++) {
+            if (!(*to[q] = mcu_tensor(ds[q]))) {
+                fprintf(stderr, "[CUDA] mimo chain: the device refused the MTP layer's matrices; decoding without drafts\n");
+                ch->M = 0;
+                break;
+            }
+            free(ds[q]->w); free(ds[q]->s); ds[q]->w = NULL; ds[q]->s = NULL;
+        }
+    }
     /* the norms and the sinks */
     size_t n = 0;
-    for (int i = 0; !why && i < L; i++) {
+    for (int i = 0; !why && i < L + ch->M; i++) {
         ch->o_ln1[i] = n; n += H; ch->o_ln2[i] = n; n += H;
         if (m->L[i].sink) { ch->o_sink[i] = n; n += c->heads[c->swa[i]]; }
     }
+    if (ch->M) { ch->o_men = n; n += H; ch->o_mhn = n; n += H; ch->o_mfn = n; n += H; }
     ch->o_final = n; n += H;
     float *arena = why ? NULL : (float *)calloc(n, sizeof(float));
     if (!why && !arena) why = "memory";
-    for (int i = 0; !why && i < L; i++) {
+    for (int i = 0; !why && i < L + ch->M; i++) {
         Layer *l = &m->L[i];
         memcpy(arena + ch->o_ln1[i], l->ln1, H * sizeof(float));
         memcpy(arena + ch->o_ln2[i], l->ln2, H * sizeof(float));
         if (l->sink) memcpy(arena + ch->o_sink[i], l->sink, c->heads[c->swa[i]] * sizeof(float));
+    }
+    if (!why && ch->M) {
+        memcpy(arena + ch->o_men, m->mt_enorm, H * sizeof(float));
+        memcpy(arena + ch->o_mhn, m->mt_hnorm, H * sizeof(float));
+        memcpy(arena + ch->o_mfn, m->mt_fnorm, H * sizeof(float));
     }
     if (!why) memcpy(arena + ch->o_final, m->norm, H * sizeof(float));
     if (!why && !(ch->prm = cc_buf(n * sizeof(float), CC_DEV))) why = "device memory for the parameters";
@@ -275,6 +324,19 @@ static int mcu_setup(Model *m) {
         if (!g.swa && (!ch->full_cap || cap < ch->full_cap)) ch->full_cap = cap;
         kv += 2 * b;
     }
+    /* the MTP layer's ring and the row rings (a window and its slack: the longest fill a turn asks) */
+    ch->mh_cap = c->window + MIMO_MTP_SLACK;
+    if (!why && ch->M) {
+        McuGeo g = mcu_geo(m, L);
+        const size_t b = (size_t)g.rows * g.kvh * g.hd * sizeof(float), rb = (size_t)ch->mh_cap * H * sizeof(float);
+        if (!(ch->kc[L] = cc_buf(b, CC_DEV)) || !(ch->vc[L] = cc_buf(b, CC_DEV)) || !(ch->my = cc_buf(rb, CC_DEV)) ||
+            !(ch->mh = cc_buf(rb, CC_DEV)) || !(ch->me = cc_buf(rb, CC_UP)) || !(ch->mcat = cc_buf(2 * rb, CC_DEV)) ||
+            !(ch->mx = cc_buf(rb, CC_DEV)) || !(ch->mhin = cc_buf(rb, CC_DEV))) {
+            fprintf(stderr, "[CUDA] mimo chain: no device memory for the MTP layer's rings; decoding without drafts\n");
+            ch->M = 0;
+        }
+        ch->cap[L] = g.rows;
+    }
     if (why) { mcu_decline(why); return 0; }
     ch->ok = 1;
     int swa = 0;
@@ -282,6 +344,7 @@ static int mcu_setup(Model *m) {
     fprintf(stderr, "[CUDA] mimo chain: %d layers on the card (%d sliding window), the head too, %.1f MiB of KV mirrors "
                     "(%d positions; COLI_CUDA_KV_ROWS sets them, past them the per-matrix path; COLI_CUDA_CHAIN=0: always)\n",
             L, swa, kv / 1048576.0, ch->full_cap);
+    if (ch->M) fprintf(stderr, "[CUDA] mimo chain: the MTP layer drafts on the card\n");
     return 1;
 }
 static int mcu_res(CcBuf **b, size_t floats, int kind) { return cc_reserve(b, (floats ? floats : 1) * sizeof(float), kind); }
@@ -290,7 +353,7 @@ static int mcu_scratch(McuChain *ch, Model *m, int rows, int out) {
     Cfg *c = &m->c; int H = c->hidden, L = c->n_layers;
     size_t r = (size_t)rows, rw = 0, kd = 0, vdd = 0, oc = 0, cx = 0, whd = 0, kvd = 0;
     int dense = 0, win = 0;
-    for (int i = 0; i < L; i++) {
+    for (int i = 0; i < L + ch->M; i++) {
         McuGeo g = mcu_geo(m, i);
         if ((size_t)g.rw > rw) rw = g.rw;
         if ((size_t)g.kd > kd) kd = g.kd;
@@ -302,7 +365,7 @@ static int mcu_scratch(McuChain *ch, Model *m, int rows, int out) {
             if (g.rows - 1 > win) win = g.rows - 1;
         }
         int cp = g.swa && g.rows < rows ? g.rows : rows;
-        ch->o_kvd[i] = kvd; kvd += (size_t)cp * (g.kd + g.vdd);
+        ch->o_kvd[i] = kvd; if (i < L) kvd += (size_t)cp * (g.kd + g.vdd);
         dense |= !c->moe[i];
     }
     ch->rd_off[0] = 0; ch->rd_off[1] = rows * 2 * (c->rope_dim[0] / 2);
@@ -339,6 +402,7 @@ static void mcu_cpu_step(Model *m, int pos_base) {
     McuChain *ch = g_mcu;
     if (!ch || !ch->ok) return;
     for (int i = 0; i < m->c.n_layers; i++) if (ch->kv_valid[i] > pos_base) ch->kv_valid[i] = pos_base;
+    ch->mh_lo = ch->mh_hi = 0;   /* the trunk rows MTP drafts from are the CPU's now: none on the card */
 }
 /* The host's rings were replaced (a photo restored): the device's no longer match. */
 static void mcu_rings_rewritten(Model *m) {
@@ -508,6 +572,26 @@ static void mcu_commit(McuChain *ch, Model *m, int n, int pb) {
         ch->kv_valid[i] = pb + n;
     }
 }
+/* MTP's row rings (R rows of H floats, position p in row p % R): the linear rows [0, n) of lin
+ * for positions [p0, p0 + n) into the ring (the last R of them), or the ring's rows of those
+ * positions into lin */
+static int mcu_rows_ring(CcBuf *ring, CcBuf *lin, int R, int H, int p0, int n, int to_ring) {
+    int s = to_ring && n > R ? n - R : 0, ok = 1;
+    while (ok && s < n) {
+        const int slot = (p0 + s) % R, run = R - slot < n - s ? R - slot : n - s;
+        ok = to_ring ? cc_copy(ring, (size_t)slot * H, lin, (size_t)s * H, (size_t)run * H)
+                     : cc_copy(lin, (size_t)s * H, ring, (size_t)slot * H, (size_t)run * H);
+        s += run;
+    }
+    return ok;
+}
+/* the trunk rows of positions [pb, pb + n) are in mh now: [mh_lo, mh_hi) after them */
+static void mcu_mh_note(McuChain *ch, int pb, int n) {
+    if (pb >= ch->mh_lo && pb <= ch->mh_hi && ch->mh_hi > ch->mh_lo) ch->mh_hi = pb + n;
+    else { ch->mh_lo = pb; ch->mh_hi = pb + n; }
+    if (ch->mh_lo < ch->mh_hi - ch->mh_cap) ch->mh_lo = ch->mh_hi - ch->mh_cap;
+}
+
 /* Every layer for one chunk of n rows at pb from the residual rows in hr: their K/V rows into
  * the host's caches and the last ro rows' logits into lc. 0: a frame failed. */
 static int mcu_chunk(McuChain *ch, Model *m, float *hr, int n, int pb, int ro, float *lc) {
@@ -545,6 +629,8 @@ static int mcu_chunk(McuChain *ch, Model *m, float *hr, int n, int pb, int ro, f
         }
     }
     if (ok && pending) ok = mcu_add(ch->x, ch->routed, n * H);
+    if (ok && ch->M) ok = mcu_norm(ch->x, 0, ch->prm, ch->o_final, ch->nrm, 0, n, H, c->eps) &&   /* the rows MTP drafts */
+                          mcu_rows_ring(ch->mh, ch->nrm, ch->mh_cap, H, pb, n, 1);                    /* from: after the final norm */
     if (ok && ro) ok = mcu_norm(ch->x, (size_t)(n - ro) * H, ch->prm, ch->o_final, ch->fin, 0, ro, H, c->eps) &&
                        cc_matmul(ch->t_head, ch->fin, 0, ch->outd, 0, ro);
     double t0 = now_s();
@@ -552,6 +638,7 @@ static int mcu_chunk(McuChain *ch, Model *m, float *hr, int n, int pb, int ro, f
     ch->frames++; ch->wait_ms += (now_s() - t0) * 1e3;
     if (!ok || cc_lost()) return 0;
     mcu_commit(ch, m, n, pb);
+    if (ch->M) mcu_mh_note(ch, pb, n);
     if (ro) memcpy(lc, cc_ptr(ch->outd), (size_t)ro * V * sizeof(float));
     return 1;
 }
@@ -597,6 +684,88 @@ static int mcu_forward(Model *m, float *h, int S, int pos_base, float *logits, i
     ch->forwards++; ch->rows_run += (unsigned long long)done;
     return done;
 }
+/* ---- MTP drafts ---------------------------------------------------------------------- */
+/* MTP layer i's attention for n entries at positions [pb, pb + n): its ring's entries [lo, pb)
+ * with lo the window's start or the layer's first valid entry (from), whichever is later, and the
+ * block's own, linear (the trunk's block path), o_proj into tmp. Nothing goes to the host. */
+static int mcu_mtp_attn(McuChain *ch, Model *m, int i, int n, int pb, int from) {
+    Cfg *c = &m->c; Layer *l = &m->L[i];
+    McuGeo g = mcu_geo(m, i);
+    int ok = cc_matmul(ch->t_qkv[i], ch->nrm, 0, ch->qkv, 0, n);
+    if (ok && g.half) {
+        CcRope p = {n * (g.nh + g.kvh), g.nh + g.kvh, 0, g.rw, g.hd, g.half, ch->rd_off[g.k], 2 * g.half};
+        ok = cc_rope(ch->qkv, ch->cs, &p);
+    }
+    CcRegion *rg = ok ? (CcRegion *)malloc(sizeof *rg * (size_t)n * g.nh) : NULL;
+    if (!rg) return 0;
+    for (int s = 0; s < n; s++) rg[s] = (CcRegion){(size_t)s * g.kd, (size_t)s * g.rw + g.qd, (size_t)g.kd};
+    ok = cc_copy_regions(ch->kn, ch->qkv, rg, n);
+    for (int s = 0; s < n; s++) rg[s] = (CcRegion){(size_t)s * g.vdd, (size_t)s * g.rw + g.qd + g.kd, (size_t)g.vdd};
+    ok = ok && cc_copy_regions(ch->vn, ch->qkv, rg, n);
+    if (ok && c->v_scale != 1.0f) {
+        CcEw p = {CC_EW_SCALE, n * g.vdd, 1, 1, 0, 1, 0, 0, 0, 0, 0, c->v_scale};
+        ok = cc_ew(ch->vn, ch->vn, NULL, NULL, NULL, &p);
+    }
+    int lo = pb - (c->window - 1);
+    if (lo < from) lo = from;
+    if (lo < 0) lo = 0;
+    if (lo > pb) lo = pb;
+    const int nb = pb - lo;
+    CcAttnW a;
+    memset(&a, 0, sizeof a);
+    a.a = (CcAttn){n, g.nh, g.kvh, g.hd, nb, ch->wcap, 0, g.rw, g.hd, 0, 0, 0, 0, 0, g.nh * g.hd, 0, 0,
+                   1.0f / sqrtf((float)g.hd), 0, 0};
+    a.sink = l->sink != NULL; a.sink_off = (int)ch->o_sink[i]; a.win = c->window;
+    ok = ok && mcu_ring_copy(ch->kc[i], ch->wk, g.rows, ch->wcap, g.kvh, g.hd, lo, lo, pb, 0) &&
+         mcu_ring_copy(ch->vc[i], ch->wv, g.rows, ch->wcap, g.kvh, g.hd, lo, lo, pb, 0) &&
+         mcu_rows_in(ch->wk, ch->kn, n, g.kvh, ch->wcap, g.hd, nb, g.kd, g.hd, g.hd) &&
+         mcu_rows_in(ch->wv, ch->vn, n, g.kvh, ch->wcap, g.hd, nb, g.vdd, g.vd, g.vd) &&
+         cc_attn_w(ch->qkv, ch->wk, ch->wv, ch->octx, NULL, a.sink ? ch->prm : NULL, &a);
+    const int keep = n > g.rows ? n - g.rows : 0;
+    ok = ok && mcu_ring_copy(ch->kc[i], ch->wk, g.rows, ch->wcap, g.kvh, g.hd, lo, pb + keep, pb + n, 1) &&
+         mcu_ring_copy(ch->vc[i], ch->wv, g.rows, ch->wcap, g.kvh, g.hd, lo, pb + keep, pb + n, 1);
+    for (int s = 0; s < n; s++)
+        for (int h = 0; h < g.nh; h++)
+            rg[(size_t)s * g.nh + h] = (CcRegion){((size_t)s * g.nh + h) * g.vd, ((size_t)s * g.nh + h) * g.hd, (size_t)g.vd};
+    ok = ok && cc_copy_regions(ch->ctx, ch->octx, rg, n * g.nh);
+    free(rg);
+    return ok && cc_matmul(ch->t_o[i], ch->ctx, 0, ch->tmp, 0, n);
+}
+/* The MTP layer over n entries at positions [x0, x0 + n): entry x reads the hidden row of x - 1 from
+ * src's ring (the trunk's rows after its final norm, mh, or the layer's own outputs after its
+ * final_layernorm, my[0], when it drafts on from its last draft) and the embedding of toks[x - x0],
+ * eh_proj over [enorm(e) | hnorm(h)] (the other order: no draft kept, measured), RoPE at x (its
+ * attention reads its own entries only: an offset changes nothing, measured); the outputs after its
+ * final_layernorm into my[0], the last entry's logits into outd. */
+static int mcu_mtp_frame(McuChain *ch, Model *m, int n, int x0, const int *toks, CcBuf *src) {
+    Cfg *c = &m->c; const int H = c->hidden, i = c->n_layers, R = ch->mh_cap;
+    double t0 = now_s();
+    if (n < 1 || n > R || !mcu_scratch(ch, m, n, 1)) return 0;
+    embed_rows(m, toks, n, (float *)cc_ptr(ch->me));
+    float *cs = (float *)cc_ptr(ch->cs);
+    const int rd = c->rope_dim[1], half = rd / 2;
+    for (int s = 0; s < n; s++)
+        for (int q = 0; q < half; q++) {
+            float inv = 1.0f / powf(c->theta[1], (float)(2 * q) / (float)rd), ang = inv * (float)(x0 + s);
+            cs[ch->rd_off[1] + (s * half + q) * 2] = cosf(ang);
+            cs[ch->rd_off[1] + (s * half + q) * 2 + 1] = sinf(ang);
+        }
+    CcNorm pe = {n, H, 1, 0, H, H, 0, 2 * H, 2 * H, (int)ch->o_men, 0, 0, c->eps, 1.f};
+    CcNorm ph = {n, H, 1, 0, H, H, H, 2 * H, 2 * H, (int)ch->o_mhn, 0, 0, c->eps, 1.f};
+    int ok = cc_begin() && mcu_rows_ring(src, ch->mhin, R, H, x0 - 1, n, 0) &&
+             cc_norm(ch->me, ch->prm, ch->mcat, &pe) && cc_norm(ch->mhin, ch->prm, ch->mcat, &ph) &&
+             cc_matmul(ch->t_eh, ch->mcat, 0, ch->mx, 0, n) &&
+             mcu_norm(ch->mx, 0, ch->prm, ch->o_ln1[i], ch->nrm, 0, n, H, c->eps) &&
+             mcu_mtp_attn(ch, m, i, n, x0, ch->from) && mcu_add(ch->mx, ch->tmp, n * H) &&
+             mcu_norm(ch->mx, 0, ch->prm, ch->o_ln2[i], ch->nrm, 0, n, H, c->eps) &&
+             mcu_dense_mlp(ch, m, i, n) && mcu_add(ch->mx, ch->tmp, n * H) &&
+             mcu_norm(ch->mx, 0, ch->prm, ch->o_mfn, ch->nrm, 0, n, H, c->eps) &&
+             mcu_rows_ring(ch->my, ch->nrm, R, H, x0, n, 1) &&
+             cc_matmul(ch->t_head, ch->nrm, (size_t)(n - 1) * H, ch->outd, 0, 1) && cc_submit(1) && !cc_lost();
+    ch->mt_frames++; ch->mt_ms += (now_s() - t0) * 1e3;
+    return ok;
+}
+
 static void mcu_report(const char *what) {
     McuChain *ch = g_mcu;
     if (!ch || !ch->forwards) return;

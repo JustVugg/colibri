@@ -545,6 +545,8 @@ static int coop_on(const char *env) {
 
 static void dsv4_init(void);       /* chain_dsv4.comp (DeepSeek V4.1 / V4), below */
 static void dsv4_shutdown(void);
+static void hy4_init(void);        /* chain_hy4.comp (Hy4-Flash), below */
+static void hy4_shutdown(void);
 static void kvs_shutdown(void);    /* chain_kvs.comp (the split KV cache), below */
 /* The compute shared memory a workgroup may declare: the device's
  * maxComputeSharedMemorySize, or COLI_VK_SHARED_LIMIT (tests: Lavapipe reports 32 KiB of
@@ -739,6 +741,7 @@ int vkc_init(void) {
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
     dsv4_init();
+    hy4_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
      * four subgroups of 64, or eight of 32 as NVIDIA's cooperative matrices run);
      * COLI_VK_CHAIN_GEMM=0 leaves those formats to the GEMMs below */
@@ -1679,6 +1682,8 @@ static int codes_of(int I) {
     for (int b = 0; b < KC_STAGES; b++) if (kc_codes[b] >= need) return b;
     return KC_STAGES;
 }
+/* vkc_matmul_epi's request while its matmul records: the op, its fc, a dispatch that took it, one that did not */
+static int g_mm_epi, g_mm_epi_done, g_mm_epi_plain; static float g_mm_fc;
 /* A block-format matrix (fmt >= 100, a GGUF's): qmatmul_bd.comp, its table at binding 2,
  * one row of outputs per workgroup row as the expert batch dispatches it; every row's
  * products as a decode step's. */
@@ -1818,7 +1823,9 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
         int steps = ti->I / 32, lpr = 1;
         if (e && *e) lpr = atoi(e); else while (lpr < 32 && lpr * 6 < steps) lpr *= 2;
         if (lpr < 1) lpr = 1;
-        struct { int fmt, S, I, O, rowWords, gs, lpr, nr; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr};
+        struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr,
+                                                                                  g_mm_epi, g_mm_fc};
+        g_mm_epi_done = g_mm_epi != 0;
         /* at most 256 workgroups, the rest by grid-stride: each stages x once for more rows
          * (an RTX PRO 4000: Q4_K 10240 x 2560 65 -> 57 us, IQ2_S 116 -> 95) */
         int rows_wg = 256 / lpr, wg = (ti->O + rows_wg - 1) / rows_wg;
@@ -1832,7 +1839,15 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     return ok;
 }
 static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
-    if (ti->fmt >= 100) return matmul_bd(ti, x, xb, y, yb, S);
+    if (ti->fmt >= 100) {
+        const int was = g_mm_epi_done;
+        g_mm_epi_done = 0;
+        const int ok = matmul_bd(ti, x, xb, y, yb, S);
+        if (!g_mm_epi_done) g_mm_epi_plain = 1;
+        g_mm_epi_done |= was;
+        return ok;
+    }
+    g_mm_epi_plain = 1;
     int path = -1;   /* GEMM slot, -1 the GEMV */
     if (KC.ngemm && S >= 2) {
         int take = KC.gemm_rows < 0 ? (KC.core.gemm_min_s && S >= KC.core.gemm_min_s &&
@@ -1915,6 +1930,22 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     return ok;
 }
 static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+/* vkc_matmul with chain_ew.comp's op `epi` (VKC_EW_HC_LOW or VKC_EW_HC_INJ, its fc) on the outputs in the GEMV's own
+ * dispatch, where the rows take chain_gemv_bd.comp: 1 so, -1 the matmul recorded without it (the caller's vkc_ew
+ * then), 0 refused. A decode step's dispatches are what it waits for, not their arithmetic. */
+int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_CHAIN_GEMV_EPI"); on = !(e && *e == '0'); }
+    if (!on || (epi != VKC_EW_HC_LOW && epi != VKC_EW_HC_INJ)) return vkc_matmul(t, x, xo, y, yo, S) ? -1 : 0;
+    g_mm_epi = epi; g_mm_fc = fc; g_mm_epi_done = 0; g_mm_epi_plain = 0;
+    int ok = vkc_matmul(t, x, xo, y, yo, S);
+    const int done = g_mm_epi_done && !g_mm_epi_plain;
+    g_mm_epi = 0;
+    if (!ok) return 0;
+    if (g_mm_epi_done && g_mm_epi_plain) return 0;   /* some rows with it, some without: no path does that */
+    KC.st.gemv_epi += done;
+    return done ? 1 : -1;
+}
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     ColiVkTensorInfo ti;
     if (KC.prof == 2 && vkc_tensor_info(t, &ti))
@@ -2099,12 +2130,13 @@ static int attn_slice_wg(void) {
     int v = e && *e ? atoi(e) : KC.core.integrated ? 0 : 64;
     return v < 0 ? 0 : v;
 }
-static int attn_slice_rows(int S, int pos_base, double width, int align, int wg) {
+static int attn_slice_rows_span(int S, int span, double width, int align, int wg) {
     long long b = attn_slice_budget();
     if (align < 1) align = 1;
     if (wg < 1) wg = 1;
     if (!b || S <= align) return S;
-    double per_row = (double)(pos_base + S) * (width > 1 ? width : 1);
+    if (span < 1) span = 1;
+    double per_row = (double)span * (width > 1 ? width : 1);
     long long rr = (long long)((double)b / per_row), mw = attn_slice_wg();
     rr = rr / align * align;
     if (rr < align) rr = align;
@@ -2118,6 +2150,9 @@ static int attn_slice_rows(int S, int pos_base, double width, int align, int wg)
     if (rr >= S) return S;
     long long k = (S + rr - 1) / rr;   /* that many slices, of one size on the blocks */
     return (int)(((S + k - 1) / k + align - 1) / align * align);
+}
+static int attn_slice_rows(int S, int pos_base, double width, int align, int wg) {
+    return attn_slice_rows_span(S, pos_base + S, width, align, wg);
 }
 static int attn_slice_next(void) {   /* the open frame out, a new one in */
     KC.st.attn_slices++;
@@ -2171,6 +2206,20 @@ int vkc_attn_flash_rows(void) {
     const char *e = getenv("COLI_VK_CHAIN_FLASH");
     int v = e && *e ? atoi(e) : 16;
     return v < 0 ? 0 : v;
+}
+/* A prompt chunk's rows with a selection list (Qwen3.8's QSA) on the matrix units too: chain_attn_flash
+ * masks each key block by the rows' lists. It walks every key block up to the rows' positions where
+ * chain_attnb walks a row's list alone, on units 8.5 to 13 times faster, so it takes the rows whose
+ * last position is within COLI_VK_ATTN_SEL_FLASH times a list's length (16; 0 = never): past that the
+ * blocked shader. Not bit-identical to it (f16 operands), as the plain causal case is not. */
+static int attn_sel_k(void) {
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("COLI_VK_ATTN_SEL_FLASH"); k = e && *e ? atoi(e) : 16; if (k < 0) k = 0; }
+    return k;
+}
+static int attn_sel_flash(const VkcAttn *a) {
+    const int k = attn_sel_k();
+    return k > 0 && a->sel_row > 1 && (long long)a->pos_base + a->S <= (long long)k * (a->sel_row - 1);
 }
 int vkc_attn_block_rows(void) {
     const char *e = getenv("COLI_VK_ATTN_BLOCK");
@@ -2256,7 +2305,7 @@ static VkcBuf *adec_scratch(size_t bytes) {
     }
     return KC.adec_x = nb;
 }
-static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *snk, const VkcAttnW *w) {
+static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk, const VkcAttnW *w) {
     int S = w->a.S, last = w->a.pos_base + S;   /* the last row's positions */
     int n = w->win > 0 && w->win < last ? w->win : last;
     /* Only where a prompt chunk of this attention would take chain_attn_flash (f16, so a
@@ -2283,16 +2332,25 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * block, 279 us a layer; 64 (a workgroup a KV head) 325 us, its join alone 60 */
     VkPipeline gp = G >= 1 && w->a.hd == w->vd && w->a.k_off % 4 == 0 && w->a.v_off % 4 == 0 ? adg_pipe(w->a.hd, G) : VK_NULL_HANDLE;
     int hc = gp ? 4 * w->a.KVH : w->a.H, nb = 1;
+    const int lst = sel && w->a.sel_row > 0;
     for (int r = 0; r < S; r++) {   /* the most blocks a row takes, of its window's positions as the shader counts them */
         int nr = w->a.pos_base + r + 1;
         if (w->win > 0 && nr > w->win) nr = w->win;
         int Lr = attn_dec_len(nr, hc), m = (nr + Lr - 1) / Lr;
+        if (lst) {
+            /* a row's list holds at most sel_row - 1 entries (the shader reads the count): the most blocks any count
+             * up to that takes, by dec_len's rule (64 positions a block while hc * blocks <= 1024, then up to 256) */
+            int nx = w->a.pos_base + r + 1 < w->a.sel_row - 1 ? w->a.pos_base + r + 1 : w->a.sel_row - 1;
+            int a64 = (nx + 63) / 64, cap = 1024 / hc > (nx + 255) / 256 ? 1024 / hc : (nx + 255) / 256;
+            m = a64 < cap ? a64 : cap;
+            if (m < 1) m = 1;
+        }
         if (m > nb) nb = m;
     }
     VkcBuf *xs = adec_scratch((size_t)S * w->a.H * nb * (w->vd + 2) * 4);
     if (!xs) return 0;
     struct { VkcAttnW w; int mode, L, nb; } pc = {*w, gp ? 2 : 0, hc, nb};
-    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(NULL, 0), B(snk, 0), B(xs, 1)};
+    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(lst ? sel : NULL, 0), B(snk, 0), B(xs, 1)};
     VkPipeline p0 = adec_pipe();   /* a float16 cache's mode 0 where g_kvh */
     int ok = gp ? record(gp, bd, 8, &pc, sizeof pc, (uint32_t)w->a.KVH, (uint32_t)nb, (uint32_t)S)
                 : p0 && record(p0, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)nb, (uint32_t)S);
@@ -2300,7 +2358,7 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
     pc.mode = 1;
     bd[7].written = 0;
     ok = ok && record(KC.adec, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)S, 1);
-    KC.st.attn_dec += ok;
+    KC.st.attn_dec += ok; KC.st.attn_dec_sel += ok && lst;
     static int said[2];   /* the opt-in, said where it first takes effect (the split KV cache, say, never does) */
     if (ok && !KC.mod_fa && !said[g_kd]) {
         said[g_kd] = 1;
@@ -2321,7 +2379,8 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     int G = w.a.H / w.a.KVH, blk = vkc_attn_block_rows(), fl = vkc_attn_flash_rows(), fsub = 1, fgq = fa_group(G, &fsub);
     /* a prompt chunk's causal attention on the matrix units (chain_attn_flash), VKC_FA_ROWS / fgq
      * tokens a workgroup, fsub workgroups a kv head (fa_group); else the blocked shader, else chain_attn */
-    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && !(sel && w.a.sel_row > 0) && !w.kv_pm &&
+    const int lst = sel && w.a.sel_row > 0;
+    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && (!lst || (attn_sel_flash(&w.a) && !w.win)) && !w.kv_pm &&
                     w.vd == w.a.hd && w.a.hd % 64 == 0 && (!g_kvh || (w.a.k_off % 8 == 0 && w.a.v_off % 8 == 0))
                     ? fa_pipe(w.a.hd, fgq, fsub) : VK_NULL_HANDLE;
     /* the blocked shader's K and V a uvec4 a load: a float16 cache's rows of whole uvec4s,
@@ -2332,7 +2391,10 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     int blocked = kp != VK_NULL_HANDLE, br = w.a.sel_row > 0 ? 1 : 32 / G;
     /* a decode's or a verify's rows over many positions: split over them; a verify across
      * VKC_ATTN_DEC_MIN positions in two calls, its rows before it as their decode steps run */
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
+    /* rows with selection lists too (COLI_VK_ATTN_SEL_FLASH=0: chain_attn.comp), with no window or ring: the list's
+     * entries are the row's positions then, as chain_attn.comp reads them */
+    const int dl = !lst || (attn_sel_k() > 0 && !w.win && !w.ring);
+    if (!fp && !blocked && dl && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
         w.a.pos_base + 1 < VKC_ATTN_DEC_MIN && w.a.pos_base + w.a.S >= VKC_ATTN_DEC_MIN) {
         int k = VKC_ATTN_DEC_MIN - (w.a.pos_base + 1);
         VkcAttnW lo = *p, hi = *p;
@@ -2340,14 +2402,17 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         hi.a.S -= k; hi.a.pos_base += k; hi.a.q_off += k * p->a.q_row; hi.a.o_off += k * p->a.o_row; hi.a.g_off += k * p->a.g_row;
         return vkc_attn_w(q, kc, vc, o, gate, sel, snk, &lo) && vkc_attn_w(q, kc, vc, o, gate, sel, snk, &hi);
     }
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && attn_dec(q, kc, vc, o, gate, snk, &w)) return 1;
+    if (!fp && !blocked && dl && attn_dec(q, kc, vc, o, gate, sel, snk, &w)) return 1;
     /* the slices' budget counts chain_attnb's work: the matrix units do a unit of it 8.5 to 13
      * times faster (a Radeon 8060S, 186 -> 22 ms; Flint's 16K prompt on an RTX PRO 4000,
      * 100 -> 7.8 s), so a slice of theirs takes VKC_FA_SLICE times the units, about twice
      * chain_attnb's time a submission. At the budget's own size Qwen3.6's 16K prompt was cut
      * into slices of 64 rows, 16 workgroups and a submission each: 5.9 s of attention */
-    int S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
-                                        fp ? VKC_FA_ROWS / fgq : blocked ? br : 1, fp ? w.a.KVH * fsub : blocked ? w.a.KVH : w.a.H);
+    int S = w.a.S, span = w.a.pos_base + S;
+    if (sel && w.a.sel_row > 0 && w.a.sel_row - 1 < span) span = w.a.sel_row - 1;
+    if (w.win > 0 && w.win < span) span = w.win;
+    int rr = attn_slice_rows_span(S, span, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
+                                  fp ? VKC_FA_ROWS / fgq : blocked ? br : 1, fp ? w.a.KVH * fsub : blocked ? w.a.KVH : w.a.H);
     int ok = 1;
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
         VkcAttnW x = w;
@@ -2359,7 +2424,7 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         if (fp) {
             ok = record(fp, bd, 7, &x, sizeof x, (uint32_t)((x.a.S + VKC_FA_ROWS / fgq - 1) / (VKC_FA_ROWS / fgq)),
                         (uint32_t)(x.a.KVH * fsub), 1);
-            KC.st.attn_flash += ok;
+            KC.st.attn_flash += ok; KC.st.attn_flash_sel += ok && lst;
         } else if (blocked) {
             struct { VkcAttnW w; int br, B, anchor, part, st_off; } pc = {x, br, 0, 0, 0, 0};
             ok = record(kp, bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), 1);
@@ -2539,17 +2604,27 @@ static int pool_blocks(int kind) {
  * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
  * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
  * before's sum about half the time), said once. 0: the steps run on the timelines instead
- * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
-static int ev_probe_run(void);
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). A frame that started only after the 2 s
+ * and then ran to its end says nothing either way: the device was busy (the tier's warm start
+ * copying its experts on the same device), so the probe runs again, up to EV_PROBE_TRIES times.
+ * An RX 6650 XT (RADV) found its frame late in 4 of 15 starts and took the timelines: 9 to 16
+ * tok/s against 17 to 25. */
+#define EV_PROBE_TRIES 4
+static int ev_probe_run(int last);
 /* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
  * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
 static int ev_probe(void) {
     const int up = pool_blocks(VKC_UP);
-    const int ok = ev_probe_run();
+    int ok = -1;
+    for (int t = 1; t <= EV_PROBE_TRIES && ok < 0; t++) {
+        ok = ev_probe_run(t == EV_PROBE_TRIES);
+        if (ok < 0) fprintf(stderr, "[VK] chain: the event probe's frame started after 2 s (the device busy); probing again\n");
+    }
     if (!up) pool_trim(VKC_UP);
-    return ok;
+    return ok > 0;
 }
-static int ev_probe_run(void) {
+/* 1 held, 0 not; -1 the frame started late and ran through (not `last`: the probe again) */
+static int ev_probe_run(int last) {
     if (KC.cur >= 0 || KC.lost) return 0;
     VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
@@ -2595,6 +2670,7 @@ static int ev_probe_run(void) {
     for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
     vkc_free(b); vkc_free(u); vkc_free(o);
     const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (!last && done && started == 0 && after == 2) return -1;
     if (done && started == 1 && held == 1 && after == 2 && !fresh)
         fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
                 "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");
@@ -2707,15 +2783,32 @@ int vkc_qsa(VkcBuf *src, VkcBuf *w, VkcBuf *pk, VkcBuf *cs, VkcBuf *sc, VkcBuf *
         VkcBind bd[4] = {B(src, 0), B(w, 0), B(pk, 1), B(cs, 0)};
         return record(KC.pipe[P_QSA], bd, 4, p, sizeof *p, (uint32_t)p->nb, 1, 1);
     }
+    /* A long prompt chunk's QSA scores + radix select in slices of rows, a submission each
+     * (attn_slice_rows): 64-row alignment guarantees sel's byte offset (r0 * sel_row * 4)
+     * is a multiple of 256 (Vulkan's max minStorageBufferOffsetAlignment). */
+    int S = p->S, R = p->R > 0 ? p->R : 1;
+    int rr = attn_slice_rows(S, p->pos_base, (double)p->IQ * p->ID / (R * 4.0), 64, 1);
+    if (rr < S && open_frame() && open_frame()->nops > 0 && !attn_slice_next()) return 0;
     VkcBind none = {VK_NULL_HANDLE, 0, 0, 0};
-    VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
-    VkcBind select[6] = {none, none, none, none, B(sc, 0), B(sel, 1)};
-    int blocks = (p->pos_base + p->S) / p->R;   /* complete blocks in the last row */
-    VkcQsa pass = *p;
-    pass.mode = QSA_SCORES;
-    if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)p->S, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
-    pass.mode = QSA_SELECT;
-    return record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)p->S, 1, 1);
+    for (int r0 = 0; r0 < S; r0 += rr) {
+        int n = S - r0 < rr ? S - r0 : rr;
+        if (r0 && !attn_slice_next()) return 0;
+        KC.kind = PK_QSA;
+        VkcBind sel_b = B(sel, 1);
+        sel_b.off = (VkDeviceSize)r0 * (VkDeviceSize)p->sel_row * 4;
+        VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
+        VkcBind select[6] = {none, none, none, none, B(sc, 0), sel_b};
+        int blocks = (p->pos_base + r0 + n) / R;   /* complete blocks in this slice's last row */
+        VkcQsa pass = *p;
+        pass.S = n;
+        pass.pos_base = p->pos_base + r0;
+        pass.q_off = p->q_off + r0 * p->q_row;
+        pass.mode = QSA_SCORES;
+        if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)n, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
+        pass.mode = QSA_SELECT;
+        if (!record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)n, 1, 1)) return 0;
+    }
+    return 1;
 }
 int vkc_ple(VkcBuf *keys, VkcBuf *hyp, VkcBuf *val, VkcBuf *prm, VkcBuf *gated, VkcBuf *normv,
             VkcBuf *conv, VkcBuf *ring, const VkcPle *p) {
@@ -3617,146 +3710,9 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) {
     return record(KC.mpipe[PM_ARES], bd, 4, pc, sizeof pc, gx, gy, 1);
 }
 
-int vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows) {
-    if (s->rows >= rows && s->q) return 1;
-    size_t r = (size_t)rows, H = (size_t)m->H;
-    int ok = vkc_reserve(&s->qa, (m->q_lora > 0 ? r * m->q_lora : 1) * 4, VKC_DEV) &&
-             vkc_reserve(&s->q, r * H * (m->Q + m->R) * 4, VKC_DEV) &&
-             vkc_reserve(&s->kv, r * (m->K + m->R) * 4, VKC_DEV) &&
-             vkc_reserve(&s->qabs, r * H * m->K * 4, VKC_DEV) &&
-             vkc_reserve(&s->clat, r * H * m->K * 4, VKC_DEV) &&
-             vkc_reserve(&s->ctx, r * H * m->V * 4, VKC_DEV);
-    s->rows = ok ? rows : 0;
-    return ok;
-}
-void vkc_mla_scratch_free(VkcMlaScratch *s) {
-    vkc_free(s->qa); vkc_free(s->q); vkc_free(s->kv); vkc_free(s->qabs); vkc_free(s->clat); vkc_free(s->ctx);
-    memset(s, 0, sizeof *s);
-}
-/* the tensor is there and has the shape [O x I] */
-static int mla_shape(ColiVkTensor *t, int O, int I) {
-    ColiVkTensorInfo ti;
-    return t && vkc_tensor_info(t, &ti) && ti.I == I && ti.O == O;
-}
-int vkc_mla_qkv(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base,
-                VkcBuf *cs, VkcMlaCache *c, VkcBuf *down, size_t down_off) {
-    int H = m->H, QR = m->Q + m->R, KR = m->K + m->R;
-    if (!KC.mla_ok || S < 1 || S > s->rows || pos_base < 0 || (int64_t)pos_base + S > c->cap || m->R < 0 ||
-        (m->R & 1) || m->R > 128 || m->K < 1 || m->K > 1024 || (m->R > 0 && (!cs || !c->rope)) ||
-        !mla_shape(m->q_b, H * QR, m->q_lora > 0 ? m->q_lora : m->D) || !mla_shape(m->kv_a, KR, m->D) ||
-        (m->q_lora > 0 && !mla_shape(m->q_a, m->q_lora, m->D))) return 0;
-    int ok;
-    if (m->q_lora > 0) {
-        VkcNorm qn = {S, m->q_lora, 1, 0, m->q_lora, m->q_lora, 0, m->q_lora, m->q_lora, (int)m->q_norm, 0, 0, m->eps, 1.f};
-        ok = vkc_matmul(m->q_a, x, x_off, s->qa, 0, S) && vkc_norm(s->qa, m->prm, s->qa, &qn) &&
-             vkc_matmul(m->q_b, s->qa, 0, s->q, 0, S);
-    } else ok = vkc_matmul(m->q_b, x, x_off, s->q, 0, S);
-    ok = ok && vkc_matmul(m->kv_a, x, x_off, s->kv, 0, S);
-    if (c->h) {   /* float16 caches: the rows normalized and rotated in s->kv, then rounded into the cache */
-        if ((m->K | m->R) & 1) return 0;
-        VkcNorm ln = {S, m->K, 1, 0, KR, KR, 0, KR, KR, (int)m->kv_norm, 0, 0, m->eps, 1.f};
-        ok = ok && vkc_norm(s->kv, m->prm, s->kv, &ln);
-        if (ok && m->R > 0) {
-            VkcMlaRow rq = {S * H, H, m->R, m->R, m->rope_style, m->Q, H * QR, QR, m->Q, H * QR, QR, 0, m->R, 0, 0, 0, 0.f};
-            VkcMlaRow rk = {S, 1, m->R, m->R, m->rope_style, m->K, KR, 0, m->K, KR, 0, 0, m->R, 0, 0, 0, 0.f};
-            ok = vkc_mla_rope(s->q, cs, s->q, &rq) && vkc_mla_rope(s->kv, cs, s->kv, &rk);
-        }
-        if (ok && m->kv16) {   /* the host's float16 rows (colibri's KV16): s->kv rounded first, so down gets them */
-            VkcEw rk = {VKC_EW_F16, S * KR, KR, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
-            ok = vkc_ew(s->kv, s->kv, NULL, NULL, NULL, &rk);
-        }
-        VkcRegion *rl = ok ? malloc((size_t)S * 2 * sizeof *rl) : NULL;
-        if (ok && !rl) ok = 0;
-        for (int r = 0; ok && r < S; r++) {
-            rl[r] = (VkcRegion){(size_t)(pos_base + r) * m->K, (size_t)r * KR, (size_t)m->K};
-            rl[S + r] = (VkcRegion){(size_t)(pos_base + r) * m->R, (size_t)r * KR + m->K, (size_t)m->R};
-        }
-        ok = ok && vkc_copy_regions_h(c->lat, s->kv, rl, S) && (m->R == 0 || vkc_copy_regions_h(c->rope, s->kv, rl + S, S));
-        if (ok && down) {   /* the host's rows: the float32 ones, K then R a row as the float32 path copies them */
-            for (int r = 0; r < S; r++) {
-                rl[r] = (VkcRegion){down_off + (size_t)r * m->K, (size_t)r * KR, (size_t)m->K};
-                rl[S + r] = (VkcRegion){down_off + (size_t)S * m->K + (size_t)r * m->R, (size_t)r * KR + m->K, (size_t)m->R};
-            }
-            ok = vkc_copy_regions(down, s->kv, rl, S) && (m->R == 0 || vkc_copy_regions(down, s->kv, rl + S, S));
-        }
-        free(rl);
-        return ok;
-    }
-    VkcNorm ln = {S, m->K, 1, 0, KR, KR, pos_base * m->K, m->K, m->K, (int)m->kv_norm, 0, 0, m->eps, 1.f};
-    ok = ok && vkc_norm(s->kv, m->prm, c->lat, &ln);
-    if (ok && m->R > 0) {
-        VkcMlaRow rq = {S * H, H, m->R, m->R, m->rope_style, m->Q, H * QR, QR, m->Q, H * QR, QR, 0, m->R, 0, 0, 0, 0.f};
-        VkcMlaRow rk = {S, 1, m->R, m->R, m->rope_style, m->K, KR, 0, pos_base * m->R, m->R, 0, 0, m->R, 0, 0, 0, 0.f};
-        ok = vkc_mla_rope(s->q, cs, s->q, &rq) && vkc_mla_rope(s->kv, cs, c->rope, &rk);
-    }
-    if (ok && m->kv16) {   /* the rows as the host's float16 cache holds them, before anything reads them */
-        VkcEw rl = {VKC_EW_F16, S * m->K, m->K, 0, 0, 0, pos_base * m->K, pos_base * m->K, 0, 0, 0, 1.f};
-        VkcEw rr = {VKC_EW_F16, S * m->R, m->R, 0, 0, 0, pos_base * m->R, pos_base * m->R, 0, 0, 0, 1.f};
-        ok = vkc_ew(c->lat, c->lat, NULL, NULL, NULL, &rl) && (m->R == 0 || vkc_ew(c->rope, c->rope, NULL, NULL, NULL, &rr));
-    }
-    if (ok && down)
-        ok = vkc_copy(down, down_off, c->lat, (size_t)pos_base * m->K, (size_t)S * m->K) &&
-             (m->R == 0 || vkc_copy(down, down_off + (size_t)S * m->K, c->rope, (size_t)pos_base * m->R, (size_t)S * m->R));
-    return ok;
-}
-int vkc_mla_attn(const VkcMla *m, VkcMlaScratch *s, int S, int pos_base, int kv_start, VkcMlaCache *c,
-                 VkcBuf *sel, size_t sel_off, int sel_row, VkcBuf *gate, size_t gate_off, VkcBuf *out, size_t out_off) {
-    int H = m->H, QR = m->Q + m->R, HK = H * m->K, HV = H * m->V;
-    if (!KC.mla_ok || S < 1 || S > s->rows || (int64_t)pos_base + S > c->cap) return 0;
-    if (m->kv_b ? !mla_shape(m->kv_b, H * (m->Q + m->V), m->K)
-                : !(mla_shape(m->k_abs, HK, m->Q) && mla_shape(m->v_abs, HV, m->K))) return 0;
-    if (m->o && out && !mla_shape(m->o, m->D, HV)) return 0;
-    int ok;
-    if (m->kv_b) {   /* qa[s][h][i] = sum_d kv_b[h*(Q+V) + d][i] q[s][h][d], d < Q */
-        VkcHgemv a = {1, S, H, m->Q, m->Q + m->V, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->kv_b, s->q, s->qabs, NULL, &a);
-    } else {         /* qa[s][h][i] = k_abs[h*K + i] . q[s][h][0..Q) */
-        VkcHgemv a = {0, S, H, m->K, m->K, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->k_abs, s->q, s->qabs, NULL, &a);
-    }
-    VkcMlaCore cp = {S, H, m->K, m->R, pos_base, kv_start, 0, HK, m->K, m->Q, H * QR, QR, 0, m->K, 0, m->R,
-                     (int)sel_off, sel ? sel_row : 0, 0, HK, m->K, m->scale};
-    ok = ok && vkc_mla_core_h(s->qabs, s->q, c->lat, c->rope, sel, s->clat, &cp, c->h);
-    VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V,
-                  (int)gate_off, HV, gate != NULL};
-    ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, gate, &v);
-    if (ok && m->o && out) ok = vkc_matmul(m->o, s->ctx, 0, out, out_off, S);
-    return ok;
-}
-/* vkc_mla_attn for rows of different sequences: row s attends its own cache c[s] over
- * positions 0..pos[s] (or sel's list at sel_off + s*sel_row); the absorption, the values
- * and o_proj take every row at once, the core one row at a time. */
-int vkc_mla_attn_rows(const VkcMla *m, VkcMlaScratch *s, int S, const int *pos, VkcMlaCache *const *c,
-                      VkcBuf *sel, size_t sel_off, int sel_row, VkcBuf *out, size_t out_off) {
-    int H = m->H, QR = m->Q + m->R, HK = H * m->K, HV = H * m->V;
-    if (!KC.mla_ok || S < 1 || S > s->rows) return 0;
-    for (int r = 0; r < S; r++) if (!c[r] || pos[r] < 0 || (int64_t)pos[r] + 1 > c[r]->cap) return 0;
-    if (m->kv_b ? !mla_shape(m->kv_b, H * (m->Q + m->V), m->K)
-                : !(mla_shape(m->k_abs, HK, m->Q) && mla_shape(m->v_abs, HV, m->K))) return 0;
-    if (m->o && out && !mla_shape(m->o, m->D, HV)) return 0;
-    int ok;
-    if (m->kv_b) {
-        VkcHgemv a = {1, S, H, m->Q, m->Q + m->V, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->kv_b, s->q, s->qabs, NULL, &a);
-    } else {
-        VkcHgemv a = {0, S, H, m->K, m->K, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->k_abs, s->q, s->qabs, NULL, &a);
-    }
-    for (int r = 0; ok && r < S; r++) {
-        VkcMlaCore cp = {1, H, m->K, m->R, pos[r], 0, r * HK, HK, m->K, m->Q + r * H * QR, H * QR, QR, 0, m->K, 0, m->R,
-                         (int)sel_off + (sel ? r * sel_row : 0), sel ? sel_row : 0, r * HK, HK, m->K, m->scale};
-        ok = vkc_mla_core_h(s->qabs, s->q, c[r]->lat, c[r]->rope, sel, s->clat, &cp, c[r]->h);
-    }
-    VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V, 0, HV, 0};
-    ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, NULL, &v);
-    if (ok && m->o && out) ok = vkc_matmul(m->o, s->ctx, 0, out, out_off, S);
-    return ok;
-}
-int vkc_mla(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base, int kv_start,
-            VkcBuf *cs, VkcMlaCache *c, VkcBuf *out, size_t out_off) {
-    return vkc_mla_qkv(m, s, x, x_off, S, pos_base, cs, c, NULL, 0) &&
-           vkc_mla_attn(m, s, S, pos_base, kv_start, c, NULL, 0, 0, NULL, 0, out, out_off);
-}
+#define VKC_MLA_OK() (KC.mla_ok)
+#define VKC_MLA_TENSOR_INFO(t, ti) vkc_tensor_info((t), (ti))   /* the current device's: the second device's chain too */
+#include "vk_mla_layer.h"
 /* ---- inkling's ops: chain_sconv.comp, chain_relattn.comp and Inkling-2's chain_ink2.comp,
  * made on first use ---- */
 static struct { VkShaderModule mod[3]; VkPipeline pipe[3]; int tried[3]; } g_kx[2];
@@ -4493,6 +4449,7 @@ void vkc_shutdown(void) {
     if (KC.pl) vkDestroyPipelineLayout(KC.dev, KC.pl, NULL);
     if (KC.dsl) vkDestroyDescriptorSetLayout(KC.dev, KC.dsl, NULL);
     dsv4_shutdown();
+    hy4_shutdown();
     kvs_shutdown();
     memset(&KC, 0, sizeof KC);
     KC.cur = -1; KC.gemm_rows = -1;
@@ -4692,6 +4649,92 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) {
     uint32_t gx, gy; grid(((uint64_t)p->n + 255) / 256, &gx, &gy);
     VkcBind bd[6] = {B(a, 0), B(b, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(y, 1)};
     return dsv4_rec(PK_EW, 8, p, sizeof *p, bd, 6, gx, gy);
+}
+
+/* ---- Hy4-Flash's layer ops (chain_hy4.comp) -------------------------------------------
+ * Their own optional pipeline, as DeepSeek's: without the shader only these ops decline. */
+static struct { VkShaderModule mod; VkPipeline pipe; } g_h4[2];
+#define H4 (g_h4[g_kd])
+static void hy4_init(void) {
+    if (spv_there("chain_hy4.spv") && (H4.mod = load_module(KC.core.spv_path, "chain_hy4.spv"))) H4.pipe = make_pipe(H4.mod, NULL);
+}
+static void hy4_shutdown(void) {
+    if (H4.pipe) vkDestroyPipeline(KC.dev, H4.pipe, NULL);
+    if (H4.mod) vkDestroyShaderModule(KC.dev, H4.mod, NULL);
+    memset(&H4, 0, sizeof H4);
+}
+int vkc_hy4_ready(void) { return vkc_ready() && H4.pipe; }
+static int hy4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!H4.pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
+    Dsv4PC pc; memset(&pc, 0, sizeof pc);
+    pc.mode = mode; memcpy(pc.w, b, bytes);
+    KC.kind = kind;
+    return record(H4.pipe, bd, nb, &pc, sizeof pc, gx, gy, gz);
+}
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) {
+    if (!x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 16 || p->D < 1 ||
+        vkc_hy4_hc_floats(p->S, p->H, p->D) * sizeof(float) > part->bytes) return 0;
+    const uint32_t nb = (uint32_t)((p->H * p->D + 1535) / 1536);
+    VkcBind b0[6] = {B(x, 0), B(prm, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(part, 1)};
+    VkcBind b1[8] = {B(x, 0), B(prm, 0), B(part, 0), B(NULL, 0), B(NULL, 0), B(y, 1), B(NULL, 0), B(p->mode ? NULL : w, 1)};
+    return hy4_rec(PK_EW, 15, p, sizeof *p, b0, 6, (uint32_t)p->S, nb, 1) && hy4_rec(PK_EW, 0, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) {
+    if (!kv || !prm || !st || !x || p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1 || p->D > 4608) return 0;
+    VkcBind bd[6] = {B(kv, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_EW, 1, p, sizeof *p, bd, 6, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) {
+    if (!x || !prm || !st || p->S < 1 || p->S > 65535 || p->nseg < 1 || p->nseg > 65535 || p->R < 2 || (p->R & 1)) return 0;
+    VkcBind bd[6] = {B(NULL, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_ROPE, 2, p, sizeof *p, bd, 6, (uint32_t)p->nseg, (uint32_t)p->S, 1);
+}
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) {
+    if (!x || !prm || !st || !kv || (p->d_row > 0 && !down) || p->S < 1 || p->S > 65535 || p->K < 1 || p->R < 0 || (p->R & 1)) return 0;
+    VkcBind bd[8] = {B(x, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(kv, 1), B(NULL, 0), B(p->d_row > 0 ? down : NULL, 1)};
+    return hy4_rec(PK_ROPE, 3, p, sizeof *p, bd, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) {
+    if (!st || !y || (!ints && !x) || p->S < 1 || p->S > 65535 || p->W < 1) return 0;
+    VkcBind bd[7] = {B(ints ? NULL : x, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(ints ? NULL : y, 1), B(ints ? y : NULL, 1)};
+    return hy4_rec(PK_EW, ints ? 5 : 4, p, sizeof *p, bd, 7, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) {
+    if (!vg || !prm || !st || !rp || !pk || p->maxg < 1 || p->maxg > 65535 || p->ID < 2 || p->ID > 4608 || p->kpool < 1 ||
+        p->kpool > 16 || p->R > p->ID) return 0;
+    VkcBind bd[6] = {B(vg, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(rp, 0), B(pk, 1)};
+    return hy4_rec(PK_DSA, 6, p, sizeof *p, bd, 6, (uint32_t)p->maxg, 1, 1);
+}
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) {
+    if (!q || !w || !pk || !st || !sc || !list || p->S < 1 || p->S > 65535 || p->IH < 1 || p->ID < 1 ||
+        p->IH * p->ID + p->IH > 4608 || p->kpool < 1 || p->keep < 0 || p->gmax < 1 || p->sc_row < p->gmax) return 0;
+    VkcBind b0[8] = {B(q, 0), B(w, 0), B(pk, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(sc, 1)};
+    VkcBind b1[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(list, 1), B(sc, 0)};
+    return hy4_rec(PK_DSA, 7, p, sizeof *p, b0, 8, (uint32_t)((p->gmax + 63) / 64), (uint32_t)p->S, 1) &&
+           hy4_rec(PK_DSA, 8, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) {
+    if (!q || !w || !kv || !prm || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->S > 65535 || p->G < 1 || p->H < 1 ||
+        p->H > 65535 || p->K < 1 || p->K > 4608 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1 ||
+        8 * (p->K + p->R) > 4608 || vkc_hy4_attn_floats(p) * sizeof(float) > scr->bytes) return 0;
+    const int nz = (p->lcap + 255) / 256;
+    int ok = 1;
+    for (int r0 = 0; ok && r0 < p->S; r0 += p->G) {
+        const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
+        int v[19];
+        memcpy(v, p, 17 * sizeof(int));
+        v[17] = r0; v[18] = gn;
+        VkcBind ba[8] = {B(q, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(w, 0), B(scr, 1)};
+        VkcBind bs[8] = {B(NULL, 0), B(prm, 0), B(kv, 0), B(st, 0), B(p->win ? NULL : list, 0), B(NULL, 0), B(NULL, 0), B(scr, 1)};
+        VkcBind bo[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(o, 1), B(w, 0), B(scr, 0)};
+        ok = hy4_rec(PK_ATTN, 9, v, sizeof v, ba, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->K + 255) / 256)) &&
+             hy4_rec(PK_ATTN, 10, v, sizeof v, bs, 8, (uint32_t)((p->lcap + 7) / 8), (uint32_t)gn, (uint32_t)((p->H + 7) / 8)) &&
+             hy4_rec(PK_ATTN, 11, v, sizeof v, bs, 8, (uint32_t)p->H, (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 12, v, sizeof v, bs, 8, (uint32_t)((p->K + 63) / 64), (uint32_t)gn, (uint32_t)nz) &&
+             hy4_rec(PK_ATTN, 13, v, sizeof v, bs, 8, (uint32_t)((p->H * p->K + 255) / 256), (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 14, v, sizeof v, bo, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->V + 255) / 256));
+    }
+    return ok;
 }
 
 /* ---- a KV cache split between the device and the host (chain_kvs.comp) ------------

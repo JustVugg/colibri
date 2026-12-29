@@ -223,6 +223,38 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.ranges(name)[-1], "bytes=120000-")
         self.assertFalse(os.path.exists(dest + ".part"))
 
+    def test_a_second_writer_of_the_same_part_is_refused(self):
+        # #3425: two jobs appending to one .part made an oversized file both hashes passed
+        name = "model-00000.safetensors"
+        dest = os.path.join(self.dst, name)
+        with setup_download._PartLock(dest):
+            with self.assertRaises(setup_download.DownloadError) as caught:
+                setup_download.download_file(self.url(name), dest, self.spec(name), retries=0)
+            self.assertIn("another download", str(caught.exception))
+        self.assertFalse(os.path.exists(dest))
+        self.assertEqual(setup_download.download_file(self.url(name), dest, self.spec(name), retries=0),
+                         "downloaded")
+        self.assertEqual(Path(dest).read_bytes(), self.files[name])
+        self.assertFalse(os.path.exists(dest + ".part.lock"))
+
+    def test_a_part_grown_by_someone_else_is_not_renamed(self):
+        # the size on disk, not only the bytes this call counted (#3425)
+        name = "model-00000.safetensors"
+        dest = os.path.join(self.dst, name)
+        grown = []
+
+        def progress(done, total, fresh):
+            if not grown:
+                grown.append(1)
+                with open(dest + ".part", "ab") as other:
+                    other.write(b"x" * 1000)
+
+        with self.assertRaises(setup_download.DownloadError) as caught:
+            setup_download.download_file(self.url(name), dest, self.spec(name), retries=0,
+                                         verify=False, progress=progress)
+        self.assertIn("expected", str(caught.exception))
+        self.assertFalse(os.path.exists(dest))
+
     def test_dropped_connection_retries_inside_one_call(self):
         name = "model-00001.safetensors"
         self.hub.cut_after[name] = 50_000

@@ -39,19 +39,21 @@ The engines are built with Vulkan, their shaders in `shaders\`: `coli.cmd
 setup` runs them on a GPU with a Vulkan driver (NVIDIA's, AMD's and Intel's
 drivers all install one) and on the CPU everywhere else, with nothing to build.
 
-**NVIDIA, CUDA.** For an RTX 30, 40 or 50 series card (compute capability 8.0
+**NVIDIA, CUDA.** For a GTX 16, RTX 20, 30, 40 or 50 series card (compute capability 7.5
 and newer: A100, H100 and later too) the release also has
 **`colibri-<version>-windows-x86_64-cuda.zip`**. Unpack it into the same folder:
 it replaces `colibri.exe`, `glm53.exe`, `qwen36.exe`, `qwen38.exe`,
-`kimi_k3.exe`, `deepseek_v41.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`,
+`kimi_k3.exe`, `deepseek_v41.exe`, `ergo.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`,
 `laya.exe` and `gliner_decide.exe` with the same engines plus CUDA, and adds `coli_cuda.dll` and NVIDIA's CUDA runtime
 (`cudart64_12.dll`), so no CUDA toolkit is needed, only an NVIDIA driver for
-CUDA 12. `coli.cmd setup` then picks CUDA for the models those eleven engines
+CUDA 12. `coli.cmd setup` then picks CUDA for the models those twelve engines
 run; an older card keeps Vulkan. `glm53.exe` (GLM-5.3-Flash) and `qwen38.exe`
 (Qwen3.8) are in the package from the release after v2.1.0, and so are
 `deepseek_v41.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`, `laya.exe` and
-`gliner_decide.exe`; with v2.1.0, build them as
-below with `make <engine>.exe CUDA_DLL=1`. `inkling.exe` has both backends, as
+`gliner_decide.exe`, and `ergo.exe` from the release after v2.4.0; with an older release, build them as
+below with `make <engine>.exe CUDA_DLL=1`. `nemochonk.exe` (Mistral 5 Nano) is in it from the release
+after v2.4.0 too, with `nemochonk_cuda.dll`, its own kernels, which it loads the same way
+([nemochonk.md](nemochonk.md#nvidia-on-windows)). `inkling.exe` has both backends, as
 on Linux: Inkling-2 runs on Vulkan unless `COLI_VULKAN=0` asks for CUDA (the
 same card; Inkling-2-Mini measured within a few percent on either, [inkling.md](inkling.md#inkling-2-mini)). To build the DLL yourself, for a card the package
 does not cover, see below.
@@ -64,10 +66,12 @@ does not cover, see below.
 | `qwen38.exe` | Qwen3.8-Flash-Next | the CUDA package, from the release after v2.1.0 |
 | `kimi_k3.exe` | Kimi K3 | the CUDA package |
 | `deepseek_v41.exe` | DeepSeek V4.1 Flash | the CUDA package, from the release after v2.1.0 |
+| `ergo.exe` | Amazon Ergo | the CUDA package, from the release after v2.4.0 |
 | `mimo.exe` | MiMo-V2.6 | the CUDA package, from the release after v2.1.0 |
 | `inkling.exe` | Inkling, Inkling-2 | the CUDA package, from the release after v2.1.0 (Vulkan unless `COLI_VULKAN=0`) |
 | `olmoe.exe` | OLMoE | the CUDA package, from the release after v2.1.0 |
 | `laya.exe`, `gliner_decide.exe` | Laya, GLiNER2.5-Decide | the CUDA package, from the release after v2.1.0 |
+| `nemochonk.exe` | Mistral 5 Nano | the CUDA package, from the release after v2.4.0, with its own `nemochonk_cuda.dll` |
 | `deepseek_v4.exe` | DeepSeek V4 Flash | its own DLLs, in the CUDA package |
 | `qwenimage.exe` | Qwen-Image-2.1 | none: Vulkan or the CPU |
 
@@ -342,6 +346,15 @@ available.
 → CUDA attention+dense 0.72 → **1.07 tok/s** with the GPU-resident pipeline at
 decode ([#273](https://github.com/JustVugg/colibri/issues/273), merged in #274).
 
+## Intel NPU (optional, via runtime DLL)
+
+The same split for Intel's NPU: OpenVINO's C++ API is MSVC-ABI, so it lives in
+an optional helper, `coli_npu.dll`, built with MSVC by
+`c\tools\build_npu_helper.cmd`, and loaded at run time by an engine built with
+`make -C c inkling NPU=1`. Experimental, Inkling-2 GGUF prompt chunks only,
+opt-in with `--npu`. Prerequisites, build steps and measurements:
+[intel-npu.md](intel-npu.md).
+
 ## AMD GPU
 
 The AMD sibling of the CUDA split above, and the same reasoning: MinGW gcc
@@ -349,6 +362,13 @@ cannot compile `.cu`, and Windows hipcc targets the MSVC ABI, so the backend is
 built into a standalone `coli_hip.dll` rather than linked into the host. The
 same `c/backend_cuda.cu` and the same `coli_cuda_*` ABI the Linux HIP path
 already reuses are used unchanged — see [GPU_BACKENDS.md](../GPU_BACKENDS.md).
+
+**Nothing to build with a release.** Every release carries the Windows ROCm engine packages
+(`colibri-engine-<version>-windows-x86_64-rocm-<engine>`): `coli_hip.dll` for RDNA3, Strix Halo and RDNA4
+(gfx1100, gfx1101, gfx1102, gfx1151, gfx1200, gfx1201) and the engines that load it, with Vulkan beside them.
+They run on the HIP runtime the AMD driver installs (`amdhip64_7.dll` in System32), no SDK. `colibri launch` takes
+that package on a Radeon where the driver's runtime is there, sets `COLI_HIP_RUNTIME_DIR` to it, measures HIP
+against Vulkan and keeps the faster. The rest of this section is for building it yourself.
 
 > **Validated end to end on one configuration.** The host resolves and loads
 > `coli_hip.dll`, enforces which HIP runtime that DLL binds to, and has been

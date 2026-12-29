@@ -1,0 +1,18 @@
+{
+  "bundle": {
+    "resources": {
+      "../terminal/": "terminal/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Italian", "French", "German", "PortugueseBR", "Indonesian", "SimpChinese", "TradChinese"],
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

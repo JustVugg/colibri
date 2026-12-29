@@ -32,6 +32,7 @@
 //  14 LOOPGATE  y[i] = (1 - tanh(a[i])) * c[i] + tanh(b[i]) * e[i]   (Inkling-2-Mini's loop gate: a, b the
 //               forget and gain projections, c the input, e the message; tanh as 1 - 2 / (exp(2x) + 1),
 //               which stays finite where exp overflows)
+//  15 RELU2     y[i] = max(a[i], 0)^2   (Amazon Ergo's dense MLP and shared expert, which have no gate)
 // Offsets in floats: y_off, a_off, b_off, c_off, e_off.
 layout(local_size_x = 256) in;
 
@@ -116,5 +117,8 @@ void main() {
     } else if (p.op == 14) {
         float h = c[p.c_off + i];
         y[p.y_off + i] = (1.0 - th(a[p.a_off + i])) * h + th(b[p.b_off + i]) * e[p.e_off + i];
+    } else if (p.op == 15) {
+        float v = a[p.a_off + i];
+        y[p.y_off + i] = v > 0.0 ? v * v : 0.0;
     }
 }

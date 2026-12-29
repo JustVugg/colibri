@@ -209,6 +209,40 @@ static void gguf_every_expert_pooled(void) {
     fake_block_elems = 0;
 }
 
+/* qt_note_copies: the engine's bytes live for the call only (Qwen3.8's int4-g64 sidecar: an LRU whose slots
+ * get recycled, an interleaved slot unpacked into a buffer of the thread's). With every expert in RAM the
+ * tier still copies each one inside qt_note, so the buffer written over right after the call leaves the
+ * card's copy as it was; the host pool, which would page-lock those slots, is off and says why; a start
+ * after qt_shutdown keeps pointers again. */
+static void note_copies(void) {
+    static unsigned char buf[3 * MB]; static float bsc[NSC];
+    unsigned char ref[sizeof captured]; size_t ref_len;
+    qt_source_planar(1);
+    check(qt_init(NL, NE, D, IH, NE, TOPK, 64, 1) && !qt_streaming(), "copies: every expert in RAM, the tier keeps pointers");
+    fake_uploads = 0;
+    qt_note(1, 3, pw[1][3], pw[1][3] + MB, pw[1][3] + 2 * MB, sc[1][3], sc[1][3] + IH, sc[1][3] + 2 * IH);
+    qt_fill_wait();
+    ref_len = captured_len; memcpy(ref, captured, ref_len);
+    check(fake_uploads > 0 && ref_len > 0, "copies: the reference expert uploaded");
+    qt_shutdown();
+    qt_source_planar(1); qt_note_copies(1);   /* qt_shutdown forgets both */
+    check(qt_init(NL, NE, D, IH, NE, TOPK, 64, 1) && qt_streaming(), "copies: every expert in RAM, the tier copies as they pass");
+    check(qt_chain_host_off() && !strcmp(qt_chain_host_off(), "the engine's expert bytes live for a call only"),
+          "copies: the host pool is off, by name");
+    fake_uploads = 0;
+    memcpy(buf, pw[1][3], sizeof buf); memcpy(bsc, sc[1][3], sizeof bsc);
+    qt_note(1, 3, buf, buf + MB, buf + 2 * MB, bsc, bsc + IH, bsc + 2 * IH);
+    memset(buf, 0x5a, sizeof buf); for (int i = 0; i < NSC; i++) bsc[i] = -1.f;   /* the slot recycled */
+    qt_fill_wait();
+    check(resident(1, 3) && captured_len == ref_len && !memcmp(captured, ref, ref_len),
+          "copies: the card holds the bytes as they were at the call");
+    qt_shutdown();
+    qt_source_planar(1);
+    check(qt_init(NL, NE, D, IH, NE, TOPK, 64, 1) && !qt_streaming(), "copies: qt_shutdown forgets the setting");
+    qt_shutdown();
+    qt_source_planar(0);
+}
+
 int main(void) {
     setenv("COLI_CUDA", "1", 1); setenv("COLI_GPUS", "0", 1);
     setenv("QT_NO_WARMSTART", "1", 1); setenv("HEAT_FILE", "", 1); setenv("COLI_PLACE", "off", 1);
@@ -424,8 +458,9 @@ int main(void) {
 
     every_expert_pooled();
     gguf_every_expert_pooled();
+    note_copies();
 
     if (fails) { printf("test_qwen36_tier_host_pool: %d failure(s)\n", fails); return 1; }
-    printf("OK test_qwen36_tier_host_pool: after promotions the host pool is the non-residents again, every page-lock released at the exit; a per-row container's pairs join it; memory back from the coldest residents, or by page; every expert pooled, the residents too, when the warm start says so\n");
+    printf("OK test_qwen36_tier_host_pool: after promotions the host pool is the non-residents again, every page-lock released at the exit; a per-row container's pairs join it; memory back from the coldest residents, or by page; every expert pooled, the residents too, when the warm start says so; an engine's bytes for the call only copied as they pass\n");
     return 0;
 }

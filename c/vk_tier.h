@@ -100,7 +100,7 @@
  *    keep one step in flight: join before the next layer's issue.
  *
  * 4. Report: vkt_report("run" or "turn", ram_hits, disk_loads) where the engine
- *    prints its "[VK] <engine>" line; EMAP's tier bits: vkt_resident(l, e) -> 2.
+ *    prints its "[VK] <engine>" line; EMAP's tier bits: vkt_map_tier(l, e).
  *
  * 5. Streaming (optional, for prompts; vk_tier.c, "streaming"): give .load and .release
  *    (and .load_batch when the engine reads several experts in parallel), which hand
@@ -198,6 +198,10 @@ typedef struct {
      * room of GLM-5.3's KV cache at 131072 tokens, and the cache's allocation then failed at
      * start (#2314). */
     size_t ram_later;
+    /* Optional, a device that shares the RAM: 1 = the engine found room for every expert beside all it
+     * places, so the budget is all of them and not a quarter of what the RAM caches leave (those caches
+     * stay empty: no expert is left for them). Taken only while the free RAM still holds them and 2 GiB. */
+    int whole;
     size_t dense_bytes;            /* dense weights the engine puts on the device after vkt_init */
     size_t chain_bytes;            /* what the dense chain allocates at its first forward, after the
                                       tier has filled the device (its KV mirror, a prompt chunk): left free */
@@ -251,6 +255,16 @@ typedef struct {
      * device's memory a layer at a time (vk_dmoe.h): when the host pool will hold experts,
      * room for a layer's share of them comes out of the budget (vkt_stage_room). */
     int stage;
+    /* Optional: an expert that neither the device nor the host pool holds, computed by the
+     * engine as its CPU path computes one (its RAM cache, else the disk): expert eid of
+     * `layer` on the n rows x[r] (hidden floats each), its outputs at out + r * hidden.
+     * With it the dense chain's hybrid steps take such an expert too (vk_dmoe.h,
+     * VKT_HX_COLD), so a layer keeps its place in the chain's frame when the host pool is
+     * short of the experts the device leaves: without it one expert outside both sent the
+     * whole layer to the host's step. Called on the engine thread while a frame is in
+     * flight: no tier call from it (the engine notes the expert once the frame is done).
+     * 1 = computed. Uses load_ctx. COLI_VK_HYBRID_COLD=0 turns it off. */
+    int  (*cold_rows)(void *ctx, int layer, int eid, const float *const *x, int n, float *out);
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -279,6 +293,12 @@ int  vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t 
 /* vkt_issue with the route weights w[S*K] (beside idx), for VKT_ACT_SWIGLU_V4, which
  * applies them on the device; the other activations ignore them. */
 int  vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken);
+/* 1 when the tier takes a step of S rows: every step, except a decode-sized one (8 rows or fewer: a decode, a verify)
+ * with COLI_VK_TIER_DECODE=0, the default on Metal. Such a step the engine then runs on the CPU as without the tier (its
+ * grouped decode, its RAM cache whole: vkt_ram_first gives nothing up), and the tier serves the prompt's steps, their
+ * cold experts streamed: on a 16 GB Mac VM the tier's batches and its RAM made Qwen4's decode slower at every budget
+ * (5.2 to 8.2 tok/s against 10.1), its prompts 14.5 s against 25.7. */
+int  vkt_takes(int S);
 /* 1 when vkt_note would take this expert now (not on the device or on its way, the
  * promotion rate not spent, room or a colder resident to displace): for an engine
  * whose RAM form must be converted before vkt_note can read it, so it converts only
@@ -290,6 +310,9 @@ int  vkt_join(const float **rows);
  * summed on the device; else *sum = NULL. w as vkt_issue_w's (NULL = 1). */
 int vkt_join_sum(const float **rows, const float *w, const float **sum);
 int  vkt_resident(int layer, int eid);
+/* The dashboard's tier of an expert the tier holds (EMAP, TIERS): 2 in a device's memory, 1 in
+ * the host pool, which is system RAM the device reads; 0 not resident here. */
+int  vkt_map_tier(int layer, int eid);
 /* The next vkt_issue starts a forward (promotion rate, decay, eviction candidates).
  * Optional: the tier tells forwards apart by the layer index going back, which a model
  * with a single MoE layer never does; such an engine calls this at its first MoE layer. */
@@ -360,6 +383,15 @@ int  vkt_dev_changes(unsigned since, int *slots, int max);
 typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const float *sg, *su, *sd; int gsgu, gsd; } VktHostExpert;
 int  vkt_dev_table_hybrid(int layer, uint32_t *entries, VktHostExpert *hx);
 int  vkt_dev_entry(int layer, int eid, uint32_t *ent, uint32_t *ent_hybrid, VktHostExpert *hx, uint8_t *host);
+/* hx[e].g of an expert neither the device nor the host pool holds, where the engine computes
+ * such experts itself (VktConfig.cold_rows): a zero entry as a host pool expert's, and no rows
+ * (vkt_host_pairs never takes it; vkt_cold_rows does). */
+#define VKT_HX_COLD ((const uint8_t *)(uintptr_t)1)
+/* 1 when the hybrid tables mark such experts (the engine gave cold_rows, a discrete device,
+ * one device, a host pool short of every expert, SwiGLU, COLI_VK_HYBRID_COLD not 0) */
+int  vkt_cold_on(void);
+/* expert eid of main layer `layer` on n rows, by the engine (cold_rows); 0 = not computed */
+int  vkt_cold_rows(int layer, int eid, const float *const *x, int n, float *out);
 /* The CPU's form of np pairs of the host pool's experts (the hybrid steps: vk_dmoe.h's, and
  * the tier's own batch steps): pair p is hx[p] on the row xr[p] (D floats), its output into
  * out + p * D. SwiGLU, the gate clamped from above at limit and up to [-limit, limit] first
@@ -417,6 +449,9 @@ static inline size_t vkt_give_back(size_t b){(void)b;return 0;}
 static inline size_t vkt_take_back(size_t b){(void)b;return 0;}
 typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const float *sg, *su, *sd; int gsgu, gsd; } VktHostExpert;
 static inline int vkt_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
+#define VKT_HX_COLD ((const uint8_t *)(uintptr_t)1)
+static inline int vkt_cold_on(void){return 0;}
+static inline int vkt_cold_rows(int l,int e,const float *const *x,int n,float *o){(void)l;(void)e;(void)x;(void)n;(void)o;return 0;}
 static inline int vkt_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
 static inline int vkt_host_pairs(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;return 0;}
 static inline int vkt_host_pairs_w(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o,const float *w){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;(void)w;return 0;}
@@ -424,6 +459,7 @@ static inline int vkt_dev_changes(unsigned s,int *c,int m){(void)s;(void)c;(void
 static inline int  vkt_wanted(void){return 0;}
 static inline int  vkt_init(const VktConfig *c, uint32_t *const *h){(void)c;(void)h;return 0;}
 static inline int  vkt_ready(void){return 0;}
+static inline int  vkt_takes(int S){(void)S;return 0;}
 static inline void vkt_shutdown(void){}
 static inline int  vkt_plan(int *l,int *e,int m){(void)l;(void)e;(void)m;return 0;}
 static inline void vkt_warm_report(const char *e,int n,double s){(void)e;(void)n;(void)s;}
@@ -437,6 +473,7 @@ static inline int  vkt_wants(int l,int e){(void)l;(void)e;return 0;}
 static inline int  vkt_join(const float **r){(void)r;return 0;}
 static inline int  vkt_join_sum(const float **r, const float *w, const float **s){(void)r;(void)w;*s=0;return 0;}
 static inline int  vkt_resident(int l,int e){(void)l;(void)e;return 0;}
+static inline int  vkt_map_tier(int l,int e){(void)l;(void)e;return 0;}
 static inline void vkt_begin_forward(void){}
 static inline void vkt_report(const char *s,unsigned long long r,unsigned long long d){(void)s;(void)r;(void)d;}
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}

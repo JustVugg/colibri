@@ -267,6 +267,18 @@ class ModelsServiceTest(unittest.TestCase):
         self.m.st_local(path, sz2)
         self.assertEqual(sz2, sz)
 
+    def test_a_folder_read_while_it_downloads_is_read_again(self):
+        d = os.path.join(self.tmp.name, "half")
+        os.makedirs(d)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"num_experts": 128, "num_experts_per_tok": 8}, f)
+        self.assertEqual(self.m.local_geometry(d)["experts"], 0)   # no shard yet
+        raw = json.dumps({"model.layers.0.mlp.experts.0.down_proj.weight":
+                          {"dtype": "U8", "data_offsets": [0, 100]}}).encode()
+        with open(os.path.join(d, "model-00000.safetensors"), "wb") as f:
+            f.write(struct.pack("<Q", len(raw)) + raw)
+        self.assertEqual(self.m.local_geometry(d)["experts"], 100)
+
     def test_a_linked_gguf_that_is_gone(self):
         d = os.path.join(self.tmp.name, "gone.colibri")
         os.makedirs(d, exist_ok=True)
@@ -277,6 +289,44 @@ class ModelsServiceTest(unittest.TestCase):
         self.assertIn("manca il GGUF", str(caught.exception))
         self.assertEqual([os.path.basename(p) for p in self.m.gguf_parts("/a/m-00001-of-00002.gguf")],
                          ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"])
+
+    def test_apple_silicon_runs_metal_for_qwen38_only(self):
+        """an Apple GPU (unified memory): qwen38 has a Metal path, the other engines stay on the CPU; the
+        tier a gateway runs in follows COLI_METAL"""
+        self.machine([{"name": "Apple M2 Max GPU", "kind": "integrated", "vendor": "Apple", "vram_gb": 0}], ram_gb=34)
+        q38 = self.m.tiers_for(self.geo(dense=2, experts=14), 0, have=True, family="qwen38")["gpu"]
+        self.assertTrue(q38["fits"])
+        self.assertIn("Metal", q38["why"])
+        # the speeds measured on an M2 Max (APPLE_MEASURED), not the RAM's bandwidth alone: a K-quant model
+        # reading what UD-Q4_K_XL reads a token gets its 29.8 tok/s on Metal at the same bandwidth
+        self.m.MACHINE["bench"]["ram_bw_gbs"] = self.m.APPLE_MEASURED["bw_gbs"]
+        g = self.geo(dense=0, experts=self.m.APPLE_MEASURED["gpu"]["k"][1] / self.GB * 8, k=32, E=256)   # 25 GB
+        t = self.m.tiers_for(g, 0, have=True, family="qwen38")
+        self.assertAlmostEqual(t["gpu"]["est"], 29.8, delta=0.2)
+        self.assertLess(t["ram"]["est"], 10)   # the CPU alone, compute-bound
+        g["sizes"]["experts_iq"] = g["experts"]   # every expert an i-quant: Metal's codebook decode costs more
+        self.assertLess(self.m.tiers_for(g, 0, have=True, family="qwen38")["gpu"]["est"], t["gpu"]["est"])
+        q36 = self.m.tiers_for(self.geo(dense=2, experts=14), 0, have=True, family="qwen36")["gpu"]
+        self.assertFalse(q36["fits"])
+        big = self.m.tiers_for(self.geo(dense=2, experts=60), 0, have=True, family="qwen38")["gpu"]
+        self.assertNotIn("VRAM", big["why"])
+        self.assertEqual(self.m.tier_of(["coli", "serve"], {}), "gpu")
+        self.assertEqual(self.m.tier_of(["coli", "serve"], {"COLI_METAL": "0"}), "ram")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS: sysctl KERN_PROCARGS2 and lsof")
+    def test_darwin_reads_a_process(self):
+        """without /proc: a process's argv, environment and folder, and who listens on a port"""
+        import socket
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        self.assertEqual(self.m._darwin_listening_pid(srv.getsockname()[1]), os.getpid())
+        argv, env, cwd = self.m._darwin_proc(os.getpid())
+        self.assertEqual(argv[-len(sys.argv[1:]):] if sys.argv[1:] else argv[1:], sys.argv[1:])   # past -m x
+        self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
+        self.assertEqual(os.path.realpath(cwd), os.path.realpath(os.getcwd()))
+        self.assertTrue(self.m.pid_exists(os.getpid()))
 
     def test_the_gateway_command_with_another_model(self):
         argv = ["python3", "./coli", "serve", "--model", "/m/a", "--port", "8000", "--gpu=none", "--ctx", "65536"]

@@ -681,6 +681,7 @@ static void vkc_kv_host_attn(VkcKvSplit *ks, const VkcKvHostAttn *p, float *acc,
     float *tm = (float *)malloc((size_t)ntask * per * sizeof(float));
     if (!tm) { fprintf(stderr, "[VK] %s chain: out of memory for the host's attention\n", ks->engine); exit(1); }
     double work = (double)total * G * (p->d1 + p->d2 + p->dv);   /* a team only for work worth waking it */
+    (void)work;   /* a build without OpenMP (Apple's clang) reads it nowhere else */
     #pragma omp parallel for schedule(dynamic, 1) if (ntask > 1 && work > 4e6)
     for (long task = 0; task < ntask; task++) {
         float *out = tm + (size_t)task * per;

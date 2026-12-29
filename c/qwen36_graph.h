@@ -53,6 +53,10 @@ struct Qwen36Graph {
     q36_map **gmap;                             /* a GGUF's parts (qwen_gguf_map), and the bytes seen in them */
     size_t gmap_bytes;
     QgLayer *L;
+    // Slot 0 owns immutable parameters. Other tables borrow them and own only KV and DeltaNet tensors.
+    QgLayer *banks[6];
+    const Q36Row *batch;
+    unsigned long long histogram[7];
     QgDense head;
     /* batch tensors, `rows` rows each */
     q36_tensor *x, *normal, *p0, *p1, *p2, *query, *gate, *key, *core, *normout, *tmp;
@@ -420,6 +424,15 @@ static void qg_free(Model *m) {
     q36_gpu_sync();
     if (!qll_destroy(&g->stream_loader)) abort();
     qsl_destroy(&g->loader);
+    if (g->banks[0]) g->L = g->banks[0];
+    for (int j=1; j<6; j++) if (g->banks[j]) {
+        for (int i=0; i<m->c.n_layers; i++) {
+            QgLayer *b = g->banks[j]+i;
+            q36_tensor_free(b->kc); q36_tensor_free(b->vc);
+            q36_tensor_free(b->state); q36_tensor_free(b->ring);
+        }
+        free(g->banks[j]);
+    }
     for (int i = 0; g->L && i < m->c.n_layers + m->mtp; i++) {
         QgLayer *L = &g->L[i];
         q36_tensor *t[] = {L->in_ln, L->post_ln, L->qn, L->kn, L->kc, L->vc, L->a, L->b, L->conv,
@@ -637,7 +650,7 @@ static void qg_rope_table(const Cfg *c, Qwen36Graph *g, int rows, int pos) {
         double f = pow((double)c->theta, -2.0 * (double)d / (double)c->rotary_dim);
         for (int r = 0; r < rows; r++) {
             float *p = t + (size_t)r * c->rotary_dim + 2 * d;
-            double angle = (double)(pos + r) * f;
+            double angle = (double)(g->batch ? g->batch[r].pos : pos + r) * f;
             p[0] = (float)cos(angle);
             p[1] = (float)sin(angle);
         }
@@ -942,12 +955,16 @@ static int qg_experts(Model *m, Qwen36Graph *g, int il, int down, int first, int
         return down ? q36_expert_down(g->ey, g->eh, g->pairs, first, n, gpu, rows, H, I, K, g->slot_scales)
                     : q36_expert_gate_up(g->eh, g->post, g->pairs, first, n, gpu, rows, H, I, K, g->slot_scales);
     const GqExp *x = &m->gqx[il];
-    q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}};
+    q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}, {0}, {0}, g_xp && il < c->n_layers};
     for (int j = 0; j < 8; j++) {
         int e = eids[j];
         t.sg[j] = x->sg && e >= 0 ? x->sg[e] : 1.f;
         t.su[j] = x->su && e >= 0 ? x->su[e] : 1.f;
         t.sd[j] = x->sd && e >= 0 ? x->sd[e] : 1.f;
+        if (t.in_place && gpu[j] && e >= 0) {   /* gpu[j] is the gate's window */
+            q36_tensor *const *w = g_xp + 3 * ((size_t)il * c->n_experts + (size_t)e);
+            t.wu[j] = w[1]; t.wd[j] = w[2];
+        }
     }
     qg_gguf_experts++;
     return down ? q36_expert_down_gq(g->ey, g->eh, g->pairs, first, n, gpu, rows, H, I, K, &t)
@@ -1255,6 +1272,30 @@ static int qg_verify_rows(const Qwen36Graph *g) {
  * state the row before left, the state and ring after each of the first rows copied (snap) into its spec copy, so
  * that a rejected draft can swap in the state after the last accepted row (qg_spec_rollback). Every row runs a
  * decode step's one-row kernels, so it has a step's bits. */
+static QgLayer *qg_slot_layer(Qwen36Graph *g, QgLayer *L, int r) {
+    return g->banks[g->batch[r].seq - g_q36_mux_seq] + (L - g->L);
+}
+
+// Projections and RoPE have already run on the whole batch. Bind a single row
+// to its own causal history, appending commands to the same Metal encoder.
+static int qg_batch_attention(Qwen36Graph *g, QgLayer *L, QgTrunk *t, q36_shape s) {
+    size_t kv = (size_t)s.kv_heads*s.head_dim*sizeof(float);
+    size_t q = (size_t)s.q_heads*s.head_dim*sizeof(float);
+    int n = s.rows;
+    s.rows = 1;
+    for (int r=0;r<n;r++) {
+        QgLayer *b = qg_slot_layer(g,L,r);
+        s.pos = g->batch[r].pos;
+        q36_tensor *k=q36_tensor_view(t->key,r*kv,kv), *v=q36_tensor_view(t->p2,r*kv,kv);
+        q36_tensor *query=q36_tensor_view(t->query,r*q,q), *out=q36_tensor_view(t->core,r*q,q);
+        int ok = k && v && query && out && q36_attn_kv(b->kc,b->vc,k,v,&s)
+            && q36_attn(out,query,b->kc,b->vc,g->scores,&s);
+        q36_tensor_free(k); q36_tensor_free(v); q36_tensor_free(query); q36_tensor_free(out);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 static int qg_dn_rows(Model *m, QgLayer *L, QgTrunk *t, const q36_shape *s) {
     Cfg *c = &m->c;
     size_t cd = (size_t)c->dn_conv_dim * sizeof(float), vh = (size_t)c->dn_vheads * sizeof(float);
@@ -1262,14 +1303,17 @@ static int qg_dn_rows(Model *m, QgLayer *L, QgTrunk *t, const q36_shape *s) {
     int ok = 1;
     for (int r = 0; ok && r < s->rows; r++) {
         q36_shape s1 = *s;
-        s1.rows = 1; s1.pos = s->pos + r; s1.snap = r + 1 < s->rows;
+        s1.rows = 1;
+        QgLayer *b = m->graph->batch ? qg_slot_layer(m->graph,L,r) : L;
+        s1.pos = m->graph->batch ? m->graph->batch[r].pos : s->pos + r;
+        s1.snap = !m->graph->batch && r + 1 < s->rows;
         q36_tensor *p0 = q36_tensor_view(t->p0, r * cd, cd), *cv = q36_tensor_view(t->conv, r * cd, cd);
         q36_tensor *qk = q36_tensor_view(t->qk, r * cd, cd), *dc = q36_tensor_view(t->decay, r * vh, vh);
         q36_tensor *bt = q36_tensor_view(t->beta, r * vh, vh), *co = q36_tensor_view(t->core, r * core, core);
         q36_tensor *ss = s1.snap ? L->spec_state[r] : NULL, *sr = s1.snap ? L->spec_ring[r] : NULL;
         ok = p0 && cv && qk && dc && bt && co && (!s1.snap || (ss && sr)) &&
-             q36_dn_conv(cv, L->ring, p0, L->conv, sr, &s1) && q36_dn_l2(qk, cv, &s1) &&
-             q36_dn_delta(co, L->state, qk, cv, dc, bt, ss, &s1);
+             q36_dn_conv(cv, b->ring, p0, L->conv, sr, &s1) && q36_dn_l2(qk, cv, &s1) &&
+             q36_dn_delta(co, b->state, qk, cv, dc, bt, ss, &s1);
         /* encoded commands keep the buffers; this frees the views' descriptors only */
         q36_tensor_free(p0); q36_tensor_free(cv); q36_tensor_free(qk);
         q36_tensor_free(dc); q36_tensor_free(bt); q36_tensor_free(co);
@@ -1303,6 +1347,10 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         if (ok && L->kn) ok = q36_rmsnorm(t->key, t->key, L->kn, rows * c->kv_heads, c->head_dim, c->eps, 0);
         if (ok && c->rotary_dim)
             ok = q36_attn_rope(t->query, t->rot, c->q_heads, &s) && q36_attn_rope(t->key, t->rot, c->kv_heads, &s);
+        if (g->batch) {
+            ok = ok && !cpu && qg_batch_attention(g,L,t,s)
+                    && q36_gate(t->tmp,t->core,t->gate,rows*width,0);
+        } else {
         ok = ok && q36_attn_kv(L->kc, L->vc, t->key, t->p2, &s);
         /* In a long prompt the CPU also takes the attention of the last rows. */
         int arows = cpu ? qg_cpu_attn_rows(g, c, rows, pos) : 0, amark = arows && ok ? q36_gpu_mark() : 0;
@@ -1312,6 +1360,7 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
              (!cpu || qg_cpu_gate(g, t->gate, t->normal, &L->q, rows, c->head_dim, c->q_head_dim, mark)) &&
              (!amark || qg_cpu_attention(g, L, t, &s, rows - arows, amark)) &&
              q36_gate(t->tmp, t->core, t->gate, rows * width, 0);
+        }
         wo = &L->o;
     } else {
         width = c->dn_vheads * c->dn_vdim;
@@ -1322,7 +1371,7 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         ok = ok && (!cpu || mark) && qg_mm(t->p0, t->normal, &L->qkv, rows) && (!cpu || q36_gpu_flush()) &&
              (cpu || qg_mm(t->p1, t->normal, &L->z, rows)) &&
              q36_dn_aux(t->decay, t->beta, t->normal, L->a, L->b, L->alog, L->dt, &s) &&
-             (qg_verify_rows(g) && rows == g->verify ? qg_dn_rows(m, L, t, &s) :
+             (g->batch || (qg_verify_rows(g) && rows == g->verify) ? qg_dn_rows(m, L, t, &s) :
               q36_dn_conv(t->conv, L->ring, t->p0, L->conv, L->snap_ring, &s) && q36_dn_l2(t->qk, t->conv, &s) &&
               q36_dn_delta(t->core, L->state, t->qk, t->conv, t->decay, t->beta, L->snap_state, &s)) &&
              q36_rmsnorm(t->normout, t->core, L->norm, rows * c->dn_vheads, c->dn_vdim, c->eps, 1) &&
@@ -1625,7 +1674,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     /* A prompt's last layer runs whole for its last row only; with the MTP head, for the rows whose final
      * residual the head reads (all of them, or its window; the last row alone where the head will idle,
      * qg_mtp_idle_prompt), when they are in the prompt's last batch. */
-    g->no_tail = verify;
+    g->no_tail = verify || g->batch;
     g->tail_keep = 1;
     int lo = 0;                                 /* the first row whose final residual the head reads */
     int idle = m->mtp && !verify && S > 1 && qg_mtp_idle_prompt(m, ids, S);
@@ -1635,7 +1684,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
         else g->no_tail = 1;
         lo = S - need;
     }
-    int H = c->hidden, rows = 0, ok = S >= 1 && pos >= 0 && qg_reserve(m, pos + S) && qg_rows(m, S < R ? S : R);
+    int H = c->hidden, rows = 0, ok = S >= 1 && pos >= 0 && qg_reserve(m, g->batch ? g->cap : pos + S) && qg_rows(m, S < R ? S : R);
     if (ok && S > 1 && !verify) qg_gguf_lock(m, g, 1, 0);
     /* Decode leaves the GPU waiting at every layer, and a prompt waits for
      * its experts too: keep the clocks up until a quarter of a second after
@@ -1666,7 +1715,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
         qg_settle(m, g, ok);
         if (ok && m->mtp && s0 > 0) ok = qg_keep(g, q36_tensor_data(g->x), s0 - prev, prev, lo, H);
         /* a verify is decode for the expert cache's reuse estimates */
-        if (ok && s0 == 0) ok = qgc_expected_phase(m->global_cache, verify ? 1 : S, pos);
+        if (ok && s0 == 0) ok = qgc_expected_phase(m->global_cache, verify || g->batch ? 1 : S, pos);
         float *x = q36_tensor_data(g->x);
         for (int r = 0; ok && r < rows; r++) ok = qwen_embedding_row(m, ids[s0 + r], x + (size_t)r * H);
         if (ok && c->rotary_dim) qg_rope_table(c, g, rows, pos + s0);
@@ -1697,8 +1746,8 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     if (ok && m->mtp)       /* the rows' final residuals: the whole prompt layer by layer, else the last batch */
         ok = lp.x ? qg_keep(g, q36_tensor_data(lp.x), 0, S, lo, H)
                   : qg_keep(g, q36_tensor_data(g->x), S - rows, rows, lo, H);
-    int nl = verify ? S : 1;                    /* rows whose logits come back */
-    q36_tensor *last = verify ? g->last_rows : g->last, *out = verify ? g->head_rows : g->head_out;
+    int nl = (verify || g->batch) ? S : 1;                    /* rows whose logits come back */
+    q36_tensor *last = (verify || g->batch) ? g->last_rows : g->last, *out = (verify || g->batch) ? g->head_rows : g->head_out;
     for (int r = 0; ok && r < nl; r++)
         rmsnorm_row((float *)q36_tensor_data(last) + (size_t)r * H,
                     (const float *)q36_tensor_data(g->x) + (size_t)(rows - nl + r) * H, m->final_norm, H, c->eps);

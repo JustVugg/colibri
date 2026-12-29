@@ -114,12 +114,13 @@ static void test_mhc(int H, int D, int iters) {
     for (CcBuf *b : {xb, mb, bb, pb, hb, cb, ob, eb, gb, ub, yb}) T->free(b);
 }
 
-static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int flags) {
-    const int qrow = H * hd + 3, lrow = cnt + 2, orow = H * hd + 3;
+/* al: the offsets and q's row a multiple of 4 floats (the engine's), for a decode step's split kernels at hd 512 */
+static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int flags, int al = 0) {
+    const int qrow = H * hd + (al ? 4 : 3), lrow = cnt + 2, orow = H * hd + 3, wo = al ? 4 : 5, co = al ? 8 : 7, qo = al ? 4 : 1;
     std::vector<float> q = fvec((size_t)S * qrow, 1.f), win = fvec((size_t)nwin * hd + 5, 1.f), cmp = fvec((size_t)ncmp * hd + 7, 1.f),
                        sink = fvec((size_t)H + 2, 2.f), ref((size_t)S * orow, 0.f), sc(cnt), kvall((size_t)(nwin + ncmp) * hd);
     std::vector<int> list((size_t)S * lrow);
-    memcpy(kvall.data(), win.data() + 5, (size_t)nwin * hd * 4); memcpy(kvall.data() + (size_t)nwin * hd, cmp.data() + 7, (size_t)ncmp * hd * 4);
+    memcpy(kvall.data(), win.data() + wo, (size_t)nwin * hd * 4); memcpy(kvall.data() + (size_t)nwin * hd, cmp.data() + co, (size_t)ncmp * hd * 4);
     for (int s = 0; s < S; s++)
         for (int j = 0; j < lrow; j++) {
             int r = (int)(rnd() % 5);
@@ -127,7 +128,7 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
         }
     for (int s = 0; s < S; s++)
         for (int h = 0; h < H; h++) {
-            const float *qq = &q[(size_t)s * qrow + 1 + h * hd];
+            const float *qq = &q[(size_t)s * qrow + qo + h * hd];
             float *o = &ref[(size_t)s * orow + 2 + h * hd];
             const int *idx = &list[s * lrow + 1];
             if (!(flags & 1)) { dsv4c_ref_attend(o, qq, kvall.data(), idx, cnt, hd, sink[1 + h], 1.f / sqrtf((float)hd), sc.data()); continue; }
@@ -148,7 +149,7 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
         }
     CcBuf *qb = upf(q), *wb = upf(win), *cb = upf(cmp), *sb = upf(sink), *lb = up(list.data(), list.size() * 4);
     CcBuf *ob = T->buf((size_t)S * orow * 4, CC_DEV), *o0 = T->buf((size_t)S * orow * 4, CC_DEV);
-    CcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 5, 7, 1, qrow, 2, orow, 1, flags, 1.f / sqrtf((float)hd)};
+    CcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, wo, co, qo, qrow, 2, orow, 1, flags, 1.f / sqrtf((float)hd)};
     int ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, ob, &p) && T->submit(1);
     auto got = down<float>(ob, (size_t)S * orow);
     double e = 0;
@@ -157,7 +158,26 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
     }
     char m[200]; snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d flags %d: rel err %.2e", S, H, hd, cnt, flags, e);
     ck(ok && e < ((flags & 1) ? 8e-3 : 2e-4), m);
+    if (al) printf("  %s\n", m);
+    if (al && S < 8 && hd == 512 && !(flags & 1)) {   /* the split kernels against the three ones, to a few 1e-7 */
+        setenv("COLI_CUDA_DSV4_PS", "0", 1);
+        ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
+        unsetenv("COLI_CUDA_DSV4_PS");
+        auto g0 = down<float>(o0, (size_t)S * orow);
+        double d = 0;
+        for (int s = 0; s < S; s++) { double r = relerr(&got[(size_t)s * orow + 2], &g0[(size_t)s * orow + 2], (size_t)H * hd, 1e-3); if (r > d) d = r; }
+        int z = 1;   /* a row the list leaves empty: exactly 0 */
+        if (S > 1) for (int i = 0; i < H * hd; i++) z &= got[(size_t)(S - 1) * orow + 2 + i] == 0.f;
+        snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d: the split kernels against the three ones, rel %.2e%s", S, H, hd, cnt, d, z ? "" : ", an empty row not 0");
+        printf("  %s\n", m);
+        ck(ok && d < 2e-4 && z, m);
+    }
     if (S < 8 && hd % 64 == 0) {   /* a decode step's kernels (16 heads by 16 rows) against the one-block kernel and the tiled ones */
+        if (al) {   /* the bits below are the three kernels' */
+            setenv("COLI_CUDA_DSV4_PS", "0", 1);
+            ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, ob, &p) && T->submit(1);
+            got = down<float>(ob, (size_t)S * orow);
+        }
         for (const char *v : {"0", "2"}) {
             setenv("COLI_CUDA_DSV4_PA_SMALL", v, 1);
             ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
@@ -169,6 +189,7 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
                      *v == '0' ? "one-block" : "tiled");
             ck(ok && same, m);
         }
+        unsetenv("COLI_CUDA_DSV4_PS");
     }
     if (S >= 8 && hd % 64 == 0) {   /* the prompt passes against the one-block kernel, bit for bit */
         setenv("COLI_CUDA_DSV4_PA", "0", 1);
@@ -333,6 +354,47 @@ static void test_index(int S, int pos_base, int ratio, int IH, int ID, int topk,
     for (CcBuf *b : {qb, kb, wb, scb, mb, lb, lb2, scb2}) T->free(b);
 }
 
+/* a prompt chunk's rows of the indexer's scores (ccd_score_tile_k) against a row a block (ccd_score_k,
+ * COLI_CUDA_DS_SCORE_TILE=0) on random floats: the same bits, with and without the mask */
+static void test_score_tile(int S, int pos_base, int ratio, int IH, int ID, int width) {
+    const int qrow = IH * ID + 5, wrow = IH + 3, krow = ID + 7, scrow = width + 2;
+    std::vector<float> q((size_t)S * qrow + 1), w((size_t)S * wrow + 2), k((size_t)width * krow + 3);
+    for (auto &v : q) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    for (auto &v : k) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    for (auto &v : w) v = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+    std::vector<unsigned char> mk((size_t)S * scrow + 3);
+    for (auto &v : mk) v = (unsigned char)(rnd() % 3 != 0);
+    CcBuf *qb = upf(q), *kb = upf(k), *wb = upf(w), *mb = T->buf(mk.size(), CC_DEV);
+    CcBuf *a = T->buf((size_t)S * scrow * 4, CC_DEV), *b = T->buf((size_t)S * scrow * 4, CC_DEV);
+    CcBuf *am = T->buf((size_t)S * scrow * 4, CC_DEV), *bm = T->buf((size_t)S * scrow * 4, CC_DEV);
+    CcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, 0, scrow, 0.25f, 0, 0};
+    CcDsScore sm = sp; sm.mask_row = scrow; sm.mask_off = 3;
+    int ok = T->begin() && T->write(mb, 0, mk.data(), mk.size()) && T->ds_score(qb, wb, kb, NULL, a, &sp) &&
+             T->ds_score(qb, wb, kb, mb, am, &sm) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_DS_SCORE_TILE", "0");
+#else
+    setenv("COLI_CUDA_DS_SCORE_TILE", "0", 1);
+#endif
+    ok = ok && T->begin() && T->ds_score(qb, wb, kb, NULL, b, &sp) && T->ds_score(qb, wb, kb, mb, bm, &sm) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_DS_SCORE_TILE", "");
+#else
+    unsetenv("COLI_CUDA_DS_SCORE_TILE");
+#endif
+    auto ga = down<float>(a, (size_t)S * scrow), gb = down<float>(b, (size_t)S * scrow);
+    auto gam = down<float>(am, (size_t)S * scrow), gbm = down<float>(bm, (size_t)S * scrow);
+    int same = 1;
+    for (int r = 0; r < S; r++)
+        for (int j = 0; j < width; j++) {
+            const size_t at = (size_t)r * scrow + j;
+            same &= !memcmp(&ga[at], &gb[at], 4) && !memcmp(&gam[at], &gbm[at], 4);
+        }
+    char m[200]; snprintf(m, sizeof m, "index scores S %d pos %d ratio %d IH %d ID %d width %d: the tiled kernel's bits", S, pos_base, ratio, IH, ID, width);
+    ck(ok && same, m);
+    for (CcBuf *x : {qb, kb, wb, mb, a, b, am, bm}) T->free(x);
+}
+
 static void test_engram(int S, int H, int D) {
     const int kvrow = (H + 1) * D + 2, xrow = H * D + 3;
     const float eps = 1e-6f;
@@ -472,6 +534,27 @@ static void test_swiglu(int n, float lim) {
     T->free(ab); T->free(bb); T->free(yb);
 }
 
+/* mhc_mix_split: the mix (an f32 matrix of (2 + H) H rows of H D, the matmul) and the split in one launch, the bytes of
+ * matmul then mhc CC_MHC_SPLIT (the same arithmetic in the same order), and the mix too */
+static void test_mix_split(int H, int D, int S, int iters, int dev) {
+    if (T->size < offsetof(ColiCudaChainOps, mhc_mix_split) + sizeof T->mhc_mix_split || !T->mhc_mix_split) { ck(0, "mix split: no op"); return; }
+    const int HD = H * D, nm = (2 + H) * H, hrow = 2 * H + H * H;
+    std::vector<float> x = fvec((size_t)S * HD, 1.f), w = fvec((size_t)nm * HD, 0.05f), prm(3 + nm);
+    for (int i = 0; i < 3; i++) prm[i] = 0.5f + (rnd() % 100) / 100.f;
+    for (int i = 0; i < nm; i++) prm[3 + i] = frnd() * 0.5f;
+    ColiCudaTensor *fn = NULL;
+    if (!coli_cuda_tensor_upload(&fn, w.data(), NULL, 0, HD, nm, dev)) { ck(0, "mix split: upload"); return; }
+    CcBuf *xb = upf(x), *pb = upf(prm);
+    CcBuf *m1 = T->buf((size_t)S * nm * 4, CC_DEV), *m2 = T->buf((size_t)S * nm * 4, CC_DEV), *h1 = T->buf((size_t)S * hrow * 4, CC_DEV),
+          *h2 = T->buf((size_t)S * hrow * 4, CC_DEV);
+    CcMhc sp = {S, H, D, iters, 0, HD, 0, nm, 0, hrow, 0, D, 0, 0, 1e-5f, 1e-6f, 0.f};
+    int ok = T->begin() && T->matmul(fn, xb, 0, m1, 0, S) && T->mhc(CC_MHC_SPLIT, xb, m1, h1, pb, NULL, &sp) &&
+             T->mhc_mix_split(fn, xb, m2, h2, pb, &sp) == 1 && T->mhc_mix_split(fn, xb, m2, h2, pb, &sp) == 1 && T->submit(1);
+    auto a = down<float>(h1, (size_t)S * hrow), b = down<float>(h2, (size_t)S * hrow), ma = down<float>(m1, (size_t)S * nm), mb = down<float>(m2, (size_t)S * nm);
+    char m[160]; snprintf(m, sizeof m, "mix split H %d D %d rows %d: the same bytes as matmul and split", H, D, S);
+    ck(ok && !memcmp(a.data(), b.data(), a.size() * 4) && !memcmp(ma.data(), mb.data(), ma.size() * 4), m);
+    coli_cuda_tensor_free(fn);
+}
 int main(void) {
     int dev = 0;
     if (!coli_cuda_init(&dev, 1)) { printf("no CUDA device: skipped\n"); return 0; }
@@ -480,6 +563,7 @@ int main(void) {
     if (!T->init(0) || !T->ready()) { printf("FAIL: no chain context\n"); return 1; }
     printf("mhc\n");
     test_mhc(4, 64, 20); test_mhc(4, 5120 / 8, 20); test_mhc(2, 33, 3);
+    test_mix_split(4, 4096, 1, 20, dev); test_mix_split(4, 1024, 3, 20, dev); test_mix_split(2, 640, 8, 3, dev); test_mix_split(3, 400, 2, 20, dev);
     printf("attention\n");
     test_attn(1, 4, 64, 8, 5, 13, 0); test_attn(3, 2, 512, 128, 40, 300, 0); test_attn(2, 3, 100, 6, 9, 20, 0);
     test_attn(2, 2, 64, 8, 12, 2900, 0); test_attn(3, 4, 64, 8, 5, 13, 1);
@@ -490,6 +574,8 @@ int main(void) {
     printf("index\n");
     test_index(1, 63, 4, 64, 128, 8, 4, 2, 0); test_index(5, 40, 4, 8, 16, 6, 3, 2, 1); test_index(3, 900, 4, 64, 128, 512, 16, 8, 0);
     test_index(2, 130, 1, 4, 8, 20, 5, 3, 1);
+    test_index(40, 900, 4, 64, 128, 512, 16, 8, 0);   /* a prompt chunk's rows: the tiled scores */
+    test_score_tile(40, 1000, 4, 64, 128, 300); test_score_tile(9, 70, 4, 48, 64, 21); test_score_tile(64, 4000, 4, 64, 128, 1001);
     printf("engram\n"); test_engram(3, 4, 64); test_engram(2, 4, 5120);
     if (T->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof T->ds_swiglu && T->ds_round && T->ds_swiglu) {
         printf("DeepSeek V4's roundings\n");
@@ -503,6 +589,9 @@ int main(void) {
     } else { printf("FAIL: the backend has no V4 roundings\n"); fails++; }
     /* a decode step's attention at DeepSeek V4.1's shape, last: the random draws of the tests above stay theirs */
     test_attn(1, 64, 512, 128, 300, 200, 0); test_attn(1, 64, 512, 128, 900, 1100, 1); test_attn(2, 20, 192, 16, 60, 77, 1);
+    /* the split kernels: a step, a list past a chunk's multiple, a long one; three rows (the last empty); bf16 (not split) */
+    test_attn(1, 64, 512, 128, 300, 200, 0, 1); test_attn(1, 64, 512, 128, 900, 1100, 0, 1); test_attn(1, 16, 512, 128, 40, 13, 0, 1);
+    test_attn(3, 64, 512, 128, 700, 640, 0, 1); test_attn(1, 64, 512, 128, 300, 200, 1, 1);
     T->shutdown();
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;

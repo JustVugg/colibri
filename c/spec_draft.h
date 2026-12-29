@@ -102,6 +102,24 @@ static inline void spec_ema(double *x, double *w, double v, double memory) {
     *x += (v - *x) / *w;
 }
 
+/* A gate that starts where the last one stopped (the engine's next request, the same model on the same machine):
+ * the forwards' times, the drafts' cost and what each bin of an estimate was worth, each with at most `w` of its
+ * weight so the new request's measures move them. The acceptances by position are the conversation's and start
+ * from the priors; the counts start at zero. A request's first forwards are not its usual ones (Qwen4-35B-A3B on an
+ * RTX PRO 4000: 17 ms the first plain step, 9.4 the others), and a gate that learned T(1) from them saw a second
+ * row cost 2 % of a step for its first 64 forwards. */
+static inline void spec_gate_carry(SpecGate *g, const SpecGate *from, double w) {
+    if (g->off || from->off) return;
+    for (int n = 0; n < SPEC_MAX_DRAFTS + 2; n++)
+        if (from->t_w[n] > 0.0 && from->t[n] > 0.0) { g->t[n] = from->t[n]; g->t_w[n] = from->t_w[n] < w ? from->t_w[n] : w; }
+    if (from->rho_w > 1.0) { g->rho = from->rho; g->rho_w = from->rho_w < w ? from->rho_w : w; }
+    for (int src = 0; src < SPEC_NSRC; src++) {
+        if (from->d_w[src] > 0.0) { g->d[src] = from->d[src]; g->d_w[src] = from->d_w[src] < w ? from->d_w[src] : w; }
+        for (int b = 0; b < SPEC_PBINS; b++)
+            if (from->pb_w[src][b] > 2.0) { g->pb[src][b] = from->pb[src][b]; g->pb_w[src][b] = from->pb_w[src][b] < 4.0 * w ? from->pb_w[src][b] : 4.0 * w; }
+    }
+}
+
 /* A forward of `rows` rows took `seconds` (a plain step, or a verify). */
 static inline void spec_gate_forward(SpecGate *g, int rows, double seconds) {
     if (rows < 1 || rows > SPEC_MAX_DRAFTS + 1 || !(seconds > 0.0)) return;
@@ -266,7 +284,10 @@ static inline void spec_gate_describe(const SpecGate *g, int src, char *buf, siz
     SPEC_PUT(", rho %.2f", g->rho);
     if (g->d_w[src] > 0.0) SPEC_PUT(", %.1f ms per extra draft", 1e3 * g->d[src]);
     SPEC_PUT(", acceptance by position");
-    for (int j = 0; j < 5; j++) SPEC_PUT(" %.2f", g->acc[src][j]);
+    int positions = 5;
+    for (int j = positions; j < SPEC_MAX_DRAFTS; j++)
+        if (g->prop[src][j]) positions = j + 1;
+    for (int j = 0; j < positions; j++) SPEC_PUT(" %.2f", g->acc[src][j]);
 #undef SPEC_PUT
 }
 

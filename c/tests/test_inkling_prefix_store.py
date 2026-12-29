@@ -160,6 +160,18 @@ class InklingPrefixStoreTest(unittest.TestCase):
         self.assertGreaterEqual(self.hits(log)[-1][0], ntok(p1 + a) - 1, log[-3000:])   # the first turn as it ended
         self.same(log, 2, p2, a2)
 
+    def test_prompt_end_checkpoint_when_next_turn_drops_reasoning(self):
+        e = self.spawn()
+        p1 = chat(Q1)
+        e.ask("a1", p1, max_tok=6)
+        # Next turn diverges right after p1 (e.g. OpenAI client strips previous reasoning):
+        # without a prompt-end checkpoint it would fall back to OPEN + SYSTEM.
+        p2 = p1 + b"reply-without-thinking" + OPEN + Q2 + MODEL
+        a2 = e.ask("a2", p2, max_tok=6)
+        log = e.close()
+        self.assertEqual([h[0] for h in self.hits(log)], [ntok(p1)], log[-3000:])
+        self.same(log, 1, p2, a2)
+
     def test_nothing_kept_or_taken(self):
         for env in ({"COLI_PREFIX_STORE_MB": "0"}, {"COLI_PREFIX_STORE": "0"}, {"COLI_KV_PREFIX": "0"}):
             with self.subTest(**env):

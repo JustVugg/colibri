@@ -62,6 +62,7 @@ GGML_TYPE_MXFP4 = 39
 GGML_TYPE_NVFP4 = 40
 GGML_TYPE_Q1_0 = 41
 GGML_TYPE_Q2_0 = 42
+GGML_TYPE_F8_E4M3 = 44  # not a file's id: the GGUF table's plain type 43 as gguf.h reads it (see GGUFReader)
 GGML_TYPE_MXFP8 = 43   # blocks of 32: an E8M0 exponent, 32 E4M3 (unsloth's DeepSeek V4.1 Engram tables)
 
 GGML_TYPE_RAW = {
@@ -107,6 +108,7 @@ GGML_TYPE_BLOCK = {
     GGML_TYPE_Q1_0: ("Q1_0", 128, 18),
     GGML_TYPE_Q2_0: ("Q2_0", 64, 18),       # ISTA-DASLab's GSQ-RCO Qwen3.8 files: every routed expert
     GGML_TYPE_MXFP8: ("MXFP8", 32, 33),
+    GGML_TYPE_F8_E4M3: ("F8_E4M3", 32, 32),
 }
 
 _GGML_TYPE_NAMES = {}
@@ -334,6 +336,8 @@ class GGUFReader:
                     "%s: tensor %r has %d dims (max 8)" % (self.path, name, n_dims))
             dims = [self._read_u64("tensor dim") for _ in range(n_dims)]
             ggml_type = self._read_u32("tensor type")
+            if ggml_type == GGML_TYPE_F8_E4M3:   # the reader's own id for the plain type 43, never a file's
+                raise GGUFError("%s: tensor %r: unsupported ggml type %d" % (self.path, name, ggml_type))
             offset = self._read_u64("tensor offset")
             if name in self._tensor_index:
                 raise GGUFError(
@@ -349,7 +353,7 @@ class GGUFReader:
             self.tensors.append(tensor)
             self._tensor_index[name] = tensor
         self._data_base = _aligned(self.f.tell(), self.alignment)
-        for tensor in self.tensors:
+        for k, tensor in enumerate(self.tensors):
             if tensor["offset"] % self.alignment != 0:
                 raise GGUFError(
                     "%s: tensor %r offset %d is not aligned to %d"
@@ -360,6 +364,20 @@ class GGUFReader:
                 raise GGUFError(
                     "%s: tensor %r: %s" % (self.path, tensor["name"], exc)) from exc
             absolute = self._data_base + tensor["offset"]
+            # type 43 is MXFP8 here but plain F8_E4M3 in the GGUF type table (AngelSlim's Hy4 Engram
+            # table): one whose bytes up to the next tensor (or EOF) hold it at a byte a value plus
+            # less than one alignment of padding is E4M3, the rule gguf.h applies
+            if tensor["ggml_type"] == GGML_TYPE_MXFP8:
+                nxt = self.tensors[k + 1]["offset"] if k + 1 < len(self.tensors) else None
+                if nxt is not None and nxt > tensor["offset"]:
+                    lim = nxt - tensor["offset"]
+                elif not self.header_only:
+                    lim = self.file_size - absolute
+                else:
+                    lim = None
+                if lim is not None and nbytes > lim and numel <= lim < numel + self.alignment:
+                    tensor["ggml_type"], tensor["type_name"] = GGML_TYPE_F8_E4M3, "F8_E4M3"
+                    nbytes = numel
             if absolute + nbytes > self.file_size and not self.header_only:
                 raise GGUFError(
                     "%s: tensor %r range [%d, %d) exceeds file size %d"
