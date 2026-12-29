@@ -675,7 +675,13 @@ static void mg_attention_scores(const mg_config *c, const float *q, const mg_kv 
     const float inv = 1.0f / sqrtf((float)hd);
     const int first = kv->ring && pos + 1 > kv->cap ? pos + 1 - kv->cap : 0; /* the ring holds the last cap rows */
     const int nvis = pos + 1 - first;
-    float *sc = coli_falloc(nvis);
+    /* Zero-init (review M1): coli_falloc is malloc-backed, and a caller that
+     * hands in a q whose ring slots were never written (the ring-KV test's
+     * hand-built q) would otherwise feed uninitialised bytes into mg_softmax
+     * -> expf. Zeroing keeps the scratch deterministic before first write;
+     * every sc[j] is overwritten below anyway, so production is unaffected. */
+    float *sc = (float *)calloc((size_t)nvis, sizeof(float));
+    if (!sc && nvis) mg_die("out of memory");
     for (int h = 0; h < c->heads; h++) {
         const float *qh = q + (size_t)h * hd;
         const float *kh = kv->k + (size_t)(h / grp) * hd;
