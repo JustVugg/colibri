@@ -9,6 +9,15 @@
 #else
 #include <cuda_fp16.h>
 #endif
+/* dp4a, the four signed byte products of two words summed, came with sm_61: a Pascal sm_60 card (P100) takes the
+ * same sum in scalar code, in the device pass only, wherever nemochonk_cuda.cu and nc_dot_s8 below call it (#3666) */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610 && !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
+__device__ __forceinline__ int nc_dp4a_sw(int a, int b, int c) {
+    for (int i = 0; i < 32; i += 8) c += (int)(int8_t)(a >> i) * (int)(int8_t)(b >> i);
+    return c;
+}
+#define __dp4a(a, b, c) nc_dp4a_sw((int)(a), (int)(b), (int)(c))
+#endif
 /* ---- the tensor-core instructions without tensor cores (AMD's RDNA2 has none; NC_EMU_MMA=1 builds them on a
  * CUDA card too, to check them against the real ones). A warp's fragments are where the PTX ISA puts them:
  * lane = 4 g + t; an m16n8 tile's C rows g and g + 8, columns 2t and 2t + 1; A's rows g and g + 8, B's column g.
