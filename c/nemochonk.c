@@ -94,7 +94,7 @@ static int nc_gpu_load(void) {
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)dlsym(h, "nc_gpu_open") : NULL;
 #endif
-    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx};
+    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx, nc_cpu_experts};
     if (!open || !open(NC_GPU_ABI, &host, &g_gpu)) {
         fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
         return 0;
@@ -653,6 +653,44 @@ void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *o
     for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
     nc_ex_mm(out, h, x->w2, x->s2, x->t2, 1, m->einter, m->lat);
     free(h);
+}
+/* A decode step's CPU experts of one block, out[i * lat] = nc_cpu_expert(xs[i]), all of them in one parallel region a
+ * projection: the work is n experts' rows in tiles of 32, so every thread has a share however few the experts are and
+ * the team meets twice a block, not twice an expert (one expert's 768 rows of the second projection on 16 threads
+ * left most of them idle, and a hybrid CPU's slow cores held the fast ones at every meeting: 4x on an i7-1355U). A
+ * tile of the first projection takes its activation before it ends. The latent is quantized once. Each row is the
+ * same kernel on the same quantized input as nc_cpu_expert's, so the numbers are the same; other formats (the
+ * snapshot's MXFP4, a type gq_matmul does not take in integers) go expert by expert as before. */
+#define NC_TILE 32
+void nc_cpu_experts(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out) {
+    static gq_act a1, a2[64]; static float *h; static int hn;
+    const int L = m->lat, E = m->einter;
+    int ok = n <= 64;
+    for (int i = 0; ok && i < n; i++)
+        ok = !xs[i]->s1 && !xs[i]->s2 && gq_int_ok(xs[i]->t1, L) && gq_int_ok(xs[i]->t2, E) &&
+             gq_row_bytes(xs[i]->t1, L) > 0 && gq_row_bytes(xs[i]->t2, E) > 0;
+    if (!ok) { for (int i = 0; i < n; i++) nc_cpu_expert(m, xs[i], lat, out + (size_t)i * L); return; }
+    if (hn < n) { free(h); h = xm((size_t)n * E * 4); hn = n; }
+    if (gq_act_set(&a1, lat, 1, L)) { for (int i = 0; i < n; i++) nc_cpu_expert(m, xs[i], lat, out + (size_t)i * L); return; }
+    const int t1 = (E + NC_TILE - 1) / NC_TILE, t2 = (L + NC_TILE - 1) / NC_TILE;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < n * t1; k++) {
+        const int i = k % n, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < E ? r0 + NC_TILE : E;
+        const Expert *x = xs[i]; const int64_t rb = gq_row_bytes(x->t1, L); float *y = h + (size_t)i * E;
+        for (int o = r0; o < r1; o++) gq_row_all(y + o, E, &a1, x->w1 + o * rb, x->t1, L);
+        for (int o = r0; o < r1; o++) y[o] = relu2c(y[o]);
+    }
+    for (int i = 0; i < n; i++)
+        if (gq_act_set(&a2[i], h + (size_t)i * E, 1, E)) {   /* (no memory for the codes: the float path, expert by expert) */
+            for (int j = 0; j < n; j++) nc_cpu_expert(m, xs[j], lat, out + (size_t)j * L);
+            return;
+        }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < n * t2; k++) {
+        const int i = k % n, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < L ? r0 + NC_TILE : L;
+        const Expert *x = xs[i]; const int64_t rb = gq_row_bytes(x->t2, E); float *y = out + (size_t)i * L;
+        for (int o = r0; o < r1; o++) gq_row_all(y + o, L, &a2[i], x->w2 + o * rb, x->t2, E);
+    }
 }
 
 /* ---- the multi-token-prediction head (vLLM's NemotronShortcutMTP): the target's last hidden state after its norm, h,
