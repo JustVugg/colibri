@@ -6323,10 +6323,10 @@ __global__ static void __launch_bounds__(256) gemm_k(const uint8_t *__restrict__
         for (int p = 0; p < PF; ++p) {
             const int kb = kb0 + (p * 256 + tid) % BK, kc = kb < nb ? kb : nb - 1;
             const uint8_t *blk = w_row[p] + (size_t)kc * 34;
-            __builtin_memcpy(&r_q0[p], blk + 2, 16);
-            __builtin_memcpy(&r_q1[p], blk + 18, 16);
+            memcpy(&r_q0[p], blk + 2, 16);
+            memcpy(&r_q1[p], blk + 18, 16);
             uint16_t dh;
-            __builtin_memcpy(&dh, blk, 2);
+            memcpy(&dh, blk, 2);
             r_dw[p] = __half2float(__ushort_as_half(dh)) * (kb < nb ? live[p] : 0.f);
         }
         if (b_live) {
@@ -6686,9 +6686,9 @@ __global__ static void __launch_bounds__(256) pfg_few_q8_k(const _Float16 *__res
             if (o >= O) break;
             const uint8_t *blk = W + (size_t)o * rb + (size_t)(k / 32) * 34;
             uint16_t dh;
-            __builtin_memcpy(&dh, blk, 2);
+            memcpy(&dh, blk, 2);
             int8_t q[8];
-            __builtin_memcpy(q, blk + 2 + (k & 31), 8);
+            memcpy(q, blk + 2 + (k & 31), 8);
             float dot = 0.f;
             #pragma unroll
             for (int j = 0; j < 8; j++) dot += xf[j] * (float)q[j];
@@ -9016,10 +9016,18 @@ static int nhm_iq4nl_on(void) {
  * of Qwen3.8 Flash Next UD-IQ3_XXS: the experts 2921/2992/2987 -> 2900/2933/2940 ms. Elsewhere __syncthreads */
 __device__ __forceinline__ void nhm_bar() {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if __clang_major__ >= 20   /* the fence's address space argument (older compilers: the two-argument form, every space) */
+    __builtin_amdgcn_fence(3 /* release */, "workgroup", "local");
+#else
+    __builtin_amdgcn_fence(3 /* release */, "workgroup");
+#endif
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   /* gfx11 simm16: lgkmcnt(0) only */
     __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#if __clang_major__ >= 20
+    __builtin_amdgcn_fence(2 /* acquire */, "workgroup", "local");
+#else
+    __builtin_amdgcn_fence(2 /* acquire */, "workgroup");
+#endif
 #else
     __syncthreads();
 #endif
@@ -9247,8 +9255,8 @@ __device__ __forceinline__ void codes_h(uint32_t codes, __half2 magic, __half2 s
 __device__ __forceinline__ void q6k_codes(const uint8_t *sb, int b, int part, uint32_t (&codes)[4]) {
     const int n = b / 4, q = b % 4;
     uint32_t ql[4], qh[4];
-    __builtin_memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
-    __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
+    memcpy(ql, sb + 64 * n + 32 * (q % 2) + 16 * part, 16);
+    memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
     const unsigned lo = 4u * (unsigned)(q / 2), hs = 2u * (unsigned)q;
     #pragma unroll
     for (int i = 0; i < 4; ++i) codes[i] = ((ql[i] >> lo) & 0x0F0F0F0Fu) | (((qh[i] >> hs) & 0x03030303u) << 4u);
@@ -9257,7 +9265,7 @@ __device__ __forceinline__ void q6k_codes(const uint8_t *sb, int b, int part, ui
 __device__ __forceinline__ float q6k_scale(const uint8_t *sb, int g) {
     const int8_t sc = (int8_t)sb[192 + g];
     uint16_t d;
-    __builtin_memcpy(&d, sb + 208, 2);
+    memcpy(&d, sb + 208, 2);
     return __half2float(__ushort_as_half(d)) * (float)sc;
 }
 }   /* namespace gfm */
@@ -9366,7 +9374,7 @@ __global__ static void __launch_bounds__(256) gfm_pair_k(const CcExpert *__restr
             }
             typedef uint32_t v8u __attribute__((ext_vector_type(8)));
             v8u own, peer;
-            __builtin_memcpy(&own, &h[0], 32);
+            memcpy(&own, &h[0], 32);
             #pragma unroll
             for (int i = 0; i < 8; ++i) peer[i] = swap_halves(own[i]);
             const h16 a_lo = __builtin_bit_cast(h16, own), a_hi = __builtin_bit_cast(h16, peer);
@@ -9379,8 +9387,8 @@ __global__ static void __launch_bounds__(256) gfm_pair_k(const CcExpert *__restr
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) b[q] = frag[q * AST];
                 h16 b_lo, b_hi;
-                __builtin_memcpy(&b_lo, &b[0], 32);
-                __builtin_memcpy(&b_hi, &b[2], 32);
+                memcpy(&b_lo, &b[0], 32);
+                memcpy(&b_hi, &b[2], 32);
                 acc[j] = wmma(a_lo, b_lo, acc[j]);
                 acc[j] = wmma(a_hi, b_hi, acc[j]);
             }
@@ -9483,7 +9491,7 @@ __global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restr
             for (int b = 0; b < BK; ++b) {
                 const uint8_t *blk = w_row + (size_t)(kb0 + b) * BLK;
                 w_head[S][b] = *reinterpret_cast<const uint16_t *>(blk);
-                __builtin_memcpy(&w_codes[S][b], blk + 2 + 16 * f_c, 16);
+                memcpy(&w_codes[S][b], blk + 2 + 16 * f_c, 16);
             }
         }
         #pragma unroll
@@ -9540,7 +9548,7 @@ __global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restr
             }
             typedef uint32_t v8u __attribute__((ext_vector_type(8)));
             v8u own, peer;
-            __builtin_memcpy(&own, &h[0], 32);
+            memcpy(&own, &h[0], 32);
             #pragma unroll
             for (int i = 0; i < 8; ++i) peer[i] = swap_halves(own[i]);
             const h16 a_lo = __builtin_bit_cast(h16, own), a_hi = __builtin_bit_cast(h16, peer);
@@ -9553,8 +9561,8 @@ __global__ static void __launch_bounds__(256) gfm_down_k(const CcExpert *__restr
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) b[q] = frag[q * AST];
                 h16 b_lo, b_hi;
-                __builtin_memcpy(&b_lo, &b[0], 32);
-                __builtin_memcpy(&b_hi, &b[2], 32);
+                memcpy(&b_lo, &b[0], 32);
+                memcpy(&b_hi, &b[2], 32);
                 acc[j] = wmma(a_lo, b_lo, acc[j]);
                 acc[j] = wmma(a_hi, b_hi, acc[j]);
             }

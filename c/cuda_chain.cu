@@ -9677,9 +9677,9 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__
             __half2float(cc_h16(x1.z * (add1 ? 1.f + wk1.z : wk1.z) * r * p.post)), __half2float(cc_h16(x1.w * (add1 ? 1.f + wk1.w : wk1.w) * r * p.post))};
         const uint8_t *blk = iw + (size_t)o * rb + (size_t)(k / 32) * 34;
         uint16_t dh;
-        __builtin_memcpy(&dh, blk, 2);
+        memcpy(&dh, blk, 2);
         int8_t q[8];
-        __builtin_memcpy(q, blk + 2 + (k & 31), 8);
+        memcpy(q, blk + 2 + (k & 31), 8);
         float dot = 0.f;
         #pragma unroll
         for (int jj = 0; jj < 8; jj++) dot += xf[jj] * (float)q[jj];
