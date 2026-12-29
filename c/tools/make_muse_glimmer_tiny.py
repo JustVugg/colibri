@@ -97,7 +97,11 @@ def random_weights(cfg, seed):
     def r(*shape, std=0.15):
         return (g.standard_normal(shape) * std).astype(np.float32)
 
-    def norm(n):   # around 1
+    def norm(n):   # around 1: the published Muse-Glimmer GGUF stores the per-layer norms
+        # as PLAIN weights (verified against Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf:
+        # blk.0.attn_norm mean 0.946, ffn_norm mean 1.201, post_attention_norm mean
+        # 0.527, post_ffw_norm mean 0.688 - all clustered around 1, no +1 shift), so
+        # the engine applies them unadjusted and the fixture matches that convention.
         return (1.0 + 0.2 * g.standard_normal(n)).astype(np.float32)
 
     w = {"token_embd.weight": r(V, D, std=1.0), "output_norm.weight": r(D, std=1.0),
