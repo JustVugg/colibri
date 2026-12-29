@@ -277,6 +277,7 @@ static int g_gpu;           /* where dense_to_gpu put the dense matrices: 0 the 
 #endif
 #ifdef COLI_CUDA
 static int g_cu_dev = -1;   /* the CUDA card (COLI_CUDA=1), -1 for none */
+static int g_cu_dev2 = -1;   /* COLI_GPUS' second card: routed experts only (-1: none) */
 #endif
 
 /* q.k a key (attention): the same sum for a row whatever block it is in; AVX2 in four lanes (the
@@ -992,10 +993,19 @@ static void dense_to_gpu(Model *m) {
     const char *ce = getenv("COLI_CUDA"), *ve = getenv("COLI_VULKAN");
 #ifdef COLI_CUDA
     if (ce && atoi(ce) != 0) {
-        int dev = 0;
+        /* COLI_GPUS=a or a,b: the first card takes the dense part and the chain; a second one the
+         * routed experts only (its residents and its ring, gt_init) */
+        int devs[2] = {0, -1}, ndev = 1;
         const char *g = getenv("COLI_GPUS");
-        if (g && *g) dev = atoi(g);
-        if (coli_cuda_init(&dev, 1)) { g_gpu = 1; g_cu_dev = coli_cuda_device_at(0); }
+        if (g && *g) {
+            devs[0] = atoi(g);
+            const char *comma = strchr(g, ',');
+            if (comma && comma[1]) { devs[1] = atoi(comma + 1); ndev = devs[1] != devs[0] ? 2 : 1; }
+        }
+        if (coli_cuda_init(devs, ndev)) {
+            g_gpu = 1; g_cu_dev = coli_cuda_device_at(0);
+            if (ndev > 1) g_cu_dev2 = coli_cuda_device_at(1);
+        }
         else fprintf(stderr, "[ergo] COLI_CUDA=1 but CUDA did not start: the CPU runs everything\n");
     }
 #endif
@@ -1077,14 +1087,16 @@ static void dense_to_gpu(Model *m) {
  * thread of its own, while the CPU computes the rest: on an RTX PRO 4000 at PCIe 4.0 x8 an expert of
  * antirez's GGUF (19.7 MB) crosses in about 1.6 ms, where the CPU computes it in about 2.1. The share
  * follows which side waited, apart for the decode (one row) and the prompt (rows a group). */
-typedef struct { ColiCudaTensor *up, *down; int key; uint64_t used; } GSlot;   /* key: layer * experts + expert, -1 */
+typedef struct { ColiCudaTensor *up, *down; int key; uint64_t used; int dev, ring; } GSlot;   /* key: layer * experts + expert, -1; dev: its card; ring: a streamed slot */
 typedef struct {
     GSlot *s; int n;
     int *map;                    /* [layers * experts]: the slot, -1 */
     int fmt[2];                  /* the slots' formats, up and down: 100 + the ggml type */
     float share[2];              /* of a group's non-resident experts the card streams: decode, prompt */
     int pin;                     /* page-lock a RAM slot before its first copy (ERGO_CUDA_PIN) */
-    int nfix;                    /* slots [0, nfix) keep their residents; [nfix, n) take the streamed experts */
+    int nfix;                    /* slots keeping their residents, on every card (GSlot.ring 0); the others take the streamed experts */
+    int ndev, dev[2];            /* the cards the slots are on: dev[0] the dense part's, dev[1] experts only */
+    int nres_d[2], nring_d[2];   /* each card's residents and ring slots */
     int cpu_threads;             /* the CPU's team while the card's thread runs: one fewer (its sync spins) */
     uint64_t clock, res_hits, streamed, stream_bytes, fails;
     double gpu_ms, cpu_ms, wait_ms;
@@ -1108,11 +1120,17 @@ static void gt_init(Model *m) {
     for (int li = 0; li < c->n_layers && first < 0; li++) if (c->moe[li]) first = li;
     const size_t eb = coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first]) + coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first + 1]);
     size_t fb = 0, tb = 0;
-    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
     const size_t reserve = (size_t)env_int("ERGO_GPU_RESERVE_MB", 1024) << 20;
-    int want = fb > reserve ? (int)((fb - reserve) / eb) : 0;
-    const char *gb = getenv("ERGO_GPU_EXPERT_GB");
-    if (gb && *gb) { int cap = (int)(atof(gb) * 1e9 / (double)eb); if (cap < want) want = cap; }
+    const char *gb = getenv("ERGO_GPU_EXPERT_GB");   /* a cap on each card */
+    g_gt.ndev = g_cu_dev2 >= 0 ? 2 : 1;
+    g_gt.dev[0] = g_cu_dev; g_gt.dev[1] = g_cu_dev2;
+    int wantd[2] = {0, 0}, want = 0;
+    for (int dv = 0; dv < g_gt.ndev; dv++) {
+        coli_cuda_mem_info(g_gt.dev[dv], &fb, &tb);
+        wantd[dv] = fb > reserve ? (int)((fb - reserve) / eb) : 0;
+        if (gb && *gb) { int cap = (int)(atof(gb) * 1e9 / (double)eb); if (cap < wantd[dv]) wantd[dv] = cap; }
+        want += wantd[dv];
+    }
     if (want < 1) { fprintf(stderr, "[ergo] CUDA expert tier off: no room on the card past the dense matrices\n"); return; }
     g_gt.fmt[0] = 100 + tu; g_gt.fmt[1] = 100 + td;
     g_gt.map = xmalloc((size_t)c->n_layers * c->n_experts * sizeof(int), "card expert map");
@@ -1123,8 +1141,11 @@ static void gt_init(Model *m) {
     /* the slots filled with the GGUF's calibrated order (then the first experts), hottest first */
     const double t0 = now_s();
     Slot tmp = {0};
-    int n = 0, next = 0;
-    while (n < want) {
+    int n = 0, next = 0, ring = env_int("ERGO_CUDA_STREAM_SLOTS", 16);
+    if (ring < 1) ring = 1;
+    for (int dv = 0; dv < g_gt.ndev; dv++) {
+    const int start = n;
+    while (n - start < wantd[dv]) {
         int key = -1;
         if (next < c->npreload) key = c->preload[next++];
         else {
@@ -1138,30 +1159,38 @@ static void gt_init(Model *m) {
         const int si = m->cache[li].by_expert ? m->cache[li].by_expert[e] : -1;
         const Slot *src = si >= 0 ? &m->cache[li].s[si] : (expert_read(m, li, e, &tmp), &tmp);
         GSlot *g = &g_gt.s[n];
-        if (!coli_cuda_tensor_upload(&g->up, src->part[0], NULL, g_gt.fmt[0], c->hidden, c->moe_inter, g_cu_dev) ||
-            !coli_cuda_tensor_upload(&g->down, src->part[1], NULL, g_gt.fmt[1], c->moe_inter, c->hidden, g_cu_dev)) {
+        if (!coli_cuda_tensor_upload(&g->up, src->part[0], NULL, g_gt.fmt[0], c->hidden, c->moe_inter, g_gt.dev[dv]) ||
+            !coli_cuda_tensor_upload(&g->down, src->part[1], NULL, g_gt.fmt[1], c->moe_inter, c->hidden, g_gt.dev[dv])) {
             if (g->up) coli_cuda_tensor_free(g->up);
             g->up = NULL;
             break;
         }
-        g->key = key; g->used = 0; g_gt.map[key] = n++;
+        g->key = key; g->used = 0; g->dev = g_gt.dev[dv]; g->ring = 0; g_gt.map[key] = n++;
+    }
+    /* a ring for the streamed experts on each card (ERGO_CUDA_STREAM_SLOTS, 16): every other slot keeps its
+     * resident, which an LRU over all of them lost to the stream within a token (1 hit in 40,875 copies) */
+    const int rd = ring < n - start ? ring : n - start;
+    for (int si = n - rd; si < n; si++) {
+        if (g_gt.s[si].key >= 0) g_gt.map[g_gt.s[si].key] = -1;
+        g_gt.s[si].key = -1; g_gt.s[si].ring = 1;
+    }
+    g_gt.nres_d[dv] = n - start - rd; g_gt.nring_d[dv] = rd;
     }
     compat_aligned_free(tmp.buf);
     g_gt.n = n;
-    /* a ring for the streamed experts (ERGO_CUDA_STREAM_SLOTS, 16): every other slot keeps its resident,
-     * which an LRU over all of them lost to the stream within a token (1 hit in 40,875 copies) */
-    int ring = env_int("ERGO_CUDA_STREAM_SLOTS", 16);
-    if (ring < 1) ring = 1;
-    if (ring > n) ring = n;
-    g_gt.nfix = n - ring;
-    for (int si = g_gt.nfix; si < n; si++) { if (g_gt.s[si].key >= 0) g_gt.map[g_gt.s[si].key] = -1; g_gt.s[si].key = -1; }
-    g_gt.cpu_threads = omp_get_max_threads() - 1;
+    g_gt.nfix = g_gt.nres_d[0] + g_gt.nres_d[1];
+    /* the CPU's team while the cards' threads run: one fewer a card (their syncs spin) */
+    g_gt.cpu_threads = omp_get_max_threads() - g_gt.ndev;
     if (g_gt.cpu_threads < 1) g_gt.cpu_threads = 1;
-    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
-    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on the card (%.2f GB) in %.1f s, the GGUF's calibrated order first, "
-                    "and %d slots the others stream through beside the CPU's (%d threads then); %.2f GB free on the card "
-                    "(ERGO_GPU_EXPERTS=0: off)\n",
-            g_gt.nfix, n * (double)eb / 1e9, now_s() - t0, n - g_gt.nfix, g_gt.cpu_threads, fb / 1e9);
+    for (int dv = 0; dv < g_gt.ndev; dv++) {
+        coli_cuda_mem_info(g_gt.dev[dv], &fb, &tb);
+        fprintf(stderr, "[ergo] CUDA expert tier, card %d: %d experts on it (%.2f GB) and %d slots the others stream through; "
+                        "%.2f GB free on it\n",
+                g_gt.dev[dv], g_gt.nres_d[dv], (g_gt.nres_d[dv] + g_gt.nring_d[dv]) * (double)eb / 1e9, g_gt.nring_d[dv], fb / 1e9);
+    }
+    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on %d card%s in %.1f s, the GGUF's calibrated order first, "
+                    "the others streamed beside the CPU's (%d threads then) (ERGO_GPU_EXPERTS=0: off)\n",
+            g_gt.nfix, g_gt.ndev, g_gt.ndev > 1 ? "s" : "", now_s() - t0, g_gt.cpu_threads);
 }
 #endif
 
@@ -1577,16 +1606,16 @@ static void *gt_work(void *arg) {
             if (!coli_cuda_tensor_overwrite(g->up, src->part[0], NULL) || !coli_cuda_tensor_overwrite(g->down, src->part[1], NULL)) {
                 w->failed[j] = 1; continue;
             }
-            g_gt.streamed++;
-            g_gt.stream_bytes += (uint64_t)coli_cuda_tensor_bytes(g->up) + coli_cuda_tensor_bytes(g->down);
-        } else g_gt.res_hits++;
+            __atomic_fetch_add(&g_gt.streamed, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_gt.stream_bytes, (uint64_t)coli_cuda_tensor_bytes(g->up) + coli_cuda_tensor_bytes(g->down), __ATOMIC_RELAXED);
+        } else __atomic_fetch_add(&g_gt.res_hits, 1, __ATOMIC_RELAXED);
         const int r = w->first[j + 1] - w->first[j];
         if (!r) continue;
         float *u = w->u + (size_t)w->first[j] * MI, *d = w->d + (size_t)w->first[j] * H;
         ColiCudaTensor *tu = g->up, *td = g->down;
-        if (!coli_cuda_matmul(&tu, u, w->xg + (size_t)w->first[j] * H, NULL, NULL, g_gt.fmt[0], r, H, MI, g_cu_dev, 0)) { w->failed[j] = 1; continue; }
+        if (!coli_cuda_matmul(&tu, u, w->xg + (size_t)w->first[j] * H, NULL, NULL, g_gt.fmt[0], r, H, MI, g->dev, 0)) { w->failed[j] = 1; continue; }
         for (size_t i = 0; i < (size_t)r * MI; i++) u[i] = relu2(u[i]);
-        if (!coli_cuda_matmul(&td, d, u, NULL, NULL, g_gt.fmt[1], r, MI, H, g_cu_dev, 0)) w->failed[j] = 1;
+        if (!coli_cuda_matmul(&td, d, u, NULL, NULL, g_gt.fmt[1], r, MI, H, g->dev, 0)) w->failed[j] = 1;
     }
     w->ms = (now_s() - t0) * 1e3;
     return NULL;
@@ -1598,26 +1627,35 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
                      const float *xg, float *u, float *d) {
     /* the decode share for a verify of a draft too (up to 16 rows: an expert has a row or two of them), the
      * prompt share for a prompt block, whose experts take many rows each */
-    const int E = m->c.n_experts, all = nr + nb, phase = n > 16;
-    int gslot[4096 + 256], jobs[4096 + 256], cpu[4096 + 256], failed[4096 + 256];
-    int nj = 0, nc = 0;
+    const int E = m->c.n_experts, all = nr + nb, phase = n > 16, nd = g_gt.ndev;
+    int gslot[4096 + 256], jobs[2][4096 + 256], cpu[4096 + 256], failed[4096 + 256];
+    int nj[2] = {0, 0}, nc = 0;
     const uint64_t stamp = ++g_gt.clock;
-    for (int j = 0; j < nr; j++) {
+    for (int j = 0; j < nr; j++) {   /* a resident goes to the card it is on */
         gslot[j] = g_gt.map[li * E + ids[j]];
-        g_gt.s[gslot[j]].used = stamp; jobs[nj++] = j;
+        GSlot *g = &g_gt.s[gslot[j]];
+        g->used = stamp;
+        const int dv = nd > 1 && g->dev == g_gt.dev[1];
+        jobs[dv][nj[dv]++] = j;
     }
     int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
-    /* the ring's slots, least recently used first: the card's thread takes its jobs one after another,
+    /* each card's ring slots, least recently used first: a card's thread takes its jobs one after another,
      * so a slot takes a second streamed expert once its first is done (the ring capped a prompt
      * group's share at its 16 slots, and the CPU computed the rest: 74 s against the card's 35) */
-    int ring[4096 + 256], nring = 0;
-    for (int si = g_gt.nfix; si < g_gt.n; si++) if (g_gt.s[si].used < stamp) ring[nring++] = si;
-    for (int a = 1; a < nring; a++) {
-        int v = ring[a], q = a - 1;
-        while (q >= 0 && g_gt.s[ring[q]].used > g_gt.s[v].used) { ring[q + 1] = ring[q]; q--; }
-        ring[q + 1] = v;
+    int ring[2][4096 + 256], nring[2] = {0, 0};
+    for (int si = 0; si < g_gt.n; si++) {
+        const GSlot *g = &g_gt.s[si];
+        if (!g->ring || g->used >= stamp) continue;
+        const int dv = nd > 1 && g->dev == g_gt.dev[1];
+        ring[dv][nring[dv]++] = si;
     }
-    if (!nring) ns = 0;
+    for (int dv = 0; dv < nd; dv++)
+        for (int a = 1; a < nring[dv]; a++) {
+            int v = ring[dv][a], q = a - 1;
+            while (q >= 0 && g_gt.s[ring[dv][q]].used > g_gt.s[v].used) { ring[dv][q + 1] = ring[dv][q]; q--; }
+            ring[dv][q + 1] = v;
+        }
+    if (!nring[0] && !nring[1]) ns = 0;
     /* which of the RAM experts: in a prompt the ones with the most rows */
     int order[4096 + 256];
     for (int j = 0; j < nb; j++) order[j] = nr + j;
@@ -1627,48 +1665,60 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
             while (q >= 0 && first[order[q] + 1] - first[order[q]] < rv) { order[q + 1] = order[q]; q--; }
             order[q + 1] = v;
         }
+    int taken[2] = {0, 0};
     for (int k = 0; k < nb; k++) {
         const int j = order[k];
-        if (k < ns) {   /* the ring's slots in turn; the last expert a slot takes stays there */
-            const int best = ring[k % nring];
+        if (k < ns) {   /* the streamed share: to the card with the fewer jobs so far, its ring's slots in turn */
+            int dv = 0;
+            if (nd > 1 && nring[1] && (!nring[0] || nj[1] < nj[0])) dv = 1;
+            const int best = ring[dv][taken[dv]++ % nring[dv]];
             GSlot *g = &g_gt.s[best];
             if (g->key >= 0) g_gt.map[g->key] = -1;
             g->key = li * E + ids[j]; g->used = stamp; g_gt.map[g->key] = best;
-            gslot[j] = best; jobs[nj++] = j;
+            gslot[j] = best; jobs[dv][nj[dv]++] = j;
             continue;
         }
         cpu[nc++] = j;
     }
     memset(failed, 0, sizeof(int) * (size_t)all);
-    GWork w = {m, jobs, nj, slots, gslot, first, xg, u, d, failed, 0};
-    pthread_t th;
-    const int threaded = nj > 0 && nc > 0 && pthread_create(&th, NULL, gt_work, &w) == 0;
-    if (nj > 0 && !threaded) gt_work(&w);
+    GWork w[2] = {{m, jobs[0], nj[0], slots, gslot, first, xg, u, d, failed, 0},
+                  {m, jobs[1], nj[1], slots, gslot, first, xg, u, d, failed, 0}};
+    /* a thread a card with jobs, beside the CPU's experts; inline when it is the only party */
+    const int parties = (nj[0] > 0) + (nj[1] > 0) + (nc > 0);
+    pthread_t th[2];
+    int threaded[2] = {0, 0};
+    for (int dv = 0; dv < nd; dv++) {
+        if (!nj[dv]) continue;
+        threaded[dv] = parties > 1 && pthread_create(&th[dv], NULL, gt_work, &w[dv]) == 0;
+        if (!threaded[dv]) gt_work(&w[dv]);
+    }
     const double t0 = now_s();
-    if (nc) cpu_experts(m, li, slots, cpu, nc, first, xg, u, d, threaded ? g_gt.cpu_threads : 0);
+    if (nc) cpu_experts(m, li, slots, cpu, nc, first, xg, u, d, threaded[0] || threaded[1] ? g_gt.cpu_threads : 0);
     const double tc = (now_s() - t0) * 1e3;
-    if (threaded) pthread_join(th, NULL);
+    for (int dv = 0; dv < nd; dv++) if (threaded[dv]) pthread_join(th[dv], NULL);
     const double tw = (now_s() - t0) * 1e3 - tc;
-    g_gt.gpu_ms += w.ms; g_gt.cpu_ms += tc; g_gt.wait_ms += tw > 0 ? tw : 0;
-    /* the share: more to the card when it waited for the CPU, less when the CPU waited for it */
-    if (nj > nr && nc > 0) {
+    const double gms = w[0].ms > w[1].ms ? w[0].ms : w[1].ms;
+    g_gt.gpu_ms += gms; g_gt.cpu_ms += tc; g_gt.wait_ms += tw > 0 ? tw : 0;
+    /* the share: more to the cards when they waited for the CPU, less when the CPU waited for them */
+    if (nj[0] + nj[1] > nr && nc > 0) {
         float *sh = &g_gt.share[phase];
-        if (w.ms < 0.85 * tc) *sh += 0.04f; else if (w.ms > 1.15 * tc) *sh -= 0.04f;
+        if (gms < 0.85 * tc) *sh += 0.04f; else if (gms > 1.15 * tc) *sh -= 0.04f;
         if (*sh < 0.f) *sh = 0.f;
         if (*sh > 1.f) *sh = 1.f;
     }
-    /* what the card could not do: the CPU, its bytes into RAM first for a resident */
+    /* what a card could not do: the CPU, its bytes into RAM first for a resident */
     int nf = 0, fj[4096 + 256];
-    for (int k = 0; k < nj; k++) {
-        const int j = jobs[k];
-        if (!failed[j]) continue;
-        GSlot *g = &g_gt.s[gslot[j]];
-        if (g->key >= 0) g_gt.map[g->key] = -1;
-        g->key = -1; g->used = 0;
-        g_gt.fails++;
-        if (!slots[j]) { Slot *one[1]; experts_ensure(m, li, &ids[j], 1, one); slots[j] = one[0]; }
-        fj[nf++] = j;
-    }
+    for (int dv = 0; dv < nd; dv++)
+        for (int k = 0; k < nj[dv]; k++) {
+            const int j = jobs[dv][k];
+            if (!failed[j]) continue;
+            GSlot *g = &g_gt.s[gslot[j]];
+            if (g->key >= 0) g_gt.map[g->key] = -1;
+            g->key = -1; g->used = 0;
+            g_gt.fails++;
+            if (!slots[j]) { Slot *one[1]; experts_ensure(m, li, &ids[j], 1, one); slots[j] = one[0]; }
+            fj[nf++] = j;
+        }
     if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d, 0);
 }
 #endif
