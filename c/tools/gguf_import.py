@@ -403,6 +403,11 @@ def muse_glimmer_config(meta, tensors, overrides=None):
         "layer_rope_theta": [theta if s_ else 0 for s_ in sliding],
         "output_multiplier": float(need("logit_scale")),
         "final_logit_softcapping": float(need("final_logit_softcapping")),
+        # the QK-norm scale and the post-norm eps: the file carries them where the converter wrote
+        # them, else the release's own (llama.cpp synthesizes q_norm = full(head_dim, 3.87); the
+        # post-norm eps is 1e-8, distinct from the pre-norm rms_norm_eps)
+        "qk_scale_factor": float(meta.get(p + "qk_scale_factor", 3.87)),
+        "post_norm_eps": float(meta.get(p + "post_norm_eps", 1e-8)),
         "tie_word_embeddings": "output.weight" not in tensors,
         "hidden_act": "silu",
         "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"),
