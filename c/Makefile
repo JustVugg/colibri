@@ -1965,7 +1965,7 @@ hip-test:
 # host code. An ARM host with a card (DGX Spark, GH200, Jetson) builds it without the x86
 # SIMD kernels, so a name those alone define breaks only there; CI runs this at
 # ARCH=x86-64 (no AVX2) to see it on an x86 runner.
-CUDA_HOST_SRC = qwen38.c qwen36.c olmoe.c qwen36_tier.c backend_loader.c glm53.c deepseek_v41.c colibri.c kimi_k3.c inkling.c ergo.c
+CUDA_HOST_SRC = qwen38.c qwen36.c olmoe.c qwen36_tier.c backend_loader.c glm53.c deepseek_v41.c colibri.c kimi_k3.c inkling.c ergo.c muse_glimmer.c
 cuda-host-syntax:
 	for f in $(CUDA_HOST_SRC); do $(CC) $(filter-out -MMD -MP,$(CFLAGS)) -fsyntax-only -DCOLI_CUDA $$f || exit 1; done
 
@@ -2217,8 +2217,8 @@ ifneq ($(EXE),)
 .PHONY: muse_glimmer
 muse_glimmer: muse_glimmer$(EXE)
 endif
-muse_glimmer$(EXE): muse_glimmer.c .build-config
-	$(CC) $(CFLAGS) muse_glimmer.c -o muse_glimmer$(EXE) $(LDFLAGS)
+muse_glimmer$(EXE): muse_glimmer.c $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) muse_glimmer.c $(CUDA_OBJ) -o muse_glimmer$(EXE) $(LDFLAGS)
 
 tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
 	$(CC) $(CFLAGS) tests/test_muse_glimmer_engine.c -o tests/test_muse_glimmer_engine$(EXE) $(LDFLAGS)

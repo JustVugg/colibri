@@ -1194,6 +1194,10 @@ static Tok *mg_tokenizer(const char *snap) {
     return T;
 }
 
+#ifdef COLI_CUDA
+#include "muse_glimmer_cuchain.h"   /* COLI_CUDA_CHAIN: the layers on the CUDA chain (D1a wiring) */
+#endif
+
 int main(int argc, char **argv) {
     coli_omp_tune_threads("muse_glimmer");
     /* The remaining MG_ knobs (coli_env.h rows): read now, consumed when the
@@ -1221,6 +1225,9 @@ int main(int argc, char **argv) {
     }
     mg_ctx *x = mg_load(snap);
     if (getenv("GGUF_CHECK")) return 0; /* the header check is the whole run */
+#ifdef COLI_CUDA
+    mgcc_startup(x);   /* COLI_CUDA_CHAIN=1: the CUDA chain's decision (muse_glimmer_cuchain.h) */
+#endif
 
     /* The sampling defaults: the model's own (temperature 1.0, top-p 0.95),
      * COLI_TEMP overriding the temperature for probes. */
