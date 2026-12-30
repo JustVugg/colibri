@@ -78,6 +78,15 @@ typedef struct {
     uint32_t *dm_ent; CcExpert *dm_tabh;
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_hid, *dm_y;
     unsigned long long dm_steps, dm_layers;
+    /* more than one card (g53u_peer_setup): the chain on cdev, the experts the tier holds on its second card (pdev,
+     * COLI_VK_DEV2) computed there in the frame. That card gets the layer's rows and routes by a copy (pxb, pids), runs
+     * them with its own table (ptab) and copies their rows of down's output back (prem); on the chain's card they go
+     * into hid at their places (cc_moe_merge, ptabc: ptab's entries as flags) and the sum reads both cards' entries
+     * (p_tabs). pfl0, pfl1: the copies' marks on each card; p_any[i]: layer i has experts there; pidc: the step's ids
+     * in the chain card's memory (dm_ids is the host's, CC_DOWN: the copies and the merge read a card's) */
+    int peer, cdev, pdev; unsigned long long p_steps;
+    CcBuf *ptab, *ptabc, *p_tabs, *pxb, *pids, *phid, *prem, *pfl0, *pfl1, *pidc;
+    uint32_t *p_ent, *p_mix; CcExpert *p_tabh, *p_tabsh; uint8_t *p_any;
     /* an MTP verify's rows (glm53.c's g53_mtp_*, 2 or 3): each KDA layer's state and window after every row but the last
      * kept in kst[r] and kwin[r] (keep: the verify's rows), for g53u_rollback to the row a rejected draft leaves;
      * keep_done: the last forward was such a verify, run here to its end */
@@ -895,15 +904,37 @@ static int g53u_dm_table(G53U *ch, const GModel *m) {
     int any = 0;
     for (int i = 0; i < L; i++) {
         ch->dm_on[i] = 0;
+        if (ch->peer) ch->p_any[i] = 0;
         if (i < c->first_dense || !ch->rt[i] || (m->layer[i].rbias && !ch->o_rb[i])) continue;
         const int nres = cut_dev_table(i, ch->dm_ent);
         if (nres < 0) { ch->dm_state = -1; return 0; }
+        if (ch->peer) {   /* the second card's residents beside them: a layer in the frame with each expert on one card, a GGUF's */
+            const int n1 = cut_dev_table_on(i, 1, ch->p_ent);
+            if (n1 < 0) { ch->dm_state = -1; return 0; }
+            for (int e = 0; e < E; e++) {
+                const uint32_t *a = ch->dm_ent + (size_t)e * G53U_ENT, *b = ch->p_ent + (size_t)e * G53U_ENT;
+                memcpy(ch->p_mix + (size_t)e * G53U_ENT, a[18] == 1u ? a : b, G53U_ENT * sizeof(uint32_t));
+                memcpy(&ch->p_tabh[(size_t)i * E + e], b, sizeof(CcExpert));
+                memcpy(&ch->p_tabsh[(size_t)i * E + e], a[18] == 1u ? a : b, sizeof(CcExpert));
+            }
+            ch->dm_on[i] = nres + n1 == E && g53u_dm_layer(ch, m, i, ch->p_mix) && (n1 == 0 || ch->dm_fmt[i] >= 100);
+            ch->p_any[i] = (uint8_t)(ch->dm_on[i] && n1 > 0);
+        } else
         ch->dm_on[i] = nres == E && g53u_dm_layer(ch, m, i, ch->dm_ent);
         any |= ch->dm_on[i];
         for (int e = 0; e < E; e++) memcpy(&ch->dm_tabh[(size_t)i * E + e], ch->dm_ent + (size_t)e * G53U_ENT, sizeof(CcExpert));
     }
-    if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, (size_t)(L + 1) * E * sizeof(CcExpert)) || !cc_submit(1)) {
+    const size_t nt = (size_t)(L + 1) * E;
+    if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, nt * sizeof(CcExpert)) ||
+        (ch->peer && (!cc_write(ch->p_tabs, 0, ch->p_tabsh, nt * sizeof(CcExpert)) || !cc_write(ch->ptabc, 0, ch->p_tabh, nt * sizeof(CcExpert)))) ||
+        !cc_submit(1)) {
         ch->dm_state = -1; return 0;
+    }
+    if (ch->peer) {   /* the second card's own table */
+        cc_device(ch->pdev);
+        const int ok = cc_begin() && cc_write(ch->ptab, 0, ch->p_tabh, nt * sizeof(CcExpert)) && cc_submit(1);
+        cc_device(ch->cdev);
+        if (!ok) { ch->dm_state = -1; return 0; }
     }
     ch->dm_epoch = cut_epoch(); ch->dm_read = 1; ch->dm_reads++;
     if (ch->dm_reads == 1) {
@@ -914,6 +945,79 @@ static int g53u_dm_table(G53U *ch, const GModel *m) {
     }
     return any;
 }
+/* More than one card in the tier (COLI_VK_DEV2): the chain on its card and the experts the tier holds on the second
+ * computed there in the frame (g53u_peer_moe). Before, the chain kept every routed expert out of the frame with a
+ * second card, and the host ran the step. COLI_CUDA_CHAIN_PEER=0: that path. */
+static int g53u_peer_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PEER"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the second card's chain context and the copies between the cards, then the buffers for R rows; 0 (said): the
+ * routed experts out of the frame, as before */
+static int g53u_peer_setup(G53U *ch, const GModel *m, int R) {
+    const Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts, K = c->topk, D = c->hidden, I = c->moe_inter;
+    const size_t nt = (size_t)(L + 1) * E, F = sizeof(float), tb = nt * sizeof(CcExpert);
+    const int dev = g_cud.dev, pdev = cut_dev_cuda(1);
+    const char *why = NULL;
+    if (!g53u_peer_wanted()) why = "COLI_CUDA_CHAIN_PEER=0";
+    else if (cut_devices() != 2 || pdev < 0 || pdev == dev) why = "the tier's second card is not another CUDA device";
+    else if (!cc_peer_copy_ready()) why = "the backend has no copies from card to card";
+    else {
+        const int up = cc_init(pdev);
+        cc_device(dev);
+        if (!up) why = "no chain context on the second card";
+        else if (!cc_peer_copy_ok(pdev)) why = "no copies between the cards";
+    }
+    if (!why) {
+        ch->p_ent = (uint32_t *)malloc((size_t)E * G53U_ENT * sizeof(uint32_t)); ch->p_mix = (uint32_t *)malloc((size_t)E * G53U_ENT * sizeof(uint32_t));
+        ch->p_tabh = (CcExpert *)calloc(nt, sizeof(CcExpert)); ch->p_tabsh = (CcExpert *)calloc(nt, sizeof(CcExpert));
+        ch->p_any = (uint8_t *)calloc((size_t)L + 1, 1);
+        int ok = ch->p_ent && ch->p_mix && ch->p_tabh && ch->p_tabsh && ch->p_any &&
+                 (ch->p_tabs = cc_buf(tb, CC_DEV)) && (ch->ptabc = cc_buf(tb, CC_DEV)) &&
+                 (ch->prem = cc_buf((size_t)R * K * D * F, CC_DEV)) && (ch->pfl0 = cc_buf(64, CC_DEV)) &&
+                 (ch->pidc = cc_buf((size_t)R * K * 4, CC_DEV));
+        cc_device(pdev);
+        ok = ok && (ch->ptab = cc_buf(tb, CC_DEV)) && (ch->pxb = cc_buf((size_t)R * D * F, CC_DEV)) &&
+             (ch->pids = cc_buf((size_t)R * K * 4, CC_DEV)) && (ch->phid = cc_buf(cc_moe_hid_floats(R, K, D, I, E) * F, CC_DEV)) &&
+             (ch->pfl1 = cc_buf(64, CC_DEV));
+        cc_device(dev);
+        if (!ok) {
+            why = "no memory for the buffers";
+            CcBuf **b[] = {&ch->ptab, &ch->ptabc, &ch->p_tabs, &ch->pxb, &ch->pids, &ch->phid, &ch->prem, &ch->pfl0, &ch->pfl1, &ch->pidc};
+            for (size_t k = 0; k < sizeof b / sizeof b[0]; k++) { cc_free(*b[k]); *b[k] = NULL; }
+        }
+    }
+    if (why) {
+        fprintf(stderr, "[CUDA] glm53 chain: two cards: the routed experts out of the frame (%s)\n", why);
+        return 0;
+    }
+    ch->peer = 1; ch->cdev = dev; ch->pdev = pdev;
+    fprintf(stderr, "[CUDA] glm53 chain: two cards: the experts on CUDA device %d in the frame there (their rows and routes copied "
+                    "there, their rows of down's output copied back and summed on device %d in rank order; COLI_CUDA_CHAIN_PEER=0: "
+                    "out of the frame)\n", pdev, dev);
+    return 1;
+}
+/* layer i's experts with the second card's (peer, p_any[i]): its slots copied there and run beside this card's, their
+ * rows of down's output copied back into hid at their places (cc_moe_merge), then the sum over both with p_tabs */
+static int g53u_peer_moe(G53U *ch, const CcMoe *mp) {
+    const int n = mp->S, K = mp->K, D = mp->D, I = mp->I;
+    CcPeerSeg to[2] = {{ch->pxb, 0, ch->nrm, 0, (size_t)n * D}, {ch->pids, 0, ch->pidc, 0, (size_t)n * K}};
+    CcPeerSeg back = {ch->prem, 0, ch->phid, (size_t)n * K * I, (size_t)n * K * D};
+    CcMoe m1 = *mp, m0 = *mp, m2 = *mp, mi = *mp;   /* mi: the ids from pidc (the merge) */
+    m1.x_off = 0; m1.i_off = 0; m1.parts = 1;
+    m0.parts = 1; m2.parts = 2; mi.i_off = 0;
+    int ok = cc_copy(ch->pidc, 0, ch->dm_ids, (size_t)mp->i_off, (size_t)n * K) && cc_peer_copy(to, 2, ch->pfl1, 0, 0);
+    cc_device(ch->pdev);
+    ok = ok && cc_peer_after(ch->pfl1, 0, 0) && cc_moe(ch->ptab, ch->pxb, ch->pids, NULL, ch->phid, NULL, NULL, &m1) &&
+         cc_peer_copy(&back, 1, ch->pfl0, 0, 0);
+    cc_device(ch->cdev);
+    ok = ok && cc_moe(ch->dm_tab, ch->nrm, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &m0) && cc_peer_after(ch->pfl0, 0, 0);
+    if (!ok) return 0;
+    ch->p_steps++;
+    return cc_moe_merge(ch->ptabc, ch->pidc, ch->prem, ch->dm_hid, &mi) &&
+           cc_moe(ch->p_tabs, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &m2);
+}
 /* the step's buffers and table, 1 when a layer of it may run its experts in the frame: a decode step's rows (up to
  * CC_MOE_FRAME_ROWS), not with ROUTE_TRACE (the host writes it as it routes) or expert workers */
 static int g53u_dmoe(G53U *ch, const GModel *m, int rows) {
@@ -921,7 +1025,8 @@ static int g53u_dmoe(G53U *ch, const GModel *m, int rows) {
     if (ch->dm_state < 0 || rows > CC_MOE_FRAME_ROWS || rt_fp || g_glm53_cluster_n) return 0;
     if (ch->dm_state == 0) {
         ch->dm_state = -1;
-        if (!g53u_dm_wanted() || !g_xt_cuda || !cc_moe_ready() || !cut_ready() || cut_devices() > 1 || !g53u_gate_on() ||
+        if (!g53u_dm_wanted() || !g_xt_cuda || !cc_moe_ready() || !cut_ready() || (cut_devices() > 1 && !g53u_peer_wanted()) ||
+            !g53u_gate_on() ||
             (c->swiglu_limit > 0.f && !(cc_ink2_caps() & CC_MOE_CLAMP)) ||
             E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
         const size_t nt = (size_t)(L + 1) * E, R = CC_MOE_FRAME_ROWS;   /* layer L: the MTP head's experts (g53u_mtp_setup) */
@@ -939,6 +1044,7 @@ static int g53u_dmoe(G53U *ch, const GModel *m, int rows) {
             return 0;
         }
         ch->dm_rows = (int)R;
+        if (cut_devices() > 1 && !g53u_peer_setup(ch, m, (int)R)) return 0;
         ch->dm_state = 1;
     }
     return g53u_dm_table(ch, m);
@@ -955,7 +1061,7 @@ static int g53u_dm_ffn(G53U *ch, const GModel *m, const GLayer *l, int i, int n,
     mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
     CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     return cc_matmul(ch->rt[i], ch->nrm, 0, ch->gsc, 0, n) && cc_route(ch->gsc, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
-           cc_moe(ch->dm_tab, ch->nrm, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
+           (ch->peer && ch->p_any[i] ? g53u_peer_moe(ch, &mp) : cc_moe(ch->dm_tab, ch->nrm, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp)) &&
            g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, n) &&
            cc_ew(ch->br, ch->ds, ch->dm_y, NULL, NULL, &add) && (!mix || g53u_post(ch, m, n));
 }
@@ -1430,5 +1536,6 @@ static void g53u_report(void) {
     if (!ch || !ch->forwards) return;
     fprintf(stderr, "[CUDA] glm53 chain: %llu forwards, %.1f ms of routed experts on the host, %llu steps with %llu layers' "
                     "routed experts in the frame\n", ch->forwards, ch->host_ms, ch->dm_steps, ch->dm_layers);
+    if (ch->p_steps) fprintf(stderr, "[CUDA] glm53 chain: two cards: %llu layer steps with experts on both\n", ch->p_steps);
 }
 #endif

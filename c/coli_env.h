@@ -210,7 +210,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_MTP_CARD", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MTP_POOL", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_ONE_STREAM", CE_BOOL, CE_QWEN38, 0, NULL},
-    {"COLI_CUDA_CHAIN_PEER", CE_BOOL, CE_INKLING | CE_QWEN | CE_QWEN38, 0, NULL}, /* inkling (Inkling-2), qwen36, qwen38: the chain with more than one card, the other cards' experts computed there; 0: one card. */
+    {"COLI_CUDA_CHAIN_PEER", CE_BOOL, CE_INKLING | CE_QWEN | CE_QWEN38 | CE_GLM53, 0, NULL}, /* inkling (Inkling-2), qwen36, qwen38, glm53: the chain with more than one card, the other cards' experts computed there; 0: one card. */
     {"COLI_CUDA_CHAIN_PEER_COPY", CE_BOOL, CE_QWEN38, 0, NULL}, /* qwen38: the other cards' slots in the frame, rows copied between the cards; 0: the host's step. */
     {"COLI_CUDA_CHAIN_PLE_BF16", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL", CE_STR, CE_QWEN38, 0, NULL},
@@ -994,7 +994,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM_SEGMENT_DBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GLM_SEGMENT_EBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GOMP_SPINCOUNT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV4 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO | CE_HY4, 0, NULL},   /* omp_spin.c, the Windows gcc builds' OpenMP runtime (libgomp reads it everywhere else) */
-    {"GPU_DEV",                          CE_INT   , CE_INKLING                                      , 0             , NULL},
+    {"GPU_DEV",                          CE_INT   , CE_INKLING | CE_GLM53                           , 0             , NULL},
     {"GQ_EXACT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
     {"GQ_NODECODE", CE_STR, CE_QWEN, 0, NULL},
     {"GQ_Q8K", CE_BOOL, CE_QWEN, 0, NULL},
