@@ -159,6 +159,22 @@ class WireTest(BudgetCase):
         self.assertEqual("".join(out), "<think>abc</think>ok")
         self.assertEqual(turns.submits[1][1], "P[THINK]abc[/THINK]")
 
+    def test_nemochonk_is_read_and_closed_in_its_own_markers(self):
+        def turn(turns, limit):
+            engine = self.engine(turns, arch="nemochonk")
+            out = []
+            engine.generate("P", 100, 0.5, 0.9, out.append,
+                            think_budget=thinking_budget(limit, "thinking_budget", True, True))
+            return "".join(out)
+
+        turns = Turns({"text": ["[THINK]", "a", "b"], "late": ["c"]}, {"text": ["ok"]})
+        self.assertEqual(turn(turns, 3), "<think>abc</think>ok")
+        self.assertEqual(turns.submits[1][1], "P[THINK]abc[/THINK]")
+        # a block the model ends in time: the answer after it is not counted
+        turns = Turns({"text": ["[THINK]", "a", "[/THINK]"] + ["x"] * 20})
+        self.assertEqual(turn(turns, 5), "<think>a</think>" + "x" * 20)
+        self.assertEqual((len(turns.submits), turns.controls), (1, []))
+
     def inkling2_turn(self, turns, limit=3, tools=False):
         engine = self.engine(turns, arch="inkling")
         self.enterContext(patch("openai_server.CHAT_FLAVOR", "inkling2"))
@@ -230,7 +246,7 @@ class RequestTest(BudgetCase):
                 ("qwen36", "lfm3", "</think>"), ("qwen38", None, "\n</think>\n\n"),
                 ("qwen36", None, "\n</think>\n\n"), ("qwen36", "qwen38", "\n</think>\n\n"),
                 ("hy4_flash", None, openai_server.HY4_THINK_CLOSE), ("ergo", None, "<ctrl2>"),
-                ("glm", "mistral_large4", "[/THINK]"), ("inkling", None, None),
+                ("glm", "mistral_large4", "[/THINK]"), ("nemochonk", None, "[/THINK]"), ("inkling", None, None),
                 ("inkling", "inkling2", "<|end_message|><|message_model|><|content_text|>"), ("kimi", None, None),
                 ("qwen36", "muse", None), ("qwen36", "flint", None), ("olmoe", None, None),
                 ("qwen36", "qwen3_coder", None)):
