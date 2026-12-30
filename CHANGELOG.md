@@ -29,6 +29,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
+  engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
+  memory.
 - `colibri launch` on a machine without an NVIDIA card fetches the Vulkan engine package, not a CUDA one that runs
   Vulkan and the CPU too but carries CUDA's libraries (Qwen3.6 on Linux: 0.02 GB instead of 0.13).
 - `reasoning_effort: "minimal"` turns thinking off on the templates whose thinking is only on or off (Qwen3.6, LFM3,

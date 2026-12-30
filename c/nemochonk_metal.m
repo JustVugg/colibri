@@ -922,15 +922,19 @@ static void p_chunk(NcModel *m, const int *toks, int S) {
     cb_wait(enc_commit());
     m->pos += S;
 }
+/* The engine's thread has no pool of its own: what Metal autoreleases outside one stays until the process exits. The chunk
+ * buffers' references from p_bufs did, about 840 MB a prompt on a Mac mini M4 (#3678), hence the pool around the prompt. */
 static void ncm_prefill(NcModel *m, const int *toks, int n) {
     if (!g_C || !g_exview) {   /* (the slots' path: a token at a time) */
         for (int i = 0; i < n; i++) { @autoreleasepool { step(m, toks[i], NULL, 0, NULL, NULL); } }
         return;
     }
-    const int C = n < g_C ? n : g_C;
-    if (p_bufs(m, C)) { fprintf(stderr, "nemochonk metal: no room for a prompt's chunk of %d rows\n", C); exit(1); }
-    for (int i = 0; i < n; i += C) { @autoreleasepool { p_chunk(m, toks + i, n - i < C ? n - i : C); } }
-    p_bufs(m, 0);
+    @autoreleasepool {
+        const int C = n < g_C ? n : g_C;
+        if (p_bufs(m, C)) { fprintf(stderr, "nemochonk metal: no room for a prompt's chunk of %d rows\n", C); exit(1); }
+        for (int i = 0; i < n; i += C) { @autoreleasepool { p_chunk(m, toks + i, n - i < C ? n - i : C); } }
+        p_bufs(m, 0);
+    }
 }
 static void ncm_warm(NcModel *m, const char *p) { (void)m; (void)p; }
 static void ncm_save_usage(NcModel *m, const char *p) { (void)m; (void)p; }
