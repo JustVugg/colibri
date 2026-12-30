@@ -1178,6 +1178,9 @@ static void two_cards(int a, int b) {
     CcBuf *tsb = T->buf(ts.size() * sizeof(CcExpert), CC_DEV);
     CcBuf *marks = T->buf(t1.size() * sizeof(CcExpert), CC_DEV);
     CcBuf *remote = T->buf((size_t)SM * K * D * 4, CC_DEV);
+    const size_t max_words = (size_t)SM * K * D;
+    CcBuf *before = T->buf(max_words * NSET * 4, CC_DEV), *after = T->buf(max_words * NSET * 4, CC_DEV);
+    CcBuf *sums = T->buf((size_t)SM * D * NSET * 4, CC_DEV);
     CcBuf *xa = T->buf((size_t)SM * D * 4, CC_DEV), *ia = T->buf((size_t)2 * SM * K * 4, CC_DEV), *wa = T->buf((size_t)2 * SM * K * 4, CC_DEV);
     CcBuf *hida = T->buf(HID * 4, CC_DEV), *ya = T->buf((size_t)SM * D * 4, CC_DEV), *hidr = T->buf(HID * 4, CC_DEV);
     CcBuf *yr = T->buf((size_t)SM * D * 4, CC_DEV), *fla = T->buf(64, CC_DEV), *ea = T->buf(64, CC_DOWN);
@@ -1189,7 +1192,7 @@ static void two_cards(int a, int b) {
     CcBuf *ib = T->buf((size_t)2 * SM * K * 4, CC_DEV), *hidb = T->buf(HID * 4, CC_DEV), *flb = T->buf(64, CC_DEV), *eb = T->buf(64, CC_DOWN);
     ok = ok && t1b && xb && ib && hidb && flb && eb && T->begin() && T->write(t1b, 0, t1.data(), t1.size() * sizeof(CcExpert)) && T->submit(1);
     T->device(a);
-    ok = ok && marks && remote && T->moe_merge && T->begin() &&
+    ok = ok && marks && remote && before && after && sums && T->moe_merge && T->begin() &&
          T->write(marks, 0, t1.data(), t1.size() * sizeof(CcExpert)) && T->submit(1);
     ck(ok, "the tables and buffers on both cards");
     unsigned seq = 0;
@@ -1199,6 +1202,7 @@ static void two_cards(int a, int b) {
         CcMoe m1 = m, ms = m; m1.parts = 1; ms.parts = 2;
         std::vector<std::vector<float>> xs(NSET), wsv(NSET), ref(NSET);
         std::vector<std::vector<int>> idv(NSET);
+        std::vector<std::vector<float>> single(NSET);
         int same12 = 1;
         for (int q = 0; q < NSET && ok; q++) {
             unsigned s = 2000 + 10 * (unsigned)S + (unsigned)q;
@@ -1220,6 +1224,7 @@ static void two_cards(int a, int b) {
             ref[q] = down(yr, (size_t)S * D);
             ok = ok && T->begin() && T->moe(fullb, xa, ia, wa, hidr, yr, NULL, &m1) && T->moe(fullb, NULL, ia, wa, hidr, yr, NULL, &ms) && T->submit(1);
             std::vector<float> y12 = down(yr, (size_t)S * D);
+            single[q] = down(hidr, (size_t)S * K * (I + D));
             same12 &= ok && !memcmp(y12.data(), ref[q].data(), (size_t)S * D * 4);
         }
         char what[200];
@@ -1228,11 +1233,23 @@ static void two_cards(int a, int b) {
         /* The Qwen38 copy ABI. Reuse the flags every layer, including
          * all-local, all-remote, empty and mixed routes. Only the sum
          * waits for the return. The nonzero sequence path runs below. */
-        const size_t slots = (size_t)S * K;
-        CcPeerSeg send[2] = {{xb, 0, xa, 0, (size_t)S * D}, {ib, (size_t)io, ia, (size_t)io, slots}};
+        const size_t slots = (size_t)S * K, words = slots * D;
+        /* q38cc_dm_card packs this layer's routes at offset zero on the peer. */
+        CcMoe peer = m1;
+        peer.i_off = 0;
+        CcPeerSeg send[2] = {{xb, 0, xa, 0, (size_t)S * D}, {ib, 0, ia, (size_t)io, slots}};
         CcPeerSeg back = {remote, 0, hidb, slots * I, slots * D};
         auto invalid = send[1]; invalid.soff = SIZE_MAX;
         CcPeerSeg refused[2] = {send[0], invalid};
+        /* Leave a copy unconsumed and retire its flag. A subsequent
+         * frame reuses the destination without a stale ticket. */
+        T->device(b);
+        CcBuf *unused = T->buf(64, CC_DEV);
+        T->device(a);
+        ok = ok && unused && T->begin() && T->peer_put(send, 1, unused, 0, 0) && T->submit(0);
+        T->device(b);
+        if (unused) T->free(unused);
+        T->device(a);
         CcMoe wrong = ms; wrong.S = CC_MOE_FRAME_ROWS + 1;
         ok = ok && !T->peer_put(refused, 2, flb, 0, 0) && !T->peer_wait(fla, 0, 0, nullptr) &&
              !T->moe_merge(marks, ia, remote, hida, &wrong) && !T->moe_merge(marks, ia, remote, remote, &ms);
@@ -1242,18 +1259,31 @@ static void two_cards(int a, int b) {
                  T->peer_put(send, 2, flb, 0, 0) && !T->peer_put(send, 2, flb, 0, 0);
             T->device(b);
             ok = ok && !T->peer_wait(fla, 0, 0, nullptr) && T->peer_wait(flb, 0, 0, nullptr) &&
-                 !T->peer_wait(flb, 0, 0, nullptr) && T->moe(t1b, xb, ib, nullptr, hidb, nullptr, nullptr, &m1) &&
+                 !T->peer_wait(flb, 0, 0, nullptr) && T->moe(t1b, xb, ib, nullptr, hidb, nullptr, nullptr, &peer) &&
                  T->peer_put(&back, 1, fla, 0, 0);
             T->device(a);
-            ok = ok && T->moe(t0b, xa, ia, wa, hida, ya, nullptr, &m1) && T->peer_wait(fla, 0, 0, nullptr) &&
-                 T->moe_merge(marks, ia, remote, hida, &ms) && T->moe(tsb, nullptr, ia, wa, hida, ya, nullptr, &ms) &&
-                 T->submit(1);
-            if (ok) {
-                auto y = down(ya, (size_t)S * D);
-                ok = y.size() == ref[q].size() && !memcmp(y.data(), ref[q].data(), y.size() * 4);
+            ok = ok && T->moe(t0b, xa, ia, wa, hida, ya, nullptr, &m1) &&
+                 T->copy(before, q * words, hida, slots * I, words) && T->peer_wait(fla, 0, 0, nullptr) &&
+                 T->moe_merge(marks, ia, remote, hida, &ms) && T->copy(after, q * words, hida, slots * I, words) &&
+                 T->moe(tsb, nullptr, ia, wa, hida, ya, nullptr, &ms) &&
+                 T->copy(sums, (size_t)q * S * D, ya, 0, (size_t)S * D) && T->submit(0);
+        }
+        /* No readback between frames. Empty and local rows must be
+         * unchanged, remote rows must match their one-device values. */
+        if (ok && (ok = T->finish())) {
+            auto pre = down(before, words * NSET), post = down(after, words * NSET);
+            auto out = down(sums, (size_t)S * D * NSET);
+            for (int q = 0; q < NSET; q++) {
+                for (size_t j = 0; j < slots; j++) {
+                    const size_t pos = q * words + j * D;
+                    const int e = idv[q][j];
+                    const float *want = (e >= 0 && (e & 1)) ? single[q].data() + slots * I + j * D : pre.data() + pos;
+                    ok &= !memcmp(want, post.data() + pos, D * sizeof(float));
+                }
+                ok &= !memcmp(out.data() + (size_t)q * S * D, ref[q].data(), (size_t)S * D * sizeof(float));
             }
         }
-        ck(ok, "two-card decode copies and merge give the one-card sum bit for bit");
+        ck(ok, "two-card decode preserves local slots and matches remote rows and the one-card sum bit for bit");
         int bad = 0, errs = 0, done = 0;
         double ms_two = 0, ms_one = 0;
         for (int r = 0; r < R && ok; r++) {
@@ -1475,7 +1505,7 @@ static void two_cards(int a, int b) {
         ck(refused && !T->lost(), "refused: a segment from the other card, one past its end, five, a flag in host memory, a wait on the "
                                   "other card's flag or into device memory, a put onto its own rows, a layout of its own");
     }
-    for (CcBuf *p : {fullb, t0b, tsb, marks, remote, xa, ia, wa, hida, ya, hidr, yr, fla, ea, t1b, xb, ib, hidb, flb, eb}) if (p) T->free(p);
+    for (CcBuf *p : {fullb, t0b, tsb, marks, remote, before, after, sums, xa, ia, wa, hida, ya, hidr, yr, fla, ea, t1b, xb, ib, hidb, flb, eb}) if (p) T->free(p);
     for (auto *t : ta) if (t) coli_cuda_tensor_free(t);
     for (auto *t : tb) if (t) coli_cuda_tensor_free(t);
     T->shutdown();
