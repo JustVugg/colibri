@@ -341,7 +341,13 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
     nvidia, vk = gpu.get("nvidia") or [], gpu.get("vulkan")
 
     def first(backend):
-        return next((e for e in engines if backend in (e.get("backends") or [])), None)
+        fits = [e for e in engines if backend in (e.get("backends") or [])]
+        if backend not in ("cuda", "hip"):
+            # the CUDA and ROCm packages run Vulkan and the CPU too, but carry their toolkit's libraries: a
+            # machine that takes Vulkan or the CPU gets the package without them (Qwen3.6 on Linux: 0.02 GB
+            # instead of 0.13)
+            fits.sort(key=lambda e: bool({"cuda", "hip"} & set(e.get("backends") or [])))
+        return fits[0] if fits else None
 
     if platform == "macos-arm64":
         entry = first("metal") or first("cpu")

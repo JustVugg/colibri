@@ -14,6 +14,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   (a GGUF stays on the CPU, where the library cannot read it). `COLI_METAL=0` keeps the CPU for both. The
   setup's line on a Mac says which engines use the GPU, instead of all of them.
 
+### Fixed
+
+- `colibri launch` on a machine without an NVIDIA card fetches the Vulkan engine package, not a CUDA one that runs
+  Vulkan and the CPU too but carries CUDA's libraries (Qwen3.6 on Linux: 0.02 GB instead of 0.13).
+- `reasoning_effort: "minimal"` turns thinking off on the templates whose thinking is only on or off (Qwen3.6, LFM3,
+  MiMo-V2.6, Ergo). It turned it on at full length: LFM3-VL-2B with 120 tokens thought through all of them and
+  answered nothing.
+
 ## [2.5.0] - 2026-12-28
 
 ### Added
