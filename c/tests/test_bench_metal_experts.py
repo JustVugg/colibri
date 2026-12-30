@@ -20,6 +20,22 @@ class MetalBenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Skipping inference"):
                 bench.check_memory(20, 24, working_set=1)
 
+    def test_wait_for_previous_process_to_release_ram(self):
+        with patch.object(bench, "memory_available", side_effect=[24*bench.GIB, 39*bench.GIB]), \
+                patch.object(bench.subprocess, "check_output", side_effect=["1", "1"]), \
+                patch.object(bench.time, "sleep") as pause:
+            bench.check_memory(0, 256, working_set=26, retries=1)
+            pause.assert_called_once_with(2)
+
+    def test_recheck_never_waives_memory_floor_or_pressure(self):
+        for readings, count in ((["1", "1"], 1), (["2"], 0), (["1", "2"], 1)):
+            with patch.object(bench, "memory_available", return_value=24*bench.GIB), \
+                    patch.object(bench.subprocess, "check_output", side_effect=readings), \
+                    patch.object(bench.time, "sleep") as pause:
+                with self.assertRaisesRegex(RuntimeError, "Skipping inference"):
+                    bench.check_memory(0, 256, working_set=26, retries=1)
+                self.assertEqual(pause.call_count, count)
+
     def test_dedicated_build_comparison_keeps_the_chain_off(self):
         args = SimpleNamespace(model=Path("."), reference=Path("saved"), engine=Path("new"),
                                threads=1, slots=16, gb=1.5, out=Path("."), family="qwen38",

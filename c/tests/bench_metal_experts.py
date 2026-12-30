@@ -25,7 +25,7 @@ SWITCHES = ("ADAPTIVE", "PROGRESSIVE", "DEFER")
 GIB = 1 << 30
 
 
-def check_memory(gb, slots, working_set=None):
+def check_memory(gb, slots, working_set=None, *, retries=0):
     """Check the live host before each launch, including the warm-up."""
     # Budget for OLMoE Q4_K_M, a 2048 token context and the shared GPU pool.
     # Leave room for macOS and other apps in addition to the engine estimate.
@@ -35,12 +35,20 @@ def check_memory(gb, slots, working_set=None):
     if working_set is not None:
         estimate = max(estimate, int(working_set * GIB))
     required = estimate + 8 * GIB
-    available = memory_available()
-    level = subprocess.check_output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
-                                    text=True).strip()
-    if available is None or level != "1" or available < required:
-        raise RuntimeError(f"Skipping inference, available bytes={available}, required={required}, "
-                           f"memory pressure level={level} (1 is normal)")
+    # Metal may release a previous process's allocations a little after
+    # exit. Wait only for known, normal-pressure readings. Never lower the
+    # requirement or start the next process on an unverified estimate.
+    for attempt in range(retries + 1):
+        available = memory_available()
+        level = subprocess.check_output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                                        text=True).strip()
+        if available is not None and level == "1" and available >= required:
+            break
+        if not available or level != "1" or attempt == retries:
+            raise RuntimeError(f"Skipping inference, available bytes={available}, required={required}, "
+                               f"memory pressure level={level} (1 is normal)")
+        print(f"Waiting for RAM, {available/GIB:.1f} GiB available, {required/GIB:.1f} GiB required", flush=True)
+        time.sleep(2)
     print(f"Memory check passed, {available/GIB:.1f} GiB available, "
           f"{required/GIB:.1f} GiB required including 8 GiB headroom", flush=True)
 
@@ -176,7 +184,8 @@ def run_model(args, mode, trial, batch, model):
     # The default guard is conservative for the documented small test fixtures.
     # Budget larger checkpoints explicitly, including both caches and scratch.
     extra = getattr(args, "extra_gib", 0)
-    check_memory((0 if dedicated else args.gb) + extra, args.slots, getattr(args, "working_set_gib", None))
+    check_memory((0 if dedicated else args.gb) + extra, args.slots, getattr(args, "working_set_gib", None),
+                 retries=10 if builds else 0)
     start = time.perf_counter()
     engine = ServeEngine(exe.resolve(), [args.slots, 8], env, reuse=False)
     ready_s = time.perf_counter() - start
