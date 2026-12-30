@@ -926,6 +926,29 @@ typedef struct ColiCudaChainOps {
     int  (*host_eval)(void (*run)(void *, int), void *ctx, int layer);
     /* Optional tail. Same lifetime and cancellation contract as host_eval. */
     int (*eval_misses)(const CcHostRoute *, void (*)(void *, int), void *, unsigned long long *skipped);
+    /* Qwen3.8 and Qwen4 prompt ops for AMD gfx11 (2026-12-21/22), after every entry the released backends know */
+    /* apply_norm_rq: apply_norm_r a block a row (its C segments), the outputs' f16 values not written but taken as dw's int8
+     * tiles at byte xt_off of xt (matmul_q8t's input: the int8 products matmul_h makes of those f16 rows, the same bits) and,
+     * iw given (a Q8_0 matrix of up to 8 outputs), its sums into iy from float iy_off (matmul_h's few-output sums, the same order); matmul_q8t:
+     * dw's product of those tiles into y. 1 done, 0 failed, -1 not taken (nothing launched) */
+    int  (*apply_norm_rq)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p, CcBuf *r,
+                          size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy, size_t iy_off);
+    int  (*matmul_q8t)(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n);
+    /* dnconv_rec: dnconv (cp) then dnrec (p) of a prompt chunk's rows, the convolved rows not written (each value convolved
+     * where the recurrence's preparation and rows read it, from in, the ring after them): the same bits. 1 done, 0 failed,
+     * -1 not taken (nothing launched) */
+    int  (*dnconv_rec)(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y, const CcDnConv *cp,
+                       const CcDnRec *p);
+    /* buf_half: b's values BF16 bits (on) or floats (0): only the ops that read them as such take it (apply_norm_rq,
+     * apply_norm_r, matmul_hcmix_r, copy_h16), any other stops the chain; copy_h16: n values from src at soff into dst at
+     * doff, floats into BF16 (to_half: rounded to nearest even) or BF16 into floats. 1 done, 0 failed */
+    int  (*buf_half)(CcBuf *b, int on);
+    int  (*copy_h16)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half);
+    /* matmul_hcmix_lo: matmul_hcmix_r with x the down projection's rows before their HC_LOW (CcEw op 3 at fc): the backend
+     * applies it as it rounds x for the up projection, the same bits as the ew then matmul_hcmix_r. -1 not taken (nothing
+     * launched: the ew and matmul_hcmix_r then) */
+    int  (*matmul_hcmix_lo)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
+                            int add1, CcBuf *y, int n, int H, int C, float fc);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -995,9 +1018,23 @@ static inline int cc_norm_r(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, norm_r) + sizeof o->norm_r && o->norm_r ? o->norm_r(x, w, y, p) : -1;
 }
+static inline int cc_buf_half(CcBuf *b, int on) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, buf_half) + sizeof o->buf_half && o->buf_half ? o->buf_half(b, on) : 0;
+}
+static inline int cc_copy_h16(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n, int to_half) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, copy_h16) + sizeof o->copy_h16 && o->copy_h16 ? o->copy_h16(dst, doff, src, soff, n, to_half) : 0;
+}
 static inline int cc_matmul_pub(ColiCudaTensor *t, CcBuf *x, CcBuf *y, size_t yo, int n) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, matmul_pub) + sizeof o->matmul_pub && o->matmul_pub ? o->matmul_pub(t, x, y, yo, n) : -1;
+}
+static inline int cc_matmul_hcmix_lo(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
+                                     float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_hcmix_lo) + sizeof o->matmul_hcmix_lo && o->matmul_hcmix_lo
+           ? o->matmul_hcmix_lo(t, x, R, R_off, R_row, r, w, w_off, post, add1, y, n, H, C, fc) : -1;
 }
 static inline int cc_matmul_hcmix_r(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off,
                                     float post, int add1, CcBuf *y, int n, int H, int C, float fc) {
@@ -1010,6 +1047,23 @@ static inline int cc_apply_norm_r(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_r) + sizeof o->apply_norm_r && o->apply_norm_r
            ? o->apply_norm_r(y, a, b, cb, e, pe, w, p, r, r_off, xh, xh_off) : -1;
+}
+static inline int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, const CcNorm *p,
+                                   CcBuf *r, size_t r_off, ColiCudaTensor *dw, CcBuf *xt, size_t xt_off, ColiCudaTensor *iw, CcBuf *iy,
+                                   size_t iy_off) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, apply_norm_rq) + sizeof o->apply_norm_rq && o->apply_norm_rq
+           ? o->apply_norm_rq(y, a, b, cb, e, pe, w, p, r, r_off, dw, xt, xt_off, iw, iy, iy_off) : -1;
+}
+static inline int cc_dnconv_rec(int KD, CcBuf *in, CcBuf *ring, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *prm, CcBuf *y,
+                                const CcDnConv *cp, const CcDnRec *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, dnconv_rec) + sizeof o->dnconv_rec && o->dnconv_rec
+           ? o->dnconv_rec(KD, in, ring, ab, z, st, prm, y, cp, p) : -1;
+}
+static inline int cc_matmul_q8t(ColiCudaTensor *t, CcBuf *xt, size_t xt_off, CcBuf *y, int n) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, matmul_q8t) + sizeof o->matmul_q8t && o->matmul_q8t ? o->matmul_q8t(t, xt, xt_off, y, n) : -1;
 }
 static inline int cc_matmul_h(ColiCudaTensor *t, CcBuf *xh, size_t xh_off, CcBuf *y, size_t yo, int n) {
     const ColiCudaChainOps *o = cc_ops();

@@ -551,6 +551,7 @@ typedef struct {
     int gemm_min_s, gemm_min_so;
     int has_prio, integrated, shares_ram;
     int coop_sg;                          /* subgroup size the cooperative-matrix shaders run at; 0 = none */
+    int coop_m8;                          /* only 8 x 16 x 16 matrix units: their subgroup size (the attention's m8 shader); 0 = none */
     int pin_sg;                           /* the subgroup size every chain pipeline requires; 0 = the driver's */
     int bda;                              /* bufferDeviceAddress on: the chain reads the tier's experts by address */
 } ColiVkCore;

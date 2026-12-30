@@ -674,6 +674,7 @@ static struct {
     VkGemmTile gemm_t[VK_GEMM_SLOTS];
     VkCoopTile coop_t[VK_COOP_SLOTS];
     int gemm_min_s, gemm_min_so, has_coop, coop_sg, coop_off;
+    int coop_m8;           /* matrix units of 8 x 16 x 16 only (Intel's Arc): their subgroup size, for the chain's attention */
     int pin_sg;            /* the subgroup size the chain pins its pipelines to (vk_pin_sg); 0 = none */
     int has_bda;           /* bufferDeviceAddress on: the grouped GEMM (with the matrix units) and the chain's
                             * routed experts (chain_moe.comp) read the tier's weights by address */
@@ -1868,7 +1869,7 @@ int coli_vk_init(const char *spv_path) {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
             VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ssp};
             vkGetPhysicalDeviceProperties2(G.phys, &p2);
-            int shape = 0;
+            int shape = 0, shape8 = 0;
             PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR cmp = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
                 vkGetInstanceProcAddr(G.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
             uint32_t nc = 0;
@@ -1882,6 +1883,10 @@ int coli_vk_init(const char *spv_path) {
                                 cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                                 cp[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                                 cp[i].scope == VK_SCOPE_SUBGROUP_KHR) shape = 1;
+                            else if (cp[i].MSize == 8 && cp[i].NSize == 16 && cp[i].KSize == 16 &&
+                                cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cp[i].scope == VK_SCOPE_SUBGROUP_KHR) shape8 = 1;
                     free(cp);
                 }
             }
@@ -1896,6 +1901,18 @@ int coli_vk_init(const char *spv_path) {
                 G.has_coop = 1; G.coop_sg = sgz;
                 /* the grouped expert GEMM (qmatmul_grp.comp) addresses the weights;
                  * COLI_VK_BDA=0 leaves it off */
+                const char *be = getenv("COLI_VK_BDA");
+                G.has_bda = v12f.bufferDeviceAddress && !(be && *be == '0');
+            }
+            /* only 8 x 16 x 16 (an Intel Arc B390 offers no other f16 shape): the chain's prompt attention takes
+             * chain_attn_flash_m8.spv, each 16-row tile as two of 8; COLI_VK_COOP_M8=0 leaves it off */
+            const char *m8e = getenv("COLI_VK_COOP_M8");
+            if (!G.has_coop && shape8 && !(m8e && *m8e == '0') && cmf.cooperativeMatrix && v12f.shaderFloat16 && v12f.vulkanMemoryModel &&
+                sscf.subgroupSizeControl && sscf.computeFullSubgroups && (ssp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sgz == 32 || sgz == 16)) {
+                G.coop_m8 = sgz;
+                /* this device, as the matrix units' above, is the one with the addresses (the tier's experts read by
+                 * them): without, an Arc B390 decoded Qwen4 at 11.7 tok/s against 21 */
                 const char *be = getenv("COLI_VK_BDA");
                 G.has_bda = v12f.bufferDeviceAddress && !(be && *be == '0');
             }
@@ -1957,7 +1974,7 @@ int coli_vk_init(const char *spv_path) {
     di.enabledExtensionCount = ndext; di.ppEnabledExtensionNames = ndext ? dext : NULL;
     G.prio = 0.75f;                              /* default class: dense/resident weights */
 #ifdef VK_KHR_cooperative_matrix
-    if (G.has_coop) {   /* a device that refuses the extra features still comes up without them */
+    if (G.has_coop || G.coop_m8) {   /* a device that refuses the extra features still comes up without them */
         VkDeviceCreateInfo dc = di;
         const char *cext[8]; uint32_t nc = 0;
         for (uint32_t i = 0; i < ndext; i++) cext[nc++] = dext[i];
@@ -1965,7 +1982,7 @@ int coli_vk_init(const char *spv_path) {
         cext[nc++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
         cmf.pNext = (void *)di.pNext; dc.pNext = &v12f;
         dc.enabledExtensionCount = nc; dc.ppEnabledExtensionNames = cext;
-        if (vkCreateDevice(G.phys, &dc, NULL, &G.dev) != VK_SUCCESS) { G.has_coop = 0; G.has_bda = 0; G.dev = VK_NULL_HANDLE; }
+        if (vkCreateDevice(G.phys, &dc, NULL, &G.dev) != VK_SUCCESS) { G.has_coop = 0; G.coop_m8 = 0; G.has_bda = 0; G.dev = VK_NULL_HANDLE; }
     }
 #endif
     /* the timeline semaphores without the matrix units' device (whose Vulkan 1.2 features
@@ -2184,6 +2201,7 @@ int coli_vk_init(const char *spv_path) {
                               G.gemm_min_so ? " and S*O>=4096" : "", G.pipe_coop[0] ? " (cooperative matrix)" : "");
     if (g_up[0].on) fprintf(stderr, ", staged uploads");
     if (G.pin_sg) fprintf(stderr, ", subgroups of %d", G.pin_sg);   /* vk_pin_sg: pinned, not the compiler's pick */
+    if (G.coop_m8) fprintf(stderr, ", 8-row cooperative matrices at subgroups of %d", G.coop_m8);
     fprintf(stderr, "\n");
     return 1;
 }
@@ -7282,6 +7300,7 @@ int coli_vk_core(ColiVkCore *o) {
     o->gemm_min_s = G.gemm_min_s; o->gemm_min_so = G.gemm_min_so;
     o->integrated = coli_vk_device_integrated(); o->shares_ram = coli_vk_device_shares_ram();
     o->coop_sg = G.has_coop ? G.coop_sg : 0;
+    o->coop_m8 = G.has_coop ? 0 : G.coop_m8;
     o->pin_sg = G.pin_sg;
     o->bda = G.has_bda;
     return 1;
@@ -7311,6 +7330,7 @@ int coli_vk_core_dev(int d, ColiVkCore *o) {
     o->has_prio = 0;
     o->integrated = G2.integrated; o->shares_ram = G2.shares_ram;
     o->coop_sg = 0;   /* the second device's cooperative matrices are not probed: its chain keeps the plain shaders */
+    o->coop_m8 = 0;
     o->pin_sg = G2.pin_sg;
     return 1;
 }

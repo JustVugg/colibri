@@ -236,12 +236,76 @@ static inline int compat_posix_memalign(void **memptr, size_t alignment, size_t 
  * in compat_meminfo_gb (#1375), che ha la stessa formula. Guida la telemetria
  * (telemetry.h); i budget passano da compat_meminfo_gb. Con la sola RAM fisica
  * una macchina il cui commit e' quasi esaurito (un pagefile piccolo, una VM che
- * ha prenotato la sua RAM) dimensionava una cache che Windows poi rifiutava. */
+ * ha prenotato la sua RAM) dimensionava una cache che Windows poi rifiutava.
+ *
+ * Il commit concedibile pero' non e' solo quello di adesso: un pagefile che
+ * Windows gestisce ("?:\pagefile.sys", o dimensioni "0 0") cresce quando il
+ * commit finisce, fino a 3 volte la RAM (4 GiB almeno) e un ottavo del suo
+ * volume; uno impostato fino al suo massimo; ciascuno entro lo spazio libero
+ * del volume meno un decimo. compat_commit_growth: quanto possono ancora
+ * crescere. Su una GPU integrata AMD sotto Windows il driver addebita al
+ * commit la memoria della scheda, anche quella della riserva del BIOS: un
+ * Radeon 8060S con 44.6 GB di esperti in VRAM lasciava 1.3 GB di commit con
+ * 42.9 GB di RAM libera e un pagefile da 17.5 GB che poteva crescere, e la
+ * cache e il pool degli esperti restavano a zero (gli esperti dal disco).
+ * Letto al piu' una volta ogni due secondi (registro e directory). */
+#include <wchar.h>
+static inline unsigned long long compat_commit_growth(unsigned long long ram_total){
+    static unsigned long long last_ms, last;
+    const unsigned long long t = GetTickCount64();
+    if(last_ms && t - last_ms < 2000) return last;
+    /* the wide call: RegGetValueA refuses REG_MULTI_SZ (ERROR_UNSUPPORTED_TYPE) */
+    typedef LONG (WINAPI *RegGetW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+    unsigned long long grow = 0;
+    HMODULE m = LoadLibraryA("advapi32.dll");
+    RegGetW get = m ? (RegGetW)(void *)GetProcAddress(m, "RegGetValueW") : NULL;
+    const wchar_t *key = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+    wchar_t buf[1024]; DWORD bytes = (DWORD)(sizeof(buf) - 2 * sizeof(wchar_t));
+    memset(buf, 0, sizeof buf);
+    /* a list of strings as Windows writes it, or one string (REG_SZ: a Z2 Mini G1a's Windows 11) */
+    if(get && get(HKEY_LOCAL_MACHINE, key, L"PagingFiles", 0x00000020 | 0x00000002 /* RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ */,
+                  NULL, buf, &bytes) == ERROR_SUCCESS){
+        const size_t nw = bytes / sizeof(wchar_t);
+        buf[nw < 1022 ? nw : 1022] = 0; buf[1023] = 0;
+        wchar_t sysdrive[8] = L"C:";
+        GetEnvironmentVariableW(L"SystemDrive", sysdrive, 8);
+        for(const wchar_t *e = buf; *e; e += wcslen(e) + 1){
+            /* "<path> [<initial MB> <maximum MB>]" */
+            wchar_t path[MAX_PATH]; unsigned long long init_mb = 0, max_mb = 0;
+            const wchar_t *sp = wcschr(e, L' ');
+            size_t n = sp ? (size_t)(sp - e) : wcslen(e);
+            if(n < 3 || n >= MAX_PATH) continue;
+            memcpy(path, e, n * sizeof(wchar_t)); path[n] = 0;
+            if(sp) swscanf(sp, L"%llu %llu", &init_mb, &max_mb);
+            const int managed = path[0] == L'?' || (init_mb == 0 && max_mb == 0);
+            if(path[0] == L'?') path[0] = sysdrive[0];
+            if(path[1] != L':') continue;
+            wchar_t root[4] = {path[0], L':', L'\\', 0};
+            ULARGE_INTEGER fb, tb;
+            if(!GetDiskFreeSpaceExW(root, &fb, &tb, NULL)) continue;
+            /* its size now, from its directory entry (the file itself is Windows' own) */
+            unsigned long long now = 0;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(path, &fd);
+            if(h != INVALID_HANDLE_VALUE){ now = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; FindClose(h); }
+            unsigned long long most = managed ? 3ULL * ram_total : max_mb << 20;
+            if(managed && most < (4ULL << 30)) most = 4ULL << 30;
+            if(managed && most > tb.QuadPart / 8) most = tb.QuadPart / 8;
+            const unsigned long long keep = tb.QuadPart / 10, room = fb.QuadPart > keep ? fb.QuadPart - keep : 0;
+            const unsigned long long g = most > now ? most - now : 0;
+            grow += g < room ? g : room;
+        }
+    }
+    if(m) FreeLibrary(m);
+    last_ms = t; last = grow;
+    return grow;
+}
 static inline void compat_meminfo(double *total_gb, double *avail_gb){
     MEMORYSTATUSEX msx = {0};
     msx.dwLength = sizeof(msx);
     if(GlobalMemoryStatusEx(&msx)){
-        double phys = (double)msx.ullAvailPhys / 1e9, commit = (double)msx.ullAvailPageFile / 1e9;
+        double phys = (double)msx.ullAvailPhys / 1e9;
+        double commit = (double)(msx.ullAvailPageFile + compat_commit_growth(msx.ullTotalPhys)) / 1e9;
         *total_gb = (double)msx.ullTotalPhys / 1e9;
         *avail_gb = commit > 0 && commit < phys ? commit : phys;
     } else {
@@ -1006,7 +1070,8 @@ static inline void compat_meminfo_gb(double *total_gb, double *avail_gb){
     if(GlobalMemoryStatusEx(&msx)){
         total = (double)msx.ullTotalPhys / 1e9;
         double phys = (double)msx.ullAvailPhys / 1e9;
-        double commit = (double)msx.ullAvailPageFile / 1e9;
+        /* the page files' growth too (compat_commit_growth, above) */
+        double commit = (double)(msx.ullAvailPageFile + compat_commit_growth(msx.ullTotalPhys)) / 1e9;
         avail = commit > 0 && commit < phys ? commit : phys;
     }
 #elif defined(__FreeBSD__)

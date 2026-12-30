@@ -966,10 +966,12 @@ static inline float gelu(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067
 #ifdef COLI_CUDA
 #include "decide_cuda.h"       /* COLI_CUDA=1: the forward on a CUDA device */
 #endif
+#include "decide_xdna.h"       /* COLI_XDNA=1 on Windows: the encoder's matrices on an XDNA2 NPU */
 
 /* Y = X W^T + bias: the encoder's and the classifier's matrices */
 static void gemm(float *Y, const float *X, int M, const QiMat *W, const float *bias)
 {
+    if (dxn_gemm(Y, X, M, W, bias)) return;   /* asked for (COLI_XDNA=1) and the NPU took it */
 #ifdef COLI_VULKAN
     if (dvk_gemm(Y, X, M, W, bias)) return;   /* matrix by matrix (COLI_VK_CHAIN=0) */
 #endif
@@ -1809,6 +1811,7 @@ int main(int argc, char **argv)
             "max_len %d; loaded in %.1f s\n", M->model_name, M->layers, M->d, M->heads, M->span,
             M->max_len, (now_ms() - t0) / 1e3);
     if (tokenize) return run_tokenize(M, tokenize);
+    dxn_init("gliner_decide");   /* COLI_XDNA=1: the NPU */
 #ifdef COLI_VULKAN
     dvk_init("gliner_decide");   /* COLI_VULKAN=1: the device */
     gl_vk_setup(M);

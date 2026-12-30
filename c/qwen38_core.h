@@ -8412,18 +8412,49 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
     return draft;
 }
 
+/* A prompt's snapshot where its answer starts, taken inside the forward that reads it to its end (q38_serve_prefill_at,
+ * Q38_SNAP_INPASS): g_q38_snap_at the prompt's position there; step() leaves row at - 1's logits in g_q38_snap_lo, the
+ * MTP head's place there in g_q38_snap_mtp_len, _pend_n and _pend, and g_q38_snap_ok 1 when the chain took the states
+ * there (q38cc_snap_pre_begin). g_q38_snap_pre: q38_prefix_cache_save's state is that one, not the live one */
+static int g_q38_snap_at=0,g_q38_snap_ok=0,g_q38_snap_pre=0,g_q38_snap_mtp_len=0,g_q38_snap_pend_n=0;
+static float *g_q38_snap_lo=NULL,*g_q38_snap_pend=NULL;
+
 static float *step(Model *m,const int *ids,int S,int pos_base) {
     float *streams=NULL;
     if(S>8)q38_pf_mark("step",pos_base,S);
+    int k=0,nl=1;   /* an in-pass snapshot after this forward's row k - 1: the last S - k + 1 rows' logits */
 #ifdef COLI_CUDA
+    if(g_q38_snap_at>0){
+        k=g_q38_snap_at-pos_base;
+        if(k<8||k>=S||S-k>16||!(g_q38_snap_lo||(g_q38_snap_lo=(float*)malloc((size_t)m->c.vocab*sizeof(float))))||
+           (m->mtp&&!g_q38_snap_pend&&!(g_q38_snap_pend=(float*)malloc((size_t)m->c.hc_width*sizeof(float))))||
+           !q38cc_snap_pre_begin(m,k)){
+            if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] in-pass snapshot at %d: not started (row %d of %d)\n",g_q38_snap_at,k,S);
+            k=0;
+        }
+        else nl=S-k+1;
+    }
     g_q38cc_streams_lazy=m->mtp!=0;   /* the streams' only reader is q38_mtp_feed, next */
 #endif
-    float *logit=q38_forward(m,ids,S,pos_base,1,m->mtp?&streams:NULL);
+    float *logit=q38_forward(m,ids,S,pos_base,nl,m->mtp?&streams:NULL);
 #ifdef COLI_CUDA
     g_q38cc_streams_lazy=0;
+    if(k){
+        const int V=m->c.vocab;
+        g_q38_snap_ok=q38cc_snap_pre_end(m)&&logit&&(!m->mtp||(streams&&q38cc_stream_row(m,streams,k-1,g_q38_snap_pend)));
+        if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] in-pass snapshot at row %d of %d (from %d): %s\n",k,S,pos_base,g_q38_snap_ok?"taken":"not taken");
+        if(logit){
+            if(g_q38_snap_ok)memcpy(g_q38_snap_lo,logit,(size_t)V*sizeof(float));   /* row k - 1, the first of the nl */
+            memmove(logit,logit+(size_t)(nl-1)*V,(size_t)V*sizeof(float));   /* the last row's, as step() gives */
+        }
+    }
 #endif
     if(S>8)q38_pf_mark("forward done",pos_base,S);
     if(logit&&streams){q38_mtp_feed(m,ids,S,pos_base,streams);if(S>8)q38_pf_mark("mtp feed done",pos_base,S);}
+    if(k&&g_q38_snap_ok){   /* where the head stood after row k - 1: as a feed that stopped there leaves it */
+        if(m->mtp&&m->mtp_pend_n==1&&m->mtp_len==pos_base+S-1){g_q38_snap_mtp_len=pos_base+k-1;g_q38_snap_pend_n=1;}
+        else{g_q38_snap_mtp_len=m->mtp_len<pos_base+k-1?m->mtp_len:pos_base+k-1;g_q38_snap_pend_n=0;}
+    }
 #ifdef COLI_CUDA
     q38cc_streams_drop(m);
 #endif
@@ -8959,19 +8990,28 @@ static void q38_mtp_igpu_defaults(Model *m){
 }
 
 /* The values for the MTP head beside the CUDA chain with its layer and its routed experts on the
- * card (q38cc_head_card): the reference engine's window (its --spec 3 --spec-min-p 0.5): up to two
- * drafts a verify, each verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
+ * card (q38cc_head_card): a window of --spec 3 --spec-min-p 0.5: up to two drafts a verify, each
+ * verified while its probability under the head is at least 0.5 (Q38_MTP_MINP).
  * Qwen4-35B-A3B IQ3_XXS on an RTX PRO 4000, the whole card, decode tok/s against three drafts by the
  * gate's depth (spec_gate_pick_p): answers 135.6/150.9 -> 136.3/152.3, a 12k prompt 125.0/126.0 ->
- * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override
- * them (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
+ * 128.1/127.8, 88k 119.6/118.5 -> 120.7/121.1. HIP (coli_hip.dll): --spec 4's three drafts under the
+ * same 0.5. Radeon 8060S (gfx1151), Qwen3.8 Flash Next UD-IQ3_XXS, two fixed questions twice, in
+ * turn, tokens a second of the device's time: 61.0/61.3 -> 65.1/66.0 and 54.4/50.3 -> 54.5/51.1, the
+ * four answers 10.1 -> 9.8 s. Q38_MTP_DRAFTS, Q38_MTP_MINP and Q38_MTP_PSTEP override them
+ * (Q38_MTP_MINP=0: the gate's depth, with three drafts unless Q38_MTP_DRAFTS says otherwise). */
 static void q38_mtp_card_defaults(Model *m){
     const char *drafts=getenv("Q38_MTP_DRAFTS"),*pstep=getenv("Q38_MTP_PSTEP"),*minp=getenv("Q38_MTP_MINP");
     m->mtp_minp=minp&&*minp?(float)atof(minp):0.5f;
+#ifdef COLI_HIP_DLL   /* the host of coli_hip.dll (Windows) */
+    if(!(drafts&&*drafts))m->mtp_drafts=3;
+#else
     if(!(drafts&&*drafts))m->mtp_drafts=m->mtp_minp>0.f?2:3;
+#endif
     if(!(pstep&&*pstep))m->mtp_pstep=1;
-    fprintf(stderr,"[qwen38] MTP drafts per verify %d, verified while each one's probability is at least %.2f (the head on the card; "
-                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",m->mtp_drafts,m->mtp_minp);
+    char dn[16];   /* Q38_MTP_DRAFTS as given (q38's spec setup reads it), else the default */
+    snprintf(dn,sizeof dn,"%d",m->mtp_drafts);
+    fprintf(stderr,"[qwen38] MTP drafts per verify %s, verified while each one's probability is at least %.2f (the head on the card; "
+                   "Q38_MTP_DRAFTS, Q38_MTP_MINP set them; Q38_MTP_MINP=0: the gate's depth)\n",drafts&&*drafts?drafts:dn,m->mtp_minp);
 }
 
 static int q38_tm_enabled(void) {

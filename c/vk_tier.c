@@ -4272,7 +4272,12 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
      * discrete card short of its experts with a host pool short of the rest. A pool that holds every expert
      * (T.full) has none; a second device's experts are not the chain's device's. */
     const char *hc = getenv("COLI_VK_HYBRID_COLD");
-    T.cold = T.c.cold_rows && !T.uma && !T.d2 && !T.full && T.c.act == VKT_ACT_SWIGLU && !(hy && *hy == '0') && !(hc && *hc == '0');
+    /* an integrated GPU too (COLI_VK_HYBRID_COLD_UMA=0: not there): the K/V mirrors that grow over a long conversation
+     * take a few hundred experts from the tier, and each layer with one of them took the host's step (Arc B390, Qwen4
+     * 35B-A3B at --ctx 131072, a 26980-token prompt: 5869 -> 4199 frames, 21.3 -> 23.9 tok/s) */
+    const char *hcu = getenv("COLI_VK_HYBRID_COLD_UMA");
+    T.cold = T.c.cold_rows && (!T.uma || !(hcu && *hcu == '0')) && !T.d2 && !T.full && T.c.act == VKT_ACT_SWIGLU && !(hy && *hy == '0') &&
+             !(hc && *hc == '0');
     /* and a prompt step's host pool experts of at most COLI_VK_HYBRID_BIG_ROWS rows */
     const char *hbr = getenv("COLI_VK_HYBRID_BIG_ROWS");
     T.hy_big = hbr && *hbr ? atoi(hbr) : 2;

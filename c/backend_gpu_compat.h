@@ -222,6 +222,17 @@ template <typename T> static inline hipError_t coli_hip_host_alloc(T **p, size_t
  * refusal COMPILE; its runtime behavior on AMD silicon is not verified by
  * this repo's tests (same hardware caveat as the rest of this HIP arm). */
 #define __trap                   abort
+/* CUDA's __byte_perm (prmt) as AMD's v_perm_b32. HIP's own picks each byte by indexing a byte
+ * array of x and y, four indexed loads a call: an IQ4_NL or IQ4_XS GEMV (four of them a word of
+ * weights) ran at 26-29 GB/s on a Radeon 8060S, where IQ3_XXS's ran at 76. The selector's nibbles
+ * (bits 0-2 of each, CUDA's default mode) become v_perm's bytes: 0-3 x's bytes, 4-7 y's. */
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+__device__ __forceinline__ unsigned int coli_byte_perm(unsigned int x, unsigned int y, unsigned int s) {
+    const unsigned int sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
+    return __builtin_amdgcn_perm(y, x, sel);
+}
+#define __byte_perm              coli_byte_perm
+#endif
 #else
 #include <cuda_runtime.h>
 #if !defined(COLI_GPU_PORTABLE_ONLY)
@@ -312,8 +323,64 @@ static inline void coli_launch(void (*k)(P...), dim3 g, dim3 b, size_t sm, cudaS
  * brackets, which is why the sites are not parenthesised here). */
 #define coli_launch(k, g, b, sm, st, ...) k<<<g, b, sm, st>>>(__VA_ARGS__)
 #else
+/* COLI_KTIME=1 (a measuring build's switch, off otherwise): each launch followed by a timed event on its stream, the time
+ * from the stream's event before to it summed by kernel (its parameters' types and grid) and printed to stderr every
+ * 8192 launches: each kernel's time on the device with what it waited for, no launch serialized */
+#include <cstdio>
+#include <cstring>
+struct ColiKtEv { const char *sig; unsigned gx; cudaStream_t st; cudaEvent_t ev; };
+struct ColiKtSum { const char *sig; unsigned gx; double ms; long n; };
+static inline int coli_kt_on(void) { static int on = -1; if (on < 0) { const char *e = std::getenv("COLI_KTIME"); on = e && *e == '1'; } return on; }
+/* one record for the whole library (inline: every translation unit's launches in one order) */
+inline ColiKtEv g_kt_ev[8192]; inline int g_kt_n; inline ColiKtSum g_kt_sum[1024]; inline int g_kt_ns;
+inline cudaStream_t g_kt_lst[16]; inline cudaEvent_t g_kt_lev[16]; inline int g_kt_nl;
+inline void coli_kt_flush(void) {
+    if (!g_kt_n) return;
+    (void)cudaEventSynchronize(g_kt_ev[g_kt_n - 1].ev);
+    for (int i = 0; i < g_kt_n; i++) {
+        ColiKtEv &e = g_kt_ev[i];
+        int j = 0;
+        while (j < g_kt_nl && g_kt_lst[j] != e.st) j++;
+        if (j < g_kt_nl) {
+            float ms = 0.f;
+            (void)cudaEventSynchronize(e.ev);
+            if (cudaEventElapsedTime(&ms, g_kt_lev[j], e.ev) == cudaSuccess && ms < 50.f) {
+                int k = 0;
+                while (k < g_kt_ns && !(std::strcmp(g_kt_sum[k].sig, e.sig) == 0 && g_kt_sum[k].gx == e.gx)) k++;
+                if (k == g_kt_ns && g_kt_ns < 1024) g_kt_sum[g_kt_ns++] = {e.sig, e.gx, 0.0, 0};
+                if (k < g_kt_ns) { g_kt_sum[k].ms += ms; g_kt_sum[k].n++; }
+            }
+            (void)cudaEventDestroy(g_kt_lev[j]);
+            g_kt_lev[j] = e.ev;
+        } else if (g_kt_nl < 16) { g_kt_lst[g_kt_nl] = e.st; g_kt_lev[g_kt_nl++] = e.ev; }
+        else (void)cudaEventDestroy(e.ev);
+    }
+    (void)cudaGetLastError();
+    g_kt_n = 0;
+    double tot = 0; long cnt = 0;
+    for (int k = 0; k < g_kt_ns; k++) { tot += g_kt_sum[k].ms; cnt += g_kt_sum[k].n; }
+    std::fprintf(stderr, "[ktime] %ld launches %.1f ms\n", cnt, tot);
+    for (int r = 0; r < 60 && r < g_kt_ns; r++) {
+        int best = -1;
+        for (int k = 0; k < g_kt_ns; k++) if (g_kt_sum[k].n >= 0 && (best < 0 || g_kt_sum[k].ms > g_kt_sum[best].ms)) best = k;
+        if (best < 0) break;
+        const char *q = std::strstr(g_kt_sum[best].sig, "P = ");
+        std::fprintf(stderr, "[ktime] %9.2f ms %7ld g%-6u %.150s\n", g_kt_sum[best].ms, g_kt_sum[best].n, g_kt_sum[best].gx, q ? q : g_kt_sum[best].sig);
+        g_kt_sum[best].n = -1 - g_kt_sum[best].n;   /* printed: hidden from the next pick */
+    }
+    for (int k = 0; k < g_kt_ns; k++) if (g_kt_sum[k].n < 0) g_kt_sum[k].n = -1 - g_kt_sum[k].n;
+}
 template <typename... P, typename... A>
-static inline void coli_launch(void (*k)(P...), dim3 g, dim3 b, size_t sm, cudaStream_t st, A... a) { k<<<g, b, sm, st>>>(a...); }
+static inline void coli_launch(void (*k)(P...), dim3 g, dim3 b, size_t sm, cudaStream_t st, A... a) {
+    k<<<g, b, sm, st>>>(a...);
+    if (coli_kt_on()) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreate(&ev) == cudaSuccess && cudaEventRecord(ev, st) == cudaSuccess) {
+            g_kt_ev[g_kt_n++] = {__PRETTY_FUNCTION__, g.x, st, ev};
+            if (g_kt_n == 8192) coli_kt_flush();
+        } else (void)cudaGetLastError();
+    }
+}
 #endif
 
 #endif /* COLIBRI_BACKEND_GPU_COMPAT_H */

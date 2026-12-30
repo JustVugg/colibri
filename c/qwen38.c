@@ -1906,7 +1906,7 @@ static void q38_prefix_copy_state(Model *m,int to_cache){
     int dev=0;   /* the CUDA chain's frame copies the device's state down (q38cc_snap_down) */
     if(!to_cache)q38_prefix_settle(m);
 #ifdef COLI_CUDA
-    if(to_cache)dev=q38cc_snap_down(m);
+    if(to_cache)dev=g_q38_snap_pre?1:q38cc_snap_down(m);   /* an in-pass snapshot: its states in ps already */
 #endif
     g_q38_prefix.dev=dev;
     if(!dev){
@@ -1954,6 +1954,34 @@ static int q38_prefix_cache_save(Model *m,const int *ids,int len,const float *lo
     memcpy(g_q38_prefix.logits,logits,(size_t)m->c.vocab*sizeof(float));
     q38_prefix_copy_state(m,1);g_q38_prefix.len=len;g_q38_prefix.valid=1;
     g_q38_prefix.pinned=pinned;return 1;
+}
+
+/* the in-pass snapshot step() took (g_q38_snap_*) as the prompt-end snapshot at len: its logits, its states in the chain's
+ * ps, the MTP head's place there in place of the live one's for the copy */
+static int q38_prefix_cache_save_pre(Model *m,const int *ids,int len){
+    const int W=m->c.hc_width;
+    int ml=m->mtp_len,mn=m->mtp_pend_n;
+    float *keep=m->mtp&&g_q38_snap_pend?(float*)malloc((size_t)W*sizeof(float)):NULL;
+    if(m->mtp&&g_q38_snap_pend&&!keep)return 0;
+    if(keep){memcpy(keep,m->mtp_pend,(size_t)W*sizeof(float));memcpy(m->mtp_pend,g_q38_snap_pend,(size_t)W*sizeof(float));}
+    m->mtp_len=g_q38_snap_mtp_len;m->mtp_pend_n=g_q38_snap_pend_n;
+    /* the PLE's n-gram history where the snapshot stops (q38cc_ple_rows' rule: the last two tokens since an end of
+     * text), not the live one's past it */
+    int64_t ph[2]={0,0};int phl=0;
+    if(m->ple_history){
+        ph[0]=m->ple_history[0];ph[1]=m->ple_history[1];phl=m->ple_history_len;
+        const int e=m->c.eos_id,t1=ids[len-1],t2=len>=2?ids[len-2]:e;
+        if(t1==e)m->ple_history_len=0;
+        else if(t2==e){m->ple_history[0]=t1;m->ple_history_len=1;}
+        else{m->ple_history[0]=t2;m->ple_history[1]=t1;m->ple_history_len=2;}
+    }
+    g_q38_snap_pre=1;
+    const int r=q38_prefix_cache_save(m,ids,len,g_q38_snap_lo,0);
+    g_q38_snap_pre=0;
+    if(m->ple_history){m->ple_history[0]=ph[0];m->ple_history[1]=ph[1];m->ple_history_len=phl;}
+    m->mtp_len=ml;m->mtp_pend_n=mn;
+    if(keep){memcpy(m->mtp_pend,keep,(size_t)W*sizeof(float));free(keep);}
+    return r;
 }
 
 /* Restore only when the complete cached prompt is an exact prefix.  A shorter
@@ -3249,8 +3277,41 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
             if(q38_ps_save(m,ids,from))q38_psd_mark(m,ids,from);
         }
     }
-    const int a=snap_ok?q38_answer_start(ids,np):-1;
+    /* A prompt shorter than COLI_ANSWER_SNAP_MIN tokens in one pass, its snapshot where it ends: the answer's opening
+     * read apart cost a forward of its own (a 36-token request on a Radeon 8060S 0.172 -> 0.148 s), and a client that
+     * renders the opening otherwise reads at most that many tokens again. 512 on the host of coli_hip.dll; 0 elsewhere:
+     * on an RTX PRO 4000 Qwen4's short questions decoded 145/139 -> 136/132 tok/s with it, the text not the same */
+#ifdef COLI_HIP_DLL
+    enum{SNAP_MIN_DEF=512};
+#else
+    enum{SNAP_MIN_DEF=0};
+#endif
+    static int snap_min=-1;
+    if(snap_min<0){const char *e=getenv("COLI_ANSWER_SNAP_MIN");snap_min=e&&*e?atoi(e):SNAP_MIN_DEF;if(snap_min<0)snap_min=0;}
+    const int a=snap_ok&&np>=snap_min?q38_answer_start(ids,np):-1;
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
+#ifdef COLI_CUDA
+    /* Q38_SNAP_INPASS (on with coli_hip.dll, else off): the snapshot taken inside the forward that reads the prompt to its end (step(), the chain's
+     * DeltaNet layers splitting their rows there), not by a forward of the opening's tokens apart */
+    static int inpass=-1;   /* on with coli_hip.dll; off elsewhere: the chunk split at the snapshot changes the bits (RTX PRO 4000) */
+#ifdef COLI_HIP_DLL
+    if(inpass<0){const char *e=getenv("Q38_SNAP_INPASS");inpass=!(e&&*e=='0');}
+#else
+    if(inpass<0){const char *e=getenv("Q38_SNAP_INPASS");inpass=e&&*e=='1';}
+#endif
+    if(inpass&&g_cuda_chain&&np-a<=16&&a-from>=8){
+        g_q38_snap_at=a;g_q38_snap_ok=0;
+        float *lo=q38_serve_prefill(m,ids,from,np,ctl);
+        g_q38_snap_at=0;
+        if(lo&&g_q38_snap_ok){
+            q38_pf_mark("answer start",a,np);
+            *snapped=q38_prefix_cache_save_pre(m,ids,a);
+            q38_pf_mark("snapshot",a,np);
+        }
+        g_q38_snap_ok=0;
+        return lo;
+    }
+#endif
     float *lo=q38_serve_prefill(m,ids,from,a,ctl);
     if(!lo)return NULL;
     q38_pf_mark("answer start",a,np);

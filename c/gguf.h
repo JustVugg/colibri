@@ -434,16 +434,35 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
         HANDLE h = wh ? wh : (HANDLE)_get_osfhandle(g->fds[t->file]);
         if (h == INVALID_HANDLE_VALUE) return -1;
         DWORD want = left > (16 << 20) ? (DWORD)(16 << 20) : (DWORD)left, got = 0;
-        OVERLAPPED ov; memset(&ov, 0, sizeof ov);
-        ov.Offset = (DWORD)(pos & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(pos >> 32);
-        if (wh) {   /* overlapped: an event of this read's own, waited on here */
-            ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-            if (!ov.hEvent) return -1;
-            BOOL ok = ReadFile(h, p, want, NULL, &ov) || GetLastError() == ERROR_IO_PENDING;
-            ok = ok && GetOverlappedResult(h, &ov, &got, TRUE);
-            CloseHandle(ov.hEvent);
-            if (!ok) return -1;
-        } else if (!ReadFile(h, p, want, &got, &ov)) return -1;
+        /* Windows refuses a read for a while when its kernel pools or the working set are short (many reads of
+         * megabytes at once from the threads, the file cache full of another program's writes): 1450 / 1453 /
+         * 8 / 1455 are not the file's fault, so the read again, half as long each time (a 10.7k prompt's PLE rows
+         * failed there, and the engine exited) */
+        for (int tries = 0;; tries++) {
+            OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+            ov.Offset = (DWORD)(pos & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(pos >> 32);
+            BOOL ok;
+            if (wh) {   /* overlapped: an event of this read's own, waited on here */
+                ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+                if (!ov.hEvent) return -1;
+                ok = ReadFile(h, p, want, NULL, &ov) || GetLastError() == ERROR_IO_PENDING;
+                ok = ok && GetOverlappedResult(h, &ov, &got, TRUE);
+                const DWORD le = GetLastError();
+                CloseHandle(ov.hEvent);
+                SetLastError(le);
+            } else ok = ReadFile(h, p, want, &got, &ov);
+            if (ok) break;
+            const DWORD e = GetLastError();
+            if ((e == ERROR_NO_SYSTEM_RESOURCES || e == ERROR_WORKING_SET_QUOTA || e == ERROR_NOT_ENOUGH_MEMORY ||
+                 e == ERROR_COMMITMENT_LIMIT || e == ERROR_NOT_ENOUGH_QUOTA) && tries < 64) {
+                if (want > 65536) want /= 2;
+                Sleep(tries < 4 ? 0 : 2);
+                continue;
+            }
+            fprintf(stderr, "[gguf] ReadFile: error %lu at byte %llu of file %d (%lu bytes, %d tries)\n", (unsigned long)e,
+                    (unsigned long long)pos, t->file, (unsigned long)want, tries + 1);
+            return -1;
+        }
         int64_t r = (int64_t)got;
 #else
         ssize_t r = pread(g->fds[t->file], p, (size_t)(left > (1 << 30) ? (1 << 30) : left), (off_t)pos);

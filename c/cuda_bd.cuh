@@ -46,8 +46,17 @@ typedef unsigned int bd_u32;
 __device__ __forceinline__ bd_u32 bd_w(const bd_u32 *__restrict__ W, bd_u32 i) { return __ldg(W + i); }
 __device__ __forceinline__ uint4 bd_w4(const bd_u32 *__restrict__ W, bd_u32 i) { return __ldg(reinterpret_cast<const uint4 *>(W) + i); }
 /* four bytes from an even byte offset: one word when aligned, two otherwise; the second word
- * only when the four bytes run into it, so a read never leaves the row */
+ * only when the four bytes run into it, so a read never leaves the row. An AMD GPU: one load of the four
+ * bytes where they are (the hardware reads them unaligned), the same bytes; a block of 34, 82, 98 or 210
+ * bytes starts every other time on half a word. Radeon 8060S (gfx1151), from memory: IQ2_S experts' gate
+ * and up 113-127 -> 133 GB/s (three rows 132-140 -> 165), IQ4_NL downs 170 -> 188, Q6_K 6144 x 2560
+ * 172 -> 208; Qwen3.8 Flash Next UD-IQ3_XXS a one-row forward 40.7 -> 36.2 / 36.6 ms, chat decode
+ * 27.9-29.4 -> 30.9-33.3 tok/s, a 10.6k prompt 27.3 -> 25.0 s. COLI_BD_LDU_WORDS at build time: the words */
 __device__ __forceinline__ bd_u32 bd_ldu(const bd_u32 *__restrict__ W, bd_u32 b) {
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)) && !defined(COLI_BD_LDU_WORDS)
+    typedef bd_u32 bd_u32_a2 __attribute__((aligned(2)));
+    return *reinterpret_cast<const bd_u32_a2 *>(reinterpret_cast<const char *>(W) + b);
+#endif
     bd_u32 a = b >> 2;
     return (b & 2u) == 0u ? bd_w(W, a) : (bd_w(W, a) >> 16) | (bd_w(W, a + 1u) << 16);
 }
@@ -64,6 +73,14 @@ __device__ __forceinline__ float bd_sbyte(bd_u32 w, int k) { return (float)(int)
 __device__ __forceinline__ int bd_dp4a(int a, int b, int c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     return __dp4a(a, b, c);
+#elif (defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_sudot4)
+    /* RDNA3, 3.5 and 4: v_dot4_i32_iu8, both operands signed (CUDA's __dp4a); the four products and three adds of the
+     * loop below were the prompt's routed experts on a Radeon 8060S (gfx1151) */
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+       defined(__gfx1036__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)) && \
+      __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false);   /* RDNA2, CDNA: v_dot4_i32_i8 */
 #else
     return c + (int)(signed char)a * (int)(signed char)b + (int)(signed char)(a >> 8) * (int)(signed char)(b >> 8) +
            (int)(signed char)(a >> 16) * (int)(signed char)(b >> 16) + (int)(signed char)(a >> 24) * (int)(signed char)(b >> 24);
@@ -189,9 +206,15 @@ __device__ __forceinline__ bd_u32 bdi_neg(bd_u32 g, bd_u32 b4) { bd_u32 m = bdi_
  * the DRAM's bandwidth, an RTX PRO 4000); the values are the table's. */
 template <bd_u32 K0, bd_u32 K1, bd_u32 K2, bd_u32 K3>
 __device__ __forceinline__ int bdi_kv4t(bd_u32 w, int sh) {
-    const bd_u32 v = (w >> sh) & 0x0F0F0F0Fu, x = v & 0x07070707u, y = x | (x >> 4);
+    const bd_u32 v = (w >> sh) & 0x0F0F0F0Fu, x = v & 0x07070707u;
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_perm)
+    /* v_perm_b32 takes a byte a selector: x's bytes as they are */
+    const bd_u32 lo = __builtin_amdgcn_perm(K1, K0, x), hi = __builtin_amdgcn_perm(K3, K2, x);
+#else
+    const bd_u32 y = x | (x >> 4);
     const bd_u32 sel = __byte_perm(y, 0u, 0x0020u);   /* nibble i: index i's low three bits */
     const bd_u32 lo = __byte_perm(K0, K1, sel), hi = __byte_perm(K2, K3, sel);
+#endif
     const bd_u32 m = ((v >> 3) & 0x01010101u) * 0xFFu;   /* 0xFF in each byte whose index is 8 or more */
     return (int)((lo & ~m) | (hi & m));
 }
@@ -786,7 +809,8 @@ __device__ __forceinline__ bd_u32 bd_byte_of(const bd_u32 *b, int j) { return (b
  * where bd_dec16 and the f16 rounding after it took six (Qwen3.6 UD-Q4_K_M, a 1K-token
  * prompt on an RTX PRO 4000: the experts' gate and up 133 ms, 24 with no decode at all). The
  * same codes; the scale and the min rounded to f16 before the product, not after it. */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#if (!defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)) || (defined(COLI_GPU_HAS_WMMA) && COLI_GPU_HAS_WMMA)
+/* HIP too where the f16 tiles run there (backend_cuda.cu's HCG_BODY: a GPU with WMMA) */
 __device__ __forceinline__ bd_u32 bd_h2u(__half2 h) { return *reinterpret_cast<bd_u32 *>(&h); }
 __device__ __forceinline__ __half2 bd_u2h(bd_u32 u) { return *reinterpret_cast<__half2 *>(&u); }
 __device__ __forceinline__ void bd_codes_h(bd_u32 c4, __half2 off, __half2 s, __half2 m, bd_u32 *o) {
@@ -1029,7 +1053,18 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
 
 /* lanes a row: about six 32-weight steps each (an RTX PRO 4000, Q4_K 10240 x 2560 against
  * four and eight lanes: 53 -> 46 us for one row, chain_gemv_bd's measure) */
-__host__ __device__ inline int bd_lpr(int I) { int steps = I / 32, l = 1; while (l < 32 && l * 6 < steps) l *= 2; return l; }
+__host__ __device__ inline int bd_lpr(int I) {
+    int steps = I / 32, l = 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    /* an AMD GPU: a row of up to 32 steps over as many lanes as it has steps. Radeon 8060S (gfx1151), one row:
+     * Qwen3.8's hyper-connection up (Q8_0 10240 x 320, ten steps) 2 lanes a row 75 GB/s, 16 lanes 180; Q8_0
+     * 10240 x 640 78 -> 206, its shared expert's down (Q8_0 2560 x 640) 104 -> 134; ten experts in one launch
+     * Q8_0 2560 x 640 82 -> 217, IQ4_NL 2560 x 640 140 -> 167 (alone 88 -> 73) */
+    if (steps <= 32) { while (l < 32 && l < steps) l *= 2; return l; }
+#endif
+    while (l < 32 && l * 6 < steps) l *= 2;
+    return l;
+}
 /* the integer form's shared bytes for type T and nr rows of I inputs */
 __host__ __device__ inline size_t bd_gemv_i8_smem(int T, int I, int nr) { return (size_t)bd_tab_words(T) * 4 + bd_x_bytes(I, nr); }
 

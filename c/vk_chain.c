@@ -537,7 +537,24 @@ static VkPipeline coop_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
     if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
+/* coop_pipe at subgroups of sg: the 8-row matrix units' shaders (Intel's Arc: KC.core.coop_m8) */
+static VkPipeline coop_pipe_sg(VkShaderModule m, const VkSpecializationInfo *si, int sg) {
+    host_first();
+    if (!m || (sg != 64 && sg != 32)) return VK_NULL_HANDLE;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = si},
+        .layout = KC.pl};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return p;
+}
 /* COLI_VK_<name>=0 keeps a family of matrix-unit shaders off */
+static int g_fa_m8;   /* KC.mod_fa is chain_attn_flash_m8.spv (8-row matrix units): a prompt chunk's attention only */
 static int coop_on(const char *env) {
     const char *e = getenv(env);
     return (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) && !(e && *e == '0');
@@ -740,6 +757,11 @@ int vkc_init(void) {
     /* the attention core on the matrix units (vkc_attn_flash_rows): cooperative matrices at
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
+    else if (KC.core.coop_m8 == 32 || KC.core.coop_m8 == 16) {   /* 8 x 16 x 16 units: the same shader's two-half tiles */
+        KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash_m8.spv");
+        g_fa_m8 = KC.mod_fa != VK_NULL_HANDLE;   /* the prompt's only: a decode keeps its own attention (11 against 21 tok/s on an Arc B390) */
+        if (KC.mod_fa) fprintf(stderr, "[VK] chain: prompt attention on 8-row cooperative matrices (subgroups of %d)\n", KC.core.coop_m8);
+    }
     dsv4_init();
     hy4_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
@@ -1769,6 +1791,17 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
             VkSpecializationMapEntry me = {0, 0, 4};
             VkSpecializationInfo si = {1, &me, 4, &v};
             KC.bdgc[t] = coop_pipe(KC.mod_bdgc, &si);
+        } else if (KC.bd && KC.core.coop_m8 == 32 && kc_shared_limit() >= GEMM_BDC_SHARED) {
+            /* 8 x 16 x 16 units only (Intel's Arc): the same tiles as two 8-row halves (qmatmul_gemm_bdc_m8.spv), at
+             * subgroups of 32 (eight a workgroup, the patches' room); COLI_VK_CHAIN_GEMM_M8=0 the plain tiled GEMM */
+            const char *e = getenv("COLI_VK_CHAIN_GEMM_M8");
+            if (!(e && *e == '0')) {
+                if (!KC.mod_bdgc) KC.mod_bdgc = load_module(KC.core.spv_path, "qmatmul_gemm_bdc_m8.spv");
+                int32_t v = t;
+                VkSpecializationMapEntry me = {0, 0, 4};
+                VkSpecializationInfo si = {1, &me, 4, &v};
+                KC.bdgc[t] = coop_pipe_sg(KC.mod_bdgc, &si, 32);
+            }
         }
     }
     if (KC.bdgc[t]) return KC.bdgc[t];
@@ -2177,12 +2210,14 @@ static VkPipeline fa_pipe(int hd, int gq, int sub) {
     /* keys a block (64, 32 at head dim 256: its scores, P and K/V tiles in 28 KiB of shared
      * memory) and the subgroups that share a row tile's work (256 invocations, 4 row tiles);
      * a float16 cache's twin (KV16) */
-    int32_t sv[6] = {hd, gq, hd > 128 ? 32 : 64, 256 / KC.core.coop_sg / 4, g_kvh, sub};
+    const int fsg = KC.core.coop_sg ? KC.core.coop_sg : KC.core.coop_m8;   /* the m8 shader at its own subgroups */
+    /* keys a block: at subgroups of 16 four subgroups share a row tile, a key tile each (64 keys) */
+    int32_t sv[6] = {hd, gq, hd > 128 && fsg >= 32 ? 32 : 64, 256 / fsg / 4, g_kvh, sub};
     VkSpecializationMapEntry me[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {7, 16, 4}, {8, 20, 4}};
     VkSpecializationInfo si = {6, me, sizeof sv, sv};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
-        .requiredSubgroupSize = (uint32_t)KC.core.coop_sg};
+        .requiredSubgroupSize = (uint32_t)fsg};
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
                   .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
@@ -2320,11 +2355,14 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * Arc Pro B60 (Xe2, its cooperative matrices 8 rows tall: no flash module; an SR-IOV VF, Mesa
      * ANV 26.0.8, the chain on at subgroups of 16) decoded Qwen3.6 after a 16K prompt at 5.03
      * tok/s, chain_attn's 16 workgroups walking every position, and at 35.52 with =2 (32K: 2.71
-     * -> 33.88; after a short prompt 37.21 -> 38.00), its prompts as fast, the same answers */
+     * -> 33.88; after a short prompt 37.21 -> 38.00), its prompts as fast, the same answers. A device with
+     * 8-row matrix units (g_fa_m8: the prompt's chunks on chain_attn_flash_m8, f16) takes it too: an Arc B390
+     * (Qwen4 35B-A3B Q3_K, --ctx 131072, on battery) wrote 1000 tokens in 78.5 and 77.8 s, 12 tok/s at the end,
+     * chain_attn walking every position a head; split, 70.3 and 71.1 s, 15 tok/s at the end */
     int G = w->a.H / w->a.KVH, fsub = 1, fgq = fa_group(G, &fsub);
     if (!((KC.mod_fa || adec_knob() == 2) && vkc_attn_flash_rows() > 0 && !w->kv_pm && w->vd == w->a.hd &&
           w->a.hd % 64 == 0 && (!g_kvh || (w->a.k_off % 8 == 0 && w->a.v_off % 8 == 0)) &&
-          (!KC.mod_fa || fa_pipe(w->a.hd, fgq, fsub)))) return 0;
+          (!KC.mod_fa || g_fa_m8 || fa_pipe(w->a.hd, fgq, fsub)))) return 0;
     if (S < 1 || S > VKC_ATTN_DEC_ROWS || n < VKC_ATTN_DEC_MIN || w->a.pos_base + 1 < VKC_ATTN_DEC_MIN || !adec_pipe()) return 0;
     /* a KV head's query heads in one workgroup a block (mode 2), each K and V row read once
      * for them, four floats a load (the offsets whole vec4s). Its blocks' rule counts four
@@ -3343,7 +3381,7 @@ int vkc_prewarm(const VkcPrewarm *pw) {
     }
     /* a prompt chunk's attention on the matrix units (chain_attn_flash), launched on one row */
     int wsub = 1, wgq = pw->attn_gq > 0 ? fa_group(pw->attn_gq, &wsub) : 0;
-    if (ok && KC.mod_fa && pw->attn_hd > 0 && pw->attn_hd <= 256 && pw->attn_hd % 64 == 0 && pw->attn_gq > 0 && pw->attn_gq <= 16) {
+    if (ok && KC.mod_fa && !g_fa_m8 && pw->attn_hd > 0 && pw->attn_hd <= 256 && pw->attn_hd % 64 == 0 && pw->attn_gq > 0 && pw->attn_gq <= 16) {
         VkPipeline fp = fa_pipe(pw->attn_hd, wgq, wsub);
         if (fp) fo = vkc_buf((size_t)16 * 256 * 4, VKC_DEV);
         if (fo) {
@@ -3499,6 +3537,13 @@ static VkPipeline grp_pipe(int v, int t, int coop) {
             if (coop_on("COLI_VK_GRP_COOP")) {
                 if (!KC.mod_grpc[v]) KC.mod_grpc[v] = load_module(KC.core.spv_path, cfile[v]);
                 KC.grpc[v][t] = coop_pipe(KC.mod_grpc[v], &si);
+            } else if (KC.core.coop_m8 == 32) {   /* 8 x 16 x 16 units only (Intel's Arc): the two-half tiles, at subgroups of 32 */
+                static const char *mfile[2] = {"qmatmul_grp_bdc_m8.spv", "qmatmul_grp_gate_up_bdc_m8.spv"};
+                const char *e = getenv("COLI_VK_GRP_COOP");
+                if (!(e && *e == '0')) {
+                    if (!KC.mod_grpc[v]) KC.mod_grpc[v] = load_module(KC.core.spv_path, mfile[v]);
+                    KC.grpc[v][t] = coop_pipe_sg(KC.mod_grpc[v], &si, 32);
+                }
             }
         }
         return KC.grpc[v][t];
