@@ -123,6 +123,7 @@ static int g_bad;
 static GW mat(const Mat *m) {
     GW w = {0}; w.kind = m->kind; w.O = m->O; w.I = m->I;
     if (!m->O) return w;
+    if (m->kind != 4 && m->kind != 8 && m->kind != 32) { fprintf(stderr, "nemochonk metal: a matrix of kind %d, which these kernels do not read\n", m->kind); g_bad = 1; return w; }
     if (m->I % 8) { fprintf(stderr, "nemochonk metal: a matrix %d wide, not a multiple of 8\n", m->I); g_bad = 1; return w; }
     if (m->kind == 32) { w.qb = vecb(m->f, (size_t)m->O * m->I); return w; }
     const size_t qbytes = m->kind == 4 ? (size_t)m->O * m->I / 2 : (size_t)m->O * m->I;
@@ -576,6 +577,7 @@ static int ncm_init(NcModel *m, double cache_gb) {
             G->renorm = vecb(B->renorm, (size_t)m->lat);
             sh_max = fmax(sh_max, B->sw1.O);
             G->moe = g_nmoe++;
+            if (!B->ex[0].s1) { fprintf(stderr, "nemochonk metal: a GGUF's experts, which these kernels do not read\n"); g_bad = 1; }
         }
         g_out = mat(&m->out); g_norm = vecb(m->norm, (size_t)D);
         if (g_bad) return 1;

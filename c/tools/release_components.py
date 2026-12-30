@@ -9,7 +9,7 @@
     release_components.py index    --version 2.5.0 --dir dist
 
 engine: the engines built in --bin-dir (the release's list, those present), their Vulkan shaders, a Windows CUDA
-build's coli_cuda*.dll, a macOS build's libomp.dylib (the engines load it from there), the licences and engine-component.json (the SHA-256 and size of every file), packed as
+build's coli_cuda*.dll, a macOS build's libomp.dylib (the engines load it from there) and libnemochonk_metal.dylib, the licences and engine-component.json (the SHA-256 and size of every file), packed as
 colibri-engine-<version>-<platform>-<flavor>.tar.gz (.zip on Windows) with a sidecar <archive>.json: its entry in
 the index.
 
@@ -115,11 +115,13 @@ def cmd_engine(a):
         engine_package(a, group, exe, suffix=f"-{group[0]}" if a.split else "")
 
 
-def backend_dll(name, engines):
-    """Whether a Windows package of `engines` carries the backend library `name` built beside them: nemochonk's
-    kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll, or coli_hip.dll in a Windows
-    ROCm package (HIP_DLL=1)."""
-    if not name.endswith(".dll"):
+def backend_lib(name, engines, platform):
+    """Whether a package of `engines` for `platform` carries the backend library `name` built beside them. Windows:
+    nemochonk's kernels are its own (nemochonk_cuda.dll), the other engines load coli_cuda*.dll, or coli_hip.dll in a
+    Windows ROCm package (HIP_DLL=1). macOS: nemochonk's Apple GPU path, libnemochonk_metal.dylib (nc_gpu_load)."""
+    if platform.startswith("macos"):
+        return name == "libnemochonk_metal.dylib" and "nemochonk" in engines
+    if not is_windows(platform) or not name.endswith(".dll"):
         return False
     if name.startswith("nemochonk_cuda"):
         return "nemochonk" in engines
@@ -182,7 +184,7 @@ def engine_package(a, engines, exe, suffix=""):
         for f in sorted(spv):
             shutil.copy2(os.path.join(shaders, f), os.path.join(top, "shaders", f))
     for f in sorted(os.listdir(a.bin_dir)):
-        if is_windows(a.platform) and backend_dll(f, engines):
+        if backend_lib(f, engines, a.platform):
             shutil.copy2(os.path.join(a.bin_dir, f), os.path.join(top, f))
     for extra in a.extra or ():   # beside the engines: a Windows CUDA build's cudart64_*.dll
         if not os.path.isfile(extra):

@@ -156,9 +156,22 @@ and copy `cudart64_12.dll` from the toolkit's `bin` folder beside them. The libr
 OpenMP, as `coli_cuda.dll`: the experts it stages for the card are copied on one thread. A
 library that is there but does not load is named with what it needs.
 
+## On a Mac
+
+The release's macOS engine package carries `libnemochonk_metal.dylib` beside `nemochonk` (built with
+`NC_GPU_DLL=1`, as `make nemochonk NC_GPU_DLL=1 && make libnemochonk_metal.dylib` does): served, the
+engine runs the decode and the prompt on the Apple GPU, the experts read in place from the container's
+mapping. `COLI_METAL=0` keeps the CPU, and so does a Mac whose GPU the library cannot open.
+
+Only the engine's own container (the Mistral release converted with `tools/convert_nemochonk_int4.py`): the
+library's kernels read its MXFP4 experts, not a GGUF's ggml rows, so a GGUF runs on the CPU there, with
+one line saying so. Measured on a Mac VM (Apple M6 Virtual, 12 vCPU, 24 GB, the experts read from the
+disk): 24 tokens after a short prompt at 19.7 tok/s on the GPU, 3.5 on its CPU; 15-19 tok/s with a warm
+cache in chat.
+
 ## Not yet
 
-- No Vulkan or Metal path.
+- No Vulkan path; on a Mac, no Metal path for a GGUF.
 - The MTP head runs on the card (`NC_MTP=1`) and gives the same text, but it was not faster on
   the machines measured, so it is off.
 

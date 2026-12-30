@@ -516,7 +516,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_LOOKUP_DRAFTS", CE_INT, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_LOOKUP_FORCE", CE_STR, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_MAP_EXPERTS", CE_BOOL, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_ERGO, 0, NULL},
-    {"COLI_METAL", CE_INT, CE_COLIBRI | CE_GLM53 | CE_INKLING | CE_OLMOE | CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_METAL", CE_INT, CE_COLIBRI | CE_GLM53 | CE_INKLING | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_NEMOCHONK, 0, NULL},
     {"COLI_METAL_GEMM_MIN",              CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_METAL_MOE_EXACT",             CE_BOOL  , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_METAL_PREFILL",               CE_INT   , CE_COLIBRI                                      , 0             , NULL},
