@@ -1422,13 +1422,15 @@ memInfo.free:                     23.50 GB (97%)
         # cpuset (team_cpu_count). The plan's team is that default too: 48 cores
         # under a cpu.max of 7.65 CPUs plan 7 threads, and the count of cores stays
         # the hardware's.
-        def planned(quota, allowed, **named):
+        # A single socket can have several NUMA nodes. Fix both parts of the
+        # fixture so a real host topology cannot change the profile under test.
+        def planned(quota, allowed, memory_nodes=1, **named):
             with mock.patch("resource_plan.physical_cpu_count", return_value=48), \
                  mock.patch("resource_plan.performance_core_count", return_value=None), \
                  mock.patch("resource_plan.cgroup_cpu_quota", return_value=quota), \
                  mock.patch("resource_plan.allowed_cpu_count", return_value=allowed):
                 plan = build_plan(self.model, available_memory=16 * GB, available_disk=1,
-                                  gpus=[], cpu_sockets=1, **named)
+                                  gpus=[], cpu_sockets=1, memory_nodes=memory_nodes, **named)
                 return plan["cpu"], environment_for_plan(plan)["OMP_NUM_THREADS"], team_cpu_count()
         cpu, threads, launcher_default = planned(7.65, None)
         self.assertEqual((cpu["physical_cores"], cpu["team_threads"], cpu.get("limit_threads")), (48, 7, 7))
@@ -1442,6 +1444,8 @@ memInfo.free:                     23.50 GB (97%)
                      "thread_policy": "physical-cores"}
         for quota, allowed in ((None, None), (64.0, None), (None, 96)):
             self.assertEqual(planned(quota, allowed)[0], unlimited, (quota, allowed))
+        self.assertEqual(planned(None, None, memory_nodes=2)[0],
+                         dict(unlimited, memory_nodes=2))
         # a caller that names the cores is not probed, as for the performance cores
         self.assertEqual(planned(7.65, 8, physical_cpus=48)[0], unlimited)
 
