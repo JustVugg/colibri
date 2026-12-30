@@ -99,6 +99,47 @@ static int mgcc_logits_softcap(CcBuf *x, size_t off, long n) {
 
 static int g_mgcc_chain; /* COLI_CUDA_CHAIN=1 asked for it and the chain's ops are up */
 
+/* ---- DFlash-2 integration point (gap G3): per-target-layer INPUT taps ----------------------
+ * The DFlash-2 drafter (c/dflash_cuda.h, df_tap/df_ctx) needs the target's hidden-state
+ * rows at its target_layers. target_layers from the GGUF dflash.* namespace are INPUT
+ * indices -- use as-is (no +1; llama.cpp's +1 is for HF's output-recorded convention,
+ * Colibri's df_tap taps INPUT rows). Runtime wiring (df_tap/df_ctx lifecycle, device-lost
+ * recovery) lands with the GPU-host DFlash track; this scaffolding only records WHERE the
+ * input rows are, per layer, when taps are enabled. Default state: DISABLED -- with
+ * g_mgcc_taps_on 0 the per-layer check is one predictable branch and nothing is recorded,
+ * zero behavior change to the chain's ops. */
+typedef struct {
+    CcBuf *x;   /* the residual-stream buffer the input row lives in */
+    size_t off; /* byte offset of the row within x */
+    int row;    /* the row's absolute position (the decode row index) */
+    int D;      /* the row's width in floats */
+} mgcc_tap;
+
+static int g_mgcc_taps_on;                        /* mgcc_taps_enable(1, ...) turned taps on */
+static int g_mgcc_tap_layers[MGCC_LAYERS];        /* the target layers, as the GGUF lists them */
+static int g_mgcc_tap_n;                          /* how many of them */
+static mgcc_tap g_mgcc_taps[MGCC_LAYERS];         /* what the last forward recorded, in layer order */
+static int g_mgcc_taps_hit;                       /* entries in g_mgcc_taps written so far */
+
+/* Register (on 1) or clear (on 0) the taps. target_layers: n layer indices, each in
+ * [0, MGCC_LAYERS); n <= MGCC_LAYERS required. 1 registered, 0 refused (nothing changed). */
+static int mgcc_taps_enable(int on, const int *target_layers, int n) {
+    if (n < 0 || n > MGCC_LAYERS) return 0;
+    if (on) {
+        if (!target_layers) return 0;
+        for (int i = 0; i < n; i++)
+            if (target_layers[i] < 0 || target_layers[i] >= MGCC_LAYERS) return 0;
+        for (int i = 0; i < n; i++) g_mgcc_tap_layers[i] = target_layers[i];
+    }
+    g_mgcc_tap_n = on ? n : 0;
+    g_mgcc_taps_on = on;
+    return 1;
+}
+
+/* What the last mgcc_forward recorded: the tap count (0 when taps are off or no target
+ * layer ran). The future DFlash runtime reads this to feed df_tap/df_ctx. */
+static int mgcc_taps_recorded(void) { return g_mgcc_taps_hit; }
+
 /* ---- the chain's state (D1d) ---------------------------------------------------------------- */
 
 /* One layer's matrices on the card, in the file's own Q4_K blocks (fmt 100 + ggml
@@ -247,6 +288,25 @@ static void mgcc_startup(mg_ctx *x) {
         fprintf(stderr, "[chain] muse_glimmer: a geometry its kernels do not take; the CPU forward\n");
         return;
     }
+    /* the runtime geometry must be the model's: the device KV mirror and the region
+     * copies are sized from the MGCC_* constants, while the ops take the loaded
+     * c->heads/c->kv_heads/c->head_dim/c->window -- a mismatch (a crafted GGUF with
+     * kv_heads > 2 or window != 2048) would read the mirror out of bounds or desync
+     * the ring slot (audit M2). Refuse before any device allocation. */
+    const mg_config *c = &x->cfg;
+    const char *gwhy = NULL;
+    if (c->heads != MGCC_Q_HEADS) gwhy = "heads";
+    else if (c->kv_heads != MGCC_KV_HEADS) gwhy = "kv_heads";
+    else if (c->head_dim != MGCC_HEAD_DIM) gwhy = "head_dim";
+    else if (c->hidden != MGCC_HIDDEN) gwhy = "hidden";
+    else if (c->window != MGCC_SWA_WINDOW) gwhy = "window";
+    if (gwhy) {
+        fprintf(stderr,
+                "[chain] muse_glimmer: the model's %s is not the chain's fixed geometry; COLI_CUDA_CHAIN is "
+                "disabled, the CPU forward runs\n",
+                gwhy);
+        return;
+    }
     g_mgcc_chain = mgcc_setup(x);
 }
 
@@ -296,6 +356,20 @@ static int mgcc_layer(MGCC *ch, mg_ctx *x, int i, int pos) {
     const int D = c->hidden, HD = c->head_dim, QD = c->heads * HD, KD = c->kv_heads * HD;
     const int inter = c->inter, swa = mgcc_is_swa(i);
     const float eps = c->eps, peps = c->post_eps;
+    /* DFlash-2 tap point (gap G3): this layer's INPUT hidden state is the residual row
+     * in ch->x (offset 0, the decode row at `pos`). Recorded when taps are enabled;
+     * inert otherwise (one predictable branch, nothing written). */
+    if (g_mgcc_taps_on) {
+        for (int t = 0; t < g_mgcc_tap_n; t++)
+            if (g_mgcc_tap_layers[t] == i) {
+                g_mgcc_taps[g_mgcc_taps_hit].x = ch->x;
+                g_mgcc_taps[g_mgcc_taps_hit].off = 0;
+                g_mgcc_taps[g_mgcc_taps_hit].row = pos;
+                g_mgcc_taps[g_mgcc_taps_hit].D = D;
+                g_mgcc_taps_hit++;
+                break;
+            }
+    }
     /* attn_norm: h = nrm(x), plain weights (flags 0) */
     CcNorm na = {1, D, 1, 0, D, D, 0, D, D, (int)ch->o_attn[i], 0, 0, eps, 1.f};
     if (!cc_norm(ch->x, ch->prm, ch->nrm, &na)) return 0;
@@ -418,6 +492,7 @@ static int mgcc_forward(mg_ctx *x, int pos) {
     if (!cc_ready()) return 0;
     const int D = x->cfg.hidden;
     if (!cc_begin() || !cc_write(ch->x, 0, x->xb + (size_t)pos * D, (size_t)D * sizeof(float))) goto lost;
+    g_mgcc_taps_hit = 0; /* the DFlash-2 tap record starts fresh each forward */
     for (int i = 0; i < MGCC_LAYERS; i++)
         if (!mgcc_layer(ch, x, i, pos)) goto lost;
     if (!cc_submit(1)) goto lost;
