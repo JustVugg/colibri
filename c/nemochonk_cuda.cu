@@ -73,6 +73,7 @@ static NcHost g_host;
 #define nc_cpu_expert(...) g_host.expert(__VA_ARGS__)
 #define nc_cpu_expert_rows(...) g_host.expert_rows(__VA_ARGS__)
 #define nc_cpu_expert_mx(...) g_host.expert_mx(__VA_ARGS__)
+#define nc_cpu_experts(...) g_host.experts(__VA_ARGS__)
 #endif
 
 /* a kernel's dynamic shared memory past the default 48 KB (CUDA's opt-in). HIP has no such opt-in: the dynamic share is
@@ -2121,7 +2122,8 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             }
         }
         if (ncpu) {   /* while the card runs its picks and copies */
-            for (int i = 0; i < ncpu; i++) nc_cpu_expert(m, &B->ex[ids[on_cpu[i]]], D.h_lat, D.h_O + (size_t)i * m->lat);
+            const Expert *xs[KMAX]; for (int i = 0; i < ncpu; i++) xs[i] = &B->ex[ids[on_cpu[i]]];
+            nc_cpu_experts(m, xs, ncpu, D.h_lat, D.h_O);
             for (int i = 0; i < ncpu; i++) CK(cudaMemcpyAsync(D.O + (size_t)on_cpu[i] * m->lat, D.h_O + (size_t)i * m->lat, (size_t)m->lat * 4, cudaMemcpyHostToDevice, D.st));
         }
         nc_promote(m, bi, ids, on_cpu, ncpu);
@@ -2309,7 +2311,8 @@ static void experts_step(NcModel *m, int bi, int T) {
     for (int t = 0; t < T; t++) {
         TokE &e = E[t]; TokB &tb = TB[t];
         if (e.ncpu) {
-            for (int i = 0; i < e.ncpu; i++) nc_cpu_expert(m, &B->ex[e.ids[e.on_cpu[i]]], tb.h_lat, tb.h_O + (size_t)i * m->lat);
+            const Expert *xs[KMAX]; for (int i = 0; i < e.ncpu; i++) xs[i] = &B->ex[e.ids[e.on_cpu[i]]];
+            nc_cpu_experts(m, xs, e.ncpu, tb.h_lat, tb.h_O);
             for (int i = 0; i < e.ncpu; i++) CK(cudaMemcpyAsync(tb.O + (size_t)e.on_cpu[i] * m->lat, tb.h_O + (size_t)i * m->lat, (size_t)m->lat * 4, cudaMemcpyHostToDevice, D.st));
         }
         k_ex_tail<<<1, 768, 0, D.st>>>(tb.O, e.tw, d->renorm, tb.lat2, m->lat, m->topk, m->eps);
@@ -3624,7 +3627,7 @@ extern "C" void nc_cuda_stats(char *out, int n) {
 #define NC_EXPORT __attribute__((visibility("default")))
 #endif
 extern "C" NC_EXPORT int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
-    if (abi != NC_GPU_ABI || !host || !host->expert || !host->expert_rows || !gpu) return 0;
+    if (abi != NC_GPU_ABI || !host || !host->expert || !host->expert_rows || !host->experts || !gpu) return 0;
     g_host = *host;
     gpu->init = nc_cuda_init; gpu->forward = nc_cuda_forward; gpu->stats = nc_cuda_stats; gpu->forward_t = nc_cuda_forward_t;
     gpu->keep = nc_cuda_keep; gpu->mtp = nc_cuda_mtp; gpu->state = nc_cuda_state; gpu->prefill = nc_cuda_prefill;
