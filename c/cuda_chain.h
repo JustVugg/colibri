@@ -949,6 +949,19 @@ typedef struct ColiCudaChainOps {
      * launched: the ew and matmul_hcmix_r then) */
     int  (*matmul_hcmix_lo)(ColiCudaTensor *t, CcBuf *x, CcBuf *R, size_t R_off, int R_row, CcBuf *r, CcBuf *w, size_t w_off, float post,
                             int add1, CcBuf *y, int n, int H, int C, float fc);
+    /* moe_merge (CUDA, 2026-12-29): a decode step's layout (S up to CC_MOE_FRAME_ROWS, no lay_S): each slot whose
+     * expert tab holds takes its row of down's output from rem (slot j's at float j*D: another card's parts 1, copied
+     * here by peer_put) into hid at the slot's place, where this card's parts 2 then reads it with a table that holds
+     * both cards' experts: one card's sum of the same rows, so its bits. 1 done, 0 a failure (nothing launched). */
+    int  (*moe_merge)(CcBuf *tab, CcBuf *ids, CcBuf *rem, CcBuf *hid, const CcMoe *p);
+    /* A prompt chunk's (S > CC_MOE_FRAME_ROWS, the slots sorted by expert; not the tiled int4 path) on more than one card,
+     * CUDA's (2026-12-29). moe_rows_out: this card's slots' rows of down's output, as parts 1 left them in hid, into out in
+     * slot order (slot j's at float j*D), for peer_put to the card that sums them. moe_join_peers: that card's parts 2
+     * with the other cards' rows: y[s] = the host's row (h_off >= 0, hy) or 0, then every slot in rank order, w * its row:
+     * this card's from hid, else from rem[q] of the first of the np other cards whose table tabp[q] (its entries as
+     * flags, on this card) holds the slot's expert; one card's sum of the same rows, so its bits. 1 done, 0 a failure. */
+    int  (*moe_rows_out)(CcBuf *hid, CcBuf *out, const CcMoe *p);
+    int  (*moe_join_peers)(CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *const *tabp, CcBuf *const *rem, int np, CcBuf *y, CcBuf *hy, const CcMoe *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1495,6 +1508,34 @@ static inline int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err)
 }
 static inline int cc_moe_put(CcBuf *tab, CcBuf *ids, CcBuf *hid, CcBuf *dst, const CcMoe *p, CcBuf *flag, size_t word, unsigned v) {
     return cc_peer_ready() ? cc_ops()->moe_put(tab, ids, hid, dst, p, flag, word, v) : 0;
+}
+/* a card's copies to another card and its waits for them (peer_ok, peer_put, peer_wait) and moe_merge: a decode step's
+ * experts on more than one card with the sum on one (CUDA's: copies and events, no stores from a kernel) */
+static inline int cc_peer_copy_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, moe_merge) + sizeof t->moe_merge && t->peer_ok && t->peer_put &&
+           t->peer_wait && t->moe_merge && cc_moe_ready();
+}
+static inline int cc_peer_copy_ok(int other) { return cc_peer_copy_ready() ? cc_ops()->peer_ok(other) : 0; }
+static inline int cc_peer_copy(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, unsigned v) {
+    return cc_peer_copy_ready() ? cc_ops()->peer_put(seg, n, flag, word, v) : 0;
+}
+static inline int cc_peer_after(CcBuf *flag, size_t word, unsigned v) {
+    return cc_peer_copy_ready() ? cc_ops()->peer_wait(flag, word, v, NULL) : 0;
+}
+static inline int cc_moe_merge(CcBuf *tab, CcBuf *ids, CcBuf *rem, CcBuf *hid, const CcMoe *p) {
+    return cc_peer_copy_ready() ? cc_ops()->moe_merge(tab, ids, rem, hid, p) : 0;
+}
+/* a prompt chunk's experts on more than one card too (moe_rows_out, moe_join_peers) */
+static inline int cc_peer_chunk_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_peer_copy_ready() && t->size >= offsetof(ColiCudaChainOps, moe_join_peers) + sizeof t->moe_join_peers && t->moe_rows_out &&
+           t->moe_join_peers;
+}
+static inline int cc_moe_rows_out(CcBuf *hid, CcBuf *out, const CcMoe *p) { return cc_peer_chunk_ready() ? cc_ops()->moe_rows_out(hid, out, p) : 0; }
+static inline int cc_moe_join_peers(CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *const *tabp, CcBuf *const *rem, int np, CcBuf *y, CcBuf *hy,
+                                    const CcMoe *p) {
+    return cc_peer_chunk_ready() ? cc_ops()->moe_join_peers(ids, w, hid, tabp, rem, np, y, hy, p) : 0;
 }
 /* a prompt chunk's experts split too (moe_put's slot order, moe_join): 0 from a backend without moe_join */
 static inline int cc_moe_join_ready(void) {
