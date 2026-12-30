@@ -42,6 +42,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `reasoning_effort: "minimal"` turns thinking off on the templates whose thinking is only on or off (Qwen3.6, LFM3,
   MiMo-V2.6, Ergo). It turned it on at full length: LFM3-VL-2B with 120 tokens thought through all of them and
   answered nothing.
+- **Windows: a download no longer stops at "unable to get local issuer certificate".** (#3673) The Python that
+  runs colibri trusts only the roots already in Windows' store, and Windows adds a root only when something that
+  verifies through Windows asks for it: huggingface.co, whose chain ends in Amazon's roots, failed on a machine
+  that had never asked for them, while GitHub, whose root the install script had already brought in through
+  PowerShell, went through. On that error colibri now asks Windows' own chain builder, which fetches what the
+  store lacks; only when the chain ends in a root Windows trusts is the request tried again, with that chain.
 - **`--gpu none` turns Metal off too.** (#3668) A Metal build of qwen36 or qwen38 runs on the Apple GPU unless
   `COLI_METAL=0`, and `--gpu none` set only `COLI_CUDA=0` and `COLI_VULKAN=0`, so a `COLI_METAL=1` left in the
   environment kept the GPU. The server's implicit expert cache plan also reads the engine's environment now, not

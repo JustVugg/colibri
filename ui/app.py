@@ -1035,6 +1035,8 @@ def start(on_server=None, current=None):
     moved it, and current(): where it goes now. The machine is read at once, in the background."""
     global ON_SERVER, CURRENT
     ON_SERVER, CURRENT = on_server, current
+    import win_roots
+    win_roots.install()   # Windows: a root the store lacks, asked of Windows (#3673)
     _write_owned()   # a model the window started stays on when the settings say so
     machine()
 

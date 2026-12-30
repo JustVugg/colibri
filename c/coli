@@ -5463,6 +5463,9 @@ def parse_cli_args(argv=None, ap=None):
 
 
 def main():
+    if sys.platform == "win32":   # a root certificate the store lacks, asked of Windows (#3673)
+        import win_roots
+        win_roots.install()
     # `coli gateway ...`: every option after the word is ollama_gateway.py's (--port, --model
     # NAME=PATH, --help), so it does not go through this parser; argparse's REMAINDER would
     # still read a leading --port as one of coli's own options.
