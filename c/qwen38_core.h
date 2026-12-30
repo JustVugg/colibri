@@ -5452,8 +5452,8 @@ static void q38_tier_start(Model *m,int cap) {
          * COLI_CUDA_EXACT_SLOTS=1: there too, =0: the largest's for all */
         { const char *xs=getenv("COLI_CUDA_EXACT_SLOTS"); qt_gguf_exact_slots(xs&&*xs ? *xs!='0' : q38cc_env_on()); }
 #ifdef COLI_SYCL
-        extern int coli_sycl_peer_pair(int, int);
-        qt_q38_split_offer(q38cc_env_on() ? coli_sycl_peer_pair : NULL);
+        extern int coli_sycl_q38_split_pair(int, int);
+        qt_q38_split_offer(q38cc_env_on() ? coli_sycl_q38_split_pair : NULL);
 #endif
         const int opened=ok&&qt_init_gguf(L,c->experts,c->hidden,c->inter,cap,c->topk,tg,td,bg,bd,1);
 #ifdef COLI_SYCL

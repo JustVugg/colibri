@@ -1208,8 +1208,10 @@ above do not describe the SYCL path.
 Select exactly two devices in order. With `COLI_SYCL_PEER_CONTEXT=1`,
 the backend must open both in a shared Level Zero context with peer access
 in both directions. The current backend restricts this to eligible Arc Pro
-B60 pairs. Use automatic placement. The trunk must fit on the first
-selected card and both expert shares must fit their respective arenas.
+B60 pairs. Both must report free memory directly. A backend estimate
+cannot account for other applications and disables this split. Use
+automatic placement. The trunk must fit on the first selected card and
+both expert shares must fit their respective arenas.
 
 | Environment setting | Expert placement |
 | --- | --- |

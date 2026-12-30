@@ -1227,7 +1227,7 @@ static const char *q38_split_plan(int selected, int known){
         return "peer dispatch or copies disabled";
     if(selected!=2 || G.ndev!=2 || G.dev[0]==G.dev[1] || !known ||
        !ctx || strcmp(ctx,"1") || !q38_pair(G.dev[0],G.dev[1]))
-        return "need two distinct devices with known budgets in one peer context";
+        return "need two distinct devices reporting free memory in one peer context";
     if(!G_trunk_together || !G_offer_n || !qt_place_is_auto() || G_home_layer || G_trunk_only ||
        G.wfmt!=QT_GGUF || !G_aslot || G.exp_bytes!=G_aslot)
         return "need automatic GGUF placement with arenas";
@@ -1401,7 +1401,8 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     /* Two cards for an engine's chain that splits its routed experts between them (qt_peer_context_want):
      * their kernels store into each other's memory, which needs one context for both, asked for before the
      * devices open. Unset COLI_SYCL_PEER_CONTEXT only: an explicit 0 keeps a context a card. */
-    if(G_peer_want && G.ndev==2 && !getenv("COLI_SYCL_PEER_CONTEXT")) setenv("COLI_SYCL_PEER_CONTEXT","1",1);
+    /* Qwen38 requires an explicit context request. */
+    if(!q38_pair && G_peer_want && G.ndev==2 && !getenv("COLI_SYCL_PEER_CONTEXT")) setenv("COLI_SYCL_PEER_CONTEXT","1",1);
 #endif
     qt_affmask aff; qt_aff_get(&aff); qt_aff_widen(&aff);   /* CUDA's threads are born here */
 #ifdef COLI_SYCL

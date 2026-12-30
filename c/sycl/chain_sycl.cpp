@@ -75,6 +75,7 @@ struct CcSync {
      * receiving stream consumes this ticket exactly once, in peer_after. */
     sycl::event incoming;
     CcBuf *incoming_flag = nullptr;
+    bool incoming_complete = false;  /* a submitted prefix only needs draining */
     sycl::event ev;                       /* the frame's end (cc_submit) */
     sycl::event ev_fetched, ev_free;      /* staging (cc_fetch): the copies' and the buffer's last reader's */
     sycl::event up_ev[CC_UP_MARKS];       /* host_up: the copies' marks, a ring on the copy queue */
@@ -2371,7 +2372,10 @@ static void cc_free(CcBuf *b) {
             // A step can end between a peer copy and the receiving queue's wait.
             if (c->sy->incoming_flag) {
                 c->sy->incoming.wait_and_throw();
-                if (b == c->sy->incoming_flag) c->sy->incoming_flag = nullptr;
+                if (b == c->sy->incoming_flag) {
+                    c->sy->incoming_flag = nullptr;
+                    c->sy->incoming_complete = false;
+                }
             }
             c->stream->wait_and_throw();
             if (coli_sycl_usable(c->device)) c->cs->wait_and_throw();
@@ -4547,6 +4551,7 @@ static int cc_peer_rows(CcCtx *c, const CcPeerSeg *seg, int n, CcBuf *flag) {
             s.soff > s.src->bytes / 4 || s.n > s.src->bytes / 4 - s.soff ||
             s.doff > s.dst->bytes / 4 || s.n > s.dst->bytes / 4 - s.doff) return 0;
     }
+    dst->sy->incoming_complete = false;
     if (!cc_try(c, "peer rows", [&] {
             auto ready = dst->stream->ext_oneapi_submit_barrier();
             for (int i = 0; i < n; ++i) {
@@ -4557,14 +4562,16 @@ static int cc_peer_rows(CcCtx *c, const CcPeerSeg *seg, int n, CcBuf *flag) {
                 coli_sycl_fprof_ev(done);
             }
         })) return 0;
-    return launched(c, "peer rows");
+    dst->sy->incoming_complete = launched(c, "peer rows");
+    return dst->sy->incoming_complete;
 }
 static int cc_peer_after_rows(CcCtx *c, CcBuf *flag) {
-    if (!c || !flag || c->sy->incoming_flag != flag) return 0;
+    if (!c || !flag || c->sy->incoming_flag != flag || !c->sy->incoming_complete) return 0;
     if (!cc_try(c, "peer after rows", [&] {
             coli_sycl_fprof_ev(c->stream->ext_oneapi_submit_barrier({c->sy->incoming}));
         })) return 0;
     c->sy->incoming_flag = nullptr;
+    c->sy->incoming_complete = false;
     return launched(c, "peer after rows");
 }
 
@@ -4598,7 +4605,7 @@ static int cc_peer_put(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, un
 }
 static int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err) {
     CcCtx *c = live();
-    if (!v && !err) return !word && cc_peer_after_rows(c, flag);
+    if (!v) return !err && !word && cc_peer_after_rows(c, flag);
     if (!c || !flag || flag->kind != CC_DEV || flag->dev != c->device || (word + 1) * 4 > flag->bytes ||
         !err || err->kind != CC_DOWN || err->bytes < 4) return 0;
     unsigned *f = (unsigned *)flag->d + word, *e = (unsigned *)err->d;

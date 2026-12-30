@@ -1258,7 +1258,8 @@ static void two_cards(int a, int b) {
                  T->write(ia, io, idv[q].data(), slots * 4) && T->write(wa, io, wsv[q].data(), slots * 4) &&
                  T->peer_put(send, 2, flb, 0, 0) && !T->peer_put(send, 2, flb, 0, 0);
             T->device(b);
-            ok = ok && !T->peer_wait(fla, 0, 0, nullptr) && T->peer_wait(flb, 0, 0, nullptr) &&
+            ok = ok && !T->peer_wait(fla, 0, 0, nullptr) && !T->peer_wait(flb, 0, 0, eb) &&
+                 !T->peer_wait(flb, 1, 0, nullptr) && T->peer_wait(flb, 0, 0, nullptr) &&
                  !T->peer_wait(flb, 0, 0, nullptr) && T->moe(t1b, xb, ib, nullptr, hidb, nullptr, nullptr, &peer) &&
                  T->peer_put(&back, 1, fla, 0, 0);
             T->device(a);

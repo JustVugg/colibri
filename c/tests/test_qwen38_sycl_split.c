@@ -59,6 +59,7 @@ int main(void){
     unsetenv("HEAT_FILE"); unsetenv("QT_HOME"); unsetenv("COLI_CUDA_P2P");
     unsetenv("QT_FAIL_INIT_LATE");
     unsetenv("COLI_SYCL_CHAIN_SPLIT"); unsetenv("COLI_SYCL_CHAIN_SPLIT_REST");
+    unsetenv("COLI_SYCL_CHAIN_PEER"); unsetenv("COLI_SYCL_CHAIN_PEER_COPY"); unsetenv("COLI_SYCL_P2P");
     setenv("COLI_CUDA_HEADROOM_MB","512",1);
     qt_trunk_offer("chain",0,TRUNK);
     trial("default",10,0);
@@ -73,6 +74,12 @@ int main(void){
     setenv("COLI_CUDA_CHAIN_PEER","0",1); trial("peer disabled",10,0);
     unsetenv("COLI_CUDA_CHAIN_PEER");
     connected=0; trial("not in a shared context",9,0); connected=1;
+    unsetenv("COLI_SYCL_PEER_CONTEXT");
+    trial("context unset",9,0);
+    qt_peer_context_want(1);
+    trial("context must be explicit even after a Qwen36 request",9,0);
+    check(getenv("COLI_SYCL_PEER_CONTEXT")==NULL,"no inherited automatic context");
+    qt_peer_context_want(0);
     setenv("COLI_SYCL_PEER_CONTEXT","0",1); trial("context off",9,0);
     setenv("COLI_SYCL_PEER_CONTEXT","1",1);
     setenv("COLI_CUDA_CHAIN_PEER_COPY","0",1); trial("copy off",9,0);
