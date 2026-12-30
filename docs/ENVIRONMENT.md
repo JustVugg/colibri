@@ -1440,6 +1440,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NCM_DUMP_POS` | 0 | macOS: the position `NCM_DUMP` writes. |
 | `NC_PF_LOG` | off | Set: the prompt's streaming counters and waits on stderr. |
 | `NC_NO_WARM` | off | Set: no warm start (the experts of the usage history are not loaded on the card at start). |
+| `NC_PF_WARM` | 1 with `--cuda` | At load: a 128-token prompt and one step run, then the state cleared, so the first request finds the card's kernels loaded, the prompt's buffers made and the step's graphs captured (RTX 5090, a 512-token prompt's first token 117-130 -> 87-88 ms, the same bits). Its experts count in the usage history. 0: not. |
 | `NC_NO_USAGE_SAVE` | off | Set: the experts' usage history is not written (after each request when serving, else at exit). |
 | `NC_SCREEN` | 1 | The output head screened with a 4-bit copy, the best rows then computed exactly. 0: the int8 head on every row. |
 | `NC_SCREEN_CHECK` | off | Tests: the screen's picks checked against the full head. |

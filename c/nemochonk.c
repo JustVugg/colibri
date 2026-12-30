@@ -1399,6 +1399,20 @@ int main(int argc, char **argv) {
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
+#ifdef NC_CUDA
+    {   /* (NC_PF_WARM) a 128-token prompt and one step at load, the state then cleared: the first request finds the
+         * card's kernels loaded, the prompt's buffers made and the step's graphs captured, as a server's second does */
+        const char *e = getenv("NC_PF_WARM");
+        if (cuda && !(e && *e == '0') && M.ctx >= 256 && !(getenv("NC_PREFILL") && !atoi(getenv("NC_PREFILL")))) {
+            const double t0 = now(); int wt[129], b[16]; float v[16];
+            for (int i = 0; i < 129; i++) wt[i] = 1000 + (i * 37) % 4096;
+            nc_cuda_prefill(&M, wt, 128);
+            step(cuda, wt[128], NULL, top, b, v);
+            state_op(cuda, 0); M.pos = 0;
+            fprintf(stderr, "nemochonk: the prompt's path warmed in %.0f ms (NC_PF_WARM=0: not)\n", (now() - t0) * 1e3);
+        }
+    }
+#endif
     if (mtp_depth > 0) {   /* --mtp-check D: the head's D drafts at every position against the tokens that follow (CPU) */
         if (cuda) { fprintf(stderr, "nemochonk: --mtp-check runs on the CPU only\n"); return 2; }
         mtp_load();
