@@ -395,6 +395,46 @@ The document's 16-token answer is the same in all of them. A short prompt's answ
 word at a near tie, as the tiles sum in another order than the tier's GEMMs (on UD-Q4_K_XL the code
 answer on CUDA now matches the Vulkan one, which it did not before).
 
+**Two cards on CUDA.** `coli run --gpu 0,1` gives the engine its card (`GPU_DEV`, the first index)
+and the expert tier a second one (`COLI_VK_DEV2`, the second index). The tier then holds the experts
+the first card has no room for on the second card. Where the first card holds every expert, the tier
+says so and stays on one card.
+
+The dense chain used to keep every routed expert out of the frame once the tier had a second card.
+The tier then handed most of the second card's rows to the CPU: 34 rows went to that card in a
+256-token answer. Now the chain runs the second card's experts there, in the frame:
+
+- the chain's card copies the layer's rows and routes to the second card;
+- the second card runs its experts with its own table, the NVFP4 scales included;
+- it copies their rows of down's output back. A prompt chunk's rows are put in slot order first.
+- the chain's card sums every slot in rank order. A decode step uses `cc_moe_merge`, then the join with
+  both cards' table. A chunk uses `cc_moe_join_peers`.
+
+It is one card's sum of the same rows, so one card's bits. The copies between the cards are no graph's,
+so the chain runs its steps one by one there (`INK2_CC_GRAPH`). On one card that costs 29.0 -> 28.1
+tok/s. `COLI_CUDA_CHAIN_PEER=0` keeps the old path, and `COLI_CUDA_P2P=0` sends the copies through
+the host.
+
+Measured on 2x L4 (23 GB each) with UD-Q4_K_XL, the first card's experts capped by `COLI_VK_TIER_GB`,
+256 tokens of an essay, greedy:
+
+| | decode, tok/s |
+|---|---|
+| one card, every expert on it | 29.2 |
+| one card, 8 GB of experts (the rest on the CPU) | 13.4 |
+| one card, 13 GB of experts | 16.3 |
+| two cards, 8 GB on the first, before | 17.7 |
+| two cards, 13 GB on the first, before | 18.6 |
+| two cards, 8 GB on the first | 26.3-26.8 |
+| two cards, 13 GB on the first | 26.0 |
+
+- **Same text.** The two-card answers are the one-card-with-every-expert answer, byte for byte.
+- **A long prompt.** A 3,500-token prompt (`COLI_CUDA_CHAIN_ROWS=2048` on both) gives its first token in
+  9.2 s on two cards, against 29.9 s before and 7.8 s on one card with every expert. The text is the
+  same as one card's.
+- **Other settings.** 128 tokens of the essay through the host: 18.3 tok/s with `COLI_CUDA_P2P=0`, and
+  13.4 tok/s with `COLI_CUDA_CHAIN_PEER=0`.
+
 The drafter (`INK2_MTP=1`, the container's `mtp/`) counts its target layers over the passes
 (5, 23, 41 and 48 of 48). Its drafts are good: on a code prompt it kept 60 of 68 with one draft
 a step and 86 of 126 with three (3.05 tokens a verify), with the same text as without it. But a

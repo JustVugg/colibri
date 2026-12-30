@@ -6,8 +6,8 @@
  * the Vulkan one. The declarations below are vk_tier.h's (cu_tier.c checks them against the
  * definitions); without COLI_CUDA they are stubs and the tier is off. The tier reads the
  * same COLI_VK_TIER* settings. The dense chain's expert table (cut_dev_table) holds CUDA's
- * CcExpert entries (cu_xb.cu: cu_xb_expert_entry). Not on CUDA yet: a second device, streaming
- * and the low-bit formats (fmt 200-203). */
+ * CcExpert entries (cu_xb.cu: cu_xb_expert_entry), cut_dev_table_on a second device's (COLI_VK_DEV2) with
+ * that device's addresses. Not on CUDA yet: the low-bit formats (fmt 200-203). */
 #ifndef COLI_CU_TIER_H
 #define COLI_CU_TIER_H
 #include "vk_tier.h"   /* the types: VktConfig, VktExpertSrc, VktHostExpert */
@@ -43,6 +43,8 @@ int  cut_ram_first(int layer, int eid);
 void cut_ram_gave(void);
 unsigned cut_epoch(void);
 int  cut_dev_table(int layer, uint32_t *entries);
+int  cut_dev_table_on(int layer, int dev, uint32_t *entries);
+int  cut_dev_cuda(int dev);   /* the CUDA device of the tier's device dev (cu_xb.cu), -1 none */
 void cut_dev_count(int layer, int S, int K, const int *idx);
 void cut_settle(void);
 int  cut_dev_changes(unsigned since, int *slots, int max);
@@ -96,6 +98,8 @@ static inline int  cut_ram_first(int l,int e){(void)l;(void)e;return 0;}
 static inline void cut_ram_gave(void){}
 static inline unsigned cut_epoch(void){return 0;}
 static inline int  cut_dev_table(int l,uint32_t *e){(void)l;(void)e;return -1;}
+static inline int  cut_dev_table_on(int l,int d,uint32_t *e){(void)l;(void)d;(void)e;return -1;}
+static inline int  cut_dev_cuda(int d){(void)d;return -1;}
 static inline void cut_dev_count(int l,int S,int K,const int *i){(void)l;(void)S;(void)K;(void)i;}
 static inline void cut_settle(void){}
 #endif

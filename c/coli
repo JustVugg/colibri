@@ -641,6 +641,22 @@ def cuda_device_order(env):
     return env
 
 
+def cuda_tier_devices(env, gpu):
+    """--gpu on Inkling's CUDA build, which reads no COLI_GPUS: the first index as its device (GPU_DEV), a
+    second as the expert tier's second card (COLI_VK_DEV2), whose experts the dense chain then runs
+    there. Numbered as nvidia-smi numbers them (cuda_device_order)."""
+    env.pop("GPU_DEV", None); env.pop("COLI_VK_DEV2", None)
+    devices = [part.strip() for part in gpu.split(",")]
+    if len(devices) > 2 or not all(re.fullmatch(r"[0-9]+", part) for part in devices) or \
+            (len(devices) == 2 and int(devices[0]) == int(devices[1])):
+        sys.exit(f"{C.yel}--gpu {gpu}:{C.r} Inkling takes auto, none, or one or two different "
+                 f"device indices such as 1 or 0,1")
+    env["GPU_DEV"] = devices[0]
+    if len(devices) == 2:
+        env["COLI_VK_DEV2"] = devices[1]
+    return env
+
+
 def v4_gguf_checkpoint(model):
     """A model directory tools/gguf_import.py made (its gguf.json names the GGUF), not a
     safetensors checkpoint."""
@@ -874,6 +890,8 @@ def env_for_engine(a, arch, plan=None):
             env["COLI_CUDA"] = "1"
             if gpu != "auto":
                 env["COLI_GPUS"] = gpu
+                if arch == "inkling":
+                    cuda_tier_devices(env, gpu)
             # No CUDA_DENSE here: only colibri.c reads it (env_for() sets it for GLM), and
             # in another engine's environment coli_env_check() counts it as a variable that
             # engine does not read, which COLI_ENV_STRICT=1 refuses (#3246).

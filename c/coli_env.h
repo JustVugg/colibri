@@ -210,7 +210,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_MTP_CARD", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MTP_POOL", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_ONE_STREAM", CE_BOOL, CE_QWEN38, 0, NULL},
-    {"COLI_CUDA_CHAIN_PEER", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL}, /* qwen36, qwen38: the chain with more than one card, the other cards' experts computed there; 0: one card. */
+    {"COLI_CUDA_CHAIN_PEER", CE_BOOL, CE_INKLING | CE_QWEN | CE_QWEN38, 0, NULL}, /* inkling (Inkling-2), qwen36, qwen38: the chain with more than one card, the other cards' experts computed there; 0: one card. */
     {"COLI_CUDA_CHAIN_PEER_COPY", CE_BOOL, CE_QWEN38, 0, NULL}, /* qwen38: the other cards' slots in the frame, rows copied between the cards; 0: the host's step. */
     {"COLI_CUDA_CHAIN_PLE_BF16", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_POOL", CE_STR, CE_QWEN38, 0, NULL},

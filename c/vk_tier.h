@@ -371,6 +371,9 @@ void vkt_ram_gave(void);
  *                   on the primary device, 0 not, -1 an error */
 unsigned vkt_epoch(void);
 int  vkt_dev_table(int layer, uint32_t *entries);
+/* vkt_dev_table_on: as vkt_dev_table for the experts resident on device dev (0 the primary, 1 the second: each
+ * entry's addresses that device's), -1 for a device the tier does not hold */
+int  vkt_dev_table_on(int layer, int dev, uint32_t *entries);
 void vkt_dev_count(int layer, int S, int K, const int *idx);
 void vkt_settle(void);
 int  vkt_dev_changes(unsigned since, int *slots, int max);
@@ -486,6 +489,7 @@ static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}
 static inline void vkt_ram_gave(void){}
 static inline unsigned vkt_epoch(void){return 0;}
 static inline int  vkt_dev_table(int l,uint32_t *e){(void)l;(void)e;return -1;}
+static inline int  vkt_dev_table_on(int l,int d,uint32_t *e){(void)l;(void)d;(void)e;return -1;}
 static inline void vkt_dev_count(int l,int S,int K,const int *i){(void)l;(void)S;(void)K;(void)i;}
 static inline void vkt_settle(void){}
 #endif

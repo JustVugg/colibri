@@ -34,6 +34,8 @@ static const CuTierOps *cut_ops(void) {
     return g_cut_ops;
 }
 
+int cut_dev_cuda(int dev) { return cut_ops()->dev_cuda ? cut_ops()->dev_cuda(dev) : -1; }
+
 /* backend_vulkan.c's calls, on the table */
 #define coli_vk_available(...) (cut_ops()->available())
 #define coli_vk_device_name(...) (cut_ops()->device_name(__VA_ARGS__))
@@ -126,6 +128,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_dev_host cut_dev_host
 #define vkt_dev_table cut_dev_table
 #define vkt_dev_table_hybrid cut_dev_table_hybrid
+#define vkt_dev_table_on cut_dev_table_on
 #define vkt_devices cut_devices
 #define vkt_epoch cut_epoch
 #define vkt_expert_bytes cut_expert_bytes

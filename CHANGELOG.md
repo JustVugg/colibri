@@ -17,6 +17,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   card, each card computing its own experts in the frame, one card's bits. 2x L4, Qwen3.6-35B-A3B UD-Q4_K_M:
   decode 21.0 -> 57.3 tok/s (one card 54.3), a 3,500-token prompt's first token 99 -> 3.5 s
   (docs/qwen36-cuda-tier.md).
+- **Inkling-2 on two CUDA cards.** `coli run --gpu 0,1` now gives Inkling its card and the expert tier a second
+  one (before, `--gpu` named no card for it). The dense chain runs the second card's experts there, in the frame,
+  instead of leaving them to the tier and the CPU. 2x L4, Inkling-2-Mini UD-Q4_K_XL with 8 GB of experts on the first
+  card: decode 17.7 -> 26.3 tok/s, a 3,500-token prompt's first token 29.9 -> 9.2 s, one card's text
+  (docs/inkling.md).
 
 ### Changed
 
