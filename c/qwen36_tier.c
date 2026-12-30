@@ -75,6 +75,8 @@ static struct {
     QtUpload q[QT_QCAP];
 #ifdef COLI_SYCL
     int packed, adaptive, spare, group_promote;
+    int q38_split;
+    uint8_t *q38_home;  /* initial priority order frozen for the lifetime of the arenas */
     int *layer_live; /* SYCL native INT4. Counts published entries only, under G.mx. */
     uint8_t *batch_scratch;       /* one pageable expert, serialized by issue_open */
     int batch_slot[QT_MAX_DEV];   /* transient expert, arena slot plus one, outside the free list */
@@ -826,7 +828,12 @@ static int G_peer_want;                           /* qt_peer_context_want: one c
 #endif
 static uint8_t G_layer_dev[QT_DN_MAX_LAYERS];     /* device INDEX per layer in that mode */
 static int home(int eid){ return eid % G.ndev; }   /* the expert-index mapping (tests read it too) */
-static int home2(int layer, int eid){ return G_home_layer ? G_layer_dev[layer] : home(eid); }
+static int home2(int layer, int eid){
+#ifdef COLI_SYCL
+    if(G.q38_home) return G.q38_home[(size_t)layer*G.ne+eid];
+#endif
+    return G_home_layer ? G_layer_dev[layer] : home(eid);
+}
 
 /* ---- automatic placement (COLI_PLACE unset or "auto") ------------------ */
 /* The hand-written list above is a measurement tool. Nobody running a 6 GB
@@ -1199,6 +1206,56 @@ int qt_init_fp8(int nl, int ne, int D, int Ih, int cap, int topk, const float *e
     return ok;
 }
 
+#ifdef COLI_SYCL
+static int (*q38_pair)(int, int);
+void qt_q38_split_offer(int (*pair)(int, int)){ q38_pair=pair; }
+int qt_q38_split_mode(void){ return G.on ? G.q38_split : 0; }
+static int fill_order_make(void);
+
+/* Admission follows trunk placement and all deductions from the tier's
+ * budgets. Both arenas use the largest padded GGUF slot on two devices.
+ * Keep the existing homes until the whole plan has passed. */
+static const char *q38_split_plan(int selected, int known){
+    if(!q38_pair) return NULL;
+    const char *split=getenv("COLI_CUDA_CHAIN_SPLIT"), *rest=getenv("COLI_CUDA_CHAIN_SPLIT_REST");
+    const int first=rest && !strcmp(rest,"1");
+    if(split && !strcmp(split,"0")) return NULL;
+    if(!first && (!split || strcmp(split,"1"))) return NULL;
+    const char *ctx=getenv("COLI_SYCL_PEER_CONTEXT"), *peer=getenv("COLI_CUDA_CHAIN_PEER"),
+               *copy=getenv("COLI_CUDA_CHAIN_PEER_COPY"), *p2p=getenv("COLI_CUDA_P2P");
+    if((split && strcmp(split,"1")) || (peer && *peer=='0') || (copy && *copy=='0') || (p2p && *p2p=='0'))
+        return "peer dispatch or copies disabled";
+    if(selected!=2 || G.ndev!=2 || G.dev[0]==G.dev[1] || !known ||
+       !ctx || strcmp(ctx,"1") || !q38_pair(G.dev[0],G.dev[1]))
+        return "need two distinct devices with known budgets in one peer context";
+    if(!G_trunk_together || !G_offer_n || !qt_place_is_auto() || G_home_layer || G_trunk_only ||
+       G.wfmt!=QT_GGUF || !G_aslot || G.exp_bytes!=G_aslot)
+        return "need automatic GGUF placement with arenas";
+    for(int o=0;o<G_offer_n;o++) if(G_offer[o].dev!=G.dev[0]) return "trunk not on first device";
+    /* Eight decode rows, at most 32 routes. Each side reserves 64 MiB
+     * for the copied rows, marks, peer tables and intermediate results.
+     * Bound the shape so those buffers fit even with 64-byte entries. */
+    if(G.nl<1 || G.ne<1 || G.nl>65536/G.ne || G.D<1 || G.D>12032 ||
+       G.Ih<1 || G.Ih>12032 || G.topk<1 || G.topk>32) return "unsupported split shape";
+    const size_t reserve=(size_t)64<<20, n=(size_t)G.nl*G.ne;
+    size_t slots[2];
+    for(int d=0;d<2;d++) slots[d]=G.budget[d]>reserve ? (G.budget[d]-reserve)/G_aslot : 0;
+    const size_t a=first ? slots[0] : (size_t)G.nl*((G.ne+1)/2);
+    if(!a || a>=n || a>slots[0] || n-a>slots[1]) return "two nonempty resident shares do not fit";
+    if(first){
+        uint8_t *homes=malloc(n);
+        if(!homes || !fill_order_make()){ free(homes); return "no memory for expert homes"; }
+        for(size_t k=0;k<n;k++) homes[G.fill_order[k]]=(uint8_t)(k>=a);
+        G.q38_home=homes;
+    }
+    G.q38_split=first ? 2 : 1;
+    return NULL;
+}
+static void q38_split_clear(void){
+    free(G.q38_home); G.q38_home=NULL; G.q38_split=0;
+}
+#endif
+
 /* each device's arena: as many slots as its budget holds and its homed experts need */
 static int qt_arena_up(void){
     if(G_exact && G.ndev != 1) G_exact = 0;
@@ -1347,6 +1404,10 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     if(G_peer_want && G.ndev==2 && !getenv("COLI_SYCL_PEER_CONTEXT")) setenv("COLI_SYCL_PEER_CONTEXT","1",1);
 #endif
     qt_affmask aff; qt_aff_get(&aff); qt_aff_widen(&aff);   /* CUDA's threads are born here */
+#ifdef COLI_SYCL
+    const int selected=G.ndev;
+    int budgets_known=1;
+#endif
     int cuda_ok_=coli_cuda_init(G.dev,G.ndev);
     qt_aff_restore(&aff);
     if(!cuda_ok_){ fprintf(stderr,"[qtier] " COLI_GPU_INIT " failed -> CPU path\n"); return 0; }
@@ -1488,6 +1549,9 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     const char *bg=getenv("CUDA_EXPERT_GB");
     for(int i=0;i<G.ndev;i++){
         size_t freeb=0,totb=0; const int known = coli_cuda_mem_info(G.dev[i],&freeb,&totb) && totb > 0;
+#ifdef COLI_SYCL
+        if(!known || !freeb || freeb>totb) budgets_known=0;
+#endif
         capdev[i] = G.dev[i];
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
@@ -1843,7 +1907,17 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         }
     }
 #endif
+#ifdef COLI_SYCL
+    const char *declined=q38_split_plan(selected,budgets_known);
+    if(declined) fprintf(stderr,"[qtier] qwen38: SYCL split declined: %s\n",declined);
+#endif
     if(G.wfmt==QT_GGUF && G.exp_bytes==G_aslot && !G_trunk_only && !qt_arena_up()){
+#ifdef COLI_SYCL
+        if(G.q38_split){
+            fprintf(stderr,"[qtier] qwen38: SYCL split declined: arena allocation failed\n");
+            q38_split_clear();
+        }
+#endif
         /* no arena: an expert costs what three cudaMallocs take */
         G.exp_bytes=0;
         for(int l=0;l<nl;l++){
@@ -1888,9 +1962,11 @@ fail_cv:
 fail_mutex:
     pthread_mutex_destroy(&G.mx);
 fail_storage:
+    free(G.fill_order); G.fill_order=NULL;
     free(G.is_x); G.is_x=NULL; G.is_x_floats=0;
     free(G.heat0); G.heat0=NULL;
 #ifdef COLI_SYCL
+    q38_split_clear();
     free(G.layer_live); G.layer_live=NULL;
 #endif
     free(G.slot); G.slot=NULL;
@@ -3666,6 +3742,7 @@ void qt_shutdown(void){
     free(G_lsl); G_lsl=NULL; free(G_lou); G_lou=NULL; free(G_lod); G_lod=NULL; free(G_lcls); G_lcls=NULL;
     G_exact=0; G_ncls=0; G_abump=0;
 #ifdef COLI_SYCL
+    q38_split_clear();
     free(G.layer_live); G.layer_live=NULL;
 #endif
     free(G.slot); G.slot=NULL;

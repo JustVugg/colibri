@@ -370,6 +370,10 @@ void qt_chain_card(int device);
  * layers on one card); a layer placement (QT_HOME=layer) keeps its own */
 void qt_trunk_together(int on);
 #ifdef COLI_SYCL
+/* Qwen38 offers the open-context check for one GGUF initialization only.
+ * 0 means the ordinary tier, 1 alternating experts, 2 first device first. */
+void qt_q38_split_offer(int (*pair)(int, int));
+int qt_q38_split_mode(void);
 /* Synchronous grouped gs64 INT4 prompt pass. Only the chain owner can call
  * during a hold, after the routing readback and with no device wait on the
  * host. Up to 64 experts from one home, x and y packed by expert. allow_stage

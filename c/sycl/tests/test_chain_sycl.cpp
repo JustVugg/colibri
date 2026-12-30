@@ -1133,7 +1133,7 @@ static void two_cards(int a, int b) {
     int dv[2] = {a, b};
     if (!coli_cuda_init(dv, 2)) { printf("  cards %d and %d not opened: skipped\n", a, b); return; }
     T = coli_cuda_chain_ops();
-    if (!T || T->size < offsetof(ColiCudaChainOps, moe_put) + sizeof T->moe_put || !T->peer_ok || !T->peer_put || !T->peer_wait || !T->moe_put) {
+    if (!T || T->size < offsetof(ColiCudaChainOps, moe_merge) + sizeof T->moe_merge || !T->peer_ok || !T->peer_put || !T->peer_wait || !T->moe_put) {
         ck(0, "the backend exports peer_ok, peer_put, peer_wait and moe_put");
         coli_cuda_shutdown();
         return;
@@ -1176,6 +1176,8 @@ static void two_cards(int a, int b) {
     T->device(a);
     CcBuf *fullb = T->buf(full.size() * sizeof(CcExpert), CC_DEV), *t0b = T->buf(t0.size() * sizeof(CcExpert), CC_DEV);
     CcBuf *tsb = T->buf(ts.size() * sizeof(CcExpert), CC_DEV);
+    CcBuf *marks = T->buf(t1.size() * sizeof(CcExpert), CC_DEV);
+    CcBuf *remote = T->buf((size_t)SM * K * D * 4, CC_DEV);
     CcBuf *xa = T->buf((size_t)SM * D * 4, CC_DEV), *ia = T->buf((size_t)2 * SM * K * 4, CC_DEV), *wa = T->buf((size_t)2 * SM * K * 4, CC_DEV);
     CcBuf *hida = T->buf(HID * 4, CC_DEV), *ya = T->buf((size_t)SM * D * 4, CC_DEV), *hidr = T->buf(HID * 4, CC_DEV);
     CcBuf *yr = T->buf((size_t)SM * D * 4, CC_DEV), *fla = T->buf(64, CC_DEV), *ea = T->buf(64, CC_DOWN);
@@ -1187,6 +1189,8 @@ static void two_cards(int a, int b) {
     CcBuf *ib = T->buf((size_t)2 * SM * K * 4, CC_DEV), *hidb = T->buf(HID * 4, CC_DEV), *flb = T->buf(64, CC_DEV), *eb = T->buf(64, CC_DOWN);
     ok = ok && t1b && xb && ib && hidb && flb && eb && T->begin() && T->write(t1b, 0, t1.data(), t1.size() * sizeof(CcExpert)) && T->submit(1);
     T->device(a);
+    ok = ok && marks && remote && T->moe_merge && T->begin() &&
+         T->write(marks, 0, t1.data(), t1.size() * sizeof(CcExpert)) && T->submit(1);
     ck(ok, "the tables and buffers on both cards");
     unsigned seq = 0;
     if (ok) for (int S : {1, 3, 8}) {
@@ -1221,6 +1225,35 @@ static void two_cards(int a, int b) {
         char what[200];
         snprintf(what, sizeof what, "%d row%s on one card: parts 1 then 2 give parts 3's bits", S, S > 1 ? "s" : "");
         ck(ok && same12, what);
+        /* The Qwen38 copy ABI. Reuse the flags every layer, including
+         * all-local, all-remote, empty and mixed routes. Only the sum
+         * waits for the return. The nonzero sequence path runs below. */
+        const size_t slots = (size_t)S * K;
+        CcPeerSeg send[2] = {{xb, 0, xa, 0, (size_t)S * D}, {ib, (size_t)io, ia, (size_t)io, slots}};
+        CcPeerSeg back = {remote, 0, hidb, slots * I, slots * D};
+        auto invalid = send[1]; invalid.soff = SIZE_MAX;
+        CcPeerSeg refused[2] = {send[0], invalid};
+        CcMoe wrong = ms; wrong.S = CC_MOE_FRAME_ROWS + 1;
+        ok = ok && !T->peer_put(refused, 2, flb, 0, 0) && !T->peer_wait(fla, 0, 0, nullptr) &&
+             !T->moe_merge(marks, ia, remote, hida, &wrong) && !T->moe_merge(marks, ia, remote, remote, &ms);
+        for (int q = 0; q < NSET && ok; ++q) {
+            ok = T->begin() && T->write(xa, 0, xs[q].data(), xs[q].size() * 4) &&
+                 T->write(ia, io, idv[q].data(), slots * 4) && T->write(wa, io, wsv[q].data(), slots * 4) &&
+                 T->peer_put(send, 2, flb, 0, 0) && !T->peer_put(send, 2, flb, 0, 0);
+            T->device(b);
+            ok = ok && !T->peer_wait(fla, 0, 0, nullptr) && T->peer_wait(flb, 0, 0, nullptr) &&
+                 !T->peer_wait(flb, 0, 0, nullptr) && T->moe(t1b, xb, ib, nullptr, hidb, nullptr, nullptr, &m1) &&
+                 T->peer_put(&back, 1, fla, 0, 0);
+            T->device(a);
+            ok = ok && T->moe(t0b, xa, ia, wa, hida, ya, nullptr, &m1) && T->peer_wait(fla, 0, 0, nullptr) &&
+                 T->moe_merge(marks, ia, remote, hida, &ms) && T->moe(tsb, nullptr, ia, wa, hida, ya, nullptr, &ms) &&
+                 T->submit(1);
+            if (ok) {
+                auto y = down(ya, (size_t)S * D);
+                ok = y.size() == ref[q].size() && !memcmp(y.data(), ref[q].data(), y.size() * 4);
+            }
+        }
+        ck(ok, "two-card decode copies and merge give the one-card sum bit for bit");
         int bad = 0, errs = 0, done = 0;
         double ms_two = 0, ms_one = 0;
         for (int r = 0; r < R && ok; r++) {
@@ -1442,7 +1475,7 @@ static void two_cards(int a, int b) {
         ck(refused && !T->lost(), "refused: a segment from the other card, one past its end, five, a flag in host memory, a wait on the "
                                   "other card's flag or into device memory, a put onto its own rows, a layout of its own");
     }
-    for (CcBuf *p : {fullb, t0b, tsb, xa, ia, wa, hida, ya, hidr, yr, fla, ea, t1b, xb, ib, hidb, flb, eb}) if (p) T->free(p);
+    for (CcBuf *p : {fullb, t0b, tsb, marks, remote, xa, ia, wa, hida, ya, hidr, yr, fla, ea, t1b, xb, ib, hidb, flb, eb}) if (p) T->free(p);
     for (auto *t : ta) if (t) coli_cuda_tensor_free(t);
     for (auto *t : tb) if (t) coli_cuda_tensor_free(t);
     T->shutdown();
