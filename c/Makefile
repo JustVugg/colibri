@@ -3610,7 +3610,7 @@ tests/test_qwen36_route_policy$(EXE): tests/test_qwen36_route_policy.c
 tests/test_qwen36_tier_batch$(EXE): tests/test_qwen36_tier_batch.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
-tests/test_qwen38_sycl_split$(EXE): tests/test_qwen38_sycl_split.c qwen36_tier.c qwen36_tier.h tests/qwen36_fake_cuda.h coli_env.h
+tests/test_qwen38_sycl_split$(EXE): tests/test_qwen38_sycl_split.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
 tests/test_expert_ffn$(EXE): tests/test_expert_ffn.c
