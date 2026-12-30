@@ -1721,6 +1721,16 @@ jobs:
         run: pip install numpy
       - name: Generate the fixture, build muse_glimmer, compare with the committed reference
         run: make -C c muse-glimmer-tiny-check
+      # V7a's serve-path vision test: the tiny-check above compiles muse_glimmer.c
+      # into the oracle test, not the engine binary, so build it here. The tiny
+      # fixture and the tiny mmproj GGUF are built by the test itself and MG_MMPROJ
+      # is set in-test (the qwen36-tiny-check vision-serve arrangement).
+      - name: Install the vision test's image dependency
+        run: pip install pillow
+      - name: Serve-path vision test (gateway expansion + engine IMAGE frame)
+        run: |
+          make -C c muse_glimmer
+          cd c && python3 -m unittest -v tests.test_muse_glimmer_vision_serve
 
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
@@ -2587,6 +2597,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # tests/test_muse_glimmer_vision_serve.py (V7a) imports numpy and PIL at
+      # module level; without these the discover step below fails on the import
+      # before any test runs.
+      - name: Install the suite's numpy and pillow
+        run: pip install numpy pillow
       # Sette test in tests/test_kimi_usage_cli.py e tests/test_inkling_prefix_serve.py
       # sono protetti da skipUnless(ENGINE.exists()). Questo job non compilava
       # nessun motore, quindi si saltavano tutti e sette e il job restava verde
