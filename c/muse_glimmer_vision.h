@@ -539,8 +539,8 @@ static int mg_vision_forward(MgVisionTower *v, const float *patches, int n_token
             float *ct = cos_t + (size_t)j * Dh, *st = sin_t + (size_t)j * Dh;
             for (int f = 0; f < sf; f++) {
                 float inv = 1.0f / powf(c->rope_theta, (float)(2 * f) / (float)spatial_dim);
-                ct[f]        = cosf(pos0 * inv);  st[f]        = sinf(pos0 * inv);
-                ct[spatial_dim + f] = cosf(pos1 * inv); st[spatial_dim + f] = sinf(pos1 * inv);
+                ct[f]      = cosf(pos0 * inv);  st[f]      = sinf(pos0 * inv);
+                ct[sf + f] = cosf(pos1 * inv);  st[sf + f] = sinf(pos1 * inv);   /* A = [pos0|pos1], torch flatten order */
             }
             for (int m = 0; m < spatial_dim; m++) {   /* cat([A, A]) over the head dim */
                 ct[Dh / 2 + m] = ct[m];
@@ -563,17 +563,23 @@ static int mg_vision_forward(MgVisionTower *v, const float *patches, int n_token
     mgv_layernorm(tmp, xr, v->post_ln_w, v->post_ln_b, n, H, c->eps);
     if (pre_merge) memcpy(pre_merge, tmp, (size_t)n * H * sizeof(float));
 
+    /* pixel_shuffle: gather index view(gh/m, m, gw/m, m).permute(0,2,1,3), then
+     * view(-1, m*m, H).permute(0, 2, 1) -- the output layout is CHANNEL-MAJOR:
+     * out[m, d*unit + s] = pre[gather[s], d], NOT out[m, s*H + d]. The gather
+     * index (br, bc) outer, (sr, sc) inner is correct; the fold order was not. */
     const int mh = grid_h / merge, mw = grid_w / merge;
     for (int f = 0; f < frames; f++)
         for (int br = 0; br < mh; br++)
             for (int bc = 0; bc < mw; bc++) {
                 int m = f * mh * mw + br * mw + bc;
                 float *o = out + (size_t)m * H * unit;
-                for (int s = 0; s < unit; s++) {
-                    int sr = s / merge, sc = s % merge;
-                    int src = f * hw + (br * merge + sr) * grid_w + (bc * merge + sc);
-                    memcpy(o + (size_t)s * H, tmp + (size_t)src * H, (size_t)H * sizeof(float));
-                }
+                for (int sr = 0; sr < merge; sr++)
+                    for (int sc = 0; sc < merge; sc++) {
+                        int s = sr * merge + sc;
+                        int src = f * hw + (br * merge + sr) * grid_w + (bc * merge + sc);
+                        const float *srcp = tmp + (size_t)src * H;
+                        for (int d = 0; d < H; d++) o[(size_t)d * unit + s] = srcp[d];
+                    }
             }
     rc = 0;
 done:
