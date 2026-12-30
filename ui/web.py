@@ -198,9 +198,26 @@ class _PublicHTTPHandler(urllib.request.HTTPHandler):
         return super().do_open(http_class if req.has_proxy() else _PublicHTTPConnection, req, **kw)
 
 
+def _win_roots():
+    """c/win_roots.py, where the page server put colibri's modules on the path (Windows), else None"""
+    try:
+        import win_roots
+        return win_roots
+    except ImportError:
+        return None
+
+
 class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
     def do_open(self, http_class, req, **kw):   # a CONNECT tunnel: the proxy resolves the name
         return super().do_open(http_class if req._tunnel_host else _PublicHTTPSConnection, req, **kw)
+
+    def https_open(self, req):
+        """Windows: a root the store lacks is asked of Windows (#3673), over a connection made the same
+        way as the page's, to a public address only; through a proxy, not asked"""
+        roots = None if req._tunnel_host else _win_roots()
+        if roots is None:
+            return super().https_open(req)
+        return roots.open_asking_windows(self, req, super().https_open, connect=_connect_public)
 
 
 class _CheckedRedirect(urllib.request.HTTPRedirectHandler):

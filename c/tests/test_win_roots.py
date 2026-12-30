@@ -85,7 +85,7 @@ class AskWindowsHandlerTest(unittest.TestCase):
         """GET over a fresh opener with the handler, Windows answering `answer`; the asks it made."""
         asked = []
 
-        def ask(h, port=443, timeout=20):
+        def ask(h, port=443, timeout=20, connect=None):
             asked.append((h, port))
             return answer
 
@@ -107,7 +107,7 @@ class AskWindowsHandlerTest(unittest.TestCase):
     def test_another_certificate_error_is_not_asked_about(self):
         asked = []
 
-        def ask(h, port=443, timeout=20):
+        def ask(h, port=443, timeout=20, connect=None):
             asked.append(h)
             return [self.root_der]
 
@@ -119,6 +119,56 @@ class AskWindowsHandlerTest(unittest.TestCase):
                 opener.open(f"https://localhost:{self.port}/", timeout=20)
         self.assertFalse(win_roots.missing_issuer(caught.exception))
         self.assertEqual(asked, [])
+
+
+class PageReaderTest(unittest.TestCase):
+    """The chat's page reader (ui/web.py) connects to public addresses only, its redirects checked: the
+    connection Windows' question needs is made the same way, and through a proxy nothing is asked."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "ui"))
+        import web
+        cls.web = web
+
+    def open(self, req, answer):
+        asked, tries = [], []
+
+        def ask(h, port=443, timeout=20, connect=None):
+            asked.append((h, port, connect))
+            return answer
+
+        def once(handler, request):
+            tries.append(request.full_url)
+            if len(tries) == 1:
+                error = ssl.SSLCertVerificationError("certificate verify failed")
+                error.verify_code = 20
+                raise urllib.error.URLError(error)
+            return "the page"
+
+        handler = self.web._PublicHTTPSHandler()
+        handler._context = mock.Mock()
+        with mock.patch.object(win_roots, "ask_windows", ask), \
+             mock.patch.object(urllib.request.HTTPSHandler, "https_open", once):
+            try:
+                return handler.https_open(req), asked, tries, handler._context
+            except urllib.error.URLError:
+                return None, asked, tries, handler._context
+
+    def test_asked_over_the_public_connection(self):
+        page, asked, tries, context = self.open(urllib.request.Request("https://example.org/a"), [b"root"])
+        self.assertEqual(page, "the page")
+        self.assertEqual(asked, [("example.org", 443, self.web._connect_public)])
+        self.assertEqual(len(tries), 2)
+        context.load_verify_locations.assert_called_once_with(cadata=b"root")
+
+    def test_through_a_proxy_nothing_is_asked(self):
+        req = urllib.request.Request("https://example.org/a")
+        req.set_proxy("proxy.example:3128", "http")   # a CONNECT tunnel: the proxy reaches the site
+        page, asked, tries, context = self.open(req, [b"root"])
+        self.assertIsNone(page)
+        self.assertEqual(asked, [])
+        self.assertEqual(len(tries), 1)
 
 
 class InstallTest(unittest.TestCase):

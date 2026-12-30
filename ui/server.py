@@ -589,7 +589,24 @@ def _pid_runs(pid):
     return bool(ok) and code.value == 259   # STILL_ACTIVE
 
 
+def _ask_windows_for_roots():
+    """Windows: a root certificate the store lacks is asked of Windows (c/win_roots.py, #3673), for the
+    searches, the Models page's downloads and the launch; colibri's modules sit beside ui/ in an
+    installed tree, in c/ in a checkout"""
+    up = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    coli_dir = up if os.path.isfile(os.path.join(up, "win_roots.py")) else os.path.join(up, "c")
+    if coli_dir not in sys.path:
+        sys.path.append(coli_dir)
+    try:
+        import win_roots
+    except ImportError:   # a tree without it: urllib as it is
+        return
+    win_roots.install()
+
+
 def main():
+    if sys.platform == "win32":
+        _ask_windows_for_roots()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8790)
     ap.add_argument("--host", default="127.0.0.1")

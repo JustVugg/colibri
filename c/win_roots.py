@@ -36,13 +36,15 @@ _asked = set()
 _lock = threading.Lock()
 
 
-def _server_certificates(host, port, timeout):
+def _server_certificates(host, port, timeout, connect=socket.create_connection):
     """The DER certificates the server presents (its own first), from a handshake that checks
-    nothing; nothing is sent over it. The rest of the chain only where Python can tell it."""
+    nothing; nothing is sent over it. The rest of the chain only where Python can tell it.
+    connect makes the TCP connection, as the request's own would (the chat's page reader
+    connects to public addresses only)."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    with socket.create_connection((host, port), timeout=timeout) as raw:
+    with connect((host, port), timeout=timeout) as raw:
         with context.wrap_socket(raw, server_hostname=host) as tls:
             leaf = tls.getpeercert(binary_form=True)
             chain = getattr(tls, "get_unverified_chain", None)   # Python 3.13: the intermediates too
@@ -140,7 +142,7 @@ def _windows_chain(certificates):
         crypt32.CertFreeCertificateContext(context)
 
 
-def ask_windows(host, port=443, timeout=20):
+def ask_windows(host, port=443, timeout=20, connect=socket.create_connection):
     """Once per host and port: Windows builds the chain of the server's certificate, fetching what
     its store lacks; the certificates past the server's own when it ends in a root Windows trusts,
     else []."""
@@ -151,7 +153,7 @@ def ask_windows(host, port=443, timeout=20):
             return []
         _asked.add((host, port))
     try:
-        return _windows_chain(_server_certificates(host, port, timeout))
+        return _windows_chain(_server_certificates(host, port, timeout, connect))
     except (OSError, ValueError, AttributeError):
         return []
 
@@ -162,27 +164,34 @@ def missing_issuer(error):
     return isinstance(reason, ssl.SSLCertVerificationError) and reason.verify_code in MISSING_ISSUER
 
 
+def open_asking_windows(handler, req, open_once, connect=socket.create_connection):
+    """open_once(req), an HTTPS handler's own open; on a chain that stops short of the store,
+    Windows is asked (its connection made with connect) and, when it trusts the chain, the request
+    is opened again with that chain's certificates past the server's own in the handler's context
+    (the context its connections share; Python 3.12 makes it once, when the handler is made)."""
+    try:
+        return open_once(req)
+    except urllib.error.URLError as error:
+        if not missing_issuer(error):
+            raise
+        split = urllib.parse.urlsplit(req.full_url)
+        found = ask_windows(split.hostname, split.port or 443, connect=connect)
+        if not found:
+            raise
+    if handler._context is None:   # before Python 3.12 urllib made a context a connection
+        handler._context = ssl._create_default_https_context()
+    for der in found:
+        handler._context.load_verify_locations(cadata=der)
+    return open_once(req)
+
+
 class AskWindowsHTTPSHandler(urllib.request.HTTPSHandler):
-    """urllib's HTTPS, tried again after Windows has built a chain the store lacked, with that
-    chain's certificates past the server's own added to the handler's context (the context its
-    connections share; Python 3.12 makes it once, when the handler is made). Redirects go through
-    https_open again, so a download's other host is asked as well."""
+    """urllib's HTTPS, tried again after Windows has built a chain the store lacked
+    (open_asking_windows). Redirects go through https_open again, so a download's other host is
+    asked as well."""
 
     def https_open(self, req):
-        try:
-            return super().https_open(req)
-        except urllib.error.URLError as error:
-            if not missing_issuer(error):
-                raise
-            split = urllib.parse.urlsplit(req.full_url)
-            found = ask_windows(split.hostname, split.port or 443)
-            if not found:
-                raise
-        if self._context is None:   # before Python 3.12 urllib made a context a connection
-            self._context = ssl._create_default_https_context()
-        for der in found:
-            self._context.load_verify_locations(cadata=der)
-        return super().https_open(req)
+        return open_asking_windows(self, req, super().https_open)
 
 
 _installed = False

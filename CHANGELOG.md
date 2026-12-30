@@ -48,6 +48,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   that had never asked for them, while GitHub, whose root the install script had already brought in through
   PowerShell, went through. On that error colibri now asks Windows' own chain builder, which fetches what the
   store lacks; only when the chain ends in a root Windows trusts is the request tried again, with that chain.
+  The chat's web search and page reader do the same; the page reader asks over its own connection, to public
+  addresses only, and never through a proxy.
 - **`--gpu none` turns Metal off too.** (#3668) A Metal build of qwen36 or qwen38 runs on the Apple GPU unless
   `COLI_METAL=0`, and `--gpu none` set only `COLI_CUDA=0` and `COLI_VULKAN=0`, so a `COLI_METAL=1` left in the
   environment kept the GPU. The server's implicit expert cache plan also reads the engine's environment now, not
