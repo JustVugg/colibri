@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "hypothesis": "The dedicated GPU router retains its throughput when all Qwen4 experts fit.",
+  "commit": "88d38117943df01c46486aef5f5f2447bea8cc7c",
+  "model": "unsloth/Qwen4-35B-A3B-GGUF @ e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda (UD-Q4_K_M GGUF)",
+  "command": "make -C \"$REF/c\" -j4 METAL=1 qwen38 inkling && make -C c -j4 METAL=1 qwen38 inkling olmoe && python3 c/tests/bench_metal_experts.py --compare-builds --engine c/qwen38 --reference \"$REF/c/qwen38\" --family qwen38 --model \"$MODELS/qwen38.colibri\" --slots 256 --dedicated --working-set-gib 26 --resident --rounds 3 --tokens 41 --threads 10 --prompts docs/experiments/metal-streamed-2026-12-29/prompts.json --out \"$RESULTS/qwenfull\"",
+  "prompt_hash": "035a5b742997a3721cf3ddbd4b0a63bf6eb16ed492a9041e2c06f1729957d82b",
+  "hardware": {
+    "cpu": "Apple M4 Pro, 10 performance and 4 efficiency cores",
+    "ram": "48 GiB unified memory",
+    "storage": "Apple SSD AP0512Z, 500 GB, internal APFS, default mount options",
+    "os": "macOS 26.5.1 (25F80), Apple clang 17.0.0 (clang-1700.0.13.5), system Metal, Apple M4 Pro GPU"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "engine_revision"
+  ],
+  "baseline": {
+    "config": {
+      "engine_revision": "48a0e90a75bc65dd3d2b9458f6f5f7dac8ce9b4f",
+      "engine": "qwen38",
+      "slots": 256,
+      "options": "--dedicated --working-set-gib 26 --resident",
+      "threads": 10,
+      "tokens_per_request": 41,
+      "temperature": 0,
+      "prefix_reuse": false
+    },
+    "samples": {
+      "tok_s": [
+        21.91480194064665,
+        21.6527935918871,
+        21.646404074826545
+      ]
+    },
+    "median_tok_s": 21.6527935918871,
+    "quality": {
+      "method": "Every greedy token ID and emitted byte, including warm-ups, compared to the dev warm-up. Active Metal diagnostics required.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/metal-streamed-2026-12-29/qwenfull-baseline.json",
+      "sha256": "e92070dcc9317f460b3bec6bda996ca61d08a4cab02e38b1531eea21d0a850d7"
+    }
+  },
+  "trial": {
+    "config": {
+      "engine_revision": "88d38117943df01c46486aef5f5f2447bea8cc7c",
+      "engine": "qwen38",
+      "slots": 256,
+      "options": "--dedicated --working-set-gib 26 --resident",
+      "threads": 10,
+      "tokens_per_request": 41,
+      "temperature": 0,
+      "prefix_reuse": false
+    },
+    "samples": {
+      "tok_s": [
+        21.797145836598713,
+        21.394710244168184,
+        21.626306592702853
+      ]
+    },
+    "median_tok_s": 21.626306592702853,
+    "quality": {
+      "method": "Every greedy token ID and emitted byte, including warm-ups, compared to the dev warm-up. Active Metal diagnostics required.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/metal-streamed-2026-12-29/qwenfull-trial.json",
+      "sha256": "7be41d341a240ef65f54096dcff6cb3065fd6969fa43455723660f98cbe220cc"
+    }
+  },
+  "outcome": "no-change"
+}

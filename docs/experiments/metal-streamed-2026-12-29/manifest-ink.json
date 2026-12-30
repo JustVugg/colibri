@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "hypothesis": "Overlapping expert reads with computation improves median decode throughput for Inkling-2-Mini, shared, partial.",
+  "commit": "88d38117943df01c46486aef5f5f2447bea8cc7c",
+  "model": "unsloth/Inkling-2-Mini-GGUF @ 8078d149286eec7193795413b9e0643da6d11fa1 (UD-Q4_K_XL GGUF)",
+  "command": "make -C \"$REF/c\" -j4 METAL=1 qwen38 inkling && make -C c -j4 METAL=1 qwen38 inkling olmoe && python3 c/tests/bench_metal_experts.py --compare-builds --engine c/inkling --reference \"$REF/c/inkling\" --family inkling --model \"$MODELS/inkling.colibri\" --slots 24 --gb 3 --working-set-gib 16 --rounds 3 --tokens 41 --threads 10 --prompts docs/experiments/metal-streamed-2026-12-29/prompts.json --out \"$RESULTS/ink\"",
+  "prompt_hash": "d5f3505d8745b1bfd21eb48290978c13508955c6fda2c3bd9a42515a1e7fe3db",
+  "hardware": {
+    "cpu": "Apple M4 Pro, 10 performance and 4 efficiency cores",
+    "ram": "48 GiB unified memory",
+    "storage": "Apple SSD AP0512Z, 500 GB, internal APFS, default mount options",
+    "os": "macOS 26.5.1 (25F80), Apple clang 17.0.0 (clang-1700.0.13.5), system Metal, Apple M4 Pro GPU"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "engine_revision"
+  ],
+  "baseline": {
+    "config": {
+      "engine_revision": "48a0e90a75bc65dd3d2b9458f6f5f7dac8ce9b4f",
+      "engine": "inkling",
+      "slots": 24,
+      "options": "--gb 3 --working-set-gib 16",
+      "threads": 10,
+      "tokens_per_request": 41,
+      "temperature": 0,
+      "prefix_reuse": false
+    },
+    "samples": {
+      "tok_s": [
+        7.585136520926894,
+        7.693251101635048,
+        7.372776690230664
+      ]
+    },
+    "median_tok_s": 7.585136520926894,
+    "quality": {
+      "method": "Every greedy token ID and emitted byte, including warm-ups, compared to the dev warm-up. Active Metal diagnostics required.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/metal-streamed-2026-12-29/ink-baseline.json",
+      "sha256": "a0733ac6c3bc11e665140a19630b935493f894fd5e1757ea883ff490f183a2af"
+    }
+  },
+  "trial": {
+    "config": {
+      "engine_revision": "88d38117943df01c46486aef5f5f2447bea8cc7c",
+      "engine": "inkling",
+      "slots": 24,
+      "options": "--gb 3 --working-set-gib 16",
+      "threads": 10,
+      "tokens_per_request": 41,
+      "temperature": 0,
+      "prefix_reuse": false
+    },
+    "samples": {
+      "tok_s": [
+        8.789902781657364,
+        8.980183302212424,
+        8.341605678485525
+      ]
+    },
+    "median_tok_s": 8.789902781657364,
+    "quality": {
+      "method": "Every greedy token ID and emitted byte, including warm-ups, compared to the dev warm-up. Active Metal diagnostics required.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/metal-streamed-2026-12-29/ink-trial.json",
+      "sha256": "a687ad6f59d7c8bb7e30e61400c875f40e2e54ff3d097c24f7feb2075ee6380e"
+    }
+  },
+  "outcome": "improvement"
+}
