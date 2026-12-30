@@ -13,6 +13,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   Qwen4-35B-A3B UD-Q4_K_XL: decode 3.8 -> 60.7 tok/s (one card 53). `COLI_CUDA_CHAIN_PEER=0` turns it off,
   `COLI_CUDA_CHAIN_PEER_COPY=0` sends the other card's slots through the host's step, `COLI_CUDA_P2P=0` copies
   through the host (docs/qwen38.md).
+- **qwen36's CUDA chain on more than one card.** The same for Qwen3.6 with a GGUF's experts: the trunk on one
+  card, each card computing its own experts in the frame, one card's bits. 2x L4, Qwen3.6-35B-A3B UD-Q4_K_M:
+  decode 21.0 -> 57.3 tok/s (one card 54.3), a 3,500-token prompt's first token 99 -> 3.5 s
+  (docs/qwen36-cuda-tier.md).
 
 ### Changed
 
