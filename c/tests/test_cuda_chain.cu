@@ -2325,7 +2325,12 @@ int main(void) {
         }
     }
     printf("hyper-connection mix\n");
-    {   /* a hyper-connection read's up projection and mix in one pass (matmul_hcmix): Q8_0 rows of 320 inputs, four
+    int hc_ma = 0;   /* the up projection and the mix in one pass are sm_80's tiles (hcmix_go); before it the engine runs them apart */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&hc_ma, cudaDevAttrComputeCapabilityMajor, d); }
+#endif
+    if (hc_ma < 8) printf("  (sm_%d: no matmul_hcmix, matmul_hcmix_r or matmul_h before sm_80: the section skipped)\n", hc_ma);
+    else {   /* a hyper-connection read's up projection and mix in one pass (matmul_hcmix): Q8_0 rows of 320 inputs, four
          * streams of 256, 300 rows (tiles of 256 rows) and 100 (of 128); against matmul then CC_EW_HC_MIX, to the bit */
         const int I = 320, H = 256, C = 4, O = C * H;
         unsigned sd = 31;
@@ -2490,7 +2495,8 @@ int main(void) {
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
-        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 90, "the counters saw the frames, ops and matmuls");   /* 8 of them the checks of hn never in floats, 32 of the apply and norm in one pass */
+        /* 44 of them the hyper-connection mix's (4 one pass, 8 the checks of hn never in floats, 32 the apply and norm in one pass), sm_80 and later */
+        ck(st.frames > 10 && st.ops > 30 && st.matmuls == (hc_ma < 8 ? 46u : 90u), "the counters saw the frames, ops and matmuls");
         setenv("COLI_GPU_FAIL_AFTER", "0", 1);
         std::vector<float> w = rnd(64, 81), ones(8, 1.f);
         ColiCudaTensor *t = NULL;
