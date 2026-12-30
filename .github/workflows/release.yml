@@ -79,6 +79,22 @@ jobs:
             # GitHub shells are format strings: 'msys2 {0}', never bare 'msys2'
             # (the v1.0.0 tag build failed on exactly this). Same as ci.yml.
             shell: "msys2 {0}"
+
+          # Windows on ARM, native: MSYS2's CLANGARM64 (clang targeting aarch64
+          # with the UCRT runtime), the toolchain the Makefile's ARM64 branch
+          # detects via `clang -dumpmachine`. VK=1 as on x86-64 -- the shaders in
+          # shaders/ and the loader opened at run time, so the engines start on
+          # the CPU where there is no Vulkan. No XDNA (an x86 NPU lane) and no
+          # DeepSeek V4: COLI_V4_SUPPORTED does not include this platform, so
+          # that target deliberately exits 1 here.
+          - os: windows-11-arm
+            name: windows-arm64
+            ext: ".exe"
+            make_args: "VK=1"
+            vk: "1"
+            v4: "0"
+            # GitHub shells are format strings: 'msys2 {0}', never bare 'msys2'.
+            shell: "msys2 {0}"
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -109,6 +125,33 @@ jobs:
         run: |
           omp=mingw-w64-ucrt-x86_64-llvm-openmp
           pacman -Si $omp > /dev/null 2>&1 || omp=mingw-w64-ucrt-x86_64-openmp
+          pacman -S --needed --noconfirm $omp
+
+      # Windows on ARM: MSYS2's CLANGARM64 shell. No gcc package exists there, so
+      # clang is the compiler (the Makefile probes it when the default gcc does not
+      # answer -dumpmachine); clang pulls in lld (the linker) and llvm-tools, which
+      # provides objdump for the verify steps below. The Vulkan headers and glslc
+      # for VK=1; nothing links the loader.
+      - if: matrix.os == 'windows-11-arm'
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          # inherit: the Package step calls the runner's 7z.exe, as on x86-64.
+          path-type: inherit
+          install: >-
+            make
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-vulkan-headers
+            mingw-w64-clang-aarch64-shaderc
+
+      # LLVM's OpenMP runtime: here every engine is a clang build (-fopenmp, linked
+      # statically), so libomp.a is needed for all of them, not just DeepSeek V4.
+      # The name dance as above (6b091239).
+      - if: matrix.os == 'windows-11-arm'
+        run: |
+          omp=mingw-w64-clang-aarch64-llvm-openmp
+          pacman -Si $omp > /dev/null 2>&1 || omp=mingw-w64-clang-aarch64-openmp
           pacman -S --needed --noconfirm $omp
 
       - if: matrix.os == 'macos-latest'
@@ -151,12 +194,15 @@ jobs:
       - if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
         run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev librsvg2-dev patchelf file
       - name: Build the desktop window
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-latest' && matrix.os != 'windows-11-arm'
         shell: bash
         working-directory: desktop/src-tauri
         run: cargo build --release --locked
       - name: Build the desktop window (Windows)
-        if: matrix.os == 'windows-latest'
+        # pwsh on both Windows legs: the MSVC linker, not the link.exe of a POSIX
+        # shell's PATH. On windows-11-arm the runner's Rust and VS 2026 ARM64
+        # toolset build it natively for aarch64-pc-windows-msvc.
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm'
         shell: pwsh
         working-directory: desktop/src-tauri
         run: cargo build --release --locked
@@ -515,7 +561,7 @@ jobs:
         run: |
           V=${TAG#v}
           case "${{ matrix.name }}" in
-            linux-x86_64|windows-x86_64) flavor=vulkan; backends=vulkan,cpu ;;
+            linux-x86_64|windows-x86_64|windows-arm64) flavor=vulkan; backends=vulkan,cpu ;;
             macos-arm64) flavor=metal; backends=metal,cpu ;;
             *) flavor=cpu; backends=cpu ;;
           esac
@@ -563,7 +609,7 @@ jobs:
           mv tinst/colibri-terminal-$V-${{ matrix.name }} desktop/terminal
           printf '{"version": "%s"}\n' "${V%%-*}" > desktop/src-tauri/version.json
       - name: Build the desktop installer
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-latest' && matrix.os != 'windows-11-arm'
         shell: bash
         working-directory: desktop/src-tauri
         env:
@@ -579,19 +625,21 @@ jobs:
           esac
           npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles $bundles
       - name: Build the desktop installer (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm'
         shell: pwsh
         working-directory: desktop/src-tauri
         run: npx --yes @tauri-apps/cli@2.13.0 build --config bundle.json --config version.json --bundles nsis
 
       # Each installer as a user meets it: installed (or unpacked), the window is there and the terminal inside it runs
       - name: Verify the desktop installer (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm'
         shell: pwsh
         run: |
           $V = "$env:TAG".Substring(1)
           New-Item -ItemType Directory -Force dist/installers | Out-Null
-          $out = "dist/installers/colibri-$V-windows-x86_64-setup.exe"
+          # the platform in the name is the matrix's, so each Windows leg names and
+          # indexes its own installer (windows-x86_64 keeps exactly the old string)
+          $out = "dist/installers/colibri-$V-${{ matrix.name }}-setup.exe"
           Copy-Item (Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1).FullName $out
           $dir = Join-Path $PWD "iverify"
           Start-Process -Wait -FilePath (Resolve-Path $out).Path -ArgumentList "/S", "/D=$dir"
@@ -600,11 +648,11 @@ jobs:
           if ($help -notmatch "launch") { $help; throw "FAIL: the installed terminal's colibri does not run" }
           Get-Item $out | Format-Table Name, Length
           # its entry in the index (the app's update takes it from there, its SHA-256 checked)
-          python c/tools/release_components.py installer --platform windows-x86_64 --kind nsis --file $out
+          python c/tools/release_components.py installer --platform ${{ matrix.name }} --kind nsis --file $out
           if ($LASTEXITCODE -ne 0) { throw "FAIL: no sidecar for the installer" }
           "OK: the installer puts the window and a terminal that runs"
       - name: Verify the desktop installer
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-latest' && matrix.os != 'windows-11-arm'
         shell: bash
         run: |
           V=${TAG#v}; B=desktop/src-tauri/target/release/bundle; out=dist/installers

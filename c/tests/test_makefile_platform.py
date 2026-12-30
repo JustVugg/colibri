@@ -91,6 +91,9 @@ class MakefilePlatformTests(unittest.TestCase):
         cases = (
             ("x86_64-unknown-linux-gnu", "-o colibri ", ["-pthread", "-ldl"]),
             ("x86_64-w64-mingw32", "-o colibri.exe ", ["-static", "-lpsapi"]),
+            # clang's windows-gnu link does not pull winpthread in by itself, so
+            # the ARM64 branch links it explicitly (pthread_create & friends).
+            ("aarch64-w64-windows-gnu", "-o colibri.exe ", ["-static", "-lpsapi", "-lwinpthread"]),
         )
 
         for triplet, output, tail in cases:
@@ -110,6 +113,36 @@ class MakefilePlatformTests(unittest.TestCase):
             line for line in result.stdout.splitlines() if "-o colibri.exe " in line
         )
         self.assertEqual(link.split()[-2:], ["-static", "-lpsapi"])
+
+    def test_windows_arm64_triple_builds_for_windows(self):
+        # MSYS2's CLANGARM64 shell (Windows on ARM): clang names the target
+        # aarch64-w64-windows-gnu. The branch takes clang + LLVM's libomp, the
+        # portable armv8-a baseline (NEON is on every aarch64 Windows CPU), and
+        # the same -static -lpsapi link as the x86-64 branch (#2286's clang rules).
+        result = self._dry_run("colibri", "aarch64-w64-windows-gnu")
+        link = next(
+            line for line in result.stdout.splitlines() if "-o colibri.exe " in line
+        )
+        self.assertEqual(link.split()[0], "clang")
+        self.assertIn("-march=armv8-a", link)   # ARCH defaults to the armv8-a baseline
+        self.assertEqual(link.split()[-5:], ["-lm", "-fopenmp", "-static", "-lpsapi", "-lwinpthread"])
+
+    def test_windows_arm64_arch_flag_split(self):
+        # The Linux aarch64 branch's split: armv* ISA strings take -march, core
+        # names and native take -mcpu. ARCH=armv8.2-a+dotprod unlocks the int8
+        # kernels; ARCH=native the ones this core has.
+        cases = (
+            ("armv8.2-a+dotprod", "-march=armv8.2-a+dotprod"),
+            ("native", "-mcpu=native"),
+            ("neoverse-n1", "-mcpu=neoverse-n1"),
+        )
+        for arch, expected in cases:
+            with self.subTest(arch=arch):
+                result = self._dry_run("colibri", "aarch64-w64-windows-gnu", ARCH=arch)
+                link = next(
+                    line for line in result.stdout.splitlines() if "-o colibri.exe " in line
+                )
+                self.assertIn(expected, link)
 
     def test_deepseek_v4_windows_link_per_compiler(self):
         # clang links libomp.a: no -pthread (its driver adds winpthreads), no LTO by

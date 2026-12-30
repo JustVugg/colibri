@@ -18,6 +18,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Windows on ARM.** A native `windows-arm64` build: the Makefile's new platform branch compiles every engine
+  this OS supports with MSYS2's CLANGARM64 toolchain (clang and LLVM's OpenMP runtime; there is no gcc to probe,
+  so the triple detection asks clang), for the portable `armv8-a` baseline — NEON is on every Windows-on-ARM CPU —
+  and links `-static -lpsapi` like the x86-64 branch. The check, CI and release workflows build and test it on
+  GitHub's `windows-11-arm` runner; a release publishes `colibri-<version>-windows-arm64.zip` (Vulkan engines,
+  the NSIS desktop installer, the terminal bundle with its own Python), and `install.ps1` and `coli setup` fetch
+  it on an ARM64 machine. deepseek_v4 stays out: its platform gate covers x86-64 and aarch64 Linux / Apple silicon.
 - **The desktop app does what the terminal does.** The window (`desktop/`) opens on two new screens of the
   chat page (`ui/app.py`):
   - *Start*: every model `colibri launch` knows, a search of Hugging Face's GGUFs (each file's header read before

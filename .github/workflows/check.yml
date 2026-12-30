@@ -84,6 +84,39 @@ jobs:
           name: colibri-windows-exe
           path: c/colibri.exe
 
+  windows-arm64:
+    # The native Windows on ARM leg: MSYS2's CLANGARM64 shell (clang targeting
+    # aarch64 with the UCRT runtime), the toolchain the Makefile's ARM64 branch
+    # detects via `clang -dumpmachine`. Same dependency-free gate as the other
+    # platforms; the arm64 runner's MSYS2 tools run under x64 emulation, so the
+    # limit is generous (the native x86-64 job above needs 90).
+    name: Windows ARM64 (CLANGARM64)
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            make
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-llvm-openmp
+            mingw-w64-clang-aarch64-python
+      - name: make check
+        run: make -C c -j"$(nproc)" check
+
+      # The ARM64 engine as this branch builds it, for the same reason as the
+      # x86-64 one above: an antivirus report verifiable on a PR.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colibri-windows-arm64-exe
+          path: c/colibri.exe
+
   k3-tiny:
     name: Linux (generated tiny K3 vendor oracle)
     runs-on: ubuntu-latest
