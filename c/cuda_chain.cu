@@ -6573,6 +6573,43 @@ __global__ static void __launch_bounds__(256) cc_ple_k(const float *__restrict__
     }
     for (int t = 0; t < 32; t++) if (t < SL) ring[p.ring_off + d * SL + t] = rg[t];
 }
+/* cc_ple_k's mode 1 with every row at once: a thread a (row, channel), each tap read where cc_ple_k's ring would have it (an
+ * earlier row of normv, or before the call the ring's), summed in its order: the same bits. Then cc_ple_ring_k writes the
+ * snapshot and the ring. One thread a channel walked the rows one by one: an 8190-token prompt of Qwen4-35B-A3B on a
+ * Radeon 8060S, 29 ms in that launch. COLI_CUDA_PLE_PAR=0: cc_ple_k */
+__global__ static void __launch_bounds__(256) cc_ple_conv_k(float *__restrict__ hyp, const float *__restrict__ gated,
+        const float *__restrict__ normv, const float *__restrict__ conv, const float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)p.S * W) return;
+    const int s = (int)(i / W), d = (int)(i - (long long)s * W), SL = (p.CK - 1) * p.NG, cw = p.conv_off + d * p.CK;
+    const float nv = normv[s * W + d];
+    float a = conv[cw + p.CK - 1] * nv;
+    for (int t = 0; t < p.CK - 1; t++) {
+        const int tau = s - SL + t * p.NG;   /* the tap's row; before the call's first, the ring's */
+        a += conv[cw + t] * (tau >= 0 ? normv[tau * W + d] : ring[p.ring_off + d * SL + tau + SL]);
+    }
+    hyp[p.hyp_off + s * W + d] += gated[s * W + d] + a * cc_sig(a);
+}
+__global__ static void __launch_bounds__(256) cc_ple_ring_k(const float *__restrict__ normv, float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= W) return;
+    const int SL = (p.CK - 1) * p.NG;
+    float old[32];
+    for (int t = 0; t < 32; t++) old[t] = t < SL ? ring[p.ring_off + d * SL + t] : 0.f;
+    if (p.snap_row >= 0 && p.snap_row < p.S)   /* the ring after row snap_row */
+        for (int t = 0; t < SL; t++) {
+            const int tau = p.snap_row + 1 - SL + t;
+            ring[p.snap_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+        }
+    for (int t = 0; t < SL; t++) {
+        const int tau = p.S - SL + t;
+        ring[p.ring_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+    }
+}
 __global__ static void cc_ew_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                const float *__restrict__ c, const float *__restrict__ e, CcEw p) {
     COLI_PDL_WAIT();
@@ -9577,7 +9614,9 @@ static size_t cc_q8t_bytes(int S, int K) { return (size_t)((S + 127) / 128) * 8 
 /* cc_applynorm_r4_k a block a row (its C segments of D, C D <= 8192, D a multiple of 1024): the same apply and norm, then the
  * outputs' f16 values (not written) as int8 tiles into xt, as w8a::quant_k quantizes f16 rows (8 lanes a 32-input block, its
  * absolute maximum over 127), and, iw given, the sums of a Q8_0 matrix of O <= 8 rows of C D inputs into iy: wave o output
- * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes */
+ * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes. Those
+ * sums read the f16 values the tiles' pass rounded, left in ys (each value rounded once, its Q8_0 codes 16 bits a read): a
+ * 8190-token prompt of Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S 2.76-2.78 -> 2.71-2.73 s, the same answers */
 template<typename YT>
 __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                                                const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
@@ -9648,6 +9687,7 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__
             const float o0 = xv.x * (add1 ? 1.f + wk.x : wk.x) * r * p.post, o1 = xv.y * (add1 ? 1.f + wk.y : wk.y) * r * p.post;
             const float o2 = xv.z * (add1 ? 1.f + wk.z : wk.z) * r * p.post, o3 = xv.w * (add1 ? 1.f + wk.w : wk.w) * r * p.post;
             const float v0 = __half2float(cc_h16(o0)), v1 = __half2float(cc_h16(o1)), v2 = __half2float(cc_h16(o2)), v3 = __half2float(cc_h16(o3));
+            if (iw) *reinterpret_cast<float4 *>(ys + j * D + d) = make_float4(v0, v1, v2, v3);   /* inject's inputs, rounded once */
             float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             #pragma unroll
             for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -9660,26 +9700,21 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__
             if ((t & 7) == 0) *reinterpret_cast<float *>(tile + CC_Q8T_SOFF + tl * 4) = ds;
         }
     }
-    if (!iw || mg >= iO) return;
+    if (!iw) return;
+    __syncthreads();   /* every lane's rounded values in ys */
+    if (mg >= iO) return;
     const int o = mg;
     const size_t rb = (size_t)(K / 32) * 34;
     float acc = 0.f;
     for (int k = 8 * lane; k < K; k += 256) {
-        const int j = k / D, d = k - j * D;
-        const float r = r_s[j];
-        const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * D : 0);
-        const float4 wk0 = *reinterpret_cast<const float4 *>(w + wb + d), wk1 = *reinterpret_cast<const float4 *>(w + wb + d + 4);
         const float4 x0 = *reinterpret_cast<const float4 *>(ys + k), x1 = *reinterpret_cast<const float4 *>(ys + k + 4);
-        const float xf[8] = {
-            __half2float(cc_h16(x0.x * (add1 ? 1.f + wk0.x : wk0.x) * r * p.post)), __half2float(cc_h16(x0.y * (add1 ? 1.f + wk0.y : wk0.y) * r * p.post)),
-            __half2float(cc_h16(x0.z * (add1 ? 1.f + wk0.z : wk0.z) * r * p.post)), __half2float(cc_h16(x0.w * (add1 ? 1.f + wk0.w : wk0.w) * r * p.post)),
-            __half2float(cc_h16(x1.x * (add1 ? 1.f + wk1.x : wk1.x) * r * p.post)), __half2float(cc_h16(x1.y * (add1 ? 1.f + wk1.y : wk1.y) * r * p.post)),
-            __half2float(cc_h16(x1.z * (add1 ? 1.f + wk1.z : wk1.z) * r * p.post)), __half2float(cc_h16(x1.w * (add1 ? 1.f + wk1.w : wk1.w) * r * p.post))};
+        const float xf[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
         const uint8_t *blk = iw + (size_t)o * rb + (size_t)(k / 32) * 34;
-        uint16_t dh;
-        memcpy(&dh, blk, 2);
+        const uint16_t dh = *reinterpret_cast<const uint16_t *>(blk);
+        const uint16_t *q16 = reinterpret_cast<const uint16_t *>(blk + 2 + (k & 31));   /* an even start: four 16-bit reads */
         int8_t q[8];
-        memcpy(q, blk + 2 + (k & 31), 8);
+        #pragma unroll
+        for (int u = 0; u < 4; u++) { const uint16_t h = q16[u]; q[2 * u] = (int8_t)(h & 0xff); q[2 * u + 1] = (int8_t)(h >> 8); }
         float dot = 0.f;
         #pragma unroll
         for (int jj = 0; jj < 8; jj++) dot += xf[jj] * (float)q[jj];
@@ -9713,7 +9748,7 @@ static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, c
     if (iw) {
         int f2, I2;
         if (!iy || !coli_cuda_tensor_shape(iw, &f2, &I2, &iO) || I2 != K || coli_cuda_tensor_device(iw) != c->device ||
-            !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw))) return -1;
+            !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw)) || ((uintptr_t)iwp & 1)) return -1;   /* 16-bit reads of its codes */
     }
     if ((pe->y_off + (size_t)pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes || (xt_off & 15) ||
         xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (iy_off + (size_t)rows * iO) * 4 > iy->bytes) ||
@@ -9895,7 +9930,13 @@ static int cc_ple(CcBuf *keys, CcBuf *hyp, CcBuf *val, CcBuf *prm, CcBuf *gated,
         coli_launch(cc_ple_k, (unsigned)(p->S * p->C), 256, 0, c->stream, fp(keys), fpw(hyp), fp(val), fp(prm), fpw(gated), fpw(normv), nullptr, nullptr, *p);
     } else if (p->mode == 1) {
         if (!conv || !ring || p->CK < 2 || (p->CK - 1) * p->NG > 32) return 0;
-        coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
+        static int par = -1;
+        if (par < 0) { const char *e = getenv("COLI_CUDA_PLE_PAR"); par = !(e && *e == '0'); }
+        if (par && p->S > 1) {
+            coli_launch(cc_ple_conv_k, grid1((size_t)p->S * p->C * p->H, 256), 256, 0, c->stream, fpw(hyp), fp(gated), fp(normv), fp(conv), fp(ring), *p);
+            coli_launch(cc_ple_ring_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, fp(normv), fpw(ring), *p);
+        } else
+            coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
     } else return 0;
     return launched(c, "ple");
 }
