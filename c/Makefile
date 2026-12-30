@@ -2226,6 +2226,17 @@ tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
 tests/test_muse_glimmer_serve_framing$(EXE): tests/test_muse_glimmer_serve_framing.c muse_glimmer.c
 	$(CC) $(CFLAGS) tests/test_muse_glimmer_serve_framing.c -o tests/test_muse_glimmer_serve_framing$(EXE) $(LDFLAGS)
 
+tests/test_muse_glimmer_vision$(EXE): tests/test_muse_glimmer_vision.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_vision.c -o tests/test_muse_glimmer_vision$(EXE) $(LDFLAGS)
+
+# V4: the vision tower forward against the torch oracle fixture
+# (tools/make_muse_glimmer_vision_tiny.py, transformers MuseGlimmerVisionModel).
+# The test regenerates the fixture under /tmp/agent-scratch/vision_fixture when
+# missing (MG_VISION_FIXTURE overrides the directory).
+.PHONY: muse-glimmer-vision-check
+muse-glimmer-vision-check: tests/test_muse_glimmer_vision$(EXE)
+	$(ASAN_ENV) ./tests/test_muse_glimmer_vision$(EXE)
+
 # Tiny Muse-Glimmer fixture + the token-exact greedy oracle. The generator
 # (tools/make_muse_glimmer_tiny.py, numpy, deterministic seed) is invoked by
 # the test itself under /tmp/mg-tiny52 when the fixture is missing, so this
