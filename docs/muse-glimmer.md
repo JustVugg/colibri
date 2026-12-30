@@ -63,6 +63,22 @@ conversion, the llama.cpp convention), so the engine applies a plain RMSNorm.
 `tanh(x/20) * 20` — the llama.cpp `muse-glimmer.cpp` order. Reversing the two
 is a different model.
 
+## Speculative decoding
+
+**There is no native MTP head in Muse-Glimmer-1.5.** The checkpoint's
+tensor map is 731 tensors — 3 global plus 52 layers × 14 — with no
+`mtp.*` or `nextn.*` entries; llama.cpp's `muse-glimmer.cpp` and the vLLM
+recipe likewise ship no native draft head. Do not look for one: unlike
+qwen36/qwen38, this family has nothing for `qwen36_mtp.h`-style heads to
+bind to.
+
+Speculation for this model comes **only** from the external DFlash-2
+assistant drafter — a separate GGUF (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`,
+81 tensors in the `dflash.*` namespace) loaded beside the target. That track
+is not wired into this engine yet; when it lands it will gate through
+`c/spec_draft.h` and a `MG_DFLASH` knob (default off). See the DFlash-2
+follow-up below.
+
 ## Sampling and stopping
 
 The model's own defaults are the engine's defaults: **temperature 1.0,
@@ -136,8 +152,9 @@ implemented**:
 - **Vulkan** — the same on a Vulkan 1.2 device.
 - **Vision tower (mmproj)** — the family's picture input, if a release ships
   one; the engine is text-only today.
-- **DFlash-2** — speculative decoding against a drafter, as the other engines
-  measure.
+- **DFlash-2** — speculative decoding against the external drafter, as the
+  other engines measure; the model's only speculation path (no native MTP —
+  see [Speculative decoding](#speculative-decoding)).
 - **MG_ILV16** — the Q4_K row interleave for the AVX2 kernels. The knob is
   parsed but discarded until the serve-loop row cache lands.
 
