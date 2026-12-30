@@ -1420,6 +1420,10 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_GDP4` | 1 | Decode: the GDP step with a warp 8 rows of a head's state, a lane a float4 of each row, the state read before the kernel waits for the one before it. 0: a thread a quarter of a row. |
 | `NC_MOE_OV` | 1 with `NC_GG_RAW` | Decode: a MoE block's routed branch (router, down, experts) on a second stream beside the mixer, wo and the shared expert (it reads only the shortcut); the same bits. 0: one stream. |
 | `NC_F32_ROW` | 1 | Decode: a float matrix of 1024 rows or fewer (the router, the GDP's decay and beta) a block a row. 0: a warp a row. |
+| `NC_ROUTE_FUSED` | 1 with `NC_MOE_OV` | Decode: the router (its rows in a BF16 copy) and the down (int4) in one launch, a warp a row, the weights requested before the wait for the kernel before. 0: two products. |
+| `NC_TAIL_UP` | 0 | 1, with `NC_MOE_OV`: a decode step's experts' weighted sum, its RMSNorm and the up product in one launch (on an RTX 5090's colibench 2-3 % slower, so off). |
+| `NC_L2PF` | 0 | Decode with `NC_MOE_OV`: weights read into the L2 on a side stream at a block's start; bits: 1 the block's shared expert, 2 the next GDP block's qkvg. On an RTX 5090 3 was 5 % slower and 1 even, so off. |
+| `NC_L2PF_BLOCKS` | 0.22 a multiprocessor (at least 8) | Blocks of the `NC_L2PF` reads. |
 | `NC_PF_TIME` | off | Set: the prompt's time split into its batch on the card and its last tokens one at a time. |
 | `NC_PF_PROF` | off | Set (a measure, not for use): the prompt's card time by kind of work, each stretch timed with events. |
 | `NC_STEP_PROF` | off | 1 (a measure, not for use: the steps without graphs, one stream): a decode step's card time by kind of work. |

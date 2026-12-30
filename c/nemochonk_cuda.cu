@@ -98,6 +98,7 @@ static NcHost g_host;
 struct DMat { int kind, O, I; const uint8_t *q; const float *s; const float *f; int rw, np; struct DMat *pt; };
 struct DBlock {
     DMat qkvg, gates, wo, qkv, w1, w2, gate, down, up, sw1, sw2;
+    uint16_t *gbf;         /* the router's rows in BF16 for the decode's k_route_down (NC_ROUTE_FUSED), null: none */
     float *att_norm, *ffn_norm, *sc_norm, *qconv, *kconv, *vconv, *A, *dtb, *onorm, *bias, *renorm;
     float *hq, *hk, *hv, *st, *kc, *vc;
     DMat iq, ik, iw; float *iqn_w, *iqn_b, *ikn_w, *ikn_b, *iks; uint8_t *ik8;   /* the DSA indexer (ik8 null: none) */
@@ -118,6 +119,7 @@ static struct {
      * beside the mixer (a GDP block's; an attention block's from its post, the attention outside the graphs), wo and the
      * shared expert on st: it reads only the shortcut, from the block's first norm; G2 its logits, on2 while it is being
      * launched (the int4 products' x buffers its own: xq_2 ...), ov_f / ov_j its fork and its join (before up adds it in) */
+    cudaStream_t stp; cudaEvent_t pf_e, pf_j; unsigned *pf_sink; int pf, pf_b, pf_pend;   /* NC_L2PF */
     cudaStream_t st2; float *G2; cudaEvent_t ov_f, ov_j; int ov, on2; int8_t *xq_2; float *xqs_2; int *xqsum_2;
     long long hits, misses;
     /* a GGUF's experts of another ggml type (gg): their rows as the file has them, each padded to rw1 / rw2 words (16-byte
@@ -507,6 +509,59 @@ __global__ void __launch_bounds__(256) k_gemv_f32r(float *y, const float *__rest
     if (!(tid & 31)) red[tid >> 5] = acc;
     __syncthreads();
     if (tid < 32) { float v = tid < 8 ? red[tid] : 0.f; v = wsum(v); if (!tid) y[r] = v; }
+}
+/* (NC_ROUTE_FUSED) a decode step's router (its rows in BF16, a copy of the float matrix) and down (int4) in one launch:
+ * both read the shortcut; a warp a row, its row's weights requested before the kernel waits for the one before it */
+template <int GU, int DU>   /* 16-byte loads a lane: the router's row (I / 256), the down's (I / 1024) */
+__global__ void __launch_bounds__(256) k_route_down(const float *__restrict__ x, const uint16_t *__restrict__ Wg, int NG,
+                                                     const uint8_t *__restrict__ Wd, const float *__restrict__ sd, int ND,
+                                                     float *yg, float *yd, int I) {
+    extern __shared__ float xs[];
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const bool g = r < NG, valid = r < NG + ND;
+    uint4 wv[GU > DU ? GU : DU];
+    if (valid) {
+        if (g) { const uint4 *w = reinterpret_cast<const uint4 *>(Wg + (size_t)r * I);
+#pragma unroll
+            for (int j = 0; j < GU; j++) wv[j] = __ldg(w + lane + 32 * j); }
+        else { const uint4 *w = reinterpret_cast<const uint4 *>(Wd + (size_t)(r - NG) * (I / 2));
+#pragma unroll
+            for (int j = 0; j < DU; j++) wv[j] = __ldg(w + lane + 32 * j); }
+    }
+    COLI_PDL_WAIT();
+    for (int i = threadIdx.x; i < I / 4; i += 256) reinterpret_cast<float4 *>(xs)[i] = reinterpret_cast<const float4 *>(x)[i];
+    __syncthreads();
+    if (!valid) return;
+    float acc = 0.f;
+    if (g) {
+#pragma unroll
+        for (int j = 0; j < GU; j++) {
+            const unsigned ww[4] = {wv[j].x, wv[j].y, wv[j].z, wv[j].w}; const float *xv = xs + (lane + 32 * j) * 8;
+#pragma unroll
+            for (int k = 0; k < 4; k++) acc += __uint_as_float(ww[k] << 16) * xv[2 * k] + __uint_as_float(ww[k] & 0xFFFF0000u) * xv[2 * k + 1];
+        }
+    } else {
+        const float *sr = sd + (size_t)(r - NG) * (I / 64);
+#pragma unroll
+        for (int j = 0; j < DU; j++) {
+            const int u = lane + 32 * j; const unsigned ww[4] = {wv[j].x, wv[j].y, wv[j].z, wv[j].w}; const float *xv = xs + u * 32; float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; k++)
+#pragma unroll
+                for (int b = 0; b < 4; b++) {
+                    const unsigned by = (ww[k] >> (8 * b)) & 255u;
+                    a += xv[k * 8 + b * 2] * (float)((int)(by & 15u) - 8) + xv[k * 8 + b * 2 + 1] * (float)((int)(by >> 4) - 8);
+                }
+            acc += a * __ldg(sr + (u >> 1));
+        }
+    }
+    acc = wsum(acc);
+    if (!lane) { if (g) yg[r] = acc; else yd[r - NG] = acc; }
+}
+__global__ void k_f2bf(const float *__restrict__ f, uint16_t *b, size_t n) {   /* (round to nearest even) */
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const unsigned u = __float_as_uint(f[i]); b[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
 }
 /* the residual: S = S * rt + U * wr (when U), then up to two reads with their RMSNorm; one block */
 struct ResP { float wr[NS], rt[NS], f1[NS], f2[NS]; const float *n1, *n2; float *o1, *o2; int write, two; float eps; };
@@ -1641,6 +1696,42 @@ __global__ void k_ex_tail_r(const float *O, const float *route, const float *nw,
     __syncthreads();
     for (int d = threadIdx.x; d < L; d += blockDim.x) lat2[d] *= red[0] * nw[d];
 }
+/* (NC_TAIL_UP) the experts' sum, its RMSNorm (as k_ex_tail_r) and the up product (int4, added to y) in one launch: each
+ * block makes the L-wide sum in shared memory, a warp a row of up, its weights requested before the kernel waits */
+__global__ void __launch_bounds__(256) k_tail_up(const float *__restrict__ O, const float *__restrict__ route, const float *__restrict__ nw,
+                                                  const uint8_t *__restrict__ q, const float *__restrict__ s, float *y, int NO, int L, int K, float eps) {
+    extern __shared__ float xs[];   /* L */
+    __shared__ float red[8], tw[KMAX];
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), nu = L / 32;
+    uint4 wv = make_uint4(0, 0, 0, 0);
+    if (r < NO && lane < nu) wv = __ldg(reinterpret_cast<const uint4 *>(q + (size_t)r * (L / 2)) + lane);
+    COLI_PDL_WAIT();
+    if (threadIdx.x < K) tw[threadIdx.x] = route[KMAX + threadIdx.x];
+    __syncthreads();
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) if (tw[k] != 0.f) a += tw[k] * O[(size_t)k * L + d]; xs[d] = a; ss += a * a; }
+    ss = wsum(ss); if (!lane) red[threadIdx.x >> 5] = ss; __syncthreads();
+    if (threadIdx.x < 32) { float t = threadIdx.x < 8 ? red[threadIdx.x] : 0.f; t = wsum(t); if (!threadIdx.x) red[0] = rsqrtf(t / L + eps); }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = threadIdx.x; d < L; d += blockDim.x) xs[d] *= inv * nw[d];
+    __syncthreads();
+    if (r >= NO) return;
+    float acc = 0.f;
+    if (lane < nu) {
+        const unsigned ww[4] = {wv.x, wv.y, wv.z, wv.w}; const float *xv = xs + lane * 32; float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const unsigned by = (ww[k] >> (8 * b)) & 255u;
+                a += xv[k * 8 + b * 2] * (float)((int)(by & 15u) - 8) + xv[k * 8 + b * 2 + 1] * (float)((int)(by >> 4) - 8);
+            }
+        acc = a * __ldg(s + (size_t)r * (L / 64) + (lane >> 1));
+    }
+    acc = wsum(acc);
+    if (!lane) y[r] += acc;
+}
 
 /* top k of the logits, one block */
 __global__ void k_topk(const float *lg, int n, int K, int *ids, float *vals) {
@@ -1760,6 +1851,7 @@ static void gemv_gg(float *y, const float *x, const DMat &m, int ep, float *y2) 
     if (ep != EP_STORE) coli_launch(k_ep, (m.O + 255) / 256, 256, 0, D.st, y, (const float *)g_ept, m.O, ep, g_m->clamp);
     if (y2) CK(cudaMemcpyAsync(y2, y, (size_t)m.O * 4, cudaMemcpyDeviceToDevice, D.st));
 }
+static int f32_row_on() { static int v = -1; if (v < 0) { const char *e = getenv("NC_F32_ROW"); v = !(e && *e == '0'); } return v; }
 static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE, float *y2 = nullptr) {
     if (m.np) {
         for (int i = 0, o = 0; i < m.np; o += m.pt[i].O, i++) gemv(y + o, x, m.pt[i], ep, y2 ? y2 + o : nullptr);
@@ -1777,8 +1869,8 @@ static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE, flo
     else if (m.kind == 4) k_gemv_i4<<<blocks, 256, sm, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
     else if (m.kind == 8) k_gemv_i8<<<blocks, 256, sm, D.st>>>(y, x, (const int8_t *)m.q, m.s, m.O, m.I);
     else {
-        static int f32r = -1; if (f32r < 0) { const char *e = getenv("NC_F32_ROW"); f32r = !(e && *e == '0'); }
-        if (f32r && m.O <= 1024 && m.I % 4 == 0) coli_launch(k_gemv_f32r, m.O, 256, 0, D.st, y, x, (const float *)m.f, m.O, m.I);
+        if (f32_row_on() && m.O <= 1024 && m.I % 4 == 0)
+            coli_launch(k_gemv_f32r, m.O, 256, 0, D.st, y, x, (const float *)m.f, m.O, m.I);
         else k_gemv_f32<<<blocks, 256, sm, D.st>>>(y, x, m.f, m.O, m.I);
     }
 }
@@ -2380,6 +2472,31 @@ static void attn_tok(NcModel *m, Block *B, DBlock *d, const float *x, float *P, 
     k_attn<<<m->nh, 256, (size_t)(m->hd + m->pos + 1) * 4, D.st>>>(P, d->kc, d->vc, Y, m->pos + 1, m->hd, 1.f / sqrtf((float)m->hd), P + qd, P + qd + kd);
 }
 
+/* (NC_L2PF) a decode step's weights read into the L2 ahead of their products, on a side stream while the block's
+ * chain of small kernels leaves the memory idle: a block's shared expert from its start, the next GDP block's qkvg
+ * (a cold read pays the memory's ramp; one from the L2 does not). A thread four 16-byte loads in flight, xored into
+ * a word no one reads (written only on an impossible value, so the loads stay) */
+__global__ void __launch_bounds__(256) k_l2pf(const uint4 *__restrict__ p, size_t n16, unsigned *__restrict__ sink) {
+    uint32_t acc = 0;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n16; i += 4 * stride) {
+        const uint4 a = p[i], b = p[i + stride], c = p[i + 2 * stride], d = p[i + 3 * stride];
+        acc ^= a.x ^ a.y ^ a.z ^ a.w ^ b.x ^ b.y ^ b.z ^ b.w ^ c.x ^ c.y ^ c.z ^ c.w ^ d.x ^ d.y ^ d.z ^ d.w;
+    }
+    for (; i < n16; i += stride) { const uint4 a = p[i]; acc ^= a.x ^ a.y ^ a.z ^ a.w; }
+    if (acc == 0x9e3779b9u) sink[0] = acc;
+}
+static void l2pf(const void *p, size_t bytes) {
+    if (p && bytes >= 16) k_l2pf<<<D.pf_b, 256, 0, D.stp>>>((const uint4 *)p, bytes / 16, D.pf_sink);
+}
+static void l2pf_mat(const DMat &m, bool sc) {
+    if (m.np) { for (int i = 0; i < m.np; i++) l2pf_mat(m.pt[i], sc); return; }
+    if (m.kind == 4) { l2pf(m.q, (size_t)m.O * m.I / 2); if (sc) l2pf(m.s, (size_t)m.O * (m.I / 64) * 4); }
+    else if (m.kind == 8) { l2pf(m.q, (size_t)m.O * m.I); if (sc) l2pf(m.s, (size_t)m.O * 4); }
+    else if (m.kind == 32) l2pf(m.f, (size_t)m.O * m.I * 4);
+}
+
 /* (the step's kernels coli_launch's: each a dependent of the one before, COLI_PDL_WAIT its first statement, so a
  * launch is set up while the kernel before it ends; COLI_CUDA_PDL=0: plain launches) */
 /* every expert resident: the step as CUDA graphs, one a stretch between two attentions (their
@@ -2396,26 +2513,61 @@ static void forward_res(NcModel *m, int K) {
             CK(cudaStreamCreateWithFlags(&D.st2, cudaStreamNonBlocking)); D.G2 = dzero(1024);
             D.xq_2 = (int8_t *)dmalloc(16384); D.xqs_2 = dzero(512); D.xqsum_2 = (int *)dmalloc(512 * 4);
             CK(cudaEventCreateWithFlags(&D.ov_f, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&D.ov_j, cudaEventDisableTiming));
+            const char *rf = getenv("NC_ROUTE_FUSED");
+            if (!(rf && *rf == '0'))
+                for (int i = 0; i < m->nb; i++) {
+                    DBlock *d = &D.b[i];
+                    if (m->b[i].ffn != 'E' || d->gate.kind != 32 || d->gate.np || d->down.kind != 4 || d->down.np || d->gate.I != 3072 || d->down.I != 3072) continue;
+                    const size_t n = (size_t)d->gate.O * d->gate.I;
+                    d->gbf = (uint16_t *)dmalloc(n * 2);
+                    k_f2bf<<<1024, 256, 0, D.st>>>(d->gate.f, d->gbf, n);
+                }
         }
         D.ov = ovi;
+        const char *f = getenv("NC_L2PF");
+        D.pf = f && ovi ? atoi(f) : 0;   /* (bits: 1 a block's shared expert, 2 the next GDP's qkvg; on an RTX 5090: 3 -5 %, 1 even) */
+        if (D.pf) {
+            int nsm = 0, dv = 0; cudaGetDevice(&dv); cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dv);
+            const char *b = getenv("NC_L2PF_BLOCKS");
+            D.pf_b = b ? std::max(1, atoi(b)) : std::max(8, nsm * 11 / 50);
+            CK(cudaStreamCreateWithFlags(&D.stp, cudaStreamNonBlocking)); D.pf_sink = (unsigned *)dmalloc(64);
+            CK(cudaEventCreateWithFlags(&D.pf_e, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&D.pf_j, cudaEventDisableTiming));
+        }
     }
+    /* block bi's warm-up (NC_L2PF) forked from st at its start, joined at its stretch's end */
+    auto warm = [&](int bi) {
+        if (!D.pf) return;
+        CK(cudaEventRecord(D.pf_e, D.st)); CK(cudaStreamWaitEvent(D.stp, D.pf_e, 0));
+        if ((D.pf & 1) && m->b[bi].ffn == 'E') { l2pf_mat(D.b[bi].sw1, false); l2pf_mat(D.b[bi].sw2, false); }
+        if ((D.pf & 2) && bi + 1 < m->nb && m->b[bi + 1].mixer == 'M') l2pf_mat(D.b[bi + 1].qkvg, true);
+        CK(cudaEventRecord(D.pf_j, D.stp)); D.pf_pend = 1;
+    };
     auto res = [&](int write, const float *wr, const float *rt, const float *f1, const float *n1, float *o1, const float *f2, const float *n2, float *o2) {
         ResP p = {}; p.eps = m->eps; p.write = write; p.two = f2 != nullptr;
         for (int s = 0; s < NS; s++) { p.wr[s] = write ? wr[s] : 0.f; p.rt[s] = write ? rt[s] : 0.f; p.f1[s] = f1[s]; p.f2[s] = f2 ? f2[s] : 0.f; }
         p.n1 = n1; p.o1 = o1; p.n2 = n2; p.o2 = o2;
         coli_launch(k_res, 1, 1024, 0, D.st, D.S, D.U, p, Dm);
     };
+    static int tu = -1; if (tu < 0) { const char *e = getenv("NC_TAIL_UP"); tu = e && atoi(e); }   /* (off: on an RTX 5090's colibench 2-3 % slower) */
+    auto tail_up = [&](DBlock *d) { return tu && D.ov && d->up.kind == 4 && !d->up.np && d->up.I == m->lat && m->lat % 64 == 0 && m->lat <= 1024; };
     /* the routed branch of block bi (NC_MOE_OV) on st2, from the shortcut: forked from st here, joined before its up */
     auto routed = [&](int bi) {
         DBlock *d = &D.b[bi];
         CK(cudaEventRecord(D.ov_f, D.st));
         std::swap(D.st, D.st2); D.on2 = 1;
         CK(cudaStreamWaitEvent(D.st, D.ov_f, 0));
-        gemv(D.G2, D.sc, d->gate);
-        coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale);
-        gemv(D.lat, D.sc, d->down);
+        if (d->gbf) {   /* (NC_ROUTE_FUSED) */
+            const int NG = d->gate.O, ND = d->down.O;
+            coli_launch(k_route_down<12, 3>, (NG + ND + 7) / 8, 256, (size_t)d->gate.I * 4, D.st, (const float *)D.sc, (const uint16_t *)d->gbf, NG,
+                        d->down.q, d->down.s, ND, D.G2, D.lat, d->gate.I);
+            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale);
+        } else {
+            gemv(D.G2, D.sc, d->gate);
+            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale);
+            gemv(D.lat, D.sc, d->down);
+        }
         ex_raw(m, bi, gg_res(m, bi, D.rdev), D.lat, D.H, D.O, m->topk);
-        coli_launch(k_ex_tail_r, 1, 768, 0, D.st, (const float *)D.O, (const float *)D.rdev, (const float *)d->renorm, D.lat2, m->lat, m->topk, m->eps);
+        if (!tail_up(d)) coli_launch(k_ex_tail_r, 1, 768, 0, D.st, (const float *)D.O, (const float *)D.rdev, (const float *)d->renorm, D.lat2, m->lat, m->topk, m->eps);
         CK(cudaEventRecord(D.ov_j, D.st));
         std::swap(D.st, D.st2); D.on2 = 0;
     };
@@ -2423,6 +2575,7 @@ static void forward_res(NcModel *m, int K) {
         Block *B = &m->b[bi]; DBlock *d = &D.b[bi];
         const float *pw = nullptr, *pr = nullptr;
         if (bi) { Block *P = &m->b[bi - 1]; if (P->ffn) { pw = P->wr_ffn; pr = P->rt_ffn; } else { pw = P->wr_att; pr = P->rt_att; } }
+        warm(bi);
         res(bi > 0, pw, pr, B->rd_att, d->att_norm, D.x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, D.sc); pmark(1);
         if (B->ffn == 'E' && D.ov) { if (B->mixer == 'M') routed(bi); }   /* (an attention block's at its post: its graph) */
         else if (B->ffn == 'E') {
@@ -2458,8 +2611,14 @@ static void forward_res(NcModel *m, int K) {
             k_q8<<<(m->topk * m->einter / 32 + 7) / 8, 256, 0, D.st>>>(D.H, m->topk * m->einter, D.hq, D.hqs, D.hqsum);
             k_ex2p_r<<<dim3((m->lat + 7) / 8, m->topk), 256, 0, D.st>>>(D.hq, D.hqs, D.O, D.rdev, rx, m->lat, m->einter);
         }
-        if (!ov) coli_launch(k_ex_tail_r, 1, 768, 0, D.st, D.O, D.rdev, d->renorm, D.lat2, m->lat, m->topk, m->eps);
-        gemv(D.U, D.lat2, d->up, EP_ADD); pmark(12);
+        if (ov && tail_up(d))
+            coli_launch(k_tail_up, (d->up.O + 7) / 8, 256, (size_t)m->lat * 4, D.st, (const float *)D.O, (const float *)D.rdev, (const float *)d->renorm,
+                        (const uint8_t *)d->up.q, (const float *)d->up.s, D.U, d->up.O, m->lat, m->topk, m->eps);
+        else {
+            if (!ov) coli_launch(k_ex_tail_r, 1, 768, 0, D.st, D.O, D.rdev, d->renorm, D.lat2, m->lat, m->topk, m->eps);
+            gemv(D.U, D.lat2, d->up, EP_ADD);
+        }
+        pmark(12);
     };
     auto tail = [&]() {
         Block *L = &m->b[m->nb - 1];
@@ -2481,10 +2640,11 @@ static void forward_res(NcModel *m, int K) {
     size_t si = 0;
     auto seg = [&](auto &&body) {
         if (D.graph && si < G.size()) { CK(cudaGraphLaunch(G[si], D.st)); si++; return; }
-        if (!D.graph) { body(); return; }
+        auto join = [&] { if (D.pf_pend) { CK(cudaStreamWaitEvent(D.st, D.pf_j, 0)); D.pf_pend = 0; } };
+        if (!D.graph) { body(); join(); return; }
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(D.st, cudaStreamCaptureModeThreadLocal));
-        body();
+        body(); join();
         CK(cudaStreamEndCapture(D.st, &g));
         cudaGraphExec_t ge; CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
         G.push_back(ge); CK(cudaGraphLaunch(ge, D.st)); si++;
