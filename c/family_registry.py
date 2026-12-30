@@ -2346,8 +2346,10 @@ FAMILIES = (
         # coli serve", which is true and actionable; chat/serve/web work through
         # the gateway.
         has_cli_adapter=False,
-        # CPU only: the build rule links no backend object (test_registry_engine_agreement)
-        supports_accelerator=False,
+        # A CUDA build runs the model as one chain on the card with
+        # COLI_CUDA=1 (the build rule links $(CUDA_OBJ), matching glm53/qwen38;
+        # no Vulkan path yet). CPU+GPU, no Vulkan (test_registry_engine_agreement).
+        supports_accelerator=True,
     ),
 )
 
