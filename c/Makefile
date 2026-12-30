@@ -3310,6 +3310,10 @@ tests/test_tile16$(EXE): tests/test_tile16.c
 # double; a no-op on a build without AVX2.
 tests/test_iq_q8k$(EXE): tests/test_iq_q8k.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# Q8_K activation quantization (gq_q8k_set) against the scalar reference to the bit: ties, zero blocks,
+# NaN-ignored max, rounding modes, position sweeps, unaligned buffers, and large random batches.
+tests/test_gq_q8k_set$(EXE): tests/test_gq_q8k_set.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # The trunk's int8 rows interleaved by 16 (idot.h) against matmul_q_idot, to the bit.
 tests/test_idot_r16$(EXE): tests/test_idot_r16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
