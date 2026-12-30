@@ -1082,8 +1082,10 @@ static const ColiEnvVar coli_env_table[] = {
     {"LOOKA",                            CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"LORA_UNSAFE", CE_STR, CE_COLIBRI, 0, NULL},
     {"MAX_NEW",                          CE_INT   , CE_OLMOE                                        , CE_LAUNCHER             , NULL},
+    {"MG_DFLASH", CE_STR, CE_MUSE_GLIMMER, 0, NULL},   /* DFlash-2 drafter directory (HF safetensors dir produced by tools/muse_glimmer_dflash_import.py); speculative decoding is GPU-only and NOT yet functional — parsed and refused gracefully when set */
     {"MG_ILV16", CE_BOOL, CE_MUSE_GLIMMER, 0, NULL},
     {"MG_MAXT", CE_INT, CE_MUSE_GLIMMER, 0, NULL},
+    {"MG_MAX_IMAGE_TOKENS", CE_INT, CE_MUSE_GLIMMER, 0, NULL},   /* vision: cap on the image's patch-token rows (default 1024, ceiling 4096); an image over the cap is refused, never truncated */
     {"MG_MMPROJ", CE_STR, CE_MUSE_GLIMMER, 0, NULL},   /* the vision tower's GGUF (mmproj-*.gguf); unset or 0: text only */
     {"MG_THREADS", CE_INT, CE_MUSE_GLIMMER, 0, NULL},
     {"MIMO_CAP", CE_INT, CE_MIMO, 0, NULL},

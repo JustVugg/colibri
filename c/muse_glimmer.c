@@ -33,14 +33,17 @@
  * conservative like qwen36's: MG_MAXT (default 8192) caps prompt+output; the
  * hard ceiling MG_MAXT may not exceed is 131072 (1.5's gated budget).
  *
- * Env vars (planned; the rows land in coli_env.h BEFORE the first read —
- * check-env refuses a getenv with no row, so the loader runs on the defaults
- * until then):
+ * Env vars (the rows already live in coli_env.h — check-env refuses a getenv
+ * with no row, so every knob below is registered and read at startup):
  *   MG_MAXT=N     KV/context capacity (default 8192, ceiling 131072)
  *   MG_ILV16=0|1  interleave the Q4_K rows in groups of 16 for the AVX2
  *                 kernels (default 0)
  *   MG_THREADS=N  OpenMP team size (default omp_tune's choice)
  *   MG_MMPROJ=P   the vision tower's GGUF (mmproj-*.gguf); unset (or 0): text only
+ *   MG_MAX_IMAGE_TOKENS=N  cap on the image's patch-token rows (default 1024,
+ *                 ceiling 4096); an image over the cap is refused, never truncated
+ *   MG_DFLASH=P   DFlash-2 drafter directory (planned; GPU-only, not yet
+ *                 functional — parsed and refused gracefully when set)
  *
  * Include graph: st.h (ST_GGUF: a gguf_import folder reads as the checkpoint),
  * gguf.h (SNAP=model.gguf), tok.h/json.h (tokenizer), quant.h (Q4_K kernels),
@@ -99,9 +102,14 @@
 #define MG_WINDOW 2048          /* the SWA layers' sliding window (itself included) */
 #define MG_DEFAULT_MAX_CTX 8192 /* conservative default, like qwen36's */
 #define MG_HARD_MAX_CTX 131072  /* MG_MAXT may never exceed this */
+#define MG_DEFAULT_MAX_IMG_TOKENS 1024  /* MG_MAX_IMAGE_TOKENS default */
+#define MG_HARD_MAX_IMG_TOKENS 4096     /* MG_MAX_IMAGE_TOKENS may never exceed this */
+static int g_mg_max_image_tokens = MG_DEFAULT_MAX_IMG_TOKENS; /* MG_MAX_IMAGE_TOKENS: the image-row cap */
 static int g_mg_ilv16;          /* MG_ILV16: interleave Q4_K rows in groups of 16 (planned) */
 static int g_mg_threads;        /* MG_THREADS: OpenMP team size, 0 = omp_tune's choice */
 static char g_mg_mmproj[4096];  /* gguf.json's "mmproj", MG_MMPROJ over it (V2b-2b) */
+static const char *g_mg_dflash; /* MG_DFLASH: DFlash-2 drafter dir (planned; GPU-only, not yet functional) */
+#define MG_UNUSED_DFLASH (void)g_mg_dflash /* stored for the D4-GPU verify path; nothing reads it yet */
 #define MG_IMAGE_TOKEN 200092   /* <|patch|>: the prompt's image placeholder (V5) */
 /* An IMAGE frame's patches: they wait for the SUBMIT they belong to. */
 static struct { unsigned char *patches; uint64_t bytes; int grid_h, grid_w; int present; } g_pending_image;
@@ -996,6 +1004,11 @@ static int mg_vision_attach(mg_ctx *x, const float *patches, int grid_h, int gri
         fprintf(stderr, "[muse_glimmer] prompt has %d image placeholders but the grid gives %d tokens\n", slots, tokens);
         return -1;
     }
+    if (tokens > g_mg_max_image_tokens) {
+        fprintf(stderr, "[muse_glimmer] the %dx%d grid gives %d image tokens, over the cap %d (MG_MAX_IMAGE_TOKENS); refusing — no silent truncation\n",
+                grid_h, grid_w, tokens, g_mg_max_image_tokens);
+        return -1;
+    }
     int first = 0;
     while (first < n && ids[first] != MG_IMAGE_TOKEN) first++;
     for (int i = first; i < first + tokens; i++)
@@ -1278,7 +1291,7 @@ static int mg_serve_start(mg_ctx *x, Tok *T, ColiServeCommand *cmd) {
         }
         if (mg_vision_attach(x, (const float *)g_pending_image.patches, g_pending_image.grid_h,
                              g_pending_image.grid_w, ids, n_prompt) < 0) {
-            coli_serve_write_error(stdout, cmd->id, "BAD_IMAGE the prompt and the grid disagree");
+            coli_serve_write_error(stdout, cmd->id, "BAD_IMAGE the prompt, the grid and the token cap disagree");
             mg_pending_image_clear();
             free(ids);
             coli_serve_command_dispose(cmd);
@@ -1381,6 +1394,16 @@ int main(int argc, char **argv) {
     /* The remaining MG_ knobs (coli_env.h rows): read now, consumed when the
      * Q4_K interleave / serve-loop work lands. */
     if (getenv("MG_ILV16")) g_mg_ilv16 = getenv("MG_ILV16")[0] == '1';
+    /* MG_MAX_IMAGE_TOKENS: the image-row cap (default 1024, clamped 1..4096).
+     * Only the vision path reads it; text-only runs never touch it. */
+    if (getenv("MG_MAX_IMAGE_TOKENS")) {
+        const char *mit = getenv("MG_MAX_IMAGE_TOKENS");
+        char *end = NULL;
+        const long v = strtol(mit, &end, 10);
+        if (end != mit && *end == 0) g_mg_max_image_tokens = (int)v;
+    }
+    if (g_mg_max_image_tokens < 1) g_mg_max_image_tokens = 1;
+    if (g_mg_max_image_tokens > MG_HARD_MAX_IMG_TOKENS) g_mg_max_image_tokens = MG_HARD_MAX_IMG_TOKENS;
     if (getenv("MG_THREADS")) {
         const char *thr = getenv("MG_THREADS");
         char *end = NULL;
@@ -1388,6 +1411,16 @@ int main(int argc, char **argv) {
         if (end != thr && *end == 0) g_mg_threads = (int)v;
     }
     (void)g_mg_ilv16;
+    MG_UNUSED_DFLASH;
+    /* MG_DFLASH (planned): the DFlash-2 drafter dir. Speculative decoding is
+     * GPU-only (df_load/df_draft/df_note live in dflash_cuda.h) and the verify
+     * path does not exist yet, so a set value is stored for future use and
+     * refused with a diagnostic — the run continues text-only. */
+    g_mg_dflash = getenv("MG_DFLASH");
+    if (g_mg_dflash && *g_mg_dflash) {
+        fprintf(stderr, "[muse_glimmer] MG_DFLASH set but speculative decoding requires a CUDA host; running without drafts\n");
+        g_mg_dflash = NULL; /* honest state: nothing loads it yet (planned) */
+    }
 #ifdef _OPENMP
     if (g_mg_threads > 0) omp_set_num_threads(g_mg_threads); /* MG_THREADS: the user chose the team */
 #endif
