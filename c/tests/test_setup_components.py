@@ -479,6 +479,31 @@ class Install(unittest.TestCase):
         self.assertEqual(side["entry"]["sha256"], sc.sha256_file(archive))
 
 
+
+class BackendLibraries(unittest.TestCase):
+    """The libraries an engine package carries beside its engines (release_components.backend_lib)."""
+    def setUp(self):
+        sys.path.insert(0, os.path.join(C_DIR, "tools"))
+        self.addCleanup(sys.path.remove, os.path.join(C_DIR, "tools"))
+        import release_components
+        self.lib = release_components.backend_lib
+
+    def test_mac_nemochonk_carries_its_metal_library(self):
+        self.assertTrue(self.lib("libnemochonk_metal.dylib", ["qwen38", "nemochonk"], "macos-arm64"))
+        self.assertFalse(self.lib("libnemochonk_metal.dylib", ["qwen38"], "macos-arm64"))
+        self.assertFalse(self.lib("libomp.dylib", ["nemochonk"], "macos-arm64"))   # (bundle_libomp's)
+
+    def test_windows_libraries_as_before(self):
+        self.assertTrue(self.lib("nemochonk_cuda.dll", ["nemochonk"], "windows-x86_64"))
+        self.assertFalse(self.lib("nemochonk_cuda.dll", ["qwen38"], "windows-x86_64"))
+        self.assertTrue(self.lib("coli_cuda.dll", ["qwen38"], "windows-x86_64"))
+        self.assertFalse(self.lib("coli_cuda.dll", ["nemochonk"], "windows-x86_64"))
+        self.assertFalse(self.lib("libnemochonk_metal.dylib", ["nemochonk"], "windows-x86_64"))
+
+    def test_linux_carries_none(self):
+        self.assertFalse(self.lib("libnemochonk_metal.dylib", ["nemochonk"], "linux-x86_64"))
+        self.assertFalse(self.lib("coli_cuda.dll", ["qwen38"], "linux-x86_64"))
+
 if __name__ == "__main__":
     unittest.main()
 

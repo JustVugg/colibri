@@ -346,7 +346,8 @@ def choose(index, hw, family, requested="auto", platform=None, cuda_engines=(), 
     if platform == "macos-arm64":
         entry = first("metal") or first("cpu")
         out.update(entry=entry, backend="cpu",
-                   reason="Apple GPU, unified memory: the engines with a Metal path use it (COLI_METAL=0 keeps the CPU)")
+                   reason="Apple GPU, unified memory: Qwen4 and Qwen3.8 run on it, NemoChonk in its own container "
+                          "(COLI_METAL=0 keeps the CPU); GLM-5.2, Inkling and Kimi K3 with COLI_METAL=1; the others on the CPU")
         return out
     windows = platform.startswith("windows")
     want_cuda = requested == "cuda" or (requested == "auto" and (platform.startswith("linux") or windows))

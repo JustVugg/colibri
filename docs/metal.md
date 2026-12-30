@@ -35,9 +35,16 @@ make metal-test           # standalone kernel/attention correctness vs CPU refer
 COLI_METAL=1 COLI_MODEL=/path/glm52_i4 ./coli chat --ram 96
 ```
 
-The release's `macos-arm64.tar.gz` has `colibri`, `inkling` and `kimi_k3` built
-with `METAL=1`: `COLI_METAL=1` (`K3_METAL=1` for Kimi K3) turns the backend on
-with nothing to build, and without it they run on the CPU as before.
+The release's `macos-arm64.tar.gz` and its engine package have `colibri`, `inkling`,
+`kimi_k3` and `qwen38` built with `METAL=1`, and `nemochonk` with
+`libnemochonk_metal.dylib` beside it:
+
+- `qwen38` (Qwen4, Qwen3.8) runs on the Apple GPU by default, as a build from source on a
+  Mac does ([qwen38.md](qwen38.md#apple-gpu-metal)); `COLI_METAL=0` keeps the CPU.
+- `nemochonk` runs its own container on the Apple GPU; a GGUF stays on the CPU there
+  ([nemochonk.md](nemochonk.md#on-a-mac)); `COLI_METAL=0` keeps the CPU.
+- `colibri`, `inkling` and `kimi_k3`: `COLI_METAL=1` (`K3_METAL=1` for Kimi K3) turns the
+  backend on with nothing to build, and without it they run on the CPU as before.
 
 Qwen3.6 (`qwen36`) has an engine of its own on Metal, the graph of
 [qwen36-metal.md](qwen36-metal.md), and it differs from the above: a

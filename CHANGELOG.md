@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
+  archive build `qwen38` with `METAL=1`, as a build from source on a Mac already did: its Metal layer runs by
+  default (an M2 Max: Qwen4's first token after 2624 prompt tokens 11 s instead of 107-123, decode 24-25 tok/s
+  instead of about 10). `nemochonk` comes with `libnemochonk_metal.dylib` and runs its own container on the GPU
+  (a GGUF stays on the CPU, where the library cannot read it). `COLI_METAL=0` keeps the CPU for both. The
+  setup's line on a Mac says which engines use the GPU, instead of all of them.
+
 ## [2.5.0] - 2026-12-28
 
 ### Added

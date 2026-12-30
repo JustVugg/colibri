@@ -49,10 +49,13 @@ jobs:
             name: macos-arm64
             ext: ""
             make_args: ""
-            # The engines with a Metal backend get it (opt-in at run time: COLI_METAL=1,
-            # K3_METAL=1 for Kimi K3; docs/metal.md). Metal is part of macOS, so nothing
-            # changes where it is not asked for.
-            metal: "colibri inkling kimi_k3"
+            # The engines with a Metal backend get it (docs/metal.md). qwen38 (Qwen4, Qwen3.8) runs
+            # on the Apple GPU by default, as a build from source on a Mac does (COLI_METAL=0 keeps
+            # the CPU); colibri, inkling and kimi_k3 only when asked (COLI_METAL=1, K3_METAL=1).
+            metal: "colibri inkling kimi_k3 qwen38"
+            # nemochonk: built with its GPU loader (NC_GPU_DLL=1), libnemochonk_metal.dylib beside it
+            # (its own container on the Apple GPU; a GGUF stays on the CPU, docs/nemochonk.md)
+            nc_metal: "1"
             # arm64 macOS joined COLI_V4_SUPPORTED; the archive verify step
             # asserts the engine is present and dispatchable like the others.
             v4: "1"
@@ -126,8 +129,10 @@ jobs:
           for t in colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide qwen3_asr; do
             extra=""
             case " ${{ matrix.metal }} " in *" $t "*) extra="METAL=1" ;; esac
+            if [ "$t" = nemochonk ] && [ "${{ matrix.nc_metal }}" = "1" ]; then extra="NC_GPU_DLL=1"; fi
             make $t ${{ matrix.make_args }} $extra
           done
+          if [ "${{ matrix.nc_metal }}" = "1" ]; then make libnemochonk_metal.dylib; fi
           ls -lh colibri${{ matrix.ext }} glm53${{ matrix.ext }} inkling${{ matrix.ext }} kimi_k3${{ matrix.ext }} olmoe${{ matrix.ext }} qwen36${{ matrix.ext }} qwen38${{ matrix.ext }} deepseek_v41${{ matrix.ext }} mimo${{ matrix.ext }}
 
       # The terminal UI is a client of coli serve, not an engine: none of the engines' ARCH or
@@ -199,8 +204,10 @@ jobs:
           cp c/hy4_flash${{ matrix.ext }} dist/hy4_flash${{ matrix.ext }}
           cp c/ergo${{ matrix.ext }} dist/ergo${{ matrix.ext }}
           cp c/mimo${{ matrix.ext }} dist/mimo${{ matrix.ext }}
-          # NemoChonk: its CPU build here (no Vulkan path yet: the verify step's Vulkan-only list leaves it out)
+          # NemoChonk: no Vulkan path yet (the verify step's Vulkan-only list leaves it out); on macOS its GPU loader
           cp c/nemochonk${{ matrix.ext }} dist/nemochonk${{ matrix.ext }}
+          # macOS: its Apple GPU path, loaded from beside it (nemochonk.c nc_gpu_load)
+          if [ "${{ matrix.nc_metal }}" = "1" ]; then cp c/libnemochonk_metal.dylib dist/; fi
           cp c/laya${{ matrix.ext }} dist/laya${{ matrix.ext }}
           cp c/gliner_decide${{ matrix.ext }} dist/gliner_decide${{ matrix.ext }}
           # Qwen3-ASR, speech to text: CPU only, as NemoChonk above
@@ -456,6 +463,12 @@ jobs:
             otool -L $e | grep -q Metal.framework || { echo "FAIL: $e is not a Metal build"; otool -L $e; exit 1; }
           done
           echo "OK: ${{ matrix.metal }} carry the Metal backend"
+          if [ "${{ matrix.nc_metal }}" = "1" ]; then
+            otool -L libnemochonk_metal.dylib | grep -q Metal.framework || { echo "FAIL: libnemochonk_metal.dylib is not in the archive or links no Metal"; exit 1; }
+            nm -gU libnemochonk_metal.dylib | grep -q '_nc_gpu_open$' || { echo "FAIL: libnemochonk_metal.dylib does not export nc_gpu_open"; exit 1; }
+            grep -aq libnemochonk_metal.dylib nemochonk || { echo "FAIL: nemochonk does not look for libnemochonk_metal.dylib"; exit 1; }
+            echo "OK: nemochonk loads libnemochonk_metal.dylib from beside it"
+          fi
 
       # An ELF file may need any GLIBC version up to the glibc it was linked against, and a
       # system with an older one refuses to start it ("GLIBC_2.43 not found" on Ubuntu 24.04
@@ -1001,6 +1014,24 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # One folder of every file. An artifact keeps the folders under the one its paths share: the build jobs'
+      # (dist/, dist/components/, dist/installers/) arrive as artifacts/components/ and artifacts/installers/, which
+      # the index and the upload below never read. v2.5.0's draft had no Vulkan, Metal or CPU engine package, no
+      # terminal bundle and no installer that way, and an empty colibri-terminals.txt that GitHub refused.
+      - name: One folder of every file
+        run: |
+          find artifacts -mindepth 2 -type f -print0 | while IFS= read -r -d '' f; do
+            b=$(basename "$f")
+            if [ -e "artifacts/$b" ]; then
+              cmp -s "$f" "artifacts/$b" || { echo "FAIL: two different files named $b"; exit 1; }
+              rm "$f"
+            else
+              mv "$f" artifacts/
+            fi
+          done
+          find artifacts -mindepth 1 -type d -empty -delete
+          ls artifacts | wc -l
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1013,6 +1044,19 @@ jobs:
           # The signing key is never in this repository or in CI.
           python3 c/tools/release_components.py index --version ${TAG#v} --dir artifacts
           test ! -e artifacts/colibri-components.json.sig
+          # every system's terminal bundle and installers in the index, before anything goes up: an index without them
+          # is a release whose `colibri launch` and desktop app have nothing to fetch
+          python3 - <<'PY'
+          import json, sys
+          ix = json.load(open("artifacts/colibri-components.json"))
+          want = {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"}
+          for kind in ("terminals", "installers"):
+              have = {e["platform"] for e in ix[kind]}
+              if want - have:
+                  sys.exit(f"FAIL: the index has no {kind[:-1]} for {sorted(want - have)}")
+          print(f"OK: {len(ix['engines'])} engine packages, {len(ix['terminals'])} terminal bundles, {len(ix['installers'])} installers")
+          PY
+          test -s artifacts/colibri-terminals.txt
           rm -f artifacts/colibri-engine-*.json artifacts/colibri-terminal-*.json artifacts/colibri-*-setup.exe.json \
             artifacts/colibri-*.dmg.json artifacts/colibri-*.deb.json artifacts/colibri-*.AppImage.json
           # the install scripts, as this release's own files (releases/latest/download/install.sh)
