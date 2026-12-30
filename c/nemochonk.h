@@ -42,7 +42,7 @@ typedef struct {
     float eps, maxf, clamp, rscale; int topk, nexp, lat, einter;
     int gH, gdk, gdv, gnh;
     Block *b;
-    const uint16_t *emb;
+    const uint16_t *emb; int emb_mapped;   /* (emb_mapped: the file's own rows, not a copy) */
     Mat out;
     float *norm, rd_out[NS];
     int pos, ctx;         /* the position, the context the K/V caches hold */

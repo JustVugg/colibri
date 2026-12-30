@@ -1406,6 +1406,23 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PF_CPU_ROWS` | from the prompt | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). Unset: a count the prompt's length gives (at most 16), then a block's own, fewer when the card waited for the CPU, more when the CPU waited. |
 | `NC_PF_EARLY` | 1 | Prompt: a routed block's picks made before its mixer, so the misses are planned and staged while the card runs it. 0: after the mixer. |
 | `NC_PF_RAW` | 1 | Prompt: a GGUF's streamed experts computed on the card as the file has them. 0: made MXFP4 in their slot first. |
+| `NC_GG_RAW` | 1 on sm_80 and newer, with `NC_PF_RAW` | A GGUF's experts (every type the card's integer products read) kept in their slots as the file has them, the decode's products reading them so; about half an MXFP4 slot for an IQ2 file. 0: made MXFP4 in their slot. |
+| `NC_PACK` | 1 | With `NC_GG_RAW`, where every expert fits at its own size: expert s at its own offset for good (no slot borrowed, the prompt's workspace its own). 0: slots of one size. |
+| `NC_PF_GPU` | 1 | Prompt, every expert resident (`NC_PACK`): its plan (the experts' rows, their order) made on the card, no host wait. 0: on the host. |
+| `NC_PF_IQ` | 1 | Prompt, every expert resident and of the grid types (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS): a tensor-core kernel with the weights decoded straight into the MMA's registers, 32 rows an item. 2: 16 rows. 0: the decode-to-shared kernel (`NC_GG_FAST`). |
+| `NC_GG_FAST` | 1 | Prompt, `NC_PF_IQ=0`: the grid types' units decoded with the integer products' expressions. 0: the general decoder. |
+| `NC_GG_DENSE` | 0 | 1: the dense matrices of a type the card's integer products read kept as the file has them (an IQ3's rows a third smaller than int4). On an RTX 5090 the decode was slower (225 against 290 tok/s), so off. |
+| `NC_EMB_RAM` | 1 | The embedding's rows copied out of the file into the process's memory at load (a prompt's rows then never read back from the disk). 0: read from the file's mapping. |
+| `NC_EMB_BF` | 1 | Prompt: the embedding's BF16 rows copied for the whole pass into one page-locked buffer, one upload, then made float on the card. 0: made float on the host a chunk at a time. |
+| `NC_GDP_WY` | 1 on sm_80 and newer | Prompt (32 tokens or more): the Gated DeltaProduct scan in chunks of 16 tokens on BF16 tensor cores (the WY form). 0: the row scan (`NC_GDP_ROWS`). |
+| `NC_GDP_CONV_T` | 1 | Prompt (over 64 tokens): the GDP's short convolution in tiles of 64 rows, each tile's history from the rows before it. 0: a row at a time. |
+| `NC_PP_GATES` | 1 | Prompt: the GDP's decay and beta products in the int8 tiles with the other projections (`NC_PP_GEMM`). 0: on TF32 (`NC_TF32`). |
+| `NC_GDP4` | 1 | Decode: the GDP step with a warp 8 rows of a head's state, a lane a float4 of each row, the state read before the kernel waits for the one before it. 0: a thread a quarter of a row. |
+| `NC_MOE_OV` | 1 with `NC_GG_RAW` | Decode: a MoE block's routed branch (router, down, experts) on a second stream beside the mixer, wo and the shared expert (it reads only the shortcut); the same bits. 0: one stream. |
+| `NC_F32_ROW` | 1 | Decode: a float matrix of 1024 rows or fewer (the router, the GDP's decay and beta) a block a row. 0: a warp a row. |
+| `NC_PF_TIME` | off | Set: the prompt's time split into its batch on the card and its last tokens one at a time. |
+| `NC_PF_PROF` | off | Set (a measure, not for use): the prompt's card time by kind of work, each stretch timed with events. |
+| `NC_STEP_PROF` | off | 1 (a measure, not for use: the steps without graphs, one stream): a decode step's card time by kind of work. |
 | `NC_PIN` | where the RAM has room | 1: every expert in one page-locked copy, the prompt's ring filled straight from it; 0: none. Unset: on Linux where the RAM available holds the copy and a quarter more (8 GB at least), elsewhere off. |
 | `NC_PP_GEMM` | 1 | Prompt: the dense matrices' products as int8 tiles on the tensor cores (sm_80 and newer). 0: the older kernels. |
 | `NC_PP_WCACHE_MB` | 192 | Prompt: MB of the card kept for the dense matrices' weights decoded to int8 (`NC_PP_GEMM`). |
