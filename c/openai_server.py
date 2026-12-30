@@ -4673,6 +4673,21 @@ def _preprocess_qwen38_image(data, model_dir, max_tokens=None):
                        "messages")
 
 
+def _preprocess_muse_glimmer_image(data, model_dir, max_tokens=None):
+    """Muse-Glimmer's picture as its tower's patches (V6): tools/muse_glimmer_image.py,
+    the same bytes-in / (patches, grid_h, grid_w)-out contract qwen38_image keeps."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+        from muse_glimmer_image import preprocess
+        return preprocess(data, model_dir, max_tokens)
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                                 "pip install pillow numpy",
+                       "messages")
+
+
 def _text_part(part, index, position):
     """A text part's text for the image expanders, which join the parts themselves:
     a `text` that is not a string reached "".join as TypeError, which do_POST
@@ -4812,6 +4827,44 @@ def _preprocess_ml4_image(data, model_dir, max_tokens=None):
 ML4_MAX_IMAGE_TOKENS = 256   # merged tokens a picture at most (ML4_MAX_IMAGE_TOKENS): the tower runs on the CPU
 INK2_MAX_IMAGE_TOKENS = 256  # tiles a picture at most (INK2_MAX_IMAGE_TOKENS): the tower runs on the CPU
 INK2_IMAGE = "<|unused_200054|>"
+
+# Muse-Glimmer's picture placeholder (V6): <|patch|>, token 200092, one per merged
+# token the grid gives -- the engine maps the contiguous run to its projected rows
+# (mg_vision_attach). MG_MAX_IMAGE_TOKENS caps the canvas the preprocessor picks.
+MG_IMAGE_TOKEN = "<|patch|>"
+MG_MAX_IMAGE_TOKENS = 4096   # merged tokens a picture at most: the 50-layer tower runs on the CPU
+
+
+def expand_muse_glimmer_images(messages, model_dir, max_tokens=None):
+    """Muse-Glimmer's pictures (V6): image parts become one <|patch|> per merged
+    token, the patches ride the request's IMAGE frame. Returns (messages, images)
+    with images as (patches, grid_h, grid_w), the shape every expander keeps."""
+    images = []
+    rewritten = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        pieces = []
+        for position, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                pieces.append(_text_part(part, index, position))
+            elif kind in ("image_url", "input_image"):
+                url = _image_part_url(part, kind)
+                data = _image_bytes_from_url(url)
+                patches, grid_h, grid_w = _preprocess_muse_glimmer_image(
+                    data, model_dir, max_tokens)
+                tokens = (grid_h // 2) * (grid_w // 2)
+                images.append((patches, grid_h, grid_w))
+                pieces.append(MG_IMAGE_TOKEN * tokens)
+            else:
+                raise APIError(400, f"unsupported content part {kind!r}.", "messages")
+        rewritten.append({**message, "content": "".join(pieces)})
+    return rewritten, images
 
 
 def expand_inkling2_images(messages, model_dir, max_tokens=None):
@@ -13112,6 +13165,12 @@ class APIHandler(BaseHTTPRequestHandler):
             messages, images = expand_qwen38_images(messages, model_dir,
                                                     int(ceiling) if ceiling else LFM3_MAX_IMAGE_TOKENS,
                                                     pad=LFM3_IMAGE_PAD)
+        elif ARCH == "muse_glimmer":
+            # Muse-Glimmer (V6): its own tower and preprocessor; the <|patch|>
+            # placeholders the expander writes are what mg_vision_attach maps.
+            ceiling = os.environ.get("MG_MAX_IMAGE_TOKENS")
+            messages, images = expand_muse_glimmer_images(messages, model_dir,
+                                                          int(ceiling) if ceiling else MG_MAX_IMAGE_TOKENS)
         elif ARCH == "qwen38" or (ARCH == "qwen36" and qwen36_has_vision(model_dir)):
             # Qwen3.5/3.6/3.8 share the tower and the preprocessor, so qwen36
             # checkpoints converted with their tower take the same path (#1757).

@@ -2337,8 +2337,10 @@ FAMILIES = (
         limits=FamilyLimits(8192, 131072, 1024, 8192, 16, 8, "MG_MAXT"),
         # tools=True: render_chat_muse_glimmer renders <atem:function_calls> tool defs and
         # parse_muse_glimmer_tool_calls reads the calls back (test_family_registry checks the
-        # flag against the renderer).
-        capabilities=FamilyCapabilities(True, False, False, True),
+        # flag against the renderer). image=True (V6): the gateway expands picture parts
+        # through tools/muse_glimmer_image.py; whether the served checkpoint loaded its
+        # tower stays the engine's word (CAPS vision=0/1, openai_server.Engine.vision).
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # coli run stays unwired on purpose: cmd_run dispatches per arch after
         # this gate, and without a muse_glimmer branch the engine would inherit

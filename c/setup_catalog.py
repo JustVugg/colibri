@@ -269,14 +269,16 @@ CATALOG = (
     CatalogModel(
         id="muse-glimmer-30b", family="muse_glimmer", name="Muse-Glimmer-30B UD-Q4_K_XL",
         repo="meta-models/Muse-Glimmer-30B-GGUF",
-        include=("Muse-Glimmer-30B-UD-Q4_K_XL.gguf",), disk_gb=15.7,
+        include=("Muse-Glimmer-30B-UD-Q4_K_XL.gguf", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+        disk_gb=18.8,
         # dense 30B (52 layers, 6656 wide), all of it read a token; the Q4_K_XL
-        # file is ~15.7 GB on disk and stays resident as it is
-        ram_min_gb=18, ram_good_gb=20, dense_gb=15.7, rank=36, size_class="small",
-        summary="dense 30B with thinking and tools, Apache 2.0; the GGUF the muse_glimmer engine reads",
+        # file is ~15.7 GB on disk and stays resident as it is, plus the BF16
+        # vision tower (~3.1 GB) the engine loads through MG_MMPROJ (V6)
+        ram_min_gb=18, ram_good_gb=23, dense_gb=18.8, rank=36, size_class="small",
+        summary="dense 30B with pictures, thinking and tools, Apache 2.0; the GGUF the muse_glimmer engine reads",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.5.0",
         license_note="Apache 2.0",
-        resident_gb=15.7, experts_gb=0.0, dense_read_gb=15.7, active_gb=15.7, layers=52),
+        resident_gb=18.8, experts_gb=0.0, dense_read_gb=15.7, active_gb=15.7, layers=52),
     CatalogModel(
         id="qwen3-asr-1.7b", family="qwen3_asr", name="Qwen3-ASR-1.7B",
         repo="Qwen/Qwen3-ASR-1.7B", disk_gb=4.5,
