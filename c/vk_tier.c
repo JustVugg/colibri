@@ -34,6 +34,9 @@
 #include "backend_vulkan.h"
 #include "tier.h"
 #include "ggml_quants.h"
+#ifdef COLI_METAL_CHAIN
+#include "vk_metal_int.h"
+#endif
 /* the plan's tier budget a CUDA tier on a shared-memory card reads (cu_tier.c defines VKT_PLAN_GB_ENV) */
 static int vkt_plan_gb_set(void) {
 #ifdef VKT_PLAN_GB_ENV
@@ -94,6 +97,10 @@ typedef struct { int n, nslot, cap, *slot; float **yout; } VSub;
 
 static struct {
     int on;
+    int progressive;                    /* largest group to wait for on a prompt cache miss */
+    unsigned long long early_batches, overlap_loads;
+    int defer, deferred;
+    unsigned long long deferred_steps;
     VktConfig c;
     char engine[32];
     /* the forms of the experts, as the engine holds them and on the device: [0] the main
@@ -1346,6 +1353,31 @@ static int st_alloc(void) {
     T.st_per = n / 2;
     return 1;
 }
+#ifdef COLI_METAL_CHAIN
+int vkt_metal_spare(void) {
+    if (!T.on || !T.st_ok || T.gemm_rows <= 1 || T.inflight || !vkt_takes(1) ||
+        vkt_holds_all() || !st_alloc()) return 0;
+    return T.st_n;
+}
+
+int vkt_metal_borrow(int index, int layer, const int64_t bytes[3], int8_t *views[3]) {
+    if (index < 0 || index >= T.st_n || layer < 0 || layer >= T.main_layers || T.inflight) return 0;
+    VStage *v = &T.st[index];
+    if (v->state == SS_BUSY || v->pending) return 0;
+    v->state = SS_FREE;
+    const __typeof__(T.form[0]) *fm = &T.form[form_of(layer)];
+    for (int k = 0; k < 3; k++) {
+        int fmt = k == 2 ? fm->dn_fmt : fm->gu_fmt;
+        int cols = k == 2 ? T.c.inter : T.c.hidden;
+        int rows = k == 2 ? T.c.hidden : T.c.inter;
+        uint8_t *p; size_t stride; float *sc;
+        if (fmt < 100 || !coli_vk_tensor_refill_as(v->t[k], fmt, cols, rows, 0, &p, &stride, &sc) ||
+            !p || bytes[k] <= 0 || stride * rows != (size_t)bytes[k]) return 0;
+        views[k] = (int8_t *)p;
+    }
+    return 1;
+}
+#endif
 /* Experts' bytes into slots: eids[i] into T.st[slots[i]], ok[i] = 1 when it is there
  * (else the CPU computes it). The engine loads them on this thread, several at once
  * when it can (load_batch: its parallel reads); the conversions into the slots run in
@@ -1856,11 +1888,20 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
             if (nst_b >= T.st_per) SUBMIT_CURRENT();
             if (T.big_fail) break;
             if (eslot[e] < 0) {
+                /* Submit the ready prefix (resident and prefetched weights)
+                 * before a blocking read. Each subsequent group can run while
+                 * the next one fills the other half. Preserve rank indices. */
+                if (T.progressive && cnt_b) {
+                    SUBMIT_CURRENT();
+                    if (T.big_fail) break;
+                    T.early_batches++;
+                }
                 /* this expert and the next ones without a slot, as many as the sub-batch has
                  * room for, loaded and uploaded together; free slots first, joining the
                  * oldest sub-batch in flight when there are not enough */
                 int room = T.st_per - nst_b, gid[64], gsl[64], gn = 0;
                 if (room > 64) room = 64;
+                if (T.progressive && room > T.progressive) room = T.progressive;
                 for (int o2 = o; o2 < no && gn < room; o2++)
                     if (cls[order[o2]] == BC_STREAM && eslot[order[o2]] < 0) gid[gn++] = order[o2];
                 int nfree = 0;
@@ -1877,6 +1918,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
                 if (nfree < gn) gn = nfree;
                 uint8_t gok[64], gpool[64];
                 for (int i = 0; i < gn; i++) gpool[i] = T.bpool ? T.bpool[gid[i]] : 0;
+                if (T.progressive && (coli_vk_xb_sub_busy(0) || coli_vk_xb_sub_busy(1))) T.overlap_loads += gn;
                 st_fill_group(layer, gid, gsl, gn, gok, gpool, cur ? curh : (int)(T.sk % 2));   /* the half they go to */
                 for (int i = 0; i < gn; i++) {
                     if (gok[i]) eslot[gid[i]] = gsl[i];
@@ -2068,6 +2110,7 @@ int vkt_stream_prefetch(int layer, int S) {
     if (nc && !st_alloc()) { free(est); free(cand); return 0; }
     int got = 0, used = 0;
     if (nc > T.st_n) nc = T.st_n;
+    if (T.progressive && nc > T.progressive) nc = T.progressive;
     while (used < nc) {   /* groups of a sub-batch's worth, into the slots in order */
         int gn = nc - used < T.st_per ? nc - used : T.st_per, gsl[64]; uint8_t gok[64];
         if (gn > 64) gn = 64;
@@ -3001,7 +3044,7 @@ static const float *hy_keep_x(const float *src) {
 }
 #ifndef VKT_ATS_OK
 #define coli_vk_device_ats() (0)
-#define coli_vk_tensor_wrap(...) (0)
+#define coli_vk_tensor_wrap(t, fmt, in, out, gs, src, sc) ((void)(src), (void)(sc), 0)
 #endif
 /* the experts ats_take read in place, given back: their device structs (the tensors over the engine's bytes) freed, the
  * engine's holds released; at the step's join, or where the step goes no further */
@@ -3335,6 +3378,29 @@ int vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const f
     return issue(layer, x, S, K, idx, w, taken);
 }
 
+#ifdef COLI_METAL_CHAIN
+int vkt_metal_defer(struct VkcBuf *out, int k, const float *weights, const float *cpu) {
+    /* Scaled Inkling layers submit one input row per selected expert. Both
+     * shapes keep the same contiguous map of k ranks for a single token. */
+    if (!((T.S == 1 && T.K == k) || (T.S == k && T.K == 1))) return 0;
+    if (!T.defer || !T.inflight || !T.d0_inflight || T.big || T.deferred ||
+        T.d2_inflight || T.hy_n || T.an || T.balance || !out || !weights || !cpu) return 0;
+    if (!vkm_xb_mix(out, T.map, weights, cpu, k)) return 0;
+    T.cpu_ms += vkt_now_ms() - T.t_issued;
+    T.deferred = 1;
+    T.deferred_steps++;
+    return 1;
+}
+
+/* The next dense readback fences the expert batch and its reduction on the
+ * same queue. Keep promotions, evictions and scratch reuse behind that fence. */
+void vkt_metal_drained(void) {
+    if (!T.deferred) return;
+    T.dev_ms += vkm_xb_retire();
+    T.deferred = T.inflight = T.d0_inflight = 0;
+    quiesce();
+}
+#endif
 int vkt_join(const float **rows) {
     if (!T.inflight) return 0;
     if (T.big) {
@@ -4200,6 +4266,13 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     T.share = 1.f;
     const char *r = getenv("COLI_VK_TIER_RATE");
     T.rate = r && *r ? atoi(r) : 16;
+#ifdef COLI_METAL_CHAIN
+    const char *progressive = getenv("COLI_METAL_PROGRESSIVE");
+    int gguf = T.form[T.major].gu_fmt >= 100 && T.form[T.major].gu_fmt < 200;
+    if (progressive && *progressive ? atoi(progressive) > 0 : gguf && T.c.metal_progressive) T.progressive = 8;
+    const char *defer = getenv("COLI_METAL_DEFER");
+    T.defer = defer && *defer ? atoi(defer) > 0 : gguf && T.c.metal_defer;
+#endif
     if (T.rate < 0) T.rate = 0;
     T.s = calloc((size_t)T.c.layers * T.c.experts, sizeof(VSlot));
     T.grp = malloc((size_t)T.c.experts * sizeof(int));
@@ -4312,6 +4385,9 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.gave_up) fprintf(stderr, " | %llu uploads given up for room the engine gave back", T.gave_up);
     if (T.balance) fprintf(stderr, " | balance: device share %.2f, %llu rows handed to the CPU", T.share, T.handed);
     if (T.chain_served) fprintf(stderr, " | in the dense chain: %llu routed experts with no host step", T.chain_served);
+    if (T.defer) fprintf(stderr, " | deferred: %llu joins", T.deferred_steps);
+    if (T.progressive) fprintf(stderr, " | progressive: %llu early submits, %llu loads with outstanding batches",
+                               T.early_batches, T.overlap_loads);
     if (T.ats_steps)
         fprintf(stderr, " | read in place from RAM: %llu decode steps, %llu experts, %llu pairs (%.1f ms loading them; "
                 "COLI_VK_TIER_ATS=0: the CPU's)", T.ats_steps, T.ats_experts, T.ats_pairs, T.ats_load_ms);
@@ -4517,6 +4593,9 @@ void vkt_ram_gave(void) { __atomic_add_fetch(&T.ram_gave, 1, __ATOMIC_RELAXED); 
 
 void vkt_shutdown(void) {
     if (!T.s) return;
+#ifdef COLI_METAL_CHAIN
+    if (T.deferred) vkm_sync();
+#endif
     if (T.th_on) {
         pthread_mutex_lock(&T.mx); T.stop = 1; pthread_cond_broadcast(&T.cv); pthread_cond_broadcast(&T.cv_room); pthread_cond_broadcast(&T.cv_done); pthread_mutex_unlock(&T.mx);
         pthread_join(T.th, NULL);

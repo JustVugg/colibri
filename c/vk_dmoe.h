@@ -925,7 +925,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
     VkcRoute r = *rt;
     r.S = n; r.E = d->E; r.K = d->K; r.l_off = 0; r.l_row = d->E; r.i_off = io; r.i_row = d->K; r.w_off = 0; r.w_row = d->K;
     VkcMoe m = *mp;
-    m.S = n; m.K = d->K; m.t_off = i * d->E; m.x_off = 0; m.x_row = mp->D; m.i_off = io; m.i_row = d->K;
+    m.S = n; m.K = d->K; m.E = d->E; m.t_off = i * d->E; m.x_off = 0; m.x_row = mp->D; m.i_off = io; m.i_row = d->K;
     m.w_off = 0; m.w_row = d->K; m.y_off = 0; m.y_row = mp->D;
     if (!m.gfmt && d->tabh) m.gfmt = vkc_dmoe_fmt(d, i, 12);   /* the layer's gate/up format */
     if (!m.dfmt && d->tabh) m.dfmt = vkc_dmoe_fmt(d, i, 15);   /* and down's (the integer form wants both) */
@@ -937,7 +937,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         if (off == (size_t)-1) return 0;
         uint64_t g = ++g_vkc_hyb_seq;
         VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, (int)off, 0, 0, 1.f};
-        m.E = d->E; m.floats = 0;
+        m.floats = 0;
         if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D) || !vkc_hyb_start() ||
             !vkc_ev_signal(g)) return 0;
         VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1, off};
@@ -949,7 +949,6 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         return 1;
     }
     if (n > VKC_DMOE_ROWS) {   /* a prompt chunk: the grouped GEMMs (vkc_dmoe_prepare checked the layer's formats) */
-        m.E = d->E;
         /* With a host pool the GEMMs read some experts over PCIe, and the floats' were faster
          * there: Qwen3.8 Next IQ2_XS on an RTX PRO 4000 (19 GiB of experts in the host pool), a
          * 507-token prompt, 115-116 tok/s against 93-94 on the matrix units; without the pool the

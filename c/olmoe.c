@@ -144,6 +144,7 @@ typedef struct {
     int n, cap;
     int lru_head, lru_tail;               /* 1-based MRU..LRU list of unpinned resident slots */
     int pin_head, pin_tail;               /* 1-based MRU..LRU list of pinned resident slots */
+    int borrowed;                         /* tail slots backed by idle Metal staging buffers */
 } LCache;
 
 /* One conversation's KV for a multiplexed serve (KV_SLOTS>1, serve_mux below): its
@@ -476,12 +477,19 @@ static void vk_res_free(void **vk) {
     if (*vk && *vk != (void *)&g_vk_refused) coli_vk_tensor_free((ColiVkTensor *)*vk);
     *vk = NULL;
 }
+#ifdef COLI_METAL_CHAIN
+#include "metal_experts.h"
+static MetalExpertStats olm_metal_stats;
+#endif
 static void olmoe_vk_report(void) {
     if (!g_vk_ready) return;
     size_t bytes = 0, tensors = 0;   /* the dense matrices on the device (a partial chain: its layers' only) */
     coli_vk_mem_info(&bytes, &tensors);
     fprintf(stderr, "[VK] olmoe: %llu matmuls on the GPU (%zu matrices resident, %.1f MiB)\n", coli_vk_matmul_calls(),
             tensors, bytes / 1048576.0);
+#ifdef COLI_METAL_CHAIN
+    metal_expert_report(&olm_metal_stats);
+#endif
 }
 #define MATMUL_RES(y, x, W, vk, S, I, O) matmul_res(y, x, W, &(vk), S, I, O)
 #else
@@ -1369,7 +1377,7 @@ static void olmoe_vk_tier_start(Model *m) {
         dense += coli_vk_f32_payload(m->lm_head, D, c->vocab);
     }
     g_olmoe_vk_slot_bytes = slotb;
-    VktConfig vc = {.engine = "olmoe", .layers = c->n_layers, .experts = c->n_experts,
+    VktConfig vc = {.engine = "olmoe", .metal_progressive = 1, .metal_defer = 1, .layers = c->n_layers, .experts = c->n_experts,
                     .hidden = c->hidden, .inter = c->inter, .topk = c->topk,
                     .gate_up = gu, .down = dn, .layer_gate_up = lgu, .layer_down = ldn,
                     .act = VKT_ACT_SWIGLU, .max_rows = OLMOE_VK_ROWS * c->topk,
@@ -1468,6 +1476,9 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
         hit = slot_indexed(m, layer, eid);
     }
     if (hit) {
+#ifdef COLI_METAL_CHAIN
+        if (hit - lc->slots >= lc->cap - lc->borrowed) olm_metal_stats.loan_hits++;
+#endif
         m->hits++; hit->used = ++m->clock; hit->busy++; *out = hit;
         lcache_lru_push_head(lc, (int)(hit - lc->slots));
         if (m->last_access) m->last_access[layer * m->c.n_experts + eid] = m->clock;
@@ -1617,6 +1628,20 @@ static int64_t kv_room_bytes(const Model *m, int positions) {
     return rows * ((int64_t)positions * c->head_dim * (int64_t)sizeof(float) + 2 * 4096);
 }
 
+/* The tail belongs to the streaming tier. Remove its index and LRU links
+ * before a prompt reuses those buffers or a KV resize moves owned slots. */
+static void olm_cache_return(Model *m, int layer) {
+    LCache *lc = &m->cache[layer];
+    if (!lc->borrowed) return;
+#ifdef COLI_METAL_CHAIN
+    olm_metal_stats.returns += lc->borrowed;
+#endif
+    lc->cap -= lc->borrowed;
+    while (lc->n > lc->cap) cache_hide(m, layer, &lc->slots[--lc->n]);
+    memset(lc->slots + lc->cap, 0, (size_t)lc->borrowed * sizeof(Slot));
+    lc->borrowed = 0;
+}
+
 /* The expert cache and the KV share one room (room_bytes, set by the automatic
  * budget in model_init_range). Before a forward writes positions the KV has
  * not reached yet, every layer's cap comes down to what the room still holds,
@@ -1635,7 +1660,8 @@ static void kv_room_fit(Model *m, int positions) {
     pthread_mutex_lock(&g_pilot_mx);
     for (int l = 0; l < c->n_layers; l++) {
         LCache *lc = &m->cache[l];
-        if (!lc->slots || cap >= lc->cap) continue;
+        if (!lc->slots || cap >= lc->cap - lc->borrowed) continue;
+        olm_cache_return(m, l);
         lc->cap = cap; shrunk = 1;
         while (lc->n > cap) {
             int v = -1;
@@ -2010,9 +2036,56 @@ static void moe_by_expert(Model *m, int layer, const float *x, int S, float *log
  * slots off the lock, so a slot is handed to the tier only under the lock and only
  * while it still holds that expert: a worker's read into it starts with a reserve
  * under the same lock, which changes its id. */
+#ifdef COLI_METAL_CHAIN
+typedef struct {
+    ColiExpertStore store;
+    Model *m;
+    int layer;
+    const int *ids;
+    const float *x;
+    float *g, *u, *out;
+    ColiExpertView v[METAL_EXPERT_MAX];
+} OlmReads;
+
+static void olm_read_expert(void *ctx, int k, int part) {
+    OlmReads *r = ctx;
+    olmoe_expert_acquire(&r->store, r->layer, r->ids[k], &r->v[k]);
+}
+static void olm_compute_expert(void *ctx, int k) {
+    OlmReads *r = ctx;
+    moe_expert_row(r->m, &r->v[k], r->x, r->g, r->u, r->out + (size_t)k * r->m->c.hidden);
+}
+static int olm_progressive(Model *m, int layer, const float *x, int K, const int *ib,
+                           const uint8_t *want, float *ctb, float *g, float *u) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"), m->gx);
+    if (!enabled || g_pilot || K > METAL_EXPERT_MAX || m->cache[layer].cap < K) return 0;
+    OlmReads r = {.store = olmoe_expert_store(m), .m = m, .layer = layer, .ids = ib, .x = x, .g = g, .u = u, .out = ctb};
+    MetalExperts w = {.ctx = &r, .read_ctx = &r, .read = olm_read_expert, .compute = olm_compute_expert};
+    for (int k = 0; k < K; k++) if (want[k]) {
+        if (slot_indexed(m, layer, ib[k])) w.hit[w.nh++] = k;
+        else w.miss[w.nm++] = k;
+    }
+    if (!w.nm || w.nm + w.nh < 2) return 0;
+    for (int j = 0; j < w.nh; j++) olm_read_expert(&r, w.hit[j], 0);
+    metal_experts_run(&w, 1);
+    /* Admit promotions in routing order, independently of the read order. */
+    for (int k = 0; k < K; k++) if (want[k]) {
+        VktExpertSrc src = olmoe_vk_src(r.v[k].lease);
+        vkt_note(layer, ib[k], &src);
+        coli_expert_release(&r.store, &r.v[k]);
+    }
+    olm_metal_stats.parallel_steps++;
+    olm_metal_stats.parallel_loads += w.nm;
+    return 1;
+}
+#endif
 static void moe_vk_cpu(Model *m, int layer, const float *x, int n, const int *ib,
                        const uint8_t *want, float *ctb, float *g, float *u) {
     int D = m->c.hidden, K = m->c.topk;
+#ifdef COLI_METAL_CHAIN
+    if (n == K && olm_progressive(m, layer, x, K, ib, want, ctb, g, u)) return;
+#endif
     ColiExpertStore store = olmoe_expert_store(m);
     for (int i = 0; i < n; i++) {
         if (!want[i]) continue;
@@ -2026,7 +2099,9 @@ static void moe_vk_cpu(Model *m, int layer, const float *x, int n, const int *ib
         coli_expert_release(&store, &view);
     }
 }
-static void moe_vk_run(Model *m, int layer, const float *x, int S, float *logits, float *out) {
+struct VkcBuf;
+static int moe_vk_run(Model *m, int layer, const float *x, int S, float *logits, float *out, struct VkcBuf *dst) {
+    int deferred = 0;
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
     int *idx = malloc((size_t)S * K * sizeof(int));
     float *val = malloc((size_t)S * K * sizeof(float));
@@ -2046,6 +2121,12 @@ static void moe_vk_run(Model *m, int layer, const float *x, int S, float *logits
         for (int i = 0; i < n; i++) { want[i] = !taken[i]; if (taken[i]) ehit_mark(m, layer, ib[i]); }
         pthread_mutex_unlock(&g_pilot_mx);
         moe_vk_cpu(m, layer, xb, n, ib, want, ctb, g, u);
+#ifdef COLI_METAL_CHAIN
+        if (S == 1 && ndev && dst && vkt_metal_defer(dst, K, vb, ctb)) {
+            deferred = 1;
+            break;
+        }
+#endif
         if (ndev && !vkt_join(dev)) {   /* the batch failed (the tier stops): those pairs here */
             moe_vk_cpu(m, layer, xb, n, ib, taken, ctb, g, u);
             memset(taken, 0, (size_t)n);
@@ -2061,26 +2142,28 @@ static void moe_vk_run(Model *m, int layer, const float *x, int S, float *logits
         }
     }
     free(idx); free(val); free(ctb); free(g); free(u); free(taken); free(want); free(dev);
+    return deferred;
 }
 #endif
 
 /* MoE sui token x[S,hidden] -> out[S,hidden], from the router's logits[S,E] (turned
  * into probabilities in place). moe() computes the logits first; the dense chain
  * (olmoe_chain.h) hands over the ones the device computed. */
-static void moe_routed(Model *m, int layer, float *x, int S, float *logits, float *out) {
+struct VkcBuf;
+static int moe_routed_into(Model *m, int layer, float *x, int S, float *logits, float *out, struct VkcBuf *dst) {
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
     memset(out, 0, (int64_t)S*D*sizeof(float));
 #ifdef COLI_VULKAN
     if (vkt_ready()) {   /* the Vulkan expert tier (moe_vk_run) */
-        moe_vk_run(m, layer, x, S, logits, out);
+        int deferred = moe_vk_run(m, layer, x, S, logits, out, dst);
         rt_trace_end();
-        return;
+        return deferred;
     }
 #endif
     if (S > 1) {   /* a prompt: expert by expert, the same bits as the loop below */
         moe_by_expert(m, layer, x, S, logits, out);
         rt_trace_end();
-        return;
+        return 0;
     }
     ColiExpertStore store = olmoe_expert_store(m);
     float *g = falloc(I), *u = falloc(I), *hh = falloc(D);
@@ -2112,6 +2195,10 @@ static void moe_routed(Model *m, int layer, float *x, int S, float *logits, floa
      * call ids") rather than merging two forwards into one position space. GLM
      * and glm53 advance theirs the same way. */
     rt_trace_end();
+    return 0;
+}
+static void moe_routed(Model *m, int layer, float *x, int S, float *logits, float *out) {
+    moe_routed_into(m, layer, x, S, logits, out, NULL);
 }
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts;
@@ -2319,9 +2406,44 @@ static void olm_dho_finish(Model *m) {
 #include "olmoe_cuda_chain.h"   /* COLI_CUDA=1: every layer, its experts too, as one chain on the card */
 #endif
 
+#ifdef COLI_METAL_CHAIN
+/* Between forwards all synchronous expert leases have ended. The cache borrows
+ * the actual shared buffers, with each matrix at its layer's own row stride.
+ * The next multi-row step returns them before any stream prefetch can run.
+ * A background pilot can hold a pointer into the slot array across forwards. */
+static void olm_cache_phase(Model *m, int rows) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_ADAPTIVE"), 1);
+    if (!enabled || g_pilot || m->hot_n > 0 || !m->gx || m->gx_r16) return;
+    int layers = m->c.n_layers;
+    if (rows != 1 || !vkt_ready()) {
+        for (int l = 0; l < layers; l++) olm_cache_return(m, l);
+        return;
+    }
+    if (m->cache[0].cap >= m->c.n_experts || m->cache[0].borrowed) return;
+    int available = vkt_metal_spare();
+    for (int l = 0; l < layers && l < available; l++) {
+        LCache *lc = &m->cache[l];
+        int extra = metal_expert_extra(available, layers, l, m->c.n_experts - lc->cap);
+        if (extra <= 0 || lc->borrowed || !lc->slots) continue;
+        Slot *s = realloc(lc->slots, (size_t)(lc->cap + extra) * sizeof(Slot));
+        if (!s) continue;
+        lc->slots = s;
+        for (int j = 0; j < extra; j++) {
+            int8_t *p[3];
+            if (!vkt_metal_borrow(l + j * layers, l, m->gx_len + 3*l, p)) break;
+            s[lc->cap++] = (Slot){.eid = -1, .g = p[0], .u = p[1], .d = p[2]};
+            lc->borrowed++; olm_metal_stats.loans++;
+        }
+    }
+}
+#endif
 static float *step(Model *m, const int *ids, int S, int pos_base) {
     Cfg *c = &m->c; int D = c->hidden;
     kv_room_fit(m, pos_base + S);   /* before the positions' pages are written */
+#ifdef COLI_METAL_CHAIN
+    olm_cache_phase(m, S);
+#endif
     if (g_pilot && m->token_count > 0) {
         /* Flush stale prefetch requests: clear is_queued so pilot_realload
          * will skip any entries still sitting in pilot_q for the previous
@@ -2433,6 +2555,9 @@ static float *olm_step_rows(Model *m, const OlmRow *rows, const int *ids, int S)
     int reach = 0;
     for (int i = 0; i < g_olm_mux_slots; i++) reach += g_olm_mux_seq[i].kv_hi;
     kv_room_fit(m, reach);
+#ifdef COLI_METAL_CHAIN
+    olm_cache_phase(m, S);
+#endif
     if (g_pilot && m->token_count > 0) {
         pthread_mutex_lock(&g_pilot_mx);
         memset(m->is_queued, 0, (size_t)c->n_layers * c->n_experts);
@@ -3903,7 +4028,7 @@ static void olmoe_segment_model_destroy(OlmoeSegmentEngine *engine) {
         free(weights->qn); free(weights->kn); free(weights->gate);
         free(weights->gq.b); free(weights->gk.b); free(weights->gv.b); free(weights->go.b); free(weights->ggate.b);
         LCache *cache = &model->cache[layer];
-        for (int slot = 0; slot < cache->n; slot++) {
+        for (int slot = 0; slot < cache->n && slot < cache->cap - cache->borrowed; slot++) {
             free(cache->slots[slot].g);
             free(cache->slots[slot].gs);
         }

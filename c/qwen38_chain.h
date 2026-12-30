@@ -2112,8 +2112,15 @@ static int q38c_forward_seg(Model *m, Q38Chain *ch, const int *ids, int S, int p
             if (mx) q38c_kv_down_mx(ch, m, i, n, c0); else q38c_kv_down(ch, m, i, n, pb);
             ok = vkc_begin() && q38c_shared(ch, m, l, i, n) && vkc_submit(0);   /* A2 */
             double t1 = now_s();
-            q38_moe_ex(m, l, i, (const float *)vkc_ptr(ch->mixd), n, ch->host_routed, (const float *)vkc_ptr(ch->lgd), 1);
-            memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * H * sizeof(float));
+            const float *mix = vkc_ptr(ch->mixd), *lg = vkc_ptr(ch->lgd);
+            int deferred = 0;
+#ifdef COLI_METAL_CHAIN
+            if (ok && !dmoe && n == 1 && vkt_takes(1))
+                deferred = q38_moe_decode_ex(m, l, i, mix, 1, ch->host_routed, lg, 1, ch->routed);
+            else
+#endif
+                q38_moe_ex(m, l, i, mix, n, ch->host_routed, lg, 1);
+            if (!deferred) memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * H * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
             ok = ok && vkc_begin();
             /* the host's step ran the tier: the table again before a layer reads it */
@@ -2386,6 +2393,10 @@ static void q38c_report(Model *m) {
                         "the routed experts in the frame (%llu of them a prompt chunk's, %llu in the integer form), %.1f MiB on the device%s\n",
                 q38c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
                 ch->dm.steps, ch->dm.big_steps, st.moe_i8, st.dev_bytes / 1048576.0, dl);
+#ifdef COLI_METAL_CHAIN
+        fprintf(stderr, "[Metal] qwen38 chain: %llu waits\n", st.waits);
+        metal_expert_report(&q38_metal_stats);
+#endif
         if (st.attn_flash_sel)
             fprintf(stderr, "[VK] %s chain: %llu attention calls of prompt chunks with their rows' selection lists on the matrix "
                             "units (COLI_VK_ATTN_SEL_FLASH=0: the blocked shader)\n", q38c_name(ch), st.attn_flash_sel);

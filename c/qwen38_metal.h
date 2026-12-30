@@ -101,6 +101,13 @@ int q38m_dec_dn(int x, int S, int H, const Q38mMat *qkv, const Q38mMat *z, const
 /* the routed experts of a step: expert e's assignments first .. first + count - 1 (Q38mExpert),
  * assignment a reads row xrow[a] of x [.][H] and writes row a of eo [.][H] */
 int q38m_dec_experts(const Q38mExpert *ex, int n, const int *xrow, int na, int x, int H, int I, int eo);
+/* Submit one group of hits. The next flush checks both buffers. The input,
+ * output and weight slots must remain valid until that flush. */
+int q38m_dec_submit_hits(void);
+/* Single-row decode may use the prompt's idle DeltaNet scratch. Return the
+ * slots with stride 0 before running another prompt or freeing the model. */
+int q38m_dec_lend(size_t stride);
+void *q38m_dec_loan(int slot);
 /* block[s] = (acc ? block[s] : 0) + sum_z gate[s K + z] eo[pos[s K + z]] (pos < 0: none)
  * + with_shared ? sigmoid(sgl[s]) shared[s] */
 int q38m_dec_sum(int eo, int shared, int sgl, int block, const int *pos, const float *gate, int S, int H, int K,

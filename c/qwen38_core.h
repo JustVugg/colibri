@@ -4,6 +4,10 @@
 #include "cuda_chain.h"     /* cc_moe_block_type: the GGUF types the tier's groups compute; the backend's block formats */
 #endif
 #include "vk_tier.h"       /* Vulkan routed-expert tier (COLI_VULKAN=1); builds without VK=1 get inline no-op stubs */
+#ifdef COLI_METAL_CHAIN
+#include "metal_experts.h"
+static MetalExpertStats q38_metal_stats;
+#endif
 /* Native Qwen3.8-Flash-Next text core.
  *
  * This header is included once by qwen38.c after its tokenizer and protocol
@@ -210,13 +214,22 @@ typedef struct {
     int eid;
     Q38Weight gate, up, down;
     uint64_t used;
+#ifdef COLI_METAL_CHAIN
+    int metal_loan;                /* non-owning but writable, unlike mapped weights */
+#endif
     void *fp8_slab;
     int64_t fp8_slab_bytes;
     void *int4_slab;               /* one experts-int4g64/ record: codes, then scales */
     int64_t int4_slab_bytes;
     int8_t *t8; float *t8s;        /* GGUF mode, for the Vulkan tier: the expert as int8-g32 (fmt 13), only while the tier reads it */
 } Slot;
-typedef struct { Slot *slots; int *by_expert, n, cap; } LCache;
+typedef struct {
+    Slot *slots;
+    int *by_expert, n, cap;
+#ifdef COLI_METAL_CHAIN
+    int borrowed;   /* trailing, non-owning slots, only for single-row decode */
+#endif
+} LCache;
 
 typedef struct {
     float *values;                 /* [expert][gate,up,down][block] */
@@ -283,6 +296,9 @@ typedef struct {
     GatedResidual final_gr;
     Layer *L;
     LCache *cache;
+#ifdef COLI_METAL_CHAIN
+    int metal_spares;   /* dedicated Metal decoder: 0 on prompt, -1 if no scratch fits */
+#endif
     uint8_t **ehit;                    /* experts routed this turn, for HITS (dashboard Brain) */
     uint8_t *estep;                    /* experts routed since the last HITL frame (live map), layers*experts */
     Q38ExpertScaleCache *expert_scales;
@@ -3244,19 +3260,26 @@ static pthread_key_t g_q38_scratch_key;
 static pthread_once_t g_q38_scratch_once = PTHREAD_ONCE_INIT;
 static void q38_scratch_free(void *v) {
     Q38Scratch *s = (Q38Scratch *)v;
+#ifdef COLI_METAL_CHAIN
+    gguf_direct_release();
+#endif
     for (int i = 0; i < Q38_SCRATCH_N; i++) free(s->p[i]);
     free(s);
 }
 static void q38_scratch_key(void) {
     if (pthread_key_create(&g_q38_scratch_key, q38_scratch_free)) { fprintf(stderr, "Qwen3.8: no thread key for the read buffers\n"); exit(1); }
 }
-static uint8_t *q38_scratch(int which, int64_t bytes) {
+static Q38Scratch *q38_thread_scratch(void) {
     pthread_once(&g_q38_scratch_once, q38_scratch_key);
     Q38Scratch *s = (Q38Scratch *)pthread_getspecific(g_q38_scratch_key);
     if (!s) {
         s = (Q38Scratch *)calloc(1, sizeof *s);
         if (!s || pthread_setspecific(g_q38_scratch_key, s)) { fprintf(stderr, "OOM expert read buffer\n"); exit(1); }
     }
+    return s;
+}
+static uint8_t *q38_scratch(int which, int64_t bytes) {
+    Q38Scratch *s = q38_thread_scratch();
     if (s->cap[which] < bytes) {
         free(s->p[which]);
         s->p[which] = (uint8_t *)malloc((size_t)bytes);
@@ -3328,7 +3351,11 @@ static void q38_gg_read_expert_k(Model *m,const gguf_tensor *const t[3],int eid,
     Q38Weight *dst[3]={&s->gate,&s->up,&s->down}; const int os[3]={I,I,H},is[3]={H,H,I};
     int64_t rb=gq_row_bytes(t[k]->type,is[k]),eb=rb*os[k];
     Q38Weight *w=dst[k]; const int st=q38_gg_held_type(t[k]->type,os[k],is[k]);
-    if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||!w->owns_data){
+    int writable=w->owns_data;
+#ifdef COLI_METAL_CHAIN
+    writable|=s->metal_loan;
+#endif
+    if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||!writable){
         q38_weight_free(w);
         w->data=malloc((size_t)(gq_row_bytes(st,is[k])*os[k])); if(!w->data){fprintf(stderr,"OOM GGUF expert\n");exit(1);}
         w->kind=Q38_WEIGHT_GGML;w->gq_type=st;w->rows=os[k];w->cols=is[k];w->elements=(int64_t)os[k]*is[k];w->owns_data=1;
@@ -3455,6 +3482,9 @@ static int q38_victim(const LCache *lc,int layer,const uint8_t *protect){
 static double g_q38_ram_floor_gb = 1.0;   /* tests raise it to take this path */
 static int q38_cache_grow_ok(LCache *lc) {
     if(lc->n>=lc->cap)return 0;
+#ifdef COLI_METAL_CHAIN
+    if(lc->borrowed)return 1;   /* the base is full, the remaining slabs already exist */
+#endif
     if(lc->n==0&&lc->cap<=1)return 1;
     double avail=compat_mem_available_gb();
     if(avail<=0||avail>=g_q38_ram_floor_gb)return 1;
@@ -3470,7 +3500,11 @@ static int q38_cache_grow_ok(LCache *lc) {
 static Slot *q38_expert_get(Model *m,int layer,int eid) {
     q38_ehit_mark(m,layer,eid);
     LCache *lc=&m->cache[layer]; int si=lc->by_expert[eid];
-    if(si>=0){m->hits++;lc->slots[si].used=++m->clock;return &lc->slots[si];}
+    if(si>=0){
+#ifdef COLI_METAL_CHAIN
+        if(si>=lc->cap-lc->borrowed)q38_metal_stats.loan_hits++;
+#endif
+        m->hits++;lc->slots[si].used=++m->clock;return &lc->slots[si];}
     m->miss++; Slot *s;
     if(q38_cache_grow_ok(lc)){s=&lc->slots[lc->n++];s->eid=-1;}
     else {
@@ -3517,8 +3551,27 @@ static int q38_expert_batch_fallback(Model *m,Q38ExpertBatchFallback reason,
     return 0;
 }
 
-static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
-                                Slot **selected) {
+struct MetalExperts;
+#ifdef COLI_METAL_CHAIN
+typedef struct {
+    Model *m;
+    const gguf_tensor **t;
+    Slot **slots;
+    const int *ids;
+    int split;
+} Q38Reads;
+
+static void q38_metal_read(void *ctx, int i, int part) {
+    Q38Reads *r=ctx;
+    /* GCD can retire workers between tokens. Register the destructor for
+     * gguf_read_direct's aligned buffer even when interleaving is off. */
+    q38_thread_scratch();
+    if(r->split)q38_gg_read_expert_k(r->m,r->t,r->ids[i],r->slots[i],part);
+    else for(int k=0;k<3;k++)q38_gg_read_expert_k(r->m,r->t,r->ids[i],r->slots[i],k);
+}
+#endif
+static int q38_expert_batch(Model *m,int layer,const int *experts,int count,
+                            Slot **selected,struct MetalExperts *work) {
     if(!experts||!selected||count<2)return 0;
     if(!m->expert_parallel_reads)
         return q38_expert_batch_fallback(m,Q38_EXPERT_BATCH_FALLBACK_DISABLED,layer,0,0);
@@ -3573,6 +3626,9 @@ static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
         int expert=experts[index],slot_index=cache->by_expert[expert];Slot *slot;
         if(slot_index>=0){
             slot=&cache->slots[slot_index];m->hits++;
+#ifdef COLI_METAL_CHAIN
+            if(slot_index>=cache->cap-cache->borrowed)q38_metal_stats.loan_hits++;
+#endif
         }else{
             m->miss++;
             if(cache->n<cache->cap){
@@ -3600,6 +3656,28 @@ static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
         double started=now_s();
         /* the default team, whatever the jobs: one as large as the jobs changed size from
          * batch to batch, and libgomp ended and started threads at each change (#2592) */
+#ifdef COLI_METAL_CHAIN
+        if(work&&work->submit_hits&&gg&&count<=METAL_EXPERT_MAX){
+            for(int i=0;i<count;i++)if(selected[i]->eid>=0)work->hit[work->nh++]=i;
+            work->submit_hits(work->ctx,work->hit,work->nh);
+        }
+        if(work&&work->compute&&gg&&count<=METAL_EXPERT_MAX){
+            Q38Reads r={m,ggt,selected,experts,q38_read_split()};
+            q38_direct();   /* resolve the environment switch before dispatch */
+            work->read=q38_metal_read;
+            work->read_ctx=&r;
+            for(int i=0;i<count;i++){
+                if(selected[i]->eid<0)work->miss[work->nm++]=i;
+                else work->hit[work->nh++]=i;
+            }
+            double compute=m->timers.seconds[Q38_TM_ROUTED_EXPERT];
+            metal_experts_run(work,r.split?3:1);
+            /* Charge only the exposed part of I/O to the read timer. */
+            started+=m->timers.seconds[Q38_TM_ROUTED_EXPERT]-compute;
+            q38_metal_stats.parallel_steps++;
+            q38_metal_stats.parallel_loads+=job_count;
+        }else
+#endif
         if(gg&&q38_read_split()){   /* Q38_READ_SPLIT: a job a tensor */
             #pragma omp parallel for schedule(static)
             for(int jk=0;jk<3*job_count;jk++)q38_gg_read_expert_k(m,ggt,jobs[jk/3].expert,jobs[jk/3].slot,jk%3);
@@ -3623,6 +3701,10 @@ static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
     }
     free(jobs);
     return 1;
+}
+
+static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,Slot **selected) {
+    return q38_expert_batch(m,layer,experts,count,selected,NULL);
 }
 
 /* PLE row `row`: its part and the row within it */
@@ -6345,9 +6427,134 @@ static int q38_mux_tier_on(void) {
     if(v<0){const char *e=getenv("Q38_MUX_TIER");v=e&&e[0]=='1'&&!e[1];}
     return v;
 }
-static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,float *out,
-                              const float *logits_in,int routed_only) {
-    if(q38_moe_decode_grouped(m,l,layer,x,S,out,logits_in,routed_only,0,NULL,NULL,NULL))return;
+#ifdef COLI_METAL_CHAIN
+/* Only grow full caches. This keeps the base slots and their RAM floor intact.
+ * Before any multi-row step the tier needs its staging buffers back, even if
+ * the step falls back to host-side prompt execution or verifies a draft. */
+static void q38_metal_cache_phase(Model *m,int rows,int dedicated) {
+    static int enabled=-1;
+    if(enabled<0)enabled=metal_expert_option(getenv("COLI_METAL_ADAPTIVE"),1);
+    if(!enabled||!g_q38_gguf||!m->cache||(!dedicated&&!g_q38_vk_raw&&!m->metal_spares))return;
+    int layers=m->c.layers;
+    int decode=rows==1&&(dedicated||vkt_takes(1));
+    int available=-1;
+#ifdef Q38_METAL
+    if(dedicated){
+        if(!m->metal_spares){
+            /* One fixed stride across layers, including mixed quantizations.
+             * The MTP head does not borrow from the trunk. */
+            size_t stride=0;
+            for(int l=0;l<layers;l++){
+                LCache *c=&m->cache[l];
+                if(!c->slots||c->cap>=m->c.experts)continue;
+                const gguf_tensor *t[3];
+                q38_gg_expert_tensors(m,l,t);
+                size_t bytes=0;
+                for(int k=0;k<3;k++)bytes+=(size_t)(t[k]->nbytes/m->c.experts);
+                if(bytes>stride)stride=bytes;
+            }
+            m->metal_spares=stride?q38m_dec_lend(stride):0;
+            if(!m->metal_spares)m->metal_spares=-1;
+        }
+        available=m->metal_spares;
+        if(available<1)return;
+    }
+#endif
+    for(int l=0;l<layers;l++){
+        LCache *c=&m->cache[l];
+        if(!decode){
+            if(!c->borrowed)continue;
+            c->cap-=c->borrowed;
+            for(int j=c->cap;j<c->n;j++){
+                Slot *s=&c->slots[j];
+                if(s->eid>=0)c->by_expert[s->eid]=-1;
+                q38_weight_free(&s->gate);q38_weight_free(&s->up);q38_weight_free(&s->down);
+            }
+            c->n=c->cap;
+            q38_metal_stats.returns+=c->borrowed;
+            c->borrowed=0;
+            continue;
+        }
+        if(!c->slots||c->borrowed||c->n<c->cap||c->cap>=m->c.experts)continue;
+        if(available<0)available=vkt_metal_spare();
+        int extra=metal_expert_extra(available,layers,l,m->c.experts-c->cap);
+        if(!extra)continue;
+        const gguf_tensor *t[3];
+        q38_gg_expert_tensors(m,l,t);
+        int64_t bytes[3];
+        int raw=1;
+        for(int k=0;k<3;k++){
+            raw&=q38_gg_held_type(t[k]->type,t[k]->ne[1],t[k]->ne[0])==t[k]->type;
+            bytes[k]=t[k]->nbytes/m->c.experts;
+        }
+        if(!raw)continue;
+        Slot *slots=realloc(c->slots,(size_t)(c->cap+extra)*sizeof(Slot));
+        if(!slots)continue;
+        c->slots=slots;
+        for(int j=0;j<extra;j++){
+            int8_t *views[3];
+#ifdef Q38_METAL
+            if(dedicated){
+                views[0]=q38m_dec_loan(l+j*layers);
+                if(!views[0])break;
+                views[1]=views[0]+bytes[0];
+                views[2]=views[1]+bytes[1];
+            }else
+#endif
+            if(!vkt_metal_borrow(l+j*layers,l,bytes,views))break;
+            Slot *s=&slots[c->cap++];
+            *s=(Slot){.eid=-1,.metal_loan=1};
+            Q38Weight *dst[]={&s->gate,&s->up,&s->down};
+            for(int k=0;k<3;k++){
+                int rows=t[k]->ne[1],cols=t[k]->ne[0];
+                *dst[k]=(Q38Weight){.data=views[k],.kind=Q38_WEIGHT_GGML,.gq_type=t[k]->type,
+                                    .rows=rows,.cols=cols,.elements=(int64_t)rows*cols};
+            }
+            c->borrowed++;q38_metal_stats.loans++;
+        }
+    }
+#ifdef Q38_METAL
+    if(!decode&&m->metal_spares){
+        if(m->metal_spares>0)q38m_dec_lend(0);
+        m->metal_spares=0;
+    }
+#endif
+}
+#endif
+
+typedef struct {
+    Model *m;
+    int layer;
+    const int *ids,*ranks;
+    Slot **selected;
+    const float *x;
+    float *g,*u,*h,*out;
+} Q38CpuExperts;
+
+static void q38_cpu_expert(void *ctx,int i) {
+    Q38CpuExperts *r=ctx;
+    int H=r->m->c.hidden,I=r->m->c.inter;
+    Slot *ex=r->selected[i];
+    q38_weight_matmul(r->g,r->x,&ex->gate,1,H,I);
+    q38_weight_matmul(r->u,r->x,&ex->up,1,H,I);
+    for(int j=0;j<I;j++)r->h[j]=q38_silu(r->g[j])*r->u[j];
+    if(g_q38_act)q38_act_add(r->layer,r->ids[i],r->x,r->h,1);
+    q38_weight_matmul(r->out+(r->ranks?(int64_t)r->ranks[i]*H:0),r->h,&ex->down,1,I,H);
+}
+
+#ifdef COLI_METAL_CHAIN
+static void q38_metal_compute(void *ctx,int i) {
+    Q38CpuExperts *r=ctx;
+    double started=now_s();
+    q38_cpu_expert(ctx,i);
+    q38_tm_add(r->m,Q38_TM_ROUTED_EXPERT,started);
+}
+#endif
+struct VkcBuf;
+static int q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,float *out,
+                             const float *logits_in,int routed_only,struct VkcBuf *dst) {
+    if(q38_moe_decode_grouped(m,l,layer,x,S,out,logits_in,routed_only,0,NULL,NULL,NULL))return 0;
+    int deferred=0;
     Cfg *c=&m->c;int H=c->hidden,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
     float *logits=falloc(E),*sg=falloc(SI),*su=falloc(SI),*sh=falloc(SI),*shared=falloc(H);
     float *eg=falloc(I),*eu=falloc(I),*eh=falloc(I),*eo=falloc(H);
@@ -6388,23 +6595,35 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         q38_tm_add(m,Q38_TM_SHARED_EXPERT,phase_started);
         }
         Slot *selected[Q38_MAX_TOPK];
-        int loaded_batch=q38_expert_get_batch(m,layer,cpu_idx,cpu_n,selected);
+        Q38CpuExperts r={m,layer,cpu_idx,ebuf?cpu_rank:NULL,selected,xs,eg,eu,eh,ebuf?ebuf:eo};
+        int computed=0,loaded_batch;
+#ifdef COLI_METAL_CHAIN
+        static int progressive=-1;
+        if(progressive<0)progressive=metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"),1);
+        if(progressive&&vk&&g_q38_gguf&&S==1&&cpu_n>1){
+            MetalExperts work={.ctx=&r,.compute=q38_metal_compute};
+            loaded_batch=q38_expert_batch(m,layer,cpu_idx,cpu_n,selected,&work);
+            computed=work.nm>0;
+        }else
+#endif
+        loaded_batch=q38_expert_get_batch(m,layer,cpu_idx,cpu_n,selected);
         for(int i=0;i<cpu_n;i++){
             int z=cpu_rank[i];
-            Slot *ex=loaded_batch?selected[i]:q38_expert_get(m,layer,cpu_idx[i]);phase_started=now_s();
-            q38_weight_matmul(eg,xs,&ex->gate,1,H,I);q38_weight_matmul(eu,xs,&ex->up,1,H,I);
-            for(int j=0;j<I;j++)eh[j]=q38_silu(eg[j])*eu[j];
-            if(g_q38_act)q38_act_add(layer,cpu_idx[i],xs,eh,1);
-            q38_weight_matmul(eo,eh,&ex->down,1,I,H);
-            if(vk||ordered){
-                memcpy(ebuf+(int64_t)z*H,eo,(size_t)H*sizeof(float));
-                if(vk)q38_vk_note(layer,cpu_idx[i],ex);
-            }
-            else for(int d=0;d<H;d++)ys[d]+=route_gates[z]*eo[d];
+            if(!loaded_batch)selected[i]=q38_expert_get(m,layer,cpu_idx[i]);
+            phase_started=now_s();
+            if(!computed)q38_cpu_expert(&r,i);
+            if(vk)q38_vk_note(layer,cpu_idx[i],selected[i]);
+            if(!ebuf)for(int d=0;d<H;d++)ys[d]+=route_gates[z]*eo[d];
             q38_tm_add(m,Q38_TM_ROUTED_EXPERT,phase_started);
-            if(tiered)q38_tier_note(layer,cpu_idx[i],ex);
+            if(tiered)q38_tier_note(layer,cpu_idx[i],selected[i]);
         }
         if(vk){
+#ifdef COLI_METAL_CHAIN
+            if(dst&&ndev&&S==1&&routed_only&&!qt_ready()&&vkt_metal_defer(dst,K,route_gates,ebuf)){
+                deferred=1;
+                break;
+            }
+#endif
             /* the device's experts, then every rank in order; a batch that failed is
              * recomputed here (the tier has turned itself off) */
             const float *dev[Q38_MAX_TOPK];
@@ -6443,9 +6662,10 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
     }
     rt_trace_end();
     free(logits);free(sg);free(su);free(sh);free(shared);free(eg);free(eu);free(eh);free(eo);free(ebuf);
+    return deferred;
 }
 static void q38_moe_decode(Model *m,Layer *l,int layer,const float *x,int S,float *out) {
-    q38_moe_decode_ex(m,l,layer,x,S,out,NULL,0);
+    q38_moe_decode_ex(m,l,layer,x,S,out,NULL,0,NULL);
 }
 
 typedef struct {
@@ -7249,8 +7469,8 @@ static void q38_moe_ex(Model *m,Layer *l,int layer,const float *x,int S,float *o
                        const float *logits_in,int routed_only) {
     /* Up to Q38_GROUPED_ROWS rows (decode, an MTP verify, a prompt chunk) grouped by
      * expert, two parallel regions a layer, when it applies; it gives the bits the
-     * paths below give. A step the Vulkan tier takes (vkt_takes: on Metal a prompt chunk
-     * only) goes to the paths below whole, where the tier streams its cold experts. */
+     * paths below give. A step the Vulkan tier takes (vkt_takes: on Metal this depends on
+     * the measured device round trip) goes to the paths below whole, where the tier streams its cold experts. */
     if(S>=1&&!(vkt_ready()&&layer<vkt_layers()&&vkt_takes(S))){
         /* rows in groups: each its own grouped call (every row computed as alone, so
          * the split changes no bits), as many rows as the grouped path takes at once
@@ -7293,7 +7513,7 @@ static void q38_moe_ex(Model *m,Layer *l,int layer,const float *x,int S,float *o
      * the same bits whatever S), so a conversation's text is its own. */
     if(S<=1||!m->prefill_batch||(g_q38_rowwise&&qt_ready()&&layer<m->c.layers)||
        (m->mux_rows&&q38_mux_tier_on()&&qt_ready()&&layer<m->c.layers))
-        q38_moe_decode_ex(m,l,layer,x,S,out,logits_in,routed_only);
+        q38_moe_decode_ex(m,l,layer,x,S,out,logits_in,routed_only,NULL);
     else q38_moe_prefill(m,l,layer,x,S,out,logits_in,routed_only);
 }
 static void q38_moe(Model *m,Layer *l,int layer,const float *x,int S,float *out) {
@@ -7455,6 +7675,33 @@ static int q38_mdec_expert(const Slot *sl,int H,int I,Q38mExpert *ex) {
     }
     return 1;
 }
+#ifdef COLI_METAL_CHAIN
+/* The batch loader has reserved the entire demand set. Hits cannot be
+ * evicted until the following layer's router flush. Both batches write
+ * their original row offsets, so the normal sum still visits router order. */
+typedef struct {
+    Slot **slot;
+    const int *start,*cnt,*xrow;
+    int np,H,I,layer,shared;
+    uint64_t submitted;
+} Q38MetalHits;
+
+static void q38_submit_hits(void *ctx,const int *ranks,int count) {
+    Q38MetalHits *p=ctx;
+    if(!count&&!p->shared)return;
+    Q38mExpert ex[METAL_EXPERT_MAX];
+    for(int j=0;j<count;j++){
+        int r=ranks[j];
+        if(!q38_mdec_expert(p->slot[r],p->H,p->I,&ex[j]))return;
+        ex[j].first=p->start[r];ex[j].count=p->cnt[r];
+    }
+    if((count&&!q38m_dec_experts(ex,count,p->xrow,p->np,Q38D_MIXED,p->H,p->I,Q38D_EO))||
+       !q38m_dec_submit_hits())q38_mdec_fatal(p->layer,"cached experts");
+    for(int j=0;j<count;j++)p->submitted|=UINT64_C(1)<<ranks[j];
+    q38_metal_stats.parallel_steps++;
+    q38_metal_stats.parallel_loads+=p->np-count;
+}
+#endif
 /* The router on the GPU (Q38_METAL_ROUTE, on; 0 keeps the picks on the CPU): a layer whose 256
  * experts are all in its RAM cache (cache/layer at least the experts, the missing ones read once on
  * first use) has a table of their matrices on the GPU (q38m_dec_etab), and its softmax, top k,
@@ -7517,6 +7764,9 @@ static int q38_mroute_layer(Model *m,int i) {
     }
     if(g_q38_mr_state[i]<0)return 0;
     LCache *lc=&m->cache[i];
+#ifdef COLI_METAL_CHAIN
+    if(lc->borrowed)return 0;   /* a persistent table must not name temporary prompt scratch */
+#endif
     for(int e=0;e<E;e++)if(lc->by_expert[e]<0){
         if(!q38_mroute_fill(m,i)){g_q38_mr_state[i]=-1;return 0;}
         g_q38_mr_state[i]=0;break;
@@ -7569,6 +7819,9 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
     if(omp_in_parallel())return lo;
 #endif
     if(lo>=hi||!q38_mdec_layer_ok(m,lo))return lo;
+#ifdef COLI_METAL_CHAIN
+    if(S==1&&lo==0)q38_metal_cache_phase(m,1,1);
+#endif
     float *hy=q38m_dec_buf(Q38D_HYPER,(size_t)S*W),*mixed=q38m_dec_buf(Q38D_MIXED,(size_t)S*H),
           *inj=q38m_dec_buf(Q38D_INJ,(size_t)S*C),*block=q38m_dec_buf(Q38D_BLOCK,(size_t)S*H),
           *qp=q38m_dec_buf(Q38D_QP,(size_t)S*QH*2*D),*kp=q38m_dec_buf(Q38D_KP,(size_t)S*KVH*D),
@@ -7596,6 +7849,11 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
     double t0;
     const int mroute=q38_mroute_on()&&np<=64&&E<=512&&K<=16&&q38m_dec_route_ready();
     int mr_layers[Q38_MR_LAYERS],nmr=0;
+#ifdef COLI_METAL_CHAIN
+    static int progressive=-1,defer=-1;
+    if(progressive<0)progressive=metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"),1);
+    if(defer<0)defer=metal_expert_option(getenv("COLI_METAL_DEFER"),1);
+#endif
     /* every layer's table before the step encodes: a first step reads the missing experts, and each
      * layer's new views are made resident as it goes (all of them at once, behind a step's single
      * command buffer, took 20 s on 32 GB: the fresh pages compressed meanwhile) */
@@ -7676,12 +7934,25 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
         q38_mmat_dec(&l->router,&mr);q38_mmat_dec(&l->sh_g,&sg);q38_mmat_dec(&l->sh_u,&su);q38_mmat_dec(&l->sh_d,&sd);
         if(!q38m_dec_gr_apply(Q38D_HYPER,Q38D_BLOCK,Q38D_INJ,S,H,C)||
            !q38m_dec_gr_read(Q38D_HYPER,S,H,C,R,l->mlp_gr.norm,&md,&mu,&mi,c->eps,Q38D_MIXED,Q38D_INJ)||
-           !q38m_dec_mm(&mr,Q38D_MIXED,0,Q38D_LOGITS,0,S)||
-           !q38m_dec_ffn(Q38D_MIXED,S,H,SI,&sg,&su,&sd,Q38D_SHARED)||
-           !q38m_dec_mm(&gv,Q38D_MIXED,0,Q38D_SGL,0,S))
+           !q38m_dec_mm(&mr,Q38D_MIXED,0,Q38D_LOGITS,0,S))
             q38_mdec_fatal(i,"the MoE's input");
+        const int on_device=mroute&&i-lo<Q38_MR_LAYERS&&nmr<Q38_MR_LAYERS&&mr_ok[i-lo];
+        int late_shared=0;
+#ifdef COLI_METAL_CHAIN
+        /* The host needs the logits only. Move the shared expert behind
+         * that fence so even a completely cold layer can overlap its reads. */
+        late_shared=!on_device&&S==1&&progressive&&defer&&m->expert_parallel_reads&&m->cache[i].cap>=K;
+        if(late_shared){
+            t0=now_s();
+            if(!q38m_dec_flush())q38_mdec_fatal(i,"router logits");
+            m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
+        }
+#endif
+        if(!q38m_dec_ffn(Q38D_MIXED,S,H,SI,&sg,&su,&sd,Q38D_SHARED)||
+           !q38m_dec_mm(&gv,Q38D_MIXED,0,Q38D_SGL,0,S))
+            q38_mdec_fatal(i,"shared expert");
         /* the router on the GPU: the layer's experts and their sum behind its logits, no flush */
-        if(mroute&&i-lo<Q38_MR_LAYERS&&nmr<Q38_MR_LAYERS&&mr_ok[i-lo]){
+        if(on_device){
             if(q38m_dec_route(i,Q38D_LOGITS,S,E,K,c->norm_topk,Q38D_MIXED,H,I,Q38D_EO,Q38D_SHARED,Q38D_SGL,Q38D_BLOCK,i-lo)){
                 mr_layers[nmr++]=i;
                 if(!q38m_dec_gr_apply(Q38D_HYPER,Q38D_BLOCK,Q38D_INJ,S,H,C))q38_mdec_fatal(i,"hyper-connection write");
@@ -7689,9 +7960,11 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
             }
             g_q38_mr_state[i]=0;   /* its table was dropped (a view forgotten): made again next step */
         }
-        t0=now_s();
-        if(!q38m_dec_flush())q38_mdec_fatal(i,"a layer");
-        m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
+        if(!late_shared){
+            t0=now_s();
+            if(!q38m_dec_flush())q38_mdec_fatal(i,"a layer");
+            m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
+        }
         /* route every row, in the decode loop's order and with its side effects (q38_moe_decode_grouped) */
         t0=now_s();
         for(int s=0;s<S;s++){
@@ -7717,20 +7990,37 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
         }
         q38_prefetch_experts(m,i,uniq,nu);
         int gpu=nu<=m->cache[i].cap;
+        uint64_t submitted=0;
         if(gpu){
-            int loaded=nu>=2?q38_expert_get_batch(m,i,uniq,nu,slot):0;
-            if(!loaded)for(int j=0;j<nu;j++)slot[j]=q38_expert_get(m,i,uniq[j]);
+            struct MetalExperts *work=NULL;
+#ifdef COLI_METAL_CHAIN
+            Q38MetalHits hits={slot,start,cnt,xrow,np,H,I,i,late_shared,0};
+            MetalExperts batch={.ctx=&hits,.submit_hits=q38_submit_hits};
+            if(progressive&&S==1&&nu==np)work=&batch;
+#endif
+            int loaded=nu>=2?q38_expert_batch(m,i,uniq,nu,slot,work):0;
+#ifdef COLI_METAL_CHAIN
+            submitted=hits.submitted;
+#endif
+            if(!loaded){
+                /* A low-memory check in the batch loader can lower the cap. */
+                if(nu>m->cache[i].cap)gpu=0;
+                else for(int j=0;j<nu;j++)slot[j]=q38_expert_get(m,i,uniq[j]);
+            }
         }
         Q38mExpert ex[64];
+        int pending=0;
         for(int j=0;j<nu&&gpu;j++){
-            if(!q38_mdec_expert(slot[j],H,I,&ex[j]))gpu=0;
-            ex[j].first=start[j];ex[j].count=cnt[j];
+            if(submitted&(UINT64_C(1)<<j))continue;
+            if(!q38_mdec_expert(slot[j],H,I,&ex[pending]))gpu=0;
+            ex[pending].first=start[j];ex[pending].count=cnt[j];pending++;
         }
         if(gpu){
-            if(!q38m_dec_experts(ex,nu,xrow,np,Q38D_MIXED,H,I,Q38D_EO)||
+            if(!q38m_dec_experts(ex,pending,xrow,np,Q38D_MIXED,H,I,Q38D_EO)||
                !q38m_dec_sum(Q38D_EO,Q38D_SHARED,Q38D_SGL,Q38D_BLOCK,pos,gates,S,H,K,1,0))
                 q38_mdec_fatal(i,"routed experts");
         } else {
+            if(submitted&&!q38m_dec_flush())q38_mdec_fatal(i,"cached experts before CPU fallback");
             /* the CPU's routed sum (a kind the kernels do not read, more experts than the cache holds),
              * then the shared expert's part on the GPU */
             if(!q38_moe_decode_grouped(m,l,i,mixed,S,block,NULL,1,0,idx,gates,dev0)){
@@ -7867,6 +8157,9 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out) {
  * row's four streams as the final mixer read them are handed over instead of
  * freed: that is the state the MTP head reads. */
 static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits,float **streams) {
+#ifdef COLI_METAL_CHAIN
+    if(S!=1||!m->metal_spares)q38_metal_cache_phase(m,S,0);
+#endif
     Cfg *c=&m->c;int H=c->hidden,W=c->hc_width,C=c->hc_count;
     m->timers.forwards++;
     float *hyper=falloc((int64_t)S*W);
@@ -8078,6 +8371,9 @@ static void q38_seq_free(Model *m,Q38Seq *q) {
  * is (as a verify's rows, below), so each conversation gets the logits it would
  * alone. Decode rows are never an image's. S rows of logits come back. */
 static float *q38_forward_rows(Model *m,const Q38Row *rows,const int *ids,int S) {
+#ifdef COLI_METAL_CHAIN
+    q38_metal_cache_phase(m,m->metal_spares?0:S,0);
+#endif
 #ifdef COLI_CUDA
     g_q38_df.len=0;   /* DFlash2's drafter keeps one conversation's rows: several in a step leave it none */
 #endif
@@ -9048,6 +9344,9 @@ static void q38_tm_snapshot_prefill(const Model *m) {
 static void tm_report(const Model *m) {
 #ifdef Q38_METAL
     q38m_report();
+#ifdef COLI_METAL_CHAIN
+    if(!vkt_ready())metal_expert_report(&q38_metal_stats);
+#endif
 #endif
     q38_tm_report_bank(&m->timers,"total");
     if(g_tm_have_snapshot&&q38_tm_enabled()){
@@ -9101,6 +9400,9 @@ static void q38_layer_free(Layer *l) {
 
 static void q38_model_free(Model *m) {
     if(!m) return;
+#ifdef COLI_METAL_CHAIN
+    if(m->metal_spares)q38_metal_cache_phase(m,0,0);
+#endif
 #ifdef Q38_METAL
     q38_ahead_stop(m);   /* the readers joined before anything they read into is freed */
 #endif

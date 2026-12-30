@@ -1284,6 +1284,21 @@ RT_INST_N(4)
 // from above and up to [-limit, limit] when limit > 0), 1 SiTU-GLU a*tanh(g/a)*sigmoid(g) * b*tanh(u/b), 2 DeepSeek
 // V4's: gate and up rounded to bf16, the same clamps, g * sigmoid(g) * u (its rows are then weighed and requantized by
 // vkc_xb_v4q before down).
+/* The host rows are indexed by rank. The device rows were packed by expert.
+ * Use the same order and fused multiply-add as the host's final reduction. */
+struct vkc_xb_mix_args { int d, k, row[32]; float w[32]; };
+kernel void vkc_xb_mix(device float *out [[buffer(0)]], device const float *gpu [[buffer(1)]],
+                       device const float *cpu [[buffer(2)]], constant vkc_xb_mix_args &p [[buffer(15)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= uint(p.d)) return;
+    float sum = 0;
+    for (int j = 0; j < p.k; j++) {
+        int r = p.row[j];
+        float y = r < 0 ? cpu[j * p.d + i] : gpu[r * p.d + i];
+        sum = fma(p.w[j], y, sum);
+    }
+    out[i] = sum;
+}
 struct vkc_xb_act_args { int n, act; float limit, a, b; };
 static inline float xb_situ_tanh(float x) { return fabs(x) < 0.000244140625f ? x : tanh(x); }
 static inline float xb_bf16r(float f) {

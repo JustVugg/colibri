@@ -513,8 +513,8 @@ int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRou
  * (gate and up's output, act 0 SwiGLU clamped by limit > 0, 1 SiTU-GLU with a and b),
  * then S*K rows of D (down's output per slot): S*K*(I + D) floats at least; y (y_off +
  * s*y_row) gets each row's sum over its slots in rank order of w * down's output, from 0.
- * Needs bufferDeviceAddress and clustered subgroup adds (vkc_moe_ready); 0 when a
- * parameter is out of range. */
+ * Vulkan needs bufferDeviceAddress and clustered subgroup adds. Metal takes packed rows
+ * of resident GGUF SwiGLU or SiTU experts with E, gfmt and dfmt set. See vkc_moe_ready. */
 typedef struct {
     int S, K, D, I, act;
     float limit, a, b;
@@ -522,7 +522,7 @@ typedef struct {
     int rpw;   /* outputs a workgroup, both passes: 0 = 64, or the block formats' own by pass (vkc_moe) */
     int blocks;   /* 1: the experts are block formats (a GGUF's): the pipeline with their decoders */
     int gfmt;     /* the layer's gate/up format (100 + a ggml type), 0 unknown: picks the block path's shape */
-    int dfmt, E;  /* vkc_moe_rows: down's format, and the layer's experts (its table's entries from t_off) */
+    int dfmt, E;  /* down's format, and the layer's experts (its table's entries from t_off) */
     int stage_n;  /* the widest input row its staging is sized for: 0 = D's or I's, < 0 = the device's largest */
     int floats;   /* vkc_moe_rows: 1 keeps the grouped GEMMs in floats where the matrix units' would run */
 } VkcMoe;

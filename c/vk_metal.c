@@ -8,7 +8,7 @@
  *
  * The routed experts' tier is vk_tier.c itself, on the device side in vk_metal_tier.c. What is in neither answers
  * as a device that cannot (vk_metal_stubs.c, made by tools/vk_metal_stubs.py): the second device, the split KV
- * cache, the device's MoE in the frame. An op the chain records and this file does not run returns 0, and the
+ * cache, grouped prompt MoE in the frame. An op the chain records and this file does not run returns 0, and the
  * engine's chain stops for the CPU, as on a device that lost a frame. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -261,7 +261,6 @@ void coli_vk_tensor_free(ColiVkTensor *t) {
 
 /* ---- the chain's buffers ------------------------------------------------------------------------------------- */
 
-struct VkcBuf { q36_tensor *t; size_t bytes; int kind; };
 
 int vkc_init(void) { return vkm_open(); }
 int vkc_ready(void) { return g_on && !g_lost; }
@@ -308,7 +307,14 @@ static double vkm_spin_ms(void) {
     if (v < 0) { const char *e = getenv("COLI_METAL_SPIN_MS"); v = e && *e ? atof(e) : 2.0; if (v < 0) v = 0; }
     return v;
 }
-int vkm_sync(void) { return q36_gpu_sync_spin(vkm_spin_ms()); }
+int vkm_sync(void) {
+    double start = vkm_now_us();
+    int ok = q36_gpu_sync_spin(vkm_spin_ms());
+    vkt_metal_drained();
+    g_st.wait_ms += (vkm_now_us() - start) * 1e-3;
+    g_st.waits++;
+    return ok;
+}
 int vkc_begin(void) {
     if (!vkc_ready()) return 0;
     q36_gpu_keepalive(0.25);
@@ -327,6 +333,11 @@ int vkc_finish(void) {
     int ok = q36_gpu_flush() && vkm_sync();
     if (!ok) g_lost = 1;
     return ok;
+}
+void vkc_frame_failed(const char *engine, int pos, int rows) {
+    /* An encoding failure may skip submit. Fence earlier expert reads and
+     * release their leases before CPU fallback reuses the tier. */
+    if (!vkm_sync()) g_lost = 1;
 }
 unsigned long long vkc_serial(void) { return g_serial; }
 int vkc_wait_serial(unsigned long long serial) { (void)serial; return vkc_finish(); }
@@ -1105,4 +1116,17 @@ int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRou
     q36_tensor *bufs[4] = {logits->t, q.has_bias ? bias->t : logits->t, ids->t, w->t};
     g_st.ops++;
     return q36_chain_run("vkc_route", bufs, 4, &q, sizeof q, (uint32_t)q.S, 1, 1, 256, 1, 1);
+}
+
+/* vk_dmoe.h records these packed rows immediately after the router. Only the ids have a per-layer
+ * offset: the CPU reads every layer's choices once the final batch completes. */
+int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBuf *y, const VkcMoe *p) {
+    if (!vkc_ready() || !x || !ids || !w || !table || !hid || !y || !p ||
+        (p->act != 0 && (p->act != 1 || !(p->a > 0 && p->b > 0))) ||
+        p->x_off || p->w_off || p->y_off || p->x_row != p->D || p->y_row != p->D ||
+        p->i_row != p->K || p->w_row != p->K || p->gfmt < 100 || p->dfmt < 100) return 0;
+    g_st.ops += 3;
+    return q36_chain_moe(x->t, ids->t, w->t, table->t, hid->t, y->t, p->S, p->D, p->I, p->K, p->E,
+                         p->i_off, p->t_off, p->gfmt - 100, p->dfmt - 100, p->limit,
+                         p->act == 1 ? p->a : 0.f, p->act == 1 ? p->b : 0.f);
 }

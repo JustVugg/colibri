@@ -132,15 +132,12 @@ and gated norm in one command buffer; `Q38_METAL_DNL=0` keeps only its products 
 there) and the QSA attention over the selected positions. `COLI_METAL=0` keeps the CPU for all of it.
 
 Decode (1 to 8 rows: a token, an MTP verify, the MTP head's drafts) runs its layers on the GPU too
-(`q38_metal_decode`; `Q38_METAL_DEC=0` keeps the CPU's layer loop). A layer is encoded in one
-command buffer up to the router (the PLE's products, the hyper-connection reads and writes, the
-DeltaNet layer whole with its MTP snapshots in place, or the attention's projections, the
-shared expert, the router's logits); the CPU then picks the experts, loads the ones not in RAM, and
-a second command buffer runs the experts (one dispatch a matrix over every expert, rows gathered),
-their weighted sum and the hyper-connection write. An attention layer syncs once more: the CPU
-writes the KV rows and runs QSA's index selection, the attention itself (split over chunks of 64
-selected positions, each K and V row read once for the query heads that share it, then merged)
-and the o projection go to the GPU. The DeltaNet states, conv rings and KV caches are read and
+(`q38_metal_decode`; `Q38_METAL_DEC=0` keeps the CPU's layer loop). The GPU computes the router
+logits. With a partial cache the CPU reads them, picks the experts and loads missing weights.
+The GPU computes the routed experts, sums in the original rank order and writes the
+hyper-connection. Full layers can keep routing on the GPU as well (see `Q38_METAL_ROUTE`
+below). If GPU QSA is disabled, attention needs another readback for the CPU to write the KV
+rows and select positions. The DeltaNet states, conv rings and KV caches are read and
 written in place (no-copy views). The products of so few rows use a multi-row kernel that decodes
 each block once for all the rows (`Q38_METAL_DEC_NS` sets the SIMD groups a row for narrow
 outputs). The lm_head and the MTP draft's scoring were already on the GPU. `make -C c test-qwen38-metal METAL=1` checks
@@ -192,6 +189,26 @@ from disk (10-30 ms, RAM-bound at 32 GB), the draft's lm_head (5 ms). The GPU's 
 the CPU's in order and in int8 activation rounding, so greedy text diverges after some hundred
 characters while keeping its quality. (`Q38_METAL_DECODE=1`, an older experiment, sends only
 the routed experts of the CPU's layer loop, which was no faster.)
+On a single-token step with a partial GGUF cache the dedicated decoder can overlap
+expert reads and GPU work. The following switches also control the
+[shared Metal chain](metal-chain.md). Here they apply to the dedicated path as follows.
+
+* `COLI_METAL_ADAPTIVE` lends unused DeltaNet prompt buffers to full RAM caches.
+  Only whole packed experts fit in a loan. A multi-row step, including draft verification,
+  returns the slots before prompt scratch can be reused. The GPU router's persistent
+  tables only refer to permanent slots.
+* `COLI_METAL_PROGRESSIVE` submits cache hits to Metal while the CPU reads misses.
+  The layer first reserves distinct slots for all picks. A second batch writes the
+  missing ranks into the same result buffer on the same queue. The usual sum consumes
+  both batches without an extra CPU wait. With no misses there is no early submission.
+* With progressive execution, `COLI_METAL_DEFER` moves the shared expert past the router
+  readback so even a layer without hits can run the shared expert during reads.
+  Both scheduling changes need parallel reads (`Q38_EXPERT_PARALLEL_READS`) and
+  room for the picks. The router readback is still necessary for a partial cache.
+
+Set a switch to `0` to disable it. With `COLI_TIMERS=1`, the report distinguishes early
+batches from decode flushes. A submitted batch need not add a flush.
+
 The router can run on the GPU too (`Q38_METAL_ROUTE`, on; `0` keeps the picks on the CPU): a layer
 whose 256 experts all sit in its RAM cache (cache/layer of 256, the missing experts read once on the
 first step, as long as RAM stays above the cache floor) keeps a table of their matrices' GPU addresses,

@@ -87,6 +87,10 @@ static int g_metal = 0;
 #include "backend_vulkan.h"
 #include "vk_tier.h"
 #include "vk_chain.h"
+#ifdef COLI_METAL_CHAIN
+#include "metal_experts.h"
+static MetalExpertStats ink_metal_stats;
+#endif
 static int g_vk_ready = 0;
 static int g_vk_tier_try = 0;   /* the device opened with the expert tier to be tried */
 static int g_vk_chain = 0;      /* COLI_VK_CHAIN decided on, and the chain's pipelines are up (inkling_chain.h) */
@@ -208,6 +212,8 @@ typedef struct {
                                            * global scale [E] (its NVFP4 layers), NULL elsewhere */
 } Layer;
 
+struct VkcBuf;
+
 /* ---------- routed-expert cache: LRU + optional pinned set ----------
  * Container snapshots keep the expert rows PACKED in RAM (int4 stays 4-bit:
  * ~28 MB/expert instead of ~57 unpacked, so the same budget caches twice the
@@ -226,6 +232,9 @@ typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> local slot, -1 if absent */
     int n, cap;
+#ifdef COLI_METAL_CHAIN
+    int borrowed;
+#endif
     void *grow_w, *grow_s;                /* ink_cache_grow's slabs (xq), the added slots' */
 } LCache;
 
@@ -2232,6 +2241,10 @@ static void ehit_mark(Model *m, int layer, int eid) {
 
 static Slot *slot_find(Model *m, int layer, int eid) {
     Slot *s = slot_indexed(m, layer, eid);
+#ifdef COLI_METAL_CHAIN
+    LCache *lc = &m->cache[layer];
+    if (s && s - lc->slots >= lc->cap - lc->borrowed) ink_metal_stats.loan_hits++;
+#endif
     if (s) s->used = ++m->clock;
     return s;
 }
@@ -3050,7 +3063,6 @@ static void ink_cache_grow(Model *m) {
         return;
     }
     const Cfg *c = &m->c;
-    const int64_t D = c->hidden, I = c->moe_inter;
     int nsp = 0, cap = 0;
     double unfilled = 0;   /* slots allocated and not yet written: the RAM measure still counts them free */
     for (int l = 0; l < c->n_layers; l++) if (c->sparse[l] && m->cache[l].slots) {
@@ -3279,6 +3291,7 @@ static void ink_vk_tier_start(Model *m) {
                     ink_vk_dense_bytes(m) / 1073741824.0, ink_vk_dense_bytes_mats(m) / 1073741824.0,
                     ink2c_plan_bytes(m) / 1073741824.0, c->n_state, ink_ctx_max());
         VktConfig vc = {.engine = "inkling", .layers = c->n_layers, .experts = c->n_experts,
+                        .metal_progressive = c->v2, .metal_defer = c->v2,
                         .hidden = c->hidden, .inter = c->moe_inter, .topk = c->topk,
                         .gate_up = f, .down = fd, .layer_gate_up = lgu, .layer_down = ldn,
                         /* Inkling-2: softcap(g, a) * sigmoid(g) * softcap(u, b), ink_glu's */
@@ -3454,6 +3467,109 @@ static void ink_vk_tier_report(const Model *m, const char *scope) {
 }
 #endif
 #if defined(COLI_VULKAN) || defined(COLI_CUDA) || defined(COLI_CACHE_INDEX_TEST)
+#ifdef COLI_METAL_CHAIN
+/* GGUF caches keep gate and up in one contiguous allocation. Only take a
+ * staging slot if its layout is identical and no row interleave is needed. */
+static void ink_metal_cache_phase(Model *m, int rows) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_ADAPTIVE"), 1);
+    if (!enabled || !m->gx || !m->c.v2 || !m->cache) return;
+    int decode = rows == 1 && vkt_takes(1);
+    int layers = m->c.n_layers, available = -1;
+    for (int l = 0; l < layers; l++) {
+        LCache *c = &m->cache[l];
+        if (!decode) {
+            if (!c->borrowed) continue;
+            c->cap -= c->borrowed;
+            for (int j = c->cap; j < c->n; j++) {
+                int id = c->slots[j].eid;
+                if (id >= 0) c->slot_by_expert[id] = -1;
+            }
+            if (c->n > c->cap) c->n = c->cap;
+            ink_metal_stats.returns += c->borrowed;
+            c->borrowed = 0;
+            continue;
+        }
+        if (!c->slots || c->borrowed || c->cap >= m->c.n_experts || ink_gx_ilv(m, l)) continue;
+        if (available < 0) available = vkt_metal_spare();
+        int extra = metal_expert_extra(available, layers, l, m->c.n_experts - c->cap);
+        if (!extra) continue;
+        const int *types = m->gx_t + 3*l;
+        int64_t d = m->c.hidden, i = m->c.moe_inter;
+        int64_t bytes[] = {i * gq_row_bytes(types[0], d), i * gq_row_bytes(types[1], d),
+                           d * gq_row_bytes(types[2], i)};
+        Slot *slots = realloc(c->slots, (size_t)(c->cap + extra) * sizeof(Slot));
+        if (!slots) continue;
+        c->slots = slots;
+        for (int j = 0; j < extra; j++) {
+            int8_t *p[3];
+            if (!vkt_metal_borrow(l + j * layers, l, bytes, p) || p[1] != p[0] + bytes[0]) break;
+            slots[c->cap++] = (Slot){.eid = -1, .p13 = (uint8_t *)p[0], .p2 = (uint8_t *)p[2]};
+            c->borrowed++;
+            ink_metal_stats.loans++;
+        }
+    }
+}
+
+typedef struct {
+    Model *m;
+    int layer;
+    const float *x;
+    float *g, *out;
+    Slot *slots[METAL_EXPERT_MAX];
+} InkReads;
+
+static void ink_read_expert(void *ctx, int rank, int part) {
+    InkReads *r = ctx;
+    slot_fill(r->m, r->layer, r->slots[rank]);
+}
+static void ink_compute_expert(void *ctx, int rank) {
+    InkReads *r = ctx;
+    ink_gx_expert(r->m, r->layer, r->slots[rank], r->x, r->g, r->out + (size_t)rank * r->m->c.hidden);
+}
+
+static int ink_progressive(Model *m, int layer, const float *x, int k, const int *ids,
+                           const uint8_t *want, float *out, float *g) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"), 1);
+    if (!enabled || !m->gx || !m->c.v2 || k > METAL_EXPERT_MAX || slot_round_cap(m, layer) < k ||
+        ink_gx_ilv(m, layer)) return 0;
+    InkReads r = {.m = m, .layer = layer, .x = x, .g = g, .out = out};
+    MetalExperts work = {.ctx = &r, .read_ctx = &r, .read = ink_read_expert, .compute = ink_compute_expert};
+    for (int i = 0; i < k; i++) if (want[i]) {
+        for (int j = 0; j < i; j++) if (want[j] && ids[i] == ids[j]) return 0;
+        if (slot_indexed(m, layer, ids[i])) work.hit[work.nh++] = i;
+        else work.miss[work.nm++] = i;
+    }
+    if (!work.nm || work.nh + work.nm < 2) return 0;
+    /* Keep the whole demand set out of the victim list, including the
+     * tier's preferred victims. Restore any pre-existing history pins. */
+    int pinned[METAL_EXPERT_MAX] = {0};
+    for (int j = 0; j < work.nh; j++) {
+        int i = work.hit[j];
+        r.slots[i] = slot_find(m, layer, ids[i]);
+        pinned[i] = r.slots[i]->pinned;
+        r.slots[i]->pinned = 1;
+    }
+    for (int j = 0; j < work.nm; j++) {
+        int i = work.miss[j];
+        r.slots[i] = slot_acquire(m, layer, ids[i]);
+        r.slots[i]->pinned = 1;
+    }
+    metal_experts_run(&work, 1);
+    for (int i = 0; i < k; i++) if (want[i]) {
+        Slot *s = r.slots[i];
+        s->pinned = pinned[i];
+        VktExpertSrc src = ink_vk_slot_src(m, layer, s);
+        vkt_note(layer, ids[i], &src);
+    }
+    m->miss += work.nm;
+    m->hits += work.nh;
+    ink_metal_stats.parallel_steps++;
+    ink_metal_stats.parallel_loads += work.nm;
+    return 1;
+}
+#endif
 /* The CPU's pairs of a block (want[i] set) into ctb[i]: moe()'s rounds of at most
  * `cap - npin` pairs -- acquire, fill in parallel, check, compute -- with its kernels. The
  * pairs' history and HITS were counted by the caller. */
@@ -3541,8 +3657,9 @@ static void ink_vk_cpu_pairs(Model *m, int layer, const float *x, int n, const i
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* moe() with the tier on, after its routing pass: idx/keff/wgt as moe() made them;
  * routed_only leaves the shared experts out (the dense chain runs them). */
-static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, float *out,
-                       const int *idx, const int *keff, const float *wgt, int routed_only) {
+static int ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, float *out,
+                       const int *idx, const int *keff, const float *wgt, int routed_only, struct VkcBuf *dst) {
+    int deferred = 0;
     Cfg *c = &m->c;
     int D = c->hidden, K = c->topk, I = c->moe_inter, ns = c->n_shared;
     int B = XT(step_rows)(S, INK_VK_ROWS);   /* a whole prompt chunk when the tier streams */
@@ -3581,13 +3698,28 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
             ndev = XT(issue)(layer, xp, n, 1, ib, taken);
         } else ndev = XT(issue)(layer, xb, rows, K, ib, taken);
         for (int i = 0; i < n; i++) want[i] = ib[i] >= 0 && !taken[i];
-        ink_vk_cpu_pairs(m, layer, xb, n, ib, want, ctb, g);
+#ifdef COLI_METAL_CHAIN
+        if (S != 1 || !ink_progressive(m, layer, xb, n, ib, want, ctb, g))
+#endif
+            ink_vk_cpu_pairs(m, layer, xb, n, ib, want, ctb, g);
         if (shb) {
             double ts = now_s();
             memset(shb, 0, (size_t)rows * D * sizeof(float));
             shared_experts_cpu(m, l, xb, rows, shb, wgt + (int64_t)s0 * (K + ns), g, u, hh);
             sh = now_s() - ts; m->t_shared += sh;
         }
+#ifdef COLI_METAL_CHAIN
+        if (dst && ndev && S == 1 && K <= 32 && !ns && keff[0] == K) {
+            float weights[32];
+            for (int k = 0; k < K; k++)
+                weights[k] = taken[k] && xscaled ? wgt[k] * l->xdsc[ib[k]] : wgt[k];
+            if (vkt_metal_defer(dst, K, weights, ctb)) {
+                deferred = 1;
+                m->t_expert += now_s() - te - (m->t_fill - f0);
+                break;
+            }
+        }
+#endif
         if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those pairs here */
             ink_vk_cpu_pairs(m, layer, xb, n, ib, taken, ctb, g);
             memset(taken, 0, (size_t)n);
@@ -3608,6 +3740,7 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
         m->t_expert += now_s() - te - sh - (m->t_fill - f0);
     }
     free(xp); free(ctb); free(shb); free(g); free(hh); free(ib); free(taken); free(want); free(dev);
+    return deferred;
 }
 #endif
 
@@ -3911,8 +4044,10 @@ static void ink_npu_absent(void) {
  * logits [S][E+ns] the device computed (NULL: computed here); shw, when not NULL, asks
  * for the routed experts only, and receives the shared experts' combine weights,
  * shw[j*S + s] (the device runs the shared experts and adds them in moe()'s order).
- * Under Metal the shared experts' GPU block ignores shw: the chain does not run there. */
-static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, const float *lg_in, float *shw) {
+ * A non-null dst lets the Metal chain consume the routed sum directly.
+ * Return 1 only when dst is scheduled and the caller must skip the host copy. */
+static int ink_moe_to(Model *m, Layer *l, int layer, float *x, int S, float *out, const float *lg_in, float *shw,
+                      struct VkcBuf *dst) {
     Cfg *c = &m->c;
     int D = c->hidden, E = c->n_experts, K = c->topk, I = c->moe_inter, ns = c->n_shared;
     int ET = E + ns;
@@ -3986,17 +4121,16 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
         ink_npu_moe(m, layer, x, S, out, idx, keff, wgt);
         if (!lg_in) free(logits);
         free(idx); free(keff); free(wgt); free(use); free(fill); free(fl); free(fresh);
-        return;
+        return 0;
     }
 #endif
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe); on Metal a prompt's chunks only
-     * (vkt_takes): a decode step on the tier's batch ran 2.3 tok/s on Inkling-2-Mini where the CPU's path below ran 3.0 */
+    /* vkt_takes also accounts for the measured Metal round trip. */
     if (XT(ready)() && XT(takes)(S)) {
-        ink_vk_moe(m, l, layer, x, S, out, idx, keff, wgt, shw != NULL);
+        int deferred = ink_vk_moe(m, l, layer, x, S, out, idx, keff, wgt, shw != NULL, dst);
         if (!lg_in) free(logits);
         free(idx); free(keff); free(wgt); free(use); free(fill); free(fl); free(fresh);
-        return;
+        return deferred;
     }
 #endif
     /* Il ciclo sotto ACQUISISCE uno slot per ogni coppia (token, esperto) e ne tiene
@@ -4279,6 +4413,10 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     }
     free(sxg); free(srw);
 #endif
+    return 0;
+}
+static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, const float *lg_in, float *shw) {
+    ink_moe_to(m, l, layer, x, S, out, lg_in, shw, NULL);
 }
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     moe_ex(m, l, layer, x, S, out, NULL, NULL);
@@ -4457,6 +4595,9 @@ static void ink_pin_state_restore(Model *m, const InkPinState *st){
 
 static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
                       const uint8_t *dmel, int naud) {
+#ifdef COLI_METAL_CHAIN
+    ink_metal_cache_phase(m, S);
+#endif
     Cfg *c = &m->c; int D = c->hidden;
     m->cand_n = 0;
     float *x = falloc((int64_t)S*D);
@@ -5952,6 +6093,9 @@ static void serve_mux(Model *m, Tok *T) {
         }
         if (S) {
             ink_mux_bind(m, -1);   /* every conversation parked: the rows read theirs */
+#ifdef COLI_METAL_CHAIN
+            ink_metal_cache_phase(m, S);
+#endif
             float *lo = NULL;
 #ifdef COLI_CUDA
             if (g_cu_chain) {   /* on the card, each row on its conversation's place; else the CPU's path */
@@ -6057,12 +6201,12 @@ int main(int argc, char **argv) {
      * the binding alone 1.85-1.86. Inkling measured the other way on the same machine
      * (Inkling-Small, its dense matrices on the card): 1.33-1.37 tok/s tuned against
      * 1.35-1.39 untuned, so it keeps the exception. */
-#if defined(COLI_CUDA) && !defined(__APPLE__)
+#if !defined(__APPLE__)
+#ifdef COLI_CUDA
     const int omp_tune = ink_snap_v2(getenv("SNAP"));
 #else
     const int omp_tune = 1;
 #endif
-#if !defined(__APPLE__)
     /* NOT on Apple Silicon: the active-spin team steals the shared SoC power
      * budget (same mechanism as the M5 Max Metal report) and measured strictly
      * worse on Inkling-Small even for pure-CPU decode — 0.50 vs 0.84 tok/s,
