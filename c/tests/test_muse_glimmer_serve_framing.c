@@ -97,7 +97,7 @@ int main(void) {
      *    transcript that begins with the held ids reuses them; a divergent
      *    history starts over; a prompt the state already covers is not
      *    reused (it would need a rewind); a cleared state reuses nothing. */
-    kv_prefix p;
+    kv_prefix p = {0};
     ck(kv_prefix_alloc(&p, 64), "kv_prefix alloc");
     const int turn1[] = {5, 17, 42, 3, 61};
     kv_prefix_record(&p, turn1, 0, 5);
