@@ -288,6 +288,32 @@ class StrictToolsTest(unittest.TestCase):
         self.assertEqual(log.count("not taken"), 1, log)
         self.assertNotIn("no call parsed", log)
 
+    def test_a_name_in_another_case_is_the_declared_tool(self):
+        # pi declares "bash"; Qwen4 wrote "Bash" and the call stayed text
+        bash = [{"type": "function", "function": {"name": "bash", "parameters": {
+            "type": "object", "properties": {"command": {"type": "string"},
+                                             "timeout": {"type": "number"}}, "required": ["command"]}}}]
+        reply = ("<tool_call>\n<function=Bash>\n<parameter=command>\nls /root/ && pwd\n</parameter>\n"
+                 "<parameter=description>\nList root directory contents\n</parameter>\n</function>\n</tool_call>")
+        text, calls, log = self.parse(reply, bash)
+        self.assertEqual(text, "")
+        self.assertEqual([c["function"]["name"] for c in calls], ["bash"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),
+                         {"command": "ls /root/ && pwd", "description": "List root directory contents"})
+        self.assertNotIn("not taken", log)
+        out = []
+        stream = QwenToolStream(out.append, bash)
+        for piece in (reply[:25], reply[25:70], reply[70:]):
+            stream.feed(piece)
+        self.assertEqual([c["function"]["name"] for c in stream.finish()], ["bash"])
+        self.assertEqual("".join(out), "")
+        # two declared tools that differ only in case: the name is not guessed
+        both = bash + [{"type": "function", "function": {"name": "BASH", "parameters": {
+            "type": "object", "properties": {"command": {"type": "string"}}}}}]
+        _text, calls, log = self.parse(reply, both)
+        self.assertEqual(calls, [])
+        self.assertIn("not taken: the request declares no such tool", log)
+
     def test_every_refusal_names_its_reason(self):
         for broken, why in ((CALL.replace("edit>", "undeclared>"), "the request declares no such tool"),
                             (CALL.replace("<parameter=path>", "stray <parameter=path>"), "text outside its parameters"),
