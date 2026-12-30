@@ -114,6 +114,9 @@ See `docs/ENVIRONMENT.md` for the table. The engine's own knobs:
 | `MG_MAXT=N` | KV/context capacity (default 8192, ceiling 131072) |
 | `MG_ILV16=0\|1` | interleave the Q4_K rows in groups of 16 for the AVX2 kernels (default 0) — **planned, not yet functional**: the engine parses it but discards it until the serve-loop row cache lands |
 | `MG_THREADS=N` | OpenMP team size (default `omp_tune`'s choice) |
+| `MG_MMPROJ=P` | the vision tower's GGUF (`mmproj-*.gguf`); unset (or `0`): the engine stays text-only |
+| `MG_MAX_IMAGE_TOKENS=N` | cap on the image's patch-token rows (default **1024**, ceiling **4096**); an image whose grid yields more tokens than the cap is **refused** (`BAD_IMAGE` error frame + stderr diagnostic), never silently truncated |
+| `MG_DFLASH=P` | DFlash-2 drafter directory (HF safetensors dir produced by `c/tools/muse_glimmer_dflash_import.py`) — **planned, GPU-only, not yet functional**: the engine parses it and refuses it gracefully (stderr diagnostic, run continues text-only) until the CUDA verify path lands |
 
 The shared family knobs apply as they do everywhere else: `COLI_KV_PREFIX`
 (prefix reuse over `kv_prefix.h`), `COLI_PREFIX_LOG`, `COLI_PREFIX_STORE`, and
@@ -154,7 +157,10 @@ implemented**:
   one; the engine is text-only today.
 - **DFlash-2** — speculative decoding against the external drafter, as the
   other engines measure; the model's only speculation path (no native MTP —
-  see [Speculative decoding](#speculative-decoding)).
+  see [Speculative decoding](#speculative-decoding)). The GGUF→safetensors
+  importer exists (`c/tools/muse_glimmer_dflash_import.py`) and the `MG_DFLASH`
+  knob is registered (default OFF, refused gracefully); the runtime
+  (df_tap wiring + multi-row verify) needs a GPU host.
 - **MG_ILV16** — the Q4_K row interleave for the AVX2 kernels. The knob is
   parsed but discarded until the serve-loop row cache lands.
 

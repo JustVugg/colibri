@@ -274,7 +274,7 @@ CATALOG = (
         # dense 30B (52 layers, 6656 wide), all of it read a token; the Q4_K_XL
         # file is ~15.7 GB on disk and stays resident as it is, plus the BF16
         # vision tower (~3.1 GB) the engine loads through MG_MMPROJ (V6)
-        ram_min_gb=18, ram_good_gb=23, dense_gb=18.8, rank=36, size_class="small",
+        ram_min_gb=19, ram_good_gb=23, dense_gb=18.8, rank=36, size_class="small",
         summary="dense 30B with pictures, thinking and tools, Apache 2.0; the GGUF the muse_glimmer engine reads",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.5.0",
         license_note="Apache 2.0",
