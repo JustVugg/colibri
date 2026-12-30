@@ -252,19 +252,29 @@ static void mgcc_startup(mg_ctx *x) {
 
 /* ---- the forward (D1d) ---------------------------------------------------------------------- */
 
-/* The host's KV row for position `pos` of layer i, into the device mirror's slot.
- * The mirror is head-major (K[(kvh * cap + slot) * hd + d]); the host's is row-major
- * (slot * kd + kvh * hd + d), so the copy goes region by region (cc_copy_regions). */
+/* The device's K/V row for position `pos` of layer i (ch->k / ch->v, post QK-norm
+ * and RoPE), read back, written into the host's cache and staged into the device
+ * mirror's slot. The siblings' invariant (qwen38/glm53: the host's KV canonical,
+ * the device's mirror behind it) needs the host written: mg_forward's chain guard
+ * skips mg_attn_block, so mg_kv_put never runs on this path -- without the readback
+ * the host's rows stay stale/zero (audit M2). The mirror is head-major
+ * (K[(kvh * cap + slot) * hd + d]); the host's is row-major (slot * kd + kvh * hd + d),
+ * so the mirror copy goes region by region (cc_copy_regions). */
 static int mgcc_kv_put(MGCC *ch, mg_ctx *x, int i, int pos) {
     const mg_config *c = &x->cfg;
     const int HD = c->head_dim, KD = c->kv_heads * HD;
     const int cap = mgcc_is_swa(i) ? MGCC_SWA_WINDOW : x->max_t;
     const int slot = mgcc_is_swa(i) ? pos % cap : pos;
-    const mg_kv *kv = &x->kv[i];
-    /* the host's row, staged through kvd (DOWN, written by the host in place) */
+    mg_kv *kv = &x->kv[i];
+    /* the row comes back through kvd (DOWN, mapped host memory): the device's K then V */
     float *st = (float *)cc_ptr(ch->kvd);
-    memcpy(st, kv->k + (size_t)slot * KD, (size_t)KD * sizeof(float));
-    memcpy(st + KD, kv->v + (size_t)slot * KD, (size_t)KD * sizeof(float));
+    if (!cc_read(ch->k, 0, st, (size_t)KD * sizeof(float)) ||
+        !cc_read(ch->v, 0, st + KD, (size_t)KD * sizeof(float)))
+        return 0;
+    /* the host's cache stays canonical: the row in, as mg_kv_put would have written it */
+    memcpy(kv->k + (size_t)slot * KD, st, (size_t)KD * sizeof(float));
+    memcpy(kv->v + (size_t)slot * KD, st + KD, (size_t)KD * sizeof(float));
+    if (kv->n < kv->cap) kv->n++;
     CcRegion rg[2 * MGCC_KV_HEADS];
     for (int h = 0; h < MGCC_KV_HEADS; h++) {
         rg[h].dst = (size_t)(h * cap + slot) * HD;
@@ -311,8 +321,9 @@ static int mgcc_layer(MGCC *ch, mg_ctx *x, int i, int pos) {
         CcRope rk = {c->kv_heads, 1, 0, KD, HD, HD / 2, 0, HD};
         if (!cc_rope(ch->q, ch->cs, &rq) || !cc_rope(ch->k, ch->cs, &rk)) return 0;
     }
-    /* the KV row into the device mirror (the host's mg_kv is canonical; mgcc_kv_put
-     * stages the row through kvd and copies it region by region) */
+    /* the KV row into the device mirror: mgcc_kv_put reads the device's K/V back
+     * through kvd, writes the host's cache (canonical) and copies the row region by
+     * region into the mirror */
     if (!mgcc_kv_put(ch, x, i, pos)) return 0;
     /* attention: the 39 SWA layers over the ring (cc_attn_wr, win 2048, ring 1); the
      * 13 global NoPE layers over the full cache (cc_attn). GQA 32/2/128. */
