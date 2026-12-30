@@ -40,6 +40,7 @@
  *   MG_ILV16=0|1  interleave the Q4_K rows in groups of 16 for the AVX2
  *                 kernels (default 0)
  *   MG_THREADS=N  OpenMP team size (default omp_tune's choice)
+ *   MG_MMPROJ=P   the vision tower's GGUF (mmproj-*.gguf); unset (or 0): text only
  *
  * Include graph: st.h (ST_GGUF: a gguf_import folder reads as the checkpoint),
  * gguf.h (SNAP=model.gguf), tok.h/json.h (tokenizer), quant.h (Q4_K kernels),
@@ -90,6 +91,7 @@
 #include "decode_batch.h"
 #include "omp_tune.h"
 #include "cpu_check.h" /* the processor runs what this build assumes, or it says so (#1979) */
+#include "muse_glimmer_vision.h" /* the vision tower (V2b-2b): mg_vision_load / mg_vision_forward */
 
 /* ---------- constants ---------- */
 
@@ -99,6 +101,10 @@
 #define MG_HARD_MAX_CTX 131072  /* MG_MAXT may never exceed this */
 static int g_mg_ilv16;          /* MG_ILV16: interleave Q4_K rows in groups of 16 (planned) */
 static int g_mg_threads;        /* MG_THREADS: OpenMP team size, 0 = omp_tune's choice */
+static char g_mg_mmproj[4096];  /* gguf.json's "mmproj", MG_MMPROJ over it (V2b-2b) */
+#define MG_IMAGE_TOKEN 200092   /* <|patch|>: the prompt's image placeholder (V5) */
+/* An IMAGE frame's patches: they wait for the SUBMIT they belong to. */
+static struct { unsigned char *patches; uint64_t bytes; int grid_h, grid_w; int present; } g_pending_image;
 
 /* ---------- config ---------- */
 
@@ -194,6 +200,12 @@ typedef struct {
     int max_t;         /* the context ceiling in force (MG_MAXT) */
     float *xb;         /* the residual stream: [max_t, hidden] rows, one per position */
     kv_prefix kvp;     /* prefix reuse (kv_prefix.h) */
+    /* vision (V2b-2b): the mmproj tower and the picture's rows in the sequence */
+    MgVisionTower vis;
+    int vis_ready;     /* 1 once mg_vision_load accepted the mmproj */
+    float *vis_rows;   /* [vis_rows_n, hidden]: the projected picture features */
+    int *vis_map;      /* [vis_map_len]: absolute position -> vis_rows row, or -1 */
+    int vis_map_len, vis_rows_n;
 } mg_ctx;
 
 #ifdef COLI_CUDA
@@ -461,6 +473,8 @@ static mg_ctx *mg_load(const char *snap) {
         const char *g = r ? mg_jstr(r, "gguf") : NULL;
         if (!g || !*g) mg_die("%s: no \"gguf\" path", gj);
         gguf_path_join(gguf_path, sizeof gguf_path, snap, g);
+        const char *mp = r ? mg_jstr(r, "mmproj") : NULL; /* the vision tower's GGUF, optional */
+        if (mp && *mp) gguf_path_join(g_mg_mmproj, sizeof g_mg_mmproj, snap, mp);
         free(arena);
         json_free(r);
         have = 1;
@@ -921,6 +935,115 @@ static void mg_embed_row(mg_ctx *x, int token, float *out) {
     for (int i = 0; i < c->hidden; i++) out[i] *= r;
 }
 
+/* ---------- vision (V2b-2b) ---------- */
+
+static void mg_pending_image_clear(void) {
+    free(g_pending_image.patches);
+    memset(&g_pending_image, 0, sizeof g_pending_image);
+}
+
+static void mg_vision_detach(mg_ctx *x) {
+    free(x->vis_rows);
+    free(x->vis_map);
+    x->vis_rows = NULL;
+    x->vis_map = NULL;
+    x->vis_map_len = 0;
+    x->vis_rows_n = 0;
+}
+
+/* The projector MLP on the merged tower features (the tower ends at the merge;
+ * V5 wires the adapter on top). Shapes exactly as the mmproj dumps them
+ * (muse_glimmer_vision.h's header comment): mm.0 is stored transposed
+ * ([in out_hidden, out proj_hidden] row-major), mm.1 is square and likewise
+ * [in, out], mm.2 is the usual [out text_hidden, in proj_hidden] (matmul's
+ * W[O, I] contract). GELU between the layers (projector hidden_act = gelu). */
+static void mg_project(MgVisionTower *v, const float *feat, int rows, float *out) {
+    const MgVisionCfg *c = &v->cfg;
+    float *h = (float *)malloc((size_t)rows * c->proj_hidden * sizeof(float));
+    if (!h) mg_die("out of memory projecting the image");
+    for (int s = 0; s < rows; s++)
+        for (int o = 0; o < c->proj_hidden; o++) {
+            float acc = 0;
+            for (int i = 0; i < c->out_hidden; i++)
+                acc += feat[(size_t)s * c->out_hidden + i] * v->mm0_w[(size_t)i * c->proj_hidden + o];
+            h[(size_t)s * c->proj_hidden + o] = mgv_gelu(acc);
+        }
+    for (int s = 0; s < rows; s++)
+        for (int o = 0; o < c->proj_hidden; o++) {
+            float acc = 0;
+            for (int i = 0; i < c->proj_hidden; i++)
+                acc += h[(size_t)s * c->proj_hidden + i] * v->mm1_w[(size_t)i * c->proj_hidden + o];
+            h[(size_t)s * c->proj_hidden + o] = mgv_gelu(acc);
+        }
+    matmul(out, h, v->mm2_w, rows, c->proj_hidden, c->text_hidden);
+    free(h);
+}
+
+/* One picture into the sequence: the patches through the tower + projector
+ * become vis_rows, and the prompt's MG_IMAGE_TOKEN placeholders map to their
+ * rows (vis_map). The placeholder count MUST be the grid's, in one contiguous
+ * run (one image per prompt) — the sibling contract q38_vision_attach keeps. */
+static int mg_vision_attach(mg_ctx *x, const float *patches, int grid_h, int grid_w, const int *ids, int n) {
+    MgVisionTower *v = &x->vis;
+    const MgVisionCfg *vc = &v->cfg;
+    if (!x->vis_ready) return -1;
+    if (grid_h % vc->merge || grid_w % vc->merge) return -1;
+    const int tokens = (grid_h * grid_w) / (vc->merge * vc->merge);
+    int slots = 0;
+    for (int i = 0; i < n; i++)
+        if (ids[i] == MG_IMAGE_TOKEN) slots++;
+    if (slots != tokens) {
+        fprintf(stderr, "[muse_glimmer] prompt has %d image placeholders but the grid gives %d tokens\n", slots, tokens);
+        return -1;
+    }
+    int first = 0;
+    while (first < n && ids[first] != MG_IMAGE_TOKEN) first++;
+    for (int i = first; i < first + tokens; i++)
+        if (i >= n || ids[i] != MG_IMAGE_TOKEN) {
+            fprintf(stderr, "[muse_glimmer] the image placeholders are not one contiguous run (one image per prompt)\n");
+            return -1;
+        }
+    mg_vision_detach(x);
+    x->vis_rows = (float *)calloc((size_t)tokens * x->cfg.hidden, sizeof(float));
+    x->vis_map = (int *)malloc((size_t)n * sizeof(int));
+    if (!x->vis_rows || !x->vis_map) { mg_vision_detach(x); return -1; }
+    float *feat = (float *)malloc((size_t)tokens * vc->out_hidden * sizeof(float));
+    if (!feat) { mg_vision_detach(x); return -1; }
+    const double tv = mg_now();
+    if (mg_vision_forward(v, patches, grid_h * grid_w, grid_h, grid_w, feat, NULL) != 0) {
+        fprintf(stderr, "[muse_glimmer] the tower refused the %dx%d grid\n", grid_h, grid_w);
+        free(feat);
+        mg_vision_detach(x);
+        return -1;
+    }
+    mg_project(v, feat, tokens, x->vis_rows);
+    free(feat);
+    for (int i = 0; i < n; i++) x->vis_map[i] = -1;
+    for (int k = 0; k < tokens; k++) x->vis_map[first + k] = k;
+    x->vis_map_len = n;
+    x->vis_rows_n = tokens;
+    /* Image embeddings are not described by token identity: the prefix record
+     * must not hand these positions to a later text-only request. */
+    kv_prefix_taint(&x->kvp);
+    fprintf(stderr, "[muse_glimmer] picture: %d x %d patches, %d rows, the tower %.2f s\n",
+            grid_h, grid_w, tokens, mg_now() - tv);
+    return tokens;
+}
+
+/* IMAGE: the patches wait for the SUBMIT they belong to (the qwen38 pattern). */
+static void mg_serve_take_image(mg_ctx *x, ColiServeCommand *cmd) {
+    if (!x->vis_ready)
+        coli_serve_write_error(stdout, cmd->id, "this engine has no vision tower; images are not supported");
+    if (g_pending_image.present)
+        fprintf(stderr, "[muse_glimmer] a second image arrived before its SUBMIT; dropping the first\n");
+    mg_pending_image_clear();
+    g_pending_image.patches = coli_serve_command_take_payload(cmd);
+    g_pending_image.bytes = cmd->payload_bytes;
+    g_pending_image.grid_h = cmd->grid_h;
+    g_pending_image.grid_w = cmd->grid_w;
+    g_pending_image.present = 1;
+}
+
 /* Forget the state: every KV row zeroed and the prefix record dropped, the
  * two never disagreeing (kv_prefix.h's contract). */
 static void mg_reset(mg_ctx *x) {
@@ -943,7 +1066,11 @@ static int mg_prefill(mg_ctx *x, const int *ids, int at, int n, float *logits) {
     const mg_config *c = &x->cfg;
     for (int pos = at; pos < n; pos++) {
         if (pos >= x->max_t) return 0;
-        mg_embed_row(x, ids[pos], x->xb + (size_t)pos * c->hidden);
+        if (x->vis_map && pos < x->vis_map_len && x->vis_map[pos] >= 0 && x->vis_map[pos] < x->vis_rows_n)
+            memcpy(x->xb + (size_t)pos * c->hidden, x->vis_rows + (size_t)x->vis_map[pos] * c->hidden,
+                   (size_t)c->hidden * sizeof(float));
+        else
+            mg_embed_row(x, ids[pos], x->xb + (size_t)pos * c->hidden);
         mg_forward(x, pos);
         kv_prefix_record(&x->kvp, ids, pos, 1);
     }
@@ -1129,10 +1256,38 @@ static int mg_serve_start(mg_ctx *x, Tok *T, ColiServeCommand *cmd) {
      * (kv_prefix.h; COLI_KV_PREFIX=0 turns that off). */
     const char *pe = getenv("COLI_KV_PREFIX");
     int prefix_on = !pe || *pe != '0';
-    int reuse = prefix_on ? kv_prefix_reuse(&x->kvp, ids, n_prompt) : 0;
+    int reuse = (prefix_on && !g_pending_image.present) ? kv_prefix_reuse(&x->kvp, ids, n_prompt) : 0;
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", reuse ? "reusing" : "no reuse,", reuse, n_prompt);
     if (!reuse) mg_reset(x);
+    if (g_pending_image.present) {
+        /* Le patch arrivano gia' float32 dal gateway: qui si controlla solo che
+         * ce ne sia un numero intero e che la griglia le giustifichi. */
+        const MgVisionCfg *vc = &x->vis.cfg;
+        const uint64_t want = (uint64_t)g_pending_image.grid_h * g_pending_image.grid_w *
+                              (uint64_t)vc->temporal * 3u * vc->patch * vc->patch * sizeof(float);
+        if (!x->vis_ready || g_pending_image.bytes != want) {
+            char message[160];
+            snprintf(message, sizeof message, "BAD_IMAGE bytes=%llu expected=%llu",
+                     (unsigned long long)g_pending_image.bytes, (unsigned long long)want);
+            coli_serve_write_error(stdout, cmd->id, message);
+            mg_pending_image_clear();
+            free(ids);
+            coli_serve_command_dispose(cmd);
+            return 0;
+        }
+        if (mg_vision_attach(x, (const float *)g_pending_image.patches, g_pending_image.grid_h,
+                             g_pending_image.grid_w, ids, n_prompt) < 0) {
+            coli_serve_write_error(stdout, cmd->id, "BAD_IMAGE the prompt and the grid disagree");
+            mg_pending_image_clear();
+            free(ids);
+            coli_serve_command_dispose(cmd);
+            return 0;
+        }
+        mg_pending_image_clear();
+    } else {
+        mg_vision_detach(x); /* a text-only request: no picture rows at these positions */
+    }
     coli_serve_write_accept(stdout, cmd->id, n_prompt);
 
     float *logits = coli_falloc(c->vocab);
@@ -1173,7 +1328,7 @@ static int mg_serve_start(mg_ctx *x, Tok *T, ColiServeCommand *cmd) {
  * the config and the tokenizer's special set. */
 static void mg_serve(mg_ctx *x, Tok *T) {
     coli_serve_stdio_init();
-    coli_serve_write_ready_caps(stdout, mg_rss(), "vision=0");
+    coli_serve_write_ready_caps(stdout, mg_rss(), x->vis_ready ? "vision=1" : "vision=0");
     stops_arm_tok(&x->cfg, x->cfg.eos, T);
     for (;;) {
         ColiServeCommand cmd;
@@ -1193,7 +1348,10 @@ static void mg_serve(mg_ctx *x, Tok *T) {
             coli_serve_command_dispose(&cmd);
             continue;
         }
-        if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) {
+        if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {
+            mg_serve_take_image(x, &cmd);
+            coli_serve_command_dispose(&cmd); /* the payload moved to g_pending_image */
+        } else if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) {
             mg_serve_start(x, T, &cmd);
         } else if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
             coli_serve_command_dispose(&cmd); /* between requests there is nothing to stop */
@@ -1245,6 +1403,19 @@ int main(int argc, char **argv) {
     }
     mg_ctx *x = mg_load(snap);
     if (getenv("GGUF_CHECK")) return 0; /* the header check is the whole run */
+    /* The vision tower (V2b-2b): MG_MMPROJ names the mmproj GGUF, else gguf.json's
+     * "mmproj" when the importer linked one. Unset (or 0): the engine stays text-only. */
+    {
+        const char *mp = getenv("MG_MMPROJ");
+        if (mp && !strcmp(mp, "0")) mp = NULL;
+        if (!mp && g_mg_mmproj[0]) mp = g_mg_mmproj;
+        if (mp && *mp) {
+            if (mg_vision_load(&x->vis, mp))
+                fprintf(stderr, "[muse_glimmer] mmproj %s: refused; text only\n", mp);
+            else
+                x->vis_ready = 1;
+        }
+    }
 #ifdef COLI_CUDA
     mgcc_startup(x); /* COLI_CUDA_CHAIN=1: the CUDA chain's decision (muse_glimmer_cuchain.h) */
 #endif

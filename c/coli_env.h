@@ -1084,6 +1084,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"MAX_NEW",                          CE_INT   , CE_OLMOE                                        , CE_LAUNCHER             , NULL},
     {"MG_ILV16", CE_BOOL, CE_MUSE_GLIMMER, 0, NULL},
     {"MG_MAXT", CE_INT, CE_MUSE_GLIMMER, 0, NULL},
+    {"MG_MMPROJ", CE_STR, CE_MUSE_GLIMMER, 0, NULL},   /* the vision tower's GGUF (mmproj-*.gguf); unset or 0: text only */
     {"MG_THREADS", CE_INT, CE_MUSE_GLIMMER, 0, NULL},
     {"MIMO_CAP", CE_INT, CE_MIMO, 0, NULL},
     {"MIMO_CHUNK", CE_INT, CE_MIMO, 0, NULL},
