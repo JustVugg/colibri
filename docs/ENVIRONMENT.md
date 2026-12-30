@@ -1337,7 +1337,13 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PROMOTE` | 8 | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
 | `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
 | `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
-| `NC_PF_CPU_ROWS` | 12 | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). |
+| `NC_PF_CPU_ROWS` | from the prompt | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). Unset: a count the prompt's length gives (at most 16), then a block's own, fewer when the card waited for the CPU, more when the CPU waited. |
+| `NC_PF_EARLY` | 1 | Prompt: a routed block's picks made before its mixer, so the misses are planned and staged while the card runs it. 0: after the mixer. |
+| `NC_PF_RAW` | 1 | Prompt: a GGUF's streamed experts computed on the card as the file has them. 0: made MXFP4 in their slot first. |
+| `NC_PIN` | where the RAM has room | 1: every expert in one page-locked copy, the prompt's ring filled straight from it; 0: none. Unset: on Linux where the RAM available holds the copy and a quarter more (8 GB at least), elsewhere off. |
+| `NC_PP_GEMM` | 1 | Prompt: the dense matrices' products as int8 tiles on the tensor cores (sm_80 and newer). 0: the older kernels. |
+| `NC_PP_WCACHE_MB` | 192 | Prompt: MB of the card kept for the dense matrices' weights decoded to int8 (`NC_PP_GEMM`). |
+| `NC_TF32` | 1 | Prompt: the f32 matrices' products on the tensor cores as TF32 in three parts, the float's bits kept (sm_80 and newer). 0: in float. |
 | `NCM_EXVIEW` | 1 | macOS (libnemochonk_metal.dylib): the routed experts read by the GPU where the file's mapping holds them, the page cache their cache. 0: slots of the library's own cache, filled by the CPU. |
 | `NCM_CACHE_GB` | the GPU's working set less the weights and 2 GB | macOS, with `NCM_EXVIEW=0`: GB of expert slots (at most the GPU's largest buffer). |
 | `NCM_CHUNK` | 2048 | macOS: the prompt's rows a chunk on the GPU (each weight and expert read once a chunk); 0: a token at a time. |
