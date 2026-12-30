@@ -69,6 +69,103 @@ class BudgetCase(unittest.TestCase):
         return engine
 
 
+class LoopTest(BudgetCase):
+    """COLI_THINK_LOOP: reasoning that repeats itself word for word is ended with a sentence."""
+
+    LOOP = "But maybe the offset is wrong. Let me check the header again, byte by byte. "
+
+    def written(self, text, piece=5, budget=None):
+        """The characters fed when the budget calls the block over, None if it never does."""
+        budget = budget or ThinkingBudget(None, "</think>")
+        for at in range(0, len(text), piece):
+            budget.feed(text[at:at + piece])
+            if budget.spent():
+                return at + piece
+        return None
+
+    def test_three_exact_copies_over_a_long_stretch_are_a_loop(self):
+        lead = "The file starts with a magic number, then the count of the entries. "
+        long_block = "".join(f"Step {n}: read entry {n} and compare it. " for n in range(40))
+        ruled = "Let me draw the table again.\n" + "-" * 99 + "\n"      # its last characters are the rule's, over and over
+        for block, copies in ((self.LOOP, 40), (long_block, 4), ("Wait, ", 400), (ruled, 20)):
+            for piece in (1, 5, 11):
+                with self.subTest(block=block[:12], piece=piece):
+                    end = self.written(lead + block * copies, piece)
+                    self.assertIsNotNone(end)
+                    seen = end - len(lead)
+                    self.assertGreaterEqual(seen, max(3 * len(block), ThinkingBudget.LOOP_SPAN) - len(block))
+                    self.assertLessEqual(seen, max(3 * len(block), ThinkingBudget.LOOP_SPAN) + len(block) + 400)
+
+    def test_reasoning_that_only_looks_alike_is_left_alone(self):
+        for text in (self.LOOP * 15,                                                    # too short a stretch
+                     "".join(f"Row {n}: value {n * 7 % 13}, checked. " for n in range(400)),   # a table
+                     "".join(self.LOOP + f"Try {n}. " for n in range(60)),               # a new word each time
+                     (self.LOOP * 30)[:1200] + "Found it: the count is little endian. " * 2,
+                     # no words in what repeats: a rule, blank lines, a dump, an empty table, a grid
+                     "-" * 4000, "\n" * 4000, "00 " * 1500, "|   |   |   |\n" * 300, ("0 " * 30 + "\n") * 60):
+            with self.subTest(text=text[-30:]):
+                self.assertIsNone(self.written(text))
+
+    def test_the_block_ends_with_the_sentence_and_the_answer_continues(self):
+        loop = [self.LOOP] * 40
+        for arch, head, close in (("glm", [], "</think>"), ("nemochonk", ["[THINK]"], "[/THINK]")):
+            with self.subTest(arch=arch), patch.dict("os.environ", {"COLI_THINK_LOOP": "1"}):
+                turns = Turns({"text": head + loop, "late": ["But "]}, {"text": ["Done."]})
+                engine = self.engine(turns, arch)
+                out = []
+                engine.generate("P<think>", 90000, 0.5, 0.9, out.append,
+                                think_budget=thinking_budget(None, "thinking_budget", True, True))
+                self.assertEqual(turns.controls, ["STOP"])
+                self.assertTrue("".join(out).endswith("But " + ThinkingBudget.LOOP_ESCAPE + "</think>Done."))
+                self.assertTrue(turns.submits[1][1].endswith("But " + ThinkingBudget.LOOP_ESCAPE + close))
+                # the same passage in the answer is the client's: it asked for it, or cuts it itself
+                turns = Turns({"text": head + ["ok", close] + loop})
+                engine = self.engine(turns, arch)
+                engine.generate("P<think>", 90000, 0.5, 0.9, out.append,
+                                think_budget=thinking_budget(None, "thinking_budget", True, True))
+                self.assertEqual((len(turns.submits), turns.controls), (1, []))
+
+    def test_a_loop_ends_the_block_before_its_limit_and_a_second_block_has_what_is_left(self):
+        """A model that opens its own blocks may open another after the loop."""
+        for limit, second in ((60, ["[THINK]"] + ["b"] * 40), (None, ["[THINK]"] + [self.LOOP] * 40)):
+            with self.subTest(limit=limit), patch.dict("os.environ", {"COLI_THINK_LOOP": "1"}):
+                turns = Turns({"text": ["[THINK]"] + [self.LOOP] * 40, "late": []},
+                              {"text": second, "late": []}, {"text": ["Done."]})
+                engine = self.engine(turns, "nemochonk")
+                out = []
+                engine.generate("P", 90000, 0.5, 0.9, out.append,
+                                think_budget=thinking_budget(limit, "thinking_budget", True, True))
+                self.assertEqual(turns.controls, ["STOP", "STOP"])
+                self.assertEqual("".join(out).count(ThinkingBudget.LOOP_ESCAPE), 1 if limit else 2)
+                self.assertTrue("".join(out).endswith("</think>Done."))
+                self.assertEqual(turns.submits[2][1].count("[/THINK]"), 2)
+
+    def test_a_loop_in_the_answer_is_not_the_budgets(self):
+        budget = ThinkingBudget(None, "</think>")
+        budget.feed("short</think>")
+        self.assertIsNone(self.written(self.LOOP * 60, budget=budget))
+
+    def test_a_limit_still_ends_the_block_without_the_sentence(self):
+        budget = ThinkingBudget(4, "</think>")
+        for piece in ("a", "b", "c", "d"):
+            budget.feed(piece)
+        self.assertTrue(budget.spent())
+        self.assertEqual(budget.ending(), "</think>")
+
+    def test_the_switch_covers_requests_without_a_budget(self):
+        with patch("openai_server.ARCH", "glm"), patch("openai_server.CHAT_FLAVOR", None):
+            for value, on in ((None, False), ("0", False), ("1", True)):
+                env = {} if value is None else {"COLI_THINK_LOOP": value}
+                with self.subTest(value=value), patch.dict("os.environ", env):
+                    if value is None:
+                        openai_server.os.environ.pop("COLI_THINK_LOOP", None)
+                    budget = thinking_budget(None, "thinking_budget", True, True)
+                    self.assertEqual(budget is not None, on)
+                    named = thinking_budget(50, "thinking_budget", True, True)
+                    self.assertEqual((named.limit, named.escapes), (50, on))
+                    self.assertIsNone(thinking_budget(None, "thinking_budget", True, False))
+
+
 class WireTest(BudgetCase):
     def run_turn(self, turns, limit=3, max_tokens=100, **kwargs):
         engine = self.engine(turns)

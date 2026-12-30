@@ -137,7 +137,11 @@ marker again; one that does not reads the prompt twice. On Inkling-2 the budget 
 reasoning part and opens the text part, as its template writes a turn. With tools offered it
 ends the reasoning part and the model opens the next part, a call or text; one more reasoning
 part is ended at once, into the text part. A reasoning part the model ends by itself is left
-as it is. The first
+as it is. `COLI_THINK_LOOP=1` also ends a reasoning block that has started to repeat itself word
+for word (three copies of a passage back to back, about 400 tokens at least), with or without a
+budget: the gateway writes one sentence that says so before the block's end, and the answer or a
+tool call follows. A passage without words (a rule, a blank table, zeros) is left alone; the same
+line of text or code written over 1536 characters is taken for a loop. The first
 Inkling, Kimi K3, Muse Spark, Flint and the models with no thinking mode refuse
 `thinking_budget` with a 400, as does a request with `logprobs`; the server default is
 ignored there.
