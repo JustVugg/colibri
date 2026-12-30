@@ -381,6 +381,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_PIPE",                   CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_PIPE_SHARD",             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_PIPE_S_MIN",             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+    {"COLI_CUDA_PLE_PAR", CE_BOOL, CE_QWEN38, 0, NULL}, /* A prompt chunk's PLE convolution on every row at once, then its ring and snapshot (the same bits); 0: one thread a channel walks the rows. */
     {"COLI_CUDA_PR13_FLASH_DEV", CE_STR, CE_QWEN, 0, NULL}, /* Use direct Flash attention for a long prefix when set to 1. */
     {"COLI_CUDA_PROFILE", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_QROT_FUSE", CE_BOOL, CE_QWEN38, 0, NULL}, /* 0: a 4-bit K/V cache's queries rotated by their own launch after the norm and rope (the same bits). */

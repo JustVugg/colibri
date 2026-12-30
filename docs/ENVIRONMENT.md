@@ -730,6 +730,7 @@ the speed as they were (Qwen4-35B-A3B and Qwen3.6 on an RTX PRO 4000).
 | `COLI_CUDA_PFG_UPW_CACHE` | on | A hyper-connection up's decoded f16 weights kept from one prompt chunk to the next; 0: decoded each chunk. |
 | `COLI_CUDA_PFG_WKEEP` | on | The f16 GEMM's decoded weights kept in device memory between prompt chunks where it has room; 0: decoded each time. |
 | `COLI_CUDA_PFG_XH_KEEP` | on | 0: a prompt chunk's f16 GEMM converts its rows every product (the same rows twice in a row: once). |
+| `COLI_CUDA_PLE_PAR` | on | A prompt chunk's PLE convolution on every row at once (cc_ple_conv_k), then its ring and snapshot (cc_ple_ring_k); the same bits. 0: one thread a channel walks the rows (cc_ple_k). |
 | `COLI_CUDA_QROT_FUSE` | on | 0: a 4-bit K/V cache's queries rotated by their own launch after the norm and rope (the same bits). |
 | `COLI_CUDA_W8A8` | 1 | A prompt chunk's Q8_0 products on gfx11 in int8 (the rows quantized as Q8_0, int8 matrix cores): 1 a norm's f16 rows (default), 2 all, 0 none. |
 | `COLI_CUDA_WRITE_REP_PIN` | on | A prompt's first rows packed into a pinned buffer and copied in one piece (not the pageable 2D copy); 0: the 2D copy. |
