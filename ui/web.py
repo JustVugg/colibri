@@ -213,8 +213,8 @@ class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
 
     def https_open(self, req):
         """Windows: a root the store lacks is asked of Windows (#3673), over a connection made the same
-        way as the page's, to a public address only; through a proxy, not asked"""
-        roots = None if req._tunnel_host else _win_roots()
+        way as the page's, to a public address only (through a proxy, win_roots asks nothing)"""
+        roots = _win_roots()
         if roots is None:
             return super().https_open(req)
         return roots.open_asking_windows(self, req, super().https_open, connect=_connect_public)

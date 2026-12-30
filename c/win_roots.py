@@ -146,7 +146,7 @@ def ask_windows(host, port=443, timeout=20, connect=socket.create_connection):
     """Once per host and port: Windows builds the chain of the server's certificate, fetching what
     its store lacks; the certificates past the server's own when it ends in a root Windows trusts,
     else []."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not host:   # no name: create_connection would take this machine
         return []
     with _lock:
         if (host, port) in _asked:
@@ -154,7 +154,7 @@ def ask_windows(host, port=443, timeout=20, connect=socket.create_connection):
         _asked.add((host, port))
     try:
         return _windows_chain(_server_certificates(host, port, timeout, connect))
-    except (OSError, ValueError, AttributeError):
+    except Exception:   # noqa: BLE001 - whatever goes wrong, the request's own error stands, nothing retried
         return []
 
 
@@ -162,6 +162,12 @@ def missing_issuer(error):
     """Whether a urlopen error is a chain that stops short of a certificate in the store."""
     reason = getattr(error, "reason", error)
     return isinstance(reason, ssl.SSLCertVerificationError) and reason.verify_code in MISSING_ISSUER
+
+
+def _ask_timeout(req, cap=20):
+    """The question's connection waits as long as the request would, at most cap seconds."""
+    timeout = getattr(req, "timeout", None)
+    return min(timeout, cap) if isinstance(timeout, (int, float)) and timeout > 0 else cap
 
 
 def open_asking_windows(handler, req, open_once, connect=socket.create_connection):
@@ -172,10 +178,12 @@ def open_asking_windows(handler, req, open_once, connect=socket.create_connectio
     try:
         return open_once(req)
     except urllib.error.URLError as error:
-        if not missing_issuer(error):
+        # through a proxy (a CONNECT tunnel) nothing is asked: the question's own connection would
+        # go to the site directly, around the proxy the user set
+        if not missing_issuer(error) or getattr(req, "_tunnel_host", None):
             raise
         split = urllib.parse.urlsplit(req.full_url)
-        found = ask_windows(split.hostname, split.port or 443, connect=connect)
+        found = ask_windows(split.hostname, split.port or 443, timeout=_ask_timeout(req), connect=connect)
         if not found:
             raise
     if handler._context is None:   # before Python 3.12 urllib made a context a connection

@@ -104,6 +104,41 @@ class AskWindowsHandlerTest(unittest.TestCase):
             self.fetch("127.0.0.1", [])
         self.assertTrue(win_roots.missing_issuer(caught.exception))
 
+    def test_through_a_proxy_nothing_is_asked(self):
+        """the question's own connection would go around the proxy: not made"""
+        asked = []
+
+        def ask(h, port=443, timeout=20, connect=None):
+            asked.append(h)
+            return [self.root_der]
+
+        def through_proxy(req):
+            req.set_proxy("127.0.0.1:%d" % self.port, "https")   # what ProxyHandler does for HTTPS_PROXY
+            error = ssl.SSLCertVerificationError("certificate verify failed")
+            error.verify_code = 20
+            raise urllib.error.URLError(error)
+
+        req = urllib.request.Request(f"https://127.0.0.1:{self.port}/")
+        with mock.patch.object(win_roots, "ask_windows", ask):
+            with self.assertRaises(urllib.error.URLError):
+                win_roots.open_asking_windows(mock.Mock(_context=None), req, through_proxy)
+        self.assertEqual(asked, [])
+
+    def test_a_question_that_goes_wrong_retries_nothing(self):
+        with mock.patch.object(win_roots, "sys", types.SimpleNamespace(platform="win32")), \
+             mock.patch.object(win_roots, "_asked", set()), \
+             mock.patch.object(win_roots, "_server_certificates", side_effect=RuntimeError("anything")):
+            self.assertEqual(win_roots.ask_windows("example.org"), [])
+            self.assertEqual(win_roots.ask_windows(None), [])   # no name: no connection to this machine
+
+    def test_the_question_waits_as_the_request_does(self):
+        req = urllib.request.Request("https://example.org/")
+        self.assertEqual(win_roots._ask_timeout(req), 20)
+        req.timeout = 10
+        self.assertEqual(win_roots._ask_timeout(req), 10)
+        req.timeout = 600
+        self.assertEqual(win_roots._ask_timeout(req), 20)
+
     def test_another_certificate_error_is_not_asked_about(self):
         asked = []
 
