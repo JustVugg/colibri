@@ -103,38 +103,94 @@ class InstallClosure(unittest.TestCase):
             self.assertIn("colibri.partial-mirror.v1", output)
 
 
+# The engines the install recipe copies: fixtures here, since what is checked is the recipe, not the build.
+ENGINES = ("colibri-tui", "colibri", "glm53", "inkling", "kimi_k3",
+           "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash", "ergo", "mimo", "nemochonk",
+           "qwenimage", "laya", "gliner_decide", "qwen3_asr")
+
+
+def stage_source(root):
+    """A copy of what the install recipe reads (the Makefile, the launcher, the modules, their data, the UI) and
+    an engine fixture for each engine, under root/source/c; that directory and the runtime data copied."""
+    source = root / "source" / "c"
+    source.mkdir(parents=True)
+    shutil.copy2(HERE / "Makefile", source / "Makefile")
+    shutil.copy2(HERE / "coli", source / "coli")
+    for module in HERE.glob("*.py"):
+        shutil.copy2(module, source / module.name)
+    (source / "tools").mkdir()
+    for module in (HERE / "tools").glob("*.py"):
+        shutil.copy2(module, source / "tools" / module.name)
+    data = [p for p in pack_python.needed(HERE) if p.suffix != ".py"]
+    for asset in data:
+        shutil.copy2(asset, source / asset.relative_to(HERE))
+    shutil.copytree(HERE.parent / "ui", source.parent / "ui",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    # This exercises the actual install recipe, not the engine build:
+    # no model or compiler is needed to serve the chat's static page.
+    for name in ENGINES:
+        (source / name).write_text("unused engine fixture\n", encoding="utf-8")
+    return source, data
+
+
+def make_variable(source, name, *args):
+    """A variable of the Makefile as make sees it with these arguments (its database, as GNU make 3.81 prints it too)."""
+    result = subprocess.run([MAKE, "-p", "-n", "-f", "Makefile", *args, "no-such-target-here"],
+                            cwd=source, capture_output=True, text=True, timeout=60)
+    for line in result.stdout.splitlines():
+        m = re.match(r"%s :?= (.*)$" % re.escape(name), line)
+        if m:
+            return m.group(1).split()
+    raise AssertionError(f"{name} not in make's database\n{result.stderr}")
+
+
 @unittest.skipIf(sys.platform == "win32", "make install uses POSIX install")
 @unittest.skipUnless(MAKE and shutil.which("install"), "make and install required")
 class InstalledRuntime(unittest.TestCase):
+    def test_vulkan_install_puts_the_shaders_beside_the_engines(self):
+        """#3684: a VK=1 install copied the engines but not their SPIR-V, which they load from shaders/ beside
+        themselves (coli_vk_shader_path): an installed Vulkan engine found no shaders outside the checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, _ = stage_source(root)
+            shaders = make_variable(source, "VK_SPV", "VK=1")
+            self.assertIn("shaders/qmatmul.spv", shaders)
+            (source / "shaders").mkdir()
+            for spv in shaders:
+                (source / spv).write_bytes(b"spir-v fixture " + spv.encode())
+            stage = root / "stage"
+            result = subprocess.run(
+                [MAKE, "--no-print-directory", "install", "VK=1",
+                 "COLI_V4_SUPPORTED=0", "EXE=", f"DESTDIR={stage}", "PREFIX=", "BINDIR=/bin",
+                 "LIBEXECDIR=/lib/colibri", *[f"--old-file={name}" for name in ENGINES + tuple(shaders)]],
+                cwd=source, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("glslc", result.stdout)   # nothing compiled: the recipe alone
+            installed = stage / "lib" / "colibri"
+            self.assertTrue((installed / "qwen36").is_file())
+            for spv in shaders:
+                copy = installed / spv
+                self.assertTrue(copy.is_file(), f"{spv} not installed beside the engines")
+                self.assertEqual(copy.read_bytes(), (source / spv).read_bytes())
+            # and a build without Vulkan installs no shaders/ at all
+            plain = root / "plain"
+            result = subprocess.run(
+                [MAKE, "--no-print-directory", "install", "COLI_V4_SUPPORTED=0", "EXE=", f"DESTDIR={plain}",
+                 "PREFIX=", "BINDIR=/bin", "LIBEXECDIR=/lib/colibri", *[f"--old-file={name}" for name in ENGINES]],
+                cwd=source, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((plain / "lib" / "colibri" / "qwen36").is_file())
+            self.assertFalse((plain / "lib" / "colibri" / "shaders").exists())
+
     def test_staged_install_keeps_runtime_assets_outside_source_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            source = root / "source" / "c"
-            source.mkdir(parents=True)
-            shutil.copy2(HERE / "Makefile", source / "Makefile")
-            shutil.copy2(HERE / "coli", source / "coli")
-            for module in HERE.glob("*.py"):
-                shutil.copy2(module, source / module.name)
-            (source / "tools").mkdir()
-            for module in (HERE / "tools").glob("*.py"):
-                shutil.copy2(module, source / "tools" / module.name)
-            data = [p for p in pack_python.needed(HERE) if p.suffix != ".py"]
-            for asset in data:
-                shutil.copy2(asset, source / asset.relative_to(HERE))
-            shutil.copytree(HERE.parent / "ui", source.parent / "ui",
-                            ignore=shutil.ignore_patterns("__pycache__"))
-            # This exercises the actual install recipe, not the engine build:
-            # no model or compiler is needed to serve the chat's static page.
-            engines = ("colibri-tui", "colibri", "glm53", "inkling", "kimi_k3",
-                       "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash", "ergo", "mimo", "nemochonk",
-                       "qwenimage", "laya", "gliner_decide", "qwen3_asr")
-            for name in engines:
-                (source / name).write_text("unused engine fixture\n", encoding="utf-8")
+            source, data = stage_source(root)
             prefix = root / "installed"
             result = subprocess.run(
                 [MAKE, "--no-print-directory", "install",
                  "COLI_V4_SUPPORTED=0", "EXE=", f"PREFIX={prefix}",
-                 *[f"--old-file={name}" for name in engines]],
+                 *[f"--old-file={name}" for name in ENGINES]],
                 cwd=source, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             # Removing the fixture source ensures neither the launcher's path

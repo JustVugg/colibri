@@ -4716,7 +4716,7 @@ check:
 	$(MAKE) test
 
 install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) \
-	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
+	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,) $(VK_SPV)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/tools
@@ -4749,6 +4749,9 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 644 tools/*.py tools/iq3xxs_grid.json $(DESTDIR)$(LIBEXECDIR)/tools/
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui
 	$(INSTALL) -m 644 ../ui/*.py ../ui/index.html $(DESTDIR)$(LIBEXECDIR)/ui/
+# a Vulkan build's SPIR-V in shaders/ beside the engines, where coli_vk_shader_path looks (#3684)
+	$(if $(VK_SPV),$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/shaders)
+	$(if $(VK_SPV),$(INSTALL) -m 644 $(VK_SPV) $(DESTDIR)$(LIBEXECDIR)/shaders/)
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/coli
