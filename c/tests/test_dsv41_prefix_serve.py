@@ -82,6 +82,60 @@ class Dsv41ContextTest(unittest.TestCase):
         self.assertEqual(self.request(4, 1)[-1][:4], ["DONE", "ctx", "STAT", "1"])
 
 
+@unittest.skipUnless(ENGINE.exists() and (FIXTURE / "model.safetensors").exists(),
+                     "built V4.1 engine and tiny fixture required")
+class Dsv41RefusedImageTest(unittest.TestCase):
+    """A refused IMAGE is an ERROR for its request, whose SUBMIT is already on the wire: it is
+    dropped, not answered as if it had no picture (#3471)."""
+    CONTAINER_TOKENS = 1024   # max_image_tokens of the released config.json
+
+    def spawn(self, slots):
+        engine = ServeEngine(ENGINE, ["8"],
+            {"SNAP": str(FIXTURE), "SERVE": "1", "CTX": "32", "KV_SLOTS": str(slots),
+             "OMP_NUM_THREADS": "2", "V41_DSPARK": "0"}, reuse=False)
+        self.addCleanup(engine.p.stdout.close)
+        self.addCleanup(engine.p.stderr.close)
+        self.addCleanup(engine.close)
+        return engine
+
+    def refused(self, engine, rid, size, rows, cols):
+        """The ERROR of the IMAGE `rid`; the frame after it belongs to the next request."""
+        engine.p.stdin.write(f"IMAGE {rid} {size} {rows} {cols}\n".encode())
+        for left in range(size, 0, -(1 << 20)):
+            engine.p.stdin.write(bytes(min(left, 1 << 20)))
+        engine.p.stdin.write(b"\n" + f"SUBMIT {rid} 0 4 1 0 1\n".encode() + b"aaaa\n")
+        engine.p.stdin.write(b"SUBMIT next 0 4 1 0 1\naaaa\n")
+        engine.p.stdin.flush()
+        frames = []   # what the engine says about `rid`
+        while True:
+            line = engine.p.stdout.readline().decode("latin-1")
+            self.assertTrue(line, "engine closed before completing the request")
+            fields = line.split()
+            if fields[0] == "DATA":
+                engine.p.stdout.read(int(fields[2]) + 1)
+            if fields[1:2] == [rid]:
+                frames.append(line)
+            if fields[0] in ("DONE", "ERROR") and fields[1] == "next":
+                break
+        self.assertEqual([f.split()[0] for f in frames], ["ERROR"], frames)
+        self.assertEqual(fields[0], "DONE", line)   # the next request has its answer
+        return frames[0]
+
+    def test_an_image_over_the_cap_is_an_error(self):
+        for slots in (1, 2):
+            with self.subTest(slots=slots):
+                said = self.refused(self.spawn(slots), "big", (64 << 20) + 4, 1, 1)
+                self.assertIn("over 64 MiB", said)
+
+    def test_the_largest_image_of_the_container_is_read(self):
+        # 9 patches of 14 x 14 x 3 floats a token. The grid is wrong on purpose: that it is
+        # what the engine objects to says that the frame was read, not refused for its size.
+        size = self.CONTAINER_TOKENS * 9 * 14 * 14 * 3 * 4
+        for slots in (1, 2):
+            with self.subTest(slots=slots):
+                self.assertIn("does not match its grid", self.refused(self.spawn(slots), "photo", size, 1, 1))
+
+
 @unittest.skipUnless(ENGINE.exists(), "deepseek_v41 is not built")
 @unittest.skipUnless((FIXTURE / "model.safetensors").exists(),
                      "tiny dsv41 fixture is absent (tools/make_dsv41_tiny.py)")
