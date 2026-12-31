@@ -2873,9 +2873,19 @@ portable:
 ifneq ($(EXE),)
 .PHONY: iobench
 iobench: iobench$(EXE)
+.PHONY: disk_bench
+disk_bench: disk_bench$(EXE)
 endif
 iobench$(EXE): iobench.c
 	$(CC) $(CFLAGS) iobench.c -o iobench$(EXE) $(LDFLAGS)
+
+# disk_bench: per-drive mirror measurement helper (issue #3640 MS2), NOT a
+# test gate. Discovers the mirror layout from COLI_MODEL_MIRROR /
+# COLI_MODEL_DIRS / COLI_DISK_WEIGHTS, probes each drive read-only and
+# prints one schema_version-1 JSON report for autotune.py. Build on demand:
+# make disk_bench
+disk_bench$(EXE): disk_bench.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 qpack-inspect$(EXE): qpack_inspect.c qpack.c qpack.h affine_quant.h json.h compat.h
 	$(CC) $(CFLAGS) qpack_inspect.c qpack.c -o qpack-inspect$(EXE) $(LDFLAGS)

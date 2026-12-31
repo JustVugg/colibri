@@ -156,6 +156,149 @@ def apply_profile(env: dict, profile: dict, explicit_keys=()) -> dict:
     return result
 
 
+# ---- dependent knob recalculation (issue #3640, MS3) ----
+#
+# HARD CONSTRAINT: disk/mirror keys (COLI_MODEL_MIRROR, COLI_MODEL_DIRS,
+# COLI_DISK_WEIGHTS, K3_LOAD_THREADS) NEVER enter the profile. The
+# TUNABLE_KEYS gate in load_profile() above is untouched; measurements are
+# emitted as KEY=VALUE proposals on stdout plus a sibling <fingerprint>
+# .drives.json report (schema_version 1, the disk_bench output contract).
+
+# Below this the measurement floor is not worth an O_DIRECT sweep.
+DISK_BENCH_MIN_HOURS = 1.0 / 60.0
+DISK_BENCH_TIMEOUT_OVERHEAD_S = 600   # fixed overhead ceiling over the budget
+DISK_BENCH_TIMEOUT_MAX_S = 24 * 3600  # absolute cap: never wait more than 24h
+
+
+def find_disk_bench() -> str | None:
+    """Path to the disk_bench binary (MS2's `make disk_bench`), or None when
+    it is not built next to this module or in the installed libexec."""
+    name = "disk_bench" + (".exe" if os.name == "nt" else "")
+    here = Path(__file__).resolve().parent
+    for path in (here / name, here.parent / "libexec" / "colibri" / name):
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def run_disk_bench(bench: str, env: dict, timeout: int = 300) -> dict:
+    """Run disk_bench and parse its schema_version 1 JSON report. Mirrors are
+    read-only here: the tool never writes, matching the engine rule."""
+    proc = subprocess.run([bench], env=env, capture_output=True, timeout=timeout,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode:
+        raise RuntimeError(f"disk_bench failed ({proc.returncode})\n"
+                           f"{(proc.stderr or '')[-2000:]}")
+    report = json.loads(proc.stdout)
+    if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("disk_bench emitted an unexpected report schema")
+    return report
+
+
+def propose_dependent_knobs(bench_report: dict, arch: str) -> dict:
+    """Measured per-drive throughput -> dependent knob proposals, as the
+    KEY=VALUE channel (never profile env). Division-by-zero guarded: a report
+    with no measurable drive yields no proposals, never NaN or a crash.
+
+    COLI_DISK_WEIGHTS comes from disk_bench's normalized proposal (already
+    clamped to integer shares >= 1, primary first; asymmetric speeds are
+    reflected by the ratio). K3_LOAD_THREADS exists only on CE_KIMI
+    (coli_env.h): #812 measured no gain with 1-2 drives and +6% with 3, so
+    it is proposed only from three measurable drives up, and never for
+    another engine."""
+    proposals: dict[str, str] = {}
+    drives = [d for d in (bench_report.get("drives") or []) if isinstance(d, dict)]
+    weights = [w for w in (bench_report.get("weights_proposed") or [])
+               if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0]
+    if bench_report.get("mirrored") and len(weights) >= 2:
+        proposals["COLI_DISK_WEIGHTS"] = ",".join(str(int(w)) for w in weights)
+    if arch == "kimi":
+        measurable = sum(1 for d in drives
+                         if d.get("readable") and (d.get("seq_gbps") or 0.0) > 0.0)
+        if measurable >= 3:
+            proposals["K3_LOAD_THREADS"] = "16"
+    return proposals
+
+
+def save_drives_report(fingerprint: str, bench_report: dict, proposals: dict,
+                       budget_hours: float,
+                       profile_dir: str | None = None) -> Path:
+    """Write the sibling <fingerprint>.drives.json report (schema_version 1)
+    next to the profile. Disk knobs live HERE and on stdout only."""
+    path = _config_path(profile_dir, fingerprint).with_suffix(".drives.json")
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "fingerprint": fingerprint,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "budget_hours": budget_hours,
+        "bench": bench_report,
+        "proposed": proposals,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+    return path
+
+
+def measure_dependent_knobs(base_env: dict, arch: str, budget_hours: float,
+                            fingerprint: str, profile_dir: str | None = None,
+                            progress=None) -> tuple[dict | None, dict]:
+    """`coli tune --budget-hours` orchestration: measure the mirrored drives
+    with disk_bench and recalculate the dependent knobs from the measured
+    per-drive throughput.
+
+    Returns (bench_report, proposals); (None, {}) when measurement was
+    skipped -- no mirror configured (single-drive baseline), budget below
+    the measurement floor, or disk_bench not built. Degrades, never crashes:
+    a failing bench is reported through progress() and skipped. The profile
+    is never touched here."""
+    progress = progress or (lambda _message: None)
+    if not math.isfinite(budget_hours) or budget_hours <= 0:
+        raise ValueError("--budget-hours must be a positive number of hours")
+    if budget_hours < DISK_BENCH_MIN_HOURS:
+        progress(f"budget {budget_hours:g} h is below the "
+                 f"{DISK_BENCH_MIN_HOURS * 60:.0f}-minute measurement floor; "
+                 "no drive measurement attempted")
+        return None, {}
+    mirror = (base_env.get("COLI_MODEL_MIRROR")
+              or base_env.get("SNAP_MIRROR") or "").strip()
+    if not mirror:
+        progress("no mirror configured (COLI_MODEL_MIRROR unset): single-drive "
+                 "baseline, no dependent knobs to recalculate")
+        return None, {}
+    bench = find_disk_bench()
+    if bench is None:
+        progress("disk_bench is not built (make -C c disk_bench); "
+                 "skipping drive measurement")
+        return None, {}
+    timeout = max(60, int(budget_hours * 3600))
+    timeout = min(timeout, int(budget_hours * 3600) + DISK_BENCH_TIMEOUT_OVERHEAD_S,
+                  DISK_BENCH_TIMEOUT_MAX_S)
+    try:
+        report = run_disk_bench(bench, dict(base_env), timeout=timeout)
+    except (OSError, ValueError, RuntimeError,
+            subprocess.SubprocessError) as error:
+        progress(f"drive measurement failed: {error}")
+        return None, {}
+    proposals = propose_dependent_knobs(report, arch)
+    try:
+        save_drives_report(fingerprint, report, proposals, budget_hours, profile_dir)
+    except OSError as error:
+        progress(f"could not write the drives report: {error}")
+    return report, proposals
+
+
 def save_profile(profile: dict, profile_dir: str | None = None) -> Path:
     path = _config_path(profile_dir, profile["fingerprint"])
     path.parent.mkdir(parents=True, exist_ok=True)

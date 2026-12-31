@@ -2193,6 +2193,10 @@ def cmd_tune(a):
         sys.exit(f"{C.yel}--timeout must be positive{C.r}")
     if not 0.0 <= a.min_gain <= 1.0:
         sys.exit(f"{C.yel}--min-gain must be between 0 and 1{C.r}")
+    budget_hours = getattr(a, "budget_hours", None)
+    if budget_hours is not None:
+        if not math.isfinite(budget_hours) or budget_hours <= 0:
+            sys.exit(f"{C.yel}--budget-hours must be a positive number of hours{C.r}")
     from autotune import run_tune
     from resource_plan import build_plan
     try:
@@ -2245,6 +2249,42 @@ def cmd_tune(a):
         print(f"  persistent rotation: {a.tokens} tokens · {a.repeats} request(s) "
               f"per candidate · {active} distinct prompt(s)")
     print("  only quality-preserving scheduling knobs are eligible")
+    if budget_hours is not None:
+        # --budget-hours (issue #3640): measure the mirrored drives first and
+        # recalculate the dependent knobs from the measured per-drive
+        # throughput. Disk knobs are proposed on stdout and written to a
+        # sibling .drives.json report -- never into the profile (the
+        # TUNABLE_KEYS gate stays untouched).
+        from autotune import machine_fingerprint, measure_dependent_knobs
+        fingerprint = machine_fingerprint(plan, a.model, engine)
+        print(f"  drive measurement: {budget_hours:g} h budget (--budget-hours)")
+        bench_report, proposals = measure_dependent_knobs(
+            base_env, arch, budget_hours, fingerprint,
+            profile_dir=a.profile_dir,
+            progress=lambda message: print(f"  {C.dim}· {message}{C.r}", flush=True))
+        if bench_report is not None:
+            print("  measured drives:")
+            for drive in bench_report.get("drives") or []:
+                if not isinstance(drive, dict):
+                    continue
+                if drive.get("readable"):
+                    seq = drive.get("seq_gbps"); rnd = drive.get("rand_gbps")
+                    print(f"    {drive.get('role','?'):7s} {drive.get('path','?')}: "
+                          f"seq {seq if seq is not None else '?'} GB/s · "
+                          f"rand {rnd if rnd is not None else '?'} GB/s")
+                else:
+                    print(f"    {drive.get('role','?'):7s} {drive.get('path','?')}: "
+                          f"unreadable ({drive.get('error') or 'no error given'})")
+            engine_gbps = bench_report.get("engine_mode_gbps")
+            if engine_gbps:
+                print(f"    engine-mode replay: {engine_gbps} GB/s")
+        if proposals:
+            print("  proposed dependent knobs (export to use; they never enter the profile):")
+            for key, value in proposals.items():
+                print(f"    {key}={value}")
+        elif bench_report is not None:
+            print("  no dependent knob proposals from this measurement")
+        print()
     if held:
         print("  held still for the sweep on a card: "+", ".join(f"{k}={v}" for k,v in held.items())
               +" (lookup drafts and expert promotion change the tokens from one run to the next)")
@@ -5224,6 +5264,11 @@ def _build_parser():
     pt.add_argument("--timeout",type=int,default=900,help="seconds allowed for each engine run")
     pt.add_argument("--min-gain",type=float,default=0.03,
                     help="minimum fractional throughput gain required to accept a candidate")
+    pt.add_argument("--budget-hours",type=float,default=None,metavar="H",
+                    help="opt-in: spend H hours measuring the mirrored drives (disk_bench) "
+                         "and propose dependent knobs (COLI_DISK_WEIGHTS, K3_LOAD_THREADS) "
+                         "as KEY=VALUE lines plus a .drives.json report; disk knobs never "
+                         "enter the saved profile")
     pt.add_argument("--profile-dir",default=None,help=argparse.SUPPRESS)
     pr=sub.add_parser("run", parents=[common]);  pr.add_argument("prompt", nargs="*")
     pr.add_argument("--stats", choices=list(CHAT_STATS_MODES), default=None,
