@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ollama_gateway as gw   # noqa: E402
+import openai_server   # noqa: E402
 from openai_server import APIServer   # noqa: E402
 from test_openai_server import ScriptedEngine   # noqa: E402
 
@@ -59,8 +60,46 @@ class TranslateRequests(unittest.TestCase):
         self.assertEqual(a["tool_calls"][0]["function"]["name"], "get_weather")
         self.assertEqual(json.loads(a["tool_calls"][0]["function"]["arguments"]), {"city": "Bonn"})
         self.assertEqual(req["messages"][1]["role"], "tool")
-        self.assertEqual(req["messages"][1]["tool_call_id"], "get_weather")
+        self.assertEqual(req["messages"][1]["tool_call_id"], a["tool_calls"][0]["id"])
         self.assertEqual(len(req["tools"]), 1)
+
+    def test_a_tool_reply_carries_the_id_of_the_call_it_answers(self):
+        """Ollama's tool reply names the function, LangChain's nothing; OpenAI's names the call."""
+        def answered(*messages):
+            """The (function, city) of the call each tool reply names, None for no call."""
+            calls, out = {}, []
+            for m in gw.ollama_messages_to_openai(list(messages)):
+                for c in m.get("tool_calls") or []:
+                    self.assertNotIn(c["id"], calls)       # one id, one call of the conversation
+                    calls[c["id"]] = (c["function"]["name"], json.loads(c["function"]["arguments"])["city"])
+                if m["role"] == "tool":
+                    out.append(calls.get(m["tool_call_id"]))
+            return out
+
+        def asks(*calls):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": name, "arguments": {"city": city}}} for name, city in calls]}
+
+        weather, time_, text = ({"role": "tool", "content": "12 C", "tool_name": "get_weather"},
+                                {"role": "tool", "content": "12:30", "tool_name": "get_time"}, {"role": "tool", "content": "x"})
+        bonn, rome, clock = ("get_weather", "Bonn"), ("get_weather", "Rome"), ("get_time", "Bonn")
+        self.assertEqual(answered(asks(bonn), weather), [bonn])
+        self.assertEqual(answered(asks(bonn, clock), weather, time_), [bonn, clock])
+        self.assertEqual(answered(asks(bonn, clock), time_, weather), [clock, bonn])     # in the order they finished
+        self.assertEqual(answered(asks(bonn, rome), weather, weather), [bonn, rome])
+        self.assertEqual(answered(asks(bonn, clock), text, text, text), [bonn, clock, clock])     # one result too many
+        self.assertEqual(answered(asks(bonn), weather, asks(clock), time_, asks(rome), text), [bonn, clock, rome])
+        # ollama-python's examples/multi-tool.py sends the assistant message again before each result
+        late = ("get_time", "Rome")
+        self.assertEqual(answered(asks(bonn, clock), weather, asks(rome, late), time_), [bonn, late])
+        # a client's own ids stay as they are, and a result without one gets the call that is left
+        out = gw.ollama_messages_to_openai([
+            {"role": "assistant", "tool_calls": [{"id": i, "function": {"name": "f", "arguments": {}}} for i in "abc"]},
+            {"role": "tool", "content": "2", "tool_name": "f", "tool_call_id": "b"},
+            {"role": "tool", "content": "1", "tool_name": "f", "tool_call_id": "a"},
+            {"role": "tool", "content": "3", "tool_name": "f"}])
+        self.assertEqual([c["id"] for c in out[0]["tool_calls"]], ["a", "b", "c"])
+        self.assertEqual([m["tool_call_id"] for m in out[1:]], ["b", "a", "c"])
 
     def test_format_and_think(self):
         req, _ = gw.ollama_chat_to_openai({"messages": [], "format": "json", "think": False}, "m")
@@ -293,6 +332,28 @@ class GatewayAttached(unittest.TestCase):
         self.assertEqual(reply["response"], "Hello")
         st, reply = self._post("/api/generate", {"model": "test-model", "prompt": ""})
         self.assertEqual(reply["done_reason"], "load")
+
+    def test_a_tool_result_goes_back_to_the_model(self):
+        """NemoChonk's template refuses a result that names no call: 400 "Unexpected tool call id"."""
+        def tool(name):
+            return {"type": "function", "function": {"name": name, "description": "", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}}}}
+
+        messages = [{"role": "user", "content": "weather and time in Bonn?"}]
+        body = {"model": "test-model", "stream": False, "messages": messages, "tools": [tool("get_weather"), tool("get_time")]}
+        with mock.patch.object(openai_server, "ARCH", "nemochonk"), mock.patch.object(openai_server, "CHAT_FLAVOR", None):
+            self.engine.chunks = ('[TOOL_CALLS]get_weather[ARGS]{"city": "Bonn"}[TOOL_CALLS]get_time[ARGS]{"city": "Bonn"}',)
+            st, reply = self._post("/api/chat", body)
+            self.assertEqual(st, 200, reply)
+            self.assertEqual([c["function"]["name"] for c in reply["message"]["tool_calls"]], ["get_weather", "get_time"])
+            messages += [reply["message"], {"role": "tool", "content": "12:30", "tool_name": "get_time"},
+                         {"role": "tool", "content": "12 C", "tool_name": "get_weather"}]
+            self.engine.chunks = ("12 C at 12:30.",)
+            st, reply = self._post("/api/chat", body)
+        self.assertEqual(st, 200, reply)
+        self.assertEqual(reply["message"]["content"], "12 C at 12:30.")
+        self.assertTrue(self.engine.calls[-1][0].endswith(
+            "[TOOL_RESULTS]12 C[/TOOL_RESULTS][TOOL_RESULTS]12:30[/TOOL_RESULTS]"), self.engine.calls[-1][0])
 
     def test_unsupported_and_proxy(self):
         st, body = self._post("/api/embed", {"model": "test-model", "input": "x"})
