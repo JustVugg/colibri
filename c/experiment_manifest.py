@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -120,10 +121,47 @@ def validate_path(path):
     return validate(record)
 
 
+def input_digest(bindings):
+    """Fingerprint a declared set of local files by logical name and content."""
+    files = {}
+    for binding in bindings:
+        name, sep, path = binding.partition("=")
+        if not sep or not name.strip() or name != name.strip() or not path:
+            raise ValueError("expected NAME=PATH for each input")
+        if name in files:
+            raise ValueError(f"duplicate input: {name}")
+        files[name] = Path(path)
+    required = {"source", "executable", "config", "fixture", "environment"}
+    missing = required.difference(files)
+    if missing:
+        raise ValueError("missing inputs: " + ", ".join(sorted(missing)))
+
+    hashes = {}
+    for name, path in files.items():
+        if not path.is_file():
+            raise ValueError(f"{name} must be a regular file")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        hashes[name] = digest.hexdigest()
+    payload = {"schema": "colibri.experiment-inputs/v1", "files": hashes}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifests", nargs="+")
+    parser.add_argument("--input-digest", action="store_true",
+                        help="hash NAME=PATH inputs instead of validating results")
+    parser.add_argument("manifests", nargs="+", help="result manifests or named inputs")
     args = parser.parse_args(argv)
+    if args.input_digest:
+        try:
+            print(input_digest(args.manifests))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return 0
     failed = False
     for name in args.manifests:
         try:
