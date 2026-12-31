@@ -7121,7 +7121,7 @@ def think_close():
         return HY4_THINK_CLOSE
     if ARCH == "ergo":
         return ERGO_THINK_CLOSE
-    if flavor == "mistral_large4":
+    if mistral_format():
         return ML4_THINK_CLOSE
     if flavor == "qwen38" or (ARCH == "qwen36" and flavor not in ("qwen4", "lfm3")):
         return "\n" + THINK_CLOSE + "\n\n"
@@ -7136,10 +7136,24 @@ class ThinkingBudget:
     several tokens counts once). When `limit` is reached generate() sends STOP, keeps what
     the engine had already written, and continues the turn from a prompt that holds the
     reasoning and the template's own end of it. No engine knows about budgets: it sees a
-    stopped request and one that extends it."""
+    stopped request and one that extends it.
 
-    def __init__(self, limit, close, thinking=True, opener=None, marker=None, then=None):
+    With `escapes` (COLI_THINK_LOOP) a block that repeats itself word for word ends too, by
+    the same STOP: three copies of a passage with words in it, back to back, over LOOP_SPAN
+    characters at least. LOOP_ESCAPE is then written before the block's end, so the answer starts from a
+    decision to do something else and not from the loop. (The idea is antirez's, in ds4's
+    agent.) `limit` None: no other reason to end the block."""
+
+    LOOP_SPAN = 1536                      # characters, about 384 tokens
+    LOOP_PERIOD = 8192                    # the longest passage looked for
+    LOOP_ESCAPE = "\n\nWait, I am going in circles. I need to stop repeating myself and take a different path."
+
+    def __init__(self, limit, close, thinking=True, opener=None, marker=None, then=None, escapes=None):
         self.limit = limit
+        self.escapes = limit is None if escapes is None else escapes
+        self.looped = False               # the block repeats itself
+        self.recent = ""                  # the end of the block, where a loop shows
+        self.unread = 0                   # its characters since the last look
         self.close = close
         self.then = then                  # the budget the turn continues under (None: none)
         # where the model's own end of the block shows: the start of `close`. Inkling-2 ends
@@ -7169,9 +7183,51 @@ class ThinkingBudget:
             return
         self.tokens += 1
         self.tail = self.tail[-len(self.marker):]
+        if self.escapes and not self.looped:
+            self.recent += text
+            self.unread += len(text)
+            if self.unread >= 128:
+                self.unread = 0
+                self.recent = self.recent[-3 * self.LOOP_PERIOD:]
+                self.looped = self._repeats()
+
+    def _repeats(self):
+        """Whether the block ends in three exact copies of a passage, LOOP_SPAN long at least. An
+        earlier place of the last characters gives the passage's length; the nearest one may be
+        a repetition inside the passage, so a few are tried (places that overlap, as in a run of
+        one character, count as one). A passage without three different letters is a rule, a
+        blank table or a dump of zeros, not a loop."""
+        text, size = self.recent, len(self.recent)
+        key, at, tried, last = text[-64:], size - 64, 0, size - 64
+        while tried < 8:
+            at = text.rfind(key, 0, at + len(key) - 1)
+            if at < 0:
+                return False
+            period = size - 64 - at
+            span = max(3 * period, self.LOOP_SPAN)
+            if span > size:
+                return False
+            if text[size - span + period:] == text[size - span:size - period]:
+                return sum(map(str.isalpha, set(text[-period:]))) >= 3
+            if last - at >= 64:
+                tried, last = tried + 1, at
+        return False
 
     def spent(self):
-        return self.thinking and self.tokens >= self.limit
+        if not self.thinking:
+            return False
+        return self.looped or (self.limit is not None and self.tokens >= self.limit)
+
+    def reason(self):
+        return "a loop in the reasoning" if self.looped else f"a reasoning budget of {self.limit}"
+
+    def successor(self):
+        """The budget of what follows. After a loop a model that opens its own blocks may open, and
+        loop in, another: it has what is left of the limit."""
+        if self.then is None and self.looped and self.opener is not None:
+            left = None if self.limit is None else max(1, self.limit - self.tokens)
+            return ThinkingBudget(left, self.close, False, self.opener, self.marker, escapes=True)
+        return self.then
 
     def ending(self):
         """What the text still needs before the answer: nothing when the model ended its
@@ -7184,20 +7240,21 @@ class ThinkingBudget:
         for size in range(len(self.marker) - 1, 1, -1):   # one character is not a marker's start
             if self.tail.endswith(self.marker[:size]):
                 return self.close.lstrip()[size:]
-        return self.close
+        return (self.LOOP_ESCAPE if self.looped else "") + self.close
 
 
 def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt=True, logprobs=0,
                     tools=False):
     """A request's ThinkingBudget, or None. `value` is what the client sent (None: nothing,
-    and COLI_THINK_BUDGET applies). `strict` refuses a budget the served model cannot keep;
-    without it, as for a server-wide default or Anthropic's `budget_tokens`, which that API
-    makes every thinking request carry, the request runs without one. `tools`: the prompt
-    offers tools."""
+    and COLI_THINK_BUDGET applies; COLI_THINK_LOOP watches with or without one). `strict`
+    refuses a budget the served model cannot keep; without it, as for a server-wide default or
+    Anthropic's `budget_tokens`, which that API makes every thinking request carry, the request
+    runs without one. `tools`: the prompt offers tools."""
+    escapes = os.environ.get("COLI_THINK_LOOP", "0") not in ("", "0")
     if value is None:
         strict = False
-        value = default_thinking_budget()
-        if not value:
+        value = default_thinking_budget() or None
+        if value is None and not escapes:
             return None
     elif isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise APIError(400, f"`{param}` must be a positive integer.", param, "invalid_value")
@@ -7224,7 +7281,7 @@ def thinking_budget(value, param, strict, enable_thinking, add_generation_prompt
     thinking = opener is None and bool(starts_in_reasoning(enable_thinking, add_generation_prompt))
     if not thinking and opener is None:
         return None                       # the prompt closed the block: nothing to limit
-    return ThinkingBudget(value, close, thinking, opener, marker, then)
+    return ThinkingBudget(value, close, thinking, opener, marker, then, escapes)
 
 
 def default_thinking_budget():
@@ -10171,7 +10228,7 @@ class Engine:
                         if cancelled and cancelled():
                             raise ClientCancelled()
                         sys.stderr.write(f"[api] {request_id}: {value['completion_tokens']} tokens, "
-                                         f"a reasoning budget of {think_budget.limit}; the answer starts\n")
+                                         f"{think_budget.reason()}; the answer starts\n")
                         if ending:
                             on_text(ending)
                         if mistral_format():
@@ -10180,7 +10237,7 @@ class Engine:
                             prompt + "".join(think_budget.pieces) + ending, left, temperature, top_p,
                             sink, cache_slot, cancelled=cancelled, grammar=grammar, stopped=stopped,
                             audio=audio, on_tool=on_tool, image=image,
-                            gbytes_before_ext=gbytes_before_ext, seed=seed, think_budget=think_budget.then)
+                            gbytes_before_ext=gbytes_before_ext, seed=seed, think_budget=think_budget.successor())
                         return _joined_stats(value, answer)
                     value = dict(value, length_limited=True)   # no room for an answer
                 if mistral_format():
