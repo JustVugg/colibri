@@ -659,12 +659,43 @@ void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *o
  * the team meets twice a block, not twice an expert (one expert's 768 rows of the second projection on 16 threads
  * left most of them idle, and a hybrid CPU's slow cores held the fast ones at every meeting: 4x on an i7-1355U). A
  * tile of the first projection takes its activation before it ends. The latent is quantized once. Each row is the
- * same kernel on the same quantized input as nc_cpu_expert's, so the numbers are the same; other formats (the
- * snapshot's MXFP4, a type gq_matmul does not take in integers) go expert by expert as before. */
+ * same kernel on the same quantized input as nc_cpu_expert's, so the numbers are the same; the snapshot's
+ * MXFP4 has its own below, and a type gq_matmul does not take in integers goes expert by expert as before. */
 #define NC_TILE 32
+/* The snapshot's MXFP4 experts the same way: the activations in int8, a scale a group of 32, as the card's kernels take
+ * them (NC_Q8), the input quantized once for all of them. NC_CPU_Q8=0: in float, expert by expert (0: left to that) */
+static int nc_cpu_experts_mx(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out) {
+    static int on = -1; static int8_t *q; static float *sc, *h; static int hn;
+    const int L = m->lat, E = m->einter, W = L + n * E;
+    if (on < 0) { const char *e = getenv("NC_CPU_Q8"); on = !e || atoi(e); }
+    if (!on || L % 32 || E % 32) return 0;
+    for (int i = 0; i < n; i++) if (!xs[i]->s1 || !xs[i]->s2) return 0;
+    if (hn < n) { free(q); free(sc); free(h); q = xm((size_t)W); sc = xm((size_t)W / 32 * 4); h = xm((size_t)n * E * 4); hn = n; }
+    mxfp4_qx(lat, 1, L, q, sc);
+    const int t1 = (E + NC_TILE - 1) / NC_TILE, t2 = (L + NC_TILE - 1) / NC_TILE;
+    #pragma omp parallel
+    {
+        #pragma omp for schedule(dynamic, 1)
+        for (int k = 0; k < n * t1; k++) {
+            const int i = k % n, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < E ? r0 + NC_TILE : E;
+            const Expert *x = xs[i]; float *y = h + (size_t)i * E;
+            for (int o = r0; o < r1; o++) y[o] = relu2c(mxfp4_i8_row(q, sc, x->w1 + (size_t)o * (L / 2), x->s1 + (size_t)o * (L / 32), L));
+        }
+        #pragma omp for schedule(static)
+        for (int i = 0; i < n; i++) { const int a = L + i * E; mxfp4_qx(h + (size_t)i * E, 1, E, q + a, sc + a / 32); }
+        #pragma omp for schedule(dynamic, 1)
+        for (int k = 0; k < n * t2; k++) {
+            const int i = k % n, a = L + i * E, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < L ? r0 + NC_TILE : L;
+            const Expert *x = xs[i]; float *y = out + (size_t)i * L;
+            for (int o = r0; o < r1; o++) y[o] = mxfp4_i8_row(q + a, sc + a / 32, x->w2 + (size_t)o * (E / 2), x->s2 + (size_t)o * (E / 32), E);
+        }
+    }
+    return 1;
+}
 void nc_cpu_experts(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out) {
     static gq_act a1, a2[64]; static float *h; static int hn;
     const int L = m->lat, E = m->einter;
+    if (nc_cpu_experts_mx(m, xs, n, lat, out)) return;
     int ok = n <= 64;
     for (int i = 0; ok && i < n; i++)
         ok = !xs[i]->s1 && !xs[i]->s2 && gq_int_ok(xs[i]->t1, L) && gq_int_ok(xs[i]->t2, E) &&
