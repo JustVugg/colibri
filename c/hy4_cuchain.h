@@ -60,6 +60,18 @@ typedef struct {
     double host_ms, wait_ms, step_ms, prep_ms, last_ms, a_ms;   /* a: recording the shared expert's frame and the host's copies */
     unsigned long long dec_steps;
     double dec_ms;   /* steps of one row */
+    /* dm (hy4u_dm_*): a step of up to CC_MOE_FRAME_ROWS rows runs its routed experts in the frame, the tier's residents
+     * by address from a table (cc_moe), the host computing the others meanwhile (hy4u_dm_serve) */
+    int dm_state, dm_rows, dm_step, dm_read;    /* dm_state 0 not tried, 1 on, -1 off; dm_step: this forward's */
+    unsigned dm_epoch;                          /* the tier's epoch the table was read at */
+    unsigned char *dm_on, *dm_res;              /* a layer in the frame; [L][E] the table holds the expert */
+    int *dm_fmt, *dm_fmtd, *dm_hids, *dm_miss, dm_nmiss;   /* a layer's formats; the step's routes; the host's (layer, expert) */
+    int *dm_chg;                                /* the tier's changed slots (hy4u_dm_patch) */
+    uint32_t *dm_ent;
+    CcExpert *dm_tabh;
+    CcBuf *dm_tab, *dm_hid, *dm_y, *dm_hy, *dm_dfl, *dm_hfl;
+    unsigned long long dm_steps, dm_layers, dm_pairs, dm_reads, dm_patches, dm_patched;
+    double dm_spin_ms, dm_host_ms;
 } Hy4U;
 static Hy4U *g_hy4u;
 static int g_hy4u_off;   /* declined for good */
@@ -137,6 +149,12 @@ static void hy4u_free(Hy4U *ch, const Model *m) {
                      &ch->us, &ch->hs, &ch->lg, &ch->ids, &ch->wts, &ch->lat, &ch->ekv, &ch->ascr, &ch->lgt, &ch->hcp, &ch->up_eng,
                      &ch->up_routed, &ch->dn_route, &ch->dn_lat, &ch->dn_kv, &ch->dn_vg, &ch->dn_logits};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) { cc_free(*all[i]); *all[i] = NULL; }
+    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_hid, &ch->dm_y, &ch->dm_hy, &ch->dm_dfl, &ch->dm_hfl};
+    for (size_t i = 0; i < sizeof dm / sizeof dm[0]; i++) { cc_free(*dm[i]); *dm[i] = NULL; }
+    free(ch->dm_on); free(ch->dm_res); free(ch->dm_fmt); free(ch->dm_fmtd); free(ch->dm_hids); free(ch->dm_miss);
+    free(ch->dm_ent); free(ch->dm_tabh); free(ch->dm_chg); ch->dm_chg = NULL;
+    ch->dm_on = ch->dm_res = NULL; ch->dm_fmt = ch->dm_fmtd = ch->dm_hids = ch->dm_miss = NULL; ch->dm_ent = NULL; ch->dm_tabh = NULL;
+    ch->dm_state = 0;
     for (int l = 0; ch->L && l < m->c.n_layers; l++) {
         cc_free(ch->L[l].vg); cc_free(ch->L[l].pk);
         cc_graph_free(ch->L[l].graph);
@@ -305,10 +323,12 @@ static int hy4u_mlp(Hy4U *ch, const Mat *g, const Mat *up, const Mat *dn, CcBuf 
            cc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &sw) && cc_matmul(hy4u_t(dn), ch->hs, 0, out, 0, S);
 }
 /* the FFN of MoE layer l once the host's routed sum is up: up projection, the shared expert, the norm, the write back */
+static int hy4u_dm_layer_on(const Hy4U *ch, int l) { return ch->dm_step && ch->dm_on && ch->dm_on[l]; }
 static int hy4u_join(Hy4U *ch, Model *m, int l, int S) {
     const Cfg *c = &m->c;
     const CcEw add = {CC_EW_ADD, S * c->dim, c->dim, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return cc_matmul(hy4u_t(&m->layers[l].routed_up), ch->up_routed, 0, ch->br, 0, S) && cc_ew(ch->br, ch->br, ch->ds, NULL, NULL, &add) &&
+    CcBuf *routed = hy4u_dm_layer_on(ch, l) ? ch->dm_y : ch->up_routed;   /* the frame's sum, or the host's */
+    return cc_matmul(hy4u_t(&m->layers[l].routed_up), routed, 0, ch->br, 0, S) && cc_ew(ch->br, ch->br, ch->ds, NULL, NULL, &add) &&
            hy4u_norm(ch, ch->br, ch->L[l].fpn, S, c->dim, c->rms_norm_eps) && hy4u_post(ch, m, ch->pwf, S);
 }
 /* layer l's frame up to its FFN's host part (a MoE layer) or through its FFN (a dense one); pending: the MoE layer
@@ -334,15 +354,33 @@ static int hy4u_layer(Hy4U *ch, Model *m, int l, int pending, int S) {
                hy4u_norm(ch, ch->br, u->fpn, S, D, c->rms_norm_eps) && hy4u_post(ch, m, ch->pwf, S);
     const CcRoute rp = {S, c->n_routed, KA, 1, 0, c->n_routed, u->rb, ly->router_bias ? 1 : 0, 0, KA, 0, KA,
                         0, 0, c->norm_topk_prob ? 1 : 0, 1.f, c->routed_scale, 1e-20f};
-    return cc_matmul(hy4u_t(&ly->router), ch->nrm, 0, ch->lg, 0, S) && cc_route(ch->lg, ch->prm, ch->ids, ch->wts, &rp) &&
-           cc_copy(ch->dn_route, 0, ch->ids, 0, (size_t)S * KA) && cc_copy(ch->dn_route, (size_t)ch->rows * KA, ch->wts, 0, (size_t)S * KA) &&
-           cc_matmul(hy4u_t(&ly->routed_down), ch->nrm, 0, ch->lat, 0, S) && cc_copy(ch->dn_lat, 0, ch->lat, 0, (size_t)S * c->routed_latent);
+    ok = cc_matmul(hy4u_t(&ly->router), ch->nrm, 0, ch->lg, 0, S) && cc_route(ch->lg, ch->prm, ch->ids, ch->wts, &rp) &&
+         cc_copy(ch->dn_route, 0, ch->ids, 0, (size_t)S * KA) && cc_copy(ch->dn_route, (size_t)ch->rows * KA, ch->wts, 0, (size_t)S * KA) &&
+         cc_matmul(hy4u_t(&ly->routed_down), ch->nrm, 0, ch->lat, 0, S) && cc_copy(ch->dn_lat, 0, ch->lat, 0, (size_t)S * c->routed_latent);
+    if (!ok || !hy4u_dm_layer_on(ch, l)) return ok;
+    /* in the frame: the routes and the latent rows are down, the host's word says so (it computes the experts the table
+     * lacks meanwhile); the shared expert and the residents here; the host's rows waited for, then the sum, the host's rows first
+     * and the device's slots after in routing order (hy4u_dm_serve) */
+    CcMoe mp;
+    memset(&mp, 0, sizeof mp);
+    mp.S = S; mp.K = KA; mp.D = c->routed_latent; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[l]; mp.fmt_d = ch->dm_fmtd[l];
+    mp.act = c->swiglu_limit > 0.0f ? 2 : 0; mp.act_a = c->swiglu_limit; mp.parts = 1; mp.t_off = l * c->n_routed;
+    mp.x_row = c->routed_latent; mp.i_row = KA; mp.w_row = KA; mp.y_row = c->routed_latent; mp.h_off = -1; mp.E = c->n_routed;
+    const unsigned v = (unsigned)l + 1;
+    ok = cc_signal(ch->dm_dfl, 0, v) && hy4u_mlp(ch, &ly->sh_gate, &ly->sh_up, &ly->sh_down, ch->ds, S) &&
+         cc_moe(ch->dm_tab, ch->lat, ch->ids, ch->wts, ch->dm_hid, ch->dm_y, NULL, &mp) && cc_wait_host(ch->dm_hfl, 0, v);
+    mp.parts = 2; mp.h_off = 0;
+    return ok && cc_moe(ch->dm_tab, NULL, ch->ids, ch->wts, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
 }
 /* a decode frame (S 1) through its graph: recorded at its first step, replayed after; the ops one by one when the
  * graphs are off or a capture failed */
 static int hy4u_frame(Hy4U *ch, Model *m, int l, int pending, int S) {
     Hy4ULayer *u = &ch->L[l];
-    const unsigned long long key = 1ULL + (unsigned long long)(pending + 1);
+    /* what the frame records: the layer it joins, whether that one's sum and this one's experts are in the frame, its formats */
+    const int dl = hy4u_dm_layer_on(ch, l);
+    const unsigned long long key = 1ULL + (unsigned long long)(pending + 1) +
+        ((unsigned long long)(pending >= 0 && hy4u_dm_layer_on(ch, pending)) << 16) + ((unsigned long long)dl << 17) +
+        (dl ? ((unsigned long long)(unsigned)ch->dm_fmt[l] << 20) + ((unsigned long long)(unsigned)ch->dm_fmtd[l] << 36) : 0);
     if (!ch->graphs || S != 1 || ch->hst[CC_HY4_ST_NP] > 1) return hy4u_layer(ch, m, l, pending, S);
     if (u->graph && u->gkey == key) { ch->replays++; return cc_graph_launch(u->graph); }
     cc_graph_free(u->graph);
@@ -398,6 +436,187 @@ static void hy4u_lower(Model *m, int pos) {
     if (ch->pooled > ch->valid / kp) ch->pooled = ch->valid / kp;
 }
 
+/* ---- the routed experts in the frame (cc_route, cc_moe; the CUDA tier's table) ------------------------------ */
+/* qwen36_cuda_chain.h's hybrid layer for Hy4: a step of up to CC_MOE_FRAME_ROWS rows routes on the device and runs the
+ * tier's residents there by address; the host, woken by the device's word once the routes and the latent rows are
+ * down, computes the experts the table lacks (hy4_host_misses: the RAM cache, the CPU's grouped decode) while the
+ * device computes the shared expert and the residents, and answers in an UP buffer the device waits for before the
+ * sum. The host serves a layer after recording the next one, so the device has it queued when the answer lands. No
+ * host trip for the tier's batch, no wait for each MoE layer's frame: the RTX PRO 4000 with Hy4.1 ISTA idled a third
+ * of a decode step between the frames and the host's experts. The books (the tier's heat and promotions, the RAM
+ * cache's experts offered to it) after the step, with nothing in flight. A layer whose residents are in more than one
+ * form keeps the host's step. COLI_CUDA_CHAIN_MOE=0: every layer the host's step. */
+#define HY4U_ENT 32   /* the words of a cut_dev_table entry (cu_xb.cu's) */
+static int hy4u_dm_setup(Hy4U *ch, Model *m) {
+    if (ch->dm_state) return ch->dm_state > 0;
+    ch->dm_state = -1;
+    const Cfg *c = &m->c;
+    const int L = c->n_layers, E = c->n_routed, KA = c->n_activated, lat = c->routed_latent, I = c->moe_inter;
+    const char *e = getenv("COLI_CUDA_CHAIN_MOE");
+    if ((e && *e == '0') || !m->xt_on || !xt_cuda() || !cc_moe_ready() || !XT(ready)() || XT(devices)() > 1 ||
+        (c->swiglu_limit > 0.0f && !(cc_ink2_caps() & CC_MOE_CLAMP)) || lat % 32 || I % 32 || lat > CC_MOE_DIM_MAX ||
+        I > CC_MOE_DIM_MAX) return 0;
+    const int R = ch->rows < CC_MOE_FRAME_ROWS ? ch->rows : CC_MOE_FRAME_ROWS;
+    ch->dm_on = (unsigned char *)calloc((size_t)L, 1); ch->dm_res = (unsigned char *)calloc((size_t)L * E, 1);
+    ch->dm_fmt = (int *)calloc((size_t)L, sizeof(int)); ch->dm_fmtd = (int *)calloc((size_t)L, sizeof(int));
+    ch->dm_hids = (int *)calloc((size_t)L * R * KA, sizeof(int)); ch->dm_miss = (int *)malloc((size_t)L * R * KA * 2 * sizeof(int));
+    ch->dm_ent = (uint32_t *)malloc((size_t)E * HY4U_ENT * sizeof(uint32_t)); ch->dm_tabh = (CcExpert *)calloc((size_t)L * E, sizeof(CcExpert));
+    const int ok = ch->dm_on && ch->dm_res && ch->dm_fmt && ch->dm_fmtd && ch->dm_hids && ch->dm_miss && ch->dm_ent && ch->dm_tabh &&
+                   hy4u_res(&ch->dm_tab, ((size_t)L * E * sizeof(CcExpert) + 3) / 4, CC_DEV) &&
+                   hy4u_res(&ch->dm_hid, cc_moe_hid_floats(R, KA, lat, I, E), CC_DEV) &&
+                   hy4u_res(&ch->dm_y, (size_t)R * lat, CC_DEV) && hy4u_res(&ch->dm_hy, (size_t)R * lat, CC_UP) &&
+                   hy4u_res(&ch->dm_dfl, 16, CC_DOWN) && hy4u_res(&ch->dm_hfl, 16, CC_UP) && cc_finish();
+    if (!ok) {
+        fprintf(stderr, "[CUDA] hy4 chain: no memory for the routed experts in the frame; the host's step\n");
+        return 0;
+    }
+    ch->dm_rows = R;
+    ch->dm_state = 1;
+    return 1;
+}
+/* the table from the tier's residents, again when its epoch moved (settled first: nothing is in flight); a layer in the
+ * frame where its residents share one form the kernel takes. 1: some layer is */
+/* the entries the tier changed since the table was read (XT(dev_changes)), each read again and written alone, as
+ * vk_dmoe.h's vkc_dmoe_patch: the tier promotes a few experts a token, and reading every layer's table whole for them
+ * took 2.3 ms of a 37 ms decode step. 0: read it whole (a layer with no residents gaining one, an error, more changes
+ * than the tier logged) */
+static int hy4u_dm_patch(Hy4U *ch, Model *m) {
+    const Cfg *c = &m->c;
+    const int L = c->n_layers, E = c->n_routed;
+    if (!ch->dm_chg) ch->dm_chg = (int *)malloc((size_t)L * E * sizeof(int));
+    if (!ch->dm_chg) return 0;
+    const int n = XT(dev_changes)(ch->dm_epoch, ch->dm_chg, L * E);
+    if (n < 0) return 0;
+    for (int k = 0; k < n; k++) {
+        const int l = ch->dm_chg[k] / E;
+        if (l < 0 || l >= L) return 0;
+        if (!ch->dm_on[l] && !m->layers[l].is_dense) return 0;
+    }
+    if (!cc_begin()) return 0;
+    for (int k = 0; k < n; k++) {
+        const int l = ch->dm_chg[k] / E, e = ch->dm_chg[k] % E;
+        if (m->layers[l].is_dense) continue;
+        const size_t j = (size_t)l * E + e;
+        const int r = XT(dev_entry)(l, e, ch->dm_ent, NULL, NULL, NULL);
+        if (r < 0) { cc_submit(1); return 0; }
+        CcExpert x;
+        memcpy(&x, ch->dm_ent, sizeof x);
+        /* on the card in the layer's form: the table's; else the host's */
+        const int on = r == 1 && ch->dm_ent[18] == 1u && x.g && !x.host && (int)ch->dm_ent[14] == ch->dm_fmt[l] &&
+                       (int)ch->dm_ent[16] == ch->dm_fmtd[l];
+        if (!on) memset(&x, 0, sizeof x);
+        ch->dm_tabh[j] = x; ch->dm_res[j] = (unsigned char)on;
+        if (!cc_write(ch->dm_tab, j * sizeof(CcExpert) / 4, &x, sizeof x)) { cc_submit(1); return 0; }
+    }
+    if (!cc_submit(1)) return 0;
+    ch->dm_patches++; ch->dm_patched += (unsigned long long)n;
+    ch->dm_epoch = XT(epoch)();
+    return 1;
+}
+static int hy4u_dm_table(Hy4U *ch, Model *m) {
+    const Cfg *c = &m->c;
+    const int L = c->n_layers, E = c->n_routed;
+    XT(settle)();
+    if (ch->dm_read && (ch->dm_epoch == XT(epoch)() || hy4u_dm_patch(ch, m))) {
+        for (int l = 0; l < L; l++) if (ch->dm_on[l]) return 1;
+        return 0;
+    }
+    int any = 0, nl = 0, mixed = 0;
+    for (int l = 0; l < L; l++) {
+        ch->dm_on[l] = 0;
+        memset(ch->dm_res + (size_t)l * E, 0, (size_t)E);
+        memset(ch->dm_tabh + (size_t)l * E, 0, (size_t)E * sizeof(CcExpert));
+        if (m->layers[l].is_dense) continue;
+        const int nres = XT(dev_table)(l, ch->dm_ent);
+        if (nres < 0) { ch->dm_state = -1; return 0; }
+        uint32_t fg = 0, fd = 0;
+        int uni = 1, n = 0;
+        for (int e = 0; e < E; e++) {
+            const uint32_t *w = ch->dm_ent + (size_t)e * HY4U_ENT;
+            CcExpert x;
+            memcpy(&x, w, sizeof x);
+            if (w[18] != 1u || !x.g || x.host) continue;   /* not on the card: the host's */
+            if (!n) { fg = w[14]; fd = w[16]; }
+            uni &= w[14] == fg && w[16] == fd;
+            ch->dm_tabh[(size_t)l * E + e] = x;
+            ch->dm_res[(size_t)l * E + e] = 1;
+            n++;
+        }
+        const int form = n && uni && fg >= 100 && fd >= 100 && cc_moe_block_type((int)fg - 100) && cc_moe_block_type((int)fd - 100);
+        mixed += n && !form;
+        if (!form) {   /* the host's step: nothing of it in the table */
+            memset(ch->dm_res + (size_t)l * E, 0, (size_t)E);
+            memset(ch->dm_tabh + (size_t)l * E, 0, (size_t)E * sizeof(CcExpert));
+            continue;
+        }
+        ch->dm_on[l] = 1; ch->dm_fmt[l] = (int)fg; ch->dm_fmtd[l] = (int)fd;
+        any = 1; nl++;
+    }
+    if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, (size_t)L * E * sizeof(CcExpert)) || !cc_submit(1)) {
+        ch->dm_state = -1;
+        return 0;
+    }
+    ch->dm_epoch = XT(epoch)(); ch->dm_read = 1;
+    if (!ch->dm_reads++)
+        fprintf(stderr, "[CUDA] hy4 chain: a decode step's routed experts in the frame on %d layers (the tier's residents; "
+                        "the host computes the others meanwhile; %d layers with residents in more than one form: the host's step)\n",
+                nl, mixed);
+    return any;
+}
+/* the host's share of layer l in the frame: once the device's word says its routes and latent rows are down, the
+ * experts the table lacks, their rows up, its word */
+static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
+    const Cfg *c = &m->c;
+    const int E = c->n_routed, KA = c->n_activated, lat = c->routed_latent;
+    const unsigned v = (unsigned)l + 1;
+    volatile unsigned *dw = (volatile unsigned *)cc_ptr(ch->dm_dfl);
+    const double t0 = now_s();
+    for (unsigned long spin = 0; *dw < v; spin++)
+        if ((spin & 0xFFFFu) == 0 && (cc_lost() || now_s() - t0 > 60.0)) {
+            fprintf(stderr, "[CUDA] hy4 chain: the device did not reach layer %d's routes in 60 s\n", l);
+            return 0;
+        }
+    const double t1 = now_s();
+    const int *ids = (const int *)cc_ptr(ch->dn_route);
+    const float *w = (const float *)cc_ptr(ch->dn_route) + (size_t)ch->rows * KA;
+    int *hid = ch->dm_hids + (size_t)l * ch->dm_rows * KA;
+    for (int i = 0; i < S * KA; i++) {
+        const int e = ids[i];
+        if (e < 0 || e >= E) { fprintf(stderr, "[CUDA] hy4 chain: layer %d routed a row to no expert\n", l); return 0; }
+        m->top_id[i] = hid[i] = e;
+        m->top_w[i] = w[i];
+        m->taken[i] = ch->dm_res[(size_t)l * E + e];
+        if (m->taken[i]) continue;
+        ch->dm_pairs++;
+        int seen = 0;
+        for (int j = 0; j < ch->dm_nmiss && !seen; j++) seen = ch->dm_miss[2 * j] == l && ch->dm_miss[2 * j + 1] == e;
+        if (!seen) { ch->dm_miss[2 * ch->dm_nmiss] = l; ch->dm_miss[2 * ch->dm_nmiss + 1] = e; ch->dm_nmiss++; }
+    }
+    for (int s = 0; s < S; s++) rt_route(l, s, m->top_id + (size_t)s * KA, m->top_w + (size_t)s * KA, KA);
+    hy4_host_misses(m, l, (const float *)cc_ptr(ch->dn_lat), S, KA, m->taken);
+    memcpy(cc_ptr(ch->dm_hy), m->latent_acc, (size_t)S * lat * sizeof(float));
+    __sync_synchronize();   /* the rows (write-combined memory) before the word */
+    if (!cc_host_word_skip(ch->dm_layers + 1, "hy4")) ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = v;
+    __sync_synchronize();
+    const double t2 = now_s();
+    ch->dm_layers++; ch->dm_spin_ms += (t1 - t0) * 1e3; ch->dm_host_ms += (t2 - t1) * 1e3;
+    return 1;
+}
+/* after the step, nothing in flight: the tier's books for the layers in the frame, the RAM cache's experts the host
+ * computed offered to it (hy4_routed's notes) */
+static void hy4u_dm_books(Hy4U *ch, Model *m, int S) {
+    const Cfg *c = &m->c;
+    for (int l = 0; l < c->n_layers; l++)
+        if (ch->dm_on[l]) XT(dev_count)(l, S, c->n_activated, ch->dm_hids + (size_t)l * ch->dm_rows * c->n_activated);
+    for (int j = 0; j < ch->dm_nmiss; j++) {
+        const int l = ch->dm_miss[2 * j], e = ch->dm_miss[2 * j + 1];
+        ExpSlot *ex = ecache_find(&m->ecache, l, e);
+        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); XT(note)(l, e, &vs); }
+    }
+    ch->dm_nmiss = 0;
+    ch->dm_steps++;
+}
+
 /* ---- the forward --------------------------------------------------------------------------------------- */
 /* S rows at m->pos through every layer on the chain (their streams in m->hc_rows, tok_history and rpos set), the
  * last row's logits into logits_out when asked: 1. 0: not taken or a frame failed, nothing of the host's state
@@ -427,19 +646,42 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         r[3] = (c->engram_pad_token >= 0 && tok == c->engram_pad_token) || tok == c->image_token_id;
     }
     if (ch->neng) hy4_engram_step(m, S, ch->rows, st + CC_HY4_ST_ROW, (float *)cc_ptr(ch->up_eng));
+    /* the routed experts in the frame for a short step (the words from zero: each layer's is its index + 1, so a
+     * recorded frame's stay right) */
+    ch->dm_step = 0;
+    ch->dm_step = S <= CC_MOE_FRAME_ROWS && hy4u_dm_setup(ch, m) && S <= ch->dm_rows && hy4u_dm_table(ch, m);
+    if (ch->dm_step) {
+        ((volatile unsigned *)cc_ptr(ch->dm_dfl))[0] = 0;
+        ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = 0;
+        cc_host_wait_arm(ch->dm_hfl);
+        ch->dm_nmiss = 0;
+        __sync_synchronize();
+    }
     const CcHy4Put prp = {S, 4, 0, CC_HY4_ST_ROW, 4, 0, 4, 0};
     int ok = cc_begin() && cc_write(ch->st, 0, st, ((size_t)CC_HY4_ST_ROW + 4 * (size_t)S) * sizeof(int)) &&
              cc_write(ch->xs, 0, m->hc_rows, (size_t)S * H * D * sizeof(float)) && cc_hy4_put(ch->st, ch->st, ch->rp, &prp);
     ch->prep_ms += (now_s() - t0) * 1e3;
-    int pending = -1;
+    int pending = -1, serve = -1;   /* serve: the layer in the frame whose host share is owed, after the next is recorded */
     for (int l = 0; l < L && ok; l++) {
         const Layer *ly = &m->layers[l];
         ok = hy4u_frame(ch, m, l, pending, S);
         pending = -1;
         if (!ok || ly->is_dense) continue;
+        if (hy4u_dm_layer_on(ch, l)) {
+            const double tw = now_s();
+            ok = cc_submit(0) && (serve < 0 || hy4u_dm_serve(ch, m, serve, S)) && cc_begin();
+            ch->host_ms += (now_s() - tw) * 1e3;
+            serve = l; pending = l;
+            continue;
+        }
+        if (serve >= 0) {   /* the device waits for it before this layer's frame */
+            ok = cc_submit(0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
+            serve = -1;
+            if (!ok) break;
+        }
         const double tw = now_s();
         /* a prompt chunk: while the frame runs, the tier reads the cold experts this layer will likely stream */
-        ok = cc_submit(S == 1);
+        ok = cc_submit(S == 1 || ch->dm_step);   /* the tier may move residents the frames in flight read */
         if (ok && S > 1) { XT(stream_prefetch)(l, S); ok = cc_finish(); }
         if (!ok) break;
         const double th = now_s();
@@ -457,6 +699,8 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         ok = cc_begin() && hy4u_mlp(ch, &ly->sh_gate, &ly->sh_up, &ly->sh_down, ch->ds, S) && cc_submit(0);
         hy4_routed(m, l, (const float *)cc_ptr(ch->dn_lat), S, KA);
         memcpy(cc_ptr(ch->up_routed), m->latent_acc, (size_t)S * lat * sizeof(float));
+        /* the tier's batch may have moved residents: the later layers in the frame read the table again */
+        if (ok && ch->dm_step && XT(epoch)() != ch->dm_epoch) ok = hy4u_dm_table(ch, m) || !cc_lost();
         ch->host_ms += (now_s() - th) * 1e3;
         ok = ok && cc_begin();
         pending = l;
@@ -469,8 +713,11 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
              cc_copy(ch->dn_logits, 0, ch->lgt, 0, (size_t)c->vocab);
     }
     tl = now_s();
+    if (ok && serve >= 0) ok = cc_submit(0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
     ok = ok && cc_submit(1);
+    if (ok && ch->dm_step && cc_host_wait_gave_up(ch->dm_hfl, "hy4")) ok = 0;
     if (!ok) goto lost;
+    if (ch->dm_step) hy4u_dm_books(ch, m, S);
     /* the step's rows into the host's caches, canonical */
     {
         const float *kv = (const float *)cc_ptr(ch->dn_kv), *vg = (const float *)cc_ptr(ch->dn_vg);
@@ -524,5 +771,10 @@ static void hy4u_report(void) {
     fprintf(stderr, "[CUDA] hy4 chain: the host's experts: %.0f ms the tier's issue, %.0f ms the RAM cache's misses, %.0f ms the CPU's "
                     "experts, %.0f ms waiting for the tier, %.0f ms the notes and the sums\n", 1e3 * g_hy4_rt[0], 1e3 * g_hy4_rt[1],
             1e3 * g_hy4_rt[2], 1e3 * g_hy4_rt[3], 1e3 * g_hy4_rt[4]);
+    if (ch->dm_steps)
+        fprintf(stderr, "[CUDA] hy4 chain: the routed experts in the frame: %llu steps, %llu layer steps, %llu pairs the host "
+                        "computed (%.0f ms), %.0f ms the host waited for the device's word, the table read %llu times and patched "
+                        "%llu (%llu entries)\n",
+                ch->dm_steps, ch->dm_layers, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms, ch->dm_reads, ch->dm_patches, ch->dm_patched);
 }
 #endif

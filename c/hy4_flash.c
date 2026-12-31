@@ -1112,6 +1112,19 @@ static void hy4_warm_ram(Model *m, int on_card) {
 /* The tier's streaming (vk_tier.h, "streaming"): the cold experts of a big prompt step read
  * through the RAM cache as the CPU path reads them (a step's misses together), each held until
  * the tier has put it on the card, so the tier computes them there instead of the CPU. */
+/* The Vulkan chain's routed experts in the frame (vk_dmoe.h's hybrid steps): an expert the device and the host pool
+ * lack, on the CPU from the engine's RAM cache (else the disk), on n rows of the latent */
+static void expert_rows(Model *m, int layer, int e, const float *x, int n, float *y);
+static int hy4_tier_cold_rows(void *ctx, int layer, int eid, const float *const *x, int n, float *out) {
+    Model *m = (Model *)ctx;
+    const int lat_w = m->c.routed_latent > 0 ? m->c.routed_latent : m->c.dim;
+    static float *xb; static int cap;
+    if (n < 1 || n > m->rows_cap) return 0;
+    if (cap < n) { free(xb); xb = (float *)malloc((size_t)n * lat_w * sizeof(float)); cap = xb ? n : 0; if (!xb) return 0; }
+    for (int r = 0; r < n; r++) memcpy(xb + (size_t)r * lat_w, x[r], (size_t)lat_w * sizeof(float));
+    expert_rows(m, layer, eid, xb, n, out);
+    return 1;
+}
 static int hy4_tier_load_batch(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h) {
     Model *m = (Model *)ctx;
     if (n > 64) n = 64;
@@ -1372,7 +1385,7 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
                         .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
                         .dense_bytes = dense_bytes, .chain_bytes = chain_bytes,
                         .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
-                        .load_batch = hy4_tier_load_batch};
+                        .load_batch = hy4_tier_load_batch, .cold_rows = xt_cuda() ? NULL : hy4_tier_cold_rows};
         m->xt_on = XT(init)(&vc, rt_counts_all());
     }
     const char *warm = getenv("COLI_VK_TIER_WARM");
@@ -2343,14 +2356,15 @@ static void expert_rows(Model *m, int layer, int e, const float *x, int n, float
 
 /* A decode step's CPU experts, nu of them all reading the one row x: every gate and up row of all of them in one
  * parallel region and every down row in a second, a row's dot through gq_row_all on the file's blocks (glm53.c's
- * decode). Before, each expert's three products were three parallel regions of their own, about a thousand a
+ * decode), one expert alone too (expert_rows took 178 us where this takes 90 on Hy4.1 ISTA). Before, each
+ * expert's three products were three parallel regions of their own, about a thousand a
  * token of 1536-row matrices with one input row each: their start and join outweighed the work. out[u] gets expert
  * eids[u]'s latent row, the bits of expert_rows (each output row the same dot). 0 when an expert is not a GGUF's in
  * a type the integer kernels take: nothing written, the caller's loop runs. */
 static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const int *eids, int nu, float *out) {
     const Cfg *c = &m->c;
     const int D = c->routed_latent > 0 ? c->routed_latent : c->dim, F = c->moe_inter;
-    if (nu < 2 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
+    if (nu < 1 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
     ExpSlot *ex[64];
     int ok = 1, n = 0;
     for (; n < nu && ok; n++) {
@@ -2422,7 +2436,7 @@ static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_a
     if (S == 1) {   /* a decode step: its CPU experts at once (hy4_cpu_experts_row), when the forms allow */
         int eids[64], nu = 0;
         for (int p = 0; p < np && nu < 64; p++) if (!m->pair_done[p]) eids[nu++] = m->top_id[p];
-        if (nu > 1 && hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y)) {
+        if (nu > 0 && hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y)) {
             for (int p = 0; p < np; p++) {
                 if (m->pair_done[p]) continue;
                 int u = 0;
@@ -2476,6 +2490,62 @@ static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_a
         float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
         memset(acc, 0, (size_t)lat_w * sizeof(float));
         for (int k = 0; k < k_act; k++) {
+            const float w = m->top_w[(size_t)s * k_act + k];
+            const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
+            for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
+        }
+    }
+    g_hy4_rt[4] += now_s() - tr;
+}
+
+/* The CUDA chain's routed experts in the frame (hy4_cuchain.h, hy4u_dm_serve): the pairs the device does not hold
+ * (dev[p] 0) computed as hy4_routed's CPU share, while the device computes the rest; each row's weighted sum of them in
+ * routing order into m->latent_acc (S rows of the latent: zero where every pair is the device's). */
+static void hy4_host_misses(Model *m, int layer_idx, const float *rin, int S, int k_act, const uint8_t *dev) {
+    const Cfg *c = &m->c;
+    double tr = now_s(), tn;
+    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim, np = S * k_act;
+    int nmiss = 0;
+    for (int p = 0; p < np; p++) { m->pair_done[p] = dev[p]; nmiss += !dev[p]; }
+    if (nmiss) {
+        int want[64], nw = 0;
+        for (int p = 0; p < np && nw < 64; p++) if (!m->pair_done[p]) want[nw++] = m->top_id[p];
+        ecache_prefetch(&m->ecache, &m->S, layer_idx, want, nw);
+    }
+    tn = now_s(); g_hy4_rt[1] += tn - tr; tr = tn;
+    if (nmiss && S == 1) {
+        int eids[64], nu = 0;
+        for (int p = 0; p < np && nu < 64; p++) if (!m->pair_done[p]) eids[nu++] = m->top_id[p];
+        if (hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y))
+            for (int p = 0; p < np; p++) {
+                if (m->pair_done[p]) continue;
+                int u = 0;
+                while (eids[u] != m->top_id[p]) u++;
+                memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->ex_y + (size_t)u * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+                m->pair_done[p] = 1;
+            }
+    }
+    for (int p = 0; p < np; p++) {
+        if (m->pair_done[p]) continue;
+        const int e = m->top_id[p];
+        int ne = 0;
+        for (int q = p; q < np; q++) {
+            if (m->pair_done[q] || m->top_id[q] != e) continue;
+            m->pair_done[q] = 1;
+            m->pair_ix[ne] = q;
+            memcpy(m->ex_x + (size_t)ne * (size_t)lat_w, rin + (size_t)(q / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            ne++;
+        }
+        expert_rows(m, layer_idx, e, m->ex_x, ne, m->ex_y);
+        for (int j = 0; j < ne; j++)
+            memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+    }
+    tn = now_s(); g_hy4_rt[2] += tn - tr; tr = tn;
+    for (int s = 0; s < S; s++) {
+        float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
+        memset(acc, 0, (size_t)lat_w * sizeof(float));
+        for (int k = 0; k < k_act; k++) {
+            if (dev[(size_t)s * k_act + k]) continue;
             const float w = m->top_w[(size_t)s * k_act + k];
             const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
             for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];

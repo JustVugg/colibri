@@ -18,6 +18,8 @@
 #ifndef HY4_CHAIN_H
 #define HY4_CHAIN_H
 #include "vk_chain.h"
+#include "omp_tune.h"   /* coli_cpu_budget: the hybrid steps' CPU team (vk_dmoe.h) */
+#include "vk_dmoe.h"   /* a decode step's routed experts in the frame, the CPU computing the others meanwhile */
 
 typedef struct {
     int hca_fn, hca_sc, hca_b, hcf_fn, hcf_sc, hcf_b;   /* the iHC mixes' matrices, scales, bases (prm offsets) */
@@ -41,6 +43,8 @@ typedef struct {
     int *hst;                   /* the step buffer's host copy */
     unsigned long long steps;
     double host_ms, wait_ms;
+    VkcDmoe dm;                 /* the routed experts in the frame (vk_dmoe.h); dm_step: this step's */
+    int dm_step;
 } Hy4V;
 static Hy4V *g_hy4v;
 static int g_hy4v_off;   /* declined for good */
@@ -128,6 +132,8 @@ static void hy4v_free(Hy4V *ch, const Model *m) {
     for (int l = 0; ch->L && l < m->c.n_layers; l++) {
         vkc_free(ch->L[l].vg); vkc_free(ch->L[l].pk); vkc_free(ch->L[l].kv); vkc_free(ch->L[l].aw);
     }
+    vkc_dmoe_free(&ch->dm);
+    memset(&ch->dm, 0, sizeof ch->dm);
     free(ch->L); free(ch->hst);
     ch->L = NULL; ch->hst = NULL; ch->ok = 0;
 }
@@ -302,10 +308,12 @@ static int hy4v_mlp(Hy4V *ch, const Mat *g, const Mat *up, const Mat *dn, VkcBuf
            vkc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &sw) && vkc_matmul(hy4v_t(dn), ch->hs, 0, out, 0, S);
 }
 /* the FFN of MoE layer l once the host's routed sum is up: up projection, the shared expert, the norm, the write back */
+static int hy4v_dm_layer_on(Hy4V *ch, int l) { return ch->dm_step && vkc_dmoe_on(&ch->dm, l); }
 static int hy4v_join(Hy4V *ch, Model *m, int l, int S) {
     const Cfg *c = &m->c;
     const VkcEw add = {VKC_EW_ADD, S * c->dim, c->dim, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return vkc_matmul(hy4v_t(&m->layers[l].routed_up), ch->up_routed, 0, ch->br, 0, S) && vkc_ew(ch->br, ch->br, ch->ds, NULL, NULL, &add) &&
+    VkcBuf *routed = hy4v_dm_layer_on(ch, l) ? ch->dm.y : ch->up_routed;   /* the frame's sum, or the host's */
+    return vkc_matmul(hy4v_t(&m->layers[l].routed_up), routed, 0, ch->br, 0, S) && vkc_ew(ch->br, ch->br, ch->ds, NULL, NULL, &add) &&
            hy4v_norm(ch, ch->br, ch->L[l].fpn, S, c->dim, c->rms_norm_eps) && hy4v_post(ch, m, ch->pwf, S);
 }
 /* layer l's frame up to its FFN's host part (a MoE layer) or through its FFN (a dense one); pending: the MoE layer
@@ -331,6 +339,14 @@ static int hy4v_layer(Hy4V *ch, Model *m, int l, int pending, int S) {
                hy4v_norm(ch, ch->br, u->fpn, S, D, c->rms_norm_eps) && hy4v_post(ch, m, ch->pwf, S);
     const VkcRoute rp = {S, c->n_routed, KA, 1, 0, c->n_routed, u->rb, ly->router_bias ? 1 : 0, 0, KA, 0, KA,
                         0, 0, c->norm_topk_prob ? 1 : 0, 1.f, c->routed_scale, 1e-20f, 0};
+    if (hy4v_dm_layer_on(ch, l)) {
+        /* in the frame (vk_dmoe.h): the route, the residents here, the others on the CPU meanwhile, their sum in dm.y;
+         * the shared expert beside them */
+        const VkcMoe mp = {.D = c->routed_latent, .I = c->moe_inter, .act = 0, .limit = c->swiglu_limit, .blocks = 1};
+        return vkc_matmul(hy4v_t(&ly->router), ch->nrm, 0, ch->lg, 0, S) && vkc_matmul(hy4v_t(&ly->routed_down), ch->nrm, 0, ch->lat, 0, S) &&
+               vkc_dmoe_layer(&ch->dm, l, S, ch->lg, ch->prm, ch->lat, &rp, &mp) &&
+               hy4v_mlp(ch, &ly->sh_gate, &ly->sh_up, &ly->sh_down, ch->ds, S);
+    }
     return vkc_matmul(hy4v_t(&ly->router), ch->nrm, 0, ch->lg, 0, S) && vkc_route(ch->lg, ch->prm, ch->ids, ch->wts, &rp) &&
            vkc_copy(ch->dn_route, 0, ch->ids, 0, (size_t)S * KA) && vkc_copy(ch->dn_route, (size_t)ch->rows * KA, ch->wts, 0, (size_t)S * KA) &&
            vkc_matmul(hy4v_t(&ly->routed_down), ch->nrm, 0, ch->lat, 0, S) && vkc_copy(ch->dn_lat, 0, ch->lat, 0, (size_t)S * c->routed_latent);
@@ -401,14 +417,22 @@ static int hy4v_forward(Model *m, int S, float *logits_out) {
     }
     if (ch->neng) hy4_engram_step(m, S, ch->rows, st + VKC_HY4_ST_ROW, (float *)vkc_ptr(ch->up_eng));
     const VkcHy4Put prp = {S, 4, 0, VKC_HY4_ST_ROW, 4, 0, 4, 0};
+    /* a decode step's routed experts in the frame (vk_dmoe.h): the tier's residents on the device, the host pool's
+     * and the engine's own (hy4v_cold_rows) on the CPU meanwhile; not with ROUTE_TRACE (the host writes it as it
+     * routes) or a second device */
+    const char *dme = getenv("COLI_VK_CHAIN_MOE");
+    ch->dm_step = S <= VKC_DMOE_ROWS && !(dme && *dme == '0') && !rt_fp && vkt_devices() < 2 &&
+                  vkc_dmoe_prepare(&ch->dm, 0, L, c->n_routed, KA, lat, c->moe_inter, ch->rows < VKC_DMOE_ROWS ? ch->rows : VKC_DMOE_ROWS);
     int ok = vkc_begin() && vkc_write(ch->st, 0, st, ((size_t)VKC_HY4_ST_ROW + 4 * (size_t)S) * sizeof(int)) &&
-             vkc_write(ch->xs, 0, m->hc_rows, (size_t)S * H * D * sizeof(float)) && vkc_hy4_put(NULL, ch->st, ch->rp, &prp, 1);
+             vkc_write(ch->xs, 0, m->hc_rows, (size_t)S * H * D * sizeof(float)) && vkc_hy4_put(NULL, ch->st, ch->rp, &prp, 1) &&
+             (!ch->dm_step || vkc_dmoe_upload(&ch->dm));
     int pending = -1;
     for (int l = 0; l < L && ok; l++) {
         const Layer *ly = &m->layers[l];
         ok = hy4v_layer(ch, m, l, pending, S);
         pending = -1;
         if (!ok || ly->is_dense) continue;
+        if (hy4v_dm_layer_on(ch, l)) { pending = l; continue; }
         const double tw = now_s();
         /* a prompt chunk: while the frame runs, the tier reads the cold experts this layer will likely stream */
         ok = vkc_submit(S == 1);
@@ -431,6 +455,7 @@ static int hy4v_forward(Model *m, int S, float *logits_out) {
         memcpy(vkc_ptr(ch->up_routed), m->latent_acc, (size_t)S * lat * sizeof(float));
         ch->host_ms += (now_s() - th) * 1e3;
         ok = ok && vkc_begin();
+        if (ok && ch->dm_step) ok = vkc_dmoe_upload(&ch->dm);   /* the host's step ran the tier: the table again */
         pending = l;
     }
     if (ok && pending >= 0) ok = hy4v_join(ch, m, pending, S);
@@ -442,6 +467,15 @@ static int hy4v_forward(Model *m, int S, float *logits_out) {
     }
     ok = ok && vkc_submit(1);
     if (!ok) goto lost;
+    if (ch->dm_step) {   /* the books of the layers in the frame: the history, the tier's heat */
+        for (int l = 0; l < L; l++) {
+            if (m->layers[l].is_dense || !vkc_dmoe_on(&ch->dm, l)) continue;
+            const int *ids = vkc_dmoe_ids(&ch->dm, l);
+            for (int s = 0; s < S; s++) rt_count(l, ids + (size_t)s * KA, KA);
+            vkt_dev_count(l, S, KA, ids);
+        }
+        vkc_dmoe_forward_done(&ch->dm, S, 0);
+    }
     /* the step's rows into the host's caches, canonical */
     {
         const float *kv = (const float *)vkc_ptr(ch->dn_kv), *vg = (const float *)vkc_ptr(ch->dn_vg);
@@ -484,6 +518,10 @@ static void hy4v_report(void) {
     if (!ch || !ch->ok || !ch->steps) return;
     fprintf(stderr, "[VK] hy4 chain: %llu steps, %.0f ms waiting for the device's frames, %.0f ms on the host's experts\n",
             ch->steps, ch->wait_ms, ch->host_ms);
+    if (ch->dm.steps) {
+        fprintf(stderr, "[VK] hy4 chain: %llu layer steps with the routed experts in the frame\n", ch->dm.steps);
+        vkc_dmoe_hyb_report("hy4", &ch->dm);
+    }
     fprintf(stderr, "[VK] hy4 chain: the host's experts: %.0f ms the tier's issue, %.0f ms the RAM cache's misses, %.0f ms the CPU's "
                     "experts, %.0f ms waiting for the tier, %.0f ms the notes and the sums\n", 1e3 * g_hy4_rt[0], 1e3 * g_hy4_rt[1],
             1e3 * g_hy4_rt[2], 1e3 * g_hy4_rt[3], 1e3 * g_hy4_rt[4]);

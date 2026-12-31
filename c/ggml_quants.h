@@ -2122,30 +2122,68 @@ static inline __attribute__((always_inline)) void gq_dot_q2_0_body(float *y, int
     }
     for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]);
 }
+/* Q1_0's helpers: the 0xff mask of the clear bits of four code bytes (each byte copied to its eight lanes, the lane's
+ * bit picked); four dot vectors' lanes summed by quarter ([a's 0+1+2+3 .. d's, a's 4+5+6+7 .. d's]) */
+static inline __attribute__((always_inline)) __m256i gq_q1_neg(const uint8_t *q4) {
+    const __m256i shuf = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bits = _mm256_set1_epi64x(0x8040201008040201LL);
+    int32_t q; memcpy(&q, q4, 4);
+    return _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(q), shuf), bits), _mm256_setzero_si256());
+}
+static inline __attribute__((always_inline)) __m256i gq_sum4x4(__m256i a, __m256i b, __m256i c, __m256i d) {
+    const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+    const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+    return _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+}
 /* Q1_0 (128 elements in 18 bytes: an f16 scale, then a bit an element, element j in bit j & 7
  * of byte j >> 3, value +d if set, -d if clear): a 32-element half's four bytes become a mask
  * of the clear bits (each byte copied to its eight lanes, the lane's bit picked), the
  * activation negated under it, and the sum taken as gq_dot_i8 does, with the block's scale */
 static inline __attribute__((always_inline)) void gq_dot_q1_0_body(float *y, int ystride, const uint8_t *row, const int8_t *xq,
                                                                   const float *dx, int I, const int S) {
-    const __m256i shuf = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
-    const __m256i bits = _mm256_set1_epi64x(0x8040201008040201LL), one = _mm256_set1_epi8(1), zero = _mm256_setzero_si256();
-    __m256 vacc[GQ_FUSED_ROWS]; for (int s = 0; s < S; s++) vacc[s] = _mm256_setzero_ps();
-    for (int64_t b = 0; b < I / 128; b++) {
-        const uint8_t *blk = row + b * 18; const float d = gq_f16(gq_rd16(blk));
-        for (int k = 0; k < 4; k++) {
-            int32_t q; memcpy(&q, blk + 2 + 4 * k, 4);
-            const __m256i sm = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(q), shuf), bits), zero);
-            const int64_t xb = 4 * b + k;
-            for (int s = 0; s < S; s++) {
-                const __m256i x = _mm256_loadu_si256((const __m256i *)(xq + (int64_t)s * I + xb * 32));
-                const __m256i p = GQ_DP32(one, _mm256_sub_epi8(_mm256_xor_si256(x, sm), sm));
-                vacc[s] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * dx[(int64_t)s * (I / 32) + xb]), vacc[s]);
+    /* Two blocks a step: the eight 32-element halves' exact integer sums (the activation negated where the bit is
+     * clear, then summed as gq_dot_i8 does) gathered into the eight lanes of one vector, then one multiply-add by the
+     * blocks' scales times the halves' activation scales, into four accumulators in turn, summed at the end as a
+     * butterfly; the next lines prefetched. A last odd block the same with its four lanes. A row's bits never depend
+     * on S. */
+    __m256 a[GQ_FUSED_ROWS][4];
+    for (int s = 0; s < S; s++) for (int k = 0; k < 4; k++) a[s][k] = _mm256_setzero_ps();
+    const int64_t nb = I / 128;
+    const uint8_t *end = row + nb * 18;
+    for (int64_t b = 0; b < nb; b += 2) {
+        const int two = b + 1 < nb;
+        const uint8_t *b0 = row + b * 18, *b1 = b0 + 18;
+        if (b0 + 512 < end) _mm_prefetch((const char *)(b0 + 512), _MM_HINT_T0);
+        const float d0 = gq_f16(gq_rd16(b0)), d1 = two ? gq_f16(gq_rd16(b1)) : 0.f;
+        const __m256 dv = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(d0)), _mm_set1_ps(d1), 1);
+        for (int s = 0; s < S; s++) {
+            const int8_t *xs = xq + (int64_t)s * I + b * 128;
+            const float *ds = dx + (int64_t)s * (I / 32) + b * 4;
+            __m256i dp[8];
+            for (int g = 0; g < 4; g++) {
+                const __m256i n0 = gq_q1_neg(b0 + 2 + 4 * g), x0 = _mm256_loadu_si256((const __m256i *)(xs + 32 * g));
+                dp[g] = GQ_DP32(_mm256_set1_epi8(1), _mm256_sub_epi8(_mm256_xor_si256(x0, n0), n0));
+                if (two) {
+                    const __m256i n1 = gq_q1_neg(b1 + 2 + 4 * g), x1 = _mm256_loadu_si256((const __m256i *)(xs + 128 + 32 * g));
+                    dp[4 + g] = GQ_DP32(_mm256_set1_epi8(1), _mm256_sub_epi8(_mm256_xor_si256(x1, n1), n1));
+                } else dp[4 + g] = _mm256_setzero_si256();
             }
+            const __m256i h0 = gq_sum4x4(dp[0], dp[1], dp[2], dp[3]), h1 = gq_sum4x4(dp[4], dp[5], dp[6], dp[7]);
+            const __m256i is = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_add_epi32(_mm256_castsi256_si128(h0), _mm256_extracti128_si256(h0, 1))),
+                _mm_add_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1)), 1);
+            const __m256 ad = two ? _mm256_loadu_ps(ds) : _mm256_castps128_ps256(_mm_loadu_ps(ds));
+            const __m256 cur = _mm256_fmadd_ps(_mm256_cvtepi32_ps(is), _mm256_mul_ps(dv, ad), a[s][0]);
+            a[s][0] = a[s][1]; a[s][1] = a[s][2]; a[s][2] = a[s][3]; a[s][3] = cur;
         }
     }
-    for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]);
+    for (int s = 0; s < S; s++) {
+        const __m256 u = _mm256_add_ps(_mm256_add_ps(a[s][0], a[s][2]), _mm256_add_ps(a[s][1], a[s][3]));
+        const __m128 w = _mm_add_ps(_mm256_castps256_ps128(u), _mm256_extractf128_ps(u, 1));
+        const __m128 x = _mm_add_ps(w, _mm_shuffle_ps(w, w, 0x4E));
+        y[(int64_t)s * ystride] = _mm_cvtss_f32(_mm_add_ps(x, _mm_shuffle_ps(x, x, 0xB1)));
+    }
 }
 static void gq_dot_q1_0(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) {
     switch (S) {
@@ -2708,9 +2746,42 @@ static void gq_dot_q2_0_neon(float *y, int ystride, const uint8_t *row, const in
     }
 }
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+/* Q1_0 times S activation rows: each 32-element half's signs (+1 where the bit is set, -1 where clear) straight into a
+ * sdot with the activation, the four halves' exact sums of a block in one vector times the block's scale by the
+ * halves' activation scales, into eight accumulators by block (32 lanes), summed at the end as a butterfly (lane i
+ * with i ^ 16, ^ 8, ^ 4, ^ 2, ^ 1). A row's bits never depend on S. */
+static void gq_dot_q1_0_neon(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) {
+    static const uint8_t bm[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t bit = vld1q_u8(bm);
+    const int8x16_t pos = vdupq_n_s8(1), neg = vdupq_n_s8(-1);
+    const int32x4_t z = vdupq_n_s32(0);
+    for (int s = 0; s < S; s++) {
+        const int8_t *x = xq + (int64_t)s * I; const float *dv = dx + (int64_t)s * (I / 32);
+        float32x4_t acc[8]; for (int k = 0; k < 8; k++) acc[k] = vdupq_n_f32(0.f);
+        for (int64_t b = 0; b < I / 128; b++) {
+            const uint8_t *blk = row + b * 18, *qs = blk + 2; const float d = gq_f16(gq_rd16(blk));
+            int32x4_t p[4];
+            for (int g = 0; g < 4; g++) {
+                const int8x16_t s0 = vbslq_s8(vtstq_u8(vcombine_u8(vdup_n_u8(qs[4 * g]), vdup_n_u8(qs[4 * g + 1])), bit), pos, neg);
+                const int8x16_t s1 = vbslq_s8(vtstq_u8(vcombine_u8(vdup_n_u8(qs[4 * g + 2]), vdup_n_u8(qs[4 * g + 3])), bit), pos, neg);
+                const int8_t *xg = x + b * 128 + 32 * g;
+                p[g] = vaddq_s32(vdotq_s32(z, s0, vld1q_s8(xg)), vdotq_s32(z, s1, vld1q_s8(xg + 16)));
+            }
+            const int32x4_t is = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+            acc[b & 7] = vfmaq_f32(acc[b & 7], vcvtq_f32_s32(is), vmulq_n_f32(vld1q_f32(dv + 4 * b), d));
+        }
+        float32x4_t u = vaddq_f32(vaddq_f32(vaddq_f32(acc[0], acc[4]), vaddq_f32(acc[2], acc[6])),
+                                  vaddq_f32(vaddq_f32(acc[1], acc[5]), vaddq_f32(acc[3], acc[7])));
+        const float32x4_t w = vaddq_f32(u, vextq_f32(u, u, 2));
+        y[(int64_t)s * ystride] = vgetq_lane_f32(w, 0) + vgetq_lane_f32(w, 1);
+    }
+}
+#endif
 static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint8_t *row, int t, int I) {
 #if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
     if (t == GQ_Q2_0 && I % 64 == 0) { gq_dot_q2_0_neon(y, ystride, row, a->q, a->d, I, a->S); return; }
+    if (t == GQ_Q1_0 && I % 128 == 0) { gq_dot_q1_0_neon(y, ystride, row, a->q, a->d, I, a->S); return; }
 #endif
 #ifdef GQ_VNNI512
     if (t == GQ_Q2_0 && I % 64 == 0 && a->l4) { gq_dot_q2_0_512(y, ystride, row, a, I); return; }
