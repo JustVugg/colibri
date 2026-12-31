@@ -3,7 +3,7 @@
 [![وب‌سایت](https://img.shields.io/badge/website-justvugg.github.io%2Fcolibri-1f6feb)](https://justvugg.github.io/colibri)
 [![آخرین نسخه](https://img.shields.io/github/v/release/JustVugg/colibri?color=2ea043)](https://github.com/JustVugg/colibri/releases)
 
-[**وب‌سایت**](https://justvugg.github.io/colibri) · [**Discord**](https://discord.gg/RXV83nSZdk) · **فارسی** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Русский](README.ru.md)
+[**وب‌سایت**](https://justvugg.github.io/colibri) · [**Discord**](https://discord.gg/RXV83nSZdk) · **فارسی** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Italiano](README.it.md) · [日本語](README.ja.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Русский](README.ru.md) · [Türkçe](README.tr.md)
 
 **موتور کوچک، مدل‌های عظیم.** نرم‌افزار colibri مدل‌های بسیار بزرگ و متن‌باز را روی همان رایانه‌ای اجرا می‌کند که اکنون در اختیار دارید. یک مدل ترکیبی از متخصص‌ها (Mixture of Experts یا MoE) با صدها میلیارد پارامتر، برای تولید هر توکن فقط از بخش کوچکی از پارامترهای خود استفاده می‌کند. بنابراین colibri آن بخش را در RAM نگه می‌دارد و بقیه، یعنی متخصص‌ها (experts)، را هنگام نیاز مدل از دیسک می‌خواند. پیاده‌سازی کاملاً با C، یک فایل برای هر خانواده مدل و بدون نیاز به GPU.
 

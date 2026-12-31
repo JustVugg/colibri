@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://justvugg.github.io/colibri"><b>Website</b></a> ·
   <a href="https://discord.gg/RXV83nSZdk"><b>Discord</b></a> ·
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · 한국어 · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ru.md">Русский</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · 한국어 · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ru.md">Русский</a> · <a href="README.tr.md">Türkçe</a>
 </p>
 
 **작은 엔진, 거대한 모델.** colibri는 매우 큰 오픈 모델을 여러분이 이미 가지고 있는 컴퓨터에서 돌립니다. 수천억 개의 파라미터를 가진 Mixture-of-Experts 모델은 토큰 하나를 생성할 때 자신의 극히 일부만 사용합니다. 그래서 colibri는 그 부분을 RAM에 유지하고, 나머지 부분, 즉 엑스퍼트는 모델이 필요로 할 때 디스크에서 읽어옵니다. C 언어로만 작성됐고, 모델 계열마다 파일이 하나이고, GPU가 필요 없습니다.
