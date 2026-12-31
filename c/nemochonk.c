@@ -1410,7 +1410,7 @@ int main(int argc, char **argv) {
         const char *e = getenv("NC_PF_WARM");
         if (cuda && !(e && *e == '0') && M.ctx >= 256 && !(getenv("NC_PREFILL") && !atoi(getenv("NC_PREFILL")))) {
             const double t0 = now(); int wt[129], b[16]; float v[16];
-            for (int i = 0; i < 129; i++) wt[i] = 1000 + (i * 37) % 4096;
+            for (int i = 0; i < 129; i++) wt[i] = (1000 + (i * 37) % 4096) % M.vocab;
             nc_cuda_prefill(&M, wt, 128);
             step(cuda, wt[128], NULL, top, b, v);
             state_op(cuda, 0); M.pos = 0;
