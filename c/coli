@@ -871,6 +871,7 @@ def env_for_engine(a, arch, plan=None):
         if gpu == "none":
             env["COLI_CUDA"] = "0"
             env["COLI_VULKAN"] = "0"   # a Vulkan build's device too: a saved COLI_VULKAN=1 kept it (#2127)
+            env["COLI_METAL"] = "0"    # and the Apple GPU's: a Metal build of qwen36 or qwen38 runs on it unless told 0
             env.pop("CUDA_EXPERT_GB", None); env.pop("CUDA_DENSE", None)
         elif vulkan:
             vulkan_gpu_env(env, gpu)
@@ -1136,9 +1137,10 @@ def vulkan_gpu_env(e, gpu):
 
 def vulkan_plan_env(a, vulkan):
     """os.environ with the Vulkan choice of --gpu: what build_plan sizes a launch
-    with, so the plan's Vulkan device is the one the engine opens (#2127)."""
+    with, so the plan's Vulkan device is the one the engine opens (#2127). --gpu none
+    turns Metal off as well, as env_for_engine does for the engine."""
     env=dict(os.environ)
-    if getattr(a,"gpu",None)=="none": env["COLI_VULKAN"]="0"
+    if getattr(a,"gpu",None)=="none": env["COLI_VULKAN"]="0"; env["COLI_METAL"]="0"
     elif vulkan: vulkan_gpu_env(env,a.gpu)
     return env
 
@@ -5461,6 +5463,9 @@ def parse_cli_args(argv=None, ap=None):
 
 
 def main():
+    if sys.platform == "win32":   # a root certificate the store lacks, asked of Windows (#3673)
+        import win_roots
+        win_roots.install()
     # `coli gateway ...`: every option after the word is ollama_gateway.py's (--port, --model
     # NAME=PATH, --help), so it does not go through this parser; argparse's REMAINDER would
     # still read a leading --port as one of coli's own options.

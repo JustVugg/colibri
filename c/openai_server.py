@@ -8672,9 +8672,11 @@ def cap_for_arch(arch, cap, env=None, model=None):
             kv_slots = 1
         slot_kw = {"kv_slots": kv_slots} if kv_slots > 1 else {}
         try:
+            # the engine's own environment, not this process's: a --gpu none engine has COLI_METAL=0,
+            # and the plan prices the KV state of the engine that runs
             plan = build_plan(model, ram_gb=0 if ram == "auto" else float(ram),
                               context=int(settings.get(limits.context_env, limits.default_context)),
-                              gpu_indices=[], **slot_kw)
+                              gpu_indices=[], env=settings, **slot_kw)
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
             if arch in ("deepseek_v41", "mimo"):

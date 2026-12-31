@@ -3,7 +3,8 @@
  * Built twice by make nc-mma-check: with the tensor cores (the PTX instructions) and with -DNC_EMU_MMA (the
  * shuffles AMD builds); both must match the CPU. One warp an instruction: its lanes load the fragments where the
  * PTX ISA puts them (lane = 4 g + t), run it, and write C back the same way. Needs compute 8.9 (e4m3) for the
- * tensor-core build. Exit 0 when all four agree. */
+ * tensor-core build. Exit 0 when all four agree, and __dp4a with them (the header's scalar sum on a card before
+ * sm_61: build it with CUDA_ARCH=sm_60, or as compute_60 PTX for a newer card's driver to run). */
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <stdio.h>
@@ -55,6 +56,12 @@ __global__ void k_ldsm(const __half *M, uint32_t *R) {
     uint32_t r[4];
     ldsm_x4_t(r[0], r[1], r[2], r[3], S + ((lane >> 3) * 8 + (lane & 7)) * 16);
     for (int i = 0; i < 4; i++) R[lane * 4 + i] = r[i];
+}
+
+/* __dp4a as nemochonk_cuda.cu calls it: the instruction from sm_61, the header's scalar sum below (#3666) */
+__global__ void k_dp4a(const int *a, const int *b, int *c, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) c[i] = __dp4a(a[i], b[i], c[i]);
 }
 
 static float e4m3_host(uint8_t b) {
@@ -127,6 +134,25 @@ int main(void) {
             wrong += __half2float(__half(a)) != lo || __half2float(__half(b)) != hi;
         }
         printf("ldmatrix x4 trans: %d of 128 registers wrong\n", wrong); bad += wrong != 0;
+    }
+    { /* dp4a: four signed byte products summed onto c, the extremes included */
+        enum { N = 4096 };
+        static int A[N], B[N], Cs[N], R[N];
+        for (int i = 0; i < N; i++) { A[i] = (int)((unsigned)rand() ^ (unsigned)rand() << 16); B[i] = (int)((unsigned)rand() ^ (unsigned)rand() << 16); Cs[i] = rand() - RAND_MAX / 2; }
+        A[0] = B[0] = (int)0x80808080u; A[1] = 0x7f7f7f7f; B[1] = (int)0x80808080u; Cs[1] = -0x7fff0000;
+        int *dA, *dB, *dC;
+        CHECK(cudaMalloc(&dA, sizeof A)); CHECK(cudaMalloc(&dB, sizeof B)); CHECK(cudaMalloc(&dC, sizeof Cs));
+        CHECK(cudaMemcpy(dA, A, sizeof A, cudaMemcpyHostToDevice)); CHECK(cudaMemcpy(dB, B, sizeof B, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dC, Cs, sizeof Cs, cudaMemcpyHostToDevice));
+        k_dp4a<<<N / 256, 256>>>(dA, dB, dC, N); CHECK(cudaDeviceSynchronize());
+        CHECK(cudaMemcpy(R, dC, sizeof R, cudaMemcpyDeviceToHost));
+        int wrong = 0;
+        for (int i = 0; i < N; i++) {
+            int r = Cs[i];
+            for (int j = 0; j < 32; j += 8) r += (int)(int8_t)(A[i] >> j) * (int)(int8_t)(B[i] >> j);
+            wrong += r != R[i];
+        }
+        printf("dp4a: %d of %d sums wrong\n", wrong, N); bad += wrong != 0;
     }
 #ifdef NC_EMU_MMA
     printf("the shuffles (NC_EMU_MMA): %s\n", bad ? "WRONG" : "ok");
