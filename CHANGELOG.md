@@ -34,6 +34,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- `make VK=1 install` puts the Vulkan shaders in `shaders/` beside the installed engines, where they look for them
+  (#3684). It installed the engines only, and an installed Vulkan engine found no shaders outside the checkout.
 - NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
   engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
   memory.
