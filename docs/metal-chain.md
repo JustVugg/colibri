@@ -71,6 +71,27 @@ the slack it keeps elsewhere, 68 slots a layer on this machine instead of 54.
 Back to back there: 56 slots 7.9-8.7 tok/s, 68 slots 9.0-9.8, 75 slots 8.6-10.2
 with slower prompts; at 90 slots the system starts to swap.
 
+Bare-metal Apple Mac mini with M5 Pro (18 CPU cores, 20-core Metal 4 GPU, 64 GB
+unified memory, macOS 27.3, internal SSD 7.05 GB/s `O_DIRECT`),
+**Hy4.1-flash 220B-A12B `Q4_K_M`** (`hy4_flash`, 156.8 GiB linked 2-part GGUF,
+`colibri 2.5.0` `db94e336`; full report and raw logs:
+[hy4-flash-m5pro-metal-2026-12-29.md](experiments/hy4-flash-m5pro-metal-2026-12-29.md)):
+
+| workload / config | prefill / read | decode / write | peak footprint / free RAM |
+| --- | ---: | ---: | ---: |
+| 20-tok prompt → 32 tok, CPU (`COLI_VULKAN=0`, `RAM_GB=20`), 3-run median | 2.5 tok/s (7.86 s) | 3.49 tok/s | 27.93 GB peak, 0 added swap |
+| the same, **Metal chain + tier** (`COLI_VK_TIER_GB=18`, `RAM_GB=1`, `WARM=0`), alternating 3-run median | **3.0 tok/s (6.69 s)** | **4.81 tok/s** | **23.34 GB peak**, 0 added swap, 32/32 exact |
+| `coli speedtest` (`--ctx 8192`, `COLI_VK_TIER_GB=18`, `RAM_GB=1`) · short (72 → 128 tok, 3 runs) | TTFT 10.03 s | **4.54 tok/s** | loaded in 2 s, 12.1 GB min free RAM |
+| `coli speedtest` (`--ctx 8192`, `COLI_VK_TIER_GB=18`, `RAM_GB=1`) · 4,050-tok prompt (→ 64 tok, 2 runs) | **20 tok/s** (TTFT 207.1 s) | **4.19 tok/s** | 0 added swap |
+
+On 64 GB unified memory, only 21–23% of the 20,992 routed experts fit in the
+18–20 GiB Metal tier alongside the 7–8.5 GB dense chain, so decode remains
+SSD-streaming bound. Leave `RAM_GB=1` and set `COLI_VK_TIER_GB=18` explicitly
+with `COLI_VK_TIER_WARM=0`: a large `RAM_GB` (e.g. `32`) starves the tier's
+auto-budget down to 2 resident experts (`2.97 tok/s`), while raising
+`COLI_VK_TIER_GB` to `24–32` triggers swap (`3.59–3.78 tok/s` in `coli serve`,
+`1.61 tok/s` at 32 GiB).
+
 ## Settings
 
 | Variable | Default | |

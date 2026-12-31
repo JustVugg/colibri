@@ -278,6 +278,31 @@ output, with a *larger* `--ram` measuring consistently slower on the M1
 ([#387](https://github.com/JustVugg/colibri/issues/387),
 [#1030](https://github.com/JustVugg/colibri/issues/1030)).
 
+### Hy4.1-flash 220B-A12B (`hy4_flash`) Metal vs CPU — Apple M5 Pro 64 GB
+
+Alternating greedy A/B (3+3 runs after 1 warmup, `colibri 2.5.0` `db94e336`,
+`AngelSlim/Hy4.1-flash-GGUF` `Q4_K_M`, 156.8 GiB linked 2-part GGUF,
+`make -C c hy4_flash METAL=1`) and `coli speedtest` on an Apple Mac mini with
+M5 Pro (18 CPU cores, 20-core Metal 4 GPU, 64 GB unified memory, macOS 27.3,
+internal SSD 7.05 GB/s `O_DIRECT`; full report and raw logs:
+[hy4-flash-m5pro-metal-2026-12-29.md](experiments/hy4-flash-m5pro-metal-2026-12-29.md)).
+
+| workload / config | prefill / read | decode / write | memory / swap | correctness |
+|---|---:|---:|---:|---|
+| 20-tok prompt → 32 tok · CPU (`COLI_VULKAN=0`, `RAM_GB=20`, 3 runs) | 2.5 tok/s (7.86 s) | 3.49 tok/s | 27.93 GB peak, 0 added swap | reference (`ce70c44dea0e`) |
+| 20-tok prompt → 32 tok · **Metal (`COLI_VK_TIER_GB=18`, `RAM_GB=1`, 3 runs)** | **3.0 tok/s (6.69 s)** | **4.81 tok/s** | **23.34 GB peak**, 0 added swap | **32/32 exact** (14/14 CLI runs) |
+| single-run sweep · Metal peak (`TIER_GB=20`, `RAM_GB=1`, `WARM=0`) | 2.5 tok/s (7.87 s) | **4.94 tok/s** | 23.12 GB peak | 32/32 exact |
+| single-run sweep · Metal `RAM_GB=32`, tier unset (auto-budget collapse) | 2.1 tok/s (9.62 s) | 2.97 tok/s | 47.62 GB peak (2 tier experts) | 32/32 exact |
+| single-run sweep · Metal `TIER_GB=32` / `RAM_GB=32 DEC=0` (oversubscribed) | 0.8 / 0.7 tok/s | 1.61 / 0.48 tok/s | 53.80 / 49.53 GB peak | 32/32 exact |
+| `coli speedtest` (`--ctx 8192`, `TIER_GB=18`, `RAM_GB=1`) · short / 4,050 tok | TTFT 10.03 s / **20 tok/s** | **4.54** / **4.19 tok/s** | min free RAM 12.1 GB, 0 added swap | loaded in 2 s |
+
+Explicit tier sizing is critical for a 156.8 GiB model on 64 GB unified memory:
+`COLI_VK_TIER_GB=18..20` with `RAM_GB=1` and `COLI_VK_TIER_WARM=0` holds
+21–23% of the 20,992 routed experts on the GPU with zero added swap
+(**+37.8% / 1.38x** over warm CPU in paired runs, **-4.6 GB** peak footprint),
+whereas leaving `RAM_GB` large starves the tier auto-budget down to 2 resident
+experts and sizing the tier at `24–32 GiB` triggers swap and heavy slowdown.
+
 ## Quality benchmark
 
 **Measured** ([#108](https://github.com/JustVugg/colibri/issues/108)): the int4
