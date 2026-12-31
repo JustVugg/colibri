@@ -133,6 +133,10 @@ static struct {
     /* packed (graw, where every expert fits at its own size): slot s holds expert s (the MoE blocks' in order) at soff[s]
      * (dsoff on the card), for good; the prompt's workspace its own (pws, pws_bytes), no slot borrowed */
     int packed; size_t *soff, *dsoff; uint8_t *pws; size_t pws_bytes;
+    /* fit (NC_SLOT_FIT, graw where not every expert fits): the slots at the experts' own lengths, a class a length (a
+     * block's experts share one), the shorter first; each class the same share of its experts, its own free mark and
+     * CLOCK hand; soff / dsoff as packed's. A miss takes its class's slot, a longer class's if its own is all lent */
+    int fit, ncls, *blk_cls; int fc_lo[16], fc_hi[16], fc_nf[16], fc_hand[16]; size_t fc_len[16], fit_bytes;
     /* promotion (NC_PROMOTE=n, 8 by default: on an RTX PRO 4000, 3 promoted so often its host copies cost a 4k prompt's decode 6 %, 16 too rarely for a short one): the misses on the CPU, and an expert the CPU ran n times goes to a slot
      * on the copy stream behind the step, one a layer at a time, into a slot no step used for 40 clocks; its slot is
      * the expert's once the copy is done (nc_promo_commit) */
@@ -2099,7 +2103,9 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     int nmoe = 0; for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) nmoe += m->b[i].ffn == 'E';   /* (the MTP head's block too) */
     D.nslots = (int)(want / D.slot_bytes);
     if (D.nslots > nmoe * m->nexp) D.nslots = nmoe * m->nexp;
-    if (D.graw && D.nslots < nmoe * m->nexp) {   /* every expert at its own size, and 1 GB for a prompt's workspace at least */
+    if (D.graw) {   /* every expert at its own size, and 1 GB for a prompt's workspace at least (where slots of one size hold
+                     * them all too: the prompt's experts on the card's plan need it; an A100 40 GB's 4k prompt 1.46 s without) */
+        const bool all_fit = D.nslots >= nmoe * m->nexp;
         size_t tot = 0; const int nbl = m->nb + (m->mtp ? 1 : 0);
         for (int i = 0; i < nbl; i++) if (m->b[i].ffn == 'E') for (int x = 0; x < m->nexp; x++) tot += (nc_gg_len(m, &m->b[i].ex[x]) + 255) & ~(size_t)255;
         const char *e = getenv("NC_PACK");
@@ -2110,13 +2116,48 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
             for (int i = 0; i < nbl; i++) if (m->b[i].ffn == 'E') for (int x = 0; x < m->nexp; x++) { D.soff[s++] = o; o += (nc_gg_len(m, &m->b[i].ex[x]) + 255) & ~(size_t)255; }
             D.slots = (uint8_t *)dmalloc(tot);
             D.dsoff = (size_t *)dup(D.soff, sizeof(size_t) * D.nslots);
-            D.pws_bytes = want - tot; D.pws = (uint8_t *)dmalloc(D.pws_bytes);
+            D.pws_bytes = want - tot;
+            D.pws = (uint8_t *)dmalloc(D.pws_bytes);
             fprintf(stderr, "nemochonk cuda: every expert on the card at its own size, %.2f GB; %.2f GB a prompt's workspace (NC_PACK=0: slots of one size)\n",
                     tot / 1e9, D.pws_bytes / 1e9);
         }
+        const char *fe = getenv("NC_SLOT_FIT");
+        if (!D.packed && !all_fit && !(fe && !atoi(fe))) {
+            size_t len[16]; int cnt[16], nc = 0, ok = 1;
+            std::vector<int> bc((size_t)nbl, -1);
+            for (int i = 0; i < nbl && ok; i++) {
+                if (m->b[i].ffn != 'E') continue;
+                size_t L = 0; for (int x = 0; x < m->nexp; x++) L = std::max(L, (nc_gg_len(m, &m->b[i].ex[x]) + 255) & ~(size_t)255);
+                int c = 0; while (c < nc && len[c] != L) c++;
+                if (c == nc) { if (nc == 16) { ok = 0; break; } len[nc] = L; cnt[nc++] = 0; }
+                cnt[c] += m->nexp; bc[(size_t)i] = c;
+            }
+            int ord[16], rank[16]; for (int c = 0; c < nc; c++) ord[c] = c;
+            std::sort(ord, ord + nc, [&](int a, int b) { return len[a] < len[b]; });
+            for (int r = 0; r < nc; r++) rank[ord[r]] = r;
+            const double frac = std::min(1.0, (double)want / (double)tot);
+            int ns = 0; size_t o = 0;
+            for (int r = 0; r < nc && ok; r++) {
+                const int c = ord[r], n = (int)(cnt[c] * frac);
+                ok = n >= 2 * m->topk;
+                D.fc_lo[r] = D.fc_nf[r] = D.fc_hand[r] = ns; D.fc_hi[r] = ns + n; D.fc_len[r] = len[c]; ns += n; o += (size_t)n * len[c];
+            }
+            if (ok && nc) {
+                D.fit = 1; D.ncls = nc; D.nslots = ns; D.fit_bytes = o;
+                D.blk_cls = (int *)malloc(sizeof(int) * nbl);
+                for (int i = 0; i < nbl; i++) D.blk_cls[i] = bc[(size_t)i] < 0 ? -1 : rank[bc[(size_t)i]];
+                D.soff = (size_t *)malloc(sizeof(size_t) * ns);
+                size_t at = 0;
+                for (int r = 0; r < nc; r++) for (int s = D.fc_lo[r]; s < D.fc_hi[r]; s++) { D.soff[s] = at; at += D.fc_len[r]; }
+                D.slots = (uint8_t *)dmalloc(o);
+                D.dsoff = (size_t *)dup(D.soff, sizeof(size_t) * ns);
+                fprintf(stderr, "nemochonk cuda: the expert slots at the experts' own lengths, %d of them in %d classes of %.2f to %.2f MB (NC_SLOT_FIT=0: slots of one size)\n",
+                        ns, nc, D.fc_len[0] / 1e6, D.fc_len[nc - 1] / 1e6);
+            }
+        }
     }
     if (D.nslots < m->topk) { fprintf(stderr, "nemochonk cuda: room for %d expert slots, %d needed\n", D.nslots, m->topk); return -1; }
-    if (!D.packed) D.slots = (uint8_t *)dmalloc((size_t)D.nslots * D.slot_bytes);
+    if (!D.packed && !D.fit) D.slots = (uint8_t *)dmalloc((size_t)D.nslots * D.slot_bytes);
     D.slot_layer = (int *)malloc(sizeof(int) * D.nslots); D.slot_exp = (int *)malloc(sizeof(int) * D.nslots); D.slot_used = (int *)calloc(D.nslots, sizeof(int)); D.slot_claim = (int *)calloc(D.nslots, sizeof(int));
     for (int s = 0; s < D.nslots; s++) D.slot_layer[s] = -1;
     D.nact = D.nslots;
@@ -2164,7 +2205,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
         fprintf(stderr, "nemochonk cuda: the misses on the CPU, an expert it ran %d times promoted to a slot behind the steps (NC_PROMOTE=0: the card's share above)\n", D.promote);
     }
     fprintf(stderr, "nemochonk cuda: dense %.2f GB on the card, %d expert slots (%.1f GB, %.0f%% of %d)\n",
-            (dense0 - fr) / 1e9, D.nslots, D.packed ? (double)(D.soff[D.nslots - 1] + D.slot_bytes) / 1e9 : D.nslots * (double)D.slot_bytes / 1e9, 100.0 * D.nslots / (nmoe * m->nexp), nmoe * m->nexp);
+            (dense0 - fr) / 1e9, D.nslots, D.packed ? (double)(D.soff[D.nslots - 1] + D.slot_bytes) / 1e9 : D.fit ? D.fit_bytes / 1e9 : D.nslots * (double)D.slot_bytes / 1e9, 100.0 * D.nslots / (nmoe * m->nexp), nmoe * m->nexp);
     return 0;
 }
 
@@ -2318,11 +2359,12 @@ static void nc_promote(NcModel *m, int bi, const int *ids, const int *on_cpu, in
     if (cand < 0 || d->pr_on) return;
     const int ri = D.pring_cur;
     if (cudaEventQuery(D.pring_ev[ri]) != cudaSuccess) { cudaGetLastError(); return; }
-    int victim = -1;
-    if (D.next_free < D.nact) victim = D.next_free++;
+    int victim = -1, lo = 0, hi = D.nact, *nf = &D.next_free;
+    if (D.fit) { const int c = D.blk_cls[bi]; lo = D.fc_lo[c]; hi = std::min(D.fc_hi[c], D.nact); nf = &D.fc_nf[c]; }
+    if (*nf < hi) victim = (*nf)++;
     else {
         int best = 0;
-        for (int sl = 0; sl < D.nact; sl++)
+        for (int sl = lo; sl < hi; sl++)
             if (D.slot_layer[sl] >= 0 && D.slot_claim[sl] <= D.clock - 40 && (victim < 0 || D.slot_claim[sl] < best)) { victim = sl; best = D.slot_claim[sl]; }
     }
     if (victim < 0) return;
@@ -2336,6 +2378,24 @@ static void nc_promote(NcModel *m, int bi, const int *ids, const int *on_cpu, in
     CK(cudaEventRecord(D.pring_ev[ri], D.cp)); CK(cudaEventRecord(d->pr_ev, D.cp));
     D.pring_cur = (ri + 1) % 4;
     d->pr_slot = victim; d->pr_e = cand; d->pr_on = 1; d->ehit[cand] = 0; D.promos++;
+}
+/* (fit) a miss's slot from class c0 on: a class's free one, else its CLOCK hand's (this step's claims and the copies in
+ * flight skipped, a used bit cleared before it takes one); the next, longer class where c0's slots are all lent; -1 none */
+static int fit_take(int c0) {
+    for (int c = c0; c < D.ncls; c++) {
+        const int lo = D.fc_lo[c], hi = std::min(D.fc_hi[c], D.nact);
+        if (hi <= lo) continue;
+        if (D.fc_nf[c] < hi) return D.fc_nf[c]++;
+        int &h = D.fc_hand[c];
+        for (int scan = 0; scan < 2 * (hi - lo); scan++) {
+            if (h < lo || h >= hi) h = lo;
+            const int s = h++;
+            if (D.slot_claim[s] == D.clock || D.slot_layer[s] == -2) continue;
+            if (D.slot_used[s]) { D.slot_used[s] = 0; continue; }
+            return s;
+        }
+    }
+    return -1;
 }
 /* the picks' slots: a hit stays; of the misses the card's share (NC_GPU_SHARE, 0.55 to start)
  * take a slot by CLOCK and are copied from the host's mapping, the rest (the lowest ranked) the CPU computes without a
@@ -2358,17 +2418,23 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nm; i++) nc_advise(m, &m->b[bi].ex[ids[miss[i]]]);
     }
-    const double share = D.free_all && D.next_free < D.nact ? 1.0 : D.gpu_share;
+    const bool room = D.fit ? D.fc_nf[D.blk_cls[bi]] < std::min(D.fc_hi[D.blk_cls[bi]], D.nact) : D.next_free < D.nact;
+    const double share = D.free_all && room ? 1.0 : D.gpu_share;
     const int ngpu_miss = nm ? (int)ceil(nm * share - 1e-9) : 0;
     *ncpu = 0;
     for (int i = ngpu_miss; i < nm; i++) on_cpu[(*ncpu)++] = miss[i];
     D.misses += nm - ngpu_miss; D.cpu_n += nm - ngpu_miss;
     nm = ngpu_miss;
     for (int k = 0; k < m->topk; k++) if (slot[k] >= 0) D.slot_claim[slot[k]] = D.clock;
+    int kept = 0;
     for (int i = 0; i < nm; i++) {   /* CLOCK: free slots first, then the hand skips
                                        * this step's claims and clears a used bit before it takes a slot */
         int best = -1;
-        if (D.next_free < D.nact) best = D.next_free++;
+        if (D.fit) {
+            best = fit_take(D.blk_cls[bi]);
+            if (best < 0) { on_cpu[(*ncpu)++] = miss[i]; D.misses++; D.cpu_n++; continue; }   /* (its classes all lent) */
+        }
+        else if (D.next_free < D.nact) best = D.next_free++;
         else for (int scan = 0; scan < 2 * D.nact; scan++) {
             const int c = D.hand; D.hand = (D.hand + 1) % D.nact;
             if (D.slot_claim[c] == D.clock || D.slot_layer[c] == -2) continue;   /* (-2: a promotion's copy in flight) */
@@ -2378,7 +2444,9 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         if (D.slot_layer[best] >= 0) D.b[D.slot_layer[best]].slot_of[D.slot_exp[best]] = -1;
         const int k = miss[i]; D.slot_layer[best] = bi; D.slot_exp[best] = ids[k]; D.slot_used[best] = 1; D.slot_claim[best] = D.clock;
         d->slot_of[ids[k]] = best; slot[k] = best;
+        miss[kept++] = k;
     }
+    nm = kept;
     D.misses += nm;
     if (nhit) {   /* the staging the caller's, after it launched the hits: the hits first in p */
         int ng = 0;
@@ -3211,6 +3279,7 @@ struct GemmP {
     const int4 *items; const uint8_t *const *gw; const uint8_t *const *gs; /* MXFP4 groups: item {group, row0, rows} */
     const int *ib;                                                       /* (k_pf_plan) the batch's items [ib[0], ib[1]) */
     int fast;                                                            /* (NC_GG_FAST) k_tgemm_gg's grid types through bdq_unit */
+    int8_t *yq; float *ys; int *ysum;                                    /* (k_tgemm_iq, EP_RELU2C) the output as k_q8 makes it, no y */
 };
 /* TM rows x 64 outputs a block, 64 inputs a step; a thread TM/16 rows x 4 outputs */
 template <int TM, bool MX>
@@ -4260,9 +4329,9 @@ __device__ __forceinline__ void tiq_iq1m(const bd_u32 *__restrict__ W, bd_u32 ba
         if (r) A1 = v; else A0 = v;
     }
 }
-template <int T, int NT>
+template <int T, int NT, int KC = TIQ_KC>
 __device__ __forceinline__ void tiq_steps(const bd_u32 *__restrict__ Wa, const bd_u32 *__restrict__ Wb, const BdTabs &tb, int u0, int nu, int t4, int g,
-                                          const int8_t (*xsm)[TIQ_KC + 16], const float (*xss)[TIQ_KC / 32], int ntl, float (&acc)[NT][4]) {
+                                          const int8_t (*xsm)[KC + 16], const float (*xss)[KC / 32], int ntl, float (&acc)[NT][4]) {
     constexpr bd_u32 SBB = T == 29 ? 56u : (bd_u32)bd_mq_sb(T);
     constexpr bool TWO = T == 17 || T == 19 || T == 22 || T == 29;
     for (int s8 = 0; s8 < nu; s8 += 8) {
@@ -4300,9 +4369,9 @@ __device__ __forceinline__ void tiq_steps(const bd_u32 *__restrict__ Wa, const b
 __host__ __device__ constexpr bool tiq_has(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 22 || t == 29; }
 template <int NT>
 __global__ void __launch_bounds__(256) k_tgemm_iq(GemmP p, int w2, const bd_u32 *__restrict__ tab) {
-    constexpr int R = 8 * NT;
-    __shared__ __align__(16) int8_t xsm[R][TIQ_KC + 16];
-    __shared__ float xss[R][TIQ_KC / 32];
+    constexpr int R = 8 * NT, KC = NT >= 8 ? 512 : TIQ_KC;   /* (64 rows: K in chunks of 512, the static shared memory under 48 KB) */
+    __shared__ __align__(16) int8_t xsm[R][KC + 16];
+    __shared__ float xss[R][KC / 32];
     __shared__ __align__(16) bd_u32 ksm[256];
     __shared__ int hdr[5], src[R];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -4323,29 +4392,56 @@ __global__ void __launch_bounds__(256) k_tgemm_iq(GemmP p, int w2, const bd_u32 
     float acc[NT][4];
 #pragma unroll
     for (int n = 0; n < NT; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
-    for (int kc = 0; kc < I; kc += TIQ_KC) {
-        const int kl = min(TIQ_KC, I - kc);
+    for (int kc = 0; kc < I; kc += KC) {
+        const int kl = min(KC, I - kc);
         if (kc) __syncthreads();
-        for (int i = tid; i < R * (TIQ_KC / 16); i += 256) {
-            const int r = i / (TIQ_KC / 16), c = i - r * (TIQ_KC / 16);
+        for (int i = tid; i < R * (KC / 16); i += 256) {
+            const int r = i / (KC / 16), c = i - r * (KC / 16);
             int4 v = make_int4(0, 0, 0, 0);
             if (src[r] >= 0 && c * 16 < kl) v = __ldg(reinterpret_cast<const int4 *>(p.xq + (size_t)src[r] * I + kc + c * 16));
             *reinterpret_cast<int4 *>(&xsm[r][c * 16]) = v;
         }
-        for (int i = tid; i < R * (TIQ_KC / 32); i += 256) {
-            const int r = i / (TIQ_KC / 32), u = i - r * (TIQ_KC / 32);
+        for (int i = tid; i < R * (KC / 32); i += 256) {
+            const int r = i / (KC / 32), u = i - r * (KC / 32);
             xss[r][u] = src[r] >= 0 && u * 32 < kl ? p.xs[(size_t)src[r] * (I / 32) + kc / 32 + u] : 0.f;
         }
         __syncthreads();
         const int u0 = kc / 32, nu = kl / 32;
         switch (ft) {
-            case 16: tiq_steps<16, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
-            case 17: tiq_steps<17, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
-            case 18: tiq_steps<18, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
-            case 19: tiq_steps<19, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
-            case 22: tiq_steps<22, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
-            default: tiq_steps<29, NT>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            case 16: tiq_steps<16, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            case 17: tiq_steps<17, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            case 18: tiq_steps<18, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            case 19: tiq_steps<19, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            case 22: tiq_steps<22, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
+            default: tiq_steps<29, NT, KC>(Wa, Wb, tb, u0, nu, t4, g, xsm, xss, ntl, acc); break;
         }
+    }
+    if (p.yq) {   /* (w1, NC_PF_HQ) the activated outputs through shared memory (x's, read by now), then k_q8's blocks of 32 */
+        float (*hsm)[128] = reinterpret_cast<float (*)[128]>(&xsm[0][0]);
+        constexpr int PT = NT > 8 ? 8 : NT;   /* (the tiles a pass: 64 rows of floats in x's shared memory) */
+#pragma unroll
+        for (int h = 0; h < NT; h += PT) {
+        __syncthreads();
+#pragma unroll
+        for (int n = h; n < h + PT; n++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int tk = (n - h) * 8 + 2 * t4 + (j & 1);
+                hsm[tk][warp * 16 + g + (j >> 1) * 8] = relu2c(acc[n][j], p.c);
+            }
+        __syncthreads();
+        for (int b = warp; b < min(nr - h * 8, PT * 8) * 4; b += 8) {
+            const int tk = h * 8 + (b >> 2), orow = p.yrow ? p.yrow[r0 + tk] : r0 + tk - p.rbase;
+            const float v = hsm[b >> 2][(b & 3) * 32 + lane];
+            const float am = wmax(fabsf(v)), sc = am / 127.f;
+            const int q = sc > 0.f ? __float2int_rn(v / sc) : 0;
+            const size_t at = (size_t)orow * p.O + blockIdx.x * 128 + (b & 3) * 32;
+            p.yq[at + lane] = (int8_t)q;
+            const float sq = wsum((float)q);
+            if (!lane) { p.ys[at / 32] = sc; p.ysum[at / 32] = (int)sq; }
+        }
+        }
+        return;
     }
 #pragma unroll
     for (int n = 0; n < NT; n++)
@@ -4866,20 +4962,22 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     /* borrow the pool's tail: its experts out, the hand kept off it; the
      * super-chunk halved until the workspace takes at most half the pool */
     size_t need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
-    const size_t cap = D.packed ? D.pws_bytes : (size_t)D.nslots * D.slot_bytes / 2;
+    const size_t cap = D.packed ? D.pws_bytes : D.fit ? D.fit_bytes / 2 : (size_t)D.nslots * D.slot_bytes / 2;
     while (need > cap && PF.N > PF.C) {
         PF.N = std::max(PF.C, (PF.N / 2 + PF.C - 1) / PF.C * PF.C); PF.Rcap = std::max(PF.Rcap / 2, std::max(PF.N, PF.C * K));
         need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
     }
     PF.wslots = D.packed ? 0 : (int)((need + D.slot_bytes - 1) / D.slot_bytes);
+    if (D.fit) { int a = D.nslots; while (a > 0 && D.fit_bytes - D.soff[a - 1] < need) a--; PF.wslots = D.nslots - (a > 0 ? a - 1 : 0); }
     if (D.packed ? need > D.pws_bytes : PF.wslots > D.nslots - m->topk) { fprintf(stderr, "nemochonk cuda: no room for the prefill's %.0f MB, a token at a time\n", need / 1e6); return; }
     if (!D.packed) {
         D.nact = D.nslots - PF.wslots; D.res = 0;
         for (int s = D.nact; s < D.nslots; s++) { if (D.slot_layer[s] >= 0) D.b[D.slot_layer[s]].slot_of[D.slot_exp[s]] = -1; D.slot_layer[s] = -1; D.slot_used[s] = 0; }
         if (D.hand >= D.nact) D.hand = 0;
         if (D.next_free > D.nact) D.next_free = D.nact;
+        for (int c = 0; c < D.ncls; c++) D.fc_nf[c] = std::min(D.fc_nf[c], std::max(D.fc_lo[c], D.nact));
     }
-    pf_layout(m, D.packed ? D.pws : D.slots + (size_t)D.nact * D.slot_bytes, maxo, maxI, maxY, maxQ);
+    pf_layout(m, D.packed ? D.pws : D.fit ? D.slots + D.soff[D.nact] : D.slots + (size_t)D.nact * D.slot_bytes, maxo, maxI, maxY, maxQ);
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     const float scl = 1.f / sqrtf((float)m->hd);
     PF.cpu_dyn = 0;   /* the prompt's first block starts from the rows a pick */
@@ -5010,25 +5108,33 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         /* the rows with at most topk keys attend to all of them; past them (the DSA) a row its topk, groups of DSA_QB */
                         const int rs = d->ik8 && D.dmma ? std::max(0, std::min(nt, D.dsa_k - pos)) : nt;
                         if (rs > 0) k_attn_tc<<<(rs + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, pos + 1, rs, scl, PF.Y);
-                        if (d->ik8) for (int r0 = 0; r0 < nt; r0 += DSA_QB) {
-                            const int nr = std::min(DSA_QB, nt - r0);
-                            const float *xr = PF.x + (size_t)r0 * Dm;
-                            k_lnorm<<<nr, 1024, 0, D.st>>>(D.ixn, xr, d->iqn_w, d->iqn_b, Dm, 1e-6f);
-                            gemm_b(D.iqv, D.ixn, d->iq, nr); gemm_b(D.ikv, xr, d->ik, nr); k_dsa_w<<<nr, 32 * D.dsa_nh, 0, D.st>>>(D.iwv, xr, d->iw.f, Dm, D.dsa_nh);
-                            k_dsa_kput<<<nr, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, pos + r0);
-                            const int a = std::max(r0, rs), nsr = r0 + nr - a;
-                            if (nsr <= 0) continue;
-                            const int so = a - r0, T0 = pos + a + 1;
-                            static const int lmma = !getenv("NC_DSA_MMA") || atoi(getenv("NC_DSA_MMA"));
-                            if (lmma && D.dsa_nh == 4) {
-                                k_dsa_qprep<<<nsr, 128, 0, D.st>>>(D.iq8, D.iwq, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * 4, 4, 4);
-                                k_dsa_logits_mma<<<dim3((T0 + nsr - 1 + 127) / 128, (nsr + 31) / 32), 256, 0, D.st>>>(D.ilg, m->ctx, D.iq8, D.iwq, d->ik8, d->iks, T0, nsr);
-                            } else
-                            k_dsa_logits<<<dim3((T0 + nsr - 1 + 255) / 256, nsr), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * D.dsa_nh, D.dsa_nh, d->ik8, d->iks, T0, D.dsa_nh);
-                            k_dsa_select<<<nsr, 1024, 0, D.st>>>(D.ilg, m->ctx, T0, D.dsa_k, D.isel, D.dsa_k, D.insel);
-                            static const int pnb = getenv("NC_DSA_PSPLIT") ? atoi(getenv("NC_DSA_PSPLIT")) : 1;   /* blocks a query: its partials few */
-                            k_attn_dmma<<<dim3(pnb, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
-                            k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 4 * pnb, m->nh * 256);
+                        if (d->ik8) {   /* the indexer whole-chunk (its keys every row's, its queries the DSA rows'), then the DSA rows in groups of DSA_QB */
+                            static float *bxn, *bqv, *bkv, *bwv; static int bcap;
+                            if (nt > bcap) {
+                                CK(cudaStreamSynchronize(D.st));
+                                for (float *f : {bxn, bqv, bkv, bwv}) if (f) CK(cudaFree(f));
+                                bcap = nt; bxn = dzero((size_t)nt * Dm); bqv = dzero((size_t)nt * d->iq.O); bkv = dzero((size_t)nt * 128); bwv = dzero((size_t)nt * D.dsa_nh);
+                            }
+                            gemm_b(bkv, PF.x, d->ik, nt);
+                            k_dsa_kput<<<nt, 128, 0, D.st>>>(d->ik8, d->iks, bkv, 128, d->ikn_w, d->ikn_b, pos);
+                            if (nt > rs) {
+                                const float *xq = PF.x + (size_t)rs * Dm;
+                                k_lnorm<<<nt - rs, 1024, 0, D.st>>>(bxn, xq, d->iqn_w, d->iqn_b, Dm, 1e-6f);
+                                gemm_b(bqv, bxn, d->iq, nt - rs); k_dsa_w<<<nt - rs, 32 * D.dsa_nh, 0, D.st>>>(bwv, xq, d->iw.f, Dm, D.dsa_nh);
+                            }
+                            for (int a = rs; a < nt; a += DSA_QB) {
+                                const int nsr = std::min(DSA_QB, nt - a), so = a - rs, T0 = pos + a + 1;
+                                static const int lmma = !getenv("NC_DSA_MMA") || atoi(getenv("NC_DSA_MMA"));
+                                if (lmma && D.dsa_nh == 4) {
+                                    k_dsa_qprep<<<nsr, 128, 0, D.st>>>(D.iq8, D.iwq, bqv + (size_t)so * d->iq.O, d->iq.O, bwv + (size_t)so * 4, 4, 4);
+                                    k_dsa_logits_mma<<<dim3((T0 + nsr - 1 + 127) / 128, (nsr + 31) / 32), 256, 0, D.st>>>(D.ilg, m->ctx, D.iq8, D.iwq, d->ik8, d->iks, T0, nsr);
+                                } else
+                                k_dsa_logits<<<dim3((T0 + nsr - 1 + 255) / 256, nsr), 256, 0, D.st>>>(D.ilg, m->ctx, bqv + (size_t)so * d->iq.O, d->iq.O, bwv + (size_t)so * D.dsa_nh, D.dsa_nh, d->ik8, d->iks, T0, D.dsa_nh);
+                                k_dsa_select<<<nsr, 1024, 0, D.st>>>(D.ilg, m->ctx, T0, D.dsa_k, D.isel, D.dsa_k, D.insel);
+                                static const int pnb = getenv("NC_DSA_PSPLIT") ? atoi(getenv("NC_DSA_PSPLIT")) : 1;   /* blocks a query: its partials few */
+                                k_attn_dmma<<<dim3(pnb, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
+                                k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 4 * pnb, m->nh * 256);
+                            }
                         }
                     } else {
                     k_kvput_b<<<nt, 256, 0, D.st>>>(d->kc, d->vc, PF.P, d->qkv.O, qd, kd, pos);
@@ -5055,7 +5161,9 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                  * (NC_PF_IQ=2: of 16, NT 2) */
                 static int pfiq = -1; if (pfiq < 0) { const char *e = getenv("NC_PF_IQ"); pfiq = e && *e ? atoi(e) : 1; }
                 const bool iqc = pfiq && B->ex && tiq_has(B->ex[0].t1) && tiq_has(B->ex[0].t2);
-                const int mtm = iqc ? (pfiq == 2 ? 16 : 32) : 64, nbat = (ent + PF.Rcap - 1) / PF.Rcap;
+                /* (items of 64 rows where a layer's experts average 64 rows or more: each weight decoded half as often;
+                 * NC_PF_IQ=3: of 32 always) */
+                const int mtm = iqc ? (pfiq == 2 ? 16 : pfiq != 3 && (size_t)ent >= (size_t)64 * m->nexp ? 64 : 32) : 64, nbat = (ent + PF.Rcap - 1) / PF.Rcap;
                 const size_t it_cap = (size_t)ent + m->nexp;
                 int *d_tok = PF.d_plan, *d_ent = d_tok + ent; int4 *d_items = (int4 *)(PF.d_plan + 2 * (size_t)((ent + 3) & ~3));
                 const uint8_t **d_gp = (const uint8_t **)(d_items + it_cap); int *d_ib = (int *)(d_gp + m->nexp);
@@ -5065,15 +5173,21 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                     const int ra = b * PF.Rcap, nrw = std::min(PF.Rcap, ent - ra), gy = (int)std::min<size_t>(it_cap, (size_t)(nrw + mtm - 1) / mtm + m->nexp);
                     GemmP p = {}; p.items = d_items; p.ib = d_ib + b; p.fast = gg_fast_env(); p.I = m->lat; p.O = m->einter; p.ep = EP_RELU2C; p.c = m->clamp; p.rbase = ra;
                     p.xq = PF.lq; p.xs = PF.ls; p.xsum = PF.lsum; p.xrow = d_tok; p.y = PF.H; p.gw = d_gp;
+                    static int pfhq = -1; if (pfhq < 0) { const char *e = getenv("NC_PF_HQ"); pfhq = !(e && *e == '0'); }
+                    const bool fq = iqc && pfiq != 2 && pfhq && m->einter % 128 == 0;   /* (NC_PF_HQ) w1's outputs made int8 in its own epilogue */
+                    if (fq) { p.yq = PF.hq; p.ys = PF.hs; p.ysum = PF.hsum; }
                     if (iqc && pfiq == 2) k_tgemm_iq<2><<<dim3((m->einter + 127) / 128, gy), 256, 0, D.st>>>(p, 0, D.gtab);
+                    else if (iqc && mtm == 64) k_tgemm_iq<8><<<dim3((m->einter + 127) / 128, gy), 256, 0, D.st>>>(p, 0, D.gtab);
                     else if (iqc) k_tgemm_iq<4><<<dim3((m->einter + 127) / 128, gy), 256, 0, D.st>>>(p, 0, D.gtab);
                     else k_tgemm_gg<64><<<dim3((m->einter + 127) / 128, gy), 256, 0, D.st>>>(p, 0, D.gtab);
                     qmark(8);
                     const int n32 = nrw * m->einter / 32;
-                    k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32 * 32, PF.hq, PF.hs, PF.hsum); qmark(9);
+                    if (!fq) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32 * 32, PF.hq, PF.hs, PF.hsum);
+                    qmark(9);
                     GemmP q = {}; q.items = d_items; q.ib = d_ib + b; q.fast = gg_fast_env(); q.I = m->einter; q.O = m->lat; q.ep = EP_STORE; q.rbase = ra;
                     q.xq = PF.hq; q.xs = PF.hs; q.xsum = PF.hsum; q.y = PF.O; q.yrow = d_ent; q.gw = d_gp;
                     if (iqc && pfiq == 2) k_tgemm_iq<2><<<dim3((m->lat + 127) / 128, gy), 256, 0, D.st>>>(q, 1, D.gtab);
+                    else if (iqc && mtm == 64) k_tgemm_iq<8><<<dim3((m->lat + 127) / 128, gy), 256, 0, D.st>>>(q, 1, D.gtab);
                     else if (iqc) k_tgemm_iq<4><<<dim3((m->lat + 127) / 128, gy), 256, 0, D.st>>>(q, 1, D.gtab);
                     else k_tgemm_gg<64><<<dim3((m->lat + 127) / 128, gy), 256, 0, D.st>>>(q, 1, D.gtab);
                     qmark(10);
@@ -5251,7 +5365,15 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 p.xq = PF.lq; p.xs = PF.ls; p.xsum = PF.lsum; p.xrow = d_tok; p.y = PF.H; p.gw = d_gp; p.gs = d_gp + m->nexp;
                 const bool rawg = (f >= 0 || D.graw) && g_pf_raw > 0;   /* (NC_GG_RAW: the slots as the file has them too) */
 #ifdef NC_HAVE_GG_GEMM
-                if (rawg) k_tgemm_gg<64><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p, 0, D.gtab);
+                /* (NC_PF_IQ) a layer of grid types on the grid kernel, as the card's plan's */
+                static int rpfiq = -1; if (rpfiq < 0) { const char *e = getenv("NC_PF_IQ"); rpfiq = e && *e ? atoi(e) : 1; }
+                const bool riq = rawg && rpfiq && B->ex && tiq_has(B->ex[0].t1) && tiq_has(B->ex[0].t2);
+                static int rpfhq = -1; if (rpfhq < 0) { const char *e = getenv("NC_PF_HQ"); rpfhq = !(e && *e == '0'); }
+                const bool rfq = riq && rpfhq && m->einter % 128 == 0 && D.gemm_tc;
+                if (rfq) { p.yq = PF.hq; p.ys = PF.hs; p.ysum = PF.hsum; }
+                if (riq && mtm == 64) k_tgemm_iq<8><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p, 0, D.gtab);
+                else if (riq) k_tgemm_iq<4><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p, 0, D.gtab);
+                else if (rawg) k_tgemm_gg<64><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p, 0, D.gtab);
                 else
 #endif
                 if (D.gemm_tc && D.gemm_db && mtm == 64) k_tgemm_tc2<64, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
@@ -5259,12 +5381,16 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 else if (D.gemm_tc) k_tgemm_tc<32, true><<<dim3((m->einter + 127) / 128, i1 - i0), 256, 0, D.st>>>(p);
                 else k_tgemm<32, true><<<dim3((m->einter + 63) / 64, i1 - i0), 256, 0, D.st>>>(p);
                 const int n32 = (rb - ra) * m->einter / 32;
+#ifdef NC_HAVE_GG_GEMM
+                if (rfq) {} else
+#endif
                 if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32 * 32, PF.hq, PF.hs, PF.hsum);
                 else k_q8p<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.H, n32, PF.hq, PF.hs, PF.hsum);
                 GemmP q = {}; q.items = d_items + i0; q.fast = gg_fast_env(); q.I = m->einter; q.O = m->lat; q.ep = EP_STORE; q.rbase = ra;
                 q.xq = PF.hq; q.xs = PF.hs; q.xsum = PF.hsum; q.y = PF.O; q.yrow = d_ent; q.gw = d_gp + 2 * m->nexp; q.gs = d_gp + 3 * m->nexp;
 #ifdef NC_HAVE_GG_GEMM
-                if (rawg) { q.gw = d_gp; k_tgemm_gg<64><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q, 1, D.gtab); }
+                if (riq) { q.gw = d_gp; if (mtm == 64) k_tgemm_iq<8><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q, 1, D.gtab); else k_tgemm_iq<4><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q, 1, D.gtab); }
+                else if (rawg) { q.gw = d_gp; k_tgemm_gg<64><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q, 1, D.gtab); }
                 else
 #endif
                 if (D.gemm_tc && D.gemm_db && mtm == 64) k_tgemm_tc2<64, true><<<dim3((m->lat + 127) / 128, i1 - i0), 256, 0, D.st>>>(q);
@@ -5362,6 +5488,12 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
     std::vector<std::pair<uint32_t, int>> all;
     for (size_t i = 0; i < n; i++) if ((every || D.use[i]) && m->b[i / m->nexp].ffn == 'E') all.push_back({D.use[i], (int)i});
     std::sort(all.begin(), all.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
+    if (D.fit) {   /* each class its own most used, as many as its slots */
+        int left[16]; for (int c = 0; c < D.ncls; c++) left[c] = D.fc_hi[c] - D.fc_nf[c];
+        size_t w = 0;
+        for (size_t i = 0; i < all.size(); i++) if (left[D.blk_cls[all[i].second / m->nexp]]-- > 0) all[w++] = all[i];
+        all.resize(w);
+    }
     if ((int)all.size() > D.nslots) all.resize(D.nslots);
     std::vector<int> pk(nbm, -1); { int c = 0; for (int i = 0; i < nbm; i++) if (m->b[i].ffn == 'E') pk[i] = c++; }   /* (packed: a block's slots) */
     if (D.packed) D.next_free = D.nslots;
@@ -5376,7 +5508,7 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
             nc_stage_one(m, X, st);
         }
         for (int i = 0; i < nb; i++) {
-            const int bi = all[b0 + i].second / m->nexp, e = all[b0 + i].second % m->nexp, sl = D.packed ? pk[bi] * m->nexp + e : D.next_free++;
+            const int bi = all[b0 + i].second / m->nexp, e = all[b0 + i].second % m->nexp, sl = D.packed ? pk[bi] * m->nexp + e : D.fit ? D.fc_nf[D.blk_cls[bi]]++ : D.next_free++;
             nc_up(slot_ptr(sl), D.stage + (size_t)i * D.up_bytes, 1, D.st);
             D.slot_layer[sl] = bi; D.slot_exp[sl] = e; D.b[bi].slot_of[e] = sl;
         }

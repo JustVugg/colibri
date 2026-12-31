@@ -86,8 +86,33 @@ __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+#if defined(NC_SW_E4M3) && !defined(NC_SW_MMA)
+/* four e4m3 bytes as two pairs of halves, exactly: the sign to bit 15, exponent and mantissa 3 bits down (bias 7 against
+ * 15: the value times 2^8 after, subnormals included) */
+__device__ __forceinline__ void nc_e4m3x4_h(uint32_t x, uint32_t &lo, uint32_t &hi) {
+    const __half2 k = __halves2half2(__float2half(256.f), __float2half(256.f));
+    const uint32_t l = ((x & 0x80u) << 8) | ((x & 0x7fu) << 7) | ((x & 0x8000u) << 16) | ((x & 0x7f00u) << 15);
+    const uint32_t y = x >> 16;
+    const uint32_t h = ((y & 0x80u) << 8) | ((y & 0x7fu) << 7) | ((y & 0x8000u) << 16) | ((y & 0x7f00u) << 15);
+    __half2 a = __hmul2(*reinterpret_cast<const __half2 *>(&l), k), b = __hmul2(*reinterpret_cast<const __half2 *>(&h), k);
+    lo = *reinterpret_cast<uint32_t *>(&a); hi = *reinterpret_cast<uint32_t *>(&b);
+}
+__device__ __forceinline__ void nc_mma_f16k16(float *c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
 __device__ __forceinline__ void mma_e4m3(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
-#ifdef NC_SW_E4M3
+#if defined(NC_SW_E4M3) && !defined(NC_SW_MMA)
+    /* (sm_80 - sm_88) two f16 products of k16: a lane's 4 bytes k 4t..4t+3 as the f16 fragment's k 2t, 2t+1 (the first
+     * pair) and 2t+8, 2t+9 (the second), in A and B alike: the same sums as the e4m3 product's, the halves exact */
+    uint32_t al[4], ah[4], bl0, bh0, bl1, bh1;
+#pragma unroll
+    for (int i = 0; i < 4; i++) nc_e4m3x4_h(a[i], al[i], ah[i]);
+    nc_e4m3x4_h(b0, bl0, bh0); nc_e4m3x4_h(b1, bl1, bh1);
+    nc_mma_f16k16(c, al[0], al[1], ah[0], ah[1], bl0, bh0);
+    nc_mma_f16k16(c, al[2], al[3], ah[2], ah[3], bl1, bh1);
+#elif defined(NC_SW_E4M3)
     /* A [16 x 32] bytes: a0 row g k 4t..4t+3, a1 row g+8, a2 row g k 4t+16.., a3 row g+8; B: b0 k 4t.., b1 k 4t+16.., column g */
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
