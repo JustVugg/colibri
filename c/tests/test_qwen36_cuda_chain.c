@@ -1662,7 +1662,9 @@ int main(int argc, char **argv) {
         for (int s = 0; s < SC; s++) q36_embed_row(&mb, tc[s], s, xb + (size_t)s * D);
         layers_forward_range(&mb, xb, SC, 0, 0, NL, 1, NULL);   /* the prompt whole, as before */
         rmsnorm_row(last, xb + (size_t)(SC - 1) * D, mb.final_norm, D, mb.c.eps);
-        if (!qt_lmhead_matmul(lb, last, D, V)) matmul_d(lb, last, &mb.lm_head, 1, D, V);
+        /* Match step_ex_control's runtime dimensions for the fake's final projection. */
+        if (!q36_qt_lmhead(&mb, lb, last, mb.c.hidden, mb.c.vocab))
+            matmul_d(lb, last, &mb.lm_head, 1, mb.c.hidden, mb.c.vocab);
         q36_logits_out(&mb.c, lb, V);
         int kv_same = ma.kv_cap == mb.kv_cap;   /* a head's rows start kv_cap rows apart (ensure_kv rounds it up from g_cap) */
         for (int h = 0; kv_same && h < KV; h++) {
