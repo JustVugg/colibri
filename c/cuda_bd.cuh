@@ -2197,13 +2197,20 @@ static int bd_gemv_i8_launch(float *y, const float *x, const bd_u32 *W, const bd
     int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
     while (nr > 1 && bd_gemv_i8_smem(T, I, nr) > smem_max) nr--;
     size_t sm = bd_gemv_i8_smem(T, I, nr);
-    if (sm > smem_max) return 0;
+    const uint4 *gq = nullptr;
+    if (sm > smem_max) {
+        /* even one row of x does not fit beside the tables: 48 KB a block on cards without an opt-in above it
+         * (Pascal), a row of 32768 inputs is 49168 bytes. x quantized once in global memory (the GQ form, the
+         * same bits as the shared copy) and the tables alone in shared memory. */
+        if ((long long)bd_tab_words(T) * 4 > (long long)smem_max || !(gq = bd_xq_quant(x, S, I, st))) return 0;   /* signed: T with no tables is 0 > smem_max (#186-D) */
+        nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
+        sm = (size_t)bd_tab_words(T) * 4;
+    }
     int lpr = bd_lpr(I), rows_b = 256 / lpr, bx = (O + rows_b - 1) / rows_b;
     if (bx > BD_GEMV_BLOCKS) bx = BD_GEMV_BLOCKS;
     dim3 g((unsigned)bx, (unsigned)((S + nr - 1) / nr));
-    const uint4 *gq = nullptr;
     const size_t block_bytes = (size_t)((O + bx - 1) / bx) * rowWords * 4;
-    if (bd_gemv_preq(I, nr, bx, block_bytes)) {
+    if (!gq && bd_gemv_preq(I, nr, bx, block_bytes)) {
         gq = bd_xq_quant(x, S, I, st);
         if (gq) sm = (size_t)bd_tab_words(T) * 4;   /* the tables alone */
     }
