@@ -1092,6 +1092,27 @@ kimi-k3-tiny-check: kimi-k3-tiny-generate kimi_k3$(EXE)
 	KIMI_K3_TINY=./kimi_k3_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
 	KIMI_K3_TINY=./kimi_k31_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
 
+# Metal regression for Kimi K3/K3.1 tiny fixtures (issue #3629). Runs the
+# numerical oracles, checkpoint/park/prefix-store harnesses and reset/copy-mode
+# checks with the real Apple Metal backend. Needs macOS/Apple GPU:
+#   make -C c kimi-k3-metal-check METAL=1
+.PHONY: kimi-k3-metal-check
+kimi-k3-metal-check: kimi-k3-tiny-generate kimi_k3$(EXE) tests/test_metal_kda_wrapper$(EXE)
+	@test "$(METAL)" = "1" || { echo "usage: make kimi-k3-metal-check METAL=1" >&2; false; }
+	K3_METAL=1 $(PYTHON) tests/test_kimi_k3_tiny.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k3_tiny
+	K3_METAL=1 $(PYTHON) tests/kimi_k31_tiny_harness.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k31_tiny
+	K3_METAL=1 $(PYTHON) tests/test_kimi_k3_ckpt.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k3_tiny
+	K3_METAL=1 $(PYTHON) tests/test_kimi_k3_ckpt.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k31_tiny
+	K3_METAL=1 $(PYTHON) tests/kimi_k3_park_harness.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k3_tiny
+	K3_METAL=1 $(PYTHON) tests/kimi_k3_park_harness.py --binary ./kimi_k3$(EXE) --fixture ./kimi_k31_tiny
+	K3_METAL=1 KIMI_K3_TINY=./kimi_k3_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
+	K3_METAL=1 KIMI_K3_TINY=./kimi_k31_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
+	K3_METAL=1 $(PYTHON) tests/kimi_k3_metal_regression.py --binary ./kimi_k3$(EXE) --k3 ./kimi_k3_tiny --k31 ./kimi_k31_tiny
+	./tests/test_metal_kda_wrapper$(EXE)
+
+tests/test_metal_kda_wrapper$(EXE): tests/test_metal_kda_wrapper.mm backend_metal.mm backend_metal.h affine_quant.h
+	$(METALXX) tests/test_metal_kda_wrapper.mm backend_metal.mm -framework Metal -framework Foundation -o $@
+
 # Kimi K3's CUDA chain (kimi_k3_cuchain.h) against the CPU on the tiny K3 and K3.1, on a machine
 # with a card: make CUDA=1 kimi-k3-cuda-chain-check
 .PHONY: kimi-k3-cuda-chain-check

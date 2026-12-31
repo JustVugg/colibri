@@ -1018,7 +1018,17 @@ static std::mutex g_wrap_cache_mu;
 static id<MTLBuffer> wrap_persistent(const void *p, size_t n) {
   std::lock_guard<std::mutex> lk(g_wrap_cache_mu);
   auto it = g_wrap_cache.find(p);
-  if (it != g_wrap_cache.end()) return it->second;
+  if (it != g_wrap_cache.end()) {
+    id<MTLBuffer> b = it->second;
+    /* Zero-copy wrappers alias p (shared storage): host writes are already
+     * visible to the GPU. A copy-mode wrapper owns its own bytes, so refresh
+     * them from the host before every step; the host is authoritative after
+     * reset/checkpoint/park/prefix-store writes and after each fused token
+     * copies the GPU state back. */
+    if (b && n > 0 && (const void *)[b contents] != p)
+      memcpy([b contents], p, n);
+    return b;
+  }
   id<MTLBuffer> b = wrap(p, n);
   if (b) g_wrap_cache[p] = b;
   return b;
@@ -1206,6 +1216,7 @@ extern "C" void coli_metal_shutdown(void) {
 #endif
   g_resset_obj=nil; g_resset_enabled=false; g_resset_dirty=false;
   g_gemv=nil; g_affine_q4=nil; g_affine_q8=nil; g_affine_width_ok=0;
+  { std::lock_guard<std::mutex> lk(g_wrap_cache_mu); g_wrap_cache.clear(); }
   g_queue=nil; g_dev=nil; g_tensor_count=g_tensor_bytes=0;
 }
 extern "C" int  coli_metal_available(void) { return g_dev != nil; }
