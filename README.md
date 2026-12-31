@@ -432,3 +432,7 @@ Apache 2.0, Copyright 2026 Vincenzo Fornaro. See [LICENSE](LICENSE) and [NOTICE]
 ## Community macOS app
 
 [Colibri for macOS](https://github.com/Satoru-ita/colibri-macos) is an independently maintained SwiftUI client for Apple Silicon Macs running macOS 26 or later. Its [releases](https://github.com/Satoru-ita/colibri-macos/releases) include the app and installation information.
+
+## Community Blood port
+
+[Colibri Blood](https://github.com/mickaelfree/colibri-blood/blob/blood/blood/README.md) is an independently maintained port for Linux x86-64. It supports a subset of GGUF models through a command-line interface and an optional GTK 4 app. The fork documents its [CUDA and Vulkan checks against llama.cpp](https://github.com/mickaelfree/colibri-blood/blob/blood/blood/KERNEL-BENCHMARKS.md).
