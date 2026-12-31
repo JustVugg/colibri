@@ -92,10 +92,11 @@ def _data_uri(image):
     return f"data:{mime};base64,{image}"
 
 
-def _openai_tool_calls(calls):
-    """Ollama's tool_calls (arguments an object) as OpenAI's (arguments a JSON string, an id)."""
+def _openai_tool_calls(calls, first=0):
+    """Ollama's tool_calls (arguments an object) as OpenAI's (arguments a JSON string, an id). `first`: how
+    many calls the conversation has before these, so that no two of its calls get the same id."""
     out = []
-    for n, call in enumerate(calls or []):
+    for n, call in enumerate(calls or [], first):
         if not isinstance(call, dict):
             raise GatewayError(400, "tool_calls must be objects")
         fn = call.get("function") or {}
@@ -107,11 +108,24 @@ def _openai_tool_calls(calls):
     return out
 
 
+def _answered_call(message, waiting):
+    """The id of the call a tool message answers. Ollama's message names the function (tool_name), and
+    some clients send the result's text alone (LangChain's): it answers the first call of that name, or
+    the first of any name, that has no result yet. `waiting`: those of the last assistant turn's calls."""
+    call_id, name = message.get("tool_call_id"), message.get("tool_name")
+    for call in waiting:
+        if call_id in (None, "", call["id"]) and name in (None, "", call["function"]["name"]):
+            if len(waiting) > 1:       # results beyond the calls stay with the last one
+                waiting.remove(call)
+            return call["id"]
+    return call_id or name or "call_0"
+
+
 def ollama_messages_to_openai(messages):
     """Ollama's messages (role, content, images, tool_calls, tool_name) as OpenAI's."""
     if not isinstance(messages, list):
         raise GatewayError(400, "messages must be an array")
-    out = []
+    out, calls, waiting = [], 0, []
     for m in messages:
         if not isinstance(m, dict):
             raise GatewayError(400, "each message must be an object")
@@ -129,15 +143,15 @@ def ollama_messages_to_openai(messages):
         else:
             msg["content"] = content
         if role == "assistant" and m.get("tool_calls"):
-            msg["tool_calls"] = _openai_tool_calls(m["tool_calls"])
+            msg["tool_calls"] = _openai_tool_calls(m["tool_calls"], calls)
+            calls += len(msg["tool_calls"])
+            waiting = list(msg["tool_calls"])
             if not content:
                 msg["content"] = None
         if role == "assistant" and m.get("thinking"):
             msg["reasoning_content"] = m["thinking"]
         if role == "tool":
-            # Ollama names the function (tool_name); OpenAI wants the call's id. The renderer
-            # pairs a tool reply with the call before it, so the id is the position's.
-            msg["tool_call_id"] = m.get("tool_call_id") or m.get("tool_name") or "call_0"
+            msg["tool_call_id"] = _answered_call(m, waiting)
         out.append(msg)
     return out
 
