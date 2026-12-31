@@ -20,6 +20,14 @@ container made once from the release by `tools/convert_nemochonk_int4.py` (60 GB
 - **Heads.** An output head of 262,144 x 3072, and an MTP block for drafts (one layer, its own
   512 experts).
 
+### Mistral 5 Flash
+
+`mistralai/NemoChonk-Flash-422B-A24B-Preview` is the same architecture, larger: 52 mixer blocks over a residual of
+5632 (40 Gated DeltaProduct of 40 heads, 12 attention of 32), 36 MoE layers of 512 experts in a latent of 1536. The engine reads from `params.json` the
+two things its release does differently: the router's bias is added to the logits, not to the sigmoid scores
+(`moe.router_bias_space` `"logit"`), and the recurrence's log decay can have a lower bound (`gdp.decay.lower_bound`).
+Its MTP head has another shape (no shortcut expert) and is not run. The converted experts are 216 GB.
+
 ## The container
 
 | tensors | as stored | the engine |

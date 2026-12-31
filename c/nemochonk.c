@@ -343,6 +343,10 @@ static void load(const char *dir) {
     jval *moe = json_get(P, "moe"), *g = json_get(P, "gdp");
     M.topk = jint(moe, "num_experts_per_tok"); M.nexp = jint(moe, "num_experts"); M.rscale = (float)jnum(moe, "routed_scale");
     M.gH = jint(g, "n_qk_heads"); M.gdk = jint(g, "qk_head_dim"); M.gdv = jint(g, "v_head_dim"); M.gnh = jint(g, "num_householder");
+    { jval *v = json_get(moe, "router_bias_space");
+      if (v && v->t == J_STR && strcmp(v->str, "score") && strcmp(v->str, "logit")) { fprintf(stderr, "nemochonk: params.json: router_bias_space %s\n", v->str); exit(1); }
+      M.rb_logit = v && v->t == J_STR && !strcmp(v->str, "logit"); }
+    { jval *dc = json_get(g, "decay"), *v = dc && dc->t == J_OBJ ? json_get(dc, "lower_bound") : NULL; M.gmin = v && v->t == J_NUM && v->num < 0 ? (float)v->num : -INFINITY; }
     M.maxf = (float)jnum(json_get(json_get(json_get(P, "residual"), "wide_residual"), "retention"), "max_forget");
     const char *pat = json_get(P, "hybrid_layer_pattern")->str;
 
@@ -502,7 +506,7 @@ static void gdp(Block *B, const float *x, float *out) {
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < H; h++) {
         float *qh = q + (size_t)h * dk; l2n(qh, dk, 1.f / sqrtf((float)dk));
-        float al = expf(-expf(B->A[h]) * softplusf(dec[h] + B->dtb[h]));
+        float al = expf(fmaxf(-expf(B->A[h]) * softplusf(dec[h] + B->dtb[h]), M.gmin));
         float *Sh = B->st + (size_t)h * dv * dk;
         for (int i = 0; i < dv * dk; i++) Sh[i] *= al;
         for (int j = 0; j < nh; j++) {
@@ -624,7 +628,7 @@ static void moe(Block *B, const float *ffn_in, const float *sc, float *out) {
     const int E = M.nexp, K = M.topk, L = M.lat, I = M.einter;
     float lg[1024], key[1024]; int ids[64]; float w[64], sum = 0;
     mm(lg, sc, &B->gate);
-    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg[e])); key[e] = lg[e] + B->bias[e]; }
+    for (int e = 0; e < E; e++) { const float s = 1.f / (1.f + expf(-lg[e])); key[e] = (M.rb_logit ? lg[e] : s) + B->bias[e]; lg[e] = s; }
     for (int k = 0; k < K; k++) {
         int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
         ids[k] = bi; w[k] = lg[bi]; sum += w[k]; key[bi] = -INFINITY;
@@ -717,6 +721,7 @@ static Mat g_mtp_lin; static float *g_mtp_ne, *g_mtp_nh, *g_mtp_n; static int g_
 static void mtp_load(void) {
     Block *B = &g_mtp;
     if (!st_has(&g_S, "mtp_linear.weight")) return;
+    if (!st_has(&g_S, "mtp_layers.0.shortcut_moe_pre_norm.weight")) { fprintf(stderr, "nemochonk: an MTP head without the shortcut (Mistral 5 Flash's): not run, no drafts\n"); return; }
     B->mixer = '*'; B->ffn = 'E';
     B->att_norm = vecf("mtp_layers.%d.attention_norm.weight", 0);
     B->wq = mat("mtp_layers.%d.attention.wq.weight", 0); B->wk = mat("mtp_layers.%d.attention.wk.weight", 0);
@@ -1405,7 +1410,7 @@ int main(int argc, char **argv) {
         const char *e = getenv("NC_PF_WARM");
         if (cuda && !(e && *e == '0') && M.ctx >= 256 && !(getenv("NC_PREFILL") && !atoi(getenv("NC_PREFILL")))) {
             const double t0 = now(); int wt[129], b[16]; float v[16];
-            for (int i = 0; i < 129; i++) wt[i] = 1000 + (i * 37) % 4096;
+            for (int i = 0; i < 129; i++) wt[i] = (1000 + (i * 37) % 4096) % M.vocab;
             nc_cuda_prefill(&M, wt, 128);
             step(cuda, wt[128], NULL, top, b, v);
             state_op(cuda, 0); M.pos = 0;
