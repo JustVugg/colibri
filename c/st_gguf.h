@@ -642,7 +642,7 @@ static gguf_ctx st_gguf_meta;
 static gguf_ctx st_gguf_head;   /* gguf.json "dspark": a draft head's own GGUF, when there is one */
 static gguf_ctx st_gguf_vis;    /* gguf.json "mmproj": Inkling-2's vision tower, when there is one */
 static gguf_ctx st_gguf_mtp;    /* gguf.json "mtp": MiMo's MTP layers' own GGUF, when there is one */
-static gguf_ctx st_gguf_eng;    /* gguf.json "engram": DeepSeek V4.1's engram table in a GGUF of its own */
+static gguf_ctx st_gguf_eng;    /* gguf.json "engram": DeepSeek V4.1's or Hy4.1's engram table in a GGUF of its own */
 static int st_gguf_active;
 
 static int st_gguf_dtype(int type) {
@@ -881,7 +881,7 @@ static int st_init_gguf(shards *S, const char *snap_dir) {
         st_gguf_index(S, T, &mt, tpath, ta, 0, &experts, &renamed, &kept);
     }
     int eng = 0;
-    if (epath[0] && arch && !strcmp(arch, "deepseek41")) {   /* the engram's table: per_layer_token_embd under the model's map */
+    if (epath[0] && arch && (!strcmp(arch, "deepseek41") || !strcmp(arch, "hy_v4_flash"))) {   /* the engram's table: per_layer_token_embd under the model's map */
         gguf_ctx *E = &st_gguf_eng;
         if (gguf_open(E, epath)) coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: %s", epath, E->err);
         const int was = S->n;

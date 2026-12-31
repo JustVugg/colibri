@@ -361,6 +361,7 @@ __device__ __forceinline__ int hy4c_att_rows(const int *st, const int *list, con
 __device__ __forceinline__ int hy4c_slot(const CcHy4Attn &p, int t) { return p.cap ? t % p.cap : t; }
 #define HY4C_TILE 16
 #define HY4C_PART 256
+#define HY4C_PART_MIN 16
 __device__ __forceinline__ float hy4c_bf(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 /* 1. the absorbed query: qa[s][h] = q's nope part through head h's Q latent rows, then its rope part */
 __global__ void __launch_bounds__(256) hy4c_absorb_k(float *qa, const float *q, const uint16_t *w, CcHy4Attn p, int r0) {
@@ -426,12 +427,12 @@ __global__ void __launch_bounds__(256) hy4c_softmax_k(float *sc, const int *st, 
     const float inv = 1.f / z;
     for (int t = threadIdx.x; t < n; t += 256) pr[t] *= inv;
 }
-/* 4. the attended latent in parts of 256 positions, each KV row read once a 64 columns */
-__global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *sc, const int *st, const int *list, const float *kv, CcHy4Attn p, int r0, int gn) {
+/* 4. the attended latent in parts of pz positions, each KV row read once a 64 columns */
+__global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *sc, const int *st, const int *list, const float *kv, CcHy4Attn p, int r0, int gn, int pz) {
     COLI_PDL_WAIT();
     const int s = blockIdx.y, z = blockIdx.z, k = blockIdx.x * 64 + (threadIdx.x & 63), hg = threadIdx.x >> 6, KR = p.K + p.R, H = p.H, K = p.K;
     int t0; const int *lst;
-    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), a = z * HY4C_PART, b = n < a + HY4C_PART ? n : a + HY4C_PART;
+    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), a = z * pz, b = n < a + pz ? n : a + pz;
     if (a >= n || k >= K) return;
     float *out = part + (size_t)z * gn * H * K;
     for (int h0 = hg * 16; h0 < H; h0 += 4 * 16) {
@@ -448,12 +449,12 @@ __global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *s
     }
 }
 /* 4b. a row's parts added in order */
-__global__ void hy4c_latent_sum_k(float *cl, const float *part, const int *st, const int *list, CcHy4Attn p, int r0, int gn) {
+__global__ void hy4c_latent_sum_k(float *cl, const float *part, const int *st, const int *list, CcHy4Attn p, int r0, int gn, int pz) {
     COLI_PDL_WAIT();
     const int s = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x, H = p.H, K = p.K;
     if (i >= H * K) return;
     int t0; const int *lst;
-    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), nz = (n + HY4C_PART - 1) / HY4C_PART;
+    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), nz = (n + pz - 1) / pz;
     const size_t at = (size_t)s * H * K + i;
     float a = nz > 0 ? part[at] : 0.f;
     for (int z = 1; z < nz; z++) a += part[(size_t)z * gn * H * K + at];
@@ -479,7 +480,7 @@ static int cc_hy4_attn(CcBuf *q, const void *w, const void *kv, const void *sink
     if (!c || !p || !q || !w || !kv || !sinks || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->G < 1 ||
         p->H < 1 || p->K < 1 || p->K > 1024 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1) return 0;
     if ((size_t)HY4C_TILE * (p->K + p->R) * sizeof(float) > 48 * 1024 || cc_hy4_attn_floats(p) * sizeof(float) > scr->bytes) return 0;
-    const int KR = p->K + p->R, nz = (p->lcap + HY4C_PART - 1) / HY4C_PART;
+    const int KR = p->K + p->R, nz0 = (p->lcap + HY4C_PART - 1) / HY4C_PART;
     const int *sp = reinterpret_cast<const int *>(fp(st)), *lp = list ? reinterpret_cast<const int *>(fp(list)) : nullptr;
     const uint16_t *wp = (const uint16_t *)w;
     const float *kvp = (const float *)kv, *snk = (const float *)sinks, *qp = fp(q);
@@ -487,15 +488,21 @@ static int cc_hy4_attn(CcBuf *q, const void *w, const void *kv, const void *sink
     for (int r0 = 0; r0 < p->S; r0 += p->G) {
         const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
         const size_t gh = (size_t)gn * p->H;
+        /* the positions a part of the latent takes: split-K as the decode attention wants it, the fewest
+         * (HY4C_PART_MIN, 16) whose parts the scratch's G rows of 256-position parts hold. One row of a
+         * decode step had 8 blocks for the card's 70 SMs (97 us a layer on an RTX PRO 4000) */
+        int pz = HY4C_PART_MIN;
+        while (pz < HY4C_PART && (size_t)((p->lcap + pz - 1) / pz) * gn > (size_t)nz0 * p->G) pz *= 2;
+        const int nz = (p->lcap + pz - 1) / pz;
         float *qa = base, *sc = qa + gh * KR, *cl = sc + gh * p->lcap, *part = cl + gh * p->K;
         coli_launch(hy4c_absorb_k, dim3((unsigned)p->H, (unsigned)gn, (unsigned)((p->K + 255) / 256)), 256, 0, c->stream, qa, qp, wp, *p, r0);
         coli_launch(hy4c_ascore_k, dim3((unsigned)((p->lcap + HY4C_TILE - 1) / HY4C_TILE), (unsigned)gn, (unsigned)((p->H + 7) / 8)), 256,
                     (size_t)HY4C_TILE * KR * sizeof(float), c->stream, sc, (const float *)qa, sp, lp, kvp, *p, r0);
         coli_launch(hy4c_softmax_k, dim3((unsigned)p->H, (unsigned)gn), 256, 0, c->stream, sc, sp, lp, snk, *p, r0);
         coli_launch(hy4c_latent_k, dim3((unsigned)((p->K + 63) / 64), (unsigned)gn, (unsigned)nz), 256, 0, c->stream,
-                    part, (const float *)sc, sp, lp, kvp, *p, r0, gn);
+                    part, (const float *)sc, sp, lp, kvp, *p, r0, gn, pz);
         coli_launch(hy4c_latent_sum_k, dim3((unsigned)((p->H * p->K + 255) / 256), (unsigned)gn), 256, 0, c->stream,
-                    cl, (const float *)part, sp, lp, *p, r0, gn);
+                    cl, (const float *)part, sp, lp, *p, r0, gn, pz);
         coli_launch(hy4c_out_k, dim3((unsigned)p->H, (unsigned)gn, (unsigned)((p->V + 63) / 64)), 256, 0, c->stream, op, (const float *)cl, wp, *p, r0);
         if (!launched(c, "hy4 attention")) return 0;
     }

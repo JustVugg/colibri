@@ -1529,6 +1529,9 @@ def chat_flavor():
 
 def detect_chat_flavor(family_id, model_dir):
     """The template a checkpoint ships, when it differs from its family's (see CHAT_FLAVOR)."""
+    if family_id == "hy4_flash" and model_dir:   # Hy4.0 / AngelSlim or the official Hy4.1 tokens: one family
+        hy4_dialect_from_model(model_dir)
+        return None
     if family_id == "inkling" and model_dir:   # Inkling-2: the model opens its own turn
         try:
             config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
@@ -5881,31 +5884,9 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
 
 # ---- Hy4-Flash (Tencent HYV4Flash) chat template, reasoning & tool-calling ----------------
 # Exact special tokens and structure from Hy4-Flash's official tokenizer_config.json Jinja template.
-HY4_HYTK = ":6124c78e"
-HY4_START = f"<｜hy_start{HY4_HYTK}｜>"
-HY4_MIDDLE = f"<｜hy_middle{HY4_HYTK}｜>"
-HY4_END = f"<｜hy_end{HY4_HYTK}｜>"
-HY4_IMAGE_START = f"<｜hy_image▁start{HY4_HYTK}｜>"
-HY4_IMAGE_PAD = f"<｜hy_image▁pad{HY4_HYTK}｜>"
-HY4_IMAGE_END = f"<｜hy_image▁end{HY4_HYTK}｜>"
-HY4_VIDEO_START = f"<｜hy_video▁start{HY4_HYTK}｜>"
-HY4_VIDEO_PAD = f"<｜hy_video▁pad{HY4_HYTK}｜>"
-HY4_VIDEO_END = f"<｜hy_video▁end{HY4_HYTK}｜>"
-HY4_THINK_OPEN = f"<think{HY4_HYTK}>"
-HY4_THINK_CLOSE = f"</think{HY4_HYTK}>"
-HY4_TOOL_CALLS_OPEN = f"<tool_calls{HY4_HYTK}>"
-HY4_TOOL_CALLS_CLOSE = f"</tool_calls{HY4_HYTK}>"
-HY4_TOOL_CALL_OPEN = f"<tool_call{HY4_HYTK}>"
-HY4_TOOL_CALL_CLOSE = f"</tool_call{HY4_HYTK}>"
-HY4_ARG_KEY_OPEN = f"<arg_key{HY4_HYTK}>"
-HY4_ARG_KEY_CLOSE = f"</arg_key{HY4_HYTK}>"
-HY4_ARG_VALUE_OPEN = f"<arg_value{HY4_HYTK}>"
-HY4_ARG_VALUE_CLOSE = f"</arg_value{HY4_HYTK}>"
-HY4_TOOL_RESPONSE_OPEN = f"<tool_response{HY4_HYTK}>"
-HY4_TOOL_RESPONSE_CLOSE = f"</tool_response{HY4_HYTK}>"
-HY4_REASONING_MODE = f"<｜reasoning_mode{HY4_HYTK}｜>"
-DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES = (HY4_END,)
-
+# The control tokens' suffix is the checkpoint's: AngelSlim's GGUFs (and Hy4.0) ':6124c78e', the
+# official tencent/Hy4.1-flash template and the builds made from it (ISTA-DASLab's GSQ-RCO GGUFs)
+# ':opensource', on the same ids (120000-120124); hy4_dialect_from_model picks it at start.
 HY4_REASONING_EFFORT_MAP = {
     "no_think": "no_think",
     "none": "no_think",
@@ -5916,16 +5897,66 @@ HY4_REASONING_EFFORT_MAP = {
     "xhigh": "max",
     "max": "max",
 }
+HY4_EFFORTS = ("no_think", "low", "high", "max")   # the levels the checkpoint's template takes
 
-_HY4_TOOL_CALL_RE = re.compile(
-    re.escape(HY4_TOOL_CALL_OPEN) + r"(.*?)" + re.escape(HY4_TOOL_CALL_CLOSE),
-    re.S,
-)
-_HY4_ARG_PAIR_RE = re.compile(
-    re.escape(HY4_ARG_KEY_OPEN) + r"(.*?)" + re.escape(HY4_ARG_KEY_CLOSE)
-    + r"\s*" + re.escape(HY4_ARG_VALUE_OPEN) + r"(.*?)" + re.escape(HY4_ARG_VALUE_CLOSE),
-    re.S,
-)
+
+def _hy4_set_tag(tag):
+    """Every Hy4 control token, its stop sequence and the tool-call patterns for suffix TAG."""
+    t = {"HY4_HYTK": tag}
+    for name, form in (("START", "<｜hy_start{}｜>"), ("MIDDLE", "<｜hy_middle{}｜>"), ("END", "<｜hy_end{}｜>"),
+                       ("IMAGE_START", "<｜hy_image▁start{}｜>"), ("IMAGE_PAD", "<｜hy_image▁pad{}｜>"),
+                       ("IMAGE_END", "<｜hy_image▁end{}｜>"), ("VIDEO_START", "<｜hy_video▁start{}｜>"),
+                       ("VIDEO_PAD", "<｜hy_video▁pad{}｜>"), ("VIDEO_END", "<｜hy_video▁end{}｜>"),
+                       ("THINK_OPEN", "<think{}>"), ("THINK_CLOSE", "</think{}>"),
+                       ("TOOL_CALLS_OPEN", "<tool_calls{}>"), ("TOOL_CALLS_CLOSE", "</tool_calls{}>"),
+                       ("TOOL_CALL_OPEN", "<tool_call{}>"), ("TOOL_CALL_CLOSE", "</tool_call{}>"),
+                       ("ARG_KEY_OPEN", "<arg_key{}>"), ("ARG_KEY_CLOSE", "</arg_key{}>"),
+                       ("ARG_VALUE_OPEN", "<arg_value{}>"), ("ARG_VALUE_CLOSE", "</arg_value{}>"),
+                       ("TOOL_RESPONSE_OPEN", "<tool_response{}>"), ("TOOL_RESPONSE_CLOSE", "</tool_response{}>"),
+                       ("REASONING_MODE", "<｜reasoning_mode{}｜>")):
+        t["HY4_" + name] = form.format(tag)
+    t["DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES"] = (t["HY4_END"],)
+    t["_HY4_TOOL_CALL_RE"] = re.compile(
+        re.escape(t["HY4_TOOL_CALL_OPEN"]) + r"(.*?)" + re.escape(t["HY4_TOOL_CALL_CLOSE"]), re.S)
+    t["_HY4_ARG_PAIR_RE"] = re.compile(
+        re.escape(t["HY4_ARG_KEY_OPEN"]) + r"(.*?)" + re.escape(t["HY4_ARG_KEY_CLOSE"])
+        + r"\s*" + re.escape(t["HY4_ARG_VALUE_OPEN"]) + r"(.*?)" + re.escape(t["HY4_ARG_VALUE_CLOSE"]), re.S)
+    globals().update(t)
+
+
+_hy4_set_tag(":6124c78e")
+
+
+def hy4_dialect_from_model(model_dir):
+    """The suffix of the checkpoint's control tokens (its tokenizer's hy_start) and the reasoning
+    levels its template takes (its `reasoning_effort not in [...]` list): the official Hy4.1
+    template takes no_think and high only, and a level it lacks is clamped to high there."""
+    global HY4_EFFORTS
+    tag, efforts = ":6124c78e", ("no_think", "low", "high", "max")
+    try:
+        tok = json.loads((Path(model_dir) / "tokenizer.json").read_text(encoding="utf-8"))
+        added = tok.get("added_tokens") if isinstance(tok, dict) else None
+        for t in added if isinstance(added, list) else ():
+            m = re.fullmatch(r"<｜hy_start(:[^｜]+)｜>", str(t.get("content", "")) if isinstance(t, dict) else "")
+            if m:
+                tag = m.group(1)
+                break
+    except (OSError, UnicodeDecodeError, TypeError, ValueError):
+        pass
+    tpl = ""
+    for name in ("chat_template.jinja", "tokenizer_config.json"):   # gguf_import puts it in the second
+        try:
+            tpl = (Path(model_dir) / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, TypeError):
+            continue
+        if "reasoning_effort not in" in tpl:
+            break
+    m = re.search(r"reasoning_effort not in \[([^\]]*)\]", tpl)
+    if m:
+        found = re.findall(r"""['"]([a-z_]+)['"]""", m.group(1))
+        efforts = tuple(e for e in ("no_think", "low", "high", "max") if e in found) or efforts
+    _hy4_set_tag(tag)
+    HY4_EFFORTS = efforts
 
 
 def _hy4_tool_to_json(tool):
@@ -6182,9 +6213,11 @@ def render_chat_hy4_flash(messages, tools=None, reasoning_effort=None, enable_th
     else:
         raise APIError(
             400,
-            f"reasoning_effort error : {reasoning_effort}, should be no_think/low/high/max",
+            f"reasoning_effort error : {reasoning_effort}, should be {'/'.join(HY4_EFFORTS)}",
             "reasoning_effort",
         )
+    if effort not in HY4_EFFORTS:   # the official Hy4.1 template: no_think and high only
+        effort = "high"
 
     active_tools = None if tool_choice == "none" else (tools or None)
     if preserved_thinking is None:
@@ -6507,12 +6540,13 @@ def parse_hy4_flash_tool_calls(reply, tools=None):
 
 class Hy4FlashStreamSplit:
     """Split Hy4-Flash's <think:6124c78e>...</think:6124c78e> reasoning markers into
-    reasoning_content and answer text without leaking partial markers across chunks."""
-    OPEN, CLOSE = HY4_THINK_OPEN, HY4_THINK_CLOSE
-    MARKERS = (HY4_THINK_OPEN, HY4_THINK_CLOSE)
+    reasoning_content and answer text without leaking partial markers across chunks (the markers
+    of the checkpoint's suffix, hy4_dialect_from_model)."""
 
     def __init__(self, on_thinking, on_text, on_thinking_end=None, initial_thinking=True,
                  track_spans=False):
+        self.OPEN, self.CLOSE = HY4_THINK_OPEN, HY4_THINK_CLOSE
+        self.MARKERS = (HY4_THINK_OPEN, HY4_THINK_CLOSE)
         self.on_thinking = on_thinking
         self.on_text = on_text
         self.on_thinking_end = on_thinking_end
