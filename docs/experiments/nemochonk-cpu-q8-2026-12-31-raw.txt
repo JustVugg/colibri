@@ -1,0 +1,28 @@
+NemoChonk-Nano-95B-A7B, container of tools/convert_nemochonk_int4.py. Ryzen 5 7600, 27 GB of RAM for WSL2, RTX 4070 12 GB.
+One process a run, the arms alternated, the page cache kept, three warm-up runs thrown away before these.
+NC_CPU_Q8=<0|1> NC_INST=1 NC_NO_USAGE_SAVE=1 ./nemochonk --model <container> --cuda --prompt "<prompt>" -n 32
+prompt: Explique en détail comment fonctionne une pompe à chaleur, puis quand l éviter.
+texte: the first 8 characters of the reply's md5
+
+NC_CPU_Q8=0 prompt 19 tok in 0.61 s, 31 steps 24.88 tok/s | 4703 hits, 4257 misses (52.5% hit), 4039 of them on the CPU, 58 promoted | texte 7e3e48b2
+NC_CPU_Q8=1 prompt 19 tok in 0.72 s, 31 steps 40.90 tok/s | 4710 hits, 4250 misses (52.6% hit), 4032 of them on the CPU, 57 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.60 s, 31 steps 19.07 tok/s | 4710 hits, 4250 misses (52.6% hit), 4033 of them on the CPU, 56 promoted | texte f8b8220c
+NC_CPU_Q8=1 prompt 19 tok in 0.69 s, 31 steps 40.60 tok/s | 4717 hits, 4243 misses (52.6% hit), 4026 of them on the CPU, 57 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 1.31 s, 31 steps 28.25 tok/s | 4710 hits, 4250 misses (52.6% hit), 4033 of them on the CPU, 56 promoted | texte f8b8220c
+NC_CPU_Q8=1 prompt 19 tok in 0.59 s, 31 steps 38.20 tok/s | 4726 hits, 4234 misses (52.7% hit), 4017 of them on the CPU, 55 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.71 s, 31 steps 26.99 tok/s | 4703 hits, 4257 misses (52.5% hit), 4038 of them on the CPU, 55 promoted | texte 7e3e48b2
+NC_CPU_Q8=1 prompt 19 tok in 1.02 s, 31 steps 37.39 tok/s | 4709 hits, 4251 misses (52.6% hit), 4033 of them on the CPU, 57 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.57 s, 31 steps 28.15 tok/s | 4710 hits, 4250 misses (52.6% hit), 4033 of them on the CPU, 56 promoted | texte f8b8220c
+NC_CPU_Q8=1 prompt 19 tok in 0.56 s, 31 steps 22.88 tok/s | 4726 hits, 4234 misses (52.7% hit), 4017 of them on the CPU, 55 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.68 s, 31 steps 28.66 tok/s | 4711 hits, 4249 misses (52.6% hit), 4032 of them on the CPU, 56 promoted | texte f8b8220c
+NC_CPU_Q8=1 prompt 19 tok in 0.63 s, 31 steps 22.16 tok/s | 4726 hits, 4234 misses (52.7% hit), 4017 of them on the CPU, 55 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.67 s, 31 steps 19.54 tok/s | 4725 hits, 4235 misses (52.7% hit), 4018 of them on the CPU, 55 promoted | texte 7e3e48b2
+NC_CPU_Q8=1 prompt 19 tok in 0.54 s, 31 steps 41.06 tok/s | 4727 hits, 4233 misses (52.8% hit), 4015 of them on the CPU, 56 promoted | texte 7e3e48b2
+NC_CPU_Q8=0 prompt 19 tok in 0.60 s, 31 steps 28.83 tok/s | 4711 hits, 4249 misses (52.6% hit), 4032 of them on the CPU, 56 promoted | texte f8b8220c
+NC_CPU_Q8=1 prompt 19 tok in 0.67 s, 31 steps 39.03 tok/s | 4710 hits, 4250 misses (52.6% hit), 4032 of them on the CPU, 57 promoted | texte 7e3e48b2
+
+One block's experts on the CPU alone (random codes, 256 experts so that they come from RAM, best of 9), ms a block:
+experts  float, one by one  int8, together
+1        0.132              0.095
+3        0.552              0.261
+6        0.833              0.471

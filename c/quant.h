@@ -1583,6 +1583,62 @@ static void mxfp4_qx(const float *x, int S, int I, int8_t *xq, float *xsc){
         }
 }
 
+/* One output of the int8 kernel: a row's codes w and scales scl on activations quantized by mxfp4_qx (I%32==0) */
+static inline float mxfp4_i8_row(const int8_t *xq, const float *xsc, const uint8_t *w, const uint8_t *scl, int I){
+    const int ng=I/32;
+#ifdef __AVX2__
+    {
+        const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+        const __m128i m4=_mm_set1_epi8(0x0F);
+        const __m256i ones=_mm256_set1_epi16(1);
+        __m256 acc=_mm256_setzero_ps();
+        for(int g=0;g<ng;g++){
+            __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+            __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+            __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+            __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+            __m256i wv=_mm256_set_m128i(n1,n0);        /* signed doubled e2m1 */
+            __m256i xv=_mm256_loadu_si256((const __m256i*)(xq+g*32));
+            /* |w| <= 12, |x| <= 127: pair sums <= 3048, no int16 overflow */
+            __m256i p=_mm256_maddubs_epi16(_mm256_sign_epi8(wv,wv),
+                                           _mm256_sign_epi8(xv,wv));
+            acc=_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p,ones)),
+                                _mm256_set1_ps(mx4_scale(scl[g])*0.5f*xsc[g]),acc);
+        }
+        return hsum256(acc);
+    }
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    {   /* the same integer sums by sdot: a group's 32 products in two dot instructions, exact in int32 */
+        static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+        const int8x16_t lut2=vld1q_s8(l2t);
+        const uint8x16_t m4=vdupq_n_u8(0x0F);
+        float a=0;
+        for(int g=0;g<ng;g++){
+            const uint8x16_t by=vld1q_u8(w+g*16);
+            const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));
+            int32x4_t d=vdotq_s32(vdupq_n_s32(0),vqtbl1q_s8(lut2,z.val[0]),vld1q_s8(xq+g*32));
+            d=vdotq_s32(d,vqtbl1q_s8(lut2,z.val[1]),vld1q_s8(xq+g*32+16));
+            a+=(float)vaddvq_s32(d)*(mx4_scale(scl[g])*0.5f*xsc[g]);
+        }
+        return a;
+    }
+#endif
+    {
+        static const int8_t l2[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+        float a=0;
+        for(int g=0;g<ng;g++){
+            const int8_t *qg=xq+g*32;
+            int32_t gi=0;
+            for(int i=0;i<32;i+=2){
+                uint8_t byte=w[(g*32+i)>>1];
+                gi+=(int32_t)l2[byte&0xF]*qg[i]+(int32_t)l2[byte>>4]*qg[i+1];
+            }
+            a+=(float)gi*(mx4_scale(scl[g])*0.5f*xsc[g]);
+        }
+        return a;
+    }
+}
+
 /* Compute su attivazioni GIA' quantizzate (xq/xsc da mxfp4_qx). Contratto: I%32==0.
  * EN: compute on pre-quantized activations. Contract: I%32==0. */
 static void matmul_mxfp4_i8_pre(float *y, const int8_t *xq, const float *xsc,
@@ -1590,67 +1646,9 @@ static void matmul_mxfp4_i8_pre(float *y, const int8_t *xq, const float *xsc,
                                 int S, int I, int O){
     int rb=I/2, ng=I/32;
     #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
-        const uint8_t *w=q4+(int64_t)o*rb;
-        const uint8_t *scl=e8s+(int64_t)o*ng;
-        for(int s=0;s<S;s++){
-            const int8_t *xr=xq+(int64_t)s*I;
-            const float *xsr=xsc+(int64_t)s*ng;
-#ifdef __AVX2__
-            {
-                const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
-                const __m128i m4=_mm_set1_epi8(0x0F);
-                const __m256i ones=_mm256_set1_epi16(1);
-                __m256 acc=_mm256_setzero_ps();
-                for(int g=0;g<ng;g++){
-                    __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
-                    __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
-                    __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
-                    __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
-                    __m256i wv=_mm256_set_m128i(n1,n0);        /* signed doubled e2m1 */
-                    __m256i xv=_mm256_loadu_si256((const __m256i*)(xr+g*32));
-                    /* |w| <= 12, |x| <= 127: pair sums <= 3048, no int16 overflow */
-                    __m256i p=_mm256_maddubs_epi16(_mm256_sign_epi8(wv,wv),
-                                                   _mm256_sign_epi8(xv,wv));
-                    acc=_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p,ones)),
-                                        _mm256_set1_ps(mx4_scale(scl[g])*0.5f*xsr[g]),acc);
-                }
-                y[(int64_t)s*O+o]=hsum256(acc);
-                continue;
-            }
-#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
-            {   /* the same integer sums by sdot: a group's 32 products in two dot instructions, exact in int32 */
-                static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
-                const int8x16_t lut2=vld1q_s8(l2t);
-                const uint8x16_t m4=vdupq_n_u8(0x0F);
-                float a=0;
-                for(int g=0;g<ng;g++){
-                    const uint8x16_t by=vld1q_u8(w+g*16);
-                    const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));
-                    int32x4_t d=vdotq_s32(vdupq_n_s32(0),vqtbl1q_s8(lut2,z.val[0]),vld1q_s8(xr+g*32));
-                    d=vdotq_s32(d,vqtbl1q_s8(lut2,z.val[1]),vld1q_s8(xr+g*32+16));
-                    a+=(float)vaddvq_s32(d)*(mx4_scale(scl[g])*0.5f*xsr[g]);
-                }
-                y[(int64_t)s*O+o]=a;
-                continue;
-            }
-#endif
-            {
-                static const int8_t l2[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
-                float a=0;
-                for(int g=0;g<ng;g++){
-                    const int8_t *qg=xr+g*32;
-                    int32_t gi=0;
-                    for(int i=0;i<32;i+=2){
-                        uint8_t byte=w[(g*32+i)>>1];
-                        gi+=(int32_t)l2[byte&0xF]*qg[i]+(int32_t)l2[byte>>4]*qg[i+1];
-                    }
-                    a+=(float)gi*(mx4_scale(scl[g])*0.5f*xsr[g]);
-                }
-                y[(int64_t)s*O+o]=a;
-            }
-        }
-    }
+    for(int o=0;o<O;o++)
+        for(int s=0;s<S;s++)
+            y[(int64_t)s*O+o]=mxfp4_i8_row(xq+(int64_t)s*I,xsc+(int64_t)s*ng,q4+(int64_t)o*rb,e8s+(int64_t)o*ng,I);
 }
 
 /* Wrapper storico: quantizza in scratch _Thread_local (niente più malloc/free

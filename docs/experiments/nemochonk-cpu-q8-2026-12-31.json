@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "hypothesis": "the CPU computes the snapshot's MXFP4 experts one at a time in float, two short parallel regions each; all of a block's experts in one region a projection, on int8 activations, raise decode throughput when the experts are in RAM",
+  "commit": "557c6ff11ebfa14f394188db16cb4efeb0af1d45",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk CUDA=1; NC_CPU_Q8=<0|1> NC_INST=1 NC_NO_USAGE_SAVE=1 ./c/nemochonk --model <container> --cuda --prompt <prompt> -n 32",
+  "prompt_hash": "3a732c8e8ea242a66518e133d34df4223c34eac6f2cf55c9e344e9bcd33f8938",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 7600, 6 cores",
+    "ram": "32 GB DDR5-6000, 27 GB for WSL2",
+    "storage": "Crucial P5 500 GB NVMe, ext4 (rw,noatime) in a VHD",
+    "os": "Debian 13.7 on WSL2, kernel 6.18.58.1, gcc 14.2.0, CUDA 13.4, NVIDIA driver 621.47, RTX 4070 12 GB, PCIe gen4 x16"
+  },
+  "warmup_runs": 3,
+  "changed_variables": [
+    "NC_CPU_Q8"
+  ],
+  "baseline": {
+    "config": {
+      "NC_CPU_Q8": 0,
+      "read_ahead_kb": 128,
+      "page_cache": "kept"
+    },
+    "samples": {
+      "tok_s": [
+        24.88,
+        19.07,
+        28.25,
+        26.99,
+        28.15,
+        28.66,
+        19.54,
+        28.83
+      ]
+    },
+    "median_tok_s": 27.57,
+    "quality": {
+      "method": "greedy text of 32 tokens: the same reply in all 8 runs of the trial and in 3 of the 8 of the baseline, whose 5 others differ from it (which experts the CPU takes varies from run to run, and its last bits are not the card's)",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-cpu-q8-2026-12-31-raw.txt",
+      "sha256": "cd0e96173ff6edb52bd6d104e9d162b56f1ea23178ea4826fcc28e1ddb129f97"
+    }
+  },
+  "trial": {
+    "config": {
+      "NC_CPU_Q8": 1,
+      "read_ahead_kb": 128,
+      "page_cache": "kept"
+    },
+    "samples": {
+      "tok_s": [
+        40.9,
+        40.6,
+        38.2,
+        37.39,
+        22.88,
+        22.16,
+        41.06,
+        39.03
+      ]
+    },
+    "median_tok_s": 38.615,
+    "quality": {
+      "method": "greedy text of 32 tokens: the same reply in all 8 runs of the trial and in 3 of the 8 of the baseline, whose 5 others differ from it (which experts the CPU takes varies from run to run, and its last bits are not the card's)",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-cpu-q8-2026-12-31-raw.txt",
+      "sha256": "cd0e96173ff6edb52bd6d104e9d162b56f1ea23178ea4826fcc28e1ddb129f97"
+    }
+  },
+  "outcome": "improvement"
+}
