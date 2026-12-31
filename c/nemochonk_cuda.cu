@@ -137,9 +137,10 @@ static struct {
      * block's experts share one), the shorter first; each class the same share of its experts, its own free mark and
      * CLOCK hand; soff / dsoff as packed's. A miss takes its class's slot, a longer class's if its own is all lent */
     int fit, ncls, *blk_cls; int fc_lo[16], fc_hi[16], fc_nf[16], fc_hand[16]; size_t fc_len[16], fit_bytes;
-    /* promotion (NC_PROMOTE=n, 8 by default: on an RTX PRO 4000, 3 promoted so often its host copies cost a 4k prompt's decode 6 %, 16 too rarely for a short one): the misses on the CPU, and an expert the CPU ran n times goes to a slot
+    /* promotion (NC_PROMOTE=n, 8 by default: on an RTX PRO 4000, 3 promoted so often its host copies cost a 4k prompt's decode 6 %, 16 too rarely for a short one; 64 on compute 7.0 behind a link under 5 GB/s): the misses on the CPU, and an expert the CPU ran n times goes to a slot
      * on the copy stream behind the step, one a layer at a time, into a slot no step used for 40 clocks; its slot is
      * the expert's once the copy is done (nc_promo_commit) */
+    double link;   /* the link as timed at load, GB/s (0: not timed, NC_GPU_SHARE set) */
     int promote; uint8_t *pring; cudaEvent_t pring_ev[4], pr_after; int pring_cur; long long promos;
     /* NC_PIN (on where the RAM has room, gg only): every expert's staged form in pinned host memory once, at load, so a
      * prompt's misses go over the link straight from it - no staging, and the host never waits for a staging buffer */
@@ -2025,7 +2026,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
           if (dv) cudaFree(dv);
           if (h) cudaFreeHost(h);
           cudaGetLastError();
-          D.gpu_share = bw > 0 ? 0.55 * std::min(1.0, bw / 20.0) : 0.55;
+          D.gpu_share = bw > 0 ? 0.55 * std::min(1.0, bw / 20.0) : 0.55; D.link = std::max(bw, 0.0);
           fprintf(stderr, "nemochonk cuda: link %.1f GB/s, the card's share of the misses %.2f, all of them while a slot is free (NC_GPU_SHARE sets it)\n", bw, D.gpu_share);
       } }
     /* NC_TAIL_SKIP=R (off by default): a missed expert routed at rank R
@@ -2191,7 +2192,14 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
         }
     }
     D.use = (uint32_t *)calloc((size_t)(m->nb + 1) * m->nexp, 4);
-    { const char *e = getenv("NC_PROMOTE"); D.promote = e ? atoi(e) : 8; }
+    /* a V100 on PCIe Gen3 x4 (3.3 GB/s, 55 % of the experts in slots) decodes 16 % faster at 64 than at 8 (9 %
+     * at 32), and slower at 3; a promotion's 3.3 MB take a millisecond of that link. Other cards and faster links weren't
+     * measured and keep 8 */
+    { const char *e = getenv("NC_PROMOTE"); int ma = 0, mi = 0;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+      cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, 0); cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, 0);
+#endif
+      D.promote = e ? atoi(e) : ma == 7 && mi == 0 && D.link > 0.0 && D.link < 5.0 ? 64 : 8; }
     if (D.promote > 0) {
         if (!getenv("NC_GPU_SHARE")) D.gpu_share = 0.0;   /* the misses the CPU's, the slots filled behind the steps */
         CK(cudaHostAlloc((void **)&D.pring, (size_t)4 * D.slot_bytes, 0));
