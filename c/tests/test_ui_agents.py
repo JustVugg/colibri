@@ -130,8 +130,10 @@ class WslFind(unittest.TestCase):
                 f.write("#!/bin/sh\n")
             os.chmod(prog, 0o755)
             script = "alias claude='~/.claude/local/claude --x'; alias codex='/nonexistent/codex'; " + agents._WSL_FIND
-            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
-                                 env={"HOME": home, "PATH": "/usr/bin:/bin"}).stdout
+            # Resolve bash first so system installations cannot take precedence over the test aliases.
+            bash = os.path.abspath(shutil.which("bash"))
+            out = subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=30,
+                                 env={"HOME": home, "PATH": home}, check=True).stdout
         self.assertIn("COLI_AGENT claude=%s\n" % prog, out)
         self.assertNotIn("COLI_AGENT codex", out)
         self.assertIn("COLI_HOME=%s\n" % home, out)
