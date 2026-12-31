@@ -5181,17 +5181,32 @@ static int xb_coop_slot(XbCtx *X, const ColiVkTensor *t, int rows, int gemm) {
  * only some projections eligible. Small verifies retain their scalar GEMV path. */
 /* qmatmul_gemm_bd.spv's pipeline for a block-format tensor (64 x 64 tiles), made on first
  * use; NULL for a type it does not decode or a width that is not whole tiles of 64 */
+/* Where qmatmul_gemm_bd.spv's shared memory does not fit (32 KiB: an RX 7600 on AMD's own driver),
+ * its experts take qmatmul_gemm_bds.spv on tiles of 64 outputs x 32 rows, rather than a GEMV that
+ * decodes each weight again for every row. COLI_VK_TIER_GEMM_BDS=32x64: the other tile, 0: the GEMVs */
+static int g_bds_tm, g_bds_tn;
+static uint32_t g_bds_shared;
+static uint32_t bds_grid(int ty) {   /* words of bdstep.glsl's grid table for ggml type ty */
+    return ty == 22 ? 2048 : ty == 17 ? 1024 : ty == 16 || ty == 21 ? 512 : ty == 18 ? 256 : 1;
+}
+/* the tile of type ty: the chosen one, or 32 x 32 where its grid leaves no room for it */
+static void bds_tile(int ty, int *tm, int *tn) {
+    *tm = g_bds_tm; *tn = g_bds_tn;
+    if ((uint32_t)(*tm + *tn) * 68u * 4u + bds_grid(ty) * 4u + 576u > g_bds_shared) *tm = *tn = 32;
+}
 static VkPipeline xb_bdg_pipe(XbCtx *X, const ColiVkTensor *t) {
     int ty = t->fmt - 100;
     if (!X->sh_mm_bd || !bd_fmt(t->fmt) || ty < 0 || ty >= 64 || t->I % 64 ||
         !(ty == 8 || ty == 10 || ty == 11 || ty == 12 || ty == 13 || ty == 14 || ty == 16 || ty == 17 || ty == 18 || ty == 19 || ty == 20 ||
-          ty == 21 || ty == 22 || ty == 23 || ty == 29 || ty == 42) ||
+          ty == 21 || ty == 22 || ty == 23 || ty == 29 || ty == 42 || (ty == 40 && g_bds_tm)) ||
         ((ty == 12 || ty == 13) && t->rowWords % 4)) return VK_NULL_HANDLE;
     if (!X->mm_bd_tried[ty]) {
         X->mm_bd_tried[ty] = 1;
-        int32_t v = ty;
-        VkSpecializationMapEntry me = {0, 0, 4};
-        VkSpecializationInfo si = {1, &me, 4, &v};
+        int tm, tn;
+        bds_tile(ty, &tm, &tn);
+        int32_t v[4] = {ty, tm, tn, (int32_t)bds_grid(ty)};   /* qmatmul_gemm_bd.spv takes the first alone */
+        VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+        VkSpecializationInfo si = {g_bds_tm ? 4u : 1u, me, sizeof v, v};
         if (!xb_pipeline(X, X->sh_mm_bd, X->pl4, &si, &X->p_mm_bd[ty])) X->p_mm_bd[ty] = VK_NULL_HANDLE;
     }
     return X->p_mm_bd[ty];
@@ -5200,7 +5215,7 @@ static VkPipeline xb_bdg_pipe(XbCtx *X, const ColiVkTensor *t) {
 #define XB_ROUTE_CGV (-2)   /* route[c]: chain_moe_gv.comp with the batch's other small experts */
 static VkPipeline xb_mm_pipeline(XbCtx *X, const ColiVkTensor *t, int rows, int slot,
                                  int *bm, int *bn, int *cooperative) {
-    if (slot == XB_ROUTE_BDG) { *bm = 64; *bn = 64; return xb_bdg_pipe(X, t); }
+    if (slot == XB_ROUTE_BDG) { if (g_bds_tm) bds_tile(t->fmt - 100, bm, bn); else *bm = *bn = 64; return xb_bdg_pipe(X, t); }
     int k = xb_coop_slot(X, t, rows, slot);
     if (k >= 0) {
         *bm = G.coop_t[k].bm; *bn = G.coop_t[k].bn; (*cooperative)++;
@@ -5725,6 +5740,17 @@ static int xb_init(XbCtx *X, int d, int D, int I, int act, float limit, float a,
         if (!X->d && !(ge && *ge == '0') && pp.limits.maxComputeSharedMemorySize >= GEMM_BD_SHARED) {
             char gm[1100]; derive_dir_file(X->spv, "qmatmul_gemm_bd.spv", gm, sizeof gm);
             X->sh_mm_bd = load_spv(X->dev, gm);
+        }
+        const char *bs = getenv("COLI_VK_TIER_GEMM_BDS");
+        if (!X->d) g_bds_tm = g_bds_tn = 0;
+        if (!X->d && !(ge && *ge == '0') && !(bs && *bs == '0') &&
+            pp.limits.maxComputeSharedMemorySize < GEMM_BD_SHARED && pp.limits.maxComputeSharedMemorySize >= 32768) {
+            int tm = bs && !strcmp(bs, "32x64") ? 32 : 64, tn = 96 - tm;
+            char gm[1100]; derive_dir_file(X->spv, "qmatmul_gemm_bds.spv", gm, sizeof gm);
+            if ((X->sh_mm_bd = load_spv(X->dev, gm))) {
+                g_bds_tm = tm; g_bds_tn = tn; g_bds_shared = pp.limits.maxComputeSharedMemorySize;
+                fprintf(stderr, "[VK] tier: block GEMM on %dx%d tiles\n", tm, tn);
+            }
         }
     }
     /* the GEMM route: the backend's tiles, and expert_act.spv beside the main shader */

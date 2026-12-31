@@ -440,9 +440,16 @@ static void blocks(void) {
                 if (r > worst) worst = r;
             }
         coli_vk_xb_stats(&x1);   /* the steps of a few rows: the chain's kernels where the device has them */
-        printf("  %-34s device %3llu of %3llu assignments, worst relative error %.2e, %llu batches on the chain's kernels\n",
-               cs[c].name, bk.dev, bk.routed, worst, x1.chain_gemv_batches - x0.chain_gemv_batches);
+        unsigned long long gemm = x1.gemm_experts - x0.gemm_experts;
+        printf("  %-34s device %3llu of %3llu assignments, worst relative error %.2e, %llu batches on the chain's kernels, "
+               "%llu experts on a GEMM\n",
+               cs[c].name, bk.dev, bk.routed, worst, x1.chain_gemv_batches - x0.chain_gemv_batches, gemm);
         CHECK(bk.dev > 0, "%s: nothing ran on the device", cs[c].name);
+        /* a prompt's rows share each decoded weight, on 32 KiB of shared memory too (qmatmul_gemm_bds.comp) */
+        const char *g0 = getenv("COLI_VK_TIER_GEMM_BD"), *g1 = getenv("COLI_VK_TIER_GEMM_BDS");
+        if ((cs[c].gu == GQ_Q4_K || cs[c].gu == GQ_IQ2_XXS || cs[c].gu == GQ_IQ2_S || cs[c].gu == GQ_IQ3_XXS) &&
+            !(g0 && *g0 == '0') && !(g1 && *g1 == '0'))
+            CHECK(gemm > 0, "%s: no expert of a prompt step took the GEMM", cs[c].name);
         CHECK(worst < 2e-3, "%s: device rows off the reference (%.3g)", cs[c].name, worst);
         vkt_shutdown(); model_free();
     }
