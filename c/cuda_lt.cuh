@@ -20,6 +20,7 @@ static struct {
     decltype(&cublasLtMatmulDescCreate) md_create;
     decltype(&cublasLtMatmulDescSetAttribute) md_set;
     decltype(&cublasLtMatrixLayoutCreate) ml_create;
+    decltype(&cublasLtMatrixLayoutDestroy) ml_destroy;
     decltype(&cublasLtMatmulPreferenceCreate) pr_create;
     decltype(&cublasLtMatmulPreferenceSetAttribute) pr_set;
     decltype(&cublasLtMatmulPreferenceDestroy) pr_destroy;
@@ -38,7 +39,7 @@ static int cc_lt_load(void) {
     CC_LT_SYM(md_set, "cublasLtMatmulDescSetAttribute"); CC_LT_SYM(ml_create, "cublasLtMatrixLayoutCreate");
     CC_LT_SYM(pr_create, "cublasLtMatmulPreferenceCreate"); CC_LT_SYM(pr_set, "cublasLtMatmulPreferenceSetAttribute");
     CC_LT_SYM(pr_destroy, "cublasLtMatmulPreferenceDestroy"); CC_LT_SYM(heur, "cublasLtMatmulAlgoGetHeuristic");
-    CC_LT_SYM(matmul, "cublasLtMatmul");
+    CC_LT_SYM(matmul, "cublasLtMatmul"); CC_LT_SYM(ml_destroy, "cublasLtMatrixLayoutDestroy");
 #undef CC_LT_SYM
     if (g_lt.create(&g_lt.lt) != CUBLAS_STATUS_SUCCESS) return 0;
     g_lt.state = 1;
