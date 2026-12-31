@@ -1260,8 +1260,10 @@ def _download_asset(release, name, folder):
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             data = response.read()
-    except (urllib.error.URLError, OSError) as error:
-        raise SetupError(f"cannot download {name}: {error}")
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            error.close()
+        raise SetupError(f"cannot download {name}: {error}") from error
     if sums.get(name):
         import hashlib
         if hashlib.sha256(data).hexdigest() != sums[name]:

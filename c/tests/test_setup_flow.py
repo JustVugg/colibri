@@ -1407,10 +1407,16 @@ class Releases(HomeTestCase):
                 extra_length = 0
                 if self.path == "/" + name:
                     body = archive
+                    if mode["value"] == "short-archive":
+                        extra_length = 30
+                    elif mode["value"] == "wrong-archive":
+                        body = b"other data"
                 elif mode["value"] == "503":
                     status, body = 503, b""
                 else:
                     text = {"valid": f"{digest}  {name}\n",
+                            "short-archive": f"{digest}  {name}\n",
+                            "wrong-archive": f"{digest}  {name}\n",
                             "missing": f"{digest}  other-archive.tar.gz\n",
                             "malformed": f"not-a-sha256  {name}\n",
                             "truncated-entry": digest[:24],
@@ -1439,6 +1445,16 @@ class Releases(HomeTestCase):
                     self.assertIn("SHA256SUMS.txt", str(caught.exception))
                     self.assertIn(name, str(caught.exception))
                     self.assertEqual(requests[before:], ["/SHA256SUMS.txt"])
+                    self.assertFalse(Path(folder, name).exists())
+            for value, message in (("short-archive", "cannot download"),
+                                   ("wrong-archive", "checksum does not match")):
+                with self.subTest(case=value):
+                    mode["value"] = value
+                    folder = os.path.join(self.tmp.name, value)
+                    with self.assertRaises(setup_flow.SetupError) as caught:
+                        setup_flow._download_asset(release, name, folder)
+                    self.assertIn(message, str(caught.exception))
+                    self.assertIn(name, str(caught.exception))
                     self.assertFalse(Path(folder, name).exists())
             for value in ("valid", "legacy"):
                 with self.subTest(case=value):
