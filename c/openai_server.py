@@ -7121,7 +7121,7 @@ def think_close():
         return HY4_THINK_CLOSE
     if ARCH == "ergo":
         return ERGO_THINK_CLOSE
-    if flavor == "mistral_large4":
+    if mistral_format():
         return ML4_THINK_CLOSE
     if flavor == "qwen38" or (ARCH == "qwen36" and flavor not in ("qwen4", "lfm3")):
         return "\n" + THINK_CLOSE + "\n\n"
