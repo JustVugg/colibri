@@ -35,13 +35,13 @@ typedef struct { uint32_t n, tg0[7], I[6], O[6], kind[6], act[6]; float clamp; }
 typedef struct { uint32_t D, nread; float eps, w0, w1, w2, r0, r1, r2, f0, f1, f2, g0, g1, g2; } NcWrrd;
 typedef struct { uint32_t D; float eps, f0, f1, f2; } NcRd;
 typedef struct { uint32_t n; float eps; uint32_t hasw; } NcRms;
-typedef struct { uint32_t dv, nh; float eps; } NcGdp;
+typedef struct { uint32_t dv, nh; float eps, gmin; } NcGdp;
 typedef struct { uint32_t T, H, hd, kd, sel; float sc; } NcAtt;
 typedef struct { uint32_t T, IH, IHD; } NcDsa;
 typedef struct { uint32_t L, I, K; float clamp; uint64_t stride; uint32_t slot[16]; float wt[16]; } NcEx;
 typedef struct { uint32_t L, I, K; float clamp; uint64_t off[16]; float wt[16]; } NcExV;
 typedef struct { uint32_t I, O, kind, S, act, add, ldy; float clamp; } NcMm;
-typedef struct { uint32_t dv, nh, S, qw, kw, vw, gw, dw, bw; float eps; } NcGdpB;
+typedef struct { uint32_t dv, nh, S, qw, kw, vw, gw, dw, bw; float eps, gmin; } NcGdpB;
 typedef struct { uint32_t pos0, Tm, H, hd, kd, sel, topk; float sc; } NcAttB;
 typedef struct { uint32_t pos0, Tm, IH, IHD; } NcDsaB;
 typedef struct { uint32_t L, I, ne; float clamp; uint32_t start[13]; uint64_t off[12]; } NcExB;
@@ -242,7 +242,7 @@ static void gdp(const NcModel *m, const Block *B, GB *G) {
     id<MTLBuffer> bs[18] = {bq, bk, bv, bgt, bdec, bbeta, G->A, G->dtb, G->onorm, G->st, by, nil,
                             G->hq, G->hk, G->hv, G->qconv, G->kconv, G->vconv};
     for (int i = 0; i < 18; i++) if (i != 11) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
-    NcGdp a = {(uint32_t)m->gdv, (uint32_t)m->gnh, m->eps};
+    NcGdp a = {(uint32_t)m->gdv, (uint32_t)m->gnh, m->eps, m->gmin};
     [e setBytes:&a length:sizeof a atIndex:11];
     [e dispatchThreadgroups:MTLSizeMake((size_t)m->gH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     PCUT("gdpc");
@@ -349,7 +349,7 @@ static int slot_victim(const int *keep, int nk) {
 static void route(const NcModel *m, const Block *B, const float *lg0, int *ids, float *w, float *sum) {
     const int E = m->nexp, K = m->topk;
     float lg[1024], key[1024]; *sum = 0;
-    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg0[e])); key[e] = lg[e] + B->bias[e]; }
+    for (int e = 0; e < E; e++) { lg[e] = 1.f / (1.f + expf(-lg0[e])); key[e] = (m->rb_logit ? lg0[e] : lg[e]) + B->bias[e]; }
     for (int k = 0; k < K; k++) {
         int bi = -1; for (int e = 0; e < E; e++) if (key[e] > -INFINITY && (bi < 0 || key[e] > key[bi])) bi = e;
         ids[k] = bi; w[k] = lg[bi]; *sum += w[k]; key[bi] = -INFINITY;
@@ -747,7 +747,7 @@ static void p_gdp(const NcModel *m, const Block *B, GB *G, int S) {
                             G->hq, G->hk, G->hv, G->qconv, G->kconv, G->vconv};
     for (int i = 0; i < 18; i++) if (i != 11) [e setBuffer:bs[i] offset:0 atIndex:(NSUInteger)i];
     NcGdpB a = {(uint32_t)m->gdv, (uint32_t)m->gnh, (uint32_t)S, (uint32_t)B->wq.O, (uint32_t)B->wk.O, (uint32_t)B->wv.O,
-                (uint32_t)B->wog.O, (uint32_t)B->wdec.O, (uint32_t)B->wbeta.O, m->eps};
+                (uint32_t)B->wog.O, (uint32_t)B->wdec.O, (uint32_t)B->wbeta.O, m->eps, m->gmin};
     [e setBytes:&a length:sizeof a atIndex:11];
     [e dispatchThreadgroups:MTLSizeMake((size_t)m->gH, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     PCUT("pgdp");

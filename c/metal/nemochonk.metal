@@ -179,7 +179,7 @@ kernel void nc_rms(device float *x [[buffer(0)]], device const float *w [[buffer
 }
 
 // the GDP mixer's argument: v's width, the Householder-like updates a head, the RMSNorm's eps
-struct NcGdp { uint dv, nh; float eps; };
+struct NcGdp { uint dv, nh; float eps, gmin; };
 
 // the GDP mixer's recurrence, a head a threadgroup of 128 (dk 128: four columns a lane): its three convolutions first
 // (their histories shifted once, by the threadgroup) into threadgroup memory, from the products' raw q, k, v; the
@@ -219,7 +219,7 @@ kernel void nc_gdpc(device const float *q [[buffer(0)]], device const float *k [
   }
   const float dx = dec[h] + dtb[h];
   const float sp = dx > 20.f ? dx : log(1.f + exp(dx));
-  const float al = exp(-exp(A[h]) * sp);
+  const float al = exp(max(-exp(A[h]) * sp, a.gmin));
   for (uint r = sg; r < dv; r += 4) {
     device float4 *row = (device float4 *)(st + ((ulong)h * dv + r) * dk) + lane;
     float4 s = *row * al;
@@ -653,7 +653,7 @@ kernel void nc_pf_rms(device float *x [[buffer(0)]], device const float *w [[buf
 
 // the GDP recurrence over S rows in order, a head a threadgroup of 128: the state's rows in registers (dv / 4 a
 // simdgroup, at most 16) from the first row to the last, each row's convolutions first (the histories shifted in order)
-struct NcGdpB { uint dv, nh, S, qw, kw, vw, gw, dw, bw; float eps; };   /* the rows' widths: q, k, v, gate, decay, beta */
+struct NcGdpB { uint dv, nh, S, qw, kw, vw, gw, dw, bw; float eps, gmin; };   /* the rows' widths: q, k, v, gate, decay, beta */
 kernel void nc_pf_gdp(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                       device const float *v [[buffer(2)]], device const float *gt [[buffer(3)]],
                       device const float *dec [[buffer(4)]], device const float *beta [[buffer(5)]],
@@ -684,7 +684,7 @@ kernel void nc_pf_gdp(device const float *q [[buffer(0)]], device const float *k
       bt[j] = 1.f / (1.f + exp(-beta[(ulong)s * a.bw + h * nh + j]));
     }
     const float dx = dec[(ulong)s * a.dw + h] + dt;
-    const float al = exp(-Ah * (dx > 20.f ? dx : log(1.f + exp(dx))));
+    const float al = exp(max(-Ah * (dx > 20.f ? dx : log(1.f + exp(dx))), a.gmin));
     for (uint i = 0; i < rows; i++) {
       const uint r = sg + 4 * i;
       float4 x = S[i] * al;
