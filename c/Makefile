@@ -4571,6 +4571,11 @@ tests/test_kv16$(EXE): tests/test_kv16.c
 tests/test_kv16_integer$(EXE): tests/test_kv16.c
 	$(CC) $(CFLAGS) -DKV16_INTEGER $< -o $@ $(LDFLAGS)
 
+# DFlash2's drafter cache as a ring of its window (dflash_cuda.h) over host stand-ins of the
+# chain's ops: the positions each query reads. No device, no CUDA objects.
+tests/test_dflash_ring$(EXE): tests/test_dflash_ring.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # Same gate, forced onto the SSE4.1 tier: overrides the host's default -march
 # so the SSE4.1 body in qgemv.h is actually exercised even on a devbox that
 # would otherwise always pick the AVX2 tier.

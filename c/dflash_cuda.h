@@ -36,6 +36,10 @@
 #define DF_MAX_B 16
 #define DF_MAX_K 32
 #define DF_MAX_RANK 512
+#ifndef DF_RING_ROWS
+#define DF_RING_ROWS 8192  /* a windowed cache's rows, at least: those past its window and a block are how far back a conversation
+                            * goes (an answer made again, its reasoning left out of the next prompt) with its whole window there */
+#endif
 #define DF_TOPK_SPLIT 64   /* a row's slices the top-k's first pass takes apart (cc_dftopk's scratch) */
 
 typedef struct {
@@ -53,6 +57,10 @@ typedef struct {
     DfLayer ly[DF_MAX_L];
     CcBuf *prm; size_t o_hn, o_norm;
     CcBuf *kc, *vc; int cap;                 /* layer l's cache at l KV cap hd: K[(h cap + t) hd + d] */
+    int window;                              /* the config's sliding window (every layer's), 0: every position */
+    int ctx;                                 /* the positions the target can hold; cap: the cache's rows, a ring of
+                                              * df_ring rows (position t in row t % cap) when shorter */
+    int lo, hi;                              /* a ring: positions [lo, len) are in it, hi the end of the rows written */
     CcBuf *feat, *cx, *cn, *ck, *cv, *ccs; int rows;   /* a chunk's tapped rows and their K/V rows */
     CcBuf *h, *n, *a, *t, *kp, *qb, *kb, *vb, *att, *g, *u, *sw, *cs, *fin, *lg, *top, *topd, *hg, *hgd, *pick, *tsc;
     CcBuf *up, *cup; int cup_rows;           /* the block's rows and angles, a chunk's angles: mapped, copied by a kernel */
@@ -154,6 +162,38 @@ static int df_qwen4_capture(DfDrafter *d, const jval *reduction, int causal, int
     d->next_layer_mix = 1;
     return 1;
 }
+/* the sliding window a config gives every layer (use_sliding_window, sliding_window, layer_types: the released
+ * DFlash2 drafters' 2048), 0 when it has none, when its layers differ, or on a backend without the ring's
+ * attention. COLI_DFLASH_WINDOW=0: none, every position the target holds */
+static int df_window(jval *cfg, int L) {
+    const char *e = getenv("COLI_DFLASH_WINDOW");
+    jval *on = json_get(cfg, "use_sliding_window"), *lt = json_get(cfg, "layer_types");
+    int w = 0;
+    if ((e && *e == '0') || !on || on->t != J_BOOL || !on->boolean || !df_cfg_int(cfg, "sliding_window", &w) || w < 1) return 0;
+    if (!lt || lt->t != J_ARR || lt->len != L) return 0;
+    for (int l = 0; l < L; l++)
+        if (lt->kids[l]->t != J_STR || strcmp(lt->kids[l]->str, "sliding_attention")) return 0;
+    return cc_attn_wr_ready() ? w : 0;
+}
+/* a windowed cache's rows, 0 without a window; the cache's rows for ctx positions */
+static int df_ring(const DfDrafter *d) {
+    if (!d->window || d->window > INT_MAX / 2) return 0;
+    return d->window + d->window / 4 + DF_MAX_B > DF_RING_ROWS ? d->window + d->window / 4 + DF_MAX_B : DF_RING_ROWS;
+}
+static int df_cap_for(const DfDrafter *d, int ctx) { const int R = df_ring(d); return R && R < ctx ? R : ctx; }
+/* the first position a query at pos reads: its window's, or the first the ring still has after the conversation went
+ * further back than its rows (a new one on the same system prompt): the window then fills again from there */
+static int df_first(const DfDrafter *d, int pos) {
+    const int f = d->window && pos >= d->window ? pos - d->window + 1 : 0;
+    return f > d->lo ? f : d->lo;
+}
+/* a ring: rows [pos0, pos0 + n) about to be written; what they leave of the positions before them. Rows written
+ * from before lo on (another conversation, an earlier position) start the count again: every row from them on is new */
+static void df_ring_wrote(DfDrafter *d, int pos0, int n) {
+    if (pos0 == 0 || pos0 < d->lo) d->lo = d->hi = pos0;
+    if (pos0 + n > d->hi) d->hi = pos0 + n;
+    if (d->hi - d->cap > d->lo) d->lo = d->hi - d->cap;
+}
 
 /* The drafter from dir for a target of width D, vocabulary V and `layers` layers whose lm_head is lm on
  * device dev; mask_row(ctx, id, out) gives the target's embedding of a token. qwen4_layers: the target's
@@ -191,6 +231,7 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
     jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
     int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
     if (ok) ok = df_qwen4_capture(d, json_get(dc, "target_hidden_reduction"), cfg_causal, qwen4_layers);
+    d->window = ok ? df_window(cfg, d->L) : 0;
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||
@@ -292,8 +333,9 @@ static int df_tap_index(const DfDrafter *d, int layer) {
     return -1;
 }
 /* room for a chunk of rows tapped rows, and the cache for cap positions (kept when it grows) */
-static int df_reserve(DfDrafter *d, int rows, int cap) {
+static int df_reserve(DfDrafter *d, int rows, int ctx) {
     if (!d->on) return 0;
+    const int cap = df_cap_for(d, ctx);   /* it grows up to the ring's rows and stays there: a copy finds no wrapped rows */
     const size_t D = (size_t)d->D, kvo = (size_t)d->KV * d->hd;
     if (rows > d->rows) {
         if (!df_res(&d->feat, (size_t)rows * d->nt * D, CC_DEV) || !df_res(&d->cx, (size_t)rows * D, CC_DEV) ||
@@ -305,19 +347,22 @@ static int df_reserve(DfDrafter *d, int rows, int cap) {
         size_t per = (size_t)d->L * kvo;
         CcBuf *kc = NULL, *vc = NULL;
         if (!df_res(&kc, per * cap, CC_DEV) || !df_res(&vc, per * cap, CC_DEV)) { cc_free(kc); cc_free(vc); return 0; }
-        int ok = 1;
-        if (d->cap && d->len) {   /* the rows so far, at the new stride */
-            ok = cc_begin();
+        const int old = d->cap && d->len;
+        int ok = !(old || d->window) || cc_begin();
+        /* the tensor cores' attention reads whole blocks of keys and masks the window's outside: rows never written there */
+        if (d->window) ok = ok && cc_zero(kc, 0, per * cap) && cc_zero(vc, 0, per * cap);
+        if (old) {   /* the rows so far, at the new stride */
             for (int l = 0; ok && l < d->L; l++)
                 for (int h = 0; ok && h < d->KV; h++) {
                     size_t dst = ((size_t)l * d->KV + h) * cap * d->hd, src = ((size_t)l * d->KV + h) * d->cap * d->hd;
                     ok = cc_copy(kc, dst, d->kc, src, (size_t)d->len * d->hd) && cc_copy(vc, dst, d->vc, src, (size_t)d->len * d->hd);
                 }
-            ok = ok && cc_submit(1);
         }
+        if (old || d->window) ok = ok && cc_submit(1);
         if (!ok) { cc_free(kc); cc_free(vc); d->len = 0; return 0; }
         cc_free(d->kc); cc_free(d->vc); d->kc = kc; d->vc = vc; d->cap = cap;
     }
+    if (ctx > d->ctx) d->ctx = ctx;
     return 1;
 }
 /* in the engine's open frame: rows s < n of x (x_off + s x_row, C streams of D: their sum) are the
@@ -338,12 +383,12 @@ static void df_angles(const DfDrafter *d, int pos0, int n, float *cs) {
 }
 /* rows (n, at positions pos0..) of a layer's K and V scratch into its cache */
 static int df_store(DfDrafter *d, int l, CcBuf *k, CcBuf *v, int n, int pos0) {
-    const int KV = d->KV, hd = d->hd, tot = n * KV;
+    const int KV = d->KV, hd = d->hd, s0 = n > d->cap ? n - d->cap : 0, m = n - s0, tot = m * KV;   /* a ring: a long chunk's last rows */
     CcRegion stk[128];
     CcRegion *rg = tot <= 128 ? stk : (CcRegion *)malloc(sizeof *rg * (size_t)tot);
     if (!rg) return 0;
-    for (int s = 0; s < n; s++) for (int h = 0; h < KV; h++)
-        rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + pos0 + s) * hd, ((size_t)s * KV + h) * hd, (size_t)hd};
+    for (int s = 0; s < m; s++) for (int h = 0; h < KV; h++)
+        rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + (pos0 + s0 + s) % d->cap) * hd, ((size_t)(s0 + s) * KV + h) * hd, (size_t)hd};
     int ok = cc_copy_regions(d->kc, k, rg, tot) && cc_copy_regions(d->vc, v, rg, tot);
     if (rg != stk) free(rg);
     return ok;
@@ -359,12 +404,13 @@ static int df_rope(CcBuf *x, CcBuf *cs, int rows, int heads, int hd) {
 /* in the engine's open frame, after df_tap of every target layer: the n tapped rows' keys and values
  * in each layer's cache at positions pos0.. */
 static int df_ctx(DfDrafter *d, int n, int pos0) {
-    if (!d->on || n < 1 || n > d->rows || pos0 + n > d->cap) return 0;
+    if (!d->on || n < 1 || n > d->rows || pos0 + n > d->ctx) return 0;
     double t0 = now_s();
     /* the angles through mapped memory and a kernel's copy: a write (cudaMemcpyAsync) waits on the copy
      * engine behind the experts a chain promotes (cuda_chain.cu's cc_copy_k) */
     if (n > d->cup_rows) { if (!df_res(&d->cup, (size_t)n * d->hd, CC_UP)) return 0; d->cup_rows = n; }
     df_angles(d, pos0, n, (float *)cc_ptr(d->cup));
+    df_ring_wrote(d, pos0, n);
     int ok = cc_copy(d->ccs, 0, d->cup, 0, (size_t)n * d->hd) &&
              cc_matmul(d->fc, d->feat, 0, d->cx, 0, n) && df_norm(d, d->cx, 0, n, d->D, 1, d->o_hn, d->cn, 0);
     for (int l = 0; ok && l < d->L; l++) {
@@ -386,7 +432,7 @@ static void df_note(DfDrafter *d, const int *ids, int S, int pos_base, const int
     if (!d->on) return;
     const int ran = d->fed == S;
     d->fed = 0;
-    int ok = ran && pos_base + S <= d->cap &&
+    int ok = ran && pos_base + S <= d->ctx &&
              (pos_base == 0 || (pos_base <= d->len && fed && fed_len >= pos_base && !memcmp(d->ids, fed, (size_t)pos_base * sizeof(int))));
     if (ok && pos_base + S > d->ids_cap) {
         int c = d->ids_cap ? d->ids_cap : 1024;
@@ -399,7 +445,9 @@ static void df_note(DfDrafter *d, const int *ids, int S, int pos_base, const int
     d->len = pos_base + S;
 }
 /* whether a block can follow the token about to be fed at pos */
-static int df_ready(const DfDrafter *d, int pos) { return d->on && pos >= 1 && d->len >= pos && pos + d->bs <= d->cap; }
+static int df_ready(const DfDrafter *d, int pos) {
+    return d->on && pos >= 1 && d->len >= pos && pos + d->bs <= d->ctx && d->lo < pos;   /* some row before it */
+}
 
 static inline float df_bf16(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
 
@@ -432,6 +480,12 @@ static int df_select_one(const DfDrafter *d, const float *v, const float *gt, in
     return id;
 }
 
+/* the block's queries over the cache: every position before them, or win of them over the ring */
+static int df_attn(DfDrafter *d, const CcAttn *a, int win) {
+    if (!d->window) return cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, a);
+    CcAttnW w = {*a, win, 0, 0};
+    return cc_attn_wr(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &w, d->cap == df_ring(d) ? d->cap : 0);
+}
 /* The block after tok (about to be fed at pos, its embedding emb): up to kmax drafts into out, their
  * probabilities among the position's candidates into prob. One frame, waited for. 0: none. */
 static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, int *out, float *prob) {
@@ -440,6 +494,7 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     const int B = d->bs, D = d->D, hd = d->hd, H = d->H, KV = d->KV, qo = H * hd, I = d->I, V = d->V, K = d->topk, G = d->G;
     const int R = kmax < B - 1 ? kmax : B - 1;
     const int Bf = d->causal ? (R + 1) : B;
+    df_ring_wrote(d, pos, Bf);
     float *rows = (float *)cc_ptr(d->up), *cs = rows + (size_t)Bf * D;   /* mapped: a kernel copies them (see df_ctx) */
     memcpy(rows, emb, (size_t)D * sizeof(float));
     for (int r = 1; r < Bf; r++) memcpy(rows + (size_t)r * D, d->mask_row, (size_t)D * sizeof(float));
@@ -460,10 +515,12 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
              cc_matmul(y->q, d->a, 0, d->qb, 0, Bf) && cc_matmul(y->k, d->a, 0, d->kb, 0, Bf) && cc_matmul(y->v, d->a, 0, d->vb, 0, Bf) &&
              df_norm(d, d->qb, 0, Bf, hd, H, y->o_qn, d->qb, 0) && df_norm(d, d->kb, 0, Bf, hd, KV, y->o_kn, d->kb, 0) &&
              df_rope(d->qb, d->cs, Bf, H, hd) && df_rope(d->kb, d->cs, Bf, KV, hd) && df_store(d, l, d->kb, d->vb, Bf, pos);
-        if (d->causal) ok = ok && cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &at);
+        const int all = d->window + Bf, kept = d->lo ? pos + Bf - d->lo : all;   /* what a query at the block's end can read */
+        if (d->causal) ok = ok && df_attn(d, &at, kept - Bf + 1 < d->window ? kept - Bf + 1 : d->window);
         else for (int r = 0; ok && r < Bf; r++) {   /* every row sees the whole block: one query at the block's end */
             CcAttn a1 = at; a1.q_off = r * qo; a1.o_off = r * qo;
-            ok = cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &a1);
+            const int win = d->window + Bf - 1 - r;   /* a window from its own position back */
+            ok = df_attn(d, &a1, win < kept ? win : kept);
         }
         ok = ok && cc_matmul(y->o, d->att, 0, d->t, 0, Bf) && cc_dfconv(d->t, d->kp, d->prm, d->a, &post) &&
              cc_ew(d->h, d->h, d->a, NULL, NULL, &add);
@@ -500,32 +557,43 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     d->blocks++; d->ms += (now_s() - t0) * 1e3;
     return k;
 }
-/* The cache's rows [0, n) on the host, every layer's K and V, head by head: a prefix store checkpoint's, so a
+/* The cache's rows [lo, n) on the host, every layer's K and V, head by head: a prefix store checkpoint's, so a
  * conversation the target takes from the store drafts from its first step instead of standing down until a
- * prompt from position 0 (#3442). The rows are the drafter's own: kept only while they are ids[0, n)'s. */
-typedef struct { int n, L, KV, hd; float *k, *v; } DfRows;
+ * prompt from position 0 (#3442). lo is 0, or with a window the first position a block at n reads. The rows are
+ * the drafter's own: kept only while they are ids[0, n)'s. */
+typedef struct { int n, lo, L, KV, hd; float *k, *v; } DfRows;
 static void df_rows_free(DfRows *r) { free(r->k); free(r->v); memset(r, 0, sizeof *r); }
-static size_t df_rows_bytes(const DfRows *r) { return r->k ? 2 * (size_t)r->n * r->L * r->KV * r->hd * sizeof(float) : 0; }
-/* rows [0, n) into r when the cache holds them as ids[0, n)'s; 0 (r empty) otherwise */
+static size_t df_rows_bytes(const DfRows *r) { return r->k ? 2 * (size_t)(r->n - r->lo) * r->L * r->KV * r->hd * sizeof(float) : 0; }
+/* positions [lo, n) of layer and head lh between the cache and the host's k and v, a wrapped ring's in two runs */
+static int df_rows_move(DfDrafter *d, int lh, int lo, int n, float *k, float *v, int load) {
+    int ok = 1;
+    for (int p = lo; ok && p < n;) {
+        const int at = p % d->cap, m = n - p < d->cap - at ? n - p : d->cap - at;
+        const size_t c = ((size_t)lh * d->cap + at) * d->hd, h = (size_t)(p - lo) * d->hd, b = (size_t)m * d->hd * sizeof(float);
+        ok = load ? cc_write(d->kc, c, k + h, b) && cc_write(d->vc, c, v + h, b) : cc_read(d->kc, c, k + h, b) && cc_read(d->vc, c, v + h, b);
+        p += m;
+    }
+    return ok;
+}
+/* rows [lo, n) into r when the cache holds them as ids[0, n)'s; 0 (r empty) otherwise */
 static int df_rows_save(DfDrafter *d, const int *ids, int n, DfRows *r) {
     memset(r, 0, sizeof *r);
-    if (!d->on || n < 1 || !ids || d->len < n || n > d->cap || memcmp(d->ids, ids, (size_t)n * sizeof(int))) return 0;
-    const size_t per = (size_t)n * d->hd, all = (size_t)d->L * d->KV * per;
+    if (!d->on || n < 1 || !ids || d->len < n || n > d->ctx || memcmp(d->ids, ids, (size_t)n * sizeof(int))) return 0;
+    const int lo = df_first(d, n);
+    if (lo >= n) return 0;
+    const size_t per = (size_t)(n - lo) * d->hd, all = (size_t)d->L * d->KV * per;
     r->k = (float *)malloc(all * sizeof(float)); r->v = (float *)malloc(all * sizeof(float));
     int ok = r->k && r->v;
-    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
-        const size_t src = (size_t)lh * d->cap * d->hd;
-        ok = cc_read(d->kc, src, r->k + (size_t)lh * per, per * sizeof(float)) &&
-             cc_read(d->vc, src, r->v + (size_t)lh * per, per * sizeof(float));
-    }
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) ok = df_rows_move(d, lh, lo, n, r->k + (size_t)lh * per, r->v + (size_t)lh * per, 0);
     if (!ok) { df_rows_free(r); return 0; }
-    r->n = n; r->L = d->L; r->KV = d->KV; r->hd = d->hd;
+    r->n = n; r->lo = lo; r->L = d->L; r->KV = d->KV; r->hd = d->hd;
     return 1;
 }
 /* r's rows back into the cache as ids[0, r->n)'s: the next forward from r->n finds them its own (df_note).
  * 0 when r has none or another drafter's shape; a failed write leaves the cache empty. */
 static int df_rows_load(DfDrafter *d, const DfRows *r, const int *ids) {
-    if (!d->on || !r->k || !ids || r->L != d->L || r->KV != d->KV || r->hd != d->hd || r->n < 1 || r->n > d->cap) return 0;
+    if (!d->on || !r->k || !ids || r->L != d->L || r->KV != d->KV || r->hd != d->hd || r->n < 1 || r->n > d->ctx ||
+        r->n - r->lo > d->cap || (!d->window && r->lo)) return 0;
     if (r->n > d->ids_cap) {
         int c = d->ids_cap ? d->ids_cap : 1024;
         while (c < r->n) c *= 2;
@@ -533,17 +601,13 @@ static int df_rows_load(DfDrafter *d, const DfRows *r, const int *ids) {
         if (!t) return 0;
         d->ids = t; d->ids_cap = c;
     }
-    const size_t per = (size_t)r->n * d->hd;
+    const size_t per = (size_t)(r->n - r->lo) * d->hd;
     int ok = cc_begin();
-    for (int lh = 0; ok && lh < d->L * d->KV; lh++) {
-        const size_t dst = (size_t)lh * d->cap * d->hd;
-        ok = cc_write(d->kc, dst, r->k + (size_t)lh * per, per * sizeof(float)) &&
-             cc_write(d->vc, dst, r->v + (size_t)lh * per, per * sizeof(float));
-    }
+    for (int lh = 0; ok && lh < d->L * d->KV; lh++) ok = df_rows_move(d, lh, r->lo, r->n, r->k + (size_t)lh * per, r->v + (size_t)lh * per, 1);
     ok = cc_submit(1) && ok;
     if (!ok) { d->len = 0; return 0; }
     memcpy(d->ids, ids, (size_t)r->n * sizeof(int));
-    d->len = r->n; d->fed = 0;
+    d->len = r->n; d->fed = 0; d->lo = r->lo; d->hi = r->n;
     return 1;
 }
 static void df_report(const DfDrafter *d) {

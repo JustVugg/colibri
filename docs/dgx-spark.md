@@ -53,8 +53,8 @@ On a GB10 they are the same memory, so with automatic budgets:
   them (its trunk on the card, the arena's rounding, a prompt chunk's slots:
   `card_extra_bytes`); cut at the experts' own size, 550 of Qwen3-Coder-30B UD-Q3_K_XL's
   6,144 experts stayed on the CPU;
-- a DFlash2 drafter (its weights, its context cache for the whole window, a prompt
-  segment's rows) and the prefix store's budget come out of the pool before the tier
+- a DFlash2 drafter (its weights, its context cache, a ring of 8,192 positions where it
+  has a sliding window, a prompt segment's rows) and the prefix store's budget come out of the pool before the tier
   is sized; qwen38's CUDA chain keeps no page-locked host pool there (the card reads the
   RAM cache where it is, and a pool was a second copy of those experts), and stops the
   RAM caches from growing at the system's share;

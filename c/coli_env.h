@@ -441,6 +441,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_DFLASH", CE_STR, CE_QWEN | CE_QWEN38 | CE_HY4, 0, NULL},
     {"COLI_DFLASH_CAUSAL", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_DFLASH_SELECT", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_DFLASH_WINDOW", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_DFLY_K", CE_INT, CE_HY4, 0, NULL},
     {"COLI_DISKCLASS_WINDOW",            CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_DISK_WEIGHTS",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_QWEN38, 0, NULL},
