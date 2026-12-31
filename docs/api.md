@@ -338,6 +338,18 @@ Protocol support does not guarantee that every quantized model emits valid
 tool syntax; `COLI_TOOL_SALVAGE=1` is an opt-in recovery path for malformed GLM
 int4 tool calls. DeepSeek V4 uses its strict native DSML parser instead.
 
+If Qwen returns literal `<tool_call>` blocks in an OpenAI chat reply, check
+the server log for `[api] qwen tool call to ... not taken:`. Compare the
+function name and arguments with the `tools` sent in that request. For
+example, if a tool requires a non-nullable `path` and the model omits it,
+the block stays in `message.content`. A valid block in the same reply can
+still appear in `message.tool_calls`. For streaming replies, look in
+`choices[].delta.content` and `choices[].delta.tool_calls`. Dispatch only
+structured calls and treat the remaining XML as text.
+
+If the log says `qwen tool markers present but no call parsed`, check
+whether generation stopped before the closing tag.
+
 A parameter the schema declares as an `array` or an `object` is sometimes written
 the way Python prints it rather than as JSON: `[7, 'x,y', None]`, a trailing comma.
 Every call form reads such text as a Python literal, with JSON's `null`, `true` and
