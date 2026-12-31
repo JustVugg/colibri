@@ -71,6 +71,11 @@ namespace {
 #define CC_STAGE_N 32      /* cc_write's staging slots in flight */
 /* the context's events, SYCL objects: made with the context (new), not in the static table */
 struct CcSync {
+    /* One incoming copy per device in a two-card Qwen38 frame. The
+     * receiving stream consumes this ticket exactly once, in peer_after. */
+    sycl::event incoming;
+    CcBuf *incoming_flag = nullptr;
+    bool incoming_complete = false;  /* a submitted prefix only needs draining */
     sycl::event ev;                       /* the frame's end (cc_submit) */
     sycl::event ev_fetched, ev_free;      /* staging (cc_fetch): the copies' and the buffer's last reader's */
     sycl::event up_ev[CC_UP_MARKS];       /* host_up: the copies' marks, a ring on the copy queue */
@@ -2364,6 +2369,14 @@ static void cc_free(CcBuf *b) {
         if (!c->lost && c->pend_norm) (void)cc_flush_norm(c);   /* a head norm left for a rope may read it */
         /* the frames that may read it, and the copies that may write it */
         if (!c->lost && cc_try(c, "free", [&] {
+            // A step can end between a peer copy and the receiving queue's wait.
+            if (c->sy->incoming_flag) {
+                c->sy->incoming.wait_and_throw();
+                if (b == c->sy->incoming_flag) {
+                    c->sy->incoming_flag = nullptr;
+                    c->sy->incoming_complete = false;
+                }
+            }
             c->stream->wait_and_throw();
             if (coli_sycl_usable(c->device)) c->cs->wait_and_throw();
         })) {
@@ -4519,8 +4532,52 @@ static unsigned *cc_peer_count(CcCtx *c) {
     if (!p || !cc_try(c, "peer count", [&] { c->stream->memset(p, 0, 64); })) { cc_release(c, p); return nullptr; }
     return c->peer_cnt = p;
 }
+/* The peer-copy ABI uses value 0, word 0 and a null error argument
+ * for Qwen38. Qwen36's sequenced stores and bounded waits stay separate.
+ * Producer and receiver have in-order queues in the same context. Copy
+ * after the receiver's earlier uses (including zero-fill), on the source
+ * queue so it cannot reuse a row too soon. The receiving queue can run
+ * independent work until the corresponding peer_after. */
+static int cc_peer_rows(CcCtx *c, const CcPeerSeg *seg, int n, CcBuf *flag) {
+    if (!c || !seg || n < 1 || n > CC_PEER_SEGS || !flag || flag->kind != CC_DEV ||
+        flag->bytes < 4 || flag->owner != flag->dev || !coli_sycl_peer_pair(c->device, flag->dev)) return 0;
+    CcCtx *dst = ctx_of(flag->dev);
+    if (!dst || !dst->up || dst->lost || dst->sy->incoming_flag || cc_async_lost(dst, "peer rows")) return 0;
+    for (int i = 0; i < n; ++i) {
+        const auto &s = seg[i];
+        if (!s.src || !s.dst || !s.n || s.src->kind != CC_DEV || s.dst->kind != CC_DEV ||
+            s.src->dev != c->device || s.dst->dev != dst->device ||
+            s.src->owner != c->device || s.dst->owner != dst->device ||
+            s.soff > s.src->bytes / 4 || s.n > s.src->bytes / 4 - s.soff ||
+            s.doff > s.dst->bytes / 4 || s.n > s.dst->bytes / 4 - s.doff) return 0;
+    }
+    dst->sy->incoming_complete = false;
+    if (!cc_try(c, "peer rows", [&] {
+            auto ready = dst->stream->ext_oneapi_submit_barrier();
+            for (int i = 0; i < n; ++i) {
+                const auto &s = seg[i];
+                auto done = c->stream->memcpy(s.dst->d + s.doff, s.src->d + s.soff, s.n * 4, ready);
+                dst->sy->incoming = done;
+                dst->sy->incoming_flag = flag;
+                coli_sycl_fprof_ev(done);
+            }
+        })) return 0;
+    dst->sy->incoming_complete = launched(c, "peer rows");
+    return dst->sy->incoming_complete;
+}
+static int cc_peer_after_rows(CcCtx *c, CcBuf *flag) {
+    if (!c || !flag || c->sy->incoming_flag != flag || !c->sy->incoming_complete) return 0;
+    if (!cc_try(c, "peer after rows", [&] {
+            coli_sycl_fprof_ev(c->stream->ext_oneapi_submit_barrier({c->sy->incoming}));
+        })) return 0;
+    c->sy->incoming_flag = nullptr;
+    c->sy->incoming_complete = false;
+    return launched(c, "peer after rows");
+}
+
 static int cc_peer_put(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, unsigned v) {
     CcCtx *c = live();
+    if (!v) return !word && cc_peer_rows(c, seg, n, flag);
     if (!c || (n && !seg) || n < 0 || n > CC_PEER_SEGS || !cc_peer_buf(c, flag) || (word + 1) * 4 > flag->bytes) return 0;
     CcPeerK k = {};
     for (int i = 0; i < n; i++) {
@@ -4548,6 +4605,7 @@ static int cc_peer_put(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, un
 }
 static int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err) {
     CcCtx *c = live();
+    if (!v) return !err && !word && cc_peer_after_rows(c, flag);
     if (!c || !flag || flag->kind != CC_DEV || flag->dev != c->device || (word + 1) * 4 > flag->bytes ||
         !err || err->kind != CC_DOWN || err->bytes < 4) return 0;
     unsigned *f = (unsigned *)flag->d + word, *e = (unsigned *)err->d;
@@ -4559,6 +4617,37 @@ static int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err) {
             })); })) return 0;
     return launched(c, "peer wait");
 }
+/* Parts 1 leaves S*K intermediate rows, then S*K down rows. Copy
+ * only the latter for remote slots. The ordinary parts 2 kernel still
+ * applies the weights and sums all cards' slots in the original order. */
+static int cc_moe_merge(CcBuf *tab, CcBuf *ids, CcBuf *rem, CcBuf *hid, const CcMoe *p) {
+    CcCtx *c = live();
+    const auto mine = [c](const CcBuf *b) {
+        return b && b->d && b->kind == CC_DEV && b->dev == c->device && b->owner == c->device;
+    };
+    if (!c || !p || p->parts != 2 || p->lay_S || p->lay_s0 || p->S < 1 || p->S > CC_MOE_FRAME_ROWS ||
+        p->K < 1 || p->K > 32 || p->D < 1 || p->D > CC_MOE_DIM_MAX || p->I < 1 || p->I > CC_MOE_DIM_MAX ||
+        p->E < 1 || p->E > CC_ROUTE_EMAX || p->i_off < 0 || p->t_off < 0 || p->i_row < p->K ||
+        !mine(tab) || !mine(ids) || !mine(rem) || !mine(hid) || rem == hid || ids == hid || tab == hid) return 0;
+    const size_t slots = (size_t)p->S * p->K, words = slots * p->D;
+    if (slots * p->I + words > hid->bytes / 4 || words > rem->bytes / 4 ||
+        (size_t)p->t_off + p->E > tab->bytes / sizeof(CcExpert) ||
+        (size_t)p->i_off + (size_t)(p->S - 1) * p->i_row + p->K > ids->bytes / 4) return 0;
+    const auto *experts = (const CcExpert *)tab->d + p->t_off;
+    const auto *routes = (const int *)ids->d + p->i_off;
+    const auto *src = (const unsigned *)rem->d;
+    auto *dst = (unsigned *)hid->d + slots * p->I;
+    const int E = p->E, K = p->K, D = p->D, stride = p->i_row;
+    if (!cc_try(c, "moe merge", [&] {
+            coli_sycl_fprof_ev(c->stream->parallel_for(sycl::range<1>(words), [=](sycl::id<1> id) {
+                const size_t j = id[0] / D;
+                const int e = routes[(j / K) * stride + j % K];
+                if (e >= 0 && e < E && experts[e].g) dst[id[0]] = src[id[0]];
+            }));
+        })) return 0;
+    return launched(c, "moe merge");
+}
+
 struct CcMoePutK { const CcExpert *tab; const int *ids; const unsigned *src; unsigned *dst; unsigned *f; unsigned v;
                    int S, K, D, E, t_off, i_off, i_row; unsigned long long dn; };
 static void cc_moe_put_k(const CcMoePutK &k, sycl::nd_item<1> it) {
@@ -4754,6 +4843,7 @@ static constexpr ColiCudaChainOps sycl_chain_ops() {
     ops.peer_wait = cc_peer_wait;
     ops.moe_put = cc_moe_put;
     ops.moe_join = cc_moe_join;
+    ops.moe_merge = cc_moe_merge;
     ops.host_eval = cc_host_eval;
     ops.eval_misses = cc_eval_misses;
     return ops;

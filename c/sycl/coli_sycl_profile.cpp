@@ -517,6 +517,15 @@ void coli_sycl_close(void) {
 int coli_sycl_is_open(int device) {
     return device >= 0 && device < COLI_CUDA_MAX_DEVICES && g_dev[device] != nullptr;
 }
+extern "C" int coli_sycl_peer_pair(int a, int b) {
+    return a != b && g_nopen == 2 && g_peer_open && coli_sycl_is_open(a) && coli_sycl_is_open(b) &&
+           g_dev[a]->ctx == g_dev[b]->ctx && g_dev[a]->dev != g_dev[b]->dev;
+}
+extern "C" int coli_sycl_q38_split_pair(int a, int b) {
+    /* The tier already checked both reads. Without this aspect, mem_info
+     * only subtracts our own bookings and misses other processes. */
+    return coli_sycl_peer_pair(a, b) && g_dev[a]->free_query && g_dev[b]->free_query;
+}
 static Dev &dev_of(int device, const char *what) {
     if (!coli_sycl_is_open(device)) {
         std::fprintf(stderr, "[SYCL] %s: device %d is not open\n", what, device);

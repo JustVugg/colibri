@@ -1510,7 +1510,9 @@ static inline int cc_moe_put(CcBuf *tab, CcBuf *ids, CcBuf *hid, CcBuf *dst, con
     return cc_peer_ready() ? cc_ops()->moe_put(tab, ids, hid, dst, p, flag, word, v) : 0;
 }
 /* a card's copies to another card and its waits for them (peer_ok, peer_put, peer_wait) and moe_merge: a decode step's
- * experts on more than one card with the sum on one (CUDA's: copies and events, no stores from a kernel) */
+ * experts on more than one card with the sum on one. On SYCL the event pair uses word=0, v=0
+ * and a null wait error buffer. A destination has one outstanding ticket keyed by flag. The
+ * nonzero sequence protocol belongs to cc_peer_put/cc_peer_wait, not the copy API. */
 static inline int cc_peer_copy_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, moe_merge) + sizeof t->moe_merge && t->peer_ok && t->peer_put &&

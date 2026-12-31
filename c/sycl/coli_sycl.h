@@ -100,6 +100,9 @@ extern void coli_sycl_close(void);
 extern unsigned coli_sycl_close_attention(void);
 extern std::shared_ptr<coli_sycl_host_sync> coli_sycl_owner(const sycl::queue &);
 extern int coli_sycl_is_open(int device);
+extern "C" int coli_sycl_peer_pair(int a, int b);
+/* Split admission also needs measured free VRAM on both devices. */
+extern "C" int coli_sycl_q38_split_pair(int a, int b);
 /* Check an already reported loss without touching either queue. */
 extern bool coli_sycl_usable(int device);
 /* the device, context and queues of an open device (a fault to ask for one that is not open:

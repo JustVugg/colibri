@@ -3610,6 +3610,9 @@ tests/test_qwen36_route_policy$(EXE): tests/test_qwen36_route_policy.c
 tests/test_qwen36_tier_batch$(EXE): tests/test_qwen36_tier_batch.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
+tests/test_qwen38_sycl_split$(EXE): tests/test_qwen38_sycl_split.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
+
 tests/test_expert_ffn$(EXE): tests/test_expert_ffn.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # a step's experts over the threads, each read once (expert_jobs.h), on a made-up cache

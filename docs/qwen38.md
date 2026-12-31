@@ -1198,6 +1198,55 @@ same model (greedy, 256 tokens of an essay; a 5,849-token prompt, 128 tokens):
 The long prompt on two cards goes chunk by chunk (one card chunk by chunk: 4.5 s); one card's
 layer by layer path does not take the other card's slots yet.
 
+#### Experimental SYCL two-card decode
+
+Qwen4 GGUF checkpoints use the `qwen38` engine. These switches opt into
+a two-device path for decode and verification steps of at most eight rows.
+The existing path handles larger prompt chunks. The CUDA measurements
+above do not describe the SYCL path.
+
+Select exactly two devices in order. With `COLI_SYCL_PEER_CONTEXT=1`,
+the backend must open both in a shared Level Zero context with peer access
+in both directions. The current backend restricts this to eligible Arc Pro
+B60 pairs. Both must report free memory directly. A backend estimate
+cannot account for other applications and disables this split. Use
+automatic placement. The trunk must fit on the first selected card and
+both expert shares must fit their respective arenas.
+
+| Environment setting | Expert placement |
+| --- | --- |
+| Neither split setting | Ordinary multi-device execution through the host |
+| `COLI_SYCL_CHAIN_SPLIT=1` | Even expert indices on the first card and odd indices on the second |
+| `COLI_SYCL_CHAIN_SPLIT_REST=1` | Fill the first card's available slots in initial tier priority order and put the rest on the second |
+| `COLI_SYCL_CHAIN_SPLIT=0` | Disable both experiments |
+
+REST takes precedence when both are enabled. Its initial order uses the
+tier's heat file when available, otherwise it cycles through layers for
+each expert index. Later heat updates cannot move these homes. The two
+arenas charge the largest padded GGUF slot and retain 64 MiB per device
+for split buffers after the tier's normal deductions. A second card with
+no assigned experts, an incomplete fit or an unavailable shared context
+leaves the ordinary path in use. Disabling `COLI_SYCL_CHAIN_PEER`,
+`COLI_SYCL_CHAIN_PEER_COPY` or `COLI_SYCL_P2P` also disables the experiment.
+The registry's CUDA spelling takes precedence if both spellings are set.
+
+The first card sends the inputs and expert indices. Each card computes
+its own experts. The first card imports only the remote slots into its
+intermediate buffer before applying the existing rank-ordered weighted
+sum. Queue events order copies, input reuse and the join. The transfer
+implementation and measured bandwidth depend on the driver.
+
+To check the implementation, build `make -C c SYCL=1 sycl_chain_test`.
+On a reserved pair, run `COLI_SYCL_PEER_CONTEXT=1 c/sycl_chain_test --device A,B`
+with the two ordinals substituted. Require the two-card merge comparison
+to run and pass. A skipped case provides no evidence. For an engine trial,
+record the ordered devices, both arena counts, the selected mode and a
+positive `peer row merges submitted` count. Check completion and compare
+token IDs with a fixed reference before reporting performance. The count
+records submissions, so a failed run or a fallback cannot establish a
+successful split. No throughput or quality result is claimed here.
+
+
 ### The trunk on the CPU: int8 rows
 
 Without a GPU the same trunk is the decode's floor: 8 GiB of BF16 read on

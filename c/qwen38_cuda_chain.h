@@ -357,6 +357,9 @@ typedef struct {
      * prompt chunk's too, the other card's rows put in slot order (cc_moe_rows_out, pout) and summed with the chain's card's
      * (cc_moe_join_peers) */
     int p2, p2_chunk, p2_tried, pn, pdev[Q38CC_PEERS], p2_pend; unsigned long long p2_steps, p2_chunks;
+#ifdef COLI_SYCL
+    unsigned long long p2_merges;
+#endif
     CcBuf *ptab[Q38CC_PEERS], *ptabc[Q38CC_PEERS], *pxb[Q38CC_PEERS], *pids[Q38CC_PEERS], *phid[Q38CC_PEERS], *prem[Q38CC_PEERS], *pout[Q38CC_PEERS];
     CcBuf *pfl0[Q38CC_PEERS], *pfl1[Q38CC_PEERS], *dm_tabs;
     CcExpert *p_host[Q38CC_PEERS], *dm_hosts; uint8_t *p_any; int *dm_partp;
@@ -5051,6 +5054,9 @@ static void q38cc_p2_setup(Q38CChain *ch) {
     }
     if (!q38cc_p2_wanted()) why = COLI_GPU_SW "_CHAIN_PEER_COPY=0";
     else if (!pn) why = "no other card in the tier";
+#ifdef COLI_SYCL
+    else if (pn != 1 || !qt_q38_split_mode()) why = "no admitted SYCL two-card split";
+#endif
     else if (!cc_peer_copy_ready()) why = "the backend has no copies from card to card";
     else if (ch->dm_fmt < 100) why = "only a GGUF's experts";
     for (int p = 0; !why && p < pn; p++) {
@@ -5066,6 +5072,10 @@ static void q38cc_p2_setup(Q38CChain *ch) {
     }
     ch->pn = pn; memcpy(ch->pdev, pdev, sizeof pdev); ch->p2 = 1; ch->p2_pend = -1;
     ch->p2_chunk = cc_peer_chunk_ready() && !ch->dm_stage;
+#ifdef COLI_SYCL
+    fprintf(stderr, "[chain] qwen38: SYCL two-card decode requested, %s homes on devices %d and %d\n",
+            qt_q38_split_mode()==2 ? "first-device-first" : "alternating", ch->dev, ch->pdev[0]);
+#endif
     fprintf(stderr, "[chain] qwen38: more than one card: a %s's slots on the other %d card%s in the frame (their rows and "
                     "routes copied there, their experts' rows copied back and summed on card %d in rank order; "
                     COLI_GPU_SW "_CHAIN_PEER_COPY=0: through the host's step)\n", ch->p2_chunk ? "decode step's and a prompt chunk" : "decode step",
@@ -5514,6 +5524,9 @@ static int q38cc_dm_sum(Q38CChain *ch, Model *m, int i, int n, unsigned v, CcBuf
         }
         for (int p = 0; p < ch->pn; p++)
             if (!cc_peer_after(ch->pfl0[p], 0, 0) || !cc_moe_merge(ch->ptabc[p], ch->dm_ids, ch->prem[p], hid, &ms)) return 0;
+#ifdef COLI_SYCL
+        ch->p2_merges++;
+#endif
         tab = ch->dm_tabs;
     }
     /* the host's word and the sum in one kernel where the backend has it (a step whose routes may all be the card's) */
@@ -9826,6 +9839,10 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: %llu layer steps with the routed experts in the frame, %llu of them hybrid "
                         "(%llu slots on the host in %.1f ms, %.1f ms waiting for the device's routes), %llu slots from the host pool\n",
                 ch->dm_steps, ch->dm_hyb, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms, ch->pool_reads);
+#ifdef COLI_SYCL
+    if (ch->p2_merges)
+        fprintf(stderr, "[chain] qwen38: SYCL two-card decode: %llu peer row merges submitted\n", ch->p2_merges);
+#endif
     if (ch->p2_steps || ch->p2_chunks || ch->peer_slots)
         fprintf(stderr, "[chain] qwen38: other cards: %llu decode layer steps and %llu prompt chunks' layers with their slots in the frame, "
                         "%llu slots through the host's step\n", ch->p2_steps, ch->p2_chunks, ch->peer_slots);

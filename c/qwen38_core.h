@@ -5451,7 +5451,15 @@ static void q38_tier_start(Model *m,int cap) {
          * against 8.9-10.0 tok/s) with 11424 experts on the card against 9029.
          * COLI_CUDA_EXACT_SLOTS=1: there too, =0: the largest's for all */
         { const char *xs=getenv("COLI_CUDA_EXACT_SLOTS"); qt_gguf_exact_slots(xs&&*xs ? *xs!='0' : q38cc_env_on()); }
-        if(ok&&qt_init_gguf(L,c->experts,c->hidden,c->inter,cap,c->topk,tg,td,bg,bd,1)){
+#ifdef COLI_SYCL
+        extern int coli_sycl_q38_split_pair(int, int);
+        qt_q38_split_offer(q38cc_env_on() ? coli_sycl_q38_split_pair : NULL);
+#endif
+        const int opened=ok&&qt_init_gguf(L,c->experts,c->hidden,c->inter,cap,c->topk,tg,td,bg,bd,1);
+#ifdef COLI_SYCL
+        qt_q38_split_offer(NULL);
+#endif
+        if(opened){
             atexit(qt_shutdown); g_q38_gguf_tier=1;
             fprintf(stderr,"[qtier] qwen38: the GGUF's experts on the " COLI_GPU_W " tier as the file has them (RAM LRU %d/layer; experts go to VRAM as they get hot)\n",cap);
             q38_trunk_place_all(m);   /* the warm start (q38_tier_warm) once the history is loaded */
