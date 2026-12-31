@@ -252,6 +252,7 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 | Modell | Download, dann auf der Festplatte | RAM | GPU | Gemessen |
 |---|---|---|---|---|
 | **OLMoE** (7B): klein, um sich mit den Werkzeugen vertraut zu machen | 14 GB, 7 GB nach der Konvertierung in int8 | 8 GB | Vulkan | 22-23 tok/s (A, CPU) |
+| **Ministral 3** (3B): dicht, nur Text, neu | 7.7 GB | 10 GB (Schätzung) | CPU, Vulkan | nicht gemessen |
 | Qwen3.8-27B (dicht): Text und Bilder | 56 GB, 51 GB nach der Konvertierung | 20 GB in int4, 30 GB in int8 | Vulkan | 3.45 tok/s in int4, 2.1 in int8 (CPU-Server mit 16 Threads) |
 | **GLM-5.3-Flash** (321B): Vision und Tools | 328 GB, Shard für Shard konvertiert auf 195 GB | 25 GB | CUDA, Vulkan | etwa 20 s pro Token warm, 44 s kalt (6 Kerne, 25 GB, normale Festplatte) |
 | **DeepSeek V4.1 Flash** (552B): Vision und Tools, keine Konvertierung, aber eine einmalige Vorbereitung | 510 GB | etwa 18 GB plus der Expert-Cache (24.8 GB Spitze mit 8 pro Layer) | Vulkan | 0.21-0.24 tok/s (CPU-Server mit 16 Threads, der 68 % der Experts hält) |

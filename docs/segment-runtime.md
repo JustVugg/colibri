@@ -109,6 +109,7 @@ families in `family_registry.py`:
 | GLM-5.2 | MLA latent cache, RoPE, DSA indexer and device cache |
 | Inkling | global/sliding KV and convolutional state |
 | Kimi K3 | MLA, KDA recurrent state, convolution windows and AttnRes |
+| Ministral 3 | conventional key/value cache |
 | OLMoE | conventional key/value cache |
 | Qwen3.6 | attention KV, DeltaNet recurrent state and convolution ring |
 | Qwen3.8-Flash-Next | four-stream hyper-residual boundary, QSA/indexer KV, GDN recurrence and PLE history |

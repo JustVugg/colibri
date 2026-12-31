@@ -79,6 +79,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 #define CE_ERGO     0x4000
 #define CE_NEMOCHONK 0x8000
 #define CE_QWEN3ASR  0x10000
+#define CE_MINISTRAL 0x20000
 /* CE_ALL is retained for declarations shared by the original four engines.
  * New rows use explicit engine masks derived from their actual call sites. */
 #define CE_ALL      (CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE)
@@ -1100,6 +1101,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"MIMO_TRACE", CE_STR, CE_MIMO, 0, NULL},
     {"MIMO_VISION_DUMP", CE_STR, CE_MIMO, 0, NULL},
     {"MIMO_VK_EXPERTS", CE_INT, CE_MIMO, 0, NULL},
+    {"MINISTRAL_GPU_LAYERS", CE_INT, CE_MINISTRAL, 0, NULL},
+    {"MINISTRAL_VK_BITS", CE_INT, CE_MINISTRAL, 0, NULL},
     {"ML4_MMPROJ", CE_STR, CE_COLIBRI, 0, NULL},
     {"ML4_VISION", CE_STR, CE_COLIBRI, 0, NULL},
     {"ML4_VISION_GPU", CE_STR, CE_COLIBRI, 0, NULL},
@@ -1712,7 +1715,7 @@ static int coli_env_is_ours(const char *n) {
     static const char *const prefixes[] = {
         "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "INK2_", "GLM53_", "G53_",
         "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_",
-        "HY4_", "ML4_", "PILOT_", "NC_", "NCM_", "QWEN3_ASR_"
+        "HY4_", "ML4_", "PILOT_", "NC_", "NCM_", "QWEN3_ASR_", "MINISTRAL_"
     };
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
         if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return 1;
@@ -1729,7 +1732,7 @@ static const struct { unsigned int bit; const char *name; } coli_env_owners[] = 
     {CE_GLM53, "glm53"}, {CE_QWEN38, "qwen38"}, {CE_DSV41, "deepseek-v41"},
     {CE_QWENIMAGE, "qwenimage"}, {CE_MIMO, "mimo"}, {CE_LAYA, "laya"},
     {CE_GLINER, "gliner_decide"}, {CE_HY4, "hy4_flash"}, {CE_ERGO, "ergo"},
-    {CE_NEMOCHONK, "nemochonk"}, {CE_QWEN3ASR, "qwen3_asr"}};
+    {CE_NEMOCHONK, "nemochonk"}, {CE_QWEN3ASR, "qwen3_asr"}, {CE_MINISTRAL, "ministral"}};
 
 /* A numeric variable's value is meant for it when it reads as a number: Windows sets TEMP to its
  * temporary folder in every process, which is not the old temperature knob (the engines ignore a

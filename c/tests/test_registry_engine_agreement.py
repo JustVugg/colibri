@@ -40,6 +40,9 @@ import family_registry as fr  # noqa: E402
 # exactly that tier and that selection, so a Vulkan-only engine stays CPU-only to
 # the planner.
 BACKEND_OBJECTS = ("CUDA_OBJ", "METAL_OBJ", "INK_CUDA_OBJ", "QWEN36_TIER_OBJ", "NC_CUDA_OBJ")
+# The exception: ministral has no CUDA tier, but with VK=1 it puts the whole model and
+# its KV cache on the device (ministral_vk.h), and `coli --gpu` is how that is asked for.
+VULKAN_WHOLE_MODEL = ("ministral",)
 
 
 def engine_rule(artifact: str) -> str:
@@ -79,6 +82,8 @@ class RegistryEngineAgreementTest(unittest.TestCase):
                 # $(QWEN36_METAL_OBJ) alone (qwen36_metal.o: the Metal kernels qwenimage's opt-in
                 # projections use, #3074) is no tier backend: qwen36 links $(METAL_OBJ) beside it
                 has_backend = any(obj in rule.replace("$(QWEN36_METAL_OBJ)", "") for obj in BACKEND_OBJECTS)
+                if family.engine_artifact in VULKAN_WHOLE_MODEL:
+                    has_backend = has_backend or "$(VK_OBJ)" in rule
                 self.assertEqual(
                     has_backend, family.supports_accelerator,
                     f"{family.id}: the build rule "

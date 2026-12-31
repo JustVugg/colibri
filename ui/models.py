@@ -1436,6 +1436,12 @@ def wait_up(proc, log, job, limit_s=1800):
     raise RuntimeError("il server non risponde dopo %d minuti" % (limit_s // 60))
 
 
+def built_with_vulkan(binary):
+    """the engine at `binary` (with or without .exe) opens the Vulkan loader, i.e. make VK=1"""
+    from doctor import cuda_linkage
+    return bool(cuda_linkage(binary if os.path.exists(binary) else binary + ".exe").get("vulkan"))
+
+
 _switching = threading.Lock()
 
 
@@ -1497,7 +1503,16 @@ def switch_model(path, force=False, tier=None):
                 argv = [sys.executable, COLI, "serve", "--model", path,
                         "--host", CFG.host, "--port", str(CFG.port)]
                 cwd, env = COLI_DIR, dict(os.environ)
-            if tier == "ram":
+            gpu_path = d.supports_accelerator
+            if d.id == "ministral" and gpu_path:
+                gpu_path = built_with_vulkan(binary)       # it has no CUDA: only a VK=1 build takes a GPU
+            if not gpu_path:
+                # the previous model's GPU choice is not this one's: coli refuses --gpu / --vram
+                # for a CPU-only engine, and the new server would not start
+                argv = _without(argv, ("--gpu", "--vram"))
+                for k in ("COLI_CUDA", "COLI_VULKAN", "COLI_GPU", "COLI_GPUS", "CUDA_DENSE", "CUDA_EXPERT_GB"):
+                    env.pop(k, None)
+            elif tier == "ram":
                 argv = _without(argv, ("--gpu", "--vram")) + ["--gpu", "none"]
                 env["COLI_VULKAN"] = "0"
                 if DARWIN:

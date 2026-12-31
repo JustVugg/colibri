@@ -62,6 +62,7 @@
       },
       "real_adapter_required": true
     },
+    {"family_id": "ministral", "state_schema": "fixture/ministral-kv-v1", "state_components": ["full_attention_kv"], "oracle": {"kind": "generated_tiny", "path": "tools/make_ministral_tiny.py"}, "real_adapter_required": true},
     {
       "family_id": "olmoe",
       "state_schema": "fixture/olmoe-kv-v1",

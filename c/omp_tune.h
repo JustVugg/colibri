@@ -262,7 +262,7 @@ static int coli_linux_cores(ColiCore *out, int max, int *hybrid)
         int dup = 0;
         for (int i = 0; i < n; i++) if (!strcmp(c[i].sib, line)) { dup = 1; break; }
         if (dup) continue;
-        snprintf(c[n].sib, sizeof c[n].sib, "%s", line);
+        snprintf(c[n].sib, sizeof c[n].sib, "%.63s", line);
         c[n].cpu = cpu; c[n].perf = 1; c[n].cap = 0;
         n++;
     }
