@@ -48,6 +48,7 @@ extern "C" int coli_cuda_tensor_pair_async(ColiCudaTensor *t0, ColiCudaTensor *t
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
+extern "C" void coli_cuda_bd_between_frames(int device, void *stream);
 extern "C" void *coli_cuda_pfg_x_extend(void *stream, const float *x, int S0, int S1, int I, int *ld);
 extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *ids_dev, float *y_dev, const float *x_dev, int n, void *stream);
 /* and the routed experts' kernels (cc_moe), on the same terms, and a resident tensor's device copy */
@@ -7735,7 +7736,7 @@ static int cc_submit(int wait) {
     int ok = cc_ok(c, cudaEventSynchronize(c->ev), "frame wait");
     g_st.waits++; g_st.wait_ms += cc_now_ms() - t0;
     c->ev_pending = 0;
-    if (ok) cc_adec_reap(c);
+    if (ok) { cc_adec_reap(c); coli_cuda_bd_between_frames(c->device, c->stream); }
     return ok;
 }
 /* mark k after the frames submitted so far (wait 0), or the host's wait for its last record (wait 1): a caller keeps one
@@ -7802,7 +7803,7 @@ static int cc_finish(void) {
     if (ok && c->cs_ok) ok = cc_ok(c, cudaStreamSynchronize(c->cs), "finish copies");
     g_st.waits++; g_st.wait_ms += cc_now_ms() - t0;
     c->ev_pending = 0;
-    if (ok) cc_adec_reap(c);
+    if (ok) { cc_adec_reap(c); coli_cuda_bd_between_frames(c->device, c->stream); }
     return ok;
 }
 

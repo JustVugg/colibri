@@ -25,6 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **A GGUF's IQ matrices on Volta: the decode GEMV over its own form of the weights.** On sm_70 the IQ1_M, IQ2 and
+  IQ3 matrices of the CUDA chain get a second copy on the card whose fields are table offsets with the signs in them,
+  for a decode step's rows and a verify's (up to 8). The same bits as before. `COLI_CUDA_BD_RP=0` turns it off,
+  `COLI_CUDA_BD_RP_FREE_GB` (5) is the memory the copies leave free. No other architecture takes it.
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
   archive build `qwen38` with `METAL=1`, as a build from source on a Mac already did: its Metal layer runs by
   default (an M2 Max: Qwen4's first token after 2624 prompt tokens 11 s instead of 107-123, decode 24-25 tok/s

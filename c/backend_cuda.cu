@@ -8,6 +8,7 @@
 
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"        /* a GGUF's block formats: fmt 100 + ggml type (blockdec_host.h's table) */
+#include "cuda_bdrp.cuh"      /* the IQ types' GEMV on Volta, over a second copy of the weights */
 #include "cuda_uma.h"         /* a shared-memory device's free memory */
 #include "cuda_route.cuh"     /* the chain's routes over 256 experts (router_route_k's last block) */
 #include "ledger_map.h"       /* LEDGER_OUT: the memory map and the window Ledger reads */
@@ -29,6 +30,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 #define COLI_F8_HWCVT 0
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 #include <chrono>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -104,6 +107,9 @@ struct ColiCudaTensor {
     void *pfg_w;               /* pfg_gemm's f16 rows of the weights, kept (pfg_w_keep); NULL: converted each product */
     const void *pfg_w_of;      /* the weights they were made from: read only while they are still the tensor's */
     int pfg_w_tried;           /* pfg_w_keep asked once (1 from the start: a tensor whose rows change, none kept) */
+    void *rp;                  /* cuda_bdrp.cuh's copy of an IQ matrix (sm_70, bdrp_of); NULL: none */
+    const void *rp_of;         /* the weights it was made from */
+    int rp_tried;              /* asked for once: a matrix whose rows change after that gets no other */
 };
 
 /* The chain can attest adjacent operations. Standalone callers retain the five-argument entry. */
@@ -2261,6 +2267,20 @@ static void ledger_tensor(const ColiCudaTensor *t) {
     coli_ledger::add(t->weights, t->weight_bytes, kind, name + ".weight", {t->O, t->I}, ledger_dtype(t->fmt));
     if (t->scales) coli_ledger::add(t->scales, tensor_scale_bytes(t), kind, name + ".scale", {}, "float32");
 }
+/* cuda_bdrp.cuh's copies asked for and not made yet (bdrp_of, coli_cuda_bd_between_frames) */
+struct BdrpWant { ColiCudaTensor *t; const ColiCudaTensor *with; };
+static std::vector<BdrpWant> g_bdrp_want;
+static std::mutex g_bdrp_mx;
+static std::atomic<int> g_bdrp_wants{0};
+static void bdrp_drop(ColiCudaTensor *t) {   /* t's rows change or go: so does its copy, or the asking for it */
+    if (!t->rp_tried) return;
+    std::lock_guard<std::mutex> lk(g_bdrp_mx);
+    for (size_t i = 0; i < g_bdrp_want.size();) {
+        if (g_bdrp_want[i].t == t || g_bdrp_want[i].with == t) g_bdrp_want.erase(g_bdrp_want.begin() + (long)i); else i++;
+    }
+    g_bdrp_wants = (int)g_bdrp_want.size();
+    if (t->rp) { cudaFree(t->rp); t->rp = nullptr; }
+}
 /* n rows of rb bytes from the host into rows row0.. of row_words words; zero_pad: the whole
  * tensor's padding zeroed first (a new tensor's; a refill keeps what the upload wrote there) */
 static int bd_rows_copy_at(ColiCudaTensor *t, const void *weights, int row0, int n, int zero_pad) {
@@ -2268,6 +2288,7 @@ static int bd_rows_copy_at(ColiCudaTensor *t, const void *weights, int row0, int
     char *dst = static_cast<char *>(t->weights) + (size_t)row0 * pitch;
     if (t->pfg_w) { cudaFree(t->pfg_w); t->pfg_w = nullptr; }   /* new rows: pfg_gemm's f16 copy made again at its next product */
     t->pfg_w_tried = 0;
+    bdrp_drop(t);   /* and bdrp_of's, which is not made again */
     if (pitch == rb) return cuda_ok(cudaMemcpy(dst, weights, rb * (size_t)n, cudaMemcpyHostToDevice), "block tensor upload") &&
                             upload_settled("block tensor upload");
     return (!zero_pad || cuda_ok(cudaMemset(t->weights, 0, t->weight_bytes), "block tensor padding")) &&
@@ -2354,6 +2375,91 @@ static inline int bd_mmq_takes(const DeviceContext *ctx, const ColiCudaTensor *t
 /* cuda_chain.cu's: x unchanged since this thread's last matmul on the stream (bd_xq_quant keeps its quantization) */
 extern "C" void coli_cuda_bd_x_same(int on) { g_bd_x_same = on; }
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st);
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+/* cuda_bdrp.cuh's tables on a device, and its SMs */
+static struct BdrpDev { const bd_u32 *tab; int sms, tried; } g_bdrp_dev[32];
+static const BdrpDev *bdrp_dev(DeviceContext *ctx) {
+    static std::mutex mx;
+    std::lock_guard<std::mutex> lk(mx);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev > 31) return nullptr;
+    BdrpDev *d = &g_bdrp_dev[dev];
+    if (!d->tried) {
+        d->tried = 1;
+        cudaFuncAttributes fa;   /* sm_61's PTX runs on Volta too, with these kernels' bodies empty */
+        const bd_u32 *bd = cudaFuncGetAttributes(&fa, bdrp_make_k) == cudaSuccess && fa.ptxVersion == 70 ? bd_table(ctx) : nullptr;
+        std::vector<uint32_t> b(BDT_CU_WORDS), t(BDRP_TAB_WORDS);
+        bd_cu_tab_fill(b.data()); bdrp_tab_fill(t.data(), b.data());
+        bd_u32 *p = nullptr;
+        if (bd && cudaDeviceGetAttribute(&d->sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && d->sms > 0 &&
+            cudaMalloc(&p, (size_t)BDRP_TAB_WORDS * 4) == cudaSuccess) {
+            if (cudaMemcpy(p, t.data(), (size_t)BDRP_TAB_WORDS * 4, cudaMemcpyHostToDevice) == cudaSuccess) d->tab = p; else cudaFree(p);
+        }
+        (void)cudaGetLastError();
+    }
+    return d->tab ? d : nullptr;
+}
+/* t's copy for bdrp_launch; NULL: none yet, not Volta, not a type or a shape it takes, COLI_CUDA_BD_RP=0 (the file's
+ * rows serve, the same bits). The first GEMV only asks for it: an allocation or a wait inside a frame can stop for good
+ * behind a hybrid layer's kernel, which waits for a word the host writes later in the frame (cc_wait_host).
+ * with: a second matrix of the same type and shape, no use without its own copy: room for both or neither */
+static bool bdrp_fits(const ColiCudaTensor *t) { return t->weights_owned && bdrp_takes(t->fmt, t->I, t->O); }
+static const bd_u32 *bdrp_of(DeviceContext *ctx, ColiCudaTensor *t, const ColiCudaTensor *with = nullptr) {
+    if (t->rp) return t->rp_of == t->weights ? (const bd_u32 *)t->rp : nullptr;
+    if (t->rp_tried || !ctx || ctx->compute_major != 7 || ctx->compute_minor != 0 || !bdrp_fits(t) || (with && !bdrp_fits(with))) return nullptr;
+    static const bool on = [] { const char *e = std::getenv("COLI_CUDA_BD_RP"); return !(e && *e == '0'); }();
+    t->rp_tried = 1;
+    if (on) { std::lock_guard<std::mutex> lk(g_bdrp_mx); g_bdrp_want.push_back({t, with}); g_bdrp_wants = (int)g_bdrp_want.size(); }
+    return nullptr;
+}
+/* The copies asked for on this device, while COLI_CUDA_BD_RP_FREE_GB (5) stay free past them. cuda_chain.cu's cc_submit
+ * and cc_finish, after their wait: the stream is empty */
+extern "C" void coli_cuda_bd_between_frames(int device, void *stream) {
+    if (!g_bdrp_wants.load(std::memory_order_relaxed)) return;
+    static const size_t keep = [] {
+        const char *k = std::getenv("COLI_CUDA_BD_RP_FREE_GB");
+        const double gb = k && *k ? std::atof(k) : 5.0;
+        return (size_t)((gb > 0 ? gb : 0) * 1073741824.0);
+    }();
+    static int full, made; static size_t made_bytes;
+    DeviceContext *ctx = find_ctx(device);
+    const cudaStream_t st = (cudaStream_t)stream;
+    if (!ctx || !select_ctx(ctx)) return;
+    std::lock_guard<std::mutex> lk(g_bdrp_mx);
+    const BdrpDev *d = bdrp_dev(ctx);
+    std::vector<BdrpWant> later;
+    std::vector<std::pair<ColiCudaTensor *, void *>> now;
+    for (const BdrpWant &w : g_bdrp_want) {
+        ColiCudaTensor *t = w.t;
+        if (t->device != device) { later.push_back(w); continue; }
+        const int ty = t->fmt - 100;
+        const size_t bytes = (size_t)bdrp_row_words(ty, t->I) * 4 * t->O;
+        size_t fr = 0, tot = 0;
+        if (!d || cudaMemGetInfo(&fr, &tot) != cudaSuccess) continue;
+        const bool alone = w.with && !w.with->rp && std::none_of(now.begin(), now.end(), [&](const std::pair<ColiCudaTensor *, void *> &m) { return m.first == w.with; });
+        if (fr < (alone ? 2 : 1) * bytes + keep) {
+            if (!full++) std::fprintf(stderr, "[CUDA] IQ GEMV on Volta: %d matrices in its own form (%.1f GB); the others keep the file's, "
+                                              "%.1f GB stay free (COLI_CUDA_BD_RP_FREE_GB)\n", made, made_bytes / 1e9, keep / 1e9);
+            continue;
+        }
+        void *p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) continue;
+        const size_t blocks = (size_t)t->O * (t->I / 256);
+        const dim3 g((unsigned)std::min<size_t>((blocks + 255) / 256, 1 << 20));
+        coli_launch(bdrp_make_k, g, 256, 0, st, (bd_u32 *)p, (const bd_u32 *)t->weights, bd_table(ctx), ty, (int)BD_BYTES[ty], t->I, t->O, t->row_words);
+        if (cudaGetLastError() != cudaSuccess) { cudaFree(p); continue; }
+        made_bytes += bytes; now.push_back({t, p});
+        if (!made++) std::fprintf(stderr, "[CUDA] IQ GEMV on Volta: over its own form of the weights (COLI_CUDA_BD_RP)\n");
+    }
+    /* whole before anyone reads them: a drafter shares the head and has a stream of its own */
+    const bool whole = now.empty() || cudaStreamSynchronize(st) == cudaSuccess;
+    for (const auto &m : now) { if (whole) { m.first->rp_of = m.first->weights; m.first->rp = m.second; } else cudaFree(m.second); }
+    (void)cudaGetLastError();
+    g_bdrp_want.swap(later); g_bdrp_wants = (int)g_bdrp_want.size();
+}
+#else
+extern "C" void coli_cuda_bd_between_frames(int, void *) {}
+#endif
 static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
     const bd_u32 *tab = bd_table(ctx);
     if (!tab || ((uintptr_t)x & 15)) return 0;
@@ -2372,6 +2478,13 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
         return cuda_ok(cudaGetLastError(), "block mmq launch");
 #endif
     if (!exact && S > BD_GEMV_MAX_S && bd_tensor_gemm(ctx, t, y, x, S, st)) return 1;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    if (!exact && S <= 8) {   /* Volta, an IQ type: the same bits over its own form of the weights */
+        const bd_u32 *rp = bdrp_of(ctx, t);
+        const BdrpDev *d = rp ? bdrp_dev(ctx) : nullptr;
+        if (d && bdrp_launch(y, x, rp, d->tab, t->fmt, t->I, t->O, S, d->sms, ctx->smem_optin, st)) return cuda_ok(cudaGetLastError(), "Volta block gemv launch");
+    }
+#endif
     if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
 }
@@ -4091,6 +4204,7 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
     if (tensor->pfg_w) cudaFree(tensor->pfg_w);
+    bdrp_drop(tensor);
     if (tensor->scales && !tensor->arena) cudaFree(tensor->scales);
     if (tensor->ragged) {
         for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
@@ -7924,6 +8038,11 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
         if (!dec || tu->fmt != tg->fmt || tu->I != tg->I || tu->O != tg->O || tu->row_words != tg->row_words || tu->device != tg->device) return 0;
         DeviceContext *bc = find_ctx(tg->device);
         const bd_u32 *tab = select_ctx(bc) ? bd_table(bc) : nullptr;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+        /* both in Volta's own form: two matmuls and the product (the caller's), the same bits */
+        const bd_u32 *rg = tab ? bdrp_of(bc, tg, tu) : nullptr, *ru = tab ? bdrp_of(bc, tu, tg) : nullptr;
+        if (rg && ru) return 0;
+#endif
         if (!tab || !bd_glu_launch(y_dev, x_dev, (const bd_u32 *)tg->weights, (const bd_u32 *)tu->weights, tab, tg->fmt, tg->I, tg->O,
                                    tg->row_words, S, bc->smem_optin, (cudaStream_t)stream)) return 0;
         return cuda_ok(cudaGetLastError(), "block glu launch");
