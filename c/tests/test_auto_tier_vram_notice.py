@@ -105,6 +105,19 @@ class PlanCudaEnabledTest(unittest.TestCase):
         self.assertTrue(coli.plan_cuda_enabled(Args(), "qwen36", {"COLI_CUDA": "1"}))
         self.assertEqual(self.asked, [])
 
+    def test_a_vulkan_run_gets_no_cuda_tier_unasked(self):
+        """#3702: coli setup chose Vulkan on a GTX 1080 Ti, older than the release's CUDA code, and saved
+        COLI_VULKAN=1; the engine it fetched is a CUDA build that runs Vulkan too. --auto-tier added
+        COLI_CUDA=1 to that run, and every CUDA kernel failed. The GLM path already kept to the choice."""
+        self.gpu_build(True)
+        self.assertFalse(coli.plan_cuda_enabled(Args(), "qwen36", {"COLI_VULKAN": "1"}))
+        self.assertFalse(coli.plan_cuda_enabled(Args("/models/v4"), "deepseek_v4", {"COLI_VULKAN": "1"}))
+        self.assertEqual(self.asked, [], "a Vulkan choice needs no probe")
+        # asked for, CUDA still comes: --gpu / --vram (COLI_CUDA=1), or COLI_CUDA=1 set by hand
+        self.assertTrue(coli.plan_cuda_enabled(Args(), "qwen36", {"COLI_VULKAN": "1", "COLI_CUDA": "1"}))
+        # COLI_VULKAN=0 is not a Vulkan choice: the CUDA build gets its tier as before
+        self.assertTrue(coli.plan_cuda_enabled(Args(), "qwen36", {"COLI_VULKAN": "0"}))
+
     def test_deepseek_v4_uses_its_own_probe(self):
         """V4 links the tier differently per platform; cuda_binary() would
         reject valid V4 CUDA builds (#1219)."""
@@ -176,6 +189,51 @@ class VramNoticeTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(coli.env_flag_on({"COLI_VULKAN": value}, "COLI_VULKAN"), on)
         self.assertFalse(coli.env_flag_on({}, "COLI_VULKAN"))
+
+
+class RecordedVulkanRunTest(unittest.TestCase):
+    """#3702 as the launch runs it: coli setup's Vulkan choice (COLI_VULKAN=1, --auto-tier, no --gpu) with a CUDA
+    build as the engine and a plan with a VRAM tier on the NVIDIA card. The engine gets Vulkan and no CUDA tier;
+    --gpu auto on the same run is a request for CUDA and still gets it."""
+
+    def env_for(self, environ, gpu=None):
+        import os
+        import tempfile
+        import types
+        from unittest import mock
+        import resource_plan
+        GB = resource_plan.GB
+        the_plan = {"policy": {"name": "balanced"}, "cpu": {"physical_cores": 10}, "tune": {},
+                    "model": {"family_id": "qwen36"},
+                    "tiers": {"ram": {"budget_bytes": 64 * GB},
+                              "vram": {"devices": [{"index": 0, "name": "NVIDIA GeForce GTX 1080 Ti",
+                                                    "free_bytes": 11 * GB}],
+                                       "budget_bytes": 9 * GB}}}
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(model=d, gpu=gpu, vram=None, ram=0, ctx=None, ngen=None, temp=None,
+                                      cap=None, auto_tier=True, policy="balanced", no_tune_profile=True,
+                                      kv_slots=None)
+            with mock.patch.dict(os.environ, environ, clear=True), \
+                 mock.patch.object(coli, "cuda_binary", return_value=True), \
+                 mock.patch.object(coli, "vulkan_binary", return_value=True), \
+                 mock.patch.object(coli, "engine_for_gpu_check", return_value="/engines/qwen36.exe"), \
+                 mock.patch.object(coli, "resource_request", return_value=(0, 4096, [0], 0)), \
+                 mock.patch.object(coli, "requested_kv_slots", return_value=1), \
+                 mock.patch.object(coli, "plan_env", return_value={}), \
+                 mock.patch.object(coli, "platform_engine_env"), \
+                 mock.patch.object(resource_plan, "build_plan", return_value=the_plan), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return coli.env_for_engine(a, "qwen36")
+
+    def test_the_vulkan_choice_runs_vulkan(self):
+        env = self.env_for({"COLI_VULKAN": "1"})
+        self.assertEqual(env.get("COLI_VULKAN"), "1")
+        self.assertNotEqual(env.get("COLI_CUDA"), "1")
+        self.assertNotIn("CUDA_EXPERT_GB", env)
+
+    def test_gpu_auto_is_still_cuda(self):
+        self.assertEqual(self.env_for({}, gpu="auto").get("COLI_CUDA"), "1")
+        self.assertEqual(self.env_for({})["COLI_CUDA"], "1")   # no Vulkan choice: the CUDA build's tier, as before
 
 
 if __name__ == "__main__":
