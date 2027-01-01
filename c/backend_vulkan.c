@@ -7289,7 +7289,7 @@ int coli_vk_core(ColiVkCore *o) {
     o->memtype_host = g_up[0].on ? g_up[0].mt_stage : G.memtype;
     o->memtype_cached = G.memtype_cached; o->memtype_dev = G.memtype_dev;
     o->ssbo_align = G.ssbo_align; o->ssbo_range = G.ssbo_range; o->spv_path = G.spv_path;
-    o->has_prio = G.has_prio;
+    o->has_prio = G.has_prio; o->has_heap_budget = G.has_budget;
     for (int k = 0; k < VK_GEMM_SLOTS && k < 4; k++) {
         if (!G.pipe_gemm[k]) break;
         VkGemmTile t = G.gemm_t[k];
@@ -7327,7 +7327,7 @@ int coli_vk_core_dev(int d, ColiVkCore *o) {
     o->memtype_host = g_up[1].on ? g_up[1].mt_stage : G2.memtype;
     o->memtype_cached = G2.memtype_cached; o->memtype_dev = G2.memtype_dev;
     o->ssbo_align = G2.ssbo_align; o->ssbo_range = G2.ssbo_range;
-    o->has_prio = 0;
+    o->has_prio = 0; o->has_heap_budget = G2.has_budget;
     o->integrated = G2.integrated; o->shares_ram = G2.shares_ram;
     o->coop_sg = 0;   /* the second device's cooperative matrices are not probed: its chain keeps the plain shaders */
     o->coop_m8 = 0;
@@ -7345,6 +7345,28 @@ int coli_vk_tensor_info_dev(const ColiVkTensor *t, ColiVkTensorInfo *o, int *dev
     o->fmt = t->fmt; o->I = t->I; o->O = t->O; o->rowWords = t->rowWords; o->gs = t->gs; o->wide = t->wide;
     if (dev) *dev = t->dev;
     return 1;
+}
+int coli_vk_heap_room(int d, uint32_t type, uint64_t *bytes) {
+    if ((unsigned)d > 1 || !bytes) return 0;
+#ifdef VK_EXT_memory_budget
+    VkPhysicalDevice phys = d == 1 ? G2.phys : G.phys;
+    if (!phys || !(d == 1 ? G2.has_budget : G.has_budget)) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+    vkGetPhysicalDeviceMemoryProperties2(phys, &mp);
+    if (type >= mp.memoryProperties.memoryTypeCount) return 0;
+    unsigned heap = mp.memoryProperties.memoryTypes[type].heapIndex;
+    *bytes = budget.heapBudget[heap] > budget.heapUsage[heap] ? budget.heapBudget[heap] - budget.heapUsage[heap] : 0;
+    /* The application cap is a hard limit shared by the device-local heaps. */
+    if (g_mem.cap[d]) {
+        uint64_t remaining = vk_mem_room(d);
+        if (remaining < *bytes) *bytes = remaining;
+    }
+    return 1;
+#else
+    (void)d; (void)type; (void)bytes;
+    return 0;
+#endif
 }
 int coli_vk_mem_budget_dev(int d, double *used_gb, double *budget_gb) {
     return d == 1 ? coli_vk_mem_budget2(used_gb, budget_gb) : coli_vk_mem_budget(used_gb, budget_gb);

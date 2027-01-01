@@ -77,12 +77,15 @@ static const char *const mla_file[PM_N] = {"chain_mla.spv", "chain_hgemv.spv", "
 
 /* ---- memory: blocks per kind, buffers bound at offsets inside them -------------- */
 typedef struct { VkDeviceMemory mem; uint8_t *map; } VkcBlock;
-typedef struct { VkaPool p; uint32_t memtype; int mapped; } VkcPool;
+typedef struct { VkaPool p; uint32_t memtype, heap; int mapped; } VkcPool;
 struct VkcBuf {
+    struct VkcBuf *next_live, **owner_link;
+    int retired;                     /* a late owner may release this after the device closed */
     VkBuffer buf;
     VkDeviceMemory mem;               /* VKC_HOST: the imported pages */
     int kind;
     size_t bytes;
+    unsigned alt_pool; /* Owning secondary pool, retained across frame retirement. */
     VkaRange r;
     uint8_t *ptr;
     unsigned long long last_frame;   /* serial of the last frame that bound it */
@@ -106,6 +109,7 @@ typedef struct {
 
 typedef struct {
     int ready, lost;
+    VkcBuf *live_buffers;
     int misuse;                       /* a bind of the other device's buffer: the record fails */
     ColiVkCore core;
     VkDevice dev;
@@ -175,7 +179,9 @@ typedef struct {
     VkcFrame fr[VKC_FRAMES];
     int cur;                          /* the open frame, -1 none */
     unsigned long long serial;        /* frames begun so far */
-    VkcPool pool[3];
+    unsigned long long alt_binds[VK_MAX_MEMORY_TYPES];
+    int has_alt_blocks;
+    VkcPool pool[3 + VK_MAX_MEMORY_TYPES];
     VkcBuf *dummy;
     size_t align;
     int gemm_rows;                    /* -1 the backend's rule, 0 never, else the rows */
@@ -206,10 +212,13 @@ int vkc_ready(void) { return KC.ready && !KC.lost; }
 int vkc_device(int d) { int was = g_kd; g_kd = d == 1 ? 1 : 0; return was; }
 int vkc_device_now(void) { return g_kd; }
 void vkc_shutdown(void);
+static int final_shutdown;
 void vkc_shutdown_all(void) {   /* both devices' contexts, the second first (at exit) */
     int was = g_kd;
+    final_shutdown = 1;
     g_kd = 1; vkc_shutdown();
     g_kd = 0; vkc_shutdown();
+    final_shutdown = 0;
     g_kd = was;
 }
 int vkc_lost(void) { return KC.lost; }
@@ -231,17 +240,19 @@ static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-writte
 
 /* ---- blocks ---------------------------------------------------------------------- */
 #define VKC_BLOCK ((uint64_t)64 << 20)
-static int pool_grow(VkcPool *P, uint64_t need) {
-    uint64_t cap = vka_block_size_for(&P->p, need);
-    if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
+static int pool_grow_impl(VkcPool *P, uint64_t need, int exact) {
+    uint64_t cap = exact ? need : vka_block_size_for(&P->p, need);
+    if (P == &KC.pool[VKC_DEV] || P >= &KC.pool[3]) {   /* do not ask the driver for more than its budget (#2975) */
         double used = 0, bud = 0;
-        if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
-            uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
-            if (cap > free_b) {
-                uint64_t min_cap = (need + 4095) & ~(uint64_t)4095;
-                if (min_cap > free_b) return 0;
-                cap = min_cap;
-            }
+        uint64_t room = UINT64_MAX;
+        const char *multi = getenv("COLI_VK_MULTI_POOL");
+        if (!(multi && !strcmp(multi, "1") && coli_vk_heap_room(g_kd, P->memtype, &room)) &&
+            coli_vk_mem_budget_dev(g_kd, &used, &bud))
+            room = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+        if (need > room) return 0;
+        if (cap > room) {
+            uint64_t aligned = (need + 4095) & ~(uint64_t)4095;
+            cap = aligned <= room ? aligned : need;
         }
     }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -263,6 +274,33 @@ static int pool_grow(VkcPool *P, uint64_t need) {
     }
     return 1;
 }
+static int pool_grow(VkcPool *P, uint64_t need) {
+    return pool_grow_impl(P, need, 0);
+}
+
+/* Never map secondary DEV pools, even on a CPU-visible heap. */
+static void return_range(VkcPool *P, VkaRange r) {
+    int drop = vka_free(&P->p, r);
+    if (!drop && P >= &KC.pool[3] && !P->p.b[r.block].live) {
+        /* Cache at most one empty secondary block per physical heap. Types
+         * stay independent for binding; an empty block has no GPU readers. */
+        for (size_t t = 3; !drop && t < sizeof KC.pool / sizeof KC.pool[0]; ++t) {
+            VkcPool *other = &KC.pool[t];
+            if (other == P || other->heap != P->heap) continue;
+            for (int k = 0; k < other->p.nb; ++k)
+                if (other->p.b[k].present && !other->p.b[k].live) { drop = 1; break; }
+        }
+    }
+    if (!drop) return;
+    VkcBlock *e = P->p.b[r.block].user;
+    if (e) {
+        if (e->map) vkUnmapMemory(KC.dev, e->mem);
+        vkFreeMemory(KC.dev, e->mem, NULL);
+        free(e);
+    }
+    vka_pool_drop_block(&P->p, r.block);
+}
+
 static uint32_t memtype_of(int kind) {
     return kind == VKC_UP ? KC.core.memtype_host : kind == VKC_DOWN ? KC.core.memtype_cached : KC.core.memtype_dev;
 }
@@ -288,6 +326,113 @@ static int hyb_load(VkDevice dev) {
     return p_vkCreateSemaphore && p_vkDestroySemaphore && p_vkGetSemaphoreCounterValue && p_vkWaitSemaphores && p_vkSignalSemaphore;
 }
 static void zero_now(VkcBuf *b);
+
+/* The chain owns Vulkan objects until the last frame retires or the device closes. */
+static VkcBuf *track_buffer(VkcBuf *b) {
+    b->next_live = KC.live_buffers;
+    b->owner_link = &KC.live_buffers;
+    if (b->next_live) b->next_live->owner_link = &b->next_live;
+    KC.live_buffers = b;
+    return b;
+}
+
+/* Some discrete devices advertise their CPU-visible VRAM window and the
+ * rest of HBM as different heaps. A full pool on one heap says nothing
+ * about the other. Try a compatible device-local allocation on that heap
+ * before declining the entire chain. Ordinary uploads and reads still use
+ * the staged path. This allocation belongs to the buffer until its last
+ * frame is complete, as for a dedicated buffer from vkc_buf_addr(). */
+static int bind_dedicated_local_heap(VkcBuf *b, const VkMemoryRequirements *req, uint32_t first_type) {
+    const char *enabled = getenv("COLI_VK_SECOND_HBM_HEAP");
+    if (!enabled || strcmp(enabled, "1")) return 0;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice)KC.core.phys, &mp);
+    uint32_t first_heap = mp.memoryTypes[first_type].heapIndex;
+#ifdef VK_EXT_memory_budget
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 props = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext=&budget};
+    if (KC.core.has_heap_budget)
+        vkGetPhysicalDeviceMemoryProperties2((VkPhysicalDevice)KC.core.phys, &props);
+#endif
+    for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
+        VkMemoryType mt = mp.memoryTypes[t];
+        if (!(req->memoryTypeBits & (1u << t)) || mt.heapIndex == first_heap ||
+            !(mt.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+            (mt.propertyFlags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)))
+            continue;
+#ifdef VK_EXT_memory_budget
+        if (KC.core.has_heap_budget &&
+            (budget.heapBudget[mt.heapIndex] <= budget.heapUsage[mt.heapIndex] ||
+             req->size > budget.heapBudget[mt.heapIndex] - budget.heapUsage[mt.heapIndex]))
+            continue;
+#endif
+        /* vkAllocateMemory is the backend's accounting wrapper. Its process cap still applies. */
+        VkMemoryAllocateInfo ai = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                   .allocationSize=req->size, .memoryTypeIndex=t};
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(KC.dev, &ai, NULL, &mem) != VK_SUCCESS) continue;
+        if (vkBindBufferMemory(KC.dev, b->buf, mem, 0) != VK_SUCCESS) {
+            vkFreeMemory(KC.dev, mem, NULL);
+            continue;
+        }
+        b->mem = mem;
+        KC.st.dev_bytes += b->bytes;
+        zero_now(b);
+        fprintf(stderr, "[VK] alternate device-local heap %u, type %u: %zu bytes (primary heap %u)\n",
+                mt.heapIndex, t, b->bytes, first_heap);
+        return 1;
+    }
+    return 0;
+}
+
+static int bind_other_local_heap_mode(VkcBuf *b, const VkMemoryRequirements *req, uint32_t first_type, int holes_only) {
+    const char *mode = getenv("COLI_VK_MULTI_POOL");
+    const int multi = mode && !strcmp(mode, "1");
+    if (!multi) return holes_only ? 0 : bind_dedicated_local_heap(b, req, first_type);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice)KC.core.phys, &mp);
+    uint32_t first_heap = mp.memoryTypes[first_type].heapIndex;
+    /* Search existing holes on all alternatives before requesting another block. */
+    for (int pass = 0; pass < (holes_only ? 1 : 2); ++pass) {
+        for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
+            VkMemoryType mt = mp.memoryTypes[t];
+            if (!(req->memoryTypeBits & (1u << t)) || mt.heapIndex == first_heap ||
+                !(mt.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+                (mt.propertyFlags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)))
+                continue;
+            if (req->size > mp.memoryHeaps[mt.heapIndex].size) continue;
+            VkcPool *P = &KC.pool[3 + t];
+            if (!P->p.block_bytes) {
+                P->memtype = t; P->heap = mt.heapIndex;
+                vka_pool_init(&P->p, KC.pool[VKC_DEV].p.block_bytes, 0);
+            }
+            uint64_t align = req->alignment > KC.align ? req->alignment : KC.align;
+            VkaRange r;
+            if (pass) {
+                if (!pool_grow(P, req->size) &&
+                    (req->size >= P->p.block_bytes || !pool_grow_impl(P, req->size, 1))) continue;
+            }
+            if (!vka_alloc(&P->p, req->size, align, &r)) continue;
+            VkcBlock *bk = P->p.b[r.block].user;
+            if (vkBindBufferMemory(KC.dev, b->buf, bk->mem, r.off) != VK_SUCCESS) {
+                return_range(P, r);
+                return 0;
+            }
+            b->r = r;
+            b->alt_pool = 3 + t;
+            KC.has_alt_blocks = 1;
+            KC.alt_binds[t]++;
+            KC.st.dev_bytes += b->bytes;
+            zero_now(b);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bind_other_local_heap(VkcBuf *b, const VkMemoryRequirements *req, uint32_t first_type) {
+    return bind_other_local_heap_mode(b, req, first_type, 0);
+}
 
 VkcBuf *vkc_buf(size_t bytes, int kind) {
     if (!vkc_ready() || kind < 0 || kind > 2) return NULL;
@@ -316,49 +461,62 @@ VkcBuf *vkc_buf(size_t bytes, int kind) {
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
     VkcPool *P = &KC.pool[kind];
     uint64_t align = req.alignment > KC.align ? req.alignment : KC.align;
-    if (!(req.memoryTypeBits & (1u << P->memtype)) ||
-        (!vka_alloc(&P->p, req.size, align, &b->r) &&
-         !(pool_grow(P, req.size + align) && vka_alloc(&P->p, req.size, align, &b->r)))) {
+    int compatible = (req.memoryTypeBits & (1u << P->memtype)) != 0;
+    int primary = compatible && vka_alloc(&P->p, req.size, align, &b->r);
+    if (!primary && kind == VKC_DEV && KC.has_alt_blocks &&
+        bind_other_local_heap_mode(b, &req, P->memtype, 1)) return track_buffer(b);
+    if (!primary && !(compatible && pool_grow(P, req.size + align) &&
+                      vka_alloc(&P->p, req.size, align, &b->r))) {
+        if (kind == VKC_DEV && bind_other_local_heap(b, &req, P->memtype)) return track_buffer(b);
         snprintf(why, sizeof why, "a %s buffer (memory type %u: the driver gave no block for it)", kc_kind_name(kind), P->memtype);
         kc_refused(why, bytes);
         vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL;
     }
     VkcBlock *bk = P->p.b[b->r.block].user;
     if (vkBindBufferMemory(KC.dev, b->buf, bk->mem, b->r.off) != VK_SUCCESS) {
-        if (vka_free(&P->p, b->r)) { VkcBlock *e = P->p.b[b->r.block].user;
-            if (e) { if (e->map) vkUnmapMemory(KC.dev, e->mem); vkFreeMemory(KC.dev, e->mem, NULL); free(e); }
-            vka_pool_drop_block(&P->p, b->r.block); }
+        return_range(P, b->r);
         vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL;
     }
     b->ptr = bk->map ? bk->map + b->r.off : NULL;
     KC.st.dev_bytes += bytes;
     if (b->ptr) memset(b->ptr, 0, bytes);
     else zero_now(b);
-    return b;
+    return track_buffer(b);
 }
 
-static void buf_release(VkcBuf *b) {
-    if (b->kind == VKC_HOST) { coli_vk_host_buffer_free((void *)b->buf, (void *)b->mem, b->bytes); free(b); return; }
-    if (b->kind == VKC_ADDR) {
+static void buf_release_impl(VkcBuf *b, int detach) {
+    if (b->owner_link) {
+        *b->owner_link = b->next_live;
+        if (b->next_live) b->next_live->owner_link = b->owner_link;
+        b->owner_link = NULL;
+        b->next_live = NULL;
+    }
+    if (b->kind == VKC_HOST) { coli_vk_host_buffer_free((void *)b->buf, (void *)b->mem, b->bytes); goto released; }
+    /* Alternate DEV allocations own memory directly, with no pool range. */
+    if (b->kind == VKC_ADDR || (b->kind == VKC_DEV && b->mem != VK_NULL_HANDLE)) {
         vkDestroyBuffer(KC.dev, b->buf, NULL); vkFreeMemory(KC.dev, b->mem, NULL);
-        KC.st.dev_bytes -= b->bytes; free(b); return;
+        KC.st.dev_bytes -= b->bytes; goto released;
     }
-    VkcPool *P = &KC.pool[b->kind];
+    VkcPool *P = &KC.pool[b->alt_pool ? b->alt_pool : (unsigned)b->kind];
     vkDestroyBuffer(KC.dev, b->buf, NULL);
-    if (vka_free(&P->p, b->r)) {
-        VkcBlock *e = P->p.b[b->r.block].user;
-        if (e) { if (e->map) vkUnmapMemory(KC.dev, e->mem); vkFreeMemory(KC.dev, e->mem, NULL); free(e); }
-        vka_pool_drop_block(&P->p, b->r.block);
-    }
+    return_range(P, b->r);
     KC.st.dev_bytes -= b->bytes;
-    free(b);
+released:
+    if (detach) {
+        b->buf = VK_NULL_HANDLE;
+        b->mem = VK_NULL_HANDLE;
+        b->ptr = NULL;
+        b->retired = 1;
+    } else free(b);
 }
+
+static void buf_release(VkcBuf *b) { buf_release_impl(b, 0); }
 
 /* a frame that may still read b must finish first */
 static int frame_wait(VkcFrame *f);
 static double frame_gov_ms(void);
 static void vkc_free_here(VkcBuf *b) {
-    if (!KC.dev) { free(b); return; }
+    if (!KC.dev || b->retired) { free(b); return; }
     if (!KC.lost)
         for (int i = 0; i < VKC_FRAMES; i++) {
             VkcFrame *f = &KC.fr[i];
@@ -425,7 +583,7 @@ VkcBuf *vkc_buf_addr(size_t bytes, uint64_t *addr) {
     VkBufferDeviceAddressInfo da = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b->buf};
     *addr = (uint64_t)vkGetBufferDeviceAddress(KC.dev, &da);
     KC.st.dev_bytes += bytes;
-    return b;
+    return track_buffer(b);
 }
 VkcBuf *vkc_host(const void *ptr, size_t bytes, size_t *off) {
     /* the primary device's import: on the second device's chain the host's part of a
@@ -440,7 +598,7 @@ VkcBuf *vkc_host(const void *ptr, size_t bytes, size_t *off) {
     b->kind = VKC_HOST; b->buf = (VkBuffer)buf; b->mem = (VkDeviceMemory)mem;
     b->bytes = sz;
     *off = o;
-    return b;
+    return track_buffer(b);
 }
 
 /* ---- init ------------------------------------------------------------------------ */
@@ -4388,8 +4546,18 @@ void vkc_shutdown(void) {
     KC.tsem_g = KC.tsem_h = VK_NULL_HANDLE;
     if (KC.dummy) buf_release(KC.dummy);
     if (KC.adec_x) buf_release(KC.adec_x);
-    for (int k = 0; k < 3; k++) {
+    /* All submissions are retired. Release remaining model objects before their pools.
+       For an explicit chain shutdown the caller still owns the inert wrapper. */
+    while (KC.live_buffers) buf_release_impl(KC.live_buffers, !final_shutdown);
+    for (unsigned k = 0; k < 3 + VK_MAX_MEMORY_TYPES; k++) {
         VkaPool *P = &KC.pool[k].p;
+        if (k >= 3 && P->block_bytes) {
+            VkaStats st;
+            vka_stats(P, &st);
+            fprintf(stderr, "[VK] secondary device=%d type=%u binds=%llu peak_used=%llu live=%d reserved=%llu blocks=%d\n",
+                    g_kd, k - 3, KC.alt_binds[k - 3], (unsigned long long)st.peak_used,
+                    st.live, (unsigned long long)st.total, st.blocks);
+        }
         for (int b = 0; b < P->nb; b++) {
             if (!P->b[b].present) continue;
             VkcBlock *e = P->b[b].user;

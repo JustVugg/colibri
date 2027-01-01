@@ -549,7 +549,7 @@ typedef struct {
     const char *spv_path;
     int gemm_tiles, gemm_tile[4][6];      /* bm, bn, bk, tm, tn, pf */
     int gemm_min_s, gemm_min_so;
-    int has_prio, integrated, shares_ram;
+    int has_prio, has_heap_budget, integrated, shares_ram;
     int coop_sg;                          /* subgroup size the cooperative-matrix shaders run at; 0 = none */
     int coop_m8;                          /* only 8 x 16 x 16 matrix units: their subgroup size (the attention's m8 shader); 0 = none */
     int pin_sg;                           /* the subgroup size every chain pipeline requires; 0 = the driver's */
@@ -573,6 +573,8 @@ int    coli_vk_available_dev(int d);
 void   coli_vk_mark_lost_dev(int d);
 int    coli_vk_queue_submit_dev(int d, void *queue, const void *submit_info, void *fence);
 int    coli_vk_tensor_info_dev(const ColiVkTensor *t, ColiVkTensorInfo *out, int *dev);
+/* Available budget on the requested memory type's physical heap, when reported. */
+int    coli_vk_heap_room(int d, uint32_t type, uint64_t *bytes);
 int    coli_vk_mem_budget_dev(int d, double *used_gb, double *budget_gb);
 size_t coli_vk_device_used_dev(int d);
 size_t coli_vk_device_local_bytes_dev(int d);
