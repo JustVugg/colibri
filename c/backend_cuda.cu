@@ -14712,3 +14712,16 @@ extern "C" int coli_cuda_pipe_sync(int device){
     DeviceContext *ctx=find_ctx(device); if(!select_ctx(ctx)) return 0;
     return cuda_ok(cudaDeviceSynchronize(),"pipe sync");
 }
+
+#if !HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+extern "C" void *coli_cuda_pfg_x_publish(void *stream, const float *x, int S, int I, int *ld) {
+    (void)stream; (void)x; (void)S; (void)I;
+    if (ld) *ld = 0;
+    return nullptr;
+}
+extern "C" void *coli_cuda_pfg_x_extend(void *stream, const float *x, int S0, int S1, int I, int *ld) {
+    (void)stream; (void)x; (void)S0; (void)S1; (void)I;
+    if (ld) *ld = 0;
+    return nullptr;
+}
+#endif
