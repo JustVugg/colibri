@@ -167,7 +167,7 @@ With `--backend auto` (the default):
 1. **CUDA**, for an NVIDIA card, when all of these hold:
    - the engine has a CUDA path on Linux: Qwen3.6 (with Qwen3-Coder and
      Qwen3.8-27B), Qwen3.8 Flash Next, GLM-5.2/5.3 (the `colibri` engine; not
-     GLM-5.3-Flash), Kimi K3, Inkling and DeepSeek V4 Flash;
+     GLM-5.3-Flash), Kimi K3, Inkling, DeepSeek V4 Flash and Mistral 5 Nano;
    - a CUDA toolkit (`nvcc`) is installed;
    - the toolkit builds for every NVIDIA card here. The card's compute
      capability comes from `nvidia-smi` (`gpu.nvidia[].compute_cap` in
@@ -177,7 +177,8 @@ With `--backend auto` (the default):
      7.2), and Blackwell (compute 12.0) needs CUDA 12.8 or newer;
    - the engine's own CUDA code supports the card and the toolkit.
      DeepSeek V4 Flash needs compute 6.0 or newer and CUDA 12.0 or newer, and
-     below CUDA 12.8 the setup builds it with `NO_TC=1`.
+     below CUDA 12.8 the setup builds it with `NO_TC=1`. Mistral 5 Nano needs
+     compute 7.0 or newer and CUDA 12.0 or newer.
 2. **The SYCL backend**, for an Intel card on Linux, when all of these hold:
    - the card is on the PCI list with a kernel driver bound (`xe`, or `i915`
      for a Data Center GPU Max) and this user can open its render node (the

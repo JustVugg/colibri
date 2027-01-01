@@ -530,12 +530,15 @@ CUDA_ENGINES = {
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
     "laya": {"object": "backend_cuda.o"},
-    # its own kernels: the prompt's indexer and attention on fp8 and f16 tensor cores (sm_89 and newer)
-    "nemochonk": {"object": "nemochonk_cuda.o", "min_compute": 89},
+    # its own kernels. Below sm_89 the tensor-core instructions a card lacks are shuffles
+    # (nemochonk_mma.cuh, #3517), down to a V100's compute 7.0. Pascal compiles too (#3666) but the
+    # engine stops at start-up there: 64 KB of shared memory a block, and the card has 48 (#3661).
+    "nemochonk": {"object": "nemochonk_cuda.o", "min_compute": 70,
+                  "min_toolkit": (12, 0), "toolkit_why": "it calls CUDA 12's cudaGraphInstantiate"},
     "gliner_decide": {"object": "backend_cuda.o"},
     "qwen_image": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
-                    "min_toolkit": (12, 0), "no_tc_below": (12, 8)},
+                    "min_toolkit": (12, 0), "toolkit_why": "it is C++20", "no_tc_below": (12, 8)},
 }
 
 #: How a backend is named in a sentence: "the CUDA build", "using the CPU".
@@ -671,11 +674,6 @@ def cuda_problem(cards, family, tc):
                             f"{floor // 10}.{floor % 10} and newer, and the {card['name']} "
                             f"is compute {card['compute_cap']}"),
                     "fix": None}
-    need = engine.get("min_toolkit")
-    if need and version and version < need:
-        return {"why": (f"{family.display_name}'s CUDA code needs CUDA {need[0]}.{need[1]} "
-                        f"or newer (it is C++20), and the toolkit here is CUDA {tc['cuda_version']}"),
-                "fix": f"install CUDA {need[0]}.{need[1]} or newer"}
     toolkit = f"CUDA {tc['cuda_version']}" if tc.get("cuda_version") else "CUDA"
     for card in cards:
         sm = setup_hw.compute_cap_sm(card.get("compute_cap"))
@@ -684,6 +682,15 @@ def cuda_problem(cards, family, tc):
             detail = f"compute {card['compute_cap']}" + (f", {note}" if note else "")
             return {"why": f"the {toolkit} toolkit cannot build for the {card['name']} ({detail})",
                     "fix": fix}
+    need = engine.get("min_toolkit")
+    if need and version and version < need:
+        # "or newer" would send a V100 to CUDA 13, which dropped it
+        oldest = CUDA_RELEASES[-1][1]
+        dropped = any((setup_hw.compute_cap_sm(card.get("compute_cap")) or oldest) < oldest for card in cards)
+        return {"why": (f"{family.display_name}'s CUDA code needs CUDA {need[0]}.{need[1]} "
+                        f"or newer ({engine['toolkit_why']}), and the toolkit here is CUDA {tc['cuda_version']}"),
+                "fix": (f"install a CUDA {need[0]}.x toolkit" if dropped else
+                        f"install CUDA {need[0]}.{need[1]} or newer")}
     return None
 
 
