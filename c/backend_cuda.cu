@@ -8,6 +8,7 @@
 
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"        /* a GGUF's block formats: fmt 100 + ggml type (blockdec_host.h's table) */
+#include "cuda_bdlt.cuh"      /* a prompt's rows of a GGUF matrix on Volta: f16 rows, then cuBLASLt */
 #include "cuda_uma.h"         /* a shared-memory device's free memory */
 #include "cuda_route.cuh"     /* the chain's routes over 256 experts (router_route_k's last block) */
 #include "ledger_map.h"       /* LEDGER_OUT: the memory map and the window Ledger reads */
@@ -2288,6 +2289,10 @@ static int bd_tensor_upload(ColiCudaTensor **tensor, const void *weights, int fm
     if (!cuda_ok(cudaMalloc(&t->weights, t->weight_bytes), "tensor allocation")) { coli_cuda_tensor_free(t); return 0; }
     t->weights_owned = 1;
     if (!bd_rows_copy_at(t, weights, 0, n, 1)) { coli_cuda_tensor_free(t); return 0; }
+#ifdef CC_LT
+    if (ctx->compute_major == 7 && ctx->compute_minor == 0 && bdlt_from())
+        bdlt_prepare((const bd_u32 *)t->weights, bd_table(ctx), fmt, I, O, t->row_words);   /* no frame may wait for a first product */
+#endif
     ledger_tensor(t);
     t->tracked = 1;
     ctx->tensor_count++;
@@ -7046,6 +7051,11 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     static int tiles = -1;
     if (tiles < 0) { const char *e = getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0'); }   /* 0: a prompt's rows on the GEMV too */
     if (!tiles || !tab || ((uintptr_t)x & 15)) return 0;
+#ifdef CC_LT
+    /* a matrix with an allocation of its own: an expert arena's slots and the streaming tier's views stay on the tiles */
+    if (ctx->compute_major == 7 && ctx->compute_minor == 0 && t->fmt >= 100 && t->weights_owned && bdlt_from() && S >= bdlt_from() &&
+        bdlt_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, st)) return 1;
+#endif
 #if HCG_BODY && (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
     if (pfg_gemm(ctx, t, y, x, S, st)) return 1;
 #endif
@@ -7931,6 +7941,9 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
     if (!on) return 0;
     DeviceContext *ctx = find_ctx(tg->device);
     if (!select_ctx(ctx) || !bd_table(ctx)) return 0;
+#ifdef CC_LT
+    if (tg->weights_owned && tu->weights_owned && bdlt_from() && S >= bdlt_from() && bdlt_ready()) return 0;   /* Volta: the two matmuls apart, through cuBLASLt (bd_tensor_gemm) */
+#endif
     return hcm_gemm(ctx, tg, y_dev, x_dev, S, (cudaStream_t)stream, tu);
 }
 /* y[k] = x W[k]^T for n GGUF block tensors of one type, width and device that read the same S rows of x (a decode

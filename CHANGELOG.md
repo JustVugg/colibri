@@ -25,6 +25,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **A prompt's GGUF matrices on Volta go through cuBLASLt.** On sm_70, from 128 rows of x on, a matrix is decoded to
+  f16 once a call and multiplied by cuBLASLt instead of the f16 tiles, which have no cp.async or ldmatrix there. The
+  tiles' operands, the sums in another order. `COLI_CUDA_BD_LT=0` keeps the tiles. No other architecture takes it.
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
   archive build `qwen38` with `METAL=1`, as a build from source on a Mac already did: its Metal layer runs by
   default (an M2 Max: Qwen4's first token after 2624 prompt tokens 11 s instead of 107-123, decode 24-25 tok/s
