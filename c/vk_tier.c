@@ -3012,7 +3012,10 @@ static const float *hy_keep_x(const float *src) {
 }
 #ifndef VKT_ATS_OK
 #define coli_vk_device_ats() (0)
-#define coli_vk_tensor_wrap(...) (0)
+static inline int vkt_wrap_none(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s) {
+    (void)t; (void)fmt; (void)I; (void)O; (void)gs; (void)w; (void)s; return 0;
+}
+#define coli_vk_tensor_wrap vkt_wrap_none
 #endif
 /* the experts ats_take read in place, given back: their device structs (the tensors over the engine's bytes) freed, the
  * engine's holds released; at the step's join, or where the step goes no further */

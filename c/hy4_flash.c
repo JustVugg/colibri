@@ -592,7 +592,7 @@ typedef struct {
  * to be idle, and a decode step's device waits for the host: while g_hy4_busy (the chain's frames in flight) a fill
  * leaves its new slot unlocked and the matrices it replaces locked aside, and hy4_pin_settle does both after the
  * step. */
-static int g_hy4_pin, g_hy4_busy;
+static int g_hy4_pin __attribute__((unused)), g_hy4_busy __attribute__((unused));
 #ifdef COLI_CUDA
 typedef struct { Mat w[3]; } Hy4Aside;
 static Hy4Aside *g_hy4_aside;
@@ -1096,6 +1096,7 @@ typedef struct {
     int xt_on;          /* the routed experts on a device tier (xtier.h: Vulkan's or CUDA's) */
     int xt_warm;        /* experts the tier's warm start put on the device */
     int xt_defer;       /* the warm start after the RAM cache's block (hy4_warm_all on a thread of its own) */
+    int uma_whole;      /* a CUDA card that shares the RAM holds every expert: the tier takes them all, the RAM cache small */
 #ifdef COLI_CUDA
     int cu_on;
     int cu_dev;
@@ -1242,7 +1243,7 @@ static int hy4_warm_arena(Model *m, const Hy4WarmstartItem *items, const int *sl
             if (!t || !st_is_ggml(t->dtype) || st_ggml_type(t->dtype) < 0 || st_ggml_type(t->dtype) >= GQ_TYPE_MAX ||
                 !GQ_TYPES[st_ggml_type(t->dtype)].supported || t->rank < 2 || t->rank > 3) { free(off); return 0; }
             off[4 * i + k] = tot;
-            tot += ((size_t)t->nbytes + 63) & ~(size_t)63;
+            tot += ((size_t)t->nbytes + 4095) & ~(size_t)4095;
         }
         off[4 * i + 3] = tot;
     }
@@ -1778,7 +1779,8 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
                         .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
                         .dense_bytes = dense_bytes, .chain_bytes = chain_bytes,
                         .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
-                        .load_batch = hy4_tier_load_batch, .cold_rows = xt_cuda() ? NULL : hy4_tier_cold_rows};
+                        .load_batch = hy4_tier_load_batch, .cold_rows = xt_cuda() ? NULL : hy4_tier_cold_rows,
+                        .whole = m->uma_whole};
         m->xt_on = XT(init)(&vc, rt_counts_all());
     }
     free(lgu); free(ldn);   /* read during XT(init) only */
@@ -1795,12 +1797,14 @@ static void hy4_xt_warm(Model *m) {
         int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
         const int n = XT(plan)(pl, pe, all);
         const double t0 = now_s();
-        #pragma omp parallel for schedule(dynamic, 1)
+        int from_ram = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(+:from_ram)
         for (int i = 0; i < n; i++) {
             const ExpSlot *in = g_hy4_arena ? ecache_find(&m->ecache, pl[i], pe[i]) : NULL;
             if (in && in->arena) {   /* the RAM cache's block (hy4_warm_all): the bytes already in, page-locked */
                 VktExpertSrc vs = hy4_tier_src(in);
                 XT(put)(pl[i], pe[i], &vs);
+                from_ram++;
                 continue;
             }
             ExpSlot tmp;
@@ -1816,7 +1820,11 @@ static void hy4_xt_warm(Model *m) {
             XT(put)(pl[i], pe[i], &vs);
             mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
         }
-        if (n > 0) { XT(put_done)(); XT(warm_report)("hy4_flash", n, now_s() - t0); }
+        if (n > 0) {
+            XT(put_done)();
+            XT(warm_report)("hy4_flash", n, now_s() - t0);
+            if (from_ram) fprintf(stderr, "[hy4] the tier's warm start: %d of its %d experts from the RAM cache's block\n", from_ram, n);
+        }
         m->xt_warm = n;
         free(pl); free(pe);
     }
@@ -2004,6 +2012,23 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     /* RAM_GB, or by default most of the RAM still available once the trunk is read: the
      * experts the card does not hold are read from the drive for every miss. */
     double budget_bytes = ram_gb > 0.0 ? ram_gb * 1e9 : 0.0;
+#ifdef COLI_CUDA
+    /* a card that shares the host's memory (cudaDevAttrIntegrated: a GB10) where every expert fits beside the trunk's
+     * copy on it: as the CUDA engines of GGUF files run there, every expert in the card's pool (the tier's whole
+     * budget, VktConfig.whole) and no second copy of them in a RAM cache, which takes its least; RAM_GB, COLI_VK_TIER_GB
+     * or CUDA_EXPERT_GB keep the split of a card with memory of its own. COLI_HY4_UMA_WHOLE=0 keeps it too. */
+    {
+        const char *cu = getenv("COLI_CUDA"), *vg = getenv("COLI_VK_TIER_GB"), *pg = getenv("CUDA_EXPERT_GB"),
+                   *uw = getenv("COLI_HY4_UMA_WHOLE"), *gp = getenv("COLI_GPUS");
+        const double all_b = (double)max_total_exps * (double)est_exp_bytes;
+        if (budget_bytes <= 0.0 && cu && atoi(cu) && !(vg && *vg) && !(pg && *pg) && !(uw && *uw == '0') &&
+            coli_cuda_device_integrated(gp && *gp ? atoi(gp) : 0) &&
+            compat_mem_available_gb() * 1e9 >= all_b * 1.1 + 10e9) {
+            m->uma_whole = 1;
+            budget_bytes = 1.0;   /* the least below */
+        }
+    }
+#endif
     if (budget_bytes <= 0.0) {
         double avail = compat_mem_available_gb() * 1e9;
         budget_bytes = avail > 0.0 ? avail * 0.85 - 3e9 : 8e9;
@@ -2025,7 +2050,8 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         }
     }
     fprintf(stderr, "[hy4] RAM expert cache: %d experts of %.1f MiB (%.1f GB%s)\n", slots,
-            est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB" : ", from the RAM available");
+            est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB"
+            : m->uma_whole ? ", its least: the card shares the RAM and takes every expert" : ", from the RAM available");
 
     /* Allocate scratch buffers */
     int max_ff = c->inter > c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1)
