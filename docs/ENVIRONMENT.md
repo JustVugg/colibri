@@ -1377,7 +1377,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PAIR` | 1 | Verify steps of two tokens: an expert both tokens picked is read once. 0: once a token. |
 | `NC_TAIL_SKIP` | 0 | Decode: picks from this rank on with a small weight are skipped (the route's tail). 0: every pick runs, the exact output. |
 | `NC_RESIDENT` | 1 | When every expert fits on the card: a table on the card says where each one is, and the step runs without waiting on the host. 0: the host's path. |
-| `NC_GRAPH` | 1 | With every expert resident: the step between two attention layers as CUDA graphs. 0: kernel by kernel. |
+| `NC_GRAPH` | 1 | A decode step's launches that never change as CUDA graphs: with every expert resident, the stretch between two attention layers; else two a block, before and after its picks are known. 0: kernel by kernel. |
 | `NC_Q8` | 2 | The 4-bit products' input: 2 quantized to int8 once a product, 1 in every block, 0 the products in float. |
 | `NC_GEMM_TC` | 1 | Prompt: the 4-bit products on int8 tensor cores. 0: the plain kernel. |
 | `NC_GEMM_DB` | 1 | Prompt: the tensor-core products double-buffered. 0: one stage. |
