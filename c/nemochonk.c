@@ -26,6 +26,7 @@
 #include "serve_codec.h"
 #include "serve_poll.h"
 #include "coli_env.h"
+#include "mirror_policy.h"   /* COLI_MODEL_MIRROR: which drive serves an expert */
 
 #include "nemochonk.h"
 #include "mistral_vision.h"   /* the Pixtral tower, NemoChonk's as Mistral Large 4's: the converter's mmproj.gguf */
@@ -714,6 +715,31 @@ void nc_cpu_experts(const NcModel *m, const Expert *const *xs, int n, const floa
 static float *g_hf;            /* forward's last hidden state after the norm, when set */
 #define g_mtp (M.b[M.nb])
 static Mat g_mtp_lin; static float *g_mtp_ne, *g_mtp_nh, *g_mtp_n; static int g_mtp_on;
+/* COLI_MODEL_MIRROR=dir;...: copies of the shards on other drives. The copies are mapped too, and each expert points into
+ * one drive's (mirror_hash: always the same one, so the page cache keeps it once and nc_advise asks the drive that will
+ * serve it): a step's missing experts are read from all the drives at once. The dense tensors stay on the primary. */
+static void nc_mirror(const char *dir) {
+    static MirrorPolicy mp; const char *e = getenv("COLI_MODEL_MIRROR"); long long moved = 0, all = 0;
+    if (!e || !*e) return;
+    mirror_setup(&mp, &g_S, e, dir, "[NC MIRROR]");
+    if (!mirror_on(&mp)) return;
+    const uint8_t **map = xz(sizeof(uint8_t *) * (size_t)g_S.nfd * (size_t)mp.nrep);
+    for (int r = 1; r < mp.nrep; r++) for (int f = 0; f < g_S.nfd; f++) {
+        const int fd = st_fd_rep(&g_S, g_S.fds[f], r); compat_ro_map m; const void *d;
+        if (fd >= 0 && !compat_map_readonly(fd, 0, (size_t)g_S.sizes[f], &m, &d)) map[r * g_S.nfd + f] = d;
+    }
+    for (int bi = 0; bi <= M.nb; bi++) {   /* (the last the MTP head's block, when it is loaded) */
+        if (!M.b[bi].ex) continue;
+        for (int x = 0; x < M.nexp; x++) {
+            Expert *X = &M.b[bi].ex[x]; const uint8_t **p[4] = {&X->w1, &X->s1, &X->w2, &X->s2}; const int r = mirror_hash(&mp, bi, x); int on = 0;
+            for (int i = 0; r && i < 4; i++) for (int f = 0; *p[i] && f < g_S.nfd; f++)
+                if (*p[i] >= g_base[f] && *p[i] < g_base[f] + g_S.sizes[f]) { if (map[r * g_S.nfd + f]) { *p[i] = map[r * g_S.nfd + f] + (*p[i] - g_base[f]); on = 1; } break; }
+            moved += on; all++;
+        }
+    }
+    free(map);
+    fprintf(stderr, "[NC MIRROR] %lld of %lld experts read from the copies\n", moved, all);
+}
 static void mtp_load(void) {
     Block *B = &g_mtp;
     if (!st_has(&g_S, "mtp_linear.weight")) return;
@@ -1372,9 +1398,17 @@ int main(int argc, char **argv) {
     Tok T; char tp_[1024]; snprintf(tp_, sizeof tp_, "%s/tokenizer.json", dir); tok_load(&T, tp_);
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
     char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);   /* run_serve's too, on the CPU build */
+#ifndef NC_CUDA
+    nc_mirror(dir);
+#endif
 #ifdef NC_CUDA
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
+#ifdef __APPLE__
+    if (cuda && getenv("COLI_MODEL_MIRROR")) fprintf(stderr, "[NC MIRROR] not with the Metal library, which reads the experts through its views of the model's own files\n");
+    else
+#endif
+    nc_mirror(dir);
 #ifdef NC_GPU_DLL
 #ifdef __APPLE__
     if (cuda && g_gg) {   /* libnemochonk_metal.dylib reads the engine's container: a GGUF's experts are ggml rows it does not take */

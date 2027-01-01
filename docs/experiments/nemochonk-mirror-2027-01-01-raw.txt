@@ -1,0 +1,16 @@
+NemoChonk-Nano, five questions a server, in this order: the prompt's seconds, then the answer's tok/s. Every run, in order.
+
+10 GB of RAM for the engine and its page cache (MemoryMax=10G), 60 tokens an answer
+one drive  | prompt s [2.3, 3.2, 2.6, 2.6, 2.0] | tok/s [8.7, 7.8, 9.2, 10.6, 10.7]
+two drives | prompt s [1.4, 2.1, 1.6, 1.5, 1.3] | tok/s [10.6, 8.9, 10.9, 11.5, 12.3]
+two drives | prompt s [1.5, 2.0, 1.6, 1.6, 1.4] | tok/s [9.5, 8.9, 10.7, 11.5, 12.1]
+one drive  | prompt s [2.3, 3.2, 2.6, 2.5, 2.1] | tok/s [8.9, 8.1, 9.4, 9.8, 10.7]
+
+25 GB (MemoryMax=25G), 150 tokens an answer; the first run is the day's first, the drive cold
+one drive  | prompt s [2.0, 1.5, 1.3, 0.9, 0.8] | tok/s [6.2, 14.4, 22.6, 23.9, 17.5]
+one drive  | prompt s [1.0, 1.2, 1.4, 0.8, 0.8] | tok/s [16.1, 21.7, 22.4, 27.4, 23.6]
+one drive  | prompt s [1.1, 1.3, 1.2, 0.8, 0.8] | tok/s [15.9, 23.4, 21.1, 24.7, 25.0]
+two drives | prompt s [1.4, 1.1, 1.1, 0.8, 0.7] | tok/s [13.4, 24.4, 23.1, 27.8, 23.6]
+one drive  | prompt s [1.3, 1.2, 1.2, 0.8, 0.8] | tok/s [16.3, 22.9, 21.8, 26.7, 22.7]
+two drives | prompt s [0.8, 1.1, 1.0, 0.7, 0.7] | tok/s [14.4, 21.6, 21.1, 23.4, 28.0]
+one drive  | prompt s [1.0, 1.2, 1.2, 0.8, 0.8] | tok/s [16.0, 22.3, 23.5, 26.7, 27.4]

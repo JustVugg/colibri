@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "hypothesis": "with little RAM the step's missing experts wait for one drive; each read from one of two drives, at a fixed place, raises throughput",
+  "commit": "ff9977de4f83d19e9ca8519d50180f9224bf93f8",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk CUDA=1 (dev with this commit, #3697, #3698 and NC_PREFIX_DISK, off); SERVE=1 SNAP=<container> CTX=16384 COLI_CUDA=1 COLI_MODEL_MIRROR=<copy on the second drive, or unset> ./c/nemochonk 8, in a unit with MemoryMax=10G; five questions, greedy, 60 tokens each",
+  "prompt_hash": "11fd7cffd561839a0383a563fbea726990491af7fd04b4961da441fc622f5197",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 7600, 6 cores",
+    "ram": "32 GB DDR5-6000, 27 GB for WSL2",
+    "storage": "Crucial P5 500 GB NVMe (the model), Samsung 980 1 TB NVMe (the copy), ext4 (rw,noatime) in VHDs",
+    "os": "Debian 13.7 on WSL2, kernel 6.18.58.1, gcc 14.2.0, CUDA 13.4, NVIDIA driver 621.47, RTX 4070 12 GB, PCIe gen4 x16"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "COLI_MODEL_MIRROR"
+  ],
+  "baseline": {
+    "config": {
+      "COLI_MODEL_MIRROR": "",
+      "MemoryMax": "10G",
+      "page_cache": "dropped before each server"
+    },
+    "samples": {
+      "tok_s": [
+        8.7,
+        7.8,
+        9.2,
+        10.6,
+        10.7,
+        8.9,
+        8.1,
+        9.4,
+        9.8,
+        10.7
+      ]
+    },
+    "median_tok_s": 9.3,
+    "quality": {
+      "method": "tests/test_nemochonk_mirror.py on the same card and on an Apple M2 Pro's CPU: the same top five logits at every step, to the printed digit, from one, two and three drives",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-mirror-2027-01-01-raw.txt",
+      "sha256": "291cda6a767d1c409afc2330c23732fdf3520221983e1831eb23c3521226e07e"
+    }
+  },
+  "trial": {
+    "config": {
+      "COLI_MODEL_MIRROR": "<copy>",
+      "MemoryMax": "10G",
+      "page_cache": "dropped before each server"
+    },
+    "samples": {
+      "tok_s": [
+        10.6,
+        8.9,
+        10.9,
+        11.5,
+        12.3,
+        9.5,
+        8.9,
+        10.7,
+        11.5,
+        12.1
+      ]
+    },
+    "median_tok_s": 10.8,
+    "quality": {
+      "method": "tests/test_nemochonk_mirror.py on the same card and on an Apple M2 Pro's CPU: the same top five logits at every step, to the printed digit, from one, two and three drives",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-mirror-2027-01-01-raw.txt",
+      "sha256": "291cda6a767d1c409afc2330c23732fdf3520221983e1831eb23c3521226e07e"
+    }
+  },
+  "outcome": "improvement"
+}
