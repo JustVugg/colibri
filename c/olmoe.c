@@ -146,6 +146,9 @@ typedef struct {
     int pin_head, pin_tail;               /* 1-based MRU..LRU list of pinned resident slots */
     int borrowed;                         /* tail slots backed by idle Metal staging buffers */
 } LCache;
+#ifdef COLI_METAL_CHAIN
+#include "metal_experts.h"
+#endif
 
 /* One conversation's KV for a multiplexed serve (KV_SLOTS>1, serve_mux below): its
  * key and value rows and the record of the tokens they hold. The Model holds the
@@ -477,10 +480,6 @@ static void vk_res_free(void **vk) {
     if (*vk && *vk != (void *)&g_vk_refused) coli_vk_tensor_free((ColiVkTensor *)*vk);
     *vk = NULL;
 }
-#ifdef COLI_METAL_CHAIN
-#include "metal_experts.h"
-static MetalExpertStats olm_metal_stats;
-#endif
 static void olmoe_vk_report(void) {
     if (!g_vk_ready) return;
     size_t bytes = 0, tensors = 0;   /* the dense matrices on the device (a partial chain: its layers' only) */
@@ -488,7 +487,7 @@ static void olmoe_vk_report(void) {
     fprintf(stderr, "[VK] olmoe: %llu matmuls on the GPU (%zu matrices resident, %.1f MiB)\n", coli_vk_matmul_calls(),
             tensors, bytes / 1048576.0);
 #ifdef COLI_METAL_CHAIN
-    metal_expert_report(&olm_metal_stats);
+    metal_expert_report();
 #endif
 }
 #define MATMUL_RES(y, x, W, vk, S, I, O) matmul_res(y, x, W, &(vk), S, I, O)
@@ -1477,7 +1476,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     }
     if (hit) {
 #ifdef COLI_METAL_CHAIN
-        if (hit - lc->slots >= lc->cap - lc->borrowed) olm_metal_stats.loan_hits++;
+        metal_cache_hit(lc, (int)(hit - lc->slots));
 #endif
         m->hits++; hit->used = ++m->clock; hit->busy++; *out = hit;
         lcache_lru_push_head(lc, (int)(hit - lc->slots));
@@ -1634,7 +1633,7 @@ static void olm_cache_return(Model *m, int layer) {
     LCache *lc = &m->cache[layer];
     if (!lc->borrowed) return;
 #ifdef COLI_METAL_CHAIN
-    olm_metal_stats.returns += lc->borrowed;
+    metal_stats.returns += lc->borrowed;
 #endif
     lc->cap -= lc->borrowed;
     while (lc->n > lc->cap) cache_hide(m, layer, &lc->slots[--lc->n]);
@@ -2057,15 +2056,11 @@ static void olm_compute_expert(void *ctx, int k) {
 }
 static int olm_progressive(Model *m, int layer, const float *x, int K, const int *ib,
                            const uint8_t *want, float *ctb, float *g, float *u) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"), m->gx);
-    if (!enabled || g_pilot || K > METAL_EXPERT_MAX || m->cache[layer].cap < K) return 0;
+    if (!metal_progressive(m->gx) || g_pilot || K > METAL_EXPERT_MAX || m->cache[layer].cap < K) return 0;
     OlmReads r = {.store = olmoe_expert_store(m), .m = m, .layer = layer, .ids = ib, .x = x, .g = g, .u = u, .out = ctb};
     MetalExperts w = {.ctx = &r, .read_ctx = &r, .read = olm_read_expert, .compute = olm_compute_expert};
-    for (int k = 0; k < K; k++) if (want[k]) {
-        if (slot_indexed(m, layer, ib[k])) w.hit[w.nh++] = k;
-        else w.miss[w.nm++] = k;
-    }
+    for (int k = 0; k < K; k++) if (want[k])
+        metal_expert_rank(&w, k, slot_indexed(m, layer, ib[k]) != NULL);
     if (!w.nm || w.nm + w.nh < 2) return 0;
     for (int j = 0; j < w.nh; j++) olm_read_expert(&r, w.hit[j], 0);
     metal_experts_run(&w, 1);
@@ -2075,8 +2070,6 @@ static int olm_progressive(Model *m, int layer, const float *x, int K, const int
         vkt_note(layer, ib[k], &src);
         coli_expert_release(&r.store, &r.v[k]);
     }
-    olm_metal_stats.parallel_steps++;
-    olm_metal_stats.parallel_loads += w.nm;
     return 1;
 }
 #endif
@@ -2412,9 +2405,7 @@ static void olm_dho_finish(Model *m) {
  * The next multi-row step returns them before any stream prefetch can run.
  * A background pilot can hold a pointer into the slot array across forwards. */
 static void olm_cache_phase(Model *m, int rows) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_ADAPTIVE"), 1);
-    if (!enabled || g_pilot || m->hot_n > 0 || !m->gx || m->gx_r16) return;
+    if (!metal_adaptive() || g_pilot || m->hot_n > 0 || !m->gx || m->gx_r16) return;
     int layers = m->c.n_layers;
     if (rows != 1 || !vkt_ready()) {
         for (int l = 0; l < layers; l++) olm_cache_return(m, l);
@@ -2424,16 +2415,12 @@ static void olm_cache_phase(Model *m, int rows) {
     int available = vkt_metal_spare();
     for (int l = 0; l < layers && l < available; l++) {
         LCache *lc = &m->cache[l];
-        int extra = metal_expert_extra(available, layers, l, m->c.n_experts - lc->cap);
-        if (extra <= 0 || lc->borrowed || !lc->slots) continue;
-        Slot *s = realloc(lc->slots, (size_t)(lc->cap + extra) * sizeof(Slot));
-        if (!s) continue;
-        lc->slots = s;
+        int extra = metal_cache_reserve(lc, available, layers, l, m->c.n_experts);
         for (int j = 0; j < extra; j++) {
             int8_t *p[3];
             if (!vkt_metal_borrow(l + j * layers, l, m->gx_len + 3*l, p)) break;
-            s[lc->cap++] = (Slot){.eid = -1, .g = p[0], .u = p[1], .d = p[2]};
-            lc->borrowed++; olm_metal_stats.loans++;
+            Slot *s = metal_cache_append(lc);
+            s->g = p[0]; s->u = p[1]; s->d = p[2];
         }
     }
 }

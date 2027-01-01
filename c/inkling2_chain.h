@@ -1004,7 +1004,7 @@ static void ink2c_report(Model *m) {
             ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
 #ifdef COLI_METAL_CHAIN
     fprintf(stderr, "[Metal] inkling2 chain: %llu waits\n", st.waits);
-    metal_expert_report(&ink_metal_stats);
+    metal_expert_report();
 #endif
     vkc_prof_print();
 }

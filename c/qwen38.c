@@ -2185,7 +2185,7 @@ static void q38_report_request_split(const Model *m,const Q38ReqClock *clk,const
 #ifdef Q38_METAL
     q38m_report();
 #ifdef COLI_METAL_CHAIN
-    if(!vkt_ready())metal_expert_report(&q38_metal_stats);
+    if(!vkt_ready())metal_expert_report();
 #endif
 #endif
     q38_tm_report_bank(&decode,"request decode");   /* ms/forward here = per decode step */

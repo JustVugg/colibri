@@ -2395,7 +2395,7 @@ static void q38c_report(Model *m) {
                 ch->dm.steps, ch->dm.big_steps, st.moe_i8, st.dev_bytes / 1048576.0, dl);
 #ifdef COLI_METAL_CHAIN
         fprintf(stderr, "[Metal] qwen38 chain: %llu waits\n", st.waits);
-        metal_expert_report(&q38_metal_stats);
+        metal_expert_report();
 #endif
         if (st.attn_flash_sel)
             fprintf(stderr, "[VK] %s chain: %llu attention calls of prompt chunks with their rows' selection lists on the matrix "

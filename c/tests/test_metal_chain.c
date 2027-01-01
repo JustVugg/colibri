@@ -8,6 +8,9 @@
 #include "test_vk_chain.c"
 #undef main
 #include "../vk_metal_int.h"
+/* The cache fields common to the three engines. */
+typedef struct { int eid; } Slot;
+typedef struct { Slot *slots; int n, cap, borrowed; } LCache;
 #include "../metal_experts.h"
 #include "../qwen36_gpu.h"   /* q36_gpu_completes: a device that never finishes its work */
 
@@ -246,22 +249,40 @@ static void mc_schedule(void) {
         McReads r = {.caller = pthread_self(), .split = split};
         MetalExperts work = {.read_ctx = &r, .ctx = &r, .read = mc_read, .compute = mc_compute};
         for (int rank = 0; rank < METAL_EXPERT_MAX; rank++) {
-            if (rank % 4) work.miss[work.nm++] = rank;
-            else {
-                for (int j = 0; j < split; j++) mc_read(&r, rank, j);
-                work.hit[work.nh++] = rank;
-            }
+            int cached = rank % 4 == 0;
+            metal_expert_rank(&work, rank, cached);
+            if (cached) for (int j = 0; j < split; j++) mc_read(&r, rank, j);
         }
         metal_experts_run(&work, split);
         CHECK(!r.errors && r.count == METAL_EXPERT_MAX, "progressive execution with %d reads per expert", split);
     }
-    CHECK(metal_expert_extra(7, 3, 0, 8) == 3 && metal_expert_extra(7, 3, 1, 8) == 2 &&
-          metal_expert_extra(7, 3, 2, 1) == 1 && !metal_expert_extra(2, 3, 2, 8),
-          "staging slots distributed by layer and capped by population");
+    CHECK(metal_stats.parallel_steps == 2 && metal_stats.parallel_loads == 2 * (METAL_EXPERT_MAX * 3 / 4),
+          "split reads count one load per missed expert");
+}
+
+/* One borrowed slot fills, another stays empty, a third is rejected. */
+static void mc_cache(void) {
+    LCache c = {.slots = calloc(1, sizeof(Slot)), .n = 1, .cap = 1};
+    int index[] = {0, 1, -1, -1};
+    CHECK(metal_cache_reserve(&c, 7, 3, 0, 4) == 3 && c.cap == 1, "reserve without publishing");
+    metal_cache_append(&c)->eid = 1;
+    c.n++;
+    metal_cache_append(&c);
+    CHECK(c.cap == 3 && c.borrowed == 2 && !metal_cache_reserve(&c, 7, 3, 0, 4), "no double loan");
+    metal_cache_hit(&c, 0);
+    metal_cache_hit(&c, 1);
+    metal_cache_return(&c, index);
+    metal_cache_return(&c, index);
+    CHECK(c.n == 1 && c.cap == 1 && !c.borrowed && index[0] == 0 && index[1] == -1, "return only loans");
+    CHECK(metal_stats.loans == 2 && metal_stats.returns == 2 && metal_stats.loan_hits == 1, "loan counts");
+    CHECK(metal_cache_reserve(&c, 7, 3, 1, 9) == 2 && metal_cache_reserve(&c, 7, 3, 2, 2) == 1 &&
+          !metal_cache_reserve(&c, 2, 3, 2, 9), "distribute by layer and cap by expert count");
+    free(c.slots);
 }
 
 int main(void) {
     mc_schedule();
+    mc_cache();
     /* GitHub's Apple Silicon runners: an Apple Paravirtual device whose command buffers never complete (as
      * test_qwen36_kernels.c and test_backend_metal.mm find), so only the build is checked there */
     const char *device = q36_gpu_default_device_name();

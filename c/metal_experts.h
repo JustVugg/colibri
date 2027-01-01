@@ -1,4 +1,5 @@
-/* Metal chain engines: one routed row's host work while the GPU runs its batch.
+/* Include after the engine's Slot and LCache definitions. Schedule one
+ * routed row's host work while the GPU runs its batch.
  * The caller reserves distinct slots before starting and owns them through
  * promotion. Only reads run concurrently. Computation uses the caller's
  * scratch, writes one result per rank and never changes the summation order. */
@@ -9,15 +10,30 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-typedef struct {
+/* Each engine builds this header once and reports cumulative counts. */
+static struct {
     unsigned long long loans, returns, loan_hits, parallel_steps, parallel_loads;
-} MetalExpertStats;
+} metal_stats;
 
-static void metal_expert_report(const MetalExpertStats *s) {
-    if (s->loans) fprintf(stderr, "[Metal] adaptive: %llu borrowed, %llu returned, %llu hits\n",
-                          s->loans, s->returns, s->loan_hits);
-    if (s->parallel_steps) fprintf(stderr, "[Metal] progressive: %llu decode layers, %llu reads\n",
-                                   s->parallel_steps, s->parallel_loads);
+static void metal_expert_report(void) {
+    if (metal_stats.loans) fprintf(stderr, "[Metal] adaptive: %llu borrowed, %llu returned, %llu hits\n",
+                                   metal_stats.loans, metal_stats.returns, metal_stats.loan_hits);
+    if (metal_stats.parallel_steps) fprintf(stderr, "[Metal] progressive: %llu decode layers, %llu reads\n",
+                                            metal_stats.parallel_steps, metal_stats.parallel_loads);
+}
+
+static int metal_expert_option(const char *s, int default_on) {
+    return s && *s ? atoi(s) > 0 : default_on;
+}
+static int metal_adaptive(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_ADAPTIVE"), 1);
+    return enabled;
+}
+static int metal_progressive(int default_on) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"), default_on);
+    return enabled;
 }
 
 enum { METAL_EXPERT_MAX = 64 };
@@ -30,6 +46,11 @@ typedef struct MetalExperts {
     void (*submit_hits)(void *, const int *ranks, int count);
     int hit[METAL_EXPERT_MAX], miss[METAL_EXPERT_MAX], nh, nm;
 } MetalExperts;
+
+static inline void metal_expert_rank(MetalExperts *w, int rank, int cached) {
+    if (cached) w->hit[w->nh++] = rank;
+    else w->miss[w->nm++] = rank;
+}
 
 typedef struct {
     MetalExperts *work;
@@ -70,17 +91,43 @@ static void metal_experts_run(MetalExperts *w, int parts) {
     dispatch_release(group);
     dispatch_release(r.available);
     pthread_mutex_destroy(&r.lock);
+    metal_stats.parallel_steps++;
+    metal_stats.parallel_loads += w->nm;
 }
 
-static int metal_expert_option(const char *s, int default_on) {
-    return s && *s ? atoi(s) > 0 : default_on;
+/* Tail slots borrow Metal storage. The engine owns the layout and eviction
+ * policy. Distribute slot j to layer j % layers, capped by its population.
+ * Reserve metadata first. A failed loan must not inflate cache capacity. */
+static int metal_cache_reserve(LCache *c, int available, int layers, int layer, int experts) {
+    if (!c->slots || c->borrowed || available <= layer || c->cap >= experts) return 0;
+    int extra = 1 + (available - layer - 1) / layers;
+    if (extra > experts - c->cap) extra = experts - c->cap;
+    Slot *slots = realloc(c->slots, (size_t)(c->cap + extra) * sizeof(Slot));
+    if (!slots) return 0;
+    c->slots = slots;
+    return extra;
 }
 
-/* Give staging slot j to layer j % layers. Never promise more than the
- * remaining population of that layer. A rejected slot stays with the tier. */
-static int metal_expert_extra(int available, int layers, int layer, int remaining) {
-    if (available <= layer || remaining <= 0) return 0;
-    int n = 1 + (available - layer - 1) / layers;
-    return n < remaining ? n : remaining;
+static Slot *metal_cache_append(LCache *c) {
+    Slot *s = &c->slots[c->cap++];
+    *s = (Slot){.eid = -1};
+    c->borrowed++;
+    metal_stats.loans++;
+    return s;
+}
+
+static inline void metal_cache_hit(const LCache *c, int index) {
+    if (index >= c->cap - c->borrowed) metal_stats.loan_hits++;
+}
+
+/* Flat index caches. OLMoE also removes LRU links via cache_hide. */
+static void metal_cache_return(LCache *c, int *index) {
+    c->cap -= c->borrowed;
+    while (c->n > c->cap) {
+        int id = c->slots[--c->n].eid;
+        if (id >= 0) index[id] = -1;
+    }
+    metal_stats.returns += c->borrowed;
+    c->borrowed = 0;
 }
 #endif

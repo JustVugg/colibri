@@ -87,10 +87,6 @@ static int g_metal = 0;
 #include "backend_vulkan.h"
 #include "vk_tier.h"
 #include "vk_chain.h"
-#ifdef COLI_METAL_CHAIN
-#include "metal_experts.h"
-static MetalExpertStats ink_metal_stats;
-#endif
 static int g_vk_ready = 0;
 static int g_vk_tier_try = 0;   /* the device opened with the expert tier to be tried */
 static int g_vk_chain = 0;      /* COLI_VK_CHAIN decided on, and the chain's pipelines are up (inkling_chain.h) */
@@ -237,6 +233,9 @@ typedef struct {
 #endif
     void *grow_w, *grow_s;                /* ink_cache_grow's slabs (xq), the added slots' */
 } LCache;
+#ifdef COLI_METAL_CHAIN
+#include "metal_experts.h"
+#endif
 
 /* One conversation's state for a multiplexed serve (KV_SLOTS>1, serve_mux below):
  * its K and V (a sliding layer's ring), its four short-convolution banks, where it
@@ -2243,7 +2242,7 @@ static Slot *slot_find(Model *m, int layer, int eid) {
     Slot *s = slot_indexed(m, layer, eid);
 #ifdef COLI_METAL_CHAIN
     LCache *lc = &m->cache[layer];
-    if (s && s - lc->slots >= lc->cap - lc->borrowed) ink_metal_stats.loan_hits++;
+    if (s) metal_cache_hit(lc, (int)(s - lc->slots));
 #endif
     if (s) s->used = ++m->clock;
     return s;
@@ -3471,42 +3470,29 @@ static void ink_vk_tier_report(const Model *m, const char *scope) {
 /* GGUF caches keep gate and up in one contiguous allocation. Only take a
  * staging slot if its layout is identical and no row interleave is needed. */
 static void ink_metal_cache_phase(Model *m, int rows) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_ADAPTIVE"), 1);
-    if (!enabled || !m->gx || !m->c.v2 || !m->cache) return;
+    if (!metal_adaptive() || !m->gx || !m->c.v2 || !m->cache) return;
     int decode = rows == 1 && vkt_takes(1);
     int layers = m->c.n_layers, available = -1;
     for (int l = 0; l < layers; l++) {
         LCache *c = &m->cache[l];
         if (!decode) {
-            if (!c->borrowed) continue;
-            c->cap -= c->borrowed;
-            for (int j = c->cap; j < c->n; j++) {
-                int id = c->slots[j].eid;
-                if (id >= 0) c->slot_by_expert[id] = -1;
-            }
-            if (c->n > c->cap) c->n = c->cap;
-            ink_metal_stats.returns += c->borrowed;
-            c->borrowed = 0;
+            if (c->borrowed) metal_cache_return(c, c->slot_by_expert);
             continue;
         }
         if (!c->slots || c->borrowed || c->cap >= m->c.n_experts || ink_gx_ilv(m, l)) continue;
         if (available < 0) available = vkt_metal_spare();
-        int extra = metal_expert_extra(available, layers, l, m->c.n_experts - c->cap);
+        int extra = metal_cache_reserve(c, available, layers, l, m->c.n_experts);
         if (!extra) continue;
         const int *types = m->gx_t + 3*l;
         int64_t d = m->c.hidden, i = m->c.moe_inter;
         int64_t bytes[] = {i * gq_row_bytes(types[0], d), i * gq_row_bytes(types[1], d),
                            d * gq_row_bytes(types[2], i)};
-        Slot *slots = realloc(c->slots, (size_t)(c->cap + extra) * sizeof(Slot));
-        if (!slots) continue;
-        c->slots = slots;
         for (int j = 0; j < extra; j++) {
             int8_t *p[3];
             if (!vkt_metal_borrow(l + j * layers, l, bytes, p) || p[1] != p[0] + bytes[0]) break;
-            slots[c->cap++] = (Slot){.eid = -1, .p13 = (uint8_t *)p[0], .p2 = (uint8_t *)p[2]};
-            c->borrowed++;
-            ink_metal_stats.loans++;
+            Slot *s = metal_cache_append(c);
+            s->p13 = (uint8_t *)p[0];
+            s->p2 = (uint8_t *)p[2];
         }
     }
 }
@@ -3530,16 +3516,13 @@ static void ink_compute_expert(void *ctx, int rank) {
 
 static int ink_progressive(Model *m, int layer, const float *x, int k, const int *ids,
                            const uint8_t *want, float *out, float *g) {
-    static int enabled = -1;
-    if (enabled < 0) enabled = metal_expert_option(getenv("COLI_METAL_PROGRESSIVE"), 1);
-    if (!enabled || !m->gx || !m->c.v2 || k > METAL_EXPERT_MAX || slot_round_cap(m, layer) < k ||
+    if (!metal_progressive(1) || !m->gx || !m->c.v2 || k > METAL_EXPERT_MAX || slot_round_cap(m, layer) < k ||
         ink_gx_ilv(m, layer)) return 0;
     InkReads r = {.m = m, .layer = layer, .x = x, .g = g, .out = out};
     MetalExperts work = {.ctx = &r, .read_ctx = &r, .read = ink_read_expert, .compute = ink_compute_expert};
     for (int i = 0; i < k; i++) if (want[i]) {
         for (int j = 0; j < i; j++) if (want[j] && ids[i] == ids[j]) return 0;
-        if (slot_indexed(m, layer, ids[i])) work.hit[work.nh++] = i;
-        else work.miss[work.nm++] = i;
+        metal_expert_rank(&work, i, slot_indexed(m, layer, ids[i]) != NULL);
     }
     if (!work.nm || work.nh + work.nm < 2) return 0;
     /* Keep the whole demand set out of the victim list, including the
@@ -3565,8 +3548,6 @@ static int ink_progressive(Model *m, int layer, const float *x, int k, const int
     }
     m->miss += work.nm;
     m->hits += work.nh;
-    ink_metal_stats.parallel_steps++;
-    ink_metal_stats.parallel_loads += work.nm;
     return 1;
 }
 #endif
