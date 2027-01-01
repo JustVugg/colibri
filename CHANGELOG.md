@@ -31,9 +31,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of about 10). `nemochonk` comes with `libnemochonk_metal.dylib` and runs its own container on the GPU
   (a GGUF stays on the CPU, where the library cannot read it). `COLI_METAL=0` keeps the CPU for both. The
   setup's line on a Mac says which engines use the GPU, instead of all of them.
+- **Qwen3.8-27B's attention on a V100 (compute 7.0) runs on the kernels of the other models.** Its six query heads a kv head left
+  sm_70 on `cc_attn_k`, which reads the cache again for every query head. The prompt now takes the tensor cores and
+  the decode a kv head's heads in one block: a 6,000-token prompt goes from 181 to 391 tok/s on a V100 and the decode
+  after it from 16.6 to 33.1. `COLI_CUDA_CHAIN_FLASH2=0` keeps the old path. No other architecture changes.
 
 ### Fixed
 
+- **CUDA chain: a verify's attention rows keep their decode steps' bits where the blocks of positions double.** A
+  launch took 4 or 2 threads a position from its longest row, and that number sets the order of a score's sum: a
+  verify crossing 8,192 positions (two kv heads; 4,096 with four) gave its earlier rows other last bits, and a long
+  greedy answer could differ with drafts on. Each row now takes its own.
 - NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
   engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
   memory.

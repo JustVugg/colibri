@@ -553,7 +553,8 @@ keeps the block kernel.
 
 A prompt chunk's attention (16 rows or more, `COLI_CUDA_CHAIN_FLASH`; no selection list)
 runs on the tensor cores too (`cc_attn_fk`, sm_70 and later, head dim 64, 128 or 256): a
-block takes 16 query rows, the query heads of one kv head times 16 / GQ tokens, so each
+block takes 16 query rows, the query heads of one kv head times 16 / GQ tokens (six heads
+of dim 256, on compute 7.0 only: two tokens, 12 of the 16 rows), so each
 block of 64 keys is staged once for all of them as f16; two passes (each row's max and
 sum, then exp(s - m) * V into the fragments, divided by the sum at the end). The kernel
 it replaces gave each (head, row) a block that read every K and V row again. On the
@@ -579,7 +580,8 @@ attention 9.6 s -> 1.09 s, the prompt 671 -> 1032 tok/s before the host pool's G
 staging; Qwen3.6 UD-Q4_K_M 796 -> 1956 tok/s at 16K with both. sm_75 has no m16n8k16:
 each is two m16n8k8, the same fragments (k 0-7, then 8-15). Where a card gives less than
 the 66 KiB of shared memory head dim 256 wants (a T4 gives 64), it stages blocks of 16
-keys, 49.5 KiB. `COLI_CUDA_CHAIN_FLASH2=0` keeps `cc_attn_fk`.
+keys, 49.5 KiB. `COLI_CUDA_CHAIN_FLASH2=0` keeps `cc_attn_fk`, and
+`cc_attn_k` for those six heads on compute 7.0.
 
 On sm_70 and later the same GEMMs run in f16 (`hcg_tile`: `hcg_dense_k`, `hcg_moe_gu_k`,
 `hcg_moe_dn_k`), at twice the TF32 fragments' rate and with a tile that keeps more of the

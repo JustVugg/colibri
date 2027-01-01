@@ -1179,6 +1179,8 @@ __global__ static void __launch_bounds__(128) cc_attn_gk(const float *__restrict
  * stays in the fragments). Q is scaled before its f16 rounding and kept in registers; K and
  * V are rounded to f16 as they are staged, row-major with a stride of HD + 8. Key t is
  * valid for row r iff t <= pos_base + token(r). Not bit-identical to cc_attn_k (f16 operands).
+ * Six query heads a kv head (cc_attn_fk_heads): two tokens, 12 of the 16 rows; the last four run
+ * as the next token's, over this block's keys, and are not written.
  * Grid: x = ceil(S / TPW) token groups, y = kv heads. */
 #define CC_FA_BC 64
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
@@ -1344,7 +1346,7 @@ __global__ static void __launch_bounds__(128) cc_attn_fk(const float *__restrict
         #pragma unroll
         for (int u = 0; u < NDS; u++) wmma::store_matrix_sync(so + (warp * NDS + u) * 16, Oa[u], HD + 4, wmma::mem_row_major);
         __syncthreads();
-        for (int e = tid; e < 16 * HD; e += 128) {
+        for (int e = tid; e < TPW * GQ * HD; e += 128) {   /* the rows of this block's tokens: all 16 where GQ divides 16 */
             int r = e / HD, d = e - r * HD, tk = t0 + r / GQ, h = g * GQ + r % GQ;
             if (tk >= S) continue;
             float lv = sl[r], v = lv > 0.f ? so[r * (HD + 4) + d] / lv : 0.f;
@@ -2846,6 +2848,23 @@ static int cc_attn_long_f2(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, C
         cc_f2_256<16, KT>(c, mid, fg, q, kc, vc, o, gate, p, G, 0, nullptr, 0, 0, nullptr))
         return launched(c, "attn long direct Flash") ? 1 : -1;
     return 0;
+}
+#endif
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
+/* whether cc_attn_fk's 16 query rows take this attention's query heads a kv head: a divisor of
+ * 16, and on sm_70, which has no cc_attn_f2, Qwen3.8-27B's six (24 over 4, head dim 256) in 12
+ * of them. COLI_CUDA_CHAIN_FLASH2=0 leaves the six to cc_attn_k, as it does from sm_75 */
+static int cc_attn_fk_heads(const CcCtx *c, const CcAttn *p, int G) {
+    if (16 % G == 0) return 1;
+    if (G != 6 || p->hd != 256 || p->sel_row > 0 || c->major != 7 || c->minor != 0) return 0;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_FLASH2");
+        on = !(e && *e == '0');
+        if (on) fprintf(stderr, "[chain] six query heads a kv head: the prompt's rows on the tensor cores, a decode's in blocks of positions "
+                                "(COLI_CUDA_CHAIN_FLASH2=0: cc_attn_k)\n");
+    }
+    return on;
 }
 #endif
 /* whether cc_attn_f2_go takes a prompt chunk of this attention (no selection list): its gate
@@ -8758,6 +8777,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     float *sc = (float *)(cc_decg_sm + G * NV);    /* G * 256 */
     int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, kvh = blockIdx.x, b = blockIdx.y, s = blockIdx.z;
     int n = p.pos_base + s + 1, lb = 0;
+    if (tpp < 0) tpp = cc_attn_dec_len(n, hc) <= 64 ? 4 : 2;   /* the row's own, whatever rows share the launch */
     bool list = false;
     if (sel && p.sel_row > 0) { lb = p.sel_off + s * p.sel_row; int c = sel[lb]; if (c >= 0) { n = c; list = true; } }
     if (QK && n > p.sel_row - 1) n = p.sel_row - 1;   /* cc_kvq_gather_k's lmax */
@@ -8973,12 +8993,14 @@ static int cc_decg_stage(const CcAttn &p, int hc, const int *sel, size_t sm, siz
 }
 template <typename KT>
 static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const KT *vc, float *xs, const CcAttn &p, int nb,
-                           int win, int ring, int hc, const int *sel = nullptr, int max_L = 256, const CcDgQ *dq = nullptr) {
+                           int win, int ring, int hc, const int *sel = nullptr, bool row_tpp = false, const CcDgQ *dq = nullptr) {
     const CcDgQ qd = dq ? *dq : CcDgQ{nullptr, nullptr, 0, 0, 0};
     dim3 g((unsigned)p.KVH, (unsigned)nb, (unsigned)p.S);
     size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
-    if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
+    /* -1: the kernel takes 4 or 2 from each row's own positions. The split sets the order of a score's sum, so one
+     * choice a launch gave a verify's earlier rows other bits than their decode steps where a later row crossed the rule */
+    if (tpp < 0 && !(row_tpp && p.hd >= 16)) tpp = 2;
     if (dq) {   /* the codes as they are: no staged copies. On AMD too: kc and vc are the codes then, which the
                  * float16 kernels below would read as halves */
         dim3 gq = g;
@@ -9046,7 +9068,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     if (dq && (p->S > CC_ATTN_DEC_ROWS || p->sel_row < 2 || c->device_profile)) return -1;
     /* a prompt chunk's plain causal attention on the tensor cores (cc_attn_fk), from
      * COLI_CUDA_CHAIN_FLASH rows (16; 0 = never): sm_70 and later, head dim 64, 128 or 256,
-     * the query heads of a kv head dividing 16, no selection list */
+     * the query heads of a kv head cc_attn_fk_heads takes, no selection list */
     static int fl = -1;
     if (fl < 0) { const char *e = getenv("COLI_CUDA_CHAIN_FLASH"); fl = e && *e ? atoi(e) : 16; if (fl < 0) fl = 0; }
     const auto read_decode_setting = [] {
@@ -9093,7 +9115,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     if (fl > 0 && p->S >= fl && !dec_long && p->sel_row <= 0 &&
         cc_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, 0, nullptr, 0, 0, nullptr, use_two_warps))
         return launched(c, "attn (tensor cores, one pass)");
-    if (fl > 0 && p->S >= fl && !dec_long && c->major >= 7 && p->sel_row <= 0 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 192 || p->hd == 256)) {   /* 192: MiMo-V2.6's heads */
+    if (fl > 0 && p->S >= fl && !dec_long && c->major >= 7 && p->sel_row <= 0 && cc_attn_fk_heads(c, p, G) && (p->hd == 64 || p->hd == 128 || p->hd == 192 || p->hd == 256)) {   /* 192: MiMo-V2.6's heads */
         dim3 fg((unsigned)((p->S + 16 / G - 1) / (16 / G)), (unsigned)p->KVH);
         if (p->hd == 64) coli_launch(cc_attn_fk<64, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
         else if (p->hd == 128) coli_launch(cc_attn_fk<128, KT>, fg, 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, 0, nullptr, 0, 0);
@@ -9115,7 +9137,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_GPU_PORTABLE_ONLY)
     /* or cc_attn_f2 (Qwen3.8-27B's six query heads a kv head: its decode read every position a
      * block a head, cc_attn_k) */
-    fk = fl > 0 && ((c->major >= 7 && 16 % G == 0 && (p->hd == 64 || p->hd == 128 || p->hd == 256)) || cc_attn_f2_fits(c, p, G));
+    fk = fl > 0 && ((c->major >= 7 && cc_attn_fk_heads(c, p, G) && (p->hd == 64 || p->hd == 128 || p->hd == 256)) || cc_attn_f2_fits(c, p, G));
 #endif
     /* a selection list's rows too (Qwen3.8's QSA: 24 heads of a verify's rows, cc_attn_k's block
      * a (head, row) walking up to its budget's positions, 104-144 us a layer on an RTX PRO 4000);
@@ -9139,11 +9161,10 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
         }
         /* a KV head's query heads a block where cc_attn_decg_k takes them (offsets of whole float4s):
          * its rule counts four blocks a KV head */
-        int gq = p->k_off % 4 == 0 && p->v_off % 4 == 0 ? cc_decg_heads(G, p->hd) : 0, hc = gq ? 4 * p->KVH : p->H, nb = 1, max_L = 32;
+        int gq = p->k_off % 4 == 0 && p->v_off % 4 == 0 ? cc_decg_heads(G, p->hd) : 0, hc = gq ? 4 * p->KVH : p->H, nb = 1;
         if (dq && !gq) return -1;
         for (int r = 0; r < p->S; r++) {
             int n = p->pos_base + r + 1, L = cc_attn_dec_len(n, hc), m = (n + L - 1) / L;
-            if (L > max_L) max_L = L;
             if (p->sel_row > 0) {   /* a list's length is the device's: the most blocks any length up to the row's can take
                                      * (a row without a list, -1, its causal positions: m above) */
                 int nl = n < p->sel_row - 1 ? n : p->sel_row - 1, F = 1024 / hc > 1 ? 1024 / hc : 1, a = (nl + 63) / 64;
@@ -9152,7 +9173,6 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
                 if (F32 > 0) { int a32 = (nl + 31) / 32; int m32 = a32 < F32 ? a32 : F32; if (m32 > ml) ml = m32; }
                 if ((nl + 255) / 256 > ml) ml = (nl + 255) / 256;
                 if (ml > m) m = ml;
-                if (nl > 0 && cc_attn_dec_len(nl, hc) > max_L) max_L = cc_attn_dec_len(nl, hc);
             }
             if (m > nb) nb = m;
         }
@@ -9168,7 +9188,7 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
             else { c->adec = nullptr; (void)cudaGetLastError(); }
         }
         if (c->adec) {
-            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, max_L, dq);
+            if (gq) cc_decg_launch(c, gq, fp(q), kvp<KT>(kc), kvp<KT>(vc), c->adec, *p, nb, 0, 0, hc, lists ? sp : nullptr, true, dq);
             else coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)nb, (unsigned)p->S), 256, 0, c->stream,
                 fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), c->adec, *p, 0, nb, 0, nullptr, 0, 0, 0, lists ? sp : nullptr);
             coli_launch(cc_attn_dec_k<KT>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream,
