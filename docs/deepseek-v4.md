@@ -192,6 +192,10 @@ group runs 37-39 % faster so, with the same results, and the GPU tier's
 decode with `--vram 5` from 1.67 to 1.88 tok/s (+12.6 %, three runs per arm,
 the same text; `docs/experiments/v4-hip-wave64-2026-11-19/`). `HIP_WAVE64=0`
 builds 32-lane waves, the RDNA default; `HIP_ARCH=native` leaves it off.
+`HIP_ARCH` takes a list as the other engines do (`HIP_ARCH="gfx1032 gfx1100"`, or with commas): one
+`--offload-arch` per card, `native` the cards `rocm_agent_enumerator` lists, and a card without
+matrix cores in the list (RDNA2, Vega) builds the binary without the rocWMMA kernels, as the
+parent Makefile's `NO_WMMA_ARCHS` do.
 
 ### Linux CUDA tier
 

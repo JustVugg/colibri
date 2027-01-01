@@ -42,7 +42,7 @@ typedef struct {
     float eps, maxf, clamp, rscale; int topk, nexp, lat, einter;
     int gH, gdk, gdv, gnh;
     Block *b;
-    const uint16_t *emb;
+    const uint16_t *emb; int emb_mapped;   /* (emb_mapped: the file's own rows, not a copy) */
     Mat out;
     float *norm, rd_out[NS];
     int pos, ctx;         /* the position, the context the K/V caches hold */
@@ -128,6 +128,8 @@ void nc_cuda_vis_free(void);
 /* the CPU's expert (nemochonk.c): out[lat] = w2 relu2c(w1 lat), from the host's mapping */
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out);
 void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
+/* a decode step's CPU experts of one block together: out[i * lat] = nc_cpu_expert(xs[i]) */
+void nc_cpu_experts(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out);
 /* a GGUF expert of another ggml type as the card's MXFP4 slot (w1's codes, its scales, w2's codes, its scales) */
 void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst);
 
@@ -136,11 +138,12 @@ void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst);
  * same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
-#define NC_GPU_ABI 4
+#define NC_GPU_ABI 5
 typedef struct {
     void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
     void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);
     void (*expert_mx)(const NcModel *m, const Expert *x, uint8_t *dst);
+    void (*experts)(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out);
 } NcHost;
 typedef struct {
     int  (*init)(NcModel *m, double cache_gb);

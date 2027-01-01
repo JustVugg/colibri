@@ -114,6 +114,17 @@ static int ink2mc_wanted(void) {
 #include "xtier.h"
 #ifdef COLI_CUDA
 #include "backend_cuda.h"   /* the CUDA tier's device (coli_cuda_init) and its block types */
+/* The backend's devices: dev (GPU_DEV), and with COLI_VK_DEV2 (its index; auto the first other, as the tier picks it)
+ * that card too, so that the dense chain runs the tier's residents there (inkling2_cuchain.h: more than one card);
+ * dev alone when that card is not there. Every call opens the same list (coli_cuda_init refuses another). */
+static int ink_cuda_open(int dev) {
+    const char *e = getenv("COLI_VK_DEV2");
+    const int n = coli_cuda_available_device_count();
+    int d[2] = {dev, -1};
+    if (e && *e) d[1] = !strcmp(e, "auto") ? (dev == 0 ? 1 : 0) : atoi(e);
+    if (d[1] >= 0 && d[1] < n && d[1] != dev && coli_cuda_init(d, 2)) return 1;
+    return coli_cuda_init(&dev, 1);
+}
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -3335,7 +3346,7 @@ static void ink2_cuda_gguf_dense(Model *m) {
     Cfg *c = &m->c;
     int dev = g_ink_cuda_dev, n = 0, up = 0;
     double bytes = 0;
-    if (!coli_cuda_init(&dev, 1)) return;
+    if (!ink_cuda_open(dev)) return;
     for (int i = 0; i <= c->n_layers; i++) {
         Layer *l = i < c->n_layers ? &m->L[i] : NULL;
         const int D = c->hidden, H = l ? L_HEADS(c, i) : 0, hd = l ? L_HD(c, i) : 0, kvo = l ? L_KV(c, i) * hd : 0;
@@ -3371,7 +3382,7 @@ static void ink_cu_tier_start(Model *m) {
     g_ink2cc_want = c->v2 && g_cuda && !XT(ready)() && ink2cc_wanted(c);   /* KV_SLOTS > 1: its places (ink2cc_mux_init) */
     if (!c->v2 || !g_cuda || XT(ready)() || !cut_wanted()) return;   /* cut_wanted: COLI_VK_TIER=0 keeps it off */
     int dev = getenv("GPU_DEV") ? atoi(getenv("GPU_DEV")) : 0;
-    if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[CUDA] tier inkling: device %d unavailable; the experts stay on the CPU\n", dev); return; }
+    if (!ink_cuda_open(dev)) { fprintf(stderr, "[CUDA] tier inkling: device %d unavailable; the experts stay on the CPU\n", dev); return; }
     xt_use_cuda(1);
     VktFmt f = {VKT_SRC_NONE, 0}, fd, *lgu = NULL, *ldn = NULL;
     int ok;

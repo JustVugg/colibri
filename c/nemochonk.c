@@ -94,7 +94,7 @@ static int nc_gpu_load(void) {
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     nc_gpu_open_fn open = h ? (nc_gpu_open_fn)dlsym(h, "nc_gpu_open") : NULL;
 #endif
-    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx};
+    const NcHost host = {nc_cpu_expert, nc_cpu_expert_rows, nc_cpu_expert_mx, nc_cpu_experts};
     if (!open || !open(NC_GPU_ABI, &host, &g_gpu)) {
         fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
         return 0;
@@ -294,16 +294,29 @@ static void nc_gg_req(Mat *m, int bits) {
     m->f = NULL; m->bf = NULL;
     free(w);
 }
+/* NC_GG_DENSE (0 by default: on an RTX 5090 the decode read them slower than int4g64, 225 against 290 tok/s): the dense matrices of a type the card's integer products read (cuda_bd.cuh's bdi_step)
+ * stay as the file has them, read so at each step and made int8 for the prompt's tiles (an IQ3's rows a third smaller
+ * than int4g64, the head's half of int8's, and no second rounding); the DSA indexer's keep int4g64 (k_dsa_proj) */
+static int nc_gg_keep(const Mat *m) {
+    static int on = -1;
+#ifdef __APPLE__
+    on = 0;   /* (the Metal decode reads int4g64) */
+#endif
+    if (on < 0) { const char *e = getenv("NC_GG_DENSE"); on = e && atoi(e); }
+    if (!on || !m->O || m->kind < NC_GGML) return 0;
+    const int t = m->kind - NC_GGML;
+    return (t == 6 || t == 7 || t == 8 || (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29) && m->I % 256 == 0;
+}
 static void nc_gg_for_card(void) {
     if (!g_gg) return;
     for (int bi = 0; bi < M.nb + (M.mtp ? 1 : 0); bi++) {   /* (the MTP head's block too) */
         Block *B = &M.b[bi];
         Mat *q4[] = {&B->wq, &B->wk, &B->wv, &B->wog, &B->wo, &B->iq, &B->ik, &B->w1, &B->w2, &B->down, &B->up, &B->sw1, &B->sw2};
-        for (size_t k = 0; k < sizeof q4 / sizeof *q4; k++) nc_gg_req(q4[k], 4);
+        for (size_t k = 0; k < sizeof q4 / sizeof *q4; k++) if (!(k != 5 && k != 6 && nc_gg_keep(q4[k]))) nc_gg_req(q4[k], 4);
         Mat *f32[] = {&B->wdec, &B->wbeta, &B->gate, &B->iw};
         for (size_t k = 0; k < sizeof f32 / sizeof *f32; k++) nc_gg_req(f32[k], 32);
     }
-    nc_gg_req(&M.out, 8);
+    if (!nc_gg_keep(&M.out)) nc_gg_req(&M.out, 8);
     if (M.mtp) nc_gg_req(&M.mtp_lin, 4);   /* (the CPU head keeps the file's rows in g_mtp_lin) */
 }
 static int jint(jval *o, const char *k) { jval *v = json_get(o, k); if (!v || v->t != J_NUM) { fprintf(stderr, "nemochonk: params.json: %s\n", k); exit(1); } return (int)v->num; }
@@ -428,7 +441,7 @@ static void load(const char *dir) {
         char nm[128]; st_tensor *t; snprintf(nm, sizeof nm, "layers.%d.experts.0.w1.weight", M.b[bi].fidx);
         tp(nm, &t); M.einter = (int)t->shape[0]; break;
     }
-    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t);
+    { st_tensor *t; M.emb = tp("tok_embeddings.weight", &t); M.emb_mapped = t->dtype == 0;
       if (t->dtype != 0) {   /* F16, F32 or quantized rows to bf16 for nc_embed_row and mtp_step (round to nearest even) */
           const int gt = st_ggml_type_any(t->dtype);
           const int64_t D = t->shape[1], V = t->shape[0], rb = gq_row_bytes(gt, D);
@@ -442,7 +455,7 @@ static void load(const char *dir) {
                 for (int64_t d = 0; d < D; d++) { union { float f; uint32_t u; } b; b.f = row[d]; e[(size_t)v * D + d] = (uint16_t)((b.u + 0x7fff + ((b.u >> 16) & 1)) >> 16); }
             }
             free(row); }
-          M.emb = e;
+          M.emb = e; M.emb_mapped = 0;
       } }
     M.out = mat("output.weight%.0d", 0);
     M.norm = vec("norm.weight");
@@ -653,6 +666,44 @@ void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *o
     for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
     nc_ex_mm(out, h, x->w2, x->s2, x->t2, 1, m->einter, m->lat);
     free(h);
+}
+/* A decode step's CPU experts of one block, out[i * lat] = nc_cpu_expert(xs[i]), all of them in one parallel region a
+ * projection: the work is n experts' rows in tiles of 32, so every thread has a share however few the experts are and
+ * the team meets twice a block, not twice an expert (one expert's 768 rows of the second projection on 16 threads
+ * left most of them idle, and a hybrid CPU's slow cores held the fast ones at every meeting: 4x on an i7-1355U). A
+ * tile of the first projection takes its activation before it ends. The latent is quantized once. Each row is the
+ * same kernel on the same quantized input as nc_cpu_expert's, so the numbers are the same; other formats (the
+ * snapshot's MXFP4, a type gq_matmul does not take in integers) go expert by expert as before. */
+#define NC_TILE 32
+void nc_cpu_experts(const NcModel *m, const Expert *const *xs, int n, const float *lat, float *out) {
+    static gq_act a1, a2[64]; static float *h; static int hn;
+    const int L = m->lat, E = m->einter;
+    int ok = n <= 64;
+    for (int i = 0; ok && i < n; i++)
+        ok = !xs[i]->s1 && !xs[i]->s2 && gq_int_ok(xs[i]->t1, L) && gq_int_ok(xs[i]->t2, E) &&
+             gq_row_bytes(xs[i]->t1, L) > 0 && gq_row_bytes(xs[i]->t2, E) > 0;
+    if (!ok) { for (int i = 0; i < n; i++) nc_cpu_expert(m, xs[i], lat, out + (size_t)i * L); return; }
+    if (hn < n) { free(h); h = xm((size_t)n * E * 4); hn = n; }
+    if (gq_act_set(&a1, lat, 1, L)) { for (int i = 0; i < n; i++) nc_cpu_expert(m, xs[i], lat, out + (size_t)i * L); return; }
+    const int t1 = (E + NC_TILE - 1) / NC_TILE, t2 = (L + NC_TILE - 1) / NC_TILE;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < n * t1; k++) {
+        const int i = k % n, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < E ? r0 + NC_TILE : E;
+        const Expert *x = xs[i]; const int64_t rb = gq_row_bytes(x->t1, L); float *y = h + (size_t)i * E;
+        for (int o = r0; o < r1; o++) gq_row_all(y + o, E, &a1, x->w1 + o * rb, x->t1, L);
+        for (int o = r0; o < r1; o++) y[o] = relu2c(y[o]);
+    }
+    for (int i = 0; i < n; i++)
+        if (gq_act_set(&a2[i], h + (size_t)i * E, 1, E)) {   /* (no memory for the codes: the float path, expert by expert) */
+            for (int j = 0; j < n; j++) nc_cpu_expert(m, xs[j], lat, out + (size_t)j * L);
+            return;
+        }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < n * t2; k++) {
+        const int i = k % n, r0 = k / n * NC_TILE, r1 = r0 + NC_TILE < L ? r0 + NC_TILE : L;
+        const Expert *x = xs[i]; const int64_t rb = gq_row_bytes(x->t2, E); float *y = out + (size_t)i * L;
+        for (int o = r0; o < r1; o++) gq_row_all(y + o, L, &a2[i], x->w2 + o * rb, x->t2, E);
+    }
 }
 
 /* ---- the multi-token-prediction head (vLLM's NemotronShortcutMTP): the target's last hidden state after its norm, h,
@@ -1348,6 +1399,20 @@ int main(int argc, char **argv) {
     if (cuda) { fprintf(stderr, "nemochonk: built without CUDA (NC_CUDA)\n"); return 2; }
 #endif
     if (top > 16) top = 16;
+#ifdef NC_CUDA
+    {   /* (NC_PF_WARM) a 128-token prompt and one step at load, the state then cleared: the first request finds the
+         * card's kernels loaded, the prompt's buffers made and the step's graphs captured, as a server's second does */
+        const char *e = getenv("NC_PF_WARM");
+        if (cuda && !(e && *e == '0') && M.ctx >= 256 && !(getenv("NC_PREFILL") && !atoi(getenv("NC_PREFILL")))) {
+            const double t0 = now(); int wt[129], b[16]; float v[16];
+            for (int i = 0; i < 129; i++) wt[i] = 1000 + (i * 37) % 4096;
+            nc_cuda_prefill(&M, wt, 128);
+            step(cuda, wt[128], NULL, top, b, v);
+            state_op(cuda, 0); M.pos = 0;
+            fprintf(stderr, "nemochonk: the prompt's path warmed in %.0f ms (NC_PF_WARM=0: not)\n", (now() - t0) * 1e3);
+        }
+    }
+#endif
     if (mtp_depth > 0) {   /* --mtp-check D: the head's D drafts at every position against the tokens that follow (CPU) */
         if (cuda) { fprintf(stderr, "nemochonk: --mtp-check runs on the CPU only\n"); return 2; }
         mtp_load();
@@ -1372,6 +1437,9 @@ int main(int argc, char **argv) {
     int i0 = 0;
 #ifdef NC_CUDA
     { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = M.pos; } }   /* (what it read: nothing without room for its workspace) */
+    const double tpf = now();
+#else
+    const double tpf = now();
 #endif
     int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
     float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;
@@ -1383,7 +1451,8 @@ int main(int argc, char **argv) {
     const int np = n;
     double tp1 = now(); int gen = 0;
 #ifdef NC_CUDA
-    const int lw = getenv("NC_LOOKUP") ? atoi(getenv("NC_LOOKUP")) : 0;   /* the verify window (2..4): prompt-lookup drafts; 0 off */
+    int lw = getenv("NC_LOOKUP") ? atoi(getenv("NC_LOOKUP")) : 0;   /* the verify window (2..6): prompt-lookup drafts; 0 off */
+    if (lw > 6) lw = 6;
     if (cuda && M.mtp && !dr) {   /* greedy with the MTP head's drafts (depth 1): a round verifies the pending token and the draft */
         long rounds = 0, kept = 0;
         int s = 0, P = n - 1;   /* the prompt's last token was stepped: its state is the head's input with the first answer token */
@@ -1419,13 +1488,13 @@ int main(int argc, char **argv) {
         while (s < ngen && n < M.ctx) {
             ids[n++] = best[0]; s++;
             if (s >= ngen || n >= M.ctx) break;
-            int dft[4], nd = lookup_drafts(ids, n, lmin, lw - 1, dft);
+            int dft[6], nd = lookup_drafts(ids, n, lmin, lw - 1, dft);
             if (nd > ngen - s - 1) nd = ngen - s - 1;
             if (n + nd >= M.ctx) nd = M.ctx - n - 1;
             const int fake = getenv("NC_LOOKUP_FAKE") && atoi(getenv("NC_LOOKUP_FAKE"));   /* (measurement: a verify step every token) */
             if (nd <= 0 && fake) { nd = lw - 1; if (nd > ngen - s - 1) nd = ngen - s - 1; for (int q = 0; q < nd; q++) dft[q] = best[0]; }
             if (nd <= 0) { step(cuda, best[0], lg, 1, best, bv); gen++; continue; }
-            int tk[4], o[4]; float ov[4]; tk[0] = best[0]; for (int j = 0; j < nd; j++) tk[j + 1] = dft[j];
+            int tk[6], o[6]; float ov[6]; tk[0] = best[0]; for (int j = 0; j < nd; j++) tk[j + 1] = dft[j];
             nc_cuda_forward_t(&M, tk, nd + 1, 1, o, ov, 1);
             int j = 0; while (j < nd && o[j] == dft[j]) j++;
             nc_cuda_keep(&M, j + 1);
@@ -1462,7 +1531,8 @@ int main(int argc, char **argv) {
     const int from = n - gen - 1 > 64 ? n - gen - 1 : 1;   /* a long prompt: the answer only */
     char *txt = xm(1 << 20); int l = tok_decode(&T, ids + from, n - from, txt, (1 << 20) - 1); txt[l < 0 ? 0 : l] = 0;
     printf("testo: %s\n", txt);
-    fprintf(stderr, "nemochonk: prompt %d tok in %.2f s, %d steps %.2f tok/s\n", n - gen - 1, tp1 - tp0, gen, gen ? gen / (t2 - tp1) : 0.);
+    fprintf(stderr, "nemochonk: prompt %d tok in %.3f s, %d steps %.2f tok/s\n", n - gen - 1, tp1 - tp0, gen, gen ? gen / (t2 - tp1) : 0.);
+    if (getenv("NC_PF_PROF") || getenv("NC_PF_TIME")) fprintf(stderr, "nemochonk: the prompt, its prefill %.1f ms, its last tokens one at a time %.1f ms\n", (tpf - tp0) * 1e3, (tp1 - tpf) * 1e3);
     if (g_scr_n) fprintf(stderr, "nemochonk: screen check: %lld tokens, %lld with other picks than the whole product\n", g_scr_n, g_scr_bad);
 #ifdef NC_CUDA
     if (cuda) { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); if (!getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, usage); }

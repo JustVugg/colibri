@@ -3429,7 +3429,13 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
 
     def make_call(name, body):
         if tools and name not in schema:
-            return refuse(name, "the request declares no such tool")
+            # Agents trained on one harness write its names: Qwen4 calls pi's "bash" as "Bash"
+            # and the call stayed in the text, ending the agent's turn. A name that differs from
+            # exactly one declared tool only in case is that tool.
+            same = [declared for declared in schema if declared.casefold() == name.casefold()]
+            if len(same) != 1:
+                return refuse(name, "the request declares no such tool")
+            name = same[0]
         args = {}
         if QWEN_PARAM_RE.sub("", body).strip():
             return refuse(name, "text outside its parameters")
@@ -6818,6 +6824,15 @@ def template_thinks():
     return not (ARCH == "olmoe" or chat_flavor() == "qwen3_coder")
 
 
+def thinking_has_levels():
+    """False for the templates whose thinking is only on or off, with no effort to set: Qwen3.6's,
+    LFM3's, MiMo-V2.6's and Ergo's. Their renderers take no reasoning_effort, so "minimal" (the
+    least reasoning a client can ask for short of none) would think as long as "high"."""
+    if chat_flavor() == "lfm3" or ARCH in ("mimo", "ergo"):
+        return False
+    return not (ARCH == "qwen36" and chat_flavor() not in ("qwen4", "qwen38", "qwen3_coder", "flint", "muse"))
+
+
 def default_thinking():
     """Whether a chat request that names neither reasoning_effort nor enable_thinking thinks;
     None for a template with no thinking mode. /health says it, so a client can show it."""
@@ -8657,9 +8672,11 @@ def cap_for_arch(arch, cap, env=None, model=None):
             kv_slots = 1
         slot_kw = {"kv_slots": kv_slots} if kv_slots > 1 else {}
         try:
+            # the engine's own environment, not this process's: a --gpu none engine has COLI_METAL=0,
+            # and the plan prices the KV state of the engine that runs
             plan = build_plan(model, ram_gb=0 if ram == "auto" else float(ram),
                               context=int(settings.get(limits.context_env, limits.default_context)),
-                              gpu_indices=[], **slot_kw)
+                              gpu_indices=[], env=settings, **slot_kw)
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
             if arch in ("deepseek_v41", "mimo"):
@@ -12718,6 +12735,9 @@ class APIHandler(BaseHTTPRequestHandler):
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none", "off", "no_think"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
+        if reasoning_effort == "minimal" and "enable_thinking" not in body and not thinking_has_levels():
+            # a template that only turns thinking on or off: the least reasoning it has is none
+            enable_thinking = False
         if not template_thinks() and enable_thinking:
             # Qwen3-Coder's template has no thinking mode either (no <think> anywhere).
             # OLMoE's template has no thinking mode (render_chat_olmoe: "accepted

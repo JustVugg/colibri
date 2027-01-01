@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **qwen38's CUDA chain on more than one card.** With `COLI_GPUS=0,1` the chain used to stay off (the trunk
+  spread over both cards); now the trunk goes on one card and each card computes the experts it holds, their
+  rows copied between the cards and summed on the chain's card in rank order (one card's bits). 2x L4,
+  Qwen4-35B-A3B UD-Q4_K_XL: decode 3.8 -> 60.7 tok/s (one card 53). `COLI_CUDA_CHAIN_PEER=0` turns it off,
+  `COLI_CUDA_CHAIN_PEER_COPY=0` sends the other card's slots through the host's step, `COLI_CUDA_P2P=0` copies
+  through the host (docs/qwen38.md).
+- **qwen36's CUDA chain on more than one card.** The same for Qwen3.6 with a GGUF's experts: the trunk on one
+  card, each card computing its own experts in the frame, one card's bits. 2x L4, Qwen3.6-35B-A3B UD-Q4_K_M:
+  decode 21.0 -> 57.3 tok/s (one card 54.3), a 3,500-token prompt's first token 99 -> 3.5 s
+  (docs/qwen36-cuda-tier.md).
+- **Inkling-2 on two CUDA cards.** `coli run --gpu 0,1` now gives Inkling its card and the expert tier a second
+  one (before, `--gpu` named no card for it). The dense chain runs the second card's experts there, in the frame,
+  instead of leaving them to the tier and the CPU. 2x L4, Inkling-2-Mini UD-Q4_K_XL with 8 GB of experts on the first
+  card: decode 17.7 -> 26.3 tok/s, a 3,500-token prompt's first token 29.9 -> 9.2 s, one card's text
+  (docs/inkling.md).
+
 ### Changed
 
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
@@ -13,6 +31,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of about 10). `nemochonk` comes with `libnemochonk_metal.dylib` and runs its own container on the GPU
   (a GGUF stays on the CPU, where the library cannot read it). `COLI_METAL=0` keeps the CPU for both. The
   setup's line on a Mac says which engines use the GPU, instead of all of them.
+
+### Fixed
+
+- NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
+  engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
+  memory.
+- `colibri launch` on a machine without an NVIDIA card fetches the Vulkan engine package, not a CUDA one that runs
+  Vulkan and the CPU too but carries CUDA's libraries (Qwen3.6 on Linux: 0.02 GB instead of 0.13).
+- `reasoning_effort: "minimal"` turns thinking off on the templates whose thinking is only on or off (Qwen3.6, LFM3,
+  MiMo-V2.6, Ergo). It turned it on at full length: LFM3-VL-2B with 120 tokens thought through all of them and
+  answered nothing.
+- **Windows: a download no longer stops at "unable to get local issuer certificate".** (#3673) The Python that
+  runs colibri trusts only the roots already in Windows' store, and Windows adds a root only when something that
+  verifies through Windows asks for it: huggingface.co, whose chain ends in Amazon's roots, failed on a machine
+  that had never asked for them, while GitHub, whose root the install script had already brought in through
+  PowerShell, went through. On that error colibri now asks Windows' own chain builder, which fetches what the
+  store lacks; only when the chain ends in a root Windows trusts is the request tried again, with that chain.
+  The chat's web search and page reader do the same; the page reader asks over its own connection, to public
+  addresses only, and never through a proxy.
+- **`--gpu none` turns Metal off too.** (#3668) A Metal build of qwen36 or qwen38 runs on the Apple GPU unless
+  `COLI_METAL=0`, and `--gpu none` set only `COLI_CUDA=0` and `COLI_VULKAN=0`, so a `COLI_METAL=1` left in the
+  environment kept the GPU. The server's implicit expert cache plan also reads the engine's environment now, not
+  its own, so the KV it prices is the engine's.
+- **DeepSeek V4's HIP build takes a list of cards.** (#3667) `HIP_ARCH="gfx1032 gfx1100"` (or with commas) gives
+  one `--offload-arch` per card, as the other engines' build does, instead of a bare `gfx1100` that hipcc read as a
+  file; `native` is this machine's cards; and a card without matrix cores in the list (RDNA2, Vega) builds the
+  engine without the rocWMMA kernels instead of stopping in their headers.
+- **NemoChonk's CUDA object builds for Pascal `sm_60`.** (#3666) `dp4a` came with `sm_61`; on a P100 it is now the
+  same sum in scalar code.
 
 ## [2.5.0] - 2026-12-28
 

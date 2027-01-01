@@ -212,6 +212,9 @@ static int cu_dev2_open_env(void) {
     return 1;
 }
 
+/* the CUDA device of the tier's device dev: 0 the primary, 1 the second (COLI_VK_DEV2); -1 none */
+static int cu_dev_cuda(int dev) { return dev == 0 && C.ready ? C.dev : dev == 1 && C2.on ? C2.dev : -1; }
+
 /* ---------------------------------------------------------------- the pools */
 static size_t cu_block_bytes(size_t def) { return def; }
 static size_t cu_block_bytes_dev(int dev, size_t def) { (void)dev; return def; }
@@ -1395,6 +1398,6 @@ static const CuTierOps g_ops = {
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
     cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin, cu_xb_sub_ready,
-    cu_ats, cu_tensor_wrap,
+    cu_ats, cu_tensor_wrap, cu_dev_cuda,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

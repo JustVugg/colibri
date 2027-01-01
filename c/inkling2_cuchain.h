@@ -83,6 +83,16 @@ typedef struct {
     size_t dm_esc_off;
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_hid, *dm_y, *kvl;
     unsigned long long dm_layers, dm_reads;
+    /* more than one card (ink2cc_peer_setup): the chain on cdev, the experts the tier holds on its second card (pdev,
+     * COLI_VK_DEV2) computed there in the frame. That card gets the layer's rows and routes by a copy (pxb, pids), runs
+     * them with its own table (ptab: entries and scales, dm_tab's layout) and copies their rows of down's output back
+     * (prem; a prompt chunk's put in slot order first, pout). On the chain's card a decode step's join its own in hid
+     * (cc_moe_merge, ptabc: ptab's entries as flags) and the sum reads both cards' entries (p_tabs); a chunk's are summed
+     * with its own (cc_moe_join_peers). pfl0, pfl1: the copies' marks on each card; p_any[i]: layer i has experts there;
+ * pidc the step's ids in the chain card's memory (dm_ids is the host's, CC_DOWN: the copies and the sums read a card's) */
+    int peer, cdev, pdev; unsigned long long p_steps, p_chunks;
+    CcBuf *ptab, *ptabc, *p_tabs, *pxb, *pids, *phid, *prem, *pout, *pfl0, *pfl1, *pidc;   /* pidc: the step's ids on the card */
+    uint32_t *p_ent, *p_mix; CcExpert *p_tabh, *p_tabsh; uint8_t *p_any;
     float *host_routed;
     unsigned long long forwards;
     double host_ms;
@@ -278,10 +288,12 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     for (int v = 0; v < ch->NS; v++) { cc_free(ch->kc[v]); cc_free(ch->vc[v]); ch->kc[v] = ch->vc[v] = NULL; }
     ch->t_lm = NULL;
-    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh, &ch->lt_scr, &ch->lt_ws};
+    CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl, &ch->lgv_d, &ch->tk_scr, &ch->tk_out, &ch->f8xh, &ch->lt_scr, &ch->lt_ws,
+                    &ch->ptab, &ch->ptabc, &ch->p_tabs, &ch->pxb, &ch->pids, &ch->phid, &ch->prem, &ch->pout, &ch->pfl0, &ch->pfl1,
+                    &ch->pidc};
     ch->tk_zeroed = 0;
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
-    ch->dm_read = 0; ch->dm_state = -1;
+    ch->dm_read = 0; ch->dm_state = -1; ch->peer = 0;
     cc_free(ch->rings); ch->rings = NULL;
     cc_free(ch->prm); ch->prm = NULL;
     ch->max_t = 0; ch->hostK = NULL;
@@ -1129,7 +1141,8 @@ static int ink2cc_join(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf *ro
         mp.parts = 2;
         CcSconvAdd q = {D, c->conv_k, 0, (int)ch->o_cw[3][i], (int)ch->o_csd[(size_t)3 * ch->NS + v], 0, 0, 1,
                         (float)sqrt((double)(c->conv_k + 1))};
-        return cc_ink2_moe_join(ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->prm, ch->rings, ch->res, ch->x, &mp, &q) == 1;
+        CcBuf *tab = ch->peer && ch->p_any[i] ? ch->p_tabs : ch->dm_tab;   /* both cards' slots in hid (ink2cc_peer_moe) */
+        return cc_ink2_moe_join(tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->prm, ch->rings, ch->res, ch->x, &mp, &q) == 1;
     }
     const int r = ink2cc_sconv_add(ch, routed, 3, ch->res, ch->x, n, D, i, v, c);
     if (r >= 0) return r;
@@ -1228,6 +1241,18 @@ static int ink2cc_dm_table(Ink2CuChain *ch, Model *m) {
     for (int i = 0; i < L; i++) {
         int nres = cut_dev_table(i, ch->dm_ent);
         if (nres < 0) { ch->dm_state = -1; return 0; }
+        if (ch->peer) {   /* the second card's residents beside them: a layer in the frame with each expert on one card, a GGUF's */
+            const int n1 = cut_dev_table_on(i, 1, ch->p_ent);
+            if (n1 < 0) { ch->dm_state = -1; return 0; }
+            for (int e = 0; e < E; e++) {
+                const uint32_t *a = ch->dm_ent + (size_t)e * INK2CC_ENT, *b = ch->p_ent + (size_t)e * INK2CC_ENT;
+                memcpy(ch->p_mix + (size_t)e * INK2CC_ENT, a[18] == 1u ? a : b, INK2CC_ENT * sizeof(uint32_t));
+                memcpy(&ch->p_tabh[(size_t)i * E + e], b, sizeof(CcExpert));
+                memcpy(&ch->p_tabsh[(size_t)i * E + e], a[18] == 1u ? a : b, sizeof(CcExpert));
+            }
+            ch->dm_on[i] = nres + n1 == E && ink2cc_dm_layer(ch, m, i, ch->p_mix) && (n1 == 0 || ch->dm_fmt[i] >= 100);
+            ch->p_any[i] = (uint8_t)(ch->dm_on[i] && n1 > 0);
+        } else
         ch->dm_on[i] = nres == E && ink2cc_dm_layer(ch, m, i, ch->dm_ent);
         any |= ch->dm_on[i];
         for (int e = 0; e < E; e++) {
@@ -1238,8 +1263,18 @@ static int ink2cc_dm_table(Ink2CuChain *ch, Model *m) {
     }
     const size_t nt = (size_t)L * E;
     if (!cc_begin() || !cc_write(ch->dm_tab, 0, ch->dm_tabh, nt * sizeof(CcExpert)) ||
-        !cc_write(ch->dm_tab, ch->dm_esc_off / 4, ch->dm_esch, nt * 2 * sizeof(float)) || !cc_submit(1)) {
+        !cc_write(ch->dm_tab, ch->dm_esc_off / 4, ch->dm_esch, nt * 2 * sizeof(float)) ||
+        (ch->peer && (!cc_write(ch->p_tabs, 0, ch->p_tabsh, nt * sizeof(CcExpert)) ||
+                      !cc_write(ch->p_tabs, ch->dm_esc_off / 4, ch->dm_esch, nt * 2 * sizeof(float)) ||
+                      !cc_write(ch->ptabc, 0, ch->p_tabh, nt * sizeof(CcExpert)))) || !cc_submit(1)) {
         ch->dm_state = -1; return 0;
+    }
+    if (ch->peer) {   /* the second card's own table, its entries and the scales */
+        cc_device(ch->pdev);
+        const int ok = cc_begin() && cc_write(ch->ptab, 0, ch->p_tabh, nt * sizeof(CcExpert)) &&
+                       cc_write(ch->ptab, ch->dm_esc_off / 4, ch->dm_esch, nt * 2 * sizeof(float)) && cc_submit(1);
+        cc_device(ch->cdev);
+        if (!ok) { ch->dm_state = -1; return 0; }
     }
     ch->dm_epoch = cut_epoch(); ch->dm_read = 1; ch->dm_reads++;
     if (ch->dm_reads == 1) {
@@ -1248,6 +1283,82 @@ static int ink2cc_dm_table(Ink2CuChain *ch, Model *m) {
                 nl, L);
     }
     return any;
+}
+/* More than one card in the tier (COLI_VK_DEV2): the chain on its card and the experts the tier holds on the second
+ * computed there in the frame (ink2cc_peer_moe). Before, the chain kept every routed expert out of the frame with a
+ * second card, and the tier handed most of their rows to the CPU. COLI_CUDA_CHAIN_PEER=0: that path. */
+static int ink2cc_peer_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PEER"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the second card's chain context and the copies between the cards, then the buffers for R8 rows; 0 (said): the
+ * routed experts out of the frame, as before */
+static int ink2cc_peer_setup(Ink2CuChain *ch, Model *m, int R8) {
+    Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts, K = c->topk, D = c->hidden, I = c->moe_inter;
+    const size_t nt = (size_t)L * E, F = sizeof(float), tb = ch->dm_esc_off + nt * 2 * F;
+    const int dev = g_ink_cuda_dev, pdev = cut_dev_cuda(1);
+    const char *why = NULL;
+    if (!ink2cc_peer_wanted()) why = "COLI_CUDA_CHAIN_PEER=0";
+    else if (cut_devices() != 2 || pdev < 0 || pdev == dev) why = "the tier's second card is not another CUDA device";
+    else if (!cc_peer_chunk_ready()) why = "the backend has no copies from card to card";
+    else {
+        const int up = cc_init(pdev);
+        cc_device(dev);
+        if (!up) why = "no chain context on the second card";
+        else if (!cc_peer_copy_ok(pdev)) why = "no copies between the cards";
+    }
+    if (!why) {
+        ch->p_ent = malloc((size_t)E * INK2CC_ENT * sizeof(uint32_t)); ch->p_mix = malloc((size_t)E * INK2CC_ENT * sizeof(uint32_t));
+        ch->p_tabh = calloc(nt, sizeof(CcExpert)); ch->p_tabsh = calloc(nt, sizeof(CcExpert)); ch->p_any = calloc((size_t)L, 1);
+        int ok = ch->p_ent && ch->p_mix && ch->p_tabh && ch->p_tabsh && ch->p_any &&
+                 (ch->p_tabs = cc_buf(tb, CC_DEV)) && (ch->ptabc = cc_buf(nt * sizeof(CcExpert), CC_DEV)) &&
+                 (ch->prem = cc_buf((size_t)R8 * K * D * F, CC_DEV)) && (ch->pfl0 = cc_buf(64, CC_DEV)) &&
+                 (ch->pidc = cc_buf((size_t)R8 * K * 4, CC_DEV));
+        cc_device(pdev);
+        ok = ok && (ch->ptab = cc_buf(tb, CC_DEV)) && (ch->pxb = cc_buf((size_t)R8 * D * F, CC_DEV)) &&
+             (ch->pids = cc_buf((size_t)R8 * K * 4, CC_DEV)) && (ch->phid = cc_buf(cc_moe_hid_floats(R8, K, D, I, E) * F, CC_DEV)) &&
+             (ch->pout = cc_buf((size_t)R8 * K * D * F, CC_DEV)) && (ch->pfl1 = cc_buf(64, CC_DEV));
+        cc_device(dev);
+        if (!ok) {
+            why = "no memory for the buffers";
+            CcBuf **b[] = {&ch->ptab, &ch->ptabc, &ch->p_tabs, &ch->pxb, &ch->pids, &ch->phid, &ch->prem, &ch->pout, &ch->pfl0, &ch->pfl1,
+                           &ch->pidc};
+            for (size_t k = 0; k < sizeof b / sizeof b[0]; k++) { cc_free(*b[k]); *b[k] = NULL; }
+        }
+    }
+    if (why) {
+        fprintf(stderr, "[CUDA] inkling2 chain: two cards: the routed experts out of the frame (%s)\n", why);
+        return 0;
+    }
+    ch->peer = 1; ch->cdev = dev; ch->pdev = pdev;
+    ink2cc_free_graphs(ch); ch->g_on = 0;   /* a step's copies between the cards are no graph's */
+    fprintf(stderr, "[CUDA] inkling2 chain: two cards: the experts on CUDA device %d in the frame there (their rows and routes copied "
+                    "there, their rows of down's output copied back and summed on device %d in rank order; " "COLI_CUDA_CHAIN_PEER=0: "
+                    "out of the frame); no CUDA graphs\n", pdev, dev);
+    return 1;
+}
+/* layer i's experts with the second card's (peer, p_any[i]): its slots copied there and run beside this card's, their
+ * rows copied back, then the sum over both (a decode step's into hid at their places, cc_moe_merge, and the sum with
+ * p_tabs; a chunk's in cc_moe_join_peers); with mp->parts 1 a decode step's sum is the join's (ink2cc_join, p_tabs) */
+static int ink2cc_peer_moe(Ink2CuChain *ch, int n, const CcMoe *mp) {
+    const int K = mp->K, D = mp->D, I = mp->I, big = n > CC_MOE_FRAME_ROWS;
+    CcPeerSeg to[2] = {{ch->pxb, 0, ch->nq, 0, (size_t)n * D}, {ch->pids, 0, ch->pidc, 0, (size_t)n * K}};
+    CcPeerSeg back = {ch->prem, 0, big ? ch->pout : ch->phid, big ? 0 : (size_t)n * K * I, (size_t)n * K * D};
+    CcMoe m1 = *mp, m0 = *mp, m2 = *mp, mi = *mp;   /* mi: the ids from pidc (the merge, the chunk's sum) */
+    m1.x_off = 0; m1.i_off = 0; m1.planar = 0; m1.parts = 1;
+    m0.parts = 1; m2.parts = 2; mi.i_off = 0;
+    int ok = cc_copy(ch->pidc, 0, ch->dm_ids, (size_t)mp->i_off, (size_t)n * K) && cc_peer_copy(to, 2, ch->pfl1, 0, 0);
+    cc_device(ch->pdev);
+    ok = ok && cc_peer_after(ch->pfl1, 0, 0) && cc_moe(ch->ptab, ch->pxb, ch->pids, NULL, ch->phid, NULL, NULL, &m1) &&
+         (!big || cc_moe_rows_out(ch->phid, ch->pout, &m1)) && cc_peer_copy(&back, 1, ch->pfl0, 0, 0);
+    cc_device(ch->cdev);
+    ok = ok && cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &m0) && cc_peer_after(ch->pfl0, 0, 0);
+    if (!ok) return 0;
+    if (big) { ch->p_chunks++; return cc_moe_join_peers(ch->pidc, ch->dm_w, ch->dm_hid, &ch->ptabc, &ch->prem, 1, ch->dm_y, NULL, &mi); }
+    ch->p_steps++;
+    return cc_moe_merge(ch->ptabc, ch->pidc, ch->prem, ch->dm_hid, &mi) &&
+           (mp->parts == 1 || cc_moe(ch->p_tabs, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &m2));
 }
 /* The step's buffers and table, 1 when a layer of it may run its experts here: a decode step's rows,
  * not with TOPP (its kept ranks are the host's), ROUTE_TRACE, cache routing on the host or a
@@ -1258,8 +1369,8 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
         return 0;
     if (ch->dm_state == 0) {
         ch->dm_state = -1;
-        if (!ink2cc_dm_wanted() || !(cc_ink2_caps() & CC_INK2_MOE) || !cc_moe_ready() || !cut_ready() || cut_devices() > 1 ||
-            E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
+        if (!ink2cc_dm_wanted() || !(cc_ink2_caps() & CC_INK2_MOE) || !cc_moe_ready() || !cut_ready() ||
+            (cut_devices() > 1 && !ink2cc_peer_wanted()) || E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
         /* a prompt chunk's rows where the backend takes them (and the device the buffers), else a decode step's */
         int R8 = ink2cc_dm_rows_want() && (cc_ink2_caps() & CC_INK2_MOE_ROWS) ? ink2cc_chunk_rows() : CC_MOE_FRAME_ROWS;
         if (R8 < CC_MOE_FRAME_ROWS) R8 = CC_MOE_FRAME_ROWS;
@@ -1289,6 +1400,7 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
             R8 = CC_MOE_FRAME_ROWS;
         }
         ch->dm_rows = R8;
+        if (cut_devices() > 1 && !ink2cc_peer_setup(ch, m, R8)) return 0;
         if (R8 > CC_MOE_FRAME_ROWS)
             fprintf(stderr, "[CUDA] inkling2 chain: a prompt chunk's routed experts in the frame too, %d rows a chunk "
                             "(COLI_CUDA_CHAIN_MOE_ROWS=0: a decode step's only)\n", R8);
@@ -1571,6 +1683,7 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
         CcMoe mp;
         ink2cc_moe_of(ch, m, i, v, n, &mp);
         if (ink2cc_moe_join_on(ch, m, i, n)) mp.parts = 1;   /* the sum in the join (ink2cc_join) */
+        if (ch->peer && ch->p_any[i]) return ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) && ink2cc_peer_moe(ch, n, &mp);
         return ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
                cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     }
@@ -2230,6 +2343,9 @@ static void ink2cc_report(Model *m) {
                     "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps' experts in the frame, "
                     "%.1f MiB on the device\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
+    if (ch->p_steps || ch->p_chunks)
+        fprintf(stderr, "[CUDA] inkling2 chain: two cards: %llu decode layer steps and %llu prompt chunks' layers with experts on both\n",
+                ch->p_steps, ch->p_chunks);
     if (ch->g_full_capture || ch->g_full_launch || ch->g_capture || ch->g_launch)
         fprintf(stderr, "[CUDA] inkling2 chain: INK2_CC_GRAPH: full %llu captured, %llu replayed | seg %llu captured, %llu replayed, %llu eager\n",
                 ch->g_full_capture, ch->g_full_launch, ch->g_capture, ch->g_launch, ch->g_eager);
@@ -2256,7 +2372,7 @@ static void ink2cc_start(Model *m) {
         return;
     }
     int dev = g_ink_cuda_dev;
-    if (!coli_cuda_init(&dev, 1) || !cc_init(dev) || !cc_ready()) {
+    if (!ink_cuda_open(dev) || !cc_init(dev) || !cc_ready()) {
         fprintf(stderr, "[CUDA] inkling2: the chain's context did not come up; the dense matrices a call at a time\n");
         return;
     }

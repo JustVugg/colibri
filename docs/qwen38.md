@@ -1184,6 +1184,37 @@ frame that fails mid-run (the state rebuilt on the CPU, the run finishing there 
 the limits), and the per-matrix path. `tests/test_cuda_chain.cu` checks the QSA and PLE
 kernels on a real card against their references.
 
+#### More than one card (`COLI_GPUS=0,1`)
+
+With two cards the tier used to place the trunk across both, the chain's reserve landed on the second
+and the chain stayed off: 2x L4 (23 GB each) with Qwen4-35B-A3B UD-Q4_K_XL decoded at 3.8-4.2 tok/s.
+Now the chain's offer puts every trunk tensor the placer would spread on the card with the most room
+(`qt_trunk_together`), the chain runs there, and the experts fill both cards. A layer's slots whose
+expert sits on the other card (`dm_res` 4) are computed on that card:
+
+- a decode step's and a prompt chunk's in the frame (`COLI_CUDA_CHAIN_PEER_COPY`, on): the chain's
+  card copies the layer's rows and routes to the other card (`cc_peer_copy`, the direct path where a
+  1 MiB test copy each way arrives exact, else through the host), the other card runs its experts'
+  parts 1 with a table of its own, and copies their rows of down's output back (a prompt chunk's put in
+  slot order first, `moe_rows_out`). The chain's card runs its own experts meanwhile, then sums every
+  slot in rank order (`moe_merge` and the sum with both cards' table, or `moe_join_peers`): one card's
+  sum of the same rows, so its bits (`tests/test_cuda_chain.cu`, *moe on two cards*);
+- with `COLI_CUDA_CHAIN_PEER_COPY=0`, through the host's step: the tier's call on that card, a decode
+  step's slots in groups of 32 each with its own row (`qt_issue_rows`), a prompt chunk's grouped by
+  expert (`qt_peer_group`).
+
+There is no host pool with more than one card: the experts the cards leave are the CPU's.
+`COLI_CUDA_CHAIN_PEER=0` refuses the chain on more than one card, as before. Measured on 2x L4, the
+same model (greedy, 256 tokens of an essay; a 5,849-token prompt, 128 tokens):
+
+| | one card, before | one card | two cards, before | two cards |
+|---|---|---|---|---|
+| decode, tok/s | 51.3 | 53.0 | 3.8 | 60.7 |
+| 5,849-token prompt, first token | 2.8 s | 2.7 s | | 4.4 s |
+
+The long prompt on two cards goes chunk by chunk (one card chunk by chunk: 4.5 s); one card's
+layer by layer path does not take the other card's slots yet.
+
 ### The trunk on the CPU: int8 rows
 
 Without a GPU the same trunk is the decode's floor: 8 GiB of BF16 read on

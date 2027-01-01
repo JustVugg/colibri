@@ -83,7 +83,7 @@ class LauncherEnvRegistryTest(unittest.TestCase):
 
     def test_deepseek_v4_launch_environment_passes_strict_validation(self):
         for environ, flags in (({}, {}), ({"COLI_CUDA": "1"}, {}),
-                               ({"COLI_CUDA": "1"}, {"vram": 4}), ({}, {"gpu": "auto"})):
+                               ({"COLI_CUDA": "1"}, {"vram": 4}), ({}, {"gpu": "auto"}), ({}, {"gpu": "none"})):
             with self.subTest(environ=environ, **flags):
                 env = self.launch_env("deepseek_v4", environ, **flags)
                 self.assertEqual(refused(env, "CE_DSV4", self.registry), [])
@@ -92,7 +92,7 @@ class LauncherEnvRegistryTest(unittest.TestCase):
         for arch, bit in (("deepseek_v41", "CE_DSV41"), ("glm53", "CE_GLM53"),
                           ("qwen36", "CE_QWEN"), ("qwen38", "CE_QWEN38"), ("kimi", "CE_KIMI"),
                           ("olmoe", "CE_OLMOE"), ("inkling", "CE_INKLING"), ("mimo", "CE_MIMO")):
-            for environ, flags in (({}, {}), ({"COLI_CUDA": "1"}, {}), ({}, {"gpu": "auto"})):
+            for environ, flags in (({}, {}), ({"COLI_CUDA": "1"}, {}), ({}, {"gpu": "auto"}), ({}, {"gpu": "none"})):
                 with self.subTest(arch=arch, environ=environ, **flags):
                     env = self.launch_env(arch, environ, **flags)
                     self.assertEqual(refused(env, bit, self.registry), [])

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 6
+#define CU_TIER_OPS_VERSION 7
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -123,6 +123,9 @@ typedef struct {
      * engine's RAM cache), read by the device in place: no allocation, no copy; a GGUF's block formats, whose rows are
      * those bytes as they are. 0 where it cannot */
     int    (*tensor_wrap)(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s);
+    /* version 7: the CUDA device of the tier's device dev (0 the primary, 1 the second: dev2_open_env's), -1 none; a
+     * dense chain on more than one card runs the second's residents there (cut_dev_table_on) */
+    int    (*dev_cuda)(int dev);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

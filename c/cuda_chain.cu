@@ -82,8 +82,10 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; int half; };   /* view: memory the caller owns;
+#define CC_PEER_EV 4   /* a flag's words that peer_put and peer_wait take (an event each) */
+struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; int half;   /* view: memory the caller owns;
                                                                                                     * half: its values BF16 bits (buf_half) */
+               cudaEvent_t pev[CC_PEER_EV]; int pev_dev[CC_PEER_EV]; };   /* peer_put's marks: the card each was made on */
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -6573,6 +6575,43 @@ __global__ static void __launch_bounds__(256) cc_ple_k(const float *__restrict__
     }
     for (int t = 0; t < 32; t++) if (t < SL) ring[p.ring_off + d * SL + t] = rg[t];
 }
+/* cc_ple_k's mode 1 with every row at once: a thread a (row, channel), each tap read where cc_ple_k's ring would have it (an
+ * earlier row of normv, or before the call the ring's), summed in its order: the same bits. Then cc_ple_ring_k writes the
+ * snapshot and the ring. One thread a channel walked the rows one by one: an 8190-token prompt of Qwen4-35B-A3B on a
+ * Radeon 8060S, 29 ms in that launch. COLI_CUDA_PLE_PAR=0: cc_ple_k */
+__global__ static void __launch_bounds__(256) cc_ple_conv_k(float *__restrict__ hyp, const float *__restrict__ gated,
+        const float *__restrict__ normv, const float *__restrict__ conv, const float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)p.S * W) return;
+    const int s = (int)(i / W), d = (int)(i - (long long)s * W), SL = (p.CK - 1) * p.NG, cw = p.conv_off + d * p.CK;
+    const float nv = normv[s * W + d];
+    float a = conv[cw + p.CK - 1] * nv;
+    for (int t = 0; t < p.CK - 1; t++) {
+        const int tau = s - SL + t * p.NG;   /* the tap's row; before the call's first, the ring's */
+        a += conv[cw + t] * (tau >= 0 ? normv[tau * W + d] : ring[p.ring_off + d * SL + tau + SL]);
+    }
+    hyp[p.hyp_off + s * W + d] += gated[s * W + d] + a * cc_sig(a);
+}
+__global__ static void __launch_bounds__(256) cc_ple_ring_k(const float *__restrict__ normv, float *__restrict__ ring, CcPle p) {
+    COLI_PDL_WAIT();
+    const int W = p.C * p.H;
+    const long long d = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= W) return;
+    const int SL = (p.CK - 1) * p.NG;
+    float old[32];
+    for (int t = 0; t < 32; t++) old[t] = t < SL ? ring[p.ring_off + d * SL + t] : 0.f;
+    if (p.snap_row >= 0 && p.snap_row < p.S)   /* the ring after row snap_row */
+        for (int t = 0; t < SL; t++) {
+            const int tau = p.snap_row + 1 - SL + t;
+            ring[p.snap_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+        }
+    for (int t = 0; t < SL; t++) {
+        const int tau = p.S - SL + t;
+        ring[p.ring_off + d * SL + t] = tau >= 0 ? normv[tau * W + d] : old[tau + SL];
+    }
+}
 __global__ static void cc_ew_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                const float *__restrict__ c, const float *__restrict__ e, CcEw p) {
     COLI_PDL_WAIT();
@@ -7438,6 +7477,195 @@ static CcBuf *cc_buf(size_t bytes, int kind) {
     }
     return b;
 }
+/* ---- two or more cards: copies from card to card ----------------------------------------
+ * CUDA's take of the chain's peer ops (cuda_chain.h): peer_put's segments are copies on the calling card's stream
+ * (cudaMemcpyPeerAsync: the direct path where the pair has one and a test copy each way arrived exact, else the
+ * driver stages them through the host), then a mark (an event) for the flag's word; peer_wait makes the calling
+ * card's stream wait for the last mark put there. A wait never runs out (err untouched). v is not read: a wait
+ * takes the mark the put before it left, so each wait is recorded after the put it waits for. */
+static int g_peer_tried[COLI_CUDA_MAX_DEVICES][COLI_CUDA_MAX_DEVICES];   /* 1 direct, -1 staged */
+static int cc_flush_on(int dev);
+__global__ static void cc_peer_fill_k(unsigned *p, size_t n, unsigned salt) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = (unsigned)(i * 2654435761u) ^ salt;
+}
+/* a test copy of n words from card a to card b (the direct path open): 1 when it arrived exact */
+static int cc_peer_probe(int a, int b) {
+    const size_t n = 1u << 18;
+    unsigned *pa = nullptr, *pb = nullptr, *h = nullptr;
+    int ok = 0;
+    if (cudaSetDevice(a) == cudaSuccess && cudaMalloc((void **)&pa, n * 4) == cudaSuccess &&
+        cudaSetDevice(b) == cudaSuccess && cudaMalloc((void **)&pb, n * 4) == cudaSuccess && cudaMemset(pb, 0, n * 4) == cudaSuccess &&
+        cudaDeviceSynchronize() == cudaSuccess && (h = (unsigned *)std::malloc(n * 4))) {
+        cudaSetDevice(a);
+        cc_peer_fill_k<<<(unsigned)((n + 255) / 256), 256>>>(pa, n, 0x5bd1e995u);
+        if (cudaDeviceSynchronize() == cudaSuccess && cudaMemcpyPeer(pb, b, pa, a, n * 4) == cudaSuccess &&
+            cudaSetDevice(b) == cudaSuccess && cudaMemcpy(h, pb, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            ok = 1;
+            for (size_t i = 0; i < n && ok; i++) ok = h[i] == ((unsigned)(i * 2654435761u) ^ 0x5bd1e995u);
+        }
+    }
+    (void)cudaGetLastError();
+    if (pa) { cudaSetDevice(a); cudaFree(pa); }
+    if (pb) { cudaSetDevice(b); cudaFree(pb); }
+    std::free(h);
+    return ok;
+}
+static int cc_peer_ok(int other) {
+    CcCtx *c = live();
+    CcCtx *o = c ? ctx_of(other) : nullptr;
+    if (!c || !o || !o->up || o->lost || other == c->device || c->device < 0 || other < 0 ||
+        c->device >= COLI_CUDA_MAX_DEVICES || other >= COLI_CUDA_MAX_DEVICES) return 0;
+    const int a = c->device, b = other;
+    if (!g_peer_tried[a][b]) {
+        const char *e = getenv("COLI_CUDA_P2P");
+        int ab = 0, ba = 0, direct = 0;
+        if (!(e && *e == '0') && cudaDeviceCanAccessPeer(&ab, a, b) == cudaSuccess && cudaDeviceCanAccessPeer(&ba, b, a) == cudaSuccess && ab && ba) {
+            cudaSetDevice(a); cudaError_t r1 = cudaDeviceEnablePeerAccess(b, 0);
+            cudaSetDevice(b); cudaError_t r2 = cudaDeviceEnablePeerAccess(a, 0);
+            (void)cudaGetLastError();
+            direct = (r1 == cudaSuccess || r1 == cudaErrorPeerAccessAlreadyEnabled) && (r2 == cudaSuccess || r2 == cudaErrorPeerAccessAlreadyEnabled) &&
+                     cc_peer_probe(a, b) && cc_peer_probe(b, a);
+            if (!direct) {   /* a pair whose direct path moved nothing right: the driver's staging */
+                cudaSetDevice(a); (void)cudaDeviceDisablePeerAccess(b);
+                cudaSetDevice(b); (void)cudaDeviceDisablePeerAccess(a);
+                (void)cudaGetLastError();
+            }
+        }
+        g_peer_tried[a][b] = g_peer_tried[b][a] = direct ? 1 : -1;
+        fprintf(stderr, "[chain] cards %d and %d: copies between them %s\n", a, b,
+                direct ? "on the direct path (a test copy each way arrived exact; COLI_CUDA_P2P=0: through the host)"
+                       : e && *e == '0' ? "through the host (COLI_CUDA_P2P=0)" : "through the host (no direct path, or a test copy on it was wrong)");
+        cudaSetDevice(a);
+    }
+    return 1;
+}
+static int cc_peer_put(const CcPeerSeg *seg, int n, CcBuf *flag, size_t word, unsigned v) {
+    (void)v;
+    CcCtx *c = live();
+    if (!c || n < 0 || n > CC_PEER_SEGS || (n && !seg) || !flag || word >= CC_PEER_EV) return 0;
+    for (int i = 0; i < n; i++) {
+        const CcPeerSeg &q = seg[i];
+        if (!q.src || !q.dst || q.src->kind != CC_DEV || q.dst->kind != CC_DEV || q.src->dev != c->device ||
+            (q.soff + q.n) * 4 > q.src->bytes || (q.doff + q.n) * 4 > q.dst->bytes) return 0;
+        if (!q.n) continue;
+        const cudaError_t r = q.dst->dev == c->device
+            ? cudaMemcpyAsync(q.dst->d + q.doff, q.src->d + q.soff, q.n * 4, cudaMemcpyDeviceToDevice, c->stream)
+            : cudaMemcpyPeerAsync(q.dst->d + q.doff, q.dst->dev, q.src->d + q.soff, c->device, q.n * 4, c->stream);
+        if (!cc_ok(c, r, "peer copy")) return 0;
+        g_st.ops++;
+    }
+    if (flag->pev[word] && flag->pev_dev[word] != c->device) {
+        cudaSetDevice(flag->pev_dev[word]); cudaEventDestroy(flag->pev[word]); flag->pev[word] = nullptr;
+        cudaSetDevice(c->device);
+    }
+    if (!flag->pev[word]) {
+        if (!cc_ok(c, cudaEventCreateWithFlags(&flag->pev[word], cudaEventDisableTiming), "peer mark")) return 0;
+        flag->pev_dev[word] = c->device;
+    }
+    if (!cc_ok(c, cudaEventRecord(flag->pev[word], c->stream), "peer mark")) return 0;
+    if (cc_flush_on(c->device)) {   /* the other card waits for it: out of a driver's batch now (cc_signal) */
+        const cudaError_t r = cudaStreamQuery(c->stream);
+        if (r == cudaErrorNotReady) (void)cudaGetLastError();
+        else if (!cc_ok(c, r, "peer flush")) return 0;
+    }
+    return 1;
+}
+static int cc_peer_wait(CcBuf *flag, size_t word, unsigned v, CcBuf *err) {
+    (void)v; (void)err;
+    CcCtx *c = live();
+    if (!c || !flag || word >= CC_PEER_EV || !flag->pev[word]) return 0;
+    return cc_ok(c, cudaStreamWaitEvent(c->stream, flag->pev[word], 0), "peer wait");
+}
+/* moe_merge (a decode step's layout, S up to CC_MOE_FRAME_ROWS): the slots whose expert tab holds take their row of
+ * down's output from rem (slot j's at j * D, another card's rows copied there) into hid at the slot's place, which
+ * the sum then reads as this card's own */
+__global__ static void cc_moe_merge_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids, const float *__restrict__ rem,
+                                      float *__restrict__ hid, CcMoe p) {
+    const int j = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= p.D) return;
+    const int s = j / p.K, k = j - s * p.K, e = ids[p.i_off + s * p.i_row + k];
+    if (e < 0 || (p.E > 0 && e >= p.E) || !tab[p.t_off + e].g) return;
+    hid[(size_t)p.S * p.K * p.I + (size_t)j * p.D + d] = rem[(size_t)j * p.D + d];
+}
+/* a prompt chunk's (S > CC_MOE_FRAME_ROWS, the slots sorted by expert: posof in hid, coli_cuda_moe_posof) */
+extern "C" long long coli_cuda_moe_posof(const CcMoe *p);
+/* moe_rows_out: this card's slots' rows of down's output (parts 1 left them at their places, posof) into out in slot order
+ * (slot j's at float j * D), for a copy to the card that sums them; a slot this card did not run is left as it is */
+__global__ static void cc_moe_rows_out_k(const int *__restrict__ posof, const float *__restrict__ yd, float *__restrict__ out, CcMoe p) {
+    const int j = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= p.D) return;
+    const int pos = posof[j];
+    if (pos >= 0) out[(size_t)j * p.D + d] = yd[(size_t)pos * p.D + d];
+}
+static int cc_moe_rows_out(CcBuf *hid, CcBuf *out, const CcMoe *p) {
+    CcCtx *c = live();
+    auto mine = [&](const CcBuf *b) { return b && b->kind == CC_DEV && b->dev == c->device && b->d; };
+    if (!c || !p || p->S <= CC_MOE_FRAME_ROWS || p->lay_S || p->lay_s0 || p->K < 1 || p->D < 1 || !mine(hid) || !mine(out) || out == hid ||
+        (p->fmt == 4 && p->gs == 64)) return 0;
+    const size_t A = (size_t)p->S * p->K;
+    const long long po = coli_cuda_moe_posof(p);
+    if (po < 0 || ((size_t)po + A) * 4 > hid->bytes || A * (size_t)(p->I + p->D) * 4 > hid->bytes || A * (size_t)p->D * 4 > out->bytes || A > 65535) return 0;
+    cc_moe_rows_out_k<<<dim3((unsigned)((p->D + 255) / 256), (unsigned)A), 256, 0, c->stream>>>((const int *)hid->d + po, hid->d + A * p->I, out->d, *p);
+    return launched(c, "moe rows out");
+}
+/* moe_join_peers: a prompt chunk's parts 2 where other cards ran some of its slots: y[s] = the host's row (h_off >= 0) or 0,
+ * then each slot in rank order, w * its row of down's output: this card's from hid (posof), else the first other card's
+ * whose table tabp[q] holds the slot's expert, from rem[q] in slot order (moe_rows_out's, copied here). The expression and
+ * the order of moe_rows_sum_k (backend_cuda.cu): one card's sum of the same rows, so its bits. */
+#define CC_JOIN_PEERS 7
+struct CcJoinPeers { const CcExpert *tab[CC_JOIN_PEERS]; const float *rem[CC_JOIN_PEERS]; int n; };
+__global__ static void cc_moe_join_peers_k(const int *__restrict__ ids, const float *__restrict__ w, const int *__restrict__ posof,
+                                           const float *__restrict__ yd, const float *__restrict__ hy, float *__restrict__ y,
+                                           CcJoinPeers pr, CcMoe p) {
+    const int s = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= p.D) return;
+    float v = p.h_off >= 0 ? hy[p.h_off + (size_t)s * p.D + d] : 0.f;
+    for (int k = 0; k < p.K; k++) {
+        const int j = s * p.K + k, pos = posof[j];
+        if (pos >= 0) { v += w[p.w_off + s * p.w_row + k] * yd[(size_t)pos * p.D + d]; continue; }
+        const int e = ids[p.i_off + s * p.i_row + k];
+        if (e < 0 || e >= p.E) continue;
+        for (int q = 0; q < pr.n; q++)
+            if (pr.tab[q][p.t_off + e].g) { v += w[p.w_off + s * p.w_row + k] * pr.rem[q][(size_t)j * p.D + d]; break; }
+    }
+    y[p.y_off + (size_t)s * p.y_row + d] = v;
+}
+static int cc_moe_join_peers(CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *const *tabp, CcBuf *const *rem, int np, CcBuf *y, CcBuf *hy, const CcMoe *p) {
+    CcCtx *c = live();
+    auto mine = [&](const CcBuf *b) { return b && b->d && b->dev == c->device; };
+    if (!c || !p || p->S <= CC_MOE_FRAME_ROWS || p->lay_S || p->lay_s0 || p->K < 1 || p->D < 1 || p->E < 1 || np < 1 || np > CC_JOIN_PEERS ||
+        !mine(ids) || !mine(w) || !mine(hid) || !mine(y) || (p->h_off >= 0 && !mine(hy)) || (p->fmt == 4 && p->gs == 64)) return 0;
+    const size_t A = (size_t)p->S * p->K;
+    const long long po = coli_cuda_moe_posof(p);
+    if (po < 0 || ((size_t)po + A) * 4 > hid->bytes || A * (size_t)(p->I + p->D) * 4 > hid->bytes ||
+        (size_t)(p->i_off + (size_t)(p->S - 1) * p->i_row + p->K) * 4 > ids->bytes ||
+        (size_t)(p->w_off + (size_t)(p->S - 1) * p->w_row + p->K) * 4 > w->bytes ||
+        (size_t)(p->y_off + (size_t)(p->S - 1) * p->y_row + p->D) * 4 > y->bytes ||
+        (p->h_off >= 0 && ((size_t)p->h_off + (size_t)p->S * p->D) * 4 > hy->bytes) || p->S > 65535) return 0;
+    CcJoinPeers pr = {};
+    pr.n = np;
+    for (int q = 0; q < np; q++) {
+        if (!mine(tabp[q]) || !mine(rem[q]) || (size_t)(p->t_off + p->E) * sizeof(CcExpert) > tabp[q]->bytes || A * (size_t)p->D * 4 > rem[q]->bytes) return 0;
+        pr.tab[q] = (const CcExpert *)tabp[q]->d; pr.rem[q] = rem[q]->d;
+    }
+    cc_moe_join_peers_k<<<dim3((unsigned)((p->D + 255) / 256), (unsigned)p->S), 256, 0, c->stream>>>((const int *)ids->d, w->d, (const int *)hid->d + po,
+                                                                                                 hid->d + A * p->I, p->h_off >= 0 ? hy->d : nullptr, y->d, pr, *p);
+    return launched(c, "moe join (other cards)");
+}
+static int cc_moe_merge(CcBuf *tab, CcBuf *ids, CcBuf *rem, CcBuf *hid, const CcMoe *p) {
+    CcCtx *c = live();
+    auto mine = [&](const CcBuf *b) { return b && b->kind == CC_DEV && b->dev == c->device && b->d; };
+    if (!c || !p || p->S < 1 || p->S > CC_MOE_FRAME_ROWS || p->K < 1 || p->D < 1 || p->I < 1 || p->lay_S || p->lay_s0 ||
+        !mine(tab) || !mine(ids) || !mine(rem) || !mine(hid) || rem == hid) return 0;
+    const size_t A = (size_t)p->S * p->K;
+    if (A * (size_t)(p->I + p->D) * 4 > hid->bytes || A * (size_t)p->D * 4 > rem->bytes ||
+        (size_t)(p->i_off + (size_t)(p->S - 1) * p->i_row + p->K) * 4 > ids->bytes ||
+        (p->E > 0 && (size_t)(p->t_off + p->E) * sizeof(CcExpert) > tab->bytes)) return 0;
+    cc_moe_merge_k<<<dim3((unsigned)((p->D + 255) / 256), (unsigned)A), 256, 0, c->stream>>>((const CcExpert *)tab->d, (const int *)ids->d,
+                                                                                         rem->d, hid->d, *p);
+    return launched(c, "moe merge");
+}
 static void cc_free(CcBuf *b) {
     if (!b) return;
     CcCtx *c = ctx_of(b->dev);
@@ -7453,6 +7681,9 @@ static void cc_free(CcBuf *b) {
         }
         if (!c->lost) cudaStreamSynchronize(c->stream);   /* the frames that may read it */
         if (!c->lost && c->cs_ok) cudaStreamSynchronize(c->cs);   /* and the copies that may write it */
+        for (int k = 0; k < CC_PEER_EV; k++)
+            if (b->pev[k] && cudaSetDevice(b->pev_dev[k]) == cudaSuccess) cudaEventDestroy(b->pev[k]);
+        (void)cudaSetDevice(c->device);
         if (b->view) {}   /* the caller's memory: nothing to free */
         else if (b->kind == CC_DEV) { cudaFree(b->d); g_st.dev_bytes -= b->bytes; }
         else cudaFreeHost(b->h);
@@ -9577,7 +9808,9 @@ static size_t cc_q8t_bytes(int S, int K) { return (size_t)((S + 127) / 128) * 8 
 /* cc_applynorm_r4_k a block a row (its C segments of D, C D <= 8192, D a multiple of 1024): the same apply and norm, then the
  * outputs' f16 values (not written) as int8 tiles into xt, as w8a::quant_k quantizes f16 rows (8 lanes a 32-input block, its
  * absolute maximum over 127), and, iw given, the sums of a Q8_0 matrix of O <= 8 rows of C D inputs into iy: wave o output
- * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes */
+ * o, as pfg_few_q8_k (a lane eight inputs a step, 256 a step, the sums down the wave): the same bits as those passes. Those
+ * sums read the f16 values the tiles' pass rounded, left in ys (each value rounded once, its Q8_0 codes 16 bits a read): a
+ * 8190-token prompt of Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S 2.76-2.78 -> 2.71-2.73 s, the same answers */
 template<typename YT>
 __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
                                                                const float *__restrict__ cv, const float *__restrict__ e, CcEw pe,
@@ -9648,6 +9881,7 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__
             const float o0 = xv.x * (add1 ? 1.f + wk.x : wk.x) * r * p.post, o1 = xv.y * (add1 ? 1.f + wk.y : wk.y) * r * p.post;
             const float o2 = xv.z * (add1 ? 1.f + wk.z : wk.z) * r * p.post, o3 = xv.w * (add1 ? 1.f + wk.w : wk.w) * r * p.post;
             const float v0 = __half2float(cc_h16(o0)), v1 = __half2float(cc_h16(o1)), v2 = __half2float(cc_h16(o2)), v3 = __half2float(cc_h16(o3));
+            if (iw) *reinterpret_cast<float4 *>(ys + j * D + d) = make_float4(v0, v1, v2, v3);   /* inject's inputs, rounded once */
             float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             #pragma unroll
             for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -9660,26 +9894,21 @@ __global__ static void __launch_bounds__(256) cc_applynorm_rq_k(YT *__restrict__
             if ((t & 7) == 0) *reinterpret_cast<float *>(tile + CC_Q8T_SOFF + tl * 4) = ds;
         }
     }
-    if (!iw || mg >= iO) return;
+    if (!iw) return;
+    __syncthreads();   /* every lane's rounded values in ys */
+    if (mg >= iO) return;
     const int o = mg;
     const size_t rb = (size_t)(K / 32) * 34;
     float acc = 0.f;
     for (int k = 8 * lane; k < K; k += 256) {
-        const int j = k / D, d = k - j * D;
-        const float r = r_s[j];
-        const int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * D : 0);
-        const float4 wk0 = *reinterpret_cast<const float4 *>(w + wb + d), wk1 = *reinterpret_cast<const float4 *>(w + wb + d + 4);
         const float4 x0 = *reinterpret_cast<const float4 *>(ys + k), x1 = *reinterpret_cast<const float4 *>(ys + k + 4);
-        const float xf[8] = {
-            __half2float(cc_h16(x0.x * (add1 ? 1.f + wk0.x : wk0.x) * r * p.post)), __half2float(cc_h16(x0.y * (add1 ? 1.f + wk0.y : wk0.y) * r * p.post)),
-            __half2float(cc_h16(x0.z * (add1 ? 1.f + wk0.z : wk0.z) * r * p.post)), __half2float(cc_h16(x0.w * (add1 ? 1.f + wk0.w : wk0.w) * r * p.post)),
-            __half2float(cc_h16(x1.x * (add1 ? 1.f + wk1.x : wk1.x) * r * p.post)), __half2float(cc_h16(x1.y * (add1 ? 1.f + wk1.y : wk1.y) * r * p.post)),
-            __half2float(cc_h16(x1.z * (add1 ? 1.f + wk1.z : wk1.z) * r * p.post)), __half2float(cc_h16(x1.w * (add1 ? 1.f + wk1.w : wk1.w) * r * p.post))};
+        const float xf[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
         const uint8_t *blk = iw + (size_t)o * rb + (size_t)(k / 32) * 34;
-        uint16_t dh;
-        memcpy(&dh, blk, 2);
+        const uint16_t dh = *reinterpret_cast<const uint16_t *>(blk);
+        const uint16_t *q16 = reinterpret_cast<const uint16_t *>(blk + 2 + (k & 31));   /* an even start: four 16-bit reads */
         int8_t q[8];
-        memcpy(q, blk + 2 + (k & 31), 8);
+        #pragma unroll
+        for (int u = 0; u < 4; u++) { const uint16_t h = q16[u]; q[2 * u] = (int8_t)(h & 0xff); q[2 * u + 1] = (int8_t)(h >> 8); }
         float dot = 0.f;
         #pragma unroll
         for (int jj = 0; jj < 8; jj++) dot += xf[jj] * (float)q[jj];
@@ -9713,7 +9942,7 @@ static int cc_apply_norm_rq(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, c
     if (iw) {
         int f2, I2;
         if (!iy || !coli_cuda_tensor_shape(iw, &f2, &I2, &iO) || I2 != K || coli_cuda_tensor_device(iw) != c->device ||
-            !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw))) return -1;
+            !(iwp = (const uint8_t *)coli_cuda_tensor_few_q8(iw)) || ((uintptr_t)iwp & 1)) return -1;   /* 16-bit reads of its codes */
     }
     if ((pe->y_off + (size_t)pe->n) * 4 > y->bytes || (r_off + (size_t)p->nseg) * 4 > r->bytes || (xt_off & 15) ||
         xt_off + cc_q8t_bytes(rows, K) > xt->bytes || (iw && (iy_off + (size_t)rows * iO) * 4 > iy->bytes) ||
@@ -9895,7 +10124,13 @@ static int cc_ple(CcBuf *keys, CcBuf *hyp, CcBuf *val, CcBuf *prm, CcBuf *gated,
         coli_launch(cc_ple_k, (unsigned)(p->S * p->C), 256, 0, c->stream, fp(keys), fpw(hyp), fp(val), fp(prm), fpw(gated), fpw(normv), nullptr, nullptr, *p);
     } else if (p->mode == 1) {
         if (!conv || !ring || p->CK < 2 || (p->CK - 1) * p->NG > 32) return 0;
-        coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
+        static int par = -1;
+        if (par < 0) { const char *e = getenv("COLI_CUDA_PLE_PAR"); par = !(e && *e == '0'); }
+        if (par && p->S > 1) {
+            coli_launch(cc_ple_conv_k, grid1((size_t)p->S * p->C * p->H, 256), 256, 0, c->stream, fpw(hyp), fp(gated), fp(normv), fp(conv), fp(ring), *p);
+            coli_launch(cc_ple_ring_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, fp(normv), fpw(ring), *p);
+        } else
+            coli_launch(cc_ple_k, grid1((size_t)p->C * p->H, 256), 256, 0, c->stream, nullptr, fpw(hyp), nullptr, nullptr, fpw(gated), fpw(normv), fp(conv), fpw(ring), *p);
     } else return 0;
     return launched(c, "ple");
 }
@@ -12102,8 +12337,9 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_qi_qkvpost,
     cc_qi_attn,
     cc_device_named_,
-    nullptr, nullptr, nullptr, nullptr,   /* dnconv_mx .. copy_regions_h_mx: not on CUDA */
-    nullptr, nullptr, nullptr, nullptr, nullptr,   /* peer_ok .. moe_join */
+    nullptr, nullptr, nullptr, nullptr,   /* dnconv_mx, dnrec_mx, attn_h_mx, copy_regions_h_mx: not on CUDA */
+    cc_peer_ok, cc_peer_put, cc_peer_wait,
+    nullptr, nullptr,   /* moe_put, moe_join: stores from a kernel into the other card's memory */
     nullptr, nullptr,   /* host_eval, eval_misses */
     cc_apply_norm_rq,
     cc_matmul_q8t,
@@ -12111,5 +12347,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_buf_half,
     cc_copy_h16,
     cc_matmul_hcmix_lo,
+    cc_moe_merge,
+    cc_moe_rows_out, cc_moe_join_peers,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

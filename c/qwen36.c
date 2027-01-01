@@ -13982,6 +13982,14 @@ int main(int argc, char **argv) {
      * CUDA placement state for a tier that is deliberately skipped below. */
     if (!qq_active()) {
         int O_qkv = m.c.dn_conv_dim, O_z = m.c.dn_vheads * m.c.dn_vdim;
+#ifndef COLI_SYCL
+        /* the chain runs its layers on one card and takes the trunk's matrices there (q36cc_take): with more than one
+         * card every trunk offer on the card with the most room, the experts on all of them (q36cc_peer_setup) */
+        {
+            const char *pe = getenv("COLI_CUDA_CHAIN_PEER"), *on = getenv("COLI_CUDA_CHAIN"), *cu = getenv("COLI_CUDA");
+            if (cu && cu[0] == '1' && !(on && *on == '0') && !(pe && *pe == '0')) qt_trunk_together(1);
+        }
+#endif
         if (m.lm_head.q)
             qt_trunk_offer("lmhead", 0, (size_t)m.lm_head.I * m.lm_head.O + (size_t)m.lm_head.O * sizeof(float));
         else if (qdw_gq_bytes(&m.lm_head)) qt_trunk_offer("lmhead", 0, qdw_gq_bytes(&m.lm_head));   /* a GGUF's blocks */

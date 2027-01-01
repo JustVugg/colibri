@@ -619,6 +619,41 @@ the CPU computes two thirds of the slots (about 10 ms a token) and the layer aft
 for them: the hybrid step overlaps the device's experts with the host's, not the layers.
 The host pool below takes a prompt's share off the CPU.
 
+### More than one card (`COLI_GPUS=0,1`, `COLI_CUDA_CHAIN_PEER`, on by default)
+
+With two cards the tier used to spread the trunk by room, the shared expert's gate of layer 0 landed on
+the second card and the chain stayed off ("the shared expert's gate of layer 0 sits on device 1, the
+chain's matrices on 0"). Now, with the chain asked for, every trunk offer goes on the card with the most
+room (`qt_trunk_together`), the chain runs there, and the experts fill every card.
+
+A GGUF's slots whose expert sits on another card (`dm_res` 4, no entry in the chain card's table) are computed
+on that card in the frame:
+
+- the chain's card copies the layer's rows and routes there (`cc_peer_copy`: the direct path where a test copy
+  each way arrives exact, else through the host; `COLI_CUDA_P2P=0` always through the host);
+- the other card runs its experts' parts 1 with a table of its own;
+- it copies their rows of down's output back. A prompt chunk's rows are put in slot order first (`moe_rows_out`).
+
+The chain's card runs its own experts meanwhile, then sums every slot in rank order. A decode step uses
+`moe_merge`, then the sum with every card's table. A prompt chunk uses `moe_join_peers`, with the host's
+rows first. Either way it is one card's sum of the same rows, so one card's bits.
+
+With more than one card the device profiles (the tiled hid, the sums added in place) stay off, and other expert
+formats than a GGUF's keep the experts out of the frame as before. Measured on 2x L4 (23 GB each),
+Qwen3.6-35B-A3B UD-Q4_K_M, greedy:
+
+| | one card, before | one card | two cards, before | two cards |
+|---|---|---|---|---|
+| an essay, 256 tokens | 54.3 tok/s | 54.3 tok/s | 21.0 tok/s (the chain off) | 57.3 tok/s |
+| a 3,500-token prompt, first token | 2.23 s | 2.25 s | 99.2 s | 3.5 s |
+
+- **Same text.** The essay's text is the same in all four runs. The long prompt's is the same where the chunks
+  are: two cards give one card's text with `COLI_CUDA_CHAIN_ROWS=2048`. By default two cards have the room for
+  4,096-row chunks, one card for 2,048.
+- **Through the host.** With `COLI_CUDA_P2P=0` the decode drops to 50.4 tok/s, with the same text.
+- **Long prompts.** The prompt on two cards is slower than on one, because each layer's rows of down's output
+  come back whole over the bus.
+
 ### The residents follow the conversation (`COLI_CUDA_CHAIN_PROMOTE`, on by default)
 
 The warm start fills the card from the heat file: the history's routes. A conversation on

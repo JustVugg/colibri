@@ -270,8 +270,26 @@ NO_TC = 1
 # lanes of its own 32 (xor and down shuffles of at most 16, the reductions'
 # sums taken at each 32's first lane, broadcasts of width 32). On for gfx11
 # (measured there); HIP_ARCH=native leaves it off.
-HIP_WAVE64 ?= $(if $(filter gfx11%,$(HIP_ARCH)),1,0)
-V4_NVCCFLAGS = -O3 -std=c++20 --offload-arch=$(HIP_ARCH) $(if $(filter 1,$(HIP_WAVE64)),-mwavefrontsize64) -DCOLI_DSV4_NO_TC -D_GNU_SOURCE -fPIC
+HIP_WAVE64 ?= $(if $(filter gfx11%,$(subst $(v4_comma), ,$(HIP_ARCH))),1,0)
+# HIP_ARCH as the parent Makefile reads it (#3667): a list, space- or comma-separated, one
+# --offload-arch per card, and `native` resolved here to this machine's cards, so that the
+# rocWMMA rule below sees real names. The define holds for the whole fat binary: one card
+# without matrix cores in the list turns the WMMA kernels off for all of them.
+v4_comma := ,
+V4_HIP_ARCHS := $(subst $(v4_comma), ,$(HIP_ARCH))
+ifeq ($(strip $(V4_HIP_ARCHS)),native)
+V4_HIP_ARCHS := $(shell $(ROCM_HOME)/bin/rocm_agent_enumerator 2>/dev/null | grep -v gfx000 | sort -u)
+ifeq ($(strip $(V4_HIP_ARCHS)),)
+$(error HIP_ARCH=native but rocm_agent_enumerator found no GPUs; set HIP_ARCH=gfxNNNN explicitly)
+endif
+endif
+# the parent's NO_WMMA_ARCHS (c/Makefile, tests/test_deepseek_v4_hip_arch_flags.py keeps them equal):
+# rocWMMA's headers stop at a static_assert on these, and backend_gpu_compat.h includes them
+V4_NO_WMMA_ARCHS = gfx803 gfx900 gfx902 gfx904 gfx906 gfx90c \
+                   gfx1010 gfx1011 gfx1012 gfx1013 \
+                   gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1103
+V4_NVCCFLAGS = -O3 -std=c++20 $(foreach a,$(V4_HIP_ARCHS),--offload-arch=$(a)) $(if $(filter 1,$(HIP_WAVE64)),-mwavefrontsize64) \
+               $(if $(filter $(V4_HIP_ARCHS),$(V4_NO_WMMA_ARCHS)),-DCOLI_HIP_NO_WMMA) -DCOLI_DSV4_NO_TC -D_GNU_SOURCE -fPIC
 CFLAGS += -DCOLI_V4_GPU_TIER -DCOLI_V4_HIP
 V4_WIN_EXTRA_OBJS += backend_cuda_dsv4.o
 LDFLAGS += -L$(ROCM_HOME)/lib -Wl,-rpath,$(ROCM_HOME)/lib -lamdhip64 -lstdc++

@@ -5461,6 +5461,7 @@ static int q38_tier_offer_chain(Model *m) {
             char v[32]; snprintf(v,sizeof v,"%.3f",atof(bg)+(double)rb/1073741824.0); setenv("CUDA_EXPERT_GB",v,1);
         }
     }
+    qt_trunk_together(1);   /* the chain runs every layer on one card: its trunk and its reserve there */
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
     qt_trunk_offer_plan(q38cc_reserve_planned);   /* the mirrors' first capacity for the room the trunk leaves */
     const int ctx=m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx(), first=q38cc_kv_start_of(ctx);
@@ -6206,6 +6207,45 @@ static int q38_metal_moe_wave(Slot **slot,int n,const int *start,const int *cnt,
 }
 #endif
 
+/* q38_moe_decode_grouped's slots on other cards of the tier, a prompt chunk's: the slots pa[0..n) grouped by the card
+ * and the expert (qt_resident_home), each expert's rows together and 64 experts of one card a group (qt_peer_group:
+ * each expert's weights read once for its rows), the results packed in that order into rows; pe_of[slot] its place
+ * there. A slot whose expert is on no card now, or whose group the tier refused, is the CPU's (ondev 0). */
+static void q38_peer_by_expert(int layer,const int *idx,const float *x,int K,int H,int E,const int *pa,int n,
+                               int *pe_of,float *rows,uint8_t *ondev){
+    int *cnt=(int*)calloc((size_t)E,sizeof(int)),*base=(int*)malloc((size_t)(E+1)*sizeof(int)),*home=(int*)malloc((size_t)E*sizeof(int));
+    int *ord=(int*)malloc((size_t)n*sizeof(int)),*fill=(int*)calloc((size_t)E,sizeof(int));
+    float *xb=(float*)malloc((size_t)n*H*sizeof(float));
+    if(!cnt||!base||!home||!ord||!fill||!xb){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+    for(int j=0;j<n;j++)cnt[idx[pa[j]]]++;
+    for(int e=0;e<E;e++)home[e]=cnt[e]?qt_resident_home(layer,e):-1;
+    int p=0;
+    for(int e=0;e<E;e++){base[e]=p;if(cnt[e])p+=cnt[e];}
+    for(int j=0;j<n;j++){const int e=idx[pa[j]];ord[base[e]+fill[e]++]=pa[j];}
+    int p0=0;
+    for(int h=0;h<qt_chain_devices();h++){
+        int ge[64],gr[64],ng=0,gp=p0;
+        for(int e=0;e<=E;e++){
+            const int take=e<E&&cnt[e]&&home[e]==h;
+            if(take){
+                ge[ng]=e;gr[ng]=cnt[e];
+                for(int r=0;r<cnt[e];r++)memcpy(xb+(int64_t)(p0+r)*H,x+(int64_t)(ord[base[e]+r]/K)*H,(size_t)H*sizeof(float));
+                p0+=cnt[e];ng++;
+            }
+            if(ng&&(ng==64||e==E)){
+                const int ok=qt_peer_group(layer,ge,gr,ng,xb+(int64_t)gp*H,rows+(int64_t)gp*H);
+                for(int g=0,q=gp;g<ng;g++)
+                    for(int r=0;r<gr[g];r++,q++){
+                        const int a=ord[base[ge[g]]+r];
+                        if(ok)pe_of[a]=q;else ondev[a]=0;   /* refused: the CPU's */
+                    }
+                ng=0;gp=p0;
+            }
+        }
+    }
+    for(int j=0;j<n;j++)if(pe_of[pa[j]]<0)ondev[pa[j]]=0;   /* on no card now */
+    free(cnt);free(base);free(home);free(ord);free(fill);free(xb);
+}
 static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int S,float *out,
                                   const float *logits_in,int routed_only,int row0,
                                   const int *idx_in,const float *gates_in,const uint8_t *dev_in) {
@@ -6247,7 +6287,38 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     /* the CUDA tier's residents of the row run on the device from here on (qt_take adds them
      * after the CPU's, as the loop does); the rest are this function's */
     uint32_t qmask=cuda&&!idx_in?qt_issue(layer,idx,K,x):0;
-    for(int i=0;i<np;i++)ondev[i]=idx_in?dev_in[i]:(uint8_t)((qmask>>i)&1u);
+    for(int i=0;i<np;i++)ondev[i]=idx_in?(dev_in[i]!=0):(uint8_t)((qmask>>i)&1u);
+    /* dev_in 2 (a chain's step with more than one card): the slot's expert is on another card of the tier. Its rows go
+     * there in groups of 32 slots, each slot with its own row (qt_issue_rows), and come back whole (qt_take_rows); each
+     * row adds them after the CPU's, in rank order, as qt_take does. Every group but the last is collected before the
+     * CPU starts, the last one meanwhile; a slot the tier did not take is the CPU's. More than 32 such slots (a prompt
+     * chunk's): each expert's rows together, 64 experts of one card a group (q38_peer_by_expert). */
+    int npe=0,pe_g0=0;uint32_t pe_last=0;
+    int pe_a_d[256],pe_of_d[256],*pe_a=pe_a_d,*pe_of=pe_of_d;float *pe_rows=NULL;
+    if(idx_in&&dev_in&&cuda)for(int i=0;i<np;i++)npe+=dev_in[i]==2;
+    if(npe){
+        if(np>256){pe_a=(int*)malloc((size_t)np*sizeof(int));pe_of=(int*)malloc((size_t)np*sizeof(int));}
+        pe_rows=(float*)malloc((size_t)npe*H*sizeof(float));
+        if(!pe_a||!pe_of||!pe_rows){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+        npe=0;
+        for(int i=0;i<np;i++){pe_of[i]=-1;if(dev_in[i]==2)pe_a[npe++]=i;}
+        if(npe>32)q38_peer_by_expert(layer,idx,x,K,H,E,pe_a,npe,pe_of,pe_rows,ondev);
+        for(int g0=0;npe<=32&&g0<npe;g0+=32){
+            const int ng=npe-g0<32?npe-g0:32;
+            int eids[32];const float *xk[32];
+            for(int j=0;j<ng;j++){eids[j]=idx[pe_a[g0+j]];xk[j]=x+(int64_t)(pe_a[g0+j]/K)*H;}
+            const uint32_t mk=qt_issue_rows(layer,eids,ng,xk);
+            for(int j=0;j<ng;j++){
+                if((mk>>j)&1u)pe_of[pe_a[g0+j]]=g0+j;
+                else ondev[pe_a[g0+j]]=0;   /* the CPU's */
+            }
+            if(g0+ng<npe&&!qt_take_rows(mk,ng,pe_rows+(int64_t)g0*H,(size_t)H)){
+                fprintf(stderr,"qwen38: " COLI_GPU_W " expert collection failed at layer %d; stopping inference\n",layer);
+                exit(1);
+            }
+            pe_g0=g0;pe_last=mk;
+        }
+    }
     /* the distinct experts in first-seen order and each one's assignments, grouped */
     int nu=0,nc=0;   /* nc: the assignments computed here */
     for(int i=0;i<np;i++){
@@ -6394,11 +6465,21 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     }
     /* each row: its experts' outputs in rank order (the CPU's, then the device's: qt_take),
      * then the shared expert */
+    if(npe&&npe<=32&&!qt_take_rows(pe_last,npe-pe_g0,pe_rows+(int64_t)pe_g0*H,(size_t)H)){
+        fprintf(stderr,"qwen38: " COLI_GPU_W " expert collection failed at layer %d; stopping inference\n",layer);
+        exit(1);
+    }
     for(int s=0;s<S;s++){
         float *ys=out+(int64_t)s*H;memset(ys,0,(size_t)H*sizeof(float));
         for(int z=0;z<K;z++){
             if(pos[s*K+z]<0)continue;
             const float g=gates[s*K+z];const float *e=eo+(int64_t)pos[s*K+z]*H;
+            for(int d=0;d<H;d++)ys[d]+=g*e[d];
+        }
+        for(int z=0;npe&&z<K;z++){
+            const int j=pe_of[s*K+z];
+            if(j<0)continue;
+            const float g=gates[s*K+z];const float *e=pe_rows+(int64_t)j*H;
             for(int d=0;d<H;d++)ys[d]+=g*e[d];
         }
         if(cuda&&!idx_in&&!qt_take(qmask,gates+(int64_t)s*K,K,ys)){
@@ -6407,6 +6488,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         }
         if(!routed_only)for(int d=0;d<H;d++)ys[d]+=sgate[s]*shared[(int64_t)s*H+d];
     }
+    if(npe){free(pe_rows);if(pe_a!=pe_a_d){free(pe_a);free(pe_of);}}
     rt_trace_end();
     return 1;
 }

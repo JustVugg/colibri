@@ -117,6 +117,29 @@ class Choose(unittest.TestCase):
                          cuda_engines=("qwen38",), engine="glm53")   # no package carries it
         self.assertIsNone(pick["entry"])
 
+    def test_no_cuda_machine_takes_the_package_without_cuda(self):
+        # 2.5.0's index lists the split CUDA packages first, and they run Vulkan and the CPU too: a laptop with an
+        # Iris Xe took Qwen3.6's CUDA package (0.13 GB) where the Vulkan one (0.02 GB) does the same
+        split = [dict(CUDA_PKG, package=f"1-linux-x86_64-cuda13-{e}", engines=[e], archive=f"{e}.tar.gz")
+                 for e in ("qwen36", "qwen38")]
+        index = dict(INDEX, engines=split + [dict(VK_PKG, engines=["qwen36", "qwen38"])])
+        igpu = {"name": "Intel Iris Xe", "type": "integrated"}
+        old = dict(CARD, driver="550.54")
+        for name, machine, backend in (("CPU only", hw(), "cpu"), ("integrated GPU", hw(None, igpu), "vulkan"),
+                                       ("discrete Vulkan GPU", hw(None, VK), "vulkan"),
+                                       ("NVIDIA driver too old", hw([old], VK), "vulkan")):
+            with self.subTest(name):
+                pick = sc.choose(index, machine, Family("qwen36"), platform="linux-x86_64",
+                                 cuda_engines=("qwen36",), igpu_measured=("qwen36",), engine="qwen36")
+                self.assertEqual((pick["backend"], pick["entry"]["flavor"]), (backend, "vulkan"))
+        pick = sc.choose(index, hw([CARD], VK), Family("qwen36"), platform="linux-x86_64",
+                         cuda_engines=("qwen36",), engine="qwen36")
+        self.assertEqual((pick["backend"], pick["entry"]["archive"]), ("cuda", "qwen36.tar.gz"))
+        # an engine only the CUDA package carries still runs from it on the CPU
+        pick = sc.choose(dict(index, engines=split), hw(), Family("qwen36"), platform="linux-x86_64",
+                         cuda_engines=("qwen36",), engine="qwen36")
+        self.assertEqual((pick["backend"], pick["entry"]["archive"]), ("cpu", "qwen36.tar.gz"))
+
     def test_radeon_measures_hip_against_vulkan(self):
         # the ROCm package where the HIP runtime answers, Linux (libamdhip64) and Windows (the driver's
         # amdhip64_7.dll) alike; without it the Vulkan package
