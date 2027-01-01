@@ -2192,20 +2192,21 @@ extern "C" int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out) {
   return ok;
 }
 
-/* ---- Standalone elementwise / normalization ops --------------------------------
+// ---- Standalone elementwise / normalization ops ----
 
- These are thin wrappers around the already-compiled g_a_rms / g_a_add / g_moe_silu
- pipelines.  Each helper allocates a Managed (私密) buffer so the initial CPU-side
- floating-point data survives for GPU reads, then uses `blitSynchronizeResource` +
- `blitFromResource:toBuffer` to push back the GPU result into caller's ptr.  */
-
-// Push initial bytes from a CPU pointer into a Managed buffer and return the buffer.
+// Work on copies, even for page-aligned inputs. A failed command may have
+// written part of its result, and the caller needs the original for fallback.
 static id<MTLBuffer> cpubuf(id<MTLDevice> dev, const void *cpu, size_t len) {
-  id<MTLBuffer> b = [dev newBufferWithLength:len options:MTLResourceStorageModeManaged];
-  if (!b) return nil;
-  memcpy(b.contents, cpu, len);
-  [b didModifyRange:NSMakeRange(0, (NSUInteger)len)];
-  return b;
+  return [dev newBufferWithBytes:cpu length:len options:MTLResourceStorageModeShared];
+}
+
+// A completed command makes the writes to a shared buffer visible to the CPU.
+static int finish_in_place(id<MTLCommandBuffer> cb, id<MTLBuffer> result, void *out, size_t len) {
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+  memcpy(out, result.contents, len);
+  return 1;
 }
 
 extern "C" int coli_metal_rmsnorm(float *x, const float *w, int nrows, int D, float eps) {
@@ -2214,18 +2215,16 @@ extern "C" int coli_metal_rmsnorm(float *x, const float *w, int nrows, int D, fl
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBuffer> xb = cpubuf(g_dev, x, (size_t)nrows*D*4);
     id<MTLBuffer> wb = cpubuf(g_dev, w, (size_t)D*4);
-    if (!xb || !wb) return 0;
+    if (!cb || !xb || !wb) return 0;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return 0;
     int tgsz = 256;
     [e setComputePipelineState:g_a_rms];
     [e setBuffer:xb offset:0 atIndex:0]; [e setBuffer:wb offset:0 atIndex:1];
     [e setBytes:&D length:4 atIndex:2]; [e setBytes:&eps length:4 atIndex:3];
     [e dispatchThreadgroups:MTLSizeMake(nrows,1,1) threadsPerThreadgroup:MTLSizeMake(tgsz,1,1)];
     [e endEncoding];
-    { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl synchronizeResource:xb]; [bl endEncoding]; }
-    [cb commit]; [cb waitUntilCompleted];
-    memcpy(x, xb.contents, (size_t)nrows * D * 4);
-    return cb.status != MTLCommandBufferStatusError;
+    return finish_in_place(cb, xb, x, (size_t)nrows * D * 4);
   }
 }
 
@@ -2235,17 +2234,15 @@ extern "C" int coli_metal_add(float *y, const float *a, size_t n) {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBuffer> yb = cpubuf(g_dev, y, n*4);
     id<MTLBuffer> ab = cpubuf(g_dev, a, n*4);
-    if (!yb || !ab) return 0;
+    if (!cb || !yb || !ab) return 0;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return 0;
     int tgsz = 256;
     [e setComputePipelineState:g_a_add];
     [e setBuffer:yb offset:0 atIndex:0]; [e setBuffer:ab offset:0 atIndex:1];
     [e dispatchThreads:MTLSizeMake((uint32_t)n,1,1) threadsPerThreadgroup:MTLSizeMake(tgsz,1,1)];
     [e endEncoding];
-    { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl synchronizeResource:yb]; [bl endEncoding]; }
-    [cb commit]; [cb waitUntilCompleted];
-    memcpy(y, yb.contents, n*4);
-    return cb.status != MTLCommandBufferStatusError;
+    return finish_in_place(cb, yb, y, n*4);
   }
 }
 
@@ -2255,18 +2252,15 @@ extern "C" int coli_metal_silu_mul_clamped(float *g, const float *u, size_t n, f
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBuffer> gb = cpubuf(g_dev, g, n*4);
     id<MTLBuffer> ub = cpubuf(g_dev, u, n*4);
-    if (!gb || !ub) return 0;
+    if (!cb || !gb || !ub) return 0;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return 0;
     [e setComputePipelineState:g_moe_silu_clamped];
     [e setBuffer:gb offset:0 atIndex:0]; [e setBuffer:ub offset:0 atIndex:1];
     [e setBytes:&limit length:sizeof(float) atIndex:2];
     [e dispatchThreads:MTLSizeMake((uint32_t)n,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [e endEncoding];
-    { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl synchronizeResource:gb]; [bl endEncoding]; }
-    [cb commit]; [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusError) return 0;
-    memcpy(g, gb.contents, n*4);
-    return 1;
+    return finish_in_place(cb, gb, g, n*4);
   }
 }
 
@@ -2276,17 +2270,15 @@ extern "C" int coli_metal_silu_mul(float *g, const float *u, size_t n) {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBuffer> gb = cpubuf(g_dev, g, n*4);
     id<MTLBuffer> ub = cpubuf(g_dev, u, n*4);
-    if (!gb || !ub) return 0;
+    if (!cb || !gb || !ub) return 0;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return 0;
     int tgsz = 256;
     [e setComputePipelineState:g_moe_silu];
     [e setBuffer:gb offset:0 atIndex:0]; [e setBuffer:ub offset:0 atIndex:1];
     [e dispatchThreads:MTLSizeMake((uint32_t)n,1,1) threadsPerThreadgroup:MTLSizeMake(tgsz,1,1)];
     [e endEncoding];
-    { id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder]; [bl synchronizeResource:gb]; [bl endEncoding]; }
-    [cb commit]; [cb waitUntilCompleted];
-    memcpy(g, gb.contents, n*4);
-    return cb.status != MTLCommandBufferStatusError;
+    return finish_in_place(cb, gb, g, n*4);
   }
 }
 

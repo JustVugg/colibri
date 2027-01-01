@@ -3,7 +3,8 @@
 // fmt=4 (grouped int4, dev e9b3614 matmul_i4_grouped / CUDA #298 twin) gets its own
 // reference (cpu_ref_grouped) and harness (run_grouped) below -- unlike fmt 1-3 the
 // group scale is per-GROUP, not per-row, so it can't share cpu_ref's [O] scale layout.
-#include "../backend_metal.h"
+// Include the backend here so the failure tests can substitute its private queue.
+#include "../backend_metal.mm"
 #include <Metal/Metal.h>
 #include <cstdio>
 #include <cstdlib>
@@ -1099,6 +1100,68 @@ static int device_completes(id<MTLDevice> dev, double seconds) {
   return done;
 }
 
+// Simulate a partially written result without submitting a failing GPU job.
+// Use the real input buffers and replace just the queue, command and encoder.
+enum Failure { PartialWrite, StillScheduled, MissingEncoder, MissingCommand };
+@interface IncompleteCommand : NSObject
+@property(nonatomic, strong) id<MTLBuffer> output;
+@property(nonatomic) Failure failure;
+@end
+
+@implementation IncompleteCommand
+- (id<MTLCommandBuffer>)commandBuffer { return _failure == MissingCommand ? nil : (id)self; }
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder { return _failure == MissingEncoder ? nil : (id)self; }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {}
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i { if (!i) _output = b; }
+- (void)setBytes:(const void *)bytes length:(NSUInteger)n atIndex:(NSUInteger)i {}
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads {}
+- (void)endEncoding {}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder { return nil; }
+- (void)commit {}
+- (void)waitUntilCompleted { if (_output) ((float *)_output.contents)[0] = -42.f; }
+- (MTLCommandBufferStatus)status {
+  if (_failure == StillScheduled) return MTLCommandBufferStatusScheduled;
+  // Committing an empty command can succeed even though the kernel never ran.
+  if (_failure == MissingEncoder) return MTLCommandBufferStatusCompleted;
+  return MTLCommandBufferStatusError;
+}
+@end
+
+static int run_standalone_failures(void) {
+  const struct { const char *name; int (*run)(float *, const float *); } ops[] = {
+    {"rmsnorm", [](float *x, const float *w) { return coli_metal_rmsnorm(x, w, 1, 4, 1e-5f); }},
+    {"add", [](float *x, const float *a) { return coli_metal_add(x, a, 4); }},
+    {"silu", [](float *x, const float *u) { return coli_metal_silu_mul(x, u, 4); }},
+    {"clamped", [](float *x, const float *u) { return coli_metal_silu_mul_clamped(x, u, 4, 2.f); }},
+  };
+  const struct { const char *name; Failure failure; } cases[] = {
+    {"error", PartialWrite}, {"scheduled", StillScheduled},
+    {"no encoder", MissingEncoder}, {"no command", MissingCommand},
+  };
+  id<MTLCommandQueue> saved = g_queue;
+  int fails = 0;
+  for (const auto &test : cases) {
+    for (const auto &op : ops) {
+      IncompleteCommand *cmd = [IncompleteCommand new];
+      cmd.failure = test.failure;
+      g_queue = (id)cmd;
+      const float input[] = {1, 2, 3, 4};
+      float x[4];
+      memcpy(x, input, sizeof x);
+      int ok = op.run(x, input);
+      bool partial = test.failure == PartialWrite || test.failure == StillScheduled;
+      if (ok || memcmp(x, input, sizeof x) ||
+          (partial && (!cmd.output || ((float *)cmd.output.contents)[0] != -42.f))) {
+        printf("standalone %s (%s): FAIL returned=%d x[0]=%g\n", op.name, test.name, ok, x[0]);
+        fails++;
+      }
+    }
+  }
+  g_queue = saved;
+  return fails;
+}
+
 int main(void) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) { printf("Metal device unavailable (skipping)\n"); return 0; }
@@ -1107,6 +1170,7 @@ int main(void) {
            [[dev name] UTF8String]);
     return 1;
   }
+  if (run_standalone_failures()) { coli_metal_shutdown(); return 1; }
   ColiMetalAffineCapability affine_capability=coli_metal_affine_capability();
   if (affine_capability!=COLI_METAL_AFFINE_CAP_READY &&
       affine_capability!=COLI_METAL_AFFINE_CAP_SIMD_WIDTH_UNSUPPORTED) {
