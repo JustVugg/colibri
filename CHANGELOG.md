@@ -58,6 +58,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   one `--offload-arch` per card, as the other engines' build does, instead of a bare `gfx1100` that hipcc read as a
   file; `native` is this machine's cards; and a card without matrix cores in the list (RDNA2, Vega) builds the
   engine without the rocWMMA kernels instead of stopping in their headers.
+- **`coli setup` picks CUDA for Mistral 5 Nano from compute 7.0 on.** On Linux it turned CUDA down below compute 8.9
+  and put the engine on the CPU, though the engine has run on a V100 since #3517. A V100, an RTX 20 or an RTX 30 now
+  gets the CUDA build, with CUDA 12.0 or newer. A V100 with CUDA 13, which dropped it, stays on the CPU and the setup
+  says to install a 12.x toolkit. A setup already on the CPU moves with `coli setup --reconfigure`.
 - **NemoChonk's CUDA object builds for Pascal `sm_60`.** (#3666) `dp4a` came with `sm_61`; on a P100 it is now the
   same sum in scalar code.
 

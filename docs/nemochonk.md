@@ -111,7 +111,8 @@ the attention runs on f16 tensor cores. The DSA indexer's logits run on fp8 tens
 (compute 8.9 and newer: RTX 40, RTX 50 and RTX PRO Blackwell, GB10). On older cards each
 tensor-core instruction the card lacks (ldmatrix below sm_75, the f16 and s8 products below sm_80,
 the e4m3 product below sm_89) is built as the shuffle version `nemochonk_mma.cuh` gives AMD; a
-V100 (sm_70) runs the engine that way.
+V100 (sm_70) runs the engine that way. On Linux `coli setup` picks CUDA from compute 7.0 on, with a
+toolkit that builds for the card (CUDA 12.x for a V100: 13 dropped it).
 
 Measured, greedy:
 

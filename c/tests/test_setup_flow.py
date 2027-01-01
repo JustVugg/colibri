@@ -519,6 +519,8 @@ RTX5080 = {"index": 0, "name": "NVIDIA GeForce RTX 5080", "total_bytes": 16303 *
            "free_bytes": 15000 * 2**20, "driver": "580.65", "compute_cap": "12.0"}
 GTX970 = {"index": 0, "name": "NVIDIA GeForce GTX 970", "total_bytes": 4096 * 2**20,
           "free_bytes": 3900 * 2**20, "driver": "535.183", "compute_cap": "5.2"}
+P5200 = {"index": 0, "name": "Quadro P5200", "total_bytes": 16384 * 2**20,
+         "free_bytes": 16000 * 2**20, "driver": "580.178.04", "compute_cap": "6.1"}
 
 
 class CudaToolkit(unittest.TestCase):
@@ -664,6 +666,46 @@ class CudaBackendChoice(unittest.TestCase):
         self.assertEqual(self.choose([RTX5080], "12.8.93", family="deepseek_v4")["make_args"], [])
         self.assertEqual(self.choose([V100], "12.6.85")["make_args"], [])      # qwen36 has no NO_TC
 
+    def test_nemochonk_takes_a_v100_with_cuda_12(self):
+        """Mistral 5 Nano runs on compute 7.0 since #3517: a V100 gets CUDA from a toolkit that
+        builds for it, and with CUDA 13 the CPU (the engine has no Vulkan path) and the reason."""
+        for requested in ("auto", "cuda"):
+            for toolkit in ("12.8.93", "12.9.86"):
+                with self.subTest(requested=requested, nvcc=toolkit):
+                    decision = self.choose([V100], toolkit, family="nemochonk", requested=requested)
+                    self.assertEqual(decision["backend"], "cuda")
+                    self.assertEqual(decision["make_args"], [])
+                    self.assertIn("compute 7.0", decision["reason"])
+        decision = self.choose([V100], "13.0.88", family="nemochonk", vulkan=V100_VK)
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertEqual(decision["reason"],
+                         "the CUDA 13.0 toolkit cannot build for the Tesla V100-SXM2-16GB (compute 7.0, "
+                         "dropped in CUDA 13): using the CPU; install a CUDA 12.x toolkit for the CUDA path")
+        self.assertIn("CUDA 12.x", decision["missing"][0][1])
+        with self.assertRaises(setup_flow.SetupError) as caught:
+            self.choose([V100], "13.0.88", family="nemochonk", requested="cuda")
+        self.assertIn("dropped in CUDA 13", str(caught.exception))
+
+    def test_nemochonk_needs_compute_7_and_cuda_12(self):
+        """Pascal compiles (#3666) and stops at start-up (#3661), so no toolkit is offered for it."""
+        decision = self.choose([P5200], "12.8.93", family="nemochonk")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("CUDA tier runs on compute 7.0 and newer, and the Quadro P5200 is compute 6.1",
+                      decision["reason"])
+        self.assertEqual(decision["missing"], [])
+        self.assertEqual(self.choose([P5200], "12.8.93")["backend"], "cuda")     # qwen36 has no floor
+        decision = self.choose([V100], "11.8.89", family="nemochonk")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("needs CUDA 12.0 or newer (it calls CUDA 12's cudaGraphInstantiate), and the toolkit "
+                      "here is CUDA 11.8", decision["reason"])
+        self.assertIn("install a CUDA 12.x toolkit", decision["reason"])         # not "or newer": 13 dropped it
+        self.assertEqual(self.choose([V100], "12.0.140", family="nemochonk")["backend"], "cuda")
+        self.assertIn("install CUDA 12.0 or newer",
+                      self.choose([RTX3090], "11.8.89", family="nemochonk")["reason"])
+        # a card newer than the toolkit: the release that builds for it, not the engine's minimum
+        self.assertIn("needs CUDA 12.8 or newer",
+                      self.choose([RTX5080], "11.8.89", family="nemochonk")["reason"])
+
     def test_an_nvcc_without_native_gets_the_card_architecture(self):
         tc = {"cuda_version": "11.5", "cuda_archs": [35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87]}
         with mock.patch.dict(os.environ, {"CUDA_ARCH": ""}):
@@ -750,6 +792,18 @@ class CudaEngineTable(unittest.TestCase):
         gate = source[source.index("int dsv4_cuda_backend_arch_ok"):]
         self.assertIn("return prop.major>=6;", gate[:400])
         self.assertEqual(setup_flow.CUDA_ENGINES["deepseek_v4"]["min_compute"], 60)
+
+    def test_nemochonk_needs_what_the_table_says(self):
+        """Below sm_75 every tensor-core instruction has its shuffle version; the floor is the shared
+        memory the kernels ask for, 64 KB a block, which a card has from compute 7.0 on."""
+        source = (C_DIR / "nemochonk_cuda.cu").read_text(encoding="utf-8")
+        self.assertIn("cudaGraphInstantiate(&ge, g, 0)", source)     # five arguments up to CUDA 11.8
+        self.assertEqual(setup_flow.CUDA_ENGINES["nemochonk"]["min_toolkit"], (12, 0))
+        self.assertIn("NC_SMEM_ATTR((const void *)k_attn, 64 * 1024);", source)
+        shuffles = (C_DIR / "nemochonk_mma.cuh").read_text(encoding="utf-8")
+        for arch, name in ((750, "NC_SW_LDSM"), (800, "NC_SW_MMA"), (890, "NC_SW_E4M3")):
+            self.assertIn(f"#if __CUDA_ARCH__ < {arch}\n#define {name} 1\n", shuffles)
+        self.assertEqual(setup_flow.CUDA_ENGINES["nemochonk"]["min_compute"], 70)
 
     def test_backend_cuda_has_no_compute_floor(self):
         """The tensor-core kernels are guarded and fall back; nothing refuses an
