@@ -203,6 +203,21 @@ static int vkc_tensor_info(const ColiVkTensor *t, ColiVkTensorInfo *ti) {
 }
 
 int vkc_ready(void) { return KC.ready && !KC.lost; }
+/* Never wait for a reader to make a promotion possible. An open command
+ * buffer may refer to a tensor even before its fence has been submitted. */
+int vkc_expert_reuse_idle(void) {
+    for (int d = 0; d < 2; ++d) {
+        if (!g_kctx[d].ready) continue;
+        if (g_kctx[d].lost || g_kctx[d].cur >= 0) return 0;
+        for (int i = 0; i < VKC_FRAMES; ++i) {
+            VkcFrame *f = &g_kctx[d].fr[i];
+            if (f->open || (f->inflight && vkGetFenceStatus(g_kctx[d].dev, f->fence) != VK_SUCCESS))
+                return 0;
+        }
+    }
+    return 1;
+}
+
 int vkc_device(int d) { int was = g_kd; g_kd = d == 1 ? 1 : 0; return was; }
 int vkc_device_now(void) { return g_kd; }
 void vkc_shutdown(void);

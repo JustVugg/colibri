@@ -305,6 +305,8 @@ int  coli_vk_xb_queue_shared(void);   /* 1 = the batch shares the main queue */
 ColiVkExpert *coli_vk_xb_expert(ColiVkTensor *gate, ColiVkTensor *up, ColiVkTensor *down);
 /* Its sets and its tensors (up once when it is the gate too). Not while a batch is in flight. */
 void coli_vk_xb_expert_free(ColiVkExpert *e);
+/* Its three tensors handed to the caller, its sets released. Not while a batch is in flight. */
+int coli_vk_xb_expert_take_tensors(ColiVkExpert *e, ColiVkTensor *out[3]);
 /* Its entry in the expert table the dense chain reads (vk_chain.h, vkc_moe), the
  * COLI_VK_XB_ENTRY words of chain_moe.comp: [0..1] gate's rows by device address, [2..3]
  * its scales, [4..7] up's, [8..11] down's, [12..14] gate and up's fmt, row words and gs,

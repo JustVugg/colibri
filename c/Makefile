@@ -1284,7 +1284,7 @@ nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
 backend_vulkan.o: backend_vulkan.c .build-config
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
 vk_tier.o: vk_tier.c .build-config
-	$(CC) $(CFLAGS) -c vk_tier.c -o $@
+	$(CC) $(CFLAGS) -DVKT_VULKAN_ALLOC_REUSE -c vk_tier.c -o $@
 # The expert batch's grouped GEMM (qmatmul_grp.comp): down, and gate+up+SwiGLU with
 # -DGATE_UP. Same glslc requirement and fallback as qmatmul_coop.spv; at run
 # time the batch keeps its per-expert route without them.
