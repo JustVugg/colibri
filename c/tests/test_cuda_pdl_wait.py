@@ -16,6 +16,7 @@ C_DIR = Path(__file__).resolve().parent.parent
 COVERED_FILES = (
     "cuda_chain.cu",
     "cuda_bd.cuh",
+    "cuda_bdrp.cuh",
     "cuda_dflash.cuh",
     "cuda_dsv4c.cuh",
     "cuda_glm53c.cuh",
