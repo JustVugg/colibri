@@ -1371,6 +1371,9 @@ class Releases(HomeTestCase):
         # no package at all, and downloads no package; before, the engine fell to the
         # CPU ("no cuda build"). The package of a later release has glm53.exe
         tc = dict(TC_ALL, source_checkout=False, can_build=False, can_build_vulkan=False)
+        # Model the release host as well as its OS. This tests archive contents,
+        # not whether the machine running the suite can execute a v3 binary.
+        modern = {"arch": "x86_64", "name": "a processor with AVX2", "features": ["avx2"]}
         for tag, carried in (("v2.1.0", False), ("v2.2.0", True)):
             with self.subTest(tag=tag):
                 empty = os.path.join(self.tmp.name, f"nothing-here-{tag}")
@@ -1379,6 +1382,7 @@ class Releases(HomeTestCase):
                                               cuda_engines=("qwen36.exe", "glm53.exe") if carried
                                               else ("qwen36.exe",))
                 with modeled("win32"), mock.patch.object(setup_flow, "HERE", empty), \
+                     mock.patch.object(setup_hw, "detect_cpu", return_value=modern), \
                      mock.patch.dict(os.environ, {"COLI_SETUP_HOME": os.path.join(self.tmp.name, f"h-{tag}")}), \
                      mock.patch.object(setup_flow, "_api_get", side_effect=getter):
                     out = []
