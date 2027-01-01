@@ -1398,6 +1398,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_DSA_PSPLIT` | 1 | Prompt: blocks a query in the DSA's sparse attention. |
 | `NC_ROUTER_F32` | off | Set: the router's matrix in f32 on the card instead of BF16 as released. |
 | `NC_PREFILL` | 1 | The prompt on the card in chunks (its experts streamed through a ring). 0: token by token, as the decode. |
+| `NC_PREFIX_DISK`, `NC_PREFIX_DIR`, `NC_PREFIX_DISK_MB` | `0` (off), `<model>/.coli_ckpt`, `4096` | `1`: a system prompt's checkpoint (the prefix store's rows and state where the first `[INST]` stands) also goes to a file of `NC_PREFIX_DIR`, on a thread of its own, and a new server takes it from there instead of reading the prompt again. Only what stands before the first `[INST]` is written, never a conversation; the file holds that text's token ids. A file is named by the weights, this build, the GPU library, the `NC_` variables and the prompt: another model, build or setting never opens it. It is read and summed whole before it is used; a bad one is deleted. `NC_PREFIX_DISK_MB` caps the engine's files there, the last used kept. |
 | `NC_PCHUNK` | 512 | Prompt: tokens a chunk. |
 | `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
 | `NC_PROMOTE` | 8 | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
