@@ -4708,11 +4708,21 @@ check-env:
 	@$(PYTHON) tools/check_env_registry.py
 .PHONY: check-env
 
+# Local checks run the binary they build. Keep the release target at v3,
+# but cap the check build at the native ISA on Linux x86-64. Respect an
+# explicit PORTABLE_ARCH and probe only when executing the check recipe.
+CHECK_PORTABLE =
+ifneq ($(and $(LINUX),$(X86_64)),)
+ifeq ($(origin PORTABLE_ARCH),file)
+CHECK_PORTABLE = PORTABLE_ARCH=$(or $(shell $(CC) -march=native -E -P -x c tools/check_x86_arch.h 2>/dev/null),x86-64)
+endif
+endif
+
 # Local validation: one portable CPU build and dependency-free tests.
 check:
 	$(MAKE) check-env
 	$(MAKE) clean
-	$(MAKE) portable
+	$(MAKE) portable $(CHECK_PORTABLE)
 	$(MAKE) test
 
 install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) \

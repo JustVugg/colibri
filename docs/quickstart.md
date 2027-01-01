@@ -443,6 +443,13 @@ cd colibri/c
 make qwen36 ARCH=x86-64-v2          # the engine of your model: qwen36, qwen38, glm53, mimo, ...
 ```
 
+For local validation on Linux x86-64, `make check` chooses the highest
+portable engine baseline up to v3 that the native compiler reports. On Ivy
+Bridge this is v2. If detection fails it uses x86-64. To pin that engine
+explicitly, use `make check PORTABLE_ARCH=x86-64-v2`. This only selects the
+engine for the check. Other test binaries still use their own build flags.
+The standalone `make portable` release target still defaults to v3 on x86-64.
+
 On Windows, in the MSYS2 UCRT64 shell (section 1):
 
 ```bash
