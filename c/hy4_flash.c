@@ -3157,16 +3157,20 @@ static void hy4_engram_step(Model *m, int S, int rows, const int *mask, float *u
     const int64_t table_rows = eg->table->nbytes / eg->row_bytes;
     int ls[HY4_MAX_ENGRAM], nl = 0;
     for (int l = 0; l < m->c.n_layers && nl < HY4_MAX_ENGRAM; l++) if (m->layers[l].engram_idx >= 0) ls[nl++] = l;
+    /* a task a row (module, row, column): a step's reads of a table bigger than the RAM all issued at once, as many in
+     * flight as threads, where a task a module read its columns one after the other (a drive's latency each: 3-5 ms a
+     * token on a GB10 whose page cache cannot hold the table) */
+    const int nc = eg->n_cols;
     #pragma omp parallel for schedule(dynamic, 1)
-    for (int t = 0; t < nl * S; t++) {
-        const Layer *ly = &m->layers[ls[t / S]];
-        const int s = t % S;
+    for (int t = 0; t < nl * S * nc; t++) {
+        const Layer *ly = &m->layers[ls[t / (S * nc)]];
+        const int s = t / nc % S, c0 = t % nc;
         float *dst = up + ((size_t)ly->engram_idx * rows + s) * ecols;
-        if (mask[4 * s + 3]) { memset(dst, 0, (size_t)ecols * sizeof(float)); continue; }
+        if (mask[4 * s + 3]) { memset(dst + (size_t)c0 * hd, 0, (size_t)hd * sizeof(float)); continue; }
         int64_t rr[HY4_MAX_EHEADS];
         hy4_engram_rows(eg, ly->engram_idx, m->tok_history, m->pos + s, rr);
         uint8_t raw[4096];
-        for (int col = 0; col < eg->n_cols; col++) {
+        for (int col = c0; col < c0 + 1; col++) {
             if (rr[col] < 0 || rr[col] >= table_rows) {
                 fprintf(stderr, "[hy4] engram row %lld is outside the table (%lld rows): "
                                 "hy4_engram.json does not describe this checkpoint\n", (long long)rr[col], (long long)table_rows);

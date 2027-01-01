@@ -140,6 +140,9 @@ typedef struct {
     CcBuf *xs, *nrm, *pwa, *pwf, *qa, *q, *kva, *iq, *ik, *iv, *ig, *iw, *isc, *list, *att, *gate, *br, *ds;
     CcBuf *gs, *us, *hs, *lg, *ids, *wts, *lat, *ekv, *ascr, *lgt, *hcp;
     CcBuf *up_eng, *up_routed, *dn_route, *dn_lat, *dn_kv, *dn_vg, *dn_logits;
+    CcBuf *eng_fl;      /* the step's Engram rows are in up_eng (hy4u_eng_now): the device waits for it at the first Engram layer */
+    int eng_due;        /* the step's Engram rows still owed */
+    double eng_ms;      /* the host's Engram reads while the device ran */
     int *hst;                   /* the step buffer's host copy */
     int graphs;                 /* HY4_CC_GRAPH: the decode frames as graphs */
     unsigned long long steps, captures, replays;
@@ -271,11 +274,12 @@ static const char *hy4u_check(const Model *m) {
     if (!m->lm_head.cu) return "lm_head off the card";
     return NULL;
 }
+static int hy4u_eng_late_on(void);   /* the step's Engram reads beside its first frames (below) */
 static void hy4u_free(Hy4U *ch, const Model *m) {
     if (!ch) return;
     CcBuf **all[] = {&ch->prm, &ch->st, &ch->rp, &ch->xs, &ch->nrm, &ch->pwa, &ch->pwf, &ch->qa, &ch->q, &ch->kva, &ch->iq,
                      &ch->ik, &ch->iv, &ch->ig, &ch->iw, &ch->isc, &ch->list, &ch->att, &ch->gate, &ch->br, &ch->ds, &ch->gs,
-                     &ch->us, &ch->hs, &ch->lg, &ch->ids, &ch->wts, &ch->lat, &ch->ekv, &ch->ascr, &ch->lgt, &ch->hcp, &ch->up_eng,
+                     &ch->us, &ch->hs, &ch->lg, &ch->ids, &ch->wts, &ch->lat, &ch->ekv, &ch->ascr, &ch->lgt, &ch->hcp, &ch->up_eng, &ch->eng_fl,
                      &ch->up_routed, &ch->dn_route, &ch->dn_lat, &ch->dn_kv, &ch->dn_vg, &ch->dn_logits};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) { cc_free(*all[i]); *all[i] = NULL; }
     CcBuf **dm[] = {&ch->dm_tab, &ch->dm_hid, &ch->dm_y, &ch->dm_hy, &ch->dm_dfl, &ch->dm_hfl, &ch->dm_tabs, &ch->dm_pfl,
@@ -372,6 +376,7 @@ static int hy4u_setup_in(Model *m) {
              hy4u_res(&ch->ascr, asf, CC_DEV) && hy4u_res(&ch->lgt, (size_t)c->vocab, CC_DEV) &&
              hy4u_res(&ch->hcp, cc_hy4_hc_floats(rows, H, D), CC_DEV) &&
              hy4u_res(&ch->up_eng, (size_t)(ch->neng ? ch->neng : 1) * rows * ecols, CC_UP) &&
+             (!ch->neng || !hy4u_eng_late_on() || hy4u_res(&ch->eng_fl, 16, CC_UP)) &&
              hy4u_res(&ch->up_routed, (size_t)rows * lat, CC_UP) && hy4u_res(&ch->dn_route, (size_t)rows * 2 * KA, CC_DOWN) &&
              hy4u_res(&ch->dn_lat, (size_t)rows * lat, CC_DOWN) && hy4u_res(&ch->dn_kv, (size_t)L * rows * KR, CC_DOWN) &&
              hy4u_res(&ch->dn_vg, (size_t)(ch->nsp ? ch->nsp : 1) * 2 * rows * ID, CC_DOWN) &&
@@ -495,7 +500,8 @@ static int hy4u_layer(Hy4U *ch, Model *m, int l, int pending, int S) {
         const Engram *eg = &m->engram;
         const int ecols = eg->n_cols * eg->head_dim;
         const CcHy4Engram ep = {S, H, D, 0, 0, (H + 1) * D, 0, H * D, u->eb, u->eg, u->ehs, u->epg, HY4_ENGRAM_EPS};
-        ok = cc_matmul(hy4u_t(&ly->eng_kv), ch->up_eng, (size_t)ly->engram_idx * ch->rows * ecols, ch->ekv, 0, S) &&
+        ok = (!ch->eng_fl || cc_wait_host(ch->eng_fl, 0, 1)) &&
+             cc_matmul(hy4u_t(&ly->eng_kv), ch->up_eng, (size_t)ly->engram_idx * ch->rows * ecols, ch->ekv, 0, S) &&
              cc_hy4_engram(ch->ekv, ch->prm, ch->st, ch->xs, &ep);
     }
     ok = ok && hy4u_mix(ch, m, u->hca_fn, u->hca_sc, u->hca_b, u->an, ch->pwa, S) && hy4u_attn(ch, m, l, S) &&
@@ -970,6 +976,31 @@ static void hy4u_dm_books(Hy4U *ch, Model *m, int S) {
 }
 
 /* ---- the forward --------------------------------------------------------------------------------------- */
+/* A step's Engram rows (hy4_engram_step: a table bigger than the RAM read from the drive) read while the device runs the
+ * layers before the first Engram layer, which waits for the host's word, as the CUDA engines of GGUF files overlap
+ * their Engram reads with the step; before, the device waited for the reads before its first frame (2-3 ms a token on
+ * a GB10). COLI_HY4_ENGRAM_LATE=0: the reads first. */
+static int hy4u_eng_late_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_HY4_ENGRAM_LATE"); on = !(e && *e == '0') && cc_moe_ready(); }
+    return on;
+}
+static int hy4u_eng_now(Hy4U *ch, Model *m, int S, const int *st) {
+    if (!ch->eng_due) return 1;
+    ch->eng_due = 0;
+    const double t = now_s();
+    hy4_engram_step(m, S, ch->rows, st + CC_HY4_ST_ROW, (float *)cc_ptr(ch->up_eng));
+    __sync_synchronize();   /* the rows (write-combined memory) before the word */
+    ((volatile unsigned *)cc_ptr(ch->eng_fl))[0] = 1;
+    ch->eng_ms += (now_s() - t) * 1e3;
+    return 1;
+}
+/* a frame on its way; the step's Engram rows after the first (the device's first Engram layer waits for them), before
+ * any wait of the host's */
+static int hy4u_go(Hy4U *ch, Model *m, int S, const int *st, int wait) {
+    if (!ch->eng_due) return cc_submit(wait);
+    return cc_submit(0) && hy4u_eng_now(ch, m, S, st) && (!wait || cc_finish());
+}
 /* S rows at m->pos through every layer on the chain (their streams in m->hc_rows, tok_history and rpos set), the
  * last row's logits into logits_out when asked: 1. 0: not taken or a frame failed, nothing of the host's state
  * changed (the CPU runs the rows; after a failure the chain is off for good). */
@@ -997,7 +1028,12 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         memcpy(r, m->rpos[t], 3 * sizeof(int));
         r[3] = (c->engram_pad_token >= 0 && tok == c->engram_pad_token) || tok == c->image_token_id;
     }
-    if (ch->neng) hy4_engram_step(m, S, ch->rows, st + CC_HY4_ST_ROW, (float *)cc_ptr(ch->up_eng));
+    ch->eng_due = 0;
+    if (ch->neng && ch->eng_fl) {   /* the rows read once the step's first frame is on its way (hy4u_go) */
+        ((volatile unsigned *)cc_ptr(ch->eng_fl))[0] = 0;
+        cc_host_wait_arm(ch->eng_fl);
+        ch->eng_due = 1;
+    } else if (ch->neng) hy4_engram_step(m, S, ch->rows, st + CC_HY4_ST_ROW, (float *)cc_ptr(ch->up_eng));
     /* the routed experts in the frame for a short step (the words from zero: each layer's is its index + 1, so a
      * recorded frame's stay right) */
     Hy4Place hpl;   /* the step's thread on the core the CPU experts' pool left it, for the step (hy4_pool.h) */
@@ -1028,7 +1064,7 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         if (hy4u_dm_layer_on(ch, l) && ch->dm_all[l]) {   /* the device's alone: recorded on, no host trip */
             if (serve >= 0) {
                 const double tw = now_s();
-                ok = cc_submit(0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
+                ok = hy4u_go(ch, m, S, st, 0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
                 ch->host_ms += (now_s() - tw) * 1e3;
                 serve = -1;
             }
@@ -1038,19 +1074,19 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         }
         if (hy4u_dm_layer_on(ch, l)) {
             const double tw = now_s();
-            ok = cc_submit(0) && (serve < 0 || hy4u_dm_serve(ch, m, serve, S)) && cc_begin();
+            ok = hy4u_go(ch, m, S, st, 0) && (serve < 0 || hy4u_dm_serve(ch, m, serve, S)) && cc_begin();
             ch->host_ms += (now_s() - tw) * 1e3;
             serve = l; pending = l;
             continue;
         }
         if (serve >= 0) {   /* the device waits for it before this layer's frame */
-            ok = cc_submit(0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
+            ok = hy4u_go(ch, m, S, st, 0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
             serve = -1;
             if (!ok) break;
         }
         const double tw = now_s();
         /* a prompt chunk: while the frame runs, the tier reads the cold experts this layer will likely stream */
-        ok = cc_submit(S == 1 || ch->dm_step);   /* the tier may move residents the frames in flight read */
+        ok = hy4u_go(ch, m, S, st, S == 1 || ch->dm_step);   /* the tier may move residents the frames in flight read */
         if (ok && S > 1) { XT(stream_prefetch)(l, S); ok = cc_finish(); }
         if (!ok) break;
         const double th = now_s();
@@ -1065,7 +1101,7 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         if (!ok) { fprintf(stderr, "[CUDA] hy4 chain: layer %d routed a row to no expert\n", l); break; }
         for (int s = 0; s < S; s++) rt_route(l, s, m->top_id + (size_t)s * KA, m->top_w + (size_t)s * KA, KA);
         /* A: the shared expert, beside the host's routed experts */
-        ok = cc_begin() && hy4u_mlp(ch, &ly->sh_gate, &ly->sh_up, &ly->sh_down, ch->ds, S) && cc_submit(0);
+        ok = cc_begin() && hy4u_mlp(ch, &ly->sh_gate, &ly->sh_up, &ly->sh_down, ch->ds, S) && hy4u_go(ch, m, S, st, 0);
         hy4_routed(m, l, (const float *)cc_ptr(ch->dn_lat), S, KA);
         memcpy(cc_ptr(ch->up_routed), m->latent_acc, (size_t)S * lat * sizeof(float));
         /* the tier's batch may have moved residents: the later layers in the frame read the table again */
@@ -1082,10 +1118,11 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
              cc_copy(ch->dn_logits, 0, ch->lgt, 0, (size_t)c->vocab);
     }
     tl = now_s();
-    if (ok && serve >= 0) ok = cc_submit(0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
-    ok = ok && cc_submit(1);
+    if (ok && serve >= 0) ok = hy4u_go(ch, m, S, st, 0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
+    ok = ok && hy4u_go(ch, m, S, st, 1);
     g_hy4_busy = 0;
     hy4p_unpin(&hpl);
+    if (ok && ch->eng_fl && cc_host_wait_gave_up(ch->eng_fl, "hy4")) ok = 0;
     if (ok && ch->dm_step && (cc_host_wait_gave_up(ch->dm_hfl, "hy4") || (ch->dm_pfl && cc_host_wait_gave_up(ch->dm_pfl, "hy4")))) ok = 0;
     if (!ok) goto lost;
     if (ch->dm_step) hy4u_dm_books(ch, m, S);
@@ -1151,6 +1188,8 @@ static void hy4u_report(void) {
                         "computed (%.0f ms), %.0f ms the host waited for the device's word, the table read %llu times and patched "
                         "%llu (%llu entries)\n",
                 ch->dm_steps, ch->dm_layers, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms, ch->dm_reads, ch->dm_patches, ch->dm_patched);
+    if (ch->eng_ms > 0)
+        fprintf(stderr, "[CUDA] hy4 chain: %.0f ms of Engram reads while the device ran the layers before them\n", ch->eng_ms);
     if (ch->dm_alone)
         fprintf(stderr, "[CUDA] hy4 chain: %llu layer steps with every expert on the card, summed there alone (no host trip)\n", ch->dm_alone);
     if (ch->dm_steps)
