@@ -1598,7 +1598,7 @@ backend_metal.o: backend_metal.mm backend_metal.h affine_quant.h
 	$(METALXX) -c backend_metal.mm -o $@
 
 metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h affine_quant.h
-	$(METALXX) tests/test_backend_metal.mm backend_metal.mm -framework Metal -framework Foundation -o backend_metal_test
+	$(METALXX) tests/test_backend_metal.mm -framework Metal -framework Foundation -o backend_metal_test
 	./backend_metal_test
 
 # Qwen3.6 Metal layer: the kernels live in metal/qwen36.metal and are built

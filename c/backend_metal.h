@@ -31,6 +31,7 @@ void coli_metal_stats(size_t *tensor_count, size_t *tensor_bytes);
 int  coli_metal_mem_info(size_t *used_bytes, size_t *total_bytes);
 
 /* ---- Standalone elementwise / normalization ops ---------------------------------- */
+/* A failed operation returns 0 and leaves the caller's input unchanged. */
 /*
  * RMSNorm: out[nrows*D] = rmsnorm(x[nrows*D], w[D], eps).
  * Each of nrows independent rows of width D. w is shared (1 copy, [D]).
