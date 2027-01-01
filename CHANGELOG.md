@@ -31,6 +31,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of about 10). `nemochonk` comes with `libnemochonk_metal.dylib` and runs its own container on the GPU
   (a GGUF stays on the CPU, where the library cannot read it). `COLI_METAL=0` keeps the CPU for both. The
   setup's line on a Mac says which engines use the GPU, instead of all of them.
+- **Qwen3.8-27B's attention on a V100 (compute 7.0) runs on the kernels of the other models.** Its six query heads a kv head left
+  sm_70 on `cc_attn_k`, which reads the cache again for every query head. The prompt now takes the tensor cores and
+  the decode a kv head's heads in one block: a 6,000-token prompt goes from 181 to 391 tok/s on a V100 and the decode
+  after it from 16.6 to 33.1. `COLI_CUDA_CHAIN_FLASH2=0` keeps the old path. No other architecture changes.
 
 ### Fixed
 

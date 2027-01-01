@@ -427,6 +427,74 @@ static void prompt_rows_16byte_staging(void) {
 #endif
 }
 
+/* Six query heads a kv head on sm_70 (Qwen3.8-27B, 24 over 4 of 256): a block of cc_attn_fk takes two tokens, 12 of its
+ * 16 query rows. The four rows left are the next block's first ones, over this block's keys: written, they would race that
+ * block, and lack a key where its first position starts a run of 64. So a long chunk against the same rows 64 at a time
+ * from a multiple of 64, where a block's spare rows never lack one: the same bits, four times over (a race: a build that
+ * writes them fails here often, not always). cc_attn_k answers nine rows (more than a verify's, fewer than a prompt
+ * chunk's) in float32: other bits than the tensor cores', and than a decode's blocks of positions */
+static void prompt_rows_six_heads(void) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    printf("  (six query heads a kv head: no cc_attn_fk on HIP)\n");
+#else
+    int dev = 0, ma = 0, mi = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+    auto off = [](const char *v) { const char *e = getenv(v); return e && *e == '0'; };
+    if (ma != 7 || mi != 0 || off("COLI_CUDA_CHAIN_FLASH") || off("COLI_CUDA_CHAIN_FLASH2") || off("COLI_CUDA_ATTN_DEC")) { printf("  (six query heads a kv head on cc_attn_fk: sm_70's, not run)\n"); return; }
+    const int H = 24, KV = 4, hd = 256, S = 2043, pos = 6144, cap = 8384, qdim = 2 * hd, k_off = 32;
+    const size_t row = (size_t)H * hd, n = S * row, nkv = (size_t)k_off + (size_t)KV * cap * hd;
+    std::vector<float> q = rnd((size_t)S * H * qdim, 81), kc = rnd(nkv, 82), vc = rnd(nkv, 83);
+    kv16_round(kc.data(), (int64_t)nkv); kv16_round(vc.data(), (int64_t)nkv);   /* the same values in both caches */
+    CcAttn p = {S, H, KV, hd, pos, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, 0, 1.f / sqrtf((float)hd), k_off, k_off};
+    auto rows = [&](int r, int m) { CcAttn x = p; x.S = m; x.pos_base += r; x.q_off += r * p.q_row; x.g_off += r * p.g_row; x.o_off += r * p.o_row; return x; };
+    CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *ob = T->buf(n * 4, CC_DEV), *oc = T->buf(n * 4, CC_DEV);
+    int ok = qb && kb && vb && ob && oc && T->begin();
+    for (int r = 0; r < S && ok; r += 64) { CcAttn x = rows(r, S - r < 64 ? S - r : 64); ok = T->attn(qb, kb, vb, oc, qb, NULL, &x); }
+    ok = ok && T->submit(1);
+    std::vector<float> c = down(oc, n), o;
+    int same = ok;
+    for (int k = 0; k < 4 && same; k++) { same = T->begin() && T->attn(qb, kb, vb, ob, qb, NULL, &p) && T->submit(1); o = down(ob, n); same = same && !memcmp(o.data(), c.data(), n * 4); }
+    ck(same, "six query heads a kv head: 2043 rows after 6144, the bits of the same rows 64 at a time");
+    double d = 0;
+    for (int r : {0, 1, 64, 1024, 2042}) {
+        CcAttn x = rows(r, 1); x.o_off = 0;
+        std::vector<float> ref(row);
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), NULL, &x);
+        d = fmax(d, maxdiff(c.data() + r * row, ref.data(), row));
+    }
+    ck(ok && d < 1e-4, "and rows 0, 1, 64, 1024 and 2042 within 1e-4 of the reference");
+    printf("  six query heads, a long chunk: max |diff| %.2e\n", d);
+    CcAttn x9 = rows(0, 9), x8 = rows(0, 8);
+    ok = T->begin() && T->attn(qb, kb, vb, ob, qb, NULL, &x9) && T->attn(qb, kb, vb, oc, qb, NULL, &x8) && T->submit(1);
+    std::vector<float> k9 = down(ob, 9 * row), d8 = down(oc, 8 * row);
+    ck(ok && memcmp(k9.data(), c.data(), 9 * row * 4), "the chunk's rows from the tensor cores, not cc_attn_k's bits");
+    ck(ok && memcmp(k9.data(), d8.data(), 8 * row * 4) && maxdiff(k9.data(), d8.data(), 8 * row) < 1e-4,
+       "a verify's 8 rows in blocks of positions, not cc_attn_k's bits, within 1e-4 of them");
+    if (T->size < offsetof(ColiCudaChainOps, copy_regions_h) + sizeof T->copy_regions_h || !T->kvh()) printf("  (no float16 cache here)\n");
+    else {
+        std::vector<uint16_t> kh(nkv), vh(nkv);
+        kv16_pack(kh.data(), kc.data(), (int64_t)nkv); kv16_pack(vh.data(), vc.data(), (int64_t)nkv);
+        CcBuf *khb = T->buf(nkv * 2, CC_DEV), *vhb = T->buf(nkv * 2, CC_DEV);
+        CcAttn y8 = x8; y8.pos_base = 4090;   /* across the doubling of the blocks of positions at 4096 */
+        ok = khb && vhb && T->begin() && T->write(khb, 0, kh.data(), nkv * 2) && T->write(vhb, 0, vh.data(), nkv * 2) &&
+             T->attn_h(qb, khb, vhb, ob, qb, NULL, &p) && T->submit(1);
+        ck(ok && !memcmp(down(ob, n).data(), c.data(), n * 4), "from a float16 cache of the same values, the chunk's bits");
+        ok = ok && T->begin() && T->attn(qb, kb, vb, ob, qb, NULL, &y8) && T->attn_h(qb, khb, vhb, oc, qb, NULL, &y8) && T->submit(1);
+        std::vector<float> f32 = down(ob, 8 * row);
+        same = ok && !memcmp(f32.data(), down(oc, 8 * row).data(), 8 * row * 4);
+        for (int r = 0; r < 8 && same; r++) {
+            CcAttn x = rows(r, 1); x.pos_base = y8.pos_base + r; x.o_off = 0;
+            same = T->begin() && T->attn_h(qb, khb, vhb, oc, qb, NULL, &x) && T->submit(1) && !memcmp(down(oc, row).data(), f32.data() + r * row, row * 4);
+        }
+        ck(same, "and a verify's 8 rows across 4096 positions, each a one-row step's bits");
+        T->free(khb); T->free(vhb);
+    }
+    T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(oc);
+#endif
+}
+
 /* the router's pick (chain_route.comp's rules: the lower expert on a tie, groups by their two best) */
 static void ref_route(const float *l, const float *bias, int *ids, float *w, const CcRoute *p) {
     std::vector<float> sc(p->E), pk(p->E);
@@ -1418,6 +1486,7 @@ int main(void) {
     }
     prompt_rows_one_pass_long();
     prompt_rows_16byte_staging();
+    prompt_rows_six_heads();
     {   /* a float16 KV cache (kvh: attn_h, attn_wh, copy_regions_h): K and V of float16 values give
          * attn's bits from a float32 cache of the same values on every path: a decode's blocks by KV
          * head and by head, a prompt chunk on the tensor cores, a window with sinks, linear and in a ring */

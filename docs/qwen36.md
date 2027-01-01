@@ -688,6 +688,17 @@ head's heads a block in the decode); the same card, prompts of 1000, 4000 and
 | UD-Q4_K_XL, before | 556 / 290 / 160 tok/s | 19.2 / 12.1 tok/s |
 | UD-Q4_K_XL, now | 762 / 804 / 810 tok/s | 21.0 / 19.8 tok/s |
 
+`cc_attn_f2` needs compute 7.5. On a V100 (7.0) the prompt takes `cc_attn_fk`,
+two tokens in 12 of a block's 16 query rows, and the decode the same blocks as
+above. Tesla V100-PCIE-32GB, UD-IQ2_XXS, a 6,000-token prompt (medians of five)
+and a 15,900-token one (one run before, two now);
+`COLI_CUDA_CHAIN_FLASH2=0` is the before:
+
+| V100 | prompt 6K / 15.9K | decode after 6K / 15.9K |
+|---|---|---|
+| before | 181 / 94.5 tok/s | 16.6 / 9.0 tok/s |
+| now | 391 / 368 tok/s | 33.1 / 31.8 tok/s |
+
 #### The fastest defaults: the MTP head, a long context, a smaller card
 
 unsloth's UD-Q4_K_XL carries the checkpoint's MTP head as one more layer, and its other files take the
