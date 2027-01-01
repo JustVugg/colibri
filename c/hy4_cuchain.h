@@ -157,7 +157,7 @@ typedef struct {
     CcExpert *dm_tabh;
     CcBuf *dm_tab, *dm_hid, *dm_y, *dm_hy, *dm_dfl, *dm_hfl;
     unsigned long long dm_steps, dm_layers, dm_pairs, dm_reads, dm_patches, dm_patched;
-    double dm_spin_ms, dm_host_ms;
+    double dm_spin_ms, dm_host_ms, dm_ph[4], dm_pp[4];   /* dm_pp: the plan's routes, RAM cache, share's copies, word; dm_ph: the plan (routes, RAM cache, share), the CPU's pairs, the copies' wait, the rows */
     /* the device's share of the misses (hy4u_dm_share): the file's forms of a layer's experts (0: not stageable), the
      * layers that take a share, the share's entries (tabs, UP: the host writes them; tabsd its copy on the device), the
      * plan's word, the staging, the sum with them; the slots pinned and entries written for the layer in flight */
@@ -853,6 +853,8 @@ static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
     }
     for (int s = 0; s < S; s++) rt_route(l, s, m->top_id + (size_t)s * KA, m->top_w + (size_t)s * KA, KA);
     hy4u_dm_share_clear(ch);   /* the layer before is done */
+    double tq = now_s();
+    ch->dm_pp[0] += (tq - t1) * 1e3;
     if (ch->dm_shon[l]) {
         /* the plan: the missed experts in routing order, in the RAM cache first; the share's best ranked to the device,
          * the CPU the rest (from the last ranks up) */
@@ -864,6 +866,7 @@ static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
             if (!seen) ue[nu++] = m->top_id[i];
         }
         if (nu) ecache_prefetch(&m->ecache, &m->S, l, ue, nu);
+        { const double t = now_s(); ch->dm_pp[1] += (t - tq) * 1e3; tq = t; }
         int g = hy4u_bal_choose(&ch->dm_bal, nu, (int)((float)nu * ch->dm_share));
         if (g > HY4U_SHARE_PLACES) g = HY4U_SHARE_PLACES;
         CcExpert *t = (CcExpert *)cc_ptr(ch->dm_tabs);
@@ -887,6 +890,7 @@ static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
             for (int i = 0; i < S * KA; i++) if (m->top_id[i] == ue[j]) { m->taken[i] = 1; ch->dm_gpu_pairs++; }
         }
         ch->dm_share_layers++;
+        { const double t = now_s(); ch->dm_pp[2] += (t - tq) * 1e3; tq = t; }
     }
     /* the plan's word behind the copies on their stream: the device computes its share as soon as they are in, while the
      * CPU computes its pairs; then the times to the balance's fits */
@@ -895,11 +899,14 @@ static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
         if (!cc_host_put_word(ch->dm_pfl, 0, v)) { fprintf(stderr, "[CUDA] hy4 chain: layer %d: the plan's word failed\n", l); return 0; }
     }
     const double tc0 = now_s();
+    ch->dm_pp[3] += (tc0 - tq) * 1e3;
     hy4_host_misses(m, l, (const float *)cc_ptr(ch->dn_lat), S, KA, m->taken);
+    ch->dm_ph[0] += (tc0 - t1) * 1e3; ch->dm_ph[1] += (now_s() - tc0) * 1e3;
     if (ch->dm_shon[l]) {
         float put_ms = 0.f;
         const double tc1 = now_s();
         if (ch->dm_shn && !cc_host_put_wait(&put_ms)) { fprintf(stderr, "[CUDA] hy4 chain: layer %d: the copies to the device failed\n", l); return 0; }
+        ch->dm_ph[2] += (now_s() - tc1) * 1e3;
         int nc = 0;
         for (int i = 0; i < S * KA; i++) {
             if (m->taken[i]) continue;
@@ -912,12 +919,13 @@ static int hy4u_dm_serve(Hy4U *ch, Model *m, int l, int S) {
             if ((++ch->dm_bal.samples & 15u) == 0) hy4u_bal_refit(&ch->dm_bal);
         }
     }
+    const double tr0 = now_s();
     memcpy(cc_ptr(ch->dm_hy), m->latent_acc, (size_t)S * lat * sizeof(float));
     __sync_synchronize();   /* the rows (write-combined memory) before the word */
     if (!cc_host_word_skip(ch->dm_layers + 1, "hy4")) ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = v;
     __sync_synchronize();
     const double t2 = now_s();
-    ch->dm_layers++; ch->dm_spin_ms += (t1 - t0) * 1e3; ch->dm_host_ms += (t2 - t1) * 1e3;
+    ch->dm_layers++; ch->dm_spin_ms += (t1 - t0) * 1e3; ch->dm_host_ms += (t2 - t1) * 1e3; ch->dm_ph[3] += (t2 - tr0) * 1e3;
     return 1;
 }
 /* after the step, nothing in flight: the tier's books for the layers in the frame, the RAM cache's experts the host
@@ -1099,11 +1107,22 @@ static void hy4u_report(void) {
     fprintf(stderr, "[CUDA] hy4 chain: the host's experts: %.0f ms the tier's issue, %.0f ms the RAM cache's misses, %.0f ms the CPU's "
                     "experts, %.0f ms waiting for the tier, %.0f ms the notes and the sums\n", 1e3 * g_hy4_rt[0], 1e3 * g_hy4_rt[1],
             1e3 * g_hy4_rt[2], 1e3 * g_hy4_rt[3], 1e3 * g_hy4_rt[4]);
+    if (g_hy4_cx[0] > 0)
+        fprintf(stderr, "[CUDA] hy4 chain: the decode steps' CPU experts: %.0f layer steps, %.0f experts in %.1f ms (%.1f us an expert, "
+                        "%.3f ms a layer step): %.1f ms gate and up, %.1f ms SwiGLU and quantization, %.1f ms down\n", g_hy4_cx[0],
+                g_hy4_cx[1], g_hy4_cx[2], 1e3 * g_hy4_cx[2] / g_hy4_cx[1], g_hy4_cx[2] / g_hy4_cx[0], g_hy4_cx[3], g_hy4_cx[4], g_hy4_cx[5]);
     if (ch->dm_steps)
         fprintf(stderr, "[CUDA] hy4 chain: the routed experts in the frame: %llu steps, %llu layer steps, %llu pairs the host "
                         "computed (%.0f ms), %.0f ms the host waited for the device's word, the table read %llu times and patched "
                         "%llu (%llu entries)\n",
                 ch->dm_steps, ch->dm_layers, ch->dm_pairs, ch->dm_host_ms, ch->dm_spin_ms, ch->dm_reads, ch->dm_patches, ch->dm_patched);
+    if (ch->dm_steps)
+        fprintf(stderr, "[CUDA] hy4 chain: the host's part of those layer steps: %.0f ms the plan (routes, RAM cache, the device's share), "
+                        "%.0f ms the CPU's pairs, %.0f ms waiting for the share's copies, %.0f ms the rows and the word\n",
+                ch->dm_ph[0], ch->dm_ph[1], ch->dm_ph[2], ch->dm_ph[3]);
+    if (ch->dm_steps)
+        fprintf(stderr, "[CUDA] hy4 chain: the plan: %.0f ms the routes, %.0f ms the RAM cache, %.0f ms the share's copies issued, "
+                        "%.0f ms the plan's word\n", ch->dm_pp[0], ch->dm_pp[1], ch->dm_pp[2], ch->dm_pp[3]);
     if (ch->dm_share_layers)
         fprintf(stderr, "[CUDA] hy4 chain: the device's share of the misses: %llu pairs on %llu layer steps; the split's fits: "
                         "CPU %.3f + %.3f n_c + %.3f n_p ms (%.3f alone), device %.3f + %.3f n_p ms\n", ch->dm_gpu_pairs,

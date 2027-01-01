@@ -1197,6 +1197,9 @@ static void hy4_warm_ram(Model *m, int on_card) {
     const int n = hy4_warmstart_partition(&u, on_card, ram, items, room);
     int *slot = (int *)xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int), "warm slots");
     int nw = 0;
+    const char *fill = getenv("COLI_HY4_RAM_FILL");   /* the card's experts marked before the plan is compacted below */
+    uint8_t *card = fill && *fill == '0' ? NULL : (uint8_t *)calloc((size_t)c->n_layers * (size_t)c->n_routed, 1);
+    for (int i = 0; card && i < n; i++) if (items[i].to_vram) card[(size_t)items[i].layer * c->n_routed + items[i].expert] = 1;
     m->ecache.clock++;
     for (int i = 0; i < n; i++) {
         if (items[i].to_vram || !items[i].hits || ecache_find(&m->ecache, items[i].layer, items[i].expert)) continue;
@@ -1206,11 +1209,32 @@ static void hy4_warm_ram(Model *m, int on_card) {
         items[nw] = items[i];
         slot[nw++] = v;
     }
+    /* then, as the CUDA engines of GGUF files keep the experts their card does not hold, every other expert into the
+     * slots still empty (layer by layer), so that a step never waits on the drive while the RAM holds them all: those
+     * the history never saw are read at the start, not in a token's critical path; then, while slots are left, the
+     * card's own, for the step after the card drops one. COLI_HY4_RAM_FILL=0: the history's alone. */
+    const int hist = nw;
+    int *all = card ? (int *)realloc(slot, (size_t)ram * sizeof(int)) : NULL;   /* nw never passes the cache's slots */
+    if (all) {
+        slot = all;
+        for (int pass = 0, full = 0; pass < 2 && !full; pass++)   /* the card's own last: a copy for when it drops one */
+        for (int l = c->first_k_dense; l < c->n_layers && !full; l++)
+            for (int e = 0; e < c->n_routed; e++) {
+                if (card[(size_t)l * c->n_routed + e] != pass || ecache_find(&m->ecache, l, e)) continue;
+                const int v = ecache_victim(&m->ecache);
+                if (v < 0 || m->ecache.slots[v].layer >= 0 || nw >= ram) { full = 1; break; }
+                ecache_claim(&m->ecache, v, l, e);
+                items[nw].layer = l; items[nw].expert = e; items[nw].hits = 0; items[nw].to_vram = 0;
+                slot[nw++] = v;
+            }
+    }
+    free(card);
     const double t0 = now_s();
     #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
     m->ecache.misses -= (uint64_t)nw;   /* reads before the first prompt are not its misses */
-    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history in %.1fs\n", nw, now_s() - t0);
+    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history and %d more (the card's last), in %.1fs\n",
+                    hist, nw - hist, now_s() - t0);
     free(slot); free(items); hy4_usage_free(&u);
 }
 
@@ -1771,16 +1795,22 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     if (max_total_exps < 1) max_total_exps = 1;
     int latent_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
     size_t est_exp_bytes = (size_t)3 * (size_t)latent_w * (size_t)c->moe_inter;
-    {   /* an expert as the file holds it (a GGUF's 2-bit expert is a third of a byte a weight) */
-        char nm[256]; size_t fb = 0; int ok = 1;
+    {   /* an expert as the file holds it (a GGUF's 2-bit expert is a third of a byte a weight), the mean of the MoE
+         * layers': a file that mixes its types layer by layer (Hy4.1 ISTA's experts are 0.9 to 2.5 MiB) would be
+         * sized by its first layer alone */
+        char nm[256]; size_t fb = 0; int nl = 0;
         const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
-        for (int k = 0; k < 3 && ok; k++) {
-            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", c->first_k_dense, proj[k]);
-            st_tensor *t = st_find(&m->S, nm);
-            ok = t != NULL;
-            if (ok) fb += (size_t)t->nbytes;
+        for (int l = c->first_k_dense; l < c->n_layers; l++) {
+            size_t lb = 0; int ok = 1;
+            for (int k = 0; k < 3 && ok; k++) {
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", l, proj[k]);
+                st_tensor *t = st_find(&m->S, nm);
+                ok = t != NULL;
+                if (ok) lb += (size_t)t->nbytes;
+            }
+            if (ok && lb > 0) { fb += lb; nl++; }
         }
-        if (ok && fb > 0) est_exp_bytes = fb;
+        if (nl > 0) est_exp_bytes = fb / (size_t)nl;
     }
     if (est_exp_bytes < 4096) est_exp_bytes = 4096;
     /* RAM_GB, or by default most of the RAM still available once the trunk is read: the
@@ -2599,8 +2629,12 @@ static void hy4_rows_dn(void *ctx, int task) {
     }
 }
 #endif
+/* the decode steps' CPU experts alone (hy4_cpu_experts_row, the chains' report): calls, experts, ms in all, ms of the
+ * gate and up rows, of the SwiGLU and its quantization, of the down rows */
+static double g_hy4_cx[6];
 static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const int *eids, int nu, float *out) {
     const Cfg *c = &m->c;
+    const double tx0 = now_s();
     const int D = c->routed_latent > 0 ? c->routed_latent : c->dim, F = c->moe_inter;
     if (nu < 1 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
     ExpSlot *ex[64];
@@ -2625,13 +2659,19 @@ static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const in
                                         "COLI_HY4_CPU_POOL=0: OpenMP)\n", g_hy4_pool->n, g_hy4_pool->host_cpu); }
     if (ok && g_hy4_pool) {
         Hy4RowJob j = {m, ex, nu, D, F, &ax, ad, sg, su, h, out, 0};
+        const double tg = now_s();
         hy4p_run(g_hy4_pool, hy4_rows_gu, &j, (int)(((long)nu * 2 * F + HY4_ROW_CHUNK - 1) / HY4_ROW_CHUNK));
+        const double ta = now_s();
         hy4p_run(g_hy4_pool, hy4_rows_act, &j, nu);
         ok = !j.bad;
+        const double td = now_s();
         if (ok) hy4p_run(g_hy4_pool, hy4_rows_dn, &j, (int)(((long)nu * D + HY4_ROW_CHUNK - 1) / HY4_ROW_CHUNK));
+        const double te = now_s();
         gq_act_free(&ax);
         for (int u = 0; u < nu; u++) gq_act_free(&ad[u]);
         for (int u = 0; u < n; u++) if (ex[u] && ex[u]->pin > 0) ex[u]->pin--;
+        g_hy4_cx[0] += 1; g_hy4_cx[1] += nu; g_hy4_cx[2] += (now_s() - tx0) * 1e3;
+        g_hy4_cx[3] += (ta - tg) * 1e3; g_hy4_cx[4] += (td - ta) * 1e3; g_hy4_cx[5] += (te - td) * 1e3;
         return ok;
     }
 #endif
