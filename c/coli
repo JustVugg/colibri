@@ -1338,10 +1338,18 @@ def plan_cuda_enabled(a, arch, env):
     A CPU-only build still never gets a CUDA launch: that is what the check
     below says. `--gpu none` (COLI_CUDA=0) is still the off switch, and an
     explicit --gpu/--vram has already proved the build before we get here.
+
+    COLI_VULKAN=1 is a backend choice too, as on the GLM path: `coli setup`'s
+    when the card is older than the CUDA code it fetched, or where Vulkan
+    measured faster. A CUDA build runs Vulkan as well, and the tier does not
+    stack CUDA on that choice unasked. On a GTX 1080 Ti (compute 6.1) the
+    release's CUDA package ran "on Vulkan" with COLI_CUDA=1 added here, and
+    every CUDA kernel failed with "no kernel image is available" (#3702).
     """
     value = cuda_env(env, "COLI_CUDA")
     if value == "1": return True      # --gpu / --vram validated the build above
     if value == "0": return False     # --gpu none, or the user set it by hand
+    if env_flag_on(env, "COLI_VULKAN"): return False   # the Vulkan run chosen (#3702)
     # DeepSeek V4 links its tier differently on each platform, so it has its own
     # probe; using cuda_binary() here would reject valid V4 CUDA builds (#1219).
     if arch == "deepseek_v4": return dsv4_cuda_available(getattr(a, "model", None))

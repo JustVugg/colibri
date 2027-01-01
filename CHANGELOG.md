@@ -34,6 +34,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A run `coli setup` put on Vulkan stays on Vulkan when its engine is a CUDA build (#3702). `--auto-tier` turned
+  CUDA on for any CUDA build, so 2.5.0's CUDA engine package, fetched for a GTX 1080 Ti (compute 6.1) where the
+  setup chose Vulkan, ran CUDA kernels it has no code for: "no kernel image is available for execution on the
+  device" at every step. `--gpu auto`, `--vram` and `COLI_CUDA=1` still turn CUDA on. An engine package
+  `colibri update` brings keeps the earlier one's kind, so this also covers machines that have that package
+  already.
 - NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
   engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
   memory.
