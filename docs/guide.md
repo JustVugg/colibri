@@ -412,7 +412,7 @@ Unpack it over the main archive and the setup picks CUDA.
 - **Older cards.** If the CUDA toolkit no longer compiles for your card (CUDA
   13 and a V100, in [#1852](https://github.com/JustVugg/colibri/issues/1852)),
   the setup sees it before building and uses the card through Vulkan, saying
-  why; a CUDA 12.x toolkit brings the CUDA path back.
+  why; a CUDA 12.x toolkit brings the CUDA path back ([v100.md](v100.md)).
   DeepSeek V4's CUDA tier also builds for Pascal, Volta and Turing
   (`CUDA_ARCH=portable-pre-ampere NO_TC=1`).
 

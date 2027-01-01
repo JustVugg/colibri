@@ -336,6 +336,7 @@ Not sure what fits? [Choose a model for your computer](docs/guide.md#which-model
 | **Intel** Arc Pro B-series, Arc B-series, Data Center GPU Max (SYCL) | Linux | [SYCL](docs/sycl.md) |
 | **Apple Silicon** (Metal) | macOS | [Mac](docs/metal.md) |
 | **NVIDIA DGX Spark** | Linux ARM64 | [DGX Spark](docs/dgx-spark.md) |
+| **NVIDIA Tesla V100** and other Volta cards, built from source | Linux | [V100](docs/v100.md) |
 
 A fast NVMe drive helps the large models most: for them the disk sets the speed.
 
