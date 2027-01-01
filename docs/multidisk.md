@@ -46,6 +46,10 @@ round-robin over the drives by weight, and buffered reads (`K3_DIRECT=0`) by
 the hash. The summary at the end of a run prints the reads of each drive
 (`[K3 MIRROR] reads:`). See [kimi_k3.md](kimi_k3.md#streaming-design).
 
+NemoChonk (`nemochonk`: Mistral 5 Nano) maps the copies too and reads each expert from one drive, always the same, so the
+page cache holds it once. It helps where the experts come from the drives; where the RAM holds most of them the processor is
+the limit and a copy changes nothing ([measured](experiments/nemochonk-mirror-2027-01-01.md)). Not with the Metal library.
+
 Missing or divergent mirror shards fall back to the primary. For a smaller
 drive, use the [partial-mirror planner](#partial-mirrors-coli-mirror)
 to stage a usage-ranked subset. `COLI_MODEL_DIRS` is a different layout: it
