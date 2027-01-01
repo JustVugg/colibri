@@ -426,7 +426,7 @@ typedef struct { int S, W, rb, x_off, x_row, y_off, y_row, cap; } CcHy4Put;
 typedef struct { int maxg, ID, kpool, R, vg_row, ape_off, nw_off, f_off, sec1, sec2; float eps; } CcHy4Pool;
 typedef struct { int S, IH, ID, kpool, keep, tail, rb, q_off, q_row, w_off, w_row, gmax, sc_row, l_row; float wscale; } CcHy4Sel;
 typedef struct { int S, G, H, Q, R, V, K, win, cap, lcap, l_row, q_off, q_row, o_off, o_row; float scale; } CcHy4Attn;
-static inline size_t cc_hy4_hc_floats(int S, int H, int D) { return (size_t)S * (size_t)((H * D + 1535) / 1536) * (size_t)(2 * H + 1); }
+static inline size_t cc_hy4_hc_floats(int S, int H, int D) { (void)D; return (size_t)S * 32 * (size_t)(2 * H + 1); }
 static inline size_t cc_hy4_attn_floats(const CcHy4Attn *p) {
     const size_t gh = (size_t)p->G * p->H, nz = (size_t)(p->lcap + 255) / 256;
     return gh * ((size_t)(p->K + p->R) + (size_t)p->lcap + (size_t)p->K + nz * (size_t)p->K);
@@ -962,6 +962,23 @@ typedef struct ColiCudaChainOps {
      * flags, on this card) holds the slot's expert; one card's sum of the same rows, so its bits. 1 done, 0 a failure. */
     int  (*moe_rows_out)(CcBuf *hid, CcBuf *out, const CcMoe *p);
     int  (*moe_join_peers)(CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *const *tabp, CcBuf *const *rem, int np, CcBuf *y, CcBuf *hy, const CcMoe *p);
+    /* 2026-12-31. host_put: bytes of page-locked host memory at src into a DEV buffer at byte off, on the copy stream
+     * and waiting for none of the frame's ops (the caller knows none reads or writes those bytes meanwhile: Hy4's share
+     * of a decode step's missed experts, copied while the frame waits for the host's plan); host_put_wait: until the
+     * copies put so far are done, *ms (when not NULL) the time they took on the device from the first. 1 done, 0 a failure. */
+    int  (*host_put)(CcBuf *dst, size_t off, const void *src, size_t bytes);
+    int  (*host_put_wait)(float *ms);
+    /* host_put_word: word `word` of an UP buffer set to v once the copies put so far are in (on their stream: the frame,
+     * waiting for it with wait_host, starts on them while the host goes on). 1 done, 0 a failure. */
+    int  (*host_put_word)(CcBuf *flag, size_t word, unsigned v);
+    /* Hy4-Flash's attention over a Q8_0 latent KV cache (cuda_hy4mla.cuh): hy4_kvq a latent row into its slot of kq
+     * (rows of 512 int8 and 16 f16 scales, 544 bytes) and kpe (64 f16 a slot), its position into kpos (int a slot, a
+     * window layer's ring; NULL else), the host's fp32 copy into down; hy4_attq cc_hy4_attn's attention with wk_b and
+     * wv_b as Q8_0 in wq8 ([H][K] rows of Q, then [H][V] rows of K, each row Q8_0 blocks of 34 bytes: f16 scale, 32 int8), its scratch
+     * cc_hy4_attq_floats floats. Device addresses. 1 done, 0 a failure. */
+    int  (*hy4_kvq)(CcBuf *x, CcBuf *prm, CcBuf *st, void *kq, void *kpe, void *kpos, CcBuf *down, const CcHy4Kv *p);
+    int  (*hy4_attq)(CcBuf *q, const void *wq8, const void *kq, const void *kpe, const void *kpos, const void *sinks, CcBuf *st,
+                     CcBuf *list, CcBuf *scr, CcBuf *o, const CcHy4Attn *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -1536,6 +1553,30 @@ static inline int cc_moe_rows_out(CcBuf *hid, CcBuf *out, const CcMoe *p) { retu
 static inline int cc_moe_join_peers(CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *const *tabp, CcBuf *const *rem, int np, CcBuf *y, CcBuf *hy,
                                     const CcMoe *p) {
     return cc_peer_chunk_ready() ? cc_ops()->moe_join_peers(ids, w, hid, tabp, rem, np, y, hy, p) : 0;
+}
+static inline int cc_host_put_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, host_put_word) + sizeof t->host_put_word && t->host_put && t->host_put_wait &&
+           t->host_put_word;
+}
+static inline int cc_host_put(CcBuf *dst, size_t off, const void *src, size_t bytes) { return cc_host_put_ready() ? cc_ops()->host_put(dst, off, src, bytes) : 0; }
+static inline int cc_host_put_wait(float *ms) { return cc_host_put_ready() ? cc_ops()->host_put_wait(ms) : 0; }
+static inline int cc_host_put_word(CcBuf *flag, size_t word, unsigned v) { return cc_host_put_ready() ? cc_ops()->host_put_word(flag, word, v) : 0; }
+#define CC_HY4Q_ROWB 544   /* a Q8_0 latent row of 512: int8, then 16 f16 scales */
+static inline int cc_hy4q_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hy4_attq) + sizeof t->hy4_attq && t->hy4_kvq && t->hy4_attq;
+}
+static inline size_t cc_hy4_attq_floats(const CcHy4Attn *p) {
+    const size_t gh = (size_t)p->G * p->H, ch = gh * 4 > (size_t)p->H * 64 ? gh * 4 : (size_t)p->H * 64;
+    return gh * (size_t)(p->K + p->R) + gh * (size_t)p->K + ch * (size_t)(p->K + 2) + 64;
+}
+static inline int cc_hy4_kvq(CcBuf *x, CcBuf *prm, CcBuf *st, void *kq, void *kpe, void *kpos, CcBuf *down, const CcHy4Kv *p) {
+    return cc_hy4q_ready() ? cc_ops()->hy4_kvq(x, prm, st, kq, kpe, kpos, down, p) : 0;
+}
+static inline int cc_hy4_attq(CcBuf *q, const void *wq8, const void *kq, const void *kpe, const void *kpos, const void *sinks, CcBuf *st,
+                              CcBuf *list, CcBuf *scr, CcBuf *o, const CcHy4Attn *p) {
+    return cc_hy4q_ready() ? cc_ops()->hy4_attq(q, wq8, kq, kpe, kpos, sinks, st, list, scr, o, p) : 0;
 }
 /* a prompt chunk's experts split too (moe_put's slot order, moe_join): 0 from a backend without moe_join */
 static inline int cc_moe_join_ready(void) {

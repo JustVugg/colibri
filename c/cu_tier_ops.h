@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 7
+#define CU_TIER_OPS_VERSION 8
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -126,6 +126,9 @@ typedef struct {
     /* version 7: the CUDA device of the tier's device dev (0 the primary, 1 the second: dev2_open_env's), -1 none; a
      * dense chain on more than one card runs the second's residents there (cut_dev_table_on) */
     int    (*dev_cuda)(int dev);
+    /* version 8: tier_tensor_pad's tensor without its host image, for tensor_upload_rows to fill (an expert's rows from
+     * page-locked RAM straight to the device: no image written, no copy through the driver's staging) */
+    int    (*tier_tensor_bare)(int dev, ColiVkTensor **t, int fmt, int I, int O, int gs, size_t pad_w, size_t pad_s);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

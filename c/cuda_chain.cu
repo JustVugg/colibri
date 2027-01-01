@@ -110,6 +110,8 @@ struct CcCtx {
     /* staging (cc_fetch): the copy stream, and for each of its two banks the copies' event and the
      * buffer's last reader's */
     cudaStream_t cs; cudaEvent_t ev_fetched[2], ev_free[2]; int cs_ok;
+    cudaStream_t ps; cudaEvent_t ps_ev[2]; int ps_ok, ps_open, ps_mark;   /* host_put's stream (no fetch's waits on the frame ahead
+                                                                   * of its copies) and the marks that time them */
     cudaEvent_t ev_down, ev_down_done;
     cudaStream_t ds; int ds_ok;   /* copy_down's stream: a readback beside the next kernels, not behind the staging's copies */
     unsigned long long down_seq, down_joined;
@@ -7403,6 +7405,12 @@ static void cc_shutdown(void) {
                 }
                 cudaStreamDestroy(c->cs);
             }
+            if (c->ps_ok) {
+                if (!c->lost) cudaStreamSynchronize(c->ps);
+                cudaStreamDestroy(c->ps);
+                cudaEventDestroy(c->ps_ev[0]); cudaEventDestroy(c->ps_ev[1]);
+                c->ps_ok = c->ps_open = c->ps_mark = 0;
+            }
             if (c->ds_ok) {
                 if (!c->lost) cudaStreamSynchronize(c->ds);
                 cudaStreamDestroy(c->ds);
@@ -10587,6 +10595,61 @@ static int cc_copy_stream(CcCtx *c) {
     c->cs_ok = 1;
     return 1;
 }
+static int cc_host_put(CcBuf *dst, size_t off, const void *src, size_t bytes) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);   /* not the readbacks' join: the frame in flight waits for the host's word */
+    if (!c || !dst || !src || dst->kind != CC_DEV || off > dst->bytes || bytes > dst->bytes - off) return 0;
+    if (!bytes) return 1;
+    if (!c->ps_ok) {   /* a stream of its own: the copy stream's fetches wait for marks the frame makes after its waits */
+        if (!cc_ok(c, cudaStreamCreateWithFlags(&c->ps, cudaStreamNonBlocking), "put stream")) return 0;
+        if (cudaEventCreate(&c->ps_ev[0]) != cudaSuccess) { (void)cudaStreamDestroy(c->ps); return cc_ok(c, cudaErrorMemoryAllocation, "put mark"); }
+        if (cudaEventCreate(&c->ps_ev[1]) != cudaSuccess) {
+            (void)cudaEventDestroy(c->ps_ev[0]); (void)cudaStreamDestroy(c->ps); return cc_ok(c, cudaErrorMemoryAllocation, "put mark");
+        }
+        c->ps_ok = 1;
+    }
+    if (!c->ps_open) {
+        if (!cc_ok(c, cudaEventRecord(c->ps_ev[0], c->ps), "put mark")) return 0;
+        c->ps_open = 1;
+    }
+    if (!cc_ok(c, cudaMemcpyAsync((char *)dst->d + off, src, bytes, cudaMemcpyHostToDevice, c->ps), "host put")) return 0;
+    g_st.bytes_up += bytes;
+    return 1;
+}
+__global__ void cc_put_word_k(volatile unsigned *w, unsigned v) {
+    __threadfence_system();
+    *w = v;
+    __threadfence_system();
+}
+static int cc_host_put_word(CcBuf *flag, size_t word, unsigned v) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !flag || flag->kind != CC_UP || (word + 1) * 4 > flag->bytes) return 0;
+    if (!c->ps_ok) {   /* no copies yet: the word now */
+        __sync_synchronize();
+        ((volatile unsigned *)flag->h)[word] = v;
+        __sync_synchronize();
+        return 1;
+    }
+    cc_put_word_k<<<1, 1, 0, c->ps>>>((volatile unsigned *)flag->d + word, v);
+    /* the copies' end marked here, behind them: the wait's time is the copies' own, not the host's work before the wait too (the
+     * balance of the misses fitted the device's cost per expert from it) */
+    if (c->ps_open && !c->ps_mark) {
+        if (!cc_ok(c, cudaEventRecord(c->ps_ev[1], c->ps), "put mark")) return 0;
+        c->ps_mark = 1;
+    }
+    return launched(c, "put word");
+}
+static int cc_host_put_wait(float *ms) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (ms) *ms = 0.f;
+    if (!c) return 0;
+    if (!c->ps_ok || !c->ps_open) return 1;
+    c->ps_open = 0;
+    const int marked = c->ps_mark;
+    c->ps_mark = 0;
+    if ((!marked && !cc_ok(c, cudaEventRecord(c->ps_ev[1], c->ps), "put mark")) || !cc_ok(c, cudaEventSynchronize(c->ps_ev[1]), "host put wait")) return 0;
+    if (ms && cudaEventElapsedTime(ms, c->ps_ev[0], c->ps_ev[1]) != cudaSuccess) { (void)cudaGetLastError(); *ms = 0.f; }
+    return 1;
+}
 static int cc_fetch_at(CcBuf *dst, const CcFetch *r, int n, int bank) {
     CcCtx *c = live();
     if (!c || !dst || dst->kind != CC_DEV || n < 0 || (n && !r) || (unsigned)bank > 1) return 0;
@@ -11745,6 +11808,7 @@ static int g_cc_rel8;        /* Inkling's rings in fp8 (cuda_inkc.cuh, relattn_k
 #include "cuda_dflash.cuh"  /* DFlash2's drafter's convolution */
 #include "cuda_hadamard.cuh"  /* prism.hadamard's activation rotation */
 #include "cuda_hy4c.cuh"     /* Hy4-Flash's layer ops */
+#include "cuda_hy4mla.cuh"   /* its attention over a Q8_0 latent cache */
 /* graphs: the ops between graph_begin and graph_end recorded on the stream, instantiated once and
  * replayed with one launch. HIP: no graphs, NULL entries. */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
@@ -12349,5 +12413,7 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_matmul_hcmix_lo,
     cc_moe_merge,
     cc_moe_rows_out, cc_moe_join_peers,
+    cc_host_put, cc_host_put_wait, cc_host_put_word,
+    cc_hy4_kvq, cc_hy4_attq,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

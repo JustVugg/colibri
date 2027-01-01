@@ -358,6 +358,13 @@ static int cu_tier_tensor_pad(int dev, ColiVkTensor **t, int fmt, int I, int O, 
     *t = n;
     return 1;
 }
+static int cu_tier_tensor_bare(int dev, ColiVkTensor **t, int fmt, int I, int O, int gs, size_t pad_w, size_t pad_s) {
+    if (!cu_set()) return 0;
+    ColiVkTensor *n = tensor_new(pool_of(dev), fmt, I, O, gs, pad_w, pad_s);
+    if (!n) return 0;
+    *t = n;
+    return 1;
+}
 static int cu_tier_tensor_extra(ColiVkTensor **t, int fmt, int I, int O, int gs, uint8_t **rows, size_t *stride, float **scales) {
     if (!cu_set()) return 0;
     ColiVkTensor *n = tensor_new(4, fmt, I, O, gs, 0, 0);
@@ -1398,6 +1405,6 @@ static const CuTierOps g_ops = {
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
     cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin, cu_xb_sub_ready,
-    cu_ats, cu_tensor_wrap, cu_dev_cuda,
+    cu_ats, cu_tensor_wrap, cu_dev_cuda, cu_tier_tensor_bare,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

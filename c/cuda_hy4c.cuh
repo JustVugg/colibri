@@ -55,24 +55,42 @@ __device__ __forceinline__ void hy4c_turn(float *y, const float *x, const int *p
 }
 
 /* ---- iHC -------------------------------------------------------------------------------- */
-/* 1. block (s, b): its slice of HY4C_HC_SLICE of the row's streams, their squares and its share of every mix row's dot
- *    at once, into part[(s nb + b) (nm + 1)]: the dots, then the squares. One block a row had read the 440 KB alone:
- *    97 us a decode row on an RTX PRO 4000. */
-#define HY4C_HC_SLICE 1536
-__global__ void __launch_bounds__(256) hy4c_hc_part_k(const float *x, const float *prm, float *part, CcHy4Hc p, int nb) {
+/* The layout the CUDA engines of GGUF files use for the iHC mix: 1. block (b, s) of HY4C_HC_SPLITS a row, 128
+ * threads reading float4s: its slice of the row's streams, their squares and its share of every mix row's dot, into
+ * part[(s HY4C_HC_SPLITS + b) (nm + 1)]: the dots, then the squares; 2. block s of 512 threads: a warp a value
+ * summing the splits (a lane a split), the norm's factor times the dots, the sigmoid weights, the weighted collapse
+ * kept in shared memory and, with a weight, its RMSNorm. */
+#define HY4C_HC_SPLITS 32
+__global__ void __launch_bounds__(128) hy4c_hc_part_k(const float *x, const float *prm, float *part, CcHy4Hc p) {
     COLI_PDL_WAIT();
-    __shared__ float wsum[8][2 * HY4C_MAX_HC + 1];
-    const int s = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, HD = p.H * p.D;
-    const int nm = p.mode ? p.H : 2 * p.H, i0 = b * HY4C_HC_SLICE, i1 = i0 + HY4C_HC_SLICE < HD ? i0 + HY4C_HC_SLICE : HD;
+    __shared__ float wsum[4][2 * HY4C_MAX_HC + 1];
+    const int b = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, HD = p.H * p.D;
+    const int nm = p.mode ? p.H : 2 * p.H;
     const float *xs = x + p.x_off + (size_t)s * p.x_row, *fn = prm + p.fn_off;
     float a = 0.f, t[2 * HY4C_MAX_HC];
     #pragma unroll
     for (int r = 0; r < 2 * HY4C_MAX_HC; r++) t[r] = 0.f;
-    for (int i = i0 + tid; i < i1; i += 256) {
-        const float v = xs[i];
-        a += v * v;
-        #pragma unroll
-        for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) t[r] += v * fn[(size_t)r * HD + i];
+    const bool vec = (HD & 3) == 0 && ((p.x_off | p.x_row | p.fn_off) & 3) == 0;
+    if (vec) {
+        const int n4 = HD >> 2, per = (n4 + HY4C_HC_SPLITS - 1) / HY4C_HC_SPLITS, i0 = b * per, i1 = i0 + per < n4 ? i0 + per : n4;
+        const float4 *x4 = reinterpret_cast<const float4 *>(xs);
+        for (int i = i0 + tid; i < i1; i += 128) {
+            const float4 v = x4[i];
+            a += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            #pragma unroll
+            for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) {
+                const float4 w = reinterpret_cast<const float4 *>(fn + (size_t)r * HD)[i];
+                t[r] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+            }
+        }
+    } else {
+        const int per = (HD + HY4C_HC_SPLITS - 1) / HY4C_HC_SPLITS, i0 = b * per, i1 = i0 + per < HD ? i0 + per : HD;
+        for (int i = i0 + tid; i < i1; i += 128) {
+            const float v = xs[i];
+            a += v * v;
+            #pragma unroll
+            for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) t[r] += v * fn[(size_t)r * HD + i];
+        }
     }
     #pragma unroll
     for (int r = 0; r <= 2 * HY4C_MAX_HC; r++) if (r <= nm) {
@@ -81,56 +99,55 @@ __global__ void __launch_bounds__(256) hy4c_hc_part_k(const float *x, const floa
         if (!lane) wsum[warp][r] = v;
     }
     __syncthreads();
-    if (tid <= nm) {
-        float v = 0.f;
-        for (int k = 0; k < 8; k++) v += wsum[k][tid];
-        part[((size_t)s * nb + b) * (nm + 1) + tid] = v;
-    }
+    if (tid <= nm) part[((size_t)s * HY4C_HC_SPLITS + b) * (nm + 1) + tid] = wsum[0][tid] + wsum[1][tid] + wsum[2][tid] + wsum[3][tid];
 }
-/* 2. block s: the slices' sums in order (the squares in double), the norm's factor times the dots, the sigmoid
- *    weights, the weighted collapse and, with a weight, its RMSNorm */
-__global__ void __launch_bounds__(256) hy4c_hc_k(const float *x, const float *prm, const float *part, float *y, float *w, CcHy4Hc p, int nb) {
+__global__ void __launch_bounds__(512) hy4c_hc_k(const float *x, const float *prm, const float *part, float *y, float *w, CcHy4Hc p) {
     COLI_PDL_WAIT();
-    __shared__ double rd[256];
-    __shared__ float mix[2 * HY4C_MAX_HC], pre[HY4C_MAX_HC], sinv;
-    const int s = blockIdx.x, tid = threadIdx.x, H = p.H, D = p.D, HD = H * D, nm = p.mode ? H : 2 * H;
-    const float *xs = x + p.x_off + (size_t)s * p.x_row, *ps = part + (size_t)s * nb * (nm + 1);
-    if (tid == 0) {
-        double a = 0.0;
-        for (int b = 0; b < nb; b++) a += ps[(size_t)b * (nm + 1) + nm];
-        sinv = (float)(1.0 / sqrt(a / (double)HD + (double)p.eps));
-    }
-    __syncthreads();
-    if (tid < nm) {
-        float v = 0.f;
-        for (int b = 0; b < nb; b++) v += ps[(size_t)b * (nm + 1) + tid];
-        mix[tid] = v * sinv;
+    __shared__ float mx[2 * HY4C_MAX_HC + 1], pre[HY4C_MAX_HC], wsum[16];
+    __shared__ float red[4096];
+    const int s = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, H = p.H, D = p.D, HD = H * D, nm = p.mode ? H : 2 * H;
+    const float *xs = x + p.x_off + (size_t)s * p.x_row, *ps = part + (size_t)s * HY4C_HC_SPLITS * (nm + 1);
+    for (int r = warp; r <= nm; r += 16) {
+        float v = ps[(size_t)lane * (nm + 1) + r];
+        for (int o = 16; o; o >>= 1) v += cc_shfl_xor(v, o);
+        if (!lane) mx[r] = v;
     }
     __syncthreads();
     if (tid < H) {
-        pre[tid] = hy4c_sig(mix[tid] * prm[p.sc_off] + prm[p.b_off + tid]) + p.hc_eps;
-        if (!p.mode) w[p.w_off + s * H + tid] = hy4c_sig(mix[H + tid] * prm[p.sc_off + 1] + prm[p.b_off + H + tid]) * p.mag + p.hc_eps;
+        const float inv = 1.f / sqrtf(mx[nm] / (float)HD + p.eps);
+        pre[tid] = hy4c_sig(mx[tid] * inv * prm[p.sc_off] + prm[p.b_off + tid]) + p.hc_eps;
+        if (!p.mode) w[p.w_off + s * H + tid] = hy4c_sig(mx[H + tid] * inv * prm[p.sc_off + 1] + prm[p.b_off + H + tid]) * p.mag + p.hc_eps;
     }
     __syncthreads();
     float *ys = y + p.y_off + (size_t)s * p.y_row;
-    double b2 = 0.0;
-    for (int d = tid; d < D; d += 256) {
+    const bool keep = D <= 4096;
+    float b2 = 0.f;
+    for (int d = tid; d < D; d += 512) {
         float acc = 0.f;
         for (int h = 0; h < H; h++) acc += xs[(size_t)h * D + d] * pre[h];
-        ys[d] = acc;
-        b2 += (double)acc * acc;
+        if (keep) red[d] = acc; else ys[d] = acc;
+        b2 += acc * acc;
     }
-    if (p.nw_off < 0) return;
-    const float iv = (float)(1.0 / sqrt(hy4c_dsum(b2, rd, tid) / (double)D + (double)p.neps));
-    for (int d = tid; d < D; d += 256) ys[d] = ys[d] * iv * prm[p.nw_off + d];
+    if (p.nw_off < 0) {
+        if (keep) for (int d = tid; d < D; d += 512) ys[d] = red[d];
+        return;
+    }
+    for (int o = 16; o; o >>= 1) b2 += cc_shfl_xor(b2, o);
+    if (!lane) wsum[warp] = b2;
+    __syncthreads();
+    float tot = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) tot += wsum[i];
+    const float iv = 1.f / sqrtf(tot / (float)D + p.neps);
+    for (int d = tid; d < D; d += 512) ys[d] = (keep ? red[d] : ys[d]) * iv * prm[p.nw_off + d];
 }
 static int cc_hy4_hc(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->H < 1 || p->H > HY4C_MAX_HC || p->D < 1) return 0;
-    const int nb = (p->H * p->D + HY4C_HC_SLICE - 1) / HY4C_HC_SLICE, nm = p->mode ? p->H : 2 * p->H;
-    if ((size_t)p->S * nb * (nm + 1) * sizeof(float) > part->bytes) return 0;
-    coli_launch(hy4c_hc_part_k, dim3((unsigned)p->S, (unsigned)nb), 256, 0, c->stream, fp(x), fp(prm), fpw(part), *p, nb);
-    coli_launch(hy4c_hc_k, (unsigned)p->S, 256, 0, c->stream, fp(x), fp(prm), (const float *)fp(part), fpw(y), w ? fpw(w) : nullptr, *p, nb);
+    const int nm = p->mode ? p->H : 2 * p->H;
+    if ((size_t)p->S * HY4C_HC_SPLITS * (nm + 1) * sizeof(float) > part->bytes) return 0;
+    coli_launch(hy4c_hc_part_k, dim3(HY4C_HC_SPLITS, (unsigned)p->S), 128, 0, c->stream, fp(x), fp(prm), fpw(part), *p);
+    coli_launch(hy4c_hc_k, (unsigned)p->S, 512, 0, c->stream, fp(x), fp(prm), (const float *)fp(part), fpw(y), w ? fpw(w) : nullptr, *p);
     return launched(c, "hy4 hc");
 }
 
