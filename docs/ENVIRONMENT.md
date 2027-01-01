@@ -1400,7 +1400,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PREFILL` | 1 | The prompt on the card in chunks (its experts streamed through a ring). 0: token by token, as the decode. |
 | `NC_PCHUNK` | 512 | Prompt: tokens a chunk. |
 | `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
-| `NC_PROMOTE` | 8 | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
+| `NC_PROMOTE` | 8; 64 on compute 7.0 behind a link under 5 GB/s | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
 | `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
 | `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
 | `NC_PF_CPU_ROWS` | from the prompt | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). Unset: a count the prompt's length gives (at most 16), then a block's own, fewer when the card waited for the CPU, more when the CPU waited. |

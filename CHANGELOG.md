@@ -25,6 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **NemoChonk on a V100 behind a slow link: `NC_PROMOTE` is 64 there.** A missing expert the CPU ran 8 times went to a
+  card slot, 3.3 MB over the link. On compute 7.0 with a link timed under 5 GB/s it now takes 64 runs. V100 on PCIe
+  Gen3 x4, Mistral 5 Nano UD-Q4_K_XL with 55 % of the experts in slots, 6 alternating launches: decode 16 % faster.
+  Other cards and faster links keep 8, and `NC_PROMOTE` still sets it.
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
   archive build `qwen38` with `METAL=1`, as a build from source on a Mac already did: its Metal layer runs by
   default (an M2 Max: Qwen4's first token after 2624 prompt tokens 11 s instead of 107-123, decode 24-25 tok/s
