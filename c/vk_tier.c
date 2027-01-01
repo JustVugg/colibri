@@ -20,6 +20,9 @@
  * stays on the primary device. A second device that fails gives its experts back
  * to the CPU and the tier goes on with the primary one. */
 #ifdef COLI_VULKAN
+#ifdef VKT_VULKAN_ALLOC_REUSE
+#include "vk_chain.h"
+#endif
 #include "backend_names.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,7 +85,11 @@ typedef struct {
  * promotion displaces, + 1 (0: none) */
 /* rel (vkt_note_ref): the expert's bytes read in place from rs, the caller's, and rel(relc) once they are up */
 typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; ColiVkExpert *dst; int victim1;
+#ifdef VKT_VULKAN_ALLOC_REUSE
+                 VktExpertSrc rs; void (*rel)(void *); void *relc; ColiVkTensor *reuse[3]; } VQ;
+#else
                  VktExpertSrc rs; void (*rel)(void *); void *relc; } VQ;
+#endif
 /* hg, hu, hd: vkt_put's copy in the host pool beside a device's (T.full); down: a victim's copy landed in dx
  * (T.ppart); victim1: the promotion's victim, + 1 */
 typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; int down; ColiVkExpert *dx; int victim1; } VDone;
@@ -474,9 +481,28 @@ static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor 
 static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1);
 /* A promotion (promote): the expert's host pool copy to new device tensors, by the device's
  * copy engine. Refused for room, it waits for the victim's free as an upload does. */
+#ifdef VKT_VULKAN_ALLOC_REUSE
+static unsigned long long reuse_submitted, reuse_ok, reuse_err;
+#endif
 static void promote_copy(const VQ *e) {
     ColiVkTensor *src[3], *t[3] = {NULL, NULL, NULL};
     coli_vk_xb_expert_tensors(e->src, &src[0], &src[1], &src[2]);
+#ifdef VKT_VULKAN_ALLOC_REUSE
+    if (e->reuse[0]) {   /* the victim's three allocations, taken by promote: no room to wait for */
+        memcpy(t, e->reuse, sizeof t);
+        int copied = coli_vk_tensor_copy_as(t, src, 3);
+        if (!copied) {
+            for (int k = 0; k < 3; k++) { coli_vk_tensor_free(t[k]); t[k] = NULL; }
+            __atomic_fetch_add(&reuse_err, 1, __ATOMIC_RELAXED);
+            /* The resident already has its original host copy. Retry with
+             * freshly allocated device tensors, through the ordinary path. */
+        } else {
+            __atomic_fetch_add(&reuse_ok, 1, __ATOMIC_RELAXED);
+            push_done_v(e->layer, e->eid, 1, 0, t, NULL, e->victim1);
+            return;
+        }
+    }
+#endif
     int ok = 0, copy_failed = 0;
     for (int frees = 0, waited = 0; ; ) {
         int k = 0;
@@ -710,7 +736,7 @@ static void quiesce(void) {
                     pthread_mutex_lock(&T.mx);
                     if (T.qn < VKT_QCAP) {
                         const int wi = (int)(w - T.s);
-                        T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){wi / T.c.experts, wi % T.c.experts, 0, NULL, w->ex, left, 0, {0}, NULL, NULL}; T.qn++;
+                        T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){.layer=wi / T.c.experts, .eid=wi % T.c.experts, .src=w->ex, .dst=left}; T.qn++;
                         pthread_cond_signal(&T.cv);
                         queued = 1;
                     }
@@ -1021,7 +1047,7 @@ static int note_in(int layer, int eid, const VktExpertSrc *src, void (*rel)(void
     }
     v->state = VS_QUEUED; set_place(v, dev); T.queued++; if (kd) T.xque++; else T.dque[dev]++; T.promos[kd]++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, dev, buf, NULL, NULL, 0, rel ? *src : (VktExpertSrc){0}, rel, relc}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){.layer=layer, .eid=eid, .dev=dev, .buf=buf, .rs=rel ? *src : (VktExpertSrc){0}, .rel=rel, .relc=relc}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
     return 1;
@@ -1058,6 +1084,9 @@ static void promote(int layer, int e) {
     int qfull = T.qn >= VKT_QCAP;
     pthread_mutex_unlock(&T.mx);
     if (qfull) { T.qfull++; return; }
+#ifdef VKT_VULKAN_ALLOC_REUSE
+    ColiVkTensor *reuse[3] = {0};
+#endif
     if (victim >= 0) {
         VSlot *w = &T.s[victim];
         if (T.ndfree == T.cdfree) {
@@ -1067,6 +1096,14 @@ static void promote(int layer, int e) {
             T.dfree = n; T.cdfree = nc;
         }
         drop_victim(from);
+#ifdef VKT_VULKAN_ALLOC_REUSE
+        /* nothing in flight reads the victim and its allocations fit the newcomer: they go to the uploader */
+        if (!T.inflight && !coli_vk_xb_busy_dev(0) && vkc_expert_reuse_idle() &&
+            (!T.per_layer || rooms_hold(T.lcls[victim / T.c.experts], T.lcls[layer])) &&
+            coli_vk_xb_expert_take_tensors(w->ex, reuse)) {
+            reuse_submitted++;
+        } else
+#endif
         T.dfree[T.ndfree++] = w->ex;
         w->ex = w->hex; w->host = 1; T.dres[0]--; T.dres[2]++; T.evictions++; T.up_victims++;
         note_change(victim);   /* published at the next quiescent point: a chain's frame start (vkt_settle) */
@@ -1075,7 +1112,11 @@ static void promote(int layer, int e) {
     }
     v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
+#ifdef VKT_VULKAN_ALLOC_REUSE
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){.layer = layer, .eid = e, .src = v->hex, .reuse = {reuse[0], reuse[1], reuse[2]}}; T.qn++;
+#else
     T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, 0, {0}, NULL, NULL}; T.qn++;
+#endif
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -1134,7 +1175,7 @@ static void promote_part(int layer, int e) {
     T.s[victim].down = 1;
     v->hex = v->ex; v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, victim + 1, {0}, NULL, NULL}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){.layer=layer, .eid=e, .src=v->hex, .victim1=victim+1}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -4343,6 +4384,10 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
         }
     }
     if (T.dmax[2]) {
+#ifdef VKT_VULKAN_ALLOC_REUSE
+        fprintf(stderr, " | allocation reuse requested %llu, copied %llu, failed %llu",
+                reuse_submitted, __atomic_load_n(&reuse_ok, __ATOMIC_RELAXED), __atomic_load_n(&reuse_err, __ATOMIC_RELAXED));
+#endif
         ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
         char hh[32], hb[32];
         if (T.full)   /* every expert, and those the device reads from it (the ones on their way up among them) */
@@ -4541,9 +4586,15 @@ void vkt_shutdown(void) {
     for (int i = 0; i < T.qn; i++) {
         VQ *q = &T.q[(T.qh + i) % VKT_QCAP];
         if (q->rel) q->rel(q->relc);
+#ifdef VKT_VULKAN_ALLOC_REUSE
+        for (int k = 0; k < 3; k++) if (q->reuse[k]) coli_vk_tensor_free(q->reuse[k]);
+#endif
         free(q->buf);
     }
     T.qn = 0;
+#ifdef VKT_VULKAN_ALLOC_REUSE
+    reuse_submitted = reuse_ok = reuse_err = 0;   /* uploader has joined */
+#endif
     stage_drop();
     if (coli_vk_available()) {
         quiesce();

@@ -5848,6 +5848,16 @@ static void xb_expert_unlink(ColiVkExpert *e) {   /* its sets, not its tensors *
         vkFreeDescriptorSets(X->dev, X->dpools[e->dpool], 4, sets);
     }
 }
+/* Main engine thread, after the last batch that could read this expert. Transfer
+ * ownership of all three allocations to the uploader and release its old sets. */
+int coli_vk_xb_expert_take_tensors(ColiVkExpert *e, ColiVkTensor *out[3]) {
+    if (!e || !e->g || !e->u || !e->d || e->g == e->u || e->g == e->d || e->u == e->d)
+        return 0;
+    out[0] = e->g; out[1] = e->u; out[2] = e->d;
+    xb_expert_unlink(e);
+    free(e);
+    return 1;
+}
 void coli_vk_xb_expert_free(ColiVkExpert *e) {
     if (!e) return;
     xb_expert_unlink(e);
