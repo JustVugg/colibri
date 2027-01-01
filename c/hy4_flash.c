@@ -574,6 +574,7 @@ typedef struct {
     Mat gate, up, down;
     int locked;         /* g_hy4_pin: its three matrices page-locked (the device copies them at the bus's rate) */
     int tref;           /* the tier's uploader reads its bytes in place (hy4_tier_note): not a victim until it is done */
+    int arena;          /* its three matrices in the warm start's one block (hy4_warm_ram): neither freed nor unlocked alone */
 } ExpSlot;
 
 typedef struct {
@@ -629,6 +630,12 @@ static void hy4_slot_pin(ExpSlot *sl) {
 }
 /* the slot's matrices freed (unlocked first), or set aside locked while the device runs: the slot's Mats emptied */
 static void hy4_slot_release(ExpSlot *sl) {
+    if (sl->arena) {   /* the block's bytes stay where they are (hy4_arena_free at the end) */
+        sl->gate.gg_buf = sl->up.gg_buf = sl->down.gg_buf = NULL;
+        mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+        sl->arena = sl->locked = 0;
+        return;
+    }
 #ifdef COLI_CUDA
     if (sl->locked && g_hy4_busy) {
         int put = 0;
@@ -685,11 +692,26 @@ static int *ecache_key(ExpCache *ec, int layer, int expert) {
     return &ec->where[(size_t)layer * (size_t)ec->n_routed + (size_t)expert];
 }
 
+/* The warm start's one block for every expert of the RAM cache when the cache holds them all (hy4_warm_ram): the
+ * file's matrices copied in, page-locked for the device in spans of about 512 MB cut between experts, a few dozen
+ * locks where there were three an expert (those took 12 of the 18 s of the start on Hy4.1 ISTA's 21k experts). */
+static char *g_hy4_arena;
+static double g_hy4_arena_s[2];   /* the block's read and its locks, seconds */
+static void **g_hy4_span;
+static int g_hy4_nspan;
+static void hy4_arena_free(void) {
+#ifdef COLI_CUDA
+    for (int i = 0; i < g_hy4_nspan; i++) coli_cuda_host_unregister(g_hy4_span[i]);
+#endif
+    free(g_hy4_span); g_hy4_span = NULL; g_hy4_nspan = 0;
+    free(g_hy4_arena); g_hy4_arena = NULL;
+}
 static void ecache_free(ExpCache *ec) {
     if (!ec || !ec->slots) return;
     for (int i = 0; i < ec->cap; i++) {
         hy4_slot_release(&ec->slots[i]);
     }
+    hy4_arena_free();
     free(ec->slots);
     free(ec->where);
     memset(ec, 0, sizeof(*ec));
@@ -1073,6 +1095,7 @@ typedef struct {
     ExpCache ecache;
     int xt_on;          /* the routed experts on a device tier (xtier.h: Vulkan's or CUDA's) */
     int xt_warm;        /* experts the tier's warm start put on the device */
+    int xt_defer;       /* the warm start after the RAM cache's block (hy4_warm_all on a thread of its own) */
 #ifdef COLI_CUDA
     int cu_on;
     int cu_dev;
@@ -1176,9 +1199,158 @@ static void hy4_history_init(const Model *m, const char *snap) {
  * hottest experts after the `on_card` the card's tier took, as many as the cache holds and the
  * history names (none without a history), each claimed one at a time and read in parallel.
  * COLI_VK_TIER_WARM=0 skips it, as it skips the tier's. */
+/* every expert of the warm start into one block (g_hy4_arena) when the RAM cache holds all of the file's, so that no
+ * slot is ever refilled; 0 when not (a smaller cache, a matrix not a GGUF block type, no memory): the caller fills
+ * the slots one by one. COLI_HY4_RAM_ARENA=0 keeps that. */
+typedef struct {
+    Model *m; char *base; const size_t *off; const int *slot, *sp; int nsp;
+    volatile int ready;   /* spans read */
+    void **span; int nlocked;
+} Hy4Locker;
+#ifdef COLI_CUDA
+/* hy4_warm_arena's locks: each span as soon as it is read (a span the system refuses leaves its slots unlocked) */
+static void *hy4_arena_locker(void *arg) {
+    Hy4Locker *k = (Hy4Locker *)arg;
+    for (int s = 0; s < k->nsp; s++) {
+        while (__atomic_load_n(&k->ready, __ATOMIC_ACQUIRE) <= s) {
+            struct timespec ts = {0, 200000};
+            nanosleep(&ts, NULL);
+        }
+        const int i0 = k->sp[s], i1 = k->sp[s + 1];
+        void *p = k->base + k->off[4 * i0];
+        if (coli_cuda_host_register(p, k->off[4 * (i1 - 1) + 3] - k->off[4 * i0])) {
+            k->span[k->nlocked++] = p;
+            for (int i = i0; i < i1; i++) k->m->ecache.slots[k->slot[i]].locked = 1;
+        }
+    }
+    return NULL;
+}
+#endif
+static int hy4_warm_arena(Model *m, const Hy4WarmstartItem *items, const int *slot, int nw) {
+    const Cfg *c = &m->c;
+    const char *ev = getenv("COLI_HY4_RAM_ARENA");
+    if ((ev && *ev == '0') || g_hy4_arena || nw < 1 || m->ecache.cap < (c->n_layers - c->first_k_dense) * c->n_routed) return 0;
+    static const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+    size_t *off = (size_t *)malloc((size_t)nw * 4 * sizeof(size_t));   /* the three matrices' places, then the end */
+    if (!off) return 0;
+    size_t tot = 0;
+    for (int i = 0; i < nw; i++) {
+        for (int k = 0; k < 3; k++) {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.%s.weight", items[i].layer, items[i].expert, proj[k]);
+            st_tensor *t = st_find(&m->S, nm);
+            if (!t || !st_is_ggml(t->dtype) || st_ggml_type(t->dtype) < 0 || st_ggml_type(t->dtype) >= GQ_TYPE_MAX ||
+                !GQ_TYPES[st_ggml_type(t->dtype)].supported || t->rank < 2 || t->rank > 3) { free(off); return 0; }
+            off[4 * i + k] = tot;
+            tot += ((size_t)t->nbytes + 63) & ~(size_t)63;
+        }
+        off[4 * i + 3] = tot;
+    }
+    char *raw = (char *)malloc(tot + 4096);
+    if (!raw) { free(off); return 0; }
+    char *base = (char *)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    /* spans of whole experts of about 512 MB, read one after the other by every thread; with the device's copies from
+     * the block (g_hy4_pin), a thread of its own locks each span once it is read, while the next ones are */
+    int *sp = (int *)malloc((size_t)(nw + 1) * sizeof(int)), nsp = 0;
+    if (!sp) { free(off); free(raw); return 0; }
+    for (int i0 = 0; i0 < nw;) {
+        int i1 = i0 + 1;
+        while (i1 < nw && off[4 * i1 + 3] - off[4 * i0] <= (512u << 20)) i1++;
+        sp[nsp++] = i0;
+        i0 = i1;
+    }
+    sp[nsp] = nw;
+    Hy4Locker lk = {m, base, off, slot, sp, nsp, 0, NULL, 0};
+    pthread_t lt;
+    int locker = 0;
+#ifdef COLI_CUDA
+    lk.span = g_hy4_pin ? (void **)malloc((size_t)nsp * sizeof(void *)) : NULL;
+    locker = lk.span && pthread_create(&lt, NULL, hy4_arena_locker, &lk) == 0;
+#endif
+    const double ta = now_s();
+    for (int k = 0; k < nsp; k++) {
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int i = sp[k]; i < sp[k + 1]; i++) {
+            ExpSlot *sl = &m->ecache.slots[slot[i]];
+            Mat *w[3] = {&sl->gate, &sl->up, &sl->down};
+            for (int q = 0; q < 3; q++) {
+                char nm[256];
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.%s.weight", items[i].layer, items[i].expert, proj[q]);
+                st_tensor *t = st_find(&m->S, nm);
+                Mat *x = w[q];
+                memset(x, 0, sizeof *x);
+                x->kind = MAT_GGML;
+                x->rows = t->rank == 2 ? (int)t->shape[0] : (int)(t->shape[0] * t->shape[1]);
+                x->cols = (int)t->shape[t->rank - 1];
+                x->gg_buf = base + off[4 * i + q];
+                st_read_raw(&m->S, nm, x->gg_buf, 0);
+                x->gg.data = x->gg_buf;
+                x->gg.format = COLI_TENSOR_GGML;
+                x->gg.rows = x->rows;
+                x->gg.columns = x->cols;
+                x->gg.block_columns = (uint32_t)st_ggml_type(t->dtype);
+                x->nbytes = (size_t)t->nbytes;
+            }
+            sl->arena = 1;
+        }
+        __atomic_store_n(&lk.ready, k + 1, __ATOMIC_RELEASE);
+    }
+    g_hy4_arena = raw;
+    g_hy4_arena_s[0] = now_s() - ta;
+    if (locker) pthread_join(lt, NULL);
+    else free(lk.span);
+    if (locker) { g_hy4_span = lk.span; g_hy4_nspan = lk.nlocked; }
+    free(sp);
+    g_hy4_arena_s[1] = now_s() - ta - g_hy4_arena_s[0];
+    free(off);
+    return 1;
+}
+/* When the RAM cache holds every expert of the file (and COLI_HY4_RAM_FILL is not 0): all of them into the one block
+ * (hy4_warm_arena) in the file's order, with no history needed, before the device's tier starts, so that its warm
+ * start takes its experts from the page-locked block at the bus's rate instead of reading the drive a second time.
+ * 1 when the cache is full (now or before); 0: hy4_warm_ram's plan. */
+static int hy4_warm_all_ok(const Model *m) {
+    const Cfg *c = &m->c;
+    const char *fill = getenv("COLI_HY4_RAM_FILL");
+    const int all = (c->n_layers - c->first_k_dense) * c->n_routed;
+    return !(fill && *fill == '0') && all > 0 && m->ecache.cap >= all;
+}
+static int hy4_warm_all(Model *m) {
+    if (g_hy4_arena) return 1;
+    const Cfg *c = &m->c;
+    const int all = (c->n_layers - c->first_k_dense) * c->n_routed;
+    if (!hy4_warm_all_ok(m)) return 0;
+    Hy4WarmstartItem *items = (Hy4WarmstartItem *)malloc((size_t)all * sizeof *items);
+    int *slot = (int *)malloc((size_t)all * sizeof(int));
+    if (!items || !slot) { free(items); free(slot); return 0; }
+    int nw = 0;
+    m->ecache.clock++;
+    for (int l = c->first_k_dense; l < c->n_layers; l++)
+        for (int e = 0; e < c->n_routed; e++) {
+            if (ecache_find(&m->ecache, l, e)) continue;
+            const int v = ecache_victim(&m->ecache);
+            if (v < 0 || m->ecache.slots[v].layer >= 0) break;
+            ecache_claim(&m->ecache, v, l, e);
+            items[nw].layer = l; items[nw].expert = e; items[nw].hits = 0; items[nw].to_vram = 0;
+            slot[nw++] = v;
+        }
+    const double t0 = now_s();
+    const int arena = hy4_warm_arena(m, items, slot, nw);
+    if (!arena) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    }
+    m->ecache.misses -= (uint64_t)nw;
+    fprintf(stderr, "[hy4] RAM warm start: every expert of the file, %d, in %.1fs%s (%.1fs the reads, %.1fs the locks)\n", nw,
+            now_s() - t0, arena ? (g_hy4_nspan ? ", one block page-locked" : ", one block") : "", g_hy4_arena_s[0], g_hy4_arena_s[1]);
+    free(items); free(slot);
+    return 1;
+}
+static void *hy4_warm_all_th(void *m) { hy4_warm_all((Model *)m); return NULL; }
 static void hy4_warm_ram(Model *m, int on_card) {
     const char *warm = getenv("COLI_VK_TIER_WARM");
     if (warm && *warm == '0') return;
+    if (hy4_warm_all(m)) return;
     const Cfg *c = &m->c;
     uint32_t **rc = rt_counts_all();
     if (!rc || c->n_routed < 1) return;
@@ -1230,11 +1402,14 @@ static void hy4_warm_ram(Model *m, int on_card) {
     }
     free(card);
     const double t0 = now_s();
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    const int arena = hy4_warm_arena(m, items, slot, nw);
+    if (!arena) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    }
     m->ecache.misses -= (uint64_t)nw;   /* reads before the first prompt are not its misses */
-    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history and %d more (the card's last), in %.1fs\n",
-                    hist, nw - hist, now_s() - t0);
+    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history and %d more (the card's last), in %.1fs%s\n",
+                    hist, nw - hist, now_s() - t0, arena ? ", one block" : "");
     free(slot); free(items); hy4_usage_free(&u);
 }
 
@@ -1577,6 +1752,7 @@ static int hy4_trunk_mats(Model *m, Mat **trunk_mats) {
  * host pool is off unless asked for (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache.
  * Then the warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in parallel and put before
  * the first prompt; COLI_VK_TIER_WARM=0 lets the tier fill as experts pass by. */
+static void hy4_xt_warm(Model *m);
 static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_t est_exp_bytes) {
     const Cfg *c = &m->c;
     VktFmt *lgu = NULL, *ldn = NULL;
@@ -1605,6 +1781,13 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
                         .load_batch = hy4_tier_load_batch, .cold_rows = xt_cuda() ? NULL : hy4_tier_cold_rows};
         m->xt_on = XT(init)(&vc, rt_counts_all());
     }
+    free(lgu); free(ldn);   /* read during XT(init) only */
+    if (!m->xt_defer) hy4_xt_warm(m);
+}
+/* the tier's warm start: the history's experts on the device, from the RAM cache's block when it holds them
+ * (hy4_warm_all), else from the file; after hy4_xt_start, or later when the block is filled meanwhile (xt_defer) */
+static void hy4_xt_warm(Model *m) {
+    const Cfg *c = &m->c;
     const char *warm = getenv("COLI_VK_TIER_WARM");
     if (m->xt_on && !(warm && *warm == '0')) {
         const int all = c->n_layers * c->n_routed;
@@ -1614,6 +1797,12 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
         const double t0 = now_s();
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < n; i++) {
+            const ExpSlot *in = g_hy4_arena ? ecache_find(&m->ecache, pl[i], pe[i]) : NULL;
+            if (in && in->arena) {   /* the RAM cache's block (hy4_warm_all): the bytes already in, page-locked */
+                VktExpertSrc vs = hy4_tier_src(in);
+                XT(put)(pl[i], pe[i], &vs);
+                continue;
+            }
             ExpSlot tmp;
             memset(&tmp, 0, sizeof tmp);
             char nm[256];
@@ -1631,7 +1820,6 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
         m->xt_warm = n;
         free(pl); free(pe);
     }
-    free(lgu); free(ldn);   /* read during XT(init) only */
 }
 #endif
 
@@ -1950,6 +2138,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 m->cu_on = 1;
                 m->cu_dev = coli_cuda_device_at(0);
                 g_hy4_cu_dev = m->cu_dev;
+                pthread_t warm_th;   /* hy4_warm_all's, while the trunk goes up (m->xt_defer) */
 
                 size_t free_b = 0, total_b = 0;
                 coli_cuda_mem_info(m->cu_dev, &free_b, &total_b);
@@ -1982,6 +2171,14 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 for (int l = 0; want_attn && l < c->n_layers; l++) attn_b += hy4_cu_attn_bytes(c, &m->layers[l], want_q8);
 
                 if (!m->xt_on) {   /* not Vulkan's already */
+                    {   /* the RAM cache's block first, when it holds every expert: the tier's warm start from it */
+                        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN"), *cm = getenv("COLI_CUDA_CHAIN_MOE");
+                        g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') &&
+                                    !(cm && *cm == '0') && !m->dfly;
+                        /* on a thread of its own while the trunk goes up; the tier's warm start after it */
+                        m->xt_defer = hy4_warm_all_ok(m) && pthread_create(&warm_th, NULL, hy4_warm_all_th, m) == 0;
+                        if (!m->xt_defer) hy4_warm_all(m);
+                    }
                     xt_use_cuda(1);
                     hy4_xt_start(m, dense_b + attn_b + reserve_b, chain_b, est_exp_bytes);
                 }
@@ -2011,6 +2208,11 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                                 want_q8 ? " (the chain's: Q8_0 KV rows, wk_b and wv_b)" : "", attn_b / 1e9, now_s() - ta);
                     else
                         fprintf(stderr, "[hy4] CUDA: the attention stays on the CPU (its buffers did not fit)\n");
+                }
+                if (m->xt_defer) {
+                    pthread_join(warm_th, NULL);
+                    m->xt_defer = 0;
+                    hy4_xt_warm(m);
                 }
                 coli_cuda_mem_info(m->cu_dev, &fb, &tb);
                 fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB, %d of them bf16 as Q8_0), routed experts %s; "
