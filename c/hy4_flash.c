@@ -594,6 +594,17 @@ typedef struct {
  * leaves its new slot unlocked and the matrices it replaces locked aside, and hy4_pin_settle does both after the
  * step. */
 static int g_hy4_pin __attribute__((unused)), g_hy4_busy __attribute__((unused));
+/* the routed experts of a CUDA chain's step in its frames (COLI_CUDA_CHAIN_MOE): 0 every layer the host's step. A Radeon
+ * under Windows takes the host's step unless COLI_CUDA_CHAIN_MOE=1: a kernel that spins on the host's word past the
+ * driver's 2 s (a cold step's experts read from the drive) has the card reset (an RX 6700 XT, the first decode step) */
+static int __attribute__((unused)) hy4_chain_moe_on(void) {
+    const char *e = getenv("COLI_CUDA_CHAIN_MOE");
+#if defined(_WIN32) && defined(COLI_HIP_DLL)
+    return e && *e == '1';
+#else
+    return !(e && *e == '0');
+#endif
+}
 #ifdef COLI_CUDA
 typedef struct { Mat w[3]; } Hy4Aside;
 static Hy4Aside *g_hy4_aside;
@@ -1855,9 +1866,15 @@ static size_t hy4_chain_plan_bytes(const Model *m) {
                        (size_t)c->routed_latent + (H + 1) * D);
     f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)dfw * (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
     f += (size_t)c->n_layers * (4 * H * H * D + 8 * D + 2 * (size_t)c->n_routed) + 4 * (size_t)c->ctx + (size_t)nsp * ((size_t)c->ctx * 2 * ID + gmax * ID);
-    size_t dfb = 0;   /* a drafter's weights on the card beside the chain (hy4u_dd_up): its file, and its rows' buffers */
+    /* a drafter's weights on the card beside the chain (hy4u_dd_up): its file (56% of it, IQ4_NL from Q8_0, as the CUDA
+     * engines of GGUF files reserve it; all of it with COLI_DFLY_SLIM=0), and its rows' buffers */
+    size_t dfb = 0;
     struct stat dst;
-    if (dfw > 1 && stat(df, &dst) == 0) dfb = (size_t)dst.st_size + (size_t)HY4_DFLY_W * (size_t)c->vocab * 2 * sizeof(float) + ((size_t)64 << 20);
+    if (dfw > 1 && stat(df, &dst) == 0) {
+        const char *se = getenv("COLI_DFLY_SLIM");
+        const size_t wb = se && *se == '0' ? (size_t)dst.st_size : (size_t)dst.st_size / 100 * 56 + ((size_t)16 << 20);
+        dfb = wb + (size_t)HY4_DFLY_W * (size_t)c->vocab * 2 * sizeof(float) + ((size_t)64 << 20);
+    }
     return f * sizeof(float) + dfb;
 }
 #endif
@@ -2204,9 +2221,9 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
 
                 if (!m->xt_on) {   /* not Vulkan's already */
                     {   /* the RAM cache's block first, when it holds every expert: the tier's warm start from it */
-                        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN"), *cm = getenv("COLI_CUDA_CHAIN_MOE");
+                        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN");
                         g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') &&
-                                    !(cm && *cm == '0') && !m->dfly;
+                                    hy4_chain_moe_on() && !m->dfly;
                         /* on a thread of its own while the trunk goes up; the tier's warm start after it */
                         m->xt_defer = hy4_warm_all_ok(m) && pthread_create(&warm_th, NULL, hy4_warm_all_th, m) == 0;
                         if (!m->xt_defer) hy4_warm_all(m);
@@ -2258,8 +2275,8 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
 #endif
 #ifdef COLI_CUDA
     {   /* the RAM cache page-locked for the CUDA chain's share of the misses (hy4_cuchain.h), on a card with the chain */
-        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN"), *cm = getenv("COLI_CUDA_CHAIN_MOE");
-        g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') && !(cm && *cm == '0') && !m->dfly;
+        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN");
+        g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') && hy4_chain_moe_on() && !m->dfly;
     }
 #endif
     /* the RAM cache: the history's hottest experts after the card's */
@@ -3577,11 +3594,15 @@ typedef struct {
 static Hy4DCosts g_hy4_dcosts;
 static double g_hy4_dk_ms[HY4G_SLOTS + 1];   /* COLI_DFLY_LOG: a verify's time and tokens by width */
 static long g_hy4_dk_n[HY4G_SLOTS + 1], g_hy4_dk_acc[HY4G_SLOTS + 1];
-static void hy4dc_init(Hy4DCosts *c, int offload) {
+/* the priors by width: every expert on the card; some on the host; some read from the drive for each step (each
+ * drafted row more of them) */
+static void hy4dc_init(Hy4DCosts *c, int offload, int ssd) {
     static const double full[HY4G_SLOTS + 1] = {1.0, 1.36, 1.59, 1.88, 2.17, 2.46, 2.75, 3.04, 3.33};
     static const double off[HY4G_SLOTS + 1] = {1.0, 1.60, 2.18, 2.74, 3.30, 3.85, 4.40, 4.95, 5.50};
-    memcpy(c->ratio, offload ? off : full, sizeof c->ratio);
+    static const double drv[HY4G_SLOTS + 1] = {1.0, 2.25, 3.50, 4.75, 6.00, 7.25, 8.50, 9.75, 11.00};
+    memcpy(c->ratio, ssd ? drv : offload ? off : full, sizeof c->ratio);
 }
+
 static double hy4_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 static void hy4dc_observe(Hy4DCosts *c, int kv, double ms) {
     if (kv < 0 || kv > HY4G_SLOTS || !(ms > 0.0)) return;
@@ -3608,13 +3629,13 @@ static double hy4dc_estimate(const Hy4DCosts *c, int kv) {
     if (c->n[kv] > 0) return c->n_scale >= 4 && c->n[kv] <= 2 && c->ema[kv] > 2.0 * prior ? prior : c->ema[kv];
     return prior;
 }
-static void hy4dg_init(Hy4DGate *g, Hy4DCosts *costs, int offload, float temp) {
+static void hy4dg_init(Hy4DGate *g, Hy4DCosts *costs, int offload, int ssd, float temp) {
     static const double a[HY4G_SLOTS] = {0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
     static const double b[HY4G_SLOTS] = {-0.655, -0.553, -0.224, -0.224, -0.224, -0.224, -0.224, -0.224};
     memset(g, 0, sizeof *g);
     memcpy(g->a, a, sizeof a); memcpy(g->b, b, sizeof b);
     g->costs = costs;
-    g->first_cap = offload ? 2 : HY4G_SLOTS;
+    g->first_cap = ssd ? 1 : offload ? 2 : HY4G_SLOTS;
     if (temp > 0.f) g->bias = -0.12 * hy4_clampd(0.85 * (double)temp, 0.10, 1.50);   /* sampling: a mild survival prior */
 }
 static double hy4dg_p(const Hy4DGate *g, int slot, float conf) {
@@ -3954,9 +3975,12 @@ static int run_serve(Model *m, Tok *tok) {
 #else
             const int offload = 1;
 #endif
-            if (!g_hy4_dcosts.ratio[0]) hy4dc_init(&g_hy4_dcosts, offload);
+            /* experts the card and the RAM cache cannot hold, read from the drive: at most 2 drafts a round, 1 the first,
+             * and their priors, as the CUDA engines of GGUF files run an SSD's experts */
+            const int ssd = offload && m->ecache.cap < m->c.n_layers * m->c.n_routed;
+            if (!g_hy4_dcosts.ratio[0]) hy4dc_init(&g_hy4_dcosts, offload, ssd);
             Hy4DGate gate;
-            hy4dg_init(&gate, &g_hy4_dcosts, offload, temp);
+            hy4dg_init(&gate, &g_hy4_dcosts, offload, ssd, temp);
             double ema_accept = 1.0, plain_ms = 0.0, rate_ema = 0.0;
             long plain_n = 0, rate_n = 0, round_i = 0;
             int pause_left = 0, pause_len = 16, low_streak = 0, slow_streak = 0, probe_done = 0;
@@ -3972,6 +3996,7 @@ static int run_serve(Model *m, Tok *tok) {
                 if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
                 const double tr0 = now_s();
                 int k = m->dfly_k;
+                if (ssd && k > 2) k = 2;
                 if (k > budget - gen) k = budget - gen;
                 if (k > c->ctx - m->pos - 1) k = c->ctx - m->pos - 1;
                 const int remaining = budget - gen;
@@ -4113,8 +4138,8 @@ int main(int argc, char **argv) {
     {   /* every kernel loaded when CUDA starts: the runtime loads one at its first launch otherwise, and waits for the
          * device to be idle to do it, while a decode step's device waits for the host (hy4_cuchain.h's routed experts in
          * the frame: a kernel first met by a frame stopped both until the wait gave up). About 90 MB of VRAM. */
-        const char *cm = getenv("COLI_CUDA_CHAIN_MOE"), *cch = getenv("COLI_CUDA_CHAIN");
-        if (!(cm && *cm == '0') && !(cch && *cch == '0')) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        const char *cch = getenv("COLI_CUDA_CHAIN");
+        if (hy4_chain_moe_on() && !(cch && *cch == '0')) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     }
 #endif
 

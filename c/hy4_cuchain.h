@@ -689,7 +689,8 @@ static void hy4u_lower(Model *m, int pos) {
  * host trip for the tier's batch, no wait for each MoE layer's frame: the RTX PRO 4000 with Hy4.1 ISTA idled a third
  * of a decode step between the frames and the host's experts. The books (the tier's heat and promotions, the RAM
  * cache's experts offered to it) after the step, with nothing in flight. A layer whose residents are in more than one
- * form keeps the host's step. COLI_CUDA_CHAIN_MOE=0: every layer the host's step. */
+ * form keeps the host's step. COLI_CUDA_CHAIN_MOE=0: every layer the host's step (hy4_chain_moe_on: a Radeon under
+ * Windows too, unless =1). */
 #define HY4U_ENT 32   /* the words of a cut_dev_table entry (cu_xb.cu's) */
 /* The device's share of the misses, as the CUDA engines of GGUF files split them: of the experts a layer step routes
  * that the card does not hold, the share's best ranked are copied from the RAM cache (page-locked, g_hy4_pin) into
@@ -766,9 +767,8 @@ static int hy4u_dm_setup(Hy4U *ch, Model *m) {
     ch->dm_state = -1;
     const Cfg *c = &m->c;
     const int L = c->n_layers, E = c->n_routed, KA = c->n_activated, lat = c->routed_latent, I = c->moe_inter;
-    const char *e = getenv("COLI_CUDA_CHAIN_MOE");
     const int tier = m->xt_on && xt_cuda() && XT(ready)() && XT(devices)() <= 1;
-    if ((e && *e == '0') || !(tier || g_hy4_pin) || (m->xt_on && !tier) || !cc_moe_ready() ||
+    if (!hy4_chain_moe_on() || !(tier || g_hy4_pin) || (m->xt_on && !tier) || !cc_moe_ready() ||
         (c->swiglu_limit > 0.0f && !(cc_ink2_caps() & CC_MOE_CLAMP)) || lat % 32 || I % 32 || lat > CC_MOE_DIM_MAX ||
         I > CC_MOE_DIM_MAX) return 0;
     const int R = ch->rows < CC_MOE_FRAME_ROWS ? ch->rows : CC_MOE_FRAME_ROWS;
