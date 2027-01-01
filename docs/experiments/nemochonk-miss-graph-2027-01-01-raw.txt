@@ -1,0 +1,9 @@
+d: dev 9b0d5df3, g: this change. In the order they ran (g1 after d1, then g2 d2 d3 g3 g4 d4); d1 and g1 150 tokens an answer, the others 200
+d1 | ready 26.6 s | prompts s : 1.20 1.33 1.29 0.94 0.78 | tok/s : 13.7 19.9 17.4 22.4 21.2 | median of answers 2 to 5 20.5
+g1 | ready 24.7 s | prompts s : 1.08 1.57 1.35 0.88 0.80 | tok/s : 14.1 20.4 22.4 26.6 23.6 | median of answers 2 to 5 23.0
+g2 | ready 28.3 s | prompts s : 1.08 1.62 1.16 0.96 0.97 | tok/s : 14.7 21.6 25.7 25.8 23.5 | median of answers 2 to 5 24.6
+d2 | ready 31.5 s | prompts s : 1.73 1.70 1.23 0.92 0.92 | tok/s : 15.5 18.7 22.6 20.3 22.0 | median of answers 2 to 5 21.2
+d3 | ready 28.6 s | prompts s : 1.75 1.61 1.22 0.92 0.93 | tok/s : 15.3 21.0 23.5 23.0 22.1 | median of answers 2 to 5 22.6
+g3 | ready 32.5 s | prompts s : 1.75 1.55 1.19 0.93 0.96 | tok/s : 14.5 18.0 23.8 24.6 24.0 | median of answers 2 to 5 23.9
+g4 | ready 28.8 s | prompts s : 1.84 1.91 1.20 0.92 1.18 | tok/s : 14.5 21.5 24.6 23.3 24.3 | median of answers 2 to 5 23.8
+d4 | ready 31.0 s | prompts s : 1.67 1.82 1.18 0.95 1.39 | tok/s : 14.4 17.8 23.2 20.0 19.7 | median of answers 2 to 5 19.9

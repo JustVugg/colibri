@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "hypothesis": "a step that waits for the host spends time launching kernels that never change; as graphs they cost one launch a stretch",
+  "commit": "2d7d8d39dcb93faf88449059bb121fb55a215f96",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), container of tools/convert_nemochonk_int4.py (experts MXFP4, dense int4)",
+  "command": "make -C c nemochonk CUDA=1; SERVE=1 SNAP=<container> CTX=32768 COLI_CUDA=1 NC_NO_USAGE_SAVE=1 ./c/nemochonk 8, in a unit with MemoryMax=25G; five questions, greedy, 150 or 200 tokens each",
+  "prompt_hash": "11fd7cffd561839a0383a563fbea726990491af7fd04b4961da441fc622f5197",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 7600, 6 cores",
+    "ram": "32 GB DDR5-6000, 27 GB for WSL2",
+    "storage": "Crucial P5 500 GB NVMe, ext4 (rw,noatime) in a VHD",
+    "os": "Debian 13.7 on WSL2, kernel 6.18.58.1, gcc 14.2.0, CUDA 13.4, NVIDIA driver 621.47, RTX 4070 12 GB, PCIe gen4 x16"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "build"
+  ],
+  "baseline": {
+    "config": {
+      "build": "dev 9b0d5df3",
+      "MemoryMax": "25G",
+      "page_cache": "dropped before each server"
+    },
+    "samples": {
+      "tok_s": [
+        13.7,
+        19.9,
+        17.4,
+        22.4,
+        21.2,
+        15.5,
+        18.7,
+        22.6,
+        20.3,
+        22.0,
+        15.3,
+        21.0,
+        23.5,
+        23.0,
+        22.1,
+        14.4,
+        17.8,
+        23.2,
+        20.0,
+        19.7
+      ]
+    },
+    "median_tok_s": 20.15,
+    "quality": {
+      "method": "deterministic run (NC_PROMOTE=0 NC_GPU_SHARE=1 NC_PF_CPU_ROWS=0), 32 tokens: the same tokens and the same printed top logits as dev, with the graphs and with NC_GRAPH=0; 24 tokens the same with NC_EARLY=0 and NC_Q8=0",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-miss-graph-2027-01-01-raw.txt",
+      "sha256": "4ed6dbbe1191cee1f4ec549bfbf79a9fe2205550f14d26e349c70a8202bf2e68"
+    }
+  },
+  "trial": {
+    "config": {
+      "build": "this change",
+      "MemoryMax": "25G",
+      "page_cache": "dropped before each server"
+    },
+    "samples": {
+      "tok_s": [
+        14.1,
+        20.4,
+        22.4,
+        26.6,
+        23.6,
+        14.7,
+        21.6,
+        25.7,
+        25.8,
+        23.5,
+        14.5,
+        18.0,
+        23.8,
+        24.6,
+        24.0,
+        14.5,
+        21.5,
+        24.6,
+        23.3,
+        24.3
+      ]
+    },
+    "median_tok_s": 23.4,
+    "quality": {
+      "method": "deterministic run (NC_PROMOTE=0 NC_GPU_SHARE=1 NC_PF_CPU_ROWS=0), 32 tokens: the same tokens and the same printed top logits as dev, with the graphs and with NC_GRAPH=0; 24 tokens the same with NC_EARLY=0 and NC_Q8=0",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/nemochonk-miss-graph-2027-01-01-raw.txt",
+      "sha256": "4ed6dbbe1191cee1f4ec549bfbf79a9fe2205550f14d26e349c70a8202bf2e68"
+    }
+  },
+  "outcome": "improvement"
+}
