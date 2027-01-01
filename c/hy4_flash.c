@@ -39,6 +39,7 @@
 
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
+#include <sys/stat.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -1119,6 +1120,7 @@ typedef struct {
      * prompt's last), gathered into contiguous rows for it */
     Hy4DflyModel *dfly;
     int dfly_k, dfly_from, dfly_post;
+    int dfly_dev;   /* the CUDA chain gave the rows' hidden states, logits and choices (forward_verify leaves them) */
     int dfly_layer_of[HY4_MAX_LAYERS];
     float *dfly_hidden, *dfly_logits, *dfly_krows, *dfly_prob;
     int *dfly_sel, *dfly_sel_n;
@@ -1839,7 +1841,8 @@ static size_t hy4_chain_plan_bytes(const Model *m) {
     const Cfg *c = &m->c;
     const char *e = getenv("COLI_CUDA_CHAIN");
     const char *df = getenv("COLI_DFLASH");
-    if ((e && *e == '0') || m->dfly || (df && *df)) return 0;   /* the drafter keeps the chain off */
+    const int dfw = df && *df && strcmp(df, "0") ? HY4_DFLY_W : 1;   /* a drafter's verify: every row's head */
+    if (e && *e == '0') return 0;
     int maxh = 1, nsp = 0;
     for (int l = 0; l < c->n_layers; l++) { if (m->layers[l].n_head > maxh) maxh = m->layers[l].n_head; nsp += m->layers[l].has_indexer; }
     const size_t rows = (size_t)m->rows_cap, H = (size_t)c->hc_mult, D = (size_t)c->dim, R = (size_t)c->qk_rope, K = (size_t)c->kv_lora;
@@ -1850,9 +1853,12 @@ static size_t hy4_chain_plan_bytes(const Model *m) {
     size_t f = rows * (H * D + 4 * D + 2 * H + (size_t)c->q_lora + (size_t)maxh * (c->qk_nope + R) + K + R + IH * ID + 3 * ID + IH + gmax +
                        (lcap + 1) + 2 * (size_t)maxh * c->v_dim + 3 * ff + (size_t)c->n_routed + 2 * (size_t)c->n_activated +
                        (size_t)c->routed_latent + (H + 1) * D);
-    f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
+    f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)dfw * (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
     f += (size_t)c->n_layers * (4 * H * H * D + 8 * D + 2 * (size_t)c->n_routed) + 4 * (size_t)c->ctx + (size_t)nsp * ((size_t)c->ctx * 2 * ID + gmax * ID);
-    return f * sizeof(float);
+    size_t dfb = 0;   /* a drafter's weights on the card beside the chain (hy4u_dd_up): its file, and its rows' buffers */
+    struct stat dst;
+    if (dfw > 1 && stat(df, &dst) == 0) dfb = (size_t)dst.st_size + (size_t)HY4_DFLY_W * (size_t)c->vocab * 2 * sizeof(float) + ((size_t)64 << 20);
+    return f * sizeof(float) + dfb;
 }
 #endif
 
@@ -3197,7 +3203,7 @@ static void hy4_engram_step(Model *m, int S, int rows, const int *mask, float *u
 static int hy4_cu_q8_want(const Model *m) {
     const Cfg *c = &m->c;
     const char *e = getenv("COLI_HY4_ATTN_Q8"), *ch = getenv("COLI_CUDA_CHAIN");
-    return !(e && *e == '0') && !(ch && *ch == '0') && !m->dfly && cc_available() && cc_hy4q_ready() && c->kv_lora == 512 &&
+    return !(e && *e == '0') && !(ch && *ch == '0') && cc_available() && cc_hy4q_ready() && c->kv_lora == 512 &&
            c->qk_rope == 64 && c->qk_nope % 32 == 0 && c->qk_nope <= 256;
 }
 #endif
@@ -3287,7 +3293,9 @@ static void forward_verify(Model *m, const int *toks, int S) {
     const int D = c->dim;
     const size_t hcD = (size_t)c->hc_mult * (size_t)D;
     m->dfly_from = 0;
+    m->dfly_dev = 0;
     forward_rows(m, toks, S, NULL);
+    if (m->dfly_dev) return;
     for (int s = 0; s < S; s++) {
         float *h = m->dfly_hidden + (size_t)s * (size_t)D, *nrm = m->rows_cur + (size_t)s * (size_t)D;
         m->x_hc = m->hc_rows + (size_t)s * hcD;
@@ -3408,23 +3416,29 @@ static void hy4_dfly_open(Model *m) {
     const Mat *te = &m->tok_embd, *lh = &m->lm_head;
     const int tt = te->kind == MAT_BF16 ? GQ_BF16 : te->kind == MAT_GGML ? coli_ggml_view_type(&te->gg) : GQ_F32;
     const int lt = lh->kind == MAT_BF16 ? GQ_BF16 : lh->kind == MAT_GGML ? coli_ggml_view_type(&lh->gg) : GQ_F32;
-    int ok = (te->kind == MAT_BF16 || te->kind == MAT_GGML || te->kind == MAT_F32) &&
-             (lh->kind == MAT_BF16 || lh->kind == MAT_GGML || lh->kind == MAT_F32) &&
-             d->cfg.n_embd == c->dim && d->cfg.n_lora_kv == c->kv_lora && d->cfg.n_rot == c->qk_rope &&
-             d->cfg.n_layer >= 1 && d->cfg.n_layer <= HY4_MAX_LAYERS &&
-             hy4_dfly_bind_target(d, hy4_mat_raw(te), tt, hy4_mat_raw(lh), lt, c->vocab) == 0;
-    for (int il = 0; ok && il < d->cfg.n_layer; il++) {
+    const char *why = NULL;
+    if (!(te->kind == MAT_BF16 || te->kind == MAT_GGML || te->kind == MAT_F32) || !(lh->kind == MAT_BF16 || lh->kind == MAT_GGML || lh->kind == MAT_F32))
+        why = "the embedding or the LM head in a form it cannot read";
+    else if (d->cfg.n_embd != c->dim || d->cfg.n_lora_kv != c->kv_lora || d->cfg.n_rot != c->qk_rope)
+        why = "another width, KV rank or RoPE width";
+    else if (d->cfg.n_layer < 1 || d->cfg.n_layer > HY4_MAX_LAYERS) why = "its layer count";
+    else if (hy4_dfly_bind_target(d, hy4_mat_raw(te), tt, hy4_mat_raw(lh), lt, c->vocab) != 0) why = "the embedding's or the LM head's type";
+    else if (d->cfg.lc_rank > 0 && d->dfly_lc_out.ne[1] != c->vocab) why = "a logit correction over another vocabulary";
+    for (int il = 0; !why && il < d->cfg.n_layer; il++) {
         const int L = d->cfg.target_kv_layers[il];
-        ok = L >= 0 && L < c->n_layers && !m->layers[L].is_swa && m->dfly_layer_of[L] < 0;
-        if (ok) m->dfly_layer_of[L] = il;
+        if (L < 0 || L >= c->n_layers || m->layers[L].is_swa || m->dfly_layer_of[L] >= 0) why = "a target layer that is not a full-attention one";
+        else m->dfly_layer_of[L] = il;
     }
+    const int ok = !why;
     if (!ok) {
-        fprintf(stderr, "[hy4] DFly drafter %s does not fit this model; decoding a token at a time\n", path);
+        fprintf(stderr, "[hy4] DFly drafter %s does not fit this model (%s); decoding a token at a time\n", path, why);
         for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1;
         hy4_dfly_free(d); free(d); return;
     }
     const char *ke = getenv("COLI_DFLY_K");
-    int k = ke && *ke ? atoi(ke) : 2;   /* 2: a verify step of 3 rows is the cheapest that pays (t435) */
+    /* 2: a verify step of 3 rows is the cheapest that pays (t435); DFly2.1: 3 drafted, the window choosing (as the
+     * CUDA engines of GGUF files) */
+    int k = ke && *ke ? atoi(ke) : d->cfg.lc_rank > 0 ? 3 : 2;
     const int kmax = (int)d->cfg.block_size - 1 < HY4_DFLY_W - 1 ? (int)d->cfg.block_size - 1 : HY4_DFLY_W - 1;
     if (k > kmax) k = kmax;
     if (k < 1) { hy4_dfly_free(d); free(d); for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1; return; }
@@ -3453,10 +3467,16 @@ static void hy4_dfly_open(Model *m) {
 
 /* One round: the rows each drafter layer reads (the target layer's choice for the verify row
  * `row`, gathered), then drafts after `last` at the next position. How many, or 0. */
-static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
+static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out, float *conf) {
     Hy4DflyModel *d = m->dfly;
     const Cfg *c = &m->c;
     const int KR = c->kv_lora + c->qk_rope;
+#ifdef COLI_CUDA
+    {   /* DFly2.1 on the chain: the round on the card, the target's KV rows read where they are */
+        const int nc = hy4u_draft(m, last, row, k, out, conf);
+        if (nc >= 0) return nc < k ? nc : k;
+    }
+#endif
     Hy4DflyTargetKCtx tc;
     memset(&tc, 0, sizeof tc);
     for (int il = 0; il < d->cfg.n_layer; il++) {
@@ -3469,7 +3489,6 @@ static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
         tc.k_rows[il] = dst;
         tc.n_ctx[il] = n;
     }
-    float conf[HY4_DFLY_W];
     const int nd = hy4_dfly_draft_with_ctx(d, m->dfly_hidden + (size_t)row * (size_t)c->dim, last, m->rnext, k, &tc, out, conf);
     return nd > 0 ? (nd < k ? nd : k) : 0;
 }
@@ -3539,6 +3558,90 @@ static int hy4_argmax(const float *lg, int V) {
     int best = 0;
     for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
     return best;
+}
+
+/* ---- a DFly round's window: how many of its drafts the verify takes, as the CUDA engines of GGUF files choose it
+ * (their confidence gate): each slot's confidence calibrated (a per-slot Platt fit on its logit, plus a bias the
+ * request learns), the expected tokens of each width against its measured cost at the request's rate; the costs
+ * by width kept across requests (they describe the machine). COLI_DFLY_WINDOW=fixed: every draft. */
+#define HY4G_SLOTS 8
+typedef struct {
+    double ratio[HY4G_SLOTS + 1], ema[HY4G_SLOTS + 1], scale;
+    long n[HY4G_SLOTS + 1], n_scale;
+} Hy4DCosts;
+typedef struct {
+    double a[HY4G_SLOTS], b[HY4G_SLOTS], bias, tok, ms;
+    int first_cap;
+    Hy4DCosts *costs;
+} Hy4DGate;
+static Hy4DCosts g_hy4_dcosts;
+static double g_hy4_dk_ms[HY4G_SLOTS + 1];   /* COLI_DFLY_LOG: a verify's time and tokens by width */
+static long g_hy4_dk_n[HY4G_SLOTS + 1], g_hy4_dk_acc[HY4G_SLOTS + 1];
+static void hy4dc_init(Hy4DCosts *c, int offload) {
+    static const double full[HY4G_SLOTS + 1] = {1.0, 1.36, 1.59, 1.88, 2.17, 2.46, 2.75, 3.04, 3.33};
+    static const double off[HY4G_SLOTS + 1] = {1.0, 1.60, 2.18, 2.74, 3.30, 3.85, 4.40, 4.95, 5.50};
+    memcpy(c->ratio, offload ? off : full, sizeof c->ratio);
+}
+static double hy4_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void hy4dc_observe(Hy4DCosts *c, int kv, double ms) {
+    if (kv < 0 || kv > HY4G_SLOTS || !(ms > 0.0)) return;
+    const double ratio = c->ratio[kv], norm = ms / ratio;
+    if (c->n_scale == 0) c->scale = norm;
+    else if (norm < 0.5 * c->scale && (c->n_scale <= 4 || norm < 0.25 * c->scale)) {
+        c->scale = c->n_scale <= 4 ? norm : 0.5 * c->scale + 0.5 * norm;
+        for (int j = 0; j <= HY4G_SLOTS; j++)
+            if (c->n[j] > 0 && c->n[j] <= 2 && c->ema[j] > 2.0 * c->ratio[j] * c->scale) { c->ema[j] = 0.0; c->n[j] = 0; }
+    } else {
+        const double v = hy4_clampd(norm, 0.67 * c->scale, 1.5 * c->scale);
+        c->scale += (v > c->scale ? 0.05 : 0.2) * (v - c->scale);
+    }
+    c->n_scale++;
+    double *e = &c->ema[kv];
+    if (c->n[kv] == 0) *e = ratio * c->scale;
+    else if (ms < 0.5 * *e && (c->n[kv] <= 2 || ms < 0.25 * *e)) { *e = c->n[kv] <= 2 ? ms : 0.5 * *e + 0.5 * ms; c->n[kv]++; return; }
+    const double v = hy4_clampd(ms, 0.67 * *e, 1.5 * *e);
+    *e += (v > *e ? 0.05 : 0.2) * (v - *e);
+    c->n[kv]++;
+}
+static double hy4dc_estimate(const Hy4DCosts *c, int kv) {
+    const double prior = c->n_scale > 0 ? c->ratio[kv] * c->scale : c->ratio[kv];
+    if (c->n[kv] > 0) return c->n_scale >= 4 && c->n[kv] <= 2 && c->ema[kv] > 2.0 * prior ? prior : c->ema[kv];
+    return prior;
+}
+static void hy4dg_init(Hy4DGate *g, Hy4DCosts *costs, int offload, float temp) {
+    static const double a[HY4G_SLOTS] = {0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
+    static const double b[HY4G_SLOTS] = {-0.655, -0.553, -0.224, -0.224, -0.224, -0.224, -0.224, -0.224};
+    memset(g, 0, sizeof *g);
+    memcpy(g->a, a, sizeof a); memcpy(g->b, b, sizeof b);
+    g->costs = costs;
+    g->first_cap = offload ? 2 : HY4G_SLOTS;
+    if (temp > 0.f) g->bias = -0.12 * hy4_clampd(0.85 * (double)temp, 0.10, 1.50);   /* sampling: a mild survival prior */
+}
+static double hy4dg_p(const Hy4DGate *g, int slot, float conf) {
+    const double x = hy4_clampd((double)conf, 1e-6, 1.0 - 1e-6);
+    return 1.0 / (1.0 + exp(-(g->a[slot] * log(x / (1.0 - x)) + g->b[slot] + g->bias)));
+}
+static int hy4dg_choose(const Hy4DGate *g, const float *conf, int k) {
+    k = k < 0 ? 0 : k > HY4G_SLOTS ? HY4G_SLOTS : k;
+    const double lambda = g->ms > 0.0 ? g->tok / g->ms : 0.0;
+    if (k == 0 || !(lambda > 0.0)) return k < g->first_cap ? k : g->first_cap;   /* the first round sets lambda */
+    int best = 0;
+    double tau = 1.0, sv = 1.0, best_v = tau - lambda * hy4dc_estimate(g->costs, 0);
+    for (int j = 1; j <= k; j++) {
+        sv *= hy4dg_p(g, j - 1, conf[j - 1]);
+        tau += sv;
+        const double v = tau - lambda * hy4dc_estimate(g->costs, j);
+        if (v > best_v) { best = j; best_v = v; }
+    }
+    return best;
+}
+static void hy4dg_observe(Hy4DGate *g, const float *conf, int kv, int mo, int r, double rest_ms, double round_ms, float temp) {
+    const int cmp = kv < mo ? kv : mo;
+    const double eta = temp > 0.f ? 0.12 : 0.05;
+    for (int i = 0; i < cmp; i++) g->bias = hy4_clampd(g->bias + eta * ((i < r ? 1.0 : 0.0) - hy4dg_p(g, i, conf[i])), -2.0, 2.0);
+    g->tok = 0.9 * g->tok + (double)mo;
+    g->ms = 0.9 * g->ms + round_ms;
+    hy4dc_observe(g->costs, kv, rest_ms);
 }
 
 /* ------------------------------------------------------------------ pictures ---- */
@@ -3837,6 +3940,29 @@ static int run_serve(Model *m, Tok *tok) {
             int pending = sample_token(logits, c->vocab, temp, cmd.top_p), row = 0, done_gen = 0;
             int32_t drafts[HY4_DFLY_W];
             int toks[HY4_DFLY_W];
+            float conf[HY4_DFLY_W];
+            /* the round's window and the pauses, as the CUDA engines of GGUF files run them: the confidence gate (a
+             * fixed window with COLI_DFLY_WINDOW=fixed); a plain step's time measured when the drafts keep failing,
+             * and the drafter paused (16 rounds, doubling to 48) when its rounds make fewer tokens a ms than plain
+             * steps, or when the gate takes none six times running */
+            const char *we = getenv("COLI_DFLY_WINDOW");
+            const int gated = !(we && !strcmp(we, "fixed"));
+            const char *pe = getenv("COLI_DFLY_PAUSE");   /* 0: never paused (measures) */
+            const int pauses = !(pe && *pe == '0');
+#ifdef COLI_CUDA
+            const int offload = !hy4u_all_resident();
+#else
+            const int offload = 1;
+#endif
+            if (!g_hy4_dcosts.ratio[0]) hy4dc_init(&g_hy4_dcosts, offload);
+            Hy4DGate gate;
+            hy4dg_init(&gate, &g_hy4_dcosts, offload, temp);
+            double ema_accept = 1.0, plain_ms = 0.0, rate_ema = 0.0;
+            long plain_n = 0, rate_n = 0, round_i = 0;
+            int pause_left = 0, pause_len = 16, low_streak = 0, slow_streak = 0, probe_done = 0;
+            long n_paused = 0, n_slow = 0, n_low = 0;
+            double sum_round = 0.0, sum_prop = 0.0;
+            memset(g_hy4_dk_ms, 0, sizeof g_hy4_dk_ms); memset(g_hy4_dk_n, 0, sizeof g_hy4_dk_n); memset(g_hy4_dk_acc, 0, sizeof g_hy4_dk_acc);
             while (!cancelled && !done_gen) {
                 if (pending == c->eos_id) { stopped_eos = 1; break; }
                 int nbytes = tok_decode(tok, &pending, 1, outbuf, (int)sizeof(outbuf));
@@ -3844,19 +3970,35 @@ static int run_serve(Model *m, Tok *tok) {
                 gen++;
                 if (gen >= budget || m->pos >= c->ctx) break;
                 if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+                const double tr0 = now_s();
                 int k = m->dfly_k;
                 if (k > budget - gen) k = budget - gen;
                 if (k > c->ctx - m->pos - 1) k = c->ctx - m->pos - 1;
-                const double tr0 = now_s();
-                const int nd = k > 0 ? hy4_dfly_round(m, pending, row, k, drafts) : 0;
+                const int remaining = budget - gen;
+                if (!probe_done && plain_n == 0 && pause_left == 0 &&
+                    (offload ? round_i >= 6 && ema_accept < 0.45 && remaining >= 12 : round_i >= 8 && ema_accept < 0.30 && remaining >= 16)) {
+                    probe_done = 1;
+                    pause_left = 2;   /* a plain step's time */
+                }
+                if (!pauses) { pause_left = 0; probe_done = 1; }
+                const int paused = pause_left > 0;
+                if (paused) { k = 0; pause_left--; n_paused++; }
+                const int nd = k > 0 ? hy4_dfly_round(m, pending, row, k, drafts, conf) : 0;
                 const double tr1 = now_s();
+                int kv = nd;
+                if (gated && nd > 0) {
+                    kv = hy4dg_choose(&gate, conf, nd);
+                    if (kv == 0 && ++low_streak >= 6) { n_low++; pause_left = pause_len; pause_len = pause_len * 2 < 48 ? pause_len * 2 : 48; low_streak = 0; }
+                    else if (kv > 0) low_streak = 0;
+                }
+                round_i++;
                 toks[0] = pending;
-                for (int i = 0; i < nd; i++) toks[i + 1] = drafts[i];
+                for (int i = 0; i < kv; i++) toks[i + 1] = drafts[i];
                 const int pos0 = m->pos;
-                forward_verify(m, toks, nd + 1);
+                forward_verify(m, toks, kv + 1);
                 m->dfly_draft_s += tr1 - tr0; m->dfly_verify_s += now_s() - tr1;
                 int acc = 0, next = -1;
-                for (; acc < nd; acc++) {
+                for (; acc < kv; acc++) {
                     const float *lg = m->dfly_logits + (size_t)acc * (size_t)c->vocab;
                     if (temp <= 1e-6f) {
                         const int a = hy4_argmax(lg, c->vocab);
@@ -3867,11 +4009,38 @@ static int run_serve(Model *m, Tok *tok) {
                     }
                 }
                 if (next < 0) {
-                    const float *lg = m->dfly_logits + (size_t)nd * (size_t)c->vocab;
+                    const float *lg = m->dfly_logits + (size_t)kv * (size_t)c->vocab;
                     if (temp <= 1e-6f) next = hy4_argmax(lg, c->vocab);
                     else { hy4_probs(lg, c->vocab, temp, cmd.top_p, m->dfly_prob); next = hy4_sample_from(m->dfly_prob, c->vocab, -1); }
                 }
-                m->dfly_rounds++; m->dfly_drafted += nd; m->dfly_accepted += acc;
+                m->dfly_rounds++; m->dfly_drafted += kv; m->dfly_accepted += acc;
+                {   /* the round's books: a plain step's time, the drafter's rate against it, the gate's lesson */
+                    const double round_ms = (now_s() - tr0) * 1e3, verify_ms = (now_s() - tr1) * 1e3, propose_ms = (tr1 - tr0) * 1e3;
+                    if (paused) {
+                        if (plain_n == 0 || (verify_ms < 0.5 * plain_ms && plain_n <= 4)) plain_ms = verify_ms;
+                        else { const double v = hy4_clampd(verify_ms, 0.67 * plain_ms, 1.5 * plain_ms); plain_ms += (v > plain_ms ? 0.05 : 0.2) * (v - plain_ms); }
+                        plain_n++;
+                        hy4dc_observe(&g_hy4_dcosts, 0, plain_ms);
+                    }
+                    /* the drafter's rate over the rounds that verified drafts (COLI_DFLY_RATE_ALL=1: every drafted
+                     * round, those the gate took none of too) */
+                    static int rate_all = -1;
+                    if (rate_all < 0) { const char *e = getenv("COLI_DFLY_RATE_ALL"); rate_all = e && *e == '1'; }
+                    if ((kv > 0 || (rate_all && nd > 0)) && round_ms > 0.0) {
+                        const double r = (double)(acc + 1) / round_ms;
+                        rate_ema = rate_n == 0 ? r : 0.85 * rate_ema + 0.15 * hy4_clampd(r, 0.5 * rate_ema, 2.0 * rate_ema);
+                        rate_n++;
+                        if (plain_ms > 0.0 && rate_n >= 6) {
+                            if (rate_ema < 0.97 / plain_ms) {
+                                if (++slow_streak >= 3) { n_slow++; pause_left = pause_len; pause_len = pause_len * 2 < 48 ? pause_len * 2 : 48; slow_streak = 0; }
+                            } else { slow_streak = 0; if (rate_ema >= 1.03 / plain_ms) pause_len = 16; }
+                        }
+                        if (kv > 0) ema_accept = 0.85 * ema_accept + 0.15 * (double)acc / (double)kv;
+                    }
+                    sum_round += round_ms; sum_prop += propose_ms;
+                    if (kv <= HY4G_SLOTS) { g_hy4_dk_ms[kv] += verify_ms; g_hy4_dk_n[kv]++; g_hy4_dk_acc[kv] += acc; }
+                    if (gated && nd > 0) hy4dg_observe(&gate, conf, kv, acc + 1, acc, round_ms - propose_ms, round_ms, temp);
+                }
                 for (int i = 0; i < acc; i++) {
                     if (drafts[i] == c->eos_id) { stopped_eos = 1; done_gen = 1; break; }
                     int tb = drafts[i];
@@ -3885,6 +4054,10 @@ static int run_serve(Model *m, Tok *tok) {
                 pending = next;
             }
             m->dfly_from = -1;
+            if (getenv("COLI_DFLY_LOG"))
+                fprintf(stderr, "[hy4] DFly request: %ld rounds paused (%ld pauses for the rate, %ld for the gate), plain %.1f ms, "
+                                "rate %.4f tok/ms, accept %.2f, bias %.2f; %ld rounds: %.0f ms of rounds (%.0f drafting) in %.0f ms\n", n_paused, n_slow, n_low,
+                        plain_ms, rate_ema, ema_accept, gate.bias, round_i, sum_round, sum_prop, (now_s() - td0) * 1e3);
         }
         for (int step = 0; !m->dfly && step < budget && !cancelled; step++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
@@ -3919,6 +4092,10 @@ static int run_serve(Model *m, Tok *tok) {
                             "verifies in %.1f ms\n", m->dfly_rounds, m->dfly_drafted, m->dfly_accepted,
                     (double)(m->dfly_rounds + m->dfly_accepted) / (double)m->dfly_rounds,
                     1e3 * m->dfly_draft_s / (double)m->dfly_rounds, 1e3 * m->dfly_verify_s / (double)m->dfly_rounds);
+        if (m->dfly && getenv("COLI_DFLY_LOG"))
+            for (int j = 0; j <= HY4G_SLOTS; j++)
+                if (g_hy4_dk_n[j]) fprintf(stderr, "[hy4] DFly width %d: %ld rounds, %.1f ms a verify, %.2f kept\n", j, g_hy4_dk_n[j],
+                                           g_hy4_dk_ms[j] / (double)g_hy4_dk_n[j], (double)g_hy4_dk_acc[j] / (double)g_hy4_dk_n[j]);
         coli_serve_command_dispose(&cmd);
     }
 

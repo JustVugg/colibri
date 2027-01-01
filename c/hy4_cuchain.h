@@ -35,6 +35,7 @@
 #define HY4_CUCHAIN_H
 #include "cuda_chain.h"
 
+#define HY4U_GRAPH_ROWS 8   /* a verify step of up to this many rows recorded too (COLI_HY4_GRAPH_ROWS=0: S 1 only) */
 typedef struct {
     int hca_fn, hca_sc, hca_b, hcf_fn, hcf_sc, hcf_b;   /* the iHC mixes' matrices, scales, bases (prm offsets) */
     int an, apn, fn, fpn, qn, kn, ikn, ape, pn, rb;      /* the norms, the indexer's, the router's bias */
@@ -43,6 +44,8 @@ typedef struct {
     CcBuf *vg, *pk;                                      /* a sparse layer's index keys | gates, pooled keys */
     void *graph;                                         /* its decode frame (S 1) */
     unsigned long long gkey;
+    void *graph_n[HY4U_GRAPH_ROWS + 1];                  /* its frames of a drafter's verify, by rows (2..) */
+    unsigned long long gkey_n[HY4U_GRAPH_ROWS + 1];
 } Hy4ULayer;
 
 /* The balance of a layer's misses between the CPU and the copies to the device: the CPU's time cpu0 + cpu_e n_c +
@@ -142,7 +145,12 @@ typedef struct {
     CcBuf *up_eng, *up_routed, *dn_route, *dn_lat, *dn_kv, *dn_vg, *dn_logits;
     CcBuf *eng_fl;      /* the step's Engram rows are in up_eng (hy4u_eng_now): the device waits for it at the first Engram layer */
     int eng_due;        /* the step's Engram rows still owed */
+    CcBuf *dn_hid, *dn_sel;   /* a drafter's: the rows' final hidden states, the rows the target layers it reads chose */
+    int dfw;            /* a drafter's rows (HY4_DFLY_W), 1 without one */
+    int all_res;        /* every routed expert was on the card at the last step */
+    int hr0;            /* the step's first row with a head (a drafter's from, else the last) */
     double eng_ms;      /* the host's Engram reads while the device ran */
+    struct Hy4UDraft *dd;   /* a DFly2.1 drafter's rounds on the chain (hy4u_draft), NULL: the host's */
     int *hst;                   /* the step buffer's host copy */
     int graphs;                 /* HY4_CC_GRAPH: the decode frames as graphs */
     unsigned long long steps, captures, replays;
@@ -188,6 +196,29 @@ static int hy4u_res(CcBuf **b, size_t floats, int kind) {
     return ok;
 }
 static ColiCudaTensor *hy4u_t(const Mat *w) { return w->cu; }
+
+/* ---- a DFly2.1 drafter's rounds on the chain: its five MLA layers with the target's ops, its rows written into
+ * the target layers' KV at the anchor's positions (the verify writes them again) and reading them through a list
+ * (the rows the target layer chose for the row before the anchor, then the block's), its head and its logit
+ * correction on the card; the host computes the two norms a slot's correction reads and the argmax ---- */
+typedef struct {
+    ColiCudaTensor *wq_a, *wq_b, *wkv, *gate, *wo, *fg, *fu, *fd;
+    void *wq8; float *sinks;
+    int an, qn, kn, apn, fn;   /* the norms' offsets in prm */
+    CcBuf *list;
+} Hy4UDLayer;
+typedef struct Hy4UDraft {
+    int ok, l_row, lcap;
+    Hy4UDLayer L[HY4_DFLY_MAX_LAYERS];
+    ColiCudaTensor *eh, *cg, *cu, *cd, *co;
+    int g[3], onorm;
+    CcBuf *x, *u, *qa, *q, *kva, *att, *gt, *br, *fg, *fu, *fh, *hd, *lg, *fin, *dl, *cin, *cgs, *cus, *lc, *lo, *scr;
+    CcBuf *hd_dn, *lc_dn, *lo_dn;
+    float *emask, *h, *cinh, *e, *xh;
+    int *lh;   /* a layer's lists, the host's */
+    double ms;
+    long rounds;
+} Hy4UDraft;
 
 /* ---- the parameters: every small vector and the iHC mix matrices as floats, one buffer ---------------- */
 typedef struct { float *v; size_t n, cap; int bad; } Hy4uPrm;
@@ -252,7 +283,7 @@ static int hy4u_q8_rows(Model *m, int l, int from, int pos) {
 static const char *hy4u_check(const Model *m) {
     const Cfg *c = &m->c;
     if (!m->cu_on || !(m->cu_attn || m->cu_q8)) return "the attention is not on the card";
-    if (m->dfly) return "the DFly drafter reads the CPU's layers";
+    if (m->dfly && m->dfly->cfg.n_layer * HY4_DFLY_W > 64) return "a DFly drafter of more layers than the chain hands over";
     if (c->hc_mult < 1 || c->hc_mult > 16) return "an iHC of more than 16 streams";
     if (c->routed_latent <= 0) return "routed experts without a latent";
     if (c->n_activated > CC_ROUTE_KMAX || c->n_routed > CC_ROUTE_EMAX) return "a route the device does not take";
@@ -279,7 +310,7 @@ static void hy4u_free(Hy4U *ch, const Model *m) {
     if (!ch) return;
     CcBuf **all[] = {&ch->prm, &ch->st, &ch->rp, &ch->xs, &ch->nrm, &ch->pwa, &ch->pwf, &ch->qa, &ch->q, &ch->kva, &ch->iq,
                      &ch->ik, &ch->iv, &ch->ig, &ch->iw, &ch->isc, &ch->list, &ch->att, &ch->gate, &ch->br, &ch->ds, &ch->gs,
-                     &ch->us, &ch->hs, &ch->lg, &ch->ids, &ch->wts, &ch->lat, &ch->ekv, &ch->ascr, &ch->lgt, &ch->hcp, &ch->up_eng, &ch->eng_fl,
+                     &ch->us, &ch->hs, &ch->lg, &ch->ids, &ch->wts, &ch->lat, &ch->ekv, &ch->ascr, &ch->lgt, &ch->hcp, &ch->up_eng, &ch->eng_fl, &ch->dn_hid, &ch->dn_sel,
                      &ch->up_routed, &ch->dn_route, &ch->dn_lat, &ch->dn_kv, &ch->dn_vg, &ch->dn_logits};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) { cc_free(*all[i]); *all[i] = NULL; }
     CcBuf **dm[] = {&ch->dm_tab, &ch->dm_hid, &ch->dm_y, &ch->dm_hy, &ch->dm_dfl, &ch->dm_hfl, &ch->dm_tabs, &ch->dm_pfl,
@@ -295,6 +326,7 @@ static void hy4u_free(Hy4U *ch, const Model *m) {
     for (int l = 0; ch->L && l < m->c.n_layers; l++) {
         cc_free(ch->L[l].vg); cc_free(ch->L[l].pk);
         cc_graph_free(ch->L[l].graph);
+        for (int r = 0; r <= HY4U_GRAPH_ROWS; r++) { cc_graph_free(ch->L[l].graph_n[r]); ch->L[l].graph_n[r] = NULL; }
     }
     free(ch->L); free(ch->hst);
     ch->L = NULL; ch->hst = NULL; ch->ok = 0;
@@ -316,6 +348,7 @@ static int hy4u_setup_in(Model *m) {
     ch->L = (Hy4ULayer *)calloc((size_t)L, sizeof *ch->L);
     ch->rows = m->rows_cap;
     ch->lcap = m->att_cap;
+    ch->dfw = m->dfly ? HY4_DFLY_W : 1;
     ch->gmax = c->ctx / c->idx_kpool + 1;
     ch->keep = c->idx_topk / c->idx_kpool - (c->idx_select_tail ? 1 : 0);
     if (ch->keep < 0) ch->keep = 0;
@@ -352,6 +385,21 @@ static int hy4u_setup_in(Model *m) {
     ch->head_fn = hy4u_add_mat(&b, &m->hc_head_fn); ch->head_sc = hy4u_add(&b, m->hc_head_scale, 1);
     ch->head_b = hy4u_add(&b, m->hc_head_base, H); ch->onorm = hy4u_add(&b, m->output_norm, D);
     ch->fsp = hy4u_add_freq(&b, c->rope_theta_sparse, R); ch->fswa = hy4u_add_freq(&b, c->rope_theta_swa, R);
+    if (m->dfly && m->dfly->cfg.lc_rank > 0 && m->dfly->cfg.sample_from_anchor) {   /* a DFly2.1 drafter's norms and gates */
+        const Hy4DflyModel *d = m->dfly;
+        Hy4UDraft *dd = (Hy4UDraft *)calloc(1, sizeof *dd);
+        if (dd) {
+            for (int i = 0; i < d->cfg.n_layer; i++) {
+                const Hy4DflyLayer *dl = &d->layers[i];
+                dd->L[i].an = hy4u_add(&b, dl->attn_norm, D); dd->L[i].qn = hy4u_add(&b, dl->attn_q_a_norm, d->cfg.n_lora_q);
+                dd->L[i].kn = hy4u_add(&b, dl->attn_kv_a_norm, K); dd->L[i].apn = hy4u_add(&b, dl->attn_post_norm, D);
+                dd->L[i].fn = hy4u_add(&b, dl->ffn_norm, D);
+            }
+            dd->g[0] = hy4u_add(&b, d->dfly_fusion_gate, D); dd->g[1] = hy4u_add(&b, d->dfly_fusion_gate1, D);
+            dd->g[2] = hy4u_add(&b, d->dfly_fusion_gate2, D); dd->onorm = hy4u_add(&b, d->output_norm, D);
+            ch->dd = dd;
+        }
+    }
     const int rows = ch->rows, IH = c->idx_n_heads, ID = c->idx_head_dim, lat = c->routed_latent, KA = c->n_activated;
     const int ecols = eg->active ? eg->n_cols * eg->head_dim : 1;
     const CcHy4Attn ap = {rows, ch->G, maxh, c->qk_nope, R, c->v_dim, K, 0, 0, ch->lcap, ch->lcap + 1, 0, 0, 0, 0, 0.f};
@@ -373,14 +421,16 @@ static int hy4u_setup_in(Model *m) {
              hy4u_res(&ch->hs, (size_t)rows * max_ff, CC_DEV) && hy4u_res(&ch->lg, (size_t)rows * c->n_routed, CC_DEV) &&
              hy4u_res(&ch->ids, (size_t)rows * KA, CC_DEV) && hy4u_res(&ch->wts, (size_t)rows * KA, CC_DEV) &&
              hy4u_res(&ch->lat, (size_t)rows * lat, CC_DEV) && hy4u_res(&ch->ekv, (size_t)rows * (H + 1) * D, CC_DEV) &&
-             hy4u_res(&ch->ascr, asf, CC_DEV) && hy4u_res(&ch->lgt, (size_t)c->vocab, CC_DEV) &&
+             hy4u_res(&ch->ascr, asf, CC_DEV) && hy4u_res(&ch->lgt, (size_t)ch->dfw * c->vocab, CC_DEV) &&
              hy4u_res(&ch->hcp, cc_hy4_hc_floats(rows, H, D), CC_DEV) &&
              hy4u_res(&ch->up_eng, (size_t)(ch->neng ? ch->neng : 1) * rows * ecols, CC_UP) &&
              (!ch->neng || !hy4u_eng_late_on() || hy4u_res(&ch->eng_fl, 16, CC_UP)) &&
              hy4u_res(&ch->up_routed, (size_t)rows * lat, CC_UP) && hy4u_res(&ch->dn_route, (size_t)rows * 2 * KA, CC_DOWN) &&
              hy4u_res(&ch->dn_lat, (size_t)rows * lat, CC_DOWN) && hy4u_res(&ch->dn_kv, (size_t)L * rows * KR, CC_DOWN) &&
              hy4u_res(&ch->dn_vg, (size_t)(ch->nsp ? ch->nsp : 1) * 2 * rows * ID, CC_DOWN) &&
-             hy4u_res(&ch->dn_logits, (size_t)c->vocab, CC_DOWN);
+             hy4u_res(&ch->dn_logits, (size_t)ch->dfw * c->vocab, CC_DOWN) &&
+             (ch->dfw == 1 || (hy4u_res(&ch->dn_hid, (size_t)ch->dfw * D, CC_DOWN) &&
+                               hy4u_res(&ch->dn_sel, (size_t)m->dfly->cfg.n_layer * ch->dfw * (ch->lcap + 1), CC_DOWN)));
     for (int l = 0; ok && l < L; l++) {
         if (!m->layers[l].has_indexer) continue;
         ok = hy4u_res(&ch->L[l].vg, (size_t)c->ctx * 2 * ID, CC_DEV) && hy4u_res(&ch->L[l].pk, (size_t)ch->gmax * ID, CC_DEV);
@@ -404,8 +454,10 @@ static int hy4u_setup_in(Model *m) {
 }
 
 /* the chain, or (declined before its first row) the card's own attention in place of the chain's Q8_0 one */
+static int hy4u_dd_up(Hy4U *ch, Model *m);
 static int hy4u_setup(Model *m) {
     const int ok = hy4u_setup_in(m);
+    if (ok && g_hy4u && g_hy4u->dd) (void)hy4u_dd_up(g_hy4u, m);   /* the drafter's weights up now, not in a request's first round */
     if (!ok && g_hy4u_off && m->cu_q8 && m->pos == 0) {
         hy4_cu_attn_free(m);
         fprintf(stderr, "[hy4] CUDA: the chain is off: the attention %s\n",
@@ -462,6 +514,10 @@ static int hy4u_attn(Hy4U *ch, Model *m, int l, int S) {
              cc_hy4_pool(u->vg, ch->prm, ch->st, ch->rp, u->pk, &pl) &&   /* none to pool: the kernel returns */
              cc_matmul(hy4u_t(&ly->idx_proj), ch->nrm, 0, ch->iw, 0, S) &&
              cc_hy4_sel(ch->iq, ch->iw, u->pk, ch->st, ch->isc, ch->list, &sl);
+        const int di = m->dfly ? m->dfly_layer_of[l] : -1;
+        if (ok && di >= 0 && ch->dn_sel && S > ch->hr0)   /* the drafter reads this layer's rows as these rows chose them */
+            ok = cc_copy(ch->dn_sel, (size_t)di * ch->dfw * (ch->lcap + 1), ch->list, (size_t)ch->hr0 * (ch->lcap + 1),
+                         (size_t)(S - ch->hr0) * (ch->lcap + 1));
     }
     const CcHy4Attn ap = {S, ch->G, H, Q, R, V, K, ly->is_swa ? c->sliding_window : 0, ly->is_swa ? ly->kv_cap : 0,
                           ly->is_swa ? c->sliding_window : ch->lcap, ch->lcap + 1, 0, H * (Q + R), 0, H * V,
@@ -554,20 +610,32 @@ static int hy4u_frame(Hy4U *ch, Model *m, int l, int pending, int S) {
         ((unsigned long long)(pending >= 0 && hy4u_dm_layer_on(ch, pending)) << 16) + ((unsigned long long)dl << 17) +
         (dl ? ((unsigned long long)(unsigned)ch->dm_fmt[l] << 20) + ((unsigned long long)(unsigned)ch->dm_fmtd[l] << 36) : 0) +
         ((unsigned long long)(dl && ch->dm_shon[l]) << 18) + ((unsigned long long)(pending >= 0 && hy4u_dm_layer_on(ch, pending) && ch->dm_shon[pending]) << 19);
-    if (!ch->graphs || S != 1 || ch->hst[CC_HY4_ST_NP] > 1) return hy4u_layer(ch, m, l, pending, S);
-    if (u->graph && u->gkey == key) { ch->replays++; return cc_graph_launch(u->graph); }
-    cc_graph_free(u->graph);
-    u->graph = NULL;
+    /* a drafter's verify of S rows (a few, the same each round) its own graphs, the rows with a head in the key; where
+     * every expert is on the card (no host trip in the step: the frames with the host's share stay op by op) */
+    static int rows_on = -1;
+    if (rows_on < 0) { const char *e = getenv("COLI_HY4_GRAPH_ROWS"); rows_on = !(e && *e == '0'); }
+    if (!ch->graphs || ch->hst[CC_HY4_ST_NP] > 1 ||
+        (S != 1 && !(rows_on && ch->dfw > 1 && S <= HY4U_GRAPH_ROWS && ch->dm_step && ch->all_res)))
+        return hy4u_layer(ch, m, l, pending, S);
+    void **gp = S == 1 ? &u->graph : &u->graph_n[S];
+    unsigned long long *kp = S == 1 ? &u->gkey : &u->gkey_n[S];
+    const unsigned long long k2 = S == 1 ? key : key + ((unsigned long long)(unsigned)(ch->hr0 + 1) << 52);
+    if (*gp && *kp == k2) { ch->replays++; return cc_graph_launch(*gp); }
+    cc_graph_free(*gp);
+    *gp = NULL;
     int broke = 1;
     if (!cc_graph_begin()) return cc_lost() ? 0 : hy4u_layer(ch, m, l, pending, S);
     const int ok = hy4u_layer(ch, m, l, pending, S);
     void *g = cc_graph_end(&broke);
-    if (g && ok) { u->graph = g; u->gkey = key; ch->captures++; return cc_graph_launch(g); }
+    if (g && ok) { *gp = g; *kp = k2; ch->captures++; return cc_graph_launch(g); }
     cc_graph_free(g);
     if (!g && !broke) return 0;
     fprintf(stderr, "[CUDA] hy4 chain: layer %d's frame did not capture; the ops one by one from here on\n", l);
     ch->graphs = 0;
-    for (int i = 0; i < m->c.n_layers; i++) { cc_graph_free(ch->L[i].graph); ch->L[i].graph = NULL; }
+    for (int i = 0; i < m->c.n_layers; i++) {
+        cc_graph_free(ch->L[i].graph); ch->L[i].graph = NULL;
+        for (int r = 0; r <= HY4U_GRAPH_ROWS; r++) { cc_graph_free(ch->L[i].graph_n[r]); ch->L[i].graph_n[r] = NULL; }
+    }
     return hy4u_layer(ch, m, l, pending, S);
 }
 
@@ -953,12 +1021,17 @@ static void hy4u_dm_alone(Hy4U *ch, Model *m) {
     const int E = c->n_routed;
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_HY4_ALONE"); on = !(e && *e == '0'); }
+    int every = m->xt_on;
     for (int l = 0; l < c->n_layers; l++) {
-        int all = on && m->xt_on && ch->dm_on[l] && !m->layers[l].is_dense;
+        int all = m->xt_on && ch->dm_on[l] && !m->layers[l].is_dense;
         for (int e = 0; all && e < E; e++) all = ch->dm_res[(size_t)l * E + e];
-        ch->dm_all[l] = (unsigned char)all;
+        if (!m->layers[l].is_dense && !all) every = 0;
+        ch->dm_all[l] = (unsigned char)(all && on);
     }
+    ch->all_res = every;
 }
+/* every routed expert on the card at the last step (a drafter's verify then brings no host trip) */
+static int hy4u_all_resident(void) { return g_hy4u && g_hy4u->ok && g_hy4u->all_res; }
 static void hy4u_dm_books(Hy4U *ch, Model *m, int S) {
     const Cfg *c = &m->c;
     hy4u_dm_share_clear(ch);
@@ -1008,6 +1081,8 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
     if (!hy4u_setup(m)) return 0;
     Hy4U *ch = g_hy4u;
     if (S < 1 || S > ch->rows) return 0;
+    if (ch->dfw > 1 && m->dfly_from >= 0 && S - m->dfly_from > ch->dfw) return 0;
+    ch->hr0 = ch->dfw > 1 && m->dfly_from >= 0 ? m->dfly_from : S - 1;
     const Cfg *c = &m->c;
     const int L = c->n_layers, D = c->dim, H = c->hc_mult, KR = c->kv_lora + c->qk_rope, ID = c->idx_head_dim;
     const int kp = c->idx_kpool, KA = c->n_activated, lat = c->routed_latent, pos0 = m->pos;
@@ -1060,6 +1135,9 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         const Layer *ly = &m->layers[l];
         ok = hy4u_frame(ch, m, l, pending, S);
         pending = -1;
+        /* a step of more rows runs its frames op by op: the Engram rows read now, not after the last layer, or the
+         * launches queued behind the device's wait for them fill the queue and hold the host that owes them */
+        if (ok && ch->eng_due && (S > 1 || !ch->graphs)) ok = hy4u_go(ch, m, S, st, 0) && cc_begin();
         if (!ok || ly->is_dense) continue;
         if (hy4u_dm_layer_on(ch, l) && ch->dm_all[l]) {   /* the device's alone: recorded on, no host trip */
             if (serve >= 0) {
@@ -1111,11 +1189,13 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
         pending = l;
     }
     if (ok && pending >= 0) ok = hy4u_join(ch, m, pending, S);
-    if (ok && logits_out) {
-        const CcHy4Hc hp = {1, H, D, 1, (S - 1) * H * D, H * D, ch->head_fn, ch->head_sc, ch->head_b, 0, D, 0, ch->onorm,
+    const int nh = S - ch->hr0, want_dfly = ch->dfw > 1 && m->dfly_from >= 0;   /* the rows with a head */
+    if (ok && (logits_out || want_dfly)) {
+        const CcHy4Hc hp = {nh, H, D, 1, ch->hr0 * H * D, H * D, ch->head_fn, ch->head_sc, ch->head_b, 0, D, 0, ch->onorm,
                             c->rms_norm_eps, c->hc_eps, c->hc_magnitude, c->rms_norm_eps};
-        ok = cc_hy4_hc(ch->xs, ch->prm, ch->nrm, NULL, ch->hcp, &hp) && cc_matmul(hy4u_t(&m->lm_head), ch->nrm, 0, ch->lgt, 0, 1) &&
-             cc_copy(ch->dn_logits, 0, ch->lgt, 0, (size_t)c->vocab);
+        ok = cc_hy4_hc(ch->xs, ch->prm, ch->nrm, NULL, ch->hcp, &hp) && cc_matmul(hy4u_t(&m->lm_head), ch->nrm, 0, ch->lgt, 0, nh) &&
+             cc_copy(ch->dn_logits, 0, ch->lgt, 0, (size_t)nh * c->vocab) &&
+             (!want_dfly || cc_copy(ch->dn_hid, 0, ch->nrm, 0, (size_t)nh * D));
     }
     tl = now_s();
     if (ok && serve >= 0) ok = hy4u_go(ch, m, S, st, 0) && hy4u_dm_serve(ch, m, serve, S) && cc_begin();
@@ -1144,7 +1224,20 @@ static int hy4u_forward(Model *m, int S, float *logits_out) {
             }
         }
     }
-    if (logits_out) memcpy(logits_out, cc_ptr(ch->dn_logits), (size_t)c->vocab * sizeof(float));
+    if (logits_out) memcpy(logits_out, (const float *)cc_ptr(ch->dn_logits) + (size_t)(nh - 1) * c->vocab, (size_t)c->vocab * sizeof(float));
+    if (want_dfly) {   /* the drafter's rows from dfly_from: hidden states (after the output norm), logits, the choices */
+        memcpy(m->dfly_hidden, cc_ptr(ch->dn_hid), (size_t)nh * D * sizeof(float));
+        if (ch->hr0 == 0) memcpy(m->dfly_logits, cc_ptr(ch->dn_logits), (size_t)nh * c->vocab * sizeof(float));
+        const int nl = m->dfly->cfg.n_layer, *sel = (const int *)cc_ptr(ch->dn_sel);
+        for (int di = 0; di < nl; di++)
+            for (int r = 0; r < nh; r++) {
+                const int *li = sel + ((size_t)di * ch->dfw + r) * (ch->lcap + 1);
+                const int cnt = li[0] < 0 ? 0 : li[0], n = cnt < m->att_cap ? cnt : m->att_cap;
+                memcpy(m->dfly_sel + ((size_t)di * HY4_DFLY_W + r) * (size_t)m->att_cap, li + 1 + (cnt - n), (size_t)n * sizeof(int));
+                m->dfly_sel_n[(size_t)di * HY4_DFLY_W + r] = n;
+            }
+        m->dfly_dev = 1;
+    }
     ch->valid = pos0 + S;
     ch->pooled = (pos0 + S) / kp;
     ch->steps++;
@@ -1161,6 +1254,257 @@ lost:
     fprintf(stderr, "[CUDA] hy4 chain: a frame failed at position %d: the CPU's layers from here on\n", pos0);
     g_hy4u_off = 1;
     return 0;
+}
+/* the drafter's weights and buffers on the card, at its first round: 1, or 0 (the host's rounds from then on) */
+/* a drafter's Q8_0 matrix to IQ4_NL for the card, as the CUDA engines of GGUF files load it: 18 bytes a block of 32 in
+ * place of 34, so a round reads about half the weights. Each block's codes the nearest of the 16 levels to its int8
+ * weights (those scaled to the level 127 first when the block's largest is not 127), the scale the least squares'
+ * (sum q c / sum c^2 times the Q8_0 scale); the rank-128 correction's down and out stay Q8_0 */
+static const signed char hy4u_nl_lv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static unsigned char hy4u_nl_near(float v) {
+    int best = 0;
+    float bd = fabsf(v - (float)hy4u_nl_lv[0]);
+    for (int k = 1; k < 16; k++) { const float dd = fabsf(v - (float)hy4u_nl_lv[k]); if (dd < bd) { bd = dd; best = k; } }
+    return (unsigned char)best;
+}
+static void hy4u_q8_to_nl(const unsigned char *src, unsigned char *dst, size_t nb) {
+    unsigned char lut[512];   /* the nearest level to (i - 256) / 2: exact for a block whose peak is 127 */
+    for (int i = 0; i < 512; i++) lut[i] = hy4u_nl_near((float)(i - 256) * 0.5f);
+    #pragma omp parallel for schedule(static)
+    for (long b = 0; b < (long)nb; b++) {
+        const unsigned char *s = src + (size_t)b * 34;
+        unsigned char *o = dst + (size_t)b * 18;
+        const uint16_t dh = (uint16_t)(s[0] | (s[1] << 8));
+        const signed char *q = (const signed char *)(s + 2);
+        int lo = 0, hi = 0;
+        for (int i = 0; i < 32; i++) { if (q[i] < lo) lo = q[i]; if (q[i] > hi) hi = q[i]; }
+        const int mx = hi > -lo ? hi : -lo;
+        const float d = gq_f16(dh);
+        if (!(dh & 0x7FFF) || mx == 0 || !isfinite(d)) { memset(o, 0, 18); continue; }
+        /* the peak to the level -127 (the table's widest): the sign flips where the peak is positive */
+        const int qmax = hi >= -lo ? hi : lo;
+        const float sc = -127.0f / (float)qmax;
+        long num = 0, den = 0;
+        for (int j = 0; j < 16; j++) {
+            const int i0 = (int)lrintf((float)q[j] * sc * 2.0f) + 256, i1 = (int)lrintf((float)q[j + 16] * sc * 2.0f) + 256;
+            const unsigned char k0 = lut[i0 < 0 ? 0 : i0 > 511 ? 511 : i0], k1 = lut[i1 < 0 ? 0 : i1 > 511 ? 511 : i1];
+            o[2 + j] = (unsigned char)(k0 | (k1 << 4));
+            num += (long)q[j] * hy4u_nl_lv[k0] + (long)q[j + 16] * hy4u_nl_lv[k1];
+            den += (long)hy4u_nl_lv[k0] * hy4u_nl_lv[k0] + (long)hy4u_nl_lv[k1] * hy4u_nl_lv[k1];
+        }
+        const uint16_t h = hy4_f32_f16(d * (den > 0 ? (float)num / (float)den : 0.0f));
+        o[0] = (unsigned char)(h & 0xFF); o[1] = (unsigned char)(h >> 8);
+    }
+}
+static ColiCudaTensor *hy4u_dt_as(const Hy4DflyMat *w, int dev, int slim) {
+    ColiCudaTensor *t = NULL;
+    if (!w->data) return NULL;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_DFLY_SLIM"); on = !(e && *e == '0'); }
+    if (slim && on && w->type == GQ_Q8_0 && w->ne[0] % 32 == 0) {
+        const size_t nb = (size_t)w->ne[0] / 32 * (size_t)w->ne[1];
+        unsigned char *buf = (unsigned char *)malloc(nb * 18);
+        if (buf) {
+            hy4u_q8_to_nl((const unsigned char *)w->data, buf, nb);
+            const int r = coli_cuda_tensor_upload_g(&t, buf, NULL, 100 + GQ_IQ4_NL, (int)w->ne[0], (int)w->ne[1], dev, 0);
+            free(buf);
+            if (r) return t;
+            t = NULL;
+        }
+    }
+    const int fmt = w->type == GQ_F32 ? 0 : w->type == GQ_BF16 ? 9 : 100 + w->type;
+    return coli_cuda_tensor_upload_g(&t, w->data, NULL, fmt, (int)w->ne[0], (int)w->ne[1], dev, 0) ? t : NULL;
+}
+static ColiCudaTensor *hy4u_dt(const Hy4DflyMat *w, int dev) { return hy4u_dt_as(w, dev, 1); }
+static int dl0_bad(const Hy4DflyModel *d, int H, int K, int Q, int V) {   /* wk_b [Q, K, H], wv_b [K, V, H] */
+    const Hy4DflyLayer *l = &d->layers[0];
+    return l->wk_b.ne[0] != Q || l->wk_b.ne[1] != K || l->wk_b.ne[2] != H || l->wv_b.ne[0] != K || l->wv_b.ne[1] != V || l->wv_b.ne[2] != H;
+}
+static int hy4u_dd_up(Hy4U *ch, Model *m) {
+    Hy4UDraft *dd = ch->dd;
+    if (dd->ok) return dd->ok > 0;
+    dd->ok = -1;
+    const Hy4DflyModel *d = m->dfly;
+    const Hy4DflyConfig *dc = &d->cfg;
+    const Cfg *c = &m->c;
+    const int D = c->dim, H = dc->n_head, Q = dc->n_nope, R = dc->n_rot, K = dc->n_lora_kv, V = dc->n_embd_head_v_mla, KR = K + R;
+    const int W = HY4_DFLY_W, F = dc->n_ff, C = dc->hidden_correction_length, RL = dc->lc_rank, VO = c->vocab, dev = m->cu_dev;
+    if (!ch->q8 || Q != c->qk_nope || R != c->qk_rope || K != c->kv_lora || V != c->v_dim || Q % 32 || K % 32 ||
+        dc->n_embd_head_k_mla != c->qk_dim || !m->lm_head.cu) return 0;
+    for (int i = 0; i < dc->n_layer; i++) if (m->layers[dc->target_kv_layers[i]].n_head != H) return 0;
+    int ok = 1;
+    const char *why = "a layer's matrices";
+    if (dl0_bad(d, H, K, Q, V)) return 0;
+    float *row = (float *)malloc((size_t)(K > Q ? K : Q) * sizeof(float));
+    const size_t wb = (size_t)H * K * (Q / 32) * 34 + (size_t)H * V * (K / 32) * 34;
+    uint8_t *w = (uint8_t *)malloc(wb);
+    ok = row && w;
+    for (int i = 0; ok && i < dc->n_layer; i++) {
+        const Hy4DflyLayer *dl = &d->layers[i];
+        Hy4UDLayer *u = &dd->L[i];
+        u->wq_a = hy4u_dt(&dl->wq_a, dev); u->wq_b = hy4u_dt(&dl->wq_b, dev); u->wkv = hy4u_dt(&dl->wkv_a_mqa, dev);
+        u->gate = hy4u_dt(&dl->wqkv_gate, dev); u->wo = hy4u_dt(&dl->wo, dev);
+        u->fg = hy4u_dt(&dl->ffn_gate, dev); u->fu = hy4u_dt(&dl->ffn_up, dev); u->fd = hy4u_dt(&dl->ffn_down, dev);
+        ok = u->wq_a && u->wq_b && u->wkv && u->gate && u->wo && u->fg && u->fu && u->fd;
+        /* wk_b as [H][K] rows of Q, wv_b as [H][V] rows of K, Q8_0 blocks of 34 bytes (hy4_cu_q8_init's layout) */
+        uint8_t *wk = w, *wv = w + (size_t)H * K * (Q / 32) * 34;
+        for (int h = 0; ok && h < H; h++) {
+            for (int k = 0; ok && k < K; k++) {
+                ok = gq_dequant_row(dl->wk_b.type, dl->wk_b.data + ((size_t)h * K + k) * (size_t)gq_row_bytes(dl->wk_b.type, Q), row, Q) == 0;
+                hy4_q8_blk(row, Q, wk + ((size_t)h * K + k) * (Q / 32) * 34);
+            }
+            for (int v = 0; ok && v < V; v++) {
+                ok = gq_dequant_row(dl->wv_b.type, dl->wv_b.data + ((size_t)h * V + v) * (size_t)gq_row_bytes(dl->wv_b.type, K), row, K) == 0;
+                hy4_q8_blk(row, K, wv + ((size_t)h * V + v) * (K / 32) * 34);
+            }
+        }
+        u->wq8 = ok ? coli_cuda_pipe_alloc(dev, wb) : NULL;
+        u->sinks = ok ? (float *)coli_cuda_pipe_alloc(dev, (size_t)H * sizeof(float)) : NULL;
+        ok = u->wq8 && u->sinks && coli_cuda_pipe_upload(dev, u->wq8, w, wb) &&
+             coli_cuda_pipe_upload(dev, u->sinks, dl->attn_sinks, (size_t)H * sizeof(float));
+    }
+    free(w); free(row);
+    dd->lcap = ch->lcap + W;
+    dd->l_row = dd->lcap + 1;
+    const CcHy4Attn ap = {W, W, H, Q, R, V, K, 0, 0, dd->lcap, dd->l_row, 0, 0, 0, 0, 0.f};
+    if (ok) {
+        why = "the fusion's or the correction's matrices, or a buffer";
+        dd->eh = hy4u_dt(&d->dfly_fusion_eh, dev); dd->cg = hy4u_dt(&d->dfly_correction_gate, dev);
+        dd->cu = hy4u_dt(&d->dfly_correction_up, dev); dd->cd = hy4u_dt_as(&d->dfly_correction_down, dev, 0);
+        dd->co = hy4u_dt_as(&d->dfly_lc_out, dev, 0);
+        ok = dd->eh && dd->cg && dd->cu && dd->cd && dd->co &&
+             hy4u_res(&dd->x, (size_t)W * D, CC_DEV) && hy4u_res(&dd->u, (size_t)W * D, CC_DEV) &&
+             hy4u_res(&dd->qa, (size_t)W * dc->n_lora_q, CC_DEV) && hy4u_res(&dd->q, (size_t)W * H * (Q + R), CC_DEV) &&
+             hy4u_res(&dd->kva, (size_t)W * KR, CC_DEV) && hy4u_res(&dd->att, (size_t)W * H * V, CC_DEV) &&
+             hy4u_res(&dd->gt, (size_t)W * H * V, CC_DEV) && hy4u_res(&dd->br, (size_t)W * D, CC_DEV) &&
+             hy4u_res(&dd->fg, (size_t)W * F, CC_DEV) && hy4u_res(&dd->fu, (size_t)W * F, CC_DEV) && hy4u_res(&dd->fh, (size_t)W * F, CC_DEV) &&
+             hy4u_res(&dd->hd, (size_t)W * D, CC_DEV) && hy4u_res(&dd->lg, (size_t)W * VO, CC_DEV) &&
+             hy4u_res(&dd->fin, (size_t)2 * D, CC_UP) && hy4u_res(&dd->dl, D, CC_DEV) && hy4u_res(&dd->cin, (size_t)2 * D, CC_UP) &&
+             hy4u_res(&dd->cgs, C, CC_DEV) && hy4u_res(&dd->cus, C, CC_DEV) && hy4u_res(&dd->lc, RL, CC_DEV) &&
+             hy4u_res(&dd->lo, VO, CC_DEV) && hy4u_res(&dd->scr, cc_hy4_attq_floats(&ap), CC_DEV) &&
+             hy4u_res(&dd->hd_dn, (size_t)W * D, CC_DOWN) && hy4u_res(&dd->lc_dn, RL, CC_DOWN) && hy4u_res(&dd->lo_dn, VO, CC_DOWN);
+        for (int i = 0; ok && i < dc->n_layer; i++) ok = hy4u_res(&dd->L[i].list, (size_t)W * dd->l_row, CC_UP);
+    }
+    dd->emask = (float *)malloc((size_t)D * sizeof(float)); dd->h = (float *)malloc((size_t)W * D * sizeof(float));
+    dd->cinh = (float *)malloc((size_t)2 * D * sizeof(float)); dd->e = (float *)malloc((size_t)D * sizeof(float));
+    dd->lh = (int *)malloc((size_t)W * dd->l_row * sizeof(int)); dd->xh = (float *)malloc((size_t)W * D * sizeof(float));
+    ok = ok && dd->emask && dd->h && dd->cinh && dd->e && dd->lh && dd->xh && cc_finish();
+    if (ok) mat_get_row(dd->emask, &m->tok_embd, dc->mask_token_id);
+    dd->ok = ok ? 1 : -1;
+    if (ok) fprintf(stderr, "[CUDA] hy4 chain: the DFly drafter's rounds on the card\n");
+    else fprintf(stderr, "[CUDA] hy4 chain: the DFly drafter's rounds on the host (%s did not go up)\n", why);
+    return ok;
+}
+/* A round on the chain: drafts after `last` (at m->pos) from the verify row `row`'s hidden state and choices, as
+ * hy4_dfly_draft_with_ctx's schema v2 computes them. How many (0..k), or -1: the host's round. */
+static int hy4u_draft(Model *m, int last, int row, int k, int32_t *out, float *conf) {
+    Hy4U *ch = g_hy4u;
+    if (!ch || !ch->ok || ch->failed || !ch->dd || !hy4u_dd_up(ch, m)) return -1;
+    Hy4UDraft *dd = ch->dd;
+    const Hy4DflyModel *d = m->dfly;
+    const Hy4DflyConfig *dc = &d->cfg;
+    const Cfg *c = &m->c;
+    const int D = c->dim, H = dc->n_head, Q = dc->n_nope, R = dc->n_rot, K = dc->n_lora_kv, V = dc->n_embd_head_v_mla, KR = K + R;
+    const int F = dc->n_ff, C = dc->hidden_correction_length, RL = dc->lc_rank, VO = c->vocab, QL = dc->n_lora_q;
+    const float eps = dc->norm_rms_eps;
+    if (k > dc->lc_slots) k = dc->lc_slots;
+    if (k < 1 || k > HY4_DFLY_W - 1) return 0;
+    const int W = k, a = m->pos, f = ch->fsp, s1 = c->mrope[1], s2 = c->mrope[2];
+    const double t0 = now_s();
+    /* the step state: the block's positions (text: the next rope position on all three axes) */
+    int *st = ch->hst;
+    memset(st, 0, ((size_t)CC_HY4_ST_ROW + 4 * (size_t)W) * sizeof(int));
+    st[CC_HY4_ST_POS0] = a; st[1] = W;
+    for (int j = 0; j < W; j++) { int *r = st + CC_HY4_ST_ROW + 4 * j; r[0] = r[1] = r[2] = m->rnext + j; }
+    /* the rows: the anchor's embedding and the mask's; the fusion's input [enorm(e0); hnorm(h)] */
+    float *x = dd->xh, *fin = (float *)cc_ptr(dd->fin);
+    mat_get_row(x, &m->tok_embd, last);
+    for (int j = 1; j < W; j++) memcpy(x + (size_t)j * D, dd->emask, (size_t)D * sizeof(float));
+    hy4_dfly_rms_norm(fin, x, d->dfly_fusion_enorm, D, eps);
+    hy4_dfly_rms_norm(fin + D, m->dfly_hidden + (size_t)row * D, d->dfly_fusion_hnorm, D, eps);
+    memcpy(dd->e, x, (size_t)D * sizeof(float));
+    /* each layer's list: the target layer's choice for the row before the anchor, then the block's rows */
+    int ok = cc_begin() && cc_write(ch->st, 0, st, ((size_t)CC_HY4_ST_ROW + 4 * (size_t)W) * sizeof(int)) &&
+             cc_write(dd->x, 0, x, (size_t)W * D * sizeof(float));
+    for (int i = 0; ok && i < dc->n_layer; i++) {
+        const int n = m->dfly_sel_n[(size_t)i * HY4_DFLY_W + row], *pl = m->dfly_sel + ((size_t)i * HY4_DFLY_W + row) * (size_t)m->att_cap;
+        int *lh = (int *)cc_ptr(dd->L[i].list);
+        for (int j = 0; j < W; j++) {
+            int *li = lh + (size_t)j * dd->l_row;
+            li[0] = n + j + 1;
+            memcpy(li + 1, pl, (size_t)n * sizeof(int));
+            for (int t = 0; t <= j; t++) li[1 + n + t] = a + t;
+        }
+    }
+    ok = ok && cc_matmul(dd->eh, dd->fin, 0, dd->dl, 0, 1);
+    for (int j = 0; ok && j < W && j < 3; j++) {   /* fuse012: x[j] += delta * gate_j */
+        const CcEw ga = {CC_EW_GATE_ADD, D, D, 0, 0, 0, j * D, j * D, 0, 0, dd->g[j], 1.f};
+        ok = cc_ew(dd->x, dd->x, dd->dl, NULL, ch->prm, &ga);
+    }
+    const CcEw add = {CC_EW_ADD, W * D, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    const CcEw sg = {CC_EW_SIGMUL, W * H * V, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    const CcEw sw = {CC_EW_SWIGLU, W * F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    for (int i = 0; ok && i < dc->n_layer; i++) {
+        const Hy4UDLayer *u = &dd->L[i];
+        const Layer *ty = &m->layers[dc->target_kv_layers[i]];
+        const CcHy4Kv kv = {W, K, R, 0, 0, KR, u->kn, f, s1, s2, 0, 0, KR, eps};
+        const CcHy4Rope qr = {W, H, 0, 0, H * (Q + R), Q + R, Q, R, f, s1, s2};
+        const CcHy4Attn ap = {W, W, H, Q, R, V, K, 0, 0, dd->lcap, dd->l_row, 0, H * (Q + R), 0, H * V, 1.0f / sqrtf((float)dc->n_embd_head_k_mla)};
+        ok = cc_copy(dd->u, 0, dd->x, 0, (size_t)W * D) && hy4u_norm(ch, dd->u, u->an, W, D, eps) &&
+             cc_matmul(u->wq_a, dd->u, 0, dd->qa, 0, W) && hy4u_norm(ch, dd->qa, u->qn, W, QL, eps) &&
+             cc_matmul(u->wq_b, dd->qa, 0, dd->q, 0, W) && cc_matmul(u->wkv, dd->u, 0, dd->kva, 0, W) &&
+             cc_hy4_kvq(dd->kva, ch->prm, ch->st, ty->cu_kq, ty->cu_kpe, NULL, NULL, &kv) && cc_hy4_rope(dd->q, ch->prm, ch->st, &qr) &&
+             cc_hy4_attq(dd->q, u->wq8, ty->cu_kq, ty->cu_kpe, NULL, u->sinks, ch->st, u->list, dd->scr, dd->att, &ap) &&
+             cc_matmul(u->gate, dd->u, 0, dd->gt, 0, W) && cc_ew(dd->att, dd->att, dd->gt, NULL, NULL, &sg) &&
+             cc_matmul(u->wo, dd->att, 0, dd->br, 0, W) && hy4u_norm(ch, dd->br, u->apn, W, D, eps) &&
+             cc_ew(dd->x, dd->x, dd->br, NULL, NULL, &add) &&
+             cc_copy(dd->u, 0, dd->x, 0, (size_t)W * D) && hy4u_norm(ch, dd->u, u->fn, W, D, eps) &&
+             cc_matmul(u->fg, dd->u, 0, dd->fg, 0, W) && cc_matmul(u->fu, dd->u, 0, dd->fu, 0, W) &&
+             cc_ew(dd->fh, dd->fg, dd->fu, NULL, NULL, &sw) && cc_matmul(u->fd, dd->fh, 0, dd->br, 0, W) &&
+             cc_ew(dd->x, dd->x, dd->br, NULL, NULL, &add);
+    }
+    ok = ok && cc_copy(dd->hd, 0, dd->x, 0, (size_t)W * D) && hy4u_norm(ch, dd->hd, dd->onorm, W, D, eps) &&
+         cc_matmul(hy4u_t(&m->lm_head), dd->hd, 0, dd->lg, 0, W) && cc_copy(dd->hd_dn, 0, dd->hd, 0, (size_t)W * D) && cc_submit(1);
+    if (ok) memcpy(dd->h, cc_ptr(dd->hd_dn), (size_t)W * D * sizeof(float));
+    /* each slot in turn: its correction reads the draft before it */
+    int nd = 0;
+    const CcEw swc = {CC_EW_SWIGLU, C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    for (int j = 0; ok && j < k; j++) {
+        const float *hj = dd->h + (size_t)j * D;
+        float *cin = (float *)cc_ptr(dd->cin);
+        hy4_dfly_rms_norm(cin, hj, d->dfly_correction_hnorm, D, eps);
+        hy4_dfly_rms_norm(cin + D, dd->e, d->dfly_correction_enorm, D, eps);
+        const float sc = d->dfly_lc_scale[j < dc->lc_slots ? j : dc->lc_slots - 1];
+        const CcEw scl = {CC_EW_SCALE, RL, 0, 0, 0, 0, 0, 0, 0, 0, 0, sc};
+        const CcEw al = {CC_EW_ADD, VO, 0, 0, 0, 0, 0, 0, (int)((size_t)j * VO), 0, 0, 1.f};
+        ok = cc_begin() && cc_matmul(dd->cg, dd->cin, 0, dd->cgs, 0, 1) && cc_matmul(dd->cu, dd->cin, 0, dd->cus, 0, 1) &&
+             cc_ew(dd->cgs, dd->cgs, dd->cus, NULL, NULL, &swc) && cc_matmul(dd->cd, dd->cgs, 0, dd->lc, 0, 1) &&
+             cc_ew(dd->lc, dd->lc, NULL, NULL, NULL, &scl) && cc_matmul(dd->co, dd->lc, 0, dd->lo, 0, 1) &&
+             cc_ew(dd->lo, dd->lo, dd->lg, NULL, NULL, &al) && cc_copy(dd->lo_dn, 0, dd->lo, 0, (size_t)VO) &&
+             cc_copy(dd->lc_dn, 0, dd->lc, 0, (size_t)RL) && cc_submit(1);
+        if (!ok) break;
+        const float *lg = (const float *)cc_ptr(dd->lo_dn), *lc = (const float *)cc_ptr(dd->lc_dn);
+        if (conf) {
+            double acc = (double)d->dfly_confidence_b;
+            for (int i = 0; i < D; i++) acc += (double)d->dfly_confidence[i] * (double)hj[i];
+            if (dc->conf_dim > D) for (int i = 0; i < RL; i++) acc += (double)d->dfly_confidence[D + i] * (double)lc[i];
+            conf[j] = hy4_dfly_sigmoidf((float)acc);
+        }
+        int finite = 1;
+        const int32_t tok = hy4_dfly_argmax_f32(lg, VO, &finite);
+        if (!finite || tok < 0 || tok >= VO) break;
+        out[nd++] = tok;
+        if (j + 1 < k) mat_get_row(dd->e, &m->tok_embd, tok);
+    }
+    if (!ok) {
+        cc_finish();
+        fprintf(stderr, "[CUDA] hy4 chain: a DFly round failed on the card; the host's rounds from here on\n");
+        dd->ok = -1;
+        return -1;
+    }
+    dd->ms += (now_s() - t0) * 1e3;
+    dd->rounds++;
+    return nd;
 }
 static void hy4u_release(Model *m) {
     if (!g_hy4u) return;
