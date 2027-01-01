@@ -177,8 +177,8 @@ static void back(void) {
     drafter(&d, WIN);
     CHECK(df_reserve(&d, 64, CTX), "reserve");
     forward(&d, fed, 0, 2000, 64);
-    const int far = DF_RING_ROWS - WIN - DF_MAX_B;
-    CHECK(draft(&d, 2000 - far) && df_first(&d, 2000 - far) == 2001 - far - WIN, "no whole window %d positions back", far);
+    const int room = DF_RING_ROWS - WIN - DF_MAX_B;
+    CHECK(draft(&d, 2000 - room) && df_first(&d, 2000 - room) == 2001 - room - WIN, "no whole window %d positions back", room);
     CHECK(!df_ready(&d, 1000), "a block over rows the ring lost");
     CHECK(!df_rows_save(&d, g_tok, 1000, &r) && !r.k, "saved rows the ring lost");
     CHECK(df_rows_save(&d, g_tok, 1700, &r), "save an earlier prefix"); df_rows_free(&r);

@@ -293,7 +293,7 @@ static void t_df_capture(void) {
 static void t_df_rows(void) {
     const int was_up=fake_chain_up;fcc_init(0);
     DfDrafter *d=&g_q38_df;memset(d,0,sizeof *d);
-    d->on=1;d->L=2;d->KV=2;d->hd=4;d->cap=8;
+    d->on=1;d->L=2;d->KV=2;d->hd=4;d->cap=d->ctx=8;
     const int cells=d->L*d->KV*d->cap*d->hd;
     d->kc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);d->vc=fcc_buf((size_t)cells*sizeof(float),CC_DEV);
     float *k=cc_ptr(d->kc),*v=cc_ptr(d->vc);
