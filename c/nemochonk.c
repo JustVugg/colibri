@@ -52,6 +52,7 @@
 #define NC_GPU_LIBNAME "libnemochonk_gpu.so"
 #endif
 static NcGpu g_gpu;
+static char g_gpu_path[4096];   /* the library's, as loaded */
 static int nc_gpu_load(void) {
     char path[4096] = "";
     const char *env = getenv("NC_GPU_LIB");
@@ -99,7 +100,7 @@ static int nc_gpu_load(void) {
         fprintf(stderr, "nemochonk: no GPU library at %s%s\n", path, h ? " (not this engine's)" : "");
         return 0;
     }
-    fprintf(stderr, "nemochonk: the GPU path from %s\n", path);
+    fprintf(stderr, "nemochonk: the GPU path from %s\n", path); memcpy(g_gpu_path, path, sizeof path);
     return 1;
 }
 #define nc_cuda_init(...) g_gpu.init(__VA_ARGS__)
@@ -1065,6 +1066,153 @@ static int nc_ps_take(const int *ids, int n, int held, int same) {
     free(parts);
     return P;
 }
+/* ---- NC_PREFIX_DISK=1 (off by default): a system prompt's checkpoint on disk too. The store goes with the process, so the
+ * first request after a start reads its whole system prompt again. Where a new conversation's system prompt ends, its rows
+ * and state also go to NC_PREFIX_DIR (<model>/.coli_ckpt, as qwen38.c's) as nc_<identity>_<ids>.bin, on a thread of their
+ * own, written aside then renamed; a request the slot and the store have less of looks for its own by that name. Only
+ * what stands before the first [INST] is written, never a conversation. The identity: the weights' files and params.json by
+ * size and time, this program and its GPU library, the row layout and every NC_ variable, since most change a kernel and so
+ * the last bits. A file is read and summed whole before the state is touched; a bad one is deleted. NC_PREFIX_DISK_MB
+ * (4096) caps the engine's files there, the last used kept. ---- */
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <utime.h>
+#include "own_file.h"   /* the directory comes with a downloaded model */
+#ifdef _WIN32
+#include <direct.h>
+#define nc_pd_mkdir(p) _mkdir(p)
+#define NC_ENVIRON _environ
+#else
+#define nc_pd_mkdir(p) mkdir((p), 0700)
+extern char **environ;
+#define NC_ENVIRON environ
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+typedef struct { char magic[8]; uint64_t id, rows, state, sum; int32_t P, np; } NcPdHead;
+typedef struct { char *buf; size_t n; char path[1100]; } NcPdJob;
+static const char *g_dir;   /* the model's directory */
+static char g_pd[1024]; static uint64_t g_pd_id; static int g_pd_on = -1, g_pd_busy; static pthread_t g_pd_th;
+static uint64_t nc_pd_sum(const void *p, size_t n, uint64_t h) {
+    const uint8_t *b = p; uint64_t v;
+    for (; n >= 8; n -= 8, b += 8) { memcpy(&v, b, 8); h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; n; n--, b++) { h = (h ^ *b) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    return h;
+}
+static uint64_t nc_pd_stamp(const char *path, uint64_t h) {
+    struct stat st; int64_t v[2] = {-1, -1};
+    if (!stat(path, &st)) { v[0] = (int64_t)st.st_size; v[1] = (int64_t)st.st_mtime; }
+    return nc_pd_sum(v, sizeof v, h);
+}
+static double nc_pd_cap(void) { const char *e = getenv("NC_PREFIX_DISK_MB"); return (e && *e ? atof(e) : 4096.0) * 1048576.0; }
+static int nc_pd_ready(const ColiPsPart *parts, int np) {   /* the directory and the identity, once a serve */
+    if (g_pd_on >= 0) return g_pd_on;
+    g_pd_on = 0;
+    const char *e = getenv("NC_PREFIX_DISK"), *d = getenv("NC_PREFIX_DIR");
+    if (!e || atoi(e) < 1 || !g_ps.on) return 0;
+    if (d && *d) snprintf(g_pd, sizeof g_pd, "%s", d);
+    else if (g_dir) snprintf(g_pd, sizeof g_pd, "%s/.coli_ckpt", g_dir);
+    else return 0;
+    if (coli_own_is_link(g_pd)) { fprintf(stderr, "[PREFIX] disk: %s is a link, not the engine's directory: nothing kept there\n", g_pd); return 0; }
+    char p[4200]; uint64_t h = nc_pd_sum("NCPREF1", 8, 0x51ed270b0f7a5e3dull), vars = 0;
+    h = nc_pd_sum(__DATE__ " " __TIME__, sizeof(__DATE__ " " __TIME__), h);
+    for (int f = 0; f < g_S.nfd; f++) h = nc_pd_stamp(g_S.paths[f], h);
+    if (g_dir) { snprintf(p, sizeof p, "%s/params.json", g_dir); h = nc_pd_stamp(p, h); }
+#ifdef _WIN32
+    { const DWORD n = GetModuleFileNameA(NULL, p, sizeof p); if (n && n < sizeof p) h = nc_pd_stamp(p, h); }
+#elif defined(__APPLE__)
+    { uint32_t n = sizeof p; if (!_NSGetExecutablePath(p, &n)) h = nc_pd_stamp(p, h); }
+#else
+    h = nc_pd_stamp("/proc/self/exe", h);
+#endif
+#ifdef NC_GPU_DLL
+    if (g_ps_cuda) h = nc_pd_stamp(g_gpu_path, h);
+#endif
+    h = nc_pd_sum(&g_ps_cuda, sizeof g_ps_cuda, h);
+    for (int i = 0; i < np; i++) { const uint64_t v = parts[i].row; h = nc_pd_sum(&v, 8, h); }
+    for (char **v = NC_ENVIRON; v && *v; v++) if (!strncmp(*v, "NC_", 3) && strncmp(*v, "NC_PREFIX_", 10)) vars += nc_pd_sum(*v, strlen(*v), 1);
+    g_pd_id = nc_pd_sum(&vars, 8, h);
+    return g_pd_on = 1;
+}
+/* where the system prompt ends: the first [INST], a block in at least; 0 none */
+static int nc_pd_system(const int *ids, int n) {
+    for (int p = 1; p < n; p++) if (ids[p] == 3 || ids[p] == 4) return ids[p] == 3 && p >= g_ps.B ? p : 0;
+    return 0;
+}
+static void nc_pd_path(char *out, size_t n, const int *ids, int P) {
+    snprintf(out, n, "%s/nc_%016llx_%016llx.bin", g_pd, (unsigned long long)g_pd_id, (unsigned long long)nc_pd_sum(ids, (size_t)P * 4, g_pd_id));
+}
+typedef struct { time_t used; double bytes; char path[1100]; } NcPdFile;
+static int nc_pd_older(const void *a, const void *b) { const time_t x = ((const NcPdFile *)a)->used, y = ((const NcPdFile *)b)->used; return (x > y) - (x < y); }
+static void nc_pd_trim(const char *keep) {   /* this engine's files, those a stopped write left included, under the cap */
+    DIR *d = opendir(g_pd); if (!d) return;
+    NcPdFile *f = NULL; int n = 0, room = 0; double all = 0; struct stat st; char p[1100];
+    for (struct dirent *e; (e = readdir(d));) {
+        const char *s = e->d_name; const size_t l = strlen(s);
+        if (l < 40 || l > 44 || strncmp(s, "nc_", 3) || strspn(s + 3, "0123456789abcdef") != 16 || s[19] != '_'
+            || strspn(s + 20, "0123456789abcdef") != 16 || (strcmp(s + 36, ".bin") && strcmp(s + 36, ".bin.tmp"))) continue;
+        snprintf(p, sizeof p, "%s/%s", g_pd, s); if (stat(p, &st) || !S_ISREG(st.st_mode)) continue;
+        all += (double)st.st_size; if (!strcmp(p, keep)) continue;
+        if (n == room) { NcPdFile *g = realloc(f, (size_t)(room ? 2 * room : 32) * sizeof *f); if (!g) break; f = g; room = room ? 2 * room : 32; }
+        f[n].used = st.st_mtime; f[n].bytes = (double)st.st_size; memcpy(f[n++].path, p, sizeof p);
+    }
+    closedir(d); if (n) qsort(f, (size_t)n, sizeof *f, nc_pd_older);
+    for (int i = 0; i < n && all > nc_pd_cap(); i++) if (!remove(f[i].path)) all -= f[i].bytes;
+    free(f);
+}
+static void *nc_pd_writer(void *a) {
+    NcPdJob *j = a; NcPdHead h; memcpy(&h, j->buf, sizeof h); h.sum = nc_pd_sum(j->buf + sizeof h, j->n - sizeof h, h.id); memcpy(j->buf, &h, sizeof h);
+    FILE *f = coli_own_fopen_tmp(j->path); if (!f) { nc_pd_mkdir(g_pd); f = coli_own_fopen_tmp(j->path); }
+    int ok = f && fwrite(j->buf, 1, j->n, f) == j->n; if (f) ok = !fclose(f) && ok;
+    ok = ok && !coli_own_replace(j->path);
+    fprintf(stderr, "[PREFIX] disk: a system prompt of %d tokens %s %s (%.1f MiB)\n", h.P, ok ? "kept in" : "not written to", j->path, j->n / 1048576.0);
+    if (ok) nc_pd_trim(j->path); else { char *t = coli_own_tmp_name(j->path); if (f && t) remove(t); free(t); }
+    free(j->buf); free(j); return NULL;
+}
+static void nc_pd_join(void) { if (g_pd_busy) { pthread_join(g_pd_th, NULL); g_pd_busy = 0; } }
+static void nc_pd_write(const int *ids, int P) {   /* the state stands at P, where the system prompt ends */
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts); const int np = nc_ps_parts(parts); NcPdJob *j = NULL; struct stat sb;
+    if (nc_pd_ready(parts, np)) {
+        NcPdHead h = {"NCPREF1", g_pd_id, coli_ps_span(parts, np, P), nc_ps_state(NULL, 1), 0, P, np};
+        const size_t n = sizeof h + (size_t)P * 4 + h.rows + h.state; const double avail = compat_mem_available_gb() * 1024.0;
+        j = xm(sizeof *j); j->n = n; j->buf = NULL; nc_pd_path(j->path, sizeof j->path, ids, P);
+        if (stat(j->path, &sb) && (double)n <= nc_pd_cap() && (avail < 0 || avail - n / 1048576.0 >= COLI_PS_RAM_FLOOR_MB)) j->buf = malloc(n);
+        if (j->buf) {
+            char *b = j->buf; memcpy(b, &h, sizeof h); b += sizeof h; memcpy(b, ids, (size_t)P * 4); b += (size_t)P * 4;
+            coli_ps_rows(parts, np, 0, P, b, 1); nc_ps_state(b + h.rows, 1);
+            nc_pd_join(); if (pthread_create(&g_pd_th, NULL, nc_pd_writer, j)) nc_pd_writer(j); else g_pd_busy = 1;
+        } else free(j);
+    }
+    free(parts);
+}
+/* ids' system prompt from its file, when it reaches past the `held` positions the slot goes on from: its rows and state put
+ * in place and given to the store. The positions now held; 0 when nothing (the state as it was) */
+static int nc_pd_take(const int *ids, int n, int held) {
+    const int P = g_ps.on ? nc_pd_system(ids, n) : 0; if (!P) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts); const int np = nc_ps_parts(parts); int got = 0;
+    if (nc_pd_ready(parts, np)) {
+        char path[1100]; nc_pd_path(path, sizeof path, ids, P); nc_pd_join();
+        FILE *f = held < P ? coli_own_fopen(path, "rb") : NULL; const double t0 = now();
+        if (f) {
+            NcPdHead h; const size_t rows = coli_ps_span(parts, np, P), state = nc_ps_state(NULL, 1), body = (size_t)P * 4 + rows + state;
+            int ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, "NCPREF1", 8) && h.id == g_pd_id && h.P == P && h.np == np && h.rows == rows && h.state == state;
+            char *b = ok ? malloc(body) : NULL; const int mem = !ok || b;
+            ok = b && fread(b, 1, body, f) == body && fgetc(f) == EOF && nc_pd_sum(b, body, g_pd_id) == h.sum && !memcmp(b, ids, (size_t)P * 4);
+            fclose(f);
+            if (ok) {
+                state_op(g_ps_cuda, 0); coli_ps_rows(parts, np, 0, P, b + (size_t)P * 4, 0); nc_ps_state(b + (size_t)P * 4 + rows, 0); got = P;
+                fprintf(stderr, "[PREFIX] disk: a system prompt of %d tokens from %s in %.2f s\n", P, path, now() - t0);
+            } else if (mem) { fprintf(stderr, "[PREFIX] disk: %s is not whole: deleted\n", path); remove(path); }
+            free(b);
+        }
+        if (got || held >= P) utime(path, NULL);   /* its last use */
+    }
+    free(parts);
+    if (got) nc_ps_save(ids, got);
+    return got;
+}
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static double rand01(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (double)(g_rng >> 11) / 9007199254740992.0; }
 static int pick(const int *best, const float *bv, int K, float temp, float top_p) {
@@ -1103,7 +1251,6 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
  * next turn of a conversation (which sends its pictures again) costs the tower nothing; and the state goes on past
  * a picture only when the prompt holds the same picture at the same place ---- */
 #define NC_IMG 10
-static const char *g_dir;
 static int g_cuda;   /* SERVE on the card */
 static MistralVision g_ncv; static int g_ncv_tried;
 static struct { float *pix; uint64_t bytes, digest; int gh, gw; char id[COLI_SERVE_ID_CAP]; } g_img;   /* the IMAGE frame waiting for its SUBMIT */
@@ -1277,6 +1424,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
             int same = 0; while (same < nfed && same < lim && fed[same] == ids[same]) same++;
             const int got = nc_ps_take(ids, n, from, same);
             if (got) from = kept = got;
+            const int disk = nc_pd_take(ids, n, from); if (disk) from = kept = disk;
         }
         if (plog) fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", from ? "reusing" : "no reuse,", from, n);
         pic_at = at; pic_dg = dg;
@@ -1291,7 +1439,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
         const int nm = g_ps.on && at < 0 ? coli_ps_marks(ids, n, from, g_ps.B, opens, 2, marks) : 0;
         for (int k = 0; k < nm && !cancelled; k++) {
             i = serve_read(cuda, ids, i, marks[k], lg, K, best, bv, &prof, cmd.id, &cancelled);
-            if (!cancelled && nc_ps_save(ids, i)) kept = i;
+            if (!cancelled && nc_ps_save(ids, i)) { kept = i; if (i == nc_pd_system(ids, n)) nc_pd_write(ids, i); }
         }
         if (!cancelled) i = serve_read(cuda, ids, i, n - 1, lg, K, best, bv, &prof, cmd.id, &cancelled);
         if (!cancelled) serve_read(cuda, ids, i, n, lg, K, best, bv, &prof, cmd.id, &cancelled);
@@ -1325,7 +1473,7 @@ static int run_serve(Tok *T, int cuda, const char *usage) {
 #endif
         coli_serve_command_dispose(&cmd);
     }
-    coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
+    nc_pd_join(); coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
     free(ids); free(fed); free(ck); free(lg); free(vmap);
     return 0;
 }
