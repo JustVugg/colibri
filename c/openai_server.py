@@ -6859,6 +6859,13 @@ def tune_chat_prompt(model, text):
     return render_chat_for_arch([{"role": "user", "content": text}], thinking, effort)
 
 
+def render_chat_prompt(messages, *args, **kwargs):
+    """render_chat_for_arch()'s prompt with every NUL as U+FFFD: the engine takes no NUL, and the
+    400 for one never ends, as a client sends the whole conversation again each turn. A tool
+    writes them in earnest (`find -print0`, a binary file); dropped, two names would be one."""
+    return render_chat_for_arch(messages, *args, **kwargs).replace("\0", "\ufffd")
+
+
 def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None, tools=None,
                          tool_choice=None, audio_out=None, add_generation_prompt=True,
                          preserve_thinking=False):
@@ -12801,10 +12808,10 @@ class APIHandler(BaseHTTPRequestHandler):
             audio_clips = [] if ARCH == "inkling" else None
             expanded, image = self.expand_images(view)
             add_generation_prompt = resolve_generation_prompt(expanded, body)
-            prompt = render_chat_for_arch(expanded, enable_thinking, reasoning_effort,
-                                          tools, tool_choice, audio_out=audio_clips,
-                                          add_generation_prompt=add_generation_prompt,
-                                          preserve_thinking=preserve_thinking)
+            prompt = render_chat_prompt(expanded, enable_thinking, reasoning_effort,
+                                        tools, tool_choice, audio_out=audio_clips,
+                                        add_generation_prompt=add_generation_prompt,
+                                        preserve_thinking=preserve_thinking)
             exceeded = self._context_pressure(body, prompt) if compact and attempt == 0 else None
             if exceeded is None:
                 try:
@@ -12915,11 +12922,11 @@ class APIHandler(BaseHTTPRequestHandler):
         ask = {"role": "user", "content": COMPACT_ASK.format(words=words)}
 
         def rendered(thinking, effort):
-            return render_chat_for_arch(head + part + [ask], thinking, effort, render["tools"],
-                                        render["tool_choice"],
-                                        audio_out=[] if ARCH == "inkling" else None,
-                                        add_generation_prompt=True,
-                                        preserve_thinking=render["preserve_thinking"])
+            return render_chat_prompt(head + part + [ask], thinking, effort, render["tools"],
+                                      render["tool_choice"],
+                                      audio_out=[] if ARCH == "inkling" else None,
+                                      add_generation_prompt=True,
+                                      preserve_thinking=render["preserve_thinking"])
         # the conversation's own flags, so the prompt begins as the engine's state does,
         # with the reasoning block closed; a family whose block this cannot close (its
         # thinking switch is not a marker at the end) is asked with thinking off instead
@@ -13118,12 +13125,12 @@ class APIHandler(BaseHTTPRequestHandler):
         if tool_choice == "none":
             tools = None
         add_generation_prompt = resolve_generation_prompt(messages, body)
-        prompt = render_chat_for_arch(messages, enable_thinking,
-                                      default_effort if enable_thinking else None,
-                                      tools, tool_choice,
-                                      add_generation_prompt=add_generation_prompt,
-                                      preserve_thinking=(True if chat_flavor() == "qwen4"
-                                                         else preserve_thinking_default(messages, enable_thinking)))
+        prompt = render_chat_prompt(messages, enable_thinking,
+                                    default_effort if enable_thinking else None,
+                                    tools, tool_choice,
+                                    add_generation_prompt=add_generation_prompt,
+                                    preserve_thinking=(True if chat_flavor() == "qwen4"
+                                                       else preserve_thinking_default(messages, enable_thinking)))
         return translated, prompt, tools, enable_thinking, add_generation_prompt, image
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,

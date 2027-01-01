@@ -2957,6 +2957,47 @@ class SeededEngineWireTest(unittest.TestCase):
         self.assertEqual(json.load(caught.exception)["error"]["param"], "seed")
 
 
+class NulInPromptTest(unittest.TestCase):
+    """A NUL in a chat goes to the engine as U+FFFD: a tool result with one came back as a 400
+    on every later turn. A raw prompt, which the caller can change, is still refused."""
+
+    OUTPUT = "a.txt\0b.txt\0"                    # find . -print0
+    SCHEMA = {"type": "object", "properties": {"cmd": {"type": "string"}}}
+
+    def sent(self, path, messages, tools):
+        status, _, frames = _capture_frames({"model": "test-model", "max_tokens": 4,
+                                             "messages": messages, "tools": tools}, path=path)
+        self.assertEqual((status, len(frames)), (200, 1))
+        self.assertNotIn(b"\0", frames[0])
+        header, _, rest = frames[0].partition(b"\n")
+        self.assertEqual(int(header.split()[3]), len(rest) - 1)   # the length counts U+FFFD's three bytes
+        self.assertIn("a.txt\ufffdb.txt\ufffd".encode(), rest)
+
+    def test_a_tool_result_on_chat_completions(self):
+        self.sent("/v1/chat/completions", [
+            {"role": "user", "content": "list them"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "sh", "arguments": '{"cmd": "find . -print0"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": self.OUTPUT}],
+            [{"type": "function", "function": {"name": "sh", "parameters": self.SCHEMA}}])
+
+    def test_a_tool_result_on_messages(self):
+        self.sent("/v1/messages", [
+            {"role": "user", "content": "list them"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "c1", "name": "sh", "input": {"cmd": "find . -print0"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": self.OUTPUT}]}],
+            [{"name": "sh", "input_schema": self.SCHEMA}])
+
+    def test_a_raw_prompt_is_still_a_400(self):
+        with self.assertRaises(HTTPError) as caught:
+            _capture_frames({"model": "test-model", "prompt": "a\0b", "max_tokens": 4})
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("NUL", json.load(caught.exception)["error"]["message"])
+
+
 class SeedOptionValueTest(unittest.TestCase):
     def test_an_engine_that_seeds_takes_any_int64(self):
         for seed in (0, 1, -1, 2 ** 63 - 1, -2 ** 63):
