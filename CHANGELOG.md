@@ -25,6 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **A DFlash2 drafter's sliding window is read from its config.** The drafters of Qwen3.8-27B and others give every
+  layer a window of 2,048 positions; the engine read every position and kept a row for each, 10.7 GB at 262,144 of
+  them. A query now reads its window and the cache is a ring of 8,192 positions (336 MB for the 27B's drafter).
+  `COLI_DFLASH_WINDOW=0` keeps every position.
 - **The macOS release uses the Apple GPU for Qwen4, Qwen3.8 and NemoChonk.** The engine package and the
   archive build `qwen38` with `METAL=1`, as a build from source on a Mac already did: its Metal layer runs by
   default (an M2 Max: Qwen4's first token after 2624 prompt tokens 11 s instead of 107-123, decode 24-25 tok/s

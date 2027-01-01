@@ -4575,7 +4575,7 @@ static void q38cc_pool_init(Model *m) {
     /* and the KV and state the serve allocates once it runs, which the free RAM does not show
      * yet (#2314: a host pool took the room of a 131072-token KV cache, whose allocation failed) */
     if (q38cc_df(m) && coli_cuda_device_integrated(ch->dev) && !df_reserve(&g_q38_df, ch->rows, m->kv_cap)) {
-        /* the drafter's rows and its cache for the whole context, out of the same memory as this pool: taken at the
+        /* the drafter's rows and its cache (without a window, the whole context's), out of the same memory as this pool: taken at the
          * first forward they came out of what the system keeps (Qwen3.8-Flash-Next Q6 with its DFlash2 drafter at
          * 131072 positions on a GB10: about 5 GB, the memory available down to 0) */
         fprintf(stderr, "[dflash] memory for the drafter's rows and cache refused before the host pool: drafts off\n");

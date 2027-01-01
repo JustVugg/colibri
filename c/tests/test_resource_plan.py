@@ -885,6 +885,20 @@ class ResourcePlanTest(unittest.TestCase):
         expect = 1000 + 2 * 2 * 128 * 1024 * 4 + 8192 * (3 * 256 + 2 * 256 + 2 * 128 + 64) * 4
         self.assertEqual(dflash_device_bytes(env, 1024), expect)
         self.assertEqual(dflash_device_bytes({}, 1024), 0)
+        # a sliding window every layer has: a ring of 8,192 positions past that context
+        windowed = self.model / "windowed"
+        windowed.mkdir()
+        cfg = json.loads((drafter / "config.json").read_text())
+        cfg.update({"use_sliding_window": True, "sliding_window": 2048, "layer_types": ["sliding_attention"] * 2})
+        (windowed / "config.json").write_text(json.dumps(cfg))
+        (windowed / "model.safetensors").write_bytes(b"\0" * 1000)
+        wenv, a_row = {"COLI_DFLASH": str(windowed)}, 2 * 2 * 128 * 4
+        self.assertEqual(dflash_device_bytes(wenv, 1024), expect)
+        self.assertEqual(dflash_device_bytes(wenv, 262144), expect + (8192 - 1024) * a_row)
+        self.assertEqual(dflash_device_bytes({**wenv, "COLI_DFLASH_WINDOW": "0"}, 262144), expect + (262144 - 1024) * a_row)
+        cfg["layer_types"][1] = "full_attention"
+        (windowed / "config.json").write_text(json.dumps(cfg))
+        self.assertEqual(dflash_device_bytes(wenv, 262144), expect + (262144 - 1024) * a_row)
         self.assertEqual(dflash_device_bytes({"COLI_DFLASH": str(self.model / "nothing")}, 1024), 0)
         big = self.model / "big"
         big.mkdir()

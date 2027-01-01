@@ -2077,12 +2077,23 @@ def _q38_mtp_igpu_defaults(env, vulkan):
             _vk_flag(env, "COLI_VK_CHAIN") != 2)
 
 
+def dflash_cache_rows(cfg, env, context):
+    """The positions a DFlash2 drafter's cache holds (dflash_cuda.h: df_window, df_ring, df_cap_for): the context's, or
+    a ring of 8,192 where the config gives every layer a sliding window (a window past 6,540: it, a quarter and a block)."""
+    window, types = cfg.get("sliding_window"), cfg.get("layer_types")
+    if (str((env or {}).get("COLI_DFLASH_WINDOW") or "").strip().startswith("0") or cfg.get("use_sliding_window") is not True or
+            not isinstance(window, int) or window < 1 or not isinstance(types, list) or
+            len(types) != int(cfg["num_hidden_layers"]) or any(t != "sliding_attention" for t in types)):
+        return max(1, int(context))
+    return max(1, min(int(context), max(8192, window + window // 4 + 16)))
+
+
 def dflash_device_bytes(env, context, rows=8192):
     """What a DFlash2 drafter (COLI_DFLASH=<dir>, dflash_cuda.h) holds on the device: its weights as the
-    directory has them, its context cache (K and V of every drafter layer, f32, for the whole window:
-    df_reserve's cap) and a segment's rows (the target layers' taps, the inputs, K and V: rows of the
-    prompt's layer-major segment). Qwen3.8-Flash-Next's drafter at 128K: 1.2 GB of weights, 5.4 GB of
-    context and 0.7 GB of rows. 0 without a drafter or with a directory the engine would refuse."""
+    directory has them, its context cache (K and V of every drafter layer, f32, for dflash_cache_rows
+    positions: df_reserve's cap) and a segment's rows (the target layers' taps, the inputs, K and V: rows of the
+    prompt's layer-major segment). Qwen3.8-Flash-Next's drafter at 128K: 1.2 GB of weights, 0.3 GB of
+    context (5.4 without its window) and 0.7 GB of rows. 0 without a drafter or with a directory the engine would refuse."""
     path = str((env or {}).get("COLI_DFLASH") or "").strip()
     if not path or path == "0":
         return 0
@@ -2095,7 +2106,7 @@ def dflash_device_bytes(env, context, rows=8192):
         weights = sum(f.stat().st_size for f in folder.glob("*.safetensors"))
     except (OSError, ValueError, KeyError, TypeError):
         return 0
-    context_cache = 2 * L * kvo * max(1, int(context)) * 4
+    context_cache = 2 * L * kvo * dflash_cache_rows(cfg, env, context) * 4
     row_bytes = (taps * D + 2 * D + 2 * kvo + int(cfg["head_dim"])) * 4
     return int(weights + context_cache + max(1, int(rows)) * row_bytes)
 
