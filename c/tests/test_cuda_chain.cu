@@ -681,6 +681,64 @@ static void test_two_banks(StageCase &c) {
     CcFetch one = {c.hw[0][0], 0, c.mb};
     ck(!T->fetch_at(c.banks, &one, 1, 2) && !T->fetch_wait_at(2) && !T->fetch_done_at(-1), "a third bank refused");
 }
+/* A verify's rows against the same rows one decode step each, over a float16 cache, where the blocks' rule changes
+ * inside the verify: every split of 2 to 4 rows around `at` positions. Returns the rows whose bits differ. */
+static int verify_row_bits(int H, int KV, int hd, int at, int nsel, int loud) {
+    const int G = 4, first = at - 4, cap = at + 8, SR = nsel > 0 ? nsel + 4 : 0, N = 8;   /* rows of first+1 .. first+8 positions */
+    const size_t kv = (size_t)KV * cap * hd;
+    std::vector<float> q = rnd((size_t)N * H * hd, 71), k = rnd(kv, 72), v = rnd(kv, 73);
+    std::vector<uint16_t> kh(kv), vh(kv);
+    kv16_round(k.data(), (int64_t)kv); kv16_pack(kh.data(), k.data(), (int64_t)kv);
+    kv16_round(v.data(), (int64_t)kv); kv16_pack(vh.data(), v.data(), (int64_t)kv);
+    std::vector<int> sel((size_t)N * (SR ? SR : 1));
+    for (int r = 0; r < N && SR; r++) {   /* ascending positions, the last ones always in, as the indexer's */
+        const int vis = first + r + 1;
+        sel[(size_t)r * SR] = nsel;
+        for (int i = 0; i < nsel; i++) sel[(size_t)r * SR + 1 + i] = (int)((long long)i * (vis - 1) / (nsel - 1));
+    }
+    CcBuf *qb = up(q), *kb = T->buf(kv * 2, CC_DEV), *vb = T->buf(kv * 2, CC_DEV), *sb = T->buf(sel.size() * 4, CC_DEV),
+          *o1 = T->buf((size_t)H * hd * 4, CC_DEV), *o4 = T->buf((size_t)G * H * hd * 4, CC_DEV);
+    int ok = qb && kb && vb && sb && o1 && o4 && T->begin() && T->write(kb, 0, kh.data(), kv * 2) && T->write(vb, 0, vh.data(), kv * 2) &&
+             T->write(sb, 0, sel.data(), sel.size() * 4) && T->submit(1), bad = 0;
+    auto run = [&](int r0, int S, CcBuf *o) {
+        CcAttn p = {S, H, KV, hd, first + r0, cap, r0 * H * hd, H * hd, hd, 0, 0, 0, 0, 0, H * hd, r0 * SR, SR, 1.f / sqrtf((float)hd), 0, 0};
+        ok = ok && T->begin() && T->attn_h(qb, kb, vb, o, NULL, SR ? sb : NULL, &p) && T->submit(1);
+        return ok ? down(o, (size_t)S * H * hd) : std::vector<float>((size_t)S * H * hd);
+    };
+    std::vector<std::vector<float>> one;
+    for (int r = 0; r < N; r++) one.push_back(run(r, 1, o1));
+    for (int S = 2; S <= G; S++) for (int r0 = 0; r0 + S <= N; r0++) {
+        std::vector<float> all = run(r0, S, o4);
+        for (int s = 0; s < S; s++) {
+            const float *a = all.data() + (size_t)s * H * hd, *b = one[r0 + s].data();
+            int nd = 0; double md = 0;
+            for (int i = 0; i < H * hd; i++) if (memcmp(a + i, b + i, 4)) { nd++; md = fmax(md, fabs((double)a[i] - b[i])); }
+            if (nd) bad++;
+            if (nd && loud) printf("    H %d/%d hd %d%s: rows of %d..%d positions, the row of %d: %d of %d values differ, max %.3g\n",
+                                   H, KV, hd, SR ? ", lists" : "", first + r0 + 1, first + r0 + S, first + r0 + s + 1, nd, H * hd, md);
+        }
+    }
+    T->free(qb); T->free(kb); T->free(vb); T->free(sb); T->free(o1); T->free(o4);
+    return ok ? bad : -1;
+}
+static void verify_rows(int loud) {
+    if (T->size < offsetof(ColiCudaChainOps, copy_regions_h) + sizeof T->copy_regions_h || !T->kvh()) { printf("  (no float16 cache here)\n"); return; }
+    static const struct { int H, KV, hd, at, nsel; const char *what; } C[] = {
+        {16, 2, 256, 8192, 2048, "Qwen4's 16/2 heads of 256, selection lists, around 8192 positions"},
+        {16, 2, 256, 2048, 2048, "the same around 2048"},
+        {16, 2, 256, 5000, 2048, "the same around 5000 (no change of rule)"},
+        {16, 2, 256, 16384, 2048, "the same around 16384"},
+        {16, 2, 256, 8192, 0, "Qwen3.6's 16/2 heads of 256, no list, around 8192 positions"},
+        {32, 8, 128, 2048, 0, "32/8 heads of 128, no list, around 2048 positions"},
+        {32, 4, 128, 4096, 0, "32/4 heads of 128, no list, around 4096 positions"},
+        {24, 4, 256, 4096, 0, "Qwen3.8-27B's 24/4 heads of 256, no list, around 4096 positions"},
+    };
+    for (const auto &c : C) {
+        const int bad = verify_row_bits(c.H, c.KV, c.hd, c.at, c.nsel, loud);
+        char what[200]; snprintf(what, sizeof what, "a verify's rows, the bits of their decode steps: %s (%d rows differ)", c.what, bad);
+        ck(bad == 0, what);
+    }
+}
 int main(void) {
     int devs[2] = {0, 1}, nd = 0;   /* two cards where there are (the moe on two cards' tensors on card 1) */
     if (cudaGetDeviceCount(&nd) != cudaSuccess) nd = 0;
@@ -694,6 +752,9 @@ int main(void) {
     const char *be = getenv("COLI_CUDA_CHAIN_BENCH");
     if (be && !strcmp(be, "adec")) { bench_adec(); return 0; }
     if (be && !strcmp(be, "route")) { bench_route(); return 0; }
+    if (be && !strcmp(be, "rows")) { verify_rows(1); return fails != 0; }
+    printf("a verify's rows in the decode attention\n");
+    verify_rows(0);
 
     printf("buffers and frames\n");
     {

@@ -34,6 +34,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CUDA chain: a verify's attention rows keep their decode steps' bits where the blocks of positions double.** A
+  launch took 4 or 2 threads a position from its longest row, and that number sets the order of a score's sum: a
+  verify crossing 8,192 positions (two kv heads; 4,096 with four) gave its earlier rows other last bits, and a long
+  greedy answer could differ with drafts on. Each row now takes its own.
 - NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
   engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
   memory.
