@@ -119,9 +119,6 @@ repository README has changed.
 
 ## Measured
 
-For Qwen4-35B-A3B on the [dedicated decoder](qwen38.md) and Inkling-2-Mini
-on the shared chain, see the [M4 Pro comparison](experiments/metal-streamed-2026-12-29/README.md).
-
 A 16 GB Mac VM ("Apple M5 Pro (Virtual)", 12 vCPU, paravirtual GPU), a
 808-token prompt and 128 new tokens, thinking off:
 
