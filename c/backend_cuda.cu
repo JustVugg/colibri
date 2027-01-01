@@ -7041,6 +7041,12 @@ static int pfg_upmix(DeviceContext *ctx, ColiCudaTensor *t, float *mixed, const 
     return cuda_ok(cudaGetLastError(), "f16 up projection and mix launch") ? 1 : 0;
 }
 #endif
+#if (defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)) && !HCG_BODY
+/* an AMD GPU without matrix cores (RDNA2, COLI_HIP_NO_WMMA): no f16 copy of x published, the callers convert it as
+ * before (the chain's calls take nullptr so) */
+extern "C" void *coli_cuda_pfg_x_publish(void *, const float *, int, int, int *) { return nullptr; }
+extern "C" void *coli_cuda_pfg_x_extend(void *, const float *, int, int, int, int *) { return nullptr; }
+#endif
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
     const bd_u32 *tab = bd_table(ctx);
     static int tiles = -1;
