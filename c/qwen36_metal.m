@@ -69,7 +69,7 @@ enum {
     K_GQ_DEQUANT, K_DOT_GQ_EXACT, K_DOT_GQ_VEC, K_DOT_GQ_MM, K_DOT_F32, K_EXPERT_GATE_UP_GQ, K_EXPERT_DOWN_GQ,
     K_EXPERT_GATE_UP_GQ_VEC, K_EXPERT_DOWN_GQ_VEC, K_EXPERT_GATE_UP_GQ_MM, K_EXPERT_DOWN_GQ_MM, K_DOT_GQ_ROW32,
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
-    K_EXPERT_DOWN_GQ_MM4, K_COUNT
+    K_EXPERT_DOWN_GQ_MM4, K_CHAIN_GQ, K_CHAIN_SUM, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -97,6 +97,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_down_gq", "q36_expert_gate_up_gq_vec", "q36_expert_down_gq_vec", "q36_expert_gate_up_gq_mm",
     "q36_expert_down_gq_mm", "q36_dot_gq_row32", "q36_expert_gate_up_gq_vec32", "q36_expert_down_gq_vec16",
     "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4",
+    "q36_chain_gq", "q36_chain_sum",
 };
 
 static id<MTLDevice> g_device;
@@ -104,6 +105,8 @@ static id<MTLBuffer> g_dn_chunk_scratch;       /* q36_dn_chunk: eight prepared c
 static id<MTLBuffer> g_gq_table;               /* the GGUF decoders' values (q36_gq_table_fill) */
 static id<MTLCommandQueue> g_queue;
 static id<MTLComputePipelineState> g_pipe[K_COUNT];
+static id g_expert_set;                       /* macOS 15: packed slots read by GPU address */
+static atomic_int g_experts_dirty;
 static id<MTLCommandBuffer> g_batch;           /* open, not committed yet */
 static id<MTLComputeCommandEncoder> g_encoder;
 static id<MTLCommandBuffer> g_last;            /* last committed batch */
@@ -123,6 +126,7 @@ static int g_ntimed;
 struct q36_tensor {
     __strong id<MTLBuffer> buffer;
     size_t offset, bytes;
+    int in_expert_set;
 };
 
 static char g_device_name[256] = "none";
@@ -193,7 +197,7 @@ int q36_gpu_compile_check(void) {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLLibrary> library = device ? q36_compile(device) : nil;
         if (!library) return 0;
-        for (int i = 0; i < K_COUNT; i++)
+        for (int i = 0; i < K_CHAIN_GQ; i++)   /* indirect expert kernels are optional */
             if (![library newFunctionWithName:@(q36_kernel_names[i])]) {
                 fprintf(stderr, "[qwen36-metal] kernel %s missing from the library\n", q36_kernel_names[i]);
                 return 0;
@@ -242,6 +246,7 @@ int q36_gpu_init(void) {
             g_pipe[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
             /* The SIMD reductions assume 32-lane groups. */
             if (!g_pipe[i] || g_pipe[i].threadExecutionWidth != 32) {
+                if (i >= K_CHAIN_GQ) { g_pipe[i] = nil; continue; }  /* optional indirect expert kernels */
                 fprintf(stderr, "[qwen36-metal] pipeline %s unavailable\n", q36_kernel_names[i]);
                 for (int j = 0; j <= i; j++) g_pipe[j] = nil;
                 return 0;
@@ -275,6 +280,7 @@ void q36_gpu_cleanup(void) {
     q36_keepalive_stop();
     @autoreleasepool {
         for (int i = 0; i < K_COUNT; i++) g_pipe[i] = nil;
+        g_expert_set = nil;
         g_dn_chunk_scratch = nil;
         g_gq_table = nil;
         g_queue = nil;
@@ -327,7 +333,17 @@ q36_tensor *q36_tensor_view(q36_tensor *base, size_t offset, size_t bytes) {
 
 void q36_tensor_free(q36_tensor *t) {
     if (!t) return;
-    @autoreleasepool { t->buffer = nil; }   /* C callers need not have an autorelease pool */
+    @autoreleasepool {   /* C callers need not have an autorelease pool */
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (t->in_expert_set) {
+            if (@available(macOS 15.0, *)) {
+                [(id<MTLResidencySet>)g_expert_set removeAllocation:t->buffer];
+                atomic_store(&g_experts_dirty, 1);
+            }
+        }
+#endif
+        t->buffer = nil;
+    }
     free(t);
 }
 
@@ -559,6 +575,11 @@ int q36_gpu_flush(void) {
         g_encoder = nil;
     }
     if (g_batch) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            if (atomic_exchange(&g_experts_dirty, 0)) [(id<MTLResidencySet>)g_expert_set commit];
+        }
+#endif
         [g_batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status == MTLCommandBufferStatusError) atomic_store(&g_failed, 1);
         }];
@@ -1550,6 +1571,87 @@ static uint32_t q36_gq_lanes(int type, int n) {
     uint32_t units = lpb * (uint32_t)n / (type == 8 || lpb == 1 ? 32 : 256);
     while (lpr < 32 && lpr < units) lpr *= 2;
     return lpr;
+}
+
+/* An indirect read needs the buffer resident even though no encoder binds it. Register each packed
+ * slot once, when the chain builds its table, and commit all the additions together at submission. */
+int q36_chain_moe_ready(void) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        if (g_expert_set) return 1;
+        if (!g_pipe[K_CHAIN_GQ] || !g_pipe[K_CHAIN_SUM] || !g_queue ||
+            g_device.argumentBuffersSupport != MTLArgumentBuffersTier2) return 0;
+        @autoreleasepool {
+            MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+            id<MTLResidencySet> set = [g_device newResidencySetWithDescriptor:desc error:nil];
+            if (!set) return 0;
+            [g_queue addResidencySet:set];
+            g_expert_set = set;
+        }
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+uint64_t q36_chain_expert_address(q36_tensor *slot) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        if (!slot || !g_expert_set || !slot->buffer.gpuAddress) return 0;
+        if (!slot->in_expert_set) {
+            [(id<MTLResidencySet>)g_expert_set addAllocation:slot->buffer];
+            slot->in_expert_set = 1;
+            atomic_store(&g_experts_dirty, 1);
+        }
+        return slot->buffer.gpuAddress + slot->offset;
+    }
+#endif
+    return 0;
+}
+
+int q36_chain_moe(q36_tensor *x, q36_tensor *ids, q36_tensor *weights, q36_tensor *table, q36_tensor *scratch,
+                  q36_tensor *out, int rows, int hidden, int inter, int topk, int experts, int id_offset,
+                  int table_offset, int gate_type, int down_type, float limit, float gate_cap, float up_cap) {
+    const uint64_t entry = 32 * sizeof(uint32_t);
+    uint64_t rg = q36_gq_row_bytes(gate_type, hidden), rd = q36_gq_row_bytes(down_type, inter);
+    uint64_t choices = (uint64_t)rows * topk, cells = (uint64_t)rows * hidden;
+    if (!g_expert_set || !rg || !rd || rg > UINT32_MAX || rd > UINT32_MAX ||
+        rows < 1 || rows > 8 || topk < 1 || topk > 32 || experts < topk || id_offset < 0 || table_offset < 0 ||
+        cells > UINT32_MAX || !q36_fits(x, cells * F4) || !q36_fits(out, cells * F4) ||
+        !q36_fits(ids, (choices + id_offset) * sizeof(int)) || !q36_fits(weights, choices * F4) ||
+        !q36_fits(table, ((uint64_t)table_offset + experts) * entry) ||
+        !q36_fits(scratch, choices * ((uint64_t)inter + hidden) * F4)) return 0;
+
+    /* The two projections use the tier's SIMD reductions. Gate/up writes the first part of scratch,
+     * down the second. The final dispatch reduces those rows in the router's rank order. */
+    const uint64_t values = choices * inter * F4;
+    q36_expert_gq_args a = {.H = hidden, .I = inter, .K = topk, .rows = rows, .first = id_offset, .n = experts,
+                            .tg = gate_type, .tu = gate_type, .td = down_type, .rbg = rg, .rbu = rg, .rbd = rd,
+                            .up = rg * inter, .down = 2 * rg * inter, .sg = {1}, .su = {1}, .sd = {1}};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_CHAIN_GQ);
+        const float activation[4] = {limit, gate_cap, up_cap, 0};
+        [e setBytes:activation length:sizeof activation atIndex:6];
+        q36_bind(e, ids, 1);
+        q36_bind_at(e, table, (uint64_t)table_offset * entry, 4);
+        [e setBuffer:g_gq_table offset:0 atIndex:12];
+        for (uint32_t down = 0; down < 2; down++) {
+            uint32_t width = down ? hidden : inter;
+            a.lpr = down ? q36_gq_lanes(down_type, inter) : q36_gq_lanes(gate_type, hidden);
+            q36_bind(e, down ? scratch : x, 0);
+            q36_bind_at(e, scratch, down ? values : 0, 2);
+            [e setBytes:&a length:sizeof a atIndex:3];
+            [e setBytes:&down length:sizeof down atIndex:5];
+            q36_groups(e, (width + 32 / a.lpr - 1) / (32 / a.lpr), choices);
+        }
+        e = q36_encoder(K_CHAIN_SUM);
+        q36_bind_at(e, scratch, values, 0);
+        q36_bind(e, weights, 1);
+        q36_bind(e, out, 2);
+        [e setBytes:&a length:sizeof a atIndex:3];
+        q36_threads(e, cells);
+    }
+    return 1;
 }
 
 /* The checks of a product of `rows` rows of x by a GGUF matrix of out rows; its row bytes, 0 when refused.

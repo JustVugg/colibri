@@ -15,8 +15,8 @@
  * for up to 8 experts (COLI_METAL_XB_FUSED=0: four an expert, the chain's products and vkc_xb_act).
  * A prompt step's cold experts stream through two halves of sub-batch buffers (vk_tier.c's streaming), from 9 rows
  * an expert (COLI_VK_TIER_GEMM_ROWS). What it declines the way a Vulkan device without it declines, and vk_tier.c
- * then does without: the second device, the host pool, the grouped step, the dense chain's device-address entries
- * (no experts in the frame). DeepSeek V4's activation runs an expert at a time (vkc_xb_act's act 2, then vkc_xb_v4q). */
+ * then does without: the second device, the host pool and the grouped step. Fully resident GGUF SwiGLU layers can
+ * run in the chain by address. DeepSeek V4's activation runs an expert at a time (vkc_xb_act's act 2, then vkc_xb_v4q). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +24,7 @@
 #include <pthread.h>
 #include "backend_vulkan.h"
 #include "vk_chain.h"
+#include "vk_tier.h"
 #include "qwen36_gpu.h"
 #include "vk_metal_int.h"
 
@@ -261,6 +262,8 @@ static struct {
     int on, D, I, act;
     float limit, a, b;
     XbBufs main;                     /* coli_vk_xb_issue_w's */
+    q36_tensor *cpu;                 /* mixed decode, CPU results in router order */
+    int cpu_rows;
     int inflight, rows;
     double ms;                       /* the batch's device time (q36_gpu_flush_timed, filled at the sync) */
     struct { XbBufs b; int busy, rows, mark; } half[2];   /* a prompt step's sub-batches (vk_tier.c's streaming) */
@@ -331,7 +334,6 @@ void coli_vk_xb_expert_tensors(const ColiVkExpert *e, ColiVkTensor **g, ColiVkTe
     if (u) *u = e ? e->u : NULL;
     if (d) *d = e ? e->d : NULL;
 }
-int coli_vk_xb_expert_entry(const ColiVkExpert *e, uint32_t *entry) { (void)e; (void)entry; return 0; }
 
 static size_t xb_row_bytes(void) { return (size_t)(2 * XB.D + 2 * XB.I) * 4; }
 static int bufs_grow(XbBufs *b, size_t rows) {
@@ -363,6 +365,29 @@ static int xb_fused_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_METAL_XB_FUSED"); on = !(e && *e == '0'); }
     return on;
+}
+/* Only the resident decode path may bypass vkt_issue. Respect its CPU decision and the switches that
+ * ask for individual products or exact arithmetic. The prompt still uses the streaming tier. */
+int vkc_moe_ready(void) {
+    int supported = XB.act == COLI_VK_ACT_SWIGLU || (XB.act == COLI_VK_ACT_SITU && XB.a > 0 && XB.b > 0);
+    return XB.on && supported && xb_fused_on() && !q36_gpu_is_exact() &&
+           (!vkt_ready() || (vkt_takes(1) && vkt_holds_all())) && q36_chain_moe_ready();
+}
+
+int coli_vk_xb_expert_entry(const ColiVkExpert *e, uint32_t *entry) {
+    _Static_assert(COLI_VK_XB_ENTRY == 32, "must match q36_chain_slot in metal/qwen36.metal");
+    if (!e || !entry || !e->g->slot || e->g->slot != e->u->slot || e->g->slot != e->d->slot ||
+        e->g->fmt != e->u->fmt || e->g->fmt < 100 || e->d->fmt < 100) return 0;
+    uint64_t addr = q36_chain_expert_address(e->g->slot->buf);
+    if (!addr) return 0;
+    /* Metal reads one address: the slot packs gate, up and down. vk_dmoe.h also reads the layer's
+     * two format words and the resident bit to choose the kernels. */
+    memset(entry, 0, COLI_VK_XB_ENTRY * sizeof *entry);
+    memcpy(entry, &addr, sizeof addr);
+    entry[12] = e->g->fmt;
+    entry[15] = e->d->fmt;
+    entry[18] = 1;
+    return 1;
 }
 static int xb_fused(ColiVkExpert *const *ex, int count, q36_gq_experts *t) {
     if (!xb_fused_on() || XB.act != COLI_VK_ACT_SWIGLU || XB.limit > 0) return 0;
@@ -475,6 +500,31 @@ int coli_vk_xb_join(const float **yrows, double *device_ms) {
 }
 int coli_vk_xb_join_dev(int dev, const float **yrows, double *device_ms) {
     return dev == 0 ? coli_vk_xb_join(yrows, device_ms) : 0;
+}
+int vkm_xb_mix(VkcBuf *out, const int *map, const float *weights, const float *cpu, int k) {
+    if (!XB.inflight || k < 1 || k > 32 || out->bytes < (size_t)XB.D * sizeof(float)) return 0;
+    const size_t bytes = (size_t)XB.D * sizeof(float);
+    if (XB.cpu_rows < k) {
+        q36_tensor *buf = q36_tensor_new(bytes * k);
+        if (!buf) return 0;
+        q36_tensor_free(XB.cpu);
+        XB.cpu = buf;
+        XB.cpu_rows = k;
+    }
+    struct { int d, k, row[32]; float w[32]; } p = {.d = XB.D, .k = k};
+    float *host = q36_tensor_data(XB.cpu);
+    for (int i = 0; i < k; i++) {
+        if (map[i] >= XB.rows) return 0;
+        p.row[i] = map[i]; p.w[i] = weights[i];
+        if (map[i] < 0) memcpy(host + (size_t)i * XB.D, cpu + (size_t)i * XB.D, bytes);
+    }
+    q36_tensor *bufs[] = {out->t, XB.main.y, XB.cpu};
+    return q36_chain_run("vkc_xb_mix", bufs, 3, &p, sizeof p, (XB.D + 255) / 256, 1, 1, 256, 1, 1);
+}
+double vkm_xb_retire(void) {
+    XB.inflight = 0;
+    XB.st.device_ms += XB.ms;
+    return XB.ms;
 }
 int coli_vk_xb_busy_dev(int dev) { return dev == 0 && (XB.inflight || XB.half[0].busy || XB.half[1].busy); }
 void coli_vk_xb_stats(ColiVkXbStats *st) {

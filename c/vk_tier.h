@@ -265,6 +265,9 @@ typedef struct {
      * flight: no tier call from it (the engine notes the expert once the frame is done).
      * 1 = computed. Uses load_ctx. COLI_VK_HYBRID_COLD=0 turns it off. */
     int  (*cold_rows)(void *ctx, int layer, int eid, const float *const *x, int n, float *out);
+    /* Metal defaults for a raw GGUF. Engines opt in after integrating the
+     * corresponding single-row cache and output paths. */
+    int metal_progressive, metal_defer;
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -422,6 +425,15 @@ size_t vkt_stage_room(void);
 /* 1 when every expert of the model's main layers is resident on the primary device now (the warm start through);
  * then the device's free memory is what the experts leave, and taking any of it back from the tier sends some out */
 int vkt_holds_all(void);
+#ifdef COLI_METAL_CHAIN
+/* During single-row decode, a GGUF loader can use idle staging buffers directly.
+ * Discard all views before the next prompt, tier shutdown or change of model. */
+int vkt_metal_spare(void);
+int vkt_metal_borrow(int slot, int layer, const int64_t bytes[3], int8_t *views[3]);
+struct VkcBuf;
+/* On success the next dense frame consumes the mix. No host output or join. */
+int vkt_metal_defer(struct VkcBuf *out, int k, const float *weights, const float *cpu);
+#endif
 /* the device memory the tier's budget has still to take on its primary device (its blocks
  * grow as the experts arrive), 0 off or full */
 size_t vkt_budget_unfilled(void);

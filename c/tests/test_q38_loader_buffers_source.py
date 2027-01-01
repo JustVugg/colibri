@@ -32,7 +32,8 @@ def body(name):
 
 class LoaderBuffers(unittest.TestCase):
     def test_the_batch_runs_on_the_default_team(self):
-        b = body("q38_expert_get_batch")
+        self.assertIn("return q38_expert_batch(", body("q38_expert_get_batch"))
+        b = body("q38_expert_batch")
         pragmas = re.findall(r"#pragma omp parallel[^\n]*", b)
         self.assertTrue(pragmas, "the batch has no parallel region left to check")
         for p in pragmas:
@@ -58,6 +59,9 @@ class LoaderBuffers(unittest.TestCase):
         free_body = body("q38_scratch_free")
         self.assertIn("free(s->p[i])", free_body)
         self.assertIn("free(s)", free_body)
+        self.assertIn("gguf_direct_release()", free_body)
+        # A dispatch worker can exit even if the OpenMP team stays alive.
+        self.assertIn("q38_thread_scratch()", body("q38_metal_read"))
 
 
 if __name__ == "__main__":

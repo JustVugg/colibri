@@ -216,6 +216,16 @@ static void test_layer(void) {
         q38m_dec_experts(ex, NE, xrow, NA, 1, H, I, 12);
         q38m_dec_flush();
         check("routed experts, rows gathered", rel_l2(eo, outr, (size_t)NA * H), 1e-5);
+        /* Non-contiguous hits and misses. Both dispatches must preserve
+         * assignment offsets, even when the hits finish first. */
+        const size_t bytes = (size_t)NA * H * sizeof(float);
+        memcpy(outr, eo, bytes);
+        memset(eo, 0, bytes);
+        Q38mExpert hits[] = {ex[3], ex[1]}, misses[] = {ex[0], ex[2], ex[4]};
+        int split = q38m_dec_experts(hits, 2, xrow, NA, 1, H, I, 12) && q38m_dec_submit_hits() &&
+                    q38m_dec_experts(misses, 3, xrow, NA, 1, H, I, 12);
+        if (!q38m_dec_flush() || !split) g_fail++;
+        check("split expert batches, same rows", rel_l2(eo, outr, (size_t)NA * H), 0);
 
         /* their weighted sum plus the gated shared expert */
         int pos[24];
@@ -285,6 +295,25 @@ static void test_layer(void) {
             check("DeltaNet: output", rel_l2(blk, y_r, (size_t)S * H), 0);
             check("DeltaNet: final state", rel_l2(st, st_r, sb), 0);
             check("DeltaNet: final conv ring", rel_l2(rg, rg_r, rgb), 0);
+            /* Read a packed matrix at a nonzero offset in prompt scratch. */
+            size_t size = Mb.rb * (size_t)VH;
+            int n = q38m_dec_lend(size);
+            void *loan = q38m_dec_loan(n - 1);
+            if (!loan || q38m_dec_loan(n) || q38m_dec_loan(-1)) g_fail++;
+            if (loan) {
+                Q38mMat alias = Mb;
+                alias.w = memcpy(loan, Mb.w, size);
+                if (!q38m_dec_mm(&Mb, 1, 0, 3, 0, 1) || !q38m_dec_mm(&alias, 1, 0, 3, VH, 1) ||
+                    !q38m_dec_flush()) g_fail++;
+                check("borrowed DeltaNet scratch", rel_l2(blk, blk + VH, VH), 0);
+            }
+            q38m_dec_lend(0);
+            if (q38m_dec_loan(0)) g_fail++;
+            memcpy(st_r, st0, sb * sizeof(float));
+            memcpy(rg_r, rg0, rgb * sizeof(float));
+            if (!q38m_dn_layer(xr, 1, H, &Mq, &Mz, &Mb, &Ma, &Mo, convw, rg_r, alog, dt, nw, 0,
+                               st_r, VH, KH, KD, VD, CK, 1e-6f, 1, y_r)) g_fail++;
+            check("DeltaNet after scratch return", rel_l2(st_r, ss[0], sb), 0);
             free(st_r); free(rg_r); free(y_r);
         }
         free(wq); free(wz); free(wb); free(wa); free(wo); free(convw); free(alog); free(dt); free(nw);

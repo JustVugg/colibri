@@ -7,6 +7,11 @@
 #define main vk_chain_main
 #include "test_vk_chain.c"
 #undef main
+#include "../vk_metal_int.h"
+/* The cache fields common to the three engines. */
+typedef struct { int eid; } Slot;
+typedef struct { Slot *slots; int n, cap, borrowed; } LCache;
+#include "../metal_experts.h"
 #include "../qwen36_gpu.h"   /* q36_gpu_completes: a device that never finishes its work */
 
 /* transfers in the frame's order: a write after a copy that read the place leaves the copy what it read */
@@ -96,6 +101,63 @@ static ColiVkTensor *xb_tensor(int fmt, int I, int O, double *wd) {
     }
     return coli_vk_tensor_commit(&t, 1) ? t : NULL;
 }
+/* Two different routes through the same three Q8_0 slots. Compare the chain's result against
+ * the tier's expert batch joined on the CPU, including a nonzero layer and router-id offset. */
+static void mc_resident_moe(ColiVkExpert **ex, const float *x, int D, int I, int act, float limit) {
+    enum { E = 3, K = 2, S = 2, OFFSET = 16 };
+    int rows[E] = {S, S, S};
+    /* Inkling folds its gate/up scale into x on the host path. Compare two
+     * scaled slots and an unscaled one against the indirect table. */
+    float gu[E] = {1.f, 1.f, 1.f}, sd[E] = {1.f, 1.f, 1.f};
+    if (act == COLI_VK_ACT_SITU) {
+        gu[0] = .5f; gu[1] = 2.f;
+        sd[0] = 2.f; sd[1] = .25f;
+    }
+    float *scaled = malloc((size_t)E * S * D * sizeof(float));
+    const float *xr[E * S], *yr[E * S];
+    for (int i = 0; i < E * S; i++) {
+        xr[i] = scaled + i * D;
+        for (int j = 0; j < D; j++) scaled[i * D + j] = x[(i % S) * D + j] * gu[i / S];
+    }
+    int ok = coli_vk_xb_issue(ex, rows, E, xr) && coli_vk_xb_join(yr, NULL);
+    free(scaled);
+    const float logits[S * E] = {1, 0, 2, 0, 2, 1};
+    const int picks[S * K] = {2, 0, 1, 2};
+    float *ref = calloc((size_t)S * D, sizeof(float));
+    float first = 1.f / (1.f + expf(-1.f));
+    for (int s = 0; ok && s < S; s++) {
+        const float *a = yr[picks[s * K] * S + s], *b = yr[picks[s * K + 1] * S + s];
+        for (int i = 0; i < D; i++)
+            ref[s * D + i] = first * a[i] * sd[picks[s * K]] + (1.f - first) * b[i] * sd[picks[s * K + 1]];
+    }
+    uint32_t entries[2 * E * COLI_VK_XB_ENTRY] = {0};
+    for (int i = 0; i < E && ok; i++) {
+        uint32_t *entry = entries + (E + i) * COLI_VK_XB_ENTRY;
+        ok = coli_vk_xb_expert_entry(ex[i], entry);
+        if (gu[i] != 1.f) memcpy(entry + 19, &gu[i], sizeof(float));
+        if (sd[i] != 1.f) memcpy(entry + 20, &sd[i], sizeof(float));
+    }
+    VkcBuf *table = vkc_buf(sizeof entries, VKC_DEV), *lg = up(logits, S * E), *input = up(x, S * D);
+    VkcBuf *ids = vkc_buf((OFFSET + S * K) * sizeof(int), VKC_DOWN), *weights = vkc_buf(S * K * 4, VKC_DEV);
+    VkcBuf *hid = vkc_buf(S * K * (I + D) * 4, VKC_DEV), *y = vkc_buf(S * D * 4, VKC_DOWN);
+    VkcRoute route = {.S = S, .E = E, .K = K, .l_row = E, .i_off = OFFSET, .i_row = K, .w_row = K,
+                      .norm = 1, .temp = 1.f, .scale = 1.f};
+    VkcMoe moe = {.act = act, .limit = limit, .a = 2.5f, .b = 3.f, .S = S, .E = E, .K = K, .D = D, .I = I, .t_off = E, .x_row = D, .i_off = OFFSET,
+                  .i_row = K, .w_row = K, .y_row = D, .blocks = 1, .gfmt = 108, .dfmt = 108};
+    VkcStats before, after;
+    vkc_stats(&before);
+    ok = ok && vkc_begin() && vkc_write(table, 0, entries, sizeof entries) &&
+         vkc_route(lg, NULL, ids, weights, &route) && vkc_moe(input, ids, weights, table, hid, y, &moe);
+    ok = vkc_submit(1) && ok;
+    vkc_stats(&after);
+    float *got = vkc_ptr(y);
+    double err = ok ? relerr(got, ref, S * D, 1e-3) : 1;
+    CHECK(ok && !bad(got, S * D) && err < 1e-4 && !memcmp((int *)vkc_ptr(ids) + OFFSET, picks, sizeof picks) &&
+          after.waits == before.waits + 1, "resident GGUF MoE: err %.2e, %llu waits", err, after.waits - before.waits);
+    vkc_free(table); vkc_free(lg); vkc_free(input); vkc_free(ids); vkc_free(weights); vkc_free(hid); vkc_free(y);
+    free(ref);
+}
+
 static void mc_xb(int fmt, int act, float limit, int NE) {
     enum { D = 256, I = 128, NEMAX = 12 };
     int rows[NEMAX], R = 0;
@@ -134,11 +196,93 @@ static void mc_xb(int fmt, int act, float limit, int NE) {
     double err = ok ? relerr(got, ref, (size_t)R * D, 1e-3) : 1;
     CHECK(ok && err < 1e-4, "the tier's expert batch, fmt %d, act %d, limit %.1f, %d experts: %s, err %.2e", fmt, act,
           limit, NE, ok ? "ran" : "refused", err);
+    if (ok && fmt == 108 && NE == 3 && limit == 0) {
+        /* The device retains its packed output until the next dense fence.
+         * Interleave two host ranks and permute the device ranks. */
+        int map[] = {2, -1, 0, -1, 1};
+        float weights[] = {0.36f, 0.08f, 0.04f, 0.2f, 0.32f}, expected[D], mixed[D];
+        VkcBuf *dest = vkc_buf(sizeof mixed, VKC_DOWN);
+        for (int i = 0; i < D; i++) {
+            expected[i] = 0;
+            for (int k = 0; k < 5; k++) {
+                float value = map[k] < 0 ? xr[k][i] : yr[map[k]][i];
+                expected[i] = fmaf(weights[k], value, expected[i]);
+            }
+        }
+        int issued = dest && coli_vk_xb_issue(ex, rows, NE, xr);
+        int ran = issued && vkm_xb_mix(dest, map, weights, x, 5) && vkc_begin() &&
+                  vkc_submit(1) && vkc_read(dest, 0, mixed, sizeof mixed);
+        if (ran) vkm_xb_retire();
+        else if (issued) coli_vk_xb_join(NULL, NULL);
+        CHECK(ran && !memcmp(mixed, expected, sizeof mixed) && !coli_vk_xb_busy_dev(0),
+              "deferred host and device expert reduction in routing order");
+        vkc_free(dest);
+    }
+    if (ok && fmt == 108 && NE == 3) {
+        if (vkc_moe_ready()) mc_resident_moe(ex, x, D, I, act, limit);
+        else puts("SKIPPED: resident GGUF MoE unavailable or disabled");
+    }
     for (int e = 0; e < NE; e++) coli_vk_xb_expert_free(ex[e]);
     free(wg); free(wu); free(wdn); free(x); free(got); free(ref);
 }
 
+/* A rank is ready after every tensor has landed. Each miss writes to
+ * private storage, the computation must run once per rank on the caller. */
+typedef struct {
+    int parts[METAL_EXPERT_MAX][3], seen[METAL_EXPERT_MAX], count, errors, split;
+    pthread_t caller;
+} McReads;
+
+static void mc_read(void *ctx, int rank, int part) {
+    McReads *r = ctx;
+    r->parts[rank][part] = rank + part + 1;
+}
+static void mc_compute(void *ctx, int rank) {
+    McReads *r = ctx;
+    if (!pthread_equal(r->caller, pthread_self()) || r->seen[rank]++) r->errors++;
+    if ((rank % 4 == 0) != (r->count++ < METAL_EXPERT_MAX / 4)) r->errors++;
+    for (int j = 0; j < r->split; j++)
+        if (r->parts[rank][j] != rank + j + 1) r->errors++;
+}
+static void mc_schedule(void) {
+    for (int split = 1; split <= 3; split += 2) {
+        McReads r = {.caller = pthread_self(), .split = split};
+        MetalExperts work = {.read_ctx = &r, .ctx = &r, .read = mc_read, .compute = mc_compute};
+        for (int rank = 0; rank < METAL_EXPERT_MAX; rank++) {
+            int cached = rank % 4 == 0;
+            metal_expert_rank(&work, rank, cached);
+            if (cached) for (int j = 0; j < split; j++) mc_read(&r, rank, j);
+        }
+        metal_experts_run(&work, split);
+        CHECK(!r.errors && r.count == METAL_EXPERT_MAX, "progressive execution with %d reads per expert", split);
+    }
+    CHECK(metal_stats.parallel_steps == 2 && metal_stats.parallel_loads == 2 * (METAL_EXPERT_MAX * 3 / 4),
+          "split reads count one load per missed expert");
+}
+
+/* One borrowed slot fills, another stays empty, a third is rejected. */
+static void mc_cache(void) {
+    LCache c = {.slots = calloc(1, sizeof(Slot)), .n = 1, .cap = 1};
+    int index[] = {0, 1, -1, -1};
+    CHECK(metal_cache_reserve(&c, 7, 3, 0, 4) == 3 && c.cap == 1, "reserve without publishing");
+    metal_cache_append(&c)->eid = 1;
+    c.n++;
+    metal_cache_append(&c);
+    CHECK(c.cap == 3 && c.borrowed == 2 && !metal_cache_reserve(&c, 7, 3, 0, 4), "no double loan");
+    metal_cache_hit(&c, 0);
+    metal_cache_hit(&c, 1);
+    metal_cache_return(&c, index);
+    metal_cache_return(&c, index);
+    CHECK(c.n == 1 && c.cap == 1 && !c.borrowed && index[0] == 0 && index[1] == -1, "return only loans");
+    CHECK(metal_stats.loans == 2 && metal_stats.returns == 2 && metal_stats.loan_hits == 1, "loan counts");
+    CHECK(metal_cache_reserve(&c, 7, 3, 1, 9) == 2 && metal_cache_reserve(&c, 7, 3, 2, 2) == 1 &&
+          !metal_cache_reserve(&c, 2, 3, 2, 9), "distribute by layer and cap by expert count");
+    free(c.slots);
+}
+
 int main(void) {
+    mc_schedule();
+    mc_cache();
     /* GitHub's Apple Silicon runners: an Apple Paravirtual device whose command buffers never complete (as
      * test_qwen36_kernels.c and test_backend_metal.mm find), so only the build is checked there */
     const char *device = q36_gpu_default_device_name();
@@ -283,7 +427,7 @@ int main(void) {
         printf("route done (%d failed)\n", fails);
     }
     mc_xb(10, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 11);
-    mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3);
+    mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SITU, 0.f, 3);
     printf("expert batch done (%d failed)\n", fails);
     mc_matmul(10, 1, 192, 70, 0, 0); mc_matmul(10, 3, 128, 96, 64, 128); mc_matmul(10, 40, 256, 160, 0, 0);
     mc_matmul(10, 2, 64, 33, 3, 5);

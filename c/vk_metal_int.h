@@ -13,6 +13,10 @@
  * of it, gate first, then up, then down, each at its rows' bytes), the layout the Qwen3.6 graph's fused kernels
  * read (q36_expert_gate_up_gq, q36_expert_down_gq). */
 typedef struct VkmSlot VkmSlot;
+struct VkcBuf { q36_tensor *t; size_t bytes; int kind; };
+int vkm_xb_mix(struct VkcBuf *out, const int *map, const float *weights, const float *cpu, int k);
+double vkm_xb_retire(void);
+void vkt_metal_drained(void);
 struct ColiVkTensor {
     q36_tensor *w, *sc;
     int fmt, I, O, gs;

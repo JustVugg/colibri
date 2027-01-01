@@ -43,7 +43,6 @@ int vkc_ev_ready(void) { return 0; }
 int vkc_ev_signal(uint64_t g) { return 0; }
 int vkc_ev_wait(uint64_t g) { return 0; }
 int vkc_fetch(VkcBuf *reg, int first, int n, uint32_t max_words, VkcBuf *dst) { return 0; }
-void vkc_frame_failed(const char *engine, int pos, int rows) {}
 int vkc_hybrid_host_signal(uint64_t h) { return 0; }
 int vkc_hybrid_host_wait(uint64_t g) { return 0; }
 int vkc_hybrid_ready(void) { return 0; }
@@ -59,10 +58,8 @@ int vkc_kvs_mla(VkcBuf *qa, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, 
 int vkc_kvs_ready(void) { return 0; }
 int vkc_kvs_rel(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *out, VkcBuf *r, VkcBuf *tau, VkcBuf *relp, VkcBuf *tab, const VkcKvsRel *p) { return 0; }
 void vkc_layer_free(ColiVkTensor **const *t, int nt, VkcBuf **const *b, int nb) {}
-int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBuf *y, const VkcMoe *p) { return 0; }
 void vkc_moe_gv_hq(int on) {}
 int vkc_moe_idot(void) { return 0; }
-int vkc_moe_ready(void) { return 0; }
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p) { return 0; }
 void vkc_moe_rows_free(VkcMoeRows *r) {}
 int vkc_moe_rows_ready(int gfmt, int dfmt) { return 0; }

@@ -1082,7 +1082,7 @@ static void test_ink2_dconv(int KV, int hd, int K, int S1, int S2) {
     }
     VkcBuf *xb = up(x, (size_t)xo + (size_t)S * C), *db = up(dyn, (size_t)S * dro), *wb = up(st, (size_t)wo + (size_t)K * C);
     VkcBuf *rb = up(ring0, (size_t)ro + (size_t)C * P);
-    VkcInk2Dconv p1 = {S1, C, K, hd, xo, C, 0, dro, wo, ro, fc}, p2 = {S2, C, K, hd, xo + S1 * C, C, S1 * dro, dro, wo, ro, fc};
+    VkcInk2Dconv p1 = {S1, C, K, hd, xo, C, 0, dro, wo, ro, fc, 0}, p2 = {S2, C, K, hd, xo + S1 * C, C, S1 * dro, dro, wo, ro, fc, 0};
     vkc_begin(); int ok = vkc_ink2_dconv(xb, db, wb, rb, &p1); vkc_submit(1);
     vkc_begin(); ok = ok && vkc_ink2_dconv(xb, db, wb, rb, &p2); vkc_submit(1);
     float *y = down(xb, xo, (size_t)S * C);

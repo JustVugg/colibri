@@ -919,7 +919,7 @@ CHAIN_METAL_CFLAGS =
 ifeq ($(METAL),1)
 ifneq ($(VK),1)
 CHAIN_METAL_OBJ = vk_metal.o vk_metal_tier.o vk_tier_metal.o vk_metal_stubs.o qwen36_metal.o
-CHAIN_METAL_CFLAGS = -DCOLI_VULKAN
+CHAIN_METAL_CFLAGS = -DCOLI_VULKAN -DCOLI_METAL_CHAIN
 endif
 endif
 
@@ -3706,10 +3706,10 @@ vk-chain-check: tests/test_vk_chain$(EXE)
 # outputs traced bit for bit the same at -O0 to -O3; -fno-inline, or fvec alone not inlined, passes).
 vk_metal.o: vk_metal.c vk_metal_int.h vk_mla_layer.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal.c -o $@
-vk_metal_tier.o: vk_metal_tier.c vk_metal_int.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+vk_metal_tier.o: vk_metal_tier.c vk_metal_int.h vk_chain.h vk_tier.h backend_vulkan.h qwen36_gpu.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal_tier.c -o $@
 # vk_tier.c for Metal: its give-back answers the Vulkan chain's memory, which Metal's chain does not ask
-vk_tier_metal.o: vk_tier.c vk_tier.h backend_vulkan.h tier.h .build-config
+vk_tier_metal.o: vk_tier.c vk_tier.h backend_vulkan.h tier.h vk_metal_int.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -DVKT_NO_GIVE_BACK=1 -c vk_tier.c -o $@
 vk_metal_stubs.o: vk_metal_stubs.c backend_vulkan.h vk_chain.h vk_tier.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -std=gnu2x -c vk_metal_stubs.c -o $@

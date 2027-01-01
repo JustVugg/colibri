@@ -42,6 +42,8 @@ static id<MTLComputePipelineState> g_route;
 static id<MTLComputePipelineState> g_qprep, g_qscore, g_qsel;   /* QSA on the GPU (q38m_dec_qsa) */
 static unsigned long long g_qsa_layers;   /* the router on the GPU (q38m_dec_route) */
 static id<MTLCommandBuffer> g_dcb;
+static id<MTLCommandBuffer> g_hits;
+static unsigned long long g_hit_submits;
 static id<MTLComputeCommandEncoder> g_denc;
 static id<MTLBuffer> g_db[Q38M_DEC_BUFS];
 static id<MTLBuffer> g_dsc[32];   /* the decode ops' own scratch */
@@ -291,6 +293,53 @@ int q38m_type_ok(int type, int cols) {
     return cols > 0 && cols % blk == 0;
 }
 
+/* The dedicated decoder has its own scratch (g_dsc). Between prompt chunks
+ * lend whole slots from g_dl, never wrapping an existing Metal allocation in
+ * another no-copy view. No slot straddles buffers. */
+static struct { uintptr_t base; size_t bytes; int buffer; } g_loan[sizeof g_dl / sizeof g_dl[0]];
+static int g_nloan;
+static size_t g_stride;
+
+int q38m_dec_lend(size_t stride) {
+    pthread_mutex_lock(&g_lock);
+    if (g_rs) {
+        if (@available(macOS 15.0, *)) {
+            for (int i = 0; i < g_nloan; i++) {
+                [(id<MTLResidencySet>)g_rs removeAllocation:g_dl[g_loan[i].buffer]];
+                g_rs_dirty = 1;
+            }
+        }
+    }
+    g_nloan = 0;
+    g_stride = stride;
+    int slots = 0;
+    for (unsigned i = 0; stride && i < sizeof g_dl / sizeof g_dl[0]; i++) {
+        size_t n = g_dl[i].length / stride;
+        if (!n || n > (size_t)(INT_MAX - slots)) continue;
+        g_loan[g_nloan].base = (uintptr_t)g_dl[i].contents;
+        g_loan[g_nloan].bytes = n * stride;
+        g_loan[g_nloan++].buffer = i;
+        slots += (int)n;
+        if (g_rs) {
+            if (@available(macOS 15.0, *)) {
+                [(id<MTLResidencySet>)g_rs addAllocation:g_dl[i]];
+                g_rs_dirty = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return slots;
+}
+
+void *q38m_dec_loan(int slot) {
+    for (int i = 0; slot >= 0 && i < g_nloan; i++) {
+        int count = (int)(g_loan[i].bytes / g_stride);
+        if (slot < count) return (void *)(g_loan[i].base + (size_t)slot * g_stride);
+        slot -= count;
+    }
+    return NULL;
+}
+
 static id<MTLBuffer> q38m_view_of(const void *p, size_t bytes, size_t *off) {
     uintptr_t a = (uintptr_t)p, base = a & ~(uintptr_t)(g_page - 1);
     size_t len = ((a + bytes + g_page - 1) & ~(uintptr_t)(g_page - 1)) - base;
@@ -298,6 +347,13 @@ static id<MTLBuffer> q38m_view_of(const void *p, size_t bytes, size_t *off) {
     for (unsigned i = 0; i < Q38M_VIEWS; i++) {
         q38m_view *v = &g_views[(h + i) & (Q38M_VIEWS - 1)];
         if (!v->base) {
+            for (int j = 0; j < g_nloan; j++) {
+                size_t offset = a - g_loan[j].base;
+                if (offset >= g_loan[j].bytes) continue;
+                if (bytes > g_loan[j].bytes - offset) return nil;
+                *off = offset;
+                return g_dl[g_loan[j].buffer];
+            }
             if (g_nviews > Q38M_VIEWS * 3 / 4) return nil;
             id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:(void *)base length:len
                                                       options:MTLResourceStorageModeShared deallocator:nil];
@@ -842,7 +898,7 @@ int q38m_dn_layer(const float *x, int S, int H, const Q38mMat *mqkv, const Q38mM
                   int CK, float eps, int tiled, float *y) {
     const Q38mMat *mats[5] = {mqkv, mz, mb, ma, mout};
     const int K = KH * KD, V = VH * VD, CD = 2 * K + V;
-    if (!q38m_ready() || S < 1 || !g_dl_conv || !g_dl_l2 || !g_dl_gates || !g_dl_rmsg || CK < 2 || CK > 9 ||
+    if (!q38m_ready() || g_nloan || S < 1 || !g_dl_conv || !g_dl_l2 || !g_dl_gates || !g_dl_rmsg || CK < 2 || CK > 9 ||
         KD > 128 || KD % 32 || VD % 32 || KH < 1 || VH % KH)
         return 0;
     const int outs[5] = {CD, V, VH, VH, H}, ins[5] = {H, H, H, H, V};
@@ -1718,6 +1774,25 @@ int q38m_dec_qsa(int qp, int kp, int vp, int ip, float *K, float *V, float *IK, 
     return ok;
 }
 
+/* The two groups share the same in-order queue. Their tiles name disjoint
+ * assignment rows. Keep the first command buffer for its error status, but
+ * leave the CPU free to read the misses and encode the rest of the layer. */
+int q38m_dec_submit_hits(void) {
+    pthread_mutex_lock(&g_lock);
+    int ok = g_denc && !g_hits;
+    if (ok) {
+        [g_denc endEncoding];
+        ka_touch();
+        g_hits = g_dcb;
+        q38m_commit(g_hits);
+        g_denc = nil;
+        g_dcb = nil;
+        g_hit_submits++;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
 int q38m_dec_flush(void) {
     if (g_state <= 0) return 0;
     pthread_mutex_lock(&g_lock);
@@ -1735,6 +1810,13 @@ int q38m_dec_flush(void) {
             g_dec_flushes++;
             g_dec_s += q38m_now() - t0;
         }
+        if (g_hits) {
+            if (g_hits.status != MTLCommandBufferStatusCompleted)
+                ok = q38m_wait_done(g_hits, 0, "a decode step's cache hits") && ok;
+            if (g_hits.status == MTLCommandBufferStatusCompleted)
+                g_dec_gpu += g_hits.GPUEndTime - g_hits.GPUStartTime;
+            g_hits = nil;
+        }
     }
     pthread_mutex_unlock(&g_lock);
     return ok;
@@ -1750,5 +1832,7 @@ void q38m_report(void) {
     if (g_dec_layers)
         fprintf(stderr, "[metal] qwen38: decode on the GPU: %llu layers in %llu command buffers, %.2f s waited (%.2f s on the GPU); "
                         "%llu layers routed on the GPU, %llu attention layers' QSA on the GPU\n",
-                g_dec_layers, g_dec_flushes, g_dec_s, g_dec_gpu, g_route_layers, g_qsa_layers);
+                g_dec_layers, g_dec_flushes + g_hit_submits, g_dec_s, g_dec_gpu, g_route_layers, g_qsa_layers);
+    if (g_hit_submits)
+        fprintf(stderr, "[metal] qwen38: %llu early expert batches, %llu decode flushes\n", g_hit_submits, g_dec_flushes);
 }

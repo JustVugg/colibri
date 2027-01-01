@@ -262,6 +262,44 @@ static void check_kv_room_gives_back_slots(void) {
     free_cache(&m);
 }
 
+/* A prompt must be able to overwrite staging immediately, including after
+ * only some borrowed slots filled. KV contraction must free owned slots only. */
+static void check_borrowed_slots(void) {
+    for (int shrink = 0; shrink <= 1; shrink++) {
+        Model m; init_cache(&m, 8, 6);
+        m.c.hidden = 64; m.c.inter = 32; m.c.n_heads = 4; m.c.head_dim = 16;
+        LCache *lc = &m.cache[0];
+        int8_t staging[3] = {11, 22, 33};
+        lc->borrowed = 3;
+        for (int e = 0; e < 6; e++) {
+            Slot *s = &lc->slots[e];
+            if (e < 3) slot_ensure_allocated(&m, s);
+            else s->g = &staging[e - 3];
+            if (e < 5 + shrink) {
+                lc->n++;
+                cache_publish(&m, 0, s, e);
+            }
+        }
+        lcache_lru_push_head(lc, 1);
+        if (shrink) {
+            m.room_bytes = kv_room_bytes(&m, 100) + 2 * slot_bytes(&m.c);
+            kv_room_fit(&m, 100);
+        } else olm_cache_return(&m, 0);
+        olm_cache_return(&m, 0);
+        CHECK(lc->cap == 3-shrink && lc->n == lc->cap && !lc->borrowed,
+              "owned cache size changed on return, shrink %d", shrink);
+        for (int e = 3; e < 6; e++) {
+            CHECK(lc->slot_by_expert[e] == -1 && !lc->slots[e].g && !lc->slots[e].lru_list,
+                  "borrowed slot %d left a stale view", e);
+        }
+        CHECK(slot_indexed(&m, 0, 1) && slot_indexed(&m, 0, 2) &&
+              lc->lru_head == lc->slot_by_expert[1]+1 && lc->lru_tail == lc->slot_by_expert[shrink ? 2 : 0]+1,
+              "return damaged owned LRU, shrink %d", shrink);
+        for (int i = 0; i < lc->n; i++) { free(lc->slots[i].g); free(lc->slots[i].gs); }
+        free_cache(&m);
+    }
+}
+
 int main(void) {
     Model m; init_cache(&m, 6, 2); LCache *lc = &m.cache[0]; lc->n = 2;
     cache_publish(&m, 0, &lc->slots[0], 1);
@@ -289,6 +327,7 @@ int main(void) {
     check_demand_joins_demand();
     check_prefetch_spares_busy();
     check_kv_room_gives_back_slots();
+    check_borrowed_slots();
     if (failures) { fprintf(stderr,"olmoe cache index: %d failure(s)\n", failures); return 1; }
     puts("olmoe cache index: ok");
     return 0;

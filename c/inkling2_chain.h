@@ -923,8 +923,9 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             if (mx) ink2c_kv_down_mx(ch, m, v, n, (const float *)vkc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
             else ink2c_kv_down(ch, m, v, n, pb, (const float *)vkc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
             double t1 = now_s();
-            moe_ex(m, l, i, (float *)vkc_ptr(ch->h2d), n, ch->host_routed, (const float *)vkc_ptr(ch->lgd), NULL);
-            memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
+            int deferred = ink_moe_to(m, l, i, vkc_ptr(ch->h2d), n, ch->host_routed, vkc_ptr(ch->lgd), NULL,
+                                      dmoe ? NULL : ch->routed);
+            if (!deferred) memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
             ok = vkc_begin();
             if (ok && dmoe) ok = vkc_dmoe_upload(&ch->dm);   /* the host's step ran the tier: the table again */
@@ -1001,6 +1002,10 @@ static void ink2c_report(Model *m) {
                     "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps' experts in the frame, "
                     "%.1f MiB on the device\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
+#ifdef COLI_METAL_CHAIN
+    fprintf(stderr, "[Metal] inkling2 chain: %llu waits\n", st.waits);
+    metal_expert_report();
+#endif
     vkc_prof_print();
 }
 

@@ -830,8 +830,9 @@ static int olc_forward_seg(Model *m, OlmChain *ch, const int *ids, float *xh, in
             const float *xa = pilot ? (const float *)vkc_ptr(ch->xpd) : NULL;
             if (pilot && i + 1 < c->n_layers) pilot_prefetch(m, i + 1, xa, n);   /* the model's next layers, wherever they run */
             double t1 = now_s();
-            moe_routed(m, i, (float *)vkc_ptr(ch->h2d), n, (float *)vkc_ptr(ch->lgd), ch->host_routed);
-            memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
+            int deferred = moe_routed_into(m, i, vkc_ptr(ch->h2d), n, vkc_ptr(ch->lgd), ch->host_routed,
+                                           pilot || dmoe ? NULL : ch->routed);
+            if (!deferred) memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
             double t2 = now_s();
             g_prof_moe_s += t2 - t1; ch->host_ms += (t2 - t1) * 1e3;
             if (pilot && g_pilot >= 2 && i + 2 < c->n_layers) {   /* the residual after the MoE, as the device will add it */
@@ -910,9 +911,9 @@ static void olc_report(Model *m) {
         VkcStats st; vkc_stats(&st);
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                         "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps with "
-                        "the routed experts in the frame, %.1f MiB on the device\n",
+                        "the routed experts in the frame, %.1f MiB on the device, %llu waits\n",
                 olc_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                ch->dm.steps, st.dev_bytes / 1048576.0);
+                ch->dm.steps, st.dev_bytes / 1048576.0, st.waits);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);

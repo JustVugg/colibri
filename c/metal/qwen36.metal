@@ -3248,15 +3248,27 @@ kernel void q36_expert_down_gq(device const float *h [[buffer(0)]],
 template <uint LPR>
 inline void q36_gate_up_gq_lanes(device const float *x, device float *h, constant q36_expert_gq_args &p,
                                  device const uchar *w, device const uchar *wu, uint choice, uint s,
-                                 device const int *tab, uint tx, ushort lane) {
+                                 device const int *tab, uint tx, ushort lane, float sc = 1.f,
+                                 float4 act = float4(0.f)) {
     uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), i = (tx << (5 - sh)) + (lane >> sh), at = lane & (lpr - 1);
     uint ir = min(i, p.I - 1);
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g = q36_gq_lanes_sum(q36_gqf_part(p.tg, w + ulong(ir) * p.rbg, row, p.H, at, lpr, tab), lpr);
     float u = q36_gq_lanes_sum(q36_gqf_part(p.tu, wu + p.up + ulong(ir) * p.rbu, row, p.H, at, lpr, tab), lpr);
     if (i >= p.I || at) return;
-    g *= p.sg[s];
-    u *= p.su[s];
+    g *= p.sg[s] * sc;
+    u *= p.su[s] * sc;
+    if (act.y > 0.f) {  // SiTU, including the small-argument branch of vkc_xb_act
+        float a = g / act.y, b = u / act.z;
+        float ga = fabs(a) < 0.000244140625f ? a : tanh(a);
+        float ub = fabs(b) < 0.000244140625f ? b : tanh(b);
+        h[ulong(choice) * p.I + i] = act.y * ga * (1.f / (1.f + exp(-g))) * (act.z * ub);
+        return;
+    }
+    if (act.x > 0.f) {
+        g = min(g, act.x);
+        u = clamp(u, -act.x, act.x);
+    }
     float z = g / (1.f + exp(-g));
     h[ulong(choice) * p.I + i] = z * u;
 }
@@ -3264,12 +3276,12 @@ inline void q36_gate_up_gq_lanes(device const float *x, device float *h, constan
 template <uint LPR>
 inline void q36_down_gq_lanes(device const float *h, device float *y, constant q36_expert_gq_args &p,
                               device const uchar *w, device const uchar *, uint choice, uint s, device const int *tab,
-                              uint tx, ushort lane) {
+                              uint tx, ushort lane, float sc = 1.f) {
     uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), o = (tx << (5 - sh)) + (lane >> sh), at = lane & (lpr - 1);
     device const uchar *wr = w + p.down + ulong(min(o, p.H - 1)) * p.rbd;
     float v = q36_gq_lanes_sum(q36_gqf_part(p.td, wr, h + ulong(choice) * p.I, p.I, at, lpr, tab), lpr);
     if (o >= p.H || at) return;
-    y[ulong(choice) * p.H + o] = v * p.sd[s];
+    y[ulong(choice) * p.H + o] = v * (p.sd[s] * sc);
 }
 
 #define Q36_EXPERT_GQ_VEC(name, body, LPR, in, out) \
@@ -3288,6 +3300,42 @@ Q36_EXPERT_GQ_VEC(q36_expert_gate_up_gq_vec32, q36_gate_up_gq_lanes, 32, x, h)
 Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec, q36_down_gq_lanes, 0, h, y)
 Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec16, q36_down_gq_lanes, 16, h, y)
 Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec32, q36_down_gq_lanes, 32, h, y)
+
+// The chain's resident experts. The router chooses slots on the GPU, one per (row, rank).
+// Each COLI_VK_XB_ENTRY is 32 words, with the packed slot's GPU address in the first two.
+#if __METAL_VERSION__ >= 300
+// Table words 19 and 20 hold optional per-expert scales. Zero denotes an unscaled layer.
+struct q36_chain_slot { device const uchar *base; uint meta[17]; float gu, down; uint rest[11]; };
+kernel void q36_chain_gq(device const float *in [[buffer(0)]], device const int *ids [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]],
+                         device const q36_chain_slot *slots [[buffer(4)]], constant uint &down [[buffer(5)]],
+                         constant float4 &act [[buffer(6)]], device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    uint choice = tg.y;
+    int id = ids[p.first + choice];
+    device const uchar *slot = uint(id) < p.n ? slots[id].base : nullptr;
+    if (!slot) {
+        // A missing choice (e.g. too few experts in the selected groups) contributes zero.
+        uint width = down ? p.H : p.I;
+        uint col = tg.x * (32 / p.lpr) + lane / p.lpr;
+        if (col < width && lane % p.lpr == 0) out[ulong(choice) * width + col] = 0.f;
+        return;
+    }
+    float sc = down ? slots[id].down : slots[id].gu;
+    if (sc == 0.f) sc = 1.f;
+    if (down) q36_down_gq_lanes<0>(in, out, p, slot, slot, choice, 0, tab, tg.x, lane, sc);
+    else q36_gate_up_gq_lanes<0>(in, out, p, slot, slot, choice, 0, tab, tg.x, lane, sc, act);
+}
+
+kernel void q36_chain_sum(device const float *values [[buffer(0)]], device const float *weights [[buffer(1)]],
+                          device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]],
+                          uint i [[thread_position_in_grid]]) {
+    uint first = (i / p.H) * p.K, col = i % p.H;
+    float sum = 0.f;
+    for (uint k = first; k < first + p.K; k++) sum += weights[k] * values[ulong(k) * p.H + col];
+    out[i] = sum;
+}
+#endif
 
 // Prompt batches of the experts in fast mode, on the 8x8 matrix operations, as q36_expert_gate_up_mm and
 // q36_expert_down_mm compute our int4 slots: a threadgroup of 4 SIMD groups takes up to 64 choices of one slot (their

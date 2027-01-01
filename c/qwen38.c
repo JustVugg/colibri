@@ -2184,6 +2184,9 @@ static void q38_report_request_split(const Model *m,const Q38ReqClock *clk,const
     q38_tm_report_bank(&prefill,"request prefill");
 #ifdef Q38_METAL
     q38m_report();
+#ifdef COLI_METAL_CHAIN
+    if(!vkt_ready())metal_expert_report();
+#endif
 #endif
     q38_tm_report_bank(&decode,"request decode");   /* ms/forward here = per decode step */
     QtCounters now,tier[2];int tier_on=qt_counters(&now);
@@ -4150,18 +4153,23 @@ int main(int argc, char **argv) {
             if (mm && *mm) gguf_path_join(g_q38_mmproj_path, sizeof g_q38_mmproj_path, snap, mm);
             free(arena);
             if (gguf_open(&g_q38gg, gp)) { fprintf(stderr, "GGUF: %s\n", g_q38gg.err); return 1; }
+            const char *arch = gguf_get_str(&g_q38gg, "general.architecture");
+            if (!arch || (strcmp(arch, "qwen4exp") && strcmp(arch, "qwen4moe"))) {
+                fprintf(stderr, "GGUF %s: unsupported architecture %s (expected qwen4exp or qwen4moe)\n", gp,
+                        arch ? arch : "(none)");
+                return 1;
+            }
             if (mp[0]) {
                 if (gguf_open(&g_q38gg_mtp, mp)) { fprintf(stderr, "GGUF (MTP head): %s\n", g_q38gg_mtp.err); return 1; }
                 const char *ma = gguf_get_str(&g_q38gg_mtp, "general.architecture");
-                const gguf_kv *nx = gguf_get(&g_q38gg_mtp, "qwen4exp.nextn_predict_layers");
-                if (!ma || strcmp(ma, "qwen4exp") || !nx) {
-                    fprintf(stderr, "GGUF %s: not a qwen4exp MTP head (architecture %s, nextn_predict_layers %s)\n",
-                            mp, ma ? ma : "(none)", nx ? "present" : "missing"); return 1;
+                const gguf_kv *nx = gguf_get(&g_q38gg_mtp, !strcmp(arch, "qwen4moe") ?
+                                             "qwen4moe.nextn_predict_layers" : "qwen4exp.nextn_predict_layers");
+                if (!ma || strcmp(ma, arch) || !nx) {
+                    fprintf(stderr, "GGUF %s: expected a %s MTP head (architecture %s, nextn_predict_layers %s)\n",
+                            mp, arch, ma ? ma : "(none)", nx ? "present" : "missing"); return 1;
                 }
                 fprintf(stderr, "[gguf] MTP head %s: %d tensors\n", mp, g_q38gg_mtp.n_tensors);
             }
-            const char *arch = gguf_get_str(&g_q38gg, "general.architecture");
-            if (!arch || strcmp(arch, "qwen4exp")) { fprintf(stderr, "GGUF %s: architecture %s, not qwen4exp\n", gp, arch ? arch : "(none)"); return 1; }
             g_q38_gguf = 1; g_q38_a_direct = 1; g_q38_dn_tiled = 1;
             fprintf(stderr, "[gguf] %s: %d file(s), %d tensors, read in place (native ggml types, no conversion)\n",
                     gp, g_q38gg.n_files, g_q38gg.n_tensors);
@@ -5117,7 +5125,7 @@ static void q38_vk_tier_start(Model *m,int cap){
     const size_t every_expert=ram_expert*(size_t)c->experts*(size_t)c->layers;
     const size_t chain_own=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m),q38_vk_dense_bytes(m)+every_expert):0;
     int igpu=q38_mtp_igpu_wanted(m,g_q38c_whole||coli_vk_device_igpu_many_cu(),g_vk_chain==COLI_VK_CHAIN_ON);
-    VktConfig vc={.engine="qwen38",.layers=c->layers,.experts=c->experts,.hidden=H,.inter=F,.topk=c->topk,
+    VktConfig vc={.engine="qwen38",.metal_progressive=1,.metal_defer=1,.layers=c->layers,.experts=c->experts,.hidden=H,.inter=F,.topk=c->topk,
                   .gate_up=f,.down=fd,.act=VKT_ACT_SWIGLU,
                   .extra_layers=fm.kind!=VKT_SRC_NONE,.extra_gate_up=fm,.extra_down=fmd,
                   .extra_whole=q38c_mtp_planned(m),   /* the head's layer on the device: its experts whole, in the frame */
