@@ -163,7 +163,8 @@ class MacHost(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         patches = [mock.patch.object(agents, "ON_WIN", False), mock.patch.object(agents, "ON_MAC", True),
-                   mock.patch.dict(os.environ, {"HOME": self.home, "PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh"}),
+                   mock.patch.dict(os.environ, {"HOME": self.home, "PATH": self.folder, "SHELL": "/bin/zsh"}),
+                   mock.patch.object(agents, "_MAC_DIRS", ()),
                    mock.patch.object(agents, "_run", lambda cmd, timeout=20: shell_out if cmd[1:2] == ["-lic"] else ""),
                    mock.patch.object(agents, "_models", lambda backend, key="": {"q38": 65536}),
                    mock.patch.object(agents.subprocess, "run", opened)]
@@ -179,6 +180,12 @@ class MacHost(unittest.TestCase):
         self.assertFalse(by["opencode"]["installed"], "an alias line is not a path")
         self.assertEqual(info["mac"], {"home": self.home})
         self.assertEqual(agents._cache["mac_path"], "/login/bin:/usr/bin")
+
+    def test_finds_local_install_when_login_shell_prints_nothing(self):
+        with mock.patch.object(agents, "_run", return_value=""), mock.patch.object(agents, "_MAC_DIRS", ("~/.local/bin",)):
+            found, path = agents._detect_mac()
+        self.assertEqual(found, {"claude": self.claude})
+        self.assertIsNone(path)
 
     def test_claude_opens_in_terminal_in_the_folder(self):
         ok, msg = agents.launch("claude", "q38", "~/progetto", "", "http://127.0.0.1:8000", "http://127.0.0.1:18790")
