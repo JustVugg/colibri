@@ -34,6 +34,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- A NUL in a chat no longer ends it. A tool result with one (`find -print0`, a binary file) was a 400, and so was
+  every turn after it, as the client sends the whole conversation again. `/v1/chat/completions` and `/v1/messages`
+  now give the engine U+FFFD in its place; `/v1/completions` still refuses a NUL.
 - NemoChonk on the Apple GPU frees each prompt's chunk buffers after the prompt (#3678). They stayed until the
   engine exited, about 840 MB a prompt on a Mac mini M4, and a server left running overnight ran the Mac out of
   memory.
