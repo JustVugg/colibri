@@ -55,6 +55,7 @@ FILES = [
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",
     "qwen3_asr", "qwen3_asr.exe",
+    "muse_glimmer", "muse_glimmer.exe",
     "colibri-tui", "colibri-tui.exe",
     "native_quant.o", "native_quant_parallel.o", "native_quant_dual.o",
     "native_quant_batch_avx512.o", "native_quant_fp4_rows16.o",

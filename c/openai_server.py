@@ -1349,6 +1349,8 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
+    if chat_flavor() == "muse_glimmer":
+        return parse_muse_glimmer_tool_calls(reply, tools) + (None, None)
     if mistral_format():
         return parse_mistral_tool_calls(reply, tools) + (None, None)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
@@ -1372,7 +1374,7 @@ def _tool_stream_markers():
         return (v41_dsml.TOOL_CALLS_PREFIX, v41_dsml.TOOL_CALL_PREFIX)
     if ARCH == "kimi":
         return (K3_TOOLS_OPEN,)
-    if chat_flavor() == "muse":
+    if chat_flavor() in ("muse", "muse_glimmer"):
         return (MUSE_ATEM_OPEN,)
     if mistral_format():
         return (ML4_CALLS,)
@@ -2708,6 +2710,8 @@ MUSE_EFFORT = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 MUSE_CUTOFF = "2026-01-04"
 MUSE_ATEM_OPEN, MUSE_ATEM_CLOSE = "<atem:function_calls>", "</atem:function_calls>"
 MUSE_STOP_SEQUENCES = ("<|eot|>", "<|end_of_text|>")
+# Muse-Glimmer: <|eot|> ends the turn; <|eom|> is a message boundary, never a stop.
+MUSE_GLIMMER_STOP_SEQUENCES = ("<|eot|>",)
 
 
 def _muse_esc(value):
@@ -2859,7 +2863,7 @@ def _muse_atem(name, args):
 
 
 def render_chat_muse(messages, enable_thinking=True, reasoning_effort=None, tools=None, tool_choice=None,
-                     add_generation_prompt=True, current_date=None):
+                     add_generation_prompt=True, current_date=None, identity=None, cutoff=None):
     """Muse Spark's chat_template.jinja (the GGUF's tokenizer.chat_template), byte for byte for
     text and function tools: the system message the template builds (identity, knowledge cutoff,
     today's date, the caller's instructions, the tools, the reasoning strength, the recipients),
@@ -2891,7 +2895,7 @@ def render_chat_muse(messages, enable_thinking=True, reasoning_effort=None, tool
         rest, first = messages[1:], 1
     if current_date is None:
         current_date = time.strftime("%Y-%m-%d")
-    parts = ["You are a helpful AI assistant.", f"Knowledge cutoff: {MUSE_CUTOFF}."]
+    parts = [identity or "You are a helpful AI assistant.", f"Knowledge cutoff: {cutoff or MUSE_CUTOFF}."]
     if current_date:
         parts.append(f"Current date: {current_date}.")
     if instructions:
@@ -2964,6 +2968,26 @@ def render_chat_muse(messages, enable_thinking=True, reasoning_effort=None, tool
     if add_generation_prompt:
         out.append("<|start|>assistant")
     return "".join(out)
+
+
+# Muse-Glimmer's identity line and knowledge cutoff (chat_template.jinja defaults:
+# cutoff_date='2026-02-28'); the reasoning strength map is the same MUSE_EFFORT above.
+MUSE_GLIMMER_IDENTITY = "You are an open source large language model trained by Meta Superintelligence Labs"
+MUSE_GLIMMER_CUTOFF = "2026-02-28"
+
+
+def render_chat_muse_glimmer(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                             tool_choice=None, add_generation_prompt=True, current_date=None):
+    """Muse-Glimmer's chat_template.jinja: the same ATEM framing as render_chat_muse above --
+    system block (identity, knowledge cutoff, today's date, instructions, tool defs, reasoning
+    strength, recipients) in <|start|>system<|message|>...<|eot|>, turns as
+    <|start|>role<|message|>...<|eot|>, reasoning to=self, calls as <atem:function_calls> blocks,
+    tool results as <tool_output> blocks, generation prompt <|start|>assistant -- with Glimmer's
+    identity line and its 2026-02-28 cutoff. reasoning_effort low/medium/high/xhigh maps to the
+    template's strength numbers (8/32/256/512); thinking off is the lowest strength."""
+    return render_chat_muse(messages, enable_thinking, reasoning_effort, tools, tool_choice,
+                            add_generation_prompt, current_date,
+                            identity=MUSE_GLIMMER_IDENTITY, cutoff=MUSE_GLIMMER_CUTOFF)
 
 
 class MuseChannels:
@@ -3051,8 +3075,13 @@ class MuseChannels:
 
 
 def chat_channels(sink):
-    """The first stage of a chat reply: Muse Spark's channels (MuseChannels), else none."""
-    return MuseChannels(sink) if chat_flavor() == "muse" else None
+    """The first stage of a chat reply: Muse Spark's or Muse-Glimmer's channels, else none."""
+    flavor = chat_flavor()
+    if flavor == "muse":
+        return MuseChannels(sink)
+    if flavor == "muse_glimmer":
+        return MuseGlimmerChannels(sink)
+    return None
 
 
 _MUSE_INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*?)</atem:invoke>', re.S)
@@ -3117,6 +3146,72 @@ def parse_muse_tool_calls(reply, tools):
     text = re.sub(re.escape(THINK_OPEN) + ".*?(?:" + re.escape(THINK_CLOSE) + "|$)", "", "".join(content), flags=re.S)
     text = text.replace(THINK_CLOSE, "").replace("<|eot|>", "")
     return text.strip(), calls
+
+
+# ---- Muse-Glimmer (meta-models/Muse-Glimmer-30B) ------------------------------------------
+# Kept separate from Muse Spark's parser above: Glimmer's tool calls are <atem:invoke> blocks
+# inside <atem:function_calls> tool channels, its messages frame as
+# <|start|>assistant to=RECIPIENT<|message|> with RECIPIENT in {self, commentary, <tool>, user,
+# developer} (developer messages are dropped), and <|eom|> is a message boundary, never a stop.
+
+_MUSE_GLIMMER_DEVELOPER = re.compile(
+    r"<\|start\|>assistant to=developer<\|message\|>.*?(?:<\|eom\|>|<\|eot\|>|$)", re.S)
+_MUSE_GLIMMER_SELF = re.compile(
+    r"<\|start\|>assistant to=self<\|message\|>.*?(?:<\|eom\|>|<\|eot\|>|$)", re.S)
+_MUSE_GLIMMER_HEADER = re.compile(r"<\|start\|>assistant to=[^<]*<\|message\|>")
+
+
+def _muse_glimmer_value(raw):
+    """A parameter's text as its value: JSON when it reads as one (true/false, null included),
+    the raw string otherwise. NaN/Infinity tokens are rejected (parse_constant raises, even
+    nested inside arrays/objects) so json.dumps(allow_nan=False) downstream can never 500."""
+    def _reject(const):
+        raise ValueError("non-finite JSON constant: " + const)
+    try:
+        return json.loads(raw, parse_constant=_reject)
+    except ValueError:
+        return raw
+
+
+def parse_muse_glimmer_tool_calls(reply, tools):
+    """Muse-Glimmer's calls: each <atem:function_calls> block's <atem:invoke>s, arguments always
+    a dict. Returns (content, tool_calls); the content is the visible text outside the blocks
+    and the reasoning, with developer messages dropped and an unfinished block cut off."""
+    calls, content = [], []
+    rest = _MUSE_GLIMMER_DEVELOPER.sub("", reply)
+    rest = _MUSE_GLIMMER_SELF.sub("", rest)   # reasoning, when the reply is not channel-processed
+    while True:
+        start = rest.find(MUSE_ATEM_OPEN)
+        if start < 0:
+            content.append(rest)
+            break
+        content.append(rest[:start])
+        end = rest.find(MUSE_ATEM_CLOSE, start)
+        if end < 0:
+            break                                   # unfinished: dropped from the content
+        for name, body in _MUSE_INVOKE.findall(rest[start:end]):
+            name = _muse_unattr(name)
+            args = {_muse_unattr(key): _muse_glimmer_value(raw)
+                    for key, raw in _MUSE_PARAM.findall(body)}
+            calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                          "function": {"name": name,
+                                       "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
+        rest = rest[end + len(MUSE_ATEM_CLOSE):]
+    text = re.sub(re.escape(THINK_OPEN) + ".*?(?:" + re.escape(THINK_CLOSE) + "|$)", "", "".join(content), flags=re.S)
+    text = _MUSE_GLIMMER_HEADER.sub("", text.replace(THINK_CLOSE, ""))
+    text = text.replace("<|eot|>", "").replace("<|eom|>", "")
+    return text.strip(), calls
+
+
+class MuseGlimmerChannels(MuseChannels):
+    """Muse-Glimmer's messages, streamed: the same <|start|>assistant to=RECIPIENT<|message|>
+    framing as Muse Spark's, with two differences — messages to "developer" are dropped, and
+    <|eom|> is a message boundary, never a stop: only <|eot|> ends the turn."""
+
+    def _body(self, text):
+        if self.recipient == "developer":
+            return
+        super()._body(text)
 
 
 LFM3_BOS = "<|startoftext|>"
@@ -4578,6 +4673,21 @@ def _preprocess_qwen38_image(data, model_dir, max_tokens=None):
                        "messages")
 
 
+def _preprocess_muse_glimmer_image(data, model_dir, max_tokens=None):
+    """Muse-Glimmer's picture as its tower's patches (V6): tools/muse_glimmer_image.py,
+    the same bytes-in / (patches, grid_h, grid_w)-out contract qwen38_image keeps."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+        from muse_glimmer_image import preprocess
+        return preprocess(data, model_dir, max_tokens)
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                                 "pip install pillow numpy",
+                       "messages")
+
+
 def _text_part(part, index, position):
     """A text part's text for the image expanders, which join the parts themselves:
     a `text` that is not a string reached "".join as TypeError, which do_POST
@@ -4717,6 +4827,44 @@ def _preprocess_ml4_image(data, model_dir, max_tokens=None):
 ML4_MAX_IMAGE_TOKENS = 256   # merged tokens a picture at most (ML4_MAX_IMAGE_TOKENS): the tower runs on the CPU
 INK2_MAX_IMAGE_TOKENS = 256  # tiles a picture at most (INK2_MAX_IMAGE_TOKENS): the tower runs on the CPU
 INK2_IMAGE = "<|unused_200054|>"
+
+# Muse-Glimmer's picture placeholder (V6): <|patch|>, token 200092, one per merged
+# token the grid gives -- the engine maps the contiguous run to its projected rows
+# (mg_vision_attach). MG_MAX_IMAGE_TOKENS caps the canvas the preprocessor picks.
+MG_IMAGE_TOKEN = "<|patch|>"
+MG_MAX_IMAGE_TOKENS = 4096   # merged tokens a picture at most: the 50-layer tower runs on the CPU
+
+
+def expand_muse_glimmer_images(messages, model_dir, max_tokens=None):
+    """Muse-Glimmer's pictures (V6): image parts become one <|patch|> per merged
+    token, the patches ride the request's IMAGE frame. Returns (messages, images)
+    with images as (patches, grid_h, grid_w), the shape every expander keeps."""
+    images = []
+    rewritten = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        pieces = []
+        for position, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                pieces.append(_text_part(part, index, position))
+            elif kind in ("image_url", "input_image"):
+                url = _image_part_url(part, kind)
+                data = _image_bytes_from_url(url)
+                patches, grid_h, grid_w = _preprocess_muse_glimmer_image(
+                    data, model_dir, max_tokens)
+                tokens = (grid_h // 2) * (grid_w // 2)
+                images.append((patches, grid_h, grid_w))
+                pieces.append(MG_IMAGE_TOKEN * tokens)
+            else:
+                raise APIError(400, f"unsupported content part {kind!r}.", "messages")
+        rewritten.append({**message, "content": "".join(pieces)})
+    return rewritten, images
 
 
 def expand_inkling2_images(messages, model_dir, max_tokens=None):
@@ -6895,6 +7043,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if chat_flavor() == "muse":
         return render_chat_muse(messages, enable_thinking, reasoning_effort, tools, tool_choice,
                                 add_generation_prompt)
+    if chat_flavor() == "muse_glimmer":
+        return render_chat_muse_glimmer(messages, enable_thinking, reasoning_effort, tools, tool_choice,
+                                        add_generation_prompt)
     if chat_flavor() == "lfm3":
         return render_chat_lfm3(messages, enable_thinking, tools, tool_choice, add_generation_prompt,
                                 preserve_thinking)
@@ -7006,7 +7157,7 @@ class ThinkingStreamSplit:
         self.thinking = initial_thinking
         # Flint writes <think> itself when it decides to reason: the opening marker switches
         # to reasoning there (every other family's prompt opened or closed the block already)
-        self.opens = chat_flavor() in ("flint", "muse", "mistral_large4", "nemochonk")   # Muse Spark's through MuseChannels
+        self.opens = chat_flavor() in ("flint", "muse", "muse_glimmer", "mistral_large4", "nemochonk")   # Muse Spark's / Glimmer's through MuseChannels
         self.buf = ""
         self.track_spans = track_spans
         self.thinking_spans = []
@@ -7577,6 +7728,9 @@ def stop_policy(body, chat):
     if chat and chat_flavor() == "muse" and not sequences:
         # the end of the turn, which MuseChannels passes on as <|eot|>
         return MUSE_STOP_SEQUENCES, ignore_leading
+    if chat and chat_flavor() == "muse_glimmer" and not sequences:
+        # the end of the turn only: <|eom|> is a message boundary, never a stop
+        return MUSE_GLIMMER_STOP_SEQUENCES, ignore_leading
     if chat and ARCH == "qwen36" and not sequences:
         # KAT normally ends with the special im_end token, which the native
         # engine handles by token id. Quantized checkpoints can instead spell
@@ -7858,26 +8012,31 @@ def generation_options(body, limit):
         maximum = limit
     temperature = body.get("temperature")
     top_p = body.get("top_p")
+    # Muse-Glimmer's card sampling: temperature 1.0, top_p 0.95 (top_k 64 is the engine's);
+    # every other family keeps 0.7 / 0.9.
+    glimmer = chat_flavor() == "muse_glimmer"
+    default_temperature = "1.0" if glimmer else "0.7"
+    default_top_p = "0.95" if glimmer else "0.9"
     if temperature is None:
         # The launcher publishes --temp through COLI_TEMP (#509, #968). The
         # gateway must use that value as its request default or the SERVE frame
         # replaces it with 0.7 before any engine can honor the setting.
         try:
-            temperature = float(os.environ.get("COLI_TEMP", "0.7"))
+            temperature = float(os.environ.get("COLI_TEMP", default_temperature))
             if not math.isfinite(temperature) or not 0 <= temperature <= 2:
-                temperature = 0.7
+                temperature = float(default_temperature)
         except ValueError:
-            temperature = 0.7
+            temperature = float(default_temperature)
     if top_p is None:
         # COLI_TOP_P is the server's top_p for a request that names none, as COLI_TEMP is
         # its temperature: a model card's sampling (Qwen4: 0.95) set once on the server
-        # for clients that send neither. Unset or outside (0, 1]: 0.9 as before.
+        # for clients that send neither. Unset or outside (0, 1]: the family default.
         try:
-            top_p = float(os.environ.get("COLI_TOP_P", "0.9"))
+            top_p = float(os.environ.get("COLI_TOP_P", default_top_p))
             if not math.isfinite(top_p) or not 0 < top_p <= 1:
-                top_p = 0.9
+                top_p = float(default_top_p)
         except ValueError:
-            top_p = 0.9
+            top_p = float(default_top_p)
     if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1:
         raise APIError(400, f"`{maximum_param}` must be a positive integer.", maximum_param)
     if maximum > limit:
@@ -13006,6 +13165,12 @@ class APIHandler(BaseHTTPRequestHandler):
             messages, images = expand_qwen38_images(messages, model_dir,
                                                     int(ceiling) if ceiling else LFM3_MAX_IMAGE_TOKENS,
                                                     pad=LFM3_IMAGE_PAD)
+        elif ARCH == "muse_glimmer":
+            # Muse-Glimmer (V6): its own tower and preprocessor; the <|patch|>
+            # placeholders the expander writes are what mg_vision_attach maps.
+            ceiling = os.environ.get("MG_MAX_IMAGE_TOKENS")
+            messages, images = expand_muse_glimmer_images(messages, model_dir,
+                                                          int(ceiling) if ceiling else MG_MAX_IMAGE_TOKENS)
         elif ARCH == "qwen38" or (ARCH == "qwen36" and qwen36_has_vision(model_dir)):
             # Qwen3.5/3.6/3.8 share the tower and the preprocessor, so qwen36
             # checkpoints converted with their tower take the same path (#1757).

@@ -427,7 +427,7 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide and qwenimage; "
+                           "kimi_k3, deepseek_v41, hy4_flash, ergo, mimo, inkling, olmoe, laya, gliner_decide, qwenimage and muse_glimmer; "
                            "nemochonk_cuda.dll and nemochonk)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
@@ -534,6 +534,7 @@ CUDA_ENGINES = {
     "nemochonk": {"object": "nemochonk_cuda.o", "min_compute": 89},
     "gliner_decide": {"object": "backend_cuda.o"},
     "qwen_image": {"object": "backend_cuda.o"},
+    "muse_glimmer": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
                     "min_toolkit": (12, 0), "no_tc_below": (12, 8)},
 }
@@ -551,8 +552,9 @@ USING = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "the CPU", "sycl": "the SYCL
 #: c/sycl defines (the link fails). tests.test_setup_flow pins this set against the Makefile.
 SYCL_ENGINES = frozenset({"qwen36", "qwen38", "glm", "kimi", "glm53", "deepseek_v41", "ergo", "mimo",
                           "qwen_image"})
-#: The engines the Makefile's link rule gives $(CUDA_OBJ) but the SYCL backend cannot serve (the test's list)
-SYCL_UNDEFINED_SYMBOLS = frozenset({"hy4_flash"})
+#: The engines the Makefile's link rule gives $(CUDA_OBJ) but the SYCL backend cannot serve (the test's list):
+#: muse_glimmer's chain (muse_glimmer_cuchain.h) calls the cc_* ops nothing under c/sycl defines
+SYCL_UNDEFINED_SYMBOLS = frozenset({"hy4_flash", "muse_glimmer"})
 #: The engines the setup gives the SYCL backend by itself (--backend auto): the ones measured on
 #: an Intel card. Qwen3.6 is qualified on a Data Center GPU Max and has its Arc Pro B60 defaults
 #: (c/sycl/README.md, "Model qualification on PVC" and "B60 Qwen3.6 defaults"); the qwen36 engine
@@ -987,7 +989,7 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: (windows_cuda_dll), in the same package. And the oldest card the DLLs run on:
 #: CUDA_ARCH=portable is SASS for sm_75 and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "ergo", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide", "qwen_image", "nemochonk")
+                        "olmoe", "laya", "gliner_decide", "qwen_image", "nemochonk", "muse_glimmer")
 WINDOWS_CUDA_FLOOR = 75
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
@@ -998,7 +1000,7 @@ RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
                       "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
                       "qwen_image": "2.2.0", "ergo": "2.4.0", "hy4_flash": "2.4.0",
-                      "nemochonk": "2.4.0"}
+                      "nemochonk": "2.4.0", "muse_glimmer": "2.4.0"}
 
 
 def windows_cuda_dll(family_id):

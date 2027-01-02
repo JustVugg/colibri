@@ -321,6 +321,15 @@ A Whisper-style audio encoder with a Qwen3 decoder, on the CPU from the BF16 rel
 
 </details>
 
+<details>
+<summary><b>Muse-Glimmer-30B</b> · text, 30B dense</summary>
+
+A dense 30B text model, Apache-2.0 GGUF, served on the CPU.
+
+[Guide](docs/muse-glimmer.md)
+
+</details>
+
 Not sure what fits? [Choose a model for your computer](docs/guide.md#which-model-for-my-machine).
 
 <a id="gpus"></a>

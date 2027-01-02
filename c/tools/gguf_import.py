@@ -366,6 +366,57 @@ def muse_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def muse_glimmer_config(meta, tensors, overrides=None):
+    """Muse-Glimmer-1.5 (the GGUF arch muse-glimmer: meta-models/Muse-Glimmer-1.5-30B) as the
+    muse_glimmer engine's config.json: the text model's keys, flat. Only the muse-glimmer.* keys
+    are read (a file carrying llama.* keys alone is not one of these); the sliding layers take
+    RoPE, the global ones none (NoPE), as llama.cpp's muse-glimmer.cpp lays it out."""
+    p = "muse-glimmer."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    pattern = need("attention.sliding_window_pattern")
+    if isinstance(pattern, (list, tuple)):
+        sliding = [bool(x) for x in pattern][:layers]
+    else:   # a scalar period: every period-th layer global, the rest sliding
+        period = int(pattern)
+        sliding = [(i + 1) % period != 0 for i in range(layers)] if period > 0 else [True] * layers
+    if len(sliding) != layers:
+        sys.exit(f"GGUF {p}attention.sliding_window_pattern: {len(sliding)} entries for {layers} layers")
+    theta = float(need("rope.freq_base"))
+    cfg = {
+        "model_type": "muse_glimmer_text",
+        "architectures": ["MuseGlimmerForCausalLM"],
+        "hidden_size": int(need("embedding_length")),
+        "num_hidden_layers": layers,
+        "num_attention_heads": int(need("attention.head_count")),
+        "num_key_value_heads": int(need("attention.head_count_kv")),
+        "head_dim": int(need("attention.key_length")),
+        "intermediate_size": int(need("feed_forward_length")),
+        "vocab_size": int(emb["dims"][1]),
+        "rms_norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)),
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "rope_theta": theta,
+        "sliding_window": int(need("attention.sliding_window")),
+        # the sliding layers take RoPE, the global ones none (llama.cpp's muse-glimmer.cpp)
+        "layer_types": ["sliding_attention" if s_ else "full_attention" for s_ in sliding],
+        "layer_rope_theta": [theta if s_ else 0 for s_ in sliding],
+        "output_multiplier": float(need("logit_scale")),
+        "final_logit_softcapping": float(need("final_logit_softcapping")),
+        # the QK-norm scale and the post-norm eps: the file carries them where the converter wrote
+        # them, else the release's own (llama.cpp synthesizes q_norm = full(head_dim, 3.87); the
+        # post-norm eps is 1e-8, distinct from the pre-norm rms_norm_eps)
+        "qk_scale_factor": float(meta.get(p + "qk_scale_factor", 3.87)),
+        "post_norm_eps": float(meta.get(p + "post_norm_eps", 1e-8)),
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "hidden_act": "silu",
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"),
+        "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+        "pad_token_id": meta.get("tokenizer.ggml.padding_token_id"),
+    }
+    return cfg, layers
+
+
 def lfm3_config(meta, tensors, overrides=None):
     """LFM3 (the GGUF arch lfm3: LiquidAI/LFM3-VL's text model) as the qwen36 engine's config.json,
     in the checkpoint's text_config form. The engine reads everything from the GGUF; this is what
@@ -1485,7 +1536,7 @@ def hy_v4_flash_engram(meta, cfg):
 
 
 COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe", "nemochonk"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "nemochonk": nemochonk_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "muse-glimmer": muse_glimmer_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "nemochonk": nemochonk_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the

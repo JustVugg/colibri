@@ -1965,7 +1965,7 @@ hip-test:
 # host code. An ARM host with a card (DGX Spark, GH200, Jetson) builds it without the x86
 # SIMD kernels, so a name those alone define breaks only there; CI runs this at
 # ARCH=x86-64 (no AVX2) to see it on an x86 runner.
-CUDA_HOST_SRC = qwen38.c qwen36.c olmoe.c qwen36_tier.c backend_loader.c glm53.c deepseek_v41.c colibri.c kimi_k3.c inkling.c ergo.c
+CUDA_HOST_SRC = qwen38.c qwen36.c olmoe.c qwen36_tier.c backend_loader.c glm53.c deepseek_v41.c colibri.c kimi_k3.c inkling.c ergo.c muse_glimmer.c
 cuda-host-syntax:
 	for f in $(CUDA_HOST_SRC); do $(CC) $(filter-out -MMD -MP,$(CFLAGS)) -fsyntax-only -DCOLI_CUDA $$f || exit 1; done
 
@@ -2211,6 +2211,43 @@ test-qwen3-asr: qwen3_asr$(EXE)
 	else \
 		python3 tools/test_qwen3_asr_smoke.py --engine ./qwen3_asr$(EXE) --model "$(QWEN3_ASR_MODEL)"; \
 	fi
+
+# Muse-Glimmer text engine: pure C, single translation unit.
+ifneq ($(EXE),)
+.PHONY: muse_glimmer
+muse_glimmer: muse_glimmer$(EXE)
+endif
+muse_glimmer$(EXE): muse_glimmer.c $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) muse_glimmer.c $(CUDA_OBJ) -o muse_glimmer$(EXE) $(LDFLAGS)
+
+tests/test_muse_glimmer_engine$(EXE): tests/test_muse_glimmer_engine.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_engine.c -o tests/test_muse_glimmer_engine$(EXE) $(LDFLAGS)
+
+tests/test_muse_glimmer_serve_framing$(EXE): tests/test_muse_glimmer_serve_framing.c muse_glimmer.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_serve_framing.c -o tests/test_muse_glimmer_serve_framing$(EXE) $(LDFLAGS)
+
+tests/test_muse_glimmer_vision$(EXE): tests/test_muse_glimmer_vision.c
+	$(CC) $(CFLAGS) tests/test_muse_glimmer_vision.c -o tests/test_muse_glimmer_vision$(EXE) $(LDFLAGS)
+
+# V4: the vision tower forward against the torch oracle fixture
+# (tools/make_muse_glimmer_vision_tiny.py, transformers MuseGlimmerVisionModel).
+# The test regenerates the fixture under /tmp/agent-scratch/vision_fixture when
+# missing (MG_VISION_FIXTURE overrides the directory).
+.PHONY: muse-glimmer-vision-check
+muse-glimmer-vision-check: tests/test_muse_glimmer_vision$(EXE)
+	$(ASAN_ENV) ./tests/test_muse_glimmer_vision$(EXE)
+
+# Tiny Muse-Glimmer fixture + the token-exact greedy oracle. The generator
+# (tools/make_muse_glimmer_tiny.py, numpy, deterministic seed) is invoked by
+# the test itself under /tmp/mg-tiny52 when the fixture is missing, so this
+# rule only needs the test binary; it exists as the named entry point the
+# other engines expose (qwen38-tiny-check, laya-tiny-check, ...).
+.PHONY: muse-glimmer-tiny-generate muse-glimmer-tiny-check
+muse-glimmer-tiny-generate:
+	$(PYTHON) tools/make_muse_glimmer_tiny.py --out /tmp/mg-tiny52 --layers 52 --seed 20261022
+
+muse-glimmer-tiny-check: tests/test_muse_glimmer_engine$(EXE)
+	$(ASAN_ENV) ./tests/test_muse_glimmer_engine$(EXE)
 
 # Tiny Laya checkpoint + the laya package's own answers on it. The generator is
 # numpy and deterministic; laya_tiny/ref.json is committed and comes from the
@@ -4683,7 +4720,10 @@ bench-omp-grain: tests/bench_omp_grain.c
 #
 # -O1: ASan needs frame pointers and readable stacks; -O3 costs signal for speed
 # that a test run does not need.
-ASAN_CFLAGS  = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+# -D_GNU_SOURCE: pthread_attr_setaffinity_np (qwen38_core.h) is a GNU extension;
+# the sources define it at top-of-file, but passing it here too makes the ASAN
+# build independent of include order and of any -U_GNU_SOURCE in toolchain specs.
+ASAN_CFLAGS  = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -D_GNU_SOURCE
 ASAN_LDFLAGS = -fsanitize=address,undefined
 # detect_stack_use_after_return=0: ASan's fake stack frames are only 32-byte aligned,
 # and on an AVX-512 host (-march=native) GCC keeps 64-byte aligned locals there and
@@ -4715,7 +4755,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) muse_glimmer$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -4732,6 +4772,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 755 laya$(EXE) $(DESTDIR)$(LIBEXECDIR)/laya$(EXE)
 	$(INSTALL) -m 755 gliner_decide$(EXE) $(DESTDIR)$(LIBEXECDIR)/gliner_decide$(EXE)
 	$(INSTALL) -m 755 qwen3_asr$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3_asr$(EXE)
+	$(INSTALL) -m 755 muse_glimmer$(EXE) $(DESTDIR)$(LIBEXECDIR)/muse_glimmer$(EXE)
 	$(INSTALL) -m 755 deepseek_v41$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v41$(EXE)
 	$(INSTALL) -m 755 hy4_flash$(EXE) $(DESTDIR)$(LIBEXECDIR)/hy4_flash$(EXE)
 	$(INSTALL) -m 755 ergo$(EXE) $(DESTDIR)$(LIBEXECDIR)/ergo$(EXE)

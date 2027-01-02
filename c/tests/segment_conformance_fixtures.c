@@ -164,6 +164,14 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_VISION_TOWER,
         3, 8, 6, 64, UINT32_C(0x4d494d4f),
     },
+    {
+        "muse_glimmer", "Muse-Glimmer-30B", "fixture/muse-glimmer-kv-ring-v1",
+        "global NoPE KV + sliding-window RoPE KV ring",
+        "tools/make_muse_glimmer_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING,
+        4, 8, 4, 64, UINT32_C(0x4d474c4d),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -419,6 +427,7 @@ DECLARE_OPEN_WRAPPER(hy4_flash, 9)
 DECLARE_OPEN_WRAPPER(nemochonk, 10)
 DECLARE_OPEN_WRAPPER(ergo, 11)
 DECLARE_OPEN_WRAPPER(mimo, 12)
+DECLARE_OPEN_WRAPPER(muse_glimmer, 13)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -449,6 +458,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(nemochonk),
     FIXTURE_ADAPTER(ergo),
     FIXTURE_ADAPTER(mimo),
+    FIXTURE_ADAPTER(muse_glimmer),
 };
 
 int coli_segment_conformance_register_fixtures(void) {

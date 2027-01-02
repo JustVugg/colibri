@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide qwen3_asr"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo nemochonk qwenimage laya gliner_decide qwen3_asr muse_glimmer"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -1709,6 +1709,29 @@ jobs:
       - name: The prefix store against a cold engine
         run: make -C c ergo-tiny-serve-check
 
+  muse-glimmer-tiny-check:
+    name: Muse Glimmer tiny oracle (token-exact vs the generated reference)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixture, build muse_glimmer, compare with the committed reference
+        run: make -C c muse-glimmer-tiny-check
+      # V7a's serve-path vision test: the tiny-check above compiles muse_glimmer.c
+      # into the oracle test, not the engine binary, so build it here. The tiny
+      # fixture and the tiny mmproj GGUF are built by the test itself and MG_MMPROJ
+      # is set in-test (the qwen36-tiny-check vision-serve arrangement).
+      - name: Install the vision test's image dependency
+        run: pip install pillow
+      - name: Serve-path vision test (gateway expansion + engine IMAGE frame)
+        run: |
+          make -C c muse_glimmer
+          cd c && python3 -m unittest -v tests.test_muse_glimmer_vision_serve
+
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
     runs-on: ubuntu-latest
@@ -2479,6 +2502,9 @@ jobs:
           test -f nemochonk.exe || { echo "nemochonk CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           grep -aq nemochonk_cuda.dll nemochonk.exe || { echo "nemochonk.exe does not look for nemochonk_cuda.dll" >&2; exit 1; }
           echo "nemochonk.exe built against its library's loader"
+          make muse_glimmer.exe CUDA_DLL=1
+          test -f muse_glimmer.exe || { echo "muse_glimmer CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "muse_glimmer.exe built against the DLL loader"
           # the table inkling.exe's ink_cuda_* forward through (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q "coli_cuda_ink_ops" || { echo "coli_cuda.dll does not export coli_cuda_ink_ops" >&2; exit 1; }
       - name: make nemochonk-cuda-dll (nemochonk's kernels, nvcc + MSVC host, as the release ships it)
@@ -2561,6 +2587,7 @@ jobs:
             c/gliner_decide.exe
             c/qwenimage.exe
             c/nemochonk.exe
+            c/muse_glimmer.exe
 
   python:
     name: Python tests
@@ -2570,6 +2597,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # tests/test_muse_glimmer_vision_serve.py (V7a) imports numpy and PIL at
+      # module level; without these the discover step below fails on the import
+      # before any test runs.
+      - name: Install the suite's numpy and pillow
+        run: pip install numpy pillow
       # Sette test in tests/test_kimi_usage_cli.py e tests/test_inkling_prefix_serve.py
       # sono protetti da skipUnless(ENGINE.exists()). Questo job non compilava
       # nessun motore, quindi si saltavano tutti e sette e il job restava verde
@@ -2577,7 +2609,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo nemochonk
+        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo nemochonk muse_glimmer
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 

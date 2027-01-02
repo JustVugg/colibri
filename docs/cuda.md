@@ -330,6 +330,15 @@ AngelSlim's Hy4-Flash IQ2_AH (135 GB) at 8192 positions, an RTX PRO 4000 (24 GB,
 
 A decode step on the chain: 41 ms of the card's frames (the trunk's 8.95 GB at most of the card's bandwidth, about 21 ms of it, then the attention, the mixes and the tier's batches), 26 ms of the host's part (20 of them the CPU's experts, read from RAM at about 39 GB/s, and 4 the RAM cache's misses read from the disk). The CPU's share shrinks only with more of the card for the tier.
 
+### Muse-Glimmer on CUDA: every layer on the CUDA chain (`muse_glimmer_cuchain.h`)
+
+With `COLI_CUDA=1` and `COLI_CUDA_CHAIN=1`, Muse-Glimmer's layers run on the CUDA chain (`cuda_chain.cu`'s ops), the CPU's forward path unchanged until the chain's decision is recorded at startup:
+
+- **Geometry:** hidden 6656, inter 19968, 52 layers, GQA 32 Q heads / 2 KV heads / hd 128, sliding window 2048 (layers where `i%4!=3`) with 13 global layers, softcap 20.0, output multiplier 0.19611613513818404.
+- **Ops:** `CcAttn` for GQA attention, `CcAttnW` for the sliding-window layers (win=2048, sink logit), `CC_EW_SIGMUL` (op 9) for the attention gate, `cc_matmul_swiglu` for the dense SwiGLU, `CC_NORM_ADD1` for the weight+1 folded norms, `CC_EW_SCALE` (op 7) for the pre-softcap scale, and `ink2_softcap` (cap=20.0) for the logit softcap.
+- **Softcap composition:** `CC_EW_SCALE` with `out_mult` FIRST, then `ink2_softcap` cap=20.0. Never reverse. Matches the CPU's `mg_logits` (`tanhf(l*m/cap)*cap`).
+- **Build:** `make muse_glimmer CUDA=1 CUDA_ARCH=portable CUDA_STATIC=1` (the release's portable arch: sm_75 and newer). `COLI_CUDA_CHAIN=0` keeps the forward on the CPU.
+
 ## OLMoE on the card (`olmoe_cuda_chain.h`)
 
 OLMoE-1B-7B is small enough to hold whole on a card (Q4_K_M: 3.9 GiB of experts and 0.6 GiB of
