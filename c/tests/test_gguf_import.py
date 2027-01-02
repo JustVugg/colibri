@@ -854,6 +854,21 @@ class PlannerExperts(unittest.TestCase):
     """The planner's inventory of a GGUF: one entry per routed expert under a name every family
     counts (resource_plan._GGUF_EXPERT), and the model's own layers from its config, so that
     a file whose nextn_predict_layers does not count its blocks (antirez's V4) loses none."""
+    def test_trailing_unit_dimension(self):
+        """llama-quantize can write a fourth dimension of size one on expert stacks."""
+        import resource_plan as rp
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "m.gguf"
+            w = gguf.GGUFWriter(str(src), "qwen35moe")
+            w.add_tensor("blk.0.ffn_up_exps.weight", np.zeros((1, 4, 32, 64), np.float32))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            tensors = list(rp._gguf_tensor_sizes([src], 1))
+            self.assertEqual(len(tensors), 4)
+            for i, (name, size, dtype, shape) in enumerate(tensors):
+                self.assertEqual(name, f"model.layers.0.mlp.experts.{i}.up_proj.weight")
+                self.assertEqual(size, 32 * 64 * 4)
+                self.assertEqual(shape, [32, 64])
+
     def test_layers_from_the_config(self):
         import resource_plan as rp
         rng = np.random.default_rng(5)
