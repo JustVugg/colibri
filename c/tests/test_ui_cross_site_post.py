@@ -6,6 +6,7 @@ this machine's names, the request's own Host, or a name added with --allowed-hos
 """
 import http.client
 import json
+import socket
 import sys
 import threading
 import unittest
@@ -91,6 +92,43 @@ class UiCrossSitePostTest(unittest.TestCase):
                 with self.subTest(path=path, origin=origin):
                     self.assertEqual(self.call("POST", path, origin), 403)
         self.assertEqual(Upstream.hits, [])
+
+    def refusals(self, path, headers, size, times=20):
+        """the answers to `times` posts of `size` bytes, an exception's name where the answer was lost"""
+        out = set()
+        for _ in range(times):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("POST", path, b"x" * size, headers)
+                response = conn.getresponse()
+                response.read()
+                out.add(response.status)
+            except OSError as e:
+                out.add(type(e).__name__)
+            finally:
+                conn.close()
+        return out
+
+    def test_a_refusal_reaches_a_client_that_sent_a_body(self):
+        # a connection closed with the body unread is reset, and the client loses the 403
+        here, evil = "127.0.0.1:%d" % self.port, "evil.example"
+        for path, headers in (("/v1/chat/completions", {"Host": here, "Origin": "https://" + evil}),
+                              ("/v1/chat/completions", {"Host": evil}),
+                              ("/agents/launch", {"Host": evil}),
+                              ("/models/download", {"Host": evil}),
+                              ("/app/launch", {"Host": evil}),
+                              ("/doc/extract", {"Host": evil})):
+            with self.subTest(path=path, headers=headers):
+                self.assertEqual(self.refusals(path, headers, 200_000), {403})
+        self.assertEqual(Upstream.hits, [])
+
+    def test_a_refusal_does_not_read_a_large_or_unclear_body(self):
+        head = "POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\n%s\r\n\r\n"
+        for field in ("Content-Length: 2000000", "Content-Length: -1", "Content-Length: x",
+                      "Transfer-Encoding: chunked"):
+            with self.subTest(field=field), socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((head % field).encode())   # no body follows: a read of it would wait
+                self.assertIn(b" 403 ", s.recv(65536).split(b"\r\n")[0])
 
     def test_no_origin_is_a_script_and_runs(self):
         for path in POSTS[:3]:
