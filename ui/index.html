@@ -2332,7 +2332,11 @@ function mdBlock(text){const mt=mathCut(text),lines=esc(mt.s).split('\n');let ou
   const flushP=()=>{if(para.length){out+=`<p>${inline(para.join('<br>'))}</p>`;para=[]}};
   const flushL=()=>{if(list){out+=`</${list}>`;list=null}};
   const flushT=()=>{if(table.length){
-    const cells=r=>r.replace(/^\s*\||\|\s*$/g,'').split('|');
+    /* an odd run of backslashes before a pipe makes it text; after an even one it still ends the cell */
+    const cells=r=>{const a=[''];for(const [t,b] of r.trim().slice(1).matchAll(/(\\+)\||\||[^\\|]+|\\+/g)){
+        if(b)a[a.length-1]+='\\'.repeat(b.length>>1)+(b.length%2?'|':'');else if(t!=='|')a[a.length-1]+=t;
+        if(t==='|'||b&&b.length%2===0)a.push('')}
+      if(a.length>1&&!a[a.length-1])a.pop();return a};
     const rows=table.filter(r=>!cells(r).every(c=>/^\s*:?-+:?\s*$/.test(c))).map(r=>cells(r).map(c=>inline(c.trim())));
     if(rows.length)out+=`<div class="tablewrap"><table class="table mdtable"><thead><tr>${rows[0].map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     table=[]}};
@@ -2341,7 +2345,8 @@ function mdBlock(text){const mt=mathCut(text),lines=esc(mt.s).split('\n');let ou
     if(/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(ln)){flushP();flushL();out+='<hr>';continue}
     if((m=ln.match(/^(#{1,4})\s+(.*)/))){flushP();flushL();out+=`<h${m[1].length+2} class="mdh">${inline(m[2])}</h${m[1].length+2}>`;continue}
     if((m=ln.match(/^\s*[-*]\s+(.*)/))){flushP();if(list!=='ul'){flushL();out+='<ul>';list='ul'}out+=`<li>${inline(m[1])}</li>`;continue}
-    if((m=ln.match(/^\s*\d+[.)]\s+(.*)/))){flushP();if(list!=='ol'){flushL();out+='<ol>';list='ol'}out+=`<li>${inline(m[1])}</li>`;continue}
+    /* a list resumed after a blank line, a nested list or a code block keeps its step number */
+    if((m=ln.match(/^\s*(\d+)[.)]\s+(.*)/))){flushP();if(list!=='ol'){flushL();out+=+m[1]===1?'<ol>':`<ol start="${+m[1]}">`;list='ol'}out+=`<li>${inline(m[2])}</li>`;continue}
     if(!ln.trim()){flushP();flushL();continue}
     flushL();para.push(ln)}
   flushP();flushL();flushT();return mathPut(citeify(out),mt.list)}
