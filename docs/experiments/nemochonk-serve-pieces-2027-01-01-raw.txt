@@ -1,0 +1,17 @@
+dl: dev 9b0d5df3, tl: this change, tl3: this change with NC_PSUPER=32768. The sixth prompt is the long one: the first 32000 or 48000 bytes of c/nemochonk.c (9b0d5df3)
+dl1 | ready 32.1 s | prompts s : 1.66 1.20 0.74 0.90 0.58 31.60 | tok/s : 12.5 14.8 23.9 24.6 13.4 6.8 | median of answers 2 to 5 19.3 | long: 11690 tokens at 370/s
+tl1 | ready 24.6 s | prompts s : 1.09 1.23 0.73 1.06 0.63 15.96 | tok/s : 12.2 14.7 16.5 18.2 21.5 16.0 | median of answers 2 to 5 17.4 | long: 11690 tokens at 732/s
+tl2 | ready 24.1 s | prompts s : 1.26 1.19 0.72 0.89 0.58 28.64 | tok/s : 12.0 16.0 24.7 23.6 21.9 13.2 | median of answers 2 to 5 22.8 | long: 17999 tokens at 628/s
+dl2 | ready 26.0 s | prompts s : 1.25 1.22 0.74 1.25 0.55 42.23 | tok/s : 11.2 13.4 20.3 24.9 25.2 9.6 | median of answers 2 to 5 22.6 | long: 17999 tokens at 426/s
+tl3 | ready 24.3 s | prompts s : 1.16 1.29 0.84 0.96 0.60 18.11 | tok/s : 11.1 11.1 19.8 22.1 24.0 11.0 | median of answers 2 to 5 21.0 | long: 17999 tokens at 994/s
+tl4 | ready 25.4 s | prompts s : 1.12 1.20 0.75 0.94 0.60 16.18 | tok/s : 12.2 15.6 24.9 20.5 24.4 16.2 | median of answers 2 to 5 22.5 | long: 11690 tokens at 722/s
+dl4 | ready 26.6 s | prompts s : 1.07 1.20 0.74 0.89 0.57 27.60 | tok/s : 11.3 11.3 25.9 21.4 25.2 16.0 | median of answers 2 to 5 23.3 | long: 11690 tokens at 424/s
+dl5 | ready 24.2 s | prompts s : 1.08 1.28 0.74 0.90 0.57 40.91 | tok/s : 12.5 13.6 23.9 22.5 23.6 11.3 | median of answers 2 to 5 23.0 | long: 17999 tokens at 440/s
+tl5 | ready 24.9 s | prompts s : 1.15 1.28 0.78 0.95 0.57 29.40 | tok/s : 11.1 12.5 23.7 21.8 19.8 12.8 | median of answers 2 to 5 20.8 | long: 17999 tokens at 612/s
+tl6 | ready 25.3 s | prompts s : 1.38 1.42 0.80 0.97 0.55 39.43 | tok/s : 8.8 13.3 22.4 14.7 11.6 12.9 | median of answers 2 to 5 14.0 | long: 17999 tokens at 456/s
+dl6 | ready 24.0 s | prompts s : 1.26 1.22 0.75 0.94 0.60 39.54 | tok/s : 11.2 15.9 24.0 20.1 25.1 10.4 | median of answers 2 to 5 22.0 | long: 17999 tokens at 455/s
+tl7 | ready 25.5 s | prompts s : 1.13 1.18 0.73 0.94 0.57 28.85 | tok/s : 8.9 16.4 24.5 22.8 25.6 13.0 | median of answers 2 to 5 23.6 | long: 17999 tokens at 624/s
+dl7 | ready 25.6 s | prompts s : 1.29 1.20 0.78 0.91 0.62 39.03 | tok/s : 9.3 14.8 22.3 20.9 25.0 10.4 | median of answers 2 to 5 21.6 | long: 17999 tokens at 461/s
+dl8 | ready 25.2 s | prompts s : 1.17 1.18 0.73 0.94 0.57 39.43 | tok/s : 11.3 14.4 24.6 20.4 23.1 11.2 | median of answers 2 to 5 21.7 | long: 17999 tokens at 456/s
+tl8 | ready 23.8 s | prompts s : 1.08 1.21 0.74 0.91 0.57 28.28 | tok/s : 12.3 13.2 26.1 25.6 27.0 13.3 | median of answers 2 to 5 25.9 | long: 17999 tokens at 636/s
+tl7: 105 GB read from the drive over the whole run, dl7: 127, dl8: 127, tl8: 105

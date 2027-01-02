@@ -1402,7 +1402,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_PRING` | 64 | Prompt: expert slots of the streaming ring. |
 | `NC_PROMOTE` | 8 | A step's missing experts run on the CPU; one the CPU ran this many times goes to a card slot behind the steps. 0: the card's share of the misses (`NC_GPU_SHARE`). |
 | `NC_PROWS` | 16384 | Prompt: routed rows a pass (at least a chunk's). |
-| `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. |
+| `NC_PSUPER` | 16384 | Prompt: tokens routed together before their experts are streamed. In the serve with CUDA, also the piece between two looks for a cancel, 8192 at the least. |
 | `NC_PF_CPU_ROWS` | from the prompt | Prompt: an expert with this many rows or fewer runs on the CPU rather than being uploaded (0-16). Unset: a count the prompt's length gives (at most 16), then a block's own, fewer when the card waited for the CPU, more when the CPU waited. |
 | `NC_PF_EARLY` | 1 | Prompt: a routed block's picks made before its mixer, so the misses are planned and staged while the card runs it. 0: after the mixer. |
 | `NC_PF_RAW` | 1 | Prompt: a GGUF's streamed experts computed on the card as the file has them. 0: made MXFP4 in their slot first. |

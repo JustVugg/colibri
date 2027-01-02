@@ -1180,7 +1180,12 @@ static int serve_read(int cuda, const int *ids, int i, int to, float *lg, int K,
 #ifdef NC_CUDA
     const char *e = getenv("NC_PREFILL");
     if (cuda && to - i > 8 && (!e || atoi(e))) {
-        const int CH = 8192;
+        int CH = 8192;   /* a cancel is seen between two pieces */
+#ifndef __APPLE__
+        /* CUDA: as long as the super-chunk (NC_PSUPER, 16384), 8192 at the least. Each piece goes through the layers once and streams to
+         * the card every expert its rows pick and no slot holds, nearly all of them however long it is */
+        { const char *ps = getenv("NC_PSUPER"); CH = ps ? atoi(ps) : 16384; if (CH < 8192) CH = 8192; }
+#endif
         while (i < to && !(*cancelled = serve_poll_cancel(prof, id))) {
             nc_cuda_prefill(&M, ids + i, to - i < CH ? to - i : CH);
             if (M.pos == i) break;
