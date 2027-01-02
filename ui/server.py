@@ -122,6 +122,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _read_refused_body(self):
+        """Before a refusal: read a small body the client sent. A connection closed with bytes unread is reset
+        by the system and the client loses the answer (Windows, ConnectionAbortedError). A bigger or unclear
+        body stays unread, and the connection is closed after the answer."""
+        size = (self.headers.get("Content-Length") or "0").strip()
+        if (size.isascii() and size.isdigit() and len(size) <= 7 and int(size) <= 1 << 20
+                and not self.headers.get("Transfer-Encoding")):
+            self.rfile.read(int(size))
+        else:
+            self.close_connection = True
+
+    def _page_only_refused(self):
+        self._read_refused_body()
+        self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+
     def _peer_local(self):
         """the caller is on this machine: its address, which a client cannot choose, and not a header"""
         try:
@@ -213,13 +228,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _origin_refused(self):
         origin = self.headers.get("Origin")
-        self.close_connection = True   # a body may be unread
+        self._read_refused_body()
         self._json(403, {"error": "Origin %r not allowed. Add its host with --allowed-host (or COLI_ALLOWED_HOSTS) "
                                   "if a page there should call this server." % origin})
 
     def _host_refused(self):
         name = host_name(self.headers.get("Host"))
-        self.close_connection = True   # a body may be unread
+        self._read_refused_body()
         self._json(403, {"error": "Host header %r not allowed. Add it with --allowed-host %s (or COLI_ALLOWED_HOSTS), "
                                   "or --allowed-host '*' to accept any host when the UI is reached by a name it "
                                   "cannot predict." % (name, name)})
@@ -227,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
     def _agents(self, path):
         post = self.command == "POST"
         if not self._local_ok(post):
-            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+            return self._page_only_refused()
         if path == "/agents" and not post:
             return self._json(200, agents.detect())
         if path == "/agents/refresh" and post:
@@ -363,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         """the Models page: only for this page, like /agents (it downloads and restarts the server)"""
         post = self.command == "POST"
         if not self._local_ok(post):
-            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+            return self._page_only_refused()
         if self.models_backend is not None:
             return self._proxy(self.models_backend)
         if self.models is None:
@@ -430,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
         """what `colibri launch` does (ui/app.py): only for this page on this machine, like /models"""
         post = self.command == "POST"
         if not self._local_ok(post):
-            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+            return self._page_only_refused()
         if self.app is None:
             return self._json(404, {"error": "no launch control on this server (the gateway is on another machine)"})
         n = int(self.headers.get("Content-Length") or 0)
@@ -452,14 +467,7 @@ class Handler(BaseHTTPRequestHandler):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
         if not self._local_ok(False) or self.headers.get("X-Colibri-UI") != "1":
-            # a small body is read before the refusal, as _bench does: a connection closed with bytes unread is
-            # reset by the system and the client loses the 403 (Windows CI, ConnectionAbortedError)
-            size = (self.headers.get("Content-Length") or "0").strip()
-            if size.isdigit() and int(size) <= 1 << 20 and not self.headers.get("Transfer-Encoding"):
-                self.rfile.read(int(size))
-            else:
-                self.close_connection = True
-            return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
+            return self._page_only_refused()
         n = responses_shim.body_length(self)
         if n is None:
             return
