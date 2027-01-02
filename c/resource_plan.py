@@ -77,7 +77,7 @@ class _CgroupMount:
 # sidecar and self-invalidate on any change. Best-effort: any read/write failure falls
 # straight back to a full recompute (see analyze_model). Sits alongside .coli_usage/.coli_ssd.
 _ANALYSIS_CACHE_NAME = ".coli_analysis.json"
-_ANALYSIS_CACHE_VERSION = 14   # 13: a GGUF's experts counted for every family (V4, Inkling); 14: V4.1's engram tables out of a GGUF's dense bytes
+_ANALYSIS_CACHE_VERSION = 15   # 15: count GGUF expert stacks with a trailing unit dimension
 
 
 def _dense_in_ram(descriptor, on_disk_bytes):
@@ -1770,8 +1770,11 @@ def _gguf_tensor_sizes(parts, layers=None):
                 if m and last is not None and int(m.group(1)) >= last:
                     continue
                 if m:
-                    n = int(t["dims"][-1])
-                    shape = [int(d) for d in reversed(t["dims"][:-1])]
+                    dims = t["dims"]
+                    if len(dims) == 4 and dims[-1] == 1:  # padded by llama-quantize
+                        dims = dims[:-1]
+                    n = int(dims[-1])
+                    shape = [int(d) for d in reversed(dims[:-1])]
                     for e in range(n):
                         yield (f"model.layers.{m.group(1)}.mlp.experts.{e}.{m.group(2)}_proj.weight",
                                t["nbytes"] // n, dtype, shape)

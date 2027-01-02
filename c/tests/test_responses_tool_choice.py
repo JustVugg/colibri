@@ -23,6 +23,20 @@ class NamedToolChoiceTest(unittest.TestCase):
     def test_existing_string_choices_are_preserved(self):
         for choice in ("auto", "none", "required"):
             with self.subTest(choice=choice):
+                chat, _ = shim.to_chat({"input": "hello", "tool_choice": choice,
+                                        "tools": [{"type": "function", "name": "inspect"}]})
+                self.assertEqual(chat["tool_choice"], choice)
+
+    def test_auto_without_translated_tools_is_omitted(self):
+        for fields in ({}, {"tools": []}, {"tools": [{"type": "web_search"}]}):
+            with self.subTest(fields=fields):
+                chat, _ = shim.to_chat({"input": "summarize", "tool_choice": "auto", **fields})
+                self.assertNotIn("tools", chat)
+                self.assertNotIn("tool_choice", chat)
+
+    def test_explicit_choices_without_tools_are_preserved(self):
+        for choice in ("none", "required"):
+            with self.subTest(choice=choice):
                 chat, _ = shim.to_chat({"input": "hello", "tool_choice": choice})
                 self.assertEqual(chat["tool_choice"], choice)
 

@@ -137,9 +137,9 @@ def to_chat(body):
     chat = {"model": body.get("model"), "messages": msgs, "stream": True, "stream_options": {"include_usage": True}}
     if tools:
         chat["tools"] = tools
-    if body.get("tool_choice") in ("auto", "none", "required"):
-        chat["tool_choice"] = body["tool_choice"]
     choice = body.get("tool_choice")
+    if choice in ("none", "required") or (tools and choice == "auto"):
+        chat["tool_choice"] = choice
     if isinstance(choice, dict) and choice.get("type") in ("function", "custom") and choice.get("name"):
         chat["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
     if body.get("parallel_tool_calls") is not None:
