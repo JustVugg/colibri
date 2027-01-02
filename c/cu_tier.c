@@ -78,6 +78,7 @@ int cut_dev_cuda(int dev) { return cut_ops()->dev_cuda ? cut_ops()->dev_cuda(dev
 #define coli_vk_tensor_refill_as(...) (cut_ops()->tensor_refill_as(__VA_ARGS__))
 #define VKT_UPLOAD_ROWS 1   /* st_put: a block format's rows from page-locked RAM straight to the device (tensor_upload_rows) */
 #define coli_vk_tensor_upload_rows(...) (cut_ops()->tensor_upload_rows ? cut_ops()->tensor_upload_rows(__VA_ARGS__) : 0)
+#define coli_vk_tier_tensor_bare(...) (cut_ops()->tier_tensor_bare ? cut_ops()->tier_tensor_bare(__VA_ARGS__) : 0)
 #define VKT_SUB_READY 1   /* a half's sub-batch done without waiting (xb_sub_ready): the CPU's experts beside it */
 #define coli_vk_xb_sub_ready(...) (cut_ops()->xb_sub_ready ? cut_ops()->xb_sub_ready(__VA_ARGS__) : 1)
 #define VKT_SUB_OUT 1   /* a prompt step's device rows in sub-batch order in its page-locked output rows (xb_sub_out) */

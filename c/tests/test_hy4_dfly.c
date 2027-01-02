@@ -129,7 +129,7 @@ static void test_fusion_head(void) {
     m.dfly_fusion_eh.ne[1] = D;
     m.dfly_fusion_gate  = gate;
 
-    int rc = hy4_dfly_fusion_slot0(&m, e0, h_t, out);
+    int rc = hy4_dfly_fusion_slot0(&m, e0, h_t, out, NULL);
     CHECK(rc == 0, "fusion_slot0 returns 0");
 
     /* Double-precision reference: [E, H] order, raw gate vector */

@@ -252,6 +252,7 @@ static struct {
     unsigned long long st_steps, st_experts, st_rows, st_bytes, st_subs, st_sums, st_kept, st_kept_rows, pf_n, pf_used;
     double st_up_ms, st_load_ms, st_put_ms, st_commit_ms;   /* the cold experts' fill: all, the engine's reads, the conversions, the copies */
     unsigned long long st_direct;                           /* matrices up from page-locked RAM as they are (st_put) */
+    unsigned long long up_direct;                           /* and the residents' (upload) */
     unsigned long long st_prefill;                          /* streamed experts filled beside the residents' sub-batches */
     int idle_ok; unsigned long long idle_n; double idle_ms;  /* COLI_VK_TIER_IDLE: the CPU's experts the engine computed while a join would wait */
     double idle_step_ms;                                     /* this step's: the CPU share's time the stream rule measures includes it */
@@ -421,6 +422,13 @@ static void convert_par(VktFmt f, int I, int O, const uint8_t *codes, const void
     memcpy(sc, scales, src_scale_bytes(f, I, O));
 }
 
+#ifdef VKT_UPLOAD_ROWS
+static int upload_rows_on(void) {   /* COLI_VK_TIER_UPLOAD_ROWS (on): a block format's rows from page-locked RAM as they are */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_UPLOAD_ROWS"); on = !(e && *e == '0'); }
+    return on;
+}
+#endif
 /* Upload one expert from its RAM form to device dev's pool (any thread). 0 when the pool
  * refused, -1 when the copy to the device failed (staged uploads: the room was there,
  * and is given back). */
@@ -435,6 +443,16 @@ static int upload(int dev, int layer, const uint8_t *g, const uint8_t *u, const 
         int fmt = k < 2 ? fm->gu_fmt : fm->dn_fmt, fgs = k < 2 ? fm->gu_gs : fm->dn_gs;
         int I = k < 2 ? H : F, O = k < 2 ? F : H;
         uint8_t *rows; size_t stride; float *scales;
+#ifdef VKT_UPLOAD_ROWS
+        /* a block format's rows in page-locked RAM (the engine's locked RAM cache slots) straight to the device, as the
+         * CUDA engines of GGUF files copy their experts: no host image written, no copy through the driver's staging
+         * (both took the memory bandwidth the CPU's experts beside them need); a pageable source takes the image */
+        if (!kind && dev != 2 && f.kind >= VKT_SRC_GGML && upload_rows_on() &&
+            coli_vk_tier_tensor_bare(dev, &t[k], fmt, I, O, fgs, pad_w_of(layer, k == 2), pad_s_of(layer, k == 2))) {
+            if (coli_vk_tensor_upload_rows(t[k], fmt, I, O, fgs, codes[k])) { __atomic_fetch_add(&T.up_direct, 1ull, __ATOMIC_RELAXED); continue; }
+            coli_vk_tensor_free(t[k]); t[k] = NULL;
+        }
+#endif
         if (!(kind ? coli_vk_tier_tensor_extra(&t[k], fmt, I, O, fgs, &rows, &stride, &scales)   /* its own pool */
                    : coli_vk_tier_tensor_pad(dev, &t[k], fmt, I, O, fgs, dev == 2 && T.h_exact ? 0 : pad_w_of(layer, k == 2),
                                              dev == 2 && T.h_exact ? 0 : pad_s_of(layer, k == 2), &rows, &stride, &scales))) {
@@ -1379,13 +1397,6 @@ static int sub_out_on(void) {   /* COLI_VK_TIER_SUB_OUT (on): a prompt step's de
 #define SUB_OUT(h, dst) ((void)coli_vk_xb_sub_out((h), (dst)))
 #else
 #define SUB_OUT(h, dst) ((void)0)
-#endif
-#ifdef VKT_UPLOAD_ROWS
-static int upload_rows_on(void) {   /* COLI_VK_TIER_UPLOAD_ROWS (on): a block format's rows from page-locked RAM as they are */
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_VK_TIER_UPLOAD_ROWS"); on = !(e && *e == '0'); }
-    return on;
-}
 #endif
 static int st_put(int layer, int eid, VStage *v, const VktExpertSrc *src, int par) {
     const int H = T.c.hidden, F = T.c.inter;
@@ -3001,7 +3012,10 @@ static const float *hy_keep_x(const float *src) {
 }
 #ifndef VKT_ATS_OK
 #define coli_vk_device_ats() (0)
-#define coli_vk_tensor_wrap(...) (0)
+static inline int vkt_wrap_none(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s) {
+    (void)t; (void)fmt; (void)I; (void)O; (void)gs; (void)w; (void)s; return 0;
+}
+#define coli_vk_tensor_wrap vkt_wrap_none
 #endif
 /* the experts ats_take read in place, given back: their device structs (the tensors over the engine's bytes) freed, the
  * engine's holds released; at the step's join, or where the step goes no further */
@@ -4309,6 +4323,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.failed)
         fprintf(stderr, " | failed: %llu refused by the pool, %llu copies to the device, %llu not taken by the batch",
                 T.f_pool, T.f_copy, T.f_sets);
+    if (T.up_direct) fprintf(stderr, " | %llu matrices up from page-locked RAM as they are", T.up_direct);
     if (T.gave_up) fprintf(stderr, " | %llu uploads given up for room the engine gave back", T.gave_up);
     if (T.balance) fprintf(stderr, " | balance: device share %.2f, %llu rows handed to the CPU", T.share, T.handed);
     if (T.chain_served) fprintf(stderr, " | in the dense chain: %llu routed experts with no host step", T.chain_served);

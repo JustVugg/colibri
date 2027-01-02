@@ -33,11 +33,13 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include "hy4_pool.h"
 #include <errno.h>
 #include <time.h>
 
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
+#include <sys/stat.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -571,6 +573,9 @@ typedef struct {
     uint64_t tick;
     int pin;            /* the tier is reading it (a streamed expert): not a victim until released */
     Mat gate, up, down;
+    int locked;         /* g_hy4_pin: its three matrices page-locked (the device copies them at the bus's rate) */
+    int tref;           /* the tier's uploader reads its bytes in place (hy4_tier_note): not a victim until it is done */
+    int arena;          /* its three matrices in the warm start's one block (hy4_warm_ram): neither freed nor unlocked alone */
 } ExpSlot;
 
 typedef struct {
@@ -581,6 +586,108 @@ typedef struct {
     int *where;          /* the slot of (layer, expert) at layer * n_routed + expert, -1 when none */
     int n_layers, n_routed;
 } ExpCache;
+
+/* The CUDA chain's routed experts in the frame copy a share of the experts the card lacks from the RAM cache
+ * (hy4_cuchain.h, hy4u_dm_share): each slot's matrices page-locked where they were read, for the copy engine's rate.
+ * Set before the RAM cache fills; COLI_HY4_MISS_GPU_SHARE=0 keeps it off. Locking and unlocking wait for the device
+ * to be idle, and a decode step's device waits for the host: while g_hy4_busy (the chain's frames in flight) a fill
+ * leaves its new slot unlocked and the matrices it replaces locked aside, and hy4_pin_settle does both after the
+ * step. */
+static int g_hy4_pin __attribute__((unused)), g_hy4_busy __attribute__((unused));
+/* the routed experts of a CUDA chain's step in its frames (COLI_CUDA_CHAIN_MOE): 0 every layer the host's step. A Radeon
+ * under Windows takes the host's step unless COLI_CUDA_CHAIN_MOE=1: a kernel that spins on the host's word past the
+ * driver's 2 s (a cold step's experts read from the drive) has the card reset (an RX 6700 XT, the first decode step) */
+static int __attribute__((unused)) hy4_chain_moe_on(void) {
+    const char *e = getenv("COLI_CUDA_CHAIN_MOE");
+#if defined(_WIN32) && defined(COLI_HIP_DLL)
+    return e && *e == '1';
+#else
+    return !(e && *e == '0');
+#endif
+}
+#ifdef COLI_CUDA
+typedef struct { Mat w[3]; } Hy4Aside;
+static Hy4Aside *g_hy4_aside;
+static ExpSlot **g_hy4_later;
+static int g_hy4_naside, g_hy4_nlater, g_hy4_caside, g_hy4_clater;
+#endif
+static void hy4_slot_lock(ExpSlot *sl) {
+#ifdef COLI_CUDA
+    Mat *w[3] = {&sl->gate, &sl->up, &sl->down};
+    for (int i = 0; i < 3; i++)
+        if (w[i]->kind != MAT_GGML || !w[i]->gg_buf || !coli_cuda_host_register(w[i]->gg_buf, w[i]->nbytes)) {
+            for (int j = 0; j < i; j++) coli_cuda_host_unregister(w[j]->gg_buf);
+            return;
+        }
+    sl->locked = 1;
+#else
+    (void)sl;
+#endif
+}
+static void hy4_slot_pin(ExpSlot *sl) {
+#ifdef COLI_CUDA
+    if (!g_hy4_pin) return;
+    if (!g_hy4_busy) { hy4_slot_lock(sl); return; }
+    #pragma omp critical(hy4_pin)
+    {
+        if (g_hy4_nlater == g_hy4_clater) {
+            ExpSlot **n = (ExpSlot **)realloc(g_hy4_later, (size_t)(g_hy4_clater ? 2 * g_hy4_clater : 64) * sizeof *n);
+            if (n) { g_hy4_later = n; g_hy4_clater = g_hy4_clater ? 2 * g_hy4_clater : 64; }
+        }
+        if (g_hy4_nlater < g_hy4_clater) g_hy4_later[g_hy4_nlater++] = sl;   /* else the slot stays unlocked: the CPU's */
+    }
+#else
+    (void)sl;
+#endif
+}
+/* the slot's matrices freed (unlocked first), or set aside locked while the device runs: the slot's Mats emptied */
+static void hy4_slot_release(ExpSlot *sl) {
+    if (sl->arena) {   /* the block's bytes stay where they are (hy4_arena_free at the end) */
+        sl->gate.gg_buf = sl->up.gg_buf = sl->down.gg_buf = NULL;
+        mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+        sl->arena = sl->locked = 0;
+        return;
+    }
+#ifdef COLI_CUDA
+    if (sl->locked && g_hy4_busy) {
+        int put = 0;
+        #pragma omp critical(hy4_pin)
+        {
+            if (g_hy4_naside == g_hy4_caside) {
+                Hy4Aside *n = (Hy4Aside *)realloc(g_hy4_aside, (size_t)(g_hy4_caside ? 2 * g_hy4_caside : 64) * sizeof *n);
+                if (n) { g_hy4_aside = n; g_hy4_caside = g_hy4_caside ? 2 * g_hy4_caside : 64; }
+            }
+            if (g_hy4_naside < g_hy4_caside) {
+                Hy4Aside *a = &g_hy4_aside[g_hy4_naside++];
+                a->w[0] = sl->gate; a->w[1] = sl->up; a->w[2] = sl->down;
+                put = 1;
+            }
+        }
+        if (!put) { fprintf(stderr, "[hy4] out of memory setting a locked expert aside\n"); exit(1); }
+        memset(&sl->gate, 0, sizeof sl->gate); memset(&sl->up, 0, sizeof sl->up); memset(&sl->down, 0, sizeof sl->down);
+        sl->locked = 0;
+        return;
+    }
+    if (sl->locked) {
+        coli_cuda_host_unregister(sl->gate.gg_buf); coli_cuda_host_unregister(sl->up.gg_buf); coli_cuda_host_unregister(sl->down.gg_buf);
+    }
+#endif
+    sl->locked = 0;
+    mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+}
+/* after a step, the device idle: the matrices set aside unlocked and freed, the slots filled meanwhile locked */
+static void hy4_pin_settle(void) {
+#ifdef COLI_CUDA
+    for (int i = 0; i < g_hy4_naside; i++)
+        for (int k = 0; k < 3; k++) { coli_cuda_host_unregister(g_hy4_aside[i].w[k].gg_buf); mat_free(&g_hy4_aside[i].w[k]); }
+    g_hy4_naside = 0;
+    for (int i = 0; i < g_hy4_nlater; i++) {
+        ExpSlot *sl = g_hy4_later[i];
+        if (!sl->locked && sl->layer >= 0) hy4_slot_lock(sl);
+    }
+    g_hy4_nlater = 0;
+#endif
+}
 
 static void ecache_init(ExpCache *ec, int cap, int n_layers, int n_routed) {
     ec->cap = cap < 1 ? 1 : cap;
@@ -597,13 +704,26 @@ static int *ecache_key(ExpCache *ec, int layer, int expert) {
     return &ec->where[(size_t)layer * (size_t)ec->n_routed + (size_t)expert];
 }
 
+/* The warm start's one block for every expert of the RAM cache when the cache holds them all (hy4_warm_ram): the
+ * file's matrices copied in, page-locked for the device in spans of about 512 MB cut between experts, a few dozen
+ * locks where there were three an expert (those took 12 of the 18 s of the start on Hy4.1 ISTA's 21k experts). */
+static char *g_hy4_arena;
+static double g_hy4_arena_s[2];   /* the block's read and its locks, seconds */
+static void **g_hy4_span;
+static int g_hy4_nspan;
+static void hy4_arena_free(void) {
+#ifdef COLI_CUDA
+    for (int i = 0; i < g_hy4_nspan; i++) coli_cuda_host_unregister(g_hy4_span[i]);
+#endif
+    free(g_hy4_span); g_hy4_span = NULL; g_hy4_nspan = 0;
+    free(g_hy4_arena); g_hy4_arena = NULL;
+}
 static void ecache_free(ExpCache *ec) {
     if (!ec || !ec->slots) return;
     for (int i = 0; i < ec->cap; i++) {
-        mat_free(&ec->slots[i].gate);
-        mat_free(&ec->slots[i].up);
-        mat_free(&ec->slots[i].down);
+        hy4_slot_release(&ec->slots[i]);
     }
+    hy4_arena_free();
     free(ec->slots);
     free(ec->where);
     memset(ec, 0, sizeof(*ec));
@@ -612,13 +732,14 @@ static void ecache_free(ExpCache *ec) {
 /* A slot's three matrices from the file: the slot is the caller's alone (a parallel fill). */
 static void ecache_fill(ExpSlot *sl, shards *S, int layer, int expert) {
     char nm[256];
-    mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+    hy4_slot_release(sl);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", layer, expert);
     mat_load(S, nm, &sl->gate, 1);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", layer, expert);
     mat_load(S, nm, &sl->up, 1);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", layer, expert);
     mat_load(S, nm, &sl->down, 1);
+    hy4_slot_pin(sl);
 }
 
 /* The least recently used slot no lookup of this step has touched (tick < clock), -1 when
@@ -628,7 +749,7 @@ static int ecache_victim(const ExpCache *ec) {
     uint64_t best = UINT64_MAX;
     for (int i = 0; i < ec->cap; i++) {
         if (ec->slots[i].layer < 0) return i;
-        if (ec->slots[i].pin) continue;
+        if (ec->slots[i].pin || __atomic_load_n(&ec->slots[i].tref, __ATOMIC_ACQUIRE)) continue;
         if (ec->slots[i].tick < ec->clock && ec->slots[i].tick < best) { best = ec->slots[i].tick; victim = i; }
     }
     return victim;
@@ -731,6 +852,20 @@ static VktExpertSrc hy4_tier_src(const ExpSlot *ex) {
                       ex->gate.kind == MAT_I4G ? ex->gate.qs : NULL, ex->up.kind == MAT_I4G ? ex->up.qs : NULL,
                       ex->down.kind == MAT_I4G ? ex->down.qs : NULL};
     return v;
+}
+static void hy4_tier_unref(void *p) { __atomic_fetch_sub(&((ExpSlot *)p)->tref, 1, __ATOMIC_RELEASE); }
+/* An expert in the RAM cache offered to the tier: its bytes read where they are, the slot held until they are up, as
+ * the CUDA engines of GGUF files upload their experts from page-locked RAM: no staging copy of the tier's, and from a
+ * locked slot (g_hy4_pin) straight to the device by the copy engine; every copy in RAM took the memory bandwidth the
+ * CPU's experts computed beside it need. COLI_HY4_NOTE_REF=0: the tier's copy first, as before. */
+static void hy4_tier_note(int layer, int eid, ExpSlot *ex) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_HY4_NOTE_REF"); on = !(e && *e == '0'); }
+    VktExpertSrc vs = hy4_tier_src(ex);
+    if (on) {
+        __atomic_fetch_add(&ex->tref, 1, __ATOMIC_ACQ_REL);
+        if (!XT(note_ref)(layer, eid, &vs, hy4_tier_unref, ex)) hy4_tier_unref(ex);
+    } else XT(note)(layer, eid, &vs);
 }
 #endif
 
@@ -953,6 +1088,10 @@ typedef struct {
      * [n_head][qk_nope + v_dim][kv_lora], a copy of kv_cache's rows, the sinks */
     void *cu_attn_w;
     float *cu_attn_kv, *cu_attn_sinks;
+    /* the CUDA chain's instead (m->cu_q8): the KV rows as Q8_0 (rows of 512 int8 and 16 f16 scales, 544 bytes; the
+     * RoPE parts as 64 f16 a slot; a window layer's slots' positions), wk_b and wv_b as Q8_0 (hy4_cuchain.h) */
+    void *cu_kq, *cu_kpe, *cu_wq;
+    int *cu_kpos;
 #endif
 } Layer;
 
@@ -968,12 +1107,16 @@ typedef struct {
     ExpCache ecache;
     int xt_on;          /* the routed experts on a device tier (xtier.h: Vulkan's or CUDA's) */
     int xt_warm;        /* experts the tier's warm start put on the device */
+    int xt_defer;       /* the warm start after the RAM cache's block (hy4_warm_all on a thread of its own) */
+    int uma_whole;      /* a CUDA card that shares the RAM holds every expert: the tier takes them all, the RAM cache small */
 #ifdef COLI_CUDA
     int cu_on;
     int cu_dev;
     size_t cu_trunk_count;
+    int cu_trunk_q8;          /* of them bf16 matrices sent as Q8_0 (COLI_HY4_TRUNK_Q8) */
     size_t cu_trunk_bytes;
     int cu_attn;        /* the decode attention on the card; 0 for good once a row has missed it */
+    int cu_q8;          /* the CUDA chain's attention over Q8_0 KV rows and Q8_0 wk_b, wv_b (no cu_attn) */
     int *cu_idx;        /* the KV rows a row attends, as cache slots */
 #endif
     /* a chunk's rows: their KV slot, the rows each attends (a range from att_t0, or the indexer's
@@ -988,6 +1131,7 @@ typedef struct {
      * prompt's last), gathered into contiguous rows for it */
     Hy4DflyModel *dfly;
     int dfly_k, dfly_from, dfly_post;
+    int dfly_dev;   /* the CUDA chain gave the rows' hidden states, logits and choices (forward_verify leaves them) */
     int dfly_layer_of[HY4_MAX_LAYERS];
     float *dfly_hidden, *dfly_logits, *dfly_krows, *dfly_prob;
     int *dfly_sel, *dfly_sel_n;
@@ -1069,9 +1213,158 @@ static void hy4_history_init(const Model *m, const char *snap) {
  * hottest experts after the `on_card` the card's tier took, as many as the cache holds and the
  * history names (none without a history), each claimed one at a time and read in parallel.
  * COLI_VK_TIER_WARM=0 skips it, as it skips the tier's. */
+/* every expert of the warm start into one block (g_hy4_arena) when the RAM cache holds all of the file's, so that no
+ * slot is ever refilled; 0 when not (a smaller cache, a matrix not a GGUF block type, no memory): the caller fills
+ * the slots one by one. COLI_HY4_RAM_ARENA=0 keeps that. */
+typedef struct {
+    Model *m; char *base; const size_t *off; const int *slot, *sp; int nsp;
+    volatile int ready;   /* spans read */
+    void **span; int nlocked;
+} Hy4Locker;
+#ifdef COLI_CUDA
+/* hy4_warm_arena's locks: each span as soon as it is read (a span the system refuses leaves its slots unlocked) */
+static void *hy4_arena_locker(void *arg) {
+    Hy4Locker *k = (Hy4Locker *)arg;
+    for (int s = 0; s < k->nsp; s++) {
+        while (__atomic_load_n(&k->ready, __ATOMIC_ACQUIRE) <= s) {
+            struct timespec ts = {0, 200000};
+            nanosleep(&ts, NULL);
+        }
+        const int i0 = k->sp[s], i1 = k->sp[s + 1];
+        void *p = k->base + k->off[4 * i0];
+        if (coli_cuda_host_register(p, k->off[4 * (i1 - 1) + 3] - k->off[4 * i0])) {
+            k->span[k->nlocked++] = p;
+            for (int i = i0; i < i1; i++) k->m->ecache.slots[k->slot[i]].locked = 1;
+        }
+    }
+    return NULL;
+}
+#endif
+static int hy4_warm_arena(Model *m, const Hy4WarmstartItem *items, const int *slot, int nw) {
+    const Cfg *c = &m->c;
+    const char *ev = getenv("COLI_HY4_RAM_ARENA");
+    if ((ev && *ev == '0') || g_hy4_arena || nw < 1 || m->ecache.cap < (c->n_layers - c->first_k_dense) * c->n_routed) return 0;
+    static const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+    size_t *off = (size_t *)malloc((size_t)nw * 4 * sizeof(size_t));   /* the three matrices' places, then the end */
+    if (!off) return 0;
+    size_t tot = 0;
+    for (int i = 0; i < nw; i++) {
+        for (int k = 0; k < 3; k++) {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.%s.weight", items[i].layer, items[i].expert, proj[k]);
+            st_tensor *t = st_find(&m->S, nm);
+            if (!t || !st_is_ggml(t->dtype) || st_ggml_type(t->dtype) < 0 || st_ggml_type(t->dtype) >= GQ_TYPE_MAX ||
+                !GQ_TYPES[st_ggml_type(t->dtype)].supported || t->rank < 2 || t->rank > 3) { free(off); return 0; }
+            off[4 * i + k] = tot;
+            tot += ((size_t)t->nbytes + 4095) & ~(size_t)4095;
+        }
+        off[4 * i + 3] = tot;
+    }
+    char *raw = (char *)malloc(tot + 4096);
+    if (!raw) { free(off); return 0; }
+    char *base = (char *)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    /* spans of whole experts of about 512 MB, read one after the other by every thread; with the device's copies from
+     * the block (g_hy4_pin), a thread of its own locks each span once it is read, while the next ones are */
+    int *sp = (int *)malloc((size_t)(nw + 1) * sizeof(int)), nsp = 0;
+    if (!sp) { free(off); free(raw); return 0; }
+    for (int i0 = 0; i0 < nw;) {
+        int i1 = i0 + 1;
+        while (i1 < nw && off[4 * i1 + 3] - off[4 * i0] <= (512u << 20)) i1++;
+        sp[nsp++] = i0;
+        i0 = i1;
+    }
+    sp[nsp] = nw;
+    Hy4Locker lk = {m, base, off, slot, sp, nsp, 0, NULL, 0};
+    pthread_t lt;
+    int locker = 0;
+#ifdef COLI_CUDA
+    lk.span = g_hy4_pin ? (void **)malloc((size_t)nsp * sizeof(void *)) : NULL;
+    locker = lk.span && pthread_create(&lt, NULL, hy4_arena_locker, &lk) == 0;
+#endif
+    const double ta = now_s();
+    for (int k = 0; k < nsp; k++) {
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int i = sp[k]; i < sp[k + 1]; i++) {
+            ExpSlot *sl = &m->ecache.slots[slot[i]];
+            Mat *w[3] = {&sl->gate, &sl->up, &sl->down};
+            for (int q = 0; q < 3; q++) {
+                char nm[256];
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.%s.weight", items[i].layer, items[i].expert, proj[q]);
+                st_tensor *t = st_find(&m->S, nm);
+                Mat *x = w[q];
+                memset(x, 0, sizeof *x);
+                x->kind = MAT_GGML;
+                x->rows = t->rank == 2 ? (int)t->shape[0] : (int)(t->shape[0] * t->shape[1]);
+                x->cols = (int)t->shape[t->rank - 1];
+                x->gg_buf = base + off[4 * i + q];
+                st_read_raw(&m->S, nm, x->gg_buf, 0);
+                x->gg.data = x->gg_buf;
+                x->gg.format = COLI_TENSOR_GGML;
+                x->gg.rows = x->rows;
+                x->gg.columns = x->cols;
+                x->gg.block_columns = (uint32_t)st_ggml_type(t->dtype);
+                x->nbytes = (size_t)t->nbytes;
+            }
+            sl->arena = 1;
+        }
+        __atomic_store_n(&lk.ready, k + 1, __ATOMIC_RELEASE);
+    }
+    g_hy4_arena = raw;
+    g_hy4_arena_s[0] = now_s() - ta;
+    if (locker) pthread_join(lt, NULL);
+    else free(lk.span);
+    if (locker) { g_hy4_span = lk.span; g_hy4_nspan = lk.nlocked; }
+    free(sp);
+    g_hy4_arena_s[1] = now_s() - ta - g_hy4_arena_s[0];
+    free(off);
+    return 1;
+}
+/* When the RAM cache holds every expert of the file (and COLI_HY4_RAM_FILL is not 0): all of them into the one block
+ * (hy4_warm_arena) in the file's order, with no history needed, before the device's tier starts, so that its warm
+ * start takes its experts from the page-locked block at the bus's rate instead of reading the drive a second time.
+ * 1 when the cache is full (now or before); 0: hy4_warm_ram's plan. */
+static int hy4_warm_all_ok(const Model *m) {
+    const Cfg *c = &m->c;
+    const char *fill = getenv("COLI_HY4_RAM_FILL");
+    const int all = (c->n_layers - c->first_k_dense) * c->n_routed;
+    return !(fill && *fill == '0') && all > 0 && m->ecache.cap >= all;
+}
+static int hy4_warm_all(Model *m) {
+    if (g_hy4_arena) return 1;
+    const Cfg *c = &m->c;
+    const int all = (c->n_layers - c->first_k_dense) * c->n_routed;
+    if (!hy4_warm_all_ok(m)) return 0;
+    Hy4WarmstartItem *items = (Hy4WarmstartItem *)malloc((size_t)all * sizeof *items);
+    int *slot = (int *)malloc((size_t)all * sizeof(int));
+    if (!items || !slot) { free(items); free(slot); return 0; }
+    int nw = 0;
+    m->ecache.clock++;
+    for (int l = c->first_k_dense; l < c->n_layers; l++)
+        for (int e = 0; e < c->n_routed; e++) {
+            if (ecache_find(&m->ecache, l, e)) continue;
+            const int v = ecache_victim(&m->ecache);
+            if (v < 0 || m->ecache.slots[v].layer >= 0) break;
+            ecache_claim(&m->ecache, v, l, e);
+            items[nw].layer = l; items[nw].expert = e; items[nw].hits = 0; items[nw].to_vram = 0;
+            slot[nw++] = v;
+        }
+    const double t0 = now_s();
+    const int arena = hy4_warm_arena(m, items, slot, nw);
+    if (!arena) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    }
+    m->ecache.misses -= (uint64_t)nw;
+    fprintf(stderr, "[hy4] RAM warm start: every expert of the file, %d, in %.1fs%s (%.1fs the reads, %.1fs the locks)\n", nw,
+            now_s() - t0, arena ? (g_hy4_nspan ? ", one block page-locked" : ", one block") : "", g_hy4_arena_s[0], g_hy4_arena_s[1]);
+    free(items); free(slot);
+    return 1;
+}
+static void *hy4_warm_all_th(void *m) { hy4_warm_all((Model *)m); return NULL; }
 static void hy4_warm_ram(Model *m, int on_card) {
     const char *warm = getenv("COLI_VK_TIER_WARM");
     if (warm && *warm == '0') return;
+    if (hy4_warm_all(m)) return;
     const Cfg *c = &m->c;
     uint32_t **rc = rt_counts_all();
     if (!rc || c->n_routed < 1) return;
@@ -1090,6 +1383,9 @@ static void hy4_warm_ram(Model *m, int on_card) {
     const int n = hy4_warmstart_partition(&u, on_card, ram, items, room);
     int *slot = (int *)xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int), "warm slots");
     int nw = 0;
+    const char *fill = getenv("COLI_HY4_RAM_FILL");   /* the card's experts marked before the plan is compacted below */
+    uint8_t *card = fill && *fill == '0' ? NULL : (uint8_t *)calloc((size_t)c->n_layers * (size_t)c->n_routed, 1);
+    for (int i = 0; card && i < n; i++) if (items[i].to_vram) card[(size_t)items[i].layer * c->n_routed + items[i].expert] = 1;
     m->ecache.clock++;
     for (int i = 0; i < n; i++) {
         if (items[i].to_vram || !items[i].hits || ecache_find(&m->ecache, items[i].layer, items[i].expert)) continue;
@@ -1099,11 +1395,35 @@ static void hy4_warm_ram(Model *m, int on_card) {
         items[nw] = items[i];
         slot[nw++] = v;
     }
+    /* then, as the CUDA engines of GGUF files keep the experts their card does not hold, every other expert into the
+     * slots still empty (layer by layer), so that a step never waits on the drive while the RAM holds them all: those
+     * the history never saw are read at the start, not in a token's critical path; then, while slots are left, the
+     * card's own, for the step after the card drops one. COLI_HY4_RAM_FILL=0: the history's alone. */
+    const int hist = nw;
+    int *all = card ? (int *)realloc(slot, (size_t)ram * sizeof(int)) : NULL;   /* nw never passes the cache's slots */
+    if (all) {
+        slot = all;
+        for (int pass = 0, full = 0; pass < 2 && !full; pass++)   /* the card's own last: a copy for when it drops one */
+        for (int l = c->first_k_dense; l < c->n_layers && !full; l++)
+            for (int e = 0; e < c->n_routed; e++) {
+                if (card[(size_t)l * c->n_routed + e] != pass || ecache_find(&m->ecache, l, e)) continue;
+                const int v = ecache_victim(&m->ecache);
+                if (v < 0 || m->ecache.slots[v].layer >= 0 || nw >= ram) { full = 1; break; }
+                ecache_claim(&m->ecache, v, l, e);
+                items[nw].layer = l; items[nw].expert = e; items[nw].hits = 0; items[nw].to_vram = 0;
+                slot[nw++] = v;
+            }
+    }
+    free(card);
     const double t0 = now_s();
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    const int arena = hy4_warm_arena(m, items, slot, nw);
+    if (!arena) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    }
     m->ecache.misses -= (uint64_t)nw;   /* reads before the first prompt are not its misses */
-    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history in %.1fs\n", nw, now_s() - t0);
+    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history and %d more (the card's last), in %.1fs%s\n",
+                    hist, nw - hist, now_s() - t0, arena ? ", one block" : "");
     free(slot); free(items); hy4_usage_free(&u);
 }
 
@@ -1111,6 +1431,19 @@ static void hy4_warm_ram(Model *m, int on_card) {
 /* The tier's streaming (vk_tier.h, "streaming"): the cold experts of a big prompt step read
  * through the RAM cache as the CPU path reads them (a step's misses together), each held until
  * the tier has put it on the card, so the tier computes them there instead of the CPU. */
+/* The Vulkan chain's routed experts in the frame (vk_dmoe.h's hybrid steps): an expert the device and the host pool
+ * lack, on the CPU from the engine's RAM cache (else the disk), on n rows of the latent */
+static void expert_rows(Model *m, int layer, int e, const float *x, int n, float *y);
+static int hy4_tier_cold_rows(void *ctx, int layer, int eid, const float *const *x, int n, float *out) {
+    Model *m = (Model *)ctx;
+    const int lat_w = m->c.routed_latent > 0 ? m->c.routed_latent : m->c.dim;
+    static float *xb; static int cap;
+    if (n < 1 || n > m->rows_cap) return 0;
+    if (cap < n) { free(xb); xb = (float *)malloc((size_t)n * lat_w * sizeof(float)); cap = xb ? n : 0; if (!xb) return 0; }
+    for (int r = 0; r < n; r++) memcpy(xb + (size_t)r * lat_w, x[r], (size_t)lat_w * sizeof(float));
+    expert_rows(m, layer, eid, xb, n, out);
+    return 1;
+}
 static int hy4_tier_load_batch(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h) {
     Model *m = (Model *)ctx;
     if (n > 64) n = 64;
@@ -1134,6 +1467,64 @@ static void hy4_tier_release(void *ctx, void *h) {
     (void)ctx;
     ExpSlot *sl = (ExpSlot *)h;
     if (sl && sl->pin > 0) sl->pin--;
+}
+#endif
+
+#ifdef COLI_CUDA
+/* f32 to f16, round to nearest even (a Q8_0 block's scale) */
+static uint16_t hy4_f32_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u; int32_t e = (int32_t)((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffffu;
+    if (((x >> 23) & 0xff) == 0xff) return (uint16_t)(sign | 0x7c00u | (m ? 0x200u : 0));
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0) {   /* subnormal or zero */
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t h = m >> shift, rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1))) h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13), rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) h++;
+    return (uint16_t)(sign | h);
+}
+/* COLI_HY4_TRUNK_Q8 (unset: on): a bf16 trunk matrix goes to the card as Q8_0 blocks (32 weights and
+ * their f16 scale, 34 bytes): about half the bytes each decode step reads. The ISTA GSQ-RCO GGUFs keep
+ * 306 tensors in bf16, 2.6 GB of the 5.8 GB trunk; the CPU keeps its bf16. */
+static int hy4_trunk_q8(void) {
+    const char *e = getenv("COLI_HY4_TRUNK_Q8");
+    return !(e && *e == '0');
+}
+static int hy4_q8_ok(const Mat *w) { return w->kind == MAT_BF16 && w->cols % 32 == 0 && hy4_trunk_q8(); }
+static size_t hy4_q8_bytes(const Mat *w) { return (size_t)w->rows * (size_t)(w->cols / 32) * 34; }
+/* w's bf16 rows as Q8_0 blocks (malloc'd, hy4_q8_bytes long), NULL out of memory */
+static uint8_t *hy4_bf16_q8_0(const Mat *w) {
+    uint8_t *q = (uint8_t *)malloc(hy4_q8_bytes(w));
+    if (!q) return NULL;
+    const int nb = w->cols / 32;
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < w->rows; r++) {
+        const uint16_t *src = w->bf + (size_t)r * (size_t)w->cols;
+        uint8_t *dst = q + (size_t)r * (size_t)nb * 34;
+        for (int b = 0; b < nb; b++, dst += 34) {
+            float x[32], amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                const uint32_t u = (uint32_t)src[b * 32 + j] << 16;
+                memcpy(&x[j], &u, 4);
+                const float a = fabsf(x[j]);
+                if (a > amax) amax = a;
+            }
+            const uint16_t dh = hy4_f32_f16(amax / 127.0f);
+            const float d = gq_f16(dh), id = d > 0.0f ? 1.0f / d : 0.0f;
+            memcpy(dst, &dh, 2);
+            for (int j = 0; j < 32; j++) {
+                int v = (int)lrintf(x[j] * id);
+                dst[2 + j] = (uint8_t)(int8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
+            }
+        }
+    }
+    return q;
 }
 #endif
 
@@ -1176,8 +1567,20 @@ static int hy4_chunk_rows(const Cfg *c) {
 #define HY4_CU_ATTN_MAX 4096   /* rows a row may attend on the card (coli_cuda_hy4_attention) */
 #define HY4_CU_ATTN_ROWS 64    /* a chunk's rows a call takes */
 
-/* The card's bytes for one layer's decode attention: its bf16 matrices, its KV rows, its sinks. */
-static size_t hy4_cu_attn_bytes(const Cfg *c, const Layer *ly) {
+static int hy4_cu_q8_want(const Model *m);   /* after hy4_cuchain.h */
+#define HY4_Q8_ROWB 544   /* a Q8_0 latent row of 512 */
+/* the bytes of a layer's Q8_0 wk_b (turned) and wv_b: the int8 values, then their f16 scales */
+static size_t hy4_cu_wq_bytes(const Cfg *c, const Layer *ly) {
+    const size_t nk = (size_t)ly->n_head * c->kv_lora * c->qk_nope, nv = (size_t)ly->n_head * c->v_dim * c->kv_lora;
+    return (nk + nv + 2 * (nk / 32 + nv / 32) + 3) / 4 * 4;
+}
+/* The card's bytes for one layer's decode attention: its bf16 matrices, its KV rows, its sinks (q8: the chain's). */
+static size_t hy4_cu_attn_bytes(const Cfg *c, const Layer *ly, int q8) {
+    if (q8)
+        return coli_cuda_alloc_footprint(hy4_cu_wq_bytes(c, ly)) + coli_cuda_alloc_footprint((size_t)ly->kv_cap * HY4_Q8_ROWB) +
+               coli_cuda_alloc_footprint((size_t)ly->kv_cap * (size_t)c->qk_rope * 2) +
+               (ly->is_swa ? coli_cuda_alloc_footprint((size_t)ly->kv_cap * sizeof(int)) : 0) +
+               coli_cuda_alloc_footprint((size_t)ly->n_head * sizeof(float));
     return coli_cuda_alloc_footprint((size_t)ly->n_head * (size_t)(c->qk_nope + c->v_dim) * (size_t)c->kv_lora * 2)
          + coli_cuda_alloc_footprint((size_t)ly->kv_cap * (size_t)(c->kv_lora + c->qk_rope) * sizeof(float))
          + coli_cuda_alloc_footprint((size_t)ly->n_head * sizeof(float));
@@ -1190,10 +1593,85 @@ static void hy4_cu_attn_free(Model *m) {
         if (ly->cu_attn_kv) coli_cuda_pipe_free(m->cu_dev, ly->cu_attn_kv);
         if (ly->cu_attn_sinks) coli_cuda_pipe_free(m->cu_dev, ly->cu_attn_sinks);
         ly->cu_attn_w = NULL; ly->cu_attn_kv = NULL; ly->cu_attn_sinks = NULL;
+        if (ly->cu_kq) coli_cuda_pipe_free(m->cu_dev, ly->cu_kq);
+        if (ly->cu_kpe) coli_cuda_pipe_free(m->cu_dev, ly->cu_kpe);
+        if (ly->cu_wq) coli_cuda_pipe_free(m->cu_dev, ly->cu_wq);
+        if (ly->cu_kpos) coli_cuda_pipe_free(m->cu_dev, ly->cu_kpos);
+        ly->cu_kq = ly->cu_kpe = ly->cu_wq = NULL; ly->cu_kpos = NULL;
     }
     free(m->cu_idx); m->cu_idx = NULL;
     free(m->cu_offs); m->cu_offs = NULL;
     m->cu_attn = 0;
+    m->cu_q8 = 0;
+}
+
+/* n values of x as Q8_0: int8 into q, an f16 scale a 32 into d (max |x| / 127, the values rounded to nearest) */
+static void hy4_q8_put(const float *x, int n, int8_t *q, uint16_t *d) {
+    for (int b = 0; b < n / 32; b++) {
+        float am = 0.f;
+        for (int i = 0; i < 32; i++) { const float a = fabsf(x[b * 32 + i]); if (a > am) am = a; }
+        const float dd = am / 127.f, id = dd > 0.f ? 1.f / dd : 0.f;
+        for (int i = 0; i < 32; i++) q[b * 32 + i] = (int8_t)lrintf(x[b * 32 + i] * id);
+        d[b] = hy4_f32_f16(dd);
+    }
+}
+/* the same as blocks of 34 bytes into o: the f16 scale, then the 32 values */
+static void hy4_q8_blk(const float *x, int n, uint8_t *o) {
+    for (int b = 0; b < n / 32; b++, o += 34) {
+        uint16_t d;
+        hy4_q8_put(x + b * 32, 32, (int8_t *)(o + 2), &d);
+        memcpy(o, &d, 2);
+    }
+}
+/* the chain's attention on the card (m->cu_q8), the layout of the CUDA engines of GGUF files: every layer's Q8_0 KV
+ * rows (empty; a ring's positions none yet), its wk_b turned to [n_head][kv_lora] rows of qk_nope and its wv_b's
+ * [n_head][v_dim] rows of kv_lora as Q8_0 blocks of 34 bytes, its sinks. 1 when every layer has them; otherwise nothing is left. */
+static int hy4_cu_q8_init(Model *m) {
+    const Cfg *c = &m->c;
+    const int K = c->kv_lora, Q = c->qk_nope, V = c->v_dim, R = c->qk_rope;
+    float *row = (float *)xmalloc((size_t)(K > Q ? K : Q) * sizeof(float), "attention row");
+    uint8_t *w = NULL;
+    int *kp = NULL;
+    size_t w_cap = 0, kp_cap = 0;
+    int ok = 1;
+    for (int l = 0; ok && l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        const int H = ly->n_head, cap = ly->kv_cap;
+        ok = ly->attn_sinks && ly->kv_cache && cap > 0 && ly->wk_b.rows == H * K && ly->wk_b.cols == Q &&
+             ly->wv_b.rows == H * V && ly->wv_b.cols == K;
+        if (!ok) break;
+        const size_t nk = (size_t)H * K * Q, wb = hy4_cu_wq_bytes(c, ly);
+        if (wb > w_cap) { free(w); w = (uint8_t *)xmalloc(wb, "attention q8"); w_cap = wb; }
+        memset(w, 0, wb);
+        uint8_t *wk = w, *wv = wk + nk / 32 * 34;
+        for (int h = 0; h < H; h++) {
+            for (int k = 0; k < K; k++) {
+                mat_get_row(row, &ly->wk_b, h * K + k);
+                hy4_q8_blk(row, Q, wk + ((size_t)h * K + k) * (Q / 32) * 34);
+            }
+            for (int v = 0; v < V; v++) {
+                mat_get_row(row, &ly->wv_b, h * V + v);
+                hy4_q8_blk(row, K, wv + ((size_t)h * V + v) * (K / 32) * 34);
+            }
+        }
+        ly->cu_wq = coli_cuda_pipe_alloc(m->cu_dev, wb);
+        ly->cu_kq = coli_cuda_pipe_alloc(m->cu_dev, (size_t)cap * HY4_Q8_ROWB);
+        ly->cu_kpe = coli_cuda_pipe_alloc(m->cu_dev, (size_t)cap * R * 2);
+        ly->cu_attn_sinks = (float *)coli_cuda_pipe_alloc(m->cu_dev, (size_t)H * sizeof(float));
+        ok = ly->cu_wq && ly->cu_kq && ly->cu_kpe && ly->cu_attn_sinks &&
+             coli_cuda_pipe_upload(m->cu_dev, ly->cu_wq, w, wb) &&
+             coli_cuda_pipe_upload(m->cu_dev, ly->cu_attn_sinks, ly->attn_sinks, (size_t)H * sizeof(float));
+        if (ok && ly->is_swa) {
+            if ((size_t)cap > kp_cap) { free(kp); kp = (int *)xmalloc((size_t)cap * sizeof(int), "attention slots"); kp_cap = (size_t)cap; }
+            for (int i = 0; i < cap; i++) kp[i] = 0x7fffffff;   /* not written: after every row */
+            ly->cu_kpos = (int *)coli_cuda_pipe_alloc(m->cu_dev, (size_t)cap * sizeof(int));
+            ok = ly->cu_kpos && coli_cuda_pipe_upload(m->cu_dev, ly->cu_kpos, kp, (size_t)cap * sizeof(int));
+        }
+    }
+    free(w); free(kp); free(row);
+    if (ok) m->cu_q8 = 1;
+    else hy4_cu_attn_free(m);
+    return ok;
 }
 
 
@@ -1288,6 +1766,7 @@ static int hy4_trunk_mats(Model *m, Mat **trunk_mats) {
  * host pool is off unless asked for (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache.
  * Then the warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in parallel and put before
  * the first prompt; COLI_VK_TIER_WARM=0 lets the tier fill as experts pass by. */
+static void hy4_xt_warm(Model *m);
 static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_t est_exp_bytes) {
     const Cfg *c = &m->c;
     VktFmt *lgu = NULL, *ldn = NULL;
@@ -1313,9 +1792,17 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
                         .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
                         .dense_bytes = dense_bytes, .chain_bytes = chain_bytes,
                         .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
-                        .load_batch = hy4_tier_load_batch};
+                        .load_batch = hy4_tier_load_batch, .cold_rows = xt_cuda() ? NULL : hy4_tier_cold_rows,
+                        .whole = m->uma_whole};
         m->xt_on = XT(init)(&vc, rt_counts_all());
     }
+    free(lgu); free(ldn);   /* read during XT(init) only */
+    if (!m->xt_defer) hy4_xt_warm(m);
+}
+/* the tier's warm start: the history's experts on the device, from the RAM cache's block when it holds them
+ * (hy4_warm_all), else from the file; after hy4_xt_start, or later when the block is filled meanwhile (xt_defer) */
+static void hy4_xt_warm(Model *m) {
+    const Cfg *c = &m->c;
     const char *warm = getenv("COLI_VK_TIER_WARM");
     if (m->xt_on && !(warm && *warm == '0')) {
         const int all = c->n_layers * c->n_routed;
@@ -1323,8 +1810,16 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
         int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
         const int n = XT(plan)(pl, pe, all);
         const double t0 = now_s();
-        #pragma omp parallel for schedule(dynamic, 1)
+        int from_ram = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(+:from_ram)
         for (int i = 0; i < n; i++) {
+            const ExpSlot *in = g_hy4_arena ? ecache_find(&m->ecache, pl[i], pe[i]) : NULL;
+            if (in && in->arena) {   /* the RAM cache's block (hy4_warm_all): the bytes already in, page-locked */
+                VktExpertSrc vs = hy4_tier_src(in);
+                XT(put)(pl[i], pe[i], &vs);
+                from_ram++;
+                continue;
+            }
             ExpSlot tmp;
             memset(&tmp, 0, sizeof tmp);
             char nm[256];
@@ -1338,11 +1833,14 @@ static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_
             XT(put)(pl[i], pe[i], &vs);
             mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
         }
-        if (n > 0) { XT(put_done)(); XT(warm_report)("hy4_flash", n, now_s() - t0); }
+        if (n > 0) {
+            XT(put_done)();
+            XT(warm_report)("hy4_flash", n, now_s() - t0);
+            if (from_ram) fprintf(stderr, "[hy4] the tier's warm start: %d of its %d experts from the RAM cache's block\n", from_ram, n);
+        }
         m->xt_warm = n;
         free(pl); free(pe);
     }
-    free(lgu); free(ldn);   /* read during XT(init) only */
 }
 #endif
 
@@ -1354,7 +1852,8 @@ static size_t hy4_chain_plan_bytes(const Model *m) {
     const Cfg *c = &m->c;
     const char *e = getenv("COLI_CUDA_CHAIN");
     const char *df = getenv("COLI_DFLASH");
-    if ((e && *e == '0') || m->dfly || (df && *df)) return 0;   /* the drafter keeps the chain off */
+    const int dfw = df && *df && strcmp(df, "0") ? HY4_DFLY_W : 1;   /* a drafter's verify: every row's head */
+    if (e && *e == '0') return 0;
     int maxh = 1, nsp = 0;
     for (int l = 0; l < c->n_layers; l++) { if (m->layers[l].n_head > maxh) maxh = m->layers[l].n_head; nsp += m->layers[l].has_indexer; }
     const size_t rows = (size_t)m->rows_cap, H = (size_t)c->hc_mult, D = (size_t)c->dim, R = (size_t)c->qk_rope, K = (size_t)c->kv_lora;
@@ -1365,9 +1864,18 @@ static size_t hy4_chain_plan_bytes(const Model *m) {
     size_t f = rows * (H * D + 4 * D + 2 * H + (size_t)c->q_lora + (size_t)maxh * (c->qk_nope + R) + K + R + IH * ID + 3 * ID + IH + gmax +
                        (lcap + 1) + 2 * (size_t)maxh * c->v_dim + 3 * ff + (size_t)c->n_routed + 2 * (size_t)c->n_activated +
                        (size_t)c->routed_latent + (H + 1) * D);
-    f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
+    f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)dfw * (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
     f += (size_t)c->n_layers * (4 * H * H * D + 8 * D + 2 * (size_t)c->n_routed) + 4 * (size_t)c->ctx + (size_t)nsp * ((size_t)c->ctx * 2 * ID + gmax * ID);
-    return f * sizeof(float);
+    /* a drafter's weights on the card beside the chain (hy4u_dd_up): its file (56% of it, IQ4_NL from Q8_0, as the CUDA
+     * engines of GGUF files reserve it; all of it with COLI_DFLY_SLIM=0), and its rows' buffers */
+    size_t dfb = 0;
+    struct stat dst;
+    if (dfw > 1 && stat(df, &dst) == 0) {
+        const char *se = getenv("COLI_DFLY_SLIM");
+        const size_t wb = se && *se == '0' ? (size_t)dst.st_size : (size_t)dst.st_size / 100 * 56 + ((size_t)16 << 20);
+        dfb = wb + (size_t)HY4_DFLY_W * (size_t)c->vocab * 2 * sizeof(float) + ((size_t)64 << 20);
+    }
+    return f * sizeof(float) + dfb;
 }
 #endif
 
@@ -1506,21 +2014,44 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     if (max_total_exps < 1) max_total_exps = 1;
     int latent_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
     size_t est_exp_bytes = (size_t)3 * (size_t)latent_w * (size_t)c->moe_inter;
-    {   /* an expert as the file holds it (a GGUF's 2-bit expert is a third of a byte a weight) */
-        char nm[256]; size_t fb = 0; int ok = 1;
+    {   /* an expert as the file holds it (a GGUF's 2-bit expert is a third of a byte a weight), the mean of the MoE
+         * layers': a file that mixes its types layer by layer (Hy4.1 ISTA's experts are 0.9 to 2.5 MiB) would be
+         * sized by its first layer alone */
+        char nm[256]; size_t fb = 0; int nl = 0;
         const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
-        for (int k = 0; k < 3 && ok; k++) {
-            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", c->first_k_dense, proj[k]);
-            st_tensor *t = st_find(&m->S, nm);
-            ok = t != NULL;
-            if (ok) fb += (size_t)t->nbytes;
+        for (int l = c->first_k_dense; l < c->n_layers; l++) {
+            size_t lb = 0; int ok = 1;
+            for (int k = 0; k < 3 && ok; k++) {
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", l, proj[k]);
+                st_tensor *t = st_find(&m->S, nm);
+                ok = t != NULL;
+                if (ok) lb += (size_t)t->nbytes;
+            }
+            if (ok && lb > 0) { fb += lb; nl++; }
         }
-        if (ok && fb > 0) est_exp_bytes = fb;
+        if (nl > 0) est_exp_bytes = fb / (size_t)nl;
     }
     if (est_exp_bytes < 4096) est_exp_bytes = 4096;
     /* RAM_GB, or by default most of the RAM still available once the trunk is read: the
      * experts the card does not hold are read from the drive for every miss. */
     double budget_bytes = ram_gb > 0.0 ? ram_gb * 1e9 : 0.0;
+#ifdef COLI_CUDA
+    /* a card that shares the host's memory (cudaDevAttrIntegrated: a GB10) where every expert fits beside the trunk's
+     * copy on it: as the CUDA engines of GGUF files run there, every expert in the card's pool (the tier's whole
+     * budget, VktConfig.whole) and no second copy of them in a RAM cache, which takes its least; RAM_GB, COLI_VK_TIER_GB
+     * or CUDA_EXPERT_GB keep the split of a card with memory of its own. COLI_HY4_UMA_WHOLE=0 keeps it too. */
+    {
+        const char *cu = getenv("COLI_CUDA"), *vg = getenv("COLI_VK_TIER_GB"), *pg = getenv("CUDA_EXPERT_GB"),
+                   *uw = getenv("COLI_HY4_UMA_WHOLE"), *gp = getenv("COLI_GPUS");
+        const double all_b = (double)max_total_exps * (double)est_exp_bytes;
+        if (budget_bytes <= 0.0 && cu && atoi(cu) && !(vg && *vg) && !(pg && *pg) && !(uw && *uw == '0') &&
+            coli_cuda_device_integrated(gp && *gp ? atoi(gp) : 0) &&
+            compat_mem_available_gb() * 1e9 >= all_b * 1.1 + 10e9) {
+            m->uma_whole = 1;
+            budget_bytes = 1.0;   /* the least below */
+        }
+    }
+#endif
     if (budget_bytes <= 0.0) {
         double avail = compat_mem_available_gb() * 1e9;
         budget_bytes = avail > 0.0 ? avail * 0.85 - 3e9 : 8e9;
@@ -1542,7 +2073,8 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         }
     }
     fprintf(stderr, "[hy4] RAM expert cache: %d experts of %.1f MiB (%.1f GB%s)\n", slots,
-            est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB" : ", from the RAM available");
+            est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB"
+            : m->uma_whole ? ", its least: the card shares the RAM and takes every expert" : ", from the RAM available");
 
     /* Allocate scratch buffers */
     int max_ff = c->inter > c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1)
@@ -1655,6 +2187,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 m->cu_on = 1;
                 m->cu_dev = coli_cuda_device_at(0);
                 g_hy4_cu_dev = m->cu_dev;
+                pthread_t warm_th;   /* hy4_warm_all's, while the trunk goes up (m->xt_defer) */
 
                 size_t free_b = 0, total_b = 0;
                 coli_cuda_mem_info(m->cu_dev, &free_b, &total_b);
@@ -1674,6 +2207,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                     const Mat *w = trunk_mats[i];
                     const size_t q4 = (size_t)w->rows * (size_t)((w->cols + 1) / 2);
                     need[i] = w->kind == MAT_I4G ? coli_cuda_alloc_footprint(q4) + coli_cuda_alloc_footprint(w->nbytes - q4)
+                            : hy4_q8_ok(w)       ? coli_cuda_alloc_footprint(hy4_q8_bytes(w))
                                                  : coli_cuda_alloc_footprint(w->nbytes);
                     dense_b += need[i];
                 }
@@ -1681,10 +2215,19 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                  * with the trunk so the tier leaves it room */
                 const char *ca = getenv("COLI_HY4_CU_ATTN");
                 const int want_attn = !(ca && *ca == '0');
+                const int want_q8 = want_attn && hy4_cu_q8_want(m);
                 size_t attn_b = 0;
-                for (int l = 0; want_attn && l < c->n_layers; l++) attn_b += hy4_cu_attn_bytes(c, &m->layers[l]);
+                for (int l = 0; want_attn && l < c->n_layers; l++) attn_b += hy4_cu_attn_bytes(c, &m->layers[l], want_q8);
 
                 if (!m->xt_on) {   /* not Vulkan's already */
+                    {   /* the RAM cache's block first, when it holds every expert: the tier's warm start from it */
+                        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN");
+                        g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') &&
+                                    hy4_chain_moe_on() && !m->dfly;
+                        /* on a thread of its own while the trunk goes up; the tier's warm start after it */
+                        m->xt_defer = hy4_warm_all_ok(m) && pthread_create(&warm_th, NULL, hy4_warm_all_th, m) == 0;
+                        if (!m->xt_defer) hy4_warm_all(m);
+                    }
                     xt_use_cuda(1);
                     hy4_xt_start(m, dense_b + attn_b + reserve_b, chain_b, est_exp_bytes);
                 }
@@ -1698,26 +2241,42 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                     if (w->cu || !mat_cu_params(w, &fmt, &wp, &sp, &gs)) continue;
                     if (!coli_cuda_mem_info(m->cu_dev, &fb, &tb) || fb <= reserve_b + need[i])
                         continue;
+                    uint8_t *q8 = hy4_q8_ok(w) ? hy4_bf16_q8_0(w) : NULL;
+                    if (q8) { fmt = 100 + GQ_Q8_0; wp = q8; sp = NULL; gs = 0; }
                     if (coli_cuda_tensor_upload_g(&w->cu, wp, sp, fmt, w->cols, w->rows, m->cu_dev, gs)) {
                         m->cu_trunk_count++;
                         m->cu_trunk_bytes += coli_cuda_tensor_bytes(w->cu);
+                        m->cu_trunk_q8 += q8 != NULL;
                     }
+                    free(q8);
                 }
                 if (want_attn) {
                     const double ta = now_s();
-                    if (hy4_cu_attn_init(m))
-                        fprintf(stderr, "[hy4] CUDA: the attention on the card, %.2f GB (%.1fs)\n", attn_b / 1e9, now_s() - ta);
+                    if (want_q8 ? hy4_cu_q8_init(m) : hy4_cu_attn_init(m))
+                        fprintf(stderr, "[hy4] CUDA: the attention on the card%s, %.2f GB (%.1fs)\n",
+                                want_q8 ? " (the chain's: Q8_0 KV rows, wk_b and wv_b)" : "", attn_b / 1e9, now_s() - ta);
                     else
                         fprintf(stderr, "[hy4] CUDA: the attention stays on the CPU (its buffers did not fit)\n");
                 }
+                if (m->xt_defer) {
+                    pthread_join(warm_th, NULL);
+                    m->xt_defer = 0;
+                    hy4_xt_warm(m);
+                }
                 coli_cuda_mem_info(m->cu_dev, &fb, &tb);
-                fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB), routed experts %s; %.2f GB free\n",
-                        m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9,
+                fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB, %d of them bf16 as Q8_0), routed experts %s; "
+                        "%.2f GB free\n", m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9, m->cu_trunk_q8,
                         m->xt_on ? "on the CUDA tier" : "on the CPU", fb / 1e9);
             } else {
                 fprintf(stderr, "[hy4] COLI_CUDA=1 requested but CUDA init failed; falling back to CPU\n");
             }
         }
+    }
+#endif
+#ifdef COLI_CUDA
+    {   /* the RAM cache page-locked for the CUDA chain's share of the misses (hy4_cuchain.h), on a card with the chain */
+        const char *mg = getenv("COLI_HY4_MISS_GPU_SHARE"), *cch = getenv("COLI_CUDA_CHAIN");
+        g_hy4_pin = g_hy4_cu_dev >= 0 && m->cu_on && !(mg && *mg && !(atof(mg) > 0.0)) && !(cch && *cch == '0') && hy4_chain_moe_on() && !m->dfly;
     }
 #endif
     /* the RAM cache: the history's hottest experts after the card's */
@@ -2279,14 +2838,56 @@ static void expert_rows(Model *m, int layer, int e, const float *x, int n, float
 
 /* A decode step's CPU experts, nu of them all reading the one row x: every gate and up row of all of them in one
  * parallel region and every down row in a second, a row's dot through gq_row_all on the file's blocks (glm53.c's
- * decode). Before, each expert's three products were three parallel regions of their own, about a thousand a
+ * decode), one expert alone too (expert_rows took 178 us where this takes 90 on Hy4.1 ISTA). Before, each
+ * expert's three products were three parallel regions of their own, about a thousand a
  * token of 1536-row matrices with one input row each: their start and join outweighed the work. out[u] gets expert
  * eids[u]'s latent row, the bits of expert_rows (each output row the same dot). 0 when an expert is not a GGUF's in
  * a type the integer kernels take: nothing written, the caller's loop runs. */
+#if HY4P_ON
+/* hy4_cpu_experts_row's three phases on the pool (hy4_pool.h): gate and up rows, an expert's SwiGLU and its rows'
+ * quantization, down rows; HY4_ROW_CHUNK rows a task, as OpenMP's schedule took them */
+#define HY4_ROW_CHUNK 16
+static Hy4Pool *g_hy4_pool;
+static int g_hy4_pool_state;   /* 0 not yet, 1 on, -1 off */
+typedef struct {
+    Model *m; ExpSlot **ex; int nu, D, F; gq_act *ax, *ad; float *sg, *su, *h, *out; volatile int bad;
+} Hy4RowJob;
+static void hy4_rows_gu(void *ctx, int task) {
+    Hy4RowJob *j = (Hy4RowJob *)ctx;
+    const int F = j->F, D = j->D;
+    const long r0 = (long)task * HY4_ROW_CHUNK, r1 = r0 + HY4_ROW_CHUNK < (long)j->nu * 2 * F ? r0 + HY4_ROW_CHUNK : (long)j->nu * 2 * F;
+    for (long r = r0; r < r1; r++) {
+        const int u = (int)(r / (2 * F)), rr = (int)(r % (2 * F)), k = rr >= F, o = k ? rr - F : rr;
+        const Mat *w = k ? &j->ex[u]->up : &j->ex[u]->gate;
+        const int t = coli_ggml_view_type(&w->gg);
+        gq_row_all((k ? j->su : j->sg) + (size_t)u * F + o, F, j->ax, (const uint8_t *)w->gg.data + (size_t)o * (size_t)gq_row_bytes(t, D), t, D);
+    }
+}
+static void hy4_rows_act(void *ctx, int u) {
+    Hy4RowJob *j = (Hy4RowJob *)ctx;
+    const size_t F = (size_t)j->F;
+    swiglu_clamped(j->h + (size_t)u * F, j->sg + (size_t)u * F, j->su + (size_t)u * F, F, j->m->c.swiglu_limit);
+    if (gq_act_set(&j->ad[u], j->h + (size_t)u * F, 1, j->F)) j->bad = 1;
+}
+static void hy4_rows_dn(void *ctx, int task) {
+    Hy4RowJob *j = (Hy4RowJob *)ctx;
+    const int F = j->F, D = j->D;
+    const long r0 = (long)task * HY4_ROW_CHUNK, r1 = r0 + HY4_ROW_CHUNK < (long)j->nu * D ? r0 + HY4_ROW_CHUNK : (long)j->nu * D;
+    for (long r = r0; r < r1; r++) {
+        const int u = (int)(r / D), o = (int)(r % D);
+        const int t = coli_ggml_view_type(&j->ex[u]->down.gg);
+        gq_row_all(j->out + (size_t)u * D + o, D, &j->ad[u], (const uint8_t *)j->ex[u]->down.gg.data + (size_t)o * (size_t)gq_row_bytes(t, F), t, F);
+    }
+}
+#endif
+/* the decode steps' CPU experts alone (hy4_cpu_experts_row, the chains' report): calls, experts, ms in all, ms of the
+ * gate and up rows, of the SwiGLU and its quantization, of the down rows */
+static double g_hy4_cx[6];
 static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const int *eids, int nu, float *out) {
     const Cfg *c = &m->c;
+    const double tx0 = now_s();
     const int D = c->routed_latent > 0 ? c->routed_latent : c->dim, F = c->moe_inter;
-    if (nu < 2 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
+    if (nu < 1 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
     ExpSlot *ex[64];
     int ok = 1, n = 0;
     for (; n < nu && ok; n++) {
@@ -2303,6 +2904,28 @@ static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const in
     memset(ad, 0, sizeof ad);
     ok = ok && !gq_act_set(&ax, x, 1, D);
     float *sg = m->ffn_g, *su = m->ffn_u, *h = m->ffn_h;
+#if HY4P_ON
+    if (ok && g_hy4_pool_state == 0) { g_hy4_pool = hy4p_new(); g_hy4_pool_state = g_hy4_pool ? 1 : -1;
+        if (g_hy4_pool) fprintf(stderr, "[hy4] CPU experts: %d workers, one a physical core (the step's thread on CPU %d too; "
+                                        "COLI_HY4_CPU_POOL=0: OpenMP)\n", g_hy4_pool->n, g_hy4_pool->host_cpu); }
+    if (ok && g_hy4_pool) {
+        Hy4RowJob j = {m, ex, nu, D, F, &ax, ad, sg, su, h, out, 0};
+        const double tg = now_s();
+        hy4p_run(g_hy4_pool, hy4_rows_gu, &j, (int)(((long)nu * 2 * F + HY4_ROW_CHUNK - 1) / HY4_ROW_CHUNK));
+        const double ta = now_s();
+        hy4p_run(g_hy4_pool, hy4_rows_act, &j, nu);
+        ok = !j.bad;
+        const double td = now_s();
+        if (ok) hy4p_run(g_hy4_pool, hy4_rows_dn, &j, (int)(((long)nu * D + HY4_ROW_CHUNK - 1) / HY4_ROW_CHUNK));
+        const double te = now_s();
+        gq_act_free(&ax);
+        for (int u = 0; u < nu; u++) gq_act_free(&ad[u]);
+        for (int u = 0; u < n; u++) if (ex[u] && ex[u]->pin > 0) ex[u]->pin--;
+        g_hy4_cx[0] += 1; g_hy4_cx[1] += nu; g_hy4_cx[2] += (now_s() - tx0) * 1e3;
+        g_hy4_cx[3] += (ta - tg) * 1e3; g_hy4_cx[4] += (td - ta) * 1e3; g_hy4_cx[5] += (te - td) * 1e3;
+        return ok;
+    }
+#endif
     if (ok) {
         #pragma omp parallel for schedule(dynamic, 16)
         for (long r = 0; r < (long)nu * 2 * F; r++) {
@@ -2358,7 +2981,7 @@ static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_a
     if (S == 1) {   /* a decode step: its CPU experts at once (hy4_cpu_experts_row), when the forms allow */
         int eids[64], nu = 0;
         for (int p = 0; p < np && nu < 64; p++) if (!m->pair_done[p]) eids[nu++] = m->top_id[p];
-        if (nu > 1 && hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y)) {
+        if (nu > 0 && hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y)) {
             for (int p = 0; p < np; p++) {
                 if (m->pair_done[p]) continue;
                 int u = 0;
@@ -2404,7 +3027,7 @@ static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_a
         int first = 1;
         for (int q = 0; q < p && first; q++) first = m->top_id[q] != m->top_id[p] || (ndev && m->taken[q]);
         ExpSlot *ex = first ? ecache_find(&m->ecache, layer_idx, m->top_id[p]) : NULL;
-        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); XT(note)(layer_idx, m->top_id[p], &vs); }
+        if (ex) hy4_tier_note(layer_idx, m->top_id[p], ex);
     }
 #endif
     /* each row's sum in its own routing order: a row's bits never depend on its chunk */
@@ -2412,6 +3035,62 @@ static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_a
         float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
         memset(acc, 0, (size_t)lat_w * sizeof(float));
         for (int k = 0; k < k_act; k++) {
+            const float w = m->top_w[(size_t)s * k_act + k];
+            const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
+            for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
+        }
+    }
+    g_hy4_rt[4] += now_s() - tr;
+}
+
+/* The CUDA chain's routed experts in the frame (hy4_cuchain.h, hy4u_dm_serve): the pairs the device does not hold
+ * (dev[p] 0) computed as hy4_routed's CPU share, while the device computes the rest; each row's weighted sum of them in
+ * routing order into m->latent_acc (S rows of the latent: zero where every pair is the device's). */
+static void hy4_host_misses(Model *m, int layer_idx, const float *rin, int S, int k_act, const uint8_t *dev) {
+    const Cfg *c = &m->c;
+    double tr = now_s(), tn;
+    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim, np = S * k_act;
+    int nmiss = 0;
+    for (int p = 0; p < np; p++) { m->pair_done[p] = dev[p]; nmiss += !dev[p]; }
+    if (nmiss) {
+        int want[64], nw = 0;
+        for (int p = 0; p < np && nw < 64; p++) if (!m->pair_done[p]) want[nw++] = m->top_id[p];
+        ecache_prefetch(&m->ecache, &m->S, layer_idx, want, nw);
+    }
+    tn = now_s(); g_hy4_rt[1] += tn - tr; tr = tn;
+    if (nmiss && S == 1) {
+        int eids[64], nu = 0;
+        for (int p = 0; p < np && nu < 64; p++) if (!m->pair_done[p]) eids[nu++] = m->top_id[p];
+        if (hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y))
+            for (int p = 0; p < np; p++) {
+                if (m->pair_done[p]) continue;
+                int u = 0;
+                while (eids[u] != m->top_id[p]) u++;
+                memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->ex_y + (size_t)u * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+                m->pair_done[p] = 1;
+            }
+    }
+    for (int p = 0; p < np; p++) {
+        if (m->pair_done[p]) continue;
+        const int e = m->top_id[p];
+        int ne = 0;
+        for (int q = p; q < np; q++) {
+            if (m->pair_done[q] || m->top_id[q] != e) continue;
+            m->pair_done[q] = 1;
+            m->pair_ix[ne] = q;
+            memcpy(m->ex_x + (size_t)ne * (size_t)lat_w, rin + (size_t)(q / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            ne++;
+        }
+        expert_rows(m, layer_idx, e, m->ex_x, ne, m->ex_y);
+        for (int j = 0; j < ne; j++)
+            memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+    }
+    tn = now_s(); g_hy4_rt[2] += tn - tr; tr = tn;
+    for (int s = 0; s < S; s++) {
+        float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
+        memset(acc, 0, (size_t)lat_w * sizeof(float));
+        for (int k = 0; k < k_act; k++) {
+            if (dev[(size_t)s * k_act + k]) continue;
             const float w = m->top_w[(size_t)s * k_act + k];
             const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
             for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
@@ -2501,16 +3180,20 @@ static void hy4_engram_step(Model *m, int S, int rows, const int *mask, float *u
     const int64_t table_rows = eg->table->nbytes / eg->row_bytes;
     int ls[HY4_MAX_ENGRAM], nl = 0;
     for (int l = 0; l < m->c.n_layers && nl < HY4_MAX_ENGRAM; l++) if (m->layers[l].engram_idx >= 0) ls[nl++] = l;
+    /* a task a row (module, row, column): a step's reads of a table bigger than the RAM all issued at once, as many in
+     * flight as threads, where a task a module read its columns one after the other (a drive's latency each: 3-5 ms a
+     * token on a GB10 whose page cache cannot hold the table) */
+    const int nc = eg->n_cols;
     #pragma omp parallel for schedule(dynamic, 1)
-    for (int t = 0; t < nl * S; t++) {
-        const Layer *ly = &m->layers[ls[t / S]];
-        const int s = t % S;
+    for (int t = 0; t < nl * S * nc; t++) {
+        const Layer *ly = &m->layers[ls[t / (S * nc)]];
+        const int s = t / nc % S, c0 = t % nc;
         float *dst = up + ((size_t)ly->engram_idx * rows + s) * ecols;
-        if (mask[4 * s + 3]) { memset(dst, 0, (size_t)ecols * sizeof(float)); continue; }
+        if (mask[4 * s + 3]) { memset(dst + (size_t)c0 * hd, 0, (size_t)hd * sizeof(float)); continue; }
         int64_t rr[HY4_MAX_EHEADS];
         hy4_engram_rows(eg, ly->engram_idx, m->tok_history, m->pos + s, rr);
         uint8_t raw[4096];
-        for (int col = 0; col < eg->n_cols; col++) {
+        for (int col = c0; col < c0 + 1; col++) {
             if (rr[col] < 0 || rr[col] >= table_rows) {
                 fprintf(stderr, "[hy4] engram row %lld is outside the table (%lld rows): "
                                 "hy4_engram.json does not describe this checkpoint\n", (long long)rr[col], (long long)table_rows);
@@ -2532,6 +3215,14 @@ static void hy4_engram_step(Model *m, int S, int rows, const int *mask, float *u
 
 #ifdef COLI_CUDA
 #include "hy4_cuchain.h"   /* every layer on the CUDA chain, a host trip a MoE layer (COLI_CUDA_CHAIN) */
+/* the attention as the chain's (Q8_0 KV rows and matrices) when the chain will take the layers: its ops in the
+ * backend, the geometry its kernels take; COLI_HY4_ATTN_Q8=0 keeps the fp32 rows and bf16 matrices */
+static int hy4_cu_q8_want(const Model *m) {
+    const Cfg *c = &m->c;
+    const char *e = getenv("COLI_HY4_ATTN_Q8"), *ch = getenv("COLI_CUDA_CHAIN");
+    return !(e && *e == '0') && !(ch && *ch == '0') && cc_available() && cc_hy4q_ready() && c->kv_lora == 512 &&
+           c->qk_rope == 64 && c->qk_nope % 32 == 0 && c->qk_nope <= 256;
+}
 #endif
 #ifdef COLI_VULKAN
 #include "hy4_chain.h"     /* every layer on the Vulkan chain, the same frames (COLI_VK_CHAIN) */
@@ -2619,7 +3310,9 @@ static void forward_verify(Model *m, const int *toks, int S) {
     const int D = c->dim;
     const size_t hcD = (size_t)c->hc_mult * (size_t)D;
     m->dfly_from = 0;
+    m->dfly_dev = 0;
     forward_rows(m, toks, S, NULL);
+    if (m->dfly_dev) return;
     for (int s = 0; s < S; s++) {
         float *h = m->dfly_hidden + (size_t)s * (size_t)D, *nrm = m->rows_cur + (size_t)s * (size_t)D;
         m->x_hc = m->hc_rows + (size_t)s * hcD;
@@ -2740,23 +3433,29 @@ static void hy4_dfly_open(Model *m) {
     const Mat *te = &m->tok_embd, *lh = &m->lm_head;
     const int tt = te->kind == MAT_BF16 ? GQ_BF16 : te->kind == MAT_GGML ? coli_ggml_view_type(&te->gg) : GQ_F32;
     const int lt = lh->kind == MAT_BF16 ? GQ_BF16 : lh->kind == MAT_GGML ? coli_ggml_view_type(&lh->gg) : GQ_F32;
-    int ok = (te->kind == MAT_BF16 || te->kind == MAT_GGML || te->kind == MAT_F32) &&
-             (lh->kind == MAT_BF16 || lh->kind == MAT_GGML || lh->kind == MAT_F32) &&
-             d->cfg.n_embd == c->dim && d->cfg.n_lora_kv == c->kv_lora && d->cfg.n_rot == c->qk_rope &&
-             d->cfg.n_layer >= 1 && d->cfg.n_layer <= HY4_MAX_LAYERS &&
-             hy4_dfly_bind_target(d, hy4_mat_raw(te), tt, hy4_mat_raw(lh), lt, c->vocab) == 0;
-    for (int il = 0; ok && il < d->cfg.n_layer; il++) {
+    const char *why = NULL;
+    if (!(te->kind == MAT_BF16 || te->kind == MAT_GGML || te->kind == MAT_F32) || !(lh->kind == MAT_BF16 || lh->kind == MAT_GGML || lh->kind == MAT_F32))
+        why = "the embedding or the LM head in a form it cannot read";
+    else if (d->cfg.n_embd != c->dim || d->cfg.n_lora_kv != c->kv_lora || d->cfg.n_rot != c->qk_rope)
+        why = "another width, KV rank or RoPE width";
+    else if (d->cfg.n_layer < 1 || d->cfg.n_layer > HY4_MAX_LAYERS) why = "its layer count";
+    else if (hy4_dfly_bind_target(d, hy4_mat_raw(te), tt, hy4_mat_raw(lh), lt, c->vocab) != 0) why = "the embedding's or the LM head's type";
+    else if (d->cfg.lc_rank > 0 && d->dfly_lc_out.ne[1] != c->vocab) why = "a logit correction over another vocabulary";
+    for (int il = 0; !why && il < d->cfg.n_layer; il++) {
         const int L = d->cfg.target_kv_layers[il];
-        ok = L >= 0 && L < c->n_layers && !m->layers[L].is_swa && m->dfly_layer_of[L] < 0;
-        if (ok) m->dfly_layer_of[L] = il;
+        if (L < 0 || L >= c->n_layers || m->layers[L].is_swa || m->dfly_layer_of[L] >= 0) why = "a target layer that is not a full-attention one";
+        else m->dfly_layer_of[L] = il;
     }
+    const int ok = !why;
     if (!ok) {
-        fprintf(stderr, "[hy4] DFly drafter %s does not fit this model; decoding a token at a time\n", path);
+        fprintf(stderr, "[hy4] DFly drafter %s does not fit this model (%s); decoding a token at a time\n", path, why);
         for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1;
         hy4_dfly_free(d); free(d); return;
     }
     const char *ke = getenv("COLI_DFLY_K");
-    int k = ke && *ke ? atoi(ke) : 2;   /* 2: a verify step of 3 rows is the cheapest that pays (t435) */
+    /* 2: a verify step of 3 rows is the cheapest that pays (t435); DFly2.1: 3 drafted, the window choosing (as the
+     * CUDA engines of GGUF files) */
+    int k = ke && *ke ? atoi(ke) : d->cfg.lc_rank > 0 ? 3 : 2;
     const int kmax = (int)d->cfg.block_size - 1 < HY4_DFLY_W - 1 ? (int)d->cfg.block_size - 1 : HY4_DFLY_W - 1;
     if (k > kmax) k = kmax;
     if (k < 1) { hy4_dfly_free(d); free(d); for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1; return; }
@@ -2785,10 +3484,16 @@ static void hy4_dfly_open(Model *m) {
 
 /* One round: the rows each drafter layer reads (the target layer's choice for the verify row
  * `row`, gathered), then drafts after `last` at the next position. How many, or 0. */
-static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
+static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out, float *conf) {
     Hy4DflyModel *d = m->dfly;
     const Cfg *c = &m->c;
     const int KR = c->kv_lora + c->qk_rope;
+#ifdef COLI_CUDA
+    {   /* DFly2.1 on the chain: the round on the card, the target's KV rows read where they are */
+        const int nc = hy4u_draft(m, last, row, k, out, conf);
+        if (nc >= 0) return nc < k ? nc : k;
+    }
+#endif
     Hy4DflyTargetKCtx tc;
     memset(&tc, 0, sizeof tc);
     for (int il = 0; il < d->cfg.n_layer; il++) {
@@ -2801,7 +3506,6 @@ static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
         tc.k_rows[il] = dst;
         tc.n_ctx[il] = n;
     }
-    float conf[HY4_DFLY_W];
     const int nd = hy4_dfly_draft_with_ctx(d, m->dfly_hidden + (size_t)row * (size_t)c->dim, last, m->rnext, k, &tc, out, conf);
     return nd > 0 ? (nd < k ? nd : k) : 0;
 }
@@ -2871,6 +3575,94 @@ static int hy4_argmax(const float *lg, int V) {
     int best = 0;
     for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
     return best;
+}
+
+/* ---- a DFly round's window: how many of its drafts the verify takes, as the CUDA engines of GGUF files choose it
+ * (their confidence gate): each slot's confidence calibrated (a per-slot Platt fit on its logit, plus a bias the
+ * request learns), the expected tokens of each width against its measured cost at the request's rate; the costs
+ * by width kept across requests (they describe the machine). COLI_DFLY_WINDOW=fixed: every draft. */
+#define HY4G_SLOTS 8
+typedef struct {
+    double ratio[HY4G_SLOTS + 1], ema[HY4G_SLOTS + 1], scale;
+    long n[HY4G_SLOTS + 1], n_scale;
+} Hy4DCosts;
+typedef struct {
+    double a[HY4G_SLOTS], b[HY4G_SLOTS], bias, tok, ms;
+    int first_cap;
+    Hy4DCosts *costs;
+} Hy4DGate;
+static Hy4DCosts g_hy4_dcosts;
+static double g_hy4_dk_ms[HY4G_SLOTS + 1];   /* COLI_DFLY_LOG: a verify's time and tokens by width */
+static long g_hy4_dk_n[HY4G_SLOTS + 1], g_hy4_dk_acc[HY4G_SLOTS + 1];
+/* the priors by width: every expert on the card; some on the host; some read from the drive for each step (each
+ * drafted row more of them) */
+static void hy4dc_init(Hy4DCosts *c, int offload, int ssd) {
+    static const double full[HY4G_SLOTS + 1] = {1.0, 1.36, 1.59, 1.88, 2.17, 2.46, 2.75, 3.04, 3.33};
+    static const double off[HY4G_SLOTS + 1] = {1.0, 1.60, 2.18, 2.74, 3.30, 3.85, 4.40, 4.95, 5.50};
+    static const double drv[HY4G_SLOTS + 1] = {1.0, 2.25, 3.50, 4.75, 6.00, 7.25, 8.50, 9.75, 11.00};
+    memcpy(c->ratio, ssd ? drv : offload ? off : full, sizeof c->ratio);
+}
+
+static double hy4_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void hy4dc_observe(Hy4DCosts *c, int kv, double ms) {
+    if (kv < 0 || kv > HY4G_SLOTS || !(ms > 0.0)) return;
+    const double ratio = c->ratio[kv], norm = ms / ratio;
+    if (c->n_scale == 0) c->scale = norm;
+    else if (norm < 0.5 * c->scale && (c->n_scale <= 4 || norm < 0.25 * c->scale)) {
+        c->scale = c->n_scale <= 4 ? norm : 0.5 * c->scale + 0.5 * norm;
+        for (int j = 0; j <= HY4G_SLOTS; j++)
+            if (c->n[j] > 0 && c->n[j] <= 2 && c->ema[j] > 2.0 * c->ratio[j] * c->scale) { c->ema[j] = 0.0; c->n[j] = 0; }
+    } else {
+        const double v = hy4_clampd(norm, 0.67 * c->scale, 1.5 * c->scale);
+        c->scale += (v > c->scale ? 0.05 : 0.2) * (v - c->scale);
+    }
+    c->n_scale++;
+    double *e = &c->ema[kv];
+    if (c->n[kv] == 0) *e = ratio * c->scale;
+    else if (ms < 0.5 * *e && (c->n[kv] <= 2 || ms < 0.25 * *e)) { *e = c->n[kv] <= 2 ? ms : 0.5 * *e + 0.5 * ms; c->n[kv]++; return; }
+    const double v = hy4_clampd(ms, 0.67 * *e, 1.5 * *e);
+    *e += (v > *e ? 0.05 : 0.2) * (v - *e);
+    c->n[kv]++;
+}
+static double hy4dc_estimate(const Hy4DCosts *c, int kv) {
+    const double prior = c->n_scale > 0 ? c->ratio[kv] * c->scale : c->ratio[kv];
+    if (c->n[kv] > 0) return c->n_scale >= 4 && c->n[kv] <= 2 && c->ema[kv] > 2.0 * prior ? prior : c->ema[kv];
+    return prior;
+}
+static void hy4dg_init(Hy4DGate *g, Hy4DCosts *costs, int offload, int ssd, float temp) {
+    static const double a[HY4G_SLOTS] = {0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
+    static const double b[HY4G_SLOTS] = {-0.655, -0.553, -0.224, -0.224, -0.224, -0.224, -0.224, -0.224};
+    memset(g, 0, sizeof *g);
+    memcpy(g->a, a, sizeof a); memcpy(g->b, b, sizeof b);
+    g->costs = costs;
+    g->first_cap = ssd ? 1 : offload ? 2 : HY4G_SLOTS;
+    if (temp > 0.f) g->bias = -0.12 * hy4_clampd(0.85 * (double)temp, 0.10, 1.50);   /* sampling: a mild survival prior */
+}
+static double hy4dg_p(const Hy4DGate *g, int slot, float conf) {
+    const double x = hy4_clampd((double)conf, 1e-6, 1.0 - 1e-6);
+    return 1.0 / (1.0 + exp(-(g->a[slot] * log(x / (1.0 - x)) + g->b[slot] + g->bias)));
+}
+static int hy4dg_choose(const Hy4DGate *g, const float *conf, int k) {
+    k = k < 0 ? 0 : k > HY4G_SLOTS ? HY4G_SLOTS : k;
+    const double lambda = g->ms > 0.0 ? g->tok / g->ms : 0.0;
+    if (k == 0 || !(lambda > 0.0)) return k < g->first_cap ? k : g->first_cap;   /* the first round sets lambda */
+    int best = 0;
+    double tau = 1.0, sv = 1.0, best_v = tau - lambda * hy4dc_estimate(g->costs, 0);
+    for (int j = 1; j <= k; j++) {
+        sv *= hy4dg_p(g, j - 1, conf[j - 1]);
+        tau += sv;
+        const double v = tau - lambda * hy4dc_estimate(g->costs, j);
+        if (v > best_v) { best = j; best_v = v; }
+    }
+    return best;
+}
+static void hy4dg_observe(Hy4DGate *g, const float *conf, int kv, int mo, int r, double rest_ms, double round_ms, float temp) {
+    const int cmp = kv < mo ? kv : mo;
+    const double eta = temp > 0.f ? 0.12 : 0.05;
+    for (int i = 0; i < cmp; i++) g->bias = hy4_clampd(g->bias + eta * ((i < r ? 1.0 : 0.0) - hy4dg_p(g, i, conf[i])), -2.0, 2.0);
+    g->tok = 0.9 * g->tok + (double)mo;
+    g->ms = 0.9 * g->ms + round_ms;
+    hy4dc_observe(g->costs, kv, rest_ms);
 }
 
 /* ------------------------------------------------------------------ pictures ---- */
@@ -3169,6 +3961,32 @@ static int run_serve(Model *m, Tok *tok) {
             int pending = sample_token(logits, c->vocab, temp, cmd.top_p), row = 0, done_gen = 0;
             int32_t drafts[HY4_DFLY_W];
             int toks[HY4_DFLY_W];
+            float conf[HY4_DFLY_W];
+            /* the round's window and the pauses, as the CUDA engines of GGUF files run them: the confidence gate (a
+             * fixed window with COLI_DFLY_WINDOW=fixed); a plain step's time measured when the drafts keep failing,
+             * and the drafter paused (16 rounds, doubling to 48) when its rounds make fewer tokens a ms than plain
+             * steps, or when the gate takes none six times running */
+            const char *we = getenv("COLI_DFLY_WINDOW");
+            const int gated = !(we && !strcmp(we, "fixed"));
+            const char *pe = getenv("COLI_DFLY_PAUSE");   /* 0: never paused (measures) */
+            const int pauses = !(pe && *pe == '0');
+#ifdef COLI_CUDA
+            const int offload = !hy4u_all_resident();
+#else
+            const int offload = 1;
+#endif
+            /* experts the card and the RAM cache cannot hold, read from the drive: at most 2 drafts a round, 1 the first,
+             * and their priors, as the CUDA engines of GGUF files run an SSD's experts */
+            const int ssd = offload && m->ecache.cap < m->c.n_layers * m->c.n_routed;
+            if (!g_hy4_dcosts.ratio[0]) hy4dc_init(&g_hy4_dcosts, offload, ssd);
+            Hy4DGate gate;
+            hy4dg_init(&gate, &g_hy4_dcosts, offload, ssd, temp);
+            double ema_accept = 1.0, plain_ms = 0.0, rate_ema = 0.0;
+            long plain_n = 0, rate_n = 0, round_i = 0;
+            int pause_left = 0, pause_len = 16, low_streak = 0, slow_streak = 0, probe_done = 0;
+            long n_paused = 0, n_slow = 0, n_low = 0;
+            double sum_round = 0.0, sum_prop = 0.0;
+            memset(g_hy4_dk_ms, 0, sizeof g_hy4_dk_ms); memset(g_hy4_dk_n, 0, sizeof g_hy4_dk_n); memset(g_hy4_dk_acc, 0, sizeof g_hy4_dk_acc);
             while (!cancelled && !done_gen) {
                 if (pending == c->eos_id) { stopped_eos = 1; break; }
                 int nbytes = tok_decode(tok, &pending, 1, outbuf, (int)sizeof(outbuf));
@@ -3176,19 +3994,36 @@ static int run_serve(Model *m, Tok *tok) {
                 gen++;
                 if (gen >= budget || m->pos >= c->ctx) break;
                 if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+                const double tr0 = now_s();
                 int k = m->dfly_k;
+                if (ssd && k > 2) k = 2;
                 if (k > budget - gen) k = budget - gen;
                 if (k > c->ctx - m->pos - 1) k = c->ctx - m->pos - 1;
-                const double tr0 = now_s();
-                const int nd = k > 0 ? hy4_dfly_round(m, pending, row, k, drafts) : 0;
+                const int remaining = budget - gen;
+                if (!probe_done && plain_n == 0 && pause_left == 0 &&
+                    (offload ? round_i >= 6 && ema_accept < 0.45 && remaining >= 12 : round_i >= 8 && ema_accept < 0.30 && remaining >= 16)) {
+                    probe_done = 1;
+                    pause_left = 2;   /* a plain step's time */
+                }
+                if (!pauses) { pause_left = 0; probe_done = 1; }
+                const int paused = pause_left > 0;
+                if (paused) { k = 0; pause_left--; n_paused++; }
+                const int nd = k > 0 ? hy4_dfly_round(m, pending, row, k, drafts, conf) : 0;
                 const double tr1 = now_s();
+                int kv = nd;
+                if (gated && nd > 0) {
+                    kv = hy4dg_choose(&gate, conf, nd);
+                    if (kv == 0 && ++low_streak >= 6) { n_low++; pause_left = pause_len; pause_len = pause_len * 2 < 48 ? pause_len * 2 : 48; low_streak = 0; }
+                    else if (kv > 0) low_streak = 0;
+                }
+                round_i++;
                 toks[0] = pending;
-                for (int i = 0; i < nd; i++) toks[i + 1] = drafts[i];
+                for (int i = 0; i < kv; i++) toks[i + 1] = drafts[i];
                 const int pos0 = m->pos;
-                forward_verify(m, toks, nd + 1);
+                forward_verify(m, toks, kv + 1);
                 m->dfly_draft_s += tr1 - tr0; m->dfly_verify_s += now_s() - tr1;
                 int acc = 0, next = -1;
-                for (; acc < nd; acc++) {
+                for (; acc < kv; acc++) {
                     const float *lg = m->dfly_logits + (size_t)acc * (size_t)c->vocab;
                     if (temp <= 1e-6f) {
                         const int a = hy4_argmax(lg, c->vocab);
@@ -3199,11 +4034,38 @@ static int run_serve(Model *m, Tok *tok) {
                     }
                 }
                 if (next < 0) {
-                    const float *lg = m->dfly_logits + (size_t)nd * (size_t)c->vocab;
+                    const float *lg = m->dfly_logits + (size_t)kv * (size_t)c->vocab;
                     if (temp <= 1e-6f) next = hy4_argmax(lg, c->vocab);
                     else { hy4_probs(lg, c->vocab, temp, cmd.top_p, m->dfly_prob); next = hy4_sample_from(m->dfly_prob, c->vocab, -1); }
                 }
-                m->dfly_rounds++; m->dfly_drafted += nd; m->dfly_accepted += acc;
+                m->dfly_rounds++; m->dfly_drafted += kv; m->dfly_accepted += acc;
+                {   /* the round's books: a plain step's time, the drafter's rate against it, the gate's lesson */
+                    const double round_ms = (now_s() - tr0) * 1e3, verify_ms = (now_s() - tr1) * 1e3, propose_ms = (tr1 - tr0) * 1e3;
+                    if (paused) {
+                        if (plain_n == 0 || (verify_ms < 0.5 * plain_ms && plain_n <= 4)) plain_ms = verify_ms;
+                        else { const double v = hy4_clampd(verify_ms, 0.67 * plain_ms, 1.5 * plain_ms); plain_ms += (v > plain_ms ? 0.05 : 0.2) * (v - plain_ms); }
+                        plain_n++;
+                        hy4dc_observe(&g_hy4_dcosts, 0, plain_ms);
+                    }
+                    /* the drafter's rate over the rounds that verified drafts (COLI_DFLY_RATE_ALL=1: every drafted
+                     * round, those the gate took none of too) */
+                    static int rate_all = -1;
+                    if (rate_all < 0) { const char *e = getenv("COLI_DFLY_RATE_ALL"); rate_all = e && *e == '1'; }
+                    if ((kv > 0 || (rate_all && nd > 0)) && round_ms > 0.0) {
+                        const double r = (double)(acc + 1) / round_ms;
+                        rate_ema = rate_n == 0 ? r : 0.85 * rate_ema + 0.15 * hy4_clampd(r, 0.5 * rate_ema, 2.0 * rate_ema);
+                        rate_n++;
+                        if (plain_ms > 0.0 && rate_n >= 6) {
+                            if (rate_ema < 0.97 / plain_ms) {
+                                if (++slow_streak >= 3) { n_slow++; pause_left = pause_len; pause_len = pause_len * 2 < 48 ? pause_len * 2 : 48; slow_streak = 0; }
+                            } else { slow_streak = 0; if (rate_ema >= 1.03 / plain_ms) pause_len = 16; }
+                        }
+                        if (kv > 0) ema_accept = 0.85 * ema_accept + 0.15 * (double)acc / (double)kv;
+                    }
+                    sum_round += round_ms; sum_prop += propose_ms;
+                    if (kv <= HY4G_SLOTS) { g_hy4_dk_ms[kv] += verify_ms; g_hy4_dk_n[kv]++; g_hy4_dk_acc[kv] += acc; }
+                    if (gated && nd > 0) hy4dg_observe(&gate, conf, kv, acc + 1, acc, round_ms - propose_ms, round_ms, temp);
+                }
                 for (int i = 0; i < acc; i++) {
                     if (drafts[i] == c->eos_id) { stopped_eos = 1; done_gen = 1; break; }
                     int tb = drafts[i];
@@ -3217,6 +4079,10 @@ static int run_serve(Model *m, Tok *tok) {
                 pending = next;
             }
             m->dfly_from = -1;
+            if (getenv("COLI_DFLY_LOG"))
+                fprintf(stderr, "[hy4] DFly request: %ld rounds paused (%ld pauses for the rate, %ld for the gate), plain %.1f ms, "
+                                "rate %.4f tok/ms, accept %.2f, bias %.2f; %ld rounds: %.0f ms of rounds (%.0f drafting) in %.0f ms\n", n_paused, n_slow, n_low,
+                        plain_ms, rate_ema, ema_accept, gate.bias, round_i, sum_round, sum_prop, (now_s() - td0) * 1e3);
         }
         for (int step = 0; !m->dfly && step < budget && !cancelled; step++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
@@ -3251,6 +4117,10 @@ static int run_serve(Model *m, Tok *tok) {
                             "verifies in %.1f ms\n", m->dfly_rounds, m->dfly_drafted, m->dfly_accepted,
                     (double)(m->dfly_rounds + m->dfly_accepted) / (double)m->dfly_rounds,
                     1e3 * m->dfly_draft_s / (double)m->dfly_rounds, 1e3 * m->dfly_verify_s / (double)m->dfly_rounds);
+        if (m->dfly && getenv("COLI_DFLY_LOG"))
+            for (int j = 0; j <= HY4G_SLOTS; j++)
+                if (g_hy4_dk_n[j]) fprintf(stderr, "[hy4] DFly width %d: %ld rounds, %.1f ms a verify, %.2f kept\n", j, g_hy4_dk_n[j],
+                                           g_hy4_dk_ms[j] / (double)g_hy4_dk_n[j], (double)g_hy4_dk_acc[j] / (double)g_hy4_dk_n[j]);
         coli_serve_command_dispose(&cmd);
     }
 
@@ -3264,6 +4134,14 @@ static int run_serve(Model *m, Tok *tok) {
 int main(int argc, char **argv) {
     coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
     coli_env_check(CE_HY4, "hy4_flash");
+#ifdef COLI_CUDA
+    {   /* every kernel loaded when CUDA starts: the runtime loads one at its first launch otherwise, and waits for the
+         * device to be idle to do it, while a decode step's device waits for the host (hy4_cuchain.h's routed experts in
+         * the frame: a kernel first met by a frame stopped both until the wait gave up). About 90 MB of VRAM. */
+        const char *cch = getenv("COLI_CUDA_CHAIN");
+        if (hy4_chain_moe_on() && !(cch && *cch == '0')) setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    }
+#endif
 
     const char *snap = getenv("SNAP");
     const char *prompt = getenv("PROMPT");
@@ -3396,6 +4274,7 @@ int main(int argc, char **argv) {
         double dc_tps = (gen > 0 && td_s > 0.0) ? ((double)gen / td_s) : 0.0;
 #ifdef COLI_CUDA
         if (m.xt_on) XT(report)("run", m.ecache.hits, m.ecache.misses);
+        hy4u_report();
 #endif
         {
             fprintf(stderr,

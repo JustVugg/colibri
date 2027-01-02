@@ -1680,10 +1680,10 @@ def mmproj_of(path, arch):
     return True, ""
 
 
-def deepseek41_engram_of(path, meta):
-    """Whether path is the engram table a deepseek41 GGUF without one reads: its own GGUF holding
-    per_layer_token_embd of [head_dim, rows], the rows the heads' sizes in the model's metadata:
-    (True, '') or (False, why)."""
+def deepseek41_engram_of(path, meta, arch="deepseek41"):
+    """Whether path is the engram table a deepseek41 (or hy_v4_flash) GGUF without one reads: its own
+    GGUF holding per_layer_token_embd of [head_dim, rows], the rows the heads' sizes in the model's
+    metadata: (True, '') or (False, why)."""
     try:
         with GGUFReader(path) as r:
             t = next((t for t in r.tensors if t["name"] == "per_layer_token_embd.weight"), None)
@@ -1691,16 +1691,21 @@ def deepseek41_engram_of(path, meta):
         return False, f"unreadable ({problem})"
     if t is None:
         return False, "no per_layer_token_embd.weight"
-    rows = sum(int(x) for x in meta.get("deepseek41.ple.head_vocab_sizes", []))
-    dim = int(meta.get("deepseek41.embedding_length_per_layer_input", 0))
+    rows = sum(int(x) for x in meta.get(f"{arch}.ple.head_vocab_sizes", []))
+    dim = int(meta.get(f"{arch}.embedding_length_per_layer_input", 0))
     if [int(x) for x in t["dims"][:2]] != [dim, rows]:
         return False, f"a table of {list(t['dims'])}, the model's heads want [{dim}, {rows}]"
     return True, ""
 
 
-def deepseek41_engram_candidates(src):
-    """engram-*.gguf next to the model: its folder, then the parent."""
-    return [f for d in (src.parent, src.parent.parent) if d.is_dir() for f in sorted(d.glob("engram-*.gguf"))]
+def deepseek41_engram_candidates(src, named=None):
+    """engram-*.gguf next to the model: its folder, then the parent; first the file the model's
+    metadata names (hy_v4_flash.ple.file, ISTA's Hy4.1-flash-Engram-BF16.gguf), then *Engram*.gguf."""
+    found = [d / named for d in (src.parent, src.parent.parent) if named and (d / named).is_file()]
+    for d in (src.parent, src.parent.parent):
+        found += [f for f in sorted(d.glob("engram-*.gguf")) + sorted(d.glob("*-Engram-*.gguf"))
+                  if d.is_dir() and f not in found]
+    return found
 
 
 def mmproj_candidates(src):
@@ -2364,8 +2369,9 @@ def main():
                          "(dspark-*.gguf, arch dflash), which drafts only when named")
     ap.add_argument("--no-mtp", action="store_true", help="qwen4exp, deepseek41: no draft head, plain decoding")
     ap.add_argument("--engram", type=Path, default=None,
-                    help="deepseek41: the engram table's own GGUF (engram-*.gguf, per_layer_token_embd) for a model "
-                         "GGUF without it, unset one next to the model (its folder, then the parent)")
+                    help="deepseek41, hy_v4_flash: the engram table's own GGUF (engram-*.gguf, ISTA's *-Engram-BF16.gguf, "
+                         "per_layer_token_embd) for a model GGUF without it, unset one next to the model (its folder, "
+                         "then the parent)")
     ap.add_argument("--mmproj", type=Path, default=None,
                     help="lfm3, mistral-large4, inkling2, qwen4exp, qwen4moe: the vision tower's GGUF (mmproj-*.gguf), unset one next to the model (its folder, "
                          "then the parent; BF16 and F16 first)")
@@ -2479,16 +2485,18 @@ def main():
         link["mtp"] = str(mtp_file)
     if dspark_file:
         link["dspark"] = str(dspark_file)
-    if arch == "deepseek41" and "deepseek41.ple.layers" in meta and "per_layer_token_embd.weight" not in tensors:
+    if arch in ("deepseek41", "hy_v4_flash") and f"{arch}.ple.layers" in meta and "per_layer_token_embd.weight" not in tensors:
         if args.engram:   # the engram's table in a GGUF of its own
-            ok, why = deepseek41_engram_of(args.engram, meta)
+            ok, why = deepseek41_engram_of(args.engram, meta, arch)
             if not ok:
                 sys.exit(f"--engram {args.engram}: {why}")
             link["engram"] = str(args.engram.resolve())
         else:
-            link_to = next((c for c in deepseek41_engram_candidates(src) if deepseek41_engram_of(c, meta)[0]), None)
+            named = meta.get(f"{arch}.ple.file")
+            link_to = next((c for c in deepseek41_engram_candidates(src, named if isinstance(named, str) else None)
+                            if deepseek41_engram_of(c, meta, arch)[0]), None)
             if not link_to:
-                sys.exit("deepseek41: the model's engram table is in a GGUF of its own (engram-*.gguf): put it next "
+                sys.exit(f"{arch}: the model's engram table is in a GGUF of its own (engram-*.gguf): put it next "
                          "to the model or name it with --engram")
             link["engram"] = str(link_to.resolve())
         print(f"  engram table: {link['engram']}")

@@ -1,4 +1,11 @@
-/* hy4_dfly.h -- Tencent Hy4-Flash DFly2 Speculative Drafter (hy_v4_next_dfly, schema v1).
+/* hy4_dfly.h -- Tencent Hy4-Flash DFly2 Speculative Drafter (hy_v4_next_dfly, schema v1 and v2).
+ *
+ * Schema v2 (DFly2.1, Hy4.1-flash): block of 8, fusion into slots 0, 1 and 2 (dfly_fusion_gate,
+ * gate1, gate2), slot j predicting draft j (the anchor's slot samples), and a rank-R logit
+ * correction in place of the hidden one: lc = down(silu(gate c) * up c), c = [hnorm(h_j);
+ * enorm(e_prev)], lc *= slot_scale[j], logits = LM(h_j) + out @ lc; confidence
+ * sigmoid(w . [h_j; lc] + b). The tensors as dfly_logit_correction_* or dfly_correction_*
+ * (out, scale), as the CUDA engines of GGUF files read them.
  *
  * Self-contained C99 header implementing the official DFly2 drafter architecture
  * (Tencent's hy4-flash_dfly checkpoint and its config):
@@ -85,6 +92,11 @@ typedef struct {
     int      mask_token_id;             /* production: 120009 */
     int      n_vocab;                   /* production: 120832 */
     int      source_mrope_sections[3];
+    int      lc_rank;                   /* v2: the logit correction's rank (0: v1's hidden correction) */
+    int      lc_slots;                  /* v2: its slot scales */
+    int      conf_dim;                  /* the confidence head's width: D, or D + lc_rank */
+    int      fuse012;                   /* v2: the fusion into slots 0, 1 and 2 */
+    int      sample_from_anchor;        /* v2: slot j predicts draft j (v1: slot j + 1) */
 } Hy4DflyConfig;
 
 typedef struct {
@@ -124,6 +136,10 @@ typedef struct {
     float     *dfly_fusion_hnorm;       /* F32 [D] */
     Hy4DflyMat dfly_fusion_eh;          /* mat [2*D, D] */
     float     *dfly_fusion_gate;        /* F32 [D] */
+    float     *dfly_fusion_gate1;       /* v2: F32 [D], slot 1 */
+    float     *dfly_fusion_gate2;       /* v2: F32 [D], slot 2 */
+    Hy4DflyMat dfly_lc_out;             /* v2: mat [R, V] */
+    float     *dfly_lc_scale;           /* v2: F32 [lc_slots] */
 
     float     *dfly_correction_hnorm;   /* F32 [D] */
     float     *dfly_correction_enorm;   /* F32 [D] */
@@ -263,6 +279,10 @@ static inline void hy4_dfly_free(Hy4DflyModel *m) {
     free(m->dfly_fusion_hnorm);
     hy4_dfly_mat_free(&m->dfly_fusion_eh);
     free(m->dfly_fusion_gate);
+    free(m->dfly_fusion_gate1);
+    free(m->dfly_fusion_gate2);
+    hy4_dfly_mat_free(&m->dfly_lc_out);
+    free(m->dfly_lc_scale);
     free(m->dfly_correction_hnorm);
     free(m->dfly_correction_enorm);
     hy4_dfly_mat_free(&m->dfly_correction_gate);
@@ -400,10 +420,20 @@ static inline int hy4_dfly_read_mat_tensor(const gguf_ctx *g, const char *name,
 static inline int hy4_dfly_read_u32_array(const gguf_ctx *g, const char *key,
                                           int *dst, int max_n, int *out_n) {
     const gguf_kv *kv = gguf_get(g, key);
-    if (!kv || kv->type != GGUF_T_ARRAY || kv->atype != GGUF_T_U32) return -1;
-    if ((int)kv->n > max_n) return -1;
-    const uint32_t *src = (const uint32_t *)kv->arr;
-    for (uint64_t i = 0; i < kv->n; i++) dst[i] = (int)src[i];
+    if (!kv || kv->type != GGUF_T_ARRAY || (int)kv->n > max_n) return -1;
+    for (uint64_t i = 0; i < kv->n; i++) {   /* any integer type: DFly2.1's files keep them as i32 */
+        switch (kv->atype) {
+        case GGUF_T_U8:  dst[i] = ((const uint8_t *)kv->arr)[i]; break;
+        case GGUF_T_I8:  dst[i] = ((const int8_t *)kv->arr)[i]; break;
+        case GGUF_T_U16: dst[i] = ((const uint16_t *)kv->arr)[i]; break;
+        case GGUF_T_I16: dst[i] = ((const int16_t *)kv->arr)[i]; break;
+        case GGUF_T_U32: dst[i] = (int)((const uint32_t *)kv->arr)[i]; break;
+        case GGUF_T_I32: dst[i] = ((const int32_t *)kv->arr)[i]; break;
+        case GGUF_T_U64: dst[i] = (int)((const uint64_t *)kv->arr)[i]; break;
+        case GGUF_T_I64: dst[i] = (int)((const int64_t *)kv->arr)[i]; break;
+        default: return -1;
+        }
+    }
     if (out_n) *out_n = (int)kv->n;
     return 0;
 }
@@ -431,7 +461,9 @@ static inline int hy4_dfly_load_gguf(Hy4DflyModel *m, const char *gguf_path, int
 
     Hy4DflyConfig *c = &m->cfg;
     c->schema_version           = (uint32_t)gguf_get_int(&g, "hy_v4_next_dfly.schema_version", 1);
-    c->block_size               = (uint32_t)gguf_get_int(&g, "hy_v4_next_dfly.dflash_block_size", HY4_DFLY_K + 1);
+    const int v2 = c->schema_version == 2;
+    c->block_size               = (uint32_t)gguf_get_int(&g, "hy_v4_next_dfly.block_size",
+                                                         gguf_get_int(&g, "hy_v4_next_dfly.dflash_block_size", v2 ? 8 : HY4_DFLY_K + 1));
     c->causal_attn              = (int)gguf_get_int(&g, "hy_v4_next_dfly.attention.causal", 1);
     c->n_layer                  = (int)gguf_get_int(&g, "hy_v4_next_dfly.block_count", 0);
     c->n_ctx_train              = (int)gguf_get_int(&g, "hy_v4_next_dfly.context_length", 0);
@@ -453,6 +485,25 @@ static inline int hy4_dfly_load_gguf(Hy4DflyModel *m, const char *gguf_path, int
     c->has_confidence_head      = (int)gguf_get_int(&g, "hy_v4_next_dfly.has_confidence_head", 1);
     c->mask_token_id            = (int)gguf_get_int(&g, "tokenizer.ggml.mask_token_id", 120009);
     c->n_nope                   = c->n_embd_head_k_mla - c->n_rot;
+    /* v2's global tensors: dfly_logit_correction_* or the compact dfly_correction_* with out and scale */
+    const int lc_long = v2 && gguf_find(&g, "dfly_logit_correction_out.weight");
+    const char *n_hn = lc_long ? "dfly_logit_correction_hnorm.weight" : "dfly_correction_hnorm.weight";
+    const char *n_en = lc_long ? "dfly_logit_correction_enorm.weight" : "dfly_correction_enorm.weight";
+    const char *n_ga = lc_long ? "dfly_logit_correction_gate.weight" : "dfly_correction_gate.weight";
+    const char *n_up = lc_long ? "dfly_logit_correction_up.weight" : "dfly_correction_up.weight";
+    const char *n_dn = lc_long ? "dfly_logit_correction_down.weight" : "dfly_correction_down.weight";
+    const char *n_ou = lc_long ? "dfly_logit_correction_out.weight" : "dfly_correction_out.weight";
+    const char *n_sc = lc_long ? "dfly_logit_correction_slot_scale.weight" : "dfly_correction_scale.weight";
+    if (v2) {
+        const gguf_tensor *tg = gguf_find(&g, n_ga), *to = gguf_find(&g, n_ou), *ts = gguf_find(&g, n_sc), *tc = gguf_find(&g, "dfly_confidence.weight");
+        c->hidden_correction_length = (int)gguf_get_int(&g, "hy_v4_next_dfly.logit_correction_length", tg ? tg->ne[1] : 0);
+        c->lc_rank  = (int)gguf_get_int(&g, "hy_v4_next_dfly.logit_correction_rank", to ? to->ne[0] : 0);
+        c->lc_slots = (int)gguf_get_int(&g, "hy_v4_next_dfly.logit_correction_num_slots", ts ? ts->ne[0] : 0);
+        c->conf_dim = tc && tc->ne[0] * tc->ne[1] == (int64_t)c->n_embd + c->lc_rank ? c->n_embd + c->lc_rank : c->n_embd;
+        c->sample_from_anchor = (int)gguf_get_int(&g, "hy_v4_next_dfly.sample_from_anchor", 1);
+    } else {
+        c->conf_dim = c->n_embd;
+    }
 
     const gguf_kv *tok_list = gguf_get(&g, "tokenizer.ggml.tokens");
     if (tok_list && tok_list->type == GGUF_T_ARRAY) {
@@ -475,23 +526,25 @@ static inline int hy4_dfly_load_gguf(Hy4DflyModel *m, const char *gguf_path, int
     }
 
     /* Validate core schema v1 invariants */
-    if (c->schema_version != 1 || c->block_size < 2 || !c->causal_attn ||
+    if ((c->schema_version != 1 && c->schema_version != 2) || c->block_size < 2 || !c->causal_attn ||
         c->n_layer < 1 || c->n_layer > HY4_DFLY_MAX_LAYERS ||
         c->n_embd <= 0 || c->n_ff <= 0 || c->n_head <= 0 || c->n_head_kv != 1 ||
         c->n_lora_q <= 0 || c->n_lora_kv <= 0 || c->n_rot <= 0 || (c->n_rot % 2) != 0 ||
         c->n_nope <= 0 || c->n_embd_head_v_mla <= 0 || c->hidden_correction_length <= 0 ||
-        n_kv_l != c->n_layer || n_idx_l != c->n_layer) {
-        snprintf(m->err, sizeof(m->err), "hy4_dfly: invalid schema v1 hyperparameters");
+        n_kv_l != c->n_layer || n_idx_l != c->n_layer ||
+        (v2 && (c->lc_rank <= 0 || c->lc_slots < 1 || !c->sample_from_anchor))) {
+        snprintf(m->err, sizeof(m->err), "hy4_dfly: invalid schema v%u hyperparameters", c->schema_version);
         gguf_close(&g);
         return -1;
     }
 
     const char *mtp_fusion = gguf_get_str(&g, "hy_v4_next_dfly.mtp_fusion");
-    if (mtp_fusion && strcmp(mtp_fusion, "slot0") != 0) {
-        snprintf(m->err, sizeof(m->err), "hy4_dfly: mtp_fusion='%s', expected 'slot0'", mtp_fusion);
+    if (mtp_fusion && strcmp(mtp_fusion, v2 ? "fuse012" : "slot0") != 0) {
+        snprintf(m->err, sizeof(m->err), "hy4_dfly: mtp_fusion='%s', expected '%s'", mtp_fusion, v2 ? "fuse012" : "slot0");
         gguf_close(&g);
         return -1;
     }
+    c->fuse012 = v2;
     const char *rope_layout = gguf_get_str(&g, "hy_v4_next_dfly.rope_layout");
     if (rope_layout && strcmp(rope_layout, "norm_adjacent") != 0) {
         snprintf(m->err, sizeof(m->err), "hy4_dfly: rope_layout='%s', expected 'norm_adjacent'", rope_layout);
@@ -576,13 +629,20 @@ static inline int hy4_dfly_load_gguf(Hy4DflyModel *m, const char *gguf_path, int
         rc |= hy4_dfly_read_mat_tensor(&g, "dfly_fusion_eh.weight", 2 * D, D, 1, &m->dfly_fusion_eh, m->err);
         rc |= hy4_dfly_read_f32_tensor(&g, "dfly_fusion_gate.weight", D, &m->dfly_fusion_gate, m->err);
 
-        rc |= hy4_dfly_read_f32_tensor(&g, "dfly_correction_hnorm.weight", D, &m->dfly_correction_hnorm, m->err);
-        rc |= hy4_dfly_read_f32_tensor(&g, "dfly_correction_enorm.weight", D, &m->dfly_correction_enorm, m->err);
-        rc |= hy4_dfly_read_mat_tensor(&g, "dfly_correction_gate.weight", 2 * D, C, 1, &m->dfly_correction_gate, m->err);
-        rc |= hy4_dfly_read_mat_tensor(&g, "dfly_correction_up.weight", 2 * D, C, 1, &m->dfly_correction_up, m->err);
-        rc |= hy4_dfly_read_mat_tensor(&g, "dfly_correction_down.weight", C, D, 1, &m->dfly_correction_down, m->err);
+        rc |= hy4_dfly_read_f32_tensor(&g, n_hn, D, &m->dfly_correction_hnorm, m->err);
+        rc |= hy4_dfly_read_f32_tensor(&g, n_en, D, &m->dfly_correction_enorm, m->err);
+        rc |= hy4_dfly_read_mat_tensor(&g, n_ga, 2 * D, C, 1, &m->dfly_correction_gate, m->err);
+        rc |= hy4_dfly_read_mat_tensor(&g, n_up, 2 * D, C, 1, &m->dfly_correction_up, m->err);
+        rc |= hy4_dfly_read_mat_tensor(&g, n_dn, C, v2 ? c->lc_rank : D, 1, &m->dfly_correction_down, m->err);
+        if (v2) {
+            rc |= hy4_dfly_read_f32_tensor(&g, "dfly_fusion_gate1.weight", D, &m->dfly_fusion_gate1, m->err);
+            rc |= hy4_dfly_read_f32_tensor(&g, "dfly_fusion_gate2.weight", D, &m->dfly_fusion_gate2, m->err);
+            const gguf_tensor *to = gguf_find(&g, n_ou);
+            rc |= hy4_dfly_read_mat_tensor(&g, n_ou, c->lc_rank, to ? to->ne[1] : 0, 1, &m->dfly_lc_out, m->err);
+            rc |= hy4_dfly_read_f32_tensor(&g, n_sc, c->lc_slots, &m->dfly_lc_scale, m->err);
+        }
 
-        rc |= hy4_dfly_read_f32_tensor(&g, "dfly_confidence.weight", D, &m->dfly_confidence, m->err);
+        rc |= hy4_dfly_read_f32_tensor(&g, "dfly_confidence.weight", c->conf_dim, &m->dfly_confidence, m->err);
         float *conf_b = NULL;
         rc |= hy4_dfly_read_f32_tensor(&g, "dfly_confidence.bias", 1, &conf_b, m->err);
         if (conf_b) {
@@ -617,7 +677,7 @@ static inline int hy4_dfly_load_gguf(Hy4DflyModel *m, const char *gguf_path, int
  *   out_x0       = e0 + fusion_delta * dfly_fusion_gate  (raw gate vector, no sigmoid) */
 static inline int hy4_dfly_fusion_slot0(const Hy4DflyModel *m,
                                         const float *e0, const float *h_t,
-                                        float *out_x0) {
+                                        float *out_x0, float *out_delta) {
     if (!m || !e0 || !h_t || !out_x0) return -1;
     const int D = m->cfg.n_embd;
     const float eps = m->cfg.norm_rms_eps;
@@ -635,6 +695,7 @@ static inline int hy4_dfly_fusion_slot0(const Hy4DflyModel *m,
         for (int i = 0; i < D; i++) {
             out_x0[i] = e0[i] + delta[i] * m->dfly_fusion_gate[i];
         }
+        if (out_delta) memcpy(out_delta, delta, (size_t)D * sizeof(float));
     }
     free(buf);
     return rc;
@@ -671,6 +732,42 @@ static inline int hy4_dfly_correction_step(const Hy4DflyModel *m,
     }
     if (rc == 0) {
         for (int i = 0; i < D; i++) out_h_corr[i] = h[i] + delta[i];
+    }
+    free(buf);
+    return rc;
+}
+
+/* v2's logit correction for one slot: lc = down(silu(gate c) * up c), c = [hnorm(h); enorm(e_prev)],
+ * scaled by the slot's scale; logits (the LM head's row of h already in them) += out @ lc; the
+ * confidence from [h; lc]. */
+static inline int hy4_dfly_logit_correction(const Hy4DflyModel *m, const float *h, const float *e_prev, int slot,
+                                            float *logits, float *conf) {
+    const int D = m->cfg.n_embd, C = m->cfg.hidden_correction_length, R = m->cfg.lc_rank, V = m->cfg.n_vocab;
+    const float eps = m->cfg.norm_rms_eps;
+    float *buf = (float *)malloc((size_t)(2 * D + 2 * C + R) * sizeof(float) + (size_t)V * sizeof(float));
+    if (!buf) return -1;
+    float *cin = buf, *gate = cin + 2 * D, *up = gate + C, *lc = up + C, *lo = lc + R;
+    hy4_dfly_rms_norm(cin, h, m->dfly_correction_hnorm, D, eps);
+    hy4_dfly_rms_norm(cin + D, e_prev, m->dfly_correction_enorm, D, eps);
+    int rc = hy4_dfly_mat_mul(gate, cin, &m->dfly_correction_gate, 1, 2 * D, C);
+    if (rc == 0) rc = hy4_dfly_mat_mul(up, cin, &m->dfly_correction_up, 1, 2 * D, C);
+    if (rc == 0) {
+        for (int i = 0; i < C; i++) gate[i] = hy4_dfly_siluf(gate[i]) * up[i];
+        rc = hy4_dfly_mat_mul(lc, gate, &m->dfly_correction_down, 1, C, R);
+    }
+    if (rc == 0) {
+        const float sc = m->dfly_lc_scale[slot < m->cfg.lc_slots ? slot : m->cfg.lc_slots - 1];
+        for (int i = 0; i < R; i++) lc[i] *= sc;
+        rc = hy4_dfly_mat_mul(lo, lc, &m->dfly_lc_out, 1, R, V);
+    }
+    if (rc == 0) {
+        for (int i = 0; i < V; i++) logits[i] += lo[i];
+        if (conf) {
+            double acc = (double)m->dfly_confidence_b;
+            for (int i = 0; i < D; i++) acc += (double)m->dfly_confidence[i] * (double)h[i];
+            if (m->cfg.conf_dim > D) for (int i = 0; i < R; i++) acc += (double)m->dfly_confidence[D + i] * (double)lc[i];
+            *conf = hy4_dfly_sigmoidf((float)acc);
+        }
     }
     free(buf);
     return rc;
@@ -721,7 +818,9 @@ static inline int hy4_dfly_draft_with_ctx(Hy4DflyModel *dfly,
     const int Dv    = c->n_embd_head_v_mla;
     const int Krow  = Rkv + Dr;
     const int V     = c->n_vocab;
-    const int W     = k_drafts + 1;
+    const int v2    = c->lc_rank > 0;
+    if (v2 && k_drafts > c->lc_slots) k_drafts = c->lc_slots;
+    const int W     = c->sample_from_anchor ? k_drafts : k_drafts + 1;   /* v2: the anchor's slot predicts draft 0 */
     const float eps = c->norm_rms_eps;
     const float kq_scale = 1.0f / sqrtf((float)Dqk);
 
@@ -756,11 +855,12 @@ static inline int hy4_dfly_draft_with_ctx(Hy4DflyModel *dfly,
     float *h_d      = (float *)malloc((size_t)W * (size_t)D * sizeof(float));
     float *e_prev   = (float *)malloc((size_t)D * sizeof(float));
     float *h_corr   = (float *)malloc((size_t)D * sizeof(float));
-    float *logits   = (float *)malloc((size_t)V * sizeof(float));
+    float *logits   = (float *)malloc((size_t)(v2 ? W : 1) * (size_t)V * sizeof(float));
+    float *delta    = (float *)malloc((size_t)D * sizeof(float));
 
     int ok = (x && e0 && u && qr && q_raw && q_all && k_blk && scores && o_lat &&
               attn_buf && gate_buf && proj_buf && ffn_g && ffn_u && h_d &&
-              e_prev && h_corr && logits);
+              e_prev && h_corr && logits && delta);
     int n_drafted = -1;
 
     if (ok) {
@@ -768,12 +868,19 @@ static inline int hy4_dfly_draft_with_ctx(Hy4DflyModel *dfly,
         /* 1. Embed anchor (slot 0) and MASK tokens (slots 1..W-1) */
         rc |= hy4_dfly_mat_get_row(e0, &dfly->target_tok_embd, last_tok, D);
         if (rc == 0) {
-            rc |= hy4_dfly_fusion_slot0(dfly, e0, target_hidden, x);
+            rc |= hy4_dfly_fusion_slot0(dfly, e0, target_hidden, x, delta);
         }
         if (rc == 0 && W > 1) {
             rc |= hy4_dfly_mat_get_row(x + D, &dfly->target_tok_embd, c->mask_token_id, D);
             for (int s = 2; s < W; s++) {
                 memcpy(x + (size_t)s * (size_t)D, x + D, (size_t)D * sizeof(float));
+            }
+        }
+        if (rc == 0 && c->fuse012) {   /* v2: the fusion's delta into slots 1 and 2 too, each its own gate */
+            for (int s = 1; s < W && s < 3; s++) {
+                const float *gt = s == 1 ? dfly->dfly_fusion_gate1 : dfly->dfly_fusion_gate2;
+                float *xs = x + (size_t)s * (size_t)D;
+                for (int i = 0; i < D; i++) xs[i] += delta[i] * gt[i];
             }
         }
 
@@ -928,8 +1035,27 @@ static inline int hy4_dfly_draft_with_ctx(Hy4DflyModel *dfly,
             }
         }
 
+        /* 4 (v2). The LM head on every slot at once, then each slot's logit correction in turn (it reads the
+         * draft before it), the confidence, the argmax */
+        if (rc == 0 && v2) {
+            memcpy(e_prev, e0, (size_t)D * sizeof(float));
+            n_drafted = 0;
+            if (hy4_dfly_mat_mul(logits, h_d, &dfly->target_lm_head, W, D, V) != 0) n_drafted = -1;
+            for (int j = 0; j < k_drafts && n_drafted >= 0; j++) {
+                float *lg = logits + (size_t)j * (size_t)V, conf = 1.0f;
+                if (hy4_dfly_logit_correction(dfly, h_d + (size_t)j * (size_t)D, e_prev, j, lg, &conf) != 0) { n_drafted = -1; break; }
+                if (out_conf) out_conf[j] = conf;
+                if (dfly->conf_threshold > 0.0f && conf < dfly->conf_threshold) break;
+                int finite = 1;
+                const int32_t tok = hy4_dfly_argmax_f32(lg, V, &finite);
+                if (!finite || tok < 0 || tok >= V) break;
+                out_draft_ids[n_drafted++] = tok;
+                if (j + 1 < k_drafts && hy4_dfly_mat_get_row(e_prev, &dfly->target_tok_embd, tok, D) != 0) { n_drafted = -1; break; }
+            }
+        }
+
         /* 4. Serial correction heads j = 1..k_drafts + confidence early-stop + target LM head */
-        if (rc == 0) {
+        if (rc == 0 && !v2) {
             memcpy(e_prev, e0, (size_t)D * sizeof(float));
             n_drafted = 0;
             for (int j = 1; j <= k_drafts; j++) {
@@ -975,7 +1101,7 @@ static inline int hy4_dfly_draft_with_ctx(Hy4DflyModel *dfly,
     free(x); free(e0); free(u); free(qr); free(q_raw); free(q_all);
     free(k_blk); free(scores); free(o_lat); free(attn_buf); free(gate_buf);
     free(proj_buf); free(ffn_g); free(ffn_u); free(h_d);
-    free(e_prev); free(h_corr); free(logits);
+    free(e_prev); free(h_corr); free(logits); free(delta);
     return n_drafted;
 }
 

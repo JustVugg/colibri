@@ -55,24 +55,42 @@ __device__ __forceinline__ void hy4c_turn(float *y, const float *x, const int *p
 }
 
 /* ---- iHC -------------------------------------------------------------------------------- */
-/* 1. block (s, b): its slice of HY4C_HC_SLICE of the row's streams, their squares and its share of every mix row's dot
- *    at once, into part[(s nb + b) (nm + 1)]: the dots, then the squares. One block a row had read the 440 KB alone:
- *    97 us a decode row on an RTX PRO 4000. */
-#define HY4C_HC_SLICE 1536
-__global__ void __launch_bounds__(256) hy4c_hc_part_k(const float *x, const float *prm, float *part, CcHy4Hc p, int nb) {
+/* The layout the CUDA engines of GGUF files use for the iHC mix: 1. block (b, s) of HY4C_HC_SPLITS a row, 128
+ * threads reading float4s: its slice of the row's streams, their squares and its share of every mix row's dot, into
+ * part[(s HY4C_HC_SPLITS + b) (nm + 1)]: the dots, then the squares; 2. block s of 512 threads: a warp a value
+ * summing the splits (a lane a split), the norm's factor times the dots, the sigmoid weights, the weighted collapse
+ * kept in shared memory and, with a weight, its RMSNorm. */
+#define HY4C_HC_SPLITS 32
+__global__ void __launch_bounds__(128) hy4c_hc_part_k(const float *x, const float *prm, float *part, CcHy4Hc p) {
     COLI_PDL_WAIT();
-    __shared__ float wsum[8][2 * HY4C_MAX_HC + 1];
-    const int s = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, HD = p.H * p.D;
-    const int nm = p.mode ? p.H : 2 * p.H, i0 = b * HY4C_HC_SLICE, i1 = i0 + HY4C_HC_SLICE < HD ? i0 + HY4C_HC_SLICE : HD;
+    __shared__ float wsum[4][2 * HY4C_MAX_HC + 1];
+    const int b = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, HD = p.H * p.D;
+    const int nm = p.mode ? p.H : 2 * p.H;
     const float *xs = x + p.x_off + (size_t)s * p.x_row, *fn = prm + p.fn_off;
     float a = 0.f, t[2 * HY4C_MAX_HC];
     #pragma unroll
     for (int r = 0; r < 2 * HY4C_MAX_HC; r++) t[r] = 0.f;
-    for (int i = i0 + tid; i < i1; i += 256) {
-        const float v = xs[i];
-        a += v * v;
-        #pragma unroll
-        for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) t[r] += v * fn[(size_t)r * HD + i];
+    const bool vec = (HD & 3) == 0 && ((p.x_off | p.x_row | p.fn_off) & 3) == 0;
+    if (vec) {
+        const int n4 = HD >> 2, per = (n4 + HY4C_HC_SPLITS - 1) / HY4C_HC_SPLITS, i0 = b * per, i1 = i0 + per < n4 ? i0 + per : n4;
+        const float4 *x4 = reinterpret_cast<const float4 *>(xs);
+        for (int i = i0 + tid; i < i1; i += 128) {
+            const float4 v = x4[i];
+            a += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            #pragma unroll
+            for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) {
+                const float4 w = reinterpret_cast<const float4 *>(fn + (size_t)r * HD)[i];
+                t[r] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+            }
+        }
+    } else {
+        const int per = (HD + HY4C_HC_SPLITS - 1) / HY4C_HC_SPLITS, i0 = b * per, i1 = i0 + per < HD ? i0 + per : HD;
+        for (int i = i0 + tid; i < i1; i += 128) {
+            const float v = xs[i];
+            a += v * v;
+            #pragma unroll
+            for (int r = 0; r < 2 * HY4C_MAX_HC; r++) if (r < nm) t[r] += v * fn[(size_t)r * HD + i];
+        }
     }
     #pragma unroll
     for (int r = 0; r <= 2 * HY4C_MAX_HC; r++) if (r <= nm) {
@@ -81,56 +99,55 @@ __global__ void __launch_bounds__(256) hy4c_hc_part_k(const float *x, const floa
         if (!lane) wsum[warp][r] = v;
     }
     __syncthreads();
-    if (tid <= nm) {
-        float v = 0.f;
-        for (int k = 0; k < 8; k++) v += wsum[k][tid];
-        part[((size_t)s * nb + b) * (nm + 1) + tid] = v;
-    }
+    if (tid <= nm) part[((size_t)s * HY4C_HC_SPLITS + b) * (nm + 1) + tid] = wsum[0][tid] + wsum[1][tid] + wsum[2][tid] + wsum[3][tid];
 }
-/* 2. block s: the slices' sums in order (the squares in double), the norm's factor times the dots, the sigmoid
- *    weights, the weighted collapse and, with a weight, its RMSNorm */
-__global__ void __launch_bounds__(256) hy4c_hc_k(const float *x, const float *prm, const float *part, float *y, float *w, CcHy4Hc p, int nb) {
+__global__ void __launch_bounds__(512) hy4c_hc_k(const float *x, const float *prm, const float *part, float *y, float *w, CcHy4Hc p) {
     COLI_PDL_WAIT();
-    __shared__ double rd[256];
-    __shared__ float mix[2 * HY4C_MAX_HC], pre[HY4C_MAX_HC], sinv;
-    const int s = blockIdx.x, tid = threadIdx.x, H = p.H, D = p.D, HD = H * D, nm = p.mode ? H : 2 * H;
-    const float *xs = x + p.x_off + (size_t)s * p.x_row, *ps = part + (size_t)s * nb * (nm + 1);
-    if (tid == 0) {
-        double a = 0.0;
-        for (int b = 0; b < nb; b++) a += ps[(size_t)b * (nm + 1) + nm];
-        sinv = (float)(1.0 / sqrt(a / (double)HD + (double)p.eps));
-    }
-    __syncthreads();
-    if (tid < nm) {
-        float v = 0.f;
-        for (int b = 0; b < nb; b++) v += ps[(size_t)b * (nm + 1) + tid];
-        mix[tid] = v * sinv;
+    __shared__ float mx[2 * HY4C_MAX_HC + 1], pre[HY4C_MAX_HC], wsum[16];
+    __shared__ float red[4096];
+    const int s = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, H = p.H, D = p.D, HD = H * D, nm = p.mode ? H : 2 * H;
+    const float *xs = x + p.x_off + (size_t)s * p.x_row, *ps = part + (size_t)s * HY4C_HC_SPLITS * (nm + 1);
+    for (int r = warp; r <= nm; r += 16) {
+        float v = ps[(size_t)lane * (nm + 1) + r];
+        for (int o = 16; o; o >>= 1) v += cc_shfl_xor(v, o);
+        if (!lane) mx[r] = v;
     }
     __syncthreads();
     if (tid < H) {
-        pre[tid] = hy4c_sig(mix[tid] * prm[p.sc_off] + prm[p.b_off + tid]) + p.hc_eps;
-        if (!p.mode) w[p.w_off + s * H + tid] = hy4c_sig(mix[H + tid] * prm[p.sc_off + 1] + prm[p.b_off + H + tid]) * p.mag + p.hc_eps;
+        const float inv = 1.f / sqrtf(mx[nm] / (float)HD + p.eps);
+        pre[tid] = hy4c_sig(mx[tid] * inv * prm[p.sc_off] + prm[p.b_off + tid]) + p.hc_eps;
+        if (!p.mode) w[p.w_off + s * H + tid] = hy4c_sig(mx[H + tid] * inv * prm[p.sc_off + 1] + prm[p.b_off + H + tid]) * p.mag + p.hc_eps;
     }
     __syncthreads();
     float *ys = y + p.y_off + (size_t)s * p.y_row;
-    double b2 = 0.0;
-    for (int d = tid; d < D; d += 256) {
+    const bool keep = D <= 4096;
+    float b2 = 0.f;
+    for (int d = tid; d < D; d += 512) {
         float acc = 0.f;
         for (int h = 0; h < H; h++) acc += xs[(size_t)h * D + d] * pre[h];
-        ys[d] = acc;
-        b2 += (double)acc * acc;
+        if (keep) red[d] = acc; else ys[d] = acc;
+        b2 += acc * acc;
     }
-    if (p.nw_off < 0) return;
-    const float iv = (float)(1.0 / sqrt(hy4c_dsum(b2, rd, tid) / (double)D + (double)p.neps));
-    for (int d = tid; d < D; d += 256) ys[d] = ys[d] * iv * prm[p.nw_off + d];
+    if (p.nw_off < 0) {
+        if (keep) for (int d = tid; d < D; d += 512) ys[d] = red[d];
+        return;
+    }
+    for (int o = 16; o; o >>= 1) b2 += cc_shfl_xor(b2, o);
+    if (!lane) wsum[warp] = b2;
+    __syncthreads();
+    float tot = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) tot += wsum[i];
+    const float iv = 1.f / sqrtf(tot / (float)D + p.neps);
+    for (int d = tid; d < D; d += 512) ys[d] = (keep ? red[d] : ys[d]) * iv * prm[p.nw_off + d];
 }
 static int cc_hy4_hc(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->H < 1 || p->H > HY4C_MAX_HC || p->D < 1) return 0;
-    const int nb = (p->H * p->D + HY4C_HC_SLICE - 1) / HY4C_HC_SLICE, nm = p->mode ? p->H : 2 * p->H;
-    if ((size_t)p->S * nb * (nm + 1) * sizeof(float) > part->bytes) return 0;
-    coli_launch(hy4c_hc_part_k, dim3((unsigned)p->S, (unsigned)nb), 256, 0, c->stream, fp(x), fp(prm), fpw(part), *p, nb);
-    coli_launch(hy4c_hc_k, (unsigned)p->S, 256, 0, c->stream, fp(x), fp(prm), (const float *)fp(part), fpw(y), w ? fpw(w) : nullptr, *p, nb);
+    const int nm = p->mode ? p->H : 2 * p->H;
+    if ((size_t)p->S * HY4C_HC_SPLITS * (nm + 1) * sizeof(float) > part->bytes) return 0;
+    coli_launch(hy4c_hc_part_k, dim3(HY4C_HC_SPLITS, (unsigned)p->S), 128, 0, c->stream, fp(x), fp(prm), fpw(part), *p);
+    coli_launch(hy4c_hc_k, (unsigned)p->S, 512, 0, c->stream, fp(x), fp(prm), (const float *)fp(part), fpw(y), w ? fpw(w) : nullptr, *p);
     return launched(c, "hy4 hc");
 }
 
@@ -361,6 +378,7 @@ __device__ __forceinline__ int hy4c_att_rows(const int *st, const int *list, con
 __device__ __forceinline__ int hy4c_slot(const CcHy4Attn &p, int t) { return p.cap ? t % p.cap : t; }
 #define HY4C_TILE 16
 #define HY4C_PART 256
+#define HY4C_PART_MIN 16
 __device__ __forceinline__ float hy4c_bf(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 /* 1. the absorbed query: qa[s][h] = q's nope part through head h's Q latent rows, then its rope part */
 __global__ void __launch_bounds__(256) hy4c_absorb_k(float *qa, const float *q, const uint16_t *w, CcHy4Attn p, int r0) {
@@ -426,12 +444,12 @@ __global__ void __launch_bounds__(256) hy4c_softmax_k(float *sc, const int *st, 
     const float inv = 1.f / z;
     for (int t = threadIdx.x; t < n; t += 256) pr[t] *= inv;
 }
-/* 4. the attended latent in parts of 256 positions, each KV row read once a 64 columns */
-__global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *sc, const int *st, const int *list, const float *kv, CcHy4Attn p, int r0, int gn) {
+/* 4. the attended latent in parts of pz positions, each KV row read once a 64 columns */
+__global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *sc, const int *st, const int *list, const float *kv, CcHy4Attn p, int r0, int gn, int pz) {
     COLI_PDL_WAIT();
     const int s = blockIdx.y, z = blockIdx.z, k = blockIdx.x * 64 + (threadIdx.x & 63), hg = threadIdx.x >> 6, KR = p.K + p.R, H = p.H, K = p.K;
     int t0; const int *lst;
-    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), a = z * HY4C_PART, b = n < a + HY4C_PART ? n : a + HY4C_PART;
+    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), a = z * pz, b = n < a + pz ? n : a + pz;
     if (a >= n || k >= K) return;
     float *out = part + (size_t)z * gn * H * K;
     for (int h0 = hg * 16; h0 < H; h0 += 4 * 16) {
@@ -448,12 +466,12 @@ __global__ void __launch_bounds__(256) hy4c_latent_k(float *part, const float *s
     }
 }
 /* 4b. a row's parts added in order */
-__global__ void hy4c_latent_sum_k(float *cl, const float *part, const int *st, const int *list, CcHy4Attn p, int r0, int gn) {
+__global__ void hy4c_latent_sum_k(float *cl, const float *part, const int *st, const int *list, CcHy4Attn p, int r0, int gn, int pz) {
     COLI_PDL_WAIT();
     const int s = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x, H = p.H, K = p.K;
     if (i >= H * K) return;
     int t0; const int *lst;
-    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), nz = (n + HY4C_PART - 1) / HY4C_PART;
+    const int n = hy4c_att_rows(st, list, p, r0 + s, &t0, &lst), nz = (n + pz - 1) / pz;
     const size_t at = (size_t)s * H * K + i;
     float a = nz > 0 ? part[at] : 0.f;
     for (int z = 1; z < nz; z++) a += part[(size_t)z * gn * H * K + at];
@@ -479,7 +497,7 @@ static int cc_hy4_attn(CcBuf *q, const void *w, const void *kv, const void *sink
     if (!c || !p || !q || !w || !kv || !sinks || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->G < 1 ||
         p->H < 1 || p->K < 1 || p->K > 1024 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1) return 0;
     if ((size_t)HY4C_TILE * (p->K + p->R) * sizeof(float) > 48 * 1024 || cc_hy4_attn_floats(p) * sizeof(float) > scr->bytes) return 0;
-    const int KR = p->K + p->R, nz = (p->lcap + HY4C_PART - 1) / HY4C_PART;
+    const int KR = p->K + p->R, nz0 = (p->lcap + HY4C_PART - 1) / HY4C_PART;
     const int *sp = reinterpret_cast<const int *>(fp(st)), *lp = list ? reinterpret_cast<const int *>(fp(list)) : nullptr;
     const uint16_t *wp = (const uint16_t *)w;
     const float *kvp = (const float *)kv, *snk = (const float *)sinks, *qp = fp(q);
@@ -487,15 +505,21 @@ static int cc_hy4_attn(CcBuf *q, const void *w, const void *kv, const void *sink
     for (int r0 = 0; r0 < p->S; r0 += p->G) {
         const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
         const size_t gh = (size_t)gn * p->H;
+        /* the positions a part of the latent takes: split-K as the decode attention wants it, the fewest
+         * (HY4C_PART_MIN, 16) whose parts the scratch's G rows of 256-position parts hold. One row of a
+         * decode step had 8 blocks for the card's 70 SMs (97 us a layer on an RTX PRO 4000) */
+        int pz = HY4C_PART_MIN;
+        while (pz < HY4C_PART && (size_t)((p->lcap + pz - 1) / pz) * gn > (size_t)nz0 * p->G) pz *= 2;
+        const int nz = (p->lcap + pz - 1) / pz;
         float *qa = base, *sc = qa + gh * KR, *cl = sc + gh * p->lcap, *part = cl + gh * p->K;
         coli_launch(hy4c_absorb_k, dim3((unsigned)p->H, (unsigned)gn, (unsigned)((p->K + 255) / 256)), 256, 0, c->stream, qa, qp, wp, *p, r0);
         coli_launch(hy4c_ascore_k, dim3((unsigned)((p->lcap + HY4C_TILE - 1) / HY4C_TILE), (unsigned)gn, (unsigned)((p->H + 7) / 8)), 256,
                     (size_t)HY4C_TILE * KR * sizeof(float), c->stream, sc, (const float *)qa, sp, lp, kvp, *p, r0);
         coli_launch(hy4c_softmax_k, dim3((unsigned)p->H, (unsigned)gn), 256, 0, c->stream, sc, sp, lp, snk, *p, r0);
         coli_launch(hy4c_latent_k, dim3((unsigned)((p->K + 63) / 64), (unsigned)gn, (unsigned)nz), 256, 0, c->stream,
-                    part, (const float *)sc, sp, lp, kvp, *p, r0, gn);
+                    part, (const float *)sc, sp, lp, kvp, *p, r0, gn, pz);
         coli_launch(hy4c_latent_sum_k, dim3((unsigned)((p->H * p->K + 255) / 256), (unsigned)gn), 256, 0, c->stream,
-                    cl, (const float *)part, sp, lp, *p, r0, gn);
+                    cl, (const float *)part, sp, lp, *p, r0, gn, pz);
         coli_launch(hy4c_out_k, dim3((unsigned)p->H, (unsigned)gn, (unsigned)((p->V + 63) / 64)), 256, 0, c->stream, op, (const float *)cl, wp, *p, r0);
         if (!launched(c, "hy4 attention")) return 0;
     }

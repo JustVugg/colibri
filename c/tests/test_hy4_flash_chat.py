@@ -435,6 +435,41 @@ class TestHy4FlashToolCallsParsing(unittest.TestCase):
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Rome"})
 
 
+class Hy41OfficialDialectTests(unittest.TestCase):
+    """The official Hy4.1 template (ISTA-DASLab's GSQ-RCO GGUFs): ':opensource' tokens, no_think and high."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        (self.dir / "tokenizer.json").write_text(
+            json.dumps({"added_tokens": [{"id": 120000, "content": "<｜hy_start:opensource｜>"}]}), encoding="utf-8")
+        (self.dir / "tokenizer_config.json").write_text(json.dumps(
+            {"chat_template": "{%- elif reasoning_effort not in ['no_think', 'high'] %}"}), encoding="utf-8")
+
+    def tearDown(self):
+        srv._hy4_set_tag(":6124c78e")
+        srv.HY4_EFFORTS = ("no_think", "low", "high", "max")
+
+    def test_tokens_and_levels_follow_the_checkpoint(self):
+        self.assertIsNone(srv.detect_chat_flavor("hy4_flash", str(self.dir)))
+        self.assertEqual(srv.HY4_START, "<｜hy_start:opensource｜>")
+        self.assertEqual(srv.DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES, ("<｜hy_end:opensource｜>",))
+        self.assertEqual(srv.HY4_EFFORTS, ("no_think", "high"))
+        self.assertEqual(srv.Hy4FlashStreamSplit(lambda t: None, lambda t: None).OPEN, "<think:opensource>")
+        text = srv.render_chat_hy4_flash([{"role": "user", "content": "Ciao"}], enable_thinking=False)
+        self.assertEqual(text, "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>"
+                               "<｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜>"
+                               "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Ciao<｜hy_end:opensource｜>"
+                               "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>"
+                               "<think:opensource></think:opensource>")
+
+    def test_a_level_the_template_lacks_is_high(self):
+        srv.detect_chat_flavor("hy4_flash", str(self.dir))
+        for effort in ("low", "max", "xhigh"):
+            text = srv.render_chat_hy4_flash([{"role": "user", "content": "Ciao"}], reasoning_effort=effort)
+            self.assertIn("reasoning_effort:high<", text)
+
+
 if __name__ == "__main__":
     unittest.main()
 
